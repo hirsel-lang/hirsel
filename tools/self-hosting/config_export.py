@@ -1,6 +1,7 @@
 """Build the private structural exporter from a pinned, registered-shell development C3."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -202,7 +203,7 @@ def emit(exporter, request):
 
 
 def corpus_inputs(root=ROOT):
-    tools = str(ROOT / 'tools')
+    tools = str(Path(root) / 'tools')
     if tools not in sys.path:
         sys.path.insert(0, tools)
     from check_boundaries import package_manifests
@@ -331,6 +332,107 @@ def build_development(work):
     (work / 'binding.json').write_bytes(_canonical(manifest))
     (work / 'receipt.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
+
+
+def _immutable_file(path, label, *, executable=False):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or (path.stat().st_mode & 0o222) != 0:
+        raise bootstrap.Refused(f'missing, symlinked, or writable {label}: {path}')
+    if executable and not os.access(path, os.X_OK):
+        raise bootstrap.Refused(f'non-executable {label}: {path}')
+    return path
+
+
+def _verify_cached_development(entry, identity):
+    entry = Path(entry)
+    if entry.is_symlink() or not entry.is_dir():
+        raise bootstrap.Refused(f'missing or symlinked cached exporter directory: {entry}')
+    pin_path = _immutable_file(entry / 'pin.json', 'cached exporter pin')
+    pin_bytes = pin_path.read_bytes()
+    try:
+        pin = json.loads(pin_bytes)
+    except ValueError as exc:
+        raise bootstrap.Refused('invalid cached exporter pin') from exc
+    if (not isinstance(pin, dict) or set(pin) != {'binding', 'generator', 'inputs', 'key', 'sha256'}
+            or any(not isinstance(v, str) or not HEX64.fullmatch(v) for v in pin.values())
+            or pin['inputs'] != identity or pin_bytes != _canonical(pin)):
+        raise bootstrap.Refused('invalid cached exporter pin')
+    binding_path = _immutable_file(entry / 'binding.json', 'cached exporter binding')
+    binding_bytes = binding_path.read_bytes()
+    if sha(binding_bytes) != pin['binding']:
+        raise bootstrap.Refused('cached exporter binding differs from pin')
+    try:
+        binding = json.loads(binding_bytes)
+    except ValueError as exc:
+        raise bootstrap.Refused('invalid cached exporter binding') from exc
+    if (not isinstance(binding, dict)
+            or binding != {'version': 2, 'abi': ZERO_IMPORT_ABI, 'producer_sha256': pin['key'],
+                           'files': {'exporter/out': pin['sha256']}}
+            or binding_bytes != _canonical(binding)):
+        raise bootstrap.Refused('invalid cached exporter binding')
+    for role, subdir, key in (('exporter', 'exporter', 'sha256'), ('generator', 'generator', 'generator')):
+        parent = entry / subdir
+        if parent.is_symlink() or not parent.is_dir():
+            raise bootstrap.Refused(f'missing or symlinked cached {role} directory: {parent}')
+        binary = _immutable_file(parent / 'out', f'cached {role}', executable=True)
+        image = binary.read_bytes()
+        if sha(image) != pin[key]:
+            raise bootstrap.Refused(f'cached {role} differs from build receipt')
+        _check_empty_abi(image, role)
+    receipt_path = _immutable_file(entry / 'receipt.json', 'cached exporter receipt')
+    try:
+        receipt = json.loads(receipt_path.read_bytes())
+    except ValueError as exc:
+        raise bootstrap.Refused('invalid cached exporter receipt') from exc
+    if (not isinstance(receipt, dict) or receipt.get('key') != pin['key']
+            or not isinstance(receipt.get('exporter'), dict)
+            or receipt['exporter'].get('produced') != pin['sha256']
+            or not isinstance(receipt.get('generator'), dict)
+            or receipt['generator'].get('produced') != pin['generator']):
+        raise bootstrap.Refused('invalid cached exporter receipt')
+    return dict(dir=str(entry), exporter=str(entry / 'exporter/out'), generator=str(entry / 'generator/out'),
+                binding=str(binding_path), binding_sha256=pin['binding'], pin=pin)
+
+
+def development_cache_dir():
+    from tools.compiler_cycle.cache import cache_root
+    from tools.compiler_cycle.errors import Refused as CycleRefused
+
+    try:
+        return cache_root() / 'development' / 'config-export'
+    except CycleRefused as exc:
+        raise bootstrap.Refused(str(exc)) from None
+
+
+def ensure_development():
+    identity = fingerprint_development()
+    cache_parent = development_cache_dir()
+    cache_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if cache_parent.is_symlink() or not cache_parent.is_dir():
+        raise bootstrap.Refused(f'missing or symlinked development cache directory: {cache_parent}')
+    guard = os.open(cache_parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        entry = cache_parent / identity
+        if entry.exists() or entry.is_symlink():
+            return _verify_cached_development(entry, identity)
+        with tempfile.TemporaryDirectory(dir=cache_parent) as tmp:
+            stage = Path(tmp) / 'stage'
+            result = build_development(stage)
+            if fingerprint_development() != identity:
+                raise bootstrap.Refused('exporter inputs changed during the build')
+            pin = dict(inputs=identity, key=result['key'], sha256=result['exporter']['produced'],
+                       generator=result['generator']['produced'],
+                       binding=bootstrap.sha256(stage / 'binding.json'))
+            (stage / 'pin.json').write_bytes(_canonical(pin))
+            for rel, mode in (('exporter/out', 0o555), ('generator/out', 0o555),
+                              ('binding.json', 0o444), ('receipt.json', 0o444), ('pin.json', 0o444)):
+                (stage / rel).chmod(mode)
+            _verify_cached_development(stage, identity)
+            stage.rename(entry)
+        return _verify_cached_development(entry, identity)
+    finally:
+        os.close(guard)
 
 
 def _exporter_command(scratch, binding_path, binding_sha256):
@@ -468,12 +570,42 @@ def arguments():
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ['development']:
-        parser = argparse.ArgumentParser(description='Build the zero-import exporter from the development producer.')
-        mode = parser.add_mutually_exclusive_group(required=True)
-        mode.add_argument('--work', type=Path, help='fresh output directory')
+        parser = argparse.ArgumentParser(
+            description='Ensure or build the zero-import exporter and schema generator in the Hirsel development cache.')
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument('--work', type=Path, help='build fresh into an explicit private output directory')
         mode.add_argument('--fingerprint', action='store_true', help='verify producer and print input fingerprint')
+        mode.add_argument('--json', action='store_true', help='print canonical cached entry metadata as JSON')
+        mode.add_argument('--generator', action='store_true', help='print the cached schema-generator executable path')
+        mode.add_argument('--binding', action='store_true', help='print the cached binding.json path and SHA-256')
+        mode.add_argument('--projections', type=Path, help='emit repository corpus projections to PATH atomically')
+        parser.add_argument('--root', type=Path, default=ROOT, help='checkout root for --projections')
         args = parser.parse_args(argv[1:])
-        print(fingerprint_development() if args.fingerprint else build_development(args.work)['exporter']['output'])
+        if args.fingerprint:
+            print(fingerprint_development())
+        elif args.work is not None:
+            print(build_development(args.work)['exporter']['output'])
+        else:
+            info = ensure_development()
+            if args.json:
+                print(json.dumps(info, sort_keys=True))
+            elif args.generator:
+                print(info['generator'])
+            elif args.binding:
+                print(info['binding'], info['binding_sha256'])
+            elif args.projections is not None:
+                from tools.lib.atomic import atomic_write_bytes
+
+                request = corpus_inputs(args.root)
+                with tempfile.TemporaryDirectory() as scratch:
+                    command = _exporter_command(Path(scratch), Path(info['binding']), info['binding_sha256'])
+                    records = emit(command, request)
+                if fingerprint_development() != info['pin']['inputs']:
+                    raise bootstrap.Refused('exporter inputs changed during projection')
+                atomic_write_bytes(args.projections, _canonical(records), mode=0o444)
+                print(args.projections)
+            else:
+                print(info['exporter'])
     elif argv[:1] == ['host']:
         parser = argparse.ArgumentParser(description='Emit the canonical host inventory projection.')
         _add_binding(parser)

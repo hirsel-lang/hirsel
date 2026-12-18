@@ -60,13 +60,18 @@ python3 tools/buck2/prepare.py --local  # or: no pool, every action on this host
 
 
 
-Before reading any checkout config, `prepare.py` builds the structural
-exporter with the installed Linux x86-64 zero-import development producer
-(`python3 -B -m tools.compiler_cycle.development --inputs DIR`, cached under
-`$HIRSEL_CACHE_DIR/development/<pin>` or the default user cache). Keep those
-inputs outside the checkout. The builder rechecks them even on cache hits.
-`bootstrap_config_exporter.py --projections` works offline before Buck.
-Without `--projections` it prints the executable for standalone consumers.
+Before reading any checkout config, `prepare.py` ensures the structural
+exporter and schema generator in the Hirsel development cache via
+`python3 -B tools/self-hosting/config_export.py development` (built with the
+installed Linux x86-64 zero-import development producer under
+`$HIRSEL_CACHE_DIR/development/<pin>` and reused under
+`$HIRSEL_CACHE_DIR/development/config-export/<fingerprint>`). Keep those
+inputs outside the checkout. The builder rechecks the producer and cached
+artifacts even on cache hits. Independent callers outside Buck should invoke
+`tools/self-hosting/config_export.py development` (`--generator`, `--binding`,
+`--json`, `--projections PATH`) directly; `bootstrap_config_exporter.py` only
+stages verified copies into `.buck2/hirsel-config-export/` for surviving Buck
+and Rust consumers and never writes to `HIRSEL_BUCK2_STORE` or `.buck2/.../pin.json`.
 Preparation ignores `HIRSEL_CONFIG_EXPORTER`.
 
 A new worktree needs `prepare.py` to install the pinned client, prelude,

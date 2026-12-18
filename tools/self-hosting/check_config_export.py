@@ -507,6 +507,99 @@ def development(args):
         raise ValueError('fingerprint did not recover after restoring source')
     print('source-restored', restored_fp)
 
+    # Exercise the canonical Hirsel development cache with .buck2 absent and HIRSEL_BUCK2_STORE=off.
+    from tools.compiler_cycle import development as dev_cycle
+
+    real_producer = dev_cycle.state_path()
+    priv_cache = work / 'dev-cache'
+    (priv_cache / 'development').mkdir(parents=True)
+    shutil.copytree(real_producer, priv_cache / 'development' / dev_cycle.PIN)
+    dev_env = {'HIRSEL_CACHE_DIR': str(priv_cache), 'HIRSEL_BUCK2_STORE': 'off', 'PATH': '/nonexistent'}
+    if (source / '.buck2').exists():
+        raise ValueError('unexpected .buck2 in isolated source checkout')
+
+    cold_json = run_dev('--json', env=dev_env)
+    if cold_json.returncode or cold_json.stderr:
+        raise ValueError(f'canonical cache cold build failed: {cold_json}')
+    cached = json.loads(cold_json.stdout)
+    entry_dir = Path(cached['dir'])
+    if entry_dir != priv_cache / 'development' / 'config-export' / baseline_fp:
+        raise ValueError(f'unexpected cache entry path: {entry_dir}')
+    if (cached['pin']['sha256'] != first['exporter']['produced']
+            or cached['pin']['generator'] != first['generator']['produced']
+            or cached['binding_sha256'] != binding_digest):
+        raise ValueError('canonical cache artifacts differ from cold build')
+    exp_ino = Path(cached['exporter']).stat().st_ino
+    gen_ino = Path(cached['generator']).stat().st_ino
+
+    warm_exp = run_dev(env=dev_env)
+    warm_gen = run_dev('--generator', env=dev_env)
+    warm_bind = run_dev('--binding', env=dev_env)
+    if (warm_exp.returncode or warm_exp.stdout.strip() != cached['exporter']
+            or warm_gen.returncode or warm_gen.stdout.strip() != cached['generator']
+            or warm_bind.returncode or warm_bind.stdout.strip() != f"{cached['binding']} {binding_digest}"
+            or Path(cached['exporter']).stat().st_ino != exp_ino
+            or Path(cached['generator']).stat().st_ino != gen_ino
+            or (source / '.buck2').exists()):
+        raise ValueError('warm canonical cache reuse failed')
+    cached_proj = work / 'cached-projections.json'
+    proj_res = run_dev('--projections', str(cached_proj), '--root', str(ROOT),
+                       env={**dev_env, 'PATH': '/usr/bin:/bin'})
+    if proj_res.returncode or proj_res.stdout.strip() != str(cached_proj):
+        raise ValueError(f'development --projections failed: {proj_res}')
+    if cached_proj.read_bytes() != (work / 'config-projections.json').read_bytes():
+        raise ValueError('development --projections differs from offline corpus')
+    print('canonical-cache-warm', entry_dir.name, cached['pin']['sha256'], cached['pin']['generator'])
+
+    # Refusals for bad or substituted inputs in the canonical cache.
+    for label, rel, mode, mutate, reason in [
+        ('cache-writable-exporter', 'exporter/out', 0o555, lambda p: p.chmod(0o755), 'writable cached exporter'),
+        ('cache-altered-exporter', 'exporter/out', 0o555, lambda p: (p.chmod(0o700), p.write_bytes(p.read_bytes()[:-1]), p.chmod(0o555)), 'cached exporter differs'),
+        ('cache-altered-generator', 'generator/out', 0o555, lambda p: (p.chmod(0o700), p.write_bytes(p.read_bytes()[:-1]), p.chmod(0o555)), 'cached generator differs'),
+        ('cache-altered-binding', 'binding.json', 0o444, lambda p: (p.chmod(0o600), p.write_bytes(p.read_bytes() + b' '), p.chmod(0o444)), 'binding differs from pin'),
+        ('cache-altered-pin', 'pin.json', 0o444, lambda p: (p.chmod(0o600), p.write_bytes(b'{}\n'), p.chmod(0o444)), 'invalid cached exporter pin'),
+        ('cache-altered-receipt', 'receipt.json', 0o444, lambda p: (p.chmod(0o600), p.write_bytes(b'{}\n'), p.chmod(0o444)), 'invalid cached exporter receipt'),
+        ('cache-missing-generator', 'generator/out', 0o555, lambda p: p.unlink(), 'missing, symlinked, or writable cached generator'),
+    ]:
+        victim = entry_dir / rel
+        saved = victim.read_bytes()
+        try:
+            mutate(victim)
+            refuse(label, reason, '--json', env=dev_env)
+        finally:
+            if victim.exists() or victim.is_symlink():
+                victim.chmod(0o700)
+                victim.unlink()
+            victim.write_bytes(saved)
+            victim.chmod(mode)
+
+    moved = work / 'saved-entry'
+    entry_dir.rename(moved)
+    try:
+        entry_dir.symlink_to(moved)
+        refuse('cache-symlink-entry', 'missing or symlinked cached exporter directory', '--json', env=dev_env)
+    finally:
+        entry_dir.unlink()
+        moved.rename(entry_dir)
+
+    prod_comp = priv_cache / 'development' / dev_cycle.PIN / 'producer' / 'compiler'
+    saved_comp = prod_comp.read_bytes()
+    try:
+        prod_comp.chmod(0o700)
+        prod_comp.write_bytes(saved_comp[:-1])
+        prod_comp.chmod(0o500)
+        refuse('cache-altered-producer', 'no longer matches', '--json', env=dev_env)
+    finally:
+        prod_comp.chmod(0o700)
+        prod_comp.write_bytes(saved_comp)
+        prod_comp.chmod(0o500)
+
+    # Confirm recovery after restoring all tampered files.
+    recovered = run_dev('--json', env=dev_env)
+    if recovered.returncode or json.loads(recovered.stdout) != cached:
+        raise ValueError(f'canonical cache did not recover after restore: {recovered}')
+    print('canonical-cache-controls-passed')
+
 
 def check_packages(work, reference):
     """Use one cold build's digest with only the other build's portable package files."""

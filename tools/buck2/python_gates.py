@@ -271,7 +271,7 @@ def python_gates(out, reads, root):
            "tools/perf_core_lease.py", "tools/perf-i9-lease"])
     python_units = [
         ("test-config-exporter-cache", "tools/tests/config_exporter_cache.py",
-         ["//tools/buck2:bootstrap_config_exporter.py", "//tools/buck2:bootstrap_store.py",
+         ["//tools/buck2:bootstrap_config_exporter.py",
           *(tools_lib_map[f"tools/lib/{name}"] for name in ("__init__.py", "hashutil.py"))]),
         ("test-merging", "tools/tests/merging.py", ["//tools/buck2:merging.py"]),
         ("test-native-toolchain", "tools/tests/native_toolchain.py",
