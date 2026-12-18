@@ -1,0 +1,302 @@
+// An arm64 MH_OBJECT for a checked code section and its read-only pool.
+// Names have no platform prefix here. Relocations index the input names,
+// independently of the order required by LC_DYSYMTAB.
+pub type Location: key = Text(u64) | Hidden(u64) | Constant(u64) | Import
+pub type Name {
+    name: String,
+    location: Location,
+}
+pub type Branch: key = Call26 | Jump26
+pub type Fixup: key {
+    at: u64,
+    kind: Branch,
+    symbol: u64,
+}
+pub type Fault: key = Target | Limit | Symbol | Relocation
+
+fn words(mut out: Bytes, values: List[u32]) {
+    for v in values { list.put_word_le(mut out, v) }
+}
+
+fn apple_section(
+    mut out: Bytes, header: u64, name: String, address: u64, size: u64, align: u32,
+    reloc: u32, count: u32, flags: u32,
+) {
+    list.append(mut out, string.as_bytes(name))
+    list.fill(mut out, 16 - string.byte_len(name), 0)
+    list.append(mut out, b"__TEXT")
+    list.fill(mut out, 10, 0)
+    list.put_word_le(mut out, address)
+    list.put_word_le(mut out, size)
+    words(mut out, [int.narrow(header + address), align, reloc, count, flags, 0, 0, 0])
+}
+
+// Mach-O arm64 relocations have a four-byte field. Reject words whose
+// immediate is already populated, as the linker would add it a second time.
+fn field(word: u32, kind: Branch) -> Result[u32, Fault] {
+    match kind {
+        Call26 => if word == 0x94000000 { return Ok(0x2d000000) },
+        Jump26 => if word == 0x14000000 { return Ok(0x2d000000) },
+    }
+    Error(Relocation)
+}
+
+// mach_header_64, LC_SEGMENT_64 with one or two sections, LC_BUILD_VERSION,
+// LC_SYMTAB and LC_DYSYMTAB. All file offsets are 32 bit.
+const FIXED: u64 = 32 + 72 + 24 + 24 + 80
+
+pub fn object(
+    target: String, code: Bytes, pool: Bytes, names: List[Name], refs: List[Fixup],
+) -> Result[Bytes, Fault] {
+    let platform: u32 = match target {
+        "aarch64-apple-darwin" => 1,
+        "aarch64-apple-ios" => 2,
+        "aarch64-apple-ios-sim" => 7,
+        _ => return Error(Target),
+    }
+    let n = list.len(code)
+    let count = list.len(names)
+    if n > 0x7fffffff || list.len(pool) > 0xffffffff || count > 0x1000000 {
+        return Error(Limit)
+    }
+    if n % 4 != 0 || list.len(refs) > n / 4 { return Error(Relocation) }
+    let has_pool = !list.is_empty(pool)
+    let sections = if has_pool { 2u32 } else { 1u32 }
+    let commands = FIXED + int.widen::[u32, u64](sections) * 80
+    let header = (commands + 15) / 16 * 16
+    let data = if has_pool { (n + 7) / 8 * 8 } else { n }
+    let size = data + list.len(pool)
+    let rel = header + (size + 7) / 8 * 8
+    let mut defined = 0u32
+    let mut seen: Map[String, bool] = map.new()
+    let mut strsize = 1u64
+    for name in names {
+        if string.is_empty(name.name) || option.is_some(map.get(seen, name.name)) {
+            return Error(Symbol)
+        }
+        for b in string.as_bytes(name.name) { if b == 0 { return Error(Symbol) } }
+        strsize += string.byte_len(name.name) + 2
+        if strsize > 0xffffffff { return Error(Limit) }
+        map.insert(mut seen, clone(name.name), true)
+        match name.location {
+            Import => continue,
+            Text(at) | Hidden(at) => if at >= n || at % 4 != 0 { return Error(Symbol) },
+            Constant(at) => if at >= list.len(pool) { return Error(Symbol) },
+        }
+        defined += 1
+    }
+    let mut indexes: List[u32] = []
+    let mut next = 0u32
+    let mut external = defined
+    for name in names {
+        if name.location == Import {
+            list.push(mut indexes, external)
+            external += 1
+        } else {
+            list.push(mut indexes, next)
+            next += 1
+        }
+    }
+    let mut relocations: Bytes = []
+    let mut before = n
+    for i in 0u64 .. list.len(refs) {
+        let r = refs[list.len(refs) - 1 - i]
+        if r.at >= before || r.at % 4 != 0 || r.symbol >= count { return Error(Relocation) }
+        before = r.at
+        let bits = field(list.word_le(code, r.at), r.kind)?
+        let at: u32 = int.narrow(r.at)
+        words(mut relocations, [at, bits | indexes[r.symbol]])
+    }
+    let sym = rel + list.len(relocations)
+    let strings = sym + 16 * count
+    if strings + strsize > 0xffffffff { return Error(Limit) }
+    let mut out: Bytes = list.with_capacity(strings + strsize)
+    words(mut out, [0xfeedfacf, 0x0100000c, 0, 1, 4, int.narrow(commands - 32), 0x2000, 0])
+    words(mut out, [25, 72 + 80 * sections])
+    list.fill(mut out, 24, 0)
+    list.put_word_le(mut out, size)
+    list.put_word_le(mut out, header)
+    list.put_word_le(mut out, size)
+    words(mut out, [7, 7, sections, 0])
+    let reloc_offset: u32 = if list.len(refs) == 0 { 0 } else { int.narrow(rel) }
+    apple_section(mut out, header, "__text", 0, n, 4, reloc_offset, int.narrow(list.len(relocations) / 8), 0x80000400)
+    if has_pool { apple_section(mut out, header, "__const", data, list.len(pool), 3, 0, 0, 0) }
+    words(mut out, [50, 24, platform, 0x1a0000, 0x1a0000, 0])
+    words(mut out, [2, 24, int.narrow(sym), external, int.narrow(strings), int.narrow(strsize)])
+    words(mut out, [11, 80, 0, 0, 0, defined, defined, external - defined])
+    list.fill(mut out, 48 + header - commands, 0)
+    list.append(mut out, code)
+    list.fill(mut out, data - n, 0)
+    list.append(mut out, pool)
+    list.fill(mut out, rel - list.len(out), 0)
+    list.append(mut out, relocations)
+    let mut table = b"\x00"
+    for imported in [false, true] {
+        for name in names {
+            if (name.location == Import) != imported { continue }
+            let off: u32 = int.narrow(list.len(table))
+            list.push(mut table, b'_')
+            list.append(mut table, string.as_bytes(name.name))
+            list.push(mut table, 0)
+            let (flags, value) = match name.location {
+                Import => (1u32, 0u64),
+                Text(at) => (0x10fu32, at),
+                Hidden(at) => (0x11fu32, at),
+                Constant(at) => (0x20fu32, data + at),
+            }
+            words(mut out, [off, flags])
+            list.put_word_le(mut out, value)
+        }
+    }
+    list.append(mut out, table)
+    Ok(take out)
+}
+
+// The embed v4 archive exports one build anchor and eight C tail branches.
+// Preserve all argument registers, stack arguments and the caller's return
+// address. The entry and manifest implementations live in the entry member.
+type Names {
+    table: Bytes,
+    anchor: u32,
+    public: List[u32],
+    private: List[u32],
+}
+
+fn intern(mut table: Bytes, name: String) -> u32 {
+    let at: u32 = int.narrow(list.len(table))
+    list.append(mut table, string.as_bytes(name))
+    list.push(mut table, 0)
+    at
+}
+
+fn read_field(input: Bytes, mut at: u64) -> Option[String] {
+    if list.len(input) - at < 8 { return None }
+    let size: u64 = list.word_le(input, at)
+    at += 8
+    if size == 0 || size > 64 || size > list.len(input) - at { return None }
+    let start = at
+    at += size
+    let Some(s) = string.view_utf8(list.slice(input, start, at)) else { return None }
+    Some(clone(s))
+}
+
+fn section(
+    mut out: Bytes, name: u32, kind: u32, flags: u64, offset: u64, size: u64,
+    link: u32, info: u32, align: u64, stride: u64,
+) {
+    words(mut out, [name, kind])
+    for v in [flags, 0u64, offset, size] { list.put_word_le(mut out, v) }
+    words(mut out, [link, info])
+    list.put_word_le(mut out, align)
+    list.put_word_le(mut out, stride)
+}
+
+fn elf(take input: Names, x86: bool) -> Bytes {
+    let mut names = take input
+    let text = intern(mut names.table, ".text")
+    let data = intern(mut names.table, ".rodata")
+    let rel = intern(mut names.table, ".rela.text")
+    let sym = intern(mut names.table, ".symtab")
+    let strings = intern(mut names.table, ".strtab")
+    let stack = intern(mut names.table, ".note.GNU-stack")
+    let stride = if x86 { 5u64 } else { 4u64 }
+    let branch = if x86 { b"\xe9\x00\x00\x00\x00" } else { b"\x00\x00\x00\x14" }
+    let mut out: Bytes = []
+    list.fill(mut out, 64, 0)
+    list.copy_from_slice(mut out, 0, b"\x7fELF\x02\x01\x01")
+    list.set_word_le(mut out, 16, 1u16)
+    list.set_word_le(mut out, 18, if x86 { 62u16 } else { 183u16 })
+    list.set_word_le(mut out, 20, 1u32)
+    list.set_word_le(mut out, 52, 64u16)
+    list.set_word_le(mut out, 58, 64u16)
+    list.set_word_le(mut out, 60, 7u16)
+    list.set_word_le(mut out, 62, 5u16)
+    for _ in names.public { list.append(mut out, branch) }
+    let anchor = list.len(out)
+    list.fill(mut out, 8, 0)
+    let reloc = list.len(out)
+    for i in 0u64 .. 8 {
+        // R_X86_64_PLT32 is relative to the end of the field. AArch64
+        // JUMP26 is relative to the instruction and must preserve LR.
+        list.put_word_le(mut out, i * stride + (if x86 { 1u64 } else { 0u64 }))
+        words(mut out, [if x86 { 4u32 } else { 282u32 }, int.narrow(10 + i)])
+        list.put_word_le(mut out, if x86 { -4i64 } else { 0i64 })
+    }
+    let symbols = list.len(out)
+    list.fill(mut out, 24, 0)
+    words(mut out, [names.anchor, 0x20011])
+    list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, 1u64)
+    for i in 0u64 .. 8 {
+        words(mut out, [names.public[i], 0x10012])
+        list.put_word_le(mut out, i * stride)
+        list.put_word_le(mut out, stride)
+    }
+    for dest in names.private {
+        words(mut out, [dest, 0x10])
+        list.fill(mut out, 16, 0)
+    }
+    let table = list.len(out)
+    list.append(mut out, names.table)
+    while list.len(out) % 8 != 0 { list.push(mut out, 0) }
+    let headers = list.len(out)
+    list.set_word_le(mut out, 40, headers)
+    list.fill(mut out, 64, 0)
+    section(mut out, text, 1, 6, 64, anchor - 64, 0, 0, 4, 0)
+    section(mut out, data, 1, 2, anchor, 1, 0, 0, 1, 0)
+    section(mut out, rel, 4, 0x40, reloc, symbols - reloc, 4, 1, 8, 24)
+    section(mut out, sym, 2, 0, symbols, table - symbols, 5, 1, 8, 24)
+    section(mut out, strings, 3, 0, table, list.len(names.table), 0, 0, 1, 0)
+    section(mut out, stack, 1, 0, headers, 0, 0, 0, 1, 0)
+    take out
+}
+
+// Fixed tuple (triple, build prefix, EXPORTS_V4). Refuse incomplete or
+// ambiguous requests before writing any object bytes.
+pub fn worker(input: Bytes) -> Bytes {
+    let mut at = 0u64
+    let Some(target) = read_field(input, mut at) else { return [] }
+    let linux = target == "x86_64-unknown-linux-gnu" || target == "aarch64-unknown-linux-gnu"
+    let Some(build) = read_field(input, mut at) else { return [] }
+    if string.byte_len(build) > 16 { return [] }
+    for b in string.as_bytes(build) {
+        if !(b >= b'0' && b <= b'9') && !(b >= b'a' && b <= b'f') { return [] }
+    }
+    if list.len(input) - at < 8 || list.word_le::[u64](input, at) != 8 { return [] }
+    at += 8
+    let anchor = "hirsel_embed_v4_anchor_\(build)"
+    let mut names = Names(table: [0], anchor: 0, public: [], private: [])
+    let mut symbols: List[Name] = []
+    let mut refs: List[Fixup] = []
+    let mut code: Bytes = []
+    if linux {
+        names.anchor = intern(mut names.table, anchor)
+    } else {
+        list.push(mut symbols, Name(name: take anchor, location: Constant(0)))
+    }
+    for suffix in ["start", "stop", "dial", "hangup", "send", "recv", "wait", "manifest"] {
+        let Some(name) = read_field(input, mut at) else { return [] }
+        if name != "hirsel_embed_v4_\(suffix)" { return [] }
+        let entry = if suffix == "start" || suffix == "manifest" {
+            "hirsel_archive_\(suffix)"
+        } else { clone(name) }
+        let dest = "hirsel_\(build)_\(entry)"
+        if linux {
+            let from = intern(mut names.table, name)
+            let to = intern(mut names.table, dest)
+            list.push(mut names.public, from)
+            list.push(mut names.private, to)
+        } else {
+            let offset = list.len(code)
+            list.put_word_le(mut code, 0x14000000u32)
+            list.push(mut symbols, Name(name: take name, location: Text(offset)))
+            let symbol = list.len(symbols)
+            list.push(mut symbols, Name(name: take dest, location: Import))
+            list.push(mut refs, Fixup(at: offset, kind: Jump26, symbol: symbol))
+        }
+    }
+    if at != list.len(input) { return [] }
+    if linux { return elf(take names, target == "x86_64-unknown-linux-gnu") }
+    let Ok(output) = object(target, code, b"\x00", symbols, refs) else { return [] }
+    take output
+}

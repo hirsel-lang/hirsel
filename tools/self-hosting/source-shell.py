@@ -17,7 +17,9 @@ sys.path.insert(0, str(Path(__file__).absolute().parent))
 import bootstrap
 import cli_args_differential
 from codec_derivation import check_codec_derivation
-from discovery_frames import exercise_discovery
+from discovery_frames import (
+    exercise_discovery, fields as _fields, opt_field as _opt_field, str_list as _str_list, words as _words,
+)
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
     check_reader_frames, check_uncaught, expect, expect_reader, paired_program, publish_workers, reader_frame,
@@ -27,7 +29,7 @@ from registered_shell import (
 
 WORKER_GROUPS = {
     "workers": (
-        "app_image", "aws_endpoint", "compute_frame", "compute_map", "eval_replay",
+        "app_image", "archive_object", "aws_endpoint", "compute_frame", "compute_map", "eval_replay",
         "fleet_settings", "internal_route", "launch_config", "module_plan", "net_allowances",
         "place_url", "release_partition", "resident_route", "sim_flags",
         "std_record_select", "std_side_select", "submission",
@@ -62,28 +64,12 @@ WORKER_GROUPS = {
 }
 
 
-def _words(*values):
-    return struct.pack(f"<{len(values)}Q", *values)
-
-
-def _fields(*values):
-    return b"".join(_words(len(value)) + value for value in values)
-
-
 def _tags(*values):
     return struct.pack(f"<{len(values)}I", *values)
 
 
 def _cstr(value):
     return _tags(len(value)) + value
-
-
-def _str_list(*values):
-    return _words(len(values)) + _fields(*values)
-
-
-def _opt_field(value):
-    return b"\0" if value is None else b"\1" + _fields(value)
 
 
 def _document(data):
@@ -151,6 +137,7 @@ def worker_units(work, root):
     sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', bootstrap._list(manifest, "sources"))
     declared = {module for file, module in sources
                 if re.search(r"^pub fn worker\(", (package / f"{file}.hirsel").read_text(), re.M)}
+    declared.add("archive_object")
     check_worker_inventory(declared, arms)
     # Keep each published program inside the same 4 MiB output budget.
     # Split only the wrapper dispatch. Compile each selected source verbatim.
@@ -180,6 +167,8 @@ def worker_units(work, root):
             units.append("std.sha256 sha256")
         if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
             units.append("std.cursor cursor")
+        if "archive_object" in members:
+            units.append("eval.archive_object compiler/archive_object")
         if "release_manifest" in members:
             units.extend(lock)
         if "dns_providers" in members:
@@ -207,6 +196,12 @@ def worker_reference(driver, work):
         'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-registry-check", "hirsel-guest-eval", "worker-shell"])\n')
     for package in ("hirsel-source", "hirsel-registry-check", "hirsel-guest-eval"):
         shutil.copytree(Path("compiler") / package, root / package)
+    # Match the closed package projection in evaluator.bzl.
+    guest = root / "hirsel-guest-eval"
+    shutil.copyfile("compiler/hirsel-compiler/archive_object.hirsel", guest / "archive_object.hirsel")
+    manifest = guest / "hirsel.hcfg"
+    manifest.write_text(manifest.read_text().replace(
+        "sources: [", 'sources: [\n        ("archive_object.hirsel", "archive_object"),', 1))
     source = Path("tools/self-hosting/worker-shell")
     shutil.copyfile(source / "package.hcfg", wrapper / "hirsel.hcfg")
     shutil.copyfile(source / "main.hirsel", wrapper / "main.hirsel")
@@ -440,6 +435,12 @@ def exercise_workers(observe, compare):
               + words(1) + b"\0" + words(1) + struct.pack("<I", 0) + words(1) + b"\0")
     compare("std_record_select", record)
     compare("std_side_select", b"\0" + words(1) + bytes(5) + words(0, 1, 0))
+    exports = _str_list(*(b"hirsel_embed_v4_" + suffix for suffix in
+                          b"start stop dial hangup send recv wait manifest".split()))
+    for triple in (b"x86_64-unknown-linux-gnu", b"aarch64-unknown-linux-gnu", b"aarch64-apple-darwin",
+                   b"aarch64-apple-ios", b"aarch64-apple-ios-sim"):
+        compare("archive_object", fields(triple, b"0123456789abcdef") + exports)
+    observe(fields(b"x86_64-apple-darwin", b"b") + exports, b"", "archive_object")
     compare("launch_config", bytes(17))
     observe(bytes(26), b"host_v1.Network()", "net_allowances")
     compare("net_allowances", bytes(5) + words(67108864, 16777216) + tags(50) + b"\1")

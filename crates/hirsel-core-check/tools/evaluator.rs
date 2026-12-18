@@ -266,6 +266,7 @@ fn main() -> io::Result<()> {
             "package_report" => "hirsel.package-report.v1",
             "release_manifest" => "hirsel.release-manifest.v1",
             "elf_strip" => "hirsel.elf-strip.v1",
+            "archive_object" => "hirsel.archive-object.v1",
             "release_partition" => "hirsel.release-partition.v1",
             "std_partition" => "hirsel.std-partition.v1",
             "std_record_select" => "hirsel.std-record-select.v1",

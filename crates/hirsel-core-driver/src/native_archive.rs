@@ -73,7 +73,7 @@ pub(super) fn describe(
 use crate::native::{Link, NativeOptions, command};
 use crate::tool_inputs::LinkRecipe;
 use hirsel_core_ids::embed::{EXPORTS_V4, HEADER_V4};
-use hirsel_core_layout::{Arch, ObjectFormat, Target};
+use hirsel_core_layout::{ObjectFormat, Target};
 use object::read::archive::ArchiveFile;
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget, SymbolIndex};
 use std::collections::{BTreeMap, BTreeSet};
@@ -361,119 +361,20 @@ impl Names<'_> {
         name.extend_from_slice(symbol.strip_prefix(prefix).unwrap_or(symbol));
         name
     }
-
-    fn anchor(&self) -> String {
-        format!("hirsel_embed_v4_anchor_{}", self.build)
-    }
 }
 
 fn export_member(names: &Names<'_>) -> Result<Vec<u8>, NativeStop> {
-    use object::write::{Mangling, Object, Relocation, StandardSection, Symbol, SymbolSection};
-    use object::{BinaryFormat, Endianness, RelocationFlags, SymbolFlags, SymbolKind, SymbolScope};
-    let format = match names.target.object_format() {
-        ObjectFormat::Elf => BinaryFormat::Elf,
-        ObjectFormat::MachO => BinaryFormat::MachO,
-    };
-    let arch = match names.target.arch() {
-        Arch::X86_64 => object::Architecture::X86_64,
-        Arch::Aarch64 => object::Architecture::Aarch64,
-    };
-    let mut object = Object::new(format, arch, Endianness::Little);
-    // Names already carry the target's exact object symbol prefix.
-    object.set_mangling(Mangling::None);
-    if let Some(apple) = names.target.apple() {
-        let mut version = object::write::MachOBuildVersion::default();
-        version.platform = object::macho::Platform(apple.macho_platform);
-        version.minos = object::macho::Version(apple.macho_minos);
-        version.sdk = version.minos;
-        object.set_macho_build_version(version);
+    let object = hirsel_core_eval::validate::run_program(
+        "hirsel.archive-object.v1",
+        include_bytes!(concat!("../archive-object.", "ir")),
+        include_bytes!(concat!("../archive-object.", "digest")),
+        hirsel_core_ids::encoding::encode_fixed(&(names.target.triple(), names.build, EXPORTS_V4))?,
+    )
+    .map_err(build_error)?;
+    if object.is_empty() {
+        return Err(build_error("invalid embed export request"));
     }
-    let constant = object.section_id(StandardSection::ReadOnlyData);
-    let anchor = object.append_section_data(constant, &[0], 1);
-    object.add_symbol(Symbol {
-        name: names.source(&names.anchor()).into_bytes(),
-        value: anchor,
-        size: 1,
-        kind: SymbolKind::Data,
-        scope: SymbolScope::Dynamic,
-        weak: false,
-        section: SymbolSection::Section(constant),
-        flags: SymbolFlags::None,
-    });
-    let text = object.section_id(StandardSection::Text);
-    for &name in EXPORTS_V4 {
-        let entry = match name {
-            "hirsel_embed_v4_start" => "hirsel_archive_start",
-            "hirsel_embed_v4_manifest" => "hirsel_archive_manifest",
-            _ => name,
-        };
-        let destination = object.add_symbol(Symbol {
-            name: names.renamed(names.source(entry).as_bytes()),
-            value: 0,
-            size: 0,
-            kind: SymbolKind::Text,
-            scope: SymbolScope::Unknown,
-            weak: false,
-            section: SymbolSection::Undefined,
-            flags: SymbolFlags::None,
-        });
-        // A tail branch preserves the platform C ABI, including arguments
-        // passed by address and multi-register return values.
-        let (branch, alignment, delta, addend, flags): (&[u8], _, _, _, _) = match names.target {
-            Target::X86_64Linux => (
-                &[0xe9, 0, 0, 0, 0],
-                1,
-                1,
-                -4,
-                RelocationFlags::Elf {
-                    r_type: object::elf::R_X86_64_PLT32,
-                },
-            ),
-            Target::Aarch64Linux => (
-                &[0, 0, 0, 0x14],
-                4,
-                0,
-                0,
-                RelocationFlags::Elf {
-                    r_type: object::elf::R_AARCH64_JUMP26,
-                },
-            ),
-            Target::Aarch64Darwin | Target::Aarch64Ios | Target::Aarch64IosSim => (
-                &[0, 0, 0, 0x14],
-                4,
-                0,
-                0,
-                RelocationFlags::MachO {
-                    r_type: object::macho::ARM64_RELOC_BRANCH26,
-                    r_pcrel: true,
-                    r_length: 2,
-                },
-            ),
-        };
-        let offset = object.append_section_data(text, branch, alignment);
-        object.add_symbol(Symbol {
-            name: names.source(name).into_bytes(),
-            value: offset,
-            size: branch.len() as u64,
-            kind: SymbolKind::Text,
-            scope: SymbolScope::Dynamic,
-            weak: false,
-            section: SymbolSection::Section(text),
-            flags: SymbolFlags::None,
-        });
-        object
-            .add_relocation(
-                text,
-                Relocation {
-                    offset: offset + delta,
-                    symbol: destination,
-                    addend,
-                    flags,
-                },
-            )
-            .map_err(build_error)?;
-    }
-    object.write().map_err(build_error)
+    Ok(object)
 }
 
 pub(super) fn archive(
