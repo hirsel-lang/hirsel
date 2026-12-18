@@ -549,7 +549,10 @@ fn only_selected_closed_compute_roots_are_admitted() {
             "test_entry",
             "compute requires a closed synchronous function",
         ),
-        ("unsupported_op", "target.unsupported: needs host"),
+        (
+            "unsupported_op",
+            "PROG-6: main.unsupported_op reaches target.unsupported(\"needs host\") for target wasm32-unknown-unknown",
+        ),
     ] {
         let err = check(&request, &[name], None).unwrap_err().to_string();
         assert!(

@@ -19,6 +19,23 @@ fn compute_target_selection_keeps_wasm32_arena_layout_across_native_and_wasm32()
     let app = dir.path().join("app");
     std::fs::create_dir(&app).unwrap();
     std::fs::copy(&fixture, app.join("targets.hirsel")).unwrap();
+    std::fs::write(
+        app.join("chain.hirsel"),
+        r#"fn relay_host() -> u64 { targets.needs_host() }
+pub fn call_host() -> u64 { relay_host() }
+fn relay_freestanding() -> u64 { targets.needs_freestanding() }
+pub fn call_freestanding() -> u64 { relay_freestanding() }
+pub fn unselected_arm() -> u64 {
+    match target.os {
+        Linux => targets.needs_host(),
+        Freestanding => targets.needs_freestanding(),
+        Macos => target.unsupported("no apple"),
+        Ios => target.unsupported("no apple"),
+    }
+}
+"#,
+    )
+    .unwrap();
     let root_package = crate::package("local/app");
     let mut request = CheckRequest::program(&app, &libraries, &dir.path().join("store")).unwrap();
     request
@@ -135,15 +152,37 @@ fn compute_target_selection_keeps_wasm32_arena_layout_across_native_and_wasm32()
 
     let host_root = DefPath::from_full("local/app@1/targets/needs_host").unwrap();
     let free_root = DefPath::from_full("local/app@1/targets/needs_freestanding").unwrap();
+    let call_host_root = DefPath::from_full("local/app@1/chain/call_host").unwrap();
+    let call_free_root = DefPath::from_full("local/app@1/chain/call_freestanding").unwrap();
+    let unselected_root = DefPath::from_full("local/app@1/chain/unselected_arm").unwrap();
+
+    let kit_dir = dir.path().join("kit");
+    std::fs::create_dir(&kit_dir).unwrap();
+    std::fs::write(
+        kit_dir.join("compute-rt.json"),
+        hirsel_core_layout::compute_rt::json(),
+    )
+    .unwrap();
+    let kit = ComputeKit::open(&kit_dir).unwrap();
 
     let wasm_err = admit(&mut driver, &host_root, BuildTarget::Wasm32, &mut meter)
         .unwrap_err()
         .to_string();
-    assert!(
-        wasm_err.contains(&host_root.to_string())
-            && wasm_err.contains("target.unsupported: needs host")
-            && !wasm_err.contains("needs freestanding"),
-        "{wasm_err}"
+    assert_eq!(
+        wasm_err,
+        "local/app@1/targets/needs_host: PROG-6: targets.needs_host reaches target.unsupported(\"needs host\") for target wasm32-unknown-unknown"
+    );
+    let wasm_chain_err = admit(
+        &mut driver,
+        &call_host_root,
+        BuildTarget::Wasm32,
+        &mut meter,
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        wasm_chain_err,
+        "local/app@1/chain/call_host: PROG-6: chain.call_host reaches target.unsupported(\"needs host\") for target wasm32-unknown-unknown, through chain.relay_host → targets.needs_host"
     );
 
     let wasm_features = ["sign-ext", "bulk-memory", "nontrapping-fptoint", "simd128"];
@@ -156,6 +195,17 @@ fn compute_target_selection_keeps_wasm32_arena_layout_across_native_and_wasm32()
     assert_eq!(section["target"], json!("wasm32-unknown-unknown"));
     assert_eq!(section["layout"], json!("form-wasm32-v1"));
     assert_eq!(section["features"], json!(wasm_features));
+    assert_eq!(
+        admit(
+            &mut driver,
+            &unselected_root,
+            BuildTarget::Wasm32,
+            &mut meter
+        )
+        .unwrap()
+        .2,
+        23
+    );
 
     for (native_target, expected_triple) in [
         (Target::X86_64Linux, "x86_64-unknown-linux-gnu"),
@@ -175,7 +225,21 @@ fn compute_target_selection_keeps_wasm32_arena_layout_across_native_and_wasm32()
         assert_eq!(section["target"], json!(expected_triple));
         assert_eq!(section["layout"], json!("form-wasm32-v1"));
         assert_eq!(section["features"], json!([]));
+        assert_eq!(
+            admit(
+                &mut driver,
+                &unselected_root,
+                BuildTarget::Native(native_target),
+                &mut meter,
+            )
+            .unwrap()
+            .2,
+            11
+        );
 
+        let expected_direct = format!(
+            "local/app@1/targets/needs_freestanding: PROG-6: targets.needs_freestanding reaches target.unsupported(\"needs freestanding\") for target {expected_triple}"
+        );
         let native_err = admit(
             &mut driver,
             &free_root,
@@ -184,11 +248,26 @@ fn compute_target_selection_keeps_wasm32_arena_layout_across_native_and_wasm32()
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            native_err.contains(&free_root.to_string())
-                && native_err.contains("target.unsupported: needs freestanding")
-                && !native_err.contains("needs host"),
-            "{native_target:?}: {native_err}"
+        assert_eq!(native_err, expected_direct);
+
+        let expected_chain = format!(
+            "local/app@1/chain/call_freestanding: PROG-6: chain.call_freestanding reaches target.unsupported(\"needs freestanding\") for target {expected_triple}, through chain.relay_freestanding → targets.needs_freestanding"
         );
+        let native_chain_err = driver
+            .compile_native_compute_abi(
+                request.clone(),
+                &root_package,
+                std::slice::from_ref(&call_free_root),
+                None,
+                &kit,
+                profile,
+                hirsel_core_ids::CodegenProfile::Speed,
+                4096,
+                native_target,
+                &mut meter,
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(native_chain_err, expected_chain);
     }
 }

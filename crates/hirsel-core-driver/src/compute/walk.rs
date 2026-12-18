@@ -5,11 +5,16 @@ use hirsel_core_materialize::{Published, Resolver};
 pub(super) struct Refused {
     reason: String,
     site: Option<(DefPath, String)>,
+    unsupported: bool,
 }
 
 impl From<String> for Refused {
     fn from(reason: String) -> Self {
-        Self { reason, site: None }
+        Self {
+            reason,
+            site: None,
+            unsupported: false,
+        }
     }
 }
 
@@ -84,13 +89,23 @@ impl<'a, 'p> Proof<'a, 'p> {
             |id| {
                 let chain = crate::unsupported_reach::chain(&parents, id);
                 let children = self.expand(id, &chain).map_err(|refused| {
-                    crate::instances::InstanceStop::Input {
-                        definition: root.definition.clone(),
-                        message: refusal(
+                    let message = if refused.unsupported {
+                        crate::unsupported_reach::Unsupported {
+                            why: refused.reason,
+                            target: self.target,
+                            chain: chain.clone(),
+                        }
+                        .to_string()
+                    } else {
+                        refusal(
                             &chain,
                             &refused.reason,
                             refused.site.as_ref().map(|(f, at)| (f, at.as_str())),
-                        ),
+                        )
+                    };
+                    crate::instances::InstanceStop::Input {
+                        definition: root.definition.clone(),
+                        message,
                     }
                 })?;
                 for child in &children {
@@ -147,7 +162,11 @@ impl<'a, 'p> Proof<'a, 'p> {
         let root = made.root();
         let module = &made.module;
         if let Some(reason) = hirsel_core_ir::unsupported_reason(module, root) {
-            return Err(format!("target.unsupported: {reason}").into());
+            return Err(Refused {
+                reason,
+                site: None,
+                unsupported: true,
+            });
         }
         inspect(self.program, module, target, self.packet_grants)?;
         self.calls
@@ -236,6 +255,7 @@ fn inspect(
                 return Err(Refused {
                     reason,
                     site: Some((path.clone(), at)),
+                    unsupported: false,
                 });
             }
         }
