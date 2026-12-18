@@ -46,6 +46,35 @@ fn digest(b: Bytes, at: u64) -> View[Bytes] in b noalloc {
     list.slice(b, at, at + 32)
 }
 
+fn put_digest(mut b: Bytes, at: u64, hash: Inline[u8, 32]) noalloc {
+    for i in 0u64 .. 32 {
+        b[at + i] = hash[i]
+    }
+}
+
+fn put_u16_le(mut b: Bytes, at: u64, value: u64) noalloc {
+    b[at] = int.truncate(value)
+    b[at + 1] = int.truncate(value >> 8)
+}
+
+fn put_u32_le(mut b: Bytes, at: u64, value: u64) noalloc {
+    for i in 0u64 .. 4 {
+        b[at + i] = int.truncate(value >> (8 * i))
+    }
+}
+
+fn fano_bits(rows: u64) -> u64 noalloc {
+    let mut bits = 0u64
+    while bits < 16 && (8u64 << bits) <= rows {
+        bits += 1
+    }
+    bits
+}
+
+fn padded_len(n: u64) -> u64 noalloc {
+    (n + 7) / 8 * 8
+}
+
 fn matches_hash(hash: Inline[u8, 32], expected: Bytes) -> bool noalloc {
     for i in 0u64 .. 32 {
         if hash[i] != expected[i] {
@@ -55,6 +84,21 @@ fn matches_hash(hash: Inline[u8, 32], expected: Bytes) -> bool noalloc {
     true
 }
 
+fn index_root(b: Bytes, index: u64, auth: u64, tail: u64) -> Inline[u8, 32] noalloc {
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, b, 0, HEAD)
+    std.sha256.add(mut sha, b, index, auth)
+    std.sha256.add(mut sha, b, tail, tail + 24)
+    std.sha256.finish(sha)
+}
+
+fn tail_check(b: Bytes, index: u64, tail: u64) -> u64 noalloc {
+    let mut check = std.check.start()
+    std.check.add(mut check, b, 0, HEAD)
+    std.check.add(mut check, b, index, tail + 56)
+    std.check.finish(check)
+}
+
 fn check_index(b: Bytes, index: u64, auth: u64, tail: u64) -> Result[(), Refusal] noalloc {
     if list.word_le(b, auth) != 1u64
         || list.word_le(b, auth + 8) != 1u64
@@ -62,18 +106,10 @@ fn check_index(b: Bytes, index: u64, auth: u64, tail: u64) -> Result[(), Refusal
         || list.word_le(b, auth + 48) != 32u64 {
         return Error(Damaged)
     }
-    let mut sha = std.sha256.start()
-    std.sha256.add(mut sha, b, 0, HEAD)
-    std.sha256.add(mut sha, b, index, auth)
-    std.sha256.add(mut sha, b, tail, tail + 24)
-    let root = std.sha256.finish(sha)
-    if !matches_hash(root, digest(b, tail + 24)) {
+    if !matches_hash(index_root(b, index, auth, tail), digest(b, tail + 24)) {
         return Error(Damaged)
     }
-    let mut check = std.check.start()
-    std.check.add(mut check, b, 0, HEAD)
-    std.check.add(mut check, b, index, tail + 56)
-    if std.check.finish(check) != list.word_le(b, tail + 56) {
+    if tail_check(b, index, tail) != list.word_le(b, tail + 56) {
         return Error(Damaged)
     }
     Ok(())
@@ -81,7 +117,7 @@ fn check_index(b: Bytes, index: u64, auth: u64, tail: u64) -> Result[(), Refusal
 
 // The origin commits to N, RECORD, P, LE64 length and the exact body.
 // This public consistency check cannot establish a trusted writer.
-fn committed(body: Bytes, scope: Bytes, name: Bytes, expected: Bytes) -> bool noalloc {
+fn record_origin(body: Bytes, scope: Bytes, name: Bytes) -> Inline[u8, 32] noalloc {
     let n = list.len(body)
     let mut sha = std.sha256.start()
     let domain = string.as_bytes("hirsel.direct-check-record.v1")
@@ -94,8 +130,11 @@ fn committed(body: Bytes, scope: Bytes, name: Bytes, expected: Bytes) -> bool no
         std.sha256.add_byte(mut sha, int.truncate(n >> (8 * i)))
     }
     std.sha256.add(mut sha, body, 0, n)
-    let hash = std.sha256.finish(sha)
-    matches_hash(hash, expected)
+    std.sha256.finish(sha)
+}
+
+fn committed(body: Bytes, scope: Bytes, name: Bytes, expected: Bytes) -> bool noalloc {
+    matches_hash(record_origin(body, scope, name), expected)
 }
 
 type Index {
@@ -131,10 +170,7 @@ fn open_index(b: Bytes, limits: Limits) -> Result[Index, Refusal] noalloc {
     if rows == 0 || origins != rows + 1 || origins > 65536 || start < HEAD || start > auth {
         return Error(Damaged)
     }
-    let mut bits = 0u64
-    while bits < 16 && (8u64 << bits) <= rows {
-        bits += 1
-    }
+    let bits = fano_bits(rows)
     let fan = 4u64 << bits
     if list.word_le(b, tail + 16) != bits || auth - start != rows * ROW + fan + origins * 32 {
         return Error(Damaged)
@@ -177,7 +213,7 @@ fn validate_rows(b: Bytes, index: Index) -> Result[(), Refusal] noalloc {
             return Error(Damaged)
         }
         used[id / 64] = used[id / 64] | bit
-        let padded = (n + 7) / 8 * 8
+        let padded = padded_len(n)
         if padded > index.start - next || !zero(b, next + n, next + padded) {
             return Error(Damaged)
         }
@@ -293,23 +329,40 @@ fn payload(found: Unverified, i: u64) -> Option[View[Bytes]] in found noalloc {
     Some(list.slice(found.snapshot, start, start + length))
 }
 
+pub opaque type Shared: shareable + send {
+    snapshot: Arc[Bytes],
+    first: u64,
+    count: u64,
+}
+
 pub opaque type UnverifiedRow: send {
-    owner: Arc[Unverified],
+    owner: Arc[Bytes],
     start: u64,
     length: u64,
 }
 
+// Move the inspected snapshot behind a single shared Arc[Bytes] owner so
+// retained rows outlive eviction without exporting raw pack bytes.
+pub fn share(take found: Unverified) -> Shared {
+    let Unverified(snapshot: take snapshot, first: first, count: count) = take found
+    Shared(snapshot: arc.new(take snapshot), first: first, count: count)
+}
+
 // The row keeps the exact inspected snapshot alive after eviction.
 // It has no public payload accessor or route into checker replay.
-pub fn retain(found: Arc[Unverified], i: u64) -> Option[UnverifiedRow] noalloc {
-    let Some((start, length)) = extent(found, i) else {
+pub fn retain(found: Shared, i: u64) -> Option[UnverifiedRow] noalloc {
+    if i >= found.count {
         return None
     }
-    Some(UnverifiedRow(owner: arc.share(found), start: start, length: length))
+    let row = found.first + i * ROW
+    let fields = list.slice(found.snapshot, row + 40, row + 52)
+    let start: u64 = list.word_le(fields, 0)
+    let length = half(fields, 8)
+    Some(UnverifiedRow(owner: arc.share(found.snapshot), start: start, length: length))
 }
 
 fn contents(row: UnverifiedRow) -> View[Bytes] in row noalloc {
-    list.slice(row.owner.snapshot, row.start, row.start + row.length)
+    list.slice(row.owner, row.start, row.start + row.length)
 }
 
 // Bounds are relative to the immediate parent, even for empty windows.
@@ -319,4 +372,306 @@ pub fn subrange(row: UnverifiedRow, offset: u64, length: u64) -> Option[Unverifi
         return None
     }
     Some(UnverifiedRow(owner: arc.share(row.owner), start: row.start + offset, length: length))
+}
+
+pub type RecordInput {
+    name: Bytes,
+    body: Bytes,
+}
+
+pub type WriteRefusal = Invalid | TooLarge
+
+// Unsealed format-3 RECORD pack with a zeroed 32-byte tag slot.
+// It carries no authenticator and cannot be published until sealed.
+pub opaque type Unsealed: send {
+    data: Bytes,
+    root: Inline[u8, 32],
+}
+
+pub fn unsealed_root(pack: Unsealed) -> Inline[u8, 32] noalloc {
+    pack.root
+}
+
+pub fn unsealed_len(pack: Unsealed) -> u64 noalloc {
+    list.len(pack.data)
+}
+
+pub fn inspect_unsealed(
+    take pack: Unsealed,
+    scope: Bytes,
+    name: Bytes,
+    limits: Limits,
+) -> Result[Unverified, Refusal] noalloc {
+    let Unsealed(data: take data, root: _) = take pack
+    inspect(take data, scope, name, limits)
+}
+
+pub fn record_pack_bytes(padded_payload: u64, rows: u64, max_bytes: u64) -> Option[u64] noalloc {
+    if rows == 0 || rows > 65535 {
+        return None
+    }
+    let fixed = HEAD + AUTH + TAIL
+    if fixed > max_bytes || padded_payload > max_bytes - fixed {
+        return None
+    }
+    let index = rows * ROW + (4u64 << fano_bits(rows)) + (rows + 1) * 32
+    let used = fixed + padded_payload
+    if index > max_bytes - used {
+        return None
+    }
+    Some(used + index)
+}
+
+fn record_order(entries: List[RecordInput], origins: Bytes, a: u64, b: u64) -> Order noalloc {
+    let by_name = list.compare_bytes(entries[a].name, entries[b].name)
+    if by_name != Equal {
+        return by_name
+    }
+    list.compare_bytes(digest(origins, a * 32), digest(origins, b * 32))
+}
+
+fn sift_records(
+    entries: List[RecordInput],
+    origins: Bytes,
+    mut order: List[u64],
+    start: u64,
+    end: u64,
+) noalloc {
+    let mut root = start
+    loop {
+        let child = root * 2 + 1
+        if child >= end {
+            return
+        }
+        let mut pick = child
+        if child + 1 < end
+            && record_order(entries, origins, order[child], order[child + 1]) == Less {
+            pick = child + 1
+        }
+        if record_order(entries, origins, order[root], order[pick]) != Less {
+            return
+        }
+        let tmp = order[root]
+        order[root] = order[pick]
+        order[pick] = tmp
+        root = pick
+    }
+}
+
+fn sort_records(entries: List[RecordInput], origins: Bytes, mut order: List[u64]) noalloc {
+    let n = list.len(order)
+    if n < 2 {
+        return
+    }
+    let mut i = n / 2
+    while i > 0 {
+        i -= 1
+        sift_records(entries, origins, mut order, i, n)
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        let tmp = order[0]
+        order[0] = order[end]
+        order[end] = tmp
+        sift_records(entries, origins, mut order, 0, end)
+    }
+}
+
+fn sift_origins(
+    origins: Bytes,
+    unique: List[u64],
+    mut order: List[u64],
+    start: u64,
+    end: u64,
+) noalloc {
+    let mut root = start
+    loop {
+        let child = root * 2 + 1
+        if child >= end {
+            return
+        }
+        let mut pick = child
+        if child + 1 < end
+            && list.compare_bytes(
+                digest(origins, unique[order[child]] * 32),
+                digest(origins, unique[order[child + 1]] * 32),
+            )
+                == Less {
+            pick = child + 1
+        }
+        if list.compare_bytes(
+            digest(origins, unique[order[root]] * 32),
+            digest(origins, unique[order[pick]] * 32),
+        )
+            != Less {
+            return
+        }
+        let tmp = order[root]
+        order[root] = order[pick]
+        order[pick] = tmp
+        root = pick
+    }
+}
+
+fn sort_origins(origins: Bytes, unique: List[u64], mut order: List[u64]) noalloc {
+    let n = list.len(order)
+    if n < 2 {
+        return
+    }
+    let mut i = n / 2
+    while i > 0 {
+        i -= 1
+        sift_origins(origins, unique, mut order, i, n)
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        let tmp = order[0]
+        order[0] = order[end]
+        order[end] = tmp
+        sift_origins(origins, unique, mut order, 0, end)
+    }
+}
+
+// Assemble a deterministic, unsealed format-3 RECORD pack from inputs.
+// Bounds are checked before allocating staging or output buffers. Equal
+// (name, body) duplicates coalesce; conflicting collisions refuse.
+pub fn write_unsealed_records(
+    scope: Bytes,
+    entries: List[RecordInput],
+    max_bytes: u64,
+    max_rows: u64,
+) -> Result[Unsealed, WriteRefusal] {
+    let count = list.len(entries)
+    if list.len(scope) != 32 || count == 0 {
+        return Error(Invalid)
+    }
+    let cap_rows = if max_rows > 65535 {
+        65535u64
+    } else {
+        max_rows
+    }
+    if count > cap_rows || max_bytes < HEAD + AUTH + TAIL + 4 + 32 {
+        return Error(TooLarge)
+    }
+    for i in 0u64 .. count {
+        let n = list.len(entries[i].body)
+        if list.len(entries[i].name) != 32 || n == 0 {
+            return Error(Invalid)
+        }
+        if n > 0xFFFF_FFFF || option.is_none(record_pack_bytes(padded_len(n), 1, max_bytes)) {
+            return Error(TooLarge)
+        }
+    }
+    let mut origins: Bytes = list.new()
+    list.fill(mut origins, count * 32, 0)
+    let mut order: List[u64] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let hash = record_origin(entries[i].body, scope, entries[i].name)
+        put_digest(mut origins, i * 32, hash)
+        if zero(origins, i * 32, i * 32 + 32) {
+            return Error(Invalid)
+        }
+        list.push(mut order, i)
+    }
+    sort_records(entries, origins, mut order)
+    let mut unique: List[u64] = list.with_capacity(count)
+    let mut padded_payload = 0u64
+    for i in 0u64 .. count {
+        let idx = order[i]
+        if !list.is_empty(unique) {
+            let prev = unique[list.len(unique) - 1]
+            if record_order(entries, origins, prev, idx) == Equal {
+                if list.compare_bytes(entries[prev].body, entries[idx].body) != Equal {
+                    return Error(Invalid)
+                }
+                continue
+            }
+        }
+        let step = padded_len(list.len(entries[idx].body))
+        if step > max_bytes - padded_payload {
+            return Error(TooLarge)
+        }
+        padded_payload += step
+        list.push(mut unique, idx)
+    }
+    drop(take order)
+    let rows = list.len(unique)
+    let Some(total) = record_pack_bytes(padded_payload, rows, max_bytes) else {
+        return Error(TooLarge)
+    }
+    let mut origin_order: List[u64] = list.with_capacity(rows)
+    let mut origin_slot: List[u16] = list.new()
+    list.fill(mut origin_slot, rows, 0)
+    for i in 0u64 .. rows {
+        list.push(mut origin_order, i)
+    }
+    sort_origins(origins, unique, mut origin_order)
+    for i in 0u64 .. rows {
+        if i > 0 {
+            let prev_o = unique[origin_order[i - 1]] * 32
+            let cur_o = unique[origin_order[i]] * 32
+            if list.compare_bytes(digest(origins, prev_o), digest(origins, cur_o)) != Less {
+                return Error(Invalid)
+            }
+        }
+        origin_slot[origin_order[i]] = int.truncate(i + 1)
+    }
+    let bits = fano_bits(rows)
+    let fan = 4u64 << bits
+    let start = HEAD + padded_payload
+    let fanout = start + rows * ROW
+    let table = fanout + fan
+    let auth = table + (rows + 1) * 32
+    let tail = auth + AUTH
+    let mut out: Bytes = list.new()
+    list.fill(mut out, total, 0)
+    list.copy_from_slice(mut out, 0, b"HIRSELPK")
+    put_u32_le(mut out, 8, 3)
+    put_u32_le(mut out, 16, 4)
+    let mut next = HEAD
+    let mut bucket = 0u64
+    for i in 0u64 .. rows {
+        let idx = unique[i]
+        let name = entries[idx].name
+        let body = entries[idx].body
+        let n = list.len(body)
+        list.copy_from_slice(mut out, next, body)
+        let row = start + i * ROW
+        out[row] = 1
+        put_u16_le(mut out, row + 2, int.widen(origin_slot[i]))
+        list.copy_from_slice(mut out, row + 8, name)
+        list.set_word_le(mut out, row + 40, next)
+        put_u32_le(mut out, row + 48, n)
+        put_u32_le(mut out, row + 52, n)
+        list.set_word_le(mut out, row + 56, std.check.xxh3(body, 0, n))
+        next += padded_len(n)
+        let prefix: u16 = list.word_be(name, 0)
+        let slot: u64 = int.widen(prefix)
+        while bucket < (slot >> (16 - bits)) {
+            put_u32_le(mut out, fanout + bucket * 4, i)
+            bucket += 1
+        }
+    }
+    while bucket < (1u64 << bits) {
+        put_u32_le(mut out, fanout + bucket * 4, rows)
+        bucket += 1
+    }
+    for i in 0u64 .. rows {
+        let src_o = unique[origin_order[i]] * 32
+        list.copy_from_slice(mut out, table + (i + 1) * 32, digest(origins, src_o))
+    }
+    list.set_word_le(mut out, auth, 1u64)
+    list.set_word_le(mut out, auth + 8, 1u64)
+    list.set_word_le(mut out, auth + 48, 32u64)
+    list.set_word_le(mut out, tail, start)
+    put_u32_le(mut out, tail + 8, rows)
+    put_u32_le(mut out, tail + 12, rows + 1)
+    list.set_word_le(mut out, tail + 16, bits)
+    let root = index_root(out, start, auth, tail)
+    put_digest(mut out, tail + 24, root)
+    list.set_word_le(mut out, tail + 56, tail_check(out, start, tail))
+    list.copy_from_slice(mut out, tail + 64, b"HPACKEND")
+    Ok(Unsealed(data: take out, root: root))
 }

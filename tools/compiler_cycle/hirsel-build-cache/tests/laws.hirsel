@@ -19,7 +19,7 @@ fn checksums(mut b: Bytes) {
     std.sha256.add(mut sha, b, 40, 268)
     std.sha256.add(mut sha, b, 356, 380)
     let root = std.sha256.finish(sha)
-    list.copy_from_slice(mut b, 380, inline.as_list(root))
+    put_digest(mut b, 380, root)
     let mut check = std.check.start()
     std.check.add(mut check, b, 0, 24)
     std.check.add(mut check, b, 40, 412)
@@ -185,7 +185,7 @@ fn retained_rows_survive_pack_eviction_and_release_the_last_owner() -> Result[()
     let released = bound bytes 768 {
         for i in 0u64 .. 4 {
             let found = result.unwrap(inspect(clone(source), namespace, name, fixture_limits()))
-            let pack = arc.new(take found)
+            let pack = share(take found)
             let first = option.unwrap(retain(pack, 0))
             let second = option.unwrap(retain(pack, 1))
             assert(option.is_none(retain(pack, 2)))
@@ -204,7 +204,7 @@ fn retained_rows_survive_pack_eviction_and_release_the_last_owner() -> Result[()
 @test
 fn retained_windows_cannot_escape_their_parent() -> Result[(), ()] {
     let found = result.unwrap(inspect(fixture(), scope(), probe(), fixture_limits()))
-    let pack = arc.new(take found)
+    let pack = share(take found)
     let row = option.unwrap(retain(pack, 0))
     let inner = option.unwrap(subrange(row, 1, 4))
     let last = option.unwrap(subrange(inner, 3, 1))
@@ -221,5 +221,204 @@ fn retained_windows_cannot_escape_their_parent() -> Result[(), ()] {
     assert(contents(last) == b"s")
     assert(list.is_empty(contents(end)))
     assert(option.is_none(subrange(end, 0, 1)))
+    let written = result
+        .unwrap(write_unsealed_records(
+        scope(),
+        [RecordInput(name: probe(), body: b"answer"), RecordInput(name: probe(), body: b"refuse")],
+        428,
+        2,
+    ))
+    let wfound = result.unwrap(inspect_unsealed(take written, scope(), probe(), fixture_limits()))
+    let wpack = share(take wfound)
+    let wrow = option.unwrap(retain(wpack, 1))
+    let wsub = option.unwrap(subrange(wrow, 2, 3))
+    drop(take wpack)
+    drop(take wrow)
+    assert(contents(wsub) == b"swe")
+    assert(option.is_none(subrange(wsub, 3, 1)))
+    drop(take wsub)
+    Ok(())
+}
+
+fn named(prefix: u8, tag: u8) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, 32, tag)
+    b[0] = prefix
+    take b
+}
+
+fn patterned(length: u64, seed: u8) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, length, 0)
+    for i in 0u64 .. length {
+        b[i] = int.truncate((int.widen(seed) * 31u64 + i * 17u64 + 3u64) & 255u64)
+    }
+    take b
+}
+
+@test
+fn writer_emits_deterministic_checked_records_and_enforces_bounds() -> Result[(), ()] {
+    let ns = scope()
+    let p = probe()
+    let expected = fixture()
+
+    // Exact size planner bounds.
+    assert(record_pack_bytes(0, 1, 1000) == Some(316))
+    assert(record_pack_bytes(8, 1, 324) == Some(324))
+    assert(record_pack_bytes(16, 2, 428) == Some(428))
+    assert(option.is_none(record_pack_bytes(16, 2, 427)))
+    assert(option.is_none(record_pack_bytes(16, 0, 10000)))
+    assert(option.is_none(record_pack_bytes(16, 65536, 100000000)))
+    assert(option.is_none(record_pack_bytes(int.U64_MAX, 1, int.U64_MAX)))
+
+    // Invalid inputs and zero-allocation pre-checks.
+    let empty: List[RecordInput] = list.new()
+    let Error(Invalid) = write_unsealed_records(ns, empty, 1024, 16) else {
+        fail("empty record list")
+    }
+    let bad_name: List[RecordInput] = [RecordInput(name: b"short", body: b"x")]
+    let Error(Invalid) = write_unsealed_records(ns, bad_name, 1024, 16) else {
+        fail("short name")
+    }
+    let bad_body: List[RecordInput] = [RecordInput(name: clone(p), body: b"")]
+    let Error(Invalid) = write_unsealed_records(ns, bad_body, 1024, 16) else {
+        fail("empty body")
+    }
+    let one: List[RecordInput] = [RecordInput(name: clone(p), body: b"refuse")]
+    let Error(Invalid) = write_unsealed_records(b"short", one, 1024, 16) else {
+        fail("short scope")
+    }
+    let zero_alloc = bound bytes 0 {
+        let Error(TooLarge) = write_unsealed_records(ns, one, 200, 16) else {
+            fail("pack cap below header+tail")
+        }
+        let Error(TooLarge) = write_unsealed_records(ns, one, 1024, 0) else {
+            fail("row cap zero")
+        }
+        let Error(TooLarge) = write_unsealed_records(ns, one, 323, 16) else {
+            fail("single entry exceeds byte cap")
+        }
+    }
+    assert(result.is_ok(zero_alloc))
+
+    // Exact byte-for-byte match against the independent two-record fixture,
+    // invariant under input order and equal duplicate coalescing.
+    let forward: List[
+        RecordInput,
+    ] = [RecordInput(name: clone(p), body: b"refuse"), RecordInput(name: clone(p), body: b"answer")]
+    let reverse: List[
+        RecordInput,
+    ] = [RecordInput(name: clone(p), body: b"answer"), RecordInput(name: clone(p), body: b"refuse")]
+    let duped: List[
+        RecordInput,
+    ] = [
+        RecordInput(name: clone(p), body: b"answer"),
+        RecordInput(name: clone(p), body: b"refuse"),
+        RecordInput(name: clone(p), body: b"answer"),
+        RecordInput(name: clone(p), body: b"refuse"),
+    ]
+    let Error(TooLarge) = write_unsealed_records(ns, forward, 427, 2) else {
+        fail("one byte under exact size")
+    }
+    let Error(TooLarge) = write_unsealed_records(ns, forward, 428, 1) else {
+        fail("one row under exact count")
+    }
+    let Error(TooLarge) = write_unsealed_records(ns, duped, 428, 3) else {
+        fail("raw input count exceeds cap before dedup allocation")
+    }
+    let out_fwd = result.unwrap(write_unsealed_records(ns, forward, 428, 2))
+    let out_rev = result.unwrap(write_unsealed_records(ns, reverse, 428, 2))
+    let out_dup = result.unwrap(write_unsealed_records(ns, duped, 428, 4))
+    assert(unsealed_len(out_fwd) == 428)
+    assert(matches_hash(unsealed_root(out_fwd), digest(expected, 380)))
+    assert(list.compare_bytes(out_fwd.data, expected) == Equal)
+    assert(list.compare_bytes(out_rev.data, expected) == Equal)
+    assert(list.compare_bytes(out_dup.data, expected) == Equal)
+    drop(take out_rev)
+    let Error(Damaged) = inspect_unsealed(take out_dup, p, p, fixture_limits()) else {
+        fail("wrong scope must fail")
+    }
+    let checked = result.unwrap(inspect_unsealed(take out_fwd, ns, p, fixture_limits()))
+    assert(option.unwrap(payload(checked, 0)) == b"refuse")
+    assert(option.unwrap(payload(checked, 1)) == b"answer")
+    assert(option.is_none(payload(checked, 2)))
+    drop(take checked)
+
+    // Multi-bucket fanout (20 rows -> bits = 2, 4 buckets) with varied
+    // alignment and shared probe names.
+    let mut many_a: List[RecordInput] = list.new()
+    let prefixes: Inline[u8, 4] = [0x00, 0x40, 0x80, 0xC0]
+    let lengths: Inline[u64, 7] = [1, 7, 8, 9, 15, 16, 17]
+    for i in 0u64 .. 20 {
+        let pref = prefixes[(i * 3) % 4]
+        let tag: u8 = int.truncate(i % 10)
+        let len = lengths[i % 7]
+        list.push(
+            mut many_a,
+            RecordInput(name: named(pref, tag), body: patterned(len, int.truncate(i + 1))),
+        )
+    }
+    let mut many_b: List[RecordInput] = list.new()
+    let mut r = 20u64
+    while r > 0 {
+        r -= 1
+        list.push(mut many_b, RecordInput(name: clone(many_a[r].name), body: clone(many_a[r].body)))
+    }
+    let pack_a = result.unwrap(write_unsealed_records(ns, many_a, 8192, 20))
+    let pack_b = result.unwrap(write_unsealed_records(ns, many_b, 8192, 20))
+    let total = unsealed_len(pack_a)
+    assert(total == unsealed_len(pack_b))
+    assert(list.compare_bytes(pack_a.data, pack_b.data) == Equal)
+    // Verify exact fanout bit count = 2 at tail + 16.
+    assert(list.word_le(pack_a.data, total - 72 + 16) == 2u64)
+    let many_limits = Limits(bytes: total, rows: 20, candidates: 4, payload_bytes: 128)
+    for i in 0u64 .. 20 {
+        let got = result.unwrap(inspect(clone(pack_a.data), ns, many_a[i].name, many_limits))
+        assert(option.unwrap(payload(got, 0)) == many_a[i].body)
+        assert(option.is_none(payload(got, 1)))
+        drop(take got)
+    }
+    let absent = result.unwrap(inspect(clone(pack_a.data), ns, named(0xFF, 0xFF), many_limits))
+    assert(option.is_none(payload(absent, 0)))
+    drop(take absent)
+    let Error(Damaged) = inspect(clone(pack_a.data), p, many_a[0].name, many_limits) else {
+        fail("wrong scope on multi-bucket pack")
+    }
+    // Truncating by one byte, appending a byte, or flipping payload/padding/tail refuses.
+    let mut short = clone(pack_a.data)
+    list.truncate(mut short, total - 1)
+    assert(result.is_err(inspect(take short, ns, many_a[0].name, many_limits)))
+    let mut extra = clone(pack_a.data)
+    list.push(mut extra, 0u8)
+    assert(result
+        .is_err(inspect(
+        take extra,
+        ns,
+        many_a[0].name,
+        Limits(bytes: total + 1, rows: 20, candidates: 4, payload_bytes: 128),
+    )))
+    let mut flipped = clone(pack_a.data)
+    flipped[24] = flipped[24] ^ 1
+    assert(result.is_err(inspect(take flipped, ns, many_a[0].name, many_limits)))
+    // First sorted row has name (0x00, 0) from i=0, body length 1 -> byte 25 is zero padding.
+    let mut pad = clone(pack_a.data)
+    pad[25] = 1
+    assert(result.is_err(inspect(take pad, ns, many_a[0].name, many_limits)))
+    let mut bad_tail = clone(pack_a.data)
+    bad_tail[total - 10] = bad_tail[total - 10] ^ 1
+    assert(result.is_err(inspect(take bad_tail, ns, many_a[0].name, many_limits)))
+    drop(take pack_a)
+    drop(take pack_b)
+
+    // Repeated write + inspect + drop returns its heap allocation.
+    let write_released = bound bytes 1536 {
+        for i in 0u64 .. 8 {
+            let built = result.unwrap(write_unsealed_records(ns, forward, 428, 2))
+            let viewed = result.unwrap(inspect_unsealed(take built, ns, p, fixture_limits()))
+            assert(option.is_some(payload(viewed, i % 2)))
+            drop(take viewed)
+        }
+    }
+    assert(result.is_ok(write_released))
     Ok(())
 }
