@@ -4,13 +4,20 @@ pub type Publication {
     minimum: (u32, u32, u32),
     root: Bytes,
     proof: Bytes,
+    dependencies: List[publish_driver.ResolvedDependency],
+}
+
+pub type ReceivingRegistry {
+    target: publish_driver.VerifiedRoute,
+    routes: List[publish_driver.PackageRoute],
+    history: publish_driver.RegistryHistory,
+    policy: content.Policy,
 }
 
 type StagedLibrary {
     name: String,
     version: (u32, u32, u32),
     root: Bytes,
-    frame: Bytes,
 }
 
 fn version_core(value: String) -> Result[(u32, u32, u32), String] {
@@ -145,12 +152,37 @@ fn checked_closure(input: MemberInput) -> Result[(), String] {
     Ok(())
 }
 
-fn prepare_publication(
+fn proof_archive(resolved: publish_driver.ResolvedClosure) -> Result[Bytes, String] {
+    let mut proof = b"HIRSCLOS\x01\x06"
+    for b in resolved.head {
+        list.push(mut proof, b)
+    }
+    publication_bytes.append_uleb(mut proof, list.len(resolved.members))
+    for row in resolved.members {
+        list.push(mut proof, 6)
+        for b in row.root {
+            list.push(mut proof, b)
+        }
+        let mut frame: Bytes = list.new()
+        std.zstd.encode(mut frame, row.bytes, option.unwrap(std.zstd.checked_level(19)))
+        put_field(mut proof, frame)
+        if list.len(proof) > publish_driver.ARCHIVE_LIMIT {
+            return Error("closure exceeds the registry check limit")
+        }
+    }
+    Ok(take proof)
+}
+
+// MemberInput orders the selected production closure dependency first.
+// An earlier job only satisfies an edge after its own proof has succeeded.
+pub fn prove_registry_minimum(
     raw: Bytes,
     member: String,
     standard: Bytes,
     all: bool,
-) -> Result[Publication, String] {
+    receiving: ReceivingRegistry,
+    verify: scoped fn((u32, u32, u32), Bytes) -> Result[(), String] waits,
+) -> Result[Publication, String] waits {
     let input = member_input(raw, member, standard)?
     let head = view input.packages[int.widen(input.selected)]
     if string.starts_with(head.id, "local/") {
@@ -159,10 +191,10 @@ fn prepare_publication(
     checked_closure(input)?
     let mut files = capture_files(raw)?
     let mut staged: Map[u32, StagedLibrary] = map.new()
-    let mut order: List[(Bytes, u32)] = list.new()
+    let mut local: List[publish_driver.CapturedMember] = list.new()
+    let mut earlier: List[(publish_driver.VerifiedRoute, Inline[u8, 32])] = list.new()
     let mut total = 0u64
     let mut at = 0u64
-    let mut required = (0u32, 0u32, 0u32)
     while at < list.len(input.units) {
         let first = at
         let u = view input.units[first]
@@ -192,71 +224,59 @@ fn prepare_publication(
         }
         let version = version_core(cfg_text(doc, cfg_get(doc, top, "version")?)?)?
         let min = version_core(cfg_text(doc, cfg_get(doc, top, "min_hirsel")?)?)?
-        if p == input.selected {
-            required = min
-        }
         let data = publish_content(input, first, at, prefix + 1, name, version, min, staged, all)?
         total += list.len(data)
-        if total > 536870912 || list.len(order) >= package_archive.PACKAGE_LIMIT {
+        if total > publish_driver.ARCHIVE_LIMIT
+            || list.len(local) >= package_archive.PACKAGE_LIMIT {
             return Error("closure exceeds the registry check limit")
         }
         let root = package_archive.root(data)
-        let mut frame: Bytes = list.new()
-        std.zstd.encode(mut frame, data, option.unwrap(std.zstd.checked_level(19)))
-        list.push(mut order, (clone(root), p))
+        let id = clone(input.packages[int.widen(p)].id)
+        let digest = publish_driver.digest_from_bytes(root)?
+        list.push(
+            mut local,
+            publish_driver.CapturedMember(id: clone(id), root: digest, bytes: take data),
+        )
         map.insert(
             mut staged,
             p,
-            StagedLibrary(name: take name, version: version, root: take root, frame: take frame),
+            StagedLibrary(name: take name, version: version, root: clone(root)),
         )
-    }
-    let Some(selected) = map.get(staged, input.selected) else {
-        return Error("no selected package")
-    }
-    let mut proof = b"HIRSCLOS\x01\x06"
-    list.append(mut proof, selected.root)
-    publication_bytes.append_uleb(mut proof, list.len(order))
-    list.sort_stable(
-        mut order,
-        fn(a: (Bytes, u32), b: (Bytes, u32)) -> Order {
-            list.compare_bytes(a.0, b.0)
-        },
-    )
-    for (_, p) in order {
-        let Some(row) = map.get(staged, p) else {
-            return Error("missing staged package")
+        if !all && p != input.selected {
+            continue
         }
-        list.push(mut proof, 6)
-        list.append(mut proof, row.root)
-        put_field(mut proof, row.frame)
-        if list.len(proof) > 536870912 {
-            return Error("closure exceeds the registry check limit")
+        let resolved = publish_driver.resolve_closure(
+            id,
+            digest,
+            receiving.target,
+            all,
+            receiving.policy,
+            local,
+            [],
+            [],
+            receiving.routes,
+            earlier,
+            receiving.history,
+        )?
+        let proof = proof_archive(resolved)?
+        let manifest = "\(dir)/hirsel.hcfg"
+        if let Error(why) = verify(min, proof) {
+            let (major, minor, patch) = min
+            return Error(
+                "publish: \(manifest): cannot prove min_hirsel \(major).\(minor).\(patch) for \(id): \(why)",
+            )
         }
+        if p == input.selected {
+            return Ok(Publication(
+                manifest: take manifest,
+                id: take id,
+                minimum: min,
+                root: take root,
+                proof: take proof,
+                dependencies: clone(resolved.dependencies),
+            ))
+        }
+        list.push(mut earlier, (clone(receiving.target), digest))
     }
-    Ok(Publication(
-        manifest: "\(member)/hirsel.hcfg",
-        id: clone(head.id),
-        minimum: required,
-        root: clone(selected.root),
-        proof: take proof,
-    ))
-}
-
-pub fn prove_registry_minimum(
-    raw: Bytes,
-    member: String,
-    standard: Bytes,
-    all: bool,
-    verify: scoped fn((u32, u32, u32), Bytes) -> Result[(), String] waits,
-) -> Result[Publication, String] waits {
-    let plan = prepare_publication(raw, member, standard, all)?
-    let required = plan.minimum
-    let checked = verify(required, plan.proof)
-    if let Error(why) = checked {
-        let (major, minor, patch) = required
-        return Error(
-            "publish: \(plan.manifest): cannot prove min_hirsel \(major).\(minor).\(patch) for \(plan.id): \(why)",
-        )
-    }
-    Ok(take plan)
+    Error("no selected package")
 }

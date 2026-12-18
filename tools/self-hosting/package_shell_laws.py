@@ -493,6 +493,7 @@ def publication_units(repo):
     uleb = declarations("bytebuf", "encode_uleb append_uleb", repo / "core/core")
     return [*bootstrap.guest_producer().units, *archive_units(repo),
             ("publication_bytes", "\n".join(uleb).replace("view_inline(", "bytebuf.view_inline(").encode()),
+            ("publish_driver", repo / "tools/self-hosting/cli_publish_driver.hirsel"),
             ("check", repo / "tools/self-hosting/cli_publish_plan.hirsel")]
 
 
@@ -524,6 +525,7 @@ def publication_entry(repo, standard, issuer):
     helpers = declarations("main", "MAX_REQUEST_BYTES parse_u64 hex_digest", repo / "compiler/hirsel-compiler")
     entry = repo / "tools/self-hosting/cli_publish_main.hirsel"
     return ("main", b"\n".join([*(h.encode() for h in helpers), constant("standard_pin", sha256(standard).hexdigest()),
+                               entry.with_name("cli_publish_registry_laws.hirsel").read_bytes(),
                                issuer.read_bytes(), entry.read_bytes()]))
 
 
@@ -611,10 +613,13 @@ def publication_law(destination=None):
                 at += size
             assert at == len(data)
 
+        changed = {**files, "lib/lib.hirsel": files["lib/lib.hirsel"].replace(b"n: 41", b"n: 42")}
+        refused = run(changed, "all")
+        assert refused.returncode == 2 and not refused.stdout and (
+            b"publish: lib/hirsel.hcfg: cannot prove min_hirsel 0.6.0 for fixture.test/math@1: "
+            b"check under v0.6.0-pre exited 2\ninvalid closure" in refused.stderr), refused
         for rows, why in (
-            ({**files, "lib/lib.hirsel": files["lib/lib.hirsel"].replace(b"n: 41", b"n: 42")},
-             b"publish: app/hirsel.hcfg: cannot prove min_hirsel 0.6.0 for fixture.test/app@1: "
-             b"check under v0.6.0-pre exited 2\ninvalid closure"),
+            (changed, b"dependency fixture.test/math@1 1.0.0 has no authenticated release locator at https://fixture.test"),
             (FILES, b"local/app@1"),
             ({**files, "hirsel.lock": b""}, b"frozen member lock mismatch"),
             ({**files, "lib/lib.hirsel": b"pub fn bad() -> bool { 7u8 }"}, b"lib/lib.hirsel"),
@@ -631,7 +636,7 @@ def publication_law(destination=None):
             (dest / "scratch").mkdir(mode=0o700)
             (dest / "capture").write_bytes(raw)
             print("private proof", dest, *args)
-        print("checked publication closure, exact and floor roots, four preflight refusals and a failed independent check")
+        print("checked publication closure, exact and floor roots, five preflight refusals and a failed dependency check")
 
 
 def proof_fixture(cache, work, name, units):
