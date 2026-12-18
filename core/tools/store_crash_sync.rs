@@ -1,26 +1,10 @@
-use super::{
-    Bridge, ORPHAN_END_SYNC_FAILURE, Op, Outcome, SECOND_SEGMENT_SHORT_WRITE,
-    SECOND_SEGMENT_SYNC_FAILURE, fork_frame_start, is_segment,
-};
+use super::{Bridge, Op, Outcome, SECOND_SEGMENT_SYNC_FAILURE, fork_frame_start, is_segment};
 
 pub(super) const ENTRIES: u8 = 44;
 pub(super) const NEXT_ENTRIES: u8 = 45;
 pub(super) const CLOSE_ENTRIES: u8 = 48;
 
 impl Bridge {
-    pub(super) fn count_sync(&mut self, name: &str) {
-        if self.phase == 1 && self.armed {
-            let slot = if name.ends_with(".end") {
-                1
-            } else if is_segment(name) {
-                2
-            } else {
-                3
-            };
-            self.armed_io[slot] += 1;
-        }
-    }
-
     pub(super) fn sync_file(
         &mut self,
         handle: u64,
@@ -30,22 +14,10 @@ impl Bridge {
         let name = file.name.clone();
         let inode = file.inode;
         let reader = file.mode == 0;
-        self.count_sync(&name);
         if is_segment(&name) && reader {
             self.reader_syncs[0] += 1;
         }
-        if self.phase == 1
-            && self.armed
-            && self.sync_failure == SECOND_SEGMENT_SHORT_WRITE
-            && is_segment(&name)
-        {
-            assert_eq!(self.failed_syncs, 0, "store synced after a short write");
-            self.segment_syncs += 1;
-        }
         let matches = match self.sync_failure {
-            1 => name.starts_with("j-") && !name.ends_with(".end"),
-            2 => name.starts_with("j-") && name.ends_with(".end"),
-            3 => name.starts_with("p-"),
             SECOND_SEGMENT_SYNC_FAILURE
                 if self.phase == 1 && self.armed && is_segment(&name) && !self.crashed =>
             {
@@ -85,48 +57,15 @@ impl Bridge {
                 Self::error(5)
             };
         }
-        let first_crash = self.orphan_end
-            && self.phase == 1
-            && self.files[&handle].mode == super::DURABLE
-            && name.starts_with("j-")
-            && name.ends_with(".end");
         let fork_start = (self.phase == 1 && is_segment(&name))
             .then(|| self.fork_observation.as_ref().filter(|fork| !fork.synced))
             .flatten()
             .and_then(|_| fork_frame_start(self.fs.read(&name).unwrap()));
-        if let Some(start) = fork_start {
-            let fork = self.fork_observation.as_ref().unwrap();
-            if (2..=4).contains(&fork.image) {
-                if fork.image == 3 {
-                    let torn = self.fs.read(&name).unwrap()[..start + 7].to_vec();
-                    self.fs.issue(&Op::Write(&name, &torn));
-                }
-                self.fs.issue(&Op::Sync(&name));
-                if fork.image == 4 {
-                    let end = format!("{name}.end");
-                    self.fs.issue(&Op::Write(&end, b"bad END"));
-                    self.fs.issue(&Op::Sync(&end));
-                }
-                self.crashed = true;
-                return Self::error(5);
-            }
-        }
         if self.apply_file_barrier(inode, &name, range) {
             if fork_start.is_some() {
                 let fork = self.fork_observation.as_mut().unwrap();
                 fork.synced = true;
                 self.floor = 3;
-                if fork.image == 1 {
-                    self.crashed = true;
-                    return Self::error(5);
-                }
-            }
-            if first_crash {
-                self.fs.persist_name(&name);
-                if self.sync_failure == ORPHAN_END_SYNC_FAILURE {
-                    self.orphan_end_path = Some(name);
-                }
-                self.crashed = true;
             }
             Outcome::default()
         } else {

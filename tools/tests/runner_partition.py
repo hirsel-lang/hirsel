@@ -20,7 +20,6 @@ import observe_model_tests
 import runner_gates
 import runner_tests
 import starlark_emit
-import store_journal_tests
 import store_tests
 
 
@@ -241,20 +240,6 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertEqual(len(s1_eval_combined), len(set(s1_eval_combined)), "duplicate store-s1 eval laws")
         self.assertEqual(set(s1_eval_combined), set(store_tests.BYTE_LAWS))
 
-        s3_eval_covered = [
-            (module, law)
-            for groups in store_journal_tests.S3_EVAL_PARTS.values()
-            for module, laws in groups
-            for law in laws
-        ]
-        s3_eval_expected = [
-            (module, law)
-            for module, laws in store_journal_tests.LAW_GROUPS.items()
-            for law in laws
-        ]
-        self.assertEqual(len(s3_eval_covered), len(set(s3_eval_covered)), "duplicate store-s3 eval laws")
-        self.assertEqual(set(s3_eval_covered), set(s3_eval_expected), "store-s3 eval parts mismatch LAW_GROUPS")
-
     def test_store_s1_native_targets_keep_only_scripted_schedules_on_buck(self):
         with patch.object(starlark_emit, "emit") as emit:
             starlark_emit.emit_core_and_tool_script_gates([], "", lambda: None, lambda: None)
@@ -386,16 +371,9 @@ class RunnerPartitionTest(unittest.TestCase):
         for backend in ("cranelift", "llvm", "llvm-release"):
             self.assertNotIn(f'name = "core-store-s2-{backend}"', text)
             self.assertNotIn(f'name = "core-store-disk-crash-{backend}"', text)
-        for part in store_journal_tests.S3_EVAL_PARTS:
-            self.assertIn(f'name = "core-store-s3-{part}"', text)
+        self.assertNotIn('name = "core-store-s3', text)
         for backend in ("cranelift", "llvm", "llvm-release"):
-            prefix = f"core-store-s3-{backend}"
-            self.assertEqual(store_journal_tests.S3_NATIVE_PARTS, ("steps",))
-            self.assertIn(f'name = "{prefix}-steps"', text)
             self.assertNotIn(f'name = "core-store-journal-crash-{backend}"', text)
-            self.assertNotIn(f'name = "{prefix}-cuts"', text)
-            self.assertNotIn(f'name = "{prefix}-late', text)
-        self.assertNotIn('name = "core-store-s3"', text)
         for shard in range(1, len(starlark_emit.OBSERVE_DRIVE_GROUPS) + 1):
             self.assertIn(f'name = "core-observe-drive-{shard}"', text)
         self.assertNotIn('name = "core-observe-drive"', text)

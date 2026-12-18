@@ -1,6 +1,5 @@
 #[derive(Default)]
 pub(super) struct ForkObservation {
-    pub(super) image: u8,
     pub(super) synced: bool,
 }
 

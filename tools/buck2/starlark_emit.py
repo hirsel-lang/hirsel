@@ -364,7 +364,6 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
         '"core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/contract_exec.py", '
         '"core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]'
     )
-    store_crash_data = store_common_data + ' + ["core/tools/store_crash_tests.py", "core/tools/fault_fixture.py", "core/tools/store_crash.c", "core/tools/fault_fixture.h"]'
     # Native package resolution captures every member's sources and Foreign files.
     store_s1_data = Raw(store_common_data + ' + glob(["core/programs/**/hirsel.hcfg", '
                         '"core/programs/**/*.hirsel", "core/programs/hirsel.test.lock", "core/programs/ffi_laws/*.a", "core/programs/wasm_laws/*.wasm", '
@@ -407,22 +406,9 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          args=["--evaluator", "buck-out/tmp/cargo-bin-exe/core-store-s2-eval/hirsel-core-contract-eval", "--backend", "evaluator"],
          bin_exes={"hirsel-core-contract-eval": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"},
          data=Raw(store_common_data))
-    for part in ("eval-store-a", "eval-store-b", "eval-frame", "eval-runner"):
-        target = f"core-store-s3-{part}"
-        emit(out, "hirsel_script_test", name=target, script="core/tools/store_journal_tests.py",
-             args=["--evaluator", f"buck-out/tmp/cargo-bin-exe/{target}/hirsel-core-contract-eval", "--backend", "evaluator", "--part", part],
-             bin_exes={"hirsel-core-contract-eval": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"},
-             data=Raw(store_crash_data))
-    # Journal cuts, sector images, tail subsets, late-write schedules, and
-    # journal-cancel run directly in the simulator (store_s3_*_laws.hirsel);
-    # only the S3 evaluator laws and steps targets remain on Buck.
-    for backend in ("cranelift", "llvm", "llvm-release"):
-        target = f"core-store-s3-{backend}-steps"
-        emit(out, "hirsel_script_test", name=target, script="core/tools/store_journal_tests.py",
-             args=["--compiler", f"buck-out/tmp/cargo-bin-exe/{target}/hirsel", "--backend", backend, "--part", "steps"],
-             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-store-crash-runtime"},
-             data=Raw(store_crash_data))
+    # All S3 evaluator laws and native journal cuts/late-write/steps checks now
+    # run directly as @test / std.sim.fs laws (store_s3_*_laws.hirsel,
+    # steps-park-crash-laws.hirsel, platform_crash_sim_laws.hirsel).
     emit_runner_gates()
     observe_eval_data = (
         'glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", '

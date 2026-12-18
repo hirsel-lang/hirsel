@@ -4,9 +4,7 @@ use hirsel_rt_crash_model::crash::{FileSystem, Op, Snapshot};
 
 use hirsel_native_host as _;
 
-const ORPHAN_END_SYNC_FAILURE: u8 = 6;
 const SECOND_SEGMENT_SYNC_FAILURE: u8 = 7;
-const SECOND_SEGMENT_SHORT_WRITE: u8 = 9;
 #[path = "store_crash_reach.rs"]
 mod reach;
 #[path = "store_crash_snapshot.rs"]
@@ -69,13 +67,10 @@ struct Bridge {
     failed_syncs: u64,
     split_syncs: u64,
     segment_syncs: u64,
-    armed_io: [u64; 4],
     reader_syncs: [u64; 2],
     reader_segment_reads: u64,
     split_at: usize,
     random: u8,
-    orphan_end: bool,
-    orphan_end_path: Option<String>,
     fork_observation: Option<ForkObservation>,
     read_only: Option<Snapshot>,
     receipt: Option<String>,
@@ -167,16 +162,6 @@ impl Bridge {
         // runner_crash.c still masks WebSocket frames with Random).
         if self.crashed && !matches!(op, 10 | 11 | 18) {
             return Self::error(5);
-        }
-        if self.phase == 1 && self.armed {
-            let slot = match op {
-                0 if path.ends_with(b".end") => Some(0),
-                17 => Some(3),
-                _ => None,
-            };
-            if let Some(slot) = slot {
-                self.armed_io[slot] += 1;
-            }
         }
         let name = || {
             std::str::from_utf8(path)
@@ -302,41 +287,7 @@ impl Bridge {
                 if mode == DIRECT {
                     assert_eq!((cursor | len) % 4096, 0);
                 }
-                if self.phase == 1
-                    && self.armed
-                    && self.sync_failure == 4
-                    && name.starts_with("j-")
-                    && !name.ends_with(".end")
-                {
-                    self.failed_syncs += 1;
-                    assert_eq!(self.failed_syncs, 1, "store retried a failed write");
-                    return Self::error(5);
-                }
-                if self.orphan_end
-                    && self.phase == 3
-                    && self.sync_failure != ORPHAN_END_SYNC_FAILURE
-                    && is_segment(&name)
-                {
-                    self.fs.issue(&Op::Write(&name, &data[..24]));
-                    self.fs.issue(&Op::Sync(&name));
-                    self.fs.persist_name(&name);
-                    self.crashed = true;
-                    return Self::error(5);
-                }
-                let short = self.phase == 1
-                    && self.armed
-                    && self.sync_failure == SECOND_SEGMENT_SHORT_WRITE
-                    && is_segment(&name)
-                    && self.segment_syncs == 1;
-                let written = if short {
-                    self.failed_syncs += 1;
-                    assert_eq!(self.failed_syncs, 1, "store retried a short write");
-                    let prefix = if mode == DIRECT { 512 } else { 7 };
-                    assert!(len > prefix);
-                    prefix
-                } else {
-                    len
-                };
+                let written = len;
                 if self.phase == 1 && self.armed && self.sync_failure == 5 && is_segment(&name) {
                     self.split_at = cursor;
                 }
@@ -358,14 +309,13 @@ impl Bridge {
                 if !applied {
                     return Self::error(5);
                 }
-                if durable(mode) && !short {
+                if durable(mode) {
                     if name.starts_with("j-") {
                         let synced = self.sync_file(handle, Some(cursor..cursor + written));
                         if synced.error.tag != 0 {
                             return synced;
                         }
                     } else {
-                        self.count_sync(&name);
                         self.fs.sync_range(inode, cursor..cursor + written);
                     }
                 }
@@ -374,11 +324,7 @@ impl Bridge {
                 }
                 Outcome {
                     written: written as u64,
-                    ..if short {
-                        Self::error(5)
-                    } else {
-                        Outcome::default()
-                    }
+                    ..Outcome::default()
                 }
             }
             4 | TRY_LOCK_SHARED => {
@@ -424,7 +370,6 @@ impl Bridge {
                     return Self::error(5);
                 }
                 if durable(mode) {
-                    self.count_sync(&name);
                     self.fs.sync_range(inode, at..at + count);
                 }
                 Outcome::default()
@@ -435,13 +380,6 @@ impl Bridge {
                     return Self::error(1);
                 }
                 if self.apply(Op::Remove(&name)) {
-                    if self.phase == 3
-                        && self.sync_failure == ORPHAN_END_SYNC_FAILURE
-                        && self.failed_syncs == 0
-                        && self.orphan_end_path.as_deref() == Some(name.as_str())
-                    {
-                        self.armed = true;
-                    }
                     Outcome::default()
                 } else {
                     Self::error(5)
@@ -471,11 +409,6 @@ impl Bridge {
             16 => self.sync_file(handle, None),
             17 => {
                 self.reader_syncs[1] += 1;
-                if self.phase == 3 && self.sync_failure == ORPHAN_END_SYNC_FAILURE && self.armed {
-                    self.armed = false;
-                    self.failed_syncs += 1;
-                    return Self::error(5);
-                }
                 if self.apply(Op::SyncDir) {
                     Outcome::default()
                 } else {
@@ -529,13 +462,10 @@ pub extern "C" fn store_crash_new(cut: u64) -> *mut c_void {
         failed_syncs: 0,
         split_syncs: 0,
         segment_syncs: 0,
-        armed_io: [0; 4],
         reader_syncs: [0; 2],
         reader_segment_reads: 0,
         split_at: 0,
         random: 1,
-        orphan_end: false,
-        orphan_end_path: None,
         fork_observation: None,
         read_only: None,
         receipt: None,
@@ -571,12 +501,9 @@ pub unsafe extern "C" fn store_crash_manifest_inode(p: *mut c_void, slot: u8) ->
 /// # Safety
 /// `p` is the live pointer from `store_crash_new` before any provider calls.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn store_crash_journal_fork(p: *mut c_void, image: u8) {
+pub unsafe extern "C" fn store_crash_journal_fork(p: *mut c_void) {
     let bridge = unsafe { &mut *p.cast::<Bridge>() };
-    bridge.fork_observation = Some(ForkObservation {
-        image,
-        ..ForkObservation::default()
-    });
+    bridge.fork_observation = Some(ForkObservation::default());
 }
 
 /// # Safety
@@ -653,14 +580,6 @@ pub unsafe extern "C" fn store_crash_op(
 }
 
 /// # Safety
-/// `p` is live and exclusively owned by the wrapper before the first run.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn store_crash_orphan_end(p: *mut c_void) {
-    // SAFETY: the wrapper configures the bridge before starting any callbacks.
-    unsafe { (*p.cast::<Bridge>()).orphan_end = true };
-}
-
-/// # Safety
 /// `p` is live, and no provider callback is active.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn store_crash_events(p: *mut c_void) -> u64 {
@@ -724,12 +643,11 @@ pub unsafe extern "C" fn store_crash_floor(p: *mut c_void) -> u64 {
 }
 
 /// # Safety
-/// `p` is live and quiescent. `kind` is 0 (off), 1 (segment), 2 (END),
-/// 3 (pack), 4 (segment write), 5 (byte split), 6 (orphan END recovery), or
-/// 7 (second segment sync), 8 (O1 open barrier), 9 (second segment short write).
+/// `p` is live and quiescent. `kind` is 0 (off), 5 (byte split), or
+/// 7 (second segment sync).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn store_crash_sync_failure(p: *mut c_void, kind: u8) {
-    assert!(kind <= SECOND_SEGMENT_SHORT_WRITE);
+    assert!(kind <= SECOND_SEGMENT_SYNC_FAILURE);
     // SAFETY: the C wrapper configures the bridge before starting a run.
     unsafe { (*p.cast::<Bridge>()).sync_failure = kind };
 }
@@ -771,13 +689,4 @@ pub unsafe extern "C" fn store_crash_signal_exit(p: *mut c_void) {
         (*p.cast::<Bridge>()).crashed = true;
         store_crash_process_exit(p);
     }
-}
-
-/// # Safety
-/// `p` is live and quiescent; `out` points to four writable u64s.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn store_crash_armed_io(p: *const c_void, out: *mut u64) {
-    // SAFETY: the wrapper reads between synchronous runs into its own array.
-    let io = unsafe { (*p.cast::<Bridge>()).armed_io };
-    unsafe { std::ptr::copy_nonoverlapping(io.as_ptr(), out, 4) };
 }

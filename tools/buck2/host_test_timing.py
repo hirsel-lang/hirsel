@@ -45,7 +45,6 @@ MONOLITH_SECONDS = {
     'core-observe-model-subs': (306, SPLIT_REPORT),
     'core-store-s1': (5340, '6276/REPORT.md'),
     'core-store-s2': (462, SPLIT_REPORT),
-    'core-store-s3': (486, SPLIT_REPORT),
 }
 
 
