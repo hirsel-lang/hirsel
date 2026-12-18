@@ -13,14 +13,13 @@ import subprocess
 import tempfile
 from case_progress import run_case
 
-SCENARIOS = ('checkpoint', 'gap', 'oversize', 'schema', 'refusal', 'genesis', 'branches', 'migrate', 'install', 'read-only', 'window', 'index-build', 'catch-up',
+SCENARIOS = ('checkpoint', 'gap', 'oversize', 'schema', 'refusal', 'genesis', 'branches', 'migrate', 'install', 'read-only', 'index-build', 'catch-up',
              'publication-retain', 'publication-release')
 TIERED_SCENARIOS = ('hot-index-build',)
 CRASH_LIMIT = 64 * 1024 * 1024
 DECODE_COMPONENT = 'libhirsel_data_decode_component.a'
 TIERED_CRASH_LIMIT = 512 * 1024 * 1024
 CUT_SHARDS = 4
-WINDOW_FAILURES = ('append-write-failure', 'append-completion-failure')
 JOURNAL_SCENARIOS = ('journal', 'journal-group', 'journal-rotate', 'journal-place-split',
                      'journal-place-idle', 'journal-fork', 'journal-tail')
 SMOKE_KINDS = ('first-append', 'later-append', 'straddle', 'create', 'rename', 'unlink')
@@ -133,51 +132,9 @@ def run_cuts(executable, engine, env=None, scenarios=SCENARIOS, receipts=False, 
             ran = expected_refusal(beyond, env, engine)
             if ran.returncode != 120 or f'W2 cut {count + 1} was not reached' not in ran.stderr:
                 raise RuntimeError(f'{scenario} cut {count + 1} past the end passed: {ran.returncode}\n{ran.stderr}')
-            rows += eio_cases(executable, scenario, trace, engine, env)
         rows.append(dict(scenario=scenario, mutations=count, cuts=len(cuts), passed=True))
         print(f'{engine} crash {scenario}: cuts {cuts.start}–{cuts.stop - 1} of 0–{count} passed', flush=True)
     return rows
-
-
-EIO_SCENARIOS = ('checkpoint',)
-
-
-def eio_cases(executable, scenario, trace, engine, env):
-    if scenario not in EIO_SCENARIOS:
-        return []
-    calls = re.findall(r'^w2-call (\S+) ([0-9]+) (\S+) (\S+)$', trace, re.M)
-    slots = ('MANIFEST.a', 'MANIFEST.b')
-    manifests = [next((call for call in calls if call[0] == 'read' and call[2:] == ('open', slot)), None)
-                 for slot in slots]
-    if not all(manifests):
-        raise RuntimeError(f'{scenario}: the read phase did not open both MANIFEST slots')
-    write = [call for call in calls if call[0] == 'write']
-    if [int(call[1]) for call in write] != list(range(1, len(write) + 1)):
-        raise RuntimeError(f'{scenario}: gapped or duplicate write ordinals: {write}')
-    renamed = next((i for i, call in enumerate(write) if call[2] == 'rename' and call[3] in
-                    ('MANIFEST.tmp>MANIFEST.a', 'MANIFEST.tmp>MANIFEST.b')), None)
-    removal = next((call for call in write[renamed:] if call[2] == 'remove'), None) if renamed is not None else None
-    if removal is None:
-        raise RuntimeError(f'{scenario}: no MANIFEST rename and removal after it in {write}')
-    cases = [':'.join(call) for call in write] + [':'.join(('reopen', *m[1:])) for m in manifests]
-    failures = []
-    for case in cases:
-        try:
-            injected = checked([str(executable), scenario, 'eio:' + case], env, engine=engine, fixture=True)
-            got = re.findall(r'^w2-eio-receipt (.+)$', injected.stderr, re.M)
-            if got != [case.replace(':', ' ', 3)]:
-                raise RuntimeError(f'{scenario} EIO {case}: receipt {got}')
-        except RuntimeError as error:
-            failures.append(str(error))
-    if failures:
-        raise RuntimeError(f'{scenario}: {len(failures)}/{len(cases)} EIO cases failed\n' + '\n'.join(failures))
-    beyond = f'write:{len(write) + 1}:open:MANIFEST.a'
-    never = [str(executable), scenario, 'eio:' + beyond]
-    ran = expected_refusal(never, env, engine)
-    if ran.returncode != 120 or f'injected EIO {beyond} was not reached' not in ran.stderr:
-        raise RuntimeError(f'{scenario}: an unreached EIO passed: {ran.returncode}\n{ran.stderr}')
-    print(f'{engine} crash {scenario}: {len(cases)}/{len(cases)} EIO cases passed', flush=True)
-    return [dict(scenario=scenario, eio=case, passed=True) for case in cases]
 
 
 LATE_SCENARIOS = ('late-group', 'late-group-failed', 'late-follow', 'late-follow-failed', 'late-cut', 'late-genesis')
@@ -284,21 +241,15 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
 
 def run_crashes(root, compiler, runtime, cc, manifest, work, engine,
                 entry="store@1/store/disk_crash_main", scenarios=SCENARIOS, environment=None, adapter="store_crash.c",
-                count_only=(), sectors=(), receipts=False, eio_only=False, limit=CRASH_LIMIT):
+                count_only=(), sectors=(), receipts=False, limit=CRASH_LIMIT):
     executable = build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, environment, adapter,
                              limit)
     return replay_crashes(executable, engine, dict(os.environ) if environment is None else environment, scenarios,
-                          count_only=count_only, sectors=sectors, receipts=receipts, eio_only=eio_only)
+                          count_only=count_only, sectors=sectors, receipts=receipts)
 
 
 def replay_crashes(executable, engine, env, scenarios, *, count_only=(), sectors=(), receipts=False,
-                   eio_only=False, traces=None, shard=None):
-    if eio_only:
-        rows = []
-        for scenario in EIO_SCENARIOS:
-            _, trace = count_cuts(executable, scenario, engine, dict(env, HIRSEL_W2_TRACE_CUTS='1'))
-            rows += eio_cases(executable, scenario, trace, engine, env)
-        return rows
+                   traces=None, shard=None):
     rows = run_cuts(executable, engine, env, scenarios, receipts, traces=traces, shard=shard)
     for scenario in count_only:
         checked([str(executable), scenario, 'count'], env, engine=engine, fixture=True)

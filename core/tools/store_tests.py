@@ -410,6 +410,13 @@ def checker_controls(root, compiler, work, controls=CHECKER_CONTROLS):
 S1_EVAL_SHARDS = 8
 S1_NATIVE_SHARDS = 16
 RELEASE_SMOKE = (
+    'store@1/store/journal_cancel_issued_sync',
+    'store@1/store/journal_append_window',
+    'store@1/store/journal_failed_child_after_return',
+    'store@1/store/journal_follower_cut',
+    'store@1/store/journal_follower_poison',
+    'store@1/store/journal_follower_restart',
+    'store@1/store/journal_scheduled_ack',
     'store@1/store/projector_survives_power_cut_in_merge_and_retire',
     'store@1/store/tend_cut_survives_power_cut_with_commits_between_quanta',
     'store@1/store/test_la5_backup_fresh_child',
@@ -530,33 +537,47 @@ def main():
                     continue
                 from store_crash_tests import fixture_compiler, qualify_fixture_image, run_fixture
 
+                park = 'runner@1/steps/journal_test_steps_park'
+                runner = [*package[:2], str(args.root.resolve() / 'core/programs/runner'), *package[3:],
+                          '--runtime', str(args.runtime.resolve()), '--exact', park, '--rerun']
+                result = run_case(park, engine, runner, capture_output=True, text=True)
+                report = json.loads(result.stdout)
+                if report.get('v') == 2:
+                    report = report['result']
+                ran = [t for t in report['tests'] if not t.get('refusal')]
+                good = (result.returncode == 0 and report['passed'] and len(ran) == 1
+                        and ran[0]['definition'] == park and ran[0]['source'] == 'executed')
+                rows.append(dict(engine=engine, law=park, passed=good, result=report))
                 if args.schedule_runtime is None:
                     p.error('follow_schedules requires its private schedule runtime')
                 compiler = fixture_compiler(work / 'fault-install', args.runtime)
-                output = work / f'{engine}-schedule-images'
-                scheduled = [*package[1:], '--runtime', str(args.schedule_runtime.resolve()),
-                             '--filter', 'store@1/store/follow_schedules', '-o', str(output)]
-                if '--cc' in scheduled:
-                    at = scheduled.index('--cc')
-                    del scheduled[at:at + 2]
-                result = run_fixture([compiler, '32', str((1 << 64) - 1)],
-                                     test=scheduled, launch=lambda command, **options:
-                                     run_case('follow_schedules', engine, command, **options),
-                                     capture_output=True, text=True)
-                qualify_fixture_image(output)
-                try:
-                    report = json.loads(result.stdout)
-                    if isinstance(report, dict) and report.get('v') == 2 and isinstance(report.get('result'), dict):
-                        report = report['result']
-                except ValueError:
-                    report = {'stdout': result.stdout, 'stderr': result.stderr}
-                tests = report.get('tests', [])
-                runs = [test for test in tests if not test.get('refusal')]
-                good = (result.returncode == 0 and all(test.get('passed') for test in tests) and len(runs) == 1
-                        and runs[0].get('definition') == 'store@1/store/follow_schedules'
-                        and runs[0].get('source') == 'executed')
-                rows.append(dict(engine=engine, schedules=32, passed=good, result=report))
-                print(f'{engine}: follow across 32 schedules {"PASS" if good else "FAIL"}', flush=True)
+                for law in ('follow_schedules', 'journal_scheduled_group', 'journal_scheduled_rotate',
+                            'journal_scheduled_ack'):
+                    output = work / f'{engine}-{law}-images'
+                    scheduled = [*package[1:], '--runtime', str(args.schedule_runtime.resolve()),
+                                 '--exact', f'store@1/store/{law}', '-o', str(output)]
+                    if '--cc' in scheduled:
+                        at = scheduled.index('--cc')
+                        del scheduled[at:at + 2]
+                    result = run_fixture([compiler, '32', str((1 << 64) - 1)],
+                                         test=scheduled, launch=lambda command, **options:
+                                         run_case(law, engine, command, **options),
+                                         capture_output=True, text=True)
+                    qualify_fixture_image(output)
+                    try:
+                        report = json.loads(result.stdout)
+                        if isinstance(report, dict) and report.get('v') == 2 and isinstance(report.get('result'), dict):
+                            report = report['result']
+                    except ValueError:
+                        report = {'stdout': result.stdout, 'stderr': result.stderr}
+                    tests = report.get('tests', [])
+                    runs = [test for test in tests if not test.get('refusal')]
+                    good = (result.returncode == 0 and report.get('passed') is True and len(runs) == 1
+                            and all(test.get('passed') for test in tests)
+                            and runs[0].get('definition') == f'store@1/store/{law}'
+                            and runs[0].get('source') == 'executed')
+                    rows.append(dict(engine=engine, law=law, schedules=32, passed=good, result=report))
+                    print(f'{engine}: {law} across 32 schedules {"PASS" if good else "FAIL"}', flush=True)
                 if (work / engine).is_dir():
                     shutil.rmtree(work / engine)
     if args.report:

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Run disk Store evaluator laws and native crash cuts."""
+"""Run disk Store evaluator laws, native crash count scenarios and the native Tiered cuts.
+
+The other disk crash cuts run in the simulator (store_w2_cut_laws.hirsel)."""
 import argparse
 import contextlib
 import json
@@ -10,8 +12,8 @@ import tempfile
 
 from std_native import ROOT, Evaluator
 from store_tests import inputs
-from store_crash_tests import (CUT_SHARDS, SCENARIOS, TIERED_CRASH_LIMIT, TIERED_SCENARIOS, WINDOW_FAILURES,
-                               replay_crashes, run_crashes)
+from store_crash_tests import (CUT_SHARDS, TIERED_CRASH_LIMIT, TIERED_SCENARIOS, replay_crashes,
+                               run_crashes)
 
 INSTRUCTION_ALLOWANCES = {'pack_bound': 1_622_341_249}
 
@@ -21,20 +23,10 @@ LAWS = ('frames', 'paged_manifest', 'page_emission', 'paged_inventory', 'page_lo
 MANIFEST_LAWS = frozenset({'paged_manifest', 'page_emission', 'page_location_closure'})
 
 ASSEMBLY_OWNER = 'core-ops-914'
-LIVE_READ_SCENARIOS = ('follower-durable', 'follower-boundary', 'read-only-durable', 'read-only-creation', 'follower-polls',
-                       'follower-poison', 'follower-restart', 'follower-cut')
+LIVE_READ_SCENARIOS = ('follower-durable', 'follower-boundary', 'read-only-durable', 'read-only-creation', 'follower-polls')
 KNOWN_ASSEMBLY = frozenset({'opening', 'db', 'db_refusal', 'schema_refusal', 'pack_bound'})
-DISK_PART_B = ('index-build',)
-DISK_PART_C = ('catch-up',)
-DISK_PART_A = tuple(s for s in SCENARIOS if s not in (*DISK_PART_B, *DISK_PART_C))
-DISK_NATIVE_PARTS = ('a', 'b', 'c', 'tiered')
 DISK_COUNTS = ('checkpoint-reopen', 'checkpoint-reopen-sync-failure', 'install-refusals',
-               'watermark-absent', 'watermark-torn', *LIVE_READ_SCENARIOS, *WINDOW_FAILURES)
-
-
-def disk_part(part):
-    return {'a': (DISK_PART_A, DISK_COUNTS, ('window',)), 'b': (DISK_PART_B, (), ()),
-            'c': (DISK_PART_C, (), ()), 'tiered': (TIERED_SCENARIOS, (), ())}[part]
+               'watermark-absent', 'watermark-torn', *LIVE_READ_SCENARIOS)
 
 
 def known_assembly(row):
@@ -51,10 +43,7 @@ def main():
     p.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     p.add_argument('--cc', type=Path)
     p.add_argument('--backend', action='append', choices=['evaluator', 'cranelift', 'llvm', 'llvm-release'])
-    selector = p.add_mutually_exclusive_group()
-    selector.add_argument('--crash-scenario', choices=SCENARIOS + TIERED_SCENARIOS + LIVE_READ_SCENARIOS + WINDOW_FAILURES)
-    selector.add_argument('--directory-eio', action='store_true', help='run only the Directory EIO sweep')
-    selector.add_argument('--part', choices=DISK_NATIVE_PARTS, help='balanced native crash partition (a, b, c, or tiered)')
+    p.add_argument('--crash-scenario', choices=DISK_COUNTS + TIERED_SCENARIOS)
     p.add_argument('--executable', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_EXECUTABLE'))
     p.add_argument('--trace', type=Path, default=os.environ.get('HIRSEL_STORE_CRASH_TRACE'))
     p.add_argument('--cut-shard', type=int, choices=range(1, CUT_SHARDS + 1))
@@ -62,17 +51,19 @@ def main():
     p.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = p.parse_args()
     if args.executable:
-        if not (args.part and args.backend and len(args.backend) == 1
-                and args.backend[0] != 'evaluator' and bool(args.trace) == bool(args.cut_shard)):
-            p.error('an executable requires one native backend, a part, and a trace for each cut shard')
-        cases, counts, sectors = disk_part(args.part)
-        traces = json.loads(args.trace.read_text()) if args.trace else None
-        if traces is not None and set(traces) != set(cases):
-            p.error('trace scenarios do not match the selected part')
+        if not (args.backend and len(args.backend) == 1 and args.backend[0] != 'evaluator'
+                and bool(args.trace) == bool(args.cut_shard)):
+            p.error('an executable requires one native backend, and a Tiered cut shard requires its trace')
         engine, = args.backend
-        crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), cases,
-                                 count_only=counts, sectors=sectors, receipts=True,
-                                 traces=traces, shard=args.cut_shard)
+        if args.trace:
+            traces = json.loads(args.trace.read_text())
+            if set(traces) != set(TIERED_SCENARIOS):
+                p.error('trace scenarios do not match the Tiered scenarios')
+            crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), TIERED_SCENARIOS,
+                                     receipts=True, traces=traces, shard=args.cut_shard)
+        else:
+            counts = (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS
+            crashes = replay_crashes(args.executable.resolve(), engine, dict(os.environ), (), count_only=counts)
         if args.report:
             args.report.write_text(json.dumps([dict(engine=engine, passed=True, crashes=crashes)], indent=2) + '\n')
         return 0
@@ -87,11 +78,8 @@ def main():
         manifest = work / 'inputs.json'
         manifest.write_text(json.dumps(inputs(args.root.resolve(), tests=True)))
         evaluator = resources.enter_context(Evaluator(args.evaluator.resolve())) if args.evaluator else None
-        defaults = ['cranelift', 'llvm', 'llvm-release'] if args.directory_eio else ['evaluator', 'cranelift', 'llvm', 'llvm-release']
-        for engine in args.backend or defaults:
+        for engine in args.backend or ['evaluator', 'cranelift', 'llvm', 'llvm-release']:
             if engine == 'evaluator':
-                if args.directory_eio:
-                    p.error('the Directory EIO sweep requires a native backend')
                 if args.evaluator is None:
                     p.error('evaluator backend requires --evaluator')
                 for name in LAWS:
@@ -109,29 +97,17 @@ def main():
                 if args.compiler is None or args.runtime is None:
                     p.error('native backends require --compiler, --runtime')
                 try:
-                    tiered = (() if args.directory_eio or args.part in ('a', 'b', 'c')
-                              else (args.crash_scenario,) if args.crash_scenario in TIERED_SCENARIOS
-                              else () if args.crash_scenario else TIERED_SCENARIOS)
-                    if args.crash_scenario in TIERED_SCENARIOS or args.part == 'tiered':
-                        cuts = []
-                    else:
-                        count = args.crash_scenario in LIVE_READ_SCENARIOS + WINDOW_FAILURES
-                        if args.part:
-                            cases, count_only, sectors = disk_part(args.part)
-                        else:
-                            cases = () if count else (args.crash_scenario,) if args.crash_scenario else SCENARIOS
-                            count_only = (args.crash_scenario,) if count else () if args.crash_scenario else DISK_COUNTS
-                            if args.crash_scenario == 'window':
-                                count_only = WINDOW_FAILURES
-                            sectors = ('window',) if args.crash_scenario in (None, 'window') else ()
-                        cuts = run_crashes(args.root.resolve(), args.compiler, args.runtime,
-                                           args.cc, crash_manifest, work, engine, scenarios=cases,
-                                           count_only=count_only, receipts=True, sectors=sectors,
-                                           eio_only=args.directory_eio)
+                    tiered = args.crash_scenario in (None, *TIERED_SCENARIOS)
+                    count_only = (() if args.crash_scenario in TIERED_SCENARIOS
+                                  else (args.crash_scenario,) if args.crash_scenario else DISK_COUNTS)
+                    cuts = []
+                    if count_only:
+                        cuts += run_crashes(args.root.resolve(), args.compiler, args.runtime, args.cc, crash_manifest,
+                                            work, engine, scenarios=(), count_only=count_only)
                     if tiered:
-                        cuts += run_crashes(args.root.resolve(), args.compiler, args.runtime,
-                                            args.cc, crash_manifest, work, engine, scenarios=tiered,
-                                            receipts=True, limit=TIERED_CRASH_LIMIT)
+                        cuts += run_crashes(args.root.resolve(), args.compiler, args.runtime, args.cc, crash_manifest,
+                                            work, engine, scenarios=TIERED_SCENARIOS, receipts=True,
+                                            limit=TIERED_CRASH_LIMIT)
                     rows.append(dict(engine=engine, passed=True, crashes=cuts))
                 except RuntimeError as error:
                     rows.append(dict(engine=engine, passed=False, crash_failure=str(error)))

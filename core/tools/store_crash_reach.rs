@@ -1,15 +1,5 @@
-use super::{Bridge, Error, Op, Outcome, ZERO_AT, is_segment};
-use std::{ffi::c_void, slice};
-
-pub(super) struct Eio {
-    phase: u64,
-    ordinal: u64,
-    op: String,
-    role: String,
-    reached: Option<bool>,
-}
-
-pub(super) const PHASES: [&str; 4] = ["init", "write", "read", "reopen"];
+use super::{Bridge, Op, is_segment};
+use std::ffi::c_void;
 
 fn role(name: &str) -> String {
     name.chars().filter(|c| !c.is_ascii_digit()).collect()
@@ -139,105 +129,6 @@ impl Bridge {
             self.prefix = fnv(self.prefix, step);
         }
         true
-    }
-
-    pub(super) fn eligible(&mut self, op: u8, handle: u64, path: &[u8]) -> Option<Outcome> {
-        let text = |bytes: &[u8]| {
-            std::str::from_utf8(bytes)
-                .expect("Hirsel String path")
-                .to_owned()
-        };
-        let (name, role) = match op {
-            0 => ("open", role(&text(path))),
-            1 | 37 => ("read", role(&self.files[&handle].name)),
-            2 | 38 => ("write", role(&self.files[&handle].name)),
-            3 => ("close", role(&self.files.get(&handle)?.name)),
-            4 | super::TRY_LOCK_SHARED => ("lock", role(&self.files[&handle].name)),
-            5 => ("unlock", role(&self.files[&handle].name)),
-            46 => ("stat", role(&text(path))),
-            47 => ("stat", role(&self.files[&handle].name)),
-            16 => ("sync", role(&self.files[&handle].name)),
-            ZERO_AT => ("zero", role(&self.files[&handle].name)),
-            8 => ("remove", role(&text(path))),
-            14 => {
-                let split = path.iter().position(|&b| b == 0).expect("rename delimiter");
-                let from = role(&text(&path[..split]));
-                (
-                    "rename",
-                    format!("{from}>{}", role(&text(&path[split + 1..]))),
-                )
-            }
-            17 => ("sync-dir", "dir".to_owned()),
-            _ => return None,
-        };
-        self.calls += 1;
-        let phase = PHASES[self.phase as usize];
-        if self.trace_cuts {
-            eprintln!("w2-call {phase} {} {name} {role}", self.calls);
-        }
-        let eio = self.eio.as_mut()?;
-        if eio.phase != self.phase || eio.ordinal != self.calls {
-            return None;
-        }
-        let matched = eio.op == name && eio.role == role;
-        eio.reached = Some(matched);
-        if !matched {
-            eprintln!("w2-eio {phase} {} reached {name} {role}", self.calls);
-            return None;
-        }
-        eprintln!("w2-eio-receipt {phase} {} {name} {role}", self.calls);
-        Some(Outcome {
-            error: Error { tag: 5, code: 5 },
-            ..Outcome::default()
-        })
-    }
-}
-
-/// # Safety
-/// `p` is live and quiescent before the first run; `spec` points to `len`
-/// readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn store_crash_eio(p: *mut c_void, spec: *const u8, len: usize) -> u8 {
-    // SAFETY: the wrapper passes its own argument buffer before any run.
-    let (bridge, spec) = unsafe { (&mut *p.cast::<Bridge>(), slice::from_raw_parts(spec, len)) };
-    let Ok(spec) = std::str::from_utf8(spec) else {
-        return 0;
-    };
-    let mut fields = spec.splitn(4, ':');
-    let (Some(phase), Some(ordinal), Some(op), Some(role)) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
-        return 0;
-    };
-    let (Some(phase), Ok(ordinal)) = (
-        PHASES.iter().position(|&name| name == phase),
-        ordinal.parse(),
-    ) else {
-        return 0;
-    };
-    bridge.eio = Some(Eio {
-        phase: phase as u64,
-        ordinal,
-        op: op.to_owned(),
-        role: role.to_owned(),
-        reached: None,
-    });
-    1
-}
-
-/// # Safety
-/// `p` is live and quiescent.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn store_crash_eio_reached(p: *const c_void) -> u8 {
-    // SAFETY: the wrapper reads between synchronous runs.
-    match unsafe { &*p.cast::<Bridge>() }
-        .eio
-        .as_ref()
-        .and_then(|eio| eio.reached)
-    {
-        None => 0,
-        Some(true) => 1,
-        Some(false) => 2,
     }
 }
 

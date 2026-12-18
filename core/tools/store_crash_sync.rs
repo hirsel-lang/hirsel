@@ -1,7 +1,6 @@
-use super::window::APPEND_COMPLETION_FAILURE;
 use super::{
     Bridge, ORPHAN_END_SYNC_FAILURE, Op, Outcome, SECOND_SEGMENT_SHORT_WRITE,
-    SECOND_SEGMENT_SYNC_FAILURE, WindowObservation, fork_frame_start, is_segment,
+    SECOND_SEGMENT_SYNC_FAILURE, fork_frame_start, is_segment,
 };
 
 pub(super) const ENTRIES: u8 = 44;
@@ -46,12 +45,7 @@ impl Bridge {
             assert_eq!(self.failed_syncs, 0, "store synced after a short write");
             self.segment_syncs += 1;
         }
-        let window_sync = self.phase == 1 && is_segment(&name);
         let matches = match self.sync_failure {
-            APPEND_COMPLETION_FAILURE if window_sync => self
-                .window
-                .as_ref()
-                .is_some_and(WindowObservation::crosses_block),
             1 => name.starts_with("j-") && !name.ends_with(".end"),
             2 => name.starts_with("j-") && name.ends_with(".end"),
             3 => name.starts_with("p-"),
@@ -67,10 +61,7 @@ impl Bridge {
             }
             _ => false,
         };
-        if self.phase == 1
-            && (self.armed || self.sync_failure == APPEND_COMPLETION_FAILURE)
-            && matches
-        {
+        if self.phase == 1 && self.armed && matches {
             self.failed_syncs += 1;
             if self.sync_failure == 5 {
                 let torn = if self.files[&handle].mode == super::DIRECT {
@@ -124,9 +115,6 @@ impl Bridge {
             }
         }
         if self.apply_file_barrier(inode, &name, range) {
-            if window_sync && let Some(window) = self.window.as_mut() {
-                window.synced();
-            }
             if fork_start.is_some() {
                 let fork = self.fork_observation.as_mut().unwrap();
                 fork.synced = true;

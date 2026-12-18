@@ -404,7 +404,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                  data=store_s1_data)
     emit(out, "hirsel_library", name="core-store-crash-provider", crate="store_crash_bridge",
          crate_root="core/tools/store_crash_bridge.rs",
-         srcs=["core/tools/store_crash_bridge.rs", "core/tools/store_crash_late.rs", "core/tools/store_crash_reach.rs", "core/tools/store_crash_snapshot.rs", "core/tools/store_crash_staged.rs", "core/tools/store_crash_sync.rs", "core/tools/store_crash_window.rs"],
+         srcs=["core/tools/store_crash_bridge.rs", "core/tools/store_crash_late.rs", "core/tools/store_crash_reach.rs", "core/tools/store_crash_snapshot.rs", "core/tools/store_crash_staged.rs", "core/tools/store_crash_sync.rs"],
          features=[], deps=["//:hirsel-rt-crash-model", "//:hirsel-core-rt-native-fixture-native-host"], manifest_dir="core/tools",
          package_name="store-crash-bridge", version="0.1.0", edition="2024")
     emit(out, "hirsel_pic_staticlib", name="core-store-crash-runtime", library=":core-store-crash-provider",
@@ -418,26 +418,22 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     replay_data = ["core/tools/store_crash_tests.py", "core/tools/case_progress.py", "core/tools/store_tests.py",
                    "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py",
                    "tools/loopback_peer.py"]
+    # The disk crash cuts run in the simulator (store_w2_cut_laws.hirsel); natively the count scenarios and
+    # the Tiered hot-index-build cuts remain.
     for backend in ("cranelift", "llvm", "llvm-release"):
         disk = f"core-store-disk-crash-{backend}"
         tiered = f"{disk}-tiered"
         emit(out, "hirsel_store_crash", name=disk, backend=backend, entry="store@1/store/disk_crash_main",
-             limit=64 * 1024 * 1024, data=disk_sources,
-             trace_scenarios=["catch-up"] if backend == "llvm" else None)
+             limit=64 * 1024 * 1024, data=disk_sources)
+        emit(out, "hirsel_script_test", name=f"core-store-s2-{backend}", script="core/tools/store_disk_tests.py",
+             args=["--backend", backend], files_env={"HIRSEL_STORE_CRASH_EXECUTABLE": "//:" + disk}, data=replay_data)
         emit(out, "hirsel_store_crash", name=tiered, backend=backend, entry="store@1/store/disk_crash_main",
              limit=512 * 1024 * 1024, data=disk_sources, trace_scenarios=["hot-index-build"])
-        for part in ("a", "b", "c", "tiered"):
-            artifact = "//:" + (tiered if part == "tiered" else disk)
-            files = {"HIRSEL_STORE_CRASH_EXECUTABLE": artifact}
-            args = ["--backend", backend, "--part", part]
-            if part == "tiered" or (backend, part) == ("llvm", "c"):
-                files["HIRSEL_STORE_CRASH_TRACE"] = artifact + "[trace]"
-                shards = [(f"-{shard}", ["--cut-shard", str(shard)]) for shard in range(1, 5)]
-            else:
-                shards = [("", [])]
-            for suffix, selection in shards:
-                emit(out, "hirsel_script_test", name=f"core-store-s2-{backend}-{part}{suffix}",
-                     script="core/tools/store_disk_tests.py", args=args + selection, files_env=files, data=replay_data)
+        files = {"HIRSEL_STORE_CRASH_EXECUTABLE": "//:" + tiered, "HIRSEL_STORE_CRASH_TRACE": "//:" + tiered + "[trace]"}
+        for shard in range(1, 5):
+            emit(out, "hirsel_script_test", name=f"core-store-s2-{backend}-tiered-{shard}",
+                 script="core/tools/store_disk_tests.py", args=["--backend", backend, "--cut-shard", str(shard)],
+                 files_env=files, data=replay_data)
     for part in ("eval-store-a", "eval-store-b", "eval-frame", "eval-runner"):
         target = f"core-store-s3-{part}"
         emit(out, "hirsel_script_test", name=target, script="core/tools/store_journal_tests.py",

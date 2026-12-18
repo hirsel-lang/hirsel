@@ -8,7 +8,6 @@ const ORPHAN_END_SYNC_FAILURE: u8 = 6;
 const SECOND_SEGMENT_SYNC_FAILURE: u8 = 7;
 const OPEN_MANIFEST_SYNC_FAILURE: u8 = 8;
 const SECOND_SEGMENT_SHORT_WRITE: u8 = 9;
-const POISON_GROUP: u8 = 12;
 #[path = "store_crash_late.rs"]
 mod late;
 #[path = "store_crash_reach.rs"]
@@ -17,14 +16,10 @@ mod reach;
 mod snapshot;
 #[path = "store_crash_sync.rs"]
 mod sync;
-#[path = "store_crash_window.rs"]
-mod window;
 use late::LateWriteSchedule;
-use reach::Eio;
 #[path = "store_crash_staged.rs"]
 mod staged;
 use staged::{ForkObservation, StagedCommit, StagedCut, fork_frame_start};
-use window::WindowObservation;
 
 #[repr(C)]
 #[derive(Default)]
@@ -79,7 +74,6 @@ struct Bridge {
     split_syncs: u64,
     segment_syncs: u64,
     armed_io: [u64; 4],
-    armed_groups: u64,
     reader_syncs: [u64; 2],
     reader_segment_reads: u64,
     late: Option<LateWriteSchedule>,
@@ -92,11 +86,8 @@ struct Bridge {
     read_only: Option<Snapshot>,
     staged: Option<StagedCommit>,
     staged_cut: Option<StagedCut>,
-    window: Option<WindowObservation>,
     receipt: Option<String>,
     prefix: u64,
-    calls: u64,
-    eio: Option<Eio>,
 }
 
 impl Bridge {
@@ -129,18 +120,13 @@ impl Bridge {
             );
         }
         if op == 3 {
-            let failure = if self.crashed {
-                None
-            } else {
-                self.eligible(op, handle, path)
-            };
             if let Some(file) = self.files.remove(&handle) {
                 if !self.late_write_holds(handle) {
                     self.locks.remove(&(file.inode, handle));
                 }
             }
             // Even a failed close consumes the descriptor.
-            return failure.unwrap_or_default();
+            return Outcome::default();
         }
         if op == sync::CLOSE_ENTRIES {
             return self.close_entries(handle);
@@ -183,10 +169,6 @@ impl Bridge {
                     }
                 } else if &data[..len] == b"ARM" {
                     self.armed = true;
-                } else if &data[..len] == b"CHILD RETURNED" {
-                    if let Some(fork) = &mut self.fork_observation {
-                        fork.child_returned = true;
-                    }
                 } else if let Some(version) = data[..len].strip_prefix(b"ACK ") {
                     let version: u64 = std::str::from_utf8(version)
                         .expect("ACK is ASCII")
@@ -225,9 +207,6 @@ impl Bridge {
         // runner_crash.c still masks WebSocket frames with Random).
         if self.crashed && !matches!(op, 10 | 11 | 18) {
             return Self::error(5);
-        }
-        if let Some(outcome) = self.eligible(op, handle, path) {
-            return outcome;
         }
         if self.phase == 1 && self.armed {
             let slot = match op {
@@ -371,37 +350,6 @@ impl Bridge {
                     && self.hold_late_write(inode, handle, cursor, &data[..len])
                 {
                     return Self::error(5);
-                }
-                if self.phase == 1 && self.armed && segment_write {
-                    self.armed_groups += 1;
-                    if self.sync_failure == POISON_GROUP && self.armed_groups == 64 {
-                        self.failed_syncs += 1;
-                        return Outcome {
-                            error: Error { tag: 5, code: 28 },
-                            ..Outcome::default()
-                        };
-                    }
-                }
-                if self.phase == 1 && is_segment(&name) {
-                    if let Some(outcome) = self.window_write(cursor, &data[..len]) {
-                        return outcome;
-                    }
-                }
-                if self.phase == 1 && is_segment(&name) {
-                    if let Some(fork) = &self.fork_observation {
-                        if fork.image == 5
-                            && fork.synced
-                            && data[..len].starts_with(&[17, 0])
-                            && data[..len].get(16..20) == Some(&[1, 0, 0, 0])
-                        {
-                            assert!(
-                                fork.child_returned,
-                                "child run did not return before its write"
-                            );
-                            self.crashed = true;
-                            return Self::error(5);
-                        }
-                    }
                 }
                 if self.phase == 1
                     && self.armed
@@ -656,7 +604,6 @@ pub extern "C" fn store_crash_new(cut: u64) -> *mut c_void {
         split_syncs: 0,
         segment_syncs: 0,
         armed_io: [0; 4],
-        armed_groups: 0,
         reader_syncs: [0; 2],
         reader_segment_reads: 0,
         late: None,
@@ -669,11 +616,8 @@ pub extern "C" fn store_crash_new(cut: u64) -> *mut c_void {
         read_only: None,
         staged: None,
         staged_cut: None,
-        window: None,
         receipt: None,
         prefix: 0xcbf29ce484222325,
-        calls: 0,
-        eio: None,
     }))
     .cast()
 }
@@ -711,15 +655,6 @@ pub unsafe extern "C" fn store_crash_journal_fork(p: *mut c_void, image: u8) {
         image,
         ..ForkObservation::default()
     });
-}
-
-/// # Safety
-/// `p` is the live pointer from store_crash_new, read between callbacks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn store_crash_syncs(p: *const c_void, op: u8, handle: u64) -> u8 {
-    let bridge = unsafe { &*p.cast::<Bridge>() };
-    let file = bridge.files.get(&handle);
-    u8::from(op == 16 || (matches!(op, 2 | 38) && file.is_some_and(|file| durable(file.mode))))
 }
 
 /// # Safety
@@ -761,7 +696,6 @@ pub unsafe extern "C" fn store_crash_phase(p: *mut c_void, phase: u64) {
         }
     }
     bridge.phase = phase;
-    bridge.calls = 0;
 }
 
 /// # Safety
@@ -891,11 +825,10 @@ pub unsafe extern "C" fn store_crash_floor(p: *mut c_void) -> u64 {
 /// # Safety
 /// `p` is live and quiescent. `kind` is 0 (off), 1 (segment), 2 (END),
 /// 3 (pack), 4 (segment write), 5 (byte split), 6 (orphan END recovery), or
-/// 7 (second segment sync), 8 (O1 open barrier), 9 (second segment short write),
-/// 10 (append issue), 11 (append completion), or 12 (the 64th group, ENOSPC).
+/// 7 (second segment sync), 8 (O1 open barrier), 9 (second segment short write).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn store_crash_sync_failure(p: *mut c_void, kind: u8) {
-    assert!(kind <= POISON_GROUP);
+    assert!(kind <= SECOND_SEGMENT_SHORT_WRITE);
     // SAFETY: the C wrapper configures the bridge before starting a run.
     unsafe { (*p.cast::<Bridge>()).sync_failure = kind };
 }

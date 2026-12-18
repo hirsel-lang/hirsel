@@ -71,7 +71,6 @@ impl StagedCut {
 pub(super) struct ForkObservation {
     pub(super) image: u8,
     pub(super) synced: bool,
-    pub(super) child_returned: bool,
 }
 
 pub(super) fn fork_frame_start(frames: &[u8]) -> Option<usize> {
