@@ -355,7 +355,7 @@ impl Launcher<DevImages> {
         &mut self,
         compiler: hirsel_core_ids::CompilerIdentity,
         state: &Path,
-        program: PathBuf,
+        program: super::embedded_host::PlatformHost,
         policy: crate::launch_settings::HostPolicy,
         timing: DevTiming,
         (members, headroom): (u64, super::approval::Headroom),

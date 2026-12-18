@@ -1,26 +1,39 @@
-use object::{Object as _, ObjectSection as _, read::ReadCache};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-pub(super) fn stage() -> io::Result<Option<(tempfile::TempDir, PathBuf)>> {
-    let image = ReadCache::new(hirsel_core_ids::launch::running_image()?);
-    let image = object::File::parse(&image).map_err(io::Error::other)?;
-    let section = match image.format() {
-        object::BinaryFormat::Elf => ".hirsel_host",
-        object::BinaryFormat::MachO => "__hirsel_host",
-        _ => return Ok(None),
-    };
-    let Some(section) = image.section_by_name(section) else {
-        return Ok(None);
-    };
-    let directory = tempfile::Builder::new()
-        .prefix("hirsel-platform-")
-        .tempdir()?;
-    let program = directory.path().join("platform_main");
-    hirsel_core_driver::executable::write(
-        &program,
-        section.data().map_err(io::Error::other)?,
-        0o500,
-    )?;
-    Ok(Some((directory, program)))
+use crate::host::platform_image::{self, PlatformImage};
+
+/// A session's platform host: an explicit program, or the host embedded in this
+/// executable, resolved once per session and shared by every supervisor that starts it,
+/// restarts included. The last holder's drop releases the embedded image.
+#[derive(Clone)]
+pub(crate) enum PlatformHost {
+    Program(PathBuf),
+    Embedded(Arc<PlatformImage>),
+}
+
+impl From<PathBuf> for PlatformHost {
+    fn from(program: PathBuf) -> Self {
+        Self::Program(program)
+    }
+}
+
+impl PlatformHost {
+    /// The explicit `program`, or else the embedded host, which is `None` when this
+    /// executable has no host section.
+    pub(crate) fn resolve(program: Option<&Path>) -> io::Result<Option<Self>> {
+        Ok(match program {
+            Some(program) => Some(Self::Program(std::path::absolute(program)?)),
+            None => platform_image::stage()?.map(|image| Self::Embedded(Arc::new(image))),
+        })
+    }
+
+    /// The program a child command names.
+    pub(crate) fn program(&self) -> &Path {
+        match self {
+            Self::Program(program) => program,
+            Self::Embedded(image) => image.program(),
+        }
+    }
 }

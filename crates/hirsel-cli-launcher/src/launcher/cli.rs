@@ -345,30 +345,22 @@ pub fn run(
             &state,
         )?);
     }
-    let mut embedded = None;
     if let Some((operator, program, max_places, idle_ms)) = bootstrap_spec {
         let bounds = bounds.expect("platform host has operator bounds");
         let name = control
             .file_name()
             .filter(|_| control.parent().and_then(|p| p.canonicalize().ok()) == Some(state.clone()))
             .ok_or("--control must name a socket directly in --state")?;
-        let program = match program {
-            Some(program) => std::path::absolute(program)?,
-            None => match super::embedded_host::stage()? {
-                Some((directory, program)) => {
-                    embedded = Some(directory);
-                    program
-                }
-                None => {
-                    eprintln!("hirsel launcher: the executable has no embedded platform host");
-                    std::process::exit(hirsel_cli_args::Exit::NoPlatformHost.code());
-                }
-            },
+        let Some(program) = super::embedded_host::PlatformHost::resolve(program.as_deref())? else {
+            eprintln!("hirsel launcher: the executable has no embedded platform host");
+            std::process::exit(hirsel_cli_args::Exit::NoPlatformHost.code());
         };
-        if !program.is_file() {
+        if let super::embedded_host::PlatformHost::Program(path) = &program
+            && !path.is_file()
+        {
             eprintln!(
                 "hirsel launcher: the installation has no platform host at {}",
-                program.display()
+                path.display()
             );
             std::process::exit(hirsel_cli_args::Exit::NoPlatformHost.code());
         }
@@ -470,7 +462,6 @@ pub fn run(
         if let Some(code) = launcher.bootstrap.as_ref().and_then(|b| b.stopped()) {
             eprintln!("hirsel launcher: the platform host ended with status {code}");
             drop(launcher);
-            drop(embedded);
             std::process::exit(code);
         }
     }

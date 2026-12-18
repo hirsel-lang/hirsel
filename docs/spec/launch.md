@@ -2439,7 +2439,14 @@ The service uses `/var/lib/hirsel` as its state directory `S`. The launcher bind
 `platform_main` image in an ELF section on Linux and a signed Mach-O section on macOS.
 Each attached Front debits its quoted grant from the ingress root for the lifetime of the
 attachment. The stock platform image's root allowance is set in the [toolchain product](../../tools/toolchain-dist/product.hcfg).
-The launcher stages that image in a private temporary directory for its lifetime and
+On Linux the launcher copies the section once per session into a close-on-exec memfd named
+`platform_main` (mode 0500), seals it against writes, size changes and further seals, and
+compares every byte with the running section before any child can use it. It starts each
+ingress and Catalog child, including restarts, from that sealed object with
+`execveat(AT_EMPTY_PATH)`; the object ends with the last launcher reference and child. A
+failed copy, seal, comparison or kernel exec policy refuses the start; there is no path
+fallback. On macOS the launcher stages the image in a private temporary directory for its
+lifetime. Either way it
 starts it with working directory S and the program-visible argv
 `platform_main ctl launcher.sock N M operator.sock` followed by the resolved operator, restart and collection bounds. Direct launcher invocations can
 select an external host with `--platform-host FILE`. The host's grants are compiled into the image.

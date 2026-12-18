@@ -866,7 +866,7 @@ impl<I: Images> Launcher<I> {
 
     pub(crate) fn supervise_ingress(
         &mut self,
-        program: PathBuf,
+        program: impl Into<embedded_host::PlatformHost>,
         cwd: PathBuf,
         edge: Option<ingress::Edge>,
         keks: Vec<u32>,

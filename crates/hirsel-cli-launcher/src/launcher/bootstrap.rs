@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use super::embedded_host::PlatformHost;
 use super::ready::{Readiness, WRITE, Watch};
 use super::session::Wire;
 use super::telemetry::{self, Kind, Lease, Sinks};
@@ -110,7 +111,7 @@ pub(super) struct CatalogSettings<'a> {
 impl<I: super::Images> super::Launcher<I> {
     pub(super) fn supervise_catalog(
         &mut self,
-        program: PathBuf,
+        program: PlatformHost,
         state: PathBuf,
         control_name: OsString,
         (operator_name, operator): (OsString, Option<Operator>),
@@ -228,7 +229,7 @@ struct Running {
 }
 
 pub(super) struct Bootstrap {
-    program: PathBuf,
+    program: PlatformHost,
     args: Vec<OsString>,
     cwd: PathBuf,
     operator: Option<Operator>,
@@ -261,7 +262,7 @@ pub(super) fn command(
 
 impl Bootstrap {
     pub(super) fn new(
-        program: PathBuf,
+        program: impl Into<PlatformHost>,
         args: Vec<OsString>,
         cwd: PathBuf,
         operator: Option<Operator>,
@@ -272,7 +273,7 @@ impl Bootstrap {
         // SAFETY: geteuid has no failure.
         let uid = unsafe { libc::geteuid() };
         Self {
-            program,
+            program: program.into(),
             args,
             cwd,
             operator,
@@ -319,7 +320,7 @@ impl Bootstrap {
             }
         }
         let mut command = command(
-            &self.program,
+            self.program.program(),
             self.operator.as_ref().map(|o| (self.uid, o.bound)),
             self.mode,
         );
@@ -344,7 +345,7 @@ impl Bootstrap {
             &mut command,
             &mut slots,
         )?;
-        let process = spawn::start(&command, &self.cwd, slots, None, false)?;
+        let process = spawn::start_platform(&command, &self.program, &self.cwd, slots)?;
         let watch = match poll.watch_exit(&process) {
             Ok(watch) => watch,
             Err(error) => {

@@ -130,6 +130,21 @@ pub(crate) fn start<D: Destination>(
     )
 }
 
+/// Starts the platform host `command` names: an embedded image as that image starts, or
+/// an explicit program by path, as [`start`] does.
+pub(crate) fn start_platform<D: Destination>(
+    command: &Command,
+    host: &super::embedded_host::PlatformHost,
+    workdir: &Path,
+    slots: Vec<(OwnedFd, D)>,
+) -> io::Result<Spawned> {
+    let super::embedded_host::PlatformHost::Embedded(image) = host else {
+        return start(command, workdir, slots, None, false);
+    };
+    let prepared = prepare(command, FdTable::program(slots)?)?;
+    image.start(prepared, platform::open_cwd(workdir)?.as_fd())
+}
+
 pub fn pointers(words: &[CString]) -> Vec<*const libc::c_char> {
     words
         .iter()

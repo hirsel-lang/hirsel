@@ -62,7 +62,6 @@ enum Role<'a> {
 pub struct DevIngress {
     poll: Readiness,
     ingress: Ingress,
-    _staged: Option<tempfile::TempDir>,
     held: Option<u64>,
     key: Option<String>,
     history: Option<history::History>,
@@ -70,24 +69,17 @@ pub struct DevIngress {
 
 impl DevIngress {
     pub fn start(program: Option<&Path>, cwd: &Path, key: Option<&str>) -> io::Result<Self> {
-        let (staged, program) = match program {
-            Some(program) => (None, std::path::absolute(program)?),
-            None => match embedded_host::stage()? {
-                Some((directory, program)) => (Some(directory), program),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the executable has no embedded platform host",
-                    ));
-                }
-            },
-        };
+        let program = embedded_host::PlatformHost::resolve(program)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "the executable has no embedded platform host",
+            )
+        })?;
         let cwd = cwd.join("ingress");
         std::fs::create_dir_all(cwd.join("catalog"))?;
         Ok(Self {
             poll: Readiness::new()?,
             ingress: Ingress::new(program, cwd, None, Vec::new(), None, WAKE_WAITERS, true),
-            _staged: staged,
             held: None,
             key: key.map(str::to_owned),
             history: None,

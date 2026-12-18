@@ -178,7 +178,6 @@ fn packed_replacement_routes_only_the_accepted_open_and_published_activation() {
         state: dir.path().to_owned(),
         started: (1, approval.headroom(1).unwrap()),
         approval,
-        _staged: None,
     };
     let send = |packed: &mut Packed, reply| {
         packed

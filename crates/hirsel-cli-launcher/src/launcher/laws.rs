@@ -971,5 +971,6 @@ fn host_restart_wired() {
     assert_eq!(starts, 1, "a host that ended 74 was started again");
     assert_eq!(rig.launcher.bootstrap.as_ref().unwrap().stopped(), Some(74));
 }
+include!("../host/linux/platform_image_laws.rs");
 include!("group_dir_law.rs");
 include!("pack_host_law.rs");

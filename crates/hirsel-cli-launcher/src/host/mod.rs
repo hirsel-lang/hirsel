@@ -1,4 +1,10 @@
 #[cfg(target_os = "linux")]
+#[path = "linux/platform_image.rs"]
+pub(crate) mod platform_image;
+#[cfg(target_os = "macos")]
+#[path = "darwin/platform_image.rs"]
+pub(crate) mod platform_image;
+#[cfg(target_os = "linux")]
 #[path = "linux/spawn.rs"]
 pub mod spawn;
 #[cfg(target_os = "macos")]

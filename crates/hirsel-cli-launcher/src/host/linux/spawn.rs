@@ -236,6 +236,44 @@ pub fn begin(
     cgroup: Option<&File>,
     serving: bool,
 ) -> io::Result<StartOutcome> {
+    launch(prepared, cwd, cgroup, serving, None)
+}
+
+/// Starts `prepared` from the sealed `image`, executed by descriptor from a transient
+/// close-on-exec slot above every destination and the error pipe, so the running child
+/// holds no descriptor for it.
+pub(crate) fn start_sealed(
+    prepared: &Prepared,
+    cwd: BorrowedFd<'_>,
+    image: &File,
+) -> io::Result<Spawned> {
+    let top = report_slot(prepared) - 1;
+    let host = duplicate_from(image.as_raw_fd(), top + 3)?;
+    match launch(prepared, cwd, None, false, Some(host.as_raw_fd()))? {
+        StartOutcome::Started(spawned) => Ok(spawned),
+        StartOutcome::Pending(pending) => pending.wait(),
+    }
+}
+
+/// The slot above every destination that carries the child's exec error report.
+fn report_slot(prepared: &Prepared) -> RawFd {
+    prepared
+        .layout
+        .mappings()
+        .map(|(_, target)| target)
+        .max()
+        .unwrap_or(2)
+        .max(2)
+        + 1
+}
+
+fn launch(
+    prepared: &Prepared,
+    cwd: BorrowedFd<'_>,
+    cgroup: Option<&File>,
+    serving: bool,
+    host: Option<RawFd>,
+) -> io::Result<StartOutcome> {
     let program = &prepared.program;
     #[cfg(test)]
     let delay_ms = test_exec_delay_ms(program);
@@ -248,13 +286,7 @@ pub fn begin(
     }
     let fds: Vec<_> = prepared.layout.mappings().collect();
     let parent = std::process::id() as libc::pid_t;
-    let report_slot = fds
-        .iter()
-        .map(|&(_, target)| target)
-        .max()
-        .unwrap_or(2)
-        .max(2)
-        + 1;
+    let report_slot = report_slot(prepared);
     let (errors, report) = error_pipe(report_slot)?;
     let mut child_fd = -1;
     const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
@@ -301,6 +333,7 @@ pub fn begin(
                 parent,
                 serving,
                 prepared.layout.image().is_some(),
+                host,
                 data_limit,
                 #[cfg(test)]
                 delay_ms,
@@ -367,6 +400,7 @@ unsafe fn exec(
     parent: libc::pid_t,
     serving: bool,
     image: bool,
+    host: Option<RawFd>,
     data_limit: Option<u64>,
     #[cfg(test)] delay_ms: u64,
 ) -> ! {
@@ -392,6 +426,13 @@ unsafe fn exec(
         if report != report_slot && libc::dup3(report, report_slot, libc::O_CLOEXEC) < 0 {
             failed(report, *libc::__errno_location());
         }
+        // The sealed host's transient slot sits above the report slot, close-on-exec.
+        let host_slot = report_slot + 1;
+        if let Some(source) = host
+            && libc::dup3(source, host_slot, libc::O_CLOEXEC) < 0
+        {
+            failed(report_slot, *libc::__errno_location());
+        }
         for fd in 3..report_slot {
             if !fds.iter().any(|&(_, target)| target == fd) {
                 libc::close(fd);
@@ -399,7 +440,7 @@ unsafe fn exec(
         }
         if libc::syscall(
             libc::SYS_close_range,
-            report_slot as u32 + 1,
+            (host_slot + i32::from(host.is_some())) as u32,
             u32::MAX,
             0u32,
         ) < 0
@@ -435,7 +476,16 @@ unsafe fn exec(
             };
             libc::nanosleep(&ts, std::ptr::null_mut());
         }
-        if image {
+        if host.is_some() {
+            libc::syscall(
+                libc::SYS_execveat,
+                host_slot,
+                c"".as_ptr(),
+                argv.as_ptr(),
+                env.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+        } else if image {
             libc::syscall(
                 libc::SYS_execveat,
                 IMAGE_FD,

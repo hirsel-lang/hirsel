@@ -9,6 +9,7 @@ use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use super::control_session::Conn;
+use super::embedded_host::PlatformHost;
 use super::ready::{NONE, READ, Readiness, ReadyEvent, WRITE, Watch};
 use super::reaping::try_wait_pid;
 use super::secret_rights::SecretDelivery;
@@ -98,7 +99,7 @@ pub struct Edge {
 }
 
 pub(crate) struct Ingress {
-    program: PathBuf,
+    program: PlatformHost,
     cwd: PathBuf,
     edge: Option<Edge>,
     keks: Vec<u32>,
@@ -254,7 +255,7 @@ pub(super) fn command(program: &Path, https: Option<bool>, waiters: u64, dev: bo
 
 impl Ingress {
     pub fn new(
-        program: PathBuf,
+        program: impl Into<PlatformHost>,
         cwd: PathBuf,
         edge: Option<Edge>,
         keks: Vec<u32>,
@@ -263,7 +264,7 @@ impl Ingress {
         development: bool,
     ) -> Self {
         Self {
-            program,
+            program: program.into(),
             cwd,
             edge,
             keks,
@@ -295,7 +296,7 @@ impl Ingress {
         let (ours, theirs) = UnixStream::pair()
             .map_err(|error| wrap_error("create ingress control socketpair", error))?;
         let mut command = command(
-            &self.program,
+            self.program.program(),
             self.edge.as_ref().map(|edge| edge.https.is_some()),
             self.waiters,
             self.development,
@@ -406,16 +407,17 @@ impl Ingress {
             &mut slots,
         )
         .map_err(|error| wrap_error("attach ingress telemetry sink", error))?;
-        let process = spawn::start(&command, &self.cwd, slots, None, false).map_err(|error| {
-            wrap_error(
-                format!(
-                    "spawn ingress binary {} in {}",
-                    self.program.display(),
-                    self.cwd.display()
-                ),
-                error,
-            )
-        })?;
+        let process =
+            spawn::start_platform(&command, &self.program, &self.cwd, slots).map_err(|error| {
+                wrap_error(
+                    format!(
+                        "spawn ingress binary {} in {}",
+                        self.program.program().display(),
+                        self.cwd.display()
+                    ),
+                    error,
+                )
+            })?;
         drop((rights, theirs));
         let kill = |process: &spawn::Spawned| {
             let _ = process.signal(libc::SIGKILL);

@@ -71,7 +71,6 @@ pub struct Packed {
     approval: approval::ClassApproval,
     /// The session's member count and the headroom its Catalog started with.
     started: (u64, approval::Headroom),
-    _staged: Option<tempfile::TempDir>,
 }
 
 /// One member's serving state.
@@ -97,19 +96,12 @@ impl Packed {
         telemetry: dev_telemetry::Session,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         history::allowed(timing, false)?;
-        let (staged, program) = match program {
-            Some(program) => (None, std::path::absolute(program)?),
-            None => match embedded_host::stage()? {
-                Some((directory, program)) => (Some(directory), program),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the executable has no embedded platform host",
-                    )
-                    .into());
-                }
-            },
-        };
+        let program = embedded_host::PlatformHost::resolve(program)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "the executable has no embedded platform host",
+            )
+        })?;
         let state = private_dir(state.to_path_buf())?;
         let ingress = state.join("ingress");
         std::fs::create_dir_all(ingress.join("catalog"))?;
@@ -151,7 +143,6 @@ impl Packed {
             state,
             approval,
             started: (members, headroom),
-            _staged: staged,
         })
     }
 
