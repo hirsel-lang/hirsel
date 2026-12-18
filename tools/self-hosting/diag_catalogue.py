@@ -185,46 +185,7 @@ def build_cli_with_explain(
     import cli_args_differential
     from registered_shell import standalone
 
-    base = cli_args_differential.units()
-    main_mod, main_src = base[-1]
-    assert main_mod == "main"
-    if b"Explain() =>" in main_src:
-        units = base[:-1] + diag_units() + [("diag_data", data_unit), (main_mod, main_src)]
-    else:
-        adapter = (
-            b"\nfn explain_shape(commands: List[table.Command], request: parse.Request) -> Option[String] {\n"
-            b"    for option in request.options {\n"
-            b"        if commands[request.command].options[option.option].names[0] == \"--shape\" {\n"
-            b"            return clone(option.value)\n"
-            b"        }\n"
-            b"    }\n"
-            b"    None\n"
-            b"}\n\n"
-            b"fn explain_request(commands: List[table.Command], request: parse.Request, json: bool) -> render.Output {\n"
-            b"    let shape = explain_shape(commands, request)\n"
-            b"    let list_flag = parse.has_option(commands, request, \"--list\")\n"
-            b"    let res = diag.explain_run(\n"
-            b"        diag_data.rules_text(),\n"
-            b"        diag_data.examples_text(),\n"
-            b"        diag_data.guides_text(),\n"
-            b"        diag_data.modules_text(),\n"
-            b"        request.positional,\n"
-            b"        shape,\n"
-            b"        list_flag,\n"
-            b"        json,\n"
-            b"        \"main\",\n"
-            b"    )\n"
-            b"    render.Output(status: res.status, out: clone(res.out), err: clone(res.err))\n"
-            b"}\n"
-        )
-        patched = main_src.replace(
-            b"                Fmt() => supplied.fmt_request(commands, request),\n",
-            b"                Fmt() => supplied.fmt_request(commands, request),\n"
-            b"                Explain() => Done(explain_request(commands, request, json)),\n",
-        ) + adapter
-        assert patched != main_src, "could not locate Fmt() arm in compiler/hirsel-cli-args/main.hirsel"
-        units = base[:-1] + diag_units() + [("diag_data", data_unit), (main_mod, patched)]
-    return standalone(compiler, kit, units, ["--dir", "."], out, CLI_LIMIT)
+    return standalone(compiler, kit, cli_args_differential.units(data_unit), ["--dir", "."], out, CLI_LIMIT)
 
 
 def main() -> None:

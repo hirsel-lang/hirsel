@@ -90,7 +90,7 @@ def toolchain(work, kit):
 
 
 def command_line(seed, kit, pin, dest):
-    units = cli_args_differential.units()
+    units = cli_args_differential.units(cli_args_differential.explain_data(seed, kit, dest.parent))
     units = [u for u in units if u[0] != "pinned"] + [u for u in units if u[0] == "pinned"]
     grants = ["--dir", ".", "--grant", "ReadOnlyDir=/kit", "--grant", f"Exec=driver:{pin.upper()}"]
     return standalone(seed, kit, units, grants, dest, 8 << 20)

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from bootstrap import package_units
+from diag_catalogue import build_generator, diag_units, run_generator
 from registered_shell import standalone
 
 UNSERVED = 70
@@ -15,7 +16,7 @@ HEX = "0123456789abcdef" * 2
 WELL_FORMED = ("store/" + HEX, "@r", f"host/{HEX}/{HEX.upper()}")
 MALFORMED = ("store/" + HEX.upper(), "store/1", "@", f"host/{HEX}/{HEX[:-1]}", f"x/{HEX}/{HEX}")
 BARE = ("one", "one_or_pair", "many", "guest_tail")
-SERVED = ("help", "toolchain", "lock inspect")
+SERVED = ("help", "toolchain", "lock inspect", "explain")
 SUPPLIED = "--stdin"
 CONFIG_BYTES = 1 << 20
 MODES = {"source": (), "signatures": ("--signatures",), "data": ("--data",)}
@@ -54,12 +55,19 @@ STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "sha256")
 
 
-def units():
-    """The (module, source) units of the command line package and everything it uses, entry module last."""
+def explain_data(compiler, kit, work):
+    """The diag_data unit the checked catalogue generator emits from this checkout."""
+    return run_generator(build_generator(compiler, kit, work / "diag-generator"))
+
+
+def units(data):
+    """The (module, source) units of the command line package and everything it uses, with the generated
+    diag_data unit `data`, entry module last."""
     units = [(f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes()) for stem in STD]
     for module in ("docs_library", "environment_plan"):
         units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{module}.hirsel").read_bytes()))
     units.extend((unit, path.read_bytes()) for path, unit in package_units(Path("compiler/hirsel-format")))
+    units.extend([*diag_units(), ("diag_data", data)])
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
                  for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest))
@@ -68,7 +76,7 @@ def units():
 
 def layout(compiler, kit, work):
     """Lay the command line package out as one Direct program."""
-    return standalone(compiler, kit, units(), ["--dir", "."], work / "cli-args", 8 << 20)
+    return standalone(compiler, kit, units(explain_data(compiler, kit, work)), ["--dir", "."], work / "cli-args", 8 << 20)
 
 
 def fixture():

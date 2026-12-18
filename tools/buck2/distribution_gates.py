@@ -308,13 +308,14 @@ def distribution_gates(out, call, Raw, reads, slots):
     out.append("\n" + call("hirsel_script_test", name="direct-source-shell",
                             script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
                             data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
-                                     '"compiler/**/*.hirsel", "core/std/**/*.hirsel", "core/core/*.hirsel"]) + '
+                                     '"compiler/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg", "core/core/**/*.hirsel", '
+                                     '"core/front/cases/**", "docs/*.md", "docs/spec/**"]) + '
                                      '["//tools/target-shell:identifiers.hirsel", '
                                      '"crates/hirsel-rt-kernel/src/size_class/small_classes.bin", '
                                      '"tools/self-hosting/format_laws.hirsel", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
                                      '"tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py", '
-                                     '"tools/self-hosting/discovery_frames.py", "tools/self-hosting/cli_args_differential.py", "tools/self-hosting/codec_derivation.py", "//tools/target-shell:child.hirsel", '
+                                     '"tools/self-hosting/discovery_frames.py", "tools/self-hosting/cli_args_differential.py", "tools/self-hosting/diag_catalogue.py", "tools/self-hosting/codec_derivation.py", "//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
                             owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",

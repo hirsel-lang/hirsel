@@ -4,12 +4,12 @@ import subprocess
 import sys
 import tempfile
 
-from cli_args_differential import units as cli_units
+from cli_args_differential import explain_data, units as cli_units
 from registered_shell import expect, standalone
 
 
 def check(compiler, kit, work):
-    units = [("cli" if module == "main" else module, source) for module, source in cli_units()]
+    units = [("cli" if module == "main" else module, source) for module, source in cli_units(explain_data(compiler, kit, work))]
     root = Path(__file__).parent
     sources = ("cli_version", "cli_version_request", "cli_version_request_laws", "cli_version_laws")
     units.append(("main", b"\n".join((root / f"{name}.hirsel").read_bytes() for name in sources)))
