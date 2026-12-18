@@ -3,85 +3,8 @@ use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::{Driver, Meter, NativeStop, PackageProduct, native::Backend, package};
 use hirsel_core_ids::DefPath;
 use hirsel_core_resolve::CorpusManifest;
-use hirsel_driver_fixtures::{assert_not_started, run_clean};
-use hirsel_pkg::grant::kind as grant_kind;
-use std::process::Command;
+use hirsel_driver_fixtures::run_clean;
 
-fn capability_entry(backend: Backend, kind: &str, expected_kind: u8) {
-    if expected_kind == 0 {
-        hirsel_test_platform::openat2_required::require();
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let mut options = native_options(backend, dir.path());
-    let source = format!("pub fn main(cap: {kind}) -> Result[(), Exit] {{ Ok(()) }}\n");
-    let product = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(source_request(&source, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    assert!(
-        product.accepted(),
-        "{kind}: {}",
-        serde_json::to_string(&(
-            product.machine_diagnostics().unwrap(),
-            product.machine_incomplete().unwrap()
-        ))
-        .unwrap()
-    );
-    let entry = DefPath::from_full("app@1/main/main").unwrap();
-    if expected_kind != 10 {
-        let refused = product.build(&entry, &options).unwrap();
-        let hint = match kind {
-            "Dir" => "pass --dir PATH".to_owned(),
-            "Net" => "for example, pass --grant 'Net=Connect 127.0.0.1/32 8080-8080'".to_owned(),
-            "Env" => "for example, pass --grant 'Env=APP_*'".to_owned(),
-            _ => format!("pass --grant {kind}"),
-        };
-        assert_not_started(
-            &Command::new(refused.executable).output().unwrap(),
-            &format!(
-                "not started: grant `{kind}` for parameter `cap` is not in the run's configuration; {hint}\n"
-            ),
-        );
-    }
-    match expected_kind {
-        10 => {}
-        0 => options.directories.push(dir.path().display().to_string()),
-        _ => {
-            options.grant_mask = 1 << expected_kind;
-            if expected_kind == 7 {
-                options.env_patterns = hirsel_core_net::EnvPatterns::parse("APPENV_FIXTURE_*");
-            }
-            if expected_kind == 1 {
-                options.net_rules =
-                    vec![hirsel_core_net::GrantRule::parse("Connect 0.0.0.0/0 0-65535").unwrap()];
-            }
-        }
-    }
-    let built = product.build(&entry, &options).unwrap();
-    run_clean(&built.executable, 0);
-}
-macro_rules! capability_entries {
-    ($(($kind:ident, $expected_kind:literal, $cranelift:ident, $llvm:ident)),+ $(,)?) => {$(
-        #[test]
-        #[ignore = "explicit native integration target"]
-        fn $cranelift() { capability_entry(Backend::Cranelift, stringify!($kind), $expected_kind); }
-        #[test]
-        #[ignore = "explicit native integration target"]
-        fn $llvm() { capability_entry(Backend::Llvm, stringify!($kind), $expected_kind); }
-    )+};
-}
-capability_entries!(
-    (Args, 10, args_cranelift_entry, args_llvm_entry),
-    (Dir, 0, dir_cranelift_entry, dir_llvm_entry),
-    (Net, 1, net_cranelift_entry, net_llvm_entry),
-    (Clock, 2, clock_cranelift_entry, clock_llvm_entry),
-    (Random, 3, random_cranelift_entry, random_llvm_entry),
-    (Stdout, 4, stdout_cranelift_entry, stdout_llvm_entry),
-    (Stderr, 5, stderr_cranelift_entry, stderr_llvm_entry),
-    (Stdin, 6, stdin_cranelift_entry, stdin_llvm_entry),
-    (Env, 7, env_cranelift_entry, env_llvm_entry),
-    (Process, 8, process_cranelift_entry, process_llvm_entry),
-    (Tasks, 9, tasks_cranelift_entry, tasks_llvm_entry),
-);
 fn product_entry(backend: Backend, optimize: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut options = native_options(backend, dir.path());
@@ -179,61 +102,14 @@ fn release_builds_published_core_whole_program() {
 
 fn exercise(backend: Backend) {
     let dir = tempfile::tempdir().unwrap();
-    let mut options = native_options(backend, dir.path());
+    let options = native_options(backend, dir.path());
     let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let literal = "pub fn main() -> Result[(), Exit] { Error(Exit(status: 7u8)) }\n";
     let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
+    let edited = "pub fn main() -> Result[(), Exit] { Error(Exit(status: answer())) }\nfn answer() -> u8 { add(3u8, 4u8) }\nfn add(a: u8, b: u8) -> u8 { a + b + 1u8 }\nfn unused[T](take x: T) -> T { x }\n";
     let product = driver
-        .check(source_request(literal, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    assert!(
-        product.accepted(),
-        "{}",
-        serde_json::to_string(&(
-            product.machine_diagnostics().unwrap(),
-            product.machine_incomplete().unwrap()
-        ))
-        .unwrap()
-    );
-    let built = product.build(&entry, &options).unwrap();
-    assert_eq!(built.compiled, 1);
-    assert!(built.linked);
-    run_clean(&built.executable, 7);
-    let cached = Driver::new(hirsel_compiler_id::IDENTITY)
-        .check(source_request(literal, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    assert!(cached.rechecked.is_empty());
-    let warm = cached.build(&entry, &options).unwrap();
-    assert_eq!(warm.compiled, 0);
-    assert!(!warm.linked);
-    std::fs::write(&warm.executable, b"damaged executable").unwrap();
-    let restored = cached.build(&entry, &options).unwrap();
-    assert_eq!(restored.compiled, 0);
-    assert!(!restored.linked);
-    run_clean(&restored.executable, 7);
-    std::fs::remove_file(&restored.executable).unwrap();
-    let missing = cached.build(&entry, &options).unwrap();
-    assert_eq!(missing.compiled, 0);
-    assert!(!missing.linked);
-    run_clean(&missing.executable, 7);
-
-    let source = "pub fn main() -> Result[(), Exit] { Error(Exit(status: answer())) }\nfn answer() -> u8 { add(3u8, 4u8) }\nfn add(a: u8, b: u8) -> u8 { a + b }\nfn unused[T](take x: T) -> T { x }\n";
-    let product = driver
-        .check(source_request(source, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    let built = product.build(&entry, &options).unwrap();
-    assert_eq!(built.compiled, 3);
-    run_clean(&built.executable, 7);
-    let warm = product.build(&entry, &options).unwrap();
-    assert_eq!(warm.compiled, 0);
-    assert!(!warm.linked);
-    let edited = source.replace("a + b", "a + b + 1u8");
-    let product = driver
-        .check(source_request(&edited, dir.path()), &mut Meter::new(false))
+        .check(source_request(edited, dir.path()), &mut Meter::new(false))
         .unwrap();
     let changed = product.build(&entry, &options).unwrap();
-    assert_eq!(changed.compiled, 1);
-    assert!(changed.linked);
     run_clean(&changed.executable, 8);
     let objects = product.emit_reachable(&entry, &options).unwrap();
     let callee = objects
@@ -258,121 +134,6 @@ fn exercise(backend: Backend) {
         repaired_work
     );
     run_clean(&repaired.executable, 9);
-
-    let overflowing = source.replace("add(3u8, 4u8)", "add(255u8, 1u8)");
-    let product = driver
-        .check(
-            source_request(&overflowing, dir.path()),
-            &mut Meter::new(false),
-        )
-        .unwrap();
-    let built = product.build(&entry, &options).unwrap();
-    let result = Command::new(built.executable).output().unwrap();
-    assert_eq!(result.status.code(), Some(101));
-    assert!(result.stdout.is_empty());
-    assert!(
-        String::from_utf8(result.stderr)
-            .unwrap()
-            .starts_with("Overflow at ")
-    );
-
-    let source =
-        "pub fn main(a: Args, out: Stdout) -> Result[(), Exit] { Error(Exit(status: 7u8)) }\n";
-    let product = driver
-        .check(source_request(source, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    let refused = product.build(&entry, &options).unwrap();
-    assert_not_started(
-        &Command::new(refused.executable).output().unwrap(),
-        "not started: grant `Stdout` for parameter `out` is not in the run's configuration; pass --grant Stdout\n",
-    );
-    options.grant_mask = 1 << grant_kind("Stdout").unwrap();
-    let granted = product.build(&entry, &options).unwrap();
-    run_clean(&granted.executable, 7);
-    let source = "pub fn main(out: Stdout, d: Dir, a: Args, other: Dir, net: Net, clock: Clock, random: Random, err: Stderr, input: Stdin, env: Env, process: Process, tasks: Tasks) -> Result[(), Exit] { Error(Exit(status: 7u8)) }\n";
-    let product = driver
-        .check(source_request(source, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    options.grant_mask = (1 << 10) - 2;
-    options.env_patterns = hirsel_core_net::EnvPatterns::parse("APPENV_FIXTURE_*");
-    options.net_rules =
-        vec![hirsel_core_net::GrantRule::parse("Connect 0.0.0.0/0 0-65535").unwrap()];
-    let escaped = dir.path().join("directory \"é");
-    std::fs::create_dir(&escaped).unwrap();
-    options.directories = vec![
-        dir.path().display().to_string(),
-        escaped.display().to_string(),
-    ];
-    let built = product.build(&entry, &options).unwrap();
-    run_clean(&built.executable, 7);
-    options.directories.swap(0, 1);
-    let changed_grants = product.build(&entry, &options).unwrap();
-    assert_eq!(changed_grants.compiled, 0);
-    assert!(
-        changed_grants.linked,
-        "grant configuration is part of the executable key"
-    );
-    run_clean(&changed_grants.executable, 7);
-    options.directories.swap(0, 1);
-    options.directories.pop();
-    let refused = product.build(&entry, &options).unwrap();
-    assert_not_started(
-        &Command::new(refused.executable).output().unwrap(),
-        "not started: grant `Dir` for parameter `other` is not in the run's configuration; pass --dir PATH\n",
-    );
-    options.grant_mask = 0;
-    options.env_patterns = None;
-    options.net_rules.clear();
-    options.directories.clear();
-    options.codegen =
-        hirsel_core_ids::CodegenProfile::native_default(matches!(backend, Backend::Llvm));
-    let record = "type Pair { a: u8, b: u64 }\nfn make() -> Pair { Pair(a: 7u8, b: 300u64) }\nfn read(p: Pair) -> u8 { if p.b == 300u64 { p.a } else { 1u8 } }\npub fn main() -> Result[(), Exit] { let p = make(); Error(Exit(status: read(p))) }\n";
-    let product = driver
-        .check(source_request(record, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    assert!(
-        product.accepted(),
-        "{}",
-        serde_json::to_string(&(
-            product.machine_diagnostics().unwrap(),
-            product.machine_incomplete().unwrap()
-        ))
-        .unwrap()
-    );
-    let built = product.build(&entry, &options).unwrap();
-    if !options.codegen.optimized() {
-        assert_eq!(built.compiled, 3);
-    }
-    run_clean(&built.executable, 7);
-    let edited = record.replace("b: 300u64", "b: 301u64");
-    let product = driver
-        .check(source_request(&edited, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    let built = product.build(&entry, &options).unwrap();
-    run_clean(&built.executable, 1);
-    if options.codegen.optimized() {
-        assert!(
-            built.compiled > 0,
-            "the edited record needs new release code"
-        );
-
-        let output = std::mem::replace(
-            &mut options.output,
-            dir.path().join("another-record-program"),
-        );
-        let reused = product.build(&entry, &options).unwrap();
-        options.output = output;
-        assert_eq!((reused.compiled, reused.linked), (0, false));
-        run_clean(&reused.executable, 1);
-    } else {
-        assert_eq!(built.compiled, 1);
-    }
-    let source = "pub fn main() -> Result[(), Exit] { Ok(()) }\n";
-    let product = driver
-        .check(source_request(source, dir.path()), &mut Meter::new(false))
-        .unwrap();
-    let built = product.build(&entry, &options).unwrap();
-    run_clean(&built.executable, 0);
 }
 #[test]
 #[ignore = "explicit native integration target"]

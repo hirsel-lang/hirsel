@@ -28,7 +28,11 @@ build and its observable result in `// program:` lines:
     // program: no-grant-refuse "msg"    assert building without grants is refused with msg
     // program: relink-net 3 <rules>     rebuild into the same store with new Net rules, assert relink & exit
     // program: core add                 core/front/runtime/core/<name>/<module>.hirsel are new core modules
-    // program: core replace             ... or is the whole core package
+    // program: core replace [dir]       ... or is the whole core package (optional shared dir name)
+    // program: private-store            use a per-case --store instead of sharing work/store
+    // program: run-no-grant 103 "err"   on host, hirsel run without grants must exit N with err prefix
+    // program: step <json>              run an ordered build/check/fs/run step in the case scratch dir
+    // program: steps-only               skip the default build/run; drive the case purely via steps
     // program: core-append map path     append a repo-relative file to a copy of core.<module>
     // program: run-lines                synthesize main from // expect: run and // native: run lines
     // program: refuse                   expect build refusal matching the file's // expect: refuse rules
@@ -55,7 +59,9 @@ def spec(path):
                  stdout=b'', stderr=b'', stderr_prefix=None, stdout_lines=None, close=None,
                  stdout_read=None, repeat=[], prepend=[], std=False, std_test=[], entry='app@1/main/main',
                  net_rules=[], grant_refuse=[], no_grant_refuse=None, relink_net=[],
-                 core=None, core_append=[], run_lines=False, refuse=False, also_release=None)
+                 core=None, core_dir=None, core_append=[], private_store=False,
+                 run_no_grant=None, steps=[], steps_only=False,
+                 run_lines=False, refuse=False, also_release=None)
     declared = False
     for line, text in enumerate(path.read_text().splitlines(), 1):
         match = re.fullmatch(r'// program: ([a-z-]+)(?: (.*))?', text)
@@ -71,8 +77,8 @@ def spec(path):
                 found['refuse'] = True
             continue
         if value is None:
-            if key in ('dir', 'std'):
-                found[key] = True
+            if key in ('dir', 'std', 'private-store', 'steps-only'):
+                found[key.replace('-', '_')] = True
                 continue
             raise ValueError(f'{where}: {key} needs a value')
         if key in ('limit', 'instances', 'exit'):
@@ -112,8 +118,16 @@ def spec(path):
         elif key == 'relink-net':
             code, rules = value.split(' ', 1)
             found['relink_net'].append((int(code), rules))
-        elif key == 'core' and value in ('add', 'replace'):
-            found['core'] = value
+        elif key == 'run-no-grant':
+            code, expected = re.fullmatch(r'(\d+) ("[^"]*")', value).groups()
+            found['run_no_grant'] = (int(code), json.loads(expected).encode())
+        elif key == 'step':
+            found['steps'].append(json.loads(value))
+        elif key == 'core' and value.split(' ', 1)[0] in ('add', 'replace'):
+            parts = value.split(' ', 1)
+            found['core'] = parts[0]
+            if len(parts) == 2:
+                found['core_dir'] = parts[1]
         elif key == 'core-append':
             module, rel = value.split(' ', 1)
             found['core_append'].append((module, rel))
@@ -187,9 +201,10 @@ def core_sources(root, name, declared, scratch):
             raise ValueError(f'{name}: core has no module {module} to append')
     if declared['core'] is None:
         return sources
-    extra = sorted((root / 'core/front/runtime/core' / name).glob('*.hirsel'))
+    core_name = declared['core_dir'] or name
+    extra = sorted((root / 'core/front/runtime/core' / core_name).glob('*.hirsel'))
     if not extra:
-        raise ValueError(f'{name}: core {declared["core"]} needs core/front/runtime/core/{name}/*.hirsel')
+        raise ValueError(f'{name}: core {declared["core"]} needs core/front/runtime/core/{core_name}/*.hirsel')
     if declared['core'] == 'replace':
         return [{'file': str(p.resolve()), 'modules': [p.stem], 'signatures': True} for p in extra]
     for part in extra:
@@ -323,16 +338,15 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         all_packages = packages
                     inputs.write_text(json.dumps({'core': core, 'packages': all_packages}))
                     binary = scratch / 'program'
+                    store_dir = scratch / 'store' if declared['private_store'] else work / 'store'
                     base_command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs),
                                     '--entry', declared['entry'], '--backend', backend,
-                                    '--runtime', str(runtime), '--store', str(work / 'store'),
+                                    '--runtime', str(runtime), '--store', str(store_dir),
                                     '--set', f'build.root_limit={declared["limit"]}', '--json']
                     if declared['instances'] is not None:
                         base_command += ['--set', f'build.native.instance_limit={declared["instances"]}']
                     if release:
                         base_command.append('--release')
-                    if declared['dir'] or declared['dir_input'] is not None:
-                        base_command += ['--dir', str(grant)]
                     if target:
                         base_command += ['--target', target]
                     if cc:
@@ -340,9 +354,14 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                     grants = list(declared['grants'])
                     if run_tasks and 'Tasks' not in grants:
                         grants.append('Tasks')
+                    default_dirs = [str(grant)] if (declared['dir'] or declared['dir_input'] is not None) else []
 
-                    def build_cmd(cmd_grants, cmd_net_rules, out_path):
+                    def build_cmd(cmd_grants, cmd_net_rules, out_path, cmd_dirs=None, force_release=False):
                         cmd = list(base_command)
+                        if force_release and '--release' not in cmd:
+                            cmd.append('--release')
+                        for d in (default_dirs if cmd_dirs is None else cmd_dirs):
+                            cmd += ['--dir', str(d)]
                         for capability in cmd_grants:
                             cmd += ['--grant', capability]
                         if cmd_net_rules:
@@ -350,8 +369,36 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         cmd += ['-o', str(out_path)]
                         return cmd
 
+                    def run_cli_cmd(cmd_grants, cmd_net_rules, cmd_dirs):
+                        cmd = [str(compiler), 'run', '--source-core', '--inputs', str(inputs),
+                               '--entry', declared['entry'], '--backend', backend,
+                               '--runtime', str(runtime), '--store', str(store_dir),
+                               '--set', f'build.root_limit={declared["limit"]}']
+                        if declared['instances'] is not None:
+                            cmd += ['--set', f'build.native.instance_limit={declared["instances"]}']
+                        if release:
+                            cmd.append('--release')
+                        if target:
+                            cmd += ['--target', target]
+                        if cc:
+                            cmd += ['--cc', str(cc)]
+                        for d in cmd_dirs:
+                            cmd += ['--dir', str(d)]
+                        for capability in cmd_grants:
+                            cmd += ['--grant', capability]
+                        if cmd_net_rules:
+                            cmd += ['--grant', 'Net=' + ';'.join(cmd_net_rules)]
+                        return cmd
+
                     command = build_cmd(grants, declared['net_rules'], binary)
                     with Case(case, backend) as progress:
+                        if declared['run_no_grant'] is not None and not emulator:
+                            no_code, no_err = declared['run_no_grant']
+                            no_res = progress.run(run_cli_cmd([], [], []), cwd=root, capture_output=True)
+                            want_err = no_err + f'hirsel: main did not start, exit status {no_code}\n'.encode()
+                            if no_res.returncode != no_code or no_res.stdout or no_res.stderr != want_err:
+                                raise AssertionError(
+                                    f'run-no-grant: exit {no_res.returncode}, out={no_res.stdout!r}, err={no_res.stderr!r}')
                         for bad_grant, want_msg in declared['grant_refuse']:
                             refused_bin = scratch / 'refused-grant'
                             bad = progress.run(build_cmd([bad_grant], [], refused_bin), cwd=root, capture_output=True)
@@ -370,9 +417,16 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                             if declared['no_grant_refuse'] not in no_err:
                                 raise ValueError(
                                     f'no-grant error {no_err!r} missing {declared["no_grant_refuse"]!r}')
-                        built = progress.run(command, cwd=root, capture_output=True)
-                        reply = json.loads(built.stdout)
-                        product = reply['result'] or {}
+                        if not declared['steps_only']:
+                            built = progress.run(command, cwd=root, capture_output=True)
+                            reply = json.loads(built.stdout)
+                            product = reply['result'] or {}
+                        else:
+                            built = None
+                            reply = {}
+                            product = {}
+                            row['built'] = True
+                            result = None
                         if declared['refuse']:
                             want_rules = [line.removeprefix('// expect: refuse ').split(' ')[0]
                                           for line in path.read_text().splitlines()
@@ -388,51 +442,150 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                             if incomplete or (reply.get('error') or {}).get('code') != 'build_refused':
                                 raise ValueError(f'unexpected refusal outcome: {incomplete!r} {reply.get("error")!r}')
                         else:
-                            if built.returncode or not product.get('accepted') or not product.get('native'):
-                                stop = (product.get('reachable') or {}).get('first_stops') or reply.get('error')
-                                raise ValueError(f'build exit {built.returncode}: {stop}; '
-                                                 f'{built.stderr.decode(errors="replace")}')
-                            if declared['relink_net'] and not product['native'].get('linked'):
-                                raise ValueError('primary build before relink-net did not link')
-                            prev_identity = product['native']['identity']
-                            row['built'] = True
-                            run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
-                                           + [str(binary), *declared['argv']])
-                            result = run_program(run_command, scratch, declared, progress)
-                            for k, (call, cause) in enumerate(run_failures):
-                                fail_cmd = (([str(emulator), '-L', str(sysroot)] if emulator else [])
-                                            + [str(binary), *(['x'] * (k + 1))])
-                                fail_res = progress.run(fail_cmd, cwd=scratch, capture_output=True)
-                                if fail_res.returncode != 101 or fail_res.stdout:
-                                    raise AssertionError(f'{call}: exit {fail_res.returncode}, out={fail_res.stdout!r}, err={fail_res.stderr!r}')
-                                if '@' in cause:
-                                    kind, site = cause.split('@', 1)
-                                    if '.hirsel:' not in site:
-                                        site = f'app@1/main.hirsel:{site}'
-                                    want_err = f'{kind} at {site}\n'.encode()
-                                    if fail_res.stderr != want_err:
-                                        raise AssertionError(f'{call}: stderr {fail_res.stderr!r} != {want_err!r}')
-                                elif not fail_res.stderr.startswith(cause.encode()):
-                                    raise AssertionError(f'{call}: stderr {fail_res.stderr!r} does not start with {cause!r}')
-                            for relink_exit, relink_rules in declared['relink_net']:
-                                re_built = progress.run(build_cmd(grants, [relink_rules], binary), cwd=root, capture_output=True)
-                                re_reply = json.loads(re_built.stdout)
-                                re_product = re_reply['result'] or {}
-                                if re_built.returncode or not re_product.get('accepted') or not re_product.get('native'):
-                                    raise ValueError(f'relink-net build exit {re_built.returncode}: {re_reply.get("error")}')
-                                if not re_product['native'].get('linked'):
-                                    raise ValueError('the executable key did not relink on changed Net rules')
-                                if re_product['native']['identity'] == prev_identity:
-                                    raise ValueError('the executable identity did not change on changed Net rules')
-                                prev_identity = re_product['native']['identity']
-                                re_cmd = (([str(emulator), '-L', str(sysroot)] if emulator else [])
-                                          + [str(binary), *declared['argv']])
-                                re_res = progress.run(re_cmd, cwd=scratch, capture_output=True)
-                                if re_res.returncode != relink_exit or re_res.stdout or re_res.stderr:
-                                    raise AssertionError(
-                                        f'relink-net run: exit {re_res.returncode}, out={re_res.stdout!r}, err={re_res.stderr!r}')
+                            if not declared['steps_only']:
+                                if built.returncode or not product.get('accepted') or not product.get('native'):
+                                    stop = (product.get('reachable') or {}).get('first_stops') or reply.get('error')
+                                    raise ValueError(f'build exit {built.returncode}: {stop}; '
+                                                     f'{built.stderr.decode(errors="replace")}')
+                                if declared['relink_net'] and not product['native'].get('linked'):
+                                    raise ValueError('primary build before relink-net did not link')
+                                prev_identity = product['native']['identity']
+                                row['built'] = True
+                                run_command = (([str(emulator), '-L', str(sysroot)] if emulator else [])
+                                               + [str(binary), *declared['argv']])
+                                result = run_program(run_command, scratch, declared, progress)
+                                for k, (call, cause) in enumerate(run_failures):
+                                    fail_cmd = (([str(emulator), '-L', str(sysroot)] if emulator else [])
+                                                + [str(binary), *(['x'] * (k + 1))])
+                                    fail_res = progress.run(fail_cmd, cwd=scratch, capture_output=True)
+                                    if fail_res.returncode != 101 or fail_res.stdout:
+                                        raise AssertionError(f'{call}: exit {fail_res.returncode}, out={fail_res.stdout!r}, err={fail_res.stderr!r}')
+                                    if '@' in cause:
+                                        kind, site = cause.split('@', 1)
+                                        if '.hirsel:' not in site:
+                                            site = f'app@1/main.hirsel:{site}'
+                                        want_err = f'{kind} at {site}\n'.encode()
+                                        if fail_res.stderr != want_err:
+                                            raise AssertionError(f'{call}: stderr {fail_res.stderr!r} != {want_err!r}')
+                                    elif not fail_res.stderr.startswith(cause.encode()):
+                                        raise AssertionError(f'{call}: stderr {fail_res.stderr!r} does not start with {cause!r}')
+                                for relink_exit, relink_rules in declared['relink_net']:
+                                    re_built = progress.run(build_cmd(grants, [relink_rules], binary), cwd=root, capture_output=True)
+                                    re_reply = json.loads(re_built.stdout)
+                                    re_product = re_reply['result'] or {}
+                                    if re_built.returncode or not re_product.get('accepted') or not re_product.get('native'):
+                                        raise ValueError(f'relink-net build exit {re_built.returncode}: {re_reply.get("error")}')
+                                    if not re_product['native'].get('linked'):
+                                        raise ValueError('the executable key did not relink on changed Net rules')
+                                    if re_product['native']['identity'] == prev_identity:
+                                        raise ValueError('the executable identity did not change on changed Net rules')
+                                    prev_identity = re_product['native']['identity']
+                                    re_cmd = (([str(emulator), '-L', str(sysroot)] if emulator else [])
+                                              + [str(binary), *declared['argv']])
+                                    re_res = progress.run(re_cmd, cwd=scratch, capture_output=True)
+                                    if re_res.returncode != relink_exit or re_res.stdout or re_res.stderr:
+                                        raise AssertionError(
+                                            f'relink-net run: exit {re_res.returncode}, out={re_res.stdout!r}, err={re_res.stderr!r}')
+                            for step in declared['steps']:
+                                if 'only_backend' in step and step['only_backend'] != backend:
+                                    continue
+                                if step.get('only_host') and emulator:
+                                    continue
+                                op = step['op']
+                                if op == 'mkdir':
+                                    (scratch / step['name']).mkdir(parents=True, exist_ok=True)
+                                elif op == 'write':
+                                    p = scratch / step['name']
+                                    p.parent.mkdir(parents=True, exist_ok=True)
+                                    p.write_text(step['text'])
+                                elif op == 'copy-exe':
+                                    dst = scratch / step['name']
+                                    dst.parent.mkdir(parents=True, exist_ok=True)
+                                    dst.write_bytes(binary.read_bytes())
+                                    dst.chmod(0o755)
+                                elif op == 'rename':
+                                    (scratch / step['src']).rename(scratch / step['dst'])
+                                elif op == 'symlink':
+                                    (scratch / step['link']).symlink_to(scratch / step['target'])
+                                elif op == 'remove':
+                                    (scratch / step['name']).unlink()
+                                elif op == 'corrupt-exe':
+                                    binary.write_bytes(b'damaged executable')
+                                elif op == 'remove-exe':
+                                    binary.unlink()
+                                elif op == 'assert-empty-dir':
+                                    d = scratch / step['name']
+                                    assert not list(d.iterdir()), f'{d} is not empty: {list(d.iterdir())}'
+                                elif op == 'run-exe':
+                                    exe = scratch / step['exe'] if 'exe' in step else binary
+                                    argv = [bytes.fromhex(h) for h in step['argv_hex']] if 'argv_hex' in step else step.get('argv', [])
+                                    cmd = (([str(emulator), '-L', str(sysroot)] if emulator else []) + [str(exe), *argv])
+                                    env = os.environ.copy()
+                                    for k in step.get('env_remove', []):
+                                        env.pop(k, None)
+                                    for k, v in step.get('env', {}).items():
+                                        env[k] = v
+                                    cwd = scratch if 'cwd' not in step else ('/' if step['cwd'] == '/' else scratch / step['cwd'])
+                                    res = progress.run(cmd, cwd=cwd, env=env, capture_output=True)
+                                    assert res.returncode == step['exit'], f'step run-exe: exit {res.returncode}, err={res.stderr!r}'
+                                    want_out = step.get('stdout', '').encode()
+                                    assert res.stdout == want_out, f'step run-exe: stdout {res.stdout!r} != {want_out!r}'
+                                    if 'stderr' in step:
+                                        want_e = step['stderr'].replace('{SCRATCH}', str(scratch)).encode()
+                                        assert res.stderr == want_e, f'step run-exe: stderr {res.stderr!r} != {want_e!r}'
+                                    elif 'stderr_prefix' in step:
+                                        want_p = step['stderr_prefix'].encode()
+                                        assert res.stderr.startswith(want_p), f'step run-exe: stderr {res.stderr!r}'
+                                    elif not step.get('stderr_any'):
+                                        assert res.stderr == b'', f'step run-exe: stderr {res.stderr!r}'
+                                elif op == 'run-refuse':
+                                    if emulator:
+                                        continue
+                                    if 'source' in step:
+                                        program.write_text(step['source'])
+                                    s_dirs = [str(scratch / d) for d in step.get('dirs', [])]
+                                    res = progress.run(run_cli_cmd(step.get('grants', []), step.get('net_rules', []), s_dirs),
+                                                       cwd=root, capture_output=True)
+                                    want_code = step['exit']
+                                    want_e = step['stderr'].encode() + f'hirsel: main did not start, exit status {want_code}\n'.encode()
+                                    assert res.returncode == want_code and not res.stdout and res.stderr == want_e, (
+                                        f'step run-refuse: exit {res.returncode}, out={res.stdout!r}, err={res.stderr!r}')
+                                elif op == 'build':
+                                    if 'source' in step:
+                                        program.write_text(step['source'])
+                                    out_p = scratch / step['out'] if 'out' in step else binary
+                                    s_dirs = [str(scratch / d) for d in step.get('dirs', [])]
+                                    is_rel = release or (step.get('release_on') == backend)
+                                    b_res = progress.run(build_cmd(step.get('grants', []), step.get('net_rules', []), out_p, s_dirs, is_rel),
+                                                         cwd=root, capture_output=True)
+                                    b_reply = json.loads(b_res.stdout)
+                                    b_prod = b_reply['result'] or {}
+                                    if b_res.returncode or not b_prod.get('accepted') or not b_prod.get('native'):
+                                        raise ValueError(f'step build exit {b_res.returncode}: {b_reply.get("error")}')
+                                    nat = b_prod['native']
+                                    if 'rechecked' in step:
+                                        assert b_prod['rechecked'] == step['rechecked'], f'rechecked {b_prod["rechecked"]} != {step["rechecked"]}'
+                                    if 'compiled' in step:
+                                        assert nat['compiled'] == step['compiled'], f'compiled {nat["compiled"]} != {step["compiled"]}'
+                                    if 'compiled_dev' in step and not is_rel:
+                                        assert nat['compiled'] == step['compiled_dev'], f'compiled {nat["compiled"]} != {step["compiled_dev"]}'
+                                    if 'compiled_rel_gt' in step and is_rel:
+                                        assert nat['compiled'] > step['compiled_rel_gt'], f'compiled {nat["compiled"]} not > {step["compiled_rel_gt"]}'
+                                    if 'linked' in step:
+                                        assert nat['linked'] == step['linked'], f'linked {nat["linked"]} != {step["linked"]}'
+                                    if 'exit' in step:
+                                        rcmd = (([str(emulator), '-L', str(sysroot)] if emulator else []) + [str(out_p)])
+                                        rres = progress.run(rcmd, cwd=scratch, capture_output=True)
+                                        assert rres.returncode == step['exit'], f'step build run: exit {rres.returncode}, err={rres.stderr!r}'
+                                        assert not rres.stdout, f'step build run: stdout {rres.stdout!r}'
+                                        if 'stderr_prefix' in step:
+                                            assert rres.stderr.startswith(step['stderr_prefix'].encode()), f'stderr {rres.stderr!r}'
+                                        else:
+                                            assert not rres.stderr, f'step build run: stderr {rres.stderr!r}'
+                                else:
+                                    raise ValueError(f'unknown step op {op!r}')
                     row['ran'] = True
-                    if not declared['refuse']:
+                    if not declared['refuse'] and not declared['steps_only']:
                         check(result, declared)
                         if declared['dir_input'] is not None:
                             assert (grant / 'input').read_bytes() == declared['dir_input'], 'granted input changed'

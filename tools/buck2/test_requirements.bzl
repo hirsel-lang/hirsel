@@ -337,10 +337,6 @@ OPENAT2_TEST_CASES = {
         "startup::prog3_startup_refusals_llvm",
         "startup::prog3_startup_refusals_cranelift",
         "startup::installed_dir_moves_with_its_image_cranelift",
-        "entries::prog3_prog6_llvm_source_entries_link_run_and_reuse",
-        "entries::prog3_prog6_cranelift_source_entries_link_run_and_reuse",
-        "entries::dir_cranelift_entry",
-        "entries::dir_llvm_entry",
     ],
     "core-driver-record-native": [
         "replay::run_tape_replays_fifo_after_eventless_receive",
