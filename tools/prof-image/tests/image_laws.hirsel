@@ -576,3 +576,175 @@ fn compact_unwind_compressed_page_and_aarch64_ra_sign_state_work() {
         _ => fail("AArch64 RA_SIGN_STATE=DW_OP_lit1 must yield EvalError"),
     }
 }
+
+@test
+fn procfs_maps_kallsyms_slab_and_crc32_match_rust_oracle() {
+    // 1. /proc/PID/maps executable mapping parser (record.rs:74)
+    let maps_text =
+        "00400000-00401000 r--p 00000000 08:01 12345 /usr/bin/app\n"
+    let mut maps_all = clone(maps_text)
+    string.push(mut maps_all, "00401000-00405000 r-xp 00001000 08:01 12345 /usr/bin/app (deleted)\n")
+    string.push(mut maps_all, "7f0000000000-7f0000004000 r-xp 00000000 00:00 0 [anon:hirsel-slab]\n")
+    string.push(mut maps_all, "7f0000010000-7f0000011000 r-xp 00000000 00:00 0\n")
+    let Ok(maps) = record.parse_mappings(string.as_bytes(maps_all)) else {
+        fail("parse_mappings must accept executable and anonymous rows")
+    }
+    assert(list.len(maps) == 3)
+    assert(maps[0].start == 0x401000 && maps[0].end == 0x405000 && maps[0].offset == 0x1000 && maps[0].inode == 12345)
+    assert(maps[0].dev_major == Some(8) && maps[0].dev_minor == Some(1))
+    assert(procfs.image_path(maps[0].path) == "usr/bin/app")
+    assert(maps[1].path == "[anon:hirsel-slab]" && option.is_none(record.mapping_identity(maps[1])))
+    assert(maps[2].path == "")
+
+    // 2. slab_script_path
+    let mut cmdline: Bytes = list.new()
+    let p0 = string.as_bytes("/usr/bin/slab-host")
+    for i in 0u64 .. list.len(p0) { list.push(mut cmdline, p0[i]) }
+    list.push(mut cmdline, 0u8)
+    let p1 = string.as_bytes("/opt/app/main.hirsel")
+    for i in 0u64 .. list.len(p1) { list.push(mut cmdline, p1[i]) }
+    list.push(mut cmdline, 0u8)
+    let Ok(Some(script_p)) = procfs.slab_script_path(42, maps, cmdline) else {
+        fail("slab_script_path must resolve absolute script under /proc/PID/root")
+    }
+    assert(script_p == "/proc/42/root/opt/app/main.hirsel")
+
+    // 3. /proc/PID/status Threads/Seccomp, /proc/meminfo, /sys/.../online
+    assert(procfs.parse_thread_count("Name:\tapp\nThreads:\t7\nSeccomp:\t2\n") == Ok(7))
+    assert(procfs.parse_seccomp_active("Name:\tapp\nSeccomp:\t2\n"))
+    assert(!procfs.parse_seccomp_active("Name:\tapp\nSeccomp:\t0\n"))
+    assert(procfs.parse_meminfo_available_bytes("MemTotal: 1000 kB\nMemAvailable: 2048 kB\n") == Some(2097152))
+    let Ok(cpus) = procfs.parse_online_cpus("0-2,5,7-8\n") else { fail("parse_online_cpus") }
+    assert(list.len(cpus) == 6 && cpus[0] == 0 && cpus[2] == 2 && cpus[3] == 5 && cpus[5] == 8)
+
+    // 4. /proc/kallsyms parser & redacted-address handling
+    let mut ks_text = clone("0000000000000000 T redacted_sym\n")
+    string.push(mut ks_text, "ffffffff81001000 T do_syscall_64\n")
+    string.push(mut ks_text, "ffffffff81001100 d some_data\n")
+    string.push(mut ks_text, "ffffffff81002000 t ext4_sync [ext4]\n")
+    string.push(mut ks_text, "ffffffff81003000 T _etext\n")
+    let ks = procfs.parse_kallsyms(ks_text)
+    assert(procfs.kernel_label(ks, 0xffffffff81001040) == "[kernel] do_syscall_64")
+    assert(procfs.kernel_label(ks, 0xffffffff81001120) == "[kernel]")
+    assert(procfs.kernel_label(ks, 0xffffffff81002010) == "[kernel] ext4_sync [ext4]")
+    assert(procfs.kernel_label(ks, 0xffffffff81003000) == "[kernel] _etext")
+    assert(procfs.kernel_label(ks, 0xffffffff81003004) == "[kernel]")
+
+    // 5. IEEE CRC-32 standard test vector ("123456789" -> 0xcbf43926)
+    assert(procfs.crc32_ieee(string.as_bytes("123456789")) == 0xcbf43926u32)
+}
+
+@test
+fn perf_policy_events_attr_decode_sorter_and_ring_plan_match_rust_oracle() {
+    // 1. PMU event parser & validation
+    let Ok(evs) = perf_policy.parse_pmu_events("cycles, instructions, cpu-clock") else {
+        fail("valid PMU list must parse")
+    }
+    assert(list.len(evs) == 3 && evs[0].config == 0 && evs[1].config == 1 && evs[2].kind == 1)
+    match perf_policy.parse_pmu_events("cycles,cycles") {
+        Error(_) => {},
+        Ok(_) => fail("duplicate PMU event must fail"),
+    }
+    match perf_policy.parse_pmu_events("bogus") {
+        Error(_) => {},
+        Ok(_) => fail("unknown PMU event must fail"),
+    }
+    assert(perf_policy.validate_settings(999, Some(16384), Some(10000)) == Ok(()))
+    match perf_policy.validate_settings(0, None, None) {
+        Error(_) => {},
+        Ok(_) => fail("zero freq must fail"),
+    }
+    match perf_policy.validate_settings(5000, None, Some(1000)) {
+        Error(_) => {},
+        Ok(_) => fail("freq > max must fail"),
+    }
+    match perf_policy.validate_settings(999, Some(12), None) {
+        Error(_) => {},
+        Ok(_) => fail("non-multiple-of-8 stack must fail"),
+    }
+
+    // 2. 96-byte perf_event_attr encoding
+    let settings = perf_policy.PerfSettings(
+        freq: 999, stack_bytes: 16384, kernel: false, sideband: true, enable_on_exec: true,
+    )
+    let attr = perf_policy.build_perf_attr(evs[0], Some(settings), object.X86_64, 0)
+    assert(list.len(attr) == 96)
+    assert(bytes_io.u32_le(attr, 4) == Some(96))
+    assert(bytes_io.u64_le(attr, 16) == Some(999))
+    assert(bytes_io.u32_le(attr, 88) == Some(16384))
+    assert(bytes_io.u32_le(attr, 92) == Some(1)) // CLOCK_MONOTONIC
+
+    // 3. Decode PERF_RECORD_SAMPLE (kind 9) with PERF_CONTEXT_USER callchain, x86-64 regs, and stack
+    let mut spay: Bytes = list.new()
+    push_u64_le(mut spay, 0x401234) // pc
+    push_u32_le(mut spay, 100)      // pid
+    push_u32_le(mut spay, 101)      // tid
+    push_u64_le(mut spay, 5000)     // time
+    push_u32_le(mut spay, 2)        // cpu
+    push_u32_le(mut spay, 0)        // reserved
+    push_u64_le(mut spay, 1000000)  // period
+    push_u64_le(mut spay, 3)        // callchain count
+    push_u64_le(mut spay, 0xfffffffffffffe00u64) // PERF_CONTEXT_USER
+    push_u64_le(mut spay, 0x401234) // interrupted PC
+    push_u64_le(mut spay, 0x401500) // caller PC
+    push_u64_le(mut spay, 2)        // ABI 64-bit
+    push_u64_le(mut spay, 0x9000)   // bp
+    push_u64_le(mut spay, 0x8000)   // sp
+    push_u64_le(mut spay, 0x401234) // ip
+    push_u64_le(mut spay, 0x7000)   // probe r11
+    push_u64_le(mut spay, 16)       // saved stack len
+    push_u64_le(mut spay, 0xdeadbeef)
+    push_u64_le(mut spay, 0xcafebabe)
+    push_u64_le(mut spay, 8)        // dyn_size = 8
+    let Ok(Some(srec)) = perf_policy.decode_perf_record(9, 2, spay, evs[0], object.X86_64) else {
+        fail("decode PERF_RECORD_SAMPLE must succeed")
+    }
+    assert(srec.time == 5000 && srec.pid == 100 && srec.tid == 101)
+    match srec.kind {
+        record.SampleKind(s) => {
+            assert(s.pc == 0x401234 && !s.kernel && s.cpu == Some(2) && s.period == 1000000)
+            assert(list.len(s.callers) == 1 && s.callers[0] == 0x401500)
+            assert(list.len(s.stack) == 8 && bytes_io.u64_le(s.stack, 0) == Some(0xdeadbeef))
+            let Some(regs) = s.registers else { fail("expected regs") }
+            assert(regs.sp == 0x8000 && regs.fp == Some(0x9000) && regs.probe == Some(0x7000))
+        },
+        _ => fail("expected SampleKind"),
+    }
+
+    // 4. EventSorter: equal timestamps order metadata (COMM) before Sample, watermark delays newest
+    let mut cpay: Bytes = list.new()
+    push_u32_le(mut cpay, 100)
+    push_u32_le(mut cpay, 101)
+    let cname = string.as_bytes("worker")
+    for i in 0u64 .. list.len(cname) { list.push(mut cpay, cname[i]) }
+    list.push(mut cpay, 0u8)
+    // 24-byte trailer: pid, tid, time=5000, cpu=2, res=0
+    push_u32_le(mut cpay, 100)
+    push_u32_le(mut cpay, 101)
+    push_u64_le(mut cpay, 5000)
+    push_u32_le(mut cpay, 2)
+    push_u32_le(mut cpay, 0)
+    let Ok(Some(crec)) = perf_policy.decode_perf_record(3, 1 << 13, cpay, evs[0], object.X86_64) else {
+        fail("decode PERF_RECORD_COMM must succeed")
+    }
+    let mut batch: List[record.Record] = list.new()
+    list.push(mut batch, clone(srec))
+    list.push(mut batch, clone(crec))
+    let s0 = perf_policy.new_sorter()
+    let (s1, out1) = perf_policy.sorter_advance(take s0, batch, 6000, false)
+    assert(list.len(out1) == 0) // held until previous watermark passes 5000
+    let (_, out2) = perf_policy.sorter_advance(take s1, list.new(), 7000, false)
+    assert(list.len(out2) == 2)
+    assert(!record.is_sample_kind(out2[0].kind) && record.is_sample_kind(out2[1].kind))
+
+    // 5. RingPlan sizing & pressure reduction
+    let Ok(plan) = perf_policy.plan_sampling(4096, 4, 1, 999, 16384, true, 1 << 30, 1 << 30, 516, 1024) else {
+        fail("plan_sampling must succeed")
+    }
+    assert(plan.pages >= perf_policy.BASE_PAGES)
+    if plan.pages > perf_policy.BASE_PAGES {
+        let Some(reduced) = perf_policy.plan_reduce(plan, true) else { fail("plan_reduce must halve") }
+        assert(reduced.pages == plan.pages / 2 && reduced.reason == Some("mmap refused"))
+    }
+    assert(option.is_none(perf_policy.plan_reduce(plan, false)))
+}

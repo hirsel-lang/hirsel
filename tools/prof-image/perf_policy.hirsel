@@ -1,0 +1,559 @@
+// Linux perf_event policy, perf_event_attr encoding, perf ring record decoding,
+// ring buffer sizing plan, and timestamp watermark EventSorter
+// (mirrors policy & decoders in crates/hirsel-prof/src/host/linux/perf.rs + buffer.rs).
+
+pub const DEFAULT_STACK_BYTES: u64 = 16384
+pub const BASE_PAGES: u64 = 64
+const MAX_DATA_BYTES: u64 = 4194304      // 4 MiB
+const MAX_GROUP_BYTES: u64 = 67108864    // 64 MiB
+const PERF_RECORD_MISC_CPUMODE_MASK: u64 = 7
+const PERF_RECORD_MISC_KERNEL: u64 = 1
+const PERF_RECORD_MISC_COMM_EXEC: u64 = 1 << 13
+const PERF_CONTEXT_USER: u64 = 0xfffffffffffffe00u64 // (-512i64) as u64
+const PERF_CONTEXT_MAX: u64 = 0xfffffffffffff001u64  // (-4095i64) as u64
+
+pub fn parse_pmu_events(spec: String) -> Result[List[record.Event], String] {
+    let b = string.as_bytes(spec)
+    let n = list.len(b)
+    let mut out: List[record.Event] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. (n + 1) {
+        if i == n || b[i] == b',' {
+            let raw_name = clone(string.slice(spec, start, i))
+            let name = bytes_io.trim_ascii(raw_name)
+            start = i + 1
+            let ev = if name == "cycles" {
+                record.Event(name: "cycles", unit: "cycles", kind: 0, config: 0)
+            } else if name == "instructions" {
+                record.Event(name: "instructions", unit: "instructions", kind: 0, config: 1)
+            } else if name == "cache-references" {
+                record.Event(name: "cache-references", unit: "cache-references", kind: 0, config: 2)
+            } else if name == "cache-misses" {
+                record.Event(name: "cache-misses", unit: "cache-misses", kind: 0, config: 3)
+            } else if name == "branches" {
+                record.Event(name: "branches", unit: "branches", kind: 0, config: 4)
+            } else if name == "branch-misses" {
+                record.Event(name: "branch-misses", unit: "branch-misses", kind: 0, config: 5)
+            } else if name == "bus-cycles" {
+                record.Event(name: "bus-cycles", unit: "bus-cycles", kind: 0, config: 6)
+            } else if name == "ref-cycles" {
+                record.Event(name: "ref-cycles", unit: "ref-cycles", kind: 0, config: 9)
+            } else if name == "cpu-clock" {
+                record.event_cpu_clock()
+            } else {
+                let mut msg = clone("unknown --pmu event \"")
+                string.push(mut msg, raw_name)
+                string.push_char(mut msg, '"')
+                return Error(take msg)
+            }
+            for k in 0u64 .. list.len(out) {
+                if out[k].name == ev.name {
+                    let mut msg = clone("repeated --pmu event ")
+                    string.push(mut msg, ev.name)
+                    return Error(take msg)
+                }
+            }
+            list.push(mut out, take ev)
+        }
+    }
+    Ok(take out)
+}
+
+pub fn validate_settings(freq: u64, stack_bytes: Option[u64], max_sample_rate: Option[u64]) -> Result[(), String] {
+    let stack = match stack_bytes {
+        Some(v) => v,
+        None => DEFAULT_STACK_BYTES,
+    }
+    if freq == 0 {
+        return Error("host.prof.cpu_hz must be positive")
+    }
+    if let Some(max_rate) = max_sample_rate {
+        if freq > max_rate {
+            let mut msg = clone("host.prof.cpu_hz ")
+            string.push(mut msg, bytes_io.format_u64_dec(freq))
+            string.push(mut msg, " exceeds /proc/sys/kernel/perf_event_max_sample_rate (")
+            string.push(mut msg, bytes_io.format_u64_dec(max_rate))
+            string.push(mut msg, "); lower host.prof.cpu_hz")
+            return Error(take msg)
+        }
+    }
+    if stack == 0 || stack > 65408 || (stack % 8) != 0 {
+        return Error("host.prof.stack_bytes must be a multiple of 8 between 8 and 65408")
+    }
+    Ok(())
+}
+
+pub type PerfSettings {
+    freq: u64,
+    stack_bytes: u64,
+    kernel: bool,
+    sideband: bool,
+    enable_on_exec: bool,
+}
+
+fn push_u32_le(mut out: Bytes, v: u64) {
+    let b0: u8 = int.truncate(v & 0xff)
+    let b1: u8 = int.truncate((v >> 8) & 0xff)
+    let b2: u8 = int.truncate((v >> 16) & 0xff)
+    let b3: u8 = int.truncate((v >> 24) & 0xff)
+    list.push(mut out, b0)
+    list.push(mut out, b1)
+    list.push(mut out, b2)
+    list.push(mut out, b3)
+}
+
+fn push_u64_le(mut out: Bytes, v: u64) {
+    push_u32_le(mut out, v & 0xffffffff)
+    push_u32_le(mut out, v >> 32)
+}
+
+// Build exact 96-byte Linux perf_event_attr (PERF_ATTR_SIZE_VER3) in pure Hirsel.
+pub fn build_perf_attr(
+    event: record.Event,
+    settings: Option[PerfSettings],
+    arch: object.Arch,
+    cpu: i64,
+) -> Bytes {
+    let record_id: u64 = (1 << 1) | (1 << 2) | (1 << 7) // TID, TIME, CPU
+    let sample_fields: u64 = record_id | (1 << 0) | (1 << 5) | (1 << 8) | (1 << 12) | (1 << 13)
+    let reg_mask: u64 = match arch {
+        object.Aarch64 => (1 << 9) | (1 << 29) | (1 << 30) | (1 << 31) | (1 << 32),
+        _ => (1 << 6) | (1 << 7) | (1 << 8) | (1 << 19),
+    }
+
+    let mut flags: u64 = (1 << 0) | (1 << 6) | (1 << 18) | (1 << 25)
+    let want_kernel = match settings {
+        Some(s) => s.kernel,
+        None => false,
+    }
+    if !want_kernel {
+        flags = flags | (1 << 5) // exclude_kernel
+    }
+    let want_sideband = match settings {
+        Some(s) => s.sideband,
+        None => true,
+    }
+    if want_sideband {
+        flags = flags | (1 << 8) | (1 << 9) | (1 << 13) | (1 << 23) | (1 << 24)
+    }
+    let lifetime = option.is_none(settings) && cpu != -1
+    let want_enable_on_exec = match settings {
+        Some(s) => s.enable_on_exec,
+        None => false,
+    }
+    if lifetime || want_enable_on_exec {
+        flags = flags | (1 << 12)
+        if cpu != -1 {
+            flags = flags | (1 << 1) | (1 << 35) // inherit + inherit_thread
+        }
+    }
+
+    let (freq, sample_type, sample_regs_user, sample_stack_user) = match settings {
+        Some(s) => {
+            flags = flags | (1 << 10) | (1 << 21) // freq + exclude_callchain_kernel
+            (s.freq, sample_fields, reg_mask, s.stack_bytes)
+        },
+        None => (0u64, record_id, 0u64, 0u64),
+    }
+
+    let mut out: Bytes = list.with_capacity(96)
+    push_u32_le(mut out, event.kind)        // 0: type
+    push_u32_le(mut out, 96)                // 4: size (PERF_ATTR_SIZE_VER3)
+    push_u64_le(mut out, event.config)      // 8: config
+    push_u64_le(mut out, freq)              // 16: sample_freq
+    push_u64_le(mut out, sample_type)       // 24: sample_type
+    push_u64_le(mut out, 0)                 // 32: read_format
+    push_u64_le(mut out, flags)             // 40: flags bitfield
+    push_u32_le(mut out, 1)                 // 48: wakeup_events
+    push_u32_le(mut out, 0)                 // 52: bp_type
+    push_u64_le(mut out, 0)                 // 56: config1
+    push_u64_le(mut out, 0)                 // 64: config2
+    push_u64_le(mut out, 0)                 // 72: branch_sample_type
+    push_u64_le(mut out, sample_regs_user)  // 80: sample_regs_user
+    push_u32_le(mut out, sample_stack_user) // 88: sample_stack_user
+    push_u32_le(mut out, 1)                 // 92: clockid = CLOCK_MONOTONIC (1)
+    out
+}
+
+// --- Perf ring record decoder (mirrors perf.rs:735-898) ---
+
+fn read_cstr_prefix(b: Bytes, start: u64, limit: u64) -> String {
+    let mut end = start
+    while end < limit && b[end] != 0 {
+        end += 1
+    }
+    bytes_io.lossy_string(b, start, end)
+}
+
+pub fn decode_perf_record(
+    kind: u64,
+    misc: u64,
+    payload: Bytes,
+    event: record.Event,
+    arch: object.Arch,
+) -> Result[Option[record.Record], String] {
+    let n = list.len(payload)
+    if kind == 9 {
+        // PERF_RECORD_SAMPLE
+        if n < 48 { return Error("short kernel perf record") }
+        let Some(pc) = bytes_io.u64_le(payload, 0) else { return Error("short kernel perf record") }
+        let Some(pid) = bytes_io.u32_le(payload, 8) else { return Error("short kernel perf record") }
+        let Some(tid) = bytes_io.u32_le(payload, 12) else { return Error("short kernel perf record") }
+        let Some(time) = bytes_io.u64_le(payload, 16) else { return Error("short kernel perf record") }
+        let Some(cpu) = bytes_io.u32_le(payload, 24) else { return Error("short kernel perf record") }
+        let Some(period) = bytes_io.u64_le(payload, 32) else { return Error("short kernel perf record") }
+        let Some(count) = bytes_io.u64_le(payload, 40) else { return Error("short kernel perf record") }
+        let Some(chain_bytes) = int.checked_mul(count, 8) else { return Error("perf callchain length overflow") }
+        let Some(after_chain) = int.checked_add(48, chain_bytes) else { return Error("perf callchain length overflow") }
+        if after_chain > n { return Error("short kernel perf record") }
+
+        let mut callers: List[u64] = list.new()
+        let mut ci = 0u64
+        while ci < count {
+            let Some(ip) = bytes_io.u64_le(payload, 48 + ci * 8) else { break }
+            ci += 1
+            if ip == PERF_CONTEXT_USER {
+                if ci < count {
+                    let Some(first_ip) = bytes_io.u64_le(payload, 48 + ci * 8) else { break }
+                    ci += 1
+                    if first_ip == pc {
+                        while ci < count {
+                            let Some(cip) = bytes_io.u64_le(payload, 48 + ci * 8) else { break }
+                            ci += 1
+                            if cip >= PERF_CONTEXT_MAX { break }
+                            list.push(mut callers, cip)
+                        }
+                    }
+                }
+                break
+            }
+        }
+
+        let mut pos = after_chain
+        let Some(abi) = bytes_io.u64_le(payload, pos) else { return Error("short kernel perf record") }
+        pos += 8
+        let mut regs_opt: Option[cfi.Registers] = None
+        if abi != 0 {
+            match arch {
+                object.Aarch64 => {
+                    if pos + 40 > n { return Error("short kernel perf record") }
+                    let Some(probe) = bytes_io.u64_le(payload, pos) else { return Error("short kernel perf record") }
+                    let Some(bp) = bytes_io.u64_le(payload, pos + 8) else { return Error("short kernel perf record") }
+                    let Some(lr) = bytes_io.u64_le(payload, pos + 16) else { return Error("short kernel perf record") }
+                    let Some(sp) = bytes_io.u64_le(payload, pos + 24) else { return Error("short kernel perf record") }
+                    // pos + 32 is PC (also PERF_SAMPLE_IP)
+                    pos += 40
+                    if abi == 2 {
+                        regs_opt = Some(cfi.Registers(pc: pc, sp: sp, fp: Some(bp), link: Some(lr), probe: Some(probe)))
+                    }
+                },
+                _ => {
+                    if pos + 32 > n { return Error("short kernel perf record") }
+                    let Some(bp) = bytes_io.u64_le(payload, pos) else { return Error("short kernel perf record") }
+                    let Some(sp) = bytes_io.u64_le(payload, pos + 8) else { return Error("short kernel perf record") }
+                    let Some(ip_reg) = bytes_io.u64_le(payload, pos + 16) else { return Error("short kernel perf record") }
+                    let Some(probe) = bytes_io.u64_le(payload, pos + 24) else { return Error("short kernel perf record") }
+                    pos += 32
+                    if abi == 2 {
+                        regs_opt = Some(cfi.Registers(pc: pc, sp: sp, fp: Some(bp), link: Some(ip_reg), probe: Some(probe)))
+                    }
+                },
+            }
+        }
+        let Some(saved) = bytes_io.u64_le(payload, pos) else { return Error("short kernel perf record") }
+        pos += 8
+        let mut stack: Bytes = list.new()
+        if saved > 0 {
+            let Some(after_raw) = int.checked_add(pos, saved) else { return Error("short kernel perf record") }
+            if after_raw + 8 > n { return Error("short kernel perf record") }
+            let Some(dyn_size) = bytes_io.u64_le(payload, after_raw) else { return Error("short kernel perf record") }
+            if dyn_size > saved { return Error("invalid perf stack capture size") }
+            let Some(copied) = bytes_io.copy_slice(payload, pos, pos + dyn_size) else {
+                return Error("invalid perf stack capture size")
+            }
+            stack = take copied
+        }
+        return Ok(Some(record.Record(
+            time: time,
+            pid: pid,
+            tid: tid,
+            kind: record.SampleKind(record.Sample(
+                pc: pc,
+                kernel: (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_KERNEL,
+                cpu: Some(cpu),
+                period: period,
+                event: clone(event),
+                registers: regs_opt,
+                stack: take stack,
+                callers: take callers,
+            )),
+        )))
+    }
+
+    if kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 7 && kind != 10 {
+        return Ok(None)
+    }
+    if n < 24 { return Error("short perf record trailer") }
+    let split = n - 24
+    let Some(t_pid) = bytes_io.u32_le(payload, split) else { return Error("short perf record trailer") }
+    let Some(t_tid) = bytes_io.u32_le(payload, split + 4) else { return Error("short perf record trailer") }
+    let Some(t_time) = bytes_io.u64_le(payload, split + 8) else { return Error("short perf record trailer") }
+
+    if kind == 1 || kind == 10 {
+        if split < 32 { return Error("short kernel perf record") }
+        let Some(pid) = bytes_io.u32_le(payload, 0) else { return Error("short kernel perf record") }
+        let Some(tid) = bytes_io.u32_le(payload, 4) else { return Error("short kernel perf record") }
+        let Some(start) = bytes_io.u64_le(payload, 8) else { return Error("short kernel perf record") }
+        let Some(len) = bytes_io.u64_le(payload, 16) else { return Error("short kernel perf record") }
+        let Some(end) = int.checked_add(start, len) else { return Error("perf mapping overflows the address space") }
+        let Some(offset) = bytes_io.u64_le(payload, 24) else { return Error("short kernel perf record") }
+        let mut dev_maj: Option[u64] = None
+        let mut dev_min: Option[u64] = None
+        let mut inode = 0u64
+        let mut name_off = 32u64
+        if kind == 10 {
+            if split < 64 { return Error("short kernel perf record") }
+            dev_maj = bytes_io.u32_le(payload, 32)
+            dev_min = bytes_io.u32_le(payload, 36)
+            let Some(ino) = bytes_io.u64_le(payload, 40) else { return Error("short kernel perf record") }
+            inode = ino
+            name_off = 64 // skip 16 bytes: ino_generation, prot, flags
+        }
+        let path = read_cstr_prefix(payload, name_off, split)
+        return Ok(Some(record.Record(
+            time: t_time,
+            pid: pid,
+            tid: tid,
+            kind: record.MappingKind(record.Mapping(
+                start: start,
+                end: end,
+                offset: offset,
+                path: take path,
+                dev_major: dev_maj,
+                dev_minor: dev_min,
+                inode: inode,
+            )),
+        )))
+    }
+    if kind == 2 {
+        if split < 16 { return Error("short kernel perf record") }
+        let Some(lost) = bytes_io.u64_le(payload, 8) else { return Error("short kernel perf record") }
+        return Ok(Some(record.Record(time: t_time, pid: t_pid, tid: t_tid, kind: record.LostKind(lost))))
+    }
+    if kind == 3 {
+        if split < 8 { return Error("short kernel perf record") }
+        let Some(pid) = bytes_io.u32_le(payload, 0) else { return Error("short kernel perf record") }
+        let Some(tid) = bytes_io.u32_le(payload, 4) else { return Error("short kernel perf record") }
+        let name = read_cstr_prefix(payload, 8, split)
+        let is_exec = (misc & PERF_RECORD_MISC_COMM_EXEC) != 0
+        return Ok(Some(record.Record(time: t_time, pid: pid, tid: tid, kind: record.CommKind(take name, is_exec))))
+    }
+    if kind == 4 || kind == 7 {
+        if split < 16 { return Error("short kernel perf record") }
+        let Some(pid) = bytes_io.u32_le(payload, 0) else { return Error("short kernel perf record") }
+        let Some(tid) = bytes_io.u32_le(payload, 8) else { return Error("short kernel perf record") }
+        let Some(parent) = bytes_io.u32_le(payload, 12) else { return Error("short kernel perf record") }
+        let rk = if kind == 4 { record.ExitKind } else { record.ForkKind(parent) }
+        return Ok(Some(record.Record(time: t_time, pid: pid, tid: tid, kind: rk)))
+    }
+    Ok(None)
+}
+
+// --- Watermark EventSorter (mirrors perf.rs:691-711) ---
+
+pub type EventSorter {
+    pending: List[record.Record],
+    previous: u64,
+}
+
+pub fn new_sorter() -> EventSorter {
+    EventSorter(pending: list.new(), previous: 0)
+}
+
+fn record_less(a: record.Record, b: record.Record) -> bool noalloc {
+    if a.time != b.time {
+        return a.time < b.time
+    }
+    let a_sample = record.is_sample_kind(a.kind)
+    let b_sample = record.is_sample_kind(b.kind)
+    !a_sample && b_sample
+}
+
+pub fn sorter_advance(
+    take init_sorter: EventSorter,
+    incoming: List[record.Record],
+    watermark: u64,
+    done: bool,
+) -> (EventSorter, List[record.Record]) {
+    let mut sorter = take init_sorter
+    for i in 0u64 .. list.len(incoming) {
+        list.push(mut sorter.pending, clone(incoming[i]))
+    }
+    // Stable insertion sort: equal timestamps order metadata before samples.
+    let n = list.len(sorter.pending)
+    let mut i = 1u64
+    while i < n {
+        let cur = clone(sorter.pending[i])
+        let mut j = i
+        while j > 0 && record_less(cur, sorter.pending[j - 1]) {
+            sorter.pending[j] = clone(sorter.pending[j - 1])
+            j -= 1
+        }
+        sorter.pending[j] = take cur
+        i += 1
+    }
+    let ready_count = if done {
+        n
+    } else {
+        let mut lo = 0u64
+        let mut hi = n
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if sorter.pending[mid].time < sorter.previous {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        lo
+    }
+    let mut ready: List[record.Record] = list.with_capacity(ready_count)
+    for k in 0u64 .. ready_count {
+        list.push(mut ready, clone(sorter.pending[k]))
+    }
+    let mut rest: List[record.Record] = list.with_capacity(n - ready_count)
+    for k in ready_count .. n {
+        list.push(mut rest, clone(sorter.pending[k]))
+    }
+    (EventSorter(pending: take rest, previous: watermark), take ready)
+}
+
+// --- Ring buffer sizing plan (mirrors perf/buffer.rs:71-157) ---
+
+pub type RingPlan {
+    pages: u64,
+    target: u64,
+    budget: u64,
+    reason: Option[String],
+}
+
+fn next_pow2(v: u64) -> u64 noalloc {
+    if v <= 1 { return 1 }
+    let mut p = 1u64
+    while p < v && p < (1u64 << 63) {
+        p = p << 1
+    }
+    p
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 noalloc {
+    match int.checked_mul(a, b) {
+        Some(v) => v,
+        None => int.U64_MAX,
+    }
+}
+
+fn sat_add(a: u64, b: u64) -> u64 noalloc {
+    match int.checked_add(a, b) {
+        Some(v) => v,
+        None => int.U64_MAX,
+    }
+}
+
+fn min2(a: u64, b: u64) -> u64 noalloc {
+    if a < b { a } else { b }
+}
+
+fn max2(a: u64, b: u64) -> u64 noalloc {
+    if a > b { a } else { b }
+}
+
+pub fn plan_sampling(
+    page: u64,
+    cpus: u64,
+    events: u64,
+    freq: u64,
+    stack_bytes: u64,
+    launch: bool,
+    memory_budget: u64,
+    rlimit_memlock: u64,
+    perf_mlock_kb: u64,
+    rlimit_nofile: u64,
+) -> Result[RingPlan, String] {
+    let Some(rings) = int.checked_mul(cpus, events) else {
+        return Error("perf ring count overflow")
+    }
+    if rings == 0 {
+        return Error("no perf rings")
+    }
+    let allowance = sat_mul(sat_mul(perf_mlock_kb, 1024), cpus)
+    let locked = sat_add(rlimit_memlock, allowance)
+    let reserve = if launch { rings } else { max2(rings, rlimit_nofile) }
+
+    let rec_raw = stack_bytes + 128 + 128 * 8
+    let record_size = min2(rec_raw, 65535)
+    let samples = max2((sat_mul(freq, 30) + 999) / 1000, 12)
+    let raw_target = min2(sat_mul(record_size, samples), MAX_DATA_BYTES)
+    let target = max2(next_pow2(raw_target), BASE_PAGES * page)
+    let budget = min2(min2(MAX_GROUP_BYTES, memory_budget), locked)
+    let per_ring_budget = budget / reserve
+    let mut pages = target / page
+    while pages > BASE_PAGES && (pages + 1) * page > per_ring_budget {
+        pages = pages / 2
+    }
+    let mut reason: Option[String] = if pages * page < target {
+        if budget == locked {
+            Some("locked memory")
+        } else if budget == memory_budget {
+            Some("memory")
+        } else {
+            Some("group cap")
+        }
+    } else {
+        None
+    }
+    if !launch && pages * page < target {
+        reason = Some("dynamic attach")
+    }
+    Ok(RingPlan(pages: pages, target: target, budget: budget, reason: take reason))
+}
+
+pub fn plan_reduce(plan: RingPlan, is_pressure_errno: bool) -> Option[RingPlan] {
+    if plan.pages <= BASE_PAGES || !is_pressure_errno {
+        return None
+    }
+    Some(RingPlan(
+        pages: plan.pages / 2,
+        target: plan.target,
+        budget: plan.budget,
+        reason: Some("mmap refused"),
+    ))
+}
+
+pub fn format_perf_open_error(
+    event_name: String,
+    errno: i64,
+    paranoid: Option[String],
+    seccomp_active: bool,
+) -> String {
+    let mut out = clone("perf_event_open(")
+    string.push(mut out, event_name)
+    string.push(mut out, "): errno ")
+    let abs_err: u64 = if errno < 0 { int.truncate(-errno) } else { int.truncate(errno) }
+    string.push(mut out, bytes_io.format_u64_dec(abs_err))
+    // EACCES=13, EPERM=1, ENOSYS=38
+    if errno == 13 || errno == 1 || errno == 38 {
+        if let Some(p) = paranoid {
+            string.push(mut out, "; perf_event_paranoid=")
+            string.push(mut out, bytes_io.trim_ascii(p))
+        }
+        if seccomp_active {
+            string.push(mut out, "; a seccomp filter is active, check that it allows perf_event_open")
+        }
+        string.push(mut out, "; confirm target access and request CAP_PERFMON or a host perf policy that permits user-space sampling")
+    } else if errno == 22 {
+        // EINVAL=22
+        string.push(mut out, "; check the PMU event and /proc/sys/kernel/perf_event_max_sample_rate")
+    }
+    out
+}

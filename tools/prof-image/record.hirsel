@@ -1,0 +1,223 @@
+// Profiling capture record types and /proc/PID/maps executable-mapping parser
+// (mirrors crates/hirsel-prof/src/record.rs).
+
+pub type Event {
+    name: String,
+    unit: String,
+    kind: u64,
+    config: u64,
+}
+
+pub fn event_runtime() -> Event {
+    Event(name: "runtime", unit: "nanoseconds", kind: 0, config: 0)
+}
+
+pub fn event_cpu_clock() -> Event {
+    Event(name: "cpu-clock", unit: "nanoseconds", kind: 1, config: 0)
+}
+
+pub fn event_tracking() -> Event {
+    // PERF_COUNT_SW_DUMMY: delivers mmap/comm/task sideband records without sampling.
+    Event(name: "mapping tracking", unit: "", kind: 1, config: 9)
+}
+
+pub type Mapping {
+    start: u64,
+    end: u64,
+    offset: u64,
+    path: String,
+    dev_major: Option[u64],
+    dev_minor: Option[u64],
+    inode: u64,
+}
+
+pub type Identity: key {
+    dev_major: u64,
+    dev_minor: u64,
+    inode: u64,
+}
+
+pub fn mapping_identity(m: Mapping) -> Option[Identity] noalloc {
+    if m.inode == 0 {
+        return None
+    }
+    let Some(maj) = m.dev_major else { return None }
+    let Some(min) = m.dev_minor else { return None }
+    Some(Identity(dev_major: maj, dev_minor: min, inode: m.inode))
+}
+
+pub type Sample {
+    pc: u64,
+    kernel: bool,
+    cpu: Option[u64],
+    period: u64,
+    event: Event,
+    registers: Option[cfi.Registers],
+    stack: Bytes,
+    callers: List[u64],
+}
+
+pub type Kind =
+    SampleKind(Sample)
+    | MappingKind(Mapping)
+    | CommKind(String, bool)
+    | ForkKind(u64)
+    | ExitKind
+    | LostKind(u64)
+
+pub type Record {
+    time: u64,
+    pid: u64,
+    tid: u64,
+    kind: Kind,
+}
+
+pub fn is_sample_kind(k: Kind) -> bool noalloc {
+    match k {
+        SampleKind(_) => true,
+        _ => false,
+    }
+}
+
+fn is_ws(c: u8) -> bool noalloc {
+    c == 0x20 || c == 0x09 || c == 0x0d || c == 0x0c || c == 0x0b
+}
+
+fn parse_hex_plain(b: Bytes, lo: u64, hi: u64) -> Option[u64] noalloc {
+    if lo >= hi {
+        return None
+    }
+    let mut acc = 0u64
+    for i in lo .. hi {
+        let d = bytes_io.hex_nibble(b[i])
+        if d > 15 {
+            return None
+        }
+        if acc > (int.U64_MAX >> 4) {
+            return None
+        }
+        acc = (acc << 4) | int.widen(d)
+    }
+    Some(acc)
+}
+
+fn parse_dec_plain(b: Bytes, lo: u64, hi: u64) -> Option[u64] noalloc {
+    if lo >= hi {
+        return None
+    }
+    let mut acc = 0u64
+    for i in lo .. hi {
+        let c = b[i]
+        if c < b'0' || c > b'9' {
+            return None
+        }
+        let d: u64 = int.widen(c - b'0')
+        let Some(m) = int.checked_mul(acc, 10) else { return None }
+        let Some(s) = int.checked_add(m, d) else { return None }
+        acc = s
+    }
+    Some(acc)
+}
+
+fn next_field(b: Bytes, start: u64, limit: u64) -> Option[(u64, u64, u64)] noalloc {
+    let mut pos = start
+    while pos < limit && !is_ws(b[pos]) {
+        pos += 1
+    }
+    if pos == start || pos >= limit {
+        return None
+    }
+    let f_end = pos
+    while pos < limit && is_ws(b[pos]) {
+        pos += 1
+    }
+    Some((start, f_end, pos))
+}
+
+fn find_byte_in(b: Bytes, lo: u64, hi: u64, target: u8) -> Option[u64] noalloc {
+    for i in lo .. hi {
+        if b[i] == target {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Parse executable mappings from /proc/PID/maps text.
+pub fn parse_mappings(raw: Bytes) -> Result[List[Mapping], String] {
+    let n = list.len(raw)
+    let mut out: List[Mapping] = list.new()
+    let mut line_start = 0u64
+    for i in 0u64 .. (n + 1) {
+        if i == n || raw[i] == b'\n' {
+            let line_end = i
+            let cur_start = line_start
+            line_start = i + 1
+            if cur_start >= line_end {
+                continue
+            }
+            let Some((r_lo, r_hi, p1)) = next_field(raw, cur_start, line_end) else {
+                return Error("short mapping line")
+            }
+            let Some((perm_lo, perm_hi, p2)) = next_field(raw, p1, line_end) else {
+                return Error("short mapping line")
+            }
+            if perm_hi - perm_lo < 3 || raw[perm_lo + 2] != b'x' {
+                continue
+            }
+            let Some((off_lo, off_hi, p3)) = next_field(raw, p2, line_end) else {
+                return Error("short mapping line")
+            }
+            let Some((dev_lo, dev_hi, p4)) = next_field(raw, p3, line_end) else {
+                return Error("short mapping line")
+            }
+            let mut ino_end = p4
+            while ino_end < line_end && !is_ws(raw[ino_end]) {
+                ino_end += 1
+            }
+            let Some(inode) = parse_dec_plain(raw, p4, ino_end) else {
+                return Error("malformed mapping inode")
+            }
+            let mut path_lo = ino_end
+            while path_lo < line_end && is_ws(raw[path_lo]) {
+                path_lo += 1
+            }
+            let path = if path_lo < line_end {
+                bytes_io.lossy_string(raw, path_lo, line_end)
+            } else {
+                clone("")
+            }
+            let Some(dash) = find_byte_in(raw, r_lo, r_hi, b'-') else {
+                return Error("malformed mapping address range")
+            }
+            let Some(start_addr) = parse_hex_plain(raw, r_lo, dash) else {
+                return Error("malformed mapping start address")
+            }
+            let Some(end_addr) = parse_hex_plain(raw, dash + 1, r_hi) else {
+                return Error("malformed mapping end address")
+            }
+            let Some(offset) = parse_hex_plain(raw, off_lo, off_hi) else {
+                return Error("malformed mapping offset")
+            }
+            let Some(colon) = find_byte_in(raw, dev_lo, dev_hi, b':') else {
+                return Error("malformed mapping device")
+            }
+            let Some(major) = parse_hex_plain(raw, dev_lo, colon) else {
+                return Error("malformed mapping major device")
+            }
+            let Some(minor) = parse_hex_plain(raw, colon + 1, dev_hi) else {
+                return Error("malformed mapping minor device")
+            }
+            list.push(mut out, Mapping(
+                start: start_addr,
+                end: end_addr,
+                offset: offset,
+                path: take path,
+                dev_major: Some(major),
+                dev_minor: Some(minor),
+                inode: inode,
+            ))
+        }
+    }
+    Ok(take out)
+}

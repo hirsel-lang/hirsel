@@ -1,0 +1,448 @@
+// Linux procfs parsing & detached-debug discovery policy
+// (mirrors crates/hirsel-prof/src/host/linux/procfs.rs).
+
+const SLAB_TEXT: String = "[anon:hirsel-slab]"
+
+pub fn crc32_ieee(data: Bytes) -> u32 noalloc {
+    let mut c: u32 = 0xffffffffu32
+    for i in 0u64 .. list.len(data) {
+        let b: u32 = int.widen(data[i])
+        c = c ^ b
+        for _ in 0u64 .. 8 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1) ^ 0xedb88320u32
+            } else {
+                c = c >> 1
+            }
+        }
+    }
+    c ^ 0xffffffffu32
+}
+
+pub fn parse_thread_count(status_text: String) -> Result[u64, String] {
+    let b = string.as_bytes(status_text)
+    let n = list.len(b)
+    let mut start = 0u64
+    for i in 0u64 .. (n + 1) {
+        if i == n || b[i] == b'\n' {
+            let mut end = i
+            if end > start && b[end - 1] == b'\r' { end -= 1 }
+            let line = clone(string.slice(status_text, start, end))
+            start = i + 1
+            if let Some(rest) = bytes_io.strip_prefix(line, "Threads:") {
+                let trimmed = bytes_io.trim_ascii(rest)
+                let Some(cnt) = bytes_io.parse_u64_dec(trimmed) else {
+                    return Error("invalid Threads count in /proc/PID/status")
+                }
+                return Ok(cnt)
+            }
+        }
+    }
+    Error("missing Threads in /proc/PID/status")
+}
+
+pub fn parse_seccomp_active(status_text: String) -> bool {
+    let b = string.as_bytes(status_text)
+    let n = list.len(b)
+    let mut start = 0u64
+    for i in 0u64 .. (n + 1) {
+        if i == n || b[i] == b'\n' {
+            let mut end = i
+            if end > start && b[end - 1] == b'\r' { end -= 1 }
+            let line = clone(string.slice(status_text, start, end))
+            start = i + 1
+            if let Some(rest) = bytes_io.strip_prefix(line, "Seccomp:") {
+                let trimmed = bytes_io.trim_ascii(rest)
+                return trimmed != "0"
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_meminfo_available_bytes(meminfo: String) -> Option[u64] {
+    let b = string.as_bytes(meminfo)
+    let n = list.len(b)
+    let mut start = 0u64
+    for i in 0u64 .. (n + 1) {
+        if i == n || b[i] == b'\n' {
+            let mut end = i
+            if end > start && b[end - 1] == b'\r' { end -= 1 }
+            let line = clone(string.slice(meminfo, start, end))
+            start = i + 1
+            if let Some(rest) = bytes_io.strip_prefix(line, "MemAvailable:") {
+                let trimmed = bytes_io.trim_ascii(rest)
+                let tb = string.as_bytes(trimmed)
+                let mut sp = 0u64
+                while sp < list.len(tb) && tb[sp] != b' ' && tb[sp] != b'\t' {
+                    sp += 1
+                }
+                let kb_str = clone(string.slice(trimmed, 0, sp))
+                if let Some(kb) = bytes_io.parse_u64_dec(kb_str) {
+                    return Some(match int.checked_mul(kb, 1024) {
+                        Some(v) => v,
+                        None => int.U64_MAX,
+                    })
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_online_cpus(text: String) -> Result[List[u64], String] {
+    let trimmed = bytes_io.trim_ascii(text)
+    let b = string.as_bytes(trimmed)
+    let n = list.len(b)
+    if n == 0 {
+        return Error("no online CPUs for perf_event_open")
+    }
+    let mut cpus: List[u64] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. (n + 1) {
+        if i == n || b[i] == b',' {
+            let entry = bytes_io.trim_ascii(clone(string.slice(trimmed, start, i)))
+            start = i + 1
+            let eb = string.as_bytes(entry)
+            let mut dash: Option[u64] = None
+            for k in 0u64 .. list.len(eb) {
+                if eb[k] == b'-' {
+                    dash = Some(k)
+                    break
+                }
+            }
+            match dash {
+                Some(d) => {
+                    let lo_s = clone(string.slice(entry, 0, d))
+                    let hi_s = clone(string.slice(entry, d + 1, list.len(eb)))
+                    let Some(lo) = bytes_io.parse_u64_dec(lo_s) else { return Error("bad online CPU range") }
+                    let Some(hi) = bytes_io.parse_u64_dec(hi_s) else { return Error("bad online CPU range") }
+                    if lo > hi || hi - lo > 65536 { return Error("invalid online CPU range") }
+                    for c in lo .. (hi + 1) {
+                        list.push(mut cpus, c)
+                    }
+                },
+                None => {
+                    let Some(c) = bytes_io.parse_u64_dec(entry) else { return Error("bad online CPU id") }
+                    list.push(mut cpus, c)
+                },
+            }
+        }
+    }
+    if list.len(cpus) == 0 {
+        return Error("no online CPUs for perf_event_open")
+    }
+    Ok(take cpus)
+}
+
+// --- /proc/kallsyms parser & lookup ---
+
+pub type KernelSymbol {
+    address: u64,
+    label: Option[String],
+}
+
+pub type KernelSymbols {
+    entries: List[KernelSymbol],
+}
+
+fn parse_hex_plain_str(s: String) -> Option[u64] noalloc {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 { return None }
+    let mut acc = 0u64
+    for i in 0u64 .. n {
+        let d = bytes_io.hex_nibble(b[i])
+        if d > 15 { return None }
+        if acc > (int.U64_MAX >> 4) { return None }
+        acc = (acc << 4) | int.widen(d)
+    }
+    Some(acc)
+}
+
+fn ks_less(a: KernelSymbol, b: KernelSymbol) -> bool noalloc {
+    if a.address != b.address {
+        return a.address < b.address
+    }
+    let a_some = option.is_some(a.label)
+    let b_some = option.is_some(b.label)
+    !a_some && b_some
+}
+
+fn sort_kernel_symbols(mut syms: List[KernelSymbol]) {
+    let n = list.len(syms)
+    let mut i = 1u64
+    while i < n {
+        let cur = clone(syms[i])
+        let mut j = i
+        while j > 0 && ks_less(cur, syms[j - 1]) {
+            syms[j] = clone(syms[j - 1])
+            j -= 1
+        }
+        syms[j] = take cur
+        i += 1
+    }
+}
+
+fn split_ws_tokens(line: String) -> List[String] {
+    let b = string.as_bytes(line)
+    let n = list.len(b)
+    let mut out: List[String] = list.new()
+    let mut i = 0u64
+    while i < n {
+        while i < n && (b[i] == 0x20 || b[i] == 0x09 || b[i] == 0x0d) {
+            i += 1
+        }
+        let s = i
+        while i < n && b[i] != 0x20 && b[i] != 0x09 && b[i] != 0x0d {
+            i += 1
+        }
+        if i > s {
+            list.push(mut out, clone(string.slice(line, s, i)))
+        }
+    }
+    out
+}
+
+pub fn parse_kallsyms(text: String) -> KernelSymbols {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut entries: List[KernelSymbol] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. (n + 1) {
+        if i == n || b[i] == b'\n' {
+            let line = clone(string.slice(text, start, i))
+            start = i + 1
+            let toks = split_ws_tokens(line)
+            if list.len(toks) < 3 { continue }
+            let Some(addr) = parse_hex_plain_str(toks[0]) else { continue }
+            if addr == 0 { continue }
+            let kind = view toks[1]
+            let is_text = kind == "T" || kind == "t" || kind == "W" || kind == "w"
+            let label = if is_text {
+                let mut l = clone("[kernel] ")
+                string.push(mut l, toks[2])
+                if list.len(toks) >= 4 {
+                    string.push_char(mut l, ' ')
+                    string.push(mut l, toks[3])
+                }
+                Some(take l)
+            } else {
+                None
+            }
+            list.push(mut entries, KernelSymbol(address: addr, label: take label))
+        }
+    }
+    sort_kernel_symbols(mut entries)
+    KernelSymbols(entries: take entries)
+}
+
+pub fn kernel_label(ks: KernelSymbols, pc: u64) -> String {
+    let n = list.len(ks.entries)
+    let mut lo = 0u64
+    let mut hi = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if ks.entries[mid].address <= pc {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0 {
+        let prev = view ks.entries[lo - 1]
+        if let Some(l) = prev.label {
+            if pc == prev.address || lo < n {
+                return clone(l)
+            }
+        }
+    }
+    clone("[kernel]")
+}
+
+// --- Path & detached-debug helpers ---
+
+pub fn image_path(path: String) -> String {
+    let b = string.as_bytes(path)
+    let mut end = list.len(b)
+    let del = b" (deleted)"
+    if end >= 10 && list.compare_bytes(list.slice(b, end - 10, end), del) == Equal {
+        end -= 10
+    }
+    let mut start = 0u64
+    while start < end && b[start] == b'/' {
+        start += 1
+    }
+    clone(string.slice(path, start, end))
+}
+
+pub fn slab_script_path(pid: u64, maps: List[record.Mapping], cmdline: Bytes) -> Result[Option[String], String] {
+    let mut has_slab = false
+    for i in 0u64 .. list.len(maps) {
+        if maps[i].path == SLAB_TEXT {
+            has_slab = true
+            break
+        }
+    }
+    if !has_slab {
+        return Ok(None)
+    }
+    // Extract NUL-delimited argv[1]
+    let n = list.len(cmdline)
+    let mut first_nul = n
+    for i in 0u64 .. n {
+        if cmdline[i] == 0 {
+            first_nul = i
+            break
+        }
+    }
+    if first_nul >= n {
+        return Error("a slab host without a script argument")
+    }
+    let arg1_start = first_nul + 1
+    let mut arg1_end = arg1_start
+    while arg1_end < n && cmdline[arg1_end] != 0 {
+        arg1_end += 1
+    }
+    if arg1_end <= arg1_start {
+        return Error("a slab host without a script argument")
+    }
+    let script = bytes_io.lossy_string(cmdline, arg1_start, arg1_end)
+    let mut out = clone("/proc/")
+    string.push(mut out, bytes_io.format_u64_dec(pid))
+    let sb = string.as_bytes(script)
+    if list.len(sb) > 0 && sb[0] == b'/' {
+        string.push(mut out, "/root/")
+        string.push(mut out, image_path(script))
+    } else {
+        string.push(mut out, "/cwd/")
+        string.push(mut out, script)
+    }
+    Ok(Some(take out))
+}
+
+pub type DebugMatchKind =
+    MatchBuildId(Bytes)
+    | MatchDebuglinkCrc(u32)
+
+pub type DebugCandidate {
+    path: String,
+    kind: DebugMatchKind,
+}
+
+fn join_path_2(a: String, b: String) -> String {
+    if string.is_empty(a) { return clone(b) }
+    if string.is_empty(b) { return clone(a) }
+    let mut out = clone(a)
+    if string.as_bytes(a)[string.byte_len(a) - 1] != b'/' {
+        string.push_char(mut out, '/')
+    }
+    string.push(mut out, b)
+    out
+}
+
+fn parent_path(path: String) -> Option[String] {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n == 0 { return None }
+    let mut slash: Option[u64] = None
+    for i in 0u64 .. n {
+        if b[i] == b'/' { slash = Some(i) }
+    }
+    match slash {
+        Some(pos) => Some(clone(string.slice(path, 0, pos))),
+        None => Some(clone("")),
+    }
+}
+
+fn is_bare_filename(name: String) -> bool noalloc {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n == 0 || name == "." || name == ".." { return false }
+    for i in 0u64 .. n {
+        if b[i] == b'/' { return false }
+    }
+    true
+}
+
+pub fn detached_debug_candidates(
+    root: String,
+    path: String,
+    img_obj: object.ObjectFile,
+    osrelease: Option[String],
+) -> List[DebugCandidate] {
+    let mut out: List[DebugCandidate] = list.new()
+    let Some(dir) = parent_path(path) else { return take out }
+    let debug_root = join_path_2(root, "usr/lib/debug")
+    if let Some(id) = img_obj.build_id {
+        if list.len(id) > 1 {
+            let hex = bytes_io.hex_encode(id)
+            let mut rel = clone(".build-id/")
+            string.push(mut rel, clone(string.slice(hex, 0, 2)))
+            string.push_char(mut rel, '/')
+            string.push(mut rel, clone(string.slice(hex, 2, string.byte_len(hex))))
+            string.push(mut rel, ".debug")
+            list.push(mut out, DebugCandidate(
+                path: join_path_2(debug_root, take rel),
+                kind: MatchBuildId(clone(id)),
+            ))
+            if path == "[vdso]" {
+                if let Some(rel_ver) = osrelease {
+                    let vdso_name = match img_obj.arch {
+                        object.Aarch64 => "vdso.so",
+                        _ => "vdso64.so",
+                    }
+                    let mut vpath = join_path_2(root, "lib/modules")
+                    vpath = join_path_2(vpath, bytes_io.trim_ascii(rel_ver))
+                    vpath = join_path_2(vpath, "vdso")
+                    vpath = join_path_2(vpath, vdso_name)
+                    list.push(mut out, DebugCandidate(
+                        path: take vpath,
+                        kind: MatchBuildId(clone(id)),
+                    ))
+                }
+            }
+        }
+    }
+    if let Some((link_name, crc)) = img_obj.gnu_debuglink {
+        if is_bare_filename(link_name) {
+            let d1 = join_path_2(root, dir)
+            let d2 = join_path_2(d1, ".debug")
+            let d3 = join_path_2(debug_root, dir)
+            list.push(mut out, DebugCandidate(path: join_path_2(d1, link_name), kind: MatchDebuglinkCrc(crc)))
+            list.push(mut out, DebugCandidate(path: join_path_2(d2, link_name), kind: MatchDebuglinkCrc(crc)))
+            list.push(mut out, DebugCandidate(path: join_path_2(d3, link_name), kind: MatchDebuglinkCrc(crc)))
+        }
+    }
+    take out
+}
+
+fn bytes_eq(a: Bytes, b: Bytes) -> bool noalloc {
+    if list.len(a) != list.len(b) { return false }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn verify_procfs_detached_debug(
+    img_obj: object.ObjectFile,
+    dbg_raw: Bytes,
+    kind: DebugMatchKind,
+) -> bool {
+    let Ok(dbg_obj) = object.parse(dbg_raw) else { return false }
+    if dbg_obj.format != img_obj.format || dbg_obj.arch != img_obj.arch {
+        return false
+    }
+    let has_info = option.is_some(object.find_section_index(dbg_obj, ".debug_info"))
+    if !has_info && !image.has_symbol_table(dbg_obj) {
+        return false
+    }
+    match kind {
+        MatchBuildId(want_id) => match dbg_obj.build_id {
+            Some(actual) => bytes_eq(actual, want_id),
+            None => false,
+        },
+        MatchDebuglinkCrc(want_crc) => crc32_ieee(dbg_raw) == want_crc,
+    }
+}
