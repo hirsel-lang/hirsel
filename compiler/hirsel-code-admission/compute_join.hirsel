@@ -1,0 +1,341 @@
+// The materializer retains these spans in canonical block and instruction
+// order. HIRBODY contains no positions, and an annex's file/line/column
+// cannot recover either the item identity or the end of a span.
+pub type ComputeSpan: key {
+    item: u32,
+    start: u32,
+    end: u32,
+}
+
+pub type ComputeOrigins: key {
+    instructions: List[Option[ComputeSpan]],
+    terminators: List[Option[ComputeSpan]],
+    decisions: List[bool],
+    cold_calls: List[bool],
+    cold_edges: List[bool],
+    callable: List[u32],
+}
+
+type ComputeChecked {
+    root: Identity,
+    raw: Bytes,
+    items: List[String],
+    origins: List[Option[ComputeOrigins]],
+    children: List[Identity],
+    values: List[ValueObject],
+    body: Option[DecodedBody],
+    revisions: Map[u32, ComputeRevision],
+}
+
+// Each decoded row keeps its original byte ranges. Global operands go
+// through the owning unit's projection. Local operands stay local.
+pub type ComputeUnit {
+    raw: Bytes,
+    body: DecodedBody,
+    values: List[ValueObject],
+    functions: List[u32],
+    items: List[u32],
+    rows: ComputeRows,
+    revisions: Map[u32, ComputeRevision],
+    children: List[Identity],
+}
+
+pub type ComputeFunction {
+    identity: Identity,
+    signature: u32,
+    instance: u32,
+    owner: Option[(u64, u64)],
+    origins: Option[ComputeOrigins],
+}
+
+pub type ComputeJoin {
+    tables: ComputeTables,
+    reach: List[ComputeReach],
+    units: List[ComputeUnit],
+    exports: List[u32],
+    items: List[String],
+    functions: List[ComputeFunction],
+}
+
+type ComputeOrder {
+    key: Bytes,
+    index: u64,
+}
+
+fn compute_before(a: ComputeOrder, b: ComputeOrder) -> Order {
+    if key_before(a.key, b.key) { return Less }
+    if key_before(b.key, a.key) { return Greater }
+    Equal
+}
+
+fn compute_id(index: u64) -> Result[u32, AdmissionError] {
+    if index > 0xffffffff { return Error(Malformed("compute table overflow")) }
+    Ok(int.narrow(index))
+}
+
+fn compute_spans(mut spans: List[Option[ComputeSpan]], items: List[u32]) -> Result[(), AdmissionError] {
+    for i in 0u64 .. list.len(spans) {
+        let Some(s) = spans[i] else { continue }
+        let k: u64 = int.widen(s.item)
+        if k >= list.len(items) || s.end < s.start {
+            return Error(Malformed("invalid compute source span"))
+        }
+        spans[i] = Some(ComputeSpan(item: items[k], start: s.start, end: s.end))
+    }
+    Ok(())
+}
+
+fn compute_origins(f: Function, mut source: Option[ComputeOrigins], items: List[u32]) -> Result[(), AdmissionError] {
+    let Some(b) = view f.body else {
+        if option.is_some(source) { return Error(Malformed("source on a declaration")) }
+        return Ok(())
+    }
+    let Some(take s) = replace(mut source, None) else { return Error(Malformed("missing compute source table")) }
+    let mut spans = take s
+    if list.len(b.instructions) != list.len(spans.instructions) || list.len(b.blocks) != list.len(spans.terminators) {
+        return Error(Malformed("source count differs from compute body"))
+    }
+    compute_spans(mut spans.instructions, items)?
+    compute_spans(mut spans.terminators, items)?
+    source = Some(take spans)
+    Ok(())
+}
+
+fn compute_values(raw: Bytes, mut body: DecodedBody, data: Bytes, mut at: u64, mut d: Debit) -> Result[List[ValueObject], AdmissionError] {
+    let mut out: List[ValueObject] = []
+    let mut positions: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(body.constants) {
+        map.insert(mut positions, string.from(body.constants[i]), i)
+        let mut size = 0u64
+        let value = value_payload(list.slice(data, at, list.len(data)), mut size, mut d)?
+        at += size
+        row(mut d, i, 56)?
+        list.push(mut out, take value)
+    }
+    for i in 0u64 .. list.len(body.module.statics) {
+        let k = {
+            let Some(name) = view body.module.statics[i].constant else { continue }
+            let Some(id) = map.get(positions, name) else { return Error(wrong_value()) }
+            clone(id)
+        }
+        let facts = check_value(raw, body.module, body.module.statics[i].row.field_ranges[0], out[k], mut d)?
+        body.module.statics[i].bound = take facts
+    }
+    Ok(take out)
+}
+
+fn compute_reached(inputs: List[ComputeChecked], exports: List[Identity], mut d: Debit) -> Result[List[ComputeOrder], AdmissionError] {
+    if list.is_empty(exports) { return Error(Binding("missing compute export")) }
+    let mut owners: Map[Bytes, u64] = map.new()
+    for i in 0u64 .. list.len(inputs) {
+        check_definition(string.as_bytes(inputs[i].root.definition), mut d)?
+        let key = identity_key(inputs[i].root, mut d)?
+        if option.is_some(map.get(owners, key)) { return Error(Conflict(clone(inputs[i].root))) }
+        map.insert(mut owners, take key, i)
+    }
+    let mut pending: List[Bytes] = []
+    for id in exports {
+        check_definition(string.as_bytes(id.definition), mut d)?
+        list.push(mut pending, identity_key(id, mut d)?)
+    }
+    let mut seen = filled(list.len(inputs), 0)
+    let mut reached: List[ComputeOrder] = []
+    while let Some(take key) = list.pop(mut pending) {
+        let Some(i) = map.get(owners, key) else { return Error(Binding("missing compute unit")) }
+        if seen[i] != 0 { continue }
+        seen[i] = 1
+        members(mut d, 1)?
+        list.push(mut reached, ComputeOrder(key: take key, index: i))
+        for child in inputs[i].children {
+            check_definition(string.as_bytes(child.definition), mut d)?
+            list.push(mut pending, identity_key(child, mut d)?)
+        }
+    }
+    // Export traversal decides reachability only. Item and function
+    // ordinals are assigned by the full CoreIR identity order.
+    list.sort_stable(mut reached, compute_before)
+    Ok(take reached)
+}
+
+// HIRBODY and its constant slots are self-delimiting. Count printed
+// function ends outside quoted strings, including bodyless declarations.
+fn compute_text(input: Bytes, mut at: u64, functions: List[Function], mut d: Debit) -> Result[String, AdmissionError] {
+    let start = at
+    for f in functions {
+        loop {
+            let from = at
+            compute_line_end(input, mut at)?
+            if at-from >= 5 && list.slice(input, from, from+4) == b"fn f" { break }
+        }
+        if option.is_some(f.body) {
+            loop {
+                let from = at
+                compute_line_end(input, mut at)?
+                if at-from == 2 && input[from] == b'}' { break }
+            }
+        }
+    }
+    charge(mut d, at-start)?
+    let Ok(take text) = string.from_utf8(clone(list.slice(input, start, at))) else { return Error(source_mismatch()) }
+    Ok(take text)
+}
+
+fn compute_prepare(input: Bytes, mut at: u64, mut d: Debit) -> Result[ComputeChecked, AdmissionError] {
+    let mut size = 0u64
+    let module = body_payload(list.slice(input, at, list.len(input)), mut size, mut d)?
+    charge(mut d, size)?
+    let raw = clone(list.slice(input, at, at+size))
+    at += size
+    let mut body = checked_payload(raw, take module, mut d)?
+    let values = compute_values(raw, mut body, input, mut at, mut d)?
+    check_core(raw, body.module, mut d)?
+    let text = compute_text(input, mut at, body.module.functions, mut d)?
+    let mut source = compute_source(text, raw, body.module, mut d)?
+    d.decoded -= string.byte_len(text)
+    let (take children, take revisions) = compute_bindings(raw, body, mut d)?
+    let root = clone(function_identity(body.module, 0)?)
+    Ok(ComputeChecked(root: take root, raw: take raw, items: replace(mut source.items, []),
+        origins: replace(mut source.functions, []), values: take values, body: Some(take body),
+        children: take children, revisions: take revisions))
+}
+
+pub fn compute_read(input: Bytes, roots: List[Inline[u8, 32]], mut d: Debit) -> Result[ComputeJoin, AdmissionError] {
+    let mut at = 0u64
+    let mut src: List[ComputeChecked] = []
+    let mut by_digest: Map[DigestKey, u64] = map.new()
+    while at < list.len(input) {
+        let i = list.len(src)
+        row(mut d, i, 640)?
+        let unit = compute_prepare(input, mut at, mut d)?
+        let key = digest_key(compute_digest(unit.root))
+        if option.is_some(map.get(by_digest, key)) { return Error(Conflict(clone(unit.root))) }
+        map.insert(mut by_digest, key, i)
+        list.push(mut src, take unit)
+    }
+    let mut exports: List[Identity] = []
+    for key in roots {
+        let Some(i) = map.get(by_digest, digest_key(key)) else { return Error(Binding("unknown compute export")) }
+        list.push(mut exports, clone(src[i].root))
+    }
+    let reached = compute_reached(src, exports, mut d)?
+    let mut ids: Map[Bytes, u32] = map.new()
+    let mut names: Map[String, u32] = map.new()
+    let mut index = ComputeIndex(shapes: map.new(), literals: map.new(), aggregates: map.new(), constants: map.new(),
+        signatures: map.new(), pointees: map.new(), instances: map.new())
+    let tables = ComputeTables(layouts: [], statics: [], signatures: [], pointees: [], instances: [])
+    let mut j = ComputeJoin(tables: take tables, reach: [], units: [], exports: [], items: [], functions: [])
+    for selected in reached {
+        let i = selected.index
+        let raw = replace(mut src[i].raw, [])
+        let Some(take b) = replace(mut src[i].body, None) else { return Error(noncanonical()) }
+        let children = replace(mut src[i].children, [])
+        let revisions = replace(mut src[i].revisions, map.new())
+        let values = replace(mut src[i].values, [])
+        let unit = list.len(j.units)
+        let rows = compute_rows(raw, b, values, unit, mut index, mut j.tables, mut d)?
+        let mut items: List[u32] = []
+        for name in src[i].items {
+            let id = if let Some(k) = map.get(names, name) { clone(k) } else {
+                let k = compute_id(list.len(j.items))?
+                list.push(mut j.items, string.from(name))
+                map.insert(mut names, string.from(name), k)
+                k
+            }
+            list.push(mut items, id)
+        }
+        let mut functions: List[u32] = []
+        let mut repeated: List[(u64, u64, u64)] = []
+        for f in 0u64 .. list.len(b.module.functions) {
+            let identity = function_identity(b.module, compute_id(f)?)?
+            let key = identity_key(identity, mut d)?
+            let signature = rows.signatures[int.widen(b.module.functions[f].signature)]
+            let instance = rows.instances[int.widen(b.module.functions[f].instance)]
+            let id = if let Some(k) = map.get(ids, key) { clone(k) } else {
+                let k = compute_id(list.len(j.functions))?
+                list.push(mut j.functions, ComputeFunction(identity: clone(identity), signature: signature, instance: instance, owner: None, origins: None))
+                map.insert(mut ids, take key, k)
+                k
+            }
+            let at: u64 = int.widen(id)
+            if j.functions[at].signature != signature || j.functions[at].instance != instance { return Error(Conflict(clone(identity))) }
+            let mut origins = replace(mut src[i].origins[f], None)
+            compute_origins(b.module.functions[f], mut origins, items)?
+            if option.is_some(origins) {
+                if let Some((prior, old)) = j.functions[at].owner {
+                    if j.functions[at].origins != origins { return Error(Conflict(clone(identity))) }
+                    list.push(mut repeated, (prior, old, f))
+                } else {
+                    j.functions[at].owner = Some((unit, f))
+                    j.functions[at].origins = take origins
+                }
+            }
+            list.push(mut functions, id)
+        }
+        compute_hooks(b.module.tables, rows, functions, mut j.tables)?
+        list.push(mut j.units, ComputeUnit(raw: take raw, body: take b, values: take values, functions: take functions, items: take items,
+            rows: take rows, children: take children, revisions: take revisions))
+        for pair in repeated {
+            let held = d.decoded
+            let old = compute_code_key(j.units[pair.0], pair.1, mut d)?
+            let new = compute_code_key(j.units[unit], pair.2, mut d)?
+            if old != new {
+                let id = j.units[unit].functions[pair.2]
+                return Error(Conflict(clone(j.functions[int.widen(id)].identity)))
+            }
+            d.decoded = held
+        }
+    }
+    for u in j.units {
+        for slot in u.body.external {
+            let target = u.functions[int.widen(slot)]
+            if option.is_none(j.functions[int.widen(target)].owner) { return Error(Binding("unresolved compute slot")) }
+        }
+    }
+    for export in exports {
+        let Some(id) = map.get(ids, identity_key(export, mut d)?) else { return Error(Binding("unresolved compute export")) }
+        list.push(mut j.exports, id)
+    }
+    let reach = compute_retain(j, mut d)?
+    j.reach = take reach
+    Ok(take j)
+}
+
+// Site numbering consumes the retained module, before partition liveness.
+// Keep every span in the original functions for the descriptor and debug
+// consumers, including the end offsets ignored by the ordinal map.
+pub fn compute_anchors(j: ComputeJoin) -> (List[(u32, u32)], List[bool]) {
+    let mut keys: List[(u32, u32)] = []
+    let mut core: List[bool] = []
+    for path in j.items { list.push(mut core, std.string.starts_with(path, "core@1/")) }
+    for i in 0u64 .. list.len(j.functions) {
+        if j.reach[i] != ComputeBody { continue }
+        let Some(s) = view j.functions[i].origins else { continue }
+        for inst in s.instructions {
+            if let Some(span) = inst { list.push(mut keys, (span.item, span.start)) }
+        }
+        for term in s.terminators {
+            if let Some(span) = term { list.push(mut keys, (span.item, span.start)) }
+        }
+    }
+    (take keys, take core)
+}
+
+fn compute_part(mut frame: Bytes, value: Bytes) {
+    list.put_word_le(mut frame, list.len(value))
+    list.append(mut frame, value)
+}
+
+pub fn compute_digest(id: Identity) -> Inline[u8, 32] {
+    let mut frame: Bytes = []
+    compute_part(mut frame, b"hirsel.core-symbol.v1")
+    compute_part(mut frame, string.as_bytes(id.definition))
+    list.put_word_le(mut frame, 8u64)
+    list.put_word_le(mut frame, list.len(id.dictionaries))
+    list.put_word_le(mut frame, 8u64)
+    list.put_word_le(mut frame, list.len(id.closures))
+    for dictionary in id.dictionaries { compute_part(mut frame, string.as_bytes(dictionary)) }
+    for hash in id.closures { compute_part(mut frame, pin_bytes(hash)) }
+    let mut h = std.sha256.start()
+    std.sha256.add(mut h, frame, 0, list.len(frame))
+    std.sha256.finish(h)
+}

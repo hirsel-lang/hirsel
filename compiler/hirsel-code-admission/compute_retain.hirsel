@@ -1,0 +1,127 @@
+pub type ComputeReach: key = ComputeBody | ComputeStub | ComputeAbsent
+
+// Two indirect calls with the same convention can reach each other's
+// descriptors. Ignore pointer identities but keep address loans,
+// declared layouts, destination types, and result modes distinct.
+fn compute_lane(mut key: Bytes, rows: ComputeRows, ty: CoreType) {
+    match ty {
+        Word(lane) => list.push(mut key, lane),
+        Pointer(_) => list.push(mut key, 12u8),
+        Declared(id) => {
+            list.push(mut key, 255u8)
+            list.put_word_le(mut key, rows.layouts[int.widen(id)])
+        },
+    }
+}
+
+fn compute_convention(u: ComputeUnit, sig: TableRow) -> Result[Bytes, AdmissionError] {
+    let mut key: Bytes = []
+    if let Some(t) = sig.dest {
+        compute_lane(mut key, u.rows, Declared(t))
+    } else { list.push(mut key, 0u8) }
+    list.put_word_le(mut key, list.len(sig.params))
+    for p in sig.params {
+        list.push(mut key, p.mode)
+        list.push(mut key, p.loan)
+        if p.mode == 0 { compute_lane(mut key, u.rows, word_type(u.raw, p.at)?) }
+        if p.mode == 1 { compute_lane(mut key, u.rows, storage_type(u.raw, p.at)?) }
+    }
+    for p in sig.returns {
+        list.push(mut key, p.mode)
+        if p.mode == 0 { compute_lane(mut key, u.rows, word_type(u.raw, p.at)?) }
+    }
+    Ok(take key)
+}
+
+// v14 runtime operations for which a call cannot invoke a descriptor.
+// Any unclassified operation keeps the original module intact.
+fn compute_no_callback(raw: Bytes, c: Call) -> bool {
+    let op = runtime_tag(raw, c)
+    if op == 22 {
+        let host: u16 = list.word_le(raw, c.row.start+2)
+        return host == 12 || host == 13
+    }
+    match op {
+        15 | 17 | 18 | 19 | 20 | 21 | 27 | 28 | 29 | 30 | 31 | 32
+        | 37 | 38 | 39 | 41 | 42 | 43 | 44 | 45 | 46 | 59 | 60 | 61 | 62 | 63 | 64
+        | 67 | 68 | 76 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 101 | 102 | 103 | 104
+        | 107 | 108 | 109 | 111 | 126 | 127 | 131 | 132 | 133 | 134 | 136 | 137
+        | 145 | 147 | 149 | 150 | 151 | 152 | 153 | 154 | 191 | 192 | 193 | 194
+        | 195 | 196 | 197 | 200 | 201 => true,
+        _ => false,
+    }
+}
+
+fn compute_retain(j: ComputeJoin, mut d: Debit) -> Result[List[ComputeReach], AdmissionError] {
+    let n = list.len(j.functions)
+    charge(mut d, n*8)?
+    let mut original: List[ComputeReach] = []
+    for f in j.functions {
+        list.push(mut original, if option.is_some(f.owner) { ComputeBody } else { ComputeAbsent })
+    }
+    let mut describes = false
+    for u in j.units {
+        if !map.is_empty(u.revisions) { describes = true }
+        for f in u.body.module.functions { if (f.flags & 4) != 0 { return Ok(take original) } }
+    }
+    if !describes { return Ok(take original) }
+    let mut keep: List[ComputeReach] = []
+    list.fill(mut keep, n, ComputeAbsent)
+    let mut pending = clone(j.exports)
+    for row in j.tables.layouts {
+        if let Some(f) = row.hooks[0] { list.push(mut pending, f) }
+    }
+    let mut conventions: Map[Bytes, u64] = map.new()
+    let mut groups: List[u64] = []
+    let mut waiting: List[List[u32]] = []
+    let mut used: List[bool] = []
+    for row in j.tables.signatures {
+        let u = view j.units[row.0]
+        let key = compute_convention(u, u.body.module.tables.signatures[row.1])?
+        let index = if let Some(id) = map.get(conventions, key) { clone(id) } else {
+            let id = list.len(waiting)
+            map.insert(mut conventions, take key, id)
+            list.push(mut waiting, [])
+            list.push(mut used, false)
+            id
+        }
+        list.push(mut groups, index)
+    }
+    while let Some(next) = list.pop(mut pending) {
+        let at: u64 = int.widen(next)
+        if keep[at] == ComputeBody { continue }
+        let Some((unit, local)) = j.functions[at].owner else { return Ok(take original) }
+        let u = view j.units[unit]
+        let Some(b) = view u.body.module.functions[local].body else { return Error(noncanonical()) }
+        keep[at] = ComputeBody
+        for inst in b.instructions {
+            let refs = view inst.operands.refs
+            if inst.opcode == 2 {
+                list.push(mut pending, u.functions[int.widen(refs[1].id)])
+            } else if inst.opcode == 3 {
+                let f = u.functions[int.widen(refs[1].id)]
+                let pos: u64 = int.widen(f)
+                if keep[pos] != ComputeAbsent { continue }
+                let group = groups[int.widen(j.functions[pos].signature)]
+                keep[pos] = ComputeStub
+                if used[group] { list.push(mut pending, f) } else { list.push(mut waiting[group], f) }
+            } else if inst.opcode == 17 {
+                let c = view b.calls[int.widen(refs[0].id)]
+                let tag = u.raw[c.row.start]
+                if tag == 0 {
+                    list.push(mut pending, u.functions[int.widen(c.row.refs[0].id)])
+                } else if tag == 1 || tag == 4 {
+                    let sig = u.rows.signatures[int.widen(c.row.refs[c.args-1].id)]
+                    let group = groups[int.widen(sig)]
+                    if !used[group] {
+                        used[group] = true
+                        list.append(mut pending, waiting[group])
+                    }
+                } else if !compute_no_callback(u.raw, c) {
+                    return Ok(take original)
+                }
+            }
+        }
+    }
+    Ok(take keep)
+}

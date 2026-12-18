@@ -1,0 +1,254 @@
+pub type Identity {
+    definition: String,
+    dictionaries: List[String],
+    closures: List[Inline[u8, 32]],
+}
+
+fn alpha(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fn digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn version_ok(data: Bytes) -> bool {
+    if list.is_empty(data) || (list.len(data) > 1 && data[0] == b'0') {
+        return false
+    }
+    for b in data {
+        if !digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn hex_nibble(b: u8) -> Result[u8, AdmissionError] {
+    if digit(b) {
+        return Ok(b - b'0')
+    }
+    let lower = b | 32
+    if lower >= b'a' && lower <= b'f' {
+        return Ok(lower - b'a' + 10)
+    }
+    Error(Malformed("bad path escape"))
+}
+
+fn path_part(data: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
+    charge(mut d, list.len(data))?
+    let mut decoded: Bytes = list.new()
+    let mut canonical = true
+    let mut at = 0u64
+    while at < list.len(data) {
+        let b = data[at]
+        at += 1
+        if b == b'%' {
+            if list.len(data) - at < 2 {
+                return Error(Malformed("bad path escape"))
+            }
+            let v = (hex_nibble(data[at])? << 4) | hex_nibble(data[at + 1])?
+            if data[at] >= b'a' || data[at + 1] >= b'a' || alpha(v) || digit(v) || v == b'_' {
+                canonical = false
+            }
+            list.push(mut decoded, v)
+            at += 2
+        } else {
+            if !(alpha(b) || digit(b) || b == b'_') {
+                canonical = false
+            }
+            list.push(mut decoded, b)
+        }
+    }
+    if let None = string.view_utf8(decoded) {
+        return Error(Malformed("invalid path UTF-8"))
+    }
+    Ok(canonical)
+}
+
+fn definition(raw: Bytes, mut at: u64, mut d: Debit) -> Result[String, AdmissionError] {
+    let name = text(raw, mut at, mut d)?
+    check_definition(string.as_bytes(name), mut d)?
+    Ok(take name)
+}
+
+fn check_definition(data: Bytes, mut d: Debit) -> Result[(), AdmissionError] {
+    let n = list.len(data)
+    let mut sep = 0u64
+    while sep < n && data[sep] != b'@' {
+        sep += 1
+    }
+    if sep == n {
+        return Error(Malformed("missing package version"))
+    }
+    let mut slash = sep + 1
+    while slash < n && data[slash] != b'/' {
+        slash += 1
+    }
+    if slash == n {
+        return Error(Malformed("missing item name"))
+    }
+    let mut canonical = true
+    let mut start = slash + 1
+    let mut parts = 0u64
+    for end in slash + 1 .. n + 1 {
+        if end == n || data[end] == b'/' {
+            row(mut d, parts, 24)?
+            parts += 1
+            if !path_part(list.slice(data, start, end), mut d)? {
+                canonical = false
+            }
+            start = end + 1
+        }
+    }
+    charge(mut d, slash - sep - 1)?
+    let package_ok = path_part(list.slice(data, 0, sep), mut d)?
+    let scratch = int.saturating_add(int.saturating_mul(n, 4), 8)
+    charge(mut d, scratch)?
+    d.decoded -= scratch
+    if !canonical || !package_ok || !version_ok(list.slice(data, sep + 1, slash)) {
+        return Error(Malformed("noncanonical definition identity"))
+    }
+    Ok(())
+}
+
+fn strings(raw: Bytes, mut at: u64, mut d: Debit, level: u64) -> Result[List[String], AdmissionError] {
+    let mut out: List[String] = list.new()
+    let n = vector(raw, mut at, d, level)?
+    for i in 0u64 .. n {
+        let s = text(raw, mut at, mut d)?
+        row(mut d, i, 24)?
+        list.push(mut out, take s)
+    }
+    Ok(take out)
+}
+
+fn identity(raw: Bytes, mut at: u64, mut d: Debit, level: u64) -> Result[Identity, AdmissionError] {
+    let path = definition(raw, mut at, mut d)?
+    let dicts = strings(raw, mut at, mut d, level + 1)?
+    let n = vector(raw, mut at, d, level + 1)?
+    let mut closures: List[Inline[u8, 32]] = list.new()
+    for i in 0u64 .. n {
+        let h = digest(raw, mut at)?
+        row(mut d, i, 32)?
+        list.push(mut closures, h)
+    }
+    Ok(Identity(definition: take path, dictionaries: take dicts, closures: take closures))
+}
+
+fn hash_order(a: Inline[u8, 32], b: Inline[u8, 32]) -> Order {
+    for i in 0u64 .. 32 {
+        if a[i] != b[i] {
+            return order.compare(a[i], b[i])
+        }
+    }
+    Equal
+}
+
+fn pin_bytes(pin: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 { list.push(mut out, pin[i]) }
+    take out
+}
+
+fn hash_pair(domain: String, pin: Inline[u8, 32], data: Bytes) -> Inline[u8, 32] {
+    let mut prefix = pin_bytes(pin)
+    list.put_word_le(mut prefix, list.len(data))
+    let mut frame: Bytes = list.new()
+    list.put_word_le(mut frame, string.byte_len(domain))
+    list.append(mut frame, string.as_bytes(domain))
+    list.put_word_le(mut frame, 32u64)
+    list.append(mut frame, prefix)
+    let mut h = std.sha256.start()
+    std.sha256.add(mut h, frame, 0, list.len(frame))
+    std.sha256.add(mut h, data, 0, list.len(data))
+    std.sha256.finish(h)
+}
+
+fn same_id(a: Identity, b: Identity) -> bool {
+    if a.definition != b.definition || list.len(a.dictionaries) != list.len(b.dictionaries) ||
+        list.len(a.closures) != list.len(b.closures) { return false }
+    for i in 0u64 .. list.len(a.dictionaries) { if a.dictionaries[i] != b.dictionaries[i] { return false } }
+    for i in 0u64 .. list.len(a.closures) { if a.closures[i] != b.closures[i] { return false } }
+    true
+}
+
+// Encode the comparison fields of CoreIR Identity in order. A zero
+// ends a component or vector, a one starts another byte or element.
+// Compare decoded path components, including the module vector before
+// the item name. Neither path escaping nor a key prefix changes order.
+fn identity_key(id: Identity, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let path = string.as_bytes(id.definition)
+    let mut size = 8+list.len(path)*2+32*list.len(id.closures)
+    for dict in id.dictionaries { size += 2+string.byte_len(dict)*2 }
+    charge(mut d, size)?
+    let mut key: Bytes = list.with_capacity(size)
+    let mut last = list.len(path)
+    while last > 0 && path[last-1] != b'/' { last -= 1 }
+    let mut i = 0u64
+    while i < list.len(path) {
+        let ch = path[i]
+        i += 1
+        if ch == b'@' || ch == b'/' {
+            list.push(mut key, 0u8)
+            if ch == b'/' { list.push(mut key, if i == last { 0u8 } else { 1u8 }) }
+        } else {
+            list.push(mut key, 1u8)
+            if ch == b'%' {
+                if list.len(path)-i < 2 { return Error(noncanonical()) }
+                list.push(mut key, (hex_nibble(path[i])? << 4) | hex_nibble(path[i+1])?)
+                i += 2
+            } else { list.push(mut key, ch) }
+        }
+    }
+    list.push(mut key, 0u8)
+    for dict in id.dictionaries {
+        list.push(mut key, 1u8)
+        for ch in string.as_bytes(dict) {
+            list.push(mut key, 1u8)
+            list.push(mut key, ch)
+        }
+        list.push(mut key, 0u8)
+    }
+    list.push(mut key, 0u8)
+    for pin in id.closures {
+        for j in 0u64 .. 32 { list.push(mut key, pin[j]) }
+    }
+    Ok(take key)
+}
+
+fn key_before(a: Bytes, b: Bytes) -> bool {
+    for i in 0u64 .. list.len(a) {
+        if i >= list.len(b) { return false }
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    list.len(a) < list.len(b)
+}
+
+fn hex_pin(pin: Inline[u8, 32]) -> String {
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 32 {
+        let (hi, lo) = std.hex.encode_byte(pin[i], false)
+        list.push(mut out, hi)
+        list.push(mut out, lo)
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn function_identity(m: Module, index: u32) -> Result[View[Identity], AdmissionError] in m {
+    let f = view m.functions[int.widen(index)]
+    let Some(id) = view m.tables.instances[int.widen(f.instance)].identity else { return Error(noncanonical()) }
+    Ok(id)
+}
+
+type DigestKey = (u64, u64, u64, u64)
+
+fn digest_word(pin: Inline[u8, 32], start: u64) -> u64 noalloc {
+    let mut word = 0u64
+    for i in start .. start+8 { word = (word << 8) | int.widen::[u8, u64](pin[i]) }
+    word
+}
+
+fn digest_key(pin: Inline[u8, 32]) -> DigestKey noalloc {
+    (digest_word(pin, 0), digest_word(pin, 8), digest_word(pin, 16), digest_word(pin, 24))
+}

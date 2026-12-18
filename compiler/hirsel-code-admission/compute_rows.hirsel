@@ -1,0 +1,241 @@
+// The joined module shares original rows. A numeric operand is resolved
+// with its owner's projection, even for an imported signature's pointees.
+pub type ComputeRows {
+    layouts: List[u32],
+    statics: List[u32],
+    signatures: List[u32],
+    pointees: List[u32],
+    instances: List[u32],
+}
+
+pub type ComputeLayout {
+    owner: (u64, u64),
+    hooks: List[Option[u32]],
+}
+
+pub type ComputeStatic {
+    owner: (u64, u64),
+    alignment: u32,
+}
+
+pub type ComputeTables {
+    layouts: List[ComputeLayout],
+    statics: List[ComputeStatic],
+    signatures: List[(u64, u64)],
+    pointees: List[(u64, u64)],
+    instances: List[(u64, u64)],
+}
+
+type ComputeIndex {
+    shapes: Map[DigestKey, u32],
+    literals: Map[Bytes, u32],
+    aggregates: Map[Bytes, u32],
+    constants: Map[String, (u32, Inline[u8, 32])],
+    signatures: Map[Bytes, u32],
+    pointees: Map[Bytes, u32],
+    instances: Map[Bytes, u32],
+}
+
+fn compute_reference(r: ComputeRows, functions: List[u32], link: Reference) -> u32 {
+    let i: u64 = int.widen(link.id)
+    match link.kind {
+        LayoutRef => r.layouts[i],
+        StaticRef => r.statics[i],
+        SignatureRef => r.signatures[i],
+        PointeeRef | ResultPtrRef => r.pointees[i],
+        InstanceRef => r.instances[i],
+        FunctionRef => functions[i],
+        _ => link.id,
+    }
+}
+
+// This is an equality key, never a body on the wire. Retain the byte
+// runs between references, including signature loan and anchor paths.
+fn compute_row(mut w: ClosureWire, raw: Bytes, row: TableRow, r: ComputeRows, functions: List[u32], mut d: Debit) -> Result[(), AdmissionError] {
+    wide_count(mut w, list.len(row.refs), mut d)?
+    let mut at = row.start
+    for link in row.refs {
+        wide_count(mut w, link.start-at, mut d)?
+        wide_data(mut w, list.slice(raw, at, link.start), mut d)?
+        wide_id(mut w, compute_reference(r, functions, link), mut d)?
+        at = link.end
+    }
+    wide_count(mut w, row.end-at, mut d)?
+    wide_data(mut w, list.slice(raw, at, row.end), mut d)
+}
+
+fn compute_key(raw: Bytes, row: TableRow, r: ComputeRows, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let mut w = ClosureWire(data: [], growth: growth())
+    compute_row(mut w, raw, row, r, [], mut d)?
+    Ok(replace(mut w.data, []))
+}
+
+fn compute_intern(mut ids: Map[Bytes, u32], mut owners: List[(u64, u64)], take key: Bytes, owner: (u64, u64)) -> Result[u32, AdmissionError] {
+    if let Some(id) = map.get(ids, key) { return Ok(id) }
+    let id = compute_id(list.len(owners))?
+    map.insert(mut ids, take key, id)
+    list.push(mut owners, owner)
+    Ok(id)
+}
+
+fn compute_statics(raw: Bytes, b: DecodedBody, values: List[ValueObject], unit: u64, mut r: ComputeRows,
+                   mut index: ComputeIndex, mut tables: ComputeTables, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut claims: Map[String, Inline[u8, 32]] = map.new()
+    for i in 0u64 .. list.len(values) { map.insert(mut claims, string.from(b.constants[i]), values[i].claim) }
+    for i in 0u64 .. list.len(b.module.statics) {
+        let data = view b.module.statics[i]
+        let row = view data.row
+        let fresh = compute_id(list.len(tables.statics))?
+        let mut alignment = 0u32
+        let mut id = fresh
+        if let Some(name) = view data.constant {
+            let Some(claim) = map.get(claims, name) else { return Error(wrong_value()) }
+            if let Some((prior, expected)) = map.get(index.constants, name) {
+                if expected != claim { return Error(Binding("conflicting compute constant")) }
+                id = prior
+            } else {
+                map.insert(mut index.constants, string.from(name), (id, claim))
+            }
+        } else if raw[row.start] == 0 {
+            let mut at = row.start+1
+            alignment = word32(raw, mut at)?
+            let size = count(raw, mut at)?
+            let literal = list.slice(raw, at, at+size)
+            if let Some(prior) = map.get(index.literals, literal) {
+                id = prior
+                let pos: u64 = int.widen(id)
+                if alignment > tables.statics[pos].alignment { tables.statics[pos].alignment = alignment }
+            } else {
+                charge(mut d, size)?
+                map.insert(mut index.literals, clone(literal), id)
+            }
+        } else {
+            let key = compute_key(raw, row, r, mut d)?
+            if let Some(prior) = map.get(index.aggregates, key) {
+                id = prior
+            } else { map.insert(mut index.aggregates, take key, id) }
+        }
+        if id == fresh { list.push(mut tables.statics, ComputeStatic(owner: (unit, i), alignment: alignment)) }
+        list.push(mut r.statics, id)
+    }
+    Ok(())
+}
+
+fn compute_type_row(t: Tables, sigs: u64, pos: u64) -> View[TableRow] in t {
+    if pos < sigs { t.signatures[pos] } else { t.pointees[pos-sigs] }
+}
+
+// The dependent rows form a DAG. Finish every dependency before using
+// its global number. A back edge is invalid, even through a pointee.
+fn compute_types(raw: Bytes, t: Tables, unit: u64, mut r: ComputeRows, mut index: ComputeIndex,
+                 mut tables: ComputeTables, mut d: Debit) -> Result[(), AdmissionError] {
+    let sigs = list.len(t.signatures)
+    let n = sigs + list.len(t.pointees)
+    charge(mut d, n*21)?
+    let mut state = filled(n, 0)
+    list.fill(mut r.signatures, sigs, 0u32)
+    list.fill(mut r.pointees, n-sigs, 0u32)
+    let mut todo: List[(u64, u64)] = []
+    for root in 0u64 .. n {
+        if state[root] == 2 { continue }
+        list.push(mut todo, (root, 0))
+        while let Some((pos, start)) = list.pop(mut todo) {
+            let row = compute_type_row(t, sigs, pos)
+            state[pos] = 1
+            let mut pending = false
+            for k in start .. list.len(row.refs) {
+                let link = view row.refs[k]
+                let local: u64 = int.widen(link.id)
+                let child = match link.kind {
+                    SignatureRef => local,
+                    PointeeRef | ResultPtrRef => sigs+local,
+                    _ => continue,
+                }
+                if state[child] == 2 { continue }
+                if state[child] == 1 { return Error(Malformed("cyclic compute signature")) }
+                list.push(mut todo, (pos, k+1))
+                list.push(mut todo, (child, 0))
+                pending = true
+                break
+            }
+            if pending { continue }
+            let key = compute_key(raw, row, r, mut d)?
+            if pos < sigs {
+                r.signatures[pos] = compute_intern(mut index.signatures, mut tables.signatures, take key, (unit, pos))?
+            } else {
+                r.pointees[pos-sigs] = compute_intern(mut index.pointees, mut tables.pointees, take key, (unit, pos-sigs))?
+            }
+            state[pos] = 2
+        }
+    }
+    for i in 0u64 .. list.len(t.instances) {
+        let key = compute_key(raw, t.instances[i], r, mut d)?
+        let id = compute_intern(mut index.instances, mut tables.instances, take key, (unit, i))?
+        list.push(mut r.instances, id)
+    }
+    Ok(())
+}
+
+fn compute_rows(raw: Bytes, b: DecodedBody, values: List[ValueObject], unit: u64, mut index: ComputeIndex,
+                mut tables: ComputeTables, mut d: Debit) -> Result[ComputeRows, AdmissionError] {
+    let mut r = ComputeRows(layouts: [], statics: [], signatures: [], pointees: [], instances: [])
+    for i in 0u64 .. list.len(b.module.tables.shapes) {
+        let hash = digest_key(closure_hash(raw, b.module, compute_id(i)?, 0, mut d)?)
+        let id = if let Some(prior) = map.get(index.shapes, hash) { clone(prior) } else {
+            let fresh = compute_id(list.len(tables.layouts))?
+            map.insert(mut index.shapes, hash, fresh)
+            list.push(mut tables.layouts, ComputeLayout(owner: (unit, i), hooks: [None, None, None, None]))
+            fresh
+        }
+        list.push(mut r.layouts, id)
+    }
+    compute_statics(raw, b, values, unit, mut r, mut index, mut tables, mut d)?
+    compute_types(raw, b.module.tables, unit, mut r, mut index, mut tables, mut d)?
+    Ok(take r)
+}
+
+fn compute_hooks(t: Tables, r: ComputeRows, functions: List[u32], mut tables: ComputeTables) -> Result[(), AdmissionError] {
+    for i in 0u64 .. list.len(r.layouts) {
+        let to: u64 = int.widen(r.layouts[i])
+        for k in 0u64 .. 4 {
+            let Some(f) = t.shapes[i].hooks[k] else { continue }
+            let id = functions[int.widen(f)]
+            if let Some(prior) = tables.layouts[to].hooks[k] {
+                if id != prior { return Error(Binding("conflicting compute hook")) }
+            } else { tables.layouts[to].hooks[k] = Some(id) }
+        }
+    }
+    Ok(())
+}
+
+// Generated definitions can occur in two units. Only compare on a
+// collision, after both local function maps are complete.
+fn compute_code_key(u: ComputeUnit, f: u64, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let Some(b) = view u.body.module.functions[f].body else { return Error(noncanonical()) }
+    let mut w = ClosureWire(data: [], growth: growth())
+    wide_count(mut w, list.len(b.blocks), mut d)?
+    for block in b.blocks {
+        compute_row(mut w, u.raw, block.params, u.rows, u.functions, mut d)?
+        wide_count(mut w, block.insts.end-block.insts.start, mut d)?
+        for i in block.insts.start .. block.insts.end {
+            compute_row(mut w, u.raw, b.instructions[i].operands, u.rows, u.functions, mut d)?
+        }
+        compute_row(mut w, u.raw, block.term.row, u.rows, u.functions, mut d)?
+    }
+    wide_count(mut w, list.len(b.roots), mut d)?
+    for root in b.roots {
+        wide_id(mut w, u.rows.layouts[int.widen(root.0)], mut d)?
+        wide_byte(mut w, root.1, mut d)?
+    }
+    wide_count(mut w, list.len(b.values), mut d)?
+    for row in b.values { compute_row(mut w, u.raw, row, u.rows, u.functions, mut d)? }
+    wide_count(mut w, list.len(b.slots), mut d)?
+    for row in b.slots { compute_row(mut w, u.raw, row, u.rows, u.functions, mut d)? }
+    wide_count(mut w, list.len(b.addresses), mut d)?
+    for row in b.addresses { compute_row(mut w, u.raw, row, u.rows, u.functions, mut d)? }
+    wide_count(mut w, list.len(b.calls), mut d)?
+    for c in b.calls { compute_row(mut w, u.raw, c.row, u.rows, u.functions, mut d)? }
+    wide_count(mut w, list.len(b.edges), mut d)?
+    for row in b.edges { compute_row(mut w, u.raw, row, u.rows, u.functions, mut d)? }
+    Ok(replace(mut w.data, []))
+}
