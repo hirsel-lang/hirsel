@@ -1,0 +1,147 @@
+// Word codes 13..28 are integer packets, 29..32 are float packets.
+// The comparison mask uses unsigned lanes of the same width.
+fn float_mask(t: u8) -> u8 {
+    match t {
+        29 => 19, 30 => 27, 31 => 20, 32 => 28, _ => 0,
+    }
+}
+
+fn vector_input(raw: Bytes, m: Module, source: CoreType, size: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+    let Pointer(p) = source else { return Ok(false) }
+    let pt = view m.tables.pointees[int.widen(p)]
+    if raw[pt.start] == 4 {
+        let row = view m.statics[int.widen(pt.refs[0].id)].row
+        if raw[row.start] != 0 { return Ok(false) }
+        let mut at = row.start+5
+        return Ok(count(raw, mut at)? >= size)
+    }
+    if raw[pt.start] != 0 { return Ok(false) }
+    let place = storage_type(raw, pt.place_at)?
+    if let Word(_) = place { return Ok(true) }
+    let Declared(root) = place else { return Ok(false) }
+    // A row enters at even depth or deeper. Only revisit a shared
+    // dependency when the new path has less depth left.
+    charge(mut d, list.len(m.tables.shapes)+17*24)?
+    let mut seen = filled(list.len(m.tables.shapes), 0)
+    let mut stack: List[(u32, u64, u64)] = list.with_capacity(17)
+    list.push(mut stack, (root, 0u64, 0u64))
+    while let Some((id, level, next)) = list.pop(mut stack) {
+        let k: u64 = int.widen(id)
+        let row = view m.tables.shapes[k]
+        if next == 0 {
+            if int.widen(seen[k]) > level { continue }
+            seen[k] = int.truncate(level+1)
+            let repr = row_repr(raw, row)?
+            if repr != 0 && repr != 2 && repr != 4 { return Ok(false) }
+        }
+        for j in next .. list.len(row.field_ranges) {
+            let mut at = row.field_ranges[j].start
+            let mut depth = level+1
+            while raw[at] == 7 {
+                depth += 1
+                at += 1
+            }
+            if depth > 32 { return Ok(false) }
+            if raw[at] == 0 || raw[at] == 23 { continue }
+            if raw[at] != 1 || depth == 32 { return Ok(false) }
+            at += 1
+            let child = index(raw, mut at)?
+            list.push(mut stack, (id, level, j+1))
+            list.push(mut stack, (child, depth+1, 0u64))
+            break
+        }
+    }
+    Ok(true)
+}
+
+fn vector_operands(raw: Bytes, m: Module, b: LocalBody, inst: Instruction, mut d: Debit) -> Result[bool, AdmissionError] {
+    let r = view inst.operands.refs
+    let op = raw[r[0].end]
+    let a = b.lanes[int.widen(r[1].id)]
+    let z = b.lanes[int.widen(r[0].id)]
+    let binary = op <= 5 || op == 8 || (op >= 12 && op <= 14) || op == 16 || op == 17 ||
+        (op >= 19 && op <= 22) || op >= 38
+    if binary != (list.len(r) > 2 && r[2].kind == ValueRef) { return Ok(false) }
+    if op == 6 { return Ok(z >= 13 && a == lane_scalar(z-13)) }
+    if op == 7 || op == 18 {
+        if z < 13 { return Ok(false) }
+        let held = d.decoded
+        let valid = vector_input(raw, m, value_type(b, r[1].id), word_bytes(z), mut d)
+        d.decoded = held
+        return take valid
+    }
+    if a < 13 { return Ok(false) }
+    let lane = lane_scalar(a-13)
+    let integer = a < 29
+    if binary {
+        let rhs = b.lanes[int.widen(r[2].id)]
+        if op == 16 || op == 17 { return Ok(integer && z == a && rhs == lane) }
+        if op == 8 {
+            return Ok((lane == 2 || lane == 6) && z >= 13 && lane_scalar(z-13) == lane &&
+                      (rhs == 17 || rhs == 25) && vector_lanes(rhs) == vector_lanes(z))
+        }
+        if rhs != a { return Ok(false) }
+    }
+    Ok(match op {
+        0 | 1 | 2 | 3 | 12 | 13 | 14 | 15 | 19 => integer && z == a,
+        4 | 5 => z == (if integer { a } else { float_mask(a) }),
+        9 => integer && z >= 13 && z < 29 && word_bytes(a) == word_bytes(z),
+        10 => integer && z == 0,
+        11 => integer && z == 9,
+        20 => lane == 3 && z == a+1,
+        21 => lane == 3 && z == a,
+        22 => (lane == 3 || lane == 4) && (z == a-1 || z == a+3),
+        23 | 24 | 25 | 38 | 39 | 40 | 41 | 42 | 43 => !integer && z == a,
+        26 | 27 | 31 | 44 | 45 | 46 | 47 => !integer && z == float_mask(a),
+        28 | 29 | 30 | 48 => !integer && z == lane,
+        32 => float_mask(z) == a,
+        33 => a == 29 && z == 32,
+        34 | 35 => lane == 10 && z == a+2,
+        36 => a == 32 && z == 29,
+        37 => integer && z >= 29 && vector_lanes(z) == vector_lanes(a),
+        49 => lane == 11 && z == a-2,
+        _ => false,
+    })
+}
+
+fn vector_is(b: LocalBody, id: u32, ty: CoreType, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    if value_type(b, id) != ty { return Error(invalid_block(f, bi, "v\(id) is not \(core_debug(ty))")) }
+    Ok(())
+}
+
+fn vector_types(raw: Bytes, m: Module, b: LocalBody, inst: Instruction, f: u64, bi: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    if inst.opcode == 41 {
+        if !vector_operands(raw, m, b, inst, mut d)? { return Error(invalid_block(f, bi, "vector operand types")) }
+        return Ok(())
+    }
+    let input = b.lanes[int.widen(r[1].id)]
+    if inst.opcode == 42 {
+        vector_is(b, r[2].id, Word(9), f, bi)?
+        let place = storage_type(raw, b.addresses[int.widen(r[0].id)].place_at)?
+        if input < 13 || (place != Word(6) && place != Word(lane_scalar(input-13))) {
+            return Error(invalid_block(f, bi, "put_lanes operand types"))
+        }
+        return Ok(())
+    }
+    if inst.opcode == 53 {
+        if input < 13 { return Error(invalid_block(f, bi, "expected vector")) }
+        vector_is(b, r[0].id, Word(lane_scalar(input-13)), f, bi)?
+        if input < 29 || int.widen(raw[r[1].end]) >= vector_lanes(input) {
+            return Error(invalid_block(f, bi, "invalid vector index"))
+        }
+        return Ok(())
+    }
+    let result = value_type(b, r[0].id)
+    if inst.opcode == 52 {
+        // The canonical decoder has checked the result lane map.
+        vector_is(b, r[1].id, result, f, bi)?
+        return vector_is(b, r[2].id, result, f, bi)
+    }
+    let mask = float_mask(b.lanes[int.widen(r[0].id)])
+    if mask == 0 { return Error(invalid_block(f, bi, "expected float vector")) }
+    let first = if raw[r[0].end] == 1 { Word(mask) } else { result }
+    vector_is(b, r[1].id, first, f, bi)?
+    vector_is(b, r[2].id, result, f, bi)?
+    vector_is(b, r[3].id, result, f, bi)
+}

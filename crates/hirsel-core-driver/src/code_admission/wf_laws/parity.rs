@@ -187,7 +187,53 @@ b0:
     ]);
 }
 
+fn vectors() {
+    let source = r#"core v1
+sig g0 = (v4xf32, v4xu32, v8xi16, u64) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+b0(v0: v4xf32, v1: v4xu32, v2: v8xi16, v3: u64):
+  v4: v4xf32 = simd_select v1, v0, v0
+  v5: v4xu32 = simd is_finite v4
+  v6: f32 = simd_extract v4, 3
+  v7: v4xi32 = simd madd_i16 v2, v2
+  v8: v4xf64 = simd widen v4
+  v9: v4xf32 = simd_shuffle v4, v0, [0, 3, 5, 6]
+  return
+}
+"#;
+    let operands = "f0: b0: vector operand types";
+    parity_laws(&[
+        (source, ""),
+        (
+            &source.replace("select v1", "select v0"),
+            "f0: b0: v0 is not Vector(U32x4)",
+        ),
+        (&source.replace("v5: v4xu32", "v5: v4xf32"), operands),
+        (
+            &source.replace("v4, 3", "v4, 4"),
+            "f0: b0: invalid vector index",
+        ),
+        (
+            &source.replace("v6: f32", "v6: u32"),
+            "f0: b0: v6 is not Scalar(F32)",
+        ),
+        (&source.replace("v7: v4xi32", "v7: v8xi16"), operands),
+        (
+            &source.replace("madd_i16 v2, v2", "madd_i16 v2, v1"),
+            operands,
+        ),
+        (&source.replace("widen v4", "widen v1"), operands),
+        (
+            &source.replace("shuffle v4, v0", "shuffle v4, v1"),
+            "f0: b0: v1 is not Vector(F32x4)",
+        ),
+        (&source.replace("widen v4", "from v3"), operands),
+    ]);
+}
+
 pub(super) fn operations() {
+    vectors();
     let scalar = r#"core v1
 sig g0 = () -> ()
 inst n0 = app@1/main/f [] []
