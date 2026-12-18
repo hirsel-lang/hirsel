@@ -200,6 +200,11 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                             bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
                             data=Raw('glob(["core/core/**", "core/std/**"]) + ["core/tools/contract_exec.py", "core/tools/case_progress.py"]')))
+    out.append("\n" + call("hirsel_script_test", name="core-package-codec", script="tools/tests/package_codec.py",
+                            args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-package-codec/hirsel"],
+                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
+                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
+                            data=Raw('glob(["core/core/**", "core/std/**", "tools/tests/fixtures/package-codec/**"])')))
     # The compiler workspace laws (source, source-laws, read-source, format).
     compiler_members = ["hirsel-source", "hirsel-source-laws", "hirsel-read-source", "hirsel-format"]
     if buck_host_triple(reads) == "x86_64-unknown-linux-gnu":
