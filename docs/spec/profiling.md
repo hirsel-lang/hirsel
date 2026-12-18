@@ -677,9 +677,15 @@ Live memory defaults to 524,288 bytes. Other streams default to 65,536 bytes.
 A drain thread writes sealed chunks, and sealing a chunk wakes it. A finite
 task writer without memory tracing can splice another chunk into its ring
 when the next one is still sealed. It reuses these chunks until retirement.
-Growth is limited to 32 additional chunks per writer and 64 MiB of extra
-payload across the run. The writer never waits for the drain. If it cannot
-obtain space it drops the new record, and so does a record emitted while its
+Each writer can hold up to 32 additional chunks. The drain copies sealed
+prefixes into ordered 1 MiB blocks for a separate file writer, returning
+the chunks without waiting for each file write. Blocks and extra chunks
+share the same 64 MiB payload limit across the run. At that limit the
+drain can wait for a returned block. The worker never waits for the drain.
+On Linux the file writer requests incremental writeback and advises the
+kernel to discard clean pages behind the stream. Neither hint establishes
+durability. Finishing waits for the file writer and reports write failures.
+A worker that cannot obtain space drops the new record, and so does a record emitted while its
 thread's writer is already in use, such as from an allocation inside it.
 Each registration receives a zero-based sequence number. The drain writes
 one LOSS footer for each retired writer. It carries the producer loss total,

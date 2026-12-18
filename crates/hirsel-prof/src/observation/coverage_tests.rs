@@ -780,3 +780,134 @@ fn finite_workers_survive_stalled_drain_and_report_exhaustion() {
         json!([["lost", "mark", lost, 50001 - lost, 50000]])
     );
 }
+
+#[test]
+fn blocked_file_preserves_worker_order_and_sent_joins_until_real_overflow() {
+    use hirsel_observation_format::{HEADER_BYTES, MAGIC, RECORD_BYTES};
+    fn emit(stream: &mut Stream, tid: u32, n: &mut u64) {
+        let i = *n;
+        let id = u64::from(tid) * 1000000 + i / 9;
+        let (kind, words): (_, &[u64]) = match i % 9 {
+            0 => (Kind::Mark, &[1, 1, 1, id, 1, 0, 0]),
+            1 => (Kind::State, &[1, id, 4, 0, 0]),
+            2 => (Kind::Mark, &[1, 2, 1, id, 1, 0, 0]),
+            3 => (Kind::Link, &[1, id, 8, id]),
+            4 => (Kind::Mark, &[16, 1, 8, id, 1, 0, 0]),
+            5 => (Kind::Wake, &[1, id, 2, 0, 0, id]),
+            6 => (Kind::UnitState, &[id, 5, 0, 0]),
+            7 => (Kind::Counter, &[1, 1, id, 1]),
+            _ => (Kind::Mark, &[16, 2, 8, id, 1, 8, 1]),
+        };
+        stream.record(tid, i + 1, kind, words);
+        *n += 1;
+    }
+    let mut stream = Stream::new(RECORD_BYTES);
+    let mut expected = [0u64; 5];
+    // Hold the file for each wave. A worker stops issuing in the middle
+    // of the wave while its peers continue to publish.
+    for counts in [
+        [30277, 16002, 0, 0, 0],
+        [0, 0, 780, 0, 0],
+        [45630, 20096, 39162, 0, 29479],
+        [32558, 12668, 38367, 17457, 14105],
+        [0, 0, 0, 6928, 0],
+    ] {
+        stream.block_file(true);
+        for tick in 0..64 {
+            for (worker, &count) in counts.iter().enumerate() {
+                if worker == 0 && (10..42).contains(&tick) {
+                    continue;
+                }
+                let steps = if worker == 0 { 32 } else { 64 };
+                let step = if worker == 0 && tick >= 42 {
+                    tick - 32
+                } else {
+                    tick
+                };
+                let tid = worker as u32 + 1;
+                for _ in count * step / steps..count * (step + 1) / steps {
+                    emit(&mut stream, tid, &mut expected[worker]);
+                }
+            }
+            stream.drain();
+        }
+        stream.block_file(false);
+        stream.drain();
+    }
+    assert_eq!(expected.iter().sum::<u64>(), 303509);
+    // Finish the final partial requests so every begin has a unique Sent.
+    for (worker, n) in expected.iter_mut().enumerate() {
+        let tid = worker as u32 + 1;
+        while *n % 9 != 0 {
+            emit(&mut stream, tid, n);
+        }
+    }
+    let mut seen = [0u64; 5];
+    let bytes = stream.finish();
+    let mut wire = &bytes[MAGIC.len()..];
+    while !wire.is_empty() {
+        let kind = Kind::from_wire(u16::from_le_bytes(wire[12..14].try_into().unwrap())).unwrap();
+        let words = u16::from_le_bytes(wire[14..16].try_into().unwrap()) as usize;
+        assert_ne!(kind, Kind::Gap);
+        if !matches!(kind, Kind::End | Kind::Loss) {
+            let tid = u32::from_le_bytes(wire[8..12].try_into().unwrap()) as usize;
+            seen[tid - 1] += 1;
+            assert_eq!(
+                u64::from_le_bytes(wire[..8].try_into().unwrap()),
+                seen[tid - 1]
+            );
+        }
+        wire = &wire[HEADER_BYTES + words * 8..];
+    }
+    assert_eq!(seen, expected);
+    let dir = tempfile::tempdir().unwrap();
+    let path = profile(&dir, "pending.hprof", Some(bytes));
+    let q = Profile::open(&path).unwrap().quality().unwrap();
+    assert_eq!(q["runtime_events_retained"], expected.iter().sum::<u64>());
+    assert_eq!(q["runtime_events_lost"], 0);
+    let sent = crate::post_release(&path, None, 10).unwrap();
+    let complete = expected.iter().map(|n| n / 9).sum::<u64>();
+    assert_eq!(sent.observed_sent, complete);
+    assert_eq!(sent.unknown_requests, 0);
+    assert_eq!(sent.totals_ns.head_to_sent_ns, 8 * complete);
+
+    // Also stop the collector. No amount of file buffering frees a slot.
+    let mut stalled = Stream::new(RECORD_BYTES);
+    stalled.record(1, 1, Kind::Mark, &[1, 1, 1, 1, 1, 0, 0]);
+    stalled.record(1, 2, Kind::Mark, &[1, 2, 1, 1, 1, 0, 0]);
+    stalled.record(1, 3, Kind::Link, &[1, 1, 8, 1]);
+    stalled.block_file(true);
+    for i in 1..=50000 {
+        stalled.record(2, 3 + i, Kind::Mark, &[7, 0, 1, i + 1, 1, 0, 0]);
+    }
+    stalled.drain();
+    stalled.block_file(false);
+    stalled.record(1, 50004, Kind::Mark, &[16, 1, 8, 1, 1, 0, 0]);
+    stalled.record(1, 50005, Kind::Mark, &[16, 2, 8, 1, 1, 8, 1]);
+    let path = profile(&dir, "overflow.hprof", Some(stalled.finish()));
+    let retained = 34 * (RECORD_BYTES / (HEADER_BYTES + 7 * 8));
+    assert_eq!(
+        rows(
+            &path,
+            "SELECT retained,lost,lost_joins FROM worker_coverage WHERE tid=2"
+        ),
+        json!([[retained, 50000 - retained, 50000 - retained]])
+    );
+    let refused = crate::post_release(&path, None, 1).unwrap();
+    assert_eq!(refused.observed_sent, 0);
+    assert_eq!(refused.requests[0].status, "post_release_mark_gap");
+}
+
+#[test]
+fn file_drain_recycles_its_last_block_and_propagates_write_failure() {
+    use hirsel_rt_kernel::prof::testing::drain_file;
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("drained.observations");
+    drain_file(std::fs::File::create(&raw).unwrap(), 26500).unwrap();
+    let path = profile(&dir, "drained.hprof", Some(std::fs::read(&raw).unwrap()));
+    assert_eq!(
+        rows(&path, "SELECT attempted,retained,lost FROM worker_coverage"),
+        json!([[26500, 26500, 0]])
+    );
+    assert!(drain_file(std::fs::File::open(&raw).unwrap(), 26500).is_err());
+}

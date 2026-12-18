@@ -5,6 +5,20 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 };
 
+/// Start writeback in small ranges and release clean pages behind the
+/// cursor. Neither hint is a durability barrier.
+#[cfg(feature = "prof")]
+pub(crate) fn stream_writeback(file: &std::fs::File, offset: i64, size: i64) {
+    let fd = file.as_raw_fd();
+    // SAFETY: the live file owns fd and both ranges are nonnegative.
+    unsafe {
+        let _ = libc::sync_file_range(fd, offset, size, libc::SYNC_FILE_RANGE_WRITE);
+        if offset >= 4 * size {
+            let _ = libc::posix_fadvise(fd, offset - 4 * size, size, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+}
+
 /// Raise the soft descriptor limit at startup if the host permits it.
 #[inline]
 pub fn raise_fd_limit() {

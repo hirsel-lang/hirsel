@@ -19,6 +19,7 @@ use {
 
 mod chunks;
 mod coverage;
+mod output;
 mod rolling;
 use coverage::{Gaps, end, loss_footer, nested};
 
@@ -232,7 +233,7 @@ struct Shared {
     rolling: Option<Arc<rolling::Recorder>>,
     tasks: bool,
     chunk_bytes: usize,
-    burst_bytes: AtomicUsize,
+    burst_bytes: Arc<AtomicUsize>,
     live_memory: bool,
     memory: bool,
     /// Workers publish their buffers at startup. Hooks access only TLS.
@@ -241,6 +242,23 @@ struct Shared {
     done: AtomicBool,
     /// The drain waits here between passes; the run's end wakes it.
     drain: crate::host::park::Parker,
+}
+
+impl Shared {
+    fn finite(chunk_bytes: usize, tasks: bool, memory: bool, live_memory: bool) -> Arc<Self> {
+        Arc::new(Self {
+            rolling: None,
+            tasks,
+            chunk_bytes,
+            burst_bytes: Arc::new(MAX_CHUNK_BYTES.into()),
+            live_memory,
+            memory,
+            registered: AtomicU64::new(0),
+            new_threads: Mutex::default(),
+            done: AtomicBool::new(false),
+            drain: crate::host::park::Parker::new(),
+        })
+    }
 }
 
 /// Register before executing tasks. Nested schedulers reuse the same thread's
@@ -484,22 +502,8 @@ impl Run {
             }
         }
         output.flush()?;
-        let shared = Arc::new(Shared {
-            rolling: None,
-            tasks,
-            chunk_bytes,
-            burst_bytes: MAX_CHUNK_BYTES.into(),
-            live_memory,
-            memory,
-            registered: AtomicU64::new(0),
-            new_threads: Mutex::default(),
-            done: AtomicBool::new(false),
-            drain: crate::host::park::Parker::new(),
-        });
-        let reader = shared.clone();
-        let drain = thread::Builder::new()
-            .name("hirsel-profile".into())
-            .spawn(move || drain(&reader, output, rss_ns))?;
+        let shared = Shared::finite(chunk_bytes, tasks, memory, live_memory);
+        let drain = output::start(shared.clone(), output, rss_ns)?;
         *RUN.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shared.clone());
         crate::prof_units::start_units(tasks);
@@ -778,6 +782,8 @@ pub mod testing {
         chunk_bytes: usize,
         workers: Vec<(Arc<Thread>, Option<Writer>, usize)>,
         bytes: Vec<u8>,
+        blocked: Option<(output::Collector, output::Sink)>,
+        shared: Arc<Shared>,
     }
 
     impl Stream {
@@ -786,6 +792,8 @@ pub mod testing {
                 chunk_bytes,
                 workers: Vec::new(),
                 bytes: MAGIC.to_vec(),
+                blocked: None,
+                shared: Shared::finite(chunk_bytes, true, false, false),
             }
         }
 
@@ -801,7 +809,8 @@ pub mod testing {
                     let mut thread = Thread::new(tid, self.chunk_bytes).unwrap();
                     thread.sequence = self.workers.len() as u64;
                     let thread = Arc::new(thread);
-                    let writer = Writer::new(thread.clone(), self.chunk_bytes, true);
+                    let mut writer = Writer::new(thread.clone(), self.chunk_bytes, true);
+                    writer.drain = Some(self.shared.clone());
                     self.workers.push((thread, Some(writer), 0));
                     self.workers.len() - 1
                 }
@@ -828,16 +837,34 @@ pub mod testing {
             self.writer(tid).append_at(ts, kind, words, &[]);
         }
 
+        #[expect(clippy::unwrap_used, reason = "test helper: failure fails the test")]
+        pub fn block_file(&mut self, blocked: bool) {
+            if blocked {
+                assert!(self.blocked.is_none());
+                self.blocked = Some(output::channel(&self.shared.burst_bytes).unwrap());
+            } else {
+                let (mut collector, sink) = self.blocked.take().unwrap();
+                collector.flush().unwrap();
+                drop(collector);
+                sink.finish(&mut self.bytes).unwrap();
+            }
+        }
+
         /// Copy each sealed chunk of every worker, as one drain pass does.
         #[expect(clippy::unwrap_used, reason = "test helper: failure fails the test")]
         pub fn drain(&mut self) {
             for (thread, _, next) in &mut self.workers {
-                thread.drain(next, &mut self.bytes).unwrap();
+                if let Some((collector, _)) = &mut self.blocked {
+                    thread.drain(next, collector).unwrap();
+                } else {
+                    thread.drain(next, &mut self.bytes).unwrap();
+                }
             }
         }
 
         #[expect(clippy::unwrap_used, reason = "test helper: failure fails the test")]
         pub fn finish(mut self) -> Vec<u8> {
+            assert!(self.blocked.is_none());
             for (_, writer, _) in &mut self.workers {
                 drop(writer.take());
             }
@@ -848,6 +875,33 @@ pub mod testing {
             end(&mut self.bytes, self.workers.len() as u64, true, false).unwrap();
             self.bytes
         }
+    }
+
+    /// One block left after the rings grow. This forces the collector to
+    /// take the same block back for every subsequent file write.
+    #[expect(clippy::unwrap_used, reason = "test helper: failure fails the test")]
+    pub fn drain_file(file: File, events: u64) -> io::Result<()> {
+        let shared = Shared::finite(RECORD_BYTES, true, false, false);
+        shared.burst_bytes.store(3 << 20, Ordering::Relaxed);
+        let thread = Arc::new(Thread::new(1, RECORD_BYTES).unwrap());
+        let mut writer = Writer::new(thread.clone(), RECORD_BYTES, true);
+        writer.drain = Some(shared.clone());
+        for i in 1..=events {
+            writer.append_at(i, Kind::Mark, &[1, 0, 1, i, 1, 0, 0], &[]);
+        }
+        drop(writer);
+        assert_eq!(shared.burst_bytes.load(Ordering::Relaxed), 1 << 20);
+        shared.new_threads.lock().unwrap().push(thread);
+        shared.registered.store(1, Ordering::Relaxed);
+        shared.done.store(true, Ordering::Release);
+        let mut output = BufWriter::new(file);
+        output.write_all(&MAGIC)?;
+        #[expect(clippy::disallowed_methods, reason = "the test joins its file writer")]
+        let result = output::start(shared.clone(), output, 0)?.join().unwrap();
+        if result.is_ok() {
+            assert_eq!(shared.burst_bytes.load(Ordering::Relaxed), 3 << 20);
+        }
+        result
     }
 
     /// Write mapping records through the production chunk writer, then end the

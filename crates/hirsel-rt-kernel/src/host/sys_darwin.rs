@@ -5,6 +5,9 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 };
 
+#[cfg(feature = "prof")]
+pub(crate) fn stream_writeback(_file: &std::fs::File, _offset: i64, _size: i64) {}
+
 /// Raise the soft descriptor limit at startup if the host permits it.
 #[inline]
 pub fn raise_fd_limit() {
