@@ -1,0 +1,154 @@
+// The object writer supplies relocatable members. Build the ar container
+// here so both readers see the same offsets, padding and corruptions.
+fn ar_field(mut raw: Bytes, value: String, width: u64) {
+    let n = string.byte_len(value)
+    assert(n <= width)
+    list.append(mut raw, string.as_bytes(value))
+    for _ in n .. width { list.push(mut raw, 32) }
+}
+
+fn ar_member(mut raw: Bytes, name: String, data: Bytes) {
+    let start = list.len(raw)
+    ar_field(mut raw, name, 16)
+    for width in [12u64, 6u64, 6u64, 8u64] { ar_field(mut raw, "0", width) }
+    ar_field(mut raw, "\(list.len(data))", 10)
+    list.push(mut raw, 96)
+    list.push(mut raw, 10)
+    assert(list.len(raw) == start+60)
+    list.append(mut raw, data)
+    if list.len(data) % 2 == 1 { list.push(mut raw, 10) }
+}
+
+fn indexed_archive(name: String, table: Bytes) -> Bytes {
+    let mut raw: Bytes = b"!<arch>\n"
+    ar_member(mut raw, name, table)
+    take raw
+}
+
+fn member_archive(name: String, unit: Bytes, apple: bool) -> Bytes {
+    let mut raw = if apple {
+        indexed_archive("/", b"\x00\x00\x00\x01\x00\x00\x00\x54_hfl_f\x00")
+    } else {
+        indexed_archive("/", b"\x00\x00\x00\x01\x00\x00\x00\x52hfl_f\x00")
+    }
+    ar_member(mut raw, name, unit)
+    take raw
+}
+
+fn index_examples() -> List[(Bytes, String)] {
+    let bad = " is not an indexed ar archive"
+    // The index occupies 14 bytes. Byte 82 is the next member header.
+    let mut inside = indexed_archive("/", b"\x00\x00\x00\x01\x00\x00\x00\x53hfl_f\x00")
+    ar_member(mut inside, "a.o/", b"data")
+    let mut long = indexed_archive("/", filled(4, 0))
+    ar_member(mut long, "//", b"dir/a.o/\n")
+    ar_member(mut long, "/0", b"data")
+    let mut parent = indexed_archive("/", filled(4, 0))
+    ar_member(mut parent, "#1/2", b"..data")
+    [
+        (b"abc", clone(bad)),
+        (b"!<thin>\n", " is a thin archive; its members are not inside the pinned bytes"),
+        (b"!<arch>\n", clone(bad)),
+        (indexed_archive("a.o/", b"data"), clone(bad)),
+        (indexed_archive("/", filled(4, 0)), ""),
+        (indexed_archive("/SYM64/", filled(8, 0)), ""),
+        (indexed_archive("__.SYMDEF", filled(8, 0)), ""),
+        (indexed_archive("__.SYMDEF_64", filled(16, 0)), ""),
+        (indexed_archive("/", b"\x00\x00\x00\x01"), clone(bad)),
+        (indexed_archive("__.SYMDEF", b"\x00\x00\x00\x00\x07\x00\x00\x00"), clone(bad)),
+        (take inside, clone(bad)),
+        (take long, clone(bad)),
+        (take parent, take bad),
+    ]
+}
+
+fn replace_member(raw: Bytes, pattern: Bytes, replacement: Bytes) -> Bytes {
+    assert(list.len(pattern) == list.len(replacement))
+    let mut result = clone(raw)
+    for i in 0u64 .. list.len(raw) {
+        if std.list.starts_with(list.slice(raw, i, list.len(raw)), pattern) {
+            list.copy_from_slice(mut result, i, replacement)
+            return take result
+        }
+    }
+    assert(false)
+    take result
+}
+
+fn object_examples() -> List[(bool, Bytes, String)] {
+    let valid = elf_unit()
+    let mut wrong_machine = clone(valid)
+    wrong_machine[18] = 183
+    wrong_machine[19] = 0
+    let missing = " does not define hfl_f, declared at app@1/native/f"
+    let malformed = ": member a.o is not a relocatable object for x86_64-unknown-linux-gnu"
+    let wrong = ": member a.o is not a relocatable object for aarch64-apple-darwin"
+    let no_line = ": the ABI of hfl_f is missing, but its header declares hfl_f stack () -> (), declared at app@1/native/f"
+    let stale = ": the ABI of hfl_f is hfl_f waits () -> (), but its header declares hfl_f stack () -> (), declared at app@1/native/f"
+    [
+        (false, replace_member(valid, b".hirsel_abi\x00", b".hirsel_bad\x00"), " has no ABI text"),
+        (false, replace_member(valid, b"hfl_f stack", b"hfl_f waits"), take stale),
+        (false, replace_member(valid, b"() -> ()\n", b"() -> () "), clone(no_line)),
+        (false, replace_member(valid, b"hfl_f stack", b"hfl_f\xffstack"), take no_line),
+        (false, clone(valid), ""),
+        (false, take wrong_machine, clone(malformed)),
+        (false, clone(list.slice(valid, 0, 63)), take malformed),
+        (false, elf_weak(), clone(missing)),
+        (false, elf_no_stack(), ": member a.o has no .note.GNU-stack, which is not an admitted object feature"),
+        (false, elf_extra(), ": member a.o defines alien, which does not start with the prefix hfl_"),
+        (true, apple_unit(), ""),
+        (true, apple_platform_mismatch(), clone(wrong)),
+        (true, apple_version_mismatch(), take wrong),
+        (true, apple_data(), take missing),
+    ]
+}
+
+// Send the exact bytes, independent SHA-256 pin and verdict to the Rust
+// reader. Frame lengths keep arbitrary binary members out of text parsing.
+fn emit_archive(out: Stdout, data: Bytes) -> bool waits {
+    let mut prefix: Bytes = list.new()
+    list.put_word_le(mut prefix, list.len(data))
+    let Ok(_) = stdout.write_bytes(out, prefix) else { return false }
+    let Ok(_) = stdout.write_bytes(out, data) else { return false }
+    true
+}
+
+fn archive_example(out: Stdout, raw: Bytes, target: String, suffix: String, leaf: Option[ForeignLeaf]) -> bool waits {
+    let pin = std.sha256.hash(raw)
+    let expected = if suffix == "" { "" } else {
+        "FFI-3: archive object \(hex_pin(pin)) of app@1/native for \(target)\(suffix)"
+    }
+    let valid = match leaf {
+        None => index_case(raw, pin, expected),
+        Some(row) => object_case(row, target, raw, pin, expected),
+    }
+    valid && emit_archive(out, raw) && emit_archive(out, pin_bytes(pin)) &&
+        emit_archive(out, string.as_bytes(target)) && emit_archive(out, string.as_bytes(expected))
+}
+
+fn archive_examples(out: Stdout, leaf: ForeignLeaf) -> u64 waits {
+    let linux = "x86_64-unknown-linux-gnu"
+    let indices = index_examples()
+    for i in 0u64 .. list.len(indices) {
+        let (raw, suffix) = view indices[i]
+        if !archive_example(out, raw, linux, suffix, None) { return 201+i }
+    }
+    let objects = object_examples()
+    for i in 0u64 .. list.len(objects) {
+        let (apple, data, suffix) = view objects[i]
+        let target = if apple { "aarch64-apple-darwin" } else { clone(linux) }
+        let raw = member_archive("a.o/", data, apple)
+        if !archive_example(out, raw, target, suffix, Some(clone(leaf))) { return 301+i }
+    }
+    let a = member_archive("one.o/", elf_unit(), false)
+    let b = member_archive("two.o/", elf_unit(), false)
+    let left = hex_pin(std.sha256.hash(a))
+    let right = hex_pin(std.sha256.hash(b))
+    let duplicate = "FFI-3: symbol hfl_f is defined by archive object \(left) of app@1/a and by archive object \(right) of app@1/b"
+    if !link_case(leaf, a, b, duplicate) { return 400 }
+    let versions = member_archive("version.o/", elf_versions(), false)
+    if !versioned_link(leaf, versions) { return 403 }
+    if !emit_archive(out, a) || !emit_archive(out, b) || !emit_archive(out, string.as_bytes(duplicate)) ||
+        !emit_archive(out, versions) { return 404 }
+    0
+}

@@ -100,17 +100,22 @@ pub(in crate::code_admission) fn law_module(
     units.joined(&entry).unwrap()
 }
 
-// Hirsel supplies the fixture inputs and exact expected result in the last
-// column. Freeze both dimensions and the refusal count on the oracle side.
-fn examples<const N: usize, const M: usize>(law: &str, refused: usize) -> [[String; M]; N] {
-    let (module, entry) = law_module("", &["tests/body", "tests/publication_examples", law]);
+fn law_output(source: &str, laws: &[&str]) -> Vec<u8> {
+    let (module, entry) = law_module(source, laws);
     let report = hirsel_core_eval::run_stdio(&module, entry, &[0], 32 << 20, &[], None);
     assert!(
         matches!(&report.outcome, hirsel_core_eval::Outcome::Returned(v) if v.as_slice() == [0]),
-        "{law}: {:?}",
+        "{laws:?}: {:?}",
         report.outcome
     );
-    let text = String::from_utf8(report.stdout).unwrap();
+    report.stdout
+}
+
+// Hirsel supplies the fixture inputs and exact expected result in the last
+// column. Freeze both dimensions and the refusal count on the oracle side.
+fn examples<const N: usize, const M: usize>(law: &str, refused: usize) -> [[String; M]; N] {
+    let output = law_output("", &["tests/body", "tests/publication_examples", law]);
+    let text = String::from_utf8(output).unwrap();
     let mut fields = text.split_terminator('\0');
     let cases: [[String; M]; N] =
         std::array::from_fn(|_| std::array::from_fn(|_| fields.next().unwrap().to_owned()));
@@ -193,6 +198,10 @@ fn fixture_with_grant(
     extra: &str,
     grant: Option<hirsel_core_eval::CompilerGrant>,
 ) {
+    evaluate(&fixture_code(fixture, law, extra), law, grant);
+}
+
+fn fixture_code(fixture: &Fixture, law: &str, extra: &str) -> String {
     let recipe = fixture.recipe.encode();
     let root = Key {
         kind: 3,
@@ -243,9 +252,8 @@ fn duplicate() -> Bytes {{ {duplicate} }}
     } else {
         String::new()
     };
-    evaluate(
-        &format!(
-            r#"
+    format!(
+        r#"
 fn complete() -> Bytes {{ {complete} }}
 fn recipe_size() -> u64 {{ {n} }}
 fn root() -> Inline[u8, 32] {{ {expected:?} }}
@@ -256,10 +264,7 @@ fn limits() -> Limits {{
 {variants}
 {extra}
 "#
-        ),
-        law,
-        grant,
-    );
+    )
 }
 
 pub(super) fn exact_inventory() {
@@ -578,7 +583,7 @@ pub(super) fn foreign_rows(recipe: &Recipe) {
     let mut fixture = Fixture::new("entry");
     fixture.recipe = recipe.clone();
     fixture.object(ObjectKind::ForeignArchive, b"abc".to_vec());
-    fixture_source(&fixture, "tests/foreign_rows", &archive_laws::cases(recipe));
+    archive_laws::cases(&fixture);
 }
 
 pub(super) fn packed_inline() {

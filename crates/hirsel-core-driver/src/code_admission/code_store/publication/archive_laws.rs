@@ -3,99 +3,85 @@ use hirsel_code_admission::foreign::SealedArchive;
 use hirsel_core_ir::decode::DecodeBudget;
 use std::fmt::Write as _;
 
-fn member(raw: &mut Vec<u8>, name: &str, data: &[u8]) {
-    let header = format!(
-        "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-        0,
-        0,
-        0,
-        0,
-        data.len()
-    );
-    assert_eq!(header.len(), 60);
-    raw.extend_from_slice(header.as_bytes());
-    raw.extend_from_slice(data);
-    if data.len() % 2 == 1 {
-        raw.push(b'\n');
+fn field<'a>(input: &mut &'a [u8]) -> &'a [u8] {
+    let len = u64::from_le_bytes(input.split_off(..8).unwrap().try_into().unwrap());
+    input.split_off(..usize::try_from(len).unwrap()).unwrap()
+}
+
+fn archive_ref(raw: &[u8]) -> ObjectRef {
+    ObjectRef {
+        hash: ObjectKind::ForeignArchive.hash(raw),
+        len: raw.len() as u64,
     }
 }
 
-fn indexed(name: &str, table: &[u8]) -> Vec<u8> {
-    let mut raw = b"!<arch>\n".to_vec();
-    member(&mut raw, name, table);
-    raw
-}
-
-pub(super) fn cases(recipe: &Recipe) -> String {
-    let bad = " is not an indexed ar archive";
-    let mut rows = vec![
-        (b"abc".to_vec(), bad),
+pub(super) fn cases(fixture: &Fixture) {
+    // Only the platform object writer lives here. Hirsel assembles the
+    // archives and emits the same pinned bytes it passed to its reader.
+    let mut members = String::new();
+    for (name, data) in [
+        ("elf_unit", elf_member(false, true, false)),
+        ("elf_weak", elf_member(true, true, false)),
+        ("elf_no_stack", elf_member(false, false, false)),
+        ("elf_extra", elf_member(false, true, true)),
+        ("elf_versions", elf_symbols(false, true, false, true)),
+        ("apple_unit", apple_member(1, 26 << 16, true)),
+        ("apple_platform_mismatch", apple_member(2, 26 << 16, true)),
         (
-            b"!<thin>\n".to_vec(),
-            " is a thin archive; its members are not inside the pinned bytes",
+            "apple_version_mismatch",
+            apple_member(1, (26 << 16) + 1, true),
         ),
-        (b"!<arch>\n".to_vec(), bad),
-        (indexed("a.o/", b"data"), bad),
-        (indexed("/", &[0; 4]), ""),
-        (indexed("/SYM64/", &[0; 8]), ""),
-        (indexed("__.SYMDEF", &[0; 8]), ""),
-        (indexed("__.SYMDEF_64", &[0; 16]), ""),
-        (indexed("/", &[0, 0, 0, 1]), bad),
-        (indexed("__.SYMDEF", &[0, 0, 0, 0, 7, 0, 0, 0]), bad),
-    ];
-    // The index occupies 14 bytes. Byte 82 is the next member header.
-    let mut inside = indexed("/", b"\0\0\0\x01\0\0\0\x53hfl_f\0");
-    member(&mut inside, "a.o/", b"data");
-    rows.push((inside, bad));
-    let mut long = indexed("/", &[0; 4]);
-    member(&mut long, "//", b"dir/a.o/\n");
-    member(&mut long, "/0", b"data");
-    rows.push((long, bad));
-    let mut parent = indexed("/", &[0; 4]);
-    member(&mut parent, "#1/2", b"..data");
-    rows.push((parent, bad));
-
-    let mut law = String::from("fn index_laws() -> u64 {\n");
-    for (i, (data, suffix)) in rows.into_iter().enumerate() {
-        let object = ObjectRef {
-            hash: ObjectKind::ForeignArchive.hash(&data),
-            len: data.len() as u64,
-        };
-        let expected = if suffix.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "FFI-3: archive object {} of app@1/native for {TARGET}{suffix}",
-                object.hash
-            )
-        };
-        let observed = match SealedArchive::open(
-            data.clone(),
-            object,
-            &DefPath::from_full("app@1/native").unwrap(),
-            TARGET,
-            None,
-            &DecodeBudget::fixture().debit(),
-        ) {
-            Ok(_) => String::new(),
-            Err(hirsel_code_admission::AdmissionError::Refused(why)) => why,
-            Err(error) => panic!("unexpected case {i}: {error:?}"),
-        };
-        assert_eq!(observed, expected, "index case {i}");
+        ("apple_data", apple_member(1, 26 << 16, false)),
+    ] {
         writeln!(
-            law,
-            "    if !index_case({}, {:?}, {expected:?}) {{ return {} }}",
-            bytes_literal(&data),
-            object.hash.0,
-            i + 1
+            members,
+            "fn {name}() -> Bytes {{ {} }}",
+            bytes_literal(&data)
         )
         .unwrap();
     }
-    law.push_str("    0\n}\n");
-    object_cases(&recipe.foreign_modules[0], &mut law);
-    link_cases(&recipe.foreign_modules[0], &mut law);
-    versioned_link(&mut law);
-    law
+    let law = "tests/foreign_rows";
+    let source = fixture_code(fixture, law, &members);
+    let output = law_output(&source, &[law, "tests/archive_examples"]);
+    let mut input = output.as_slice();
+    let leaf = &fixture.recipe.foreign_modules[0];
+    for (headers, count, refused) in [(false, 13, 9), (true, 14, 12)] {
+        let mut rejected = 0;
+        for i in 0..count {
+            let raw = field(&mut input);
+            let object = archive_ref(raw);
+            assert_eq!(field(&mut input), object.hash.0);
+            let target = std::str::from_utf8(field(&mut input)).unwrap();
+            let expected = std::str::from_utf8(field(&mut input)).unwrap();
+            let opened = SealedArchive::open(
+                raw.to_vec(),
+                object,
+                &leaf.module,
+                target,
+                None,
+                &DecodeBudget::fixture().debit(),
+            );
+            let result = opened.and_then(|archive| {
+                if headers {
+                    archive.check_headers(object, leaf, target, None)?;
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => assert!(expected.is_empty(), "archive {i}: expected {expected}"),
+                Err(hirsel_code_admission::AdmissionError::Refused(why)) => {
+                    assert!(!expected.is_empty());
+                    assert_eq!(why, expected, "archive {i}");
+                    rejected += 1;
+                }
+                Err(other) => panic!("unexpected archive refusal {i}: {other:?}"),
+            }
+        }
+        assert_eq!(rejected, refused);
+    }
+    link_cases(leaf, &mut input);
+    versioned_link(field(&mut input).to_vec());
+    assert!(input.is_empty());
 }
 
 fn elf_member(weak: bool, stack: bool, extra: bool) -> Vec<u8> {
@@ -196,115 +182,13 @@ fn apple_member(platform: u32, minos: u32, text: bool) -> Vec<u8> {
     file.write().unwrap()
 }
 
-fn object_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut String) {
-    let valid = elf_member(false, true, false);
-    let mut wrong_machine = valid.clone();
-    wrong_machine[18..20].copy_from_slice(&183u16.to_le_bytes());
-    let missing = " does not define hfl_f, declared at app@1/native/f";
-    let malformed = ": member a.o is not a relocatable object for x86_64-unknown-linux-gnu";
-    writeln!(law, "fn object_laws(leaf: ForeignLeaf) -> u64 {{").unwrap();
-    let change = |from: &[u8], to: &[u8]| {
-        assert_eq!(from.len(), to.len());
-        let mut bytes = valid.clone();
-        let pos = bytes.windows(from.len()).position(|s| s == from).unwrap();
-        bytes[pos..pos + to.len()].copy_from_slice(to);
-        bytes
-    };
-    let no_line = ": the ABI of hfl_f is missing, but its header declares hfl_f stack () -> (), declared at app@1/native/f";
-    let stale = ": the ABI of hfl_f is hfl_f waits () -> (), but its header declares hfl_f stack () -> (), declared at app@1/native/f";
-    let linux = [
-        (
-            change(b".hirsel_abi\0", b".hirsel_bad\0"),
-            " has no ABI text",
-        ),
-        (change(b"hfl_f stack", b"hfl_f waits"), stale),
-        (change(b"() -> ()\n", b"() -> () "), no_line),
-        (change(b"hfl_f stack", b"hfl_f\xffstack"), no_line),
-        (valid.clone(), ""),
-        (wrong_machine, malformed),
-        (valid[..63].to_vec(), malformed),
-        (elf_member(true, true, false), missing),
-        (
-            elf_member(false, false, false),
-            ": member a.o has no .note.GNU-stack, which is not an admitted object feature",
-        ),
-        (
-            elf_member(false, true, true),
-            ": member a.o defines alien, which does not start with the prefix hfl_",
-        ),
-    ];
-    let mac = "aarch64-apple-darwin";
-    let wrong = ": member a.o is not a relocatable object for aarch64-apple-darwin";
-    let apple = [
-        (apple_member(1, 26 << 16, true), ""),
-        (apple_member(2, 26 << 16, true), wrong),
-        (apple_member(1, (26 << 16) + 1, true), wrong),
-        (apple_member(1, 26 << 16, false), missing),
-    ];
-    let cases = linux
-        .into_iter()
-        .map(|(data, suffix)| (TARGET, data, suffix))
-        .chain(apple.into_iter().map(|(data, suffix)| (mac, data, suffix)));
-    for (i, (target, data, suffix)) in cases.enumerate() {
-        let mut raw = if target == mac {
-            indexed("/", b"\0\0\0\x01\0\0\0\x54_hfl_f\0")
-        } else {
-            indexed("/", b"\0\0\0\x01\0\0\0\x52hfl_f\0")
-        };
-        member(&mut raw, "a.o/", &data);
-        let object = ObjectRef {
-            hash: ObjectKind::ForeignArchive.hash(&raw),
-            len: raw.len() as u64,
-        };
-        let expected = if suffix.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "FFI-3: archive object {} of app@1/native for {target}{suffix}",
-                object.hash
-            )
-        };
-        let opened = SealedArchive::open(
-            raw.clone(),
-            object,
-            &leaf.module,
-            target,
-            None,
-            &DecodeBudget::fixture().debit(),
-        );
-        let observed =
-            match opened.and_then(|archive| archive.check_headers(object, leaf, target, None)) {
-                Ok(()) => String::new(),
-                Err(hirsel_code_admission::AdmissionError::Refused(why)) => why,
-                Err(error) => panic!("unexpected case {i}: {error:?}"),
-            };
-        assert_eq!(observed, expected, "member case {i}");
-        writeln!(
-            law,
-            "    if !object_case(leaf, {target:?}, {}, {:?}, {expected:?}) {{ return {} }}",
-            bytes_literal(&raw),
-            object.hash.0,
-            i + 1
-        )
-        .unwrap();
-    }
-    law.push_str("    0\n}\n");
-}
-
-fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut String) {
+fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, input: &mut &[u8]) {
     use hirsel_code_admission::foreign::{ArchiveOrigin, check_distinct_definitions};
-    let unit = elf_member(false, true, false);
-    let build = |name| {
-        let mut raw = indexed("/", b"\0\0\0\x01\0\0\0\x52hfl_f\0");
-        member(&mut raw, name, &unit);
-        let object = ObjectRef {
-            hash: ObjectKind::ForeignArchive.hash(&raw),
-            len: raw.len() as u64,
-        };
-        (raw, object)
-    };
-    let (a, first) = build("one.o/");
-    let (b, second) = build("two.o/");
+    let a = field(input).to_vec();
+    let b = field(input).to_vec();
+    let expected = std::str::from_utf8(field(input)).unwrap();
+    let first = archive_ref(&a);
+    let second = archive_ref(&b);
     shared_pin(leaf, &a, first);
     let left = DefPath::from_full("app@1/a").unwrap();
     let right = DefPath::from_full("app@1/b").unwrap();
@@ -320,8 +204,8 @@ fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut Stri
     };
     let budget = DecodeBudget::fixture();
     let debit = budget.debit();
-    let one = SealedArchive::open(a.clone(), first, &left, TARGET, None, &debit).unwrap();
-    let two = SealedArchive::open(b.clone(), second, &right, TARGET, None, &debit).unwrap();
+    let one = SealedArchive::open(a, first, &left, TARGET, None, &debit).unwrap();
+    let two = SealedArchive::open(b, second, &right, TARGET, None, &debit).unwrap();
     let repeated =
         check_distinct_definitions(vec![(&one, origin, &[]), (&one, origin, &[])], &debit).unwrap();
     assert_eq!(repeated.defined.len(), 1);
@@ -330,34 +214,14 @@ fn link_cases(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, law: &mut Stri
     else {
         panic!("expected duplicate archive definition");
     };
-    let expected = format!(
-        "FFI-3: symbol hfl_f is defined by archive object {} of app@1/a and by archive object {} of app@1/b",
-        first.hash, second.hash
-    );
     assert_eq!(why, expected);
-    writeln!(
-        law,
-        "fn link_laws(leaf: ForeignLeaf) -> bool {{ link_case(leaf, {}, {}, {expected:?}) }}",
-        bytes_literal(&a),
-        bytes_literal(&b)
-    )
-    .unwrap();
 }
 
-fn versioned_link(law: &mut String) {
+fn versioned_link(raw: Vec<u8>) {
     use hirsel_code_admission::foreign::{ArchiveOrigin, check_distinct_definitions};
     use hirsel_code_admission::{AdmissionError, Limit};
     use hirsel_core_ir::decode::DecodeLimits;
-    let mut raw = indexed("/", b"\0\0\0\x01\0\0\0\x52hfl_f\0");
-    member(
-        &mut raw,
-        "version.o/",
-        &elf_symbols(false, true, false, true),
-    );
-    let object = ObjectRef {
-        hash: ObjectKind::ForeignArchive.hash(&raw),
-        len: raw.len() as u64,
-    };
+    let object = archive_ref(&raw);
     let module = DefPath::from_full("app@1/native").unwrap();
     let origin = ArchiveOrigin {
         object,
@@ -365,7 +229,7 @@ fn versioned_link(law: &mut String) {
         path: None,
     };
     let archive = SealedArchive::open(
-        raw.clone(),
+        raw,
         object,
         &module,
         TARGET,
@@ -422,12 +286,6 @@ fn versioned_link(law: &mut String) {
         (exact.peak_bytes(), debit.held_bytes(), exact.used_slots()),
         (384, 192, 3)
     );
-    writeln!(
-        law,
-        "fn versioned_object() -> Bytes {{ {} }}",
-        bytes_literal(&raw)
-    )
-    .unwrap();
 }
 
 fn shared_pin(leaf: &hirsel_core_ir::release_recipe::ForeignLeaf, raw: &[u8], object: ObjectRef) {
