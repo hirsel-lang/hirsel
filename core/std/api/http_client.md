@@ -206,6 +206,7 @@ pub fn proxy_from_values(https_proxy: Option[String], all_proxy: Option[String],
 pub fn proxy_from_env(e: Env) -> Result[ProxyPolicy, ProxyError]
 pub fn proxy_host(p: Proxy) -> View[String] in p noalloc
 pub fn proxy_port(p: Proxy) -> u16 noalloc
+pub fn proxy_has_auth(p: Proxy) -> bool noalloc
 pub fn proxy_bypasses(p: Proxy, host: String, port: u16) -> bool noalloc
 pub fn proxy_for(policy: ProxyPolicy, host: String, port: u16, secure: bool) -> Option[(String, u16)]
 pub type RedirectHop: send { from_url: String, to_url: String, status: u16, hop: u8, same_origin: bool, https: bool }
