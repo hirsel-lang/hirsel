@@ -253,6 +253,17 @@ impl OsProcess {
                 Metadata::source(target, n_place, describe_mode)
                     .with_launch_identity(revision, n_place_explicit)
             } else {
+                #[cfg(all(hirsel_fault_laws, feature = "sim-world"))]
+                let (digest, revision, launch_metadata) =
+                    if hirsel_rt_kernel::sim_hooks::is_active() {
+                        (
+                            None,
+                            None,
+                            Metadata::source as fn(&str, u64, bool) -> Metadata,
+                        )
+                    } else {
+                        (digest, revision, launch_metadata)
+                    };
                 let mut launch = match digest {
                     Some(digest) => {
                         Metadata::embedded(Some(digest), target, n_place, describe_mode)
@@ -591,20 +602,7 @@ pub(crate) unsafe fn run_sourced_for_sim<'a>(
     // SAFETY: the caller pins all OS configuration, parameter names, and source tables.
     unsafe {
         input.init_wake_phases();
-        let operations = input.directory_ops.as_ref();
-        run_with_sources_and_probe::<false>(
-            input,
-            parameter_names,
-            sources,
-            entry,
-            |os, handle| match operations {
-                Some(operations) => (operations.probe)(os, handle),
-                None => Err(io::Error::from(io::ErrorKind::Unsupported)),
-            },
-            launch_metadata,
-            |views| launch_options::parse::<false>(views, input),
-            run,
-        )
+        super::run_sourced(input, parameter_names, sources, entry, launch_metadata, run)
     }
 }
 
