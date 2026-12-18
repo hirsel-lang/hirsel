@@ -115,4 +115,28 @@ HopRow ==
 
 HopsSpec == (Init /\ domain = "independent" /\ matched = 0)
             /\ [][Consume /\ HopRow /\ UNCHANGED vars]_<<vars, matched>>
+
+AnswersRow ==
+    LET scene == <<"independent", "shared_relay", "earlier_relay_on_opposite_hop",
+                   "missing_hop", "observation_error", "coverage_gap">>[(matched \div 5) + 1]
+        slot == matched % 5
+    IN IF slot < 4
+       THEN LET first == slot % 2 = 0
+                cross == scene = "earlier_relay_on_opposite_hop"
+                control == IF first
+                           THEN IF cross THEN <<"Relay(7)", "Relay(8)">> ELSE <<"AccessPath(3)">>
+                           ELSE <<"AccessPath(4)">>
+                target == CASE first /\ cross -> <<"Overlay(7)">>
+                             [] first \/ cross \/ scene = "shared_relay" -> <<"Relay(7)">>
+                             [] scene = "independent" -> <<"Overlay(7)">>
+                             [] OTHER -> <<"unknown">>
+            IN /\ Observed("ProbeResult", <<scene, 9, 0, <<1 + (slot \div 2), 7>>,
+                          <<3 + (slot % 2), 7>>, "TimedOut", control, target>>, <<>>)
+               /\ Row.state = <<>>
+       ELSE LET votes == Cardinality({i \in {matched-3, matched-1} : TransitPair(i)})
+            IN /\ Observed("Assessment", scene, <<>>)
+               /\ Row.state = <<4, 2, votes, 2-votes, IF scene = "independent" THEN 0 ELSE 2>>
+
+AnswersSpec == (Init /\ domain = "independent" /\ matched = 0)
+               /\ [][Consume /\ AnswersRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================
