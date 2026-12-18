@@ -238,11 +238,7 @@ pub(crate) fn edge_start(
         grants.push(dns_grant_fields(right.label, &entry.name, &entry.provider));
         rights.push(right);
     }
-    let encoded = if grants.is_empty() {
-        "00000000".into()
-    } else {
-        hirsel_core_ids::hex::encode(&dns_wire_call(0, &grants)?)
-    };
+    let encoded = hirsel_core_ids::hex::encode(&dns_wire_call(0, &grants)?);
     let mut words = vec![format!("--certs-dns-grants={encoded}")];
     if let Some(certs) = certs {
         if let Some(directory) = &certs.directory {
