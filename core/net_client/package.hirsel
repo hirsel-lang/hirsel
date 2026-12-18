@@ -1,0 +1,366 @@
+const DISCOVERY: String = "/info/refs?service=git-upload-pack"
+
+fn get(url: String, take headers: List[std.http_client.Header]) -> std.http_client.Fetch {
+    std.http_client.Fetch(method: "GET", url: clone(url), headers: take headers, body: [])
+}
+
+fn field(name: String, value: Bytes) -> std.http_client.Header {
+    std.http_client.Header(name: clone(name), value: Public(clone(value)))
+}
+
+fn safe_path(path: String) -> bool {
+    if path == ""
+        || std.string.contains("/\(path)/", "//")
+        || std.string.contains("/\(path)/", "/./")
+        || std.string.contains("/\(path)/", "/../") {
+        return false
+    }
+    let Ok(uri) = std.uri.parse(path) else {
+        return false
+    }
+    uri.path.start == 0 && uri.path.end == string.byte_len(path) && !std.string.contains(path, "%")
+}
+
+pub fn registry(
+    s: client.Session,
+    origin: String,
+    path: String,
+    revalidate: bool,
+    deadline_ns: u64,
+) -> Result[Option[client.Response], client.Error] waits {
+    let Registry(bound) = client.authority(s) else {
+        return Error(Denied)
+    }
+    if bound != origin || !safe_path(path) {
+        return Error(Denied)
+    }
+    let url = "\(origin)/\(path)"
+    let mut headers: List[std.http_client.Header] = list.new()
+    if revalidate {
+        list.push(mut headers, field("Cache-Control", b"no-cache"))
+    }
+    let mut r = client.issue(s, get(url, take headers), 0, deadline_ns)?
+    let code = std.http_client.status(client.head(r))
+    if code == 200 {
+        return Ok(Some(take r))
+    }
+    if code == 404 {
+        if std.http_client.advertised_length(client.head(r)) == Some(0) {
+            let mut probe: Bytes = list.with_capacity(1)
+            let _ = client.read(mut r, mut probe)?
+        }
+        return Ok(None)
+    }
+    if code == 410 && std.string.starts_with(path, "c/") {
+        let mut reason: Bytes = list.with_capacity(4096)
+        while list.len(reason) < 4096 {
+            if client.read(mut r, mut reason)? == 0 {
+                break
+            }
+        }
+        return Error(Protocol(
+            "fetching \(url): HTTP 410 (taken down): \(git.lossy(list.slice(reason,0,order.min(list.len(reason),4096))))",
+        ))
+    }
+    Error(Protocol("fetching \(url): HTTP \(code)"))
+}
+
+pub fn registry_bytes(
+    take response: client.Response,
+    path: String,
+    limit: u64,
+) -> Result[Bytes, client.Error] waits {
+    let mut r = take response
+    if let Some(size) = std.http_client.advertised_length(client.head(r)) {
+        if size > limit {
+            return Error(Protocol("registry object \(path) exceeds \(limit) bytes"))
+        }
+    }
+    let mut out: Bytes = list.new()
+    let mut buf: Bytes = list.with_capacity(order.min(65536, int.saturating_add(limit, 1)))
+    loop {
+        list.clear(mut buf)
+        let n = client.read(mut r, mut buf)?
+        if n == 0 {
+            break
+        }
+        if n > limit - list.len(out) {
+            return Error(Protocol("registry object \(path) exceeds \(limit) bytes"))
+        }
+        list.append(mut out, buf)
+    }
+    Ok(take out)
+}
+
+// Redirects return control to the paid scope. A different origin needs fresh authority.
+pub opaque type Follow: send {
+    route: client.Route,
+    count: u64
+}
+
+pub fn destination(f: Follow) -> View[client.Route] in f {
+    view f.route
+}
+
+pub type Download: send = Body(client.Response) | Redirect(Follow)
+
+fn archive_hop(
+    s: client.Session,
+    url: String,
+    hops: u64,
+    deadline_ns: u64,
+) -> Result[Download, client.Error] waits {
+    let Archive(bound) = client.authority(s) else {
+        return Error(Denied)
+    }
+    if bound != url {
+        return Error(Denied)
+    }
+    let r = client.issue(s, get(url, []), hops, deadline_ns)?
+    let code = std.http_client.status(client.head(r))
+    match code {
+        301 | 302 | 303 | 307 | 308 => {
+            if hops >= 10 {
+                return Error(Transport(TooManyRedirects))
+            }
+            let route: client.Route = Archive(client.location(r)?)
+            let _ = client.endpoint(route)?
+            return Ok(Redirect(Follow(route: take route, count: hops + 1)))
+        },
+        _ => {},
+    }
+    if code >= 400 {
+        return Error(Protocol("HTTP \(code)"))
+    }
+    if let Some(size) = std.http_client.advertised_length(client.head(r)) {
+        if size > 536870912 {
+            return Error(Limit)
+        }
+    }
+    Ok(Body(take r))
+}
+
+pub fn archive(
+    s: client.Session,
+    url: String,
+    deadline_ns: u64,
+) -> Result[Download, client.Error] waits {
+    archive_hop(s, url, 0, deadline_ns)
+}
+
+pub fn archive_redirect(
+    s: client.Session,
+    take prior: Follow,
+    deadline_ns: u64,
+) -> Result[Download, client.Error] waits {
+    let Archive(url) = view prior.route else {
+        return Error(Denied)
+    }
+    archive_hop(s, url, prior.count, deadline_ns)
+}
+
+pub type Credential: send =
+    Anonymous
+    | WorkspaceBearer(String, Secret)
+    | WorkspaceBasic(String, Secret)
+
+pub type Operation =
+    Discover
+    | ListRefs(git.Capabilities, List[String])
+    | Upload(git.Capabilities, String)
+
+pub type Outcome = Answer(git.Reply) | Moved(Follow)
+
+fn git_redirect(r: client.Response, code: u16, hops: u64) -> Result[Follow, client.Error] {
+    if hops >= 3 {
+        return Error(Protocol("too many redirects"))
+    }
+    let next = client.location(r) ?=> |_| Protocol("the server answered \(code)")
+    let shown = git.quote(string.as_bytes(next))
+    if !std.string.starts_with(next, "https://") {
+        return Error(Protocol("redirected to \(shown), which is not https"))
+    }
+    if !std.string.ends_with(next, DISCOVERY) {
+        return Error(Protocol("redirected to \(shown), which is not a Git endpoint"))
+    }
+    let route: client.Route = Git(clone(string.slice(
+        next,
+        0,
+        string.byte_len(next) - string.byte_len(DISCOVERY),
+    )))
+    let _ = client.endpoint(route)
+        ?=> |_| Protocol("redirected to \(shown), which is not a Git endpoint")
+    Ok(Follow(route: take route, count: hops + 1))
+}
+
+fn git_request(
+    repository: String,
+    auth: Credential,
+    op: Operation,
+) -> Result[(std.http_client.Fetch, git.Request), client.Error] {
+    let mut headers: List[std.http_client.Header] = [field("Git-Protocol", b"version=2")]
+    match auth {
+        Anonymous => {},
+        WorkspaceBearer(bound, key) | WorkspaceBasic(bound, key) => {
+            if bound != repository {
+                return Error(Denied)
+            }
+            let prefix: Bytes = match auth {
+                WorkspaceBasic(..) => b"Basic ",
+                _ => b"Bearer "
+            }
+            list.push(
+                mut headers,
+                std.http_client.Header(
+                    name: "Authorization",
+                    value: Protected(take prefix, secret.share(key)),
+                ),
+            )
+        }
+    }
+    let (take data, take parser) = match op {
+        Discover => return Ok((get("\(repository)\(DISCOVERY)", take headers), git.Discover)),
+        ListRefs(caps, prefixes) => (git.listing(caps, prefixes), git.ListRefs),
+        Upload(
+            caps,
+            rev,
+        ) => (git.fetch(caps, rev) ?=> Protocol, git.Upload(caps.format, clone(rev))),
+    }
+    list.push(mut headers, field("Content-Type", b"application/x-git-upload-pack-request"))
+    list.push(mut headers, field("Accept", b"application/x-git-upload-pack-result"))
+    let request = std.http_client.Fetch(
+        method: "POST",
+        url: "\(repository)/git-upload-pack",
+        headers: take headers,
+        body: [Plain(take data)],
+    )
+    Ok((take request, take parser))
+}
+
+fn git_failure(take e: client.Error, auth: bool, body: bool) -> client.Error {
+    match e {
+        Transport(Http(Deadline))
+            | Transport(Uncertain(Deadline))
+            | Transport(
+                Http(Receive(TimedOut)),
+            ) => return Protocol("the server sent nothing for 60 s"),
+        _ => {},
+    }
+    if auth {
+        if body {
+            return Protocol("could not read authenticated Git response")
+        }
+        return Protocol("authenticated HTTPS request failed")
+    }
+    take e
+}
+
+fn git_hop(
+    s: client.Session,
+    repository: String,
+    auth: Credential,
+    op: Operation,
+    hops: u64,
+    mut budget: git.Budget,
+    deadline_ns: u64,
+    echoed: scoped fn(String) -> bool,
+) -> Result[Outcome, client.Error] waits {
+    let Git(bound) = client.authority(s) else {
+        return Error(Denied)
+    }
+    if bound != repository {
+        return Error(Denied)
+    }
+    let authenticated = match auth {
+        Anonymous => false,
+        _ => true
+    }
+    let (take req, take request) = git_request(repository, auth, op)?
+    let mut r = client.issue(s, req, hops, deadline_ns)
+        ?=> |e| git_failure(take e, authenticated, false)
+    {
+        let h = client.head(r)
+        let code = std.http_client.status(h)
+        if code >= 300 && code < 400 {
+            if authenticated {
+                return Error(Protocol("authenticated Git requests do not follow redirects"))
+            }
+            if let Discover = op {
+                return Ok(Moved(git_redirect(r, code, hops)?))
+            }
+        }
+        if !authenticated && (code == 401 || code == 403) {
+            return Error(Protocol(
+                "the repository does not exist or requires authentication; no Git credential was sent",
+            ))
+        }
+        if code != 200 {
+            return Error(Protocol("the server answered \(code)"))
+        }
+        for i in 0 .. std.http_client.field_count(h) {
+            let (key, value) = option.unwrap(std.http_client.field_at(h, i))
+            if std.http1.equal_ascii(key, b"content-encoding") {
+                if authenticated {
+                    return Error(Protocol("the server answered with Content-Encoding"))
+                }
+                return Error(Protocol(
+                    "the server answered with Content-Encoding \(git.quote(value))",
+                ))
+            }
+        }
+    }
+    let advertised = std.http_client.advertised_length(client.head(r))
+    let mut received = 0u64
+    let mut parser = git.response(request, authenticated)
+    let mut buf: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut buf)
+        let size = client.read(mut r, mut buf) ?=> |e| git_failure(take e, authenticated, true)
+        if size == 0 {
+            break
+        }
+        let done = git.push(mut parser, mut budget, buf, echoed) ?=> Protocol
+        received += size
+        // At an exact HTTP boundary, consume EOF so the pool can reuse the connection.
+        // Never drain an untrusted suffix after a protocol flush.
+        if done && advertised != Some(received) {
+            break
+        }
+    }
+    Ok(Answer(git.finish(take parser) ?=> Protocol))
+}
+
+pub fn git_exchange(
+    s: client.Session,
+    repository: String,
+    auth: Credential,
+    op: Operation,
+    mut budget: git.Budget,
+    deadline_ns: u64,
+    echoed: scoped fn(String) -> bool,
+) -> Result[Outcome, client.Error] waits {
+    git_hop(s, repository, auth, op, 0, mut budget, deadline_ns, echoed)
+}
+
+pub fn git_follow(
+    s: client.Session,
+    take prior: Follow,
+    mut budget: git.Budget,
+    deadline_ns: u64,
+) -> Result[Outcome, client.Error] waits {
+    let Git(repository) = view prior.route else {
+        return Error(Denied)
+    }
+    git_hop(
+        s,
+        repository,
+        Anonymous,
+        Discover,
+        prior.count,
+        mut budget,
+        deadline_ns,
+        scoped fn(_: String) -> bool {
+            false
+        },
+    )
+}
