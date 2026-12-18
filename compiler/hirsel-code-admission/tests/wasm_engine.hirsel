@@ -1,0 +1,131 @@
+fn engine_trap(t: WasmTrap) -> String {
+    match t {
+        TrapUnreachable => "unreachable",
+        TrapMemory => "memory",
+        TrapTable => "table",
+        TrapNull => "null",
+        TrapSignature => "signature",
+        TrapOverflow => "overflow",
+        TrapDivision => "division",
+        TrapConversion => "conversion",
+        TrapStack => "stack",
+        TrapFuel => "fuel",
+    }
+}
+
+fn engine_values(values: List[u64]) -> String {
+    let mut s: String = ""
+    let mut gap: String = ""
+    for v in values {
+        s = "\(s)\(gap)0x\(v:x)"
+        gap = " "
+    }
+    s
+}
+
+fn engine_shown(e: WasmEvent) -> String {
+    match e {
+        WasmReturned(values) => "returned \(engine_values(values))",
+        WasmTrapped(t) => "trap \(engine_trap(t))",
+        WasmCheckpoint(left) => "checkpoint \(left)",
+        WasmCalled(f, args) => "called \(f) \(engine_values(args))",
+    }
+}
+
+// Runs one export, granting every checkpoint exactly the fuel it reports left,
+// as the contained driver does when the host's budget covers the call.
+fn engine_law(mut w: WasmMachine, m: WasmModule, name: String, args: List[u64], fuel: u64, expected: String,
+              checkpoints: u64, first: u64, left: u64) -> Result[(), String] {
+    let Some((0, func)) = map.get(m.exports, name) else { return Error("\(name) is not exported") }
+    wasm_set_fuel(mut w, fuel)
+    let mut event = wasm_call(mut w, func, args)
+    let mut seen = 0u64
+    let mut opened = 0u64
+    loop {
+        let mut grant = 0u64
+        if let WasmCheckpoint(l) = event { grant = l } else { break }
+        if seen == 0 { opened = grant }
+        seen += 1
+        event = wasm_grant(mut w, grant)
+    }
+    let shown = engine_shown(event)
+    let rest = wasm_fuel(w)
+    if shown != expected || (checkpoints != 0xffffffffffffffff && seen != checkpoints) || (first != 0 && opened != first) || (left != 0xffffffffffffffff && rest != left) {
+        return Error("\(name): \(shown), \(seen) checkpoints from \(opened), \(rest) fuel left; expected \(expected), \(checkpoints) from \(first), \(left)")
+    }
+    Ok(())
+}
+
+fn engine_traps(mut w: WasmMachine, m: WasmModule) -> Result[(), String] {
+    let shown = ["returned 0x0", "trap unreachable", "trap memory", "trap table", "trap null", "trap signature",
+                 "trap overflow", "trap division", "trap conversion", "trap stack", "called 0 0x7"]
+    for k in 0u64 .. 11 {
+        engine_law(mut w, m, "hwl_trap", [k], 1000000, shown[k], 0xffffffffffffffff, 0, 0xffffffffffffffff)?
+    }
+    Ok(())
+}
+
+// fill(0, 7, local 100) then fill(0, 9, 200) under 50 fuel: the local holds the
+// iconst 100, so the first fill is not a check site and runs; the second checks
+// with an empty reserve and stops before writing.
+fn engine_constant_units() -> Result[(), String] {
+    let mut raw = b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x05\x03\x01\x00\x01"
+    list.append(mut raw, b"\x07\x05\x01\x01f\x00\x00\x0a\x1e\x01\x1c\x01\x01\x7f\x41\xe4\x00\x21\x00")
+    list.append(mut raw, b"\x41\x00\x41\x07\x20\x00\xfc\x0b\x00\x41\x00\x41\x09\x41\xc8\x01\xfc\x0b\x00\x0b")
+    let mut decoding = box_debit()
+    let m = match wasm_module(raw, mut decoding) { Ok(m) => m, Error(_) => return Error("constant fill module does not decode") }
+    let mut building = box_debit()
+    let mut w = match wasm_machine(raw, m, 1048576, mut building) { Ok(w) => w, Error(_) => return Error("constant fill module does not instantiate") }
+    wasm_set_fuel(mut w, 50)
+    let shown = engine_shown(wasm_call(mut w, 0, list.new()))
+    if shown != "trap fuel" || w.memory[0] != 7 || w.memory[99] != 7 || w.memory[100] != 0 {
+        return Error("constant fill: \(shown) with bytes \(w.memory[0]) \(w.memory[99]) \(w.memory[100])")
+    }
+    Ok(())
+}
+
+@test
+fn contained_engine(wasm_laws: Dir) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.file.read(wasm_laws, mut raw, "box.wasm"))
+    engine_laws(raw)
+}
+
+fn engine_laws(raw: Bytes) -> Result[(), String] {
+    let mut decoding = box_debit()
+    let m = match wasm_module(raw, mut decoding) { Ok(m) => m, Error(_) => return Error("box.wasm does not decode") }
+    let mut building = box_debit()
+    let mut w = match wasm_machine(raw, m, 1048576, mut building) { Ok(w) => w, Error(_) => return Error("box.wasm does not instantiate") }
+    let all = 0xffffffffffffffffu64
+    engine_constant_units()?
+    // spin(n) costs 9n+12; the first header check at or past zero comes after 1820 iterations.
+    engine_law(mut w, m, "hwl_spin", [10], 1000000, "returned 0xa", 0, 0, 1000000-102)?
+    engine_law(mut w, m, "hwl_spin", [10000], 1000000, "returned 0x2710", 5, 983613, 1000000-90012)?
+    engine_law(mut w, m, "hwl_straight", list.new(), 1000000, "returned 0x7d0", 0, 0, 1000000-4008)?
+    engine_law(mut w, m, "hwl_straight_trap", list.new(), 1000000, "trap unreachable", 0, 0, 1000000-4008)?
+    // A trap between saves reports the fuel of the last save, the return from bump.
+    engine_law(mut w, m, "hwl_loop_div", [5], 1000000, "trap division", 0, 0, 1000000-7)?
+    engine_law(mut w, m, "hwl_nan32", list.new(), 1000000, "returned 0x7fa00001", 0, 0, all)?
+    engine_law(mut w, m, "hwl_div_bits", [0, 0], 1000000, "returned 0x7ff8000000000000", 0, 0, all)?
+    engine_traps(mut w, m)?
+    // A dynamic fill charges its bytes before it runs, so an empty reserve stops it unfilled.
+    engine_law(mut w, m, "hwl_fill_mem", [65536], 1000, "trap fuel", 0, 0, 0)?
+    if w.memory[65536] != 0 { return Error("fill_mem wrote past its fuel") }
+    engine_law(mut w, m, "hwl_fill_mem", [65536], 1000000, "returned 0xab", 1, 934453, 934451)?
+    engine_law(mut w, m, "hwl_recurse", [10], 1000000, "returned 0xa", 0, 0, all)?
+    engine_law(mut w, m, "hwl_recurse", [10000000], 1000000000, "trap stack", all, 0, all)?
+    for i in 0u64 .. 16 { w.memory[1024+i] = if i % 2 == 0 { 97u8 } else { 122u8 } }
+    engine_law(mut w, m, "hwl_simd_mask", [1024, 16, 100], 1000000, "returned 0xaaaa", 0, 0, all)?
+    engine_law(mut w, m, "hwl_simd_mask", [1024, 15, 100], 1000000, "trap unreachable", 0, 0, all)?
+    // Each refused table.grow of 2^32-1 elements charges them all and checks once.
+    let budget = 1u64 << 40
+    engine_law(mut w, m, "hwl_tgrow", [3], budget, "returned 0xffffffff", 3, 0, budget-11-3*4294967307)?
+    let Some((0, clock)) = map.get(m.exports, "hwl_clock") else { return Error("hwl_clock is not exported") }
+    wasm_set_fuel(mut w, 1000000)
+    let WasmCalled(1, args) = wasm_call(mut w, clock, list.new()) else { return Error("hwl_clock does not call clock_time_get") }
+    if list.len(args) != 3 || args[0] != 0 || args[1] != 1 { return Error("clock_time_get arguments \(engine_values(args))") }
+    let left = wasm_fuel(w)
+    let shown = engine_shown(wasm_reply(mut w, [0], left))
+    if shown != "returned 0x0" { return Error("hwl_clock: \(shown)") }
+    Ok(())
+}
