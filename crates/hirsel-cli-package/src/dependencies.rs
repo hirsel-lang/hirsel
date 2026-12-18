@@ -229,42 +229,15 @@ impl Request {
         };
         let checked = check(&trial)?;
         if !checked.authority.is_empty() {
-            for change in &self.edits {
-                if change.tests && !tests {
-                    continue;
-                }
-                let Some((_, allow)) = &change.binding else {
-                    continue;
-                };
-                let id = &store.content().unwrap()[&change.root].content.id;
-                if let Some(card) = checked.cards.get(&id.compiler_id())
-                    && card.reached.unresolved.is_none()
-                    && let Some(mut error) = consent::needs_allow(id, card.reached.kinds, *allow)
-                {
-                    error.diagnostics.extend(
-                        checked
-                            .authority_violations
-                            .iter()
-                            .map(|v| v.to_diagnostic()),
-                    );
-                    return Err(error.into());
-                }
-            }
-            return Err(hirsel_cli_output::Failure::with_diagnostics(
-                hirsel_envelope::Refusal::new(
-                    hirsel_envelope::RefusalCode::AuthorityDenied,
-                    hirsel_envelope::ExitClass::Negative,
-                    checked.authority.join("\n"),
-                    hirsel_envelope::RetryPolicy::None,
-                    None,
-                ),
-                checked
-                    .authority_violations
-                    .iter()
-                    .map(|v| v.to_diagnostic())
-                    .collect(),
-            )
-            .into());
+            let bindings = self
+                .edits
+                .iter()
+                .filter(|e| tests || !e.tests)
+                .filter_map(|e| {
+                    let (_, allow) = e.binding.as_ref()?;
+                    Some((&store.content().unwrap()[&e.root].content.id, *allow))
+                });
+            return Err(consent::refusal(&checked, bindings, None));
         }
         let old = match check(&baseline) {
             Ok(checked) => Some(checked),

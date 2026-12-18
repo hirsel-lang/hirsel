@@ -257,7 +257,7 @@ pub(crate) fn execute(
         return Err(crate::package_add::consent::authority_denied(
             &checked.authority.join("\nhirsel: "),
             &checked.authority_violations,
-            cwd,
+            Some(cwd),
         )
         .into());
     }

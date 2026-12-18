@@ -245,25 +245,16 @@ impl Editor {
                 self.field(&row, "authority", ceiling)?;
             }
         } else {
-            let fields = match form {
-                Form::Published(root, source) => format!(
-                    ", root: {}, locator: {}",
-                    quote(&root.to_string()),
-                    locator(*source).1
-                ),
-                Form::Member(path) => format!(", path: {}", quote(path)),
-                Form::Toolchain => String::new(),
+            let (root, path) = match form {
+                Form::Published(root, source) => {
+                    (Some((quote(&root.to_string()), locator(*source).1)), None)
+                }
+                Form::Member(path) => (None, Some(quote(path))),
+                Form::Toolchain => (None, None),
             };
-            self.set(
-                &map,
-                key,
-                &format!(
-                    "{case}(package: {}, major: {}{fields}, authority: {})",
-                    quote(&id.name),
-                    id.major,
-                    ceiling.as_deref().unwrap_or("[]")
-                ),
-            )?;
+            let literal: String =
+                super::consent::run((2u8, Some((quote(&id.name), id.major, ceiling)), root, path))?;
+            self.set(&map, key, &literal)?;
         }
         Ok(previous.is_some())
     }
@@ -508,11 +499,12 @@ pub(crate) fn selections(
         let mut row = map.clone();
         row.push(key.clone());
         if !before.contains_key(id) {
-            let literal = format!(
-                "Selection(root: {}, locator: {})",
-                quote(&root.to_string()),
-                locator(source.as_ref()).1
-            );
+            let literal: String = super::consent::run((
+                2u8,
+                None::<()>,
+                Some((quote(&root.to_string()), locator(source.as_ref()).1)),
+                None::<()>,
+            ))?;
             editor.set(&map, key, &literal)?;
         } else if before.get(id) != after.get(id) {
             editor.field(&row, "root", &quote(&root.to_string()))?;

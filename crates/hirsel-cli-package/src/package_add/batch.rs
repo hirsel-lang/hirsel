@@ -118,14 +118,7 @@ pub(super) fn add(
             )?;
             binding.report.registry = findings;
             if !audit.authority.is_empty() {
-                let error = consent::refusal(
-                    &binding.id,
-                    audit.cards.get(&binding.id.compiler_id()),
-                    options.allow,
-                    &audit.authority,
-                    &audit.authority_violations,
-                    cwd,
-                );
+                let error = consent::refusal(&audit, [(&binding.id, options.allow)], Some(cwd));
                 if query.exact.is_none() {
                     return Ok(Attempt::Denied(root, error));
                 }
@@ -141,26 +134,7 @@ pub(super) fn add(
                 binding.report.result != "unchanged" && binding.ceiling.is_some()
             }))
     {
-        checked = Some(
-            crate::package_audit::check(compiler, &trial, None).map_err(|error| {
-                match error.downcast::<crate::package_audit::PackageCheckError>() {
-                    Ok(pkg_err) => {
-                        let refusal = hirsel_envelope::Refusal::new(
-                            hirsel_envelope::RefusalCode::PackageCheckFailed,
-                            hirsel_envelope::ExitClass::Negative,
-                            pkg_err.to_string(),
-                            hirsel_envelope::RetryPolicy::None,
-                            None,
-                        );
-                        EditFailure::with_diagnostics(refusal, pkg_err.diagnostics)
-                    }
-                    Err(error) => EditFailure::negative(
-                        hirsel_envelope::RefusalCode::PackageCheckFailed,
-                        &error.to_string(),
-                    ),
-                }
-            })?,
-        );
+        checked = Some(check_add(compiler, &trial)?);
     }
     if let Some(checked) = checked {
         let prior = baseline
@@ -170,12 +144,9 @@ pub(super) fn add(
         if !checked.authority.is_empty() {
             let binding = &bindings[0].1;
             return Err(consent::refusal(
-                &binding.id,
-                checked.cards.get(&binding.id.compiler_id()),
-                options.allow,
-                &checked.authority,
-                &checked.authority_violations,
-                cwd,
+                &checked,
+                [(&binding.id, options.allow)],
+                Some(cwd),
             ));
         }
     }

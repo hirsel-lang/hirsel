@@ -33,15 +33,17 @@ pub(crate) mod consent {
     use hirsel_pkg_registry::registry_verify::Role;
     use std::path::Path;
 
-    fn run(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    pub(super) fn run<T: serde::de::DeserializeOwned>(
+        input: impl serde::Serialize,
+    ) -> Result<T, String> {
         let bytes = hirsel_core_eval::validate::run_program(
             "hirsel.package-consent.v1",
             include_bytes!(concat!("../package-consent.", "ir")),
             include_bytes!(concat!("../package-consent.", "digest")),
-            input,
+            encode_fixed(&input).map_err(|e| e.to_string())?,
         )?;
         match bytes.split_first() {
-            Some((0, payload)) => Ok(payload.to_vec()),
+            Some((0, payload)) => read_fixed(payload).map_err(|e| e.to_string()),
             Some((1, msg)) => Err(String::from_utf8_lossy(msg).into_owned()),
             _ => Err("invalid package consent result".into()),
         }
@@ -83,7 +85,7 @@ pub(crate) mod consent {
             .collect();
         let advisories: Vec<String> = facts.finding.advisories.into_keys().collect();
         let reach = card.map_or_else(Vec::new, |c| names(c.reached.kinds));
-        let input = encode_fixed(&(
+        let (json, text): (String, String) = run((
             (
                 0u8,
                 id.name.as_str(),
@@ -106,27 +108,11 @@ pub(crate) mod consent {
                 bound,
                 want_text,
             ),
-        ))
-        .map_err(|e| e.to_string())?;
-        let (json, text): (String, String) = read_fixed(&run(input)?).map_err(|e| e.to_string())?;
+        ))?;
         Ok((serde_json::from_str(&json)?, text))
     }
 
-    pub(crate) fn needs_allow(id: &Id, reach: u32, allow: u32) -> Option<EditFailure> {
-        if reach & !allow == 0 {
-            return None;
-        }
-        let combined = names(reach | allow);
-        let input = encode_fixed(&(
-            1u8,
-            id.to_string(),
-            names(reach),
-            names(reach & !allow),
-            &combined,
-        ))
-        .ok()?;
-        let (detail, allow_arg): (String, String) =
-            read_fixed::<Option<(String, String)>>(&run(input).ok()?).ok()??;
+    fn needs_allow(detail: String, allow_arg: String) -> EditFailure {
         let refusal = hirsel_envelope::Refusal::new(
             hirsel_envelope::RefusalCode::NeedsAllow,
             hirsel_envelope::ExitClass::NeedsFlag,
@@ -138,18 +124,16 @@ pub(crate) mod consent {
         diag.kind = hirsel_envelope::DiagnosticKind::Authority;
         diag.repair = Some(hirsel_envelope::RepairFact::NeedsConsentFlag {
             flag: "--allow".to_owned(),
-            values: combined.into_iter().map(str::to_owned).collect(),
+            values: allow_arg.split(',').map(str::to_owned).collect(),
         });
-        Some(
-            EditFailure::with_diagnostics(refusal, vec![diag])
-                .with_rerun(&["--allow"], vec!["--allow".to_owned(), allow_arg]),
-        )
+        EditFailure::with_diagnostics(refusal, vec![diag])
+            .with_rerun(&["--allow"], vec!["--allow".to_owned(), allow_arg])
     }
 
     pub(crate) fn authority_denied(
         detail: &str,
         violations: &[AuthorityViolation],
-        cwd: &Path,
+        cwd: Option<&Path>,
     ) -> EditFailure {
         if violations.is_empty() {
             return EditFailure::negative(hirsel_envelope::RefusalCode::AuthorityDenied, detail);
@@ -166,7 +150,7 @@ pub(crate) mod consent {
             .iter()
             .map(|violation| {
                 let mut diag = violation.to_diagnostic();
-                if let Some(fix) = super::edit::ceiling(cwd, violation) {
+                if let Some(fix) = cwd.and_then(|dir| super::edit::ceiling(dir, violation)) {
                     diag.fixes.push(fix.clone());
                     edits.push(hirsel_envelope::NextAction::Edit {
                         fix,
@@ -179,26 +163,36 @@ pub(crate) mod consent {
         EditFailure::with_diagnostics(refusal, diagnostics).with_edits(edits)
     }
 
-    pub(crate) fn refusal(
-        id: &Id,
-        card: Option<&Card>,
-        allow: u32,
-        authority: &[String],
-        violations: &[AuthorityViolation],
-        cwd: &Path,
-    ) -> Box<dyn std::error::Error> {
-        if let Some(mut failure) = card
-            .filter(|c| c.reached.unresolved.is_none())
-            .and_then(|c| needs_allow(id, c.reached.kinds, allow))
-        {
-            if !violations.is_empty() {
+    pub(crate) fn refusal<'a>(
+        checked: &crate::package_audit::Checked,
+        bindings: impl IntoIterator<Item = (&'a Id, u32)>,
+        cwd: Option<&Path>,
+    ) -> super::Failure {
+        let reach = bindings
+            .into_iter()
+            .filter_map(|(id, allow)| {
+                let card = checked.cards.get(&id.compiler_id())?;
+                Some((
+                    id.to_string(),
+                    card.reached.unresolved.is_some(),
+                    u64::from(card.reached.kinds),
+                    u64::from(allow),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let names = hirsel_core_ids::launch::GRANT_NAMES.as_slice();
+        let violations = &checked.authority_violations;
+        match run::<Option<(String, String)>>((1u8, names, reach)) {
+            Ok(Some((detail, allow))) => {
+                let mut failure = needs_allow(detail, allow);
                 failure
                     .diagnostics
                     .extend(violations.iter().map(|v| v.to_diagnostic()));
+                failure.into()
             }
-            return failure.into();
+            Ok(None) => authority_denied(&checked.authority.join("\n"), violations, cwd).into(),
+            Err(error) => error.into(),
         }
-        authority_denied(&authority.join("\n"), violations, cwd).into()
     }
 }
 pub mod edit;
@@ -669,6 +663,20 @@ pub(crate) enum Checkpoint {
     TargetPublished,
 }
 
+fn check_add(
+    compiler: hirsel_core_ids::CompilerIdentity,
+    trial: &Resolution,
+) -> Result<crate::package_audit::Checked, EditFailure> {
+    use hirsel_envelope::RefusalCode::PackageCheckFailed;
+    crate::package_audit::check(compiler, trial, None).map_err(|error| {
+        let failure = EditFailure::negative(PackageCheckFailed, &error.to_string());
+        match error.downcast::<crate::package_audit::PackageCheckError>() {
+            Ok(pkg) => EditFailure::with_diagnostics(failure.refusal, pkg.diagnostics),
+            Err(_) => failure,
+        }
+    })
+}
+
 pub fn run(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<AddOption>,
@@ -853,14 +861,7 @@ fn add(
         )?;
         receipt.consent(card_json, text);
         if !audit.authority.is_empty() {
-            let error = consent::refusal(
-                &id,
-                card,
-                options.allow,
-                &audit.authority,
-                &audit.authority_violations,
-                cwd,
-            );
+            let error = consent::refusal(&audit, [(&id, options.allow)], Some(cwd));
             if matches!(source, Source::Registry(query) if query.exact.is_none()) {
                 return Ok(Attempt::Denied(root, error));
             }
@@ -905,26 +906,7 @@ fn add(
         && checked.is_none()
         && (plan.checks_authority || (!unchanged && ceiling.is_some()))
     {
-        checked = Some(
-            crate::package_audit::check(compiler, &trial, None).map_err(|error| {
-                match error.downcast::<crate::package_audit::PackageCheckError>() {
-                    Ok(pkg_err) => {
-                        let refusal = hirsel_envelope::Refusal::new(
-                            hirsel_envelope::RefusalCode::PackageCheckFailed,
-                            hirsel_envelope::ExitClass::Negative,
-                            pkg_err.to_string(),
-                            hirsel_envelope::RetryPolicy::None,
-                            None,
-                        );
-                        EditFailure::with_diagnostics(refusal, pkg_err.diagnostics)
-                    }
-                    Err(error) => EditFailure::negative(
-                        hirsel_envelope::RefusalCode::PackageCheckFailed,
-                        &error.to_string(),
-                    ),
-                }
-            })?,
-        );
+        checked = Some(check_add(compiler, &trial)?);
     }
     plan.registry = crate::package_update::plan::registry_heads(registry);
     plan.held = registry.held(&trial);
@@ -935,15 +917,10 @@ fn add(
             .and_then(|old| crate::package_audit::check(compiler, old, None).ok());
         plan.authority(prior.as_ref().map(|old| &old.cards), &checked.cards);
         if !checked.authority.is_empty() {
-            let card = checked.cards.get(&id.compiler_id());
-            let allow = ceiling.unwrap_or(0);
             denial = Some(consent::refusal(
-                &id,
-                card,
-                allow,
-                &checked.authority,
-                &checked.authority_violations,
-                cwd,
+                &checked,
+                [(&id, ceiling.unwrap_or(0))],
+                Some(cwd),
             ));
         }
     }
