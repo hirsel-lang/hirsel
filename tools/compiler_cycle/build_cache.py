@@ -13,7 +13,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
-import hashlib
 import hmac
 import os
 from pathlib import Path
@@ -22,6 +21,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import weakref
 
 from .cache import cache_root
 from .development import PIN, open_development
@@ -163,53 +163,33 @@ def _read_tool_sources(repo: Path) -> list[tuple[str, bytes]]:
     return [(mod, _read_regular_nofollow(repo / rel)) for mod, rel in _TOOL_SOURCES]
 
 
-def _tool_manifest_digest(producer: dict, units: list[tuple[str, bytes]]) -> str:
-    h = hashlib.sha256()
-    h.update(b"hirsel.cache-tool.v1\0")
-    h.update(PIN.encode("ascii"))
-    h.update(producer["record"]["producer_sha256"].encode("ascii"))
-    h.update(producer["kit"][1].encode("ascii"))
-    h.update(_pack_bytes(producer["kit"][0]))
-    for mod, data in units:
-        h.update(_pack_bytes(mod.encode("utf-8")))
-        h.update(hashlib.sha256(data).digest())
-    return h.hexdigest()
+def ensure_cache_tool(work: Path, producer: dict | None = None, *, repo: Path = ROOT) -> tuple[Path, str]:
+    """Build the isolated Hirsel cache_tool from verified sources into a private directory.
 
-
-def ensure_cache_tool(producer: dict | None = None, *, repo: Path = ROOT) -> tuple[Path, str]:
-    """Return the verified path and SHA-256 of the compiled Hirsel cache_tool binary."""
-    with tempfile.TemporaryDirectory(prefix="hirsel-cache-tool-") as tmp:
-        work = Path(tmp)
-        loaded = producer if producer is not None else open_development(work)
-        units = _read_tool_sources(repo)
-        manifest = _tool_manifest_digest(loaded, units)
-        tool_dir = cache_root() / "native-build-cache-tool" / manifest
-        tool_path = tool_dir / "cache-tool"
-        sha_path = tool_dir / "cache-tool.sha256"
-        if tool_path.is_file() and not tool_path.is_symlink() and sha_path.is_file() and not sha_path.is_symlink():
-            expected = sha_path.read_text(encoding="ascii").strip()
-            if len(expected) == 64 and sha256_file(tool_path) == expected:
-                return tool_path, expected
-        dest = work / "cache-tool"
-        res = fresh_layout(
-            loaded["path"],
-            loaded["kit"],
-            units,
-            dest,
-            expected_sha256=loaded["record"]["producer_sha256"],
-        )
-        if res["rc"]:
-            raise Refused(f"cache_tool layout failed ({res['rc']}): {res['stderr']}")
-        if units != _read_tool_sources(repo):
-            raise Refused("cache_tool sources changed during layout")
-        image = dest.read_bytes()
-        digest = res["candidate_sha256"]
-        if sha256_bytes(image) != digest:
-            raise Refused("cache_tool bytes changed after layout")
-        tool_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_write_bytes(tool_path, image, mode=0o555)
-        atomic_write_bytes(sha_path, (digest + "\n").encode("ascii"), mode=0o444)
-        return tool_path, digest
+    Never trusts a shared writable `.sha256` sidecar; verifies source bytes before
+    and after layout against the pinned development producer.
+    """
+    _check_private_dir(work)
+    loaded = producer if producer is not None else open_development(work)
+    units = _read_tool_sources(repo)
+    dest = work / "cache-tool"
+    res = fresh_layout(
+        loaded["path"],
+        loaded["kit"],
+        units,
+        dest,
+        expected_sha256=loaded["record"]["producer_sha256"],
+    )
+    if res["rc"]:
+        raise Refused(f"cache_tool layout failed ({res['rc']}): {res['stderr']}")
+    if units != _read_tool_sources(repo):
+        raise Refused("cache_tool sources changed during layout")
+    image = _read_regular_nofollow(dest, single_link=True)
+    digest = res["candidate_sha256"]
+    if sha256_bytes(image) != digest:
+        raise Refused("cache_tool bytes changed after layout")
+    os.chmod(dest, 0o555)
+    return dest, digest
 
 
 def _is_hex32_pack(name: str) -> bool:
@@ -251,7 +231,22 @@ class NativeBuildCache:
         self.capacity = capacity
         self._lock_path = lock_path
         self._repo = repo
+        self._tool_tmp: tempfile.TemporaryDirectory[str] | None = None
         self._tool: tuple[Path, str] | None = None
+        self._finalizer: weakref.finalize | None = None
+
+    def close(self) -> None:
+        self._tool = None
+        if self._finalizer is not None:
+            self._finalizer()
+            self._finalizer = None
+        self._tool_tmp = None
+
+    def __enter__(self) -> NativeBuildCache:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     @classmethod
     def open(
@@ -323,7 +318,15 @@ class NativeBuildCache:
 
     def _run_tool(self, payload: bytes, *, producer: dict | None = None) -> bytes:
         if self._tool is None:
-            self._tool = ensure_cache_tool(producer, repo=self._repo)
+            tmp = tempfile.TemporaryDirectory(prefix="hirsel-cache-tool-")
+            os.chmod(tmp.name, 0o700)
+            self._tool_tmp = tmp
+            self._finalizer = weakref.finalize(self, tmp.cleanup)
+            try:
+                self._tool = ensure_cache_tool(Path(tmp.name), producer, repo=self._repo)
+            except BaseException:
+                self.close()
+                raise
         tool_path, expected_sha = self._tool
         if not tool_path.is_file() or tool_path.is_symlink() or sha256_file(tool_path) != expected_sha:
             raise Refused("cache_tool changed or vanished before execution")
@@ -486,6 +489,8 @@ class NativeBuildCache:
             found = self.lookup(scope, key)
             if found is not None:
                 data, pack_path = found
+                if resolved != self._resolve_units(spec):
+                    raise Refused(f"{spec.name} sources changed during lookup")
                 hit = True
             else:
                 if builder is not None:
@@ -510,6 +515,8 @@ class NativeBuildCache:
                 pack_path = self.store(scope, key, data, producer=loaded)
                 hit = False
         if materialize is not None:
+            if materialize.is_symlink():
+                raise Refused(f"refusing to materialize over symlink: {materialize}")
             atomic_write_bytes(materialize, data, mode=mode)
         elapsed_ms = round((time.monotonic_ns() - started) / 1_000_000.0, 3)
         return BuildResult(
