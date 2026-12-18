@@ -3716,3 +3716,39 @@
     mov edi, 103
     mov eax, 231
     syscall
+
+# dir_create_private(dir, path) atomically creates an owner-only (0600) write-only
+# file beneath a writable Dir without following any symlink (O_CREAT|O_EXCL, 0600).
+.section .text.dir_create_private,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4128
+    mov r9, 0x100000000
+    and r9, rdi
+    test r9, r9
+    jnz .Lcp_denied
+    mov edi, edi
+    mov QWORD PTR [rbp-24], 0x800c1  # O_CLOEXEC | O_WRONLY | O_CREAT | O_EXCL
+    mov QWORD PTR [rbp-16], 384      # 0600, subject to umask
+    mov QWORD PTR [rbp-8], 14        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    beneath_path .Lcp_denied, .Lcp_long
+    mov rdx, rbp
+    sub rdx, 24
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lcp_done
+    mov rdx, 0x200000000
+    or rax, rdx
+.Lcp_done:
+    leave
+    finish
+.Lcp_denied:
+    mov rax, -13
+    leave
+    finish
+.Lcp_long:
+    mov rax, -36
+    leave
+    finish
