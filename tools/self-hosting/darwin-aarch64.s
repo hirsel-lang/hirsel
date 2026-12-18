@@ -7,12 +7,12 @@
 
 .macro load_static reg
     movz \reg, #0x10, lsl #16
-    movk \reg, #0x20, lsl #32
+    movk \reg, #0x74, lsl #32
 .endm
 
 .macro load_state reg
     movz \reg, #0x40, lsl #16
-    movk \reg, #0x20, lsl #32
+    movk \reg, #0x74, lsl #32
 .endm
 
 .macro finish
@@ -59,7 +59,7 @@
     load_static x0
     mov x1, #0x310000
     mov w2, #3                      // PROT_READ | PROT_WRITE
-    mov w3, #0x1012                 // MAP_PRIVATE | MAP_ANON | MAP_FIXED
+    mov w3, #0x1002                 // MAP_PRIVATE | MAP_ANON (non-replacing; equality guard refuses if occupied)
     mov w4, #-1
     mov x5, #0
     bl mmap
