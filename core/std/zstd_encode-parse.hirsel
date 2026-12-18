@@ -283,7 +283,8 @@ fn insert_suffix(
     from: u64,
     mut reach: u64,
     horizon: u64,
-) -> (u64, u64) noalloc {
+    insert: bool,
+) -> (u64, u64, bool) noalloc {
     // An insertion inside a long match needs only the tree's ordering prefix.
     let avail = if horizon == 0 {
         zstd.smaller(end - pos, 512)
@@ -305,7 +306,9 @@ fn insert_suffix(
     let prev: u64 = int.widen(heads[short])
     heads[short] = int.narrow(rel + 1)
     let mut cand: u64 = int.widen(heads[h])
-    heads[h] = int.narrow(rel + 1)
+    if insert {
+        heads[h] = int.narrow(rel + 1)
+    }
     let mut left = (rel & mask) * 2
     let mut right = left + 1
     let mut best = 2u64
@@ -356,6 +359,8 @@ fn insert_suffix(
     } else {
         reps
     }
+    let mut m_lo = 0u64
+    let mut m_hi = 0u64
     for j in 0u64 .. depth + first_tree {
         let dist = if j < first_tree {
             offsets[j]
@@ -366,13 +371,36 @@ fn insert_suffix(
             rel + 1 - cand
         }
         let idx = history_at(pos, dist, ring)
+        let skip = if j < first_tree {
+            0u64
+        } else {
+            zstd.smaller(m_lo, m_hi)
+        }
         let mut smaller = false
-        let common: u64 = if avail >= 8 {
+        let mut ordered = false
+        let common: u64 = if skip >= 8 {
+            let rem = avail - skip
+            if rem >= 8 {
+                let x: u64 = list.word_le(src, idx + skip)
+                let y: u64 = list.word_le(src, pos + skip)
+                let diff = x ^ y
+                if diff != 0 {
+                    smaller = int.swap_bytes(x) < int.swap_bytes(y)
+                    ordered = true
+                    skip + (int.widen(int.trailing_zeros(diff)) >> 3)
+                } else {
+                    skip + 8 + shared(src, idx + skip + 8, pos + skip + 8, rem - 8)
+                }
+            } else {
+                skip + shared(src, idx + skip, pos + skip, rem)
+            }
+        } else if avail >= 8 {
             let word: u64 = list.word_le(src, idx)
             let diff = word ^ prefix
             if diff != 0 {
                 // The first differing byte orders the suffixes.
                 smaller = int.swap_bytes(word) < int.swap_bytes(prefix)
+                ordered = true
                 int.widen(int.trailing_zeros(diff)) >> 3
             } else {
                 if avail >= 16 {
@@ -383,6 +411,7 @@ fn insert_suffix(
                         16 + shared(src, idx + 16, pos + 16, avail - 16)
                     } else {
                         smaller = int.swap_bytes(x) < int.swap_bytes(y)
+                        ordered = true
                         8 + (int.widen(int.trailing_zeros(diff2)) >> 3)
                     }
                 } else {
@@ -459,26 +488,36 @@ fn insert_suffix(
         }
         let slot = ((cand - 1) & mask) * 2
         if common == avail || common >= 512 {
-            chains[left] = chains[slot]
-            chains[right] = chains[slot + 1]
-            return (tail_len, tail_dist)
+            if insert {
+                chains[left] = chains[slot]
+                chains[right] = chains[slot + 1]
+            }
+            return (tail_len, tail_dist, common >= 512)
         }
-        if common >= 16 || avail < 16 {
+        if !ordered {
             smaller = src[idx + common] < src[pos + common]
         }
         if smaller {
-            chains[left] = int.narrow(cand)
+            if insert {
+                chains[left] = int.narrow(cand)
+            }
             left = slot + 1
             cand = int.widen(chains[left])
+            m_lo = common
         } else {
-            chains[right] = int.narrow(cand)
+            if insert {
+                chains[right] = int.narrow(cand)
+            }
             right = slot
             cand = int.widen(chains[right])
+            m_hi = common
         }
     }
-    chains[left] = 0
-    chains[right] = 0
-    (tail_len, tail_dist)
+    if insert {
+        chains[left] = 0
+        chains[right] = 0
+    }
+    (tail_len, tail_dist, true)
 }
 
 // At high search depths, seed the first block with its own statistics.
@@ -700,6 +739,12 @@ fn price_block(
     let horizon = (end - start + 128) / 40 - 1
     let shift: u32 = int.narrow(33 - hlog)
     let mask = (1u64 << (clog - 1)) - 1
+    // A full block may be followed by another whose bytes decide order past end.
+    let tree_limit = if end - start < zstd.smaller(window, zstd.BLOCK_LIMIT) {
+        end
+    } else {
+        end - 512
+    }
     let mut anchor = start
     let mut at = start
     let mut stride = 0u64
@@ -789,9 +834,11 @@ fn price_block(
                     reach = i + 1
                 }
                 if pos + 4 <= end {
+                    let safe = pos <= tree_limit
                     let (
                         length,
                         dist,
+                        orderable,
                     ) = insert_suffix(
                         src,
                         mut heads,
@@ -809,7 +856,29 @@ fn price_block(
                         i,
                         mut reach,
                         horizon,
+                        safe,
                     )
+                    if !safe && orderable {
+                        let _ = insert_suffix(
+                            src,
+                            mut heads,
+                            mut chains,
+                            pos,
+                            base + pos,
+                            end,
+                            ring,
+                            zstd.smaller(pos + ring, window),
+                            shift,
+                            mask,
+                            depth,
+                            mut path,
+                            view prices,
+                            0,
+                            mut reach,
+                            0,
+                            true,
+                        )
+                    }
                     tail_len = length
                     tail_dist = dist
                 }
@@ -868,7 +937,12 @@ fn price_block(
                     sample += 128
                 }
                 while k < insert_end {
-                    let _ = insert_suffix(
+                    let safe = k <= tree_limit
+                    let (
+                        _,
+                        _,
+                        orderable,
+                    ) = insert_suffix(
                         src,
                         mut heads,
                         mut chains,
@@ -885,7 +959,29 @@ fn price_block(
                         0,
                         mut reach,
                         0,
+                        safe,
                     )
+                    if !safe && orderable {
+                        let _ = insert_suffix(
+                            src,
+                            mut heads,
+                            mut chains,
+                            k,
+                            base + k,
+                            end,
+                            ring,
+                            zstd.smaller(k + ring, window),
+                            shift,
+                            mask,
+                            depth,
+                            mut path,
+                            view prices,
+                            0,
+                            mut reach,
+                            0,
+                            true,
+                        )
+                    }
                     k += 1
                 }
             }
