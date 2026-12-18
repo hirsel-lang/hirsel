@@ -1,0 +1,159 @@
+// Exercise the actual package entry against the same seeded HTTPS peer as the installer.
+@test
+fn scoped_registry_https(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let script: List[
+        Exchange,
+    ] = [exchange("/log/checkpoint", false, "200 OK\r\nContent-Length: 4\r\n\r\nnote")]
+    let (take setup, take server) = peer(n, c, tasks, take site, take script)
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let route = client_scope.Route(
+        target: Registry(clone(base)),
+        proxy: None,
+        trust: clone(setup.trust),
+    )
+    let mut wrong = clone(route)
+    wrong.target = Git("\(base)/other")
+    let batch = package_fetch.Batch(
+        workers: 1,
+        objects: [package_fetch.Object(path: "log/checkpoint", revalidate: true, limit: 4)],
+    )
+    let Error(
+        (WrongRoute, take saved),
+    ) = client_scope.start_package(
+        scope,
+        route,
+        take wrong,
+        take batch,
+        package_fetch.registry_session,
+    ) else {
+        fail("wrong route admitted")
+    }
+    let worker = result
+        .unwrap(client_scope.start_package(
+        scope,
+        route,
+        clone(route),
+        take saved,
+        package_fetch.registry_session,
+    ))
+    let output = result.unwrap(result.unwrap(result.unwrap(task.join(take worker))))
+    assert(list.len(output) == 1 && output[0] == Some(b"note"))
+    result.unwrap(task.join(take server))
+    Ok(())
+}
+
+fn reject_echo(_auth: package_fetch.Credential, _candidate: String) -> bool {
+    true
+}
+
+@test
+fn scoped_git_https(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let script: List[
+        Exchange,
+    ] = [
+        exchange(
+            "/repo/info/refs?service=git-upload-pack",
+            true,
+            "200 OK\r\nContent-Length: 27\r\n\r\n000eversion 2\n0009fetch0000",
+        ),
+    ]
+    let (take setup, take server) = peer(n, c, tasks, take site, take script)
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let repo = "\(base)/repo"
+    let route = client_scope.Route(target: Git(clone(repo)), proxy: None, trust: clone(setup.trust))
+    let token = result.unwrap(secret.seal(b"pencil", "tls_send(127.0.0.1)"))
+    let input = package_fetch.GitJob(
+        auth: WorkspaceBearer(clone(repo), take token),
+        operation: Discover,
+        budget: git.budget(repo),
+        echoed: reject_echo,
+    )
+    let worker = result
+        .unwrap(client_scope.start_package(
+        scope,
+        route,
+        clone(route),
+        take input,
+        package_fetch.git_session,
+    ))
+    let (
+        Ok(Answer(Advertised(caps))),
+        _,
+    ) = result.unwrap(result.unwrap(task.join(take worker))) else {
+        fail("authenticated discovery")
+    }
+    assert(caps.format == Sha1)
+    result.unwrap(task.join(take server))
+    Ok(())
+}
+
+fn consume_archive(take input: (client.Response, Sender[()])) -> Bytes waits {
+    let (take owned, take started) = take input
+    let mut body = take owned
+    let mut buffer: Bytes = list.with_capacity(4)
+    assert(result.unwrap(client.read(mut body, mut buffer)) == 1 && buffer == b"a")
+    result.unwrap(channel.send(started, ()))
+    let result = client.read(mut body, mut buffer)
+    task.check_cancel()
+    let Ok(_) = result else {
+        fail("read failed")
+    }
+    take buffer
+}
+
+@test
+fn scoped_archive_https_cancel(n: Net, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take site, base) = listen(n)
+    let mut stalled = exchange("/pkg", false, "200 OK\r\nContent-Length: 3\r\n\r\na")
+    stalled.stall = true
+    let (take setup, take server) = peer(n, c, tasks, take site, [take stalled])
+    let scope = client_scope.Scope(
+        network: n,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 16777216,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let route = client_scope.Route(
+        target: Archive("\(base)/pkg"),
+        proxy: None,
+        trust: clone(setup.trust),
+    )
+    let initial: Option[package_fetch.Follow] = None
+    let worker = result
+        .unwrap(client_scope.start_package(
+        scope,
+        route,
+        clone(route),
+        take initial,
+        package_fetch.archive_session,
+    ))
+    let Ok(Body(take stream)) = result.unwrap(result.unwrap(task.join(take worker))) else {
+        fail("archive")
+    }
+    let (started, waiting): (Sender[()], Receiver[()]) = channel.new(1)
+    let reader = task.spawn(tasks, bytes 16777216, (take stream, take started), consume_archive)
+    result.unwrap(channel.receive(waiting))
+    let Error(Cancelled(_)) = task.cancel_join(take reader) else {
+        fail("cancellation lost")
+    }
+    result.unwrap(task.join(take server))
+    Ok(())
+}
