@@ -33,7 +33,7 @@ static ORIGIN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static WINDOW_TICKS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn start_units(tasks: bool) {
-    ORIGIN[0].store(ticks(), Relaxed);
+    ORIGIN[0].store(hs_cycles(), Relaxed);
     ORIGIN[1].store(now_ns(), Relaxed);
     WINDOW_TICKS.store(0, Relaxed);
     UNITS.store(tasks, Relaxed);
@@ -43,30 +43,8 @@ pub(crate) fn stop_units() {
     UNITS.store(false, Relaxed);
 }
 
-/// The cycle counter: cheaper than the monotonic clock and steady across
-/// cores. Emitted totals convert it against the clock.
-#[inline(always)]
-fn ticks() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let (low, high): (u32, u32);
-        // SAFETY: rdtsc reads the time-stamp counter and touches no memory.
-        unsafe {
-            std::arch::asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
-        }
-        (u64::from(high) << 32) | u64::from(low)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let value: u64;
-        // SAFETY: the virtual counter is readable at EL0 and touches no memory.
-        unsafe {
-            std::arch::asm!("mrs {value}, cntvct_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
-        }
-        value
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    now_ns()
+unsafe extern "C" {
+    safe fn hs_cycles() -> u64;
 }
 
 /// A Unit's time per phase, in counter ticks, since the capture began. The
@@ -99,7 +77,7 @@ impl UnitClock {
         if !UNITS.load(Relaxed) {
             return None;
         }
-        let now = ticks();
+        let now = hs_cycles();
         if let Some(slot) = self.ticks.get(usize::from(self.phase.load(Relaxed))) {
             let spent = now.saturating_sub(self.since.load(Relaxed));
             slot.store(slot.load(Relaxed) + spent, Relaxed);

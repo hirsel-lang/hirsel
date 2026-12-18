@@ -18,6 +18,9 @@ fn main() {
             ],
         );
     }
+    if cfg!(feature = "native-prof") {
+        compile("prof", "src/stack/prof.S", &[]);
+    }
     if cfg!(feature = "native-stack") {
         let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
         compile("stack", &format!("src/stack/{arch}.S"), &[]);

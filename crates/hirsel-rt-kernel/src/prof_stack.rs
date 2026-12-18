@@ -18,47 +18,24 @@ pub(crate) fn prepare() {
     }
 }
 
+unsafe extern "C" {
+    fn hs_capture_regs(out: *mut u64);
+}
+
 #[inline(never)]
 pub(crate) fn capture(kind: Kind, words: &[u64]) {
-    let pc: usize;
-    let sp: usize;
-    let fp: usize;
-    #[cfg(target_arch = "x86_64")]
-    let lr = 0usize;
-    #[cfg(target_arch = "aarch64")]
-    let lr: usize;
-    // SAFETY: this only copies registers, and PC names an instruction in this
-    // function, so its unwind row describes this exact stack frame.
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        std::arch::asm!(
-            "lea {pc}, [rip + 2f]",
-            "2:",
-            "mov {sp}, rsp",
-            "mov {fp}, rbp",
-            pc = out(reg) pc, sp = out(reg) sp, fp = out(reg) fp,
-            options(nomem, nostack, preserves_flags),
-        );
-        #[cfg(target_arch = "aarch64")]
-        std::arch::asm!(
-            "mov {lr}, x30",
-            "adr {pc}, 2f",
-            "2:",
-            "mov {sp}, sp",
-            "mov {fp}, x29",
-            pc = out(reg) pc, sp = out(reg) sp, fp = out(reg) fp, lr = out(reg) lr,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-
+    let mut regs = [0u64; 4];
+    // SAFETY: the leaf writes the four registers of this live frame.
+    unsafe { hs_capture_regs(regs.as_mut_ptr()) };
+    let sp = regs[1] as usize;
     let top = crate::fiber::profile_stack_top(sp).or_else(|| {
         let (base, end) = HOST.get();
         (base <= sp && sp < end).then_some(end)
     });
     let len = top.map_or(0, |end| (end - sp).min(STACK_BYTES));
     SNAPSHOT.with_borrow_mut(|buffer| {
-        for (dst, value) in buffer.chunks_exact_mut(8).zip([pc, sp, fp, lr]) {
-            dst.copy_from_slice(&(value as u64).to_le_bytes());
+        for (dst, value) in buffer.chunks_exact_mut(8).zip(regs) {
+            dst.copy_from_slice(&value.to_le_bytes());
         }
         // SAFETY: the active stack is readable from its stack pointer to the
         // bound above. Assembly copies its underlying bytes into the initialized
