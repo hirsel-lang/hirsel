@@ -11,7 +11,22 @@ Use the shared correctness entry with module `layout/numeric/pack` and the exact
 Capacity, a growth refusal after two admitted values, the retained prefix, checked
 overflow, and agreement between layouts. These controls run on both native engines.
 
-`numeric.rs` is the safe crate-free matched twin. Compile it with the fixed flags
+The safe crate-free matched twin and its support module are frozen at
+https://github.com/hirsel-lang/hirsel.git. From a full clone, extract both
+offline and pass `--rust-control "$control"` to `measure.py` even on resume.
+The driver checks both SHA-256 pins, builds from those bytes, and requires
+the same pins on reused rows.
+
+```sh
+rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
+control=$(mktemp -d)
+mkdir -p "$control/layout/numeric" "$control/rust-matched"
+for file in layout/numeric/numeric.rs rust-matched/support.rs; do
+    git show "$rev:core/langarena/$file" > "$control/$file"
+done
+```
+
+Compile `numeric.rs` with the fixed flags
 in core/MEASURE.md and edition2024. Its default variant checks arithmetic; a separate
 `--cfg wrapping` variant wraps the stencil/reduction additions. Report those two
 Rust variants separately. Matching finite outputs do not make their overflow

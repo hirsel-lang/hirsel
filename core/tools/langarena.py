@@ -21,6 +21,8 @@ def inputs(root, module, source=None):
                 for p in sorted(directory.rglob('*.hirsel')) if 'tests' not in p.relative_to(directory).parts or directory.name == 'langarena']
     libraries = library_sources(root / 'core/std', True)
     ports = files(root / 'core/langarena')
+    if module == 'layout/numeric/pack':
+        ports = [p for p in ports if p['modules'] in (['helper'], ['harness'], module.split('/'))]
     if source:
         next(p for p in ports if p['modules'] == module.split('/'))['file'] = str(source)
     return {'core': core, 'packages': [
