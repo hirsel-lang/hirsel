@@ -12,6 +12,10 @@ static size_t expect_len;
 static unsigned calls;
 
 int __wrap_memcmp(const void *a, const void *b, size_t n) {
+#if defined(__x86_64__)
+    // The return address and saved frame pointer consume one 16-byte pair.
+    if ((uintptr_t)__builtin_frame_address(0) % 16) abort();
+#endif
     if (!a || !b || !n || n != expect_len || ++calls != 1) abort();
     int r = __real_memcmp(a, b, n);
     return r < 0 ? INT32_MIN : r > 0 ? INT32_MAX : 0;
