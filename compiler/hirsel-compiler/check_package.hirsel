@@ -16,7 +16,8 @@ type MemberEdge {
     root: String,
     kind: u8,
     auth: u32,
-    unsupported_auth: bool
+    unsupported_auth: bool,
+    auth_span: source.lex.Span
 }
 
 type LocalMember {
@@ -83,6 +84,18 @@ fn captured_file(mut files: Map[String, Bytes], path: String) -> Result[Bytes, S
         return Error("missing captured file \(path)")
     }
     Ok(take data)
+}
+
+pub fn captured_bytes(raw: Bytes, path: String) -> Option[Bytes] {
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let Ok(take name) = capture_part(raw, mut at) else { return None }
+        let Ok(take data) = capture_part(raw, mut at) else { return None }
+        if let Ok(text) = string.from_utf8(take name) {
+            if text == path { return Some(take data) }
+        }
+    }
+    None
 }
 
 fn cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: String) -> bool {
@@ -290,6 +303,7 @@ fn sibling_authority_set(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> R
         else if name == "Stdout" { mask = mask | 2 }
         else if name == "Stderr" { mask = mask | 4 }
         else if name == "Args" { mask = mask | 8 }
+        else if name == "Clock" { mask = mask | CLOCK_USE }
         else { extra = true }
     }
     Ok((mask, extra))
@@ -568,6 +582,11 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
             }
             continue
         }
+        if site == PathAuthority && cfg_is(doc, v, source.hcfg.NAME, "Clock") {
+            if mask & CLOCK_USE != 0 { return Error("duplicate member capability") }
+            mask = mask | CLOCK_USE
+            continue
+        }
         let t = if cfg_is(doc, v, source.hcfg.NAME, "Stdin") { types.STDIN }
             else if cfg_is(doc, v, source.hcfg.NAME, "Stdout") { types.STDOUT }
             else if cfg_is(doc, v, source.hcfg.NAME, "Stderr") { types.STDERR }
@@ -746,6 +765,7 @@ fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.Node
             }
         }
         let auth_node = cfg_get(doc, v, "authority")?
+        let auth_span = source.hcfg.node(doc, auth_node).span
         let (auth, unsupported_auth) = if selected || is_tc {
             let (mask, _) = stream_set(doc, auth_node, PathAuthority)?
             (mask, false)
@@ -767,6 +787,7 @@ fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.Node
         list.push(mut edges, MemberEdge(
             alias: clone(alias), id: take id, name: take package, path: take path,
             root: take root, kind: kind, auth: auth, unsupported_auth: unsupported_auth,
+            auth_span: auth_span,
         ))
     }
     Ok((take edges, restricted))
@@ -923,7 +944,8 @@ pub type MemberInput {
     dirs: List[(String, bool)],
     root_limit: Option[u64],
     comptime: List[Comptime],
-    authority: List[u32]
+    authority: List[u32],
+    ceilings: List[DependencyCeiling]
 }
 
 pub type PublishedArchive: key {
@@ -955,6 +977,7 @@ type MemberPlan {
     needs_std: bool,
     tested: bool,
     authority: List[u32],
+    ceilings: List[DependencyCeiling],
     published: List[PublishedArchive],
     pub_auth: Map[String, u32]
 }
@@ -1033,6 +1056,7 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
     let order = member_order(packages, head + 2)?
     let mut authority: List[u32] = list.new()
     let mut seen_auth: List[bool] = list.new()
+    let mut ceilings: List[DependencyCeiling] = list.new()
     for _ in 0u64 .. list.len(packages) {
         list.push(mut authority, 0u32)
         list.push(mut seen_auth, false)
@@ -1061,18 +1085,25 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
                 needs_std = true
             } else {
                 if edge.unsupported_auth { return Error("\(cfg):1: unsupported member capability") }
-                if check_only || test_mode {
-                    if let Some(j) = map.get(by_id, edge.id) {
-                        let k = j + 2
+                if let Some(j) = map.get(by_id, edge.id) {
+                    let k = j + 2
+                    if check_only || test_mode {
                         authority[k] = if seen_auth[k] { authority[k] & edge.auth } else { edge.auth }
                         seen_auth[k] = true
                     }
+                    list.push(mut ceilings, DependencyCeiling(
+                        manifest: clone(cfg),
+                        alias: clone(edge.alias),
+                        target: int.narrow(k),
+                        allowed: edge.auth,
+                        span: edge.auth_span,
+                    ))
                 }
             }
         }
         if p == head + 2 { break }
     }
-    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority, published: take published, pub_auth: take pub_auth))
+    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority, ceilings: take ceilings, published: take published, pub_auth: take pub_auth))
 }
 
 fn plan_capture(raw: Bytes, dir: String, test_mode: bool, allow_published: bool) -> Result[(String, List[PublishedArchive]), String] {
@@ -1240,7 +1271,7 @@ fn attach_published(
 fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, check_only: bool, allow_published: bool, supplied: List[VerifiedArchive]) -> Result[MemberInput, String] {
     let mut files = capture_files(raw)?
     let root = read_root_manifest(mut files)?
-    let MemberPlan(rows: take rows, packages: take base_packages, order: take order, head: head, needs_std: init_std, authority: take base_authority, published: take required, pub_auth: take pub_auth, ..) =
+    let MemberPlan(rows: take rows, packages: take base_packages, order: take order, head: head, needs_std: init_std, authority: take base_authority, ceilings: take ceilings, published: take required, pub_auth: take pub_auth, ..) =
         member_plan(take root, mut files, dir, test_mode, test_mode, check_only, allow_published)?
     let mut packages = take base_packages
     let mut authority = take base_authority
@@ -1293,7 +1324,7 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, 
         root_limit: root_limit, comptime: take comptime, frozen_std: needs_std,
         text: take text, units: take units, packages: take packages,
         selected: int.narrow(head + 2), module: take module, function: take function,
-        streams: streams, dirs: take dirs, authority: take authority,
+        streams: streams, dirs: take dirs, authority: take authority, ceilings: take ceilings,
     ))
 }
 
@@ -1320,7 +1351,8 @@ pub type MemberEntry: key {
     root_limit: Option[u64],
     // The MEM-34 budget of each package row of the closure.
     comptime: List[Comptime],
-    authority: List[u32]
+    authority: List[u32],
+    ceilings: List[DependencyCeiling]
 }
 
 fn check_frozen_std(input: MemberInput, m: source.syntax.Module) -> Result[(), String] {
@@ -1398,7 +1430,7 @@ pub fn prepare_test_list_with_fixtures(
     let scope = test_scope(input, m)?
     Ok((MemberEntry(
         suite: [], row: NONE, library: false, streams: input.streams, dir_count: int.narrow(list.len(input.dirs)),
-        fixtures: clone(fixtures), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
+        fixtures: clone(fixtures), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority), ceilings: clone(input.ceilings),
     ), scope))
 }
 
@@ -1445,7 +1477,7 @@ fn test_selection_entry(
     }
     Ok(MemberEntry(
         suite: take suite, row: picked[0].1, library: false, streams: input.streams, dir_count: int.narrow(list.len(input.dirs)),
-        fixtures: clone(fixtures), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
+        fixtures: clone(fixtures), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority), ceilings: clone(input.ceilings),
     ))
 }
 
@@ -1496,7 +1528,7 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
         if !check_only { return Error("missing member program") }
         return Ok(MemberEntry(
             suite: [], row: NONE, library: true, streams: 0, dir_count: 0, fixtures: list.new(),
-            root_limit: None, comptime: clone(input.comptime), authority: clone(input.authority),
+            root_limit: None, comptime: clone(input.comptime), authority: clone(input.authority), ceilings: clone(input.ceilings),
         ))
     }
     for i in 0u64 .. list.len(m.functions) {
@@ -1508,299 +1540,11 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
             }
             return Ok(MemberEntry(
                 suite: [], row: int.narrow(i), library: false, streams: input.streams, dir_count: int.narrow(list.len(input.dirs)),
-                fixtures: list.new(), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority),
+                fixtures: list.new(), root_limit: input.root_limit, comptime: clone(input.comptime), authority: clone(input.authority), ceilings: clone(input.ceilings),
             ))
         }
     }
     Error("missing program entry")
-}
-
-// The native shell carries streams directly and synthesizes Args from
-// argv. Neither consumes a host grant record. Match the declared streams
-// and directory bindings exactly against by-value entry parameters.
-fn check_test_signature(m: source.syntax.Module, c: Ctx, i: u64, entry: MemberEntry) -> Result[(), Refusal] {
-    let f = view m.functions[i]
-    if f.generics.len != 0 {
-        return Error(refuse(m, f.name, "a test takes no type parameters"))
-    }
-    let sig = view c.signatures[i]
-    let valid_result = match c.tys[int.widen(sig.result)] {
-        types.ResultOf(ok: ok, err: _) => ok == types.UNIT,
-        _ => sig.result == types.UNIT,
-    }
-    if !valid_result {
-        return Error(refuse(m, f.name, "a test returns `()` or `Result[(), E]`"))
-    }
-    let mut used = 0u32
-    let mut dir_params = 0u32
-    for j in 0u64 .. list.len(sig.params) {
-        let pt = sig.params[j]
-        let pname = m.params[low(f.params) + j].name
-        if pt == types.ARGS {
-            return Error(refuse(m, pname, "a test cannot take `Args`"))
-        }
-        if pt == types.DIR {
-            if sig.modes[j] != source.syntax.PLAIN {
-                return Error(refuse(m, pname, "unsupported or repeated entry capability"))
-            }
-            if has_string(entry.fixtures, token_text(m, pname)) { continue }
-            dir_params += 1
-            if (16u32 & entry.streams) == 0 || dir_params > entry.dir_count {
-                return Error(refuse(m, pname, "test parameters exceed declared test stream grants"))
-            }
-            used = used | 16
-            continue
-        }
-        let bit = cap_bit(pt)
-        if sig.modes[j] != source.syntax.PLAIN || bit == 0 || used & bit != 0 {
-            return Error(refuse(m, pname, "unsupported or repeated entry capability"))
-        }
-        if bit & entry.streams == 0 {
-            return Error(refuse(m, pname, "test parameters exceed declared test stream grants"))
-        }
-        used = used | bit
-    }
-    Ok(())
-}
-
-fn entry_mask(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Result[u32, Refusal] {
-    let i: u64 = int.widen(entry.row)
-    if i >= list.len(m.functions) { return Error(refuse(m, 0, "missing program entry")) }
-    let f = view m.functions[i]
-    let sig = view c.signatures[i]
-    if c.tys[int.widen(sig.result)] != types.ResultOf(ok: types.UNIT, err: types.EXIT) {
-        return Error(refuse(m, f.name, "expected a process returning Result[(), Exit]"))
-    }
-    let mut used = 0u32
-    let mut dir_params = 0u32
-    for j in 0u64 .. list.len(sig.params) {
-        let bit = cap_bit(sig.params[j])
-        if sig.modes[j] != source.syntax.PLAIN || bit == 0 || (bit != 16 && used & bit != 0) {
-            return Error(refuse(m, m.params[low(f.params) + j].name, "unsupported or repeated entry capability"))
-        }
-        if bit == 16 { dir_params += 1 }
-        used = used | bit
-    }
-    if dir_params != entry.dir_count || used != (entry.streams | (used & stream_bit(types.ARGS))) {
-        return Error(refuse(m, f.name, "entry parameters do not match declared stream grants"))
-    }
-    Ok(used)
-}
-
-fn pkg_allowed(entry: MemberEntry, pkg: u32, owner: u32, mask: u32) -> u32 {
-    if pkg == owner { return mask }
-    let idx: u64 = int.widen(pkg)
-    if idx < list.len(entry.authority) { entry.authority[idx] } else { 0u32 }
-}
-
-// These are reach facts only. Neither can appear in an entry grant.
-const CLOCK_USE: u32 = 128
-const CLOCK_PROVIDER: u32 = 256
-
-fn memory_handle_call(m: source.syntax.Module, e: u32) -> bool {
-    let source.syntax.Call(callee: f0, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else {
-        return false
-    }
-    let mut f = f0
-    if let source.syntax.Explicit(callee: inner, ..) = source.syntax.expr(m, f) { f = inner }
-    let source.syntax.Field(base: b, ..) = source.syntax.expr(m, f) else { return false }
-    let q = match source.syntax.expr(m, b) {
-        source.syntax.Name(token: t) => t,
-        source.syntax.Field(base: root, name: t) => match source.syntax.expr(m, root) {
-            source.syntax.Name(token: r) if spelled(m, r, "core") => t,
-            _ => return false,
-        },
-        _ => return false,
-    }
-    spelled(m, q, "arc") || spelled(m, q, "box") || spelled(m, q, "shared")
-}
-
-fn reached_capability(t: u32) -> u32 {
-    if t == types.CLOCK { CLOCK_USE } else { cap_bit(t) }
-}
-
-// Use syntax ownership for locals, including generic instances, and the
-// original source span for operations. No dependency inherits entry grants.
-fn member_authority(
-    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32],
-) -> Result[(), Refusal] {
-    let is_test = !entry.library && (entry.row == NONE
-        || (int.widen(entry.row) < list.len(m.functions) && m.functions[int.widen(entry.row)].test))
-    let owner = if entry.row == NONE {
-        let mut last = NONE
-        for i in 0u64 .. int.widen(program_units(m)) {
-            if m.units[i].package > STD_PACKAGE { last = m.units[i].package }
-        }
-        if last == NONE { return Error(refuse(m, 0, "missing selected member")) }
-        last
-    } else {
-        if int.widen(entry.row) >= list.len(m.functions) {
-            return Error(refuse(m, 0, "missing program entry"))
-        }
-        m.units[int.widen(m.functions[int.widen(entry.row)].unit)].package
-    }
-    if let Error(why) = validate_fixture_names(entry.fixtures) {
-        return Error(refuse(m, 0, take why))
-    }
-    if !list.is_empty(entry.suite) {
-        if !is_test || entry.row == NONE || entry.suite[0] != entry.row || list.len(entry.suite) < 2 {
-            return Error(refuse(m, 0, "invalid test suite"))
-        }
-        let mut previous = string.new()
-        for row in entry.suite {
-            let i: u64 = int.widen(row)
-            if i >= list.len(m.functions) || !m.functions[i].test || m.units[int.widen(m.functions[i].unit)].package != owner {
-                return Error(refuse(m, 0, "invalid test suite member"))
-            }
-            let name = def_path(m, i)
-            if name <= previous { return Error(refuse(m, m.functions[i].name, "unordered test suite")) }
-            previous = take name
-            check_test_signature(m, c, i, entry)?
-        }
-    }
-    let n_fn = list.len(m.functions)
-    let mut fixture_dir: List[bool] = list.new()
-    list.fill(mut fixture_dir, n_fn, false)
-    let mask = if entry.library {
-        if entry.row != NONE || entry.streams != 0 || entry.dir_count != 0 || !list.is_empty(entry.fixtures) {
-            return Error(refuse(m, 0, "unexpected library entry"))
-        }
-        0u32
-    } else if is_test {
-        let mut matched: Map[String, bool] = map.new()
-        for i in 0u64 .. n_fn {
-            let f = view m.functions[i]
-            if f.test && m.units[int.widen(f.unit)].package == owner {
-                let sig = view c.signatures[i]
-                for j in 0u64 .. list.len(sig.params) {
-                    if sig.params[j] == types.DIR && sig.modes[j] == source.syntax.PLAIN {
-                        let pname = token_text(m, m.params[low(f.params) + j].name)
-                        if has_string(entry.fixtures, pname) {
-                            map.insert(mut matched, clone(pname), true)
-                            fixture_dir[i] = true
-                        }
-                    }
-                }
-            }
-        }
-        for name in entry.fixtures {
-            if !option.is_some(map.get(matched, name)) {
-                return Error(refuse(m, 0, "unused test fixture `\(name)`"))
-            }
-        }
-        if entry.row == NONE {
-            for i in 0u64 .. n_fn {
-                if m.functions[i].test && m.units[int.widen(m.functions[i].unit)].package == owner {
-                    check_test_signature(m, c, i, entry)?
-                }
-            }
-        } else if list.is_empty(entry.suite) {
-            check_test_signature(m, c, int.widen(entry.row), entry)?
-        }
-        15u32 | entry.streams
-    } else {
-        if !list.is_empty(entry.fixtures) { return Error(refuse(m, 0, "unexpected test fixtures")) }
-        entry_mask(m, c, entry)?
-    }
-    let mut bits: List[u32] = list.new()
-    let mut unsup: List[bool] = list.new()
-    for _ in 0u64 .. n_fn {
-        list.push(mut bits, 0u32)
-        list.push(mut unsup, false)
-    }
-    let mut next = 0u64
-    for j in 0u64 .. list.len(c.local_ty) {
-        let t = c.local_ty[j]
-        if t == types.CAUSES || (!types.is_grant(t) && !types.is_owned_handle(t) && t != types.HOST_FILE) { continue }
-        while next < list.len(local_base) && int.widen(local_base[next]) <= j { next += 1 }
-        if next == 0 { return Error(refuse(m, 0, "member capability unsupported")) }
-        let fi = next - 1
-        let b = reached_capability(t)
-        if b == 0 { unsup[fi] = true } else { bits[fi] = bits[fi] | b }
-    }
-    let mut edges: List[(u32, u32)] = list.new()
-    let mut nodes = BodyNodes(
-        arguments: list.new(), structure: [0u32; 8], first_token: 0,
-        formats: list.new(), exprs: list.new(), stmts: list.new(),
-        pats: list.new(), pat_fields: list.new(), args: list.new(),
-    )
-    for fi in 0u64 .. n_fn {
-        let f = view m.functions[fi]
-        if signature_only(f) || (f.generics.len > 0 && !f.codec_value) { continue }
-        let fpkg = m.units[int.widen(f.unit)].package
-        list.clear(mut nodes.exprs)
-        list.clear(mut nodes.stmts)
-        list.clear(mut nodes.pats)
-        list.clear(mut nodes.pat_fields)
-        list.clear(mut nodes.args)
-        list.clear(mut nodes.formats)
-        walk_expr_nodes(m, mut nodes, f.body)
-        for ei in nodes.exprs {
-            let i: u64 = int.widen(ei)
-            if i >= list.len(c.kind) { continue }
-            let k = c.kind[i]
-            let t = c.types[i]
-            if k == FUNCTION || k == FUNCTION_VALUE {
-                let ci: u64 = int.widen(c.target[i])
-                if ci < n_fn && ci != fi {
-                    let cpkg = m.units[int.widen(m.functions[ci].unit)].package
-                    let keep = if fpkg <= STD_PACKAGE { cpkg <= STD_PACKAGE }
-                        else if fpkg == owner { cpkg <= STD_PACKAGE || cpkg == owner }
-                        else { cpkg != owner }
-                    if keep { list.push(mut edges, (int.narrow(fi), c.target[i])) }
-                }
-            } else if k == LIBRARY_CALL && c.target[i] == types.CLOCK {
-                bits[fi] = bits[fi] | CLOCK_PROVIDER
-            } else if k == WRITE_BYTES {
-                bits[fi] = bits[fi] | stream_bit(if (c.target[i] & 1) == 1 { types.STDOUT } else { types.STDERR })
-            } else if k == STDIN_READ {
-                bits[fi] = bits[fi] | stream_bit(types.STDIN)
-            } else if k == ARGS_LEN || k == ARGS_GET {
-                bits[fi] = bits[fi] | stream_bit(types.ARGS)
-            } else if k == STREAM_PROVIDER || k == ENV_CALL
-                || ((k == HANDLE_CALL || k == HANDLE_TAKE) && !memory_handle_call(m, ei)) {
-                unsup[fi] = true
-            }
-            if t != types.CAUSES && (types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE) {
-                let b = reached_capability(t)
-                if b == 0 { unsup[fi] = true } else { bits[fi] = bits[fi] | b }
-            }
-        }
-    }
-    let mut changed = true
-    while changed {
-        changed = false
-        for e in edges {
-            let a: u64 = int.widen(e.0)
-            let b: u64 = int.widen(e.1)
-            let nb = bits[a] | bits[b]
-            let nu = unsup[a] || unsup[b]
-            if nb != bits[a] || nu != unsup[a] {
-                bits[a] = nb
-                unsup[a] = nu
-                changed = true
-            }
-        }
-    }
-    for fi in 0u64 .. n_fn {
-        let f = view m.functions[fi]
-        let fpkg = m.units[int.widen(f.unit)].package
-        if fpkg <= STD_PACKAGE { continue }
-        if fpkg == owner && (entry.library || (is_test && !f.test)) { continue }
-        let mut allowed = pkg_allowed(entry, fpkg, owner, mask)
-        // A test cannot take Clock. Its own virtual provider supplies
-        // the cell, without granting Clock to any dependency.
-        if is_test && fpkg == owner && bits[fi] & CLOCK_PROVIDER != 0 {
-            allowed = allowed | CLOCK_USE | CLOCK_PROVIDER
-        }
-        if is_test && fpkg == owner && fixture_dir[fi] {
-            allowed = allowed | 16u32
-        }
-        if unsup[fi] || (bits[fi] & allowed) != bits[fi] {
-            return Error(refuse(m, f.name, "member capability unsupported"))
-        }
-    }
-    Ok(())
 }
 
 // The toolchain is a separately pinned production inventory. Keep every
