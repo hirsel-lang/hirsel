@@ -108,6 +108,10 @@ def traces():
     yield "FleetEvidence", "Answers", "watched-answers", {"timeout-votes": 14}
     yield "FleetTopology", "Pressure", "writer-pressure", {"retry-as-beat": 6}
     yield "FleetTopology", "Selection", "path-selection", {"early-promotion": 30}
+    yield "FleetTopology", "Clients", "packet-clients", {"late-knowledge": 10}
+    yield "FleetTopology", "Outbound", "negotiated-loss", {"premature-read": 2}
+    yield "FleetTopology", "Return", "reply-loss", {"premature-echo": 2}
+    yield "FleetTopology", "Settled", "observed-route", {"probe-payload": 3}
 
 
 def trace_rows(path):

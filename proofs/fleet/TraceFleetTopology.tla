@@ -263,4 +263,84 @@ SelectionRow ==
     [] i = 91 -> StreamEcho(1406, 8192)
 
 SelectionSpec == (Init /\ matched = 0) /\ [][Consume /\ SelectionRow /\ UNCHANGED vars]_<<vars, matched>>
+
+\* A late client verdict cannot travel back across the writer cut.
+ClientsRow ==
+    LET trial == matched \div 4
+        relay == trial < 4
+        pool == IF relay THEN "Relay(7)" ELSE "Transit(7)"
+        mode == <<"accepted","wrong","late","drop">>[(trial % 4)+1]
+        slot(m) == <<IF relay THEN 2 ELSE 1, 7, 1, m>>
+        routes(boot) == <<ServiceRoute(boot,1),ServiceRoute(boot,2)>>
+        n == 2*(37+37)
+        spent == <<n,0,0,n,0>>
+        verdict == IF mode = "wrong" THEN <<"BadFrame">> ELSE <<"Accepted",7,8,9>>
+        stale(boot) == <<boot,1,"cancel=Stale","charge=Stale","issue=Stale">>
+    IN CASE matched % 4 = 0 ->
+        /\ Observed("Provision", <<pool,mode,<<n,n,0,0,0>>,routes(1)>>, <<<<1,n>>,<<slot(1),slot(2)>>>>)
+        /\ Row.state = <<999, IF mode = "wrong" THEN 2 ELSE 1>>
+    [] matched % 4 = 1 ->
+        /\ Observed("Issue", <<<<1,n>>,<<1,1,999,0,37,37>>>>, <<"Stale">>)
+        /\ Row.state = <<6,slot(1),3,<<7,8,9>>>>
+    [] matched % 4 = 2 ->
+        LET lost == mode \in {"late","drop"}
+            packet == IF mode = "drop" THEN <<>> ELSE TraceLog[matched].state
+        IN /\ Observed("Client", <<lost,packet>>, IF mode = "drop" THEN <<"Absent">> ELSE verdict)
+           /\ Row.state = IF lost THEN "Unknown" ELSE verdict[1]
+    [] OTHER ->
+        /\ Observed("Recover", routes(2), <<stale(2),"Exhausted",stale(3)>>)
+        /\ Row.state = <<spent,spent>>
+
+ClientsSpec == (Init /\ matched = 0) /\ [][Consume /\ ClientsRow /\ UNCHANGED vars]_<<vars, matched>>
+
+DirectedRow ==
+    LET i == matched + 1
+        reply == TraceSeed = 792
+        now == Row.event.value[2]
+        drops == Row.event.value[3]
+        counts == Row.event.value[4]
+        request == IF reply THEN <<0,1,1,1,1,1,2>> ELSE <<0,1,1,1,2,2,2,3>>
+        response == IF reply THEN <<0,0,0,0,1,1,2>> ELSE request
+        payload == CASE i = 2 -> {2}
+                     [] i = 5 -> IF reply THEN {4} ELSE {1,4}
+                     [] i = TraceLength -> IF reply THEN {3,6} ELSE {3,4}
+                     [] OTHER -> {}
+    IN /\ Observed("Traffic", <<"true",now,drops,counts>>, <<>>)
+       /\ Row.state = <<4096*request[i],4096*response[i]>>
+       /\ Len(counts) = 6 /\ Len(now) = 2 /\ now[2] \in 0..999999999
+       /\ IF i < 3 THEN drops = 0 ELSE drops > 0 /\ drops = TraceLog[3].event.value[3]
+       /\ IF i = 4 THEN LET prior == TraceLog[3].event.value[2]
+                        IN now = <<prior[1]+15,prior[2]>> /\ counts = TraceLog[3].event.value[4]
+          ELSE TRUE
+       /\ \A j \in 1..6 :
+           LET c == counts[j]
+               before == IF i = 1 THEN <<0,0,FALSE,0,0>> ELSE TraceLog[matched].event.value[4][j]
+               blocked == IF reply THEN 5 ELSE 2
+           IN /\ Len(c) = 5 /\ SubSeq(c,1,3) = <<IF j <= 3 THEN 1 ELSE 2,1,j \notin {1,4}>>
+              /\ c[4] >= before[4] /\ c[5] >= before[5] /\ (c[4] = before[4]) = (c[5] = before[5])
+              /\ (j \in payload => c[5] - before[5] > 4096)
+              /\ (i = 3 /\ j = blocked => c[5] - before[5] >= 1200)
+              /\ (i > 3 /\ j \in {2,5} => c = before)
+
+DirectedSpec == (Init /\ matched = 0) /\ [][Consume /\ DirectedRow /\ UNCHANGED vars]_<<vars, matched>>
+OutboundSpec == DirectedSpec
+ReturnSpec == DirectedSpec
+
+SettledRow ==
+    LET gain == matched < 7
+        slot == IF gain THEN matched ELSE matched-7
+        probe == gain /\ slot \in 1..5
+        now == IF gain THEN IF slot = 6 THEN <<2,508000000>> ELSE <<slot \div 2,(slot % 2)*500000000>>
+               ELSE IF slot = 0 THEN Seconds(0) ELSE <<1,20000000>>
+        rtt == IF gain THEN <<20,40,40,14,14,14,8>>[slot+1] ELSE 10
+        bytes == IF probe THEN 0 ELSE IF ~gain /\ slot = 1 THEN 4 ELSE 4096
+        acked == IF slot = 0 THEN 3 ELSE IF slot = 6 THEN 4 ELSE 1
+        lost == IF ~gain /\ slot = 1 THEN 3 ELSE 0
+        prior == IF slot = 6 THEN 2 ELSE 1
+        path == IF gain /\ slot > 0 THEN 1 ELSE 0
+    IN /\ Observed("Settlement", <<IF gain THEN 1411 ELSE 1412,slot,now,prior,path,rtt*1000000,
+                                   probe,bytes,acked,lost>>, IF slot = 5 THEN <<prior+1>> ELSE <<>>)
+       /\ Row.state = IF slot >= 5 THEN 1 ELSE 0
+
+SettledSpec == (Init /\ matched = 0) /\ [][Consume /\ SettledRow /\ UNCHANGED vars]_<<vars, matched>>
 =============================================================================
