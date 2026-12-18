@@ -18,7 +18,7 @@ type Fingerprint: codec + send {
 
 type SubRow: codec + send = Started(u64, u64, Fingerprint) | Finished(Fingerprint, Bytes)
 
-type Mode: codec + send = First | Resend(u64) | Lookup
+type Mode: codec + send = First | Guarded | Resend(u64) | Lookup
 
 type Begin: codec + send {
     index: u64,
@@ -181,7 +181,7 @@ fn start_outside(
                 return hold(mut tx, t, a, b.index, saved, b.fingerprint)
             }
             match b.mode {
-                First => return Ok(Doubt),
+                First | Guarded => return Ok(Doubt),
                 Lookup => return Ok(Ready),
                 Resend(
                     horizon_ms,
@@ -192,7 +192,7 @@ fn start_outside(
             first
         },
         None => match b.mode {
-            First => now,
+            First | Guarded => now,
             _ => return Ok(Unstarted)
         },
     }
@@ -421,6 +421,13 @@ fn outside[G: send, A: codec, R: codec, E: codec](
     horizon: Option[u64],
     invoke: scoped fn(Ctx[G], StepId, take A) -> Option[Result[R, E]] waits,
 ) -> Result[R, StepError[E]] waits {
+    let scoped_write = match before.mode {
+        Guarded => true,
+        _ => false,
+    }
+    if scoped_write != option.is_some(runner.trigger_grant(ctx.route)) {
+        return Error(Cancelled)
+    }
     let mut request = take before
     let copied: Begin = clone(request)
     let attempted: Result[Reply, StepError[E]] = dispatch(ctx.route, control, Enter(take copied))
@@ -705,4 +712,105 @@ pub fn recorded[R: codec, E: codec](
         },
         _ => Ok(None),
     }
+}
+
+pub type WriteRequest: send {
+    origin: store.GrantOrigin,
+    released: Receiver[()],
+    reply: Sender[Option[bool]],
+}
+
+pub opaque type PostWriter: send {
+    client: std.http_client.Client,
+    control: Sender[WriteRequest],
+    clock: Clock,
+}
+
+pub fn post_writer(
+    client: std.http_client.Client,
+    control: Sender[WriteRequest],
+    clock: Clock,
+) -> PostWriter {
+    PostWriter(client: std.http_client.share(client), control: channel.sender(control), clock)
+}
+
+pub fn share_writer(writer: PostWriter) -> PostWriter {
+    post_writer(writer.client, writer.control, writer.clock)
+}
+
+fn begin_write(
+    writer: PostWriter,
+    origin: store.GrantOrigin,
+    deadline: u64,
+    denied: Latest[bool],
+) -> Option[Sender[()]] waits {
+    let (guard, released): (Sender[()], Receiver[()]) = channel.new(1)
+    let (reply, result): (Sender[Option[bool]], Receiver[Option[bool]]) = channel.new(1)
+    let request = WriteRequest(origin: clone(origin), released: take released, reply: take reply)
+    if let Error(_) = channel.try_send(writer.control, take request) {
+        return None
+    }
+    match channel.receive_until(result, At(writer.clock, deadline)) {
+        Ok(Some(true)) => Some(take guard),
+        Ok(Some(false)) => {
+            latest.publish(denied, arc.new(true))
+            None
+        },
+        _ => None,
+    }
+}
+
+/// A denied first write is a recorded refusal. A missing decision, dropped
+/// response or unconfirmed result leaves the durable start in doubt.
+pub fn deliver_post[A: codec, R: codec](
+    route: runner.TriggerContext,
+    writer: PostWriter,
+    take arg: A,
+    request: StaticFn[fn(A, Bytes) -> std.http_client.Fetch],
+    confirm: StaticFn[fn(A, take std.http_client.Response) -> Option[R] waits],
+    deadline: u64,
+) -> Result[R, StepError[()]] waits {
+    let Some(origin) = runner.trigger_grant(route) else {
+        return Error(Cancelled)
+    }
+    let mut ctx: Ctx[()] = Ctx(route: view route, grants: map.new(), index: 0, in_doubt: false)
+    let cr: std.codec.Codec[R] = std.codec.of()
+    let ce: std.codec.Codec[()] = std.codec.of()
+    let identity = must(encode((clone(code.identity(request)), clone(code.identity(confirm)))))
+    let start = outside_request_identity(ctx.index, arg, identity, Guarded, cr, ce)
+    let make = code.callable(request)
+    let read = code.callable(confirm)
+    let returned = outside(
+        mut ctx,
+        take arg,
+        take start,
+        None,
+        scoped fn(_active: Ctx[()], id: StepId, take item: A) -> Option[Result[R, ()]] waits {
+            let req = make(item, must(outside_key(id)))
+            if req.method != "POST" {
+                return Some(Error(()))
+            }
+            let denied = latest.new(arc.new(false))
+            let result = std.http_client.fetch_guarded(
+                writer.client,
+                req,
+                deadline,
+                scoped fn() -> Option[Sender[()]] waits {
+                    begin_write(writer, origin, deadline, denied)
+                },
+            )
+            match take result {
+                Ok(take response) => Some(Ok(read(item, take response)?)),
+                Error(_) => {
+                    let refused: bool = latest.read(denied)
+                    if refused {
+                        Some(Error(()))
+                    } else {
+                        None
+                    }
+                },
+            }
+        },
+    )
+    finish_run(mut ctx, take returned)
 }

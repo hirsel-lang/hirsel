@@ -1,0 +1,573 @@
+type EffectRows: shareable + send {
+    triggers: runner.triggers.Tables,
+    steps: runner.steps.Tables,
+}
+
+fn effect_schema(mut d: store.Declare) -> Result[EffectRows, store.Error] {
+    let triggers = runner.triggers.declare_tables(mut d)?
+    let steps = runner.steps.declare_tables(mut d, clone(triggers))?
+    Ok(EffectRows(triggers: take triggers, steps: take steps))
+}
+
+fn effect_entries() -> runner.triggers.Entries {
+    let target = result.unwrap(runner.triggers.granted_attempt(effect_attempt))
+    let mut entries = runner.triggers.empty_entries()
+    result.unwrap(runner.triggers.allow(mut entries, target))
+    take entries
+}
+
+fn effect_schedule(
+    mut tx: store.Tx,
+    h: EffectRows,
+    caller: runner.Caller,
+    take item: u64,
+) -> Result[runner.triggers.Id, ()] {
+    if caller.issuer != 2u8 || list.len(caller.subject) != 32 {
+        return Error(())
+    }
+    let entry = runner.triggers.granted_attempt(effect_attempt) ?=> |_| ()
+    let id = runner.steps.schedule(mut tx, h.steps, effect_entries(), entry, item, 1, AfterCommit)
+        ?=> |_| ()
+    Ok(id)
+}
+
+fn effect_register(mut reg: runner.Registry[(), EffectRows]) -> Result[(), runner.RegisterError] {
+    runner.on_permission(mut reg, child_check)?
+    runner.transact_recovered(mut reg, effect_schedule, 131072, runner.DEFAULT_STEPS)
+}
+
+fn effect_description() -> runner.Describe {
+    let image = runner.ReleaseImage(digest: image_two(), revision: image(), target: "t")
+    result
+        .unwrap(runner
+        .decode_description(result
+        .unwrap(runner.describe_release(take image, 262144, effect_register, effect_schema))))
+}
+
+fn effect_child(take launch: PermissionLaunch) -> Result[(), runner.StartError] waits {
+    let PermissionLaunch(
+        dir,
+        tasks,
+        clock,
+        random,
+        tel,
+        generation,
+        stream: take stream,
+        queued: take queued,
+        release: take release,
+    ) = take launch
+    let db = store.open(tasks, dir, clock, random, child_opening(true))
+        ?=> |take e| Open(Store(take e))
+    runner.fixture_child(
+        take db,
+        effect_register,
+        effect_schema,
+        effect_description(),
+        generation,
+        take stream,
+        dir,
+        tasks,
+        clock,
+        runner.head_telemetry(tel, random, 0),
+        take queued,
+        take release,
+    )
+}
+
+fn effect_step(body: Bytes) -> runner.steps.StepId {
+    let id: Result[runner.triggers.Id, ()] = result.unwrap(std.codec.decode(std.codec.of(), body))
+    runner.steps.StepId(run: result.unwrap(id), index: 0)
+}
+
+type EffectEvent: send = RefusedWrite | Writing | Sent | Doubt(runner.steps.StepId)
+
+type EffectPort: send {
+    writer: runner.steps.PostWriter,
+    clock: Clock,
+    events: Sender[EffectEvent],
+}
+
+fn effect_mint(
+    p: EffectPort,
+    _h: EffectRows,
+    _ctx: runner.TriggerContext,
+) -> Result[EffectPort, Capacity] {
+    Ok(EffectPort(
+        writer: runner.steps.share_writer(p.writer),
+        clock: p.clock,
+        events: channel.sender(p.events),
+    ))
+}
+
+fn effect_drain(take incoming: std.http_client.Response) waits {
+    let mut reply = take incoming
+    assert(std.http_client.status(std.http_client.fetch_head(reply)) == 200)
+    let mut data: Bytes = list.with_capacity(64)
+    while result.unwrap(std.http_client.fetch_read(mut reply, mut data)) > 0 {}
+    assert(data == b"x")
+}
+
+fn effect_post(item: u64, key: Bytes) -> std.http_client.Fetch {
+    let mut headers: List[std.http_client.Header] = list.new()
+    result.unwrap(std.http_client.idempotency_key(mut headers, key))
+    std.http_client.Fetch(
+        method: "POST",
+        url: "https://127.0.0.1/\(item)",
+        headers: take headers,
+        body: list.new(),
+    )
+}
+
+fn effect_confirm(item: u64, take reply: std.http_client.Response) -> Option[u64] waits {
+    effect_drain(take reply)
+    Some(item)
+}
+
+fn effect_attempt(
+    port: EffectPort,
+    ctx: runner.TriggerContext,
+    _caller: runner.Caller,
+    take item: u64,
+) -> Result[(), Capacity] waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(port.clock), 10000)
+    match runner.steps.deliver_post(ctx, port.writer, item, effect_post, effect_confirm, end) {
+        Error(Callback(())) => {
+            assert(item == 6)
+            result.unwrap(channel.send(port.events, RefusedWrite))
+        },
+        Ok(value) => assert(value == item),
+        Error(InDoubt(id)) => result.unwrap(channel.send(port.events, Doubt(id))),
+        _ => fail("unexpected step outcome"),
+    }
+    Ok(())
+}
+
+type EffectWorker: send {
+    dir: Dir,
+    tasks: Tasks,
+    random: Random,
+    tel: Telemetry,
+    port: EffectPort,
+    lost: runner.steps.StepId,
+}
+
+fn effect_worker(take work: EffectWorker) -> Result[(), store.Error] waits {
+    let EffectWorker(dir, tasks, random, tel, port: take port, lost) = take work
+    let c = port.clock
+    for attempt in [1u64, 2u64] {
+        let mut db = store.open(tasks, dir, c, random, child_opening(false))?
+        let h = store.bind_declaration(mut db, Open, effect_schema)?
+        if attempt == 2 {
+            let Some(
+                InDoubt(1, 0, _),
+            ) = runner.triggers.hold_mark(
+                store.reader(db)?,
+                store.snapshot(db),
+                h.triggers,
+                lost.run,
+            )? else {
+                fail("lost durable doubt on reopen")
+            }
+            let Committed(
+                store.Done(ticket, ..),
+            ) = store.run(
+                mut db,
+                None,
+                (store.copy_env(h.triggers), lost.run),
+                fn(mut tx, e) -> Result[(), runner.triggers.Error] {
+                    runner.triggers.release(mut tx, e.0, e.1, None)
+                },
+            )? else {
+                fail("release refused")
+            }
+            store.durable(mut db, ticket)?
+        }
+        let seed = EffectPort(
+            writer: runner.steps.share_writer(port.writer),
+            clock: c,
+            events: channel.sender(port.events),
+        )
+        let running = runner.grant_task(
+            tasks,
+            h,
+            runner.Grants(
+                attempt: Some(runner.Mint(
+                    seed: take seed,
+                    mint: effect_mint,
+                    mint_bytes: 65536,
+                    mint_steps: runner.DEFAULT_STEPS,
+                )),
+                call: None,
+                bind: None,
+                claim: None,
+            ),
+        )
+        let mut reg: runner.Registry[EffectPort, EffectRows] = runner.registry()
+        runner.use_trigger_tables(
+            mut reg,
+            fn(rows: EffectRows) -> runner.triggers.Tables {
+                clone(rows.triggers)
+            },
+        )
+        result.unwrap(runner.steps.register(
+            mut reg,
+            fn(rows: EffectRows) -> runner.steps.Tables {
+                clone(rows.steps)
+            },
+            131072,
+            runner.DEFAULT_STEPS,
+        ))
+        result
+            .unwrap(runner.granted_attempt(mut reg, effect_attempt, 2097152, runner.DEFAULT_STEPS))
+        let cfg = runner.TriggerConfig(
+            entries: effect_entries(),
+            author: store.Caller(issuer: 0, subject: b""),
+        )
+        let (
+            take after,
+            _,
+            ran,
+        ) = runner.run_due_triggers(
+            take db,
+            take reg,
+            h,
+            take cfg,
+            b"r1",
+            c,
+            tasks,
+            runner.grant_attempts_of(running),
+            runner.head_telemetry(tel, random, 0),
+        )
+        let count = ran?
+        runner.stop_grants(Some(take running))
+        assert(
+            count
+                == if attempt == 1 {
+                    3u64
+                } else {
+                    1u64
+                },
+        )
+        let reader = store.reader(after)?
+        let snap = store.snapshot(after)
+        let Some(
+            InDoubt(number, 0, _),
+        ) = runner.triggers.hold_mark(reader, snap, h.triggers, lost.run)? else {
+            fail("unconfirmed POST settled")
+        }
+        assert(
+            number == attempt
+                && option.is_none(runner.triggers.outcome(reader, snap, h.triggers, lost.run)?),
+        )
+        store.close(take after)?
+    }
+    Ok(())
+}
+
+type EffectPeer: send {
+    port: Served[NetOp],
+    events: Sender[EffectEvent],
+    release: Receiver[()],
+    keys: List[Bytes],
+}
+
+fn effect_peer(take job: EffectPeer) -> (u64, u64, u64) waits {
+    let EffectPeer(
+        port: take source,
+        events: take events,
+        release: take release,
+        keys: take keys,
+    ) = take job
+    let mut port = take source
+    let mut connected = false
+    let mut secure = false
+    let mut warm = false
+    let mut spent = false
+    let mut victim = 0u64
+    let mut siblings = 0u64
+    let mut ambiguous = 0u64
+    while let Some(take call) = provide.next(mut port) {
+        let mut c = take call
+        let reply = match provide.net_op(c) {
+            Connect(addr, ..) => {
+                assert(!connected && addr == std.net.localhost(443))
+                connected = true
+                Socket(1, addr)
+            },
+            Handshake(socket: 1, system: true, ..) => {
+                assert(connected && !secure)
+                secure = true
+                Secured(Handshake(protocol: None, peer: (0, 0, 0, 0)))
+            },
+            Send(socket: 1, prefix, tail) => {
+                assert(secure)
+                let mut wire: Bytes = list.with_capacity(prefix + tail)
+                provide.payload(c, 1, mut wire)
+                provide.payload(c, 2, mut wire)
+                let mut head = std.http1.head()
+                let Complete = std.http1.request(wire, mut head) else {
+                    fail("unexpected partial request")
+                }
+                assert(head.end == prefix + tail)
+                let method = list.slice(wire, head.method.start, head.method.end)
+                let path = list.slice(wire, head.target.start, head.target.end)
+                if !warm {
+                    assert(method == b"GET" && path == b"/warm")
+                    warm = true
+                } else {
+                    assert(method == b"POST")
+                    let index = if path == b"/6" {
+                        victim += list.len(wire)
+                        0u64
+                    } else if path == b"/2" {
+                        result.unwrap(channel.send(events, Writing))
+                        result.unwrap(channel.receive(release))
+                        siblings += 1
+                        1u64
+                    } else {
+                        assert(path == b"/3")
+                        ambiguous += 1
+                        spent = true
+                        2u64
+                    }
+                    let expected = "\"\(keys[index]:x)\""
+                    let mut found = false
+                    for i in 0 .. head.count {
+                        let field = head.fields[i]
+                        if std.http1.equal_ascii(
+                            list.slice(wire, field.name.start, field.name.end),
+                            b"idempotency-key",
+                        ) {
+                            assert(
+                                !found
+                                    && list.slice(wire, field.value.start, field.value.end)
+                                        == string.as_bytes(expected),
+                            )
+                            found = true
+                        }
+                    }
+                    assert(found)
+                }
+                Count(prefix + tail)
+            },
+            Recv(socket: 1, ..) => {
+                if spent {
+                    result.unwrap(channel.send(events, Sent))
+                    result.unwrap(channel.receive(release))
+                    Failed(Reset)
+                } else {
+                    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"
+                    assert(provide.fill(mut port, mut c, response) == list.len(response))
+                    Count(list.len(response))
+                }
+            },
+            Released(..) => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(Done))
+                if spent {
+                    break
+                }
+                continue
+            },
+            _ => fail("unexpected transport operation"),
+        }
+        result.unwrap(provide.reply(mut port, take c, provide.net_reply(reply)))
+    }
+    (victim, siblings, ambiguous)
+}
+
+fn effect_end(mut r: Rig, grant: operator.AppGrant) waits {
+    assert(map.len(r.h.calls.apps) == 0)
+    r.conns += 1
+    let conn = r.conns
+    send(mut r, conn, AppEndAsk(clone(grant)))
+    let answers = got_on(r, conn)
+    let AppAcceptedAnswer = view answers[0] else {
+        fail("withdrawal refused")
+    }
+}
+
+@test
+fn child_withdrawal_after_schedule(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    let mut r = rig(c, rnd, 8)
+    let desc = effect_description()
+    let item = view desc.exported[0]
+    let offer = runner.PermissionOffer(
+        key: "count",
+        member: "child",
+        interface: "items",
+        identity: clone(item.described.identity),
+        kind: Transact,
+        recovery: Some(Recovered),
+        args_fp: item.args_fp,
+        result_fp: item.result_fp,
+        args_max: 8,
+        reply_max: item.described.reply_max,
+        review: "Schedule an item",
+    )
+    let (name, head) = published_child_birth(mut r, desc, offer)
+    op_wake(mut r, name)
+    let mut label = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut label))
+    let mut child = child_start_with(mut r, name, dir, n, tasks, c, rnd, tel, effect_child)
+    r.now = Now(wall_ms: host.wall_ms(c), mono_ns: host.mono_ns(c))
+    r.h.calls.origin = runner.lifecycle_origin(c)
+    let (published, _, _) = result.unwrap(install_published_child(r.h, head, "child"))
+    let hub = last(r, published.hub)
+    let selection = consent_selection(option.unwrap(consent_observe(mut r, "child")), 0)
+    let session = child_hosted_approval(mut r, hub, selection)
+    let (victim, receipt, _) = child_hosted_call(mut r, mut child, hub, session, 201, false, desc)
+    let first = effect_step(receipt)
+    let sibling = child_approve(mut r, selection)
+    let other = child_queue(mut r, mut child, sibling, selection, 2)
+    let second = effect_step(child_finish(mut r, mut child, other, false))
+    let winning = child_approve(mut r, selection)
+    let issued = child_queue(mut r, mut child, winning, selection, 3)
+    let lost = effect_step(child_finish(mut r, mut child, issued, false))
+    assert(first.run.version < second.run.version && second.run.version < lost.run.version)
+    child_stop(take child)
+    let keys: List[
+        Bytes,
+    ] = [
+        runner.steps.outside_key(first)?,
+        runner.steps.outside_key(second)?,
+        runner.steps.outside_key(lost)?,
+    ]
+    let (events, seen): (Sender[EffectEvent], Receiver[EffectEvent]) = channel.new(12)
+    let (resume, release): (Sender[()], Receiver[()]) = channel.new(1)
+    let (network, take port) = provide.net(bytes 65536)
+    let peer = task.spawn(
+        tasks,
+        bytes 262144u64,
+        EffectPeer(
+            port: take port,
+            events: channel.sender(events),
+            release: take release,
+            keys: clone(keys),
+        ),
+        effect_peer,
+    )
+    let mut limits = std.http_client.limits(64)
+    limits.redirects = Return
+    limits.conns_max = 1
+    let pool = result.unwrap(std.http_client.pool(network, c, tasks, System, limits))
+    let client = std.http_client.handle(pool)
+    let warm = std.http_client.Fetch(
+        method: "GET",
+        url: "https://127.0.0.1/warm",
+        headers: list.new(),
+        body: list.new(),
+    )
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 10000)
+    let lease = result.unwrap(std.http_client.fetch(client, warm, end))
+    effect_drain(take lease)
+    let (
+        control,
+        requests,
+    ): (Sender[runner.steps.WriteRequest], Receiver[runner.steps.WriteRequest]) = channel.new(4)
+    let writer = runner.steps.post_writer(client, control, c)
+    let worker = task.spawn(
+        tasks,
+        bytes 41943040u64,
+        EffectWorker(
+            dir,
+            tasks,
+            random: rnd,
+            tel,
+            port: EffectPort(writer: take writer, clock: c, events: take events),
+            lost,
+        ),
+        effect_worker,
+    )
+    let request = result.unwrap(channel.receive_until(requests, At(c, end)))
+    assert(request.origin.operation == request_id(6) && request.origin.grant == session.grant)
+    assert(
+        request.origin.request == plan_bytes(victim.stream.id)
+            && request.origin.intent == victim.intent,
+    )
+    effect_end(mut r, session)
+    let mut r = stack_law_restart(take r)
+    let NoSpend = result.unwrap(app_spend(mut r.h, session.grant)) else {
+        fail("withdrawal before first write did not rule out spend")
+    }
+    let (to, _ticks): (Sender[Input], Receiver[Input]) = channel.new(8)
+    r.d = Some(driver(tasks, c, take to))
+    let _ = apply(mut r, AppWriteAsked(take request))
+    let RefusedWrite = result.unwrap(channel.receive_until(seen, At(c, end))) else {
+        fail("withdrawn POST not refused")
+    }
+    let next = result.unwrap(channel.receive_until(requests, At(c, end)))
+    assert(next.origin.operation == request_id(2) && next.origin.grant == sibling.grant)
+    let mut wrong = clone(next.origin)
+    wrong.grant = clone(winning.grant)
+    let (_hold, release): (Sender[()], Receiver[()]) = channel.new(1)
+    assert(!result.unwrap(app_hold_write(mut r.h, wrong, take release)))
+    let _ = apply(mut r, AppWriteAsked(take next))
+    let Writing = result.unwrap(channel.receive_until(seen, At(c, end))) else {
+        fail("missing first write")
+    }
+    r.conns += 1
+    let blocked_end = r.conns
+    send(mut r, blocked_end, AppEndAsk(clone(sibling)))
+    assert(errored(r, blocked_end, BusyClass) && !map.contains(r.h.sessions, sibling.grant))
+    let PendingWrite = result.unwrap(app_spend(mut r.h, sibling.grant)) else {
+        fail("withdrawal completed with a live writer")
+    }
+    result.unwrap(channel.send(resume, ()))
+    let last_write = result.unwrap(channel.receive_until(requests, At(c, end)))
+    effect_end(mut r, sibling)
+    assert(last_write.origin.operation == request_id(3) && last_write.origin.grant == winning.grant)
+    let _ = apply(mut r, AppWriteAsked(take last_write))
+    let Sent = result.unwrap(channel.receive_until(seen, At(c, end))) else {
+        fail("missing POST")
+    }
+    effect_end(mut r, winning)
+    let PossibleSpend = result.unwrap(app_spend(mut r.h, winning.grant)) else {
+        fail("withdrawal lost possible spend before the response")
+    }
+    result.unwrap(channel.send(resume, ()))
+    result.unwrap(task.join(take worker))?
+    for _i in 0 .. 2u64 {
+        let Doubt(id) = result.unwrap(channel.try_receive(seen)) else {
+            fail("unexpected second POST")
+        }
+        assert(id == lost)
+    }
+    assert(result.is_err(channel.try_receive(seen)))
+    assert(result.is_err(channel.try_receive(requests)))
+    unplug(mut r)
+    let mut r = stack_law_restart(take r)
+    let PossibleSpend = result.unwrap(app_spend(mut r.h, winning.grant)) else {
+        fail("restart lost possible spend")
+    }
+    let NoSpend = result.unwrap(app_spend(mut r.h, session.grant)) else {
+        fail("restart lost the withdrawal fence")
+    }
+    let (bytes_sent, successes, possible) = result.unwrap(task.join(take peer))
+    assert(successes == 1 && possible == 1)
+    unplug(mut r)
+    let mut opened = store.open(tasks, dir, c, rnd, child_opening(false))?
+    let rows = store.bind_declaration(mut opened, Open, effect_schema)?
+    let blocked: Option[Result[u64, ()]] = runner.steps.recorded(opened, rows.steps, first)?
+    let delivered: Option[Result[u64, ()]] = runner.steps.recorded(opened, rows.steps, second)?
+    let Some(Error(())) = blocked else {
+        fail("withdrawal did not persist")
+    }
+    let Some(Ok(2)) = delivered else {
+        fail("sibling did not settle")
+    }
+    child_receipt(opened, victim, true)?
+    child_receipt(opened, other, true)?
+    child_receipt(opened, issued, true)?
+    store.close(take opened)?
+    if bytes_sent != 0 {
+        fail("withdrawn job sent \(bytes_sent) request bytes")
+    }
+    Ok(())
+}

@@ -7,6 +7,12 @@ fn app_intent(
     digest_of(plan_bytes((clone(grant), clone(selection), since, clone(args))))
 }
 
+type AppRequest: codec + send {
+    origin: store.GrantOrigin,
+    selection: Bytes,
+    since: u64,
+}
+
 type AppOperation: codec + send {
     intent: Bytes,
     request: Bytes,
@@ -45,6 +51,16 @@ fn app_mint(
     let nonce = std.codec.take_u64(fresh_claim_attempt(h), mut at) ?=> |_| app_denied()
     let request = plan_bytes(store.StreamId(t: h.observed_ms, n: nonce))
     let intent = app_intent(grant, selection, since, args)
+    let binding = AppRequest(
+        origin: store.GrantOrigin(
+            operation: clone(operation),
+            grant: clone(grant.grant),
+            request: clone(request),
+            intent: clone(intent),
+        ),
+        selection: digest_of(plan_bytes(selection)),
+        since,
+    )
     let row = AppOperation(intent: take intent, request: take request, until_ms: grant.until_ms)
     let written = {
         let requests = view h.t.app_requests
@@ -57,6 +73,7 @@ fn app_mint(
                 store.copy_env(operations),
                 store.copy_env(app_operation_key(grant, operation)),
                 store.copy_env(row),
+                store.copy_env(binding),
             ),
             fn(mut tx, e) -> Result[Option[Bytes], Refused] {
                 if let Some(bound) = st(store.fetch(tx, e.1, e.2))? {
@@ -68,7 +85,7 @@ fn app_mint(
                 if option.is_some(st(store.fetch(tx, e.0, e.3.request))?) {
                     return Error(Busy(0))
                 }
-                st(store.put(mut tx, e.0, e.3.request, clone(e.3.intent)))?
+                st(store.put(mut tx, e.0, e.3.request, clone(e.4)))?
                 st(store.put(mut tx, e.1, e.2, clone(e.3)))?
                 Ok(Some(clone(e.3.request)))
             },
@@ -123,15 +140,15 @@ fn app_bound_request(
     selection: operator.AppSelection,
     since: u64,
     args: Bytes,
-) -> Result[Bytes, StackError] waits {
+) -> Result[store.GrantOrigin, StackError] waits {
     if list.len(request) != 16 {
         return Error(app_denied())
     }
     let expected = stack_get(h, h.t.app_requests, request)? ?=> |_| app_denied()
-    if expected != app_intent(grant, selection, since, args) {
+    if expected.origin.intent != app_intent(grant, selection, since, args) {
         return Error(StackConflict("application request differs from its original intent"))
     }
-    Ok(take expected)
+    Ok(clone(expected.origin))
 }
 
 fn app_paired_mint(
@@ -383,4 +400,158 @@ fn app_schema(
         }
     }
     Error(StackUnknown)
+}
+
+type AppWrite: codec + send {
+    manager: Bytes,
+    grant: operator.AppGrant,
+    spend: AppSpend,
+}
+
+type AppSpend: codec + send = PendingWrite | PossibleSpend | NoSpend
+
+fn app_record_write(mut h: Host, row: AppWrite) -> Result[(), StackError] waits {
+    let written = {
+        let table = view h.t.app_writes
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(table), store.copy_env(row)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0, e.1.grant.grant, clone(e.1)))
+            },
+        )
+    }
+    decided_route_neutral(mut h, take written) ?=> |e| StackStore(take e)
+    synced(mut h) ?=> |e| StackStore(take e)
+    Ok(())
+}
+
+fn app_write_status(mut h: Host, id: Bytes) -> Result[Option[AppWrite], StackError] waits {
+    let Some(take saved) = stack_get(h, h.t.app_writes, id)? else {
+        return Ok(None)
+    }
+    let mut row = take saved
+    if let PendingWrite = row.spend {
+        let released = match map.get(h.writers, id) {
+            Some(receiver) => match channel.try_receive(receiver) {
+                Error(Closed) => true,
+                _ => false,
+            },
+            None => false,
+        }
+        if released {
+            row.spend = PossibleSpend
+            app_record_write(mut h, row)?
+            let _ = map.remove(mut h.writers, id)
+        }
+    }
+    Ok(Some(take row))
+}
+
+fn app_spend(mut h: Host, id: Bytes) -> Result[AppSpend, StackError] waits {
+    if h.failed
+        || option.is_some(h.unsynced)
+        || map.contains(h.sessions, id)
+        || option.is_some(stack_get(h, h.t.app_grants, id)?) {
+        return Ok(PendingWrite)
+    }
+    match app_write_status(mut h, id)? {
+        Some(row) => Ok(row.spend),
+        None => Ok(PendingWrite),
+    }
+}
+
+fn app_end_answer(mut h: Host, conn: u64, id: Bytes) waits {
+    match app_spend(mut h, id) {
+        Error(take why) => stack_refuse(mut h, conn, take why),
+        Ok(PendingWrite) => stack_refuse(mut h, conn, StackWait("application writer pending")),
+        Ok(PossibleSpend) | Ok(NoSpend) => say(mut h, conn, AppAcceptedAnswer, true),
+    }
+}
+
+fn app_end_grant(mut h: Host, session: AppSession) -> Result[(), Refused] waits {
+    let row = AppWrite(manager: clone(session.manager), grant: clone(session.grant), spend: NoSpend)
+    let written = {
+        let grants = view h.t.app_grants
+        let writes = view h.t.app_writes
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(grants), store.copy_env(writes), store.copy_env(row)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                let id = view e.2.grant.grant
+                let _ = st(store.delete(mut tx, e.0, id))?
+                if option.is_none(st(store.fetch(tx, e.1, id))?) {
+                    st(store.put(mut tx, e.1, id, clone(e.2)))?
+                }
+                Ok(())
+            },
+        )
+    }
+    decided(mut h, take written)?
+    synced(mut h)
+}
+
+fn app_hold_write(
+    mut h: Host,
+    origin: store.GrantOrigin,
+    take released: Receiver[()],
+) -> Result[bool, StackError] waits {
+    let id = view origin.grant
+    let Some(bound) = stack_get(h, h.t.app_requests, origin.request)? else {
+        return Ok(false)
+    }
+    if plan_bytes(bound.origin) != plan_bytes(origin) {
+        return Ok(false)
+    }
+    let row = {
+        let Some(session) = map.get(h.sessions, id) else {
+            return Ok(false)
+        }
+        let Some(choice) = map.get(session.selections, bound.selection) else {
+            return Ok(false)
+        }
+        if !app_live(h, session, session.grant)
+            || choice.since != bound.since
+            || option.is_none(app_offer(h, choice.selection)?) {
+            return Ok(false)
+        }
+        if let Some(caller) = view session.hosted {
+            if !app_hosted_current(h, caller) {
+                return Ok(false)
+            }
+        }
+        if let Some((ref_id, install)) = view session.paired {
+            let (pair, manager) = app_pairing(h, ref_id)?
+            if pair.install_id != install || manager != session.manager {
+                return Ok(false)
+            }
+        }
+        AppWrite(manager: clone(session.manager), grant: clone(session.grant), spend: PendingWrite)
+    }
+    if let Some(previous) = app_write_status(mut h, id)? {
+        if let PendingWrite = previous.spend {
+            return Error(StackWait("application writer pending"))
+        }
+    }
+    app_record_write(mut h, row)?
+    map.insert(mut h.writers, clone(id), take released)
+    Ok(true)
+}
+
+fn app_writer(mut h: Host, take request: runner.steps.WriteRequest, now: Now) waits {
+    h.observed_ms = now.wall_ms
+    h.observed_mono_ns = now.mono_ns
+    let runner.steps.WriteRequest(
+        origin: take origin,
+        released: take released,
+        reply: take reply,
+    ) = take request
+    let answer = match app_hold_write(mut h, origin, take released) {
+        Ok(true) => Some(true),
+        Ok(false) => Some(false),
+        Error(_) => None,
+    }
+    let _ = channel.try_send(reply, answer)
 }
