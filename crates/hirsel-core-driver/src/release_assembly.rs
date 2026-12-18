@@ -1,6 +1,6 @@
 //! Assemble the serving closure from a checked publication.
 use super::*;
-use crate::instances::view_results::{defines_view, recipe_contracts};
+use crate::instances::view_results::defines_view;
 use hirsel_core_ir::extent::{ViewImports, ViewUses};
 
 use hirsel_pkg::exec_binding::PolicyBase;
@@ -735,22 +735,7 @@ impl Publication {
                     ));
                 }
             }
-            // Read packed bodies together without retaining a decoded closure.
-            // The join and the link must still see canonical identity order.
-            let mut views: Vec<_> = self.units.iter().collect();
-            if views
-                .iter()
-                .any(|(_, u)| matches!(u.module, UnitModule::Admitted(_)) && u.pack().is_some())
-            {
-                views.sort_by_key(|(_, unit)| unit.pack());
-                views.retain(|(_, unit)| defines_view(&unit.unbound()));
-                views.sort_unstable_by_key(|(id, _)| *id);
-            }
-            let contracts = recipe_contracts(
-                candidates
-                    .into_iter()
-                    .chain(views.into_iter().map(|(id, u)| (id, u.unbound()))),
-            )?;
+            let contracts = unit::view_contracts(&self.units, candidates)?;
             let mut all = self
                 .units
                 .into_iter()

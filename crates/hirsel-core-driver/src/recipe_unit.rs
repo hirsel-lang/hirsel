@@ -28,6 +28,38 @@ pub(super) fn assemble_in_order<T: Send, R: Send>(
     })
 }
 
+pub(super) fn view_contracts<'a>(
+    units: &'a BTreeMap<Identity, Unit>,
+    mut candidates: Vec<(&'a Identity, Cow<'a, Module>)>,
+) -> Result<hirsel_core_ir::extent::ViewContracts, NativeStop> {
+    use crate::instances::view_results::{defines_view, recipe_contracts};
+    if !units
+        .values()
+        .any(|u| matches!(u.module, UnitModule::Admitted(_)) && u.pack().is_some())
+    {
+        return recipe_contracts(
+            candidates
+                .into_iter()
+                .chain(units.iter().map(|(id, u)| (id, u.unbound()))),
+        );
+    }
+
+    // Decode once in pack order. Sorting unit references before the join
+    // would reopen evicted packs for every interleaved view definition.
+    let mut ordered: Vec<_> = units.iter().collect();
+    ordered.sort_by_key(|(_, unit)| unit.pack());
+    let start = candidates.len();
+    for (id, unit) in ordered {
+        let module = unit.unbound();
+        if defines_view(&module) {
+            candidates.push((id, module));
+        }
+    }
+    // Preserve the join's original order: memo hits, then units by identity.
+    candidates[start..].sort_unstable_by_key(|(id, _)| *id);
+    recipe_contracts(candidates)
+}
+
 fn share_rows(module: &mut Module, rows: &mut HashSet<Row>) {
     for row in &mut module.types {
         match rows.get(row) {

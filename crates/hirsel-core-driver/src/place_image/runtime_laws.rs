@@ -496,6 +496,68 @@ fn check_frozen_wire_binding(
 }
 
 #[test]
+fn packed_install_resolves_views_in_one_pass_over_body_packs() {
+    // More packs than the decoded cache holds, with identity order crossing
+    // every pack boundary twice.
+    let dir = tempfile::tempdir().unwrap();
+    let store = CodeStore::new(dir.path());
+    let mut packs = Vec::new();
+    let mut units = BTreeMap::new();
+    let positions = hirsel_core_ir::source::SourceMap::default();
+    let mut callers = Vec::new();
+    for (pack, names) in ["af", "bg", "ch", "di", "ej"].into_iter().enumerate() {
+        let mut builder = PackedClosureBuilder::default();
+        for name in names.chars() {
+            let mut module = hirsel_core_ir::text::parse(&format!(
+                r#"core v1
+type t0 = own "app@1/main/Row" {{ first: u64, rest: array 31 u64 }}
+sig g0 = (&view t0) -> () dest view t0 in (0)
+inst n0 = app@1/main/{name} [] []
+fn f0 = n0 g0 {{
+  addr a0 = v0 : t0
+  addr a1 = v1 : t0
+b0(v0: ptr(place t0), v1: ptr(place t0)):
+  address a0
+  address a1
+  copy a0, a1, whole
+  return
+}}
+"#
+            ))
+            .unwrap();
+            let id = Identity::plain(module.instances[0].definition.clone());
+            let mut unit = prepare_unit(&module, FuncId(0), &positions.positions());
+            unit.code.pack = Some(pack as u32);
+            builder
+                .add_body(
+                    unit.code.body.hash,
+                    &normal::encode(&module, FuncId(0)).bytes,
+                    &unit.annex.encode(),
+                )
+                .unwrap();
+            module.functions[0].body = None;
+            callers.push((module, hirsel_core_ir::symbol(id.digest())));
+            units.insert(id, unit);
+        }
+        let packed = compress_pack(&builder.encode()).unwrap();
+        packs.push(store.put(ObjectKind::Body, &packed).unwrap());
+    }
+    let source = Arc::new(BodySource::store(store, None, &packs));
+    for unit in units.values_mut() {
+        unit.module = UnitModule::Admitted(Arc::new(AdmittedModule::new(
+            Arc::clone(&source),
+            unit.code,
+            Vec::new(),
+        )));
+    }
+    let contracts = unit::view_contracts(&units, Vec::new()).unwrap();
+    assert_eq!(source.pack_loads(), [0, 1, 2, 3, 4]);
+    for (caller, symbol) in callers {
+        assert!(!contracts.imports(&caller, &[symbol]).is_empty());
+    }
+}
+
+#[test]
 fn runtime_place_projection_reads_each_selected_pack_once() {
     let dir = tempfile::tempdir().unwrap();
     let store = CodeStore::new(dir.path());
