@@ -16,8 +16,8 @@ fn state(revision: &str, uses: usize) -> Vec<u8> {
     facts.text("pkg@1").unwrap();
     facts.write(&[0]).unwrap();
     facts.text("").unwrap();
-    facts.count(12).unwrap();
-    facts.write(&[0; 12]).unwrap();
+    facts.count(20).unwrap();
+    facts.write(&[0; 20]).unwrap();
     facts.count(uses + 1).unwrap();
     for index in 0..=uses {
         facts.text("pkg@1/f").unwrap();

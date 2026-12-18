@@ -76,7 +76,7 @@ fn status(answer: &[u8]) -> (Vec<u8>, u8) {
         r.text().unwrap();
         members.push(r.byte().unwrap());
         r.text().unwrap();
-        assert_eq!(r.take(12).unwrap(), [0; 12]);
+        assert_eq!(r.take(20).unwrap(), [0; 20]);
     }
     (members, r.byte().unwrap())
 }
@@ -679,7 +679,7 @@ fn complete_within(
         r.text().unwrap();
         r.byte().unwrap();
         r.text().unwrap();
-        r.take(12).unwrap();
+        r.take(20).unwrap();
     }
     assert_eq!(r.take(7).unwrap(), [0; 7]);
     let optional =

@@ -14,7 +14,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 mod inputs;
+mod report;
 use inputs::{Manifests, Toolchain};
+use report::{report, unavailable};
 
 type Files = BTreeMap<String, Vec<u8>>;
 type Inventory = BTreeMap<String, Files>;
@@ -353,8 +355,8 @@ pub fn run_request(
                 Ok(()) => {
                     facts.write(&[0])?;
                     facts.text("")?;
-                    facts.count(12)?;
-                    facts.write(&[0; 24])?;
+                    facts.count(20)?;
+                    facts.write(&[0; 32])?;
                 }
                 Err(error) => unavailable(&mut facts, dir, &error)?,
             }
@@ -418,6 +420,7 @@ pub fn run_request(
                 &check,
                 &member.content.id.compiler_id(),
                 None,
+                &paths,
             )
             .map(|()| rows.bytes);
             Ok(result)
@@ -784,85 +787,13 @@ fn closure<'a>(
     Ok(packages)
 }
 
-fn span(out: &mut Reply, file: &str, positions: [usize; 4]) -> Result<(), Refusal> {
-    out.text(file)?;
-    for value in positions {
-        out.write(&(value as u64).to_le_bytes())?;
-    }
-    Ok(())
-}
-
-fn unavailable(out: &mut Reply, dir: &str, error: &str) -> Result<(), Refusal> {
-    out.write(&[2])?;
-    out.text(error)?;
-    let mut report = empty(out.limit);
-    report.write(&0u64.to_le_bytes())?;
-    report.count(1)?;
-    report.text("workspace")?;
-    span(&mut report, &format!("{dir}/{MANIFEST}"), [1; 4])?;
-    report.text(error)?;
-    report.optional(None)?;
-    report.optional(None)?;
-    report.count(0)?;
-    report.count(0)?;
-    out.count(report.bytes.len())?;
-    out.write(&report.bytes)?;
-    out.write(&[0; 12])
-}
-
-fn report(product: &hirsel_core_check::CheckProduct, out: &mut Reply) -> Result<(), Refusal> {
-    use hirsel_core_check::Applicability;
-    let mut diagnostics = product.machine_diagnostics().map_err(internal)?;
-    diagnostics.extend(product.machine_resources().map_err(internal)?);
-    diagnostics.extend(product.machine_incomplete().map_err(internal)?);
-    out.write(&0u64.to_le_bytes())?;
-    out.count(diagnostics.len())?;
-    for row in diagnostics {
-        out.text(row.rule.as_deref().unwrap_or("workspace"))?;
-        if let Some(primary) = &row.primary {
-            let (path, positions) = crate::module::span(product, primary);
-            span(out, path, positions)?;
-        } else {
-            span(out, MANIFEST, [1; 4])?;
-        }
-        out.text(&row.message)?;
-        out.optional(row.declared.as_deref())?;
-        out.optional(row.required.as_deref())?;
-        out.count(row.secondary.len())?;
-        for related in row.secondary {
-            let (path, positions) = crate::module::span(product, &related.site);
-            span(out, path, positions)?;
-            out.text(related.role.label())?;
-        }
-        out.count(row.fixes.len())?;
-        for fix in row.fixes {
-            out.write(&[match fix.applicability {
-                Applicability::Safe => 0,
-                Applicability::Maybe => 1,
-                Applicability::Placeholder => 2,
-            }])?;
-            out.count(fix.edits.len())?;
-            for edit in fix.edits {
-                span(
-                    out,
-                    &edit.module,
-                    product
-                        .span_positions(&edit.module, edit.span)
-                        .unwrap_or_default(),
-                )?;
-                out.text(&edit.text)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn project(
     out: &mut Reply,
     product: &hirsel_core_check::CheckProduct,
     check: &editor_cache::Check,
     owner: &hirsel_core_ids::PackageId,
     pin: Option<&str>,
+    snapshot: &BTreeSet<String>,
 ) -> Result<(), Refusal> {
     use hirsel_core_check::analysis::{self, Key};
     use hirsel_core_check::reachability::authority::card::{carried_names, names};
@@ -873,25 +804,30 @@ fn project(
     } else {
         "incomplete source or name resolution"
     })?;
-    let mut rows = empty(out.limit);
-    report(product, &mut rows)?;
-    out.count(rows.bytes.len())?;
-    out.write(&rows.bytes)?;
-    let references = analysis::member_references(product, check, owner);
-    out.count(references.len())?;
     // A pin has package-relative diagnostic names while it is checked as
     // an image. Give its sites and binder identities their snapshot names.
     let prefix = pin.map(|dir| (dir, format!("{}@{}/", owner.name, owner.version)));
+    let file = |path: &str| {
+        let (dir, prefix) = prefix.as_ref()?;
+        Some(format!(
+            "{dir}/sources/{}",
+            path.strip_prefix(prefix.as_str())?
+        ))
+    };
+    let rename = |path: &str| file(path).unwrap_or_else(|| path.to_owned());
     let path_name = |path: &Path| -> Result<String, Refusal> {
         let path = path.to_str().ok_or_else(invalid)?;
         match &prefix {
             None => Ok(path.to_owned()),
-            Some((dir, prefix)) => {
-                let file = path.strip_prefix(prefix).ok_or_else(invalid)?;
-                Ok(format!("{dir}/sources/{file}"))
-            }
+            Some(_) => file(path).ok_or_else(invalid),
         }
     };
+    let mut rows = empty(out.limit);
+    report(product, &mut rows, &rename, snapshot)?;
+    out.count(rows.bytes.len())?;
+    out.write(&rows.bytes)?;
+    let references = analysis::member_references(product, check, owner);
+    out.count(references.len())?;
     for (key, site) in references {
         let identity = match key {
             Key::Definition(def, _) => def.to_string(),

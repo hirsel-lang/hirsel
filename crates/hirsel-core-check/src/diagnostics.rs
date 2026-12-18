@@ -237,7 +237,7 @@ impl CheckProduct {
         let (end_line, end_column) = line_column(text, span.end as usize);
         Some([line, column, end_line, end_column])
     }
-    fn source_bytes<'a>(&'a self, file: &'a FileProduct) -> &'a [u8] {
+    pub fn source_bytes<'a>(&'a self, file: &'a FileProduct) -> &'a [u8] {
         self.unparsed_sources
             .iter()
             .find_map(|(id, bytes)| (*id == file.file).then_some(bytes.as_ref()))

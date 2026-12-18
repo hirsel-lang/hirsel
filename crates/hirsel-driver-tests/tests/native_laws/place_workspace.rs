@@ -150,7 +150,7 @@ fn workspace_shared_pins_and_tests_fit_the_worker_budget() {
         let coverage = facts.byte().unwrap();
         let reason = facts.text().unwrap();
         assert_eq!(coverage, 0, "{dir}: {reason}");
-        assert_eq!(facts.bytes().unwrap(), &[0; 12], "{dir}");
+        assert_eq!(facts.bytes().unwrap(), &[0; 20], "{dir}");
         for _ in 0..facts.count().unwrap() {
             let name = facts.text().unwrap();
             let path = facts.text().unwrap();

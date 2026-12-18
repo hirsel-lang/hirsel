@@ -275,7 +275,7 @@ fn answer(input: &[u8], budget: &mut Budget<'_>) -> Result<Vec<u8>, Refusal> {
             budget.emit(rows.count()?)?;
             out.write(report)?;
         } else {
-            out.write(&[0; 12])?;
+            out.write(&[0; 20])?;
         }
         if matches!(kind, 0 | 6) {
             continue;
