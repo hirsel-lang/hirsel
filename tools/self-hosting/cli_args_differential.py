@@ -1,6 +1,7 @@
-"""Compare the Hirsel command line against the installed `hirsel` on help, refusals and supplied fmt input."""
+"""Compare the Hirsel command line against the installed `hirsel` on help, refusals, supplied fmt input and fmt over private file trees."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -27,6 +28,20 @@ REFUSED = (("source", b"\xff\n"), ("source", b"fn main( {\n"), ("source", b"fn f
            ("signatures", b"fn f() {\n"), ("data", b""), ("data", b"\n"), ("data", b"a: [1,2\n"), ("data", b"pkg_v1.Package(\n"),
            ("data", b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"))
 FMT_PATHS = ("x", "a.hcfg", "a.hcfg/", "x.hcfg/.", ".hcfg", "dir/.", "a..hcfg")
+TREE = {"a.hcfg": b"p.P(a:1)", "ok.hcfg": b"p.P(\n    a: 1,\n)\n", "bad.hcfg": b"p.P(", "s.hirsel": b"pub fn f(x:u64)->u64",
+        "t.hirsel": b"pub fn f(x: u64) -> u64\n", "sub/b.hcfg": b"p.P(a:1)", "sub/c.hirsel": b"pub fn g(  )",
+        "sub/d/e.hcfg": b"q.Q( )", "sub/bad.hirsel": b"pub fn g(", "pkg/hirsel.hcfg": "compiler/hirsel.hcfg",
+        "pkg/hirsel.lock": "compiler/hirsel.lock", "pkg/string.hirsel": "core/core/string.hirsel"}
+FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "sub//b.hcfg", "sub/./b.hcfg"), True),
+         (("sub/b.hcfg", "a.hcfg", "./sub/d/e.hcfg", "sub/b.hcfg"), True), (("pkg/hirsel.hcfg", "--data", "pkg/hirsel.lock"), True),
+         (("--signatures", "s.hirsel", "t.hirsel", "sub/c.hirsel", "pkg/string.hirsel"), True),
+         (("--signatures", "sub/c.hirsel", "./s.hirsel", "s.hirsel"), True), (("--data", "ok.hcfg"), True),
+         (("--data", "sub"), True), (("--data", "a.hcfg", "sub/"), True), (("--data", "./sub/d"), True), (("--data", ".//."), True),
+         (("--stdin", "--data", "sub"), True), (("--stdin", "a.hcfg"), True), (("--signatures", "s.hirsel", "a.hcfg"), True),
+         (("a.hcfg", "bad.hcfg", "sub/b.hcfg"), None), (("--signatures", "s.hirsel", "sub/bad.hirsel"), None),
+         (("--data", "ok.hcfg", "t.hirsel"), None), (("missing.hcfg",), False), (("a.hcfg", "missing.hcfg"), False),
+         (("--data", "a.hcfg/"), False), (("t.hirsel",), False), (("sub",), False), ((), False), (("--data",), False),
+         (("--data", "../a.hcfg"), False), (("sub/../a.hcfg",), False))
 PACKAGE = Path("compiler/hirsel-cli-args")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "io")
@@ -46,20 +61,33 @@ def units():
 
 def layout(compiler, kit, work):
     """Lay the command line package out as one Direct program."""
-    return standalone(compiler, kit, units(), [], work / "cli-args", 8 << 20)
+    return standalone(compiler, kit, units(), ["--dir", "."], work / "cli-args", 8 << 20)
 
 
-def run(program, argv, data=b"", timeout=60):
+def fixture():
+    return {name: Path(text).read_bytes() if isinstance(text, str) else text for name, text in TREE.items()}
+
+
+def snapshot(root):
+    return tuple(sorted((str(path.relative_to(root)), path.read_bytes()) for path in Path(root).rglob("*") if path.is_file()))
+
+
+def run(program, argv, data=b"", tree=False, timeout=60):
+    """Run in a private working directory, a fresh copy of TREE when `tree`, returning the copy as it was left."""
     with tempfile.TemporaryDirectory() as home:
+        cwd = os.path.join(home, "tree") if tree else home
+        for name, text in (fixture() if tree else {}).items():
+            Path(cwd, name).parent.mkdir(parents=True, exist_ok=True)
+            Path(cwd, name).write_bytes(text)
         env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": home,
                "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1"}
-        result = subprocess.run([program, *argv], cwd=home, env=env, input=data,
+        result = subprocess.run([program, *argv], cwd=cwd, env=env, input=data,
                                 capture_output=True, timeout=timeout)
-        return result.returncode, result.stdout, result.stderr
+        return result.returncode, result.stdout, result.stderr, snapshot(cwd) if tree else None
 
 
 def declarations(oracle):
-    code, out, err = run(oracle, ["help", "--json"])
+    code, out, err, _ = run(oracle, ["help", "--json"])
     if code:
         raise SystemExit(f"help --json failed: {code} {err!r}")
     return json.loads(out)["result"]["commands"]
@@ -183,7 +211,8 @@ def cases(commands):
 
 
 def fmt_served(argv):
-    """fmt answers without the filesystem: mode conflicts, paths beside --stdin, and formatting supplied bytes."""
+    """fmt in an empty directory, where named files are absent: mode conflicts, a data path naming the directory,
+    paths beside --stdin, and formatting supplied bytes."""
     words = argv[1:]
     data, signatures = "--data" in words, "--signatures" in words
     if data and signatures:
@@ -193,7 +222,10 @@ def fmt_served(argv):
         if hcfg and signatures:
             return True
         if hcfg or data:
-            return False
+            if path.startswith("/") or ".." in PurePosixPath(path).parts:
+                return False
+            if not PurePosixPath(path).parts:
+                return True
     return SUPPLIED in words
 
 
@@ -273,23 +305,31 @@ def invocations(commands):
 
 
 def plan(commands):
-    """Map each (argv, stdin) request to the command it must report unserved, or None when it must match,
+    """Map each (argv, stdin, tree) request to the command it must report unserved, or None when it must match,
     with the requests hirsel must refuse."""
-    compared = dict.fromkeys((tuple(case), b"") for case in cases(commands))
+    compared = dict.fromkeys((tuple(case), b"", False) for case in cases(commands))
     unserved, refusals = {}, set()
     for argv, name in [*invocations(commands), *((argv, "fmt") for argv in fmt_requests())]:
         if served(name, argv):
-            compared[argv, b""] = None
+            compared[argv, b"", False] = None
         else:
-            unserved[argv, b""] = name
+            unserved[argv, b"", False] = name
     for argv, data, refused in supplied():
-        compared.pop((argv, data), None)
+        compared.pop((argv, data, False), None)
         if refused:
-            unserved[argv, data] = "fmt"
+            unserved[argv, data, False] = "fmt"
+            refusals.add((argv, data, False))
         else:
-            compared[argv, data] = None
-        if refused:
-            refusals.add((argv, data))
+            compared[argv, data, False] = None
+    for words, match in FILES:
+        for check in ((), ("--check",)):
+            key = (("fmt", *check, *words), b"", True)
+            if match:
+                compared[key] = None
+            else:
+                unserved[key] = "fmt"
+            if match is None:
+                refusals.add(key)
     if both := compared.keys() & unserved.keys():
         raise SystemExit(f"requests both compared and unserved: {sorted(both)[:5]}")
     return {**compared, **unserved}, refusals
@@ -300,13 +340,19 @@ def marker(name):
 
 
 def faults(rows):
-    """Rows the gate rejects: a planned request without its exact marker, or any other row unequal to hirsel."""
-    for argv, name, mine, actual in rows:
+    """Rows the gate rejects: a planned request without its exact marker or that changed its tree, or any other row
+    unequal to hirsel in status, streams or tree."""
+    untouched = snapshot_of(fixture())
+    for key, name, mine, actual in rows:
         if name is not None:
-            if mine != (UNSERVED, b"", marker(name)):
-                yield argv, name, mine, actual
+            if mine != (UNSERVED, b"", marker(name), untouched if key[2] else None):
+                yield key, name, mine, actual
         elif mine[0] == UNSERVED or mine != actual:
-            yield argv, name, mine, actual
+            yield key, name, mine, actual
+
+
+def snapshot_of(tree):
+    return tuple(sorted(tree.items()))
 
 
 def compare(candidate, oracle, workers=8):
@@ -316,7 +362,12 @@ def compare(candidate, oracle, workers=8):
         asked = [key for key, name in planned.items()
                  if key in refusals or name is None and ours[key][0] != UNSERVED]
         theirs = dict(zip(asked, pool.map(lambda key: run(oracle, *key), asked)))
-    accepted = [key for key in refusals if theirs[key][0] not in (1, 2) or theirs[key][1] or not theirs[key][2]]
+    untouched = snapshot_of(fixture())
+    accepted = [key for key in refusals if theirs[key][0] not in (1, 2) or not theirs[key][2]
+                or (theirs[key][1] if not key[2] else theirs[key][3] != untouched)]
+    written = [key for key in theirs if key[2] and "--check" in key[0] and theirs[key][3] != untouched]
+    if written:
+        raise SystemExit(f"hirsel writes under --check for {list(written[0][0])}")
     small = [key for key, name in planned.items() if len(key[1]) == CONFIG_BYTES - (1 << 15)
              and "--check" not in key[0] and key in theirs and len(theirs[key][1]) <= CONFIG_BYTES]
     if small:
@@ -327,35 +378,50 @@ def compare(candidate, oracle, workers=8):
 
 
 def controls(rows):
-    """Require the gate to reject an unserved claim on each request that must match or name another command."""
+    """Require the gate to reject an unserved claim on each request that must match or name another command, a missed
+    or stray write, and wrong fmt answers."""
     index = {key: position for position, (key, *_) in enumerate(rows)}
     refused = next(key for key, name, mine, _ in rows
                    if name is None and len(key[0]) == 2 and key[0][1] == "--zz" and mine[0] != UNSERVED)
     other = next(key for key, name, *_ in rows if name not in (None, "--version"))
     loose = next(key for key, name, mine, _ in rows if name is None and key[1] and mine[1] != key[1])
-    rejected = next(key for key, name, _, actual in rows if name == "fmt" and actual is not None)
-    setup = (("toolchain", "setup", "install", "--json"), b"")
-    swaps = [((("help", "--json"), b""), (UNSERVED, b"", marker("help --json"))),
-             ((("--json", "--help"), b""), (UNSERVED, b"", marker("help"))),
-             ((("--version", "x"), b""), (UNSERVED, b"", marker("--version"))),
-             (refused, (UNSERVED, b"", marker(refused[0][0]))),
-             ((("--version",), b""), (UNSERVED, b"", marker("foo"))),
-             ((("--version",), b""), (UNSERVED, b"", repr(b"unknown exit 70\n").encode())),
-             ((("--version",), b""), (UNSERVED, b"hirsel\n", marker("--version"))),
-             ((("--version",), b""), (2, b"", b"hirsel: --version failed\n")),
-             (other, (UNSERVED, b"", marker("help"))),
-             ((("toolchain", "list"), b""), (UNSERVED, b"", marker("toolchain list"))),
-             ((("lock", "inspect"), b""), (UNSERVED, b"", marker("lock inspect"))),
-             ((("lock", "inspect", SUPPLIED), b""), rows[index[("lock", "inspect"), b""]][3]),
-             (loose, (0, loose[1], b"")),
+    rejected = next(key for key, name, _, actual in rows if name == "fmt" and actual is not None and not key[2])
+    wrote = next(key for key, name, _, actual in rows if name is None and key[2] and actual[3] != snapshot_of(fixture()))
+    planned = next(key for key, name, _, actual in rows if name == "fmt" and key[2] and actual is not None)
+    stray = snapshot_of({**fixture(), "a.hcfg": b"p.P(\n    a: 1,\n)\n"})
+    blank = (UNSERVED, b"", marker("fmt"), None)
+
+    def plain(argv):
+        return argv, b"", False
+
+    def unserved(name):
+        return UNSERVED, b"", marker(name), None
+    setup = plain(("toolchain", "setup", "install", "--json"))
+    swaps = [(plain(("help", "--json")), unserved("help --json")),
+             (plain(("--json", "--help")), unserved("help")),
+             (plain(("--version", "x")), unserved("--version")),
+             (refused, unserved(refused[0][0])),
+             (plain(("--version",)), unserved("foo")),
+             (plain(("--version",)), (UNSERVED, b"", repr(b"unknown exit 70\n").encode(), None)),
+             (plain(("--version",)), (UNSERVED, b"hirsel\n", marker("--version"), None)),
+             (plain(("--version",)), (2, b"", b"hirsel: --version failed\n", None)),
+             (other, unserved("help")),
+             (plain(("toolchain", "list")), unserved("toolchain list")),
+             (plain(("lock", "inspect")), unserved("lock inspect")),
+             (plain(("lock", "inspect", SUPPLIED)), rows[index[plain(("lock", "inspect"))]][3]),
+             (loose, (0, loose[1], b"", None)),
              (rejected, rows[index[rejected]][3]),
-             ((("fmt", SUPPLIED, "a.hcfg"), b""), (2, b"", b"hirsel: fmt --stdin takes no paths\n")),
-             (setup, (2, rows[index[setup]][3][1].replace(b'"contract":"read"', b'"contract":"submit"'), b""))]
+             (plain(("fmt", "--data", "a.hcfg")), (2, b"", b"hirsel: data formatting requires files or --stdin\n", None)),
+             (wrote, (*rows[index[wrote]][3][:3], snapshot_of(fixture()))),
+             (planned, blank),
+             (planned, (*blank[:3], stray)),
+             (planned, rows[index[planned]][3]),
+             (setup, (2, rows[index[setup]][3][1].replace(b'"contract":"read"', b'"contract":"submit"'), b"", None))]
     for key, mine in swaps:
         row = rows[index[key]]
         changed = [*rows[:index[key]], (key, row[1], mine, row[3]), *rows[index[key] + 1:]]
         if [fault[0] for fault in faults(changed)] != [key]:
-            raise SystemExit(f"gate accepts {mine!r} for {list(key[0])}")
+            raise SystemExit(f"gate accepts {mine[:3]!r} for {list(key[0])}")
     return len(swaps)
 
 
@@ -363,8 +429,9 @@ def check(compiler, kit, work, oracle):
     """Require the Direct command line to answer every help and refusal case as `oracle` does."""
     rows = compare(layout(compiler, kit, work), oracle)
     failed = list(faults(rows))
-    for (argv, data), name, mine, actual in failed[:20]:
-        print("argv", list(argv), f"stdin {len(data)} bytes", "\n  hirsel:", name or actual, "\n  direct:", mine)
+    for (argv, data, tree), name, mine, actual in failed[:20]:
+        print("argv", list(argv), f"stdin {len(data)} bytes", "tree" if tree else "", "\n  hirsel:", name or actual[:3],
+              "\n  direct:", mine[:3], "" if mine[3] == (actual or mine)[3] else "\n  trees differ")
     if failed:
         raise SystemExit(f"command line differs on {len(failed)} of {len(rows)} cases")
     rejected = controls(rows)
