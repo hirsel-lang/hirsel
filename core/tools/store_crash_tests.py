@@ -17,6 +17,7 @@ SCENARIOS = ('checkpoint', 'gap', 'oversize', 'schema', 'refusal', 'genesis', 'b
              'publication-retain', 'publication-release')
 TIERED_SCENARIOS = ('hot-index-build',)
 CRASH_LIMIT = 64 * 1024 * 1024
+DECODE_COMPONENT = 'libhirsel_data_decode_component.a'
 TIERED_CRASH_LIMIT = 512 * 1024 * 1024
 CUT_SHARDS = 4
 WINDOW_FAILURES = ('append-write-failure', 'append-completion-failure')
@@ -251,6 +252,12 @@ def build_crash(root, compiler, runtime, cc, manifest, work, engine, entry, envi
              str(root / 'core/tools' / adapter), '-o', str(support)], environment,
             engine=engine, case=f'{entry}:provider', fixture=False)
     (build / 'runtime.a').symlink_to(runtime.resolve())
+    # The compiler links the sealed data decode component it finds beside the
+    # runtime archive, so law.a keeps the runtime's companion.
+    component = runtime.resolve().with_name(DECODE_COMPONENT)
+    if not component.is_file():
+        raise RuntimeError(f'{runtime}: no {DECODE_COMPONENT} beside the crash runtime')
+    (build / DECODE_COMPONENT).symlink_to(component)
     link_env = dict(os.environ if environment is None else environment)
     link_env['LD_LIBRARY_PATH'] = f"{prefix / 'lib'}:{link_env.get('LD_LIBRARY_PATH', '')}"
     subprocess.run([prefix / 'bin/llvm-ar', '-M'], cwd=build, env=link_env, text=True, check=True,
