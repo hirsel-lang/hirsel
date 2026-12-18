@@ -357,6 +357,15 @@ def python_gates(out, reads, root):
     for target, script, inputs in python_units:
         files_env = perf_test_git if target in ("test-perf-nightly", "test-perf-nightly-verdicts") else exporter if product[0] in inputs else {}
         out.append("\n" + call("hirsel_script_test", name=target, script=script, data=inputs, files_env=files_env))
+    out.append("\n" + call("hirsel_script_test", name="test-compiler-bootstrap",
+                           script="tools/tests/test_compiler_bootstrap.py",
+                           host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
+                           data=[f"tools/self-hosting/bootstrap{suffix}.py" for suffix in (
+                               "", "_driver", "_evidence", "_kit", "_observe", "_release", "_seed")]
+                                + ["//tools/buck2/native-toolchain:deb_unpack.py",
+                                   "//tools/lib:__init__.py", "//tools/lib:hcfg.py",
+                                   "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:product.py",
+                                   "//tools/toolchain-dist:hcfg.py"]))
     # The sealed-session law launches its candidate in its own bubblewrap namespace, which cannot
     # nest inside the launcher's loopback namespace; no step of the suite opens a socket.
     out.append("\n" + call("hirsel_script_test", name="test-compiler-cycle", script="tools/tests/test_compiler_cycle.py",
