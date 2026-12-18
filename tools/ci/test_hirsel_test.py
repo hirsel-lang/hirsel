@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Unit tests for the Buck-free direct `hirsel test` CI entry (tools/ci/hirsel_test.py)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "core/tools"))
+sys.path.insert(0, str(ROOT / "tools/ci"))
+
+import hirsel_test
+import runner_rest
+import store_tests
+
+
+def _write_fake_elf(path: Path, body: bytes) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x7fELF" + body)
+    path.chmod(0o755)
+    return hashlib.sha256(b"\x7fELF" + body).hexdigest()
+
+
+def _version_result(producer_kind: str | None = None, compiler: str = "abcd" * 16):
+    payload = {
+        "v": 2,
+        "command": "version",
+        "exit": 0,
+        "result": {
+            "version": "0.0.0-dev",
+            "compiler": compiler,
+            "commit": "1234567890abcdef" * 2,
+            "target": "x86_64-unknown-linux-gnu",
+            "toolchain_sha256": None,
+        },
+    }
+    if producer_kind is not None:
+        payload["result"]["producer_kind"] = producer_kind
+    return unittest.mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
+
+
+def _report_envelope(tests: list[dict], *, passed: bool = True) -> str:
+    row = {
+        "v": 2,
+        "command": "test",
+        "exit": 0 if passed else 1,
+        "result": {"passed": passed, "tests": tests},
+    }
+    return json.dumps(row) + "\n"
+
+
+class ProducerIdentityTest(unittest.TestCase):
+    def test_distinguishes_rust_built_and_rust_free_producers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rust_bin = root / "rust/hirsel"
+            rust_sha = _write_fake_elf(rust_bin, b"\x00rustc version 1.88.0\x00")
+            harness = root / "rust/libexec/hirsel/places_harness"
+            harness_sha = _write_fake_elf(harness, b"\x00harness\x00")
+
+            free_bin = root / "free/hirsel"
+            free_sha = _write_fake_elf(free_bin, b"\x00pure hirsel native image\x00")
+
+            with patch.object(hirsel_test.subprocess, "run", return_value=_version_result()):
+                rust_info = hirsel_test.inspect_producer(
+                    rust_bin,
+                    expected_sha256=rust_sha,
+                    expect_producer="rust-built",
+                    require_places_harness=True,
+                )
+                free_info = hirsel_test.inspect_producer(
+                    free_bin,
+                    expected_sha256=free_sha,
+                    expect_producer="rust-free",
+                    require_places_harness=False,
+                )
+
+            self.assertEqual(rust_info["kind"], "rust-built")
+            self.assertEqual(rust_info["sha256"], rust_sha)
+            self.assertEqual(rust_info["places_harness_sha256"], harness_sha)
+            self.assertIn("rustc version", rust_info["rust_markers_found"])
+
+            self.assertEqual(free_info["kind"], "rust-free")
+            self.assertEqual(free_info["sha256"], free_sha)
+            self.assertIsNone(free_info["places_harness_sha256"])
+            self.assertEqual(free_info["rust_markers_found"], [])
+
+    def test_refuses_sha_mismatch_expect_mismatch_conflict_symlink_and_missing_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "hirsel"
+            _write_fake_elf(binary, b"\x00hirsel_core_rt\x00")
+            link = root / "hirsel-link"
+            link.symlink_to(binary)
+
+            with self.assertRaisesRegex(hirsel_test.Refused, "symlinked"):
+                hirsel_test.inspect_producer(link)
+
+            with self.assertRaisesRegex(hirsel_test.Refused, "sha256 mismatch"):
+                hirsel_test.inspect_producer(binary, expected_sha256="0" * 64)
+
+            with self.assertRaisesRegex(hirsel_test.Refused, "places_harness missing"):
+                hirsel_test.inspect_producer(binary, require_places_harness=True)
+
+            with patch.object(hirsel_test.subprocess, "run", return_value=_version_result(producer_kind="rust-free")):
+                with self.assertRaisesRegex(hirsel_test.Refused, "producer identity conflict"):
+                    hirsel_test.inspect_producer(binary)
+
+            with patch.object(hirsel_test.subprocess, "run", return_value=_version_result()):
+                with self.assertRaisesRegex(hirsel_test.Refused, "producer kind mismatch"):
+                    hirsel_test.inspect_producer(binary, expect_producer="rust-free")
+
+
+class SuiteResolutionTest(unittest.TestCase):
+    def test_store_s1_suites_cover_all_backends_shards_and_smoke(self):
+        for backend in ("cranelift", "llvm", "llvm-release"):
+            group = hirsel_test.resolve_suite_group(f"store-s1-{backend}")
+            self.assertEqual(len(group), store_tests.S1_NATIVE_SHARDS)
+            for idx, name in enumerate(group, 1):
+                spec = hirsel_test.resolve_suite(ROOT, name)
+                self.assertEqual(spec.package, "core/programs/store")
+                self.assertEqual(spec.backend, backend)
+                self.assertEqual(spec.shard, (idx, store_tests.S1_NATIVE_SHARDS))
+
+        smoke = hirsel_test.resolve_suite(ROOT, "store-s1-llvm-release-smoke")
+        self.assertEqual(smoke.backend, "llvm-release")
+        self.assertEqual(smoke.exact, tuple(store_tests.RELEASE_SMOKE))
+
+        crash = hirsel_test.resolve_suite(ROOT, "store-crash-cranelift")
+        self.assertEqual(crash.package, "core/programs/store-crash")
+        self.assertTrue(crash.require_places_harness)
+
+    def test_runner_front_suites_partition_every_front_law_once_per_engine(self):
+        all_names = hirsel_test.resolve_suite_group("runner-front-all")
+        self.assertEqual(len(all_names), 20)
+        pr_names = hirsel_test.resolve_suite_group("runner-front-pr")
+        self.assertEqual(len(pr_names), 14)
+        self.assertTrue(set(pr_names) < set(all_names))
+
+        covered = []
+        for name in all_names:
+            spec = hirsel_test.resolve_suite(ROOT, name)
+            self.assertEqual(spec.package, "core/programs/runner")
+            self.assertTrue(spec.exact, name)
+            if name == "runner-front-route-cranelift":
+                self.assertTrue(spec.require_places_harness)
+            engine = "evaluator" if spec.backend == "eval" else spec.backend
+            for definition in spec.exact:
+                self.assertTrue(definition.startswith("runner@1/runner/"), definition)
+                covered.append((engine, definition.removeprefix("runner@1/runner/")))
+
+        self.assertEqual(len(covered), len(set(covered)), "duplicate Front law across direct suites")
+        expected = {
+            (eng, law)
+            for eng in runner_rest.FRONT_ENGINES
+            for file_name in runner_rest.FRONT_FILES
+            for law, grants in runner_rest.front_laws(ROOT, file_name).items()
+            if eng != "evaluator" or grants <= runner_rest.EVALUATOR_GRANTS
+        }
+        self.assertEqual(set(covered), expected)
+
+    def test_nightly_group_partitions_all_69_store_and_runner_suites(self):
+        nightly = hirsel_test.resolve_suite_group("store-runner-nightly")
+        self.assertEqual(len(nightly), 69)
+        self.assertEqual(len(set(nightly)), 69)
+        partitioned = [
+            name
+            for part in range(1, 17)
+            for name in hirsel_test.slice_part(nightly, (part, 16))
+        ]
+        self.assertCountEqual(partitioned, nightly)
+        with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
+            hirsel_test.slice_part(nightly, (70, 70))
+
+
+class SelectionAndVerdictTest(unittest.TestCase):
+    def _setup_pkg(self, root: Path) -> tuple[Path, dict]:
+        pkg = root / "core/programs/store"
+        pkg.mkdir(parents=True)
+        (pkg / "hirsel.hcfg").write_text('name = "store"\n')
+        hirsel = root / "hirsel"
+        sha = _write_fake_elf(hirsel, b"\x00pure\x00")
+        producer = {"kind": "rust-free", "binary": str(hirsel), "sha256": sha, "compiler_id": "comp1234"}
+        return hirsel, producer
+
+    def test_zero_selection_refused_in_list_shard_exact_file_and_empty_report(self):
+        empty_list = unittest.mock.Mock(returncode=0, stdout=json.dumps({"v": 2, "result": {"tests": []}}), stderr="")
+        with patch.object(hirsel_test.subprocess, "run", return_value=empty_list):
+            with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
+                hirsel_test.list_definitions(["hirsel", "test"], ROOT, {})
+
+        three_list = unittest.mock.Mock(
+            returncode=0,
+            stdout=json.dumps({"v": 2, "result": {"tests": [{"definition": f"store@1/s/t{i}"} for i in range(3)]}}),
+            stderr="",
+        )
+        with patch.object(hirsel_test.subprocess, "run", return_value=three_list):
+            with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
+                hirsel_test.select_definitions(["hirsel", "test"], ROOT, {}, shard=(4, 4), exact=(), filters=())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hirsel, _ = self._setup_pkg(root)
+            exact_file = root / "empty.txt"
+            exact_file.write_text("# comment only\n\n")
+            rc = hirsel_test.main(["--root", str(root), "--hirsel", str(hirsel),
+                                   "--package", "core/programs/store", "--exact-file", str(exact_file)])
+            self.assertEqual(rc, 2)
+
+    def test_verdict_counts_refusals_known_reds_rerun_and_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hirsel, producer = self._setup_pkg(root)
+            known = root / "known-reds.toml"
+            known.write_text(
+                '[areas]\n"law:store@1" = "S&R"\n\n'
+                '[reds."law:store@1/store/bad_known"]\n'
+                'ticket = "m1b2/31031/BRIEF.md"\nowner = "S&R"\nfirst_red = "deadbeef"\n'
+            )
+
+            def fake_run(report_body: str, returncode: int = 0):
+                def _runner(cmd, cwd=None, env=None, stdout=None, stderr=None, check=False):
+                    Path(env["HIRSEL_LAW_REPORT"]).write_text(report_body)
+                    return unittest.mock.Mock(returncode=returncode)
+                return _runner
+
+            pass_report = _report_envelope([
+                {"definition": "store@1/store/ok_exec", "passed": True, "source": "executed", "wall_ms": 1.2},
+                {"definition": "store@1/store/ok_cached", "passed": True, "source": "cached"},
+                {"definition": "refusals/bad_type.hirsel", "passed": True, "refusal": True, "source": "checked"},
+            ])
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(pass_report, 0)):
+                rc, receipt = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=("store@1/store/ok_exec", "store@1/store/ok_cached"),
+                    known_reds_path=known,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(receipt["counts"], {
+                "selected": 2, "reported_bodies": 2, "executed": 1, "cached": 1,
+                "passed": 2, "failed": 0, "refusal_passed": 1, "refusal_failed": 0,
+            })
+
+            # --rerun refuses cached verdicts
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(pass_report, 0)):
+                rc, receipt = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=("store@1/store/ok_exec", "store@1/store/ok_cached"),
+                    rerun=True, known_reds_path=known,
+                )
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("--rerun returned cached" in p for p in receipt["problems"]))
+
+            # Known red: fails without --allow-known-reds, passes with --allow-known-reds
+            known_red_report = _report_envelope([
+                {"definition": "store@1/store/bad_known", "passed": False, "source": "executed", "wall_ms": 3.0},
+            ], passed=False)
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(known_red_report, 1)):
+                rc_strict, receipt_strict = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=("store@1/store/bad_known",),
+                    known_reds_path=known, allow_known_reds=False,
+                )
+                rc_allow, receipt_allow = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=("store@1/store/bad_known",),
+                    known_reds_path=known, allow_known_reds=True,
+                )
+            self.assertEqual(rc_strict, 1)
+            self.assertEqual(rc_allow, 0)
+            self.assertEqual(receipt_allow["known_red_labels"], ["law:store@1/store/bad_known"])
+            self.assertEqual(receipt_allow["new_red_labels"], [])
+
+            # New red fails even with --allow-known-reds
+            new_red_report = _report_envelope([
+                {"definition": "store@1/store/bad_new", "passed": False, "source": "executed", "wall_ms": 2.5},
+                {"definition": "refusals/broken.hirsel", "passed": False, "refusal": True, "source": "checked"},
+            ], passed=False)
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(new_red_report, 1)):
+                rc_new, receipt_new = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=("store@1/store/bad_new",),
+                    known_reds_path=known, allow_known_reds=True,
+                )
+            self.assertEqual(rc_new, 1)
+            self.assertEqual(
+                receipt_new["new_red_labels"],
+                ["law:store@1/refusals/broken.hirsel", "law:store@1/store/bad_new"],
+            )
+
+            # Selection mismatch fails closed
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run(pass_report, 0)):
+                rc_mis, receipt_mis = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=("store@1/store/ok_exec",),
+                    known_reds_path=known,
+                )
+            self.assertEqual(rc_mis, 1)
+            self.assertTrue(any("selection mismatch" in p for p in receipt_mis["problems"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
