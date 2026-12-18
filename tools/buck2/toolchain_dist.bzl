@@ -370,9 +370,45 @@ _source_tool = rule(
     },
 )
 
+def _staged_source_tool_impl(ctx):
+    worker = ctx.actions.copy_file(
+        ctx.actions.declare_output(ctx.attrs.program),
+        ctx.attrs.binary[DefaultInfo].default_outputs[0],
+    )
+    targets = {}
+    if ctx.attrs.binder:
+        pin = ctx.actions.declare_output("hirsel-read-source." + BUCK_HOST + ".pin")
+        ctx.actions.run(
+            cmd_args("/bin/sh", "-c", 'set -eu; "$1" "$(wc -c < "$2")" < "$2" > "$3"', "sh",
+                     ctx.attrs.binder[DefaultInfo].default_outputs[0], worker, pin.as_output()),
+            category = "source_registration",
+        )
+        targets["pin"] = [DefaultInfo(default_output = pin)]
+    return [DefaultInfo(default_output = worker, sub_targets = targets)]
+
+_staged_source_tool = rule(
+    impl = _staged_source_tool_impl,
+    attrs = {
+        "program": attrs.string(),
+        "binary": attrs.dep(),
+        "binder": attrs.option(attrs.dep(), default = None),
+    },
+)
+
 def hirsel_read_source_worker(name, hirsel, base_runtime, **kwargs):
     members = ["hirsel-read-source", "hirsel-source"]
     srcs = native.glob(["core/core/**", "core/std/**"] + ["compiler/{}/**".format(m) for m in members])
+    if BUCK_HOST == "x86_64-unknown-linux-gnu" and not kwargs.get("arm"):
+        _staged_source_tool(name = name, program = "hirsel-read-source",
+                            binary = "toolchains//:hirsel-read-source", binder = ":hirsel-pin-source", **kwargs)
+        _staged_source_tool(name = "hirsel-pin-source", program = "hirsel-pin-source",
+                            binary = "toolchains//:hirsel-pin-source")
+        _source_tool(name = name + "-dist", program = "hirsel-read-source", hirsel = hirsel, runtime = base_runtime,
+                     members = members, binder = ":hirsel-pin-source-dist", srcs = srcs + ["compiler/hirsel.lock"], **kwargs)
+        _source_tool(name = "hirsel-pin-source-dist", program = "hirsel-pin-source", hirsel = hirsel,
+                     runtime = base_runtime, members = [],
+                     srcs = native.glob(["core/core/**", "core/std/**", "compiler/hirsel-pin-source/**"]))
+        return
     _source_tool(name = name, program = "hirsel-read-source", hirsel = hirsel, runtime = base_runtime,
                  members = members, binder = ":hirsel-pin-source", srcs = srcs + ["compiler/hirsel.lock"], **kwargs)
     if not kwargs.get("arm"):
@@ -854,12 +890,13 @@ def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
     images = name + "-package-images"
     hirsel_toolchain_images(images, base, toolchain_packages)
     helpers = [kwargs[key] for key in ["helpers", "pack_host", "compiler_worker", "retain_helper", "prof_helper"]]
+    host_reader = "//:hirsel-read-source-dist" if name.endswith("-dist") and BUCK_HOST == "x86_64-unknown-linux-gnu" else "//:hirsel-read-source"
     _toolchain_bundle(
         name = name,
         images = ":" + images,
-        reader = _arm_cross_value(("//:hirsel-read-source-arm", ARM_DIST_BUILDER), "//:hirsel-read-source"),
+        reader = _arm_cross_value(("//:hirsel-read-source-arm", ARM_DIST_BUILDER), host_reader),
         fault_inputs = _arm_cross_value(_fault_inputs(helpers + ["//:hirsel-read-source-arm"]),
-                                        _fault_inputs(helpers + ["//:hirsel-read-source"])),
+                                        _fault_inputs(helpers + [host_reader])),
         commit = read_root_config("hirsel", "commit", "") if name == "hirsel-toolchain" else "",
         **kwargs
     )

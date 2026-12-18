@@ -1,0 +1,489 @@
+"""Build, cache, stage, and verify the native Hirsel source tools (reader and pin binder)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOLCHAINS_REL = Path("tools/buck2/toolchains")
+READER = "hirsel-read-source"
+BINDER = "hirsel-pin-source"
+TOOLS = (READER, BINDER)
+TOOL_LIMIT = 16 << 20
+RECEIPT_VERSION = "hirsel-source-tool-v1"
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_SOURCE_SUFFIXES = (".hirsel", ".hcfg", ".s", ".lock")
+_PIN_MANIFEST_SOURCES = b'sources: [("main.hirsel", "main")]'
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _ensure_paths() -> None:
+    for entry in (str(ROOT / "tools/self-hosting"), str(ROOT)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+
+
+def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes:
+    _ensure_paths()
+    from tools.compiler_cycle.errors import Refused
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise Refused(f"cannot open {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"expected a regular file: {path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise Refused(f"file exceeds limit ({st.st_size} > {max_bytes}): {path}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise Refused(f"file grew past limit while reading: {path}")
+        return data
+    finally:
+        os.close(fd)
+
+
+def staged_paths(root: Path = ROOT) -> dict[str, tuple[Path, Path]]:
+    base = root / TOOLCHAINS_REL
+    return {name: (base / name, base / f"{name}.sha256") for name in TOOLS}
+
+
+def _hash_tree(h: hashlib._Hash, base: Path, label: str) -> None:
+    if not base.is_dir():
+        return
+    paths: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
+        rel_dir = Path(dirpath).relative_to(base)
+        for fname in sorted(filenames):
+            if fname.endswith(_SOURCE_SUFFIXES):
+                paths.append((rel_dir / fname).as_posix())
+    paths.sort()
+    for rel in paths:
+        data = _read_regular_nofollow(base / rel)
+        h.update(f"\0{label}:{rel}\0".encode("utf-8"))
+        h.update(data)
+
+
+def inputs_fingerprint(root: Path = ROOT, tool: str = READER) -> str:
+    """Deterministic SHA-256 of the compiler, standard library, and tool inputs."""
+    _ensure_paths()
+    from tools.compiler_cycle.errors import Refused
+
+    if tool not in TOOLS:
+        raise Refused(f"unknown source tool: {tool}")
+    h = hashlib.sha256()
+    h.update(f"hirsel.source-tool.inputs.v1\0{tool}\0".encode("ascii"))
+    _hash_tree(h, root / "compiler", "compiler")
+    _hash_tree(h, root / "core/std", "std")
+    return h.hexdigest()
+
+
+def format_receipt(binary_hex: str, inputs_hex: str) -> bytes:
+    return f"{RECEIPT_VERSION}\nbinary {binary_hex}\ninputs {inputs_hex}\n".encode("ascii")
+
+
+def validate_receipt(raw: bytes, *, expected_inputs: str | None = None) -> tuple[str, str]:
+    _ensure_paths()
+    from tools.compiler_cycle.errors import Refused
+
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise Refused("malformed source tool receipt: non-ASCII") from exc
+    if not text.endswith("\n"):
+        raise Refused("malformed source tool receipt: missing trailing newline")
+    lines = text[:-1].split("\n")
+    if len(lines) != 3 or lines[0] != RECEIPT_VERSION:
+        raise Refused("malformed source tool receipt: invalid header")
+    if not lines[1].startswith("binary ") or not lines[2].startswith("inputs "):
+        raise Refused("malformed source tool receipt: invalid fields")
+    binary_hex = lines[1][7:]
+    inputs_hex = lines[2][7:]
+    if not _HEX64.match(binary_hex) or not _HEX64.match(inputs_hex):
+        raise Refused("malformed source tool receipt: invalid digest")
+    if expected_inputs is not None and inputs_hex != expected_inputs:
+        raise Refused(
+            f"stale source tool receipt: inputs {inputs_hex} differ from current {expected_inputs}"
+        )
+    return binary_hex, inputs_hex
+
+
+def validate_binary(
+    data: bytes,
+    *,
+    role: str,
+    expected_sha256: str | None = None,
+    require_abi: bool = True,
+) -> str:
+    _ensure_paths()
+    from tools.compiler_cycle.errors import Refused
+
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\x3e\x00":
+        raise Refused(f"malformed {role}: expected an x86-64 ELF executable")
+    if len(data) > TOOL_LIMIT:
+        raise Refused(f"{role} exceeds {TOOL_LIMIT}-byte budget ({len(data)})")
+    try:
+        import bootstrap_kit
+    except ImportError as exc:
+        if require_abi:
+            raise Refused(f"cannot verify {role} ABI: {exc}") from exc
+    else:
+        try:
+            bootstrap_kit.check_abi(data, "empty", role)
+        except ValueError as exc:
+            raise Refused(str(exc)) from exc
+    digest = _sha256_bytes(data)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise Refused(f"{role} digest {digest} differs from receipt {expected_sha256}")
+    return digest
+
+
+def _validate_staged_pair(
+    name: str,
+    binary_path: Path,
+    receipt_path: Path,
+    expected_inputs: str,
+    *,
+    require_abi: bool = False,
+) -> str:
+    _ensure_paths()
+    from tools.compiler_cycle.errors import Refused
+
+    for path in (binary_path, receipt_path):
+        if path.is_symlink():
+            raise Refused(f"symlinked {name} artifact: {path}")
+        if not path.exists():
+            raise Refused(f"missing {name} artifact: {path}")
+        if not path.is_file():
+            raise Refused(f"expected a regular {name} file: {path}")
+    binary_hex, _ = validate_receipt(
+        _read_regular_nofollow(receipt_path, max_bytes=1024),
+        expected_inputs=expected_inputs,
+    )
+    data = _read_regular_nofollow(binary_path, max_bytes=TOOL_LIMIT)
+    return validate_binary(data, role=name, expected_sha256=binary_hex, require_abi=require_abi)
+
+
+def _plan_member(driver: Path, base: Path, member: str) -> tuple[dict[str, bytes], bool]:
+    _ensure_paths()
+    import package_capture
+    from tools.compiler_cycle.errors import Refused
+    from tools.compiler_cycle.session import isolated_command
+
+    items = {"hirsel.hcfg": _read_regular_nofollow(base / "hirsel.hcfg")}
+    head = ""
+    for need in ("manifests", "sources"):
+        raw = package_capture.capture(items)
+        args = ["capture-paths", "--package", member, _sha256_bytes(raw)]
+        proc = subprocess.run([*isolated_command(driver), *args], input=raw, capture_output=True, env={})
+        if proc.returncode != 0 or proc.stderr:
+            msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise Refused(f"capture-paths for {member} ({need}) failed ({proc.returncode}): {msg}")
+        lines = proc.stdout.decode("utf-8").splitlines()
+        if not lines:
+            raise Refused(f"empty capture-paths reply for {member}")
+        head, *names = lines
+        if head not in (need, f"{need} std@1"):
+            raise Refused(f"unexpected capture-paths header for {member}: {head!r}")
+        for rel in names:
+            parts = rel.split("/")
+            if not rel or rel.startswith("/") or any(p in ("", ".", "..") for p in parts) or rel in items:
+                raise Refused(f"invalid capture-paths entry for {member}: {rel!r}")
+            items[rel] = _read_regular_nofollow(base / rel)
+    return items, head.endswith(" std@1")
+
+
+def _build_reader(
+    root: Path,
+    kit: tuple[bytes, str],
+    driver: Path,
+    expected_inputs: str,
+) -> bytes:
+    _ensure_paths()
+    import config_export
+    import package_capture
+    from tools.compiler_cycle.errors import Refused
+    from tools.compiler_cycle.session import isolated_command
+
+    items, uses_std = _plan_member(driver, root / "compiler", READER)
+    cap_raw = package_capture.capture(items)
+    args = ["--package", READER, _sha256_bytes(cap_raw)]
+    payload = cap_raw
+    if uses_std:
+        exp = config_export.ensure_development()
+        std_files = package_capture.standard_library(
+            root / "core/std", Path(exp["binding"]), exp["binding_sha256"]
+        )
+        std_raw = package_capture.capture(std_files)
+        args.extend(["--std", str(len(std_raw)), _sha256_bytes(std_raw)])
+        payload = std_raw + payload
+    shell, descriptor = kit
+    args.extend(["--shell", str(len(shell)), "--descriptor", descriptor])
+    payload = shell + payload
+    proc = subprocess.run([*isolated_command(driver), "standalone", *args], input=payload, capture_output=True, env={})
+    if proc.returncode != 0 or proc.stderr or not proc.stdout:
+        msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise Refused(f"{READER} standalone build failed ({proc.returncode}): {msg}")
+    data = proc.stdout
+    validate_binary(data, role=READER, require_abi=True)
+    if inputs_fingerprint(root, READER) != expected_inputs:
+        raise Refused(f"{READER} inputs changed during build")
+    return data
+
+
+def _build_binder(
+    root: Path,
+    kit: tuple[bytes, str],
+    driver: Path,
+    driver_digest: str,
+    work: Path,
+    expected_inputs: str,
+) -> bytes:
+    _ensure_paths()
+    import diag_catalogue
+    from tools.compiler_cycle import producer
+    from tools.compiler_cycle.errors import Refused
+
+    folder = root / "compiler" / BINDER
+    manifest = _read_regular_nofollow(folder / "hirsel.hcfg")
+    if _PIN_MANIFEST_SOURCES not in manifest:
+        raise Refused(f"unexpected {BINDER} manifest sources")
+    _read_regular_nofollow(folder / "hirsel.lock")
+    units = diag_catalogue.std_units(root) + [("main", _read_regular_nofollow(folder / "main.hirsel"))]
+    dest = work / BINDER
+    res = producer.fresh_layout(driver, kit, units, dest, expected_sha256=driver_digest)
+    if res["rc"] != 0:
+        raise Refused(f"{BINDER} layout failed ({res['rc']}): {res['stderr'].strip()}")
+    data = _read_regular_nofollow(dest, max_bytes=TOOL_LIMIT)
+    if _sha256_bytes(data) != res["candidate_sha256"]:
+        raise Refused(f"{BINDER} bytes changed after layout")
+    validate_binary(data, role=BINDER, require_abi=True)
+    if inputs_fingerprint(root, BINDER) != expected_inputs:
+        raise Refused(f"{BINDER} inputs changed during build")
+    return data
+
+
+def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str, tuple[bytes, str, str, bool]]:
+    """Return {tool: (binary_bytes, binary_sha256, inputs_sha256, cache_hit)} via NativeBuildCache."""
+    _ensure_paths()
+    from tools.compiler_cycle import development, producer
+    from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+    from tools.compiler_cycle.errors import Refused
+    from tools.compiler_cycle.seed import read_sources
+
+    compiler_manifest, _ = read_sources(root / "compiler")
+    compiler_hex = compiler_manifest["manifest_sha256"]
+    reader_inputs = inputs_fingerprint(root, READER)
+    binder_inputs = inputs_fingerprint(root, BINDER)
+
+    with NativeBuildCache.open(cache_root) as cache, tempfile.TemporaryDirectory(prefix="hirsel-source-tools-") as tmp:
+        work = Path(tmp)
+        os.chmod(work, 0o700)
+        dev_work = work / "dev"
+        dev_work.mkdir(mode=0o700)
+        loaded = development.open_development(dev_work)
+        driver_state: list[tuple[Path, str]] = []
+
+        def ensure_driver() -> tuple[Path, str]:
+            if not driver_state:
+                dest = work / "driver"
+                built = producer.cached_driver(cache, root / "compiler", dest)
+                driver_state.append((dest, built.digest))
+            return driver_state[0]
+
+        reader_spec = ComponentSpec(
+            name=f"source-tools.{READER}",
+            units=(("inputs", reader_inputs.encode("ascii")),),
+            deps=(
+                ("compiler", compiler_hex),
+                ("descriptor", development.DESCRIPTOR),
+                ("inputs", reader_inputs),
+                ("shell", development.SHELL),
+            ),
+        )
+        binder_spec = ComponentSpec(
+            name=f"source-tools.{BINDER}",
+            units=(("inputs", binder_inputs.encode("ascii")),),
+            deps=(
+                ("compiler", compiler_hex),
+                ("descriptor", development.DESCRIPTOR),
+                ("inputs", binder_inputs),
+                ("shell", development.SHELL),
+            ),
+        )
+
+        def emit_reader(_seed: dict, _units: list[tuple[str, bytes]], _work: Path) -> bytes:
+            driver, _ = ensure_driver()
+            return _build_reader(root, loaded["kit"], driver, reader_inputs)
+
+        def emit_binder(_seed: dict, _units: list[tuple[str, bytes]], build_work: Path) -> bytes:
+            driver, driver_digest = ensure_driver()
+            return _build_binder(root, loaded["kit"], driver, driver_digest, build_work, binder_inputs)
+
+        reader_res = cache.build_component(reader_spec, producer=loaded, builder=emit_reader)
+        binder_res = cache.build_component(binder_spec, producer=loaded, builder=emit_binder)
+
+    if inputs_fingerprint(root, READER) != reader_inputs:
+        raise Refused(f"{READER} inputs changed during lookup")
+    if inputs_fingerprint(root, BINDER) != binder_inputs:
+        raise Refused(f"{BINDER} inputs changed during lookup")
+    validate_binary(reader_res.data, role=READER, expected_sha256=reader_res.digest, require_abi=True)
+    validate_binary(binder_res.data, role=BINDER, expected_sha256=binder_res.digest, require_abi=True)
+    return {
+        READER: (reader_res.data, reader_res.digest, reader_inputs, reader_res.hit),
+        BINDER: (binder_res.data, binder_res.digest, binder_inputs, binder_res.hit),
+    }
+
+
+def stage(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str, Path] | None:
+    """Ensure tools/buck2/toolchains holds verified native Hirsel source tools.
+
+    Uses NativeBuildCache when the Linux x86-64 development producer is installed.
+    Without it, refuses symlinked, malformed, tampered, half-staged, or stale files,
+    and returns None when absent so unrelated targets remain buildable.
+    """
+    _ensure_paths()
+    from tools.compiler_cycle.errors import Refused
+    from tools.lib.atomic import atomic_write_bytes
+
+    paths = staged_paths(root)
+    for name, (binary_path, receipt_path) in paths.items():
+        for path in (binary_path, receipt_path):
+            if path.is_symlink():
+                raise Refused(f"symlinked {name} artifact: {path}")
+
+    state = None
+    try:
+        from tools.compiler_cycle import development
+
+        state = development.state_path()
+    except (ImportError, Refused):
+        state = None
+
+    if state is None or not state.is_dir():
+        present = [p for pair in paths.values() for p in pair if p.exists()]
+        if not present:
+            return None
+        for name, (binary_path, receipt_path) in paths.items():
+            _validate_staged_pair(name, binary_path, receipt_path, inputs_fingerprint(root, name))
+        return {name: pair[0] for name, pair in paths.items()}
+
+    built = build_all(root, cache_root=cache_root)
+    out: dict[str, Path] = {}
+    for name, (data, binary_hex, inputs_hex, _hit) in built.items():
+        binary_path, receipt_path = paths[name]
+        receipt = format_receipt(binary_hex, inputs_hex)
+        binary_ok = (
+            binary_path.is_file()
+            and not binary_path.is_symlink()
+            and os.access(binary_path, os.X_OK)
+            and binary_path.read_bytes() == data
+        )
+        receipt_ok = (
+            receipt_path.is_file()
+            and not receipt_path.is_symlink()
+            and receipt_path.read_bytes() == receipt
+        )
+        if not binary_ok:
+            atomic_write_bytes(binary_path, data, mode=0o555)
+        if not receipt_ok:
+            atomic_write_bytes(receipt_path, receipt, mode=0o444)
+        out[name] = binary_path
+    return out
+
+
+def verify(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str, dict]:
+    """Build (or reuse) both tools and exercise their real protocols and pin controls."""
+    _ensure_paths()
+    import registered_shell
+    import runpy
+    import unittest
+    from tools.lib.atomic import atomic_write_bytes
+
+    results = build_all(root, cache_root=cache_root)
+    with tempfile.TemporaryDirectory(prefix="hirsel-source-tools-verify-") as tmp:
+        work = Path(tmp)
+        reader_path = work / READER
+        binder_path = work / BINDER
+        atomic_write_bytes(reader_path, results[READER][0], mode=0o500)
+        atomic_write_bytes(binder_path, results[BINDER][0], mode=0o500)
+
+        archive = (
+            b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1"
+            b"\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x00\x02\x10src/empty.hirsel"
+            b"\x01\x05empty\x00\x0esrc/one.hirsel\x01\x04leaf\x0d// \xe7\x8c\xab\x0a// \xce\xb1\x0a\x00\x00"
+        )
+        registered_shell.check_reader_frames(reader_path, archive, b"// \xe7\x8c\xab\n// \xce\xb1\n")
+
+        prev_binder = os.environ.get("SOURCE_BINDER")
+        os.environ["SOURCE_BINDER"] = str(binder_path)
+        try:
+            law = runpy.run_path(str(root / "tools/tests/source_worker_pins.py"))
+            suite = unittest.TestSuite([law["SourcePins"]("test_multiple_records_and_invalid_inputs")])
+            verdict = unittest.TextTestRunner(verbosity=2).run(suite)
+            if not verdict.wasSuccessful() or verdict.testsRun != 1:
+                raise SystemExit("source_worker_pins verification failed")
+        finally:
+            if prev_binder is None:
+                os.environ.pop("SOURCE_BINDER", None)
+            else:
+                os.environ["SOURCE_BINDER"] = prev_binder
+
+        digest = hashlib.sha256(
+            registered_shell.words(16) + b"hirsel.worker.v1" + registered_shell.words(len(results[READER][0]))
+            + results[READER][0]
+        ).digest()
+        pin = subprocess.run([binder_path, str(len(results[READER][0]))], input=results[READER][0], capture_output=True)
+        if (pin.returncode, pin.stdout, pin.stderr) != (0, digest, b""):
+            raise SystemExit(f"binder registration mismatch: rc={pin.returncode} err={pin.stderr!r}")
+
+    return {
+        name: {"bytes": len(data), "sha256": digest, "hit": hit}
+        for name, (data, digest, _inputs, hit) in results.items()
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", action="store_true", help="Stage verified native source tools for Buck2")
+    parser.add_argument("--verify", action="store_true", help="Exercise the reader protocol and binder pin laws")
+    parser.add_argument("--cache", type=Path, help="Optional explicit NativeBuildCache directory")
+    args = parser.parse_args()
+    if not args.stage and not args.verify:
+        parser.error("pass --stage and/or --verify")
+    _ensure_paths()
+    from tools.compiler_cycle.errors import Refused
+
+    try:
+        if args.stage:
+            staged = stage(ROOT, cache_root=args.cache)
+            if staged is None:
+                raise SystemExit("source_tools: Linux x86-64 development producer is not installed")
+            for name in TOOLS:
+                print(staged[name])
+        if args.verify:
+            summary = verify(ROOT, cache_root=args.cache)
+            for name in TOOLS:
+                row = summary[name]
+                print(f"{name}: {row['bytes']} B sha256={row['sha256']} hit={row['hit']}")
+    except (OSError, Refused, ValueError) as exc:
+        raise SystemExit(f"source_tools: {exc}") from exc
+
+
+if __name__ == "__main__":
+    main()

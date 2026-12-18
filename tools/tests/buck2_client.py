@@ -180,6 +180,105 @@ class BuckClient(ClientCheckout):
         self.assertEqual(ok.returncode, 17, ok.stderr)
         self.assertTrue(self.called.exists())
 
+    def test_source_tools_refuse_bogus_stale_and_symlinked_files(self):
+        sh = self.root / 'tools/self-hosting'
+        sh.mkdir(parents=True, exist_ok=True)
+        shutil.copy(SCRIPTS.parent / 'self-hosting/source_tools.py', sh / 'source_tools.py')
+        (self.root / 'compiler/hirsel-read-source').mkdir(parents=True)
+        (self.root / 'compiler/hirsel-read-source/main.hirsel').write_text('pub fn main() {}\n')
+        (self.root / 'compiler/hirsel-pin-source').mkdir(parents=True)
+        (self.root / 'compiler/hirsel-pin-source/main.hirsel').write_text('pub fn main() {}\n')
+        (self.root / 'core/std').mkdir(parents=True)
+        (self.root / 'core/std/sha256.hirsel').write_text('pub fn hash() {}\n')
+
+        sys.path.insert(0, str(sh))
+        try:
+            import source_tools
+
+            reader_in = source_tools.inputs_fingerprint(self.root, source_tools.READER)
+            binder_in = source_tools.inputs_fingerprint(self.root, source_tools.BINDER)
+        finally:
+            sys.path.pop(0)
+
+        # Absent is allowed when the development producer is not installed (Buck refuses only if built).
+        ok = self.run_client('build', '//:unrelated')
+        self.assertEqual(ok.returncode, 17, ok.stderr)
+        self.called.unlink()
+
+        elf = b'\x7fELF\x02\x01\x01' + b'\x00' * 11 + b'\x3e\x00' + b'\x00' * 44
+        elf_hex = hashlib.sha256(elf).hexdigest()
+        tc = self.root / 'tools/buck2/toolchains'
+
+        def write_pair(name, data, inputs_hex, *, receipt_override=None):
+            bpath = tc / name
+            rpath = tc / f'{name}.sha256'
+            for p in (bpath, rpath):
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            bpath.write_bytes(data)
+            bpath.chmod(0o555)
+            rpath.write_bytes(
+                receipt_override
+                if receipt_override is not None
+                else f'hirsel-source-tool-v1\nbinary {hashlib.sha256(data).hexdigest()}\ninputs {inputs_hex}\n'.encode()
+            )
+            rpath.chmod(0o444)
+
+        # Half-staged (only reader, missing binder) is refused.
+        write_pair('hirsel-read-source', elf, reader_in)
+        refused = self.run_client('build', '//:hirsel-read-source')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('missing hirsel-pin-source artifact', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        # Bogus receipt is refused.
+        write_pair('hirsel-pin-source', elf, binder_in, receipt_override=b'bogus\n')
+        refused = self.run_client('build', '//:hirsel-read-source')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('malformed source tool receipt', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        # Stale inputs digest is refused.
+        write_pair('hirsel-pin-source', elf, '0' * 64)
+        refused = self.run_client('build', '//:hirsel-read-source')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('stale source tool receipt', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        # Mismatched binary digest is refused.
+        write_pair('hirsel-pin-source', elf, binder_in)
+        (tc / 'hirsel-pin-source').chmod(0o644)
+        (tc / 'hirsel-pin-source').write_bytes(elf + b'!')
+        refused = self.run_client('build', '//:hirsel-read-source')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('differs from receipt', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        # Non-ELF binary with matching digest is refused.
+        write_pair('hirsel-pin-source', b'#!/bin/sh\n' + b'0' * 64, binder_in)
+        refused = self.run_client('build', '//:hirsel-read-source')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('expected an x86-64 ELF executable', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        # Symlinked binary is refused.
+        other = self.root / 'elsewhere-pin'
+        other.write_bytes(elf)
+        write_pair('hirsel-pin-source', elf, binder_in)
+        (tc / 'hirsel-pin-source').unlink()
+        (tc / 'hirsel-pin-source').symlink_to(other)
+        refused = self.run_client('build', '//:hirsel-read-source')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('symlinked hirsel-pin-source artifact', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        # Valid pair passes through to Buck.
+        write_pair('hirsel-pin-source', elf, binder_in)
+        self.assertEqual(hashlib.sha256((tc / 'hirsel-read-source').read_bytes()).hexdigest(), elf_hex)
+        ok = self.run_client('build', '//:hirsel-read-source')
+        self.assertEqual(ok.returncode, 17, ok.stderr)
+        self.assertTrue(self.called.exists())
+
     def test_stale_graph_must_be_repaired_before_buck(self):
         script = self.root / 'tools/buck2/sync.py'
         (self.root / 'source/b.rs').touch()

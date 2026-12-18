@@ -391,6 +391,16 @@ def main():
                 sys.exit(f'buck2: {error}')
             finally:
                 sys.path.pop(0)
+        if (ROOT / 'compiler/hirsel-read-source').is_dir() and (ROOT / 'tools/self-hosting/source_tools.py').is_file():
+            sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
+            try:
+                import source_tools
+
+                source_tools.stage(ROOT)
+            except (OSError, Refused, ValueError, SystemExit) as error:
+                sys.exit(f'buck2: {error}')
+            finally:
+                sys.path.pop(0)
         generated.for_build(ROOT, sys.argv[1:])
         offline = generated.offline(sys.argv[1:])
         try:
