@@ -11,12 +11,13 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, call
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import cases, construction, producer, runner, scoped, seed, session  # noqa: E402
+from tools.compiler_cycle import cases, construction, minimum, producer, runner, scoped, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
 
@@ -220,6 +221,15 @@ class FixturesAndParsersTest(unittest.TestCase):
             self.assertEqual(base[key]["6"], [*edit[key]["6"], "a3"])
             self.assertIn("a3", edit[key]["4"])
         self.assertEqual(edit["homes"]["a3"], 56)
+        for omitted, report in ((False, base), (True, edit)):
+            witness = {"graph": raw.decode(), "report": report, "first": 4, "second": 6, "failure": "b1"}
+            construction.check_source(witness, omitted)
+            self.assertEqual(witness["cleanup_name"], "a3")
+        construction.check_capture(edit, 4, 6)
+        with self.assertRaisesRegex(Refused, "frame or homes"):
+            construction.check_capture(dict(edit, frame_size=56), 4, 6)
+        with self.assertRaisesRegex(Refused, "resume plan"):
+            construction.check_capture(dict(edit, resume=base["resume"]), 4, 6)
         for key in ("after", "sites", "resume"):
             stale = dict(edit, **{key: {**edit[key], "4": edit[key]["4"][:-1]}})
             self.assertTrue(cases.check_expectation(case, stale, edit, "lost flow"))
@@ -241,6 +251,18 @@ class FixturesAndParsersTest(unittest.TestCase):
         after["report"]["sites"]["1"] = []
         with self.assertRaisesRegex(Refused, "sites delta"):
             construction.check_source_edit(before, after)
+
+    def test_cleanup_also_read_on_success_is_not_a_failure_only_witness(self):
+        graph = (
+            "graph v1\nvalues 4\nb0(v0, v1):\n  v2 = call f0 (v0) fail b1\n"
+            "  v3 = call f0 (v1) fail b2\n  return v2\nb1:\n  propagate\nb2:\n  call f3 (v2)\n  jump b1\n"
+        )
+        after, sites = construction.source_rows(graph, False)
+        self.assertEqual((after, sites), construction.source_rows(graph, True))
+        report = {"after": after, "sites": sites, "frame_size": 32, "homes": {"v1": 16, "v2": 24},
+                  "resume": {"0": [], "1": [], "2": []}, "resume_refused": []}
+        with self.assertRaisesRegex(Refused, "not failure-only"):
+            construction.check_source({"graph": graph, "report": report, "first": 0, "second": 1, "failure": "b2"}, False)
 
     def test_graph_report_parser_and_e1_delta(self):
         baseline_out = (
@@ -272,6 +294,50 @@ class FixturesAndParsersTest(unittest.TestCase):
         obs_mut = cases.observe_case(e1, 0, mutated_out)
         self.assertEqual(cases.check_expectation(e1, obs_mut, e1.mutated_expected, "mut"), [])
         self.assertNotEqual(cases.check_expectation(e1, obs_mut, e1.baseline_expected, "base"), [])
+
+    def test_signed_minimum_requires_the_minus_and_exact_unaffected_comparisons(self):
+        case = cases.resolve_case("e2-minimum")
+        subject, pin = cases.load_pinned_fixture(case.subject_fixture)
+        control, control_pin = cases.load_pinned_fixture(case.witness_fixture)
+        self.assertEqual(pin, "49c2270b3feca6e03d97830fb54c0786e54627bb36cd29ab650bdbf25ed82103")
+        self.assertEqual(control_pin, "bb765a8063eb471a9c16ac4e44ab40fb06d3ad3da781b5503b0f10dc31ddcb23")
+        ranges = minimum.expectations(subject)
+        operands = minimum.expectations(control)
+        self.assertEqual(len(ranges), 3)
+        self.assertEqual(len(operands), 4)
+        self.assertEqual(operands[-1], ["LANG-3", 17, 17, "8", "a shift count from 0 to 7"])
+        for col, value, ty in ((16, "-128", "i8"), (17, "-128", "i8"), (16, "128", "i8"), (16, "-128", "u8")):
+            new = ["LANG-3", 11, col, value, ty]
+            reply = {"range": [*ranges[:2], new, ranges[-1]], "operands": operands}
+            observed = minimum.compare(subject, control, reply)
+            mismatches = cases.check_expectation(case, observed, case.mutated_expected, "mutation")
+            self.assertEqual(bool(mismatches), (col, value, ty) != (16, "-128", "i8"))
+            self.assertTrue(cases.check_expectation(case, observed, case.baseline_expected, "baseline"))
+        for bad in (operands[:-1], [*operands, operands[-1]], [operands[0], [*operands[1][:3], "255", "u8"], *operands[2:]]):
+            with self.assertRaisesRegex(Refused, "literal-operands"):
+                minimum.compare(subject, control, {"range": ranges, "operands": bad})
+
+    def test_literal_checks_start_exact_and_only_remove_reported_functions(self):
+        source = b"// cases\nfn f() -> u8 { 300 }\nfn g() -> u8 { 1 }\n"
+        finding = {"at": "2:16", "rule": "LANG-3", "declared": "300", "required": "u8"}
+        error = "2:16: literal out of range for u8"
+        refusal = {"status": 65, "body": error + "\n", "meta": {"error": error, "finding": finding}}
+        accept = {"status": 0, "body": "accepted: 1 functions\n", "meta": {}}
+        client = Mock()
+        client.request.side_effect = [refusal, accept]
+        self.assertEqual(minimum.findings(source, client), [["LANG-3", 2, 16, "300", "u8"]])
+        self.assertEqual(client.request.call_args_list, [
+            call("check", source), call("check", b"// cases\n" + b" " * 20 + b"\nfn g() -> u8 { 1 }\n"),
+        ])
+        for replies, message in (
+            ([refusal, refusal], "unexpected literal refusal"),
+            ([accept], "inconsistent literal acceptance"),
+            ([dict(refusal, meta={"error": error})], "missing literal finding"),
+            ([dict(refusal, meta={"error": error, "finding": dict(finding, at="2:17")})], "inconsistent literal location"),
+        ):
+            client.request.side_effect = replies
+            with self.assertRaisesRegex(Refused, message):
+                minimum.findings(source, client)
 
     def test_check_result_parser_and_e2_deltas(self):
         e2 = cases.resolve_case("e2")
