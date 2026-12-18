@@ -1,0 +1,376 @@
+pub type PlaceConfiguration {
+    digest: Bytes,
+    target: String,
+    allowance: u64,
+    wants: List[wire.Want],
+}
+
+pub type Phase: key = Idle | Dialing | AwaitWelcome | Placing | Active | Offline | Terminated
+
+pub type HandshakeRefusal: key =
+    SubjectTooLong(u64, u64)
+    | Behind(wire.StorePosition)
+    | BookmarkReset
+    | Launch(Bytes, String, u64)
+
+type Owed = NeedCredential | NeedConnect | NeedWrite | NeedTime | NeedHangup
+
+type Operation {
+    id: u64,
+    kind: Owed,
+}
+
+type Unit {
+    size: wire.Budget,
+    publication: wire.Publication,
+}
+
+type Held {
+    id: u64,
+    size: wire.Budget,
+}
+
+pub opaque type ClientState {
+    place: PlaceConfiguration,
+    nonce: u64,
+    phase: Phase,
+    hard: wire.Budget,
+    room: wire.Budget,
+    used: wire.Budget,
+    queued: List[Unit],
+    held: List[Held],
+    page: u64,
+    operation: u64,
+    flight: List[Operation],
+    attempt: Option[u64],
+    last_close: Option[u32],
+    refusal: Option[HandshakeRefusal],
+    frame_limit: u64,
+    offer: u32,
+    caller: Option[wire.Caller],
+    entries: List[wire.Entry],
+    store: wire.StoreId,
+    branch: u32,
+    version: Option[u64],
+    bookmark: Option[wire.StorePosition],
+    latest: Option[wire.StreamId],
+    asked: bool,
+    clock_sample: Option[u64],
+    sample: u64,
+    epoch: u64,
+    credit: wire.CallCredit,
+}
+
+fn budget(width: u64, work: u64) -> wire.Budget {
+    wire.Budget(bytes: width, work)
+}
+
+pub fn new(place: PlaceConfiguration, nonce: u64) -> ClientState {
+    ClientState(
+        place: clone(place),
+        nonce,
+        phase: Idle,
+        hard: budget(0, 0),
+        room: budget(0, 0),
+        used: budget(0, 0),
+        queued: list.new(),
+        held: list.new(),
+        page: 0,
+        operation: 0,
+        flight: list.new(),
+        attempt: None,
+        last_close: None,
+        refusal: None,
+        frame_limit: 262144,
+        offer: 0,
+        caller: None,
+        entries: list.new(),
+        store: wire.StoreId(hi: 0, lo: 0),
+        branch: 0,
+        version: None,
+        bookmark: None,
+        latest: None,
+        asked: false,
+        clock_sample: None,
+        sample: 0,
+        epoch: 0,
+        credit: wire.CallCredit(calls: 0, byte_count: 0, share_calls: 0, share_bytes: 0),
+    )
+}
+
+pub fn phase(s: ClientState) -> Phase {
+    s.phase
+}
+
+pub fn last_close_code(s: ClientState) -> Option[u32] {
+    s.last_close
+}
+
+pub fn handshake_refusal(s: ClientState) -> Option[HandshakeRefusal] {
+    clone(s.refusal)
+}
+
+pub fn can_receive(s: ClientState) -> bool {
+    s.attempt != None && list.len(s.queued) == 0 && list.len(s.held) == 0
+}
+
+pub fn record_limit(s: ClientState) -> u32 {
+    s.offer
+}
+
+pub fn receive_limit(s: ClientState) -> u64 {
+    if s.phase == Idle {
+        return s.frame_limit
+    }
+    order.min(s.frame_limit, s.room.bytes)
+}
+
+fn record_offer(room: u64) -> u32 {
+    if room <= 41248 {
+        return int.narrow(room)
+    }
+    let full = room / 41248
+    let partial = room - 24 * (full + 1)
+    let whole = order.max(41248u64, full * 41224)
+    int.narrow(order.min(4294967295u64, order.max(whole, partial)))
+}
+
+fn emit(mut s: ClientState, mut out: wire.StepOutput, take request: wire.DriverRequest) {
+    let kind = match request {
+        Credential => NeedCredential,
+        Connect => NeedConnect,
+        Clock => NeedTime,
+        Hangup => NeedHangup,
+        _ => NeedWrite,
+    }
+    s.operation += 1
+    list.push(mut s.flight, Operation(id: s.operation, kind))
+    list.push(mut out.effects, wire.StepEffect(operation: s.operation, request: take request))
+}
+
+fn push(mut s: ClientState, take publication: wire.Publication, size: wire.Budget) {
+    s.used.bytes += size.bytes
+    s.used.work += size.work
+    list.push(mut s.queued, Unit(size, publication: take publication))
+}
+
+fn retire(mut s: ClientState, mut out: wire.StepOutput) {
+    s.phase = Terminated
+    s.flight = list.new()
+    s.latest = None
+    if s.attempt != None {
+        s.attempt = None
+        emit(mut s, mut out, Hangup)
+    }
+}
+
+fn end(mut s: ClientState, mut out: wire.StepOutput, reason: wire.EndReason) {
+    if s.phase != Terminated {
+        retire(mut s, mut out)
+        push(
+            mut s,
+            Ended(wire.PublishedEnd(reason: clone(reason), fates: list.new())),
+            budget(0, 0),
+        )
+    }
+}
+
+fn capacity(s: ClientState, required: wire.Budget) -> wire.EndReason {
+    Capacity(wire.CapacityEnd(required, hard: s.hard, owed: list.new()))
+}
+
+fn enqueue(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    take publication: wire.Publication,
+    size: wire.Budget,
+) {
+    if size.bytes > s.room.bytes - s.used.bytes || size.work > s.room.work - s.used.work {
+        let reason = capacity(s, size)
+        end(mut s, mut out, reason)
+        return
+    }
+    push(mut s, take publication, size)
+}
+
+fn pull(mut s: ClientState, tick: wire.Budget) -> wire.PullResult {
+    if list.len(s.queued) == 0 {
+        return Empty
+    }
+    let size = s.queued[0].size
+    if size.bytes > tick.bytes || size.work > tick.work {
+        return NeedBudget(size)
+    }
+    let Unit(publication: take publication, ..) = std.list.remove(mut s.queued, 0)
+    s.page += 1
+    list.push(mut s.held, Held(id: s.page, size))
+    Page(wire.Page(id: s.page, unit: take publication))
+}
+
+fn release(mut s: ClientState, id: u64) {
+    for i in 0 .. list.len(s.held) {
+        if s.held[i].id == id {
+            let page = std.list.swap_remove(mut s.held, i)
+            s.used.bytes -= page.size.bytes
+            s.used.work -= page.size.work
+            return
+        }
+    }
+}
+
+fn lost(mut s: ClientState, mut out: wire.StepOutput, code: u32, from_peer: bool) {
+    s.last_close = None
+    if from_peer && code != 0 && code != 1005 && code != 1006 && code != 1015 {
+        s.last_close = Some(code)
+    }
+    s.attempt = None
+    s.flight = list.new()
+    s.asked = false
+    if code == 1002
+        || code == 1003
+        || code == 1007
+        || code == 1009
+        || code == 4404
+        || code == 4405 {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    if code == 4401 || code == 4402 || code == 4403 || code == 1008 {
+        end(mut s, mut out, Fenced)
+        return
+    }
+    s.phase = Offline
+    s.entries = list.new()
+    let gap = wire.PublishedGap(after: s.version, handles: list.new(), fates: list.new())
+    s.version = None
+    enqueue(mut s, mut out, Gap(take gap), budget(0, 0))
+}
+
+fn open_session(mut s: ClientState, mut out: wire.StepOutput, config: wire.Open) {
+    if s.phase != Idle {
+        out.refusal = Some(Closed)
+        return
+    }
+    if std.list.contains(config.required, CrashDurable) {
+        out.refusal = Some(CapabilityUnavailable(CrashDurable))
+        return
+    }
+    let hard = config.hard
+    let reserve = config.reserve
+    if reserve.work == 0
+        || hard.work <= reserve.work
+        || hard.bytes <= reserve.bytes
+        || hard.work > 9223372036854775807
+        || hard.bytes > 9223372036854775807 {
+        out.refusal = Some(Malformed)
+        return
+    }
+    let slots = order.min(4096u64, hard.work)
+    list.reserve(mut s.queued, slots)
+    list.reserve(mut s.held, slots)
+    list.reserve(mut s.flight, order.min(slots, reserve.work) + 8)
+    list.reserve(mut s.entries, list.len(s.place.wants))
+    s.hard = hard
+    s.room = budget(hard.bytes - reserve.bytes, hard.work - reserve.work)
+    s.phase = Dialing
+    emit(mut s, mut out, Credential)
+}
+
+fn activate(mut s: ClientState, mut out: wire.StepOutput) {
+    if s.phase == Active && !s.asked {
+        if let Some(stream) = s.latest {
+            s.asked = true
+            emit(mut s, mut out, Send(Latest(stream)))
+        }
+    }
+}
+
+fn command(mut s: ClientState, mut out: wire.StepOutput, cmd: wire.HostCommand) {
+    match cmd {
+        Open(config) => open_session(mut s, mut out, config),
+        Pull(tick) => {
+            out.pull = Some(pull(mut s, tick))
+        },
+        Release(id) => release(mut s, id),
+        Close => end(mut s, mut out, Closed),
+        Reconnect => {
+            if s.attempt != None {
+                lost(mut s, mut out, 1006, false)
+                emit(mut s, mut out, Hangup)
+            }
+            if s.phase == Offline {
+                s.phase = Dialing
+                emit(mut s, mut out, Credential)
+            }
+        },
+        _ => {
+            if s.phase == Idle || s.phase == Terminated {
+                out.refusal = Some(Closed)
+                return
+            }
+            if let Latest(stream) = cmd {
+                if s.latest == None {
+                    s.latest = Some(stream)
+                    activate(mut s, mut out)
+                    return
+                }
+            }
+            out.refusal = Some(Malformed)
+        },
+    }
+}
+
+fn complete(mut s: ClientState, mut out: wire.StepOutput, id: u64, done: wire.Completion) {
+    for i in 0 .. list.len(s.flight) {
+        if s.flight[i].id == id {
+            let op = std.list.swap_remove(mut s.flight, i)
+            match (op.kind, clone(done)) {
+                (NeedCredential, Credential(_)) => {
+                    emit(mut s, mut out, Connect)
+                    s.attempt = Some(s.operation)
+                },
+                (NeedConnect, Done) => {
+                    s.phase = AwaitWelcome
+                    s.offer = record_offer(s.room.bytes)
+                    let window = wire.WindowWant(calls: 1, byte_count: s.frame_limit, head_bytes: 0)
+                    let frame: wire.Frame = Hello(clone(s.place.wants), window, s.bookmark, s.offer)
+                    emit(mut s, mut out, Send(take frame))
+                },
+                (NeedWrite, Done) => {},
+                (NeedHangup, Done) => {},
+                (NeedTime, Time(ms)) => {
+                    s.clock_sample = Some(ms)
+                },
+                (NeedCredential, Failed(_)) => end(mut s, mut out, Fenced),
+                _ => end(mut s, mut out, Malformed),
+            }
+            return
+        }
+    }
+}
+
+pub fn step(
+    mut s: ClientState,
+    input: wire.StepInput,
+    arrival_us: u64,
+    frame_bytes: u64,
+    from_peer: bool,
+) -> wire.StepOutput {
+    let mut out = wire.StepOutput(effects: list.new(), pull: None, refusal: None)
+    match input {
+        Host(cmd) => command(mut s, mut out, cmd),
+        Completed(id, done) => complete(mut s, mut out, id, done),
+        Received(id, frame) => {
+            if s.attempt == Some(id) {
+                receive(mut s, mut out, frame, arrival_us, frame_bytes)
+            }
+        },
+        Lost(id, code) => {
+            if s.attempt == Some(id) {
+                lost(mut s, mut out, code, from_peer)
+            }
+        },
+        LeaseLost(_) => {},
+    }
+    out
+}

@@ -1,0 +1,197 @@
+fn session() -> ClientState {
+    new(
+        PlaceConfiguration(
+            digest: b"\x25\x63",
+            target: "corpus",
+            allowance: 1048576,
+            wants: list.new(),
+        ),
+        1,
+    )
+}
+
+fn config() -> wire.Open {
+    wire.Open(
+        required: [SessionMemory, Live],
+        hard: budget(1000000, 10000),
+        reserve: budget(1024, 32),
+    )
+}
+
+fn apply(mut s: ClientState, input: wire.StepInput) -> wire.StepOutput {
+    let mut width = 0u64
+    if let Received(_, frame) = input {
+        width = result
+            .unwrap(std.codec.encoded_len((std.codec.of() : std.codec.Codec[wire.Frame]), frame))
+    }
+    step(mut s, input, 0, width, true)
+}
+
+fn effect(operation: u64, request: wire.DriverRequest) -> wire.StepOutput {
+    wire.StepOutput(
+        effects: [wire.StepEffect(operation, request: clone(request))],
+        pull: None,
+        refusal: None,
+    )
+}
+
+fn quiet() -> wire.StepOutput {
+    wire.StepOutput(effects: list.new(), pull: None, refusal: None)
+}
+
+fn dial(mut s: ClientState) {
+    assert(apply(mut s, Host(Open(config()))) == effect(1, Credential))
+    assert(apply(mut s, Completed(1, Credential(None))) == effect(2, Connect))
+}
+
+@test
+fn stale_attempts() -> Result[(), ()] {
+    let mut s = session()
+    dial(mut s)
+    assert(apply(mut s, Lost(2, 1013)) == quiet())
+    assert(phase(s) == Offline && last_close_code(s) == Some(1013))
+    assert(apply(mut s, Host(Reconnect)) == effect(3, Credential))
+    assert(apply(mut s, Completed(3, Credential(Some(b"new")))) == effect(4, Connect))
+    assert(apply(mut s, Completed(2, Done)) == quiet())
+    assert(apply(mut s, Received(2, SubjectTooLong(64, 65))) == quiet())
+    assert(apply(mut s, Lost(2, 4405)) == quiet())
+    let window = wire.WindowWant(calls: 1, byte_count: 262144, head_bytes: 0)
+    assert(
+        apply(mut s, Completed(4, Done))
+            == effect(5, Send(Hello(list.new(), window, None, 998376))),
+    )
+    assert(apply(mut s, Lost(4, 1006)) == quiet())
+    assert(phase(s) == Offline && last_close_code(s) == None)
+    Ok(())
+}
+
+fn raw(hex: Bytes) -> Bytes {
+    let mut data: Bytes = list.new()
+    assert(std.hex.decode(mut data, hex))
+    take data
+}
+
+fn received(mut s: ClientState, id: u64, hex: Bytes) -> wire.StepOutput {
+    let data = raw(hex)
+    let frame: wire.Frame = result.unwrap(std.codec.decode(std.codec.of(), data))
+    step(mut s, Received(id, take frame), 0, list.len(data), true)
+}
+
+fn encoded[T: codec](value: T) -> Bytes {
+    let mut data: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut data, value))
+    take data
+}
+
+fn hello(mut s: ClientState) {
+    dial(mut s)
+    let out = apply(mut s, Completed(2, Done))
+    assert(
+        encoded(out)
+            == raw(
+                b"0100000003000000000000000100000000000000000000000100000000000400000000000000000000000000e83b0f000000000000000000",
+            ),
+    )
+}
+
+fn welcome_frame(limit: u32) -> wire.Frame {
+    Welcome(
+        wire.Caller(issuer: 2, subject: b"\x01"),
+        2,
+        wire.CallCredit(
+            calls: 100000,
+            byte_count: 10000000,
+            share_calls: 256,
+            share_bytes: 1000000,
+        ),
+        limit,
+        4194304,
+        b"\x25\x63",
+        "corpus",
+        1048576,
+        1369353600000,
+        100000,
+        wire.StoreId(hi: 0, lo: 0),
+        0,
+        wire.QueueLimits(item_bytes: 8388608, positions: 64, retained_bytes: 262144),
+    )
+}
+
+@test
+fn record_boundaries_and_open_refusals() -> Result[(), ()] {
+    assert(record_offer(0) == 0)
+    assert(record_offer(41248) == 41248)
+    assert(record_offer(41295) == 41248)
+    assert(record_offer(41297) == 41249)
+    assert(record_offer(82496) == 82448)
+    assert(record_offer(82520) == 82448)
+    assert(record_offer(82521) == 82449)
+    assert(record_offer(9223372036854775807) == 4294967295)
+    let mut s = session()
+    let mut c = config()
+    list.push(mut c.required, CrashDurable)
+    let denied = apply(mut s, Host(Open(take c)))
+    assert(encoded(denied) == raw(b"0000000000000000010000000300000001000000"))
+    let mut bad = config()
+    bad.reserve.work = 0
+    assert(encoded(apply(mut s, Host(Open(take bad)))) == raw(b"00000000000000000100000004000000"))
+    hello(mut s)
+    assert(apply(mut s, Received(2, welcome_frame(998977))) == effect(4, Hangup))
+    let expected: wire.EndReason = Capacity(wire.CapacityEnd(
+        required: budget(998977, 0),
+        hard: config().hard,
+        owed: list.new(),
+    ))
+    let page = wire.Page(
+        id: 1,
+        unit: Ended(wire.PublishedEnd(reason: take expected, fates: list.new())),
+    )
+    assert(apply(mut s, Host(Pull(budget(0, 0)))).pull == Some(Page(take page)))
+    Ok(())
+}
+
+@test
+fn subject_close_and_retired_credentials() -> Result[(), ()] {
+    let mut s = session()
+    hello(mut s)
+    assert(received(mut s, 2, b"0f00000040000000000000004700000000000000") == effect(4, Hangup))
+    assert(apply(mut s, Lost(2, 4403)) == quiet())
+    assert(apply(mut s, Host(Reconnect)) == quiet())
+    assert(handshake_refusal(s) == Some(SubjectTooLong(64, 71)))
+    assert(apply(mut s, Host(Pull(config().hard))).pull == Some(Empty))
+    let mut other = session()
+    assert(apply(mut other, Host(Open(config()))) == effect(1, Credential))
+    assert(apply(mut other, Completed(1, Failed("denied"))) == quiet())
+    assert(apply(mut other, Completed(1, Credential(None))) == quiet())
+    let page = wire.Page(id: 1, unit: Ended(wire.PublishedEnd(reason: Fenced, fates: list.new())))
+    assert(apply(mut other, Host(Pull(config().hard))).pull == Some(Page(take page)))
+    Ok(())
+}
+
+@test
+fn latest_position_budget_and_release() -> Result[(), ()] {
+    let mut s = session()
+    hello(mut s)
+    let stream = wire.StreamId(t: 0x0102030405060708u64, n: 0x2122232425262728u64)
+    assert(apply(mut s, Host(Latest(stream))) == quiet())
+    let started = apply(mut s, Received(2, welcome_frame(262144)))
+    assert(list.len(started.effects) == 2)
+    assert(started.effects[0] == wire.StepEffect(operation: 4, request: Clock))
+    assert(started.effects[1].operation == 5)
+    let Send(frame) = started.effects[1].request else {
+        fail("missing Latest")
+    }
+    assert(encoded(frame) == raw(b"1300000008070605040302012827262524232221"))
+    assert(apply(mut s, Host(Latest(stream))).refusal == Some(Malformed))
+    assert(received(mut s, 2, b"140000000807060504030201282726252423222100000000") == quiet())
+    assert(!can_receive(s))
+    for _ in 0 .. 2u64 {
+        assert(apply(mut s, Host(Pull(budget(23, 0)))).pull == Some(NeedBudget(budget(24, 0))))
+    }
+    let page = wire.Page(id: 1, unit: Latest(stream, None))
+    assert(apply(mut s, Host(Pull(budget(24, 0)))).pull == Some(Page(take page)))
+    assert(apply(mut s, Host(Pull(config().hard))).pull == Some(Empty))
+    assert(apply(mut s, Host(Release(2))) == quiet() && !can_receive(s))
+    assert(apply(mut s, Host(Release(1))) == quiet() && can_receive(s))
+    Ok(())
+}

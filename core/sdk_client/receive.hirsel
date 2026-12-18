@@ -1,0 +1,131 @@
+fn refused_open(mut s: ClientState, mut out: wire.StepOutput, refusal: HandshakeRefusal) {
+    lost(mut s, mut out, 1006, false)
+    s.refusal = Some(clone(refusal))
+    emit(mut s, mut out, Hangup)
+}
+
+fn welcome(mut s: ClientState, mut out: wire.StepOutput, frame: wire.Frame) {
+    match frame {
+        RefusedOpen(Behind(pos)) => refused_open(mut s, mut out, Behind(pos)),
+        Reset(_, _, _, stored, local, queued) => {
+            if list.len(stored) == 0 && list.len(local) == 0 && list.len(queued) == 0 {
+                refused_open(mut s, mut out, BookmarkReset)
+            } else {
+                end(mut s, mut out, Malformed)
+            }
+        },
+        SubjectTooLong(limit, actual) => {
+            if actual <= limit {
+                end(mut s, mut out, Malformed)
+                return
+            }
+            s.refusal = Some(SubjectTooLong(limit, actual))
+            retire(mut s, mut out)
+        },
+        Welcome(
+            caller,
+            epoch,
+            credit,
+            limit,
+            _,
+            digest,
+            target,
+            allowance,
+            time,
+            _,
+            store,
+            branch,
+            _,
+        ) => {
+            if list.len(digest) != 0
+                && (
+                    digest != s.place.digest
+                        || target != s.place.target
+                        || allowance != s.place.allowance
+                ) {
+                s.refusal = Some(Launch(clone(digest), clone(target), allowance))
+                end(mut s, mut out, Fenced)
+                return
+            }
+            if limit < 12 || list.len(caller.subject) > 64 {
+                end(mut s, mut out, Fenced)
+                return
+            }
+            let width: u64 = int.widen(limit)
+            if width > s.room.bytes {
+                let reason = capacity(s, budget(width, 0))
+                end(mut s, mut out, reason)
+                return
+            }
+            s.caller = Some(clone(caller))
+            s.store = store
+            s.branch = branch
+            s.refusal = None
+            s.sample = time
+            s.clock_sample = None
+            s.frame_limit = width
+            s.credit = credit
+            s.epoch = epoch
+            s.phase = if list.len(s.place.wants) == 0 {
+                Active
+            } else {
+                Placing
+            }
+            emit(mut s, mut out, Clock)
+        },
+        _ => end(mut s, mut out, Malformed),
+    }
+}
+
+fn receive(
+    mut s: ClientState,
+    mut out: wire.StepOutput,
+    frame: wire.Frame,
+    arrival_us: u64,
+    width: u64,
+) {
+    if width > s.frame_limit {
+        end(mut s, mut out, Malformed)
+        return
+    }
+    match s.phase {
+        AwaitWelcome => welcome(mut s, mut out, frame),
+        Placing => {
+            if let Placed(entry) = frame {
+                list.push(mut s.entries, clone(entry))
+                if list.len(s.entries) == list.len(s.place.wants) {
+                    s.phase = Active
+                }
+            } else {
+                end(mut s, mut out, Malformed)
+            }
+        },
+        Active => match frame {
+            LatestPosition(stream, answer) => {
+                if !s.asked || s.latest != Some(stream) {
+                    end(mut s, mut out, Malformed)
+                    return
+                }
+                if let Some((_, digest)) = answer {
+                    if list.len(digest) != 32 {
+                        end(mut s, mut out, Malformed)
+                        return
+                    }
+                }
+                s.latest = None
+                s.asked = false
+                enqueue(mut s, mut out, Latest(stream, clone(answer)), budget(width, 0))
+            },
+            Credit(epoch, credit) => {
+                if s.epoch == epoch
+                    && credit.calls >= s.credit.calls
+                    && credit.byte_count >= s.credit.byte_count {
+                    s.credit = credit
+                }
+            },
+            _ => end(mut s, mut out, Malformed),
+        },
+        _ => end(mut s, mut out, Malformed),
+    }
+    activate(mut s, mut out)
+}
