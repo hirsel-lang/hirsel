@@ -289,6 +289,11 @@ def served(name, argv):
     """Requests the Direct command line dispatches, so they must match hirsel; reading supplied input is served by fmt and lock inspect."""
     if name == "fmt":
         return fmt_served(argv)
+    if name == "new":
+        words = argv[1:]
+        if "--place" in words and "--lib" not in words:
+            return False
+        return SUPPLIED not in words
     if name == "lock inspect":
         return True
     return (name.split(" ")[0] in SERVED or name in SERVED) and SUPPLIED not in argv
@@ -502,7 +507,7 @@ def require_bwrap():
                          f"{probe.stderr.decode(errors='replace').strip()}")
 
 
-def check_fmt_contracts(candidate, oracle):
+def check_fmt_contracts(candidate, oracle, base_env=None):
     """Preserve the four retired command/format.rs checks across the Direct CLI and live installed hirsel."""
     def invoke(program, cwd, argv, data=b""):
         env = dict(base_env) if base_env is not None else {
@@ -790,6 +795,87 @@ def check_lock_inspect_contracts(candidate, oracle=None, base_env=None):
         assert not any(cwd.iterdir())
 
 
+def check_new_contracts(candidate, oracle):
+    """Compare Direct CLI `new` and `new --lib` against Rust `hirsel` on exit status, streams, and generated trees."""
+    def run_new(program, argv, seed_files=None):
+        with tempfile.TemporaryDirectory() as home:
+            cwd = Path(home) / "work"
+            cwd.mkdir()
+            for rel, content in (seed_files or {}).items():
+                path = cwd / rel
+                if content is None:
+                    path.mkdir(parents=True, exist_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(content)
+            env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": home,
+                   "XDG_CACHE_HOME": home, "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1"}
+            r = subprocess.run([program, *argv], cwd=cwd, env=env, capture_output=True, timeout=60)
+            return r.returncode, r.stdout, r.stderr, snapshot(cwd)
+
+    cases_matrix = [
+        (["new"], None),
+        (["new", "--lib"], None),
+        (["new", "--lib", "--place"], None),
+        (["new", "acme.dev/both", "--lib", "--place"], None),
+        (["new", "app"], None),
+        (["new", "libapp", "--lib"], None),
+        (["new", "."], None),
+        (["new", "./"], None),
+        (["new", "nested/project"], None),
+        (["new", "./github.com/sam/json"], None),
+        (["new", "github.com/sam/json"], None),
+        (["new", "acme.dev/http"], None),
+        (["new", "k.hirsel.ai/q7m3xk2hbn4fz6tw5yd2lcrvge/codec"], None),
+        (["new", "z.dev/app"], None),
+        (["new", "github.com/sam/library", "--lib"], None),
+        *(
+            (["new", bad], None)
+            for bad in (
+                "GitHub.com/sam/json", "github..com/sam/json", "github.com/-sam/json",
+                "github.com/sam/", "github.com/sam/../json", "github.com/sam/sub/json",
+                "github.com/sam/json@1", "github.com/sam/json/", "1.2/foo",
+            )
+        ),
+        (["new", "taken"], {"taken": b"not a dir\n"}),
+        (["new", "."], {".git/HEAD": b"ref: refs/heads/main\n", "README.md": b"# Existing\n",
+                        ".gitignore": b"custom-ignore\n", "AGENTS.md": b"# Custom Agents\n"}),
+        (["new", "dup"], {"dup/hirsel.hcfg": b"// keep\n"}),
+        (["new", "dup"], {"dup/main.hirsel": b"// keep\n"}),
+        (["new", "dup"], {"dup/tests.hirsel": b"// keep\n"}),
+        (["new", "dup", "--lib"], {"dup/lib.hirsel": b"// keep\n"}),
+    ]
+    for argv, seed in cases_matrix:
+        ours = run_new(candidate, argv, seed)
+        theirs = run_new(oracle, argv, seed)
+        if ours != theirs:
+            raise SystemExit(
+                f"new differs for {argv}:\n  direct: {ours[:3]} ({len(ours[3])} files)\n"
+                f"  hirsel: {theirs[:3]} ({len(theirs[3])} files)\n"
+                f"  direct files: {[p for p, _ in ours[3]]}\n"
+                f"  hirsel files: {[p for p, _ in theirs[3]]}"
+            )
+    for argv in (["new", "app", "--place"], ["new", "/tmp/hirsel-unserved"], ["new", "../escape"]):
+        ours = run_new(candidate, argv)
+        if ours != (UNSERVED, b"", marker("new"), ()):
+            raise SystemExit(f"expected unserved for {argv}, got {ours[:3]}")
+    with tempfile.TemporaryDirectory() as home:
+        cwd = Path(home) / "verify"
+        cwd.mkdir()
+        env = {"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": home,
+               "XDG_CACHE_HOME": home, "HIRSEL_OFFLINE": "1", "HIRSEL_NO_RESIDENT": "1"}
+        for argv, name, sources in (
+            (["new", "app"], "app", ["main.hirsel", "tests.hirsel"]),
+            (["new", "libapp", "--lib"], "libapp", ["main.hirsel", "lib.hirsel", "tests.hirsel"]),
+        ):
+            r = subprocess.run([candidate, *argv], cwd=cwd, env=env, capture_output=True, timeout=60)
+            assert r.returncode == 0, (argv, r.returncode, r.stderr)
+            r = subprocess.run([candidate, "fmt", "--check", *sources], cwd=cwd / name, env=env, capture_output=True, timeout=60)
+            assert r.returncode == 0, (name, r.returncode, r.stdout, r.stderr)
+            r = subprocess.run([oracle, "check", name], cwd=cwd, env=env, capture_output=True, timeout=60)
+            assert r.returncode == 0, (name, r.returncode, r.stdout, r.stderr)
+
+
 def check(compiler, kit, work, oracle):
     """Require the Direct command line to answer every help and refusal case as `oracle` does."""
     candidate = layout(compiler, kit, work)
@@ -802,6 +888,7 @@ def check(compiler, kit, work, oracle):
         raise SystemExit(f"command line differs on {len(failed)} of {len(rows)} cases")
     check_fmt_contracts(candidate, oracle)
     check_lock_inspect_contracts(candidate, oracle)
+    check_new_contracts(candidate, oracle)
     rejected = controls(rows)
     unserved = [name for _, name, _, _ in rows if name is not None]
     print(f"command line: {len(rows) - len(unserved)} of {len(rows)} cases match hirsel; "
