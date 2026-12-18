@@ -261,6 +261,318 @@ fn runtime_classification_and_demangling_match_rust_oracle() {
     }
     assert(!demangle.is_runtime("<hirsel_rt_reactor_extra::Wait>::poll"))
     assert(!demangle.is_runtime("foreign::hirsel_rt_reactor::poll"))
+    assert(demangle.is_runtime("hirsel_rt_sim::world::step"))
+    assert(demangle.is_runtime("hirsel_rt_crash_model::fault"))
+    assert(demangle.is_runtime_source("/repo/crates/hirsel-rt-sim/src/lib.rs"))
+    assert(demangle.is_runtime_source("crates/hirsel-core-rt/src/lib.rs"))
+    assert(!demangle.is_runtime_source("crates/hirsel-prof/src/image.rs"))
     assert(demangle.fiber_boundary("hs_switch"))
     assert(!demangle.fiber_boundary("main"))
+}
+
+fn push_eh_entry(mut out: Bytes, body: Bytes) {
+    let mut padded = clone(body)
+    while (list.len(padded) % 8) != 0 {
+        list.push(mut padded, 0u8) // DW_CFA_nop
+    }
+    push_u32_le(mut out, list.len(padded))
+    for i in 0u64 .. list.len(padded) {
+        list.push(mut out, padded[i])
+    }
+}
+
+fn make_cie(ra_reg: u8, init_ops: Bytes) -> Bytes {
+    let mut b: Bytes = list.new()
+    push_u32_le(mut b, 0) // CIE_id = 0 for .eh_frame
+    list.push(mut b, 1u8) // version 1
+    list.push(mut b, 0u8) // empty augmentation ""
+    list.push(mut b, 1u8) // code_alignment_factor = 1
+    list.push(mut b, 0x78u8) // data_alignment_factor = -8 (SLEB128)
+    list.push(mut b, ra_reg) // return_address_register
+    for i in 0u64 .. list.len(init_ops) {
+        list.push(mut b, init_ops[i])
+    }
+    b
+}
+
+fn make_fde(eh_len_so_far: u64, cie_offset: u64, init_pc: u64, range_len: u64, ops: Bytes) -> Bytes {
+    let mut b: Bytes = list.new()
+    // CIE_pointer = (eh_len_so_far + 4) - cie_offset
+    push_u32_le(mut b, (eh_len_so_far + 4) - cie_offset)
+    push_u64_le(mut b, init_pc)
+    push_u64_le(mut b, range_len)
+    for i in 0u64 .. list.len(ops) {
+        list.push(mut b, ops[i])
+    }
+    b
+}
+
+@test
+fn unwind_after_frame_record_and_short_copy_match_rust_oracle() {
+    // 1. matching_return_addresses_do_not_establish_a_shared_frame_record (unwind.rs:392)
+    let regs = cfi.Registers(pc: 0x1000, sp: 0x2000, fp: Some(0x2000), link: Some(0), probe: None)
+    let caller = cfi.Registers(pc: 0x3000, sp: 0x2010, fp: Some(0x4000), link: Some(0), probe: None)
+    let ips: List[u64] = [0x3000, 0x5000]
+    let mut ok_stack: Bytes = list.new()
+    push_u64_le(mut ok_stack, 0x4000)
+    push_u64_le(mut ok_stack, 0x3000)
+    assert(cfi.after_frame_record(regs, caller, regs.sp, ok_stack, ips, 0) == Some(1))
+
+    let mut bad_fp: Bytes = list.new()
+    push_u64_le(mut bad_fp, 0x4008)
+    push_u64_le(mut bad_fp, 0x3000)
+    assert(cfi.after_frame_record(regs, caller, regs.sp, bad_fp, ips, 0) == None)
+
+    let mut bad_ra: Bytes = list.new()
+    push_u64_le(mut bad_ra, 0x4000)
+    push_u64_le(mut bad_ra, 0x3008)
+    assert(cfi.after_frame_record(regs, caller, regs.sp, bad_ra, ips, 0) == None)
+
+    // 2. a_short_copy_can_lose_the_saved_frame_pointer_after_the_return_address (unwind.rs:414)
+    // CIE: RA=16 (x86-64), CFA=SP(7)+16, RA=CFA-16 (fact=2), FP(6)=CFA-8 (fact=1)
+    let mut cie_ops: Bytes = list.new()
+    list.push(mut cie_ops, 0x0cu8) // DW_CFA_def_cfa
+    list.push(mut cie_ops, 7u8)    // RSP
+    list.push(mut cie_ops, 16u8)   // offset 16
+    list.push(mut cie_ops, 0x80u8 | 16u8) // DW_CFA_offset(RA=16)
+    list.push(mut cie_ops, 2u8)    // 2 * -8 = -16
+    list.push(mut cie_ops, 0x80u8 | 6u8)  // DW_CFA_offset(RBP=6)
+    list.push(mut cie_ops, 1u8)    // 1 * -8 = -8
+    let mut eh: Bytes = list.new()
+    push_eh_entry(mut eh, make_cie(16u8, cie_ops))
+    let fde1 = make_fde(list.len(eh), 0, 0x1000, 16, b"")
+    push_eh_entry(mut eh, fde1)
+    push_u32_le(mut eh, 0)
+    let info = cfi.build_eh_only(object.X86_64, 0, eh)
+    let r = cfi.Registers(pc: 0x1000, sp: 0x2000, fp: Some(0), link: Some(0), probe: None)
+    let mut short_stack: Bytes = list.new()
+    push_u64_le(mut short_stack, 0x3000)
+    match cfi.step(info, 0x1000, r, 0x2000, short_stack, false) {
+        cfi.Truncated => {},
+        _ => fail("8-byte short stack must truncate when FP is at +8"),
+    }
+    let mut full_stack = clone(short_stack)
+    push_u64_le(mut full_stack, 0x4000)
+    match cfi.step(info, 0x1000, r, 0x2000, full_stack, false) {
+        cfi.Caller(c) => {
+            assert(c.pc == 0x3000)
+            assert(c.fp == Some(0x4000))
+        },
+        _ => fail("16-byte stack must unwind"),
+    }
+}
+
+@test
+fn unwind_cfi_failure_probe_root_and_frame_record_match_rust_oracle() {
+    // Mirrors unwind.rs:456 cfi_failures_cannot_become_successful_frame_pointer_unwinds
+    // CIE: RA=16, DW_CFA_def_cfa_expression [DW_OP_constu 0x3000], RA=CFA-8 (fact=1)
+    let mut cie_ops: Bytes = list.new()
+    list.push(mut cie_ops, 0x0fu8) // DW_CFA_def_cfa_expression
+    list.push(mut cie_ops, 3u8)    // expr len = 3
+    list.push(mut cie_ops, 0x10u8) // DW_OP_constu
+    list.push(mut cie_ops, 0x80u8) // ULEB128(0x3000): 0x80, 0x60
+    list.push(mut cie_ops, 0x60u8)
+    list.push(mut cie_ops, 0x80u8 | 16u8) // DW_CFA_offset(RA=16)
+    list.push(mut cie_ops, 1u8)    // 1 * -8 = -8
+    let mut eh: Bytes = list.new()
+    push_eh_entry(mut eh, make_cie(16u8, cie_ops))
+    // FDE 1: 0x1000..0x1010 inherits CfaExpression -> EvalError
+    push_eh_entry(mut eh, make_fde(list.len(eh), 0, 0x1000, 16, b""))
+    // FDE 2: 0x3000..0x3040 stack probe (CFA=RSP+8, at +0xa CFA=R11(11)+61488, at +0x25 CFA=RSP+8)
+    let mut probe_ops: Bytes = list.new()
+    list.push(mut probe_ops, 0x0cu8) // DW_CFA_def_cfa(RSP=7, 8)
+    list.push(mut probe_ops, 7u8)
+    list.push(mut probe_ops, 8u8)
+    list.push(mut probe_ops, 0x40u8 | 0x0au8) // advance_loc 0xa
+    list.push(mut probe_ops, 0x0cu8) // DW_CFA_def_cfa(R11=11, 61488 = 0xb0 0xe0 0x03)
+    list.push(mut probe_ops, 11u8)
+    list.push(mut probe_ops, 0xb0u8)
+    list.push(mut probe_ops, 0xe0u8)
+    list.push(mut probe_ops, 0x03u8)
+    list.push(mut probe_ops, 0x40u8 | 0x1bu8) // advance_loc (0x25 - 0xa = 0x1b)
+    list.push(mut probe_ops, 0x0cu8) // DW_CFA_def_cfa(RSP=7, 8)
+    list.push(mut probe_ops, 7u8)
+    list.push(mut probe_ops, 8u8)
+    push_eh_entry(mut eh, make_fde(list.len(eh), 0, 0x3000, 64, probe_ops))
+    // FDE 3: 0x4000..0x4008 Root (CFA=RSP+0, Undefined(RA))
+    let mut root_ops: Bytes = list.new()
+    list.push(mut root_ops, 0x0cu8)
+    list.push(mut root_ops, 7u8)
+    list.push(mut root_ops, 0u8)
+    list.push(mut root_ops, 0x07u8) // DW_CFA_undefined(RA=16)
+    list.push(mut root_ops, 16u8)
+    push_eh_entry(mut eh, make_fde(list.len(eh), 0, 0x4000, 8, root_ops))
+    // FDE 4: 0x5000..0x5010 FrameRecord (CFA=RBP+16, RA=-8, RBP=-16)
+    let mut fr_ops: Bytes = list.new()
+    list.push(mut fr_ops, 0x0cu8)
+    list.push(mut fr_ops, 6u8)
+    list.push(mut fr_ops, 16u8)
+    list.push(mut fr_ops, 0x80u8 | 6u8)
+    list.push(mut fr_ops, 2u8)
+    push_eh_entry(mut eh, make_fde(list.len(eh), 0, 0x5000, 16, fr_ops))
+    push_u32_le(mut eh, 0)
+
+    let info = cfi.build_eh_only(object.X86_64, 0, eh)
+    let rs = cfi.Registers(pc: 0x1000, sp: 0x2000, fp: Some(0x2000), link: Some(0x1000), probe: None)
+    let mut stack_bytes: Bytes = list.new()
+    push_u64_le(mut stack_bytes, 0)
+    push_u64_le(mut stack_bytes, 0x1010)
+
+    // CfaExpression must EvalError, NOT fall back to FP
+    match cfi.step(info, 0x1000, rs, 0x2000, stack_bytes, false) {
+        cfi.EvalError => {},
+        _ => fail("CfaExpression must yield EvalError"),
+    }
+    // Uncovered PC with valid FP chain -> FramePointerFallback
+    match cfi.step(info, 0x1010, rs, 0x2000, stack_bytes, false) {
+        cfi.FramePointerFallback(c) => {
+            assert(c.pc == 0x1010 && c.sp == 0x2010)
+        },
+        _ => fail("uncovered PC with valid FP must yield FramePointerFallback"),
+    }
+    // Uncovered PC with empty stack -> MissingCfi
+    match cfi.step(info, 0x1010, rs, 0x2000, b"", false) {
+        cfi.MissingCfi => {},
+        _ => fail("uncovered PC with empty stack must yield MissingCfi"),
+    }
+    // Stack-probe range: without probe -> EvalError; with probe -> Caller(0x4001, cfa, fp=0x9000, probe=None)
+    let probe_pcs: List[u64] = [0x300a, 0x3024]
+    for i in 0u64 .. list.len(probe_pcs) {
+        let pc = probe_pcs[i]
+        match cfi.step(info, pc, rs, 0x2000, stack_bytes, false) {
+            cfi.EvalError => {},
+            _ => fail("probe range without probe register must EvalError"),
+        }
+        let sp = 0x8000u64
+        let probe_reg = sp - 0x1000
+        let cfa = probe_reg + 61488
+        let slen = cfa - sp
+        let mut pstack: Bytes = list.with_capacity(slen)
+        for _ in 0u64 .. (slen - 8) { list.push(mut pstack, 0u8) }
+        push_u64_le(mut pstack, 0x4001)
+        let sampled = cfi.Registers(pc: pc, sp: sp, fp: Some(0x9000), link: Some(pc), probe: Some(probe_reg))
+        match cfi.step(info, pc, sampled, sp, pstack, false) {
+            cfi.Caller(c) => {
+                assert(c.pc == 0x4001 && c.sp == cfa && c.fp == Some(0x9000) && c.probe == None)
+            },
+            _ => fail("sampled stack-probe register must supply CFA"),
+        }
+    }
+    // Root FDE -> Root
+    match cfi.step(info, 0x4000, rs, 0x2000, stack_bytes, false) {
+        cfi.Root => {},
+        _ => fail("Undefined(RA) FDE must yield Root"),
+    }
+    // frame_record_step: Root, FrameRecord, Truncated
+    match cfi.frame_record_step(info, 0x4000) {
+        cfi.Root => {},
+        _ => fail("frame_record_step on Root FDE must yield Root"),
+    }
+    match cfi.frame_record_step(info, 0x5000) {
+        cfi.FrameRecord => {},
+        _ => fail("frame_record_step on FP+16 frame must yield FrameRecord"),
+    }
+    match cfi.frame_record_step(info, 0x3000) {
+        cfi.Truncated => {},
+        _ => fail("frame_record_step on SP+8 frame must yield Truncated"),
+    }
+}
+
+@test
+fn compact_unwind_compressed_page_and_aarch64_ra_sign_state_work() {
+    // COMPRESSED_PAGE (kind=3) with 1 common encoding (FRAMELESS 16B) and 2 local encodings (DWARF, FRAME)
+    let mut cu: Bytes = list.new()
+    push_u32_le(mut cu, 1)  // version
+    push_u32_le(mut cu, 28) // common_off
+    push_u32_le(mut cu, 1)  // common_cnt = 1
+    push_u32_le(mut cu, 32) // personality_off
+    push_u32_le(mut cu, 0)  // personality_cnt
+    push_u32_le(mut cu, 32) // index_off
+    push_u32_le(mut cu, 2)  // index_cnt = 2 (1 page + sentinel)
+    // common[0] at offset 28: FRAMELESS stack size = 1*16 = 16
+    push_u32_le(mut cu, 0x02001000)
+    // index[0] at 32: first=0x1000, page_off=56, lsda=0
+    push_u32_le(mut cu, 0x1000)
+    push_u32_le(mut cu, 56)
+    push_u32_le(mut cu, 0)
+    // index[1] sentinel at 44: first=0x2000
+    push_u32_le(mut cu, 0x2000)
+    push_u32_le(mut cu, 0)
+    push_u32_le(mut cu, 0)
+    // Compressed page at 56: kind=3, entries_off=12, entries_cnt=3, local_off=24, local_cnt=2
+    push_u32_le(mut cu, 3)
+    push_u16_le(mut cu, 12)
+    push_u16_le(mut cu, 3)
+    push_u16_le(mut cu, 24)
+    push_u16_le(mut cu, 2)
+    // entries (3 * 4 bytes at 68..80):
+    //   0: offset +0x000, slot 0 (common[0] = FRAMELESS 16)
+    //   1: offset +0x100, slot 1 (local[0] = DWARF -> EvalError)
+    //   2: offset +0x200, slot 2 (local[1] = FRAME -> Root when saved PC == 0)
+    push_u32_le(mut cu, (0u64 << 24) | 0x000)
+    push_u32_le(mut cu, (1u64 << 24) | 0x100)
+    push_u32_le(mut cu, (2u64 << 24) | 0x200)
+    // local encodings at 80..88:
+    push_u32_le(mut cu, 0x03000000) // DWARF
+    push_u32_le(mut cu, 0x04000000) // FRAME
+
+    let info = cfi.build_compact_only(0x100000000, cu)
+    // Slot 0 -> common FRAMELESS 16B
+    let r0 = cfi.Registers(pc: 0x100001010, sp: 0x7000, fp: Some(0x7100), link: Some(0x100001050), probe: None)
+    match cfi.step(info, 0x100001010, r0, 0x7000, b"", false) {
+        cfi.Caller(c) => assert(c.pc == 0x100001050 && c.sp == 0x7010),
+        _ => fail("compressed common FRAMELESS must unwind"),
+    }
+    // Slot 0 without link -> EvalError
+    let r0_no_lr = cfi.Registers(pc: 0x100001010, sp: 0x7000, fp: Some(0x7100), link: None, probe: None)
+    match cfi.step(info, 0x100001010, r0_no_lr, 0x7000, b"", false) {
+        cfi.EvalError => {},
+        _ => fail("FRAMELESS without LR must EvalError"),
+    }
+    // Slot 1 -> local DWARF escape -> EvalError
+    match cfi.step(info, 0x100001104, r0, 0x7000, b"", false) {
+        cfi.EvalError => {},
+        _ => fail("DWARF compact encoding must EvalError"),
+    }
+    // Slot 2 -> local FRAME with saved PC == 0 -> Root
+    let mut root_st: Bytes = list.new()
+    push_u64_le(mut root_st, 0)
+    push_u64_le(mut root_st, 0)
+    let r2 = cfi.Registers(pc: 0x100001204, sp: 0x7000, fp: Some(0x7000), link: None, probe: None)
+    match cfi.step(info, 0x100001204, r2, 0x7000, root_st, false) {
+        cfi.Root => {},
+        _ => fail("FRAME with saved PC == 0 must yield Root"),
+    }
+
+    // AArch64 RA_SIGN_STATE (reg 34): DW_OP_lit0 accepted, DW_OP_lit1 refused
+    let mut a64_cie: Bytes = list.new()
+    list.push(mut a64_cie, 0x0cu8) // CFA=SP(31)+0
+    list.push(mut a64_cie, 31u8)
+    list.push(mut a64_cie, 0u8)
+    let mut a64_eh: Bytes = list.new()
+    push_eh_entry(mut a64_eh, make_cie(30u8, a64_cie))
+    let mut lit0_ops: Bytes = list.new()
+    list.push(mut lit0_ops, 0x16u8) // DW_CFA_val_expression
+    list.push(mut lit0_ops, 34u8)   // RA_SIGN_STATE
+    list.push(mut lit0_ops, 1u8)    // len 1
+    list.push(mut lit0_ops, 0x30u8) // DW_OP_lit0
+    push_eh_entry(mut a64_eh, make_fde(list.len(a64_eh), 0, 0x1000, 16, lit0_ops))
+    let mut lit1_ops: Bytes = list.new()
+    list.push(mut lit1_ops, 0x16u8)
+    list.push(mut lit1_ops, 34u8)
+    list.push(mut lit1_ops, 1u8)
+    list.push(mut lit1_ops, 0x31u8) // DW_OP_lit1 (signed!)
+    push_eh_entry(mut a64_eh, make_fde(list.len(a64_eh), 0, 0x2000, 16, lit1_ops))
+    push_u32_le(mut a64_eh, 0)
+
+    let a64_info = cfi.build_eh_only(object.Aarch64, 0, a64_eh)
+    let ra64 = cfi.Registers(pc: 0x1000, sp: 0x8000, fp: Some(0x8100), link: Some(0x9000), probe: None)
+    match cfi.step(a64_info, 0x1000, ra64, 0x8000, b"", false) {
+        cfi.Caller(c) => assert(c.pc == 0x9000 && c.sp == 0x8000),
+        _ => fail("AArch64 RA_SIGN_STATE=DW_OP_lit0 must unwind via LR"),
+    }
+    match cfi.step(a64_info, 0x2000, ra64, 0x8000, b"", false) {
+        cfi.EvalError => {},
+        _ => fail("AArch64 RA_SIGN_STATE=DW_OP_lit1 must yield EvalError"),
+    }
 }

@@ -116,9 +116,45 @@ def build(root: Path = ROOT) -> tuple[Path, str]:
         return cached, digest
 
 
+def run_laws(root: Path = ROOT) -> str:
+    """Compile and execute tools/prof-image/tests/image_laws.hirsel via the dev producer."""
+    units = [(m, (root / p).read_bytes()) for m, p in (*STD_UNITS, *PROF_IMAGE_UNITS) if m != "main"]
+    laws_src = (root / "tools/prof-image/tests/image_laws.hirsel").read_text(encoding="utf-8")
+    laws_pub = laws_src.replace("@test\nfn ", "pub fn ")
+    runner = (
+        "pub fn main(out: Stdout) -> Result[(), Exit] waits {\n"
+        "    image_laws.macho_uuid_slide_and_compact_unwind_work()\n"
+        "    image_laws.runtime_classification_and_demangling_match_rust_oracle()\n"
+        "    image_laws.unwind_after_frame_record_and_short_copy_match_rust_oracle()\n"
+        "    image_laws.unwind_cfi_failure_probe_root_and_frame_record_match_rust_oracle()\n"
+        "    image_laws.compact_unwind_compressed_page_and_aarch64_ra_sign_state_work()\n"
+        "    stdout.write(out, \"PASS all prof-image laws (macho, runtime_names, unwind, compact, aarch64_ra_sign)\\n\") ?=> |_| Exit(status: 74)\n"
+        "    Ok(())\n"
+        "}\n"
+    ).encode("utf-8")
+    units.extend([("image_laws", laws_pub.encode("utf-8")), ("main", runner)])
+    with tempfile.TemporaryDirectory(prefix="hirsel-prof-laws-") as tmp:
+        work = Path(tmp)
+        producer = open_development(work)
+        dest = work / "prof-image-laws"
+        result = fresh_layout(
+            producer["path"],
+            producer["kit"],
+            units,
+            dest,
+            expected_sha256=producer["record"]["producer_sha256"],
+        )
+        if result["rc"]:
+            raise Refused(f"prof-image laws layout failed ({result['rc']}): {result['stderr']}")
+        run = subprocess.run([str(dest)], cwd=root, capture_output=True, text=True)
+        if run.returncode != 0:
+            raise Refused(run.stderr.strip() or f"prof-image laws exited {run.returncode}")
+        return run.stdout
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="run real-image self-tests after building")
+    parser.add_argument("--check", action="store_true", help="run real-image self-tests and laws after building")
     args = parser.parse_args()
     path, digest = build(ROOT)
     print(f"{path} {digest}")
@@ -132,6 +168,7 @@ def main() -> None:
         if run.returncode != 0:
             raise Refused(run.stderr.strip() or f"self-test exited {run.returncode}")
         print(run.stdout, end="")
+        print(run_laws(ROOT), end="")
 
 
 if __name__ == "__main__":
