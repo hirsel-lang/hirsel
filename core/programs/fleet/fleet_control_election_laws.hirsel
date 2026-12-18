@@ -1322,3 +1322,225 @@ fn fleet_execution_receipt_survives_takeover(c: Clock, tasks: Tasks) -> Result[(
     let _ = s3.bucket.finish(take bucket)
     Ok(())
 }
+
+// Check the ordered effects recovered by an elected successor against the
+// commands committed before the disruption. No network event enters the
+// move kernel as evidence of a changed head.
+fn recovery_control(mut db: store.Db) -> (live.Control, store.Cell[u64]) waits {
+    let Ok((_, take tables, _, _, epoch, _)) = controller_schema(mut db, Migrate) else {
+        fail("missing control schema")
+    }
+    let control = result
+        .unwrap(live.control_open(
+        db,
+        1,
+        take tables,
+        fleet_kernel.move_kernel.Settings(
+            max_outbox: Some(2),
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        live.test_coordinates(),
+    ))
+    (take control, epoch)
+}
+
+fn check_recovery_keys(
+    event: fleet_kernel.move_kernel.Event,
+    expected: List[fleet_kernel.move_kernel.Key],
+) {
+    let keys = fleet_kernel.move_kernel.keys(17, event)
+    assert(keys == expected && list.len(keys) <= 3)
+}
+
+fn recovery_probe(node: u64, domain: String, heard: u64) -> disruption.Peer {
+    disruption.Peer(
+        slot: disruption.Slot(node, incarnation: 1, revision: 1),
+        domain: option.unwrap(fleet_kernel.roster.parse_domain(domain)),
+        heard: Some(heard),
+        fresh_since: 0,
+    )
+}
+
+@test
+fn fleet_latch_and_outbox_survive_election(
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), ()] waits {
+    let bucket = s3.bucket.start(tasks, c, elect_spec(list.new()))
+    let mut incumbent = found_incumbent(bucket, tasks)
+    let (take before, _) = recovery_control(mut incumbent.db)
+    let mut control = take before
+    assert(incumbent.incarnation == 1)
+    let head = fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: 1,
+            holder: fleet_kernel.move_kernel.id16_from_u64(33),
+        ),
+        origin: None,
+    )
+    let initial = fleet_kernel.move_kernel.init_state(17, 1, 1, 1, head)
+    let first: fleet_kernel.move_kernel.Event = RequestMove(2, 1, 11, 5)
+    let second: fleet_kernel.move_kernel.Event = RequestRecovery(3, 1, 12, 6)
+    check_recovery_keys(first, [PlaceKey(17), NodeKey(2), BudgetKey(5)])
+    check_recovery_keys(second, [PlaceKey(17), NodeKey(3), BudgetKey(6)])
+    let (issued, _) = fleet_kernel.move_kernel.step_with(control.policy, initial, first)
+    live.test_save_decision(mut control, mut incumbent.db, issued)
+    let (pending, _) = fleet_kernel.move_kernel.step_with(control.policy, issued, second)
+    live.test_save_decision(mut control, mut incumbent.db, pending)
+    assert(list.len(pending.outbox) == 2 && list.len(pending.open_permits) == 2)
+    for i in 0u64 .. 2 {
+        let entry = pending.outbox[i]
+        let IssueClaim(node, _, generation, auth) = entry.cmd else {
+            fail("expected an issued claim")
+        }
+        assert(entry.id == i + 1 && node == i + 2 && generation == i + 11)
+        assert(auth.expect == Some(head.pair) && auth.attempt == pending.open_permits[i].attempt)
+    }
+    let now = disruption.WINDOW
+    let mut peers: List[
+        disruption.Peer,
+    ] = [
+        recovery_probe(1, "west", 0),
+        recovery_probe(2, "west", 0),
+        recovery_probe(3, "north", now),
+        recovery_probe(4, "east", now),
+    ]
+    control.observer = disruption.start(1, now, 1, None)
+    let asks = disruption.sample(mut control.observer, now, 1, peers, [], true)
+    assert(list.len(asks) == 4)
+    let mut replies: List[disruption.Answer] = list.new()
+    for p in asks {
+        disruption.observe_transit(mut control.observer, p, Some([]), Some([Relay(p.witness.node)]))
+        list.push(mut replies, disruption.Answer(probe: p, verdict: TimedOut))
+    }
+    let _ = disruption.sample(mut control.observer, now, 1, peers, replies, false)
+    let trip: Option[disruption.Cause] = Some(ZoneMajority(peers[0].domain))
+    live.test_latch(mut control, mut incumbent.db, now, trip)
+    let (take signer, _) = law1_signer(provide.random(85))
+    let previous = option
+        .unwrap(live.test_issue_confirmation(
+        control,
+        mut incumbent.db,
+        signer,
+        incumbent.incarnation,
+        1,
+        true,
+        out,
+    ))
+
+    let cfg = Election(
+        expected: incumbent.control,
+        beat_ms: ELECT_BEAT_MS,
+        window_ms: ELECT_WINDOW_MS,
+        jitter_ms: ELECT_JITTER_MS,
+    )
+    let link = SimLink(endpoint: bucket.endpoint, host: "s3.test", seed: 82)
+    let (
+        take owner,
+        take watcher,
+    ) = result
+        .unwrap(elect_controller(
+        link,
+        sim_client,
+        cfg,
+        bucket.network,
+        tasks,
+        bucket.time,
+        provide.random(84),
+    ))
+    let mut db = take owner
+    let (take after, epoch) = recovery_control(mut db)
+    let mut successor = take after
+    let incarnation = option.unwrap(next_incarnation(mut db, epoch))
+    assert(incarnation == incumbent.incarnation + 1)
+    assert(successor.saved_trip == trip && disruption.status(successor.observer).trip == trip)
+    assert(
+        result
+            .unwrap(store.cell_get(
+            result.unwrap(store.reader(db)),
+            store.snapshot(db),
+            successor.tables.confirmation_batch,
+        ))
+            == Some([previous]),
+    )
+    assert(
+        live.test_issue_confirmation(
+            control,
+            mut incumbent.db,
+            signer,
+            incumbent.incarnation,
+            2,
+            false,
+            out,
+        )
+            == None,
+    )
+    let next = option
+        .unwrap(live.test_issue_confirmation(successor, mut db, signer, incarnation, 3, true, out))
+    assert(previous != next)
+    let reader = result.unwrap(store.reader(db))
+    let row = option
+        .unwrap(result.unwrap(store.get(reader, store.snapshot(db), successor.tables.places, 17)))
+    assert(row.kernel == pending)
+    assert(result.unwrap(live.settled_tenure(successor, db, 17)) == None)
+    let policy = successor.policy
+    check_recovery_keys(HeadRead(head), [PlaceKey(17)])
+    check_recovery_keys(DisruptionFreeze(true), [PlaceKey(17)])
+    check_recovery_keys(ControllerTakeover(incarnation, 1, head), [PlaceKey(17), NodeKey(1)])
+    let attempt = pending.open_permits[0].attempt
+    check_recovery_keys(ClaimOutcome(attempt, ClaimLost), [PlaceKey(17), PermitKey(17, attempt)])
+    check_recovery_keys(Crash, [PlaceKey(17)])
+    check_recovery_keys(Restart, [PlaceKey(17)])
+    check_recovery_keys(BoundExhausted, [PlaceKey(17)])
+    let (stopped, silent) = fleet_kernel.move_kernel.step_with(policy, row.kernel, Crash)
+    assert(list.len(silent) == 0)
+    let (restored, effects) = fleet_kernel.move_kernel.step_with(policy, stopped, Restart)
+    assert(restored == pending && list.len(effects) == 3)
+    for i in 0u64 .. 2 {
+        assert(effects[i] == EmitOutbox(pending.outbox[i]))
+        result
+            .unwrap(stdout.write(
+            out, "Recovered place=17 outbox=\(pending.outbox[i].id) attempt=\(pending.open_permits[i].attempt.lo)\n",
+        ))
+    }
+    assert(effects[2] == Observe(ObsCrashRecovered(2)))
+    let (unchanged, rejected) = fleet_kernel.move_kernel.step_with(policy, restored, BoundExhausted)
+    assert(
+        unchanged == restored
+            && list.len(rejected) == 1
+            && rejected[0] == Observe(ObsBoundExhausted),
+    )
+
+    successor.observer = disruption.start(incarnation, 0, 1, successor.saved_trip)
+    for second in 0u64 .. 13 {
+        let at = second * disruption.TICK
+        for i in 0u64 .. list.len(peers) {
+            peers[i].heard = Some(at)
+        }
+        let _ = disruption.sample(mut successor.observer, at, 1, peers, replies, true)
+        let expected = if second < 12 {
+            trip
+        } else {
+            None
+        }
+        live.test_latch(mut successor, mut db, at, expected)
+        let status = disruption.status(successor.observer)
+        assert(status.healthy_windows == second / 6)
+        if second % 6 == 0 {
+            result
+                .unwrap(stdout.write(
+                out, "Latch boot=\(at) healthy=\(status.healthy_windows) frozen=\(status.trip != None)\n",
+            ))
+        }
+    }
+    let (take reopened, _) = recovery_control(mut db)
+    assert(reopened.saved_trip == None)
+    let Incumbent(db: take old, ..) = take incumbent
+    let _ = store.close(take old)
+    result.unwrap(store.close(take db))
+    let _ = take watcher
+    let _ = s3.bucket.finish(take bucket)
+    Ok(())
+}
