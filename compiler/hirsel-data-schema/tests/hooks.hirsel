@@ -1,0 +1,194 @@
+// The checked std.data boundary used here has the same value and sink layout
+// as the toolchain. Check the code, path and byte spans against data check.
+fn hook_source() -> String {
+    #|type Mark { selector: String, ordinal: Option[u64] }
+    #|type Finding { code: String, message: String, primary: Mark, related: Option[Mark] }
+    #|pub opaque scoped type Check[T] { findings: List[Finding], room: u64, truncated: bool }
+    #|pub opaque scoped type Place[T] { mark: Mark }
+    #|pub fn path[T](value: T, selector: String) -> Place[T] in value {
+    #|    Place(mark: Mark(selector: string.from(selector), ordinal: None))
+    #|}
+    #|pub fn path_at[T](value: T, selector: String, ordinal: u64) -> Place[T] in value {
+    #|    Place(mark: Mark(selector: string.from(selector), ordinal: Some(ordinal)))
+    #|}
+    #|pub fn issue[T](mut c: Check[T], code: String, message: String, primary: Place[T], related: Option[Place[T]]) {
+    #|    if c.room == 0 {
+    #|        c.truncated = true
+    #|        fail("data.issue: diagnostic limit")
+    #|    }
+    #|    c.room -= 1
+    #|    let second = match related {
+    #|        Some(place) => Some(copy_mark(place.mark)),
+    #|        None => None,
+    #|    }
+    #|    list.push(mut c.findings, Finding(code: string.from(code), message: string.from(message),
+    #|        primary: copy_mark(primary.mark), related: second))
+    #|}
+    #|fn copy_mark(m: Mark) -> Mark { Mark(selector: string.from(m.selector), ordinal: m.ordinal) }
+    #|
+}
+
+fn compile_site(take source_text: String) -> Result[schema.Validation, schema.CompileError] {
+    let mut raw = b(hook_source())
+    let mut ends: List[u64] = [list.len(raw)]
+    list.append(mut raw, string.as_bytes(source_text))
+    list.push(mut ends, list.len(raw))
+    let Ok(take parsed) = hcompiler.check.read_units(take raw, ["std.data", "main"], ends, 1048576) else { fail("read hook") }
+    let mut m = take parsed
+    let c = match hcompiler.check.check(mut m) {
+        Ok(take checked) => checked,
+        Error(e) => fail("hook check \(e.message)"),
+    }
+    for i in 0u64 .. list.len(m.records) {
+        if hcompiler.check.spelled(m, m.records[i].name, "Site") {
+            return schema.compile(m, c, "orders_v1", int.narrow(i))
+        }
+    }
+    fail("Site")
+}
+
+fn with_hook(take source_text: String) -> schema.Validation {
+    let Ok(take v) = compile_site(take source_text) else { fail("hook refused") }
+    take v
+}
+
+fn b(text: String) -> Bytes {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    take raw
+}
+
+fn run_hook(v: schema.Validation, raw: Bytes) -> evaluator.validate.Report {
+    limited(v, raw, 16, 65536, 65536)
+}
+
+fn limited(v: schema.Validation, raw: Bytes, room: u64, steps: u64, space: u64) -> evaluator.validate.Report {
+    let limits = evaluator.validate.Limits(
+        input_bytes: 4096, depth: 64, nodes: 4096, collection: 4096, decoded_bytes: 65536,
+        comparison_bytes: 65536, diagnostics: room, validation_steps: steps, validation_bytes: space,
+    )
+    clone(evaluator.validate.validate(v.plan, v.ops, v.rules, list.len(v.ops), limits, raw, yes, no, ignore).report)
+}
+
+fn orders() -> String {
+    #|@validate(check_site)
+    #|type Site { name: String, retries: u64 }
+    #|fn check_site(s: Site, mut c: std.data.Check[Site]) -> () {
+    #|    if s.retries > 8 {
+    #|        let at = std.data.path(s, "retries")
+    #|        std.data.issue(mut c, "site.retries.range", "Use at most 8 retries", at, None)
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn registered_rule_is_executed() -> Result[(), ()] {
+    let v = with_hook(orders())
+    check_orders(v)
+}
+
+fn check_orders(v: schema.Validation) -> Result[(), ()] {
+    assert(list.len(v.rules) == 1 && v.rules[0].nominal == 0)
+    assert(v.rules[0].source == "orders_v1.check_site" && v.rules[0].start == 0 && v.rules[0].end == 0)
+    assert(run_hook(v, b"orders_v1.Site(name: \"north\", retries: 3)\n").verdict == Valid)
+    let invalid = run_hook(v, b"orders_v1.Site(name: \"north\", retries: 9)\n")
+    assert(invalid.verdict == Invalid && list.len(invalid.issues) == 1)
+    let issue = view invalid.issues[0]
+    assert(issue.code == Rule && issue.path == ["retries"])
+    assert(issue.detail == Some(("site.retries.range", "Use at most 8 retries")))
+    assert(issue.primary == source.lex.Span(start: 39, len: 1))
+    let renamed = run_hook(v, b"orders_v1.Site(title: \"north\", retries: 3)\n")
+    assert(list.len(renamed.issues) == 2)
+    assert(renamed.issues[0].code == UnknownField && renamed.issues[0].primary == source.lex.Span(start: 15, len: 5))
+    assert(renamed.issues[1].code == MissingField && renamed.issues[1].primary == source.lex.Span(start: 41, len: 0))
+    let unicode = run_hook(v, b("orders_v1.Site(\r\n    name: \"café 😀\",\r\n    retries: 12,\r\n)\r\n"))
+    assert(unicode.issues[0].code == Rule && unicode.issues[0].primary == source.lex.Span(start: 55, len: 2))
+    Ok(())
+}
+
+@test
+fn child_and_parent_hooks_keep_descriptor_order_and_run_postorder() -> Result[(), ()] {
+    let v = with_hook(
+        #|@validate(parent)
+        #|type Site { child: Child, count: u64 }
+        #|@validate(leaf)
+        #|type Child { x: u64 }
+        #|fn leaf(s: Child, mut c: std.data.Check[Child]) {
+        #|    if s.x > 1 { std.data.issue(mut c, "leaf.x", "bad x", std.data.path(s, "x"), None) }
+        #|}
+        #|fn parent(s: Site, mut c: std.data.Check[Site]) {
+        #|    if s.count > 2 { std.data.issue(mut c, "parent.count", "bad count", std.data.path(s, "count"), None) }
+        #|}
+        #|
+    )
+    assert(list.len(v.rules) == 2 && v.rules[0].nominal == 0 && v.rules[1].nominal == 1)
+    assert(v.rules[0].source == "orders_v1.parent" && v.rules[1].source == "orders_v1.leaf")
+    let report = run_hook(v, b"orders_v1.Site(child: Child(x: 3), count: 4)")
+    assert(report.verdict == Invalid && list.len(report.issues) == 2)
+    assert(report.issues[0].path == ["child", "x"] && report.issues[1].path == ["count"])
+    Ok(())
+}
+
+@test
+fn findings_grow_and_validation_limits_never_skip_the_rule() -> Result[(), ()] {
+    let v = with_hook(
+        #|@validate(check_site)
+        #|type Site { retries: List[u64] }
+        #|fn check_site(s: Site, mut c: std.data.Check[Site]) {
+        #|    let at = std.data.path_at(s, "retries.[]", 1)
+        #|    for _ in 0u64 .. 5 {
+        #|        std.data.issue(mut c, "bad", "limit", at, None)
+        #|    }
+        #|}
+        #|
+    )
+    let raw = b"orders_v1.Site(retries: [2, 9])"
+    let report = run_hook(v, raw)
+    assert(report.verdict == Invalid && list.len(report.issues) == 5 && !report.truncated)
+    for i in report.issues {
+        assert(i.primary == source.lex.Span(start: 28, len: 1))
+        assert(i.related == None && i.detail == Some(("bad", "limit")))
+    }
+    let cut = limited(v, raw, 2, 65536, 65536)
+    assert(cut.verdict == Invalid && list.len(cut.issues) == 2 && cut.truncated)
+    assert(limited(v, raw, 16, 0, 65536).verdict == Limit(ValidationSteps))
+    assert(limited(v, raw, 16, 65536, 0).verdict == Limit(ValidationBytes))
+    Ok(())
+}
+
+@test
+fn unsupported_hook_layout_refuses_the_whole_image() -> Result[(), ()] {
+    let Error(Emit(Layout(_))) = compile_site(
+        #|@validate(check_site)
+        #|type Site { names: Map[String, u64] }
+        #|fn check_site(s: Site, mut c: std.data.Check[Site]) {}
+        #|
+    ) else { fail("expected unsupported map layout") }
+    let v = with_hook("type Site { n: u64 }")
+    assert(list.is_empty(v.ops) && list.is_empty(v.rules) && list.is_empty(v.plan.hooks))
+    assert(run_hook(v, b"orders_v1.Site(n: 1)").verdict == Valid)
+    Ok(())
+}
+
+@test
+fn constructed_variants_and_niches_reach_the_validator() -> Result[(), ()] {
+    let v = with_hook(
+        #|type Mode = Off | Retry(u64)
+        #|@validate(check_site)
+        #|type Site { mode: Mode, enabled: Option[bool], pair: (u8, u64) }
+        #|fn check_site(s: Site, mut c: std.data.Check[Site]) {
+        #|    if let Some(active) = s.enabled {
+        #|        if let Retry(n) = s.mode {
+        #|            if active && n > s.pair.1 { fail("limit") }
+        #|        }
+        #|    }
+        #|}
+        #|
+    )
+    assert(run_hook(v, b"orders_v1.Site(mode: Off, enabled: None, pair: (2, 8))").verdict == Valid)
+    assert(run_hook(v, b"orders_v1.Site(mode: Retry(9), enabled: Some(false), pair: (2, 8))").verdict == Valid)
+    let fault = run_hook(v, b"orders_v1.Site(mode: Retry(9), enabled: Some(true), pair: (2, 8))")
+    assert(fault.verdict == ValidatorFault(0) && fault.validator > 0)
+    Ok(())
+}

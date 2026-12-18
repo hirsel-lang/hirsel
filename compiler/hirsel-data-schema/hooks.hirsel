@@ -1,0 +1,124 @@
+pub type Validation {
+    plan: evaluator.plan.Plan,
+    ops: Bytes,
+    rules: List[evaluator.hook_ops.Rule],
+    sites: List[Site],
+}
+
+pub type CompileError = Schema(LowerRefusal) | Emit(hcompiler.closed.Issue) | Open(evaluator.hook_ops.Refusal) | Layout(u32)
+
+/// Produce a validation-only plan. Its nodes describe hook arguments and
+/// sinks. There is no data.decode result slot or executable authority.
+pub fn compile(
+    m: source.syntax.Module, c: hcompiler.check.Checked, module: String, root: u32,
+) -> Result[Validation, CompileError] {
+    let lowered = lower(m, c, module, root) ?=> |e| Schema(take e)
+    let mut paths: List[String] = list.new()
+    for u in m.units { list.push(mut paths, clone(u.name)) }
+    let mut ops: Bytes = list.new()
+    if !list.is_empty(lowered.rules) {
+        list.put_word_le(mut ops, 4u32)
+        list.put_word_le(mut ops, int.narrow::[u64, u32](list.len(lowered.rules)))
+    }
+    let mut builder = Builder(nodes: [], seen: map.new())
+    let mut hooks: List[evaluator.plan.Hook] = list.new()
+    for binding in lowered.rules {
+        let row = hcompiler.closed.hook(m, c, paths, binding.function, binding.nominal, module) ?=> |e| Emit(take e)
+        list.put_word_le(mut ops, int.narrow::[u64, u32](list.len(row.body)))
+        list.append(mut ops, row.body)
+        let sig = view c.signatures[int.widen(binding.function)]
+        let input = node(m, c, row.layouts, mut builder, sig.params[0])?
+        let sink = node(m, c, row.layouts, mut builder, sig.params[1])?
+        list.push(mut hooks, evaluator.plan.Hook(nominal: binding.nominal, value: input, check: sink))
+    }
+    let rules: List[evaluator.hook_ops.Rule] = if list.is_empty(ops) { list.new() } else {
+        evaluator.hook_ops.open(ops) ?=> |e| Open(take e)
+    }
+    let Builder(nodes: take nodes, ..) = take builder
+    if list.len(rules) != list.len(hooks) { return Error(Schema(InvalidHook)) }
+    for i in 0u64 .. list.len(hooks) {
+        let h = hooks[i]
+        if rules[i].nominal != h.nominal
+            || !evaluator.hook_ops.binds(ops, rules[i], nodes[int.widen(h.value)], nodes[int.widen(h.check)]) {
+            return Error(Schema(InvalidHook))
+        }
+    }
+    let Lowered(schema: take document, sites: take sites, ..) = take lowered
+    let plan = evaluator.plan.Plan(schema: take document, nodes: take nodes, result: 0, hooks: take hooks)
+    Ok(Validation(plan: take plan, ops: take ops, rules: take rules, sites: take sites))
+}
+
+type Builder {
+    nodes: List[evaluator.plan.Node],
+    seen: Map[u32, u32],
+}
+
+// Read the exact tag emitted by closed.measure, including the niche shared
+// by Option and its dataful arm. Offsets are physical, charges are logical.
+fn tag(raw: Bytes) -> Option[evaluator.plan.Tag] {
+    if raw[0] == 0 { return None }
+    let niche = if raw[10] == 0 { None } else {
+        Some(evaluator.plan.Niche(
+            dataful: list.word_le(raw, 11), first: list.word_le(raw, 15),
+            last: list.word_le(raw, 19), start: list.word_le(raw, 23),
+        ))
+    }
+    Some(evaluator.plan.Tag(offset: list.word_le(raw, 1), width: int.widen(raw[9]), niche: take niche))
+}
+
+fn node(
+    m: source.syntax.Module, c: hcompiler.check.Checked, layouts: Map[u32, hcompiler.closed.Construction],
+    mut b: Builder, t: u32,
+) -> Result[u32, CompileError] {
+    if let Some(id) = map.get(b.seen, t) { return Ok(id) }
+    let i = list.len(b.nodes)
+    let id: u32 = int.narrow(i)
+    map.insert(mut b.seen, t, id)
+    list.push(mut b.nodes, evaluator.plan.Node(size: 0, logical: 0, align: 1, body: Unit))
+    if t == hcompiler.types.UNIT { return Ok(id) }
+    let n = if t == hcompiler.types.STRING {
+        evaluator.plan.Node(size: 24, logical: 24, align: 8, body: Text)
+    } else if let Ok(word) = scalar(t) {
+        let Some(width) = hcompiler.types.logical_size(m, c.tys, c.field_ty, t) else { return Error(Layout(t)) }
+        evaluator.plan.Node(size: width, logical: width, align: width, body: Number(word))
+    } else if let ListOf(child) = c.tys[int.widen(t)] {
+        let item = node(m, c, layouts, mut b, child)?
+        let graph = !hcompiler.types.plain(m, c.tys, c.field_ty, child)
+        evaluator.plan.Node(size: 24, logical: 24, align: 8, body: Sequence(item: item, graph: graph))
+    } else {
+        let Some(layout) = map.get(layouts, t) else { return Error(Layout(t)) }
+        let mut cases: List[evaluator.plan.Case] = list.new()
+        let mut body: evaluator.plan.Body = Unit
+        for arm in 0u64 .. list.len(layout.offsets) {
+            let (name, start) = match c.tys[int.widen(t)] {
+                RecordOf(r) => ("", m.records[int.widen(r)].fields.start),
+                TupleOf(..) => ("", source.syntax.NO_TOKEN),
+                OptionOf(_) => (if arm == 0 { "None" } else { "Some" }, source.syntax.NO_TOKEN),
+                SumOf(s) => {
+                    let v = m.variants[int.widen::[u32, u64](m.sums[int.widen(s)].variants.start) + arm]
+                    (hcompiler.check.token_text(m, v.name), v.fields.start)
+                },
+                _ => return Error(Layout(t)),
+            }
+            let parts = hcompiler.types.payload(m, c.tys, c.field_ty, t, int.narrow(arm))
+            let mut fields: List[evaluator.plan.Field] = list.new()
+            for k in 0u64 .. list.len(parts) {
+                let token = if start == source.syntax.NO_TOKEN { start } else {
+                    m.fields[int.widen::[u32, u64](start) + k].name
+                }
+                let label = if token == source.syntax.NO_TOKEN { "\(k)" } else { hcompiler.check.token_text(m, token) }
+                let child = node(m, c, layouts, mut b, parts[k])?
+                list.push(mut fields, evaluator.plan.Field(name: take label, node: child, offset: layout.offsets[arm][k]))
+            }
+            if layout.tag[0] == 0 {
+                body = Record(take fields)
+            } else {
+                list.push(mut cases, evaluator.plan.Case(name: take name, fields: take fields))
+            }
+        }
+        if !list.is_empty(cases) { body = Sum(tag: tag(layout.tag), cases: take cases) }
+        evaluator.plan.Node(size: layout.size, logical: layout.logical, align: layout.align, body: take body)
+    }
+    b.nodes[i] = take n
+    Ok(id)
+}
