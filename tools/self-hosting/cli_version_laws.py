@@ -13,7 +13,7 @@ def check(compiler, kit, work):
     root = Path(__file__).parent
     sources = ("cli_version", "cli_version_request", "cli_version_request_laws", "cli_version_laws")
     units.append(("main", b"\n".join((root / f"{name}.hirsel").read_bytes() for name in sources)))
-    program = standalone(compiler, kit, units, [], work / "version-laws", 8 << 20)
+    program = standalone(compiler, kit, units, [], work / "version-laws", 12 << 20)
     compiler_line = b"compiler " + b"ab" * 32 + b"\ndocs https://hirsel.ai\n"
     expected = (b"hirsel 1.2.3-rc+7\n" + compiler_line
                 + b"runtime aarch64-unknown-linux-gnu " + b"00" * 32 + b"\n"

@@ -15,7 +15,7 @@ import subprocess
 
 import bootstrap
 
-WORKER_LIMIT = 4 << 20
+WORKER_LIMIT = 8 << 20
 
 
 def words(*values):
@@ -437,8 +437,10 @@ def check_zstd(compiler, kit, std, work):
     42
 }
 """))
-    # The registered Linux shell plus decoder occupies 4,716,744 bytes. Allow 64 KiB of growth.
-    program = standalone(compiler, kit, units, [], work / "zstd-direct", limit=4_716_744 + 64 * 1024)
+    # The registered Linux V2 shell (which includes the sealed data_decode/1
+    # component, +2,074,176 B over V1) plus decoder occupies ~6,790,920 bytes.
+    # Allow 128 KiB of growth.
+    program = standalone(compiler, kit, units, [], work / "zstd-direct", limit=6_790_920 + 128 * 1024)
     expect(subprocess.run([program], capture_output=True), 42, b"")
 
 
@@ -877,8 +879,8 @@ def check_self_compiled(compiler, kit, work):
         name, size = spec.rsplit(":", 1)
         start = sum(len(text) for _, text in units)
         units.append((name, stream[start:start + int(size)]))
-    c2 = standalone(compiler, kit, units, [], work / "compiler-c2", 16 << 20)
-    c3 = standalone(c2, kit, units, [], work / "compiler-c3", 16 << 20)
+    c2 = standalone(compiler, kit, units, [], work / "compiler-c2", 20 << 20)
+    c3 = standalone(c2, kit, units, [], work / "compiler-c3", 20 << 20)
     if c2.read_bytes() != c3.read_bytes():
         raise SystemExit("the self-laid-out compiler does not reproduce itself")
     check_move_bytes(linked_move_bytes(c2, kit, work))

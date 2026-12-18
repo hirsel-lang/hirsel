@@ -21,7 +21,7 @@ const X86: Target = Target::X86_64Linux;
 const ARM: Target = Target::Aarch64Linux;
 const STANDALONE: Role = Role::DirectLayout { standalone: true };
 /// The shared runtime surface exported by both Linux startup objects.
-const EXPORTS: [&str; 54] = [
+const EXPORTS: [&str; 55] = [
     "hirsel_core_alloc",
     "hirsel_core_cancel",
     "hirsel_core_cause_next",
@@ -29,6 +29,7 @@ const EXPORTS: [&str; 54] = [
     "hirsel_core_causes_drop",
     "hirsel_core_causes_take",
     "hirsel_core_check_cancel",
+    "hirsel_core_data_decode",
     "hirsel_core_exec_signal",
     "hirsel_core_exec_spawn",
     "hirsel_core_exec_wait",
@@ -154,22 +155,28 @@ fn check_archive(bytes: &[u8], target: Target) {
 
 /// Both sides of the layout use the real build artifacts. The shell
 /// descriptor the writer uses must match the one derived by the inventory.
-pub(crate) fn admitted(shell: &ShellImage) -> AdmittedKit {
+fn admitted_bound(shell: &ShellImage) -> AdmittedKit {
     let producer = inventory(STANDALONE, Side::Producer, X86);
-    let target = inventory(STANDALONE, Side::Target, shell.target);
-    assert_eq!(target.inputs[&KitInput::TargetShell], shell.digest());
-    let edge = edge(STANDALONE, &producer, &target);
+    let mut target = inventory(STANDALONE, Side::Target, shell.target);
+    bind_target_shell(&mut target, shell).unwrap();
+    let pins = edge(STANDALONE, &producer, &target);
     admit_edge(
         STANDALONE,
         X86,
         shell.target,
-        &edge,
+        &pins,
         &producer,
         Some(&target),
     )
     .unwrap()
     .target
     .unwrap()
+}
+
+pub(crate) fn admitted(shell: &ShellImage) -> AdmittedKit {
+    let target = inventory(STANDALONE, Side::Target, shell.target);
+    assert_eq!(target.inputs[&KitInput::TargetShell], shell.digest());
+    admitted_bound(shell)
 }
 
 #[test]
@@ -680,27 +687,15 @@ fn task_shell_requires_the_live_abi_before_placement() {
         let base = read_shell_image(target, &base).unwrap();
         assert_ne!(base.abi, shell.abi);
         assert_ne!(base.digest(), shell.digest());
-        let mut task = plan(&base);
-        task.imports = ["hirsel_core_spawn".to_owned()].into();
-        let producer = inventory(STANDALONE, Side::Producer, X86);
-        let mut base_target = inventory(STANDALONE, Side::Target, target);
-        bind_target_shell(&mut base_target, &base).unwrap();
-        let pins = edge(STANDALONE, &producer, &base_target);
-        let base_kit = admit_edge(
-            STANDALONE,
-            X86,
-            target,
-            &pins,
-            &producer,
-            Some(&base_target),
-        )
-        .unwrap()
-        .target
-        .unwrap();
-        assert_eq!(
-            validate_target_shell(&base, &base_kit, &task),
-            Err(ShellRefusal::UnauthorizedImport("hirsel_core_spawn".into()))
-        );
+        let base_kit = admitted_bound(&base);
+        for unauthorized in ["hirsel_core_spawn", "hirsel_core_data_decode"] {
+            let mut task = plan(&base);
+            task.imports = [unauthorized.to_owned()].into();
+            assert_eq!(
+                validate_target_shell(&base, &base_kit, &task),
+                Err(ShellRefusal::UnauthorizedImport(unauthorized.into()))
+            );
+        }
         validate_target_shell(&shell, &kit, &layout).unwrap();
         assert_eq!(shell.exports, layout.imports);
         // Neither the opaque Exec object nor a recording or channel entry
@@ -755,7 +750,13 @@ fn task_shell_rejects_stale_signatures_and_context_offsets_at_inventory() {
             read_shell_image(target, &absent),
             Err(ShellImageRefusal::Missing(".hirsel_task_abi"))
         );
-        for field in ["hirsel-direct-tasks-v1", "steps@16", "Body,Layout,u64)"] {
+        for field in [
+            "hirsel-direct-tasks-v2",
+            "steps@16",
+            "map_strong_key@96",
+            "Body,Layout,u64)",
+            "data_decode u8(ctx,ptr,ptr,u64,u64,u64,u64,u64,u64,u64,u64,u64,ptr,u64)",
+        ] {
             let mut stale = bytes.clone();
             stale[find(&bytes, field.as_bytes()) + field.len() - 1] ^= 1;
             assert_eq!(
@@ -808,7 +809,7 @@ fn exec_shell_requires_the_exact_relro_pair_and_loader_writes() {
             .find(|&at| {
                 word(at) != object
                     && word(at) != slot
-                    && !(table..table + 8 * 54).contains(&word(at))
+                    && !(table..table + 8 * 55).contains(&word(at))
             })
             .unwrap();
         let ph = |kind: u32| {
@@ -943,8 +944,8 @@ fn exec_shell_pins_the_variant_but_refuses_placement() {
             .target
             .unwrap();
         let expected = match target {
-            X86 => "def08a5d15ff9646600341cc1052709c52784eb87a08a7ce4e60fbe110dba637",
-            _ => "2f97ab44f72aa9c3d0364fb789aff5e243f1bd86d256bed5f43c3656b6cb24c5",
+            X86 => "ab24b4de922e90cab475411521f108249e29e5c08365909e156240a691a0f486",
+            _ => "896583e2530776d294269823851be08320e8399d1e898f28caebbf0a7a7f72e1",
         };
         assert_eq!(hex(&shell.abi), expected);
         assert_eq!(shell.exports, live.exports);

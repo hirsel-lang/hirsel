@@ -55,12 +55,12 @@ const TASK_ABI: &str = ".hirsel_task_abi";
 const BASE_NAMES: &[u8] =
     b"hirsel_core_main_error\0hirsel_core_os_run_output_streams\0hirsel_core_os_run_without_digest";
 /// SHA-256 of .hirsel_host_names, a NUL and .hirsel_task_abi, in that order.
-/// Both Linux psABIs share the v1 declarations in tools/target-shell/shell.bzl.
+/// Both Linux psABIs share the v2 declarations in tools/target-shell/shell.bzl.
 /// The existing ABI digest distinguishes the two surfaces and targets. The
 /// image digest also pins every signature, layout, offset and relocation.
-const LIVE_TASKS_V1: Digest = [
-    0x2f, 0x40, 0x6c, 0x69, 0x3b, 0x79, 0x4a, 0x64, 0x50, 0x10, 0x2c, 0x4d, 0x5a, 0xd7, 0x7b, 0x90,
-    0x31, 0xd2, 0xa2, 0xb9, 0x95, 0xf2, 0xfd, 0xe9, 0x02, 0x88, 0xe4, 0x80, 0x2c, 0x75, 0xf8, 0x13,
+const LIVE_TASKS_V2: Digest = [
+    0xd3, 0x5a, 0xa6, 0xbb, 0x80, 0x1c, 0xcf, 0x83, 0x3b, 0xa7, 0xe7, 0xc1, 0xfa, 0x14, 0x75, 0xf2,
+    0xf3, 0xc9, 0xc1, 0x03, 0xd1, 0xf2, 0x1f, 0xe4, 0xcc, 0xdb, 0x6d, 0xf9, 0xc2, 0x2b, 0x0d, 0x57,
 ];
 
 const PT_LOAD: u32 = 1;
@@ -901,7 +901,7 @@ pub fn read_shell_image(target: Target, bytes: &[u8]) -> Result<ShellImage, Shel
         let mut inventory = surface.to_vec();
         inventory.push(0);
         inventory.extend(r.bytes(abi.offset, abi.size, TASK_ABI)?);
-        if digest(&inventory) != LIVE_TASKS_V1 {
+        if digest(&inventory) != LIVE_TASKS_V2 {
             return Err(ShellImageRefusal::Section(TASK_ABI));
         }
     }

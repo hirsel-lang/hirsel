@@ -96,7 +96,7 @@ def command_line(cache, pin, dest):
     units = cli_args_differential.units(diag_catalogue.run_generator(generator))
     units = [u for u in units if u[0] != "pinned"] + [u for u in units if u[0] == "pinned"]
     grants = ("--dir", ".", "--grant", "ReadOnlyDir=/kit", "--grant", f"Exec=driver:{pin.upper()}")
-    return component(cache, "hirsel-cli-pinned", units, grants, 8 << 20, dest, deps=(("driver", pin),))
+    return component(cache, "hirsel-cli-pinned", units, grants, 12 << 20, dest, deps=(("driver", pin),))
 
 
 def launcher(cli, compiled, tools, src):

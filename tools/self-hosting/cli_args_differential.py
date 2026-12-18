@@ -76,7 +76,7 @@ def units(data):
 
 def layout(compiler, kit, work):
     """Lay the command line package out as one Direct program."""
-    return standalone(compiler, kit, units(explain_data(compiler, kit, work)), ["--dir", "."], work / "cli-args", 8 << 20)
+    return standalone(compiler, kit, units(explain_data(compiler, kit, work)), ["--dir", "."], work / "cli-args", 12 << 20)
 
 
 def fixture():

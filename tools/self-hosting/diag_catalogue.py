@@ -26,8 +26,8 @@ DIAG_STD = (
     "io",
     "sha256",
 )
-GENERATOR_LIMIT = 4 << 20
-CLI_LIMIT = 8 << 20
+GENERATOR_LIMIT = 8 << 20
+CLI_LIMIT = 12 << 20
 STAGED_REL = Path("tools/buck2/toolchains/core-diag-catalogue.dat")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 

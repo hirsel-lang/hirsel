@@ -12,8 +12,8 @@ kit binds its `TargetShellDescriptor` digest, which
 # are function pointers. Only the Exec variant adds a data import.
 # Pin the names and this inventory together in native_kit/shell/image.rs.
 _TASK_LAYOUT = [
-    "hirsel-direct-tasks-v1 linux-lp64 live",
-    "Context(current_limit@0,events@8,steps@16,site_owner@128,allocation_custody@136)",
+    "hirsel-direct-tasks-v2 linux-lp64 live",
+    "Context(current_limit@0,events@8,steps@16,map_strong_key@96,site_owner@128,allocation_custody@136)",
     "Limit(available@0,outstanding@8) Bound(48,8) WorkCursor(48,8)",
     "Entry=u8(ctx,ptr,ptr) Body=u8(ctx,ptr,ptr) Clean=bool(ctx,ptr,ptr,ptr)",
     "Value=(u64,u64,u64,Clean) Layout=(Value,Value) Spawn=(ptr,u64,u8)",
@@ -31,6 +31,7 @@ _TASK_FUNCTIONS = {
     "causes_drop": "void(ptr)",
     "causes_take": "ptr(ctx)",
     "check_cancel": "u8(ctx,u64)",
+    "data_decode": "u8(ctx,ptr,ptr,u64,u64,u64,u64,u64,u64,u64,u64,u64,ptr,u64)",
     "exec_signal": "Outcome(ctx,u64,u8,u64)",
     "exec_spawn": "Process(ctx,u64,ptr,ptr,ptr,ptr,ptr,u8,u16,u16,u64)",
     "exec_wait": "Outcome(ctx,u64,u8,u64,u64,u64)",
@@ -143,8 +144,9 @@ def _target_shells_impl(ctx):
         # LLD pads RELRO to the common page, while the data reservation starts
         # on MAXPAGESIZE. The two must meet even on a 64 KiB Linux target.
         options = ["-z", "common-page-size=65536"] if triple == "aarch64-unknown-linux-gnu" else []
+        link_flags = ["--decode-component"] if ctx.attrs.variant in ("live", "exec") else []
         ctx.actions.run(
-            cmd_args("python3", ctx.attrs._link, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout, options),
+            cmd_args("python3", ctx.attrs._link, link_flags, kit, triple, runtime, shell.as_output(), startup, ctx.attrs.layout, options),
             category = "target_shell_link",
             identifier = triple,
         )
