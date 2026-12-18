@@ -488,46 +488,6 @@ pub(super) mod classes {
 
     type ReviewReply = (bool, String, Vec<u64>, Vec<(u64, String, u8)>, Vec<String>);
 
-    fn run_worker(input: Vec<u8>) -> Result<Vec<u8>, Error> {
-        Ok(hirsel_core_eval::validate::run_program(
-            "hirsel.dev-classes.v1",
-            include_bytes!(concat!("../dev-classes.", "ir")),
-            include_bytes!(concat!("../dev-classes.", "digest")),
-            input,
-        )?)
-    }
-
-    fn decode_reply<T: serde::de::DeserializeOwned>(reply: &[u8]) -> Result<T, Error> {
-        match reply.split_first() {
-            Some((0, payload)) => Ok(read_fixed(payload)?),
-            _ => Err("malformed dev-classes reply".into()),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn widened_input(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<u8> {
-        encode_fixed(&(0u8, checked.encode(), approved.map(Wire::encode))).expect("widened input")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn decode_widened(reply: &[u8]) -> Result<Vec<&'static str>, Error> {
-        decode_reply::<Vec<u8>>(reply)?
-            .into_iter()
-            .map(|id| {
-                FIELDS
-                    .get(usize::from(id))
-                    .copied()
-                    .ok_or_else(|| Error::from("invalid field id"))
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn widened(checked: &ClassLine, approved: Option<&ClassLine>) -> Vec<&'static str> {
-        decode_widened(&run_worker(widened_input(checked, approved)).expect("dev-classes worker"))
-            .expect("widened reply")
-    }
-
     #[derive(Debug)]
     pub(crate) struct Review {
         pending: Vec<(String, Vec<ClassLine>)>,
@@ -542,13 +502,6 @@ pub(super) mod classes {
             record: &impl Record,
             requests: &[(String, Vec<ClassLine>)],
         ) -> Result<Self, Error> {
-            Self::decode(requests, &run_worker(Self::encode(record, requests)?)?)
-        }
-
-        pub(crate) fn encode(
-            record: &impl Record,
-            requests: &[(String, Vec<ClassLine>)],
-        ) -> Result<Vec<u8>, Error> {
             let mut members = Vec::with_capacity(requests.len());
             for (member, lines) in requests {
                 let asked: Vec<_> = lines
@@ -558,15 +511,24 @@ pub(super) mod classes {
                 let approved: Vec<_> = record.approved(member)?.iter().map(Wire::encode).collect();
                 members.push((member.as_str(), asked, approved));
             }
-            Ok(encode_fixed(&(1u8, members))?)
+            let reply = hirsel_core_eval::validate::run_program(
+                "hirsel.dev-classes.v1",
+                include_bytes!(concat!("../dev-classes.", "ir")),
+                include_bytes!(concat!("../dev-classes.", "digest")),
+                encode_fixed(&(1u8, members))?,
+            )?;
+            Self::decode(requests, &reply)
         }
 
         pub(crate) fn decode(
             requests: &[(String, Vec<ClassLine>)],
             reply: &[u8],
         ) -> Result<Self, Error> {
+            let Some((0, payload)) = reply.split_first() else {
+                return Err("malformed dev-classes reply".into());
+            };
             let (has_pinned, digest, pending_ids, widened_raw, lines): ReviewReply =
-                decode_reply(reply)?;
+                read_fixed(payload)?;
             let mut pending = Vec::with_capacity(pending_ids.len());
             for idx in pending_ids {
                 let member = requests
