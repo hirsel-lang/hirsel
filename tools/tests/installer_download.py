@@ -529,10 +529,155 @@ def mirror(run, partial, first, other):
     print("mirror launcher & admit: refused redirect/digest/checksum/clobber and exported resumed archive", flush=True)
 
 
+def snappy_literal(data: bytes) -> bytes:
+    out = bytearray()
+    n = len(data)
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            break
+    assert 0 < len(data) <= 60
+    out.append((len(data) - 1) << 2)
+    out.extend(data)
+    return bytes(out)
+
+
+def provenance(driver, root, client):
+    units = [("hirsel_install_provenance", "provenance"),
+             ("hirsel_install_provenance_laws", "main")]
+    off_dir = root / "prov-off"
+    off_dir.mkdir()
+    off_bin = build(driver, off_dir, units, 'Dir("."), Stdout', "offline", client)
+    work = root / "prov-local"
+    work.mkdir()
+    run = offline(off_bin, work, "unit")
+    assert (run.returncode, run.stdout, run.stderr) == (0, b"unit ok\n", b""), run
+
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    att = work / f"{NAME}.attestation.json"
+
+    def check_local(expected):
+        r = offline(off_bin, work, "local", NAME, SHA, commit)
+        ok = expected == "accepted"
+        assert (r.returncode, r.stdout, r.stderr) == (0 if ok else 1, (expected + "\n").encode(), b""), r
+
+    check_local("integrity no accepted build attestation")
+    real = work / "real.json"
+    real.write_text(json.dumps(dict(sha256=SHA, commit=commit)))
+    att.symlink_to(real.name)
+    check_local("integrity no accepted build attestation")
+    att.unlink()
+    att.write_text(json.dumps(dict(sha256=hashlib.sha256(b"other").hexdigest(), commit=commit)))
+    check_local("integrity no accepted build attestation")
+    att.write_text(json.dumps(dict(sha256=SHA, commit="f" * 40)))
+    check_local("integrity no accepted build attestation")
+    att.write_text(json.dumps(dict(sha256=SHA, commit=commit, extra=1)))
+    check_local("integrity no accepted build attestation")
+    att.write_text(json.dumps(dict(sha256=SHA, commit=commit)))
+    check_local("accepted")
+    print("provenance offline: snappy vectors, workflow rules and local attestations verified", flush=True)
+
+    peer, roots = loopback(root)
+    on_dir = root / "prov-on"
+    on_dir.mkdir()
+    digest = hashlib.sha256(roots).hexdigest()
+    grants = f'''Dir("."), Stdout, Clock, Random, Tasks,
+        Net(Connect(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+        Net(Tls("127.0.0.1 1024-65535 Roots=sha256:{digest}"))'''
+    on_bin = build(driver, on_dir, units, grants, "main", client)
+    pwork = root / "prov-net"
+    pwork.mkdir()
+    (pwork / "ca.pem").write_bytes(roots)
+
+    list_path = f"/repos/hirsel-lang/hirsel/attestations/sha256:{SHA}"
+    with socket.create_server(("127.0.0.1", 0)) as first, socket.create_server(("127.0.0.1", 0)) as other:
+        def run_net(args, script, expected, ok=False):
+            trace = []
+            env = {"HOME": str(pwork), "HIRSEL_HOME": str(pwork / "home")}
+            with subprocess.Popen([on_bin, *args], cwd=pwork, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child, selectors.DefaultSelector() as events:
+                with os.fdopen(os.pidfd_open(child.pid), "rb") as done:
+                    events.register(done, selectors.EVENT_READ)
+                    for listener in (first, other):
+                        events.register(listener, selectors.EVENT_READ)
+                    while True:
+                        ready = [key.fileobj for key, _ in events.select()]
+                        if ready == [done]:
+                            break
+                        for listener in ready:
+                            if listener is done:
+                                continue
+                            conn, _ = listener.accept()
+                            with conn:
+                                assert len(trace) < len(script), ("unexpected connection", args, trace)
+                                wanted, path, bearer, response = script[len(trace)]
+                                assert listener is wanted, (args, path)
+                                assert owned_by(child.pid, conn), "unexpected loopback peer"
+                                with peer.wrap_socket(conn, server_side=True) as tls:
+                                    with tls.makefile("rb") as stream:
+                                        line = stream.readline()
+                                        headers = http.client.parse_headers(stream)
+                                    trace.append((line, list(headers.items())))
+                                    assert line == f"GET {path} HTTP/1.1\r\n".encode(), trace
+                                    assert headers.get_all("Authorization", []) == (
+                                        ["Bearer pencil"] if bearer else []), trace
+                                    tls.sendall(response)
+                                    try:
+                                        tls.unwrap().close()
+                                    except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                                        pass
+                out, err = child.communicate()
+                assert (child.returncode, out, err) == (
+                    0 if ok else 1, (expected + "\n").encode(), b""), (args, trace, expected, child.returncode, out, err)
+                assert len(trace) == len(script), (args, trace)
+
+        # Canary and cleartext HTTP fail with zero network connections.
+        run_net([origin(first), "v0.5.0-canary.20261218000000.g1234567", SHA], [],
+                "integrity canary releases carry none")
+        run_net([origin(first).replace("https:", "http:"), TAG, SHA], [], "invalid")
+        # 404, empty list, malformed JSON.
+        run_net([origin(first), TAG, SHA], [(first, list_path, True, reply(404))],
+                "integrity GitHub lists none for its digest")
+        run_net([origin(first), TAG, SHA],
+                [(first, list_path, True, reply(200, b'{"attestations":[]}'))],
+                "integrity GitHub lists none for its digest")
+        run_net([origin(first), TAG, SHA],
+                [(first, list_path, True, reply(200, b'not-json'))],
+                "integrity GitHub returned an unreadable attestation")
+        # Redirect from list drops bearer and accepts inline bundle.
+        inline_page = b'{"attestations":[{"bundle":{"ok":1}}]}'
+        run_net([origin(first), TAG, SHA], [
+            (first, list_path, True, reply(302, b"", f"Location: {origin(other)}/page")),
+            (other, "/page", False, reply(200, inline_page)),
+        ], '{"ok":1}', ok=True)
+        # Cleartext bundle_url refused with zero request to bundle host.
+        http_bundle = json.dumps({"attestations": [{"bundle_url": f"http://127.0.0.1:{other.getsockname()[1]}/b"}]}).encode()
+        run_net([origin(first), TAG, SHA], [(first, list_path, True, reply(200, http_bundle))], "invalid")
+        # HTTPS bundle_url receives NO Authorization header; corrupt Snappy and non-JSON refused.
+        https_bundle = json.dumps({"attestations": [{"bundle_url": f"{origin(other)}/bundle.snappy"}]}).encode()
+        run_net([origin(first), TAG, SHA], [
+            (first, list_path, True, reply(200, https_bundle)),
+            (other, "/bundle.snappy", False, reply(200, b"\x80")),
+        ], "integrity GitHub returned an unreadable attestation")
+        run_net([origin(first), TAG, SHA], [
+            (first, list_path, True, reply(200, https_bundle)),
+            (other, "/bundle.snappy", False, reply(200, snappy_literal(b"not-json"))),
+        ], "integrity GitHub returned an unreadable attestation")
+        # Valid Snappy bundle fetched without credentials, decoded and returned.
+        bundle_json = b'{"mediaType":"application/vnd.dev.sigstore.bundle+json"}'
+        run_net([origin(first), TAG, SHA], [
+            (first, list_path, True, reply(200, https_bundle)),
+            (other, "/bundle.snappy", False, reply(200, snappy_literal(bundle_json))),
+        ], bundle_json.decode(), ok=True)
+    print("provenance online: bearer confined to list, HTTPS-only, snappy decoded and verified", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
-    parser.add_argument("case", choices=["retained", "directory", "redirects", "mirror"])
+    parser.add_argument("case", choices=["retained", "directory", "redirects", "mirror", "provenance"])
     parser.add_argument("--runtime", type=Path, help="LLVM diagnostic runtime for source core and std")
     parser.add_argument("--network-client", type=Path, default=ROOT / "core/net_client")
     args = parser.parse_args()
@@ -546,5 +691,7 @@ if __name__ == "__main__":
             retained(driver, Path(tmp))
         elif args.case == "directory":
             directory(driver, Path(tmp), args.network_client)
+        elif args.case == "provenance":
+            provenance(driver, Path(tmp), args.network_client)
         else:
             online(driver, Path(tmp), args.network_client, {"redirects": redirects, "mirror": mirror}[args.case])
