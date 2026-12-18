@@ -105,21 +105,89 @@ def planning(cmd):
     return capture(files)
 
 
+def suite_cases(request):
+    files = dict(FILES)
+    files["app/hirsel.hcfg"] = files["app/hirsel.hcfg"].replace(
+        b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [Stdout], runs: [])),\n    program:')
+    files["app/tests/laws.hirsel"] = b'''@test
+fn pass(out: Stdout) waits { let _ = stdout.write(out, "pass\\n") }
+@test
+fn fault() {
+    assert(answer.code(same.make()) == 0u8)
+}
+@test
+fn returned() -> Result[(), Exit] { Error(Exit(status: 0)) }
+@test
+fn omitted() { fail("not selected") }
+'''
+    fault, passed, returned, omitted = ("local/app@1/laws/" + n for n in ("fault", "pass", "returned", "omitted"))
+    exact = ("--exact", fault, "--exact", passed, "--exact", returned)
+
+    def build(flags, **kw):
+        return request("tests", capture(files), mode="test", flags=flags, **kw)["body"]
+
+    def run(image, args, status, stdout=b"", stderr=b""):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tests"
+            path.write_bytes(image)
+            path.chmod(0o500)
+            p = subprocess.run([*isolated_command(path), *args], input=b"", capture_output=True)
+            assert (p.returncode, p.stdout, p.stderr) == (status, stdout, stderr), p
+
+    def observe(image, number):
+        run(image, [fault], 101, stderr=(
+            f'Fail("assert") at app/tests/laws.hirsel:5:5: differ: {number} vs 0\n').encode())
+        run(image, [returned], 1)
+        run(image, [passed], 0, stdout=b"pass\n")
+
+    first = build(exact)
+    observe(first, 41)
+    assert build(exact) == first
+    for args in ([], [passed, fault], [omitted], [passed[:-1]], [passed + "x"]):
+        run(first, args, 64)
+    run(build(("--filter", "/pass")), [], 0, stdout=b"pass\n")
+    filtered = build(("--filter", "/fault", "--filter", "/returned"))
+    run(filtered, [passed], 64)
+    run(filtered, [returned], 1)
+    build(("--filter", "absent"), refuse=b"matches no test")
+    build(exact + ("--exact", "local/math@1/math/make"), refuse=b"not a test")
+    build(exact + ("--exact", fault), refuse=b"duplicate")
+    build(("--exact", passed, "--exact", fault), refuse=b"selection differs from listing")
+    files["lib/lib.hirsel"] += b"@test\nfn foreign_test() {}\n"
+    build(exact + ("--exact", "local/math@1/math/foreign_test"), refuse=b"belongs to local/math@1")
+    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"]
+    config = files["app/hirsel.hcfg"]
+    files["app/hirsel.hcfg"] = config.replace(b"grants: [Stdout]", b"grants: []")
+    build(exact, refuse=b"test parameters exceed declared test stream grants")
+    files["app/hirsel.hcfg"] = config
+    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"].replace(b"41", b"42")
+    edited = build(exact)
+    assert first != edited
+    observe(edited, 42)
+    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"].replace(b"41", b"false")
+    build(exact, refuse=b"lib/lib.hirsel:2:37-42: LANG-11 expected `u8`, found `bool`")
+    files["lib/lib.hirsel"] = FILES["lib/lib.hirsel"]
+    assert build(exact) == first
+    files["app/tests/laws.hirsel"] = b""
+    build((), refuse=b"no test selected")
+
+
 def exercise(compiler, kit, standard=None):
     shell, descriptor = kit
     cmd = isolated_command(compiler)
     client = SessionV1Client(cmd, cwd=str(compiler.parent), env={"LC_ALL": "C"})
 
     def request(label, data, *, mode="standalone", pin=None, refuse=None, status=65, desc=descriptor,
-                library=None, member="app"):
+                library=None, member="app", flags=()):
         args = ("--package", member, pin or sha256(data).hexdigest())
         if library is not None:
             raw, std_pin = library
             args += ("--std", str(len(raw)), std_pin)
             data = raw + data
-        if mode == "standalone":
+        if mode in ("standalone", "test"):
             args += ("--shell", str(len(shell)), "--descriptor", desc)
             data = shell + data
+        args += flags
         warm = client.request(mode, data, args)
         fresh = subprocess.run([*cmd, mode, *args], input=data, capture_output=True)
         print(label, warm["status"], warm["meta"].get("checked"), warm["meta"].get("reused"),
@@ -385,6 +453,7 @@ def exercise(compiler, kit, standard=None):
             request("changed std body", data, library=(broken, sha256(broken).hexdigest()),
                     refuse=b"std@1/sha256.hirsel")
             assert execute("repair std", data, 0xba, (raw, pin))["body"] == hashed["body"]
+        suite_cases(request)
     finally:
         client.close()
 
