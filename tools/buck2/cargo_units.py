@@ -48,7 +48,7 @@ def native_deps(package, features):
     if package == 'hirsel-core-layout':
         deps.extend(
             '//:' + feature
-            for feature in ('native-stack', 'native-fault', 'native-prof', 'native-spawn', 'native-trust-roots')
+            for feature in ('native-stack', 'native-fault', 'native-prof', 'native-spawn')
             if feature in features
         )
     return deps

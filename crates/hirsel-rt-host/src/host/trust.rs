@@ -44,34 +44,8 @@ pub fn evaluate(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn system_roots() -> Result<Arc<RootCertStore>, i32> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
-    use std::ffi::c_void;
-
-    unsafe extern "C" {
-        fn hs_trust_read_system_pem(
-            on_file: unsafe extern "C" fn(*mut c_void, *const u8, usize),
-            ctx: *mut c_void,
-        ) -> i32;
-    }
-
-    unsafe extern "C" fn collect(ctx: *mut c_void, data: *const u8, len: usize) {
-        // SAFETY: `ctx` is the mutable `RootCertStore` passed below and `data..data+len`
-        // is borrowed from `hs_trust_read_system_pem` for the duration of this call.
-        let (store, bytes) = unsafe {
-            (
-                &mut *ctx.cast::<RootCertStore>(),
-                std::slice::from_raw_parts(data, len),
-            )
-        };
-        store.add_parsable_certificates(CertificateDer::pem_slice_iter(bytes).flatten());
-    }
-
     let mut store = RootCertStore::empty();
-    // SAFETY: `collect` and `store` stay valid until `hs_trust_read_system_pem` returns.
-    let rc = unsafe { hs_trust_read_system_pem(collect, (&raw mut store).cast()) };
-    if rc != 0 {
-        return Err(rc);
-    }
+    store.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     Ok(Arc::new(store))
 }
 

@@ -396,15 +396,6 @@ def first_party(meta: dict, resolution: Resolution) -> str:
     out.append("\n" + call("cxx_library", name="native-spawn", preferred_linkage="static",
                             srcs=["crates/hirsel-core-layout/src/stack/spawn.c", "crates/hirsel-core-layout/src/stack/child.S"],
                             compiler_flags=["-Oz", "-ffreestanding", "-fno-stack-protector"]))
-    out.append("\n" + call("cxx_library", name="native-trust-roots", preferred_linkage="static",
-                            srcs=["crates/hirsel-core-layout/src/stack/trust_roots.c"],
-                            headers={"trust_roots.h": "crates/hirsel-core-layout/src/stack/trust_roots.h"},
-                            header_namespace="", compiler_flags=["-std=c11", "-Oz", "-fvisibility=hidden"]))
-    out.append("\n" + call("cxx_binary", name="trust-roots-law", deps=[":native-trust-roots"],
-                            srcs=["tools/tests/trust_roots.c"], header_namespace="",
-                            headers={"trust_roots.h": "crates/hirsel-core-layout/src/stack/trust_roots.h"}))
-    out.append("\n" + call("hirsel_script_test", name="test-trust-roots", script=":trust-roots-law",
-                            data=[], needs_llvm=False))
     out.append("\n" + call("cxx_library", name="native-trust-apple", preferred_linkage="static",
                             srcs=["crates/hirsel-core-layout/src/stack/trust_apple.c"],
                             headers={"trust_apple.h": "crates/hirsel-core-layout/src/stack/trust_apple.h"},
@@ -791,7 +782,7 @@ def check_production_features(buck: str, policy: dict, strict: bool = False, pla
             if name in seen:
                 continue
             seen.add(name)
-            if name in {"hirsel-abort-renderer", "native-stack", "native-fault", "native-prof", "native-spawn", "native-trust-roots"}:
+            if name in {"hirsel-abort-renderer", "native-stack", "native-fault", "native-prof", "native-spawn"}:
                 continue
             if name not in rules:
                 raise SystemExit(f"production feature audit has no first-party target: {name}")
