@@ -18,7 +18,8 @@ import bootstrap
 from discovery_frames import exercise_discovery
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
-    check_source_reader, check_uncaught, expect, paired_program, publish_workers, registered_shell, standalone, std_sources,
+    check_reader_frames, check_uncaught, expect, expect_reader, paired_program, publish_workers, reader_frame,
+    registered_shell, source_reader, standalone, std_sources,
 )
 
 
@@ -926,6 +927,41 @@ pub fn main() -> Result[(), Exit] {
 """, units=units)
 
 
+def check_reader_protocol(reader):
+    text = "// 猫\n// α\n".encode()
+    archive = (b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1"
+               b"\0\0\0\0\0\x02\x10src/empty.hirsel\x01\x05empty\0"
+               b"\x0esrc/one.hirsel\x01\x04leaf\x0d" + text + b"\0\0")
+    check_reader_frames(reader, archive, text)
+    foreign = archive[:-2] + b"\1\1\x04leaf\0"
+    wasm = b"\x06m.wasm" + hashlib.sha256(b"").digest() + b"\0\0"
+    for tag, binding, status in [(1, b"", 0), (3, _words(1), 0), (2, b"", 76), (3, _words(0), 76)]:
+        content = foreign + bytes([tag]) + wasm + binding + b"\0"
+        expect_reader(reader, reader_frame(b"\0src/one.hirsel", content, 13), status, text if status == 0 else b"")
+
+    def exact(request, content, reply):
+        expect_reader(reader, reader_frame(request, content, len(reply)), 0, reply)
+        expect_reader(reader, reader_frame(request, content, len(reply) - 1), 77)
+
+    empty = _tags(0) + _cstr(b"src/empty.hirsel") + _tags(1) + _cstr(b"empty") + _tags(0, 0)
+    leaf = _tags(1) + _cstr(b"src/one.hirsel") + _tags(1) + _cstr(b"leaf")
+    member = leaf + _tags(13, 2)
+    sidebar = _tags(2, 2) + empty + member
+    exact(b"\2" + _words(0), archive, sidebar)
+    exact(b"\3" + _words(0, 1) + b"src/one.hirsel", archive, sidebar + member + _tags(0, 0) + _cstr(text))
+
+    source = b"// hi\npub fn answer() -> u8 { 42 }\n"
+    indexed = archive.replace(b"\x0d" + text, bytes([len(source)]) + source)
+    budget = [2, len(source), len(source), 2, len(source) - 7, 1]
+    reply = (_tags(2) + empty + _cstr(b"") + _tags(0) + leaf + _tags(len(source), 2) + _cstr(source)
+             + _tags(1) + b"\0" + _cstr(b"answer") + _tags(6))
+    exact(b"\1" + _words(*budget), indexed, reply)
+    for i, status in enumerate((78, 79, 80, 82, 81, 83)):
+        short = budget.copy()
+        short[i] -= 1
+        expect_reader(reader, reader_frame(b"\1" + _words(*short), indexed, len(reply)), status)
+
+
 def run():
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
@@ -933,9 +969,6 @@ def run():
         driver = Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel"
         subprocess.run([driver, "build", "compiler/hirsel-compiler",
                         "--set", "build.root_limit=268435456", "-o", compiler],
-                       env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
-        reference = work / "reference-reader"
-        subprocess.run([driver, "build", "compiler/hirsel-read-source", "-o", reference],
                        env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
         worker_reference(driver, work)
         workers = worker_units(work, Path.cwd())
@@ -949,7 +982,9 @@ def run():
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
         check_else_if(c2, kit, work)
-        check_source_pin(c2, kit, work, check_source_reader(c2, kit, work))
+        reader = source_reader(c2, kit, work)
+        check_reader_protocol(reader)
+        check_source_pin(c2, kit, work, reader)
         publish_workers(c2, kit, work, root=Path.cwd(), layout=standalone)
         check_workers(work, workers)
         print("registered Direct: C2 reproduces itself through the registered shell")

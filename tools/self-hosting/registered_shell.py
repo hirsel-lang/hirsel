@@ -909,42 +909,42 @@ def check_self_compiled(compiler, kit, work):
     return c2
 
 
-def check_source_reader(compiler, kit, work):
-    reference = work / "reference-reader"
+def source_reader(compiler, kit, work):
     worker = [("content", "read-source/content"), ("exports", "read-source/exports"),
               ("query", "read-source/query")]
-    reader = with_source(compiler, kit, worker, Path("compiler/hirsel-read-source/main.hirsel").read_bytes(),
-                         work / "source-reader", root=Path.cwd(), layout=standalone)
+    return with_source(compiler, kit, worker, Path("compiler/hirsel-read-source/main.hirsel").read_bytes(),
+                       work / "source-reader", root=Path.cwd(), layout=standalone)
 
-    text = "// 猫\n// α\n".encode()
-    archive = (b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1"
-               b"\0\0\0\0\0\x02\x10src/empty.hirsel\x01\x05empty\0"
-               b"\x0esrc/one.hirsel\x01\x04leaf\x0d" + text + b"\0\0")
 
-    def member(path, limit, content):
-        n = len(content)
-        return words(n, limit, 1 + len(path), n, 0, 6, 0) + b"\0" + path.encode() + content
+def reader_frame(request, content, limit, release=(0, 6, 0)):
+    n = len(content)
+    return words(n, limit, len(request), n, *release) + request + content
 
-    def observe(frame, code, stdout):
-        for program in (reference, reader):
-            expect(subprocess.run([program, "__read-source"], input=frame, capture_output=True), code, stdout)
 
-    path = "src/one.hirsel"
-    exact = member(path, 13, archive)
-    observe(exact, 0, text)
-    observe(member("src/empty.hirsel", 0, archive), 0, b"")
-    observe(member(path, 12, archive), 77, b"")
-    observe(member("src/two.hirsel", 13, archive), 75, b"")
-    observe(member("../one.hirsel", 13, archive), 74, b"")
-    observe(exact[:-1], 2, b"")
-    first = archive.index(b"src/")
-    invalid = bytearray(archive)
-    invalid[first] = ord("S")  # Same directory, different spelling.
-    observe(member(path, 13, bytes(invalid)), 76, b"")
-    invalid[first] = ord("s")
-    invalid[first + 4] = ord("z")  # Members out of byte order.
-    observe(member(path, 13, bytes(invalid)), 76, b"")
-    return reader
+def expect_reader(reader, frame, code, stdout=b"", stderr=b"", arg="__read-source"):
+    expect(subprocess.run([reader, arg], input=frame, capture_output=True), code, stdout, stderr)
+
+
+def check_reader_frames(reader, archive, text):
+    request = b"\0src/one.hirsel"
+    exact = reader_frame(request, archive, 13)
+    expect_reader(reader, exact, 0, text)
+    expect_reader(reader, reader_frame(b"\0src/empty.hirsel", archive, 0), 0)
+    expect_reader(reader, reader_frame(request, archive, 12), 77)
+    expect_reader(reader, reader_frame(b"\0src/two.hirsel", archive, 13), 75)
+    expect_reader(reader, reader_frame(b"\0../one.hirsel", archive, 13), 74)
+    expect_reader(reader, exact[:-1], 2)
+    expect_reader(reader, reader_frame(request, archive, 13, (0, 5, 9)), 76)
+    for invalid in (archive.replace(b"src/empty", b"Src/empty"), archive.replace(b"/empty", b"/zmpty")):
+        expect_reader(reader, reader_frame(request, invalid, 13), 76)
+    driver = b"\x08" + archive[1:] + b"\x06client\x04" + bytes(7)
+    expect_reader(reader, reader_frame(request, driver, 13), 0, text)
+    expect_reader(reader, reader_frame(request, b"\x07" + driver[1:], 13), 76)
+    malformed = b"hirsel-read-source: malformed source request\n"
+    expect_reader(reader, words(len(archive) - 1) + exact[8:], 2, stderr=malformed)
+    expect_reader(reader, exact + b"!", 2, stderr=malformed)
+    expect_reader(reader, b"", 2, arg="bad",
+                  stderr=b"hirsel-read-source: expected the single argument __read-source\n")
 
 
 def check_source_pin(compiler, kit, work, reader):
