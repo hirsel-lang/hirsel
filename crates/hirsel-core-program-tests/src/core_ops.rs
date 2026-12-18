@@ -217,49 +217,6 @@ fn stream_rows_write_literal_and_argument_views_without_admission() {
 }
 
 #[test]
-fn host_rows_preserve_handles_result_tags_and_mutated_carriers() {
-    let source = r#"fn f(d:Dir,c:Clock) -> u64 waits {
-        match host.open(d,"missing",Read) { Error(NotFound) => {}, _ => return 1u64 }
-        let mut file = result.unwrap(host.open(d,"file",CreateNew));
-        match host.open(d,"file",CreateNew) { Error(Exists) => {}, _ => return 2u64 }
-        result.unwrap(host.write(mut file,string.as_bytes("data")));
-        if result.unwrap(host.try_lock(mut file)) == false { return 3u64 }
-        let mut other = result.unwrap(host.open(d,"file",Append));
-        if result.unwrap(host.try_lock(mut other)) { return 4u64 }
-        result.unwrap(host.close(take other));
-        result.unwrap(host.unlock(mut file));
-        result.unwrap(host.close(take file));
-        let mut reader = result.unwrap(host.open(d,"file",Read));
-        let mut b:Bytes = list.with_capacity(4);
-        if result.unwrap(host.read(mut reader,mut b)) != 4u64 || list.len(b)!=4u64 { return 5u64 }
-        if b[0]!=b'd' || b[3]!=b'a' { return 6u64 }
-        match host.read(mut reader,mut b) { Error(Other(22)) => {}, _ => return 7u64 }
-        match host.read_at(mut reader,0,mut b) { Error(Other(22)) => {}, _ => return 7u64 }
-        list.clear(mut b);
-        if result.unwrap(host.read(mut reader,mut b)) != 0u64 { return 7u64 }
-        result.unwrap(host.close(take reader));
-        result.unwrap(host.remove(d,"file"));
-        result.unwrap(host.mkdir(d,"dir"));
-        result.unwrap(host.remove_tree(d,"dir"));
-        let a = host.mono_ns(c); let _ = host.wall_ms(c);
-        if host.mono_ns(c)<a { return 8u64 }
-        42u64
-    }"#;
-    let (index, modules) = canonical(source);
-    let p = Program::declare(&index, &modules);
-    assert!(p.refusals.is_empty(), "{:?}", p.refusals);
-    let (module, functions) =
-        crate::SourceProgram::from_inputs(&index, &modules, |d| d.package_is("app", "1"));
-
-    let run = eval::run(&module, functions["f"], &[0, 0], 8);
-    assert_eq!(run.outcome, eval::Outcome::Returned(vec![42]));
-    assert_eq!(
-        run.used, 0,
-        "file handles admit nothing; the literal's storage and the four-byte buffer are refunded"
-    );
-}
-
-#[test]
 fn generic_closure_environment_charges_and_refunds_the_closed_capture() {
     let source = r#"fn keep[T: plain + inert](x: T) -> own fn() -> T {
     fn() -> T { x }

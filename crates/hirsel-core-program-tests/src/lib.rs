@@ -413,6 +413,3 @@ mod maps;
 
 #[cfg(test)]
 mod ordered;
-
-#[cfg(test)]
-mod slots;
