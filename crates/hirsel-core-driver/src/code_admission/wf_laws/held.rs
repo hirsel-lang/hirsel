@@ -168,6 +168,52 @@ b0(v0: ptr(place t1), v1: u64):
         ),
         (&unique.replace(" rc", " arc"), ""),
     ]);
+
+    let pointer = |work: &str| {
+        guarded(&format!(
+            "address a1\n  v4: ptr(place u64) = pointer a1\n  {work}"
+        ))
+        .replace("b0(v0:", "  addr a2 = v4 : u64\nb0(v0:")
+    };
+    let store = "address a2\n  store a2, v1";
+    let shared = "v5: ptr p0 = share v2 rc";
+    let reborrow = |work: &str| {
+        let body = pointer(work)
+            .replace("inst n0", "sig g1 = (borrow mut(place u64)) -> ()\ninst n0")
+            .replace("fn f0", "inst n1 = app@1/main/edit [] []\nfn f0");
+        format!("{body}fn f1 = n1 g1 extern\n")
+    };
+    let call = "call f1 g1 (v4)";
+    let invalidated = |work: &str| format!("{shared}\n  {work}\n  release v5 rc t0");
+    let through_edge = |before: &str| {
+        pointer(&format!(
+            "{before}jump b4(v4)\nb4(v6: ptr(place u64)):\n  {store}"
+        ))
+        .replace("a2 = v4", "a2 = v6")
+        .replace("b2", "b3")
+        .replace("b4", "b2")
+    };
+    let bad_address = "f0: b1: a2: a counted payload whose node may have another holder";
+    let bad_arg = "f0: b1: v4: a counted payload whose node may have another holder";
+    parity_laws(&[
+        (&pointer(store), ""),
+        (&pointer(&invalidated(store)), bad_address),
+        (
+            &pointer(&format!("{store}\n  {shared}\n  release v5 rc t0")),
+            "",
+        ),
+        (&through_edge("").replace("v6", "v5"), ""),
+        (
+            &through_edge(&format!("{shared}\n  release v5 rc t0\n  ")),
+            "f0: b2: a2: a counted payload whose node may have another holder",
+        ),
+        (&reborrow(call), ""),
+        (&reborrow(&invalidated(call)), bad_arg),
+        (
+            &reborrow(&invalidated(call)).replace("borrow mut", "borrow view"),
+            "",
+        ),
+    ]);
 }
 
 pub(super) fn view_authority() {
