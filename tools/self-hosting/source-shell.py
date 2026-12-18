@@ -137,7 +137,7 @@ def worker_units(work, root):
     sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', bootstrap._list(manifest, "sources"))
     declared = {module for file, module in sources
                 if re.search(r"^pub fn worker\(", (package / f"{file}.hirsel").read_text(), re.M)}
-    declared.add("archive_object")
+    declared.update(("archive_object", "test_selection"))
     check_worker_inventory(declared, arms)
     # Keep each published program inside the same 4 MiB output budget.
     # Split only the wrapper dispatch. Compile each selected source verbatim.
@@ -167,8 +167,7 @@ def worker_units(work, root):
             units.append("std.sha256 sha256")
         if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
             units.append("std.cursor cursor")
-        if "archive_object" in members:
-            units.append("eval.archive_object compiler/archive_object")
+        units.extend(f"eval.{n} compiler/{n}" for n in ("archive_object", "test_selection") if n in members)
         if "release_manifest" in members:
             units.extend(lock)
         if "dns_providers" in members:
@@ -198,9 +197,10 @@ def worker_reference(driver, work):
         shutil.copytree(Path("compiler") / package, root / package, copy_function=shutil.copyfile)
     # Match the closed package projection in evaluator.bzl.
     guest = root / "hirsel-guest-eval"
-    shutil.copyfile("compiler/hirsel-compiler/archive_object.hirsel", guest / "archive_object.hirsel")
-    (guest / "hirsel.hcfg").write_text((guest / "hirsel.hcfg").read_text().replace(
-        "sources: [", 'sources: [\n        ("archive_object.hirsel", "archive_object"),', 1))
+    for n in ("archive_object", "test_selection"):
+        shutil.copyfile(f"compiler/hirsel-compiler/{n}.hirsel", guest / f"{n}.hirsel")
+    add = "".join(f'\n        ("{n}.hirsel", "{n}"),' for n in ("archive_object", "test_selection"))
+    (guest / "hirsel.hcfg").write_text((guest / "hirsel.hcfg").read_text().replace("sources: [", "sources: [" + add, 1))
     source = Path("tools/self-hosting/worker-shell")
     shutil.copyfile(source / "package.hcfg", wrapper / "hirsel.hcfg")
     shutil.copyfile(source / "main.hirsel", wrapper / "main.hirsel")
