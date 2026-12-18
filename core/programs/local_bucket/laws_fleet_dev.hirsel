@@ -1,0 +1,152 @@
+fn fleet_dev_profile(port: u16) -> fleet_dev.Profile {
+    fleet_dev.Profile(
+        nodes: 2u64,
+        port,
+        fsync: true,
+        store_share_bytes: None,
+        handler_bytes: None,
+        max_connections: None,
+    )
+}
+
+/// Whether the dev root lock and each node's launcher lock are held, in that order.
+fn fleet_dev_owned(root: Dir) -> (bool, bool, bool) waits {
+    let n1 = result.unwrap(std.dir.create_dir_all(root, "nodes/1"))
+    let n2 = result.unwrap(std.dir.create_dir_all(root, "nodes/2"))
+    (
+        result.unwrap(fleet_dev.held(root, "fleet-dev.lock")),
+        result.unwrap(fleet_dev.held(n1, "launcher.lock")),
+        result.unwrap(fleet_dev.held(n2, "launcher.lock")),
+    )
+}
+
+fn fleet_dev_exists(d: Dir, name: String) -> bool waits {
+    let mut text = string.new()
+    match std.file.read_string_bounded(d, mut text, name, 65536u64) {
+        Error(ReadError(Io(NotFound))) => false,
+        _ => true,
+    }
+}
+
+/// `hirsel up` on a node and `hirsel fleet dev` own the same `nodes/N/launcher.lock`
+/// for their whole lives, so each refuses while the other runs; a refused start
+/// touches no state and holds nothing afterwards.
+@test
+fn law_fleet_dev_owners_refuse_each_other(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let mut dir_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(parent, mut dir_name))
+    let h = fleet_dev.Host(root, clock, random, tasks, net, err)
+    let node2 = result.unwrap(std.dir.create_dir_all(root, "nodes/2"))
+
+    let Some(take up) = result.unwrap(fleet_dev.try_own(node2, "launcher.lock")) else {
+        return Error("an idle node lock must be free")
+    }
+    let Some(take dev) = result.unwrap(fleet_dev.try_own(root, "fleet-dev.lock")) else {
+        return Error("an idle dev lock must be free")
+    }
+    match fleet_dev.start(h, "/S", "1", fleet_dev_profile(0u16), take dev) {
+        Error(why) => assert(why == "/S/nodes/2 is owned by another launcher"),
+        Ok(take d) => {
+            let _ = fleet_dev.finish(take d, root, Reset)
+            return Error("fleet dev started over a node a launcher owns")
+        },
+    }
+    assert(fleet_dev_owned(root) == (false, false, true))
+    assert(!fleet_dev_exists(root, "credentials.json"))
+    let _ = std.file.unlock(take up)
+
+    let bucket = result.unwrap(std.dir.create_dir_all(root, "bucket"))
+    result.unwrap(std.file.replace(bucket, "port.json", string.into_bytes(string.from("40000\n"))))
+    let Some(take dev) = result.unwrap(fleet_dev.try_own(root, "fleet-dev.lock")) else {
+        return Error("a refused start must release the dev lock")
+    }
+    match fleet_dev.start(h, "/S", "1", fleet_dev_profile(40001u16), take dev) {
+        Error(why) => assert(why == "local_bucket uses persisted port 40000; requested 40001"),
+        Ok(take d) => {
+            let _ = fleet_dev.finish(take d, root, Reset)
+            return Error("fleet dev moved the bucket off its persisted port")
+        },
+    }
+    assert(fleet_dev_owned(root) == (false, false, false))
+    result.unwrap(std.file.remove(bucket, "port.json"))
+
+    let Some(take dev) = result.unwrap(fleet_dev.try_own(root, "fleet-dev.lock")) else {
+        return Error("a refused start must release the dev lock")
+    }
+    let daemon = match fleet_dev.start(h, "/S", "1", fleet_dev_profile(0u16), take dev) {
+        Ok(take d) => take d,
+        Error(why) => return Error("fleet dev on free nodes: \(why)"),
+    }
+    assert(fleet_dev_owned(root) == (true, true, true))
+    assert(fleet_dev_exists(root, "credentials.json"))
+    result.unwrap(fleet_dev.finish(take daemon, root, Reset))
+    assert(fleet_dev_owned(root) == (false, false, false))
+    assert(!fleet_dev_exists(root, "credentials.json"))
+    Ok(())
+}
+
+/// text with the first `from` after `marker` replaced by `to`.
+fn fleet_dev_edit(text: String, marker: String, from: String, to: String) -> String {
+    let (before, after) = option.unwrap(string.split_once(text, marker))
+    let (head, tail) = option.unwrap(string.split_once(after, from))
+    "\(before)\(marker)\(head)\(to)\(tail)"
+}
+
+/// fleet §12 role separation is enforced on every credential file fleet dev loads,
+/// including one edited by hand, and a generated set survives a reload unchanged.
+@test
+fn law_fleet_dev_credentials_keep_roles_apart(
+    parent: Dir,
+    random: Random,
+) -> Result[(), String] waits {
+    let mut dir_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(parent, mut dir_name))
+    let first = result.unwrap(fleet_dev.load_or_create_credentials(root, random, "fleet-dev"))
+    let again = result.unwrap(fleet_dev.load_or_create_credentials(root, random, "fleet-dev"))
+    assert(fleet_dev.credentials_json(first) == fleet_dev.credentials_json(again))
+
+    let good = fleet_dev.credentials_json(first)
+    let cases = [
+        (
+            fleet_dev_edit(good, "\"worker\"", "\"inspect\": false", "\"inspect\": true"),
+            "worker role must never hold delete_version or inspect rights (§12.3)",
+        ),
+        (
+            fleet_dev_edit(good, "\"restore\"", "\"write\": false", "\"write\": true"),
+            "restore role must be read-only",
+        ),
+        (
+            fleet_dev_edit(
+                good,
+                "\"control\"",
+                "\"delete_version\": false",
+                "\"delete_version\": true",
+            ),
+            "control role must never hold delete_version rights (§12.1)",
+        ),
+        (
+            fleet_dev_edit(good, "\"worker\"", "AKIAFLEETWORK001", "AKIAFLEETREST001"),
+            "Fleet dev roles (control, worker, restore) must use distinct credentials",
+        ),
+    ]
+    for (text, why) in cases {
+        result
+            .unwrap(std.file.replace(
+            root,
+            "credentials.json",
+            string.into_bytes(string.from(text)),
+        ))
+        match fleet_dev.load_or_create_credentials(root, random, "fleet-dev") {
+            Error(got) => assert(got == why),
+            Ok(_) => return Error("loaded credentials that break §12: \(why)"),
+        }
+    }
+    Ok(())
+}

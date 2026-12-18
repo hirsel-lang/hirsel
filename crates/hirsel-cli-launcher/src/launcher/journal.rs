@@ -31,7 +31,7 @@ pub(super) struct Config {
 
 impl Config {
     pub(super) fn local(max_places: u64) -> io::Result<Self> {
-        let root = crate::fleet_dev::JOURNAL_PREFIX.trim_end_matches('/');
+        let root = super::local_bucket::JOURNAL_PREFIX.trim_end_matches('/');
         let slots = max_places
             .checked_add(1)
             .filter(|slots| *slots <= 10_698)

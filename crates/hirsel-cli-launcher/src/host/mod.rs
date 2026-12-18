@@ -171,7 +171,7 @@ pub(crate) fn process_command_line(_: std::num::NonZeroU32) -> std::io::Result<V
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn kill_with_parent(command: &mut std::process::Command) {
+pub fn kill_with_parent(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: prctl with PR_SET_PDEATHSIG reads one integer signal argument and is
     // async-signal-safe.
@@ -186,7 +186,7 @@ pub(crate) fn kill_with_parent(command: &mut std::process::Command) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn kill_with_parent(_: &mut std::process::Command) {}
+pub fn kill_with_parent(_: &mut std::process::Command) {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessLiveness {

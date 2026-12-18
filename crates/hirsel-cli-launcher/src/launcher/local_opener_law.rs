@@ -33,8 +33,8 @@ with open(sys.argv[1], 'w') as obs:
     );
     let mut rig = rig(&[&script]);
     rig.bind();
-    let profile = crate::fleet_dev::LocalFleetProfile::default();
-    let bin = std::env::var_os(crate::fleet_dev::LOCAL_BUCKET_BIN_ENV)
+    let profile = super::local_bucket::Profile::default();
+    let bin = std::env::var_os(super::local_bucket::LOCAL_BUCKET_BIN_ENV)
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").map(|install| {

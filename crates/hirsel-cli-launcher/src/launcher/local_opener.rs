@@ -1,4 +1,4 @@
-use crate::fleet_dev::LocalBucketProcess;
+use super::local_bucket::LocalBucketProcess;
 use hirsel_core_ids::hex;
 use hirsel_core_net::host_envelope::PrivateBytes;
 use ring::rand::{SecureRandom, SystemRandom};

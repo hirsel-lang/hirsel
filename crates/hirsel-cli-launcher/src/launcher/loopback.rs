@@ -4,11 +4,9 @@ use hirsel_core_net::host_envelope::PrivateBytes;
 use hirsel_core_net::secret_rights::{self, ENTRY_CRED, SecretRight};
 use hirsel_launch::resolver::Ceiling;
 
-use crate::fleet_dev::{
-    self, LocalBucketProcess, LocalFleetProfile, RoleCredential, find_local_bucket_binary,
-};
 use crate::launch_settings::Assignments;
 
+use super::local_bucket::{self as local, LocalBucketProcess, Profile, RoleCredential};
 use super::ready::{READ, Readiness, ReadyEvent, Watch};
 use super::{Images, Launcher, found::Controller, seat, session::Seat};
 
@@ -25,15 +23,15 @@ impl Bucket {
     fn start(
         poll: &Readiness,
         state: &Path,
-        profile: &LocalFleetProfile,
+        profile: &Profile,
     ) -> Result<(Self, seat::Credentials), Error> {
-        Self::start_with(poll, state, profile, &find_local_bucket_binary()?)
+        Self::start_with(poll, state, profile, &local::find_binary()?)
     }
 
     pub(super) fn start_with(
         poll: &Readiness,
         state: &Path,
-        profile: &LocalFleetProfile,
+        profile: &Profile,
         bin: &Path,
     ) -> Result<(Self, seat::Credentials), Error> {
         if state.join("store").try_exists()? {
@@ -42,8 +40,8 @@ impl Bucket {
         let (process, credentials) = LocalBucketProcess::start(state, profile, bin)?;
         let root = Seat {
             endpoint: process.endpoint.clone(),
-            region: profile.aws_region.clone(),
-            bucket: profile.bucket_name.clone(),
+            region: local::REGION.into(),
+            bucket: local::BUCKET.into(),
             prefix: String::new(),
         };
         let watch = poll.watch(process.stdout_fd(), READ)?;
@@ -100,7 +98,7 @@ impl<I: Images> Launcher<I> {
     pub(super) fn start_local_bucket(
         &mut self,
         state: &Path,
-        profile: &LocalFleetProfile,
+        profile: &Profile,
     ) -> Result<(), Error> {
         let (bucket, worker) = Bucket::start(&self.poll, state, profile)?;
         self.supervisor.bucket = Some(worker);
@@ -121,15 +119,13 @@ impl<I: Images> Launcher<I> {
     }
 }
 
-pub(crate) fn profile(settings: &mut Assignments) -> Result<LocalFleetProfile, Error> {
+pub(crate) fn profile(settings: &mut Assignments) -> Result<Profile, Error> {
     crate::launch_settings::require_loopback_cache_off(settings)?;
-    let profile = LocalFleetProfile {
-        nodes: 1,
-        recover_days: crate::fleet_settings::count(0, "HIRSEL_FLEET_BUCKET_RECOVER_DAYS")?,
-        ..LocalFleetProfile::default()
-    };
-    fleet_dev::validate_profile(&profile, "http://127.0.0.1", None, None)?;
-    Ok(profile)
+    let recover_days = crate::fleet_settings::count(0, "HIRSEL_FLEET_BUCKET_RECOVER_DAYS")?;
+    if !(1..=3650).contains(&recover_days) {
+        return Err("fleet.bucket.recover_days must be 1..=3650 (no waiver)".into());
+    }
+    Ok(Profile { recover_days })
 }
 
 fn material(role: &RoleCredential) -> Result<PrivateBytes, serde_json::Error> {

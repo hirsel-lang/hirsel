@@ -15,7 +15,6 @@ pub mod dev_client;
 pub mod dev_telemetry;
 pub mod driver_release;
 pub mod fd_message;
-pub mod fleet_dev;
 pub mod host;
 pub mod incident;
 pub mod launch_settings;

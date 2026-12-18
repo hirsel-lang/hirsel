@@ -29,6 +29,7 @@ mod journal;
 mod laws;
 mod lifecycle;
 mod link;
+mod local_bucket;
 mod local_opener;
 pub(crate) mod loopback;
 pub mod objects;
@@ -45,7 +46,6 @@ mod fork_claim;
 mod fork_job;
 mod fork_target;
 mod restoring;
-pub(crate) mod runtime_stamp;
 #[cfg(test)]
 mod s1_assembly_laws;
 pub mod sealed;
@@ -233,7 +233,6 @@ pub struct Launcher<I> {
     remote_operator: Option<operator_remote::Remote>,
     local_bucket: Option<loopback::Bucket>,
     dev: Option<dev::CatalogLink>,
-    _stamp: runtime_stamp::RuntimeStampGuard,
     _lock: File,
 }
 
@@ -296,7 +295,6 @@ impl<I: Images> Launcher<I> {
     ) -> io::Result<Self> {
         let lock = lock(state)?;
         let default_endpoint = state.join(hirsel_bundled::OPERATOR_SOCKET);
-        let stamp = runtime_stamp::acquire(state, endpoint.unwrap_or(&default_endpoint))?;
         let cgroup_root = match lifecycle {
             Lifecycle::Leader => None,
             Lifecycle::Managed if !hirsel_host_tools::CGROUPS => {
@@ -354,7 +352,6 @@ impl<I: Images> Launcher<I> {
             remote_operator: None,
             local_bucket: None,
             dev: None,
-            _stamp: stamp,
             _lock: lock,
         })
     }

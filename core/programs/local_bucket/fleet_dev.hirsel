@@ -1,0 +1,1344 @@
+// `hirsel fleet dev`: one local_bucket and N node directories under STATE.
+// Ownership is the lock on STATE/fleet-dev.lock and on each STATE/nodes/N/launcher.lock,
+// held for the daemon's life; the kernel drops them when it exits. Clients find the
+// daemon on STATE/fleet-dev.sock.
+
+const SOCKET_ROOT: String = "dev"
+
+const SOCKET: String = "fleet-dev.sock"
+
+const ROOT_LOCK: String = "fleet-dev.lock"
+
+const NODE_LOCK: String = "launcher.lock"
+
+const RPC_MS: u64 = 10000
+
+const DRAIN_MS: u64 = 5000
+
+const POLL_NS: u64 = 25000000
+
+const MAX_REPLY: u64 = 1048576
+
+pkg type Role: send {
+    role: String,
+    access_key_id: String,
+    secret_access_key: String,
+    grants: List[local_bucket.PrefixGrant],
+}
+
+pkg type Credentials: send {
+    control: Role,
+    worker: Role,
+    restore: Role,
+}
+
+pkg type Profile: send {
+    nodes: u64,
+    port: u16,
+    fsync: bool,
+    store_share_bytes: Option[u64],
+    handler_bytes: Option[u64],
+    max_connections: Option[u64],
+}
+
+/// What status shows: everything but the per-node paths, which follow from root.
+pkg type Running: send {
+    root: String,
+    pid: String,
+    port: u16,
+    fsync: bool,
+    nodes: u64,
+    worker_key: String,
+}
+
+pkg type Reply = Done(String) | Refused(String)
+
+fn grant(
+    bucket: String,
+    prefix: String,
+    rwd: (bool, bool, bool),
+    inspect: bool,
+) -> local_bucket.PrefixGrant {
+    let (read, write, delete) = rwd
+    local_bucket.PrefixGrant(
+        bucket: string.from(bucket),
+        prefix: string.from(prefix),
+        read,
+        write,
+        delete,
+        delete_version: false,
+        inspect,
+    )
+}
+
+fn role(
+    name: String,
+    key: String,
+    secret: String,
+    take grants: List[local_bucket.PrefixGrant],
+) -> Role {
+    Role(
+        role: string.from(name),
+        access_key_id: string.from(key),
+        secret_access_key: string.from(secret),
+        grants: take grants,
+    )
+}
+
+pkg fn generate(random: Random, bucket: String) -> Credentials {
+    let mut secrets: List[String] = list.new()
+    for _ in 0 .. 3u64 {
+        let mut raw: Bytes = list.with_capacity(16u64)
+        host.random(random, mut raw)
+        list.push(mut secrets, "\(raw:x)")
+    }
+    let mut control: List[local_bucket.PrefixGrant] = list.new()
+    list.push(mut control, grant(bucket, "control/", (true, true, true), true))
+    list.push(mut control, grant(bucket, "", (true, false, false), true))
+    let mut worker: List[local_bucket.PrefixGrant] = list.new()
+    list.push(mut worker, grant(bucket, "place/", (true, true, true), false))
+    list.push(mut worker, grant(bucket, "journals/", (true, true, true), false))
+    list.push(mut worker, grant(bucket, "code/", (true, true, false), false))
+    list.push(mut worker, grant(bucket, "packs/", (true, true, false), false))
+    let mut restore: List[local_bucket.PrefixGrant] = list.new()
+    list.push(mut restore, grant(bucket, "place/", (true, false, false), false))
+    list.push(mut restore, grant(bucket, "code/", (true, false, false), false))
+    list.push(mut restore, grant(bucket, "packs/", (true, false, false), false))
+    Credentials(
+        control: role("control", "AKIAFLEETCTRL001", secrets[0u64], take control),
+        worker: role("worker", "AKIAFLEETWORK001", secrets[1u64], take worker),
+        restore: role("restore", "AKIAFLEETREST001", secrets[2u64], take restore),
+    )
+}
+
+fn shares_material(a: Role, b: Role) -> bool {
+    a.access_key_id == b.access_key_id || a.secret_access_key == b.secret_access_key
+}
+
+/// The role separation of fleet §12: three distinct principals, a worker that can never
+/// inspect or delete versions, a read-only restore role, and a control role that never
+/// deletes versions.
+pkg fn validate(c: Credentials) -> Result[(), String] {
+    if shares_material(c.control, c.worker)
+        || shares_material(c.control, c.restore)
+        || shares_material(c.worker, c.restore) {
+        return Error("Fleet dev roles (control, worker, restore) must use distinct credentials")
+    }
+    for g in c.worker.grants {
+        if g.delete_version || g.inspect {
+            return Error("worker role must never hold delete_version or inspect rights (§12.3)")
+        }
+    }
+    for g in c.restore.grants {
+        if g.write || g.delete || g.delete_version {
+            return Error("restore role must be read-only")
+        }
+    }
+    for g in c.control.grants {
+        if g.delete_version {
+            return Error("control role must never hold delete_version rights (§12.1)")
+        }
+    }
+    Ok(())
+}
+
+// Pretty JSON in the layout the files have always had: two-space indent, `"key": value`.
+
+fn line_key(mut out: String, depth: u64, first: bool, key: String) {
+    if !first {
+        string.push(mut out, ",")
+    }
+    string.push(mut out, "\n")
+    for _ in 0 .. depth {
+        string.push(mut out, "  ")
+    }
+    std.json.push_quoted(mut out, key)
+    string.push(mut out, ": ")
+}
+
+fn close_at(mut out: String, depth: u64, closer: String) {
+    string.push(mut out, "\n")
+    for _ in 0 .. depth {
+        string.push(mut out, "  ")
+    }
+    string.push(mut out, closer)
+}
+
+fn push_bool(mut out: String, b: bool) {
+    string.push(
+        mut out,
+        if b {
+            "true"
+        } else {
+            "false"
+        },
+    )
+}
+
+fn push_grant(mut out: String, depth: u64, g: local_bucket.PrefixGrant) {
+    string.push(mut out, "{")
+    line_key(mut out, depth + 1, true, "bucket")
+    std.json.push_quoted(mut out, g.bucket)
+    line_key(mut out, depth + 1, false, "prefix")
+    std.json.push_quoted(mut out, g.prefix)
+    line_key(mut out, depth + 1, false, "read")
+    push_bool(mut out, g.read)
+    line_key(mut out, depth + 1, false, "write")
+    push_bool(mut out, g.write)
+    line_key(mut out, depth + 1, false, "delete")
+    push_bool(mut out, g.delete)
+    line_key(mut out, depth + 1, false, "delete_version")
+    push_bool(mut out, g.delete_version)
+    line_key(mut out, depth + 1, false, "inspect")
+    push_bool(mut out, g.inspect)
+    close_at(mut out, depth, "}")
+}
+
+fn push_role(mut out: String, depth: u64, r: Role) {
+    string.push(mut out, "{")
+    line_key(mut out, depth + 1, true, "role")
+    std.json.push_quoted(mut out, r.role)
+    line_key(mut out, depth + 1, false, "access_key_id")
+    std.json.push_quoted(mut out, r.access_key_id)
+    line_key(mut out, depth + 1, false, "secret_access_key")
+    std.json.push_quoted(mut out, r.secret_access_key)
+    line_key(mut out, depth + 1, false, "grants")
+    if list.len(r.grants) == 0u64 {
+        string.push(mut out, "[]")
+    } else {
+        string.push(mut out, "[")
+        let mut first = true
+        for g in r.grants {
+            if !first {
+                string.push(mut out, ",")
+            }
+            first = false
+            close_at(mut out, depth + 2, "")
+            push_grant(mut out, depth + 2, g)
+        }
+        close_at(mut out, depth + 1, "]")
+    }
+    close_at(mut out, depth, "}")
+}
+
+pkg fn credentials_json(c: Credentials) -> String {
+    let mut out = string.from("{")
+    line_key(mut out, 1u64, true, "control")
+    push_role(mut out, 1u64, c.control)
+    line_key(mut out, 1u64, false, "worker")
+    push_role(mut out, 1u64, c.worker)
+    line_key(mut out, 1u64, false, "restore")
+    push_role(mut out, 1u64, c.restore)
+    close_at(mut out, 0u64, "}\n")
+    take out
+}
+
+fn read_grant(
+    s: String,
+    mut c: std.json.Cursor,
+) -> Result[local_bucket.PrefixGrant, std.json.Error] {
+    let seed = grant("", "", (false, false, false), false)
+    std.json.record_of(
+        s,
+        mut c,
+        take seed,
+        fn(
+            key: String,
+            s: String,
+            mut c: std.json.Cursor,
+            mut g: local_bucket.PrefixGrant,
+        ) -> Result[(), std.json.Error] {
+            if key == "bucket" {
+                g.bucket = string.new()
+                std.json.read_string(mut g.bucket, s, mut c)
+            } else if key == "prefix" {
+                g.prefix = string.new()
+                std.json.read_string(mut g.prefix, s, mut c)
+            } else if key == "read" {
+                g.read = std.json.read_bool(s, mut c)?
+                Ok(())
+            } else if key == "write" {
+                g.write = std.json.read_bool(s, mut c)?
+                Ok(())
+            } else if key == "delete" {
+                g.delete = std.json.read_bool(s, mut c)?
+                Ok(())
+            } else if key == "delete_version" {
+                g.delete_version = std.json.read_bool(s, mut c)?
+                Ok(())
+            } else if key == "inspect" {
+                g.inspect = std.json.read_bool(s, mut c)?
+                Ok(())
+            } else {
+                Error(WrongKind(std.json.cursor_offset(c)))
+            }
+        },
+    )
+}
+
+fn read_role(s: String, mut c: std.json.Cursor) -> Result[Role, std.json.Error] {
+    let seed = role("", "", "", list.new())
+    std.json.record_of(
+        s,
+        mut c,
+        take seed,
+        fn(
+            key: String,
+            s: String,
+            mut c: std.json.Cursor,
+            mut r: Role,
+        ) -> Result[(), std.json.Error] {
+            if key == "role" {
+                r.role = string.new()
+                std.json.read_string(mut r.role, s, mut c)
+            } else if key == "access_key_id" {
+                r.access_key_id = string.new()
+                std.json.read_string(mut r.access_key_id, s, mut c)
+            } else if key == "secret_access_key" {
+                r.secret_access_key = string.new()
+                std.json.read_string(mut r.secret_access_key, s, mut c)
+            } else if key == "grants" {
+                r.grants = list.new()
+                std.json.list_of(mut r.grants, s, mut c, read_grant)
+            } else {
+                Error(WrongKind(std.json.cursor_offset(c)))
+            }
+        },
+    )
+}
+
+pkg fn parse_credentials(s: String) -> Result[Credentials, String] {
+    let parsed = std.json.decode(
+        s,
+        fn(s: String, mut c: std.json.Cursor) -> Result[Credentials, std.json.Error] {
+            let seed = Credentials(
+                control: role("", "", "", list.new()),
+                worker: role("", "", "", list.new()),
+                restore: role("", "", "", list.new()),
+            )
+            let seen = std.json.record_of(
+                s,
+                mut c,
+                (take seed, 0u8),
+                fn(
+                    key: String,
+                    s: String,
+                    mut c: std.json.Cursor,
+                    mut acc: (Credentials, u8),
+                ) -> Result[(), std.json.Error] {
+                    if key == "control" {
+                        acc.0.control = read_role(s, mut c)?
+                        acc.1 = acc.1 | 1u8
+                    } else if key == "worker" {
+                        acc.0.worker = read_role(s, mut c)?
+                        acc.1 = acc.1 | 2u8
+                    } else if key == "restore" {
+                        acc.0.restore = read_role(s, mut c)?
+                        acc.1 = acc.1 | 4u8
+                    } else {
+                        return Error(WrongKind(std.json.cursor_offset(c)))
+                    }
+                    Ok(())
+                },
+            )?
+            let (take creds, mask) = take seen
+            if mask != 7u8 {
+                return Error(WrongKind(std.json.cursor_offset(c)))
+            }
+            Ok(take creds)
+        },
+    )
+    match take parsed {
+        Ok(take c) => Ok(take c),
+        Error(_) => Error("credentials.json is not a Fleet dev credential file"),
+    }
+}
+
+fn write_durable(d: Dir, name: String, text: String) -> Result[(), String] waits {
+    match std.file.replace(d, name, string.into_bytes(string.from(text))) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("cannot write \(name)"),
+    }
+}
+
+fn read_text(d: Dir, name: String) -> Result[Option[String], String] waits {
+    let mut text = string.new()
+    match std.file.read_string_bounded(d, mut text, name, 65536u64) {
+        Ok(()) => Ok(Some(take text)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error("cannot read \(name)"),
+    }
+}
+
+pkg fn load_or_create_credentials(
+    root: Dir,
+    random: Random,
+    bucket: String,
+) -> Result[Credentials, String] waits {
+    if let Some(text) = read_text(root, "credentials.json")? {
+        let creds = parse_credentials(text)?
+        validate(creds)?
+        return Ok(take creds)
+    }
+    let creds = generate(random, bucket)
+    validate(creds)?
+    write_durable(root, "credentials.json", credentials_json(creds))?
+    Ok(take creds)
+}
+
+fn profile_json(p: Profile) -> String {
+    let opt = fn(v: Option[u64]) -> String {
+        match v {
+            Some(n) => "\(n)",
+            None => string.from("null"),
+        }
+    }
+    let mut out = string.from("{")
+    line_key(mut out, 1u64, true, "nodes")
+    string.push(mut out, "\(p.nodes)")
+    line_key(mut out, 1u64, false, "bucket_name")
+    string.push(mut out, "\"fleet-dev\"")
+    line_key(mut out, 1u64, false, "aws_region")
+    string.push(mut out, "\"us-east-1\"")
+    line_key(mut out, 1u64, false, "port")
+    string.push(mut out, "\((int.widen(p.port): u64))")
+    line_key(mut out, 1u64, false, "fsync")
+    push_bool(mut out, p.fsync)
+    for (
+        key,
+        value,
+    ) in [
+        ("objects_cache_bytes", 0u64),
+        ("warmup_budget_bytes", 0u64),
+        ("stop_grace_ms", 500u64),
+        ("lost_threshold_ms", 2000u64),
+        ("idle_ms", 5000u64),
+        ("place_host_max", 256u64),
+        ("recover_days", 7u64),
+    ] {
+        line_key(mut out, 1u64, false, key)
+        string.push(mut out, "\(value)")
+    }
+    line_key(mut out, 1u64, false, "store_share_bytes")
+    string.push(mut out, opt(p.store_share_bytes))
+    line_key(mut out, 1u64, false, "handler_bytes")
+    string.push(mut out, opt(p.handler_bytes))
+    line_key(mut out, 1u64, false, "max_connections")
+    string.push(mut out, opt(p.max_connections))
+    close_at(mut out, 0u64, "}\n")
+    take out
+}
+
+fn endpoint(port: u16) -> String {
+    "http://127.0.0.1:\((int.widen(port): u64))"
+}
+
+fn control_json(key: String, ep: String) -> String {
+    let mut out = string.from("{")
+    line_key(mut out, 1u64, true, "access_key_id")
+    std.json.push_quoted(mut out, key)
+    line_key(mut out, 1u64, false, "aws_region")
+    string.push(mut out, "\"us-east-1\"")
+    line_key(mut out, 1u64, false, "bucket_endpoint")
+    std.json.push_quoted(mut out, ep)
+    line_key(mut out, 1u64, false, "bucket_name")
+    string.push(mut out, "\"fleet-dev\"")
+    line_key(mut out, 1u64, false, "place_host_max")
+    string.push(mut out, "256")
+    line_key(mut out, 1u64, false, "recover_days")
+    string.push(mut out, "7")
+    line_key(mut out, 1u64, false, "role")
+    string.push(mut out, "\"control\"")
+    close_at(mut out, 0u64, "}\n")
+    take out
+}
+
+fn restore_json(key: String, ep: String) -> String {
+    let mut out = string.from("{")
+    line_key(mut out, 1u64, true, "access_key_id")
+    std.json.push_quoted(mut out, key)
+    line_key(mut out, 1u64, false, "aws_region")
+    string.push(mut out, "\"us-east-1\"")
+    line_key(mut out, 1u64, false, "bucket_endpoint")
+    std.json.push_quoted(mut out, ep)
+    line_key(mut out, 1u64, false, "bucket_name")
+    string.push(mut out, "\"fleet-dev\"")
+    line_key(mut out, 1u64, false, "role")
+    string.push(mut out, "\"restore\"")
+    close_at(mut out, 0u64, "}\n")
+    take out
+}
+
+/// One node's configuration, pretty (`depth` 0, for node.json) or nested in status.
+fn push_node(mut out: String, depth: u64, r: Running, node: u64) {
+    let state_dir = "\(r.root)/nodes/\(node)"
+    string.push(mut out, "{")
+    line_key(mut out, depth + 1, true, "node_id")
+    string.push(mut out, "\(node)")
+    line_key(mut out, depth + 1, false, "state_dir")
+    std.json.push_quoted(mut out, state_dir)
+    line_key(mut out, depth + 1, false, "places_dir")
+    std.json.push_quoted(mut out, "\(state_dir)/places")
+    line_key(mut out, depth + 1, false, "bucket_endpoint")
+    std.json.push_quoted(mut out, endpoint(r.port))
+    line_key(mut out, depth + 1, false, "bucket_name")
+    string.push(mut out, "\"fleet-dev\"")
+    line_key(mut out, depth + 1, false, "aws_region")
+    string.push(mut out, "\"us-east-1\"")
+    line_key(mut out, depth + 1, false, "role")
+    string.push(mut out, "\"worker\"")
+    line_key(mut out, depth + 1, false, "access_key_id")
+    std.json.push_quoted(mut out, r.worker_key)
+    for (
+        key,
+        value,
+    ) in [
+        ("objects_cache_bytes", 0u64),
+        ("warmup_budget_bytes", 0u64),
+        ("stop_grace_ms", 500u64),
+        ("lost_threshold_ms", 2000u64),
+        ("idle_ms", 5000u64),
+        ("place_host_max", 256u64),
+    ] {
+        line_key(mut out, depth + 1, false, key)
+        string.push(mut out, "\(value)")
+    }
+    close_at(mut out, depth, "}")
+}
+
+pkg fn status_text(r: Running, reused: bool) -> String {
+    let mut out = string.from("fleet dev: ")
+    string.push(
+        mut out,
+        if reused {
+            "reused"
+        } else {
+            "running"
+        },
+    )
+    string.push(mut out, " (pid \(r.pid), \(r.root))\n")
+    string.push(mut out, "  bucket: \(endpoint(r.port)) (name=fleet-dev, region=us-east-1, fsync=")
+    push_bool(mut out, r.fsync)
+    string.push(mut out, ", objects-cache=0)\n")
+    string.push(mut out, "  roles: control, worker, restore\n")
+    for node in 1u64 .. r.nodes + 1u64 {
+        string.push(
+            mut out, "  node \(node): state=\(r.root)/nodes/\(node) places=\(r.root)/nodes/\(node)/places\n",
+        )
+    }
+    take out
+}
+
+pkg fn status_json(r: Running, reused: bool) -> String {
+    let mut out = string.from("{")
+    line_key(mut out, 1u64, true, "running")
+    string.push(mut out, "true")
+    line_key(mut out, 1u64, false, "reused")
+    push_bool(mut out, reused)
+    line_key(mut out, 1u64, false, "pid")
+    string.push(mut out, r.pid)
+    line_key(mut out, 1u64, false, "canonical_root")
+    std.json.push_quoted(mut out, r.root)
+    line_key(mut out, 1u64, false, "control_socket")
+    std.json.push_quoted(mut out, "\(r.root)/\(SOCKET)")
+    line_key(mut out, 1u64, false, "bucket_endpoint")
+    std.json.push_quoted(mut out, endpoint(r.port))
+    line_key(mut out, 1u64, false, "bucket_port")
+    string.push(mut out, "\((int.widen(r.port): u64))")
+    line_key(mut out, 1u64, false, "bucket_name")
+    string.push(mut out, "\"fleet-dev\"")
+    line_key(mut out, 1u64, false, "aws_region")
+    string.push(mut out, "\"us-east-1\"")
+    line_key(mut out, 1u64, false, "fsync")
+    push_bool(mut out, r.fsync)
+    line_key(mut out, 1u64, false, "objects_cache_bytes")
+    string.push(mut out, "0")
+    line_key(mut out, 1u64, false, "nodes")
+    string.push(mut out, "[")
+    for node in 1u64 .. r.nodes + 1u64 {
+        if node > 1u64 {
+            string.push(mut out, ",")
+        }
+        close_at(mut out, 2u64, "")
+        push_node(mut out, 2u64, r, node)
+    }
+    close_at(mut out, 1u64, "]")
+    line_key(mut out, 1u64, false, "roles")
+    string.push(mut out, "[\"control\", \"worker\", \"restore\"]")
+    close_at(mut out, 0u64, "}\n")
+    take out
+}
+
+fn within(c: Clock, ms: u64) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+/// Takes the lock on `name` in d without waiting; None when another process holds it.
+pkg fn try_own(d: Dir, name: String) -> Result[Option[std.file.Lock], String] waits {
+    let f = match std.file.open(d, name, ReadWrite) {
+        Ok(take f) => take f,
+        Error(_) => return Error("cannot open \(name)"),
+    }
+    match std.file.try_lock(take f) {
+        Ok(take l) => Ok(Some(take l)),
+        Error(Held(take f)) => {
+            let _ = std.file.close(take f)
+            Ok(None)
+        },
+        Error(Io(_, take f)) => {
+            let _ = std.file.close(take f)
+            Error("cannot lock \(name)")
+        },
+        Error(Capacity(_, take f)) => {
+            let _ = std.file.close(take f)
+            Error("cannot lock \(name)")
+        },
+    }
+}
+
+fn release_all(take ls: List[std.file.Lock]) waits {
+    let mut rest = take ls
+    while let Some(take l) = list.pop(mut rest) {
+        release(take l)
+    }
+}
+
+fn release(take l: std.file.Lock) waits {
+    if let Ok(take f) = std.file.unlock(take l) {
+        let _ = std.file.close(take f)
+    }
+}
+
+/// Whether some process holds `name`, by taking and dropping its lock.
+pkg fn held(d: Dir, name: String) -> Result[bool, String] waits {
+    match try_own(d, name)? {
+        Some(take l) => {
+            release(take l)
+            Ok(false)
+        },
+        None => Ok(true),
+    }
+}
+
+/// Waits up to DRAIN_MS for the owner of STATE/fleet-dev.lock to exit, taking the lock
+/// when it does.
+fn await_release(root: Dir, clock: Clock) -> Result[Option[std.file.Lock], String] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), DRAIN_MS)
+    loop {
+        if let Some(take l) = try_own(root, ROOT_LOCK)? {
+            return Ok(Some(take l))
+        }
+        if host.mono_ns(clock) >= deadline {
+            return Ok(None)
+        }
+        std.clock.sleep_ns(clock, POLL_NS)
+    }
+}
+
+/// Sends one request line and reads the reply until the daemon closes the socket.
+pkg fn ask(n: Net, clock: Clock, request: String) -> Option[Reply] waits {
+    let Ok(take s) = host.connect_unix(n, SOCKET_ROOT, SOCKET, within(clock, RPC_MS)) else {
+        return None
+    }
+    let (take input, take output) = net.split(take s)
+    let mut r = take input
+    let mut w = take output
+    if let Error(
+        _,
+    ) = std.net.send_all(mut w, string.into_bytes("\(request)\n"), b"", within(clock, RPC_MS)) {
+        return None
+    }
+    let mut got: Bytes = list.new()
+    loop {
+        let mut chunk: Bytes = list.with_capacity(4096u64)
+        match host.recv_bounded(mut r, mut chunk, 4096u64, within(clock, RPC_MS)) {
+            Ok(0u64) => break,
+            Ok(_) => list.append(mut got, chunk),
+            Error(_) => return None,
+        }
+        if list.len(got) > MAX_REPLY {
+            return None
+        }
+    }
+    let Ok(take text) = string.from_utf8(take got) else {
+        return None
+    }
+    if let Some((head, body)) = string.split_once(text, "\n") {
+        if head == "OK" {
+            return Some(Done(string.from(body)))
+        }
+        if head == "ERR" {
+            return Some(Refused(string.from(body)))
+        }
+    }
+    None
+}
+
+fn read_request(mut r: ReadHalf, clock: Clock) -> Option[String] waits {
+    let mut got: Bytes = list.new()
+    loop {
+        if let Some(nl) = list.find_byte(got, 0u64, list.len(got), b'\n') {
+            list.truncate(mut got, nl)
+            return match string.from_utf8(take got) {
+                Ok(take line) => Some(take line),
+                Error(_) => None,
+            }
+        }
+        if list.len(got) > 4096u64 {
+            return None
+        }
+        let mut chunk: Bytes = list.with_capacity(4096u64)
+        match host.recv_bounded(mut r, mut chunk, 4096u64, within(clock, RPC_MS)) {
+            Ok(0u64) => return None,
+            Ok(_) => list.append(mut got, chunk),
+            Error(_) => return None,
+        }
+    }
+}
+
+/// The running daemon: bucket, locks and listener, all released when it ends.
+pkg type Daemon {
+    running: Running,
+    server: local_bucket.ServerHandle,
+    listener: UnixListener,
+    node_locks: List[std.file.Lock],
+    root_lock: std.file.Lock,
+}
+
+pkg type Ended = Stopped | Reset
+
+fn bucket_reply(r: Result[(), local_bucket.EngineError], ok: String) -> String {
+    match r {
+        Ok(()) => "OK\n\(ok)",
+        Error(e) => "ERR\n\(local_bucket.engine_error_text(e))",
+    }
+}
+
+fn dispatch(d: Daemon, line: String) -> (String, Option[Ended]) waits {
+    if line == "PING" {
+        return ("OK\n", None)
+    }
+    if string.starts_with(line, "STATUS ") {
+        let reused = string.contains(line, "REUSED")
+        if string.contains(line, "JSON") {
+            return ("OK\n\(status_json(d.running, reused))", None)
+        }
+        return ("OK\n\(status_text(d.running, reused))", None)
+    }
+    if line == "STOP" {
+        return ("OK\n\(d.running.pid)", Some(Stopped))
+    }
+    if line == "RESET" {
+        return ("OK\n\(d.running.pid)", Some(Reset))
+    }
+    let Some((cmd, arg)) = string.split_once(line, " ") else {
+        return ("ERR\nunknown request", None)
+    }
+    if cmd == "SNAPSHOT" {
+        return (
+            bucket_reply(local_bucket.server_snapshot(d.server, arg), "snapshot \(arg) created"),
+            None,
+        )
+    }
+    if cmd == "REWIND" {
+        return (bucket_reply(local_bucket.server_rewind(d.server, arg), "rewound to \(arg)"), None)
+    }
+    if cmd == "FORK" {
+        let Some((from, to)) = string.split_once(arg, " ") else {
+            return ("ERR\nFORK expects FROM TO", None)
+        }
+        return (
+            bucket_reply(
+                local_bucket.server_fork_branch(d.server, from, to), "forked \(from) -> \(to)",
+            ),
+            None,
+        )
+    }
+    ("ERR\nunknown request", None)
+}
+
+/// Answers requests until one ends the daemon. One request per connection.
+pkg fn serve(mut d: Daemon, clock: Clock) -> Ended waits {
+    loop {
+        let Ok(take s) = host.accept_unix(mut d.listener, Never) else {
+            continue
+        }
+        let (take input, take output) = net.split(take s)
+        let mut r = take input
+        let mut w = take output
+        let Some(line) = read_request(mut r, clock) else {
+            continue
+        }
+        let (reply, ended) = dispatch(d, line)
+        let _ = std.net.send_all(mut w, string.into_bytes(take reply), b"", within(clock, RPC_MS))
+        if let Some(e) = ended {
+            return e
+        }
+    }
+}
+
+fn clean_state(root: Dir) -> Result[(), String] waits {
+    for name in ["bucket", "nodes", "control", "restore"] {
+        match std.dir.remove_all(root, name) {
+            Ok(()) => (),
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot remove \(name)"),
+        }
+    }
+    for name in ["profile.json", "credentials.json", SOCKET] {
+        match std.file.remove(root, name) {
+            Ok(()) => (),
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot remove \(name)"),
+        }
+    }
+    Ok(())
+}
+
+/// Ends the daemon: stops the bucket, then drops the node locks and, last, the root lock.
+pkg fn finish(take d: Daemon, root: Dir, ended: Ended) -> Result[(), String] waits {
+    let Daemon(
+        running: _,
+        server: take server,
+        listener: take listener,
+        node_locks: take node_locks,
+        root_lock: take root_lock,
+    ) = take d
+    let _ = take listener
+    let stopped = local_bucket.stop_server(take server)
+    let _ = std.file.remove(root, SOCKET)
+    release_all(take node_locks)
+    let cleaned = match ended {
+        Reset => clean_state(root),
+        Stopped => Ok(()),
+    }
+    release(take root_lock)
+    cleaned?
+    match stopped {
+        Ok(()) => Ok(()),
+        Error(e) => Error("local_bucket stopped with \(local_bucket.engine_error_text(e))"),
+    }
+}
+
+fn persisted_port(bucket: Dir, requested: u16) -> Result[(Option[u16], u16), String] waits {
+    let Some(text) = read_text(bucket, "port.json")? else {
+        return Ok((None, requested))
+    }
+    let digits = string.trim(text)
+    let Ok(raw) = int.parse_uint(digits, 10u32) else {
+        return Error("local_bucket persisted port is not a port")
+    }
+    if raw == 0u64 {
+        return Error("local_bucket persisted port must not be zero")
+    }
+    if raw > 65535u64 {
+        return Error("local_bucket persisted port is not a port")
+    }
+    let port: u16 = int.narrow(raw)
+    if requested != 0u16 && requested != port {
+        return Error(
+            "local_bucket uses persisted port \(raw); requested \((int.widen(requested): u64))",
+        )
+    }
+    Ok((Some(port), port))
+}
+
+fn principals(c: Credentials) -> Result[List[local_bucket.Principal], String] {
+    let mut out: List[local_bucket.Principal] = list.new()
+    list.push(mut out, principal(c.control)?)
+    list.push(mut out, principal(c.worker)?)
+    list.push(mut out, principal(c.restore)?)
+    Ok(take out)
+}
+
+fn principal(r: Role) -> Result[local_bucket.Principal, String] {
+    {
+        let Ok(
+            take sealed,
+        ) = secret.seal(string.into_bytes(string.from(r.secret_access_key)), "kdf") else {
+            return Error("failed to seal principal secret")
+        }
+        let mut grants: List[local_bucket.PrefixGrant] = list.new()
+        for g in r.grants {
+            list.push(mut grants, clone(g))
+        }
+        Ok(local_bucket.Principal(
+            access_key_id: string.from(r.access_key_id),
+            secret: take sealed,
+            grants: take grants,
+        ))
+    }
+}
+
+pkg type Host: send {
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    err: Stderr,
+}
+
+fn startup_failed(bucket_dir: String, why: String) -> String {
+    let mut text = "local_bucket startup failed for \(bucket_dir): ERROR \(why)"
+    if string.contains(why, "NewStore(") {
+        string.push(mut text, "; run `hirsel dev --fresh` or choose a new `--store` directory")
+    }
+    take text
+}
+
+/// Starts the daemon with STATE/fleet-dev.lock already held. Takes each node lock before
+/// it touches anything a `hirsel up` on that node could own.
+pkg fn start(
+    h: Host,
+    canonical: String,
+    pid: String,
+    p: Profile,
+    take root_lock: std.file.Lock,
+) -> Result[Daemon, String] waits {
+    let mut node_locks: List[std.file.Lock] = list.new()
+    let nodes_dir = match std.dir.create_dir_all(h.root, "nodes") {
+        Ok(take d) => take d,
+        Error(_) => {
+            release(take root_lock)
+            return Error("cannot create nodes")
+        },
+    }
+    for node in 1u64 .. p.nodes + 1u64 {
+        let owned = match std.dir.create_dir_all(nodes_dir, "\(node)") {
+            Ok(take nd) => try_own(nd, NODE_LOCK),
+            Error(_) => Error("cannot create nodes/\(node)"),
+        }
+        match take owned {
+            Ok(Some(take l)) => list.push(mut node_locks, take l),
+            Ok(None) => {
+                release_all(take node_locks)
+                release(take root_lock)
+                return Error("\(canonical)/nodes/\(node) is owned by another launcher")
+            },
+            Error(why) => {
+                release_all(take node_locks)
+                release(take root_lock)
+                return Error(why)
+            },
+        }
+    }
+    let started = start_bucket(h, canonical, pid, p)
+    match take started {
+        Ok(
+            (take server, take running),
+        ) => match host.listen_unix(h.net, SOCKET_ROOT, SOCKET, 16u16) {
+            Ok(
+                take listener,
+            ) => Ok(Daemon(
+                running: take running,
+                server: take server,
+                listener: take listener,
+                node_locks: take node_locks,
+                root_lock: take root_lock,
+            )),
+            Error(_) => {
+                let _ = local_bucket.stop_server(take server)
+                release_all(take node_locks)
+                release(take root_lock)
+                Error("cannot listen on \(canonical)/\(SOCKET)")
+            },
+        },
+        Error(why) => {
+            release_all(take node_locks)
+            release(take root_lock)
+            Error(why)
+        },
+    }
+}
+
+fn start_bucket(
+    h: Host,
+    canonical: String,
+    pid: String,
+    p: Profile,
+) -> Result[(local_bucket.ServerHandle, Running), String] waits {
+    let creds = load_or_create_credentials(h.root, h.random, "fleet-dev")?
+    let Ok(take bucket) = std.dir.create_dir_all(h.root, "bucket") else {
+        return Error("cannot create bucket")
+    }
+    let (persisted, requested) = persisted_port(bucket, p.port)?
+    if !p.fsync {
+        let _ = stderr.write_bytes(
+            h.err,
+            b"local_bucket: WARNING fsync=false (dev-only opt-out; durability relaxed)\n",
+        )
+    }
+    let engine = local_bucket.Config(
+        aws_region: "us-east-1",
+        buckets: ["fleet-dev"],
+        principals: principals(creds)?,
+        protection: Protected(local_bucket.DEFAULT_NONCURRENT_DAYS),
+        exists_status: 412u16,
+        max_body: local_bucket.DEFAULT_MAX_BODY,
+        fsync: p.fsync,
+        store_share: match p.store_share_bytes {
+            Some(n) => n,
+            None => local_bucket.DEFAULT_STORE_SHARE,
+        },
+    )
+    let mut cfg = local_bucket.default_server_config(take engine)
+    if let Some(n) = p.max_connections {
+        cfg.max_connections = n
+    }
+    cfg.handler_bytes = match p.handler_bytes {
+        Some(n) => n,
+        None => 0u64,
+    }
+    let server = match local_bucket.start_server(
+        h.tasks,
+        h.net,
+        bucket,
+        h.clock,
+        h.random,
+        take cfg,
+        std.net.localhost(requested),
+    ) {
+        Ok(take s) => take s,
+        Error(
+            e,
+        ) => return Error(startup_failed("\(canonical)/bucket", local_bucket.engine_error_text(e))),
+    }
+    let port = local_bucket.server_addr(server).port
+    if port == 0u16 || (requested != 0u16 && requested != port) {
+        let _ = local_bucket.stop_server(take server)
+        return Error("unexpected local_bucket endpoint \(endpoint(port))")
+    }
+    let running = Running(
+        root: string.from(canonical),
+        pid: string.from(pid),
+        port,
+        fsync: p.fsync,
+        nodes: p.nodes,
+        worker_key: string.from(creds.worker.access_key_id),
+    )
+    let written = write_layout(h.root, bucket, persisted, running, creds, p)
+    if let Error(why) = written {
+        let _ = local_bucket.stop_server(take server)
+        return Error(string.from(why))
+    }
+    Ok((take server, take running))
+}
+
+fn write_layout(
+    root: Dir,
+    bucket: Dir,
+    persisted: Option[u16],
+    r: Running,
+    c: Credentials,
+    p: Profile,
+) -> Result[(), String] waits {
+    if persisted == None {
+        write_durable(bucket, "port.json", "\((int.widen(r.port): u64))\n")?
+    }
+    let ep = endpoint(r.port)
+    write_durable(root, "profile.json", profile_json(p))?
+    let Ok(take control) = std.dir.create_dir_all(root, "control") else {
+        return Error("cannot create control")
+    }
+    write_durable(control, "control.json", control_json(c.control.access_key_id, ep))?
+    let Ok(take restore) = std.dir.create_dir_all(root, "restore") else {
+        return Error("cannot create restore")
+    }
+    write_durable(restore, "restore.json", restore_json(c.restore.access_key_id, ep))?
+    for node in 1u64 .. r.nodes + 1u64 {
+        let Ok(take nd) = std.dir.create_dir_all(root, "nodes/\(node)") else {
+            return Error("cannot create nodes/\(node)")
+        }
+        if let Error(_) = std.dir.create_dir_all(nd, "places") {
+            return Error("cannot create nodes/\(node)/places")
+        }
+        let mut text = string.new()
+        push_node(mut text, 0u64, r, node)
+        string.push(mut text, "\n")
+        write_durable(nd, "node.json", text)?
+    }
+    Ok(())
+}
+
+// ---- the command ----
+
+/// Where the command reports: human text, or one JSON document the CLI wraps in its
+/// envelope: `{"result": R, "outcome": [KIND, EFFECT]}` or `{"error": MESSAGE}`.
+pkg type Report: send {
+    out: Stdout,
+    err: Stderr,
+    json: bool,
+}
+
+fn emit(out: Stdout, text: String) -> Result[(), Exit] waits {
+    stdout.write_bytes(out, string.into_bytes(string.from(text))) ?=> |_| Exit(status: 74u8)
+    Ok(())
+}
+
+fn fail(r: Report, why: String) -> Result[(), Exit] waits {
+    if r.json {
+        let mut doc = string.from("{\"error\": ")
+        std.json.push_quoted(mut doc, why)
+        string.push(mut doc, "}\n")
+        let _ = stdout.write_bytes(r.out, string.into_bytes(take doc))
+    } else {
+        let _ = stderr.write_bytes(r.err, string.into_bytes("hirsel: \(why)\n"))
+    }
+    Error(Exit(status: 2u8))
+}
+
+fn done(r: Report, result: String, outcome: String) -> Result[(), Exit] waits {
+    let mut doc = string.from("{\"result\": ")
+    string.push(mut doc, result)
+    if outcome != "" {
+        string.push(mut doc, ", \"outcome\": \(outcome)")
+    }
+    string.push(mut doc, "}\n")
+    emit(r.out, doc)
+}
+
+fn respond(r: Report, payload: String, message: String, effect: String) -> Result[(), Exit] waits {
+    if r.json {
+        done(r, payload, "[\"Completed\", \"\(effect)\"]")
+    } else {
+        emit(r.out, "\(message)\n")
+    }
+}
+
+fn stopped_json(state: String) -> String {
+    let mut out = string.from("{\"running\": false, \"state\": ")
+    std.json.push_quoted(mut out, state)
+    string.push(mut out, "}")
+    take out
+}
+
+fn message_json(message: String) -> String {
+    let mut out = string.from("{\"message\": ")
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "}")
+    take out
+}
+
+fn optional(text: String) -> Option[u64] {
+    if text == "" {
+        return None
+    }
+    match int.parse_uint(text, 10u32) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn unanswered(canonical: String) -> String {
+    "fleet dev holds \(canonical) but does not answer on \(canonical)/\(SOCKET)"
+}
+
+fn start_command(
+    r: Report,
+    h: Host,
+    canonical: String,
+    pid: String,
+    p: Profile,
+) -> Result[(), Exit] waits {
+    if !p.fsync {
+        let _ = stderr.write_bytes(
+            r.err,
+            b"fleet dev: WARNING --no-fsync enabled (dev-only opt-out; durability relaxed)\n",
+        )
+    }
+    let request = if r.json {
+        "STATUS REUSED JSON"
+    } else {
+        "STATUS REUSED TEXT"
+    }
+    let owned = match try_own(h.root, ROOT_LOCK) {
+        Ok(o) => o,
+        Error(why) => return fail(r, why),
+    }
+    let root_lock = match take owned {
+        Some(take l) => take l,
+        None => {
+            match ask(h.net, h.clock, request) {
+                Some(Done(text)) => return reused(r, text),
+                Some(Refused(why)) => return fail(r, why),
+                None => {},
+            }
+            match await_release(h.root, h.clock) {
+                Ok(Some(take l)) => take l,
+                Ok(None) => {
+                    if let Some(Done(text)) = ask(h.net, h.clock, request) {
+                        return reused(r, text)
+                    }
+                    return fail(
+                        r, "\(canonical) is owned by a draining fleet dev (did not exit within \(DRAIN_MS)ms)",
+                    )
+                },
+                Error(why) => return fail(r, why),
+            }
+        },
+    }
+    let _ = std.file.remove(h.root, SOCKET)
+    let mut daemon = match start(h, canonical, pid, p, take root_lock) {
+        Ok(take d) => take d,
+        Error(why) => return fail(r, why),
+    }
+    if !r.json {
+        emit(r.out, status_text(daemon.running, false))?
+    }
+    let shown = status_json(daemon.running, false)
+    let ended = serve(mut daemon, h.clock)
+    if let Error(why) = finish(take daemon, h.root, ended) {
+        return fail(r, why)
+    }
+    if r.json {
+        return done(r, shown, "[\"Stopped\", \"committed\"]")
+    }
+    Ok(())
+}
+
+fn reused(r: Report, text: String) -> Result[(), Exit] waits {
+    if r.json {
+        done(r, text, "")
+    } else {
+        emit(r.out, text)
+    }
+}
+
+/// argv: SUB FORMAT NODES PORT FSYNC STORE_SHARE HANDLER MAX_CONNECTIONS NAME1 NAME2
+/// STATE CANONICAL PID, as the fleet CLI plan and the CLI built them.
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    n: Net,
+) -> Result[(), Exit] waits {
+    let arg = fn(i: u64) -> String {
+        match args.get(argv, i) {
+            Some(a) => string.from(a),
+            None => string.new(),
+        }
+    }
+    let r = Report(out, err, json: arg(1u64) == "json")
+    if args.len(argv) != 13u64 {
+        return fail(r, "fleet dev: malformed helper arguments")
+    }
+    let sub = arg(0u64)
+    let name1 = arg(8u64)
+    let name2 = arg(9u64)
+    let state = arg(10u64)
+    let canonical = arg(11u64)
+    let pid = arg(12u64)
+    if sub == "start" {
+        let Some(nodes) = optional(arg(2u64)) else {
+            return fail(r, "fleet dev: malformed helper arguments")
+        }
+        let Some(port) = optional(arg(3u64)) else {
+            return fail(r, "fleet dev: malformed helper arguments")
+        }
+        let p = Profile(
+            nodes,
+            port: int.narrow(port),
+            fsync: arg(4u64) == "1",
+            store_share_bytes: optional(arg(5u64)),
+            handler_bytes: optional(arg(6u64)),
+            max_connections: optional(arg(7u64)),
+        )
+        return start_command(r, Host(root, clock, random, tasks, net: n, err), canonical, pid, p)
+    }
+    let live = match held(root, ROOT_LOCK) {
+        Ok(b) => b,
+        Error(why) => return fail(r, why),
+    }
+    if sub == "status" {
+        if !live {
+            return respond(r, stopped_json(state), "fleet dev: stopped (\(state))", "none")
+        }
+        return match ask(
+            n,
+            clock,
+            if r.json {
+                "STATUS LIVE JSON"
+            } else {
+                "STATUS LIVE TEXT"
+            },
+        ) {
+            Some(Done(text)) => reused(r, text),
+            Some(Refused(why)) => fail(r, why),
+            None => fail(r, unanswered(canonical)),
+        }
+    }
+    if sub == "stop" {
+        if !live {
+            return respond(r, stopped_json(state), "fleet dev: already stopped (\(state))", "none")
+        }
+        let daemon_pid = match ask(n, clock, "STOP") {
+            Some(Done(p)) => p,
+            Some(Refused(why)) => return fail(r, why),
+            None => return fail(r, unanswered(canonical)),
+        }
+        match await_release(root, clock) {
+            Ok(Some(take l)) => release(take l),
+            Ok(
+                None,
+            ) => return fail(r, "fleet dev pid \(daemon_pid) did not exit within \(DRAIN_MS)ms"),
+            Error(why) => return fail(r, why),
+        }
+        return respond(r, stopped_json(state), "fleet dev: stopped (\(state))", "committed")
+    }
+    if sub == "reset" {
+        if live {
+            let daemon_pid = match ask(n, clock, "RESET") {
+                Some(Done(p)) => p,
+                Some(Refused(why)) => return fail(r, "daemon refused reset: \(why)"),
+                None => return fail(
+                    r, "cannot reset \(state): a live fleet dev is unreachable at \(canonical)/\(SOCKET); stop it first",
+                ),
+            }
+            match await_release(root, clock) {
+                Ok(Some(take l)) => release(take l),
+                Ok(
+                    None,
+                ) => return fail(
+                    r, "fleet dev daemon pid \(daemon_pid) did not exit within \(DRAIN_MS)ms during reset",
+                ),
+                Error(why) => return fail(r, why),
+            }
+        } else {
+            let owned = match try_own(root, ROOT_LOCK) {
+                Ok(o) => o,
+                Error(why) => return fail(r, why),
+            }
+            let Some(take l) = take owned else {
+                return fail(r, "refusing to reset \(state): a fleet dev started meanwhile")
+            }
+            let cleaned = clean_state(root)
+            release(take l)
+            if let Error(why) = cleaned {
+                return fail(r, why)
+            }
+        }
+        return respond(r, stopped_json(state), "fleet dev: reset (\(state))", "committed")
+    }
+    let (request, not_running) = if sub == "snapshot" {
+        ("SNAPSHOT \(name1)", "fleet dev is not running; start it before taking a snapshot")
+    } else if sub == "fork" {
+        ("FORK \(name1) \(name2)", "fleet dev is not running; start it before forking")
+    } else if sub == "rewind" {
+        ("REWIND \(name1)", "fleet dev is not running; start it before rewinding")
+    } else {
+        return fail(r, "fleet dev: malformed helper arguments")
+    }
+    if !live {
+        return fail(r, not_running)
+    }
+    match ask(n, clock, request) {
+        Some(Done(message)) => respond(r, message_json(message), message, "committed"),
+        Some(Refused(why)) => fail(r, why),
+        None => fail(r, unanswered(canonical)),
+    }
+}

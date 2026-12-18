@@ -782,14 +782,12 @@ assignment and `P`'s inverse row when they still name `P`, owes the seat's `I`. 
 through its shared background scheduler, and deletes the row on `PlaceDropped(P, I)`. No launch
 waits on a drop: a returning seat has a new `I`, so it starts in an empty leaf, and its start
 reaps the earlier one if the drop has not.
-At start on Linux, the launcher atomically publishes `STATE/runtime.json` (temporary file in
-`STATE`, sync, rename) with `pid`, kernel `boot_id` (`/proc/sys/kernel/random/boot_id`),
-`start_time_ticks` (field 22 of `/proc/<pid>/stat`), `endpoint` (absolute operator socket path)
-and `canonical_root` (realpath of `STATE`). An existing stamp whose owner is live (matching
-`pid`, `boot_id` and `start_time_ticks`) refuses the start (`STATE is owned by pid N`); an
-old-format or invalid stamp is refused; a dead stamp (absent PID, different `boot_id` or
-different ticks) is replaced. Nothing but the launcher removes entries under `STATE/places`
-while its stamp names a live owner.
+At start the launcher takes an exclusive, non-blocking lock on `STATE/launcher.lock` and holds
+it for its whole life; a held lock refuses the start (`another launcher holds this state
+directory`), and the kernel releases it when the owner exits, including on `kill -9`. `hirsel
+fleet dev` holds `STATE/fleet-dev.lock` and each `nodes/N/launcher.lock` the same way, so a
+launcher on a node directory and the dev cluster refuse each other. Nothing but the launcher
+removes entries under `STATE/places` while it holds the lock.
 
 **Authority.** A host takes a recipe only when an authorised deploy request names its R. That
 is a request on the host's operator socket ("The operator socket" below), whose directory

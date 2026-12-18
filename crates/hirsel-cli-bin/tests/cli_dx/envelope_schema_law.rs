@@ -707,19 +707,16 @@ fn s5_stream_and_helper_envelope_schema_law() {
             2,
         ),
         ("fleet sim", &["fleet", "sim", "--hosts", "0", "--json"], 2),
+        (
+            "fleet dev",
+            &["fleet", "dev", "status", "--state", "unused", "--json"],
+            2,
+        ),
     ] {
         let output = run_isolated(root, args);
         assert_envelope_law(&output, exit, name);
         assert!(output.stderr.is_empty(), "{name}: {output:?}");
     }
-    let output = run_isolated(
-        root,
-        &["fleet", "dev", "status", "--state", "unused", "--json"],
-    );
-    assert_eq!(
-        assert_envelope_law(&output, 0, "fleet dev")["result"]["running"],
-        false
-    );
 
     use std::{fs, os::unix::fs::PermissionsExt};
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();

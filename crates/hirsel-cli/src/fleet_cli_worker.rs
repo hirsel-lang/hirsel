@@ -122,6 +122,108 @@ pub(crate) fn prepare(invocation: &mut Request<Opt>) -> Result<Option<Launch>, E
     Ok(None)
 }
 
+#[derive(Deserialize)]
+struct DevPlan {
+    state: Option<String>,
+    arguments: Vec<String>,
+    json: bool,
+}
+
+/// What `fleet_dev` prints on stdout with `--json`: a result with its outcome, or the
+/// refusal the CLI renders.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DevReply {
+    Done {
+        result: serde_json::Value,
+        outcome: Option<(String, hirsel_envelope::Effect)>,
+    },
+    Refused {
+        error: String,
+    },
+}
+
+/// STATE: --state, then $HIRSEL_STATE, then `.hirsel/fleet-dev` in the nearest
+/// directory holding `hirsel.hcfg` or `.git`, else the working directory.
+fn dev_state(explicit: Option<String>) -> Result<PathBuf, Error> {
+    let raw = explicit
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HIRSEL_STATE").ok().filter(|s| !s.is_empty()));
+    if let Some(raw) = raw {
+        return Ok(std::path::absolute(raw)?);
+    }
+    let cwd = std::path::absolute(std::env::current_dir()?)?;
+    let root = cwd
+        .ancestors()
+        .find(|dir| dir.join("hirsel.hcfg").is_file() || dir.join(".git").exists())
+        .unwrap_or(&cwd);
+    Ok(root.join(".hirsel/fleet-dev"))
+}
+
+fn dev(invocation: Request<FleetOption>) -> Result<Outcome, Error> {
+    let words: Vec<String> = invocation
+        .positional
+        .into_iter()
+        .chain(invocation.arguments)
+        .collect();
+    let options: Vec<(u8, String)> = invocation
+        .options
+        .into_iter()
+        .map(|opt| match opt {
+            FleetOption::FleetState(dir) => (0, dir),
+            FleetOption::Json => (9, String::new()),
+            FleetOption::FleetNodes(v) => (11, v),
+            FleetOption::FleetPort(v) => (12, v),
+            FleetOption::FleetStoreShareBytes(v) => (13, v),
+            FleetOption::FleetHandlerBytes(v) => (14, v),
+            FleetOption::FleetMaxConnections(v) => (15, v),
+            FleetOption::FleetNoFsync => (16, String::new()),
+            other => (10, format!("{other:?}")),
+        })
+        .collect();
+    let plan: DevPlan = call((2u8, words, options))?;
+    let installed = toolchain::require_installation(&compiler_executable()?, "fleet dev", "")?;
+    let helper = toolchain::installed_input(installed.libexec("fleet_dev"), "fleet dev")?;
+    let state = dev_state(plan.state)?;
+    std::fs::create_dir_all(&state)?;
+    let canonical = state.canonicalize()?;
+    std::env::set_current_dir(&state)?;
+    let status = plan.arguments[0] == "status";
+    let mut argv: Vec<std::ffi::OsString> = vec![helper.clone().into_os_string()];
+    argv.extend(plan.arguments.into_iter().map(Into::into));
+    argv.extend([
+        state.into_os_string(),
+        canonical.into_os_string(),
+        std::process::id().to_string().into(),
+    ]);
+    let mut command = Launch::command(&argv, &[], &hirsel_core_net::ReservedEnv::EMPTY);
+    hirsel_cli_launcher::host::kill_with_parent(&mut command);
+    if !plan.json {
+        let exit = hirsel_launch::execute(&mut command, &helper)?;
+        return Ok(Outcome::Exit(hirsel_launch::guest_exit(exit)));
+    }
+    let mut out = tempfile::tempfile()?;
+    command.stdout(out.try_clone()?);
+    let exit = hirsel_launch::execute(&mut command, &helper)?;
+    std::io::Seek::rewind(&mut out)?;
+    let reply: DevReply = serde_json::from_reader(std::io::BufReader::new(out))
+        .map_err(|_| hirsel_launch::outcome_text(exit))?;
+    match reply {
+        DevReply::Refused { error } => Err(error.into()),
+        DevReply::Done { result, outcome } => {
+            let mut env = hirsel_cli_launcher::operator_cli::helper_output::envelope("fleet dev");
+            if status {
+                env.contract = hirsel_envelope::ContractMode::Read;
+            }
+            env.set_result(result);
+            if let Some((kind, effect)) = outcome {
+                env.set_outcome(kind, effect);
+            }
+            Ok(Outcome::Exit(env.render(true)))
+        }
+    }
+}
+
 pub(crate) fn controller(invocation: Request<FleetOption>) -> Result<Outcome, Error> {
     if hirsel_core_driver::working_sets::serving() {
         return Err("a resident compiler serves check, build, run and test requests only".into());
@@ -141,8 +243,7 @@ pub(crate) fn controller(invocation: Request<FleetOption>) -> Result<Outcome, Er
         ));
     }
     if name == "fleet dev" {
-        crate::fleet_dev::run(invocation)?;
-        return Ok(Outcome::Exit(0));
+        return dev(invocation);
     }
     let options: Vec<(u8, &str, u64, u64)> = invocation
         .options
@@ -168,13 +269,13 @@ pub(crate) fn controller(invocation: Request<FleetOption>) -> Result<Outcome, Er
             | FleetOption::FleetClass(_)
             | FleetOption::FleetDays(_)
             | FleetOption::FleetRequestId(_)
-            | FleetOption::Context(_) => (10, "", 0, 0),
-            FleetOption::FleetNodes(_)
+            | FleetOption::Context(_)
+            | FleetOption::FleetNodes(_)
             | FleetOption::FleetPort(_)
             | FleetOption::FleetStoreShareBytes(_)
             | FleetOption::FleetHandlerBytes(_)
             | FleetOption::FleetMaxConnections(_)
-            | FleetOption::FleetNoFsync => (11, "", 0, 0),
+            | FleetOption::FleetNoFsync => (10, "", 0, 0),
         })
         .collect();
     let plan: ControllerPlan = call((1u8, name, invocation.positional.as_deref(), options))?;

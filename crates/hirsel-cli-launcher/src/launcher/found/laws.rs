@@ -71,7 +71,7 @@ fn move_limits_travel_in_both_controller_bootstraps() {
     let (bucket, _) = super::super::loopback::Bucket::start_with(
         &poll,
         local_state.path(),
-        &crate::fleet_dev::LocalFleetProfile::default(),
+        &super::super::local_bucket::Profile::default(),
         &helper,
     )
     .unwrap();

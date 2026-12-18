@@ -106,7 +106,7 @@ fn serving_process_worker_caps_follow_the_launcher_mode() {
         ("helper_command", helper_command(program)),
         (
             "local_bucket",
-            crate::fleet_dev::local_bucket_command(program),
+            crate::launcher::local_bucket::command(program),
         ),
         ("fleet_janitor", journal::command(program).unwrap()),
         ("fleet_link", link::command(program).unwrap()),

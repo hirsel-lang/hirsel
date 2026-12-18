@@ -14,10 +14,15 @@ pub fn require_loopback_cache_off(
                 .map_err(|_| format!("{key}: expects bytes").into())
         })
     }
-    crate::fleet_dev::require_cache_off(
-        size(settings, "host.objects_cache_bytes")?,
-        size(settings, "host.warmup_budget_bytes")?,
-    )
+    if size(settings, "host.objects_cache_bytes")? != 0
+        || size(settings, "host.warmup_budget_bytes")? != 0
+    {
+        return Err(
+            "objects-cache=0 invariant violated: objects_cache_bytes and warmup_budget_bytes must be 0 against loopback local_bucket"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn registry_readiness_arguments(
