@@ -1,0 +1,218 @@
+fn id32(fill: u8) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, 32, fill)
+    take b
+}
+
+@test
+fn naming_and_authenticator_sections_enforce_canonical_rules() -> Result[(), ()] {
+    assert(parse_generation_dir("g0") == Some(0))
+    assert(parse_generation_dir("g42") == Some(42))
+    assert(parse_generation_dir("g18446744073709551615") == Some(int.U64_MAX))
+    assert(option.is_none(parse_generation_dir("g")))
+    assert(option.is_none(parse_generation_dir("g01")))
+    assert(option.is_none(parse_generation_dir("h1")))
+    assert(option.is_none(parse_generation_dir("g18446744073709551616")))
+
+    let Some(User) = classify_pack_name("0123456789abcdef0123456789ABCDEF.hpack") else {
+        fail("32-hex user pack")
+    }
+    let Some(
+        Product,
+    ) = classify_pack_name(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.hpack",
+    ) else {
+        fail("64-hex product pack")
+    }
+    assert(option.is_none(classify_pack_name("0123456789abcdef.hpack")))
+    assert(option.is_none(classify_pack_name("0123456789abcdef0123456789abcdeg.hpack")))
+    assert(option.is_none(classify_pack_name("0123456789abcdef0123456789abcdef.tmp")))
+    assert(visible_generation_limit(User, 5) == 2)
+    assert(visible_generation_limit(User, 1) == 1)
+    assert(visible_generation_limit(Product, 5) == 5)
+
+    // Signed message prefix is "hirsel.pack.v2\0" || root[32].
+    let mut root: Inline[u8, 32] = [0; 32]
+    root[0] = 0x5A
+    root[31] = 0xA5
+    let msg = signed_message(root)
+    let want_prefix = string.as_bytes("hirsel.pack.v2")
+    for i in 0u64 .. 14 {
+        assert(msg[i] == want_prefix[i])
+    }
+    assert(msg[14] == 0 && msg[15] == 0x5A && msg[46] == 0xA5)
+
+    // Two sorted authenticators with non-multiple-of-8 padding on the first.
+    // Header 8 + (48 + 3 + 5 pad) + (48 + 8 + 0 pad) = 120 bytes.
+    let mut auth: Bytes = list.new()
+    list.fill(mut auth, 120, 0)
+    auth[0] = 2
+    // Entry 0: alg=1, key_id=0[32], len=3, data="abc"
+    auth[8] = AUTH_MAC
+    auth[48] = 3
+    auth[56] = b'a'
+    auth[57] = b'b'
+    auth[58] = b'c'
+    // Entry 1: alg=2, key_id[0]=1, len=8
+    auth[64] = AUTH_ED25519
+    auth[72] = 1
+    auth[104] = 8
+    let parsed = option.unwrap(parse_authenticators(auth, 4))
+    assert(list.len(parsed) == 2)
+    assert(parsed[0].algorithm == AUTH_MAC && parsed[0].start == 56 && parsed[0].end == 59)
+    assert(parsed[1].algorithm == AUTH_ED25519 && parsed[1].start == 112 && parsed[1].end == 120)
+
+    // Refuse cap, non-zero padding, unsorted/duplicate, reserved byte, trailing byte.
+    assert(option.is_none(parse_authenticators(auth, 1)))
+    let mut bad_pad = clone(auth)
+    bad_pad[59] = 1
+    assert(option.is_none(parse_authenticators(take bad_pad, 4)))
+    let mut bad_order = clone(auth)
+    bad_order[64] = AUTH_MAC
+    bad_order[72] = 0
+    assert(option.is_none(parse_authenticators(take bad_order, 4)))
+    let mut bad_reserved = clone(auth)
+    bad_reserved[4] = 1
+    assert(option.is_none(parse_authenticators(take bad_reserved, 4)))
+    let mut trailing = clone(auth)
+    list.push(mut trailing, 0)
+    assert(option.is_none(parse_authenticators(take trailing, 4)))
+    let mut empty_count: Bytes = list.new()
+    list.fill(mut empty_count, 8, 0)
+    assert(option.is_none(parse_authenticators(take empty_count, 4)))
+    Ok(())
+}
+
+@test
+fn compare_visible_resolves_revisions_and_reports_first_difference() -> Result[(), ()] {
+    let local = id32(0)
+    let k1 = id32(1)
+    let k2 = id32(2)
+    let empty: List[VisibleEntry] = list.new()
+    let Empty = compare_visible(empty, empty, 16) else {
+        fail("empty stores")
+    }
+
+    // Left has rev 1 (older) then rev 2 (winner) for k1, plus unrevised k2 (newest-pack first).
+    // Right has rev 99 for k1 with the same payload, plus unrevised k2.
+    // Revisions and physical order must be ignored after winner selection.
+    let left: List[
+        VisibleEntry,
+    ] = [
+        VisibleEntry(
+            kind: 2,
+            name: clone(k1),
+            origin: clone(local),
+            revision: Some(1),
+            payload: b"old",
+        ),
+        VisibleEntry(
+            kind: 2,
+            name: clone(k1),
+            origin: clone(local),
+            revision: Some(2),
+            payload: b"new",
+        ),
+        VisibleEntry(
+            kind: 1,
+            name: clone(k2),
+            origin: clone(local),
+            revision: None,
+            payload: b"newest",
+        ),
+        VisibleEntry(
+            kind: 1,
+            name: clone(k2),
+            origin: clone(local),
+            revision: None,
+            payload: b"stale",
+        ),
+    ]
+    let right: List[
+        VisibleEntry,
+    ] = [
+        VisibleEntry(
+            kind: 1,
+            name: clone(k2),
+            origin: clone(local),
+            revision: None,
+            payload: b"newest",
+        ),
+        VisibleEntry(
+            kind: 2,
+            name: clone(k1),
+            origin: clone(local),
+            revision: Some(99),
+            payload: b"new",
+        ),
+    ]
+    let Matched(2) = compare_visible(left, right, 16) else {
+        fail("matching visible sets")
+    }
+
+    // Different winning payload reports PayloadDiffers on k1.
+    let right_diff: List[
+        VisibleEntry,
+    ] = [
+        VisibleEntry(
+            kind: 1,
+            name: clone(k2),
+            origin: clone(local),
+            revision: None,
+            payload: b"newest",
+        ),
+        VisibleEntry(
+            kind: 2,
+            name: clone(k1),
+            origin: clone(local),
+            revision: Some(5),
+            payload: b"changed",
+        ),
+    ]
+    let Diff(key, PayloadDiffers) = compare_visible(left, right_diff, 16) else {
+        fail("payload diff")
+    }
+    assert(key.kind == 2 && list.compare_bytes(key.name, k1) == Equal)
+
+    // Missing entry on right reports OnlyInFirst; extra on right reports OnlyInSecond.
+    let right_short: List[
+        VisibleEntry,
+    ] = [
+        VisibleEntry(
+            kind: 2,
+            name: clone(k1),
+            origin: clone(local),
+            revision: Some(2),
+            payload: b"new",
+        ),
+    ]
+    let Diff(only1, OnlyInFirst) = compare_visible(left, right_short, 16) else {
+        fail("only in first")
+    }
+    assert(list.compare_bytes(only1.name, k2) == Equal)
+
+    let Diff(only2, OnlyInSecond) = compare_visible(right_short, right, 16) else {
+        fail("only in second")
+    }
+    assert(list.compare_bytes(only2.name, k2) == Equal)
+
+    // Zero revision and oversize entry count refuse.
+    let bad_rev: List[
+        VisibleEntry,
+    ] = [
+        VisibleEntry(
+            kind: 2,
+            name: clone(k1),
+            origin: clone(local),
+            revision: Some(0),
+            payload: b"x",
+        ),
+    ]
+    let Invalid = compare_visible(bad_rev, right, 16) else {
+        fail("zero revision")
+    }
+    let Invalid = compare_visible(left, right, 2) else {
+        fail("entry cap")
+    }
+    Ok(())
+}

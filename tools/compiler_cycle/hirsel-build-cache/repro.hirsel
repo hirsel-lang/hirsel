@@ -1,0 +1,364 @@
+pub const AUTH_MAC: u8 = 1
+
+pub const AUTH_ED25519: u8 = 2
+
+pub const AUTH_ENTRY_BYTES: u64 = 48
+
+pub const SIGNED_MESSAGE_BYTES: u64 = 47
+
+pub type PackClass = User | Product
+
+pub type AuthSpan {
+    algorithm: u8,
+    key_id: Inline[u8, 32],
+    start: u64,
+    end: u64,
+}
+
+pub type VisibleEntry {
+    kind: u8,
+    name: Bytes,
+    origin: Bytes,
+    revision: Option[u64],
+    payload: Bytes,
+}
+
+pub type VisibleKey {
+    kind: u8,
+    name: Bytes,
+    origin: Bytes,
+}
+
+pub type DiffReason = PayloadDiffers | OnlyInFirst | OnlyInSecond
+
+pub type CompareResult = Matched(u64) | Empty | Invalid | Diff(VisibleKey, DiffReason)
+
+fn u32_le(data: Bytes, at: u64) -> u64 noalloc {
+    let n: u32 = list.word_le(data, at)
+    int.widen(n)
+}
+
+fn zero(data: Bytes, start: u64, end: u64) -> bool noalloc {
+    for i in start .. end {
+        if data[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn padded8(n: u64) -> Option[u64] noalloc {
+    if n > int.U64_MAX - 7 {
+        return None
+    }
+    Some((n + 7) / 8 * 8)
+}
+
+fn is_hex(ch: u8) -> bool noalloc {
+    (ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'f') || (ch >= b'A' && ch <= b'F')
+}
+
+pub fn parse_generation_dir(name: String) -> Option[u64] noalloc {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n < 2 || raw[0] != b'g' {
+        return None
+    }
+    if n > 2 && raw[1] == b'0' {
+        return None
+    }
+    let mut value = 0u64
+    for i in 1u64 .. n {
+        let ch = raw[i]
+        if ch < b'0' || ch > b'9' {
+            return None
+        }
+        let digit: u64 = int.widen(ch - b'0')
+        if value > (int.U64_MAX - digit) / 10 {
+            return None
+        }
+        value = value * 10 + digit
+    }
+    Some(value)
+}
+
+pub fn classify_pack_name(name: String) -> Option[PackClass] noalloc {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n != 38 && n != 70 {
+        return None
+    }
+    let stem = n - 6
+    if list.compare_bytes(list.slice(raw, stem, n), string.as_bytes(".hpack")) != Equal {
+        return None
+    }
+    for i in 0u64 .. stem {
+        if !is_hex(raw[i]) {
+            return None
+        }
+    }
+    if stem == 32 {
+        Some(User)
+    } else {
+        Some(Product)
+    }
+}
+
+pub fn visible_generation_limit(class: PackClass, total: u64) -> u64 noalloc {
+    match class {
+        User => if total > 2 {
+            2u64
+        } else {
+            total
+        },
+        Product => total,
+    }
+}
+
+pub fn signed_message(root: Inline[u8, 32]) -> Inline[u8, 47] noalloc {
+    let prefix = string.as_bytes("hirsel.pack.v2")
+    let mut out: Inline[u8, 47] = [0; 47]
+    for i in 0u64 .. 14 {
+        out[i] = prefix[i]
+    }
+    out[14] = 0
+    for i in 0u64 .. 32 {
+        out[15 + i] = root[i]
+    }
+    out
+}
+
+fn auth_less(a: AuthSpan, b: AuthSpan) -> bool noalloc {
+    if a.algorithm != b.algorithm {
+        return a.algorithm < b.algorithm
+    }
+    for i in 0u64 .. 32 {
+        if a.key_id[i] != b.key_id[i] {
+            return a.key_id[i] < b.key_id[i]
+        }
+    }
+    false
+}
+
+pub fn parse_authenticators(auth: Bytes, max_count: u64) -> Option[List[AuthSpan]] {
+    let n = list.len(auth)
+    if n < 8 {
+        return None
+    }
+    let count = u32_le(auth, 0)
+    if count == 0 || count > max_count || !zero(auth, 4, 8) {
+        return None
+    }
+    let mut entries: List[AuthSpan] = list.with_capacity(count)
+    let mut at = 8u64
+    for i in 0u64 .. count {
+        if AUTH_ENTRY_BYTES > n - at {
+            return None
+        }
+        if !zero(auth, at + 1, at + 8) || !zero(auth, at + 44, at + 48) {
+            return None
+        }
+        let len = u32_le(auth, at + 40)
+        let start = at + AUTH_ENTRY_BYTES
+        if len > n - start {
+            return None
+        }
+        let Some(pad) = padded8(len) else {
+            return None
+        }
+        if pad > n - start {
+            return None
+        }
+        let end = start + len
+        let next = start + pad
+        if !zero(auth, end, next) {
+            return None
+        }
+        let mut key_id: Inline[u8, 32] = [0; 32]
+        for j in 0u64 .. 32 {
+            key_id[j] = auth[at + 8 + j]
+        }
+        let span = AuthSpan(algorithm: auth[at], key_id: key_id, start: start, end: end)
+        if i > 0 && !auth_less(entries[i - 1], span) {
+            return None
+        }
+        list.push(mut entries, span)
+        at = next
+    }
+    if at != n {
+        return None
+    }
+    Some(take entries)
+}
+
+fn key_order(a: VisibleEntry, b: VisibleEntry) -> Order noalloc {
+    let by_name = list.compare_bytes(a.name, b.name)
+    if by_name != Equal {
+        return by_name
+    }
+    if a.kind < b.kind {
+        return Less
+    }
+    if a.kind > b.kind {
+        return Greater
+    }
+    list.compare_bytes(a.origin, b.origin)
+}
+
+fn rev_value(rev: Option[u64]) -> u64 noalloc {
+    match rev {
+        Some(v) => v,
+        None => 0u64,
+    }
+}
+
+fn entry_order(entries: List[VisibleEntry], a: u64, b: u64) -> Order noalloc {
+    let k = key_order(entries[a], entries[b])
+    if k != Equal {
+        return k
+    }
+    let ra = rev_value(entries[a].revision)
+    let rb = rev_value(entries[b].revision)
+    if ra > rb {
+        return Less
+    }
+    if ra < rb {
+        return Greater
+    }
+    // Tie on equal revision keeps the earlier (newest-pack) index first.
+    if a < b {
+        Less
+    } else if a > b {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn sift(entries: List[VisibleEntry], mut order: List[u64], start: u64, end: u64) noalloc {
+    let mut root = start
+    loop {
+        let child = root * 2 + 1
+        if child >= end {
+            return
+        }
+        let mut pick = child
+        if child + 1 < end && entry_order(entries, order[child], order[child + 1]) == Less {
+            pick = child + 1
+        }
+        if entry_order(entries, order[root], order[pick]) != Less {
+            return
+        }
+        let tmp = order[root]
+        order[root] = order[pick]
+        order[pick] = tmp
+        root = pick
+    }
+}
+
+fn sort_entries(entries: List[VisibleEntry], mut order: List[u64]) noalloc {
+    let n = list.len(order)
+    if n < 2 {
+        return
+    }
+    let mut i = n / 2
+    while i > 0 {
+        i -= 1
+        sift(entries, mut order, i, n)
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        let tmp = order[0]
+        order[0] = order[end]
+        order[end] = tmp
+        sift(entries, mut order, 0, end)
+    }
+}
+
+fn valid_entries(entries: List[VisibleEntry], max_entries: u64) -> bool noalloc {
+    let n = list.len(entries)
+    if n > max_entries {
+        return false
+    }
+    for i in 0u64 .. n {
+        if list.len(entries[i].name) != 32 || list.len(entries[i].origin) != 32 {
+            return false
+        }
+        if entries[i].revision == Some(0u64) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn collapse_indices(entries: List[VisibleEntry], max_entries: u64) -> Option[List[u64]] {
+    if !valid_entries(entries, max_entries) {
+        return None
+    }
+    let n = list.len(entries)
+    let mut order: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut order, i)
+    }
+    sort_entries(entries, mut order)
+    let mut winners: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let idx = order[i]
+        if !list.is_empty(winners) {
+            let prev = winners[list.len(winners) - 1]
+            if key_order(entries[prev], entries[idx]) == Equal {
+                continue
+            }
+        }
+        list.push(mut winners, idx)
+    }
+    Some(take winners)
+}
+
+fn key_of(entry: VisibleEntry) -> VisibleKey {
+    VisibleKey(kind: entry.kind, name: clone(entry.name), origin: clone(entry.origin))
+}
+
+pub fn compare_visible(
+    left: List[VisibleEntry],
+    right: List[VisibleEntry],
+    max_entries: u64,
+) -> CompareResult {
+    let Some(lw) = collapse_indices(left, max_entries) else {
+        return Invalid
+    }
+    let Some(rw) = collapse_indices(right, max_entries) else {
+        return Invalid
+    }
+    let ln = list.len(lw)
+    let rn = list.len(rw)
+    if ln == 0 && rn == 0 {
+        return Empty
+    }
+    let mut li = 0u64
+    let mut ri = 0u64
+    while li < ln && ri < rn {
+        let le = lw[li]
+        let re = rw[ri]
+        let ord = key_order(left[le], right[re])
+        if ord == Less {
+            return Diff(key_of(left[le]), OnlyInFirst)
+        }
+        if ord == Greater {
+            return Diff(key_of(right[re]), OnlyInSecond)
+        }
+        if list.compare_bytes(left[le].payload, right[re].payload) != Equal {
+            return Diff(key_of(left[le]), PayloadDiffers)
+        }
+        li += 1
+        ri += 1
+    }
+    if li < ln {
+        return Diff(key_of(left[lw[li]]), OnlyInFirst)
+    }
+    if ri < rn {
+        return Diff(key_of(right[rw[ri]]), OnlyInSecond)
+    }
+    Matched(ln)
+}
