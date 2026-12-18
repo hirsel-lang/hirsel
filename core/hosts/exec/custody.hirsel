@@ -1,0 +1,239 @@
+// EXEC-5/6. The supervisor owns this slot before birth. C is the already
+// admitted charge, I the pinned child identity. Neither is a wire value.
+// Only the custody owner advances the slot. A waiter never takes it.
+type Phase: key =
+    Reserved
+    | Cancelled
+    | Committed
+    | Starting
+    | Registered
+    | Published
+    | FinishingSignal
+    | StopPending
+    | SweepGroup
+    | StopLeader
+    | CollectLeader
+    | Unconfirmed
+    | Retired
+
+type Record[C, I] {
+    ordinal: u64,
+    charge: Option[C],
+    identity: Option[I],
+    phase: Phase,
+    observed: Option[Termination],
+    wait_delivered: bool,
+    signal_pending: bool,
+}
+
+fn reserve[C, I](ordinal: u64, take charge: C) -> Record[C, I] {
+    Record(
+        ordinal: ordinal,
+        charge: Some(take charge),
+        identity: None,
+        phase: Reserved,
+        observed: None,
+        wait_delivered: false,
+        signal_pending: false,
+    )
+}
+
+// Check cancellation under the owner queue lock. The caller retains
+// its reservation until refusal or a correlated birth is known.
+fn commit_issue[C, I](mut r: Record[C, I], cancelled: bool) -> Result[(), ExecError] {
+    if r.phase != Reserved {
+        return Error(Denied)
+    }
+    if cancelled {
+        r.phase = Cancelled
+        return Error(Aborted)
+    }
+    r.phase = Committed
+    Ok(())
+}
+
+// A failed admission or pre-commit abort has no child. Once born, even
+// a failure before setsid must go through the supervisor's rollback.
+fn unissued[C, I](mut r: Record[C, I]) -> Option[C] {
+    if r.phase != Reserved && r.phase != Cancelled {
+        return None
+    }
+    r.phase = Retired
+    replace(mut r.charge, None)
+}
+
+// Only a definite refusal before birth discharges a committed request.
+// Loss of the helper or an unknown outcome is never such a refusal.
+fn refused[C, I](mut r: Record[C, I], ordinal: u64) -> Option[C] {
+    if r.ordinal != ordinal || r.phase != Committed {
+        return None
+    }
+    r.phase = Retired
+    replace(mut r.charge, None)
+}
+
+fn born[C, I](mut r: Record[C, I], ordinal: u64, take identity: I) -> Option[I] {
+    if r.phase != Committed || r.ordinal != ordinal {
+        return Some(take identity)
+    }
+    r.identity = Some(take identity)
+    r.phase = Starting
+    None
+}
+
+// Setup and watcher registration must both succeed before publication.
+// Failure and undelivered success use the same release path as drop.
+fn registered[C, I](mut r: Record[C, I], ordinal: u64) -> bool {
+    if r.ordinal != ordinal || r.phase != Starting {
+        return false
+    }
+    r.phase = Registered
+    true
+}
+
+fn publish[C, I](mut r: Record[C, I], ordinal: u64) -> bool {
+    if r.ordinal != ordinal || r.phase != Registered {
+        return false
+    }
+    r.phase = Published
+    true
+}
+
+fn same_status(first: Termination, second: Termination) -> bool noalloc {
+    match (first, second) {
+        (Exited(a), Exited(b)) | (Signalled(a), Signalled(b)) => a == b,
+        _ => false,
+    }
+}
+
+// WNOWAIT or the corresponding EXITED frame. A late conflicting report
+// cannot change the first observation. An interrupted wait writes nothing.
+fn observe[C, I](mut r: Record[C, I], ordinal: u64, status: Termination) -> bool {
+    if r.ordinal != ordinal || (r.phase != Published && r.phase != Registered) {
+        return false
+    }
+    if let Some(old) = r.observed {
+        return same_status(old, status)
+    }
+    r.observed = Some(status)
+    true
+}
+
+// Only successful delivery populates the Proc cache. A pending
+// observation alone cannot bypass the first caller's deadline.
+fn wait_result[C, I](
+    mut r: Record[C, I],
+    cancelled: bool,
+    expired: bool,
+) -> Result[Option[Termination], ExecError] {
+    if r.phase != Published {
+        return Error(Denied)
+    }
+    if cancelled {
+        return Error(Aborted)
+    }
+    if !r.wait_delivered && expired {
+        return Error(TimedOut)
+    }
+    r.wait_delivered = option.is_some(r.observed)
+    Ok(r.observed)
+}
+
+// The exclusive Proc loan allows one ordered signal at a time. Commit
+// at queue admission, including after a successful wait.
+fn admit_signal[C, I](mut r: Record[C, I], cancelled: bool) -> Result[(), ExecError] {
+    if r.phase != Published || r.signal_pending {
+        return Error(Denied)
+    }
+    if cancelled {
+        return Error(Aborted)
+    }
+    r.signal_pending = true
+    Ok(())
+}
+
+fn signal_reply[C, I](mut r: Record[C, I], ordinal: u64) -> bool {
+    if r.ordinal != ordinal || !r.signal_pending {
+        return false
+    }
+    r.signal_pending = false
+    if r.phase == FinishingSignal {
+        r.phase = SweepGroup
+    }
+    true
+}
+
+// Move the refund obligation out exactly once. The reserved cleanup
+// storage and original identity remain owned until the consuming wait.
+fn release[C, I](mut r: Record[C, I]) -> Option[C] {
+    r.phase = match r.phase {
+        Starting => StopPending,
+        Registered | Published => if r.signal_pending {
+            FinishingSignal
+        } else {
+            SweepGroup
+        },
+        _ => return None,
+    }
+    replace(mut r.charge, None)
+}
+
+// A pending launch may still be between birth and group setup. Stop
+// the exact child and observe death before sweeping its possible group.
+fn pending_exited[C, I](mut r: Record[C, I], ordinal: u64, status: Termination) -> bool {
+    if r.ordinal != ordinal || r.phase != StopPending {
+        return false
+    }
+    r.observed = Some(status)
+    r.phase = SweepGroup
+    true
+}
+
+// Only the result of the release SIGKILL advances this phase. A
+// previous user signal, including SigKill, cannot discharge it.
+fn swept[C, I](mut r: Record[C, I], ordinal: u64, delivered: bool) -> bool {
+    if r.ordinal != ordinal || r.phase != SweepGroup {
+        return false
+    }
+    r.phase = if !delivered && option.is_none(r.observed) {
+        StopLeader
+    } else {
+        CollectLeader
+    }
+    true
+}
+
+fn leader_stopped[C, I](mut r: Record[C, I], ordinal: u64) -> bool {
+    if r.ordinal != ordinal || r.phase != StopLeader {
+        return false
+    }
+    r.phase = CollectLeader
+    true
+}
+
+// The caller supplies the result of a consuming wait. Neither a wait
+// hint, a successful group send nor ECHILD counts as a collected leader.
+fn reaped[C, I](mut r: Record[C, I], ordinal: u64, status: Termination) -> Option[I] {
+    if r.ordinal != ordinal || r.phase != CollectLeader {
+        return None
+    }
+    if let Some(old) = r.observed {
+        if !same_status(old, status) {
+            return None
+        }
+    }
+    r.phase = Retired
+    replace(mut r.identity, None)
+}
+
+// EMB-3 disconnect with an unknown outcome is a run stop. It disarms
+// the reply, never replays the operation, and does not manufacture a
+// reap. Even a birth that was never delivered may have taken effect.
+fn helper_lost[C, I](mut r: Record[C, I]) -> Option[C] {
+    if r.phase == Retired || r.phase == Unconfirmed {
+        return None
+    }
+    r.phase = Unconfirmed
+    r.signal_pending = false
+    replace(mut r.charge, None)
+}
