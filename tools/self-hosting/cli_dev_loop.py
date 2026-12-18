@@ -17,6 +17,7 @@ import prepared_build
 from package_capture import capture, standard_library
 from package_shell_laws import FILES
 from registered_shell import standalone
+from source_tools import _read_regular_nofollow
 from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.session import isolated_command
 
@@ -61,6 +62,11 @@ def toolchain(work, kit):
     config_export.build_development(work / "export")
     binding = work / "export/binding.json"
     lib = standard_library(ROOT / "core/std", binding, sha256(binding.read_bytes()).hexdigest())
+    # The bound driver verifies each core source independently before use.
+    for module in ("verify_hash", "verify_field", "verify_ecdsa", "p256", "p384",
+                   "verify_ed", "ed25519", "verify_rsa", "rsa"):
+        name = module + ".hirsel"
+        lib["core@1/" + name] = _read_regular_nofollow(ROOT / "core/core" / name)
     raw = capture(lib)
     tools = work / "toolchain"
     tools.mkdir()
