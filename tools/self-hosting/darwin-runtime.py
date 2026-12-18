@@ -28,7 +28,6 @@ ALLOWED_IMPORTS = (
     "geteuid",
     "getpeereid",
     "getsockopt",
-    "mach_vm_allocate",
     "mmap",
     "mprotect",
     "nanosleep",
@@ -39,7 +38,6 @@ ALLOWED_IMPORTS = (
     "shutdown",
     "signal",
     "socket",
-    "task_self_trap",
     "write",
     "writev",
 )
@@ -56,7 +54,7 @@ def assemble_sections() -> list[tuple[str, bytes, int, list[tuple[int, str]]]]:
         obj = Path(tmp) / "darwin-runtime.o"
         subprocess.run(["aarch64-linux-gnu-as", "-o", obj, ASSEMBLY], check=True)
 
-        # Parse relocations per section. Only R_AARCH64_CALL26 (+ 0) is allowed.
+        # Parse relocations per section: R_AARCH64_CALL26 (+ 0) and __hirsel_region ADRP/ADD.
         relocs_by_section: dict[str, list[tuple[int, str]]] = {}
         current_section: str | None = None
         for line in subprocess.check_output(["readelf", "-rW", obj], text=True).splitlines():
@@ -70,16 +68,23 @@ def assemble_sections() -> list[tuple[str, bytes, int, list[tuple[int, str]]]]:
             if current_section is None:
                 raise ValueError(f"relocation outside .text.* section: {line}")
             match = re.fullmatch(
-                r"([0-9a-f]+)\s+[0-9a-f]+\s+R_AARCH64_CALL26\s+0+\s+(\w+) \+ 0",
+                r"([0-9a-f]+)\s+[0-9a-f]+\s+(R_AARCH64_CALL26|R_AARCH64_ADR_PREL_PG_HI21|R_AARCH64_ADD_ABS_LO12_NC)\s+0+\s+(\w+) \+ 0",
                 line.strip(),
             )
             if not match:
                 raise ValueError(f"unsupported Darwin relocation in {current_section}: {line}")
             offset = int(match.group(1), 16)
-            symbol = match.group(2)
-            if symbol not in INTERNAL_CALLS and symbol not in ALLOWED_IMPORTS:
-                raise ValueError(f"disallowed Darwin import {symbol!r} in {current_section}")
-            relocs_by_section[current_section].append((offset, symbol))
+            kind = match.group(2)
+            symbol = match.group(3)
+            if kind == "R_AARCH64_CALL26":
+                if symbol not in INTERNAL_CALLS and symbol not in ALLOWED_IMPORTS:
+                    raise ValueError(f"disallowed Darwin import {symbol!r} in {current_section}")
+                relocs_by_section[current_section].append((offset, symbol))
+            else:
+                if symbol != "__hirsel_region":
+                    raise ValueError(f"unexpected Darwin address relocation {kind} {symbol!r} in {current_section}")
+                tag = "@region_page" if kind == "R_AARCH64_ADR_PREL_PG_HI21" else "@region_off"
+                relocs_by_section[current_section].append((offset, tag))
 
         # Locate trailing $d literal pools per section.
         sections, ends = {}, {}
@@ -111,8 +116,18 @@ def assemble_sections() -> list[tuple[str, bytes, int, list[tuple[int, str]]]]:
                     calls.append(4 * pos)
                 if word & 0xFFE0001F == 0xD4000001:
                     raise ValueError(f"{section}: raw svc instruction at {4 * pos}")
-            if calls != [offset for offset, _ in refs]:
+            call_refs = [offset for offset, sym in refs if not sym.startswith("@")]
+            if calls != call_refs:
                 raise ValueError(f"{section}: BL sites {calls} != relocations {refs}")
+            for offset, sym in refs:
+                if sym == "@region_page":
+                    word, = struct.unpack_from("<I", code, offset)
+                    if (word & 0x9F000000) != 0x90000000 or (word & 0x60FFFFE0) != 0:
+                        raise ValueError(f"{section}: invalid ADRP at {offset}: 0x{word:08x}")
+                elif sym == "@region_off":
+                    word, = struct.unpack_from("<I", code, offset)
+                    if (word & 0xFFC00000) != 0x91000000 or (word & 0x003FFC00) != 0:
+                        raise ValueError(f"{section}: invalid ADD at {offset}: 0x{word:08x}")
             rows.append((name, code, literal, refs))
         return rows
 

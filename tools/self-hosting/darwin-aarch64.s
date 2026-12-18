@@ -1,18 +1,19 @@
 // Direct AArch64 macOS 26 runtime members using checked libSystem imports only.
 // Direct arguments x0..x5, results x0 and x2, status x1. x28 is the budget.
 // Never emit raw svc instructions or touch x18 (Darwin platform register).
-// Static headers and grants live at DARWIN_SHIFT + 0x100000..0x400000 and
-// writable runtime state lives at DARWIN_SHIFT + 0x400000 (above __PAGEZERO).
+// Static headers and grants live in the image-relative 16 KiB-aligned __DATA,__bss
+// zerofill region __hirsel_region[0..0x300000) (sealed PROT_READ before entry), and
+// writable runtime state lives at __hirsel_region[0x300000..0x310000).
 .arch armv8-a+crypto
 
 .macro load_static reg
-    movz \reg, #0x10, lsl #16
-    movk \reg, #0x74, lsl #32
+    adrp \reg, __hirsel_region
+    add \reg, \reg, :lo12:__hirsel_region
 .endm
 
 .macro load_state reg
-    movz \reg, #0x40, lsl #16
-    movk \reg, #0x74, lsl #32
+    load_static \reg
+    add \reg, \reg, #0x300, lsl #12
 .endm
 
 .macro finish
@@ -56,21 +57,6 @@
     mov x25, sp
     mov x19, x16
     ldr x20, .Lconfig
-    bl task_self_trap
-    cbz w0, .Lrefused
-    sub sp, sp, #16
-    load_static x9
-    str x9, [sp]
-    mov x1, sp
-    mov x2, #0x310000
-    mov w3, #0                      // VM_FLAGS_FIXED (non-replacing; KERN_NO_SPACE if occupied)
-    bl mach_vm_allocate
-    ldr x9, [sp]
-    add sp, sp, #16
-    cbnz w0, .Lrefused
-    load_static x10
-    cmp x9, x10
-    b.ne .Lrefused
     load_state x21
     sub x21, x21, #4096
     ldr x22, [x19], #8
@@ -87,12 +73,25 @@
     b .Lheaders
 .Lgrants:
     load_static x9
+    mov x11, x9
     and x10, x20, #0x3ffffffffffffff8
+    add x12, x9, x10
     cbz x10, .Lseed
-1:  ldr x11, [x19], #8
-    str x11, [x9], #8
+1:  ldr x13, [x19], #8
+    str x13, [x11], #8
     subs x10, x10, #8
     b.ne 1b
+    mov x11, x9
+2:  cmp x11, x12
+    b.hs .Lseed
+    ldr x13, [x11]
+    add x13, x13, x9
+    str x13, [x11]
+    ldr x14, [x11, #8]
+    add x14, x14, #32               // 24-byte header + NUL + 7-byte pad
+    and x14, x14, #-8
+    add x11, x11, x14
+    b 2b
 .Lseed:
     tbz x20, #1, .Lseal
     load_state x0
@@ -1224,4 +1223,8 @@
     str x9, [x19, #8]
 .Lusw_ok:
     ldp x29, x30, [sp], #16
+    finish
+
+.section .text.static_base,"ax"
+    load_static x0
     finish

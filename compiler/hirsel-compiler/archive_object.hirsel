@@ -1,12 +1,12 @@
 // An arm64 MH_OBJECT for a checked code section and its read-only pool.
 // Names have no platform prefix here. Relocations index the input names,
 // independently of the order required by LC_DYSYMTAB.
-pub type Location: key = Text(u64) | Hidden(u64) | Constant(u64) | Import
+pub type Location: key = Text(u64) | Hidden(u64) | Constant(u64) | ZeroFill(u64) | Import
 pub type Name {
     name: String,
     location: Location,
 }
-pub type Branch: key = Call26 | Jump26
+pub type Branch: key = Call26 | Jump26 | Page21 | PageOff12
 pub type Fixup: key {
     at: u64,
     kind: Branch,
@@ -19,16 +19,16 @@ fn words(mut out: Bytes, values: List[u32]) {
 }
 
 fn apple_section(
-    mut out: Bytes, header: u64, name: String, address: u64, size: u64, align: u32,
+    mut out: Bytes, seg: String, name: String, address: u64, size: u64, file_off: u32, align: u32,
     reloc: u32, count: u32, flags: u32,
 ) {
     list.append(mut out, string.as_bytes(name))
     list.fill(mut out, 16 - string.byte_len(name), 0)
-    list.append(mut out, b"__TEXT")
-    list.fill(mut out, 10, 0)
+    list.append(mut out, string.as_bytes(seg))
+    list.fill(mut out, 16 - string.byte_len(seg), 0)
     list.put_word_le(mut out, address)
     list.put_word_le(mut out, size)
-    words(mut out, [int.narrow(header + address), align, reloc, count, flags, 0, 0, 0])
+    words(mut out, [file_off, align, reloc, count, flags, 0, 0, 0])
 }
 
 // Mach-O arm64 relocations have a four-byte field. Reject words whose
@@ -37,6 +37,12 @@ fn field(word: u32, kind: Branch) -> Result[u32, Fault] {
     match kind {
         Call26 => if word == 0x94000000 { return Ok(0x2d000000) },
         Jump26 => if word == 0x14000000 { return Ok(0x2d000000) },
+        Page21 => if (word & 0x9F000000u32) == 0x90000000u32 && (word & 0x60FFFFE0u32) == 0 {
+            return Ok(0x3d000000)
+        },
+        PageOff12 => if (word & 0xFFC00000u32) == 0x91000000u32 && (word & 0x003FFC00u32) == 0 {
+            return Ok(0x4c000000)
+        },
     }
     Error(Relocation)
 }
@@ -54,6 +60,13 @@ pub fn object(
 pub fn object_aligned(
     target: String, code: Bytes, pool: Bytes, names: List[Name], refs: List[Fixup], text_align: u32,
 ) -> Result[Bytes, Fault] {
+    object_darwin(target, code, pool, 0, names, refs, text_align)
+}
+
+pub fn object_darwin(
+    target: String, code: Bytes, pool: Bytes, zerofill: u64,
+    names: List[Name], refs: List[Fixup], text_align: u32,
+) -> Result[Bytes, Fault] {
     let platform: u32 = match target {
         "aarch64-apple-darwin" => 1,
         "aarch64-apple-ios" => 2,
@@ -62,16 +75,20 @@ pub fn object_aligned(
     }
     let n = list.len(code)
     let count = list.len(names)
-    if n > 0x7fffffff || list.len(pool) > 0xffffffff || count > 0x1000000 {
+    if n > 0x7fffffff || list.len(pool) > 0xffffffff || zerofill > 0x7fffffff || count > 0x1000000 {
         return Error(Limit)
     }
     if n % 4 != 0 || list.len(refs) > n / 4 { return Error(Relocation) }
     let has_pool = !list.is_empty(pool)
-    let sections = if has_pool { 2u32 } else { 1u32 }
+    let has_bss = zerofill > 0
+    let sections = 1u32 + (if has_pool { 1u32 } else { 0u32 }) + (if has_bss { 1u32 } else { 0u32 })
+    let bss_sect: u32 = if has_pool { 3u32 } else { 2u32 }
     let commands = FIXED + int.widen::[u32, u64](sections) * 80
     let header = (commands + 15) / 16 * 16
     let data = if has_pool { (n + 7) / 8 * 8 } else { n }
     let size = data + list.len(pool)
+    let bss_addr = if has_bss { (size + 16383) / 16384 * 16384 } else { size }
+    let vmsize = if has_bss { bss_addr + zerofill } else { size }
     let rel = header + (size + 7) / 8 * 8
     let mut defined = 0u32
     let mut seen: Map[String, bool] = map.new()
@@ -88,6 +105,7 @@ pub fn object_aligned(
             Import => continue,
             Text(at) | Hidden(at) => if at >= n || at % 4 != 0 { return Error(Symbol) },
             Constant(at) => if at >= list.len(pool) { return Error(Symbol) },
+            ZeroFill(at) => if !has_bss || at >= zerofill { return Error(Symbol) },
         }
         defined += 1
     }
@@ -120,13 +138,14 @@ pub fn object_aligned(
     words(mut out, [0xfeedfacf, 0x0100000c, 0, 1, 4, int.narrow(commands - 32), 0x2000, 0])
     words(mut out, [25, 72 + 80 * sections])
     list.fill(mut out, 24, 0)
-    list.put_word_le(mut out, size)
+    list.put_word_le(mut out, vmsize)
     list.put_word_le(mut out, header)
     list.put_word_le(mut out, size)
     words(mut out, [7, 7, sections, 0])
     let reloc_offset: u32 = if list.len(refs) == 0 { 0 } else { int.narrow(rel) }
-    apple_section(mut out, header, "__text", 0, n, text_align, reloc_offset, int.narrow(list.len(relocations) / 8), 0x80000400)
-    if has_pool { apple_section(mut out, header, "__const", data, list.len(pool), 3, 0, 0, 0) }
+    apple_section(mut out, "__TEXT", "__text", 0, n, int.narrow(header), text_align, reloc_offset, int.narrow(list.len(relocations) / 8), 0x80000400)
+    if has_pool { apple_section(mut out, "__TEXT", "__const", data, list.len(pool), int.narrow(header + data), 3, 0, 0, 0) }
+    if has_bss { apple_section(mut out, "__DATA", "__bss", bss_addr, zerofill, 0, 14, 0, 0, 1) }
     words(mut out, [50, 24, platform, 0x1a0000, 0x1a0000, 0])
     words(mut out, [2, 24, int.narrow(sym), external, int.narrow(strings), int.narrow(strsize)])
     words(mut out, [11, 80, 0, 0, 0, defined, defined, external - defined])
@@ -149,6 +168,7 @@ pub fn object_aligned(
                 Text(at) => (0x10fu32, at),
                 Hidden(at) => (0x11fu32, at),
                 Constant(at) => (0x20fu32, data + at),
+                ZeroFill(at) => ((bss_sect << 8) | 0x0fu32, bss_addr + at),
             }
             words(mut out, [off, flags])
             list.put_word_le(mut out, value)

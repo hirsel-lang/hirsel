@@ -128,7 +128,7 @@ def _build_darwin(
                 if proc.returncode != 0 or proc.stderr or not proc.stdout:
                     err = proc.stderr.decode("utf-8", errors="replace").strip()
                     raise Refused(f"Darwin dev-control object layout failed ({proc.returncode}): {err}")
-                linked = darwin_link.link_macho(proc.stdout, tbd_bytes, lld_path)
+                linked = darwin_link.link_macho(proc.stdout, tbd_bytes, lld_path, lld_sha256=lld_sha256)
                 darwin_link.verify_macho(linked, image_limit=IMAGE_LIMIT)
                 return linked
 
