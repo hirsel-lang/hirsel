@@ -129,6 +129,26 @@ fn omitted() { fail("not selected") }
     dep_dir = {**fx_files, "lib/lib.hirsel": files_base["lib/lib.hirsel"] + b"\npub fn dep_dir(d: Dir) {}\n"}
     request("fixture does not widen dependency", capture(dep_dir), mode="test", flags=("--list", *fx_flags),
             refuse=b"member capability unsupported")
+    # Test emission admits Path dependency authority ceilings and still refuses violations and narrower edges.
+    auth_test = dict(files_base)
+    auth_test["app/hirsel.hcfg"] = files_base["app/hirsel.hcfg"].replace(
+        b"authority: []", b"authority: [Stdout]").replace(
+        b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [Stdout], runs: [])),\n    program:')
+    auth_test["lib/lib.hirsel"] = files_base["lib/lib.hirsel"] + b'\npub fn say(o: Stdout) waits { let _ = stdout.write(o, "ok\\n") }\n'
+    auth_test["app/tests/laws.hirsel"] = b"@test\nfn calls_dep(o: Stdout) waits { answer.say(o) }\n"
+    calls_dep = "local/app@1/laws/calls_dep"
+    run(request("test emit authorized path dep", capture(auth_test), mode="test", flags=("--exact", calls_dep))["body"],
+        [], 0, stdout=b"ok\n")
+    request("test emit narrower second edge refused", capture({
+        **auth_test,
+        "app/hirsel.hcfg": files_base["app/hirsel.hcfg"].replace(
+            b"authority: []", b"authority: [Stdout]", 1).replace(
+            b"    program:", b'    tests: Some(Tests(sources: [("tests/laws.hirsel", "laws")], grants: [Stdout], runs: [])),\n    program:'),
+    }), mode="test", flags=("--exact", calls_dep), refuse=b"member capability unsupported")
+    request("test emit path dep exceeds authority refused", capture({
+        **auth_test,
+        "lib/lib.hirsel": auth_test["lib/lib.hirsel"] + b"\npub fn bad_in(i: Stdin) {}\n",
+    }), mode="test", flags=("--exact", calls_dep), refuse=b"member capability unsupported")
 
 
 def dir_build_cases(request, files_base):
