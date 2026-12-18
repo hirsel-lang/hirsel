@@ -187,6 +187,68 @@ b0:
     ]);
 }
 
+fn runtime_descriptors() {
+    let source = r#"core v1
+sig g0 = (u64, u32) -> ()
+sig g1 = (u64) -> (u64)
+sig g2 = (u32, u64) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+b0(v0: u64, v1: u32):
+  v2: u64 = call rt.args_len g1 (v0)
+  call rt.telemetry_add g2 (v1, v2)
+  return
+}
+"#;
+    let token = r#"core v1
+pointee p0 = token task
+sig g0 = (borrow view p0) -> ()
+inst n0 = app@1/main/f [] []
+fn f0 = n0 g0 {
+b0(v0: ptr p0):
+  call rt.cancel g0 (v0)
+  return
+}
+"#;
+    let bad = source
+        .replace("g1 = (u64)", "g1 = (u32)")
+        .replace("g1 (v0)", "g1 (v1)");
+    let mut cases = vec![
+        (source.to_owned(), String::new()),
+        (token.to_owned(), String::new()),
+        (
+            token.replace("token task", "token receiver"),
+            "f0: b0: Cancel through another signature".to_owned(),
+        ),
+        (
+            token.replace("borrow view", "borrow mut"),
+            "f0: b0: Cancel through another signature".to_owned(),
+        ),
+        (bad, "f0: b0: ArgsLen through another signature".to_owned()),
+        (
+            source.replace("g2 (v1, v2)", "g0 (v2, v1)"),
+            "f0: b0: TelemetryAdd through another signature".to_owned(),
+        ),
+    ];
+    for (name, op) in [
+        ("cancel", "Cancel"),
+        ("channel_depth", "ChannelDepth"),
+        ("cores_available", "CoresAvailable"),
+        ("current_grant", "ByteGrant { current: true }"),
+        ("root_grant", "ByteGrant { current: false }"),
+    ] {
+        cases.push((
+            source.replace("args_len", name),
+            format!("f0: b0: {op} through another signature"),
+        ));
+    }
+    let inputs: Vec<_> = cases
+        .iter()
+        .map(|(source, why)| (source.as_str(), why.as_str()))
+        .collect();
+    parity_laws(&inputs);
+}
+
 fn vectors() {
     let source = r#"core v1
 sig g0 = (v4xf32, v4xu32, v8xi16, u64) -> ()
@@ -234,6 +296,7 @@ b0(v0: v4xf32, v1: v4xu32, v2: v8xi16, v3: u64):
 
 pub(super) fn operations() {
     vectors();
+    runtime_descriptors();
     let scalar = r#"core v1
 sig g0 = () -> ()
 inst n0 = app@1/main/f [] []
