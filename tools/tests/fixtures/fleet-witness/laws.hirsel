@@ -1,0 +1,383 @@
+type Scenario: key = Independent | SharedRelay | CrossHop | Missing | BadObservation | Gap
+
+fn slot(s: disruption.Slot) -> path_driver.Slot {
+    path_driver.Slot(node: s.node, incarnation: s.incarnation, revision: s.revision)
+}
+
+fn watch_key(p: disruption.Probe) -> path_driver.Probe {
+    let context = 100 * p.target.node + 2 * p.witness.node
+    path_driver.Probe(
+        epoch: p.epoch,
+        window: p.window,
+        target: slot(p.target),
+        witness: slot(p.witness),
+        snapshot: 11,
+        policy: 3,
+        controller_context: context,
+        witness_context: context + 1,
+        controller_conn_gen: 1,
+        witness_conn_gen: 1,
+    )
+}
+
+fn dependency(d: path_driver.Dependency) -> fleet_kernel.survival.Dependency {
+    match d {
+        HostDomain(n) => HostDomain(n),
+        AccessPath(n) => AccessPath(n),
+        Overlay(n) => Overlay(n),
+        Contact(n) => Contact(n),
+        Relay(n) => Relay(n),
+        Front(n) => Front(n),
+        Controller(n) => Controller(n),
+        StoreRoute(n) => StoreRoute(n),
+        StorageDomain(n) => StorageDomain(n),
+    }
+}
+
+fn project(
+    history: Option[path_driver.History],
+    p: path_driver.Probe,
+    hop: path_driver.Hop,
+) -> Option[List[fleet_kernel.survival.Dependency]] {
+    let Some(h) = view history else {
+        return None
+    }
+    let deps = path_driver.transit(h, p, hop)?
+    let mut keys: List[fleet_kernel.survival.Dependency] = list.new()
+    for d in deps {
+        list.push(mut keys, dependency(d))
+    }
+    Some(take keys)
+}
+
+fn note(
+    mut pair: network_lab.Pair,
+    key: path_driver.Dependency,
+    age: u64,
+) -> Result[(), path_driver.Reason] {
+    path_driver.observe_underlay(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        network_lab.SERVER,
+        Some(path_driver.Underlay(measured_at_ns: pair.now, max_age_ns: age, dependencies: [key])),
+    )
+}
+
+fn start(
+    mut pair: network_lab.Pair,
+    p: path_driver.Probe,
+    hop: path_driver.Hop,
+) -> path_driver.Watch {
+    result
+        .unwrap(path_driver.begin_watch(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        p,
+        hop,
+    ))
+}
+
+fn finish(
+    mut pair: network_lab.Pair,
+    take watch: path_driver.Watch,
+) -> Option[path_driver.History] {
+    match path_driver.end_watch(mut pair.client.driver, mut pair.client.ep, pair.now, take watch) {
+        Ok(take history) => Some(take history),
+        Error(_) => None,
+    }
+}
+
+// Read only from this authenticated lab connection. Never interpret contact
+// traffic, a successful enqueue or an unrelated stream as a probe result.
+fn receive(mut pair: network_lab.Pair, reply: bool, size: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(size + 1)
+    for _ in 0u64 .. 100 {
+        network_lab.step(mut pair)
+        if reply {
+            let _ = quic.read(mut pair.client.ep, pair.client.handle, pair.stream, mut data)
+        } else {
+            let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut data)
+        }
+        if list.len(data) >= size {
+            break
+        }
+    }
+    assert(list.len(data) == size)
+    take data
+}
+
+fn target_hop(
+    r: Random,
+    key: path_driver.Probe,
+    request: Bytes,
+    scenario: Scenario,
+) -> Option[path_driver.History] {
+    let second = key.witness.node == 4
+    let direct = if scenario == CrossHop {
+        !second
+    } else {
+        second && scenario != SharedRelay
+    }
+    let context = key.witness_context
+    let mut pair = network_lab.connect_peer(
+        r,
+        network_lab.router(context, false, direct),
+        true,
+        network_lab.SERVER,
+        context,
+        key.target.node,
+    )
+    let dep: path_driver.Dependency = if direct {
+        Overlay(7)
+    } else {
+        Relay(7)
+    }
+    result.unwrap(note(mut pair, dep, 5 * network_lab.SECOND))
+    let watch = start(mut pair, key, WitnessToTarget)
+    let before = result.unwrap(path_driver.traffic(pair.client.driver, network_lab.SERVER))
+    let drops = pair.net.drops
+    if direct {
+        network_lab.inject(mut pair.net, CutDirect(true))
+    } else {
+        network_lab.inject(mut pair.net, Restart)
+    }
+    let sent = pair.now
+    network_lab.enqueue(mut pair, request)
+    network_lab.step(mut pair)
+    if second && scenario == Gap {
+        result
+            .unwrap(path_driver.observe_underlay(
+            mut pair.client.driver,
+            mut pair.client.ep,
+            pair.now,
+            network_lab.SERVER,
+            None,
+        ))
+        network_lab.step(mut pair)
+        result.unwrap(note(mut pair, dep, 5 * network_lab.SECOND))
+    }
+    let mut invalid = false
+    if second && scenario == BadObservation {
+        let Error(Unvalidated) = note(mut pair, dep, 0) else {
+            fail("zero-age evidence was accepted")
+        }
+        invalid = true
+    }
+    network_lab.run_for(mut pair, disruption.TICK)
+    let after = result.unwrap(path_driver.traffic(pair.client.driver, network_lab.SERVER))
+    assert(pair.now >= sent + disruption.TICK && pair.now < sent + 2 * disruption.TICK)
+    assert(
+        after.datagrams > before.datagrams && after.bytes > before.bytes && pair.net.drops > drops,
+    )
+    assert(!network_lab.lost(pair))
+    let mut data: Bytes = list.with_capacity(128)
+    let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut data)
+    assert(list.len(data) == 0)
+    let _ = quic.read(mut pair.client.ep, pair.client.handle, pair.stream, mut data)
+    assert(list.len(data) == 0)
+    let history = finish(mut pair, take watch)
+    assert(option.is_some(history))
+    if invalid || (second && scenario == Missing) {
+        return None
+    }
+    take history
+}
+
+type Evidence {
+    answer: disruption.Answer,
+    control: Option[List[fleet_kernel.survival.Dependency]],
+    target: Option[List[fleet_kernel.survival.Dependency]],
+}
+
+fn observe(r: Random, p: disruption.Probe, scenario: Scenario) -> Evidence {
+    let key = watch_key(p)
+    let shared_before = scenario == CrossHop && p.witness.node == 3
+    let context = key.controller_context
+    let mut pair = network_lab.connect_peer(
+        r,
+        network_lab.router(context, false, !shared_before),
+        true,
+        network_lab.SERVER,
+        context,
+        p.witness.node,
+    )
+    let first: path_driver.Dependency = if shared_before {
+        Relay(7)
+    } else {
+        AccessPath(p.witness.node)
+    }
+    result.unwrap(note(mut pair, first, 5 * network_lab.SECOND))
+    let watch = start(mut pair, key, ControllerToWitness)
+    let request_codec: std.codec.Codec[disruption.Probe] = std.codec.of()
+    let mut request: Bytes = list.new()
+    result.unwrap(std.codec.encode(request_codec, mut request, p))
+    network_lab.enqueue(mut pair, request)
+    let received = receive(mut pair, false, list.len(request))
+    let probe = result.unwrap(std.codec.decode(request_codec, received))
+    assert(probe == p)
+    if shared_before {
+        // A later carrier change must not erase the relay used by the request.
+        result.unwrap(note(mut pair, Relay(8), 5 * network_lab.SECOND))
+    }
+    let history = target_hop(r, key, received, scenario)
+    network_lab.run_for(mut pair, disruption.TICK)
+    let codec: std.codec.Codec[(disruption.Probe, disruption.Verdict)] = std.codec.of()
+    let mut response: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut response, (probe, TimedOut)))
+    let written = result
+        .unwrap(path_driver.write(
+        mut pair.server.driver,
+        mut pair.server.ep,
+        pair.now,
+        pair.stream,
+        response,
+    ))
+    assert(written == list.len(response))
+    let raw = receive(mut pair, true, written)
+    let control = finish(mut pair, take watch)
+    let a = project(control, key, ControllerToWitness)
+    let b = project(history, key, WitnessToTarget)
+    if shared_before {
+        assert(a == Some([Relay(7), Relay(8)]))
+    } else {
+        assert(a == Some([AccessPath(p.witness.node)]))
+    }
+    if shared_before {
+        assert(b == Some([Overlay(7)]))
+    } else if p.witness.node == 3 || scenario == SharedRelay || scenario == CrossHop {
+        assert(b == Some([Relay(7)]))
+    } else if scenario == Independent {
+        assert(b == Some([Overlay(7)]))
+    } else {
+        assert(b == None)
+    }
+    let (answered, verdict) = result.unwrap(std.codec.decode(codec, raw))
+    assert(answered == p && verdict == TimedOut)
+    Evidence(answer: disruption.Answer(probe: answered, verdict), control: take a, target: take b)
+}
+
+fn peer(node: u64, domain: String, heard: u64) -> disruption.Peer {
+    disruption.Peer(
+        slot: disruption.Slot(node, incarnation: 7, revision: 1),
+        domain: option.unwrap(fleet_kernel.roster.parse_domain(domain)),
+        heard: Some(heard),
+        fresh_since: 0,
+    )
+}
+
+// These are deliberately wrong interpretations of the same four replies.
+// One drops the type tag. The other ignores transit evidence entirely.
+fn untyped(keys: Option[List[fleet_kernel.survival.Dependency]]) -> u64 {
+    let Some(list_keys) = view keys else {
+        fail("missing key")
+    }
+    match list_keys[0] {
+        Relay(n) | Overlay(n) => n,
+        _ => fail("unexpected path"),
+    }
+}
+
+fn paths(keys: Option[List[fleet_kernel.survival.Dependency]]) -> String {
+    let Some(deps) = view keys else {
+        return "None"
+    }
+    let mut label = string.new()
+    for dep in deps {
+        match dep {
+            AccessPath(id) => string.push(mut label, "AccessPath(\(id))"),
+            Relay(id) => string.push(mut label, "Relay(\(id))"),
+            Overlay(id) => string.push(mut label, "Overlay(\(id))"),
+            _ => fail("unexpected fixture path"),
+        }
+    }
+    take label
+}
+
+fn record(mut observer: disruption.Observer, e: Evidence, out: Stdout) waits {
+    let p = e.answer.probe
+    disruption.observe_transit(mut observer, p, e.control, e.target)
+    let first = paths(e.control)
+    let second = paths(e.target)
+    result
+        .unwrap(stdout.write(
+        out, "ProbeResult \(p.epoch) \(p.window) \(p.target.node)/\(p.target.incarnation) \(p.witness.node)/\(p.witness.incarnation) TimedOut [\(first)] [\(second)]\n",
+    ))
+}
+
+fn check(r: Random, out: Stdout, scenario: Scenario) waits {
+    let now = disruption.WINDOW
+    let mut peers: List[
+        disruption.Peer,
+    ] = [peer(1, "west", 0), peer(2, "west", 0), peer(3, "north", now), peer(4, "east", now)]
+    let mut observer = disruption.start(9, now, 1, None)
+    let probes = disruption.sample(mut observer, now, 1, peers, [], true)
+    assert(list.len(probes) == 4)
+    let mut answers: List[disruption.Answer] = list.new()
+    let mut unsafe_suspects = 0u64
+    for i in 0u64 .. 2 {
+        let first = observe(r, probes[2 * i], scenario)
+        let second = observe(r, probes[2 * i + 1], scenario)
+        let a = first.answer
+        let b = second.answer
+        assert(a.probe.target == b.probe.target && a.probe.target.node == i + 1)
+        assert(a.probe.witness.node == 3 && b.probe.witness.node == 4)
+        record(mut observer, first, out)
+        record(mut observer, second, out)
+        list.push(mut answers, a)
+        list.push(mut answers, b)
+        if a.verdict == TimedOut
+            && b.verdict == TimedOut
+            && (scenario != Independent || untyped(first.target) != untyped(second.target)) {
+            unsafe_suspects += 1
+        }
+    }
+    let at = now + 2 * disruption.TICK
+    peers[2].heard = Some(at)
+    peers[3].heard = Some(at)
+    let _ = disruption.sample(mut observer, at, 1, peers, answers, true)
+    let s = disruption.status(observer)
+    result
+        .unwrap(stdout.write(
+        out, "answers=\(list.len(answers)) eligible=\(s.eligible) suspect=\(s.suspect) unknown=\(s.unknown) unsafe=\(unsafe_suspects)\n",
+    ))
+    assert(s.eligible == 2 && s.suspect != unsafe_suspects)
+    if scenario == Independent {
+        assert(s.suspect == 2 && s.unknown == 0 && s.trip == Some(ZoneMajority(peers[0].domain)))
+        assert(unsafe_suspects == 0)
+    } else {
+        assert(s.suspect == 0 && s.unknown == 2 && s.trip == None)
+        assert(unsafe_suspects == 2)
+    }
+}
+
+@test
+fn independent(r: Random, out: Stdout) waits {
+    check(r, out, Independent)
+}
+
+@test
+fn shared_relay(r: Random, out: Stdout) waits {
+    check(r, out, SharedRelay)
+}
+
+@test
+fn missing_hop(r: Random, out: Stdout) waits {
+    check(r, out, Missing)
+}
+
+@test
+fn observation_error(r: Random, out: Stdout) waits {
+    check(r, out, BadObservation)
+}
+
+@test
+fn coverage_gap(r: Random, out: Stdout) waits {
+    check(r, out, Gap)
+}
+
+@test
+fn earlier_relay_on_opposite_hop(r: Random, out: Stdout) waits {
+    check(r, out, CrossHop)
+}
