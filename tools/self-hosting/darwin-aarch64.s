@@ -59,7 +59,7 @@
     load_static x0
     mov x1, #0x310000
     mov w2, #3                      // PROT_READ | PROT_WRITE
-    mov w3, #0x1002                 // MAP_PRIVATE | MAP_ANON
+    mov w3, #0x1012                 // MAP_PRIVATE | MAP_ANON | MAP_FIXED
     mov w4, #-1
     mov x5, #0
     bl mmap
