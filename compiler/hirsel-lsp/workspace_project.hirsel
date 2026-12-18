@@ -1,0 +1,395 @@
+// Diagnostic, refusal, fault, and member-error projection for workspace.Provider.
+
+fn line_col_1based(src: Bytes, at: u64) -> (u64, u64) {
+    let limit = if at > list.len(src) { list.len(src) } else { at }
+    let mut line = 1u64
+    let mut col = 1u64
+    for i in 0u64 .. limit {
+        if src[i] == b'\n' {
+            line += 1
+            col = 1
+        } else if (src[i] & 0xc0) != 0x80 {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+fn extract_line_text(src: Bytes, at: u64) -> String {
+    let n = list.len(src)
+    let pos = if at > n { n } else { at }
+    let mut start = pos
+    while start > 0 && src[start - 1] != b'\n' { start -= 1 }
+    let mut end = pos
+    while end < n && src[end] != b'\n' { end += 1 }
+    if end > start && src[end - 1] == b'\r' { end -= 1 }
+    match string.from_utf8(clone(list.slice(src, start, end))) {
+        Ok(take s) => s,
+        Error(_) => "",
+    }
+}
+
+fn find_unit_index(units: List[source.syntax.Unit], byte_offset: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(units) {
+        let u = view units[i]
+        if byte_offset >= u.start && byte_offset <= u.start + u.len {
+            if byte_offset < u.start + u.len || u.len == 0 || i + 1 == list.len(units) { return Some(i) }
+        }
+    }
+    if !list.is_empty(units) { return Some(list.len(units) - 1) }
+    None
+}
+
+pub fn snapshot_unit_path(unit_name: String, is_single_root: bool) -> String {
+    if is_single_root {
+        if let Some(inner) = strip_prefix_dir(unit_name, VIRTUAL_ROOT) {
+            return "\(diagnostics.ROOT_MEMBER)/\(inner)"
+        }
+    }
+    clone(unit_name)
+}
+
+fn push_json_opt_str(mut out: String, val: Option[String]) {
+    match val {
+        Some(s) => std.json.push_quoted(mut out, s),
+        None => string.push(mut out, "null"),
+    }
+}
+
+fn build_facts_json(
+    rule: String,
+    module_path: String,
+    rel_start: u64,
+    rel_end: u64,
+    line: u64,
+    col: u64,
+    end_line: u64,
+    end_col: u64,
+    line_text: String,
+    declared: Option[String],
+    required: Option[String],
+) -> String {
+    let mut out = "{\"comparison\":null,\"declared\":"
+    push_json_opt_str(mut out, declared)
+    string.push(mut out, ",\"primary\":{\"column\":\(col),\"end_column\":\(end_col),\"end_line\":\(end_line),\"line\":\(line),\"line_text\":")
+    std.json.push_quoted(mut out, line_text)
+    string.push(mut out, ",\"module\":")
+    std.json.push_quoted(mut out, module_path)
+    string.push(mut out, ",\"span\":{\"end\":\(rel_end),\"start\":\(rel_start)}},\"required\":")
+    push_json_opt_str(mut out, required)
+    string.push(mut out, ",\"rule\":")
+    std.json.push_quoted(mut out, rule)
+    string.push(mut out, ",\"secondary\":[]}")
+    take out
+}
+
+fn project_span_diag(
+    src: Bytes,
+    units: List[source.syntax.Unit],
+    is_single_root: bool,
+    rule: String,
+    span: source.lex.Span,
+    message: String,
+    declared: Option[String],
+    required: Option[String],
+    definition: Option[source.lex.Span],
+) -> (compiler.Diagnostic, compiler.RowFacts) {
+    let raw_start: u64 = int.widen(span.start)
+    let raw_end: u64 = raw_start + int.widen(span.len)
+    let (mod_path, rel_start, rel_end, line, col, end_line, end_col, line_text) = match find_unit_index(units, raw_start) {
+        Some(idx) => {
+            let u = view units[idx]
+            let unit_bytes = list.slice(src, u.start, u.start + u.len)
+            let rs = if raw_start >= u.start { raw_start - u.start } else { 0u64 }
+            let re = if raw_end >= u.start { raw_end - u.start } else { rs }
+            let re_clamped = if re > u.len { u.len } else { re }
+            let (l0, c0) = line_col_1based(unit_bytes, rs)
+            let (l1, c1) = line_col_1based(unit_bytes, re_clamped)
+            let lt = extract_line_text(unit_bytes, rs)
+            (snapshot_unit_path(u.name, is_single_root), rs, re_clamped, l0, c0, l1, c1, lt)
+        },
+        None => ("", raw_start, raw_end, 1u64, 1u64, 1u64, 1u64, ""),
+    }
+    let mut related: List[compiler.Related] = list.new()
+    let mut causes: List[compiler.Cause] = list.new()
+    if let Some(def_span) = definition {
+        let ds: u64 = int.widen(def_span.start)
+        let de: u64 = ds + int.widen(def_span.len)
+        if let Some(didx) = find_unit_index(units, ds) {
+            let du = view units[didx]
+            let dub = list.slice(src, du.start, du.start + du.len)
+            let drs = if ds >= du.start { ds - du.start } else { 0u64 }
+            let dre_raw = if de >= du.start { de - du.start } else { drs }
+            let dre = if dre_raw > du.len { du.len } else { dre_raw }
+            let (dl0, dc0) = line_col_1based(dub, drs)
+            let (dl1, dc1) = line_col_1based(dub, dre)
+            let dpath = snapshot_unit_path(du.name, is_single_root)
+            list.push(
+                mut related,
+                compiler.Related(
+                    at: compiler.Span(file: clone(dpath), line: dl0, column: dc0, end_line: dl1, end_column: dc1),
+                    role: "declared here",
+                ),
+            )
+            list.push(
+                mut causes,
+                compiler.Cause(
+                    at: compiler.Origin(path: take dpath, start: drs, end: dre),
+                    role: DeclaredHere,
+                    label: "declared here",
+                ),
+            )
+        }
+    }
+    let diag = compiler.Diagnostic(
+        rule: clone(rule),
+        at: compiler.Span(
+            file: clone(mod_path),
+            line: line,
+            column: col,
+            end_line: end_line,
+            end_column: end_col,
+        ),
+        message: clone(message),
+        declared: clone(declared),
+        required: clone(required),
+        related: take related,
+        fixes: list.new(),
+    )
+    let data = if !string.is_empty(rule) {
+        Some(build_facts_json(
+            rule,
+            clone(mod_path),
+            rel_start,
+            rel_end,
+            line,
+            col,
+            end_line,
+            end_col,
+            line_text,
+            declared,
+            required,
+        ))
+    } else {
+        None
+    }
+    let facts = compiler.RowFacts(
+        kind: CheckRefusal,
+        primary: Some(compiler.Origin(path: take mod_path, start: rel_start, end: rel_end)),
+        causes: take causes,
+        data: take data,
+        fixes: list.new(),
+        preferred: None,
+    )
+    (take diag, take facts)
+}
+
+fn project_refusal(m: source.syntax.Module, is_single_root: bool, r: hcompiler.check.Refusal) -> (compiler.Diagnostic, compiler.RowFacts) {
+    if let Some(f) = view r.finding {
+        return project_span_diag(m.source, m.units, is_single_root, f.rule, f.at, f.message, f.declared, f.required, f.definition)
+    }
+    if r.message == "unknown name" {
+        let start: u64 = int.widen(r.span.start)
+        let end = start + int.widen(r.span.len)
+        let ident = if end <= list.len(m.source) {
+            match string.from_utf8(clone(list.slice(m.source, start, end))) {
+                Ok(take s) => s,
+                Error(_) => "",
+            }
+        } else { "" }
+        let msg = if string.is_empty(ident) { "unknown name" } else { "name `\(ident)` was not found" }
+        return project_span_diag(m.source, m.units, is_single_root, "LANG-7", r.span, msg, None, None, None)
+    }
+    if r.message == "expected a `mut` argument"
+        || r.message == "a `mut` argument must be a local, its field or element"
+        || r.message == "a `mut` argument must be a mutable local" {
+        return project_span_diag(m.source, m.units, is_single_root, "OWN-7", r.span, r.message, None, None, None)
+    }
+    if r.message == "match does not cover every value" {
+        return project_span_diag(
+            m.source, m.units, is_single_root, "LANG-17", r.span,
+            "match is missing cases (does not cover every value)", None, None, None,
+        )
+    }
+    project_span_diag(m.source, m.units, is_single_root, "", r.span, r.message, None, None, None)
+}
+
+fn project_fault(
+    text: Bytes,
+    units: List[source.syntax.Unit],
+    is_single_root: bool,
+    fault: source.syntax.Fault,
+) -> (compiler.Diagnostic, compiler.RowFacts) {
+    match fault {
+        source.syntax.Lexical(r) => project_span_diag(
+            text,
+            units,
+            is_single_root,
+            "",
+            r.span,
+            "lexical refusal \(r.code)",
+            None,
+            None,
+            None,
+        ),
+        source.syntax.Syntax(code: code, span: span) => project_span_diag(
+            text,
+            units,
+            is_single_root,
+            "",
+            span,
+            source.syntax.fault_text(code),
+            None,
+            None,
+            None,
+        ),
+    }
+}
+
+fn append_refusal_unique(
+    m_inspect: source.syntax.Module,
+    is_single_root: bool,
+    mut rows: List[compiler.Diagnostic],
+    mut facts: List[compiler.RowFacts],
+    r: hcompiler.check.Refusal,
+) {
+    let (take d, take f) = project_refusal(m_inspect, is_single_root, r)
+    for prev in rows {
+        if prev.rule == d.rule && prev.at.file == d.at.file && prev.at.line == d.at.line
+            && prev.at.column == d.at.column && prev.message == d.message {
+            return
+        }
+    }
+    list.push(mut rows, take d)
+    list.push(mut facts, take f)
+}
+
+fn split_manifest_error(directory: String, message: String) -> (String, String) {
+    let b = string.as_bytes(message)
+    let mut colon: Option[u64] = None
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b':' {
+            colon = Some(i)
+            break
+        }
+    }
+    if let Some(c1) = colon {
+        let mut c2: Option[u64] = None
+        for i in c1 + 1 .. list.len(b) {
+            if b[i] == b':' {
+                c2 = Some(i)
+                break
+            }
+            if b[i] < b'0' || b[i] > b'9' { break }
+        }
+        if let Some(end_line) = c2 {
+            let head = clone(string.slice(message, 0, c1))
+            if end_line > c1 + 1 && (std.string.ends_with(head, ".hcfg") || std.string.ends_with(head, ".lock")) {
+                let mut rest_start = end_line + 1
+                if rest_start < list.len(b) && b[rest_start] == b' ' { rest_start += 1 }
+                let path = if directory == diagnostics.ROOT_MEMBER {
+                    match strip_prefix_dir(head, VIRTUAL_ROOT) {
+                        Some(inner) => "\(diagnostics.ROOT_MEMBER)/\(inner)",
+                        None => "\(diagnostics.ROOT_MEMBER)/\(head)",
+                    }
+                } else {
+                    take head
+                }
+                return (take path, clone(string.slice(message, rest_start, list.len(b))))
+            }
+        }
+    }
+    ("\(directory)/hirsel.hcfg", clone(message))
+}
+
+fn manifest_error_member(directory: String, message: String) -> CachedMember {
+    let (path, detail) = split_manifest_error(directory, message)
+    let diag = compiler.Diagnostic(
+        rule: "",
+        at: compiler.Span(file: clone(path), line: 1, column: 1, end_line: 1, end_column: 1),
+        message: clone(detail),
+        declared: None,
+        required: None,
+        related: list.new(),
+        fixes: list.new(),
+    )
+    let fact = compiler.RowFacts(
+        kind: CheckRefusal,
+        primary: Some(compiler.Origin(path: take path, start: 0, end: 0)),
+        causes: list.new(),
+        data: None,
+        fixes: list.new(),
+        preferred: None,
+    )
+    let mut rows: List[compiler.Diagnostic] = list.new()
+    list.push(mut rows, take diag)
+    let mut facts: List[compiler.RowFacts] = list.new()
+    list.push(mut facts, take fact)
+    CachedMember(
+        directory: clone(directory), package_id: "",
+        result: compiler.MemberResult(
+            directory: clone(directory), identity: "", coverage: UnavailableMember(clone(message)),
+            diagnostics: compiler.Report(rows: take rows, dropped: 0), facts: take facts, sources: list.new(),
+        ),
+        module: None, checked: None, emits: list.new(),
+        last_module: None, last_checked: None, last_parsed: None,
+        is_single_root: directory == diagnostics.ROOT_MEMBER,
+    )
+}
+
+fn build_member_sources(
+    src: Bytes,
+    units: List[source.syntax.Unit],
+    is_single_root: bool,
+) -> List[compiler.SourceText] {
+    let mut out: List[compiler.SourceText] = list.new()
+    for u in units {
+        if u.start + u.len <= list.len(src) {
+            list.push(
+                mut out,
+                compiler.SourceText(
+                    path: snapshot_unit_path(u.name, is_single_root),
+                    package: "",
+                    digest: "",
+                    text: clone(list.slice(src, u.start, u.start + u.len)),
+                ),
+            )
+        }
+    }
+    take out
+}
+
+fn stale_lock_member(m: compiler.WorkspaceMember) -> CachedMember {
+    let message = "hirsel.lock is out of date. Run hirsel lock . to refresh package analysis."
+    let mut rows: List[compiler.Diagnostic] = list.new()
+    let mut facts: List[compiler.RowFacts] = list.new()
+    for f in m.files {
+        if std.string.ends_with(f.path, ".hirsel") || f.path == "hirsel.hcfg" {
+            let path = "\(m.directory)/\(f.path)"
+            list.push(
+                mut rows,
+                compiler.Diagnostic(
+                    rule: "", at: compiler.Span(file: clone(path), line: 1, column: 1, end_line: 1, end_column: 1),
+                    message: clone(message), declared: None, required: None, related: list.new(), fixes: list.new(),
+                ),
+            )
+            list.push(
+                mut facts,
+                compiler.RowFacts(
+                    kind: CheckRefusal, primary: Some(compiler.Origin(path: take path, start: 0, end: 0)),
+                    causes: list.new(), data: None, fixes: list.new(), preferred: None,
+                ),
+            )
+        }
+    }
+    CachedMember(
+        directory: clone(m.directory), package_id: "",
+        result: compiler.MemberResult(
+            directory: clone(m.directory), identity: "", coverage: UnavailableMember(clone(message)),
+            diagnostics: compiler.Report(rows: take rows, dropped: 0), facts: take facts, sources: list.new(),
+        ),
+        module: None, checked: None, emits: list.new(),
+        last_module: None, last_checked: None, last_parsed: None,
+        is_single_root: m.directory == diagnostics.ROOT_MEMBER,
+    )
+}
