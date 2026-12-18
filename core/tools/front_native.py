@@ -131,7 +131,7 @@ def wrap_run_lines(source):
     for i, line in enumerate(runs):
         call, want = line.split(' = ', 1)
         name = call.split('(', 1)[0]
-        if f'fn {name}(tasks: Tasks)' in source:
+        if re.search(rf'\bfn {re.escape(name)}\(\w*: Tasks\)', source):
             call = f'{name}(tasks)'
         want = want.split(' trace ', 1)[0].split(' used ', 1)[0]
         if want.startswith('fail '):
@@ -140,7 +140,7 @@ def wrap_run_lines(source):
             failures.append((call, cause))
         else:
             checks.append(f'      if {call} != {want} {{ return Error(Exit(status: {i + 1})) }}\n')
-    tasks = '(tasks: Tasks)' in source
+    tasks = ': Tasks)' in source
     params, waits = (', tasks: Tasks', ' waits') if tasks else ('', '')
     wrapped = (
         f'{source}\npub fn main(a: Args{params}) -> Result[(), Exit]{waits} {{\n'
