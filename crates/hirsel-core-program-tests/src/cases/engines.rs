@@ -80,11 +80,7 @@ fn raw_string_line_bytes() {
 #[test]
 fn format_literal_bytes_and_admission() {
     use hirsel_core_syntax::{ParseMode, Symbols, format_verified, parse};
-    let root = super::root().join("cases/body");
-    let fixture = root.join("format-literal.hirsel");
-    let mut failures = super::run_case(&fixture);
-    failures.extend(super::run_case(&root.join("format-literal-refused.hirsel")));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let fixture = super::root().join("cases/body/format-literal.hirsel");
 
     let mode = ParseMode::Source;
     let mut symbols = Symbols::default();

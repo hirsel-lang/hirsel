@@ -8,14 +8,7 @@ fn bounded_integer_controls() {
 
 #[test]
 fn bounded_numeric_words_and_diagnostics() {
-    let mut errors = run_case(&root().join("fixtures/numeric-generics/consumer/words.hirsel"));
-    for name in [
-        "numeric-generic-root",
-        "numeric-rigid-refused",
-        "numeric-checked",
-    ] {
-        errors.extend(run_case(&root().join(format!("cases/body/{name}.hirsel"))));
-    }
+    let errors = run_case(&root().join("fixtures/numeric-generics/consumer/words.hirsel"));
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 

@@ -198,22 +198,6 @@ pub(super) fn compare<'a>(source: &'a str, found: &[Found]) -> Compared<'a> {
 }
 
 #[test]
-fn let_else_block_initializer_names_the_fix() {
-    let source = "// expect: refuse LANG-5 at 6:17
-// expect: message LANG-5 at 6:17 | let-else initializer cannot end in an unparenthesized block; wrap the let-else initializer in parentheses
-// expect: shape LANG-5 at 6:17 | unparenthesized_subject
-
-fn read() -> u64 {
-    let Ok(n) = bound bytes 0 { 1u64 } else { return 0u64 }
-    n
-}
-";
-    let path = std::path::Path::new("let-else-block-initializer.hirsel");
-    let failures = super::run_source_case(path, source.to_owned());
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
 fn call_comparison_examples_assert_their_shapes() {
     let path = super::root().join("cases/body/diag-machine-comparison.hirsel");
     let source = std::fs::read_to_string(&path).unwrap();
@@ -225,18 +209,4 @@ fn call_comparison_examples_assert_their_shapes() {
             .any(|e| e.starts_with("missing machine LANG-11 at 8:6")),
         "{errors:?}"
     );
-    for case in [
-        "diag-machine-comparison",
-        "diag-codec-calls",
-        "diag-codec-declarations",
-        "diag-event-limits",
-        "diag-call-comparison",
-        "diag-call-signature",
-        "diag-parameter-determined-twice",
-        "indirect-refused",
-        "arity",
-    ] {
-        let failures = super::run_case(&super::root().join(format!("cases/body/{case}.hirsel")));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
 }

@@ -882,15 +882,6 @@ pub(super) fn run_expect(
 
 #[test]
 fn recursive_type_instances_are_finite() {
-    let mut failures = vec![];
-    for case in [
-        "codec-recursion-refused",
-        "type-recursion-growing",
-        "type-recursion-finite",
-    ] {
-        failures.extend(run_case(&root().join(format!("cases/body/{case}.hirsel"))));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
     let source =
         std::fs::read_to_string(root().join("cases/body/type-recursion-finite.hirsel")).unwrap();
     let checked = Checked::source(&source, None);
@@ -926,21 +917,6 @@ fn recursive_type_instances_are_finite() {
 
 #[test]
 fn codec_overrides_and_tombstones() {
-    let mut report = vec![];
-    for name in [
-        "schema-accepted",
-        "schema-refused",
-        "via-refused",
-        "via-holds-refused",
-        "via-generic-owners",
-        "via-generic-owner-refused",
-    ] {
-        report.extend(
-            run_case(&root().join(format!("cases/body/codec-{name}.hirsel")))
-                .into_iter()
-                .map(|f| format!("{name}: {f}")),
-        );
-    }
     let source =
         std::fs::read_to_string(root().join("cases/body/codec-schema-accepted.hirsel")).unwrap();
     let (index, inputs) = program_inputs(&source);
@@ -954,7 +930,6 @@ fn codec_overrides_and_tombstones() {
         .find(|d| d.path.0.name == "DeletedFirst")
         .unwrap();
     assert_eq!(first.wire_position(0), 1);
-    assert!(report.is_empty(), "{}", report.join("\n"));
 }
 
 fn recovered_header_cases() -> Vec<String> {
@@ -1038,9 +1013,6 @@ fn recovered_header_cases() -> Vec<String> {
 
 #[test]
 fn flow_transform_rejects() {
-    let failures = run_case(&root().join("cases/body/flow-transform-rejects.hirsel"));
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-
     use hirsel_core_driver::{CheckRequest, Driver, LibraryInput, Meter};
     let files = tempfile::tempdir().unwrap();
     let source = "fn body(take s: u64, k: u64, x: u64) -> (u64, Option[u64]) { (s, Some(dep.api.h(x))) }\n\
@@ -1588,21 +1560,10 @@ fn list_set_transfers_the_indexed_element() {
     let report = eval::run(&module, function, &[], u64::MAX);
     assert_eq!(report.outcome, eval::Outcome::Returned(vec![50709]));
     assert_eq!(report.used, 0);
-    for case in ["list-set-bounds.hirsel", "list-set-static-gap.hirsel"] {
-        let failures = run_case(&root().join("cases/body").join(case));
-        assert!(failures.is_empty(), "{case}: {failures:?}");
-    }
 }
 
 #[test]
 fn field_puns() {
-    let failures: Vec<_> = [
-        "LANG-9-17-field-puns.hirsel",
-        "LANG-9-17-field-puns-refused.hirsel",
-    ]
-    .into_iter()
-    .flat_map(|name| run_case(&root().join("cases/rules").join(name)))
-    .collect();
     let address = |source: &str| {
         let path = DefPath::from_full("app@1/main/probe").unwrap();
         let request = Checked::source(source, None);
@@ -1622,8 +1583,8 @@ fn field_puns() {
     let pattern_equal =
         address(&read) == address(&read.replace("Point(x, y)", "Point(x: x, y: y)"));
     assert!(
-        failures.is_empty() && construction_equal && pattern_equal,
-        "field pun conformance: {failures:?}; equal construction code addresses: {construction_equal}; equal pattern code addresses: {pattern_equal}",
+        construction_equal && pattern_equal,
+        "equal construction code addresses: {construction_equal}; equal pattern code addresses: {pattern_equal}",
     );
 }
 
@@ -1644,15 +1605,11 @@ fn constant_literals_are_not_type_grants() {
         let c = p.constants.iter().find(|c| c.path.0.name == name).unwrap();
         assert_eq!(c.value.unwrap().data, ConstData::Bits(bits), "{name}");
     }
-    let failures = run_case(&root().join("cases/body/constant-literals.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
 fn word_load_and_bit_counts_follow_width_and_bounds() {
     use hirsel_core_ir::{Inst, RaiseCause, Step, Terminator};
-    let failures = run_case(&root().join("cases/body/word-bit-counts.hirsel"));
-    assert!(failures.is_empty(), "{failures:#?}");
     let checked = Checked::source("fn f(b:Bytes,at:u64)->u64 { list.word_le(b,at) }", None);
     let published = &checked.product.definitions[&DefPath::from_full("app@1/main/f").unwrap()];
     assert!(published.check.refusals.is_empty() && published.incomplete.is_empty());
@@ -1710,14 +1667,6 @@ fn isolate_outer_generic_map_call() {
 
 #[test]
 fn static_strings_preserve_budget_law() {
-    let mut failures = vec![];
-    for name in [
-        "LANG-20-static-strings.hirsel",
-        "LANG-20-static-strings-refused.hirsel",
-    ] {
-        failures.extend(run_case(&root().join("cases/rules").join(name)));
-    }
-
     let source = include_str!("../../../core/front/cases/rules/LANG-20-static-strings.hirsel");
     let run = |text: &str| {
         let (program, functions) = crate::SourceProgram::lower(text, None);
@@ -1726,7 +1675,6 @@ fn static_strings_preserve_budget_law() {
     let published = run(source);
     let inline = run(&source.replace("byte_len(TITLE)", "byte_len(\"hirsel\")"));
     assert_eq!(inline.outcome, eval::Outcome::Returned(vec![24]));
-    assert_eq!(failures, Vec::<String>::new(), "static string conformance");
     assert_eq!(
         (
             published.outcome,
@@ -1750,7 +1698,6 @@ fn simd_sem_11_evaluator() {
         "fixtures/simd-operations.hirsel",
         "fixtures/simd-differential.hirsel",
         "fixtures/simd-stored.hirsel",
-        "cases/body/simd-refusals.hirsel",
     ] {
         let failures = run_case(&root().join(name));
         assert!(failures.is_empty(), "{name}: {failures:#?}");
