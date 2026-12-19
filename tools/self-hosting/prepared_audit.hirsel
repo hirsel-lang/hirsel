@@ -1,0 +1,1261 @@
+// Audit checking, text/JSON v2 rendering, and `hirsel audit` command handler.
+
+fn merge_cards(
+    mut cards: Map[String, check.AuditCardInfo],
+    incoming: List[check.AuditCardInfo],
+) {
+    for card in incoming {
+        let Some(take existing) = map.remove(mut cards, card.id) else {
+            map.insert(mut cards, clone(card.id), clone(card))
+            continue
+        }
+        let mut merged = take existing
+        merged.kinds_mask = merged.kinds_mask | card.kinds_mask
+        if option.is_none(merged.unresolved) && option.is_some(card.unresolved) {
+            merged.unresolved = clone(card.unresolved)
+        }
+        for w in card.witnesses {
+            let mut has = false
+            for ew in merged.witnesses {
+                if ew.0 == w.0 {
+                    has = true
+                    break
+                }
+            }
+            if !has {
+                list.push(mut merged.witnesses, clone(w))
+            }
+        }
+        for exp in card.exports {
+            let mut found = false
+            for i in 0u64 .. list.len(merged.exports) {
+                if merged.exports[i].name == exp.name {
+                    found = true
+                    merged.exports[i].takes_mask = merged.exports[i].takes_mask | exp.takes_mask
+                    merged.exports[i].returns_mask = merged.exports[i].returns_mask | exp.returns_mask
+                    merged.exports[i].kinds_mask = merged.exports[i].kinds_mask | exp.kinds_mask
+                    merged.exports[i].provided_mask = merged.exports[i].provided_mask | exp.provided_mask
+                    if option.is_none(merged.exports[i].unresolved)
+                        && option.is_some(exp.unresolved) {
+                        merged.exports[i].unresolved = clone(exp.unresolved)
+                    }
+                    break
+                }
+            }
+            if !found {
+                list.push(mut merged.exports, clone(exp))
+            }
+        }
+        map.insert(mut cards, clone(merged.id), take merged)
+    }
+}
+
+fn check_one_root(
+    d: Dir,
+    ws: AuditWorkspace,
+    published: Map[String, AuditPublished],
+    root_idx: u64,
+    include_tests: bool,
+    std_bytes: Bytes,
+) -> Result[check.AuditCheckOutput, String] waits {
+    let mut packages = check.audit_toolchain_packages()
+    let mut pkg_slot: Map[String, u32] = map.new()
+    let mut sources: List[check.AuditSourceInput] = list.new()
+    let mut ceilings: List[check.AuditCeilingInput] = list.new()
+    let mut report_packages: List[u32] = list.new()
+    // DFS/BFS over transitive graph starting at root_idx.
+    let mut queue_ids: List[String] = [clone(ws.members[root_idx].id)]
+    let mut seen_q: Map[String, bool] = map.new()
+    map.insert(mut seen_q, clone(ws.members[root_idx].id), true)
+    let mut head = 0u64
+    while head < list.len(queue_ids) {
+        let cur_id = clone(queue_ids[head])
+        head += 1
+        let slot: u32 = int.narrow(list.len(packages))
+        map.insert(mut pkg_slot, clone(cur_id), slot)
+        list.push(
+            mut packages,
+            source.syntax.Package(id: clone(cur_id), root: "", aliases: list.new()),
+        )
+        list.push(mut report_packages, slot)
+        if let Some(midx) = option.copied(map.get(ws.by_id, cur_id)) {
+            let m = view ws.members[midx]
+            let is_root = midx == root_idx
+            for dep in m.deps {
+                if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                    continue
+                }
+                let child_id = if dep.kind == AUDIT_DEP_PATH {
+                    let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                        return Error("path dependency \(dep.path) escapes cwd")
+                    }
+                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                        return Error("unknown path dependency \(dep.path)")
+                    }
+                    clone(ws.members[didx].id)
+                } else {
+                    "\(dep.package_name)@\(dep.major)"
+                }
+                if option.is_none(map.get(seen_q, child_id)) {
+                    map.insert(mut seen_q, clone(child_id), true)
+                    list.push(mut queue_ids, take child_id)
+                }
+            }
+            if is_root && include_tests {
+                for dep in m.test_deps {
+                    if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                        continue
+                    }
+                    let child_id = if dep.kind == AUDIT_DEP_PATH {
+                        let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                            return Error("path dependency \(dep.path) escapes cwd")
+                        }
+                        let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                            return Error("unknown path dependency \(dep.path)")
+                        }
+                        clone(ws.members[didx].id)
+                    } else {
+                        "\(dep.package_name)@\(dep.major)"
+                    }
+                    if option.is_none(map.get(seen_q, child_id)) {
+                        map.insert(mut seen_q, clone(child_id), true)
+                        list.push(mut queue_ids, take child_id)
+                    }
+                }
+            }
+        } else if let Some(pub_pkg) = map.get(published, cur_id) {
+            for b in pub_pkg.bindings {
+                if b.tag == 0u8 {
+                    continue
+                }
+                if option.is_none(map.get(seen_q, b.id)) {
+                    map.insert(mut seen_q, clone(b.id), true)
+                    list.push(mut queue_ids, clone(b.id))
+                }
+            }
+        }
+    }
+    // Populate aliases, sources, and dependency ceilings.
+    for cur_id in queue_ids {
+        let Some(slot) = option.copied(map.get(pkg_slot, cur_id)) else {
+            continue
+        }
+        let mut aliases: List[source.syntax.Binding] = list.new()
+        let mut seen_alias: Map[String, bool] = map.new()
+        if let Some(midx) = option.copied(map.get(ws.by_id, cur_id)) {
+            let m = view ws.members[midx]
+            let is_root = midx == root_idx
+            for dep in m.deps {
+                if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                    if dep.package_name == "std" && dep.major == 1 {
+                        if option.is_none(map.get(seen_alias, dep.alias)) {
+                            map.insert(mut seen_alias, clone(dep.alias), true)
+                            list.push(
+                                mut aliases,
+                                source.syntax.Binding(
+                                    alias: clone(dep.alias),
+                                    package: check.STD_PACKAGE,
+                                ),
+                            )
+                        }
+                    }
+                    continue
+                }
+                let child_id = if dep.kind == AUDIT_DEP_PATH {
+                    let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                        return Error("path dependency \(dep.path) escapes cwd")
+                    }
+                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                        return Error("unknown path dependency \(dep.path)")
+                    }
+                    clone(ws.members[didx].id)
+                } else {
+                    "\(dep.package_name)@\(dep.major)"
+                }
+                if let Some(cslot) = option.copied(map.get(pkg_slot, child_id)) {
+                    if option.is_none(map.get(seen_alias, dep.alias)) {
+                        map.insert(mut seen_alias, clone(dep.alias), true)
+                        list.push(
+                            mut aliases,
+                            source.syntax.Binding(alias: clone(dep.alias), package: cslot),
+                        )
+                    }
+                    list.push(
+                        mut ceilings,
+                        check.AuditCeilingInput(
+                            manifest: clone(m.manifest_rel),
+                            field: "dependencies",
+                            alias: clone(dep.alias),
+                            target: cslot,
+                            allowed_mask: dep.authority_mask,
+                        ),
+                    )
+                }
+            }
+            if is_root && include_tests {
+                for dep in m.test_deps {
+                    if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                        if dep.package_name == "std" && dep.major == 1 {
+                            if option.is_none(map.get(seen_alias, dep.alias)) {
+                                map.insert(mut seen_alias, clone(dep.alias), true)
+                                list.push(
+                                    mut aliases,
+                                    source.syntax.Binding(
+                                        alias: clone(dep.alias),
+                                        package: check.STD_PACKAGE,
+                                    ),
+                                )
+                            }
+                        }
+                        continue
+                    }
+                    let child_id = if dep.kind == AUDIT_DEP_PATH {
+                        let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                            return Error("path dependency \(dep.path) escapes cwd")
+                        }
+                        let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                            return Error("unknown path dependency \(dep.path)")
+                        }
+                        clone(ws.members[didx].id)
+                    } else {
+                        "\(dep.package_name)@\(dep.major)"
+                    }
+                    if let Some(cslot) = option.copied(map.get(pkg_slot, child_id)) {
+                        if option.is_none(map.get(seen_alias, dep.alias)) {
+                            map.insert(mut seen_alias, clone(dep.alias), true)
+                            list.push(
+                                mut aliases,
+                                source.syntax.Binding(alias: clone(dep.alias), package: cslot),
+                            )
+                        }
+                        list.push(
+                            mut ceilings,
+                            check.AuditCeilingInput(
+                                manifest: clone(m.manifest_rel),
+                                field: "tests.dependencies",
+                                alias: clone(dep.alias),
+                                target: cslot,
+                                allowed_mask: dep.authority_mask,
+                            ),
+                        )
+                    }
+                }
+            }
+            for src in m.sources {
+                let (sp, smod) = view src
+                let rel = join_rel(m.dir_rel, sp)
+                let body = read_regular_bounded(d, rel, AUDIT_CONTENT_LIMIT)?
+                list.push(
+                    mut sources,
+                    check.AuditSourceInput(
+                        name: clone(rel),
+                        package: slot,
+                        module: clone(smod),
+                        data: take body,
+                    ),
+                )
+            }
+            if is_root && include_tests {
+                for src in m.test_sources {
+                    let (sp, smod) = view src
+                    let rel = join_rel(m.dir_rel, sp)
+                    let body = read_regular_bounded(d, rel, AUDIT_CONTENT_LIMIT)?
+                    list.push(
+                        mut sources,
+                        check.AuditSourceInput(
+                            name: clone(rel),
+                            package: slot,
+                            module: clone(smod),
+                            data: take body,
+                        ),
+                    )
+                }
+            }
+        } else if let Some(pub_pkg) = map.get(published, cur_id) {
+            for b in pub_pkg.bindings {
+                if b.tag == 0u8 {
+                    if b.name == "std" && b.major == 1 {
+                        if option.is_none(map.get(seen_alias, b.alias)) {
+                            map.insert(mut seen_alias, clone(b.alias), true)
+                            list.push(
+                                mut aliases,
+                                source.syntax.Binding(
+                                    alias: clone(b.alias),
+                                    package: check.STD_PACKAGE,
+                                ),
+                            )
+                        }
+                    }
+                } else if let Some(cslot) = option.copied(map.get(pkg_slot, b.id)) {
+                    if option.is_none(map.get(seen_alias, b.alias)) {
+                        map.insert(mut seen_alias, clone(b.alias), true)
+                        list.push(
+                            mut aliases,
+                            source.syntax.Binding(alias: clone(b.alias), package: cslot),
+                        )
+                    }
+                }
+            }
+            for src in pub_pkg.sources {
+                list.push(
+                    mut sources,
+                    check.AuditSourceInput(
+                        name: "\(pub_pkg.id)/\(src.path)",
+                        package: slot,
+                        module: clone(src.module),
+                        data: clone(src.body),
+                    ),
+                )
+            }
+        }
+        packages[int.widen(slot)].aliases = take aliases
+    }
+    check.audit_member_graph(
+        take packages,
+        sources,
+        std_bytes,
+        ceilings,
+        report_packages,
+    )
+}
+
+fn asset_note_for_member(d: Dir, m: AuditMember) -> Result[Option[String], String] waits {
+    if list.is_empty(m.assets) {
+        return Ok(None)
+    }
+    let mut sorted = clone(m.assets)
+    sort_strings(mut sorted)
+    let mut total = 0u64
+    for ap in sorted {
+        let rel = join_rel(m.dir_rel, ap)
+        let data = read_regular_bounded(d, rel, AUDIT_ASSET_BYTES_LIMIT)?
+        total += list.len(data)
+    }
+    let count = list.len(sorted)
+    let noun = if count == 1 { "asset" } else { "assets" }
+    let mut paths = string.new()
+    for i in 0u64 .. count {
+        if i > 0 {
+            string.push(mut paths, ", ")
+        }
+        string.push(mut paths, sorted[i])
+    }
+    Ok(Some("ships \(count) \(noun), \(total) bytes: \(paths)"))
+}
+
+fn asset_note_for_published(pub_pkg: AuditPublished) -> Option[String] {
+    if list.is_empty(pub_pkg.assets) {
+        return None
+    }
+    let mut sorted: List[String] = list.new()
+    let mut total = 0u64
+    for a in pub_pkg.assets {
+        list.push(mut sorted, clone(a.0))
+        total += list.len(a.1)
+    }
+    sort_strings(mut sorted)
+    let count = list.len(sorted)
+    let noun = if count == 1 { "asset" } else { "assets" }
+    let mut paths = string.new()
+    for i in 0u64 .. count {
+        if i > 0 {
+            string.push(mut paths, ", ")
+        }
+        string.push(mut paths, sorted[i])
+    }
+    Some("ships \(count) \(noun), \(total) bytes: \(paths)")
+}
+
+fn verdict_is_conditional(card: check.AuditCardInfo) -> bool {
+    for e in card.exports {
+        if (e.takes_mask | e.returns_mask) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+fn verdict_label(card: check.AuditCardInfo) -> String {
+    if option.is_some(card.unresolved) {
+        return "unknown"
+    }
+    if card.kinds_mask != 0u32 {
+        let names = check.audit_grant_names(card.kinds_mask)
+        let mut out = string.new()
+        for i in 0u64 .. list.len(names) {
+            if i > 0 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, names[i])
+        }
+        return take out
+    }
+    if verdict_is_conditional(card) {
+        return "conditional"
+    }
+    "pure"
+}
+
+fn push_json_str_list(mut out: String, xs: List[String]) {
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        std.json.push_quoted(mut out, xs[i])
+    }
+    string.push(mut out, "]")
+}
+
+fn push_json_opt_str(mut out: String, v: Option[String]) {
+    match v {
+        Some(s) => std.json.push_quoted(mut out, s),
+        None => string.push(mut out, "null"),
+    }
+}
+
+fn push_json_witness_map(mut out: String, ws: List[(String, String)]) {
+    string.push(mut out, "{")
+    for i in 0u64 .. list.len(ws) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        std.json.push_quoted(mut out, ws[i].0)
+        string.push(mut out, ":")
+        std.json.push_quoted(mut out, ws[i].1)
+    }
+    string.push(mut out, "}")
+}
+
+fn push_card_json(mut out: String, card: check.AuditCardInfo) {
+    string.push(mut out, "{\"carried\":{")
+    let mut first_c = true
+    for e in card.exports {
+        if (e.takes_mask | e.returns_mask) == 0u32 {
+            continue
+        }
+        if !first_c {
+            string.push(mut out, ",")
+        }
+        first_c = false
+        std.json.push_quoted(mut out, e.name)
+        string.push(mut out, ":{\"takes\":")
+        push_json_str_list(mut out, check.audit_carried_names(e.takes_mask))
+        string.push(mut out, ",\"returns\":")
+        push_json_str_list(mut out, check.audit_carried_names(e.returns_mask))
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "},\"reached\":{")
+    for i in 0u64 .. list.len(card.exports) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let e = view card.exports[i]
+        std.json.push_quoted(mut out, e.name)
+        string.push(mut out, ":{\"operations\":")
+        push_json_str_list(mut out, e.operations)
+        string.push(mut out, ",\"kinds\":")
+        push_json_str_list(mut out, check.audit_grant_names(e.kinds_mask))
+        string.push(mut out, ",\"provided\":")
+        push_json_str_list(mut out, check.audit_grant_names(e.provided_mask))
+        string.push(mut out, ",\"contained\":[],\"unresolved\":")
+        push_json_opt_str(mut out, clone(e.unresolved))
+        string.push(mut out, ",\"witness\":")
+        push_json_witness_map(mut out, e.witnesses)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "},\"verdict\":")
+    if option.is_some(card.unresolved) {
+        string.push(mut out, "\"unknown\"")
+    } else if card.kinds_mask != 0u32 {
+        push_json_str_list(mut out, check.audit_grant_names(card.kinds_mask))
+    } else if verdict_is_conditional(card) {
+        string.push(mut out, "\"conditional\"")
+    } else {
+        string.push(mut out, "\"pure\"")
+    }
+    string.push(mut out, ",\"witness\":")
+    push_json_witness_map(mut out, card.witnesses)
+    string.push(mut out, "}")
+}
+
+fn push_card_text(mut out: String, card: check.AuditCardInfo) {
+    string.push(mut out, "  carried authority\n")
+    for e in card.exports {
+        if (e.takes_mask | e.returns_mask) == 0u32 {
+            continue
+        }
+        let takes = check.audit_carried_names(e.takes_mask)
+        let returns = check.audit_carried_names(e.returns_mask)
+        string.push(mut out, "    \(e.name): takes [")
+        for i in 0u64 .. list.len(takes) {
+            if i > 0 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, takes[i])
+        }
+        string.push(mut out, "], returns [")
+        for i in 0u64 .. list.len(returns) {
+            if i > 0 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, returns[i])
+        }
+        string.push(mut out, "]\n")
+    }
+    string.push(mut out, "  reached kinds\n")
+    for e in card.exports {
+        let kinds = check.audit_grant_names(e.kinds_mask)
+        string.push(mut out, "    \(e.name): [")
+        for i in 0u64 .. list.len(kinds) {
+            if i > 0 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, kinds[i])
+        }
+        string.push(mut out, "]")
+        for op in e.operations {
+            string.push(mut out, " (\(op))")
+        }
+        let prov = check.audit_grant_names(e.provided_mask)
+        if !list.is_empty(prov) {
+            string.push(mut out, " (provides ")
+            for i in 0u64 .. list.len(prov) {
+                if i > 0 {
+                    string.push(mut out, ", ")
+                }
+                string.push(mut out, prov[i])
+            }
+            string.push(mut out, ")")
+        }
+        if let Some(why) = view e.unresolved {
+            string.push(mut out, " (\(why))")
+        }
+        string.push(mut out, "\n")
+    }
+    string.push(mut out, "  verdict: \(verdict_label(card))\n")
+}
+
+fn audit_error_output(status: u8, code: String, message: String, json: bool) -> render.Output {
+    if !json {
+        return render.Output(status: status, out: "", err: "hirsel: \(message)\n")
+    }
+    let exit_class = if status == 2u8 { "invalid" } else { "negative" }
+    let mut msg_q = string.new()
+    std.json.push_quoted(mut msg_q, message)
+    let out = "{\"v\":2,\"command\":\"audit\",\"contract\":\"read\",\"exit\":\(status),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"refusal\",\"code\":\"\(code)\",\"message\":\(msg_q)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(msg_q),\"retry\":\"none\"},\"next\":[]}\n"
+    render.Output(status: status, out: take out, err: "")
+}
+
+fn valid_setting_assignment(value: String) -> bool {
+    let b = string.as_bytes(value)
+    let n = list.len(b)
+    if n < 2 {
+        return false
+    }
+    for i in 0u64 .. n {
+        if b[i] == b'=' {
+            return i > 0
+        }
+    }
+    false
+}
+
+fn collect_audited_from(
+    ws: AuditWorkspace,
+    published: Map[String, AuditPublished],
+    seed_ids: List[String],
+    root_set: Map[String, bool],
+    include_tests: bool,
+) -> Result[List[String], String] {
+    let mut seen: Map[String, bool] = map.new()
+    let mut pending = clone(seed_ids)
+    let mut out: List[String] = list.new()
+    while let Some(take id) = list.pop(mut pending) {
+        if option.is_some(map.get(seen, id)) {
+            continue
+        }
+        map.insert(mut seen, clone(id), true)
+        list.push(mut out, clone(id))
+        if let Some(midx) = option.copied(map.get(ws.by_id, id)) {
+            let m = view ws.members[midx]
+            for dep in m.deps {
+                if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                    continue
+                }
+                let child = if dep.kind == AUDIT_DEP_PATH {
+                    let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                        return Error("path dependency \(dep.path) escapes cwd")
+                    }
+                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                        return Error("unknown path dependency \(dep.path)")
+                    }
+                    clone(ws.members[didx].id)
+                } else {
+                    "\(dep.package_name)@\(dep.major)"
+                }
+                if option.is_none(map.get(seen, child)) {
+                    list.push(mut pending, take child)
+                }
+            }
+            if include_tests && option.is_some(map.get(root_set, id)) {
+                for dep in m.test_deps {
+                    if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                        continue
+                    }
+                    let child = if dep.kind == AUDIT_DEP_PATH {
+                        let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                            return Error("path dependency \(dep.path) escapes cwd")
+                        }
+                        let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                            return Error("unknown path dependency \(dep.path)")
+                        }
+                        clone(ws.members[didx].id)
+                    } else {
+                        "\(dep.package_name)@\(dep.major)"
+                    }
+                    if option.is_none(map.get(seen, child)) {
+                        list.push(mut pending, take child)
+                    }
+                }
+            }
+        } else if let Some(pub_pkg) = map.get(published, id) {
+            for b in pub_pkg.bindings {
+                if b.tag == 0u8 {
+                    continue
+                }
+                if option.is_none(map.get(seen, b.id)) {
+                    list.push(mut pending, clone(b.id))
+                }
+            }
+        }
+    }
+    sort_strings(mut out)
+    Ok(take out)
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let mut since_opt: Option[String] = None
+    let mut release = false
+    let mut locked = false
+    let mut frozen = false
+    let mut store_opt: Option[String] = None
+    let mut libraries_opt: Option[String] = None
+    let mut json = false
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if opt_has_name(names, "--since") {
+            since_opt = clone(opt.value)
+        } else if opt_has_name(names, "--release") {
+            release = true
+        } else if opt_has_name(names, "--locked") {
+            locked = true
+        } else if opt_has_name(names, "--offline") {
+            // Standalone hirsel audit is always strictly offline (0 network grants).
+            continue
+        } else if opt_has_name(names, "--frozen") {
+            frozen = true
+        } else if opt_has_name(names, "--package-store") {
+            store_opt = clone(opt.value)
+        } else if opt_has_name(names, "--libraries") {
+            libraries_opt = clone(opt.value)
+        } else if opt_has_name(names, "--json") {
+            json = true
+        } else if opt_has_name(names, "-C") {
+            if let Some(val) = opt.value {
+                if !valid_setting_assignment(val) {
+                    return audit_error_output(
+                        2,
+                        "invalid_input",
+                        "invalid setting assignment \"\(val)\"; expected KEY=VALUE",
+                        json,
+                    )
+                }
+            }
+        }
+    }
+    if let Some(rev) = since_opt {
+        return audit_error_output(
+            1,
+            "refused",
+            "cannot audit revision \(rev): reading git revisions requires git/Exec outside standalone hirsel grants",
+            json,
+        )
+    }
+    let include_tests = !release
+    let require_lock = locked || frozen
+    let flag_label = if frozen { "--frozen" } else { "--locked" }
+    let dir_given = match request.positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    let ws = match discover_workspace(d, dir_given, include_tests) {
+        Ok(take w) => take w,
+        Error(take why) => return audit_error_output(1, "refused", take why, json),
+    }
+    let lock_rel = join_rel(ws.root_rel, "hirsel.lock")
+    let lock_bytes_opt = match read_optional_regular(d, lock_rel, source.hcfg.limits().bytes) {
+        Ok(take r) => take r,
+        Error(take why) => return audit_error_output(1, "refused", take why, json),
+    }
+    let mut lock_rows_opt: Option[List[pkg_archive.ParsedLockRow]] = None
+    let mut lock_source_by_id: Map[String, String] = map.new()
+    if let Some(take raw_lock) = take lock_bytes_opt {
+        let rows = match pkg_archive.parse_lock_file(take raw_lock) {
+            Ok(take r) => take r,
+            Error(take why) => return audit_error_output(1, "refused", take why, json),
+        }
+        for r in rows {
+            map.insert(mut lock_source_by_id, clone(r.id), clone(r.source_display))
+        }
+        lock_rows_opt = Some(take rows)
+    } else if require_lock {
+        return audit_error_output(
+            1,
+            "refused",
+            "hirsel.lock is missing under \(flag_label); run hirsel lock",
+            json,
+        )
+    }
+    // Determine root members to audit.
+    let mut root_indices: List[u64] = list.new()
+    let mut root_ids: List[String] = list.new()
+    let mut root_set: Map[String, bool] = map.new()
+    match ws.selected_idx {
+        Some(sel) => {
+            list.push(mut root_indices, sel)
+            list.push(mut root_ids, clone(ws.members[sel].id))
+            map.insert(mut root_set, clone(ws.members[sel].id), true)
+        },
+        None => {
+            for i in 0u64 .. list.len(ws.members) {
+                list.push(mut root_indices, i)
+                list.push(mut root_ids, clone(ws.members[i].id))
+                map.insert(mut root_set, clone(ws.members[i].id), true)
+            }
+        },
+    }
+    // Resolve any Published dependencies referenced by members (transitively).
+    let mut need_store = false
+    for m in ws.members {
+        for dep in m.deps {
+            if dep.kind == AUDIT_DEP_PUBLISHED {
+                need_store = true
+                break
+            }
+        }
+        if include_tests && !need_store {
+            for dep in m.test_deps {
+                if dep.kind == AUDIT_DEP_PUBLISHED {
+                    need_store = true
+                    break
+                }
+            }
+        }
+        if need_store {
+            break
+        }
+    }
+    let store_dir: Option[Dir] = if need_store {
+        match open_store_dir(clone(store_opt)) {
+            Ok(sd) => sd,
+            Error(take why) => return audit_error_output(1, "refused", take why, json),
+        }
+    } else {
+        None
+    }
+    let mut published: Map[String, AuditPublished] = map.new()
+    let mut content_pool: Map[String, pkg_archive.DecodedContent] = map.new()
+    let mut pub_queue: List[(String, String, Inline[u8, 32], String, String, String)] = list.new()
+    for m in ws.members {
+        for dep in m.deps {
+            if dep.kind == AUDIT_DEP_PUBLISHED {
+                if let Some(rd) = dep.root {
+                    let pid = "\(dep.package_name)@\(dep.major)"
+                    let sdisp = match map.get(lock_source_by_id, pid) {
+                        Some(s) => clone(s),
+                        None => clone(dep.locator_display),
+                    }
+                    list.push(
+                        mut pub_queue,
+                        (
+                            clone(m.dir_rel),
+                            take pid,
+                            rd,
+                            clone(dep.locator_kind),
+                            clone(dep.locator_arg),
+                            take sdisp,
+                        ),
+                    )
+                }
+            }
+        }
+        if include_tests && option.is_some(map.get(root_set, m.id)) {
+            for dep in m.test_deps {
+                if dep.kind == AUDIT_DEP_PUBLISHED {
+                    if let Some(rd) = dep.root {
+                        let pid = "\(dep.package_name)@\(dep.major)"
+                        let sdisp = match map.get(lock_source_by_id, pid) {
+                            Some(s) => clone(s),
+                            None => clone(dep.locator_display),
+                        }
+                        list.push(
+                            mut pub_queue,
+                            (
+                                clone(m.dir_rel),
+                                take pid,
+                                rd,
+                                clone(dep.locator_kind),
+                                clone(dep.locator_arg),
+                                take sdisp,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    let mut pq_at = 0u64
+    while pq_at < list.len(pub_queue) {
+        let (mdir, pid, rd, lkind, larg, sdisp) = clone(pub_queue[pq_at])
+        pq_at += 1
+        if let Some(existing) = map.get(published, pid) {
+            if !pkg_archive.digests_equal(existing.root, rd) {
+                return audit_error_output(
+                    1,
+                    "refused",
+                    "\(pid): conflicting published roots in workspace",
+                    json,
+                )
+            }
+            continue
+        }
+        let loaded = match load_published_entry(
+            d,
+            store_dir,
+            clone(libraries_opt),
+            mdir,
+            clone(pid),
+            rd,
+            lkind,
+            larg,
+            sdisp,
+            mut content_pool,
+        ) {
+            Ok(take p) => take p,
+            Error(take why) => return audit_error_output(1, "refused", take why, json),
+        }
+        for b in loaded.bindings {
+            if b.tag == 0u8 {
+                continue
+            }
+            if let Some(br) = b.root {
+                let child_sdisp = match map.get(lock_source_by_id, b.id) {
+                    Some(s) => clone(s),
+                    None => "via:\(pid)",
+                }
+                list.push(
+                    mut pub_queue,
+                    ("", clone(b.id), br, "store", "", take child_sdisp),
+                )
+            }
+        }
+        map.insert(mut published, take pid, take loaded)
+    }
+    if require_lock {
+        if let Some(rows) = view lock_rows_opt {
+            if let Error(take why) = verify_lock(ws, published, clone(rows), flag_label, include_tests) {
+                return audit_error_output(1, "refused", take why, json)
+            }
+        }
+    }
+    // Load frozen std@1.capture from toolchain dir `t` once.
+    let mut std_bytes: Bytes = list.new()
+    let _ = std.file.read(t, mut std_bytes, "std@1.capture")
+    // Run in-process self-hosted check + authority card extraction for each root member.
+    let mut cards: Map[String, check.AuditCardInfo] = map.new()
+    let mut violations: List[check.AuditViolationInfo] = list.new()
+    let mut seen_viol: Map[String, bool] = map.new()
+    for ridx in root_indices {
+        let res = match check_one_root(d, ws, published, ridx, include_tests, std_bytes) {
+            Ok(take r) => take r,
+            Error(take why) => return audit_error_output(1, "package_check_failed", take why, json),
+        }
+        merge_cards(mut cards, res.cards)
+        for v in res.violations {
+            if option.is_none(map.get(seen_viol, v.message)) {
+                map.insert(mut seen_viol, clone(v.message), true)
+                list.push(mut violations, clone(v))
+            }
+        }
+    }
+    // Compute audited set (transitive closure from roots, excluding toolchain).
+    let audited = match collect_audited_from(ws, published, root_ids, root_set, include_tests) {
+        Ok(take a) => take a,
+        Error(take why) => return audit_error_output(1, "refused", take why, json),
+    }
+    let mut audited_set: Map[String, bool] = map.new()
+    for id in audited {
+        map.insert(mut audited_set, clone(id), true)
+    }
+    // Compute minimums table.
+    let mut sorted_roots = clone(root_ids)
+    sort_strings(mut sorted_roots)
+    let mut minimums: List[AuditMinimumRow] = list.new()
+    for rid in sorted_roots {
+        let Some(ridx) = option.copied(map.get(ws.by_id, rid)) else {
+            continue
+        }
+        let Some(take decl_str) = clone(ws.members[ridx].min_hirsel_str) else {
+            continue
+        }
+        let closure = match collect_audited_from(ws, published, [clone(rid)], root_set, include_tests) {
+            Ok(take a) => take a,
+            Error(take why) => return audit_error_output(1, "refused", take why, json),
+        }
+        let mut best_ver: Option[(u32, u32, u32)] = None
+        let mut best_str = string.new()
+        let mut best_id = string.new()
+        for cid in closure {
+            if cid == rid {
+                continue
+            }
+            let cmin: Option[((u32, u32, u32), String)] = if let Some(midx) = option.copied(map.get(ws.by_id, cid)) {
+                match (ws.members[midx].min_hirsel, clone(ws.members[midx].min_hirsel_str)) {
+                    (Some(v), Some(take s)) => Some((v, take s)),
+                    _ => None,
+                }
+            } else if let Some(pub_pkg) = map.get(published, cid) {
+                Some((pub_pkg.min_hirsel, clone(pub_pkg.min_hirsel_str)))
+            } else {
+                None
+            }
+            if let Some((v, take s)) = take cmin {
+                let take_it = match best_ver {
+                    None => true,
+                    Some(bv) => core_version_gt(v, bv) || (v == bv && str_lt(cid, best_id)),
+                }
+                if take_it {
+                    best_ver = Some(v)
+                    best_str = take s
+                    best_id = clone(cid)
+                }
+            }
+        }
+        if option.is_some(best_ver) {
+            list.push(
+                mut minimums,
+                AuditMinimumRow(
+                    member: clone(rid),
+                    min_hirsel: take decl_str,
+                    dependency: take best_id,
+                    requires: take best_str,
+                ),
+            )
+        }
+    }
+    // Compute binding rows for every audited package.
+    let mut bindings: Map[String, List[AuditBindingRow]] = map.new()
+    for m in ws.members {
+        if option.is_none(map.get(audited_set, m.id)) {
+            continue
+        }
+        for dep in m.deps {
+            if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                continue
+            }
+            let child_id = if dep.kind == AUDIT_DEP_PATH {
+                let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                    continue
+                }
+                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                    continue
+                }
+                clone(ws.members[didx].id)
+            } else {
+                "\(dep.package_name)@\(dep.major)"
+            }
+            let mut rows_for = match map.remove(mut bindings, child_id) {
+                Some(take r) => take r,
+                None => list.new(),
+            }
+            list.push(
+                mut rows_for,
+                AuditBindingRow(
+                    row: "\(m.manifest_rel): dependencies.\(dep.alias)",
+                    authority: Some(check.audit_grant_names(dep.authority_mask)),
+                ),
+            )
+            map.insert(mut bindings, take child_id, take rows_for)
+        }
+        if include_tests && option.is_some(map.get(root_set, m.id)) {
+            for dep in m.test_deps {
+                if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                    continue
+                }
+                let child_id = if dep.kind == AUDIT_DEP_PATH {
+                    let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                        continue
+                    }
+                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                        continue
+                    }
+                    clone(ws.members[didx].id)
+                } else {
+                    "\(dep.package_name)@\(dep.major)"
+                }
+                let mut rows_for = match map.remove(mut bindings, child_id) {
+                    Some(take r) => take r,
+                    None => list.new(),
+                }
+                list.push(
+                    mut rows_for,
+                    AuditBindingRow(
+                        row: "\(m.manifest_rel): tests.dependencies.\(dep.alias)",
+                        authority: Some(check.audit_grant_names(dep.authority_mask)),
+                    ),
+                )
+                map.insert(mut bindings, take child_id, take rows_for)
+            }
+        }
+    }
+    for item in published {
+        let (pid, pub_pkg) = view item
+        if option.is_none(map.get(audited_set, pid)) || option.is_some(map.get(ws.by_id, pid)) {
+            continue
+        }
+        for b in pub_pkg.bindings {
+            if b.tag == 0u8 {
+                continue
+            }
+            let mut rows_for = match map.remove(mut bindings, b.id) {
+                Some(take r) => take r,
+                None => list.new(),
+            }
+            list.push(
+                mut rows_for,
+                AuditBindingRow(row: "\(pid): dependencies.\(b.alias)", authority: None),
+            )
+            map.insert(mut bindings, clone(b.id), take rows_for)
+        }
+    }
+    let selected_id: Option[String] = match ws.selected_idx {
+        Some(sel) => Some(clone(ws.members[sel].id)),
+        None => None,
+    }
+    let passed = list.is_empty(violations)
+    if !json {
+        let mut out = string.new()
+        for mr in minimums {
+            string.push(
+                mut out,
+                "\(mr.member): min_hirsel \(mr.min_hirsel); highest dependency minimum \(mr.requires) (\(mr.dependency))\n",
+            )
+        }
+        let mut printed = false
+        for id in audited {
+            if let Some(sel) = view selected_id {
+                if sel == id {
+                    continue
+                }
+            }
+            let Some(take b_rows) = map.remove(mut bindings, id) else {
+                continue
+            }
+            let card_opt = map.remove(mut cards, id)
+            let (version, root_str, source_str, min_opt, assets_opt) = if let Some(midx) = option.copied(map.get(ws.by_id, id)) {
+                let m = view ws.members[midx]
+                let anote = match asset_note_for_member(d, clone(m)) {
+                    Ok(take n) => take n,
+                    Error(take why) => return audit_error_output(1, "refused", take why, json),
+                }
+                let src_disp = "member:\(lock_dir_str(ws.root_rel, m.dir_rel))"
+                (
+                    clone(m.version_str),
+                    "member",
+                    take src_disp,
+                    clone(m.min_hirsel_str),
+                    take anote,
+                )
+            } else if let Some(pub_pkg) = map.get(published, id) {
+                (
+                    clone(pub_pkg.version_str),
+                    pkg_archive.format_root_hex(pub_pkg.root),
+                    clone(pub_pkg.source_display),
+                    Some(clone(pub_pkg.min_hirsel_str)),
+                    asset_note_for_published(clone(pub_pkg)),
+                )
+            } else {
+                continue
+            }
+            if option.is_none(card_opt) && option.is_none(assets_opt) {
+                continue
+            }
+            printed = true
+            string.push(mut out, "\(id) \(version) \(root_str) (\(source_str))\n")
+            if let Some(mstr) = min_opt {
+                string.push(mut out, "  min_hirsel: \(mstr)\n")
+            }
+            for br in b_rows {
+                string.push(mut out, "  \(br.row)")
+                if let Some(auth) = br.authority {
+                    string.push(mut out, " authority = [")
+                    for i in 0u64 .. list.len(auth) {
+                        if i > 0 {
+                            string.push(mut out, ", ")
+                        }
+                        string.push(mut out, auth[i])
+                    }
+                    string.push(mut out, "]")
+                }
+                string.push(mut out, "\n")
+            }
+            if let Some(note) = assets_opt {
+                string.push(mut out, "  \(note)\n")
+            }
+            if let Some(card) = card_opt {
+                push_card_text(mut out, card)
+            }
+        }
+        if passed && !printed {
+            string.push(mut out, "Audit complete, 0 dependency rows reported.\n")
+        }
+        let mut err_out = string.new()
+        for v in violations {
+            string.push(mut err_out, "hirsel: \(v.message)\n")
+        }
+        return render.Output(
+            status: if passed { 0u8 } else { 2u8 },
+            out: take out,
+            err: take err_out,
+        )
+    }
+    // JSON v2 Envelope::read("audit").
+    let mut pkgs_json = string.from("[")
+    let mut first_p = true
+    for id in audited {
+        if let Some(sel) = view selected_id {
+            if sel == id {
+                continue
+            }
+        }
+        let Some(take b_rows) = map.remove(mut bindings, id) else {
+            continue
+        }
+        let card_opt = map.remove(mut cards, id)
+        let no_root: Option[String] = None
+        let (version, root_opt, source_str, min_opt, assets_opt) = if let Some(midx) = option.copied(map.get(ws.by_id, id)) {
+            let m = view ws.members[midx]
+            let anote = match asset_note_for_member(d, clone(m)) {
+                Ok(take n) => take n,
+                Error(take why) => return audit_error_output(1, "refused", take why, json),
+            }
+            let src_disp = "member:\(lock_dir_str(ws.root_rel, m.dir_rel))"
+            (
+                clone(m.version_str),
+                no_root,
+                take src_disp,
+                clone(m.min_hirsel_str),
+                take anote,
+            )
+        } else if let Some(pub_pkg) = map.get(published, id) {
+            (
+                clone(pub_pkg.version_str),
+                Some(pkg_archive.format_root_hex(pub_pkg.root)),
+                clone(pub_pkg.source_display),
+                Some(clone(pub_pkg.min_hirsel_str)),
+                asset_note_for_published(clone(pub_pkg)),
+            )
+        } else {
+            continue
+        }
+        if option.is_none(card_opt) && option.is_none(assets_opt) {
+            continue
+        }
+        if !first_p {
+            string.push(mut pkgs_json, ",")
+        }
+        first_p = false
+        string.push(mut pkgs_json, "{\"id\":")
+        std.json.push_quoted(mut pkgs_json, id)
+        string.push(mut pkgs_json, ",\"version\":")
+        std.json.push_quoted(mut pkgs_json, version)
+        string.push(mut pkgs_json, ",\"root\":")
+        push_json_opt_str(mut pkgs_json, root_opt)
+        string.push(mut pkgs_json, ",\"source\":")
+        std.json.push_quoted(mut pkgs_json, source_str)
+        string.push(mut pkgs_json, ",\"min_hirsel\":")
+        push_json_opt_str(mut pkgs_json, min_opt)
+        string.push(mut pkgs_json, ",\"assets\":")
+        push_json_opt_str(mut pkgs_json, assets_opt)
+        string.push(mut pkgs_json, ",\"registry\":null,\"bindings\":[")
+        for i in 0u64 .. list.len(b_rows) {
+            if i > 0 {
+                string.push(mut pkgs_json, ",")
+            }
+            string.push(mut pkgs_json, "{\"row\":")
+            std.json.push_quoted(mut pkgs_json, b_rows[i].row)
+            string.push(mut pkgs_json, ",\"authority\":")
+            match view b_rows[i].authority {
+                Some(auth) => push_json_str_list(mut pkgs_json, clone(auth)),
+                None => string.push(mut pkgs_json, "null"),
+            }
+            string.push(mut pkgs_json, "}")
+        }
+        string.push(mut pkgs_json, "],\"tested\":[],\"card\":")
+        match card_opt {
+            Some(card) => push_card_json(mut pkgs_json, card),
+            None => string.push(mut pkgs_json, "null"),
+        }
+        string.push(mut pkgs_json, "}")
+    }
+    string.push(mut pkgs_json, "]")
+    let mut mins_json = string.from("[")
+    for i in 0u64 .. list.len(minimums) {
+        if i > 0 {
+            string.push(mut mins_json, ",")
+        }
+        let mr = view minimums[i]
+        string.push(mut mins_json, "{\"member\":")
+        std.json.push_quoted(mut mins_json, mr.member)
+        string.push(mut mins_json, ",\"min_hirsel\":")
+        std.json.push_quoted(mut mins_json, mr.min_hirsel)
+        string.push(mut mins_json, ",\"dependency\":")
+        std.json.push_quoted(mut mins_json, mr.dependency)
+        string.push(mut mins_json, ",\"requires\":")
+        std.json.push_quoted(mut mins_json, mr.requires)
+        string.push(mut mins_json, "}")
+    }
+    string.push(mut mins_json, "]")
+    let result_json = "{\"packages\":\(pkgs_json),\"minimums\":\(mins_json)}"
+    if passed {
+        return render.Output(
+            status: 0,
+            out: "{\"v\":2,\"command\":\"audit\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Passed\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+            err: "",
+        )
+    }
+    let mut diags_json = string.from("[")
+    for i in 0u64 .. list.len(violations) {
+        if i > 0 {
+            string.push(mut diags_json, ",")
+        }
+        string.push(mut diags_json, "{\"severity\":\"error\",\"kind\":\"authority\",\"code\":\"authority_denied\",\"message\":")
+        std.json.push_quoted(mut diags_json, violations[i].message)
+        string.push(mut diags_json, "}")
+    }
+    string.push(mut diags_json, "]")
+    let mut first_msg = string.new()
+    std.json.push_quoted(mut first_msg, violations[0].message)
+    render.Output(
+        status: 2,
+        out: "{\"v\":2,\"command\":\"audit\",\"contract\":\"read\",\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":\(diags_json),\"error\":{\"code\":\"authority_denied\",\"exit_class\":\"invalid\",\"message\":\(first_msg),\"retry\":\"none\"},\"next\":[]}\n",
+        err: "",
+    )
+}

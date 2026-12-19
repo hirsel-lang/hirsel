@@ -1,0 +1,1111 @@
+// Offline lock, manifest, authority card, and closure audit (`hirsel audit`).
+// Matches crates/hirsel-cli-package/src/package_audit.rs and
+// compiler/hirsel-guest-eval/package_report.hirsel (audit receipt).
+
+const AUDIT_DEP_TOOLCHAIN: u8 = 0u8
+
+const AUDIT_DEP_PATH: u8 = 1u8
+
+const AUDIT_DEP_PUBLISHED: u8 = 2u8
+
+const AUDIT_ARCHIVE_LIMIT: u64 = 536870912u64
+
+const AUDIT_PACKAGE_LIMIT: u64 = 4096u64
+
+const AUDIT_CONTENT_LIMIT: u64 = 67108864u64
+
+const AUDIT_ASSET_BYTES_LIMIT: u64 = 1048576u64
+
+type AuditDep {
+    alias: String,
+    kind: u8,
+    package_name: String,
+    major: u32,
+    path: String,
+    root: Option[Inline[u8, 32]],
+    locator_kind: String,
+    locator_arg: String,
+    locator_display: String,
+    authority_mask: u32,
+}
+
+type AuditMember {
+    id: String,
+    name: String,
+    major: u32,
+    version_str: String,
+    min_hirsel: Option[(u32, u32, u32)],
+    min_hirsel_str: Option[String],
+    dir_rel: String,
+    manifest_rel: String,
+    sources: List[(String, List[String])],
+    deps: List[AuditDep],
+    test_sources: List[(String, List[String])],
+    test_deps: List[AuditDep],
+    assets: List[String],
+}
+
+type AuditWorkspace {
+    root_rel: String,
+    selected_idx: Option[u64],
+    members: List[AuditMember],
+    by_id: Map[String, u64],
+    by_dir: Map[String, u64],
+}
+
+type AuditPublished {
+    id: String,
+    version_str: String,
+    min_hirsel: (u32, u32, u32),
+    min_hirsel_str: String,
+    root: Inline[u8, 32],
+    source_display: String,
+    bindings: List[pkg_archive.DecodedBinding],
+    sources: List[pkg_archive.DecodedSource],
+    assets: List[(String, Bytes)],
+}
+
+type AuditBindingRow {
+    row: String,
+    authority: Option[List[String]],
+}
+
+type AuditMinimumRow {
+    member: String,
+    min_hirsel: String,
+    dependency: String,
+    requires: String,
+}
+
+fn opt_has_name(names: List[String], flag: String) -> bool {
+    for n in names {
+        if n == flag {
+            return true
+        }
+    }
+    false
+}
+
+fn str_lt(a: String, b: String) -> bool {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b)) == Less
+}
+
+fn sort_strings(mut xs: List[String]) {
+    let n = list.len(xs)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && str_lt(xs[j], xs[j - 1]) {
+            let a = clone(xs[j - 1])
+            let b = clone(xs[j])
+            xs[j - 1] = take b
+            xs[j] = take a
+            j -= 1
+        }
+    }
+}
+
+fn norm_dir_rel(given: String) -> Option[String] {
+    if string.is_empty(given) || given == "." {
+        return Some("")
+    }
+    let b = string.as_bytes(given)
+    let n = list.len(b)
+    if b[0] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(given, start, i)
+            if part == ".." {
+                return None
+            }
+            if !string.is_empty(part) && part != "." {
+                list.push(mut parts, clone(part))
+            }
+            start = i + 1
+        } else if b[i] == 0u8 {
+            return None
+        }
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+fn join_rel(prefix: String, name: String) -> String {
+    if string.is_empty(prefix) || prefix == "." {
+        return clone(name)
+    }
+    if string.is_empty(name) || name == "." {
+        return clone(prefix)
+    }
+    "\(prefix)/\(name)"
+}
+
+fn parent_dir_rel(rel: String) -> Option[String] {
+    if string.is_empty(rel) {
+        return None
+    }
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    let mut cut = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            cut = i
+        }
+    }
+    if cut == n {
+        return Some("")
+    }
+    Some(clone(string.slice(rel, 0, cut)))
+}
+
+fn resolve_rel_from(base_dir: String, rel_path: String) -> Option[String] {
+    let b = string.as_bytes(rel_path)
+    if list.is_empty(b) || b[0] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    if !string.is_empty(base_dir) {
+        let bb = string.as_bytes(base_dir)
+        let mut s = 0u64
+        for i in 0u64 .. list.len(bb) + 1 {
+            if i == list.len(bb) || bb[i] == b'/' {
+                let p = string.slice(base_dir, s, i)
+                if !string.is_empty(p) && p != "." {
+                    list.push(mut parts, clone(p))
+                }
+                s = i + 1
+            }
+        }
+    }
+    let mut s = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == b'/' {
+            let p = string.slice(rel_path, s, i)
+            if p == ".." {
+                if list.is_empty(parts) {
+                    return None
+                }
+                let _ = list.pop(mut parts)
+            } else if !string.is_empty(p) && p != "." {
+                list.push(mut parts, clone(p))
+            }
+            s = i + 1
+        } else if b[i] == 0u8 {
+            return None
+        }
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+fn io_err_msg(err: IoError) -> String {
+    match err {
+        NotFound => "No such file or directory",
+        Denied => "Permission denied",
+        Exists => "File exists",
+        Closed => "File closed",
+        NoSpace => "No space left",
+        Other(code) => "os error \(code)",
+    }
+}
+
+fn read_regular_bounded(d: Dir, rel: String, limit: u64) -> Result[Bytes, String] waits {
+    let st = match host.stat(d, rel) {
+        Ok(s) => s,
+        Error(e) => return Error("\(rel): \(io_err_msg(e))"),
+    }
+    match st.kind {
+        File => {},
+        _ => return Error("\(rel): expected a regular file"),
+    }
+    if st.size > limit {
+        return Error("\(rel): over the limit of \(limit) bytes")
+    }
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, rel, limit) {
+        Ok(()) => Ok(take raw),
+        Error(TooLarge(_)) => Error("\(rel): over the limit of \(limit) bytes"),
+        Error(ReadError(Io(e))) => Error("\(rel): \(io_err_msg(e))"),
+        Error(ReadError(NotUtf8)) => Error("\(rel): read failed"),
+    }
+}
+
+fn read_optional_regular(d: Dir, rel: String, limit: u64) -> Result[Option[Bytes], String] waits {
+    match host.stat(d, rel) {
+        Ok(st) => match st.kind {
+            File => {},
+            _ => return Error("\(rel): expected a regular file"),
+        },
+        Error(NotFound) => return Ok(None),
+        Error(e) => return Error("\(rel): \(io_err_msg(e))"),
+    }
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, rel, limit) {
+        Ok(()) => Ok(Some(take raw)),
+        Error(TooLarge(_)) => Error("\(rel): over the limit of \(limit) bytes"),
+        Error(ReadError(Io(e))) => Error("\(rel): \(io_err_msg(e))"),
+        Error(ReadError(NotUtf8)) => Error("\(rel): read failed"),
+    }
+}
+
+fn cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: String) -> bool {
+    let n = source.hcfg.node(doc, id)
+    n.kind == kind && source.lex.spelled(doc.source, source.hcfg.token(doc, n.token).span, name)
+}
+
+fn cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL {
+        return None
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    let mut data: Bytes = list.new()
+    if tok.kind != source.lex.STRING || !source.lex.decode(doc.source, tok, mut data, 65536) {
+        return None
+    }
+    match string.from_utf8(take data) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn cfg_name_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.NAME {
+        return None
+    }
+    let sp = source.hcfg.token(doc, n.token).span
+    let raw = clone(list.slice(doc.source, int.widen(sp.start), source.lex.end(sp)))
+    match string.from_utf8(take raw) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn cfg_u32(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[u32] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL {
+        return None
+    }
+    let Ok(
+        v,
+    ) = source.number.integer(
+        doc.source,
+        source.hcfg.token(doc, n.token),
+        source.number.U32,
+        false,
+    ) else {
+        return None
+    }
+    Some(int.narrow(v.magnitude))
+}
+
+fn cfg_some(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[source.hcfg.NodeId] {
+    if cfg_is(doc, id, source.hcfg.CALL, "Some") && source.hcfg.node(doc, id).count == 1 {
+        return Some(source.hcfg.child(doc, id, 0))
+    }
+    None
+}
+
+fn parse_semver(ver: String) -> Option[(u32, u32, u32, String)] {
+    let b = string.as_bytes(ver)
+    let n = list.len(b)
+    let mut d1 = n
+    let mut d2 = n
+    let mut dash = n
+    for i in 0u64 .. n {
+        if b[i] == b'-' {
+            dash = i
+            break
+        }
+        if b[i] == b'.' {
+            if d1 == n {
+                d1 = i
+            } else if d2 == n {
+                d2 = i
+            } else {
+                return None
+            }
+        }
+    }
+    if d1 == 0 || d1 >= d2 || d2 + 1 >= dash {
+        return None
+    }
+    let Ok(maj) = int.parse_decimal_span(b, 0, d1, 4294967295) else {
+        return None
+    }
+    let Ok(min) = int.parse_decimal_span(b, d1 + 1, d2, 4294967295) else {
+        return None
+    }
+    let Ok(pat) = int.parse_decimal_span(b, d2 + 1, dash, 4294967295) else {
+        return None
+    }
+    let pre = if dash < n {
+        clone(string.slice(ver, dash + 1, n))
+    } else {
+        string.new()
+    }
+    Some((int.narrow(maj), int.narrow(min), int.narrow(pat), take pre))
+}
+
+fn parse_core_version(ver: String) -> Option[(u32, u32, u32)] {
+    let Some((maj, min, pat, pre)) = parse_semver(ver) else {
+        return None
+    }
+    if !string.is_empty(pre) {
+        return None
+    }
+    Some((maj, min, pat))
+}
+
+fn core_version_gt(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    if a.0 != b.0 {
+        return a.0 > b.0
+    }
+    if a.1 != b.1 {
+        return a.1 > b.1
+    }
+    a.2 > b.2
+}
+
+fn split_dot_module(text: String) -> Option[List[String]] {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    if n == 0 {
+        return None
+    }
+    let mut out: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'.' {
+            let seg = clone(string.slice(text, start, i))
+            if string.is_empty(seg) {
+                return None
+            }
+            list.push(mut out, take seg)
+            start = i + 1
+        }
+    }
+    Some(take out)
+}
+
+fn parse_authority_list(doc: source.hcfg.Document, node: source.hcfg.NodeId) -> Result[u32, String] {
+    let Ok(opt) = source.hcfg.field(doc, node, "authority") else {
+        return Error("duplicate authority field")
+    }
+    let Some(an) = opt else {
+        return Ok(0u32)
+    }
+    let anode = source.hcfg.node(doc, an)
+    if anode.kind != source.hcfg.LIST {
+        return Error("authority must be a list")
+    }
+    let mut mask = 0u32
+    for i in 0u32 .. anode.count {
+        let item = source.hcfg.child(doc, an, i)
+        let Some(name) = cfg_name_text(doc, item) else {
+            return Error("invalid authority kind")
+        }
+        let Some(bit) = check.audit_grant_mask(clone(name)) else {
+            return Error("unknown authority kind \(name)")
+        }
+        if (mask & bit) != 0u32 {
+            return Error("duplicate authority kind \(name)")
+        }
+        mask = mask | bit
+    }
+    Ok(mask)
+}
+
+fn parse_source_list(
+    doc: source.hcfg.Document,
+    sn: source.hcfg.NodeId,
+) -> Result[List[(String, List[String])], String] {
+    let snode = source.hcfg.node(doc, sn)
+    if snode.kind != source.hcfg.LIST {
+        return Error("sources must be a list")
+    }
+    let mut sources: List[(String, List[String])] = list.new()
+    for i in 0u32 .. snode.count {
+        let pair = source.hcfg.child(doc, sn, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind != source.hcfg.TUPLE || pn.count != 2 {
+            return Error("invalid sources entry")
+        }
+        let Some(take sp) = cfg_text(doc, source.hcfg.child(doc, pair, 0)) else {
+            return Error("invalid source path")
+        }
+        let Some(sm) = cfg_text(doc, source.hcfg.child(doc, pair, 1)) else {
+            return Error("invalid module path")
+        }
+        let Some(take parts) = split_dot_module(sm) else {
+            return Error("invalid module path \(sm)")
+        }
+        list.push(mut sources, (take sp, take parts))
+    }
+    Ok(take sources)
+}
+
+fn parse_dep_list(
+    doc: source.hcfg.Document,
+    dn: source.hcfg.NodeId,
+) -> Result[List[AuditDep], String] {
+    let dnode = source.hcfg.node(doc, dn)
+    if dnode.kind != source.hcfg.LIST {
+        return Error("dependencies must be a list")
+    }
+    let mut deps: List[AuditDep] = list.new()
+    for i in 0u32 .. dnode.count {
+        let pair = source.hcfg.child(doc, dn, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind != source.hcfg.TUPLE || pn.count != 2 {
+            return Error("invalid dependency entry")
+        }
+        let Some(take alias) = cfg_text(doc, source.hcfg.child(doc, pair, 0)) else {
+            return Error("invalid dependency alias")
+        }
+        let v = source.hcfg.child(doc, pair, 1)
+        let auth_mask = parse_authority_list(doc, v)?
+        if cfg_is(doc, v, source.hcfg.CALL, "Toolchain") {
+            let Ok(Some(pn2)) = source.hcfg.field(doc, v, "package") else {
+                return Error("missing Toolchain package")
+            }
+            let Ok(Some(mn2)) = source.hcfg.field(doc, v, "major") else {
+                return Error("missing Toolchain major")
+            }
+            let Some(take pname) = cfg_text(doc, pn2) else {
+                return Error("invalid Toolchain package")
+            }
+            let Some(pmaj) = cfg_u32(doc, mn2) else {
+                return Error("invalid Toolchain major")
+            }
+            list.push(
+                mut deps,
+                AuditDep(
+                    alias: take alias,
+                    kind: AUDIT_DEP_TOOLCHAIN,
+                    package_name: take pname,
+                    major: pmaj,
+                    path: "",
+                    root: None,
+                    locator_kind: "toolchain",
+                    locator_arg: "",
+                    locator_display: "toolchain",
+                    authority_mask: auth_mask,
+                ),
+            )
+        } else if cfg_is(doc, v, source.hcfg.CALL, "Path") {
+            let Ok(Some(pn2)) = source.hcfg.field(doc, v, "path") else {
+                return Error("missing Path path")
+            }
+            let Some(take dpath) = cfg_text(doc, pn2) else {
+                return Error("invalid Path path")
+            }
+            let mut pname = string.new()
+            let mut pmaj = 0u32
+            if let Ok(Some(pkgn)) = source.hcfg.field(doc, v, "package") {
+                if let Some(take s) = cfg_text(doc, pkgn) {
+                    pname = take s
+                }
+            }
+            if let Ok(Some(majn)) = source.hcfg.field(doc, v, "major") {
+                if let Some(m) = cfg_u32(doc, majn) {
+                    pmaj = m
+                }
+            }
+            list.push(
+                mut deps,
+                AuditDep(
+                    alias: take alias,
+                    kind: AUDIT_DEP_PATH,
+                    package_name: take pname,
+                    major: pmaj,
+                    path: take dpath,
+                    root: None,
+                    locator_kind: "path",
+                    locator_arg: "",
+                    locator_display: "",
+                    authority_mask: auth_mask,
+                ),
+            )
+        } else if cfg_is(doc, v, source.hcfg.CALL, "Published") {
+            let Ok(Some(pn2)) = source.hcfg.field(doc, v, "package") else {
+                return Error("missing Published package")
+            }
+            let Ok(Some(mn2)) = source.hcfg.field(doc, v, "major") else {
+                return Error("missing Published major")
+            }
+            let Ok(Some(rn2)) = source.hcfg.field(doc, v, "root") else {
+                return Error("missing Published root")
+            }
+            let Ok(Some(ln2)) = source.hcfg.field(doc, v, "locator") else {
+                return Error("missing Published locator")
+            }
+            let Some(take pname) = cfg_text(doc, pn2) else {
+                return Error("invalid Published package")
+            }
+            let Some(pmaj) = cfg_u32(doc, mn2) else {
+                return Error("invalid Published major")
+            }
+            let Some(rtxt) = cfg_text(doc, rn2) else {
+                return Error("invalid Published root")
+            }
+            let Some(rd) = pkg_archive.parse_root_hex(clone(rtxt)) else {
+                return Error("invalid Published root \(rtxt)")
+            }
+            let mut lkind = "store"
+            let mut larg = string.new()
+            let mut ldisp = "store"
+            if cfg_is(doc, ln2, source.hcfg.NAME, "Store") {
+                lkind = "store"
+                ldisp = "store"
+            } else if cfg_is(doc, ln2, source.hcfg.CALL, "Archive")
+                && source.hcfg.node(doc, ln2).count == 1 {
+                lkind = "archive"
+                larg = option.unwrap_or(cfg_text(doc, source.hcfg.child(doc, ln2, 0)), "")
+                ldisp = "archive:\(larg)"
+            } else if cfg_is(doc, ln2, source.hcfg.CALL, "Url")
+                && source.hcfg.node(doc, ln2).count == 1 {
+                lkind = "url"
+                larg = option.unwrap_or(cfg_text(doc, source.hcfg.child(doc, ln2, 0)), "")
+                ldisp = "url:\(larg)"
+            } else if cfg_is(doc, ln2, source.hcfg.CALL, "Registry")
+                && source.hcfg.node(doc, ln2).count == 1 {
+                lkind = "registry"
+                larg = option.unwrap_or(cfg_text(doc, source.hcfg.child(doc, ln2, 0)), "")
+                ldisp = "registry:\(larg)"
+            } else if cfg_is(doc, ln2, source.hcfg.CALL, "Git") {
+                lkind = "git"
+                ldisp = "git"
+            }
+            list.push(
+                mut deps,
+                AuditDep(
+                    alias: take alias,
+                    kind: AUDIT_DEP_PUBLISHED,
+                    package_name: take pname,
+                    major: pmaj,
+                    path: "",
+                    root: Some(rd),
+                    locator_kind: lkind,
+                    locator_arg: take larg,
+                    locator_display: take ldisp,
+                    authority_mask: auth_mask,
+                ),
+            )
+        } else {
+            return Error("unsupported dependency binding for \(alias)")
+        }
+    }
+    Ok(take deps)
+}
+
+fn parse_audit_member(
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
+    dir_rel: String,
+    manifest_rel: String,
+) -> Result[AuditMember, String] {
+    let Ok(Some(nn)) = source.hcfg.field(doc, node, "name") else {
+        return Error("\(manifest_rel): missing package name")
+    }
+    let Ok(Some(vn)) = source.hcfg.field(doc, node, "version") else {
+        return Error("\(manifest_rel): missing package version")
+    }
+    let Some(take name) = cfg_text(doc, nn) else {
+        return Error("\(manifest_rel): invalid package name")
+    }
+    let Some(take ver_str) = cfg_text(doc, vn) else {
+        return Error("\(manifest_rel): invalid package version")
+    }
+    let Some((major, _, _, _)) = parse_semver(ver_str) else {
+        return Error("\(manifest_rel): invalid version \(ver_str)")
+    }
+    let mut min_hirsel: Option[(u32, u32, u32)] = None
+    let mut min_hirsel_str: Option[String] = None
+    if let Ok(Some(mn)) = source.hcfg.field(doc, node, "min_hirsel") {
+        let Some(take mstr) = cfg_text(doc, mn) else {
+            return Error("\(manifest_rel): invalid min_hirsel")
+        }
+        if !string.is_empty(mstr) {
+            let Some(parsed_min) = parse_core_version(mstr) else {
+                return Error("\(manifest_rel): invalid min_hirsel \(mstr)")
+            }
+            min_hirsel = Some(parsed_min)
+            min_hirsel_str = Some(take mstr)
+        }
+    }
+    let sources = match source.hcfg.field(doc, node, "sources") {
+        Ok(Some(sn)) => parse_source_list(doc, sn)?,
+        _ => list.new(),
+    }
+    let deps = match source.hcfg.field(doc, node, "dependencies") {
+        Ok(Some(dn)) => parse_dep_list(doc, dn)?,
+        _ => list.new(),
+    }
+    let mut test_sources: List[(String, List[String])] = list.new()
+    let mut test_deps: List[AuditDep] = list.new()
+    if let Ok(Some(tn)) = source.hcfg.field(doc, node, "tests") {
+        if let Some(inner) = cfg_some(doc, tn) {
+            if let Ok(Some(tsn)) = source.hcfg.field(doc, inner, "sources") {
+                test_sources = parse_source_list(doc, tsn)?
+            }
+            if let Ok(Some(tdn)) = source.hcfg.field(doc, inner, "dependencies") {
+                test_deps = parse_dep_list(doc, tdn)?
+            }
+        }
+    }
+    let mut assets: List[String] = list.new()
+    if let Ok(Some(an)) = source.hcfg.field(doc, node, "assets") {
+        if let Some(inner) = cfg_some(doc, an) {
+            let anode = source.hcfg.node(doc, inner)
+            if anode.kind != source.hcfg.LIST {
+                return Error("\(manifest_rel): assets must be a list")
+            }
+            for i in 0u32 .. anode.count {
+                let Some(take ap) = cfg_text(doc, source.hcfg.child(doc, inner, i)) else {
+                    return Error("\(manifest_rel): invalid asset path")
+                }
+                list.push(mut assets, take ap)
+            }
+        }
+    }
+    Ok(AuditMember(
+        id: "\(name)@\(major)",
+        name: take name,
+        major: major,
+        version_str: take ver_str,
+        min_hirsel: min_hirsel,
+        min_hirsel_str: take min_hirsel_str,
+        dir_rel: clone(dir_rel),
+        manifest_rel: clone(manifest_rel),
+        sources: take sources,
+        deps: take deps,
+        test_sources: take test_sources,
+        test_deps: take test_deps,
+        assets: take assets,
+    ))
+}
+
+fn manifest_root_kind(doc: source.hcfg.Document) -> u8 {
+    let root = source.hcfg.root()
+    let last_tok = source.hcfg.root_name(doc)
+    let first_tok = source.hcfg.node(doc, root).token
+    let mod_sp = source.hcfg.token(doc, first_tok).span
+    let root_sp = source.hcfg.token(doc, last_tok).span
+    if !source.lex.spelled(doc.source, mod_sp, "pkg_v1") {
+        return 0u8
+    }
+    if source.lex.spelled(doc.source, root_sp, "Package") {
+        return 1u8
+    }
+    if source.lex.spelled(doc.source, root_sp, "Workspace") {
+        return 2u8
+    }
+    0u8
+}
+
+fn load_workspace_doc(
+    d: Dir,
+    ws_root_rel: String,
+    doc: source.hcfg.Document,
+    selected_dir_rel: Option[String],
+) -> Result[AuditWorkspace, String] waits {
+    let root = source.hcfg.root()
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    let mut members: List[AuditMember] = list.new()
+    let mut by_id: Map[String, u64] = map.new()
+    let mut by_dir: Map[String, u64] = map.new()
+    let mut selected_idx: Option[u64] = None
+    if let Ok(Some(rp)) = source.hcfg.field(doc, root, "root_package") {
+        if let Some(inner) = cfg_some(doc, rp) {
+            let mrel = join_rel(ws_root_rel, "hirsel.hcfg")
+            let pkg = parse_audit_member(doc, inner, clone(ws_root_rel), mrel)?
+            map.insert(mut by_id, clone(pkg.id), 0)
+            map.insert(mut by_dir, clone(pkg.dir_rel), 0)
+            list.push(mut members, take pkg)
+            selected_idx = Some(0)
+        }
+    }
+    if let Ok(Some(ml)) = source.hcfg.field(doc, root, "members") {
+        let mnode = source.hcfg.node(doc, ml)
+        if mnode.kind != source.hcfg.LIST {
+            return Error("workspace members must be a list")
+        }
+        for i in 0u32 .. mnode.count {
+            let Some(mpath) = cfg_text(doc, source.hcfg.child(doc, ml, i)) else {
+                return Error("invalid workspace member path")
+            }
+            let Some(mdir) = resolve_rel_from(ws_root_rel, mpath) else {
+                return Error("workspace member \(mpath) escapes cwd (Dir=.)")
+            }
+            if option.is_some(map.get(by_dir, mdir)) {
+                continue
+            }
+            let mrel = join_rel(mdir, "hirsel.hcfg")
+            let mraw = read_regular_bounded(d, mrel, source.hcfg.limits().bytes)?
+            let mdoc = match source.hcfg.read(take mraw, syntax) {
+                Ok(take p) => take p,
+                Error(_) => return Error("invalid manifest \(mrel)"),
+            }
+            let mpkg = parse_audit_member(mdoc, source.hcfg.root(), clone(mdir), clone(mrel))?
+            let idx = list.len(members)
+            map.insert(mut by_id, clone(mpkg.id), idx)
+            map.insert(mut by_dir, clone(mdir), idx)
+            list.push(mut members, take mpkg)
+        }
+    }
+    if let Some(sel_dir) = selected_dir_rel {
+        selected_idx = option.copied(map.get(by_dir, sel_dir))
+    }
+    Ok(AuditWorkspace(
+        root_rel: clone(ws_root_rel),
+        selected_idx: selected_idx,
+        members: take members,
+        by_id: take by_id,
+        by_dir: take by_dir,
+    ))
+}
+
+fn find_enclosing_workspace(
+    d: Dir,
+    member_dir_rel: String,
+) -> Result[Option[AuditWorkspace], String] waits {
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    let mut cur = parent_dir_rel(member_dir_rel)
+    loop {
+        let Some(take dir) = take cur else {
+            break
+        }
+        let mrel = join_rel(dir, "hirsel.hcfg")
+        if let Some(take raw) = read_optional_regular(d, mrel, source.hcfg.limits().bytes)? {
+            if let Ok(take doc) = source.hcfg.read(take raw, syntax) {
+                if manifest_root_kind(doc) == 2u8 {
+                    let ws = load_workspace_doc(d, clone(dir), doc, Some(clone(member_dir_rel)))?
+                    if option.is_some(ws.selected_idx) {
+                        return Ok(Some(take ws))
+                    }
+                }
+            }
+        }
+        cur = parent_dir_rel(dir)
+    }
+    Ok(None)
+}
+
+fn discover_workspace(
+    d: Dir,
+    given_dir: String,
+    include_tests: bool,
+) -> Result[AuditWorkspace, String] waits {
+    let Some(take dir_rel) = norm_dir_rel(given_dir) else {
+        return Error(
+            "cannot inspect \(given_dir): path must be relative to the current working directory (Dir=.)",
+        )
+    }
+    let manifest_rel = join_rel(dir_rel, "hirsel.hcfg")
+    let raw_opt = read_optional_regular(d, manifest_rel, source.hcfg.limits().bytes)?
+    let Some(take raw) = take raw_opt else {
+        return Error("audit requires a package manifest")
+    }
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    let doc = match source.hcfg.read(take raw, syntax) {
+        Ok(take parsed) => take parsed,
+        Error(_) => return Error("invalid manifest \(manifest_rel)"),
+    }
+    let kind = manifest_root_kind(doc)
+    if kind == 2u8 {
+        return load_workspace_doc(d, take dir_rel, doc, None)
+    }
+    if kind != 1u8 {
+        return Error("expected pkg_v1.Package or pkg_v1.Workspace in \(manifest_rel)")
+    }
+    if let Some(take ws) = find_enclosing_workspace(d, clone(dir_rel))? {
+        return Ok(take ws)
+    }
+    let pkg = parse_audit_member(doc, source.hcfg.root(), clone(dir_rel), manifest_rel)?
+    let mut members: List[AuditMember] = list.new()
+    let mut by_id: Map[String, u64] = map.new()
+    let mut by_dir: Map[String, u64] = map.new()
+    map.insert(mut by_id, clone(pkg.id), 0)
+    map.insert(mut by_dir, clone(pkg.dir_rel), 0)
+    list.push(mut members, take pkg)
+    let mut cursor = 0u64
+    while cursor < list.len(members) {
+        let cur_dir = clone(members[cursor].dir_rel)
+        let mut all_deps = clone(members[cursor].deps)
+        if cursor == 0 && include_tests {
+            for td in members[cursor].test_deps {
+                list.push(mut all_deps, clone(td))
+            }
+        }
+        for dep in all_deps {
+            if dep.kind != AUDIT_DEP_PATH {
+                continue
+            }
+            let Some(dep_dir) = resolve_rel_from(cur_dir, dep.path) else {
+                return Error(
+                    "path dependency \(dep.path) escapes the current working directory (Dir=.)",
+                )
+            }
+            if option.is_some(map.get(by_dir, dep_dir)) {
+                continue
+            }
+            let mrel = join_rel(dep_dir, "hirsel.hcfg")
+            let mraw = read_regular_bounded(d, mrel, source.hcfg.limits().bytes)?
+            let mdoc = match source.hcfg.read(take mraw, syntax) {
+                Ok(take p) => take p,
+                Error(_) => return Error("invalid manifest \(mrel)"),
+            }
+            let mpkg = parse_audit_member(mdoc, source.hcfg.root(), clone(dep_dir), mrel)?
+            let idx = list.len(members)
+            map.insert(mut by_id, clone(mpkg.id), idx)
+            map.insert(mut by_dir, clone(dep_dir), idx)
+            list.push(mut members, take mpkg)
+        }
+        cursor += 1
+    }
+    Ok(AuditWorkspace(
+        root_rel: take dir_rel,
+        selected_idx: Some(0),
+        members: take members,
+        by_id: take by_id,
+        by_dir: take by_dir,
+    ))
+}
+
+fn open_store_dir(store_opt: Option[String]) -> Result[Option[Dir], String] waits {
+    match view store_opt {
+        Some(path) => match driver_call.open_readonly_dir(clone(path)) {
+            Ok((dir, _, _)) => Ok(Some(dir)),
+            Error(_) => Error("cannot open package store \(path)"),
+        },
+        None => match driver_call.open_default_store() {
+            Ok(dir) => Ok(Some(dir)),
+            Error(_) => Ok(None),
+        },
+    }
+}
+
+fn try_read_archive(
+    d: Dir,
+    member_dir: String,
+    libraries_opt: Option[String],
+    spec: String,
+) -> Result[Option[Bytes], String] waits {
+    if let Some(rel) = resolve_rel_from(member_dir, spec) {
+        if let Some(take data) = read_optional_regular(d, rel, AUDIT_ARCHIVE_LIMIT)? {
+            return Ok(Some(take data))
+        }
+    }
+    if let Some(lroot) = view libraries_opt {
+        if let Some(lrel) = norm_dir_rel(clone(lroot)) {
+            if let Some(rel) = resolve_rel_from(lrel, spec) {
+                if let Some(take data) = read_optional_regular(d, rel, AUDIT_ARCHIVE_LIMIT)? {
+                    return Ok(Some(take data))
+                }
+            }
+        } else if let Ok((ldir, _, _)) = driver_call.open_readonly_dir(clone(lroot)) {
+            if let Some(rel) = norm_dir_rel(spec) {
+                if let Some(take data) = read_optional_regular(ldir, rel, AUDIT_ARCHIVE_LIMIT)? {
+                    return Ok(Some(take data))
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn load_published_entry(
+    d: Dir,
+    store_dir: Option[Dir],
+    libraries_opt: Option[String],
+    member_dir: String,
+    dep_id: String,
+    root: Inline[u8, 32],
+    locator_kind: String,
+    locator_arg: String,
+    source_display: String,
+    mut pool: Map[String, pkg_archive.DecodedContent],
+) -> Result[AuditPublished, String] waits {
+    let rhex = pkg_archive.hex_digest(root)
+    if locator_kind == "archive" && !string.is_empty(locator_arg) {
+        if option.is_none(map.get(pool, rhex)) {
+            if let Some(take raw_arc) = try_read_archive(
+                d,
+                member_dir,
+                libraries_opt,
+                locator_arg,
+            )? {
+                let decoded = pkg_archive.verify_package_archive(
+                    take raw_arc,
+                    AUDIT_ARCHIVE_LIMIT,
+                    AUDIT_PACKAGE_LIMIT,
+                )?
+                for item in decoded.entries {
+                    let (er, ec) = view item
+                    let eh = pkg_archive.hex_digest(er)
+                    if option.is_none(map.get(pool, eh)) {
+                        map.insert(mut pool, take eh, clone(ec))
+                    }
+                }
+            }
+        }
+    }
+    let content = match map.get(pool, rhex) {
+        Some(c) => clone(c),
+        None => match store_dir {
+            Some(sdir) => {
+                let entry_rel = "\(string.slice(rhex, 0, 2))/\(string.slice(rhex, 2, 64))"
+                let mut raw: Bytes = list.new()
+                if let Error(_) = std.file.read(sdir, mut raw, entry_rel) {
+                    return Error(
+                        "\(dep_id) \(pkg_archive.format_root_hex(root)) is not in the local package store (network fetch is unavailable offline)",
+                    )
+                }
+                let dec = pkg_archive.decode_store_entry_bytes(take raw, root)?
+                map.insert(mut pool, clone(rhex), clone(dec))
+                take dec
+            },
+            None => return Error(
+                "\(dep_id) \(pkg_archive.format_root_hex(root)) is not in any local archive or package store; pass --package-store DIR",
+            ),
+        },
+    }
+    if content.id != dep_id {
+        return Error(
+            "\(dep_id): \(pkg_archive.format_root_hex(root)) is \(content.id)",
+        )
+    }
+    let sources = pkg_archive.content_sources(content.raw)?
+    let min_str = "\(content.min_hirsel.0).\(content.min_hirsel.1).\(content.min_hirsel.2)"
+    Ok(AuditPublished(
+        id: clone(content.id),
+        version_str: clone(content.version),
+        min_hirsel: content.min_hirsel,
+        min_hirsel_str: take min_str,
+        root: root,
+        source_display: clone(source_display),
+        bindings: clone(content.bindings),
+        sources: take sources,
+        assets: clone(content.assets),
+    ))
+}
+
+fn lock_dir_str(ws_root: String, member_dir: String) -> String {
+    if ws_root == member_dir {
+        return "."
+    }
+    if string.is_empty(ws_root) {
+        return clone(member_dir)
+    }
+    let prefix = "\(ws_root)/"
+    match string.strip_prefix(member_dir, prefix) {
+        Some(rest) => clone(rest),
+        None => clone(member_dir),
+    }
+}
+
+fn verify_lock(
+    ws: AuditWorkspace,
+    published: Map[String, AuditPublished],
+    lock_rows: List[pkg_archive.ParsedLockRow],
+    flag_label: String,
+    include_tests: bool,
+) -> Result[(), String] {
+    let mut by_id: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(lock_rows) {
+        map.insert(mut by_id, clone(lock_rows[i].id), i)
+    }
+    let mut expected_ids: Map[String, bool] = map.new()
+    for m in ws.members {
+        map.insert(mut expected_ids, clone(m.id), true)
+        let Some(li) = option.copied(map.get(by_id, m.id)) else {
+            return Error("hirsel.lock is out of date under \(flag_label): missing \(m.id); run hirsel lock")
+        }
+        let row = view lock_rows[li]
+        if row.kind != pkg_archive.BRIDGE_LOCK_MEMBER
+            || row.version != m.version_str
+            || row.dir != lock_dir_str(ws.root_rel, m.dir_rel) {
+            return Error("hirsel.lock is out of date under \(flag_label): \(m.id) changed; run hirsel lock")
+        }
+        let mut edge_set: Map[String, bool] = map.new()
+        for e in row.edges {
+            map.insert(mut edge_set, clone(e), true)
+        }
+        let mut deps = clone(m.deps)
+        if include_tests {
+            for td in m.test_deps {
+                list.push(mut deps, clone(td))
+            }
+        }
+        for dep in deps {
+            let target_id = if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                "\(dep.package_name)@\(dep.major)"
+            } else if dep.kind == AUDIT_DEP_PUBLISHED {
+                "\(dep.package_name)@\(dep.major)"
+            } else {
+                let Some(ddir) = resolve_rel_from(m.dir_rel, dep.path) else {
+                    return Error("path dependency \(dep.path) escapes cwd")
+                }
+                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                    return Error("unknown path dependency \(dep.path)")
+                }
+                clone(ws.members[didx].id)
+            }
+            if dep.kind == AUDIT_DEP_TOOLCHAIN {
+                map.insert(mut expected_ids, clone(target_id), true)
+            }
+            if option.is_none(map.get(edge_set, target_id)) {
+                return Error(
+                    "hirsel.lock is out of date under \(flag_label): \(m.id) edge \(target_id) missing; run hirsel lock",
+                )
+            }
+        }
+    }
+    for item in published {
+        let (pid, pub_pkg) = view item
+        map.insert(mut expected_ids, clone(pid), true)
+        let Some(li) = option.copied(map.get(by_id, pid)) else {
+            return Error("hirsel.lock is out of date under \(flag_label): missing \(pid); run hirsel lock")
+        }
+        let row = view lock_rows[li]
+        if row.kind != pkg_archive.BRIDGE_LOCK_PUBLISHED || row.version != pub_pkg.version_str {
+            return Error("hirsel.lock is out of date under \(flag_label): \(pid) changed; run hirsel lock")
+        }
+        match row.root {
+            Some(rr) if pkg_archive.digests_equal(rr, pub_pkg.root) => {},
+            _ => return Error(
+                "hirsel.lock is out of date under \(flag_label): \(pid) root mismatch; run hirsel lock",
+            ),
+        }
+    }
+    for row in lock_rows {
+        if row.kind != pkg_archive.BRIDGE_LOCK_TOOLCHAIN
+            && option.is_none(map.get(expected_ids, row.id)) {
+            return Error(
+                "hirsel.lock is out of date under \(flag_label): stale row \(row.id); run hirsel lock",
+            )
+        }
+    }
+    Ok(())
+}
+

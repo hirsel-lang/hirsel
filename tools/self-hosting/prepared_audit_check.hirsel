@@ -1,0 +1,297 @@
+// In-process authority card extraction and CAP-10 ceiling enforcement for `hirsel audit`
+// and `hirsel add`/`remove` (compiled into `owner_units` only — zero bytes in C1/C2 driver).
+
+pub type AuditSourceInput {
+    name: String,
+    package: u32,
+    module: List[String],
+    data: Bytes,
+}
+
+pub type AuditCeilingInput {
+    manifest: String,
+    field: String,
+    alias: String,
+    target: u32,
+    allowed_mask: u32,
+}
+
+pub type AuditExportInfo {
+    name: String,
+    takes_mask: u32,
+    returns_mask: u32,
+    kinds_mask: u32,
+    operations: List[String],
+    provided_mask: u32,
+    unresolved: Option[String],
+    witnesses: List[(String, String)],
+}
+
+pub type AuditCardInfo {
+    id: String,
+    kinds_mask: u32,
+    unresolved: Option[String],
+    witnesses: List[(String, String)],
+    exports: List[AuditExportInfo],
+}
+
+pub type AuditViolationInfo {
+    manifest: String,
+    field: String,
+    alias: String,
+    target_id: String,
+    message: String,
+}
+
+pub type AuditCheckOutput {
+    cards: List[AuditCardInfo],
+    violations: List[AuditViolationInfo],
+}
+
+pub fn audit_grant_mask(name: String) -> Option[u32] {
+    let grants = card_grants()
+    for i in 0u64 .. CARD_GRANTS {
+        if grants[i] == name {
+            let k: u32 = int.narrow(i)
+            return Some(1u32 << k)
+        }
+    }
+    None
+}
+
+pub fn audit_grant_names(mask: u32) -> List[String] {
+    let grants = card_grants()
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. CARD_GRANTS {
+        let k: u32 = int.narrow(i)
+        if (mask >> k) & 1u32 != 0 {
+            list.push(mut out, clone(grants[i]))
+        }
+    }
+    take out
+}
+
+pub fn audit_carried_names(mask: u32) -> List[String] {
+    let mut out = audit_grant_names(mask)
+    if (mask & CARD_SERVING) != 0 {
+        list.push(mut out, "ServingEntry")
+    }
+    if (mask & CARD_FUNCTION) != 0 {
+        list.push(mut out, "function")
+    }
+    take out
+}
+
+pub fn audit_toolchain_packages() -> List[source.syntax.Package] {
+    toolchain()
+}
+
+fn audit_witnesses_of(reach: CardReach) -> List[(String, String)] {
+    let grants = card_grants()
+    let mut out: List[(String, String)] = list.new()
+    for i in 0u64 .. CARD_GRANTS {
+        if !string.is_empty(reach.witnesses[i]) {
+            list.push(mut out, (clone(grants[i]), clone(reach.witnesses[i])))
+        }
+    }
+    take out
+}
+
+fn format_audit_fault(
+    src: Bytes,
+    units: List[source.syntax.Unit],
+    fault: source.syntax.Fault,
+) -> String {
+    match fault {
+        source.syntax.Lexical(r) => "lexical refusal \(r.code)",
+        source.syntax.Syntax(code: code, span: _) => source.syntax.fault_text(code),
+    }
+}
+
+pub fn audit_member_graph(
+    take packages: List[source.syntax.Package],
+    sources: List[AuditSourceInput],
+    std_bytes: Bytes,
+    ceilings: List[AuditCeilingInput],
+    report_packages: List[u32],
+) -> Result[AuditCheckOutput, String] {
+    let mut text: Bytes = list.new()
+    let mut units: List[source.syntax.Unit] = list.new()
+    for s in sources {
+        list.push(
+            mut units,
+            source.syntax.Unit(
+                name: clone(s.name),
+                package: s.package,
+                module: clone(s.module),
+                start: list.len(text),
+                len: list.len(s.data),
+            ),
+        )
+        list.append(mut text, s.data)
+    }
+    let mut uses_std = false
+    for i in 2u64 .. list.len(packages) {
+        for b in packages[i].aliases {
+            if b.package == STD_PACKAGE {
+                uses_std = true
+                break
+            }
+        }
+        if uses_std {
+            break
+        }
+    }
+    if uses_std && !list.is_empty(std_bytes) {
+        standard_units(std_bytes, packages, mut units, mut text)?
+    }
+    let mut names: List[String] = list.with_capacity(list.len(units))
+    let mut owners: List[source.syntax.Owner] = list.with_capacity(list.len(units))
+    let mut ends: List[u64] = list.with_capacity(list.len(units))
+    for u in units {
+        list.push(mut names, clone(u.name))
+        list.push(mut owners, source.syntax.Owner(package: u.package, module: clone(u.module)))
+        list.push(mut ends, u.start + u.len)
+    }
+    let mut next = source_reads(false)
+    let mut m = match read_sources(
+        clone(text),
+        names,
+        owners,
+        ends,
+        take packages,
+        67108864,
+        list.new(),
+        true,
+        true,
+        source_reads(false),
+        mut next,
+    ) {
+        Ok(take parsed) => take parsed,
+        Error(fault) => return Error(format_audit_fault(text, units, fault)),
+    }
+    let checked = match check_entry(mut m, None) {
+        Ok(take c) => take c,
+        Error(r) => return Error(match finding(r) {
+            Some(f) => "\(f.rule): \(f.message)",
+            None => clone(r.message),
+        }),
+    }
+    let table = card_table()
+    let mut all_roots: List[u32] = list.new()
+    for pkg in report_packages {
+        for r in card_exports(m, pkg) {
+            list.push(mut all_roots, r)
+        }
+    }
+    for edge in ceilings {
+        for r in card_exports(m, edge.target) {
+            list.push(mut all_roots, r)
+        }
+    }
+    let graph = card_graph(m, checked, table, all_roots)
+    let mut cards: List[AuditCardInfo] = list.new()
+    for pkg in report_packages {
+        let mut own = card_exports(m, pkg)
+        list.sort_stable(
+            mut own,
+            scoped fn(a: u32, b: u32) -> Order {
+                order.compare(card_export_name(m, int.widen(a)), card_export_name(m, int.widen(b)))
+            },
+        )
+        let pkg_reach = card_reach(m, graph, clone(own))
+        let mut exports: List[AuditExportInfo] = list.new()
+        let mut combined_kinds = pkg_reach.kinds
+        let mut combined_unresolved = clone(pkg_reach.unresolved)
+        for fi in own {
+            let reach = card_reach(m, graph, [fi])
+            let sig = view checked.signatures[int.widen(fi)]
+            let mut takes = 0u32
+            for p in sig.params {
+                let mut seen: List[u32] = list.new()
+                takes = takes | card_held(m, checked, p, mut seen)
+            }
+            let mut seen: List[u32] = list.new()
+            let returns = card_held(m, checked, sig.result, mut seen)
+            combined_kinds = combined_kinds | reach.kinds
+            if option.is_none(combined_unresolved) && option.is_some(reach.unresolved) {
+                combined_unresolved = clone(reach.unresolved)
+            }
+            list.push(
+                mut exports,
+                AuditExportInfo(
+                    name: card_export_name(m, int.widen(fi)),
+                    takes_mask: takes,
+                    returns_mask: returns,
+                    kinds_mask: reach.kinds,
+                    operations: clone(reach.operations),
+                    provided_mask: reach.provided,
+                    unresolved: clone(reach.unresolved),
+                    witnesses: audit_witnesses_of(reach),
+                ),
+            )
+        }
+        list.push(
+            mut cards,
+            AuditCardInfo(
+                id: clone(m.packages[int.widen(pkg)].id),
+                kinds_mask: combined_kinds,
+                unresolved: take combined_unresolved,
+                witnesses: audit_witnesses_of(pkg_reach),
+                exports: take exports,
+            ),
+        )
+    }
+    let grants = card_grants()
+    let mut violations: List[AuditViolationInfo] = list.new()
+    for edge in ceilings {
+        let reach = card_reach(m, graph, card_exports(m, edge.target))
+        let target_id = clone(m.packages[int.widen(edge.target)].id)
+        let row = "\(edge.manifest): \(edge.field).\(edge.alias): \(target_id)"
+        if let Some(why) = view reach.unresolved {
+            list.push(
+                mut violations,
+                AuditViolationInfo(
+                    manifest: clone(edge.manifest),
+                    field: clone(edge.field),
+                    alias: clone(edge.alias),
+                    target_id: take target_id,
+                    message: "\(row): \(why)",
+                ),
+            )
+        } else if (reach.kinds & ~edge.allowed_mask) != 0 {
+            let mut denied = string.new()
+            let mut granted = string.new()
+            let mut witnesses = string.new()
+            for i in 0u64 .. CARD_GRANTS {
+                let k: u32 = int.narrow(i)
+                if ((edge.allowed_mask >> k) & 1u32) == 1u32 {
+                    if !string.is_empty(granted) {
+                        string.push(mut granted, ", ")
+                    }
+                    string.push(mut granted, "\"\(grants[i])\"")
+                } else if ((reach.kinds >> k) & 1u32) == 1u32 {
+                    if !string.is_empty(denied) {
+                        string.push(mut denied, ", ")
+                    }
+                    string.push(mut denied, grants[i])
+                    if !string.is_empty(reach.witnesses[i]) {
+                        string.push(mut witnesses, "\n  \(grants[i]): \(reach.witnesses[i])")
+                    }
+                }
+            }
+            let msg = "\(row) reaches \(denied), which authority = [\(granted)] does not grant\(witnesses)"
+            list.push(
+                mut violations,
+                AuditViolationInfo(
+                    manifest: clone(edge.manifest),
+                    field: clone(edge.field),
+                    alias: clone(edge.alias),
+                    target_id: take target_id,
+                    message: take msg,
+                ),
+            )
+        }
+    }
+    Ok(AuditCheckOutput(cards: take cards, violations: take violations))
+}
