@@ -13,12 +13,23 @@ _start:
 .endif
     call .Lmain
     ud2
+.ifdef LAUNCHER_SHELL
+.Lmain:
+    movabs rbx, 0x1122334455667788
+.Lpatch_pool_end:
+    sub rsp, 8
+    mov edi, edi
+    mov r12, rsi
+    .byte 0xe9, 0, 0, 0, 0
+.Lpatch_code_end:
+.else
 .Lmain:
     lea rbx, [rip + .Lpool]
     sub rsp, 8
     mov edi, edi
     mov r12, rsi
 .include "program.s"
+.endif
 
 .ifdef PUBLICATION
 .include "dir-view-x86_64.s"
@@ -655,4 +666,54 @@ _start:
     add rsp, 8
     pop rbx
     jmp .Lgen_io_result
+
+.ifdef LAUNCHER_SHELL
+.section .rodata.compiler_identity,"a",@progbits
+.globl generation_compiler_identity
+.hidden generation_compiler_identity
+generation_compiler_identity:
+    .zero 32
+
+.section .rodata.hirsel_launcher_abi,"a",@progbits
+.align 8
+.globl hirsel_launcher_abi
+hirsel_launcher_abi:
+    .ascii "HIRSEL_LSH_ABI01"
+    .quad 1
+    .quad 31
+    .quad .Lpatch_pool_end - 8
+    .quad .Lpatch_code_end - 4
+    .quad generation_compiler_identity
+    .quad .Lseal
+    .quad .Lissue
+    .quad .Ltest
+    .quad prepared_time
+    .quad .Loutput
+    .quad .Lopen_fixture
+    .quad .Ltest_fixture
+    .quad .Lopen_installed_file
+    .quad .Linstalled_dir_path
+    .quad .Lissue_installed
+    .quad .Lissue_libexec
+    .quad prepared_parallelism
+    .quad prepared_poll_ready
+    .quad .Lopen_readonly_dir
+    .quad .Lstat_dir
+    .quad .Lopen_default_store
+    .quad .Lissue_piped
+    .quad .Lwrite_staged
+    .quad .Lcreate
+    .quad .Lrestrict
+    .quad .Ldescend
+    .quad .Lreplace
+    .quad .Lgen_image
+    .quad .Lgen_named
+    .quad .Lgen_slot
+    .quad .Lgen_compiler
+    .quad .Lgen_home
+    .quad .Lgen_open
+    .quad .Lgen_dir_meta
+    .quad .Lgen_file_meta
+    .quad .Lgen_inherit
+.endif
 .endif

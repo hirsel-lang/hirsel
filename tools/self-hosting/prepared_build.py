@@ -102,12 +102,14 @@ def owner_units(
     lsp_digest, lsp_std_digest, lsp_hcfg_schemas_digest,
     dev_control_digest, place_starter_digest, secret_tool_digest,
     empty_shell_digest, empty_shell_descriptor,
+    launcher_shell_digest="",
     tasks_shell_digest="",
 ):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
             + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR)
             + constant("empty_shell_pin", empty_shell_digest)
             + constant("empty_shell_descriptor_pin", empty_shell_descriptor)
+            + constant("launcher_shell_pin", launcher_shell_digest)
             + constant("tasks_shell_pin", tasks_shell_digest)
             + constant("lsp_pin", lsp_digest) + constant("lsp_std_pin", lsp_std_digest)
             + constant("lsp_hcfg_schemas_pin", lsp_hcfg_schemas_digest)
@@ -215,8 +217,10 @@ def owner_units(
         ("checker_scope", (ROOT / "tools/compiler_cycle/hirsel-build-cache/checker_scope.hirsel").read_bytes()),
         ("root_state", (ROOT / "tools/compiler_cycle/hirsel-build-cache/root_state.hirsel").read_bytes()),
         ("self_host", (HERE / "prepared_build_cache.hirsel").read_bytes()),
+        ("self_host", (HERE / "prepared_launcher_bind.hirsel").read_bytes()),
         ("self_host", (HERE / "prepared_self_host_gen.hirsel").read_bytes()),
         ("self_host", (HERE / "prepared_self_host_helpers.hirsel").read_bytes()),
+        ("self_host", (HERE / "prepared_self_host_stage.hirsel").read_bytes()),
         ("self_host", (HERE / "prepared_self_host.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
@@ -274,6 +278,20 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
     subprocess.run(["ld", "-static", "--gc-sections", "-z", "noexecstack", "-o", "cli",
                     *(name + ".o" for name in objects)], cwd=work, check=True)
     return (work / "cli").read_bytes()
+
+
+def build_launcher_shell(work, sources):
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    objects = ("prepared_entry", "prepared-run-x86_64", "checker-stat-x86_64",
+               "dir-view-x86_64", "generation-x86_64", "checker-files-x86_64")
+    for name, path in sources:
+        (work / name).write_bytes(path.read_bytes())
+    for name in objects:
+        flags = ["--defsym", "LAUNCHER_SHELL=1"] if name == "prepared_entry" else []
+        subprocess.run(["as", "--64", *flags, "-o", name + ".o", name + ".s"], cwd=work, check=True)
+    subprocess.run(["ld", "-static", "--gc-sections", "-u", "hirsel_launcher_abi", "-z", "noexecstack",
+                    "-o", "launcher-shell", *(name + ".o" for name in objects)], cwd=work, check=True)
+    return (work / "launcher-shell").read_bytes()
 
 
 def _build_lsp(cache, driver, driver_digest, kit, std_kit, diag_data):
@@ -381,11 +399,17 @@ def launcher(cache, work):
     atomic_write_bytes(libexec_dir / "dev-control", dev_ctrl.data, mode=0o500)
     atomic_write_bytes(libexec_dir / "place-starter", starter.data, mode=0o500)
     atomic_write_bytes(libexec_dir / "secret-tool", sec_tool.data, mode=0o500)
+    assembly = [(n, HERE / n) for n in ("prepared_entry.s", "prepared-run-x86_64.s", "libexec-helper-x86_64.s",
+                                        "checker-stat-x86_64.s", "linux-x86_64.s", "dir-view-x86_64.s",
+                                        "generation-x86_64.s", "checker-files-x86_64.s")]
+    launcher_shell_bytes = build_launcher_shell(work / "launcher-shell-build", assembly)
+    launcher_shell_digest = sha256(launcher_shell_bytes).hexdigest()
+    atomic_write_bytes(tools / "launcher-shell", launcher_shell_bytes, mode=0o400)
     owner = owner_units(
         compiler[1], built.digest, standard, schemas, cli,
         lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
         dev_ctrl.digest, starter.digest, sec_tool.digest,
-        empty_shell_digest, empty_shell_descriptor, tasks_shell_digest,
+        empty_shell_digest, empty_shell_descriptor, launcher_shell_digest, tasks_shell_digest,
     )
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
@@ -410,9 +434,6 @@ def launcher(cache, work):
 
     builder = work / "builder"
     tool = cache.build_component(spec, materialize=builder, builder=build_tool)
-    assembly = [(n, HERE / n) for n in ("prepared_entry.s", "prepared-run-x86_64.s", "libexec-helper-x86_64.s",
-                                        "checker-stat-x86_64.s", "linux-x86_64.s", "dir-view-x86_64.s",
-                                        "generation-x86_64.s", "checker-files-x86_64.s")]
     spec = ComponentSpec("private-launcher", (*owner, *assembly), deps=(("builder", tool.digest),
                          ("linker", sha256(Path(__file__).read_bytes()).hexdigest())))
 
@@ -429,7 +450,7 @@ def launcher(cache, work):
             compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"]),
             lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
             dev_ctrl.digest, starter.digest, sec_tool.digest,
-            empty_shell_digest, empty_shell_descriptor, tasks_shell_digest):
+            empty_shell_digest, empty_shell_descriptor, launcher_shell_digest, tasks_shell_digest):
         raise Refused("launcher sources changed during build or reuse")
     atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
     return result, owner
