@@ -1103,7 +1103,7 @@ The Runner writes its telemetry to the Place's `Telemetry` sink (CAP-11). Every 
 From the repository root, run the private Directory fixture and print its receipt.
 
 ```sh
-hirsel test core/programs/runner --libraries core --release -j2 --rerun --exact runner@1/runner/runner_durable_wait_trace --test-outputs /tmp/hirsel-durable-wait && cat /tmp/hirsel-durable-wait/runner@1/runner/runner_durable_wait_trace.stdout
+hirsel test --all core/programs/runner --libraries core --release -j2 --rerun --exact runner@1/runner/runner_durable_wait_trace --test-outputs /tmp/hirsel-durable-wait && cat /tmp/hirsel-durable-wait/runner@1/runner/runner_durable_wait_trace.stdout
 ```
 
 The fixture runs a solo recovered write and two recovered calls submitted in the same turn. It runs each workload with and without capture and reports both elapsed times without a timing threshold. For each call the receipt joins its commit version to its ticket's frame, the physical batch covering that frame, the Store's acknowledgement and the Head's reply release. All stamps use one monotonic Clock. `queue_ns` covers enqueue to the Log Unit taking the batch. `batch_ns` covers processing the batch outside its durable writes. `sync_ns` sums the durable writes' wait, with `sync_count` counting successful durable host writes. The acknowledgement and reply stamps show any remaining wait after the batch becomes durable. `bytes` counts journal frame bytes before alignment. The reply stamp is at the Head's durable release ledger, before transport delivery.

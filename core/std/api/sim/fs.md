@@ -140,9 +140,9 @@ caller is still live, its file handle is open, and the mount has not stopped;
 dropping the release sender or cancelling the caller before release refuses
 the write with `Closed` without applying, counting, or recording it.
 
-## Cross-Unit simulated world (`hirsel test --sim`)
+## Cross-Unit simulated world (`hirsel test --all --sim`)
 
-When `d` is a world-level simulated `Dir` bound by `hirsel test --sim`,
+When `d` is a world-level simulated `Dir` bound by `hirsel test --all --sim`,
 these operations control its `WorldSimFs` mount directly across Units and
 record each mutation as a crossing point:
 

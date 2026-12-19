@@ -140,7 +140,7 @@ def run_native_checked(member, hirsel=None):
     if not expected:
         return [f'{member}: its test sources declare no @test'], 0
     binary = staged_hirsel() if hirsel is None else Path(hirsel)
-    command = [str(binary), 'test', member, '--json']
+    command = [str(binary), 'test', '--all', member, '--json']
     result = subprocess.run(command, cwd=WORKSPACE, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     problems, passed = check_report(member, expected, result.stdout, result.returncode, result.stderr)
@@ -160,7 +160,7 @@ def run_compiler(compiler, runtime, member, scratch):
         return [f'{member}: duplicate @test declaration {name}' for name in dup_declared]
     if not expected:
         return [f'{member}: its test sources declare no @test']
-    command = [compiler, 'test', str(WORKSPACE / member), '--runtime', runtime,
+    command = [compiler, 'test', '--all', str(WORKSPACE / member), '--runtime', runtime,
                '--libraries', str(ROOT / 'core'), '--store', str(scratch / 'store'),
                '--test-cache', str(scratch / 'test-cache'), '--test-timeout', '300', '--json']
     env = os.environ | scratch_xdg(scratch / 'cache', scratch / 'state')

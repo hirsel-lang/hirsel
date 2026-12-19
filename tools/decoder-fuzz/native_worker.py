@@ -408,7 +408,7 @@ def prepare_warm(compiler, runtime, work, name, backend="cranelift"):
     programs = work / "programs"
     case = reviewed_cases(name)[target["control"]]
     control = case_environment(name, case["input"], case["schedule"])
-    command = [str(compiler), "test", *stage(name, work, compiler), "--backend", backend, "--runtime", str(runtime),
+    command = [str(compiler), "test", "--all", *stage(name, work, compiler), "--backend", backend, "--runtime", str(runtime),
                "--store", str(work / "store"), "--json", "--coverage", "--rerun", "--test-timeout", "60",
                "--exact", target["entry"], "-o", str(programs)]
     started, wall = child_cpu(), time.monotonic()

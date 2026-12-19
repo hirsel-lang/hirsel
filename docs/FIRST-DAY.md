@@ -22,7 +22,7 @@ hirsel version
 hirsel new hello
 cd hello
 hirsel check
-hirsel test
+hirsel test --all
 hirsel run
 ```
 
@@ -73,7 +73,7 @@ tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Stdout, Dir(
 ```sh
 printf 'hello\n' > note.txt
 hirsel run --dir . --grant Stdout -- note.txt
-hirsel test
+hirsel test --all
 ```
 
 ## Add a library
@@ -83,7 +83,7 @@ From `hello`, add the decimal library and review the resulting authority.
 ```sh
 hirsel add hirsel.ai/decimal@1.0.2
 hirsel audit
-hirsel test
+hirsel test --all
 ```
 
 Hirsel resolves this package through the preview registry. Naming an exact version lets you select a release before the registry's automatic-selection wait ends. Commit both `hirsel.hcfg` and `hirsel.lock` with the change.
@@ -139,7 +139,7 @@ To share an archive or prepare a dependency closure for guest compilation, see [
 Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hcfg`. On `main` (upcoming `v0.6.0` package encoding 7), set `min_hirsel: "0.6.0"` before packing or publishing (`v0.5.2-pre` accepts `"0.5.0"`). For an enrolled scope, make your publisher or owner key available to the CLI.
 
 ```sh
-hirsel test
+hirsel test --all
 hirsel publish
 ```
 

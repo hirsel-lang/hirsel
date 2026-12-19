@@ -5,7 +5,7 @@ A Place runs application code beside a Store. Store owns the durable rows and in
 ```sh
 hirsel new notes --place
 cd notes
-hirsel test
+hirsel test --all
 hirsel dev
 ```
 

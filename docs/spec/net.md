@@ -1758,7 +1758,7 @@ reserves every id before it appends any handle, so a group is created whole or n
 handle state before queueing the call, and has admitted the pool. A simulated network
 (`std.sim.udp`) is a server over exactly these calls. It decides loss, delay,
 reordering, duplication and address rebinding from its seed, applies the same `steer`
-function and the same named discards, and `hirsel test --sim` stands in for the host
+function and the same named discards, and `hirsel test --all --sim` stands in for the host
 through it.
 
 ### NET-17: UDP datapaths

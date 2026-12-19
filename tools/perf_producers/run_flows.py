@@ -35,7 +35,7 @@ FLOWS = {
            "(hirsel dev wait --json, hirsel call -- main/write_note)"),
     CACHE: (p.cache, ("cold_ms", "warm_after_noop_ms", "warm_after_edit_ms"),
             "tools/toolchain-dist/verified_kit.py:kit_smoke starter; hirsel build --frozen --json -o ../program "
-            "+ hirsel test --frozen -j1 --json"),
+            "+ hirsel test --all --frozen -j1 --json"),
     WASM: (p.wasm, ("fresh_ms", "reused_ms"),
            "tools/toolchain-dist/compute_smoke.py:check_sizes scalar + "
            "crates/hirsel-core-driver/examples/wasm_compute/bench.mjs ABI via node tools/perf_producers/wasm.mjs"),

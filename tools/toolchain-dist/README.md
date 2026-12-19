@@ -385,7 +385,7 @@ Run `tools/toolchain-dist/build --check-fresh PREFIX` on a host with `readelf`
 and `bwrap`. The gate checks bundled ELF symbol versions, loaders, and shared
 library names against the declared floor. It then mounts the bundle read-only in an empty
 Linux root with just the loader and runtime libraries. From that root it runs
-`hirsel new demo && cd demo && hirsel test && hirsel run && hirsel build`, then
+`hirsel new demo && cd demo && hirsel test --all && hirsel run && hirsel build`, then
 executes `./program` and checks the package. It also opens a host operator socket from an
 empty state directory in that network-isolated root. The installation's link kit provides
 the CRT and link-time libraries.

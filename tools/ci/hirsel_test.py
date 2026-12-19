@@ -374,7 +374,7 @@ def _base_command(
     core_product: Path | None,
 ) -> list[str]:
     cli_backend = "llvm" if backend == "llvm-release" else backend
-    cmd = [str(hirsel), "test", str(package_dir)]
+    cmd = [str(hirsel), "test", "--all", str(package_dir)]
     if (root / "core").is_dir():
         cmd += ["--libraries", str(root / "core")]
     if source_libs:
@@ -404,16 +404,16 @@ def list_definitions(base_cmd: list[str], root: Path, env: dict[str, str], filte
     proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()[-2000:]
-        raise Refused(f"hirsel test --list failed (exit {proc.returncode}): {detail}")
+        raise Refused(f"hirsel test --all --list failed (exit {proc.returncode}): {detail}")
     try:
         envelope = json.loads(proc.stdout)
         body = envelope["result"] if isinstance(envelope, dict) and envelope.get("v") == 2 else envelope
         rows = body["tests"]
         defs = sorted({row["definition"] for row in rows})
     except (ValueError, KeyError, TypeError) as error:
-        raise Refused(f"invalid hirsel test --list --json output: {error}") from None
+        raise Refused(f"invalid hirsel test --all --list --json output: {error}") from None
     if not defs:
-        raise Refused("zero-selection refused: hirsel test --list discovered 0 tests")
+        raise Refused("zero-selection refused: hirsel test --all --list discovered 0 tests")
     return defs
 
 

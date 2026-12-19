@@ -75,7 +75,7 @@ def main():
             helper.write(contract(hirsel, work))
         name = "store@1/store/compiler_recipe"
         run = subprocess.run([
-            "timeout", "120", hirsel, "test", store, "--libraries", libraries, "--offline",
+            "timeout", "120", hirsel, "test", "--all", store, "--libraries", libraries, "--offline",
             "--backend", "cranelift", "--exact", name, "--rerun", "--json",
         ], text=True, stdout=subprocess.PIPE)
         if run.returncode:

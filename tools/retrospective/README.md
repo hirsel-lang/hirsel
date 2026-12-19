@@ -19,7 +19,7 @@ it is invoked by the commands below.
 ```sh
 mkdir -p /tmp/retro-out
 cd tools/retrospective/exercise
-hirsel test . --offline --rerun --json \
+hirsel test --all . --offline --rerun --json \
   --exact local/retrospective_exercise@1/record/record_transfer_history \
   --rebind-dir out=/tmp/retro-out
 ```
@@ -39,7 +39,7 @@ same-transaction check of the key's count and refuses the retry.
 
 ```sh
 cd tools/retrospective/observer
-hirsel test . --offline --rerun --json \
+hirsel test --all . --offline --rerun --json \
   --exact local/retrospective@1/question/transfer_applied_once \
   --fixture evidence=/tmp/retro-out/settled
 ```
@@ -59,7 +59,7 @@ A case over the bound prints `error case over the byte bound`.
 The observer's control laws run with any `evidence` directory:
 
 ```sh
-hirsel test . --offline --rerun --fixture evidence=/tmp/retro-out/settled
+hirsel test --all . --offline --rerun --fixture evidence=/tmp/retro-out/settled
 ```
 
 ## Payment rules
@@ -81,7 +81,7 @@ Their table tests are in `core/std/tests/model_choice.hirsel`.
 
 ```sh
 cd tools/retrospective/exercise
-hirsel test . --offline --rerun --filter /policy/
+hirsel test --all . --offline --rerun --filter /policy/
 ```
 
 The policy tests check:
@@ -97,7 +97,7 @@ transaction:
 
 ```sh
 mkdir -p /tmp/retro-pay
-hirsel test . --offline --rerun --json \
+hirsel test --all . --offline --rerun --json \
   --exact local/retrospective_exercise@1/record/payment_rules_through_crash_reopen_and_a_fresh_stream \
   --rebind-dir out=/tmp/retro-pay
 ```

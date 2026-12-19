@@ -308,7 +308,7 @@ refused, each leaving the store as it was:
 binds X.
 
 - After the test passes once, rebinding to Y changes its address and makes `hirsel test`
-  run it again. `hirsel test app --explain --since BASE` reports the changed
+  run it again. `hirsel test --all app --explain --since BASE` reports the changed
   `json.version` instance when BASE names the plan for X.
 - Rebinding instead to the root of a `jx` copy whose only difference is a second listed file
   that `app` never reaches makes `hirsel test` report the pass as reused.
@@ -347,7 +347,7 @@ and in B the body is `(x / y) / z`. Both lower to the same two divisions with th
 so A and B give `quot` one code address. `app`'s parameterless test calls `quot(8, 0, 1)` and
 `quot(8, 1, 0)`, each inside an `isolate`, and returns `Ok(())` exactly when the two failures'
 `Cause.site` values are equal. Under A both sites start at `x`, and the test passes. Rebind
-`app` to B: the outer division's site now starts at `(`, and `hirsel test app` reports the
+`app` to B: the outer division's site now starts at `(`, and `hirsel test --all app` reports the
 test executed and failed, as a cold run under B does, instead of reusing A's pass. The law
 catches a pass key that holds the address but not the reached annexes.
 
@@ -828,7 +828,7 @@ linked work tree `repos/co` whose `.git` file names `repos/main/.git/worktrees/c
 `commondir` is `../..`. The work tree's `wrap` holds an uncommitted edit. `add
 ../repos/co/wrap@main` and `add git+file://<main>?dir=wrap#v1` exit 2 naming the full commit
 id rule and change no file. `add ../repos/co/wrap@C1` binds `git: file://<canonical co>`,
-`rev` C1, `dir` `wrap` and root W, so the commit was read and not the work tree; `hirsel test
+`rev` C1, `dir` `wrap` and root W, so the commit was read and not the work tree; `hirsel test --all
 --locked` runs a test that calls `wrap.one()`, and `fetch --locked` on an empty store refills
 W. `add git+file://<main>?dir=wrap#C1` from a second app binds the main repository's URL.
 The law catches a refused `file://` or `PATH@COMMIT`, an unread `.git` file, `commondir`,
@@ -907,7 +907,7 @@ of `p1.T` is a `p2.T`. The lock has one row for each of `a.test/json@1`, `b.test
 `fixture.test/pt@1`, and `local/app@1`'s edges are those three and `std@1`. Then:
 
 - An edit to `a.test/json@1/json/version` changes the plan for the test that calls
-  `json.version()`. Comparing the plans with `hirsel test app --explain --since BASE`
+  `json.version()`. Comparing the plans with `hirsel test --all app --explain --since BASE`
   also lists the unchanged test that calls only `bjson.version()`;
 - a `[tests.runs]` key `local/app@1/main/uses_json` and the grant
   `--grant Foreign=fixture.test/demo@1/api/A` (on a workspace binding `fixture.test/demo` at D)

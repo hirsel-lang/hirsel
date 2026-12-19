@@ -143,7 +143,7 @@ def laws(args):
                 request.write_text(json.dumps(inputs))
                 entry = f'layout@1/{module}/native_contract'
                 command = ([args.evaluator, request, entry] if evaluating else
-                           [args.artifacts['compiler'], 'test', '--inputs', request, '--backend', backend,
+                           [args.artifacts['compiler'], 'test', '--all', '--inputs', request, '--backend', backend,
                             '--runtime', args.artifacts['runtime'], '--store', args.out / 'store',
                             '--set', 'tests.root_limit=67108864', '--test-timeout', '30', '--json', '-o', stem.with_suffix('.programs')])
                 if backend == 'llvm':

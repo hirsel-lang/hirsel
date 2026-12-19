@@ -102,19 +102,19 @@ def exercise(work):
     cli_dev_loop.write(workspace, {cli_dev_loop.LIB: files[cli_dev_loop.LIB]})
     prefix = "local/app@1/laws/"
     names = [prefix + n for n in ("fail_answer", "ordinary_error", "pass_answer")]
-    assert invoke("test", "app", "--list") == (0, ("\n".join(names) + "\n").encode(), b"")
-    code, out, err = invoke("test", "app")
+    assert invoke("test", "--all", "app", "--list") == (0, ("\n".join(names) + "\n").encode(), b"")
+    code, out, err = invoke("test", "--all", "app")
     assert code == 1 and not err
     assert re.findall(rb"^(?:pass|fail) executed ([^:\s]+)", out, re.M) == [n.encode() for n in names]
     assert b"exit status 101" in out and b"app/tests/laws.hirsel:8:5" in out and b"differ: 41 vs 0" in out
     assert b"returned an error, exit status 1" in out
     assert b"test result: 1 passed, 2 failed, 0 timed out, 0 cached, 0 not run" in out
     for name in names[:2]:
-        assert f"  repro: hirsel test app --exact {name}".encode() in out
-    code, out, err = invoke("test", "app", "--exact", names[2])
+        assert f"  repro: hirsel test app --all --exact {name}".encode() in out
+    code, out, err = invoke("test", "--all", "app", "--exact", names[2])
     assert code == 0 and not err and b"test result: 1 passed, 0 failed" in out
     assert re.search(rb"pass executed local/app@1/laws/pass_answer \([0-9]+\.[0-9]{3} ms\)", out)
-    code, out, err = invoke("test", "app", "--filter", "pass", "--filter", "absent")
+    code, out, err = invoke("test", "--all", "app", "--filter", "pass", "--filter", "absent")
     assert code == 2 and not out and b"absent" in err
     shell = work / "toolchain/shell"
     saved = shell.read_bytes()
@@ -122,7 +122,7 @@ def exercise(work):
     shell.write_bytes(saved + b"!")
     shell.chmod(0o400)
     assert invoke("run", "app") == (1, b"", b"hirsel: the launcher refused app\n")
-    code, out, err = invoke("test", "app", "--exact", names[2], "--json")
+    code, out, err = invoke("test", "--all", "app", "--exact", names[2], "--json")
     assert code == 1 and not err, (code, out, err)
     tampered_doc = json.loads(out)
     assert tampered_doc["exit"] == 1 and tampered_doc["exit_class"] == "negative"
@@ -148,14 +148,14 @@ def exercise(work):
 
     bad_law = files["app/tests/laws.hirsel"] + b'@test\nfn unsupported_native() -> Result[(), ()] {\n    core.target.unsupported("absent")\n}\n'
     cli_dev_loop.write(workspace, {"app/tests/laws.hirsel": bad_law})
-    listed_code, listed_out, listed_err = invoke("test", "app", "--list")
+    listed_code, listed_out, listed_err = invoke("test", "--all", "app", "--list")
     assert listed_code == 0 and not listed_err and b"local/app@1/laws/unsupported_native" in listed_out
-    code, out, err = invoke("test", "app", "--exact", "local/app@1/laws/unsupported_native")
+    code, out, err = invoke("test", "--all", "app", "--exact", "local/app@1/laws/unsupported_native")
     assert code == 70 and not out, (code, out, err)
     test_reason = err.decode().strip()
     assert test_reason.startswith("app/tests/laws.hirsel:") and "outside the native subset" in test_reason, test_reason
     assert str(work) not in test_reason and "fn unsupported_native" not in test_reason, test_reason
-    code, out, err = invoke("test", "app", "--exact", "local/app@1/laws/unsupported_native", "--json")
+    code, out, err = invoke("test", "--all", "app", "--exact", "local/app@1/laws/unsupported_native", "--json")
     assert code == 70 and not err, (code, out, err)
     doc = json.loads(out)
     assert doc["v"] == 2 and doc["command"] == "test" and doc["contract"] == "execute"
@@ -165,7 +165,7 @@ def exercise(work):
     assert doc["diagnostics"][0]["message"] == test_reason
     assert doc["error"]["code"] == "failed" and doc["error"]["message"] == test_reason
     cli_dev_loop.write(workspace, {"app/tests/laws.hirsel": files["app/tests/laws.hirsel"]})
-    code, out, err = invoke("test", "app", "--exact", names[2])
+    code, out, err = invoke("test", "--all", "app", "--exact", names[2])
     assert code == 0 and not err and b"test result: 1 passed, 0 failed" in out
 
     cli_dev_loop.write(workspace, {

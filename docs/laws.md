@@ -1,6 +1,6 @@
 # Law table
 
-`hirsel test --laws` reports law strength and tripwire reach.
+`hirsel test --all --laws` reports law strength and tripwire reach.
 
 Version note (2026-11-24, verify-phase-spec-2034): first text. This document specifies the
 2026-11-22 ratified item 3 (the verdict table that never rounds up) as amended by the
@@ -42,7 +42,7 @@ and rows and comparisons are runner output, never failures.
 
 | check | what it runs | cost | where its red goes |
 |---|---|---|---|
-| **Verdict strength and reach** (`hirsel test --laws`) | the tests, in the law build | the tests' own cost; nothing outside a law build | the lane's one test for the laws it touched, and the nightly board for the rest; a red is routed to an owner and is not a pre-push gate |
+| **Verdict strength and reach** (`hirsel test --all --laws`) | the tests, in the law build | the tests' own cost; nothing outside a law build | the lane's one test for the laws it touched, and the nightly board for the rest; a red is routed to an owner and is not a pre-push gate |
 
 The VOPR nightly receipt and its Evidence (R28) column report Store depth-64
 coverage by property call site. The numerator counts passing random cases that
@@ -52,7 +52,7 @@ the 40% floor gives `met`, and an interval entirely below gives `insufficient`.
 An overlapping interval or zero eligible cases gives `insufficient-evidence`.
 The decision does not change the law or campaign verdict.
 
-`hirsel test --locked` keeps its meaning: it requires a current workspace lock
+`hirsel test --all --locked` keeps its meaning: it requires a current workspace lock
 ([packages](spec/packages.md)). Nothing in this document adds to it.
 
 The nightly board (`core/tools/law_board.py nightly`, run by the perf board) runs every
@@ -307,7 +307,7 @@ build. Otherwise the test is executed.
 
 ## Output
 
-`hirsel test --laws` reports the strength of each test and shows its observed rows.
+`hirsel test --all --laws` reports the strength of each test and shows its observed rows.
 
 ```text
 pass executed local/app@1/tests/law_addition_commutes sampled (2.900 ms)

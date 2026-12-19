@@ -153,7 +153,7 @@ def signed_hit(driver, package, root, env, objects, reader):
         if time.monotonic() > deadline:
             raise AssertionError(f"runner did not publish a completed signed verdict: {list(objects)}")
         time.sleep(0.05)
-    args = [driver, "test", package, "--json", "--backend", "cranelift",
+    args = [driver, "test", "--all", package, "--json", "--backend", "cranelift",
             "--exact", "local/check@1/main/a_pass", "--sim", "--seeds", "3", "--seed-base", "11", "-j", "1"]
     fresh = dict(env, XDG_CONFIG_HOME=str(reader), XDG_CACHE_HOME=str(root / "verdict-reader"))
     rows = json.loads(run(*args, env=fresh))["result"]["tests"]
@@ -165,7 +165,7 @@ def remote_hit(driver, package, env, objects):
     # The next attempt on the unchanged test reads the supervisor's signed
     # mirror and executes nothing; reading it publishes nothing.
     before = dict(objects)
-    args = [driver, "test", package, "--remote", URL, "--json", "--backend", "cranelift",
+    args = [driver, "test", "--all", package, "--remote", URL, "--json", "--backend", "cranelift",
             "--exact", "local/check@1/main/a_pass", "--sim", "--seeds", "3", "--seed-base", "11", "-j", "1"]
     rows = json.loads(run(*args, env=env))["result"]["tests"]
     assert [(row["seed"], row["source"], row["passed"]) for row in rows] == [
@@ -186,7 +186,7 @@ def linked_seeds(driver, package, env):
         linker = Path(driver).parent / "bin/ld.lld"
         if libc.fanotify_mark(watch, 1, ctypes.c_uint64(0x1000), -100, os.fsencode(linker)) < 0:
             raise OSError(ctypes.get_errno(), "watch installed ld.lld")
-        args = [driver, "test", package, "--remote", URL, "--json", "--backend", "cranelift",
+        args = [driver, "test", "--all", package, "--remote", URL, "--json", "--backend", "cranelift",
                 "--exact", "local/check@1/main/a_pass", "--sim", "--seeds", "3", "--seed-base", "11", "-j", "1"]
         rows = json.loads(run(*args, env=env))["result"]["tests"]
         assert [(row["seed"], row["source"], row["passed"]) for row in rows] == [
@@ -315,12 +315,12 @@ def exercise(driver, root):
     (package / "checks.hirsel").write_text('@test fn a_pass() -> Result[(), ()] { Ok(()) }\n@test fn b_fail() -> Result[(), ()] { fail("runner original") }\n')
     env = dict(os.environ, SSL_CERT_FILE=str(CONFIG / "tls.pem"), HIRSEL_TEST_REMOTE_TOKEN=token,
                XDG_CACHE_HOME=str(root / "client-cache"))
-    args = [driver, "test", package, "--remote", URL, "--json", "--debug", "--backend", "cranelift", "--seed", "17", "-j", "1"]
+    args = [driver, "test", "--all", package, "--remote", URL, "--json", "--debug", "--backend", "cranelift", "--seed", "17", "-j", "1"]
     rows = json.loads(run(*args, env=env, code=1))["result"]["tests"]
     assert [(r["definition"], r["passed"]) for r in rows] == [
         ("local/check@1/main/a_pass", True), ("local/check@1/main/b_fail", False)], rows
     assert rows[0]["source"] == "executed" and rows[1]["failure"]["detail"] == "runner original", rows
-    run(driver, "test", package, "--backend", "cranelift", "--exact", rows[1]["definition"],
+    run(driver, "test", "--all", package, "--backend", "cranelift", "--exact", rows[1]["definition"],
         "--seed", "17", "--replay", "--tape", rows[1]["tape"], env=env)
     print("ordered HTTPS rows and original tape replay passed", flush=True)
 

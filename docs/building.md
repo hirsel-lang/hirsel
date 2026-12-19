@@ -215,7 +215,7 @@ branching rules and `target.unsupported`.
 hirsel new app
 cd app
 hirsel check
-hirsel test
+hirsel test --all
 hirsel run
 hirsel build
 ./program
@@ -375,7 +375,7 @@ hirsel tape replay app --tape session.tape
 HIRSEL_TAPE_KEY_FILE=/private/tape.key hirsel tape export session.tape --out session.sealed
 hirsel tape replay app --tape session.tape --diagnose
 hirsel build app --set build.recording=true -o app-rec
-hirsel test app --replay
+hirsel test --all app --replay
 ```
 
 Recording is an optional switch, off by default, independent of `--release`
@@ -415,7 +415,7 @@ stores the DWARF in the executable for use by the symbolizer.
 ## Run tests
 
 ```sh
-hirsel test app
+hirsel test --all app
 ```
 
 `hirsel test` discovers each `@test` function ([test functions](spec/programs.md#prog-4-tests))
@@ -444,7 +444,7 @@ the test cache, with a `replay:` and a `debug:` command below its `repro:` line
 Each row says `cached` or `executed`. See [test rounds and explanation](spec/cli.md#test-rounds-and-explanation)
 for pass lookup, forced execution and seed options. Use `-j N` to run tests in parallel.
 
-`hirsel test app --laws` adds a strength column (held, truncated, vacuous, …) beside pass
+`hirsel test --all app --laws` adds a strength column (held, truncated, vacuous, …) beside pass
 and fail, each test's `sometimes` counts and the tripwires it reached, and after a full run
 the package's tripwires no test reached ([law table](laws.md), [reach](laws.md#tripwire-reach)).
 Reach is reported only: it never changes a verdict or the exit status. `--locked` keeps its

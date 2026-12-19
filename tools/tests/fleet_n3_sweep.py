@@ -52,7 +52,7 @@ def compile_law(compiler: Path, runtime: Path, work: Path, env: dict[str, str]) 
     cc = Path(env["LLVM_SYS_231_PREFIX"]) / "bin/clang"
     command = [
         str(compiler),
-        "test",
+        "test", "--all",
         "core/programs/fleet",
         "--libraries",
         "core",

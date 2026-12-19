@@ -299,7 +299,7 @@ def front_part(args, part):
     with tempfile.TemporaryDirectory(prefix='hirsel-runner-front-', dir=os.environ.get('HIRSEL_OPERATOR_TEST_ROOT')) as tmp:
         for engine in engines:
             selected = front_selection(root, part, args.case, engine)
-            command = [str(args.compiler.resolve()), 'test', str(root / 'core/programs/runner'),
+            command = [str(args.compiler.resolve()), 'test', '--all', str(root / 'core/programs/runner'),
                        '--libraries', str(root / 'core'), '--source-core', '--source-std',
                        '--backend', 'eval' if engine == 'evaluator' else engine,
                        '--store', str(Path(tmp) / engine), '--runtime', str(args.runtime.resolve()),

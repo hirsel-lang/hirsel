@@ -331,8 +331,8 @@ def main():
         assert subprocess.run([project / "program"], cwd=project, env={}).returncode == 41
         assert invoke("run", "app") == (41, b"", b"")
         listed = b"local/app@1/laws/fail_answer\nlocal/app@1/laws/pass_answer\n"
-        assert invoke("test", "app", "--list") == (0, listed, b"")
-        status, out, err = invoke("test", "app", "--list", "--json")
+        assert invoke("test", "--all", "app", "--list") == (0, listed, b"")
+        status, out, err = invoke("test", "--all", "app", "--list", "--json")
         assert status == 0 and err == b"", (status, out, err)
         listed_doc = json.loads(out)
         assert listed_doc["v"] == 2 and listed_doc["command"] == "test" and listed_doc["contract"] == "read"
@@ -340,20 +340,20 @@ def main():
             "local/app@1/laws/fail_answer",
             "local/app@1/laws/pass_answer",
         ]
-        status, out, err = invoke("test", "app")
+        status, out, err = invoke("test", "--all", "app")
         assert status == 1 and err == b"" and b"1 passed, 1 failed" in out, (status, out, err)
-        status, out, err = invoke("test", "app", "--json")
+        status, out, err = invoke("test", "--all", "app", "--json")
         assert status == 1 and err == b"", (status, out, err)
         fail_doc = json.loads(out)
         assert fail_doc["v"] == 2 and fail_doc["exit"] == 1 and fail_doc["error"]["code"] == "test_failed"
         assert fail_doc["result"]["passed"] is False and fail_doc["result"]["summary"]["passed"] == 1
         assert fail_doc["result"]["summary"]["failed"] == 1 and len(fail_doc["diagnostics"]) == 1
-        status, out, err = invoke("test", "app", "--exact", "local/app@1/laws/pass_answer", "--json")
+        status, out, err = invoke("test", "--all", "app", "--exact", "local/app@1/laws/pass_answer", "--json")
         assert status == 0 and err == b"", (status, out, err)
         pass_doc = json.loads(out)
         assert pass_doc["v"] == 2 and pass_doc["exit"] == 0 and pass_doc["error"] is None
         assert pass_doc["result"]["passed"] is True and pass_doc["result"]["tests"][0]["source"] == "executed"
-        status, out, err = invoke("test", "lib", "--json")
+        status, out, err = invoke("test", "--all", "lib", "--json")
         assert status == 2 and err == b"", (status, out, err)
         empty_doc = json.loads(out)
         assert empty_doc["v"] == 2 and empty_doc["exit"] == 2 and empty_doc["error"]["code"] == "no_tests"
@@ -361,13 +361,13 @@ def main():
         ws_bare = invoke("check")
         assert ws_bare[0] == 0 and b"== app\n" in ws_bare[1] and b"== lib\n" in ws_bare[1], ws_bare
         assert invoke("check", ".") == ws_bare
-        for bad in (("build",), ("build", "."), ("test", "--list"), ("test", ".", "--list"), ("run", ".")):
+        for bad in (("build",), ("build", "."), ("test", "--all", "--list"), ("test", "--all", ".", "--list"), ("run", ".")):
             st, out, err = invoke(*bad)
             assert st == 1 and out == b"" and b"missing selected member" in err, (bad, st, out, err)
-        for esc in (("check", ".."), ("build", "../app"), ("test", "/tmp", "--list"), ("check", "a/../app")):
+        for esc in (("check", ".."), ("build", "../app"), ("test", "--all", "/tmp", "--list"), ("check", "a/../app")):
             st, out, err = invoke(*esc)
             assert st == 1 and out == b"" and b"escapes the workspace" in err, (esc, st, out, err)
-        st, out, err = invoke("test", "..", "--json")
+        st, out, err = invoke("test", "--all", "..", "--json")
         assert st == 1 and err == b"" and json.loads(out)["error"]["code"] == "invalid_input", (st, out, err)
 
         # Empty workspace must refuse rather than returning zero-work success.
@@ -425,11 +425,11 @@ def main():
         assert subprocess.run([solo / "solo_bare"], cwd=solo, env={}).returncode == 41
         assert solo_invoke("run") == (41, b"", b"")
         assert solo_invoke("run", ".") == (41, b"", b"")
-        assert solo_invoke("test", "--list") == (0, b"local/solo@1/laws/check_answer\n", b"")
-        assert solo_invoke("test", ".", "--list") == (0, b"local/solo@1/laws/check_answer\n", b"")
-        st, out, err = solo_invoke("test", "--json")
+        assert solo_invoke("test", "--all", "--list") == (0, b"local/solo@1/laws/check_answer\n", b"")
+        assert solo_invoke("test", "--all", ".", "--list") == (0, b"local/solo@1/laws/check_answer\n", b"")
+        st, out, err = solo_invoke("test", "--all", "--json")
         assert st == 0 and err == b"" and json.loads(out)["result"]["passed"] is True, (st, out, err)
-        st, out, err = solo_invoke("test", ".", "--json")
+        st, out, err = solo_invoke("test", "--all", ".", "--json")
         assert st == 0 and err == b"" and json.loads(out)["result"]["tests"][0]["definition"] == "local/solo@1/laws/check_answer"
         st, out, err = solo_invoke("build", ".", "-o", "../escape")
         assert st == 1 and out == b"" and b"cannot write" in err, (st, out, err)
@@ -676,18 +676,18 @@ def main():
         sc_checked = size_class("check")
         assert sc_checked[0] == 0 and sc_checked[1].startswith(b"accepted: "), sc_checked
         assert size_class("check", ".") == sc_checked
-        listed_bare = size_class("test", "--list")
+        listed_bare = size_class("test", "--all", "--list")
         assert listed_bare[0] == 0 and listed_bare[2] == b"", listed_bare
         expected_tests = [line for line in listed_bare[1].decode().splitlines() if line]
         assert len(expected_tests) == 2, listed_bare
-        assert size_class("test", ".", "--list") == listed_bare
-        st, out, err = size_class("test", "--json")
+        assert size_class("test", "--all", ".", "--list") == listed_bare
+        st, out, err = size_class("test", "--all", "--json")
         assert st == 0 and err == b"", (st, out[:200], err[:200])
         sc_doc = json.loads(out)
         assert sc_doc["result"]["passed"] is True
         assert [row["definition"] for row in sc_doc["result"]["tests"]] == expected_tests
         assert all(row["source"] == "executed" and row["passed"] is True for row in sc_doc["result"]["tests"])
-        st, out, err = size_class("test", ".", "--exact", expected_tests[0], "--json")
+        st, out, err = size_class("test", "--all", ".", "--exact", expected_tests[0], "--json")
         assert st == 0 and err == b"" and json.loads(out)["result"]["tests"][0]["definition"] == expected_tests[0]
 
     # Working package edits outside launcher inputs must run/fail and restore/pass without restaging.
@@ -698,13 +698,13 @@ def main():
     assert needle in split_saved
     split_exact = "local/split_bytes_host@1/split_bytes_host/charges_stay_independent_across_payers_and_free_orders"
     with changed(split_laws, split_saved.replace(needle, needle.replace(b"1001", b"1002"), 1)):
-        st, out, err = hosts("test", "split_bytes", "--exact", split_exact)
+        st, out, err = hosts("test", "--all", "split_bytes", "--exact", split_exact)
         assert st == 1 and err == b"" and split_exact.encode() in out and b"1 failed" in out, (st, out[:200], err[:200])
-    st, out, err = hosts("test", "split_bytes", "--exact", split_exact)
+    st, out, err = hosts("test", "--all", "split_bytes", "--exact", split_exact)
     assert st == 0 and err == b"" and (b"pass executed " + split_exact.encode()) in out, (st, out[:200], err[:200])
 
     # Staged LSP rule_links.hirsel is bound to the verified catalogue; missing, altered or symlinked is refused before parse.
-    lsp_listed = checkout("test", "hirsel-lsp", "--list", "--json")
+    lsp_listed = checkout("test", "--all", "hirsel-lsp", "--list", "--json")
     assert lsp_listed[0] in (0, 1) and lsp_listed[2] == b"" and b"rule_links.hirsel" not in lsp_listed[1], lsp_listed
     assert json.loads(lsp_listed[1])["command"] == "test", lsp_listed
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
@@ -714,7 +714,7 @@ def main():
     # --show-settings, serve settings, dispatch), plus a live CLI smoke check of `config export`
     # on real checkout manifests.
     for member, minimum in (("hirsel-cli-args", 65),):
-        st, out, err = checkout("test", member, "--json")
+        st, out, err = checkout("test", "--all", member, "--json")
         assert st == 0 and err == b"", (member, st, out[:200], err[:200])
         doc = json.loads(out)
         assert doc["result"]["passed"] is True and len(doc["result"]["tests"]) >= minimum, (member, doc)

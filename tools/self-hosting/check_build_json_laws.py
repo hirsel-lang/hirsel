@@ -200,15 +200,15 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
 
     staged_rec = json.loads((staged_hirsel_dir() / "record.json").read_text())
     if has_repo_wasm:
-        rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture",
+        rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--list", "--json", "--fixture",
                              f"wasm_laws={repo_wasm_laws}"], compiler)
         assert rc == 0 and err == "" and len(json.loads(out)["result"]["tests"]) == 37, (rc, out, err)
         if staged_rec.get("tasks_shell_digest"):
-            rc, out, err = _run(["test", "hirsel-code-admission", "--json", "--rerun",
+            rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--json", "--rerun",
                                  "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
             assert rc == 0 and err == "" and json.loads(out)["result"]["summary"]["passed"] == 37, (rc, out, err)
         else:
-            rc, out, err = _run(["test", "hirsel-code-admission", "--exact",
+            rc, out, err = _run(["test", "--all", "hirsel-code-admission", "--exact",
                                  "local/hirsel_code_admission@0/publication/pinned_box",
                                  "--json", "--rerun", "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
             assert rc == 70 and err == "", (rc, out, err)
@@ -274,16 +274,16 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
             '    if let Ok(_) = std.file.read(wasm_laws, mut esc, "escape_link") { return Error("symlink") }\n'
             '    Ok(())\n}\n'
         )
-        rc, out, err = _run(["test", ".", "--json", "--rerun", "--fixture", "wasm_laws=../rel_wasm_laws"], proj)
+        rc, out, err = _run(["test", "--all", ".", "--json", "--rerun", "--fixture", "wasm_laws=../rel_wasm_laws"], proj)
         assert rc == 0 and err == "" and json.loads(out)["result"]["passed"] is True, (rc, out, err)
         assert not (rel_fx / "nope.txt").exists()
 
         for bad_dir in ("missing_dir", "../not_a_dir", "../leaf_link", "/proc/self/fd/3"):
-            rc, out, err = _run(["test", ".", "--list", "--json", "--fixture", f"wasm_laws={bad_dir}"], proj)
+            rc, out, err = _run(["test", "--all", ".", "--list", "--json", "--fixture", f"wasm_laws={bad_dir}"], proj)
             assert rc == 1 and err == "" and json.loads(out)["error"]["field"] == "fixture", (bad_dir, rc, out, err)
 
     # Live rerun + issued_admission E2E.
-    rc, out, err = _run(["test", "hirsel-core-diag", "--json", "--rerun", "--filter", "does_not_exist"], compiler)
+    rc, out, err = _run(["test", "--all", "hirsel-core-diag", "--json", "--rerun", "--filter", "does_not_exist"], compiler)
     assert rc == 2 and json.loads(out)["error"]["code"] == "no_tests", (rc, out, err)
     has_issued = (
         (ROOT / "core/programs/wasm_laws/box.wasm").is_file()
@@ -317,10 +317,10 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
         expected_defs = [f"local/app@1/laws/a_slow_{k:02d}" for k in range(8)] + [f"local/app@1/laws/b_fast_{k:02d}" for k in range(6)]
 
         t0 = time.monotonic()
-        rc1, out1, err1 = _run(["test", "app", "-j", "1", "--json", "--rerun"], ws)
+        rc1, out1, err1 = _run(["test", "--all", "app", "-j", "1", "--json", "--rerun"], ws)
         dt1 = time.monotonic() - t0
         t0 = time.monotonic()
-        rc8, out8, err8 = _run(["test", "app", "-j", "8", "--json", "--rerun"], ws)
+        rc8, out8, err8 = _run(["test", "--all", "app", "-j", "8", "--json", "--rerun"], ws)
         dt8 = time.monotonic() - t0
         assert rc1 == 0 and err1 == "" and rc8 == 0 and err8 == "", (rc1, rc8, err1, err8)
         doc1, doc8 = json.loads(out1), json.loads(out8)
@@ -342,7 +342,7 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
             f'    Ok(())\n}}\n'
             for k in range(8)
         ))
-        rc_fx, out_fx, err_fx = _run(["test", "app", "-j", "8", "--json", "--rerun", "--fixture", "fx=fixtures/fx"], ws)
+        rc_fx, out_fx, err_fx = _run(["test", "--all", "app", "-j", "8", "--json", "--rerun", "--fixture", "fx=fixtures/fx"], ws)
         assert rc_fx == 0 and err_fx == "" and json.loads(out_fx)["result"]["summary"]["passed"] == 8, (rc_fx, out_fx, err_fx)
         assert not (fx_dir / "nope.txt").exists()
 
@@ -352,13 +352,13 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
             "@test\nfn c_fast() -> Result[(), ()] { Ok(()) }\n"
         )
         t0 = time.monotonic()
-        rc_to, out_to, err_to = _run(["test", "app", "-j", "3", "--test-timeout", "1", "--json", "--rerun"], ws)
+        rc_to, out_to, err_to = _run(["test", "--all", "app", "-j", "3", "--test-timeout", "1", "--json", "--rerun"], ws)
         dt_to = time.monotonic() - t0
         assert rc_to == 1 and err_to == "" and dt_to < 10.0, (rc_to, dt_to, out_to, err_to)
         doc_to = json.loads(out_to)
         assert_envelope(doc_to, command="test", contract="execute", exit_code=1)
         assert doc_to["result"]["summary"] == {"passed": 2, "failed": 0, "timed_out": 1, "cached": 0, "not_run": 0}, doc_to
-        assert doc_to["result"]["tests"][1]["repro"] == "hirsel test app --exact local/app@1/laws/b_hang --test-timeout 1 --rerun"
+        assert doc_to["result"]["tests"][1]["repro"] == "hirsel test app --all --exact local/app@1/laws/b_hang --test-timeout 1 --rerun"
 
 
 def _watch_verdict(doc):

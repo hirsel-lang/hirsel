@@ -15,21 +15,47 @@ fn json_launch_error(status: u8, diag_kind: String, message: String) -> render.O
     render.Output(status: status, out: take out, err: "")
 }
 
+fn member_reports(
+    inventory: List[toolchain.impact.MemberSelection], ranges: Map[String, (u64, u64)],
+    evidence: List[evaluator.test_report.TestResult], operand: String, settings: List[String],
+) -> String {
+    if list.is_empty(inventory) { return "" }
+    let mut out = "\"mode\":\"run\",\"members\":["
+    for i in 0u64 .. list.len(inventory) {
+        let row = view inventory[i]
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "{\"member\":")
+        std.json.push_quoted(mut out, row.directory)
+        let Some((lo, hi)) = map.get(ranges, row.directory) else {
+            string.push(mut out, ",\"status\":\"skipped\",\"reason\":\"\(driver.member_label(row))\",\"tests\":[]}")
+            continue
+        }
+        let report = evaluator.test_report.native(list.slice(evidence, lo, hi), operand, settings, true)
+        let (status, code) = if report.failed + report.timed_out == 0 { ("passed", 0u8) } else { ("failed", 1u8) }
+        string.push(mut out, ",\"status\":\"\(status)\",\"exit_code\":\(code),\"tests\":\(report.rows),\"summary\":{\"passed\":\(report.passed),\"failed\":\(report.failed),\"timed_out\":\(report.timed_out),\"cached\":\(report.cached),\"not_run\":0}}")
+    }
+    string.push(mut out, "],")
+    take out
+}
+
 fn report(
     evidence: List[evaluator.test_report.TestResult],
     operand: String,
     settings: List[String],
     json: bool,
+    incomplete: bool,
+    members: String,
 ) -> render.Output {
     let evaluator.test_report.NativeReport(
         passed: passed_count, failed: failed, timed_out: timed_out_count, cached: cached_count,
         rows: take rows, diagnostics: take diagnostics, summary: take summary_msg,
     ) = evaluator.test_report.native(evidence, operand, settings, json)
+    let expansion = if incomplete { "impact incomplete: running every uncertain selection\n" } else { "" }
     if !json {
         return render.Output(status: if failed == 0 && timed_out_count == 0 { 0u8 } else { 1u8 },
-            out: "\(rows)\(summary_msg)\(diagnostics)", err: "")
+            out: "\(expansion)\(rows)\(summary_msg)\(diagnostics)", err: "")
     }
-    let result_json = "{\"passed\":\(if failed == 0 && timed_out_count == 0 { "true" } else { "false" }),\"tests\":\(rows),\"summary\":{\"passed\":\(passed_count),\"failed\":\(failed),\"timed_out\":\(timed_out_count),\"cached\":\(cached_count),\"not_run\":0}}"
+    let result_json = "{\(members)\"impact_complete\":\(if incomplete { "false" } else { "true" }),\"passed\":\(if failed == 0 && timed_out_count == 0 { "true" } else { "false" }),\"tests\":\(rows),\"summary\":{\"passed\":\(passed_count),\"failed\":\(failed),\"timed_out\":\(timed_out_count),\"cached\":\(cached_count),\"not_run\":0}}"
     if failed == 0 && timed_out_count == 0 {
         return render.Output(
             status: 0,
@@ -57,119 +83,126 @@ fn launch_inner(
     watching: bool,
     cancel: scoped fn() -> bool waits,
 ) -> Option[render.Output] waits {
-    let driver.Handoff(
-        member: take member,
-        capture: take capture,
-        launched: take launched,
-    ) = take handoff
     let mut test_json = false
-    let mut inspect = false
-    let mut repro_settings: List[String] = list.new()
-    let mut test_jobs: Option[u64] = None
-    let mut test_timeout: Option[u64] = None
-    let invocation = match take launched {
-        Entry(take arguments) => prepared_run.Member(take arguments),
+    let mut repro_settings: List[String] = []
+    let mut jobs: Option[u64] = None
+    let mut timeout: Option[u64] = None
+    let mut requests: List[prepared_run.Request] = []
+    let mut inspection: Option[render.Output] = None
+    let mut inventory: List[toolchain.impact.MemberSelection] = []
+    let mut ranges: Map[String, (u64, u64)] = map.new()
+    let mut incomplete = false
+    match take handoff {
+        Entry(member: take member, capture: take capture, arguments: take args) => {
+            list.push(mut requests, prepared_run.Request(member: take member, capture: take capture,
+                target: LinuxX86_64, permissions: ManifestStreams, invocation: prepared_run.Member(take args)))
+        },
         Selected(take spec) => {
-            let driver.TestSpec(
-                options: take options,
-                filters: take filters,
-                exact: take exact,
-                fixtures: take fx_names,
-                repro: take settings,
-                json: json,
-                jobs: jobs,
-                timeout_secs: timeout_secs,
-            ) = take spec
+            let driver.TestSpec(options: take options, runs: take runs, fixtures: take fx_names,
+                repro: take settings, json: json, jobs: count, timeout_secs: secs, delta: take delta) = take spec
             test_json = json
             repro_settings = take settings
-            test_jobs = jobs
-            test_timeout = timeout_secs
-            inspect = options.link_only || options.explain
-            prepared_run.TestsSelect(take filters, take exact, take fx_names, take options)
+            if options.workspace {
+                list.push(mut repro_settings, "--workspace")
+                if json { inventory = clone(delta.members) }
+            }
+            jobs = count
+            timeout = secs
+            incomplete = !delta.complete
+            if options.link_only { inspection = Some(driver.describe_selection(delta, options, json)) }
+            for take run in runs {
+                let driver.FrozenTests(member: take member, capture: take capture, names: take names,
+                    location: take location, ..) = take run
+                let mut opts = clone(options)
+                opts.location = take location
+                list.push(mut requests, prepared_run.Request(member: take member, capture: take capture,
+                    target: LinuxX86_64, permissions: ManifestStreams,
+                    invocation: prepared_run.Tests(take names, clone(fx_names), take opts)))
+            }
         },
     }
-    let request = prepared_run.Request(
-        member: clone(member),
-        capture: take capture,
-        target: LinuxX86_64,
-        permissions: ManifestStreams,
-        invocation: take invocation,
-    )
-    let prepared = match prepared_run.prepare(launcher, take request, take fixtures) {
-        Ok(take p) => take p,
-        Error(CheckFailed(take reason)) => {
-            if test_json {
-                return Some(driver.json_test_check_refusal(take reason))
-            }
-            return Some(render.Output(status: 1, out: "", err: "\(reason)\n"))
-        },
-        Error(NoTests(take reason, prefix_hirsel)) => {
-            if test_json {
-                return Some(driver.json_test_no_tests(take reason))
-            }
-            let err_text = if prefix_hirsel {
-                "hirsel: \(reason)\n"
-            } else {
-                "\(reason)\n"
-            }
-            return Some(render.Output(status: 2, out: "", err: take err_text))
-        },
-        Error(Compile(take reason)) => {
-            if test_json {
-                return Some(json_launch_error(70, "compiler", take reason))
-            }
-            return Some(render.Output(status: 70, out: "", err: "\(reason)\n"))
-        },
-        Error(Refused) => {
-            if test_json {
-                return Some(json_launch_error(1, "runtime", "the launcher refused \(member)"))
-            }
-            return Some(render.Output(
-                status: 1,
-                out: "",
-                err: "hirsel: the launcher refused \(member)\n",
-            ))
-        },
-        Error(Failed(_)) => {
-            if test_json {
-                return Some(json_launch_error(70, "runtime", "cannot prepare \(member)"))
-            }
-            return Some(render.Output(
-                status: 70,
-                out: "",
-                err: "hirsel: cannot prepare \(member)\n",
-            ))
-        },
-    }
-    if inspect { return Some(prepared_run.describe_tests(prepared, test_json)) }
+    let mut held = take fixtures
+    let mut evidence: List[evaluator.test_report.TestResult] = []
     let stdio = prepared_run.Stdio(input: input, out: out, err: err)
-    let ran = if watching {
-        prepared_run.run_tests_watching(take prepared, stdio, test_jobs, test_timeout, cancel)
-    } else {
-        match prepared_run.run_tests(take prepared, stdio, test_jobs, test_timeout) {
-            Ok(take outcome) => Ok(Some(take outcome)),
-            Error(e) => Error(e),
+    for take request in requests {
+        let member = clone(request.member)
+        let prepared = match prepared_run.prepare(launcher, take request, replace(mut held, [])) {
+            Ok(take p) => take p,
+            Error(CheckFailed(take reason)) => {
+                if test_json {
+                    return Some(driver.json_test_check_refusal(take reason))
+                }
+                return Some(render.Output(status: 1, out: "", err: "\(reason)\n"))
+            },
+            Error(NoTests(take reason, prefix_hirsel)) => {
+                if test_json {
+                    return Some(driver.json_test_no_tests(take reason))
+                }
+                let err_text = if prefix_hirsel {
+                    "hirsel: \(reason)\n"
+                } else {
+                    "\(reason)\n"
+                }
+                return Some(render.Output(status: 2, out: "", err: take err_text))
+            },
+            Error(Compile(take reason)) => {
+                if test_json {
+                    return Some(json_launch_error(70, "compiler", take reason))
+                }
+                return Some(render.Output(status: 70, out: "", err: "\(reason)\n"))
+            },
+            Error(Refused) => {
+                if test_json {
+                    return Some(json_launch_error(1, "runtime", "the launcher refused \(member)"))
+                }
+                return Some(render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: the launcher refused \(member)\n",
+                ))
+            },
+            Error(Failed(_)) => {
+                if test_json {
+                    return Some(json_launch_error(70, "runtime", "cannot prepare \(member)"))
+                }
+                return Some(render.Output(
+                    status: 70,
+                    out: "",
+                    err: "hirsel: cannot prepare \(member)\n",
+                ))
+            },
+        }
+
+        if option.is_some(inspection) { continue }
+        let ran = if watching {
+            prepared_run.run_tests_watching(take prepared, stdio, jobs, timeout, cancel)
+        } else {
+            match prepared_run.run_tests(take prepared, stdio, jobs, timeout) {
+                Ok(take outcome) => Ok(Some(take outcome)),
+                Error(e) => Error(e),
+            }
+        }
+        match take ran {
+            Ok(None) => return None,
+            Ok(Some(Program(status))) => return Some(render.Output(status: status, out: "", err: "")),
+            Ok(Some(Suite(take rows))) => {
+                let lo = list.len(evidence)
+                for take row in rows { list.push(mut evidence, take row) }
+                map.insert(mut ranges, clone(member), (lo, list.len(evidence)))
+            },
+            Error(e) => {
+                let (status, msg) = match e {
+                    Denied => (1u8, "the launcher refused \(member)"),
+                    _ => (70u8, "cannot run \(member)"),
+                }
+                if test_json { return Some(json_launch_error(status, "runtime", take msg)) }
+                return Some(render.Output(status: status, out: "", err: "hirsel: \(msg)\n"))
+            },
         }
     }
-    match take ran {
-        Ok(None) => None,
-        Ok(Some(Program(status))) => Some(render.Output(status: status, out: "", err: "")),
-        Ok(
-            Some(Suite(take evidence)),
-        ) => Some(report(take evidence, operand, repro_settings, test_json)),
-        Error(Denied) => {
-            if test_json {
-                return Some(json_launch_error(1, "runtime", "the launcher refused \(member)"))
-            }
-            Some(render.Output(status: 1, out: "", err: "hirsel: the launcher refused \(member)\n"))
-        },
-        Error(_) => {
-            if test_json {
-                return Some(json_launch_error(70, "runtime", "cannot run \(member)"))
-            }
-            Some(render.Output(status: 70, out: "", err: "hirsel: cannot run \(member)\n"))
-        },
-    }
+    if let Some(take shown) = take inspection { return Some(take shown) }
+    let members = member_reports(inventory, ranges, evidence, operand, repro_settings)
+    Some(report(take evidence, operand, repro_settings, test_json, incomplete, take members))
 }
 
 fn launch(

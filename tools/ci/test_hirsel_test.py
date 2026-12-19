@@ -252,7 +252,7 @@ class SelectionAndVerdictTest(unittest.TestCase):
         empty_list = unittest.mock.Mock(returncode=0, stdout=json.dumps({"v": 2, "result": {"tests": []}}), stderr="")
         with patch.object(hirsel_test.subprocess, "run", return_value=empty_list):
             with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
-                hirsel_test.list_definitions(["hirsel", "test"], ROOT, {})
+                hirsel_test.list_definitions(["hirsel", "test", "--all"], ROOT, {})
 
         three_list = unittest.mock.Mock(
             returncode=0,
@@ -261,7 +261,7 @@ class SelectionAndVerdictTest(unittest.TestCase):
         )
         with patch.object(hirsel_test.subprocess, "run", return_value=three_list):
             with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
-                hirsel_test.select_definitions(["hirsel", "test"], ROOT, {}, shard=(4, 4), exact=(), filters=())
+                hirsel_test.select_definitions(["hirsel", "test", "--all"], ROOT, {}, shard=(4, 4), exact=(), filters=())
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

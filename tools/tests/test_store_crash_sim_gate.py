@@ -44,11 +44,11 @@ class StoreCrashSimGateTest(unittest.TestCase):
     def test_repro_line_matches_cli_spec(self):
         self.assertEqual(
             gate.repro_line(42),
-            "hirsel test core/programs/store --exact store@1/store/test_store_crash_sim --seed 42 --libraries core",
+            "hirsel test --all core/programs/store --exact store@1/store/test_store_crash_sim --seed 42 --libraries core",
         )
         self.assertEqual(
             gate.repro_line(7, "llvm"),
-            "hirsel test core/programs/store --exact store@1/store/test_store_crash_sim --seed 7 --backend llvm --libraries core",
+            "hirsel test --all core/programs/store --exact store@1/store/test_store_crash_sim --seed 7 --backend llvm --libraries core",
         )
 
     def test_seed_resolution_precedence_and_validation(self):
@@ -132,8 +132,8 @@ class StoreCrashSimGateTest(unittest.TestCase):
             self.assertIn("STORE CRASH SIM: PASS", out)
             self.assertIn("identical_traces=2, reached_fault=power cut@2", out)
             logged = json.loads(args_log.read_text())
-            self.assertEqual(logged[:9], [
-                "test", "core/programs/store", "--libraries", "core",
+            self.assertEqual(logged[:10], [
+                "test", "--all", "core/programs/store", "--libraries", "core",
                 "--exact", gate.TEST_DEFINITION, "--seed", "17", "--runtime",
             ])
             self.assertIn("--rerun", logged)

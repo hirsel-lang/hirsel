@@ -156,13 +156,13 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         if sys.argv[1] == "--depot":
             stage(Path(tmp), depot=True)
-            subprocess.run([sys.argv[2], "test", tmp, *sys.argv[3:], "--rerun",
+            subprocess.run([sys.argv[2], "test", "--all", tmp, *sys.argv[3:], "--rerun",
                             "--exact", "local/net_host@1/net_host/paid_depot_uses_installed_grant",
                             "--exact", "local/net_host@1/net_host/depot_install_never_recovers_a_denied_peer",
                             "--exact", "local/net_host@1/net_host/depot_slot_rejects_a_different_run"], check=True)
             sys.exit(0)
         stage(Path(tmp))
-        subprocess.run([sys.argv[1], "test", tmp, *sys.argv[2:], "--rerun",
+        subprocess.run([sys.argv[1], "test", "--all", tmp, *sys.argv[2:], "--rerun",
                         "--exact", "local/net_host@1/net_host/issue_only_selected_launch",
                         "--exact", "local/net_host@1/net_host/issued_ids_survive_exit_and_exhaustion",
                         "--exact", "local/net_host@1/net_host/issued_producer_joins_admission_and_issuer",

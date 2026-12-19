@@ -210,9 +210,9 @@ site, slot, arity, word, outcome)` stream, and `script_draw_index` to map a
 provider's slot onto its `script_gen` choice-tape draw index for resampled
 causality reporting.
 
-## Cross-Unit simulated world (`hirsel test --sim`)
+## Cross-Unit simulated world (`hirsel test --all --sim`)
 
-Under `hirsel test --sim`, `set_skew(n, mode)` switches `SimCoordinator`'s
+Under `hirsel test --all --sim`, `set_skew(n, mode)` switches `SimCoordinator`'s
 crossing-point clock skew profile (`SkewOff`, `SkewBounded`, or
 `SkewAdversarial`) through a world-level simulated `Net` handle.
 `set_clock_drift(n, clock_index, rate_ppm)`,

@@ -292,18 +292,10 @@ commands! {
     "build", "hirsel build [PATH]"
     "test", "hirsel test [PATH]"
 }
-const HELP: Flag = Flag {
-    names: &["--help"],
-};
 ''')
-        self.write(root, "crates/hirsel-cli-args/src/flags.rs", '''
-flags! {
-    RELEASE ["--release"]
-}
-''')
-        self.write(root, "crates/hirsel-cli-args/src/parsing.rs", '''
-if name == "--version" {}
-''')
+        self.write(root, "compiler/hirsel-cli-args/flags.hirsel", 'Flag(names: ["--version"])')
+        self.write(root, "compiler/hirsel-cli-args/tool_flags.hirsel", 'Flag(names: ["--release", "--all"])')
+        self.write(root, "compiler/hirsel-cli-args/types.hirsel", 'Arg(names: ["--help", "-h"])')
         self.write(root, "compiler/hirsel-guest-eval/package_report.hirsel",
                    'const STANDALONE_INSTALLER: String = "curl -fsSL https://hirsel.ai/install.sh | sh"\n')
         install_cmd = (
@@ -323,7 +315,7 @@ if name == "--version" {}
         for doc in check_doc_refs.DOCS:
             if doc not in {"docs/building.md", "README.md", "docs/FAQ.md", "docs/FIRST-DAY.md"}:
                 self.write(root, doc, "# Doc\n\nRun `hirsel build --release`.\n")
-        self.write(root, "docs/spec/language.md", "# Spec\n\nUse `hirsel test`.\n")
+        self.write(root, "docs/spec/language.md", "# Spec\n\nUse `hirsel test --all`.\n")
         self.git(root, "add", ".")
         self.git(root, "commit", "-qm", "init")
         return root

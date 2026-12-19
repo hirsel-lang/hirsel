@@ -14,118 +14,139 @@ type CasePlan {
     shell: Bytes,
 }
 
-fn emit_run(
-    tools: Dir, request: Request, fixtures: List[HeldFixture], store: Option[TestStore],
-) -> Result[(u32, List[String], Bytes, Option[CasePlan]), PrepareError] waits {
-    let tests = match request.invocation {
-        Tests(_, _) | TestsSelect(_, _, _, _) => true,
-        Member(_) => false,
+pub fn launch_identity(launcher: Launcher, opts: driver.TestOptions, timeout: Option[u64]) -> String {
+    let mut data = clone(launcher.compiler)
+    for pin in [standard_pin(), shell_pin(), tasks_shell_pin(), descriptor_pin()] {
+        list.put_word_le(mut data, list.len(pin))
+        list.append(mut data, pin)
     }
-    let select_mode = match request.invocation {
-        TestsSelect(_, _, _, _) => true,
-        _ => false,
+    for word in opts.profile {
+        list.put_word_le(mut data, string.byte_len(word))
+        list.append(mut data, string.as_bytes(word))
     }
-    let uses_std = match check.requested_std(request.capture, request.member, tests) {
-        Ok(flag) => flag,
-        Error(why) => return Error(if select_mode { CheckFailed(clone(why)) } else { Refused }),
-    }
-    let standard = if uses_std {
-        trusted_input(tools, "std@1.capture", standard_pin())?
+    list.push(mut data, if opts.seed == None { 0u8 } else { 1u8 })
+    list.put_word_le(mut data, option.unwrap_or(opts.seed, 0u64))
+    list.put_word_le(mut data, opts.rounds)
+    list.put_word_le(mut data, option.unwrap_or(timeout, 0u64))
+    std.sha256.hex(data)
+}
+
+fn source_input(tools: Dir, capture: Bytes, member: String, tests: bool) -> Result[(check.MemberInput, Bytes, Bytes), PrepareError] waits {
+    let uses_std = check.requested_std(capture, member, tests) ?=> |why| CheckFailed(clone(why))
+    let standard = if uses_std { trusted_input(tools, "std@1.capture", standard_pin())? } else { b"" }
+    let input = if tests {
+        check.member_test_input(capture, member, standard) ?=> |why| CheckFailed(clone(why))
     } else {
-        b""
+        check.member_input(capture, member, standard) ?=> |_| Refused
     }
-    let inspect = match view request.invocation {
-        TestsSelect(_, _, _, opts) => opts.link_only || opts.explain,
-        _ => false,
-    }
-    let input = if inspect {
-        check.member_test_list_input(request.capture, request.member, standard) ?=> |why| CheckFailed(clone(why))
-    } else if tests {
-        match check.member_test_input(request.capture, request.member, standard) {
-            Ok(take x) => take x,
-            Error(why) => return Error(if select_mode { CheckFailed(clone(why)) } else { Refused }),
-        }
-    } else {
-        check.member_input(request.capture, request.member, standard) ?=> |_| Refused
-    }
-    let shell = trusted_input(tools, "shell", shell_pin())?
-    // With no history and no selectors, the ordinary set is known to be empty.
-    // Check the production parent without preparing an unused test executable.
-    if let TestsSelect(filters, exact, _, opts) = view request.invocation {
-        if opts.failed && !option.is_some(store) && list.is_empty(filters) && list.is_empty(exact)
-            && list.is_empty(fixtures) && !list.is_empty(input.refusals) {
-            let cases = prepare_cases(request, input, standard, shell)?
-            return Ok((0, [], [], take cases))
-        }
-    }
+    Ok((take input, take standard, trusted_input(tools, "shell", shell_pin())?))
+}
+
+fn read_target(input: check.MemberInput, shell: Bytes) -> Result[source.syntax.Module, PrepareError] {
     let mut next = check.source_reads(false)
-    let mut m = match check.read_member(input, 67108864, check.source_reads(false), mut next) {
-        Ok(take parsed) => take parsed,
-        Error(take fault) => return Error(if select_mode {
-            CheckFailed(driver_call.format_fault(input.text, input.units, take fault))
-        } else {
-            Refused
-        }),
+    let mut m = check.read_member(input, 67108864, check.source_reads(false), mut next)
+        ?=> |fault| CheckFailed(driver_call.format_fault(input.text, input.units, clone(fault)))
+    standalone.bind_target(mut m, shell) ?=> |_| CheckFailed("invalid core.target declarations")
+    Ok(take m)
+}
+
+fn problem(take why: PrepareError) -> driver.TestFault {
+    match view why {
+        CheckFailed(msg) => driver.TestProblem(1, clone(msg)),
+        _ => driver.TestProblem(1, "cannot verify test inputs"),
     }
-    if let Error(_) = standalone.bind_target(mut m, shell) {
-        return Error(if select_mode { CheckFailed("invalid core.target declarations") } else { Refused })
+}
+
+pub fn previous_failures(
+    launcher: Launcher, opts: driver.TestOptions, names: List[String],
+) -> Result[List[String], driver.TestFault] waits {
+    let mut selected: List[String] = []
+    if let Some(store) = test_store(launcher, opts, false) ?=> problem {
+        for name in names {
+            if failed_before(store, name) ?=> problem { list.push(mut selected, clone(name)) }
+        }
     }
-    let (take resolved_names, take entry) = match view request.invocation {
-        Member(_) => {
-            let e = check.member_entry(input, m, false) ?=> |_| Refused
-            let empty: List[String] = list.new()
-            (take empty, take e)
-        },
-        Tests(names, fx_names) => {
-            let e = check.member_test_suite_with_fixtures(input, m, names, fx_names) ?=> |_| Refused
-            (clone(names), take e)
-        },
-        TestsSelect(filters, exact, fx_names, opts) => {
-            let names = match check.selected_test_names(input, m, filters, exact) {
-                Ok(take picked) => take picked,
-                Error((code, take why)) => {
-                    if code != 2 { return Error(CheckFailed(take why)) }
-                    let (list_entry, _) = check.prepare_test_list_with_fixtures(input, m, fx_names)
-                        ?=> |e| CheckFailed(clone(e.1))
-                    let _ = check.check_entry(mut m, Some(list_entry))
-                        ?=> |r| CheckFailed(driver_call.format_refusal(m, r))
-                    return Error(NoTests(take why, false))
-                },
-            }
-            let mut selected: List[String] = []
-            if opts.failed {
-                if let Some(cache) = view store {
-                    for name in names {
-                        if failed_before(cache, name)? { list.push(mut selected, clone(name)) }
-                    }
-                }
-            } else {
-                selected = take names
-            }
-            if list.is_empty(selected) {
+    Ok(take selected)
+}
+
+pub fn checked_tests(
+    launcher: Launcher, capture: Bytes, member: String, fixtures: List[String], workspace: bool,
+) -> Result[(toolchain.impact.Member, bool), driver.TestFault] waits {
+    let (take input, _, take shell) = source_input(launcher.toolchain, capture, member, true)
+        ?=> |why| match take why {
+            Refused => driver.LauncherRefused(clone(member)),
+            other => problem(take other),
+        }
+    let mut m = read_target(input, shell) ?=> problem
+    let (take entry, _) = check.prepare_test_list_with_fixtures(input, m, fixtures)
+        ?=> |why| driver.TestProblem(1u8, clone(why.1))
+    let names = check.selected_test_names(input, m, [], []) ?=> |why| driver.TestProblem(1, clone(why.1))
+    let _ = check.check_entry(mut m, Some(take entry)) ?=> |r| driver.TestProblem(1u8, driver_call.format_refusal(m, r))
+    let prefix = if member == "." { "" } else { "\(member)/" }
+    let Some(take raw) = check.captured_bytes(capture, "\(prefix)hirsel.hcfg") else {
+        return Error(driver.TestProblem(1, "missing member manifest"))
+    }
+    let parent = if member == "." { None } else { check.captured_bytes(capture, "hirsel.hcfg") }
+    let meta = check.member_metadata(member, clone(raw), parent, true) ?=> |why| driver.TestProblem(1u8, clone(why))
+    let mut files = toolchain.impact.contents(raw, meta.test_span)
+    for unit in input.units {
+        if unit.package != input.selected { continue }
+        let name = string.slice(unit.name, string.byte_len(prefix), string.byte_len(unit.name))
+        toolchain.impact.add(mut files, name, list.slice(input.text, unit.start, unit.start + unit.len), meta.test_paths)
+    }
+    for (name, data) in input.refusals { toolchain.impact.add(mut files, name, data, meta.test_paths) }
+    let mut edges: List[toolchain.impact.Edge] = []
+    for edge in meta.edges {
+        let binding = match view edge.binding {
+            LocalBinding(base: base, path: path) => toolchain.impact.binding(edge.alias, edge.id,
+                edge.test_only, workspace, edge.authority, base, path, if workspace { "" } else { std.sha256.hex(capture) }),
+            PublishedBinding(root: root, archive: path) => toolchain.impact.binding(edge.alias, edge.id,
+                edge.test_only, false, edge.authority, "", path, root),
+            ToolchainBinding => toolchain.impact.binding(edge.alias, edge.id, edge.test_only, false, edge.authority, "", "", "toolchain"),
+            OpenBinding => return Error(driver.TestProblem(1, "unresolved test dependency")),
+        }
+        list.push(mut edges, take binding)
+    }
+    let toolchain.impact.Contents(production: take production, tests: take tests) = take files
+    Ok((toolchain.impact.Member(id: clone(meta.id), directory: clone(member),
+        production: toolchain.impact.digest(take production), test_inputs: toolchain.impact.digest(take tests),
+        edges: take edges, names: take names), !list.is_empty(input.refusals)))
+}
+
+fn emit_run(
+    tools: Dir, request: Request, fixtures: List[HeldFixture],
+) -> Result[(u32, Bytes, Option[CasePlan]), PrepareError] waits {
+    let tests = match request.invocation { Tests(_, _, _) => true, Member(_) => false }
+    let (take input, take standard, take shell) = source_input(tools, request.capture, request.member, tests)?
+    let mut m = read_target(input, shell)?
+    let mut empty = false
+    let entry = match view request.invocation {
+        Member(_) => check.member_entry(input, m, false) ?=> |_| Refused,
+        Tests(names, fx_names, opts) => {
+            if list.is_empty(names) {
+                empty = true
                 let (take listed, _) = check.prepare_test_list_with_fixtures(input, m, fx_names)
                     ?=> |why| CheckFailed(clone(why.1))
-                ([], take listed)
+                take listed
             } else {
-                let e = check.member_test_suite_with_fixtures(input, m, selected, fx_names)
+                let e = check.member_test_suite_with_fixtures(input, m, names, fx_names)
                     ?=> |why| CheckFailed(clone(why.1))
                 if opts.seed != None && (e.streams != 0 || !list.is_empty(fixtures)) {
                     return Error(CheckFailed("simulation of live test grants is unsupported"))
                 }
-
-                (take selected, take e)
+                take e
             }
         },
     }
     let effective_streams = entry.streams
     let mut checked = match check.check_entry(mut m, Some(entry)) {
         Ok(take c) => take c,
-        Error(r) => return Error(if select_mode { CheckFailed(driver_call.format_refusal(m, r)) } else { Refused }),
+        Error(r) => return Error(if tests { CheckFailed(driver_call.format_refusal(m, r)) } else { Refused }),
     }
     let cases = prepare_cases(request, input, standard, shell)?
-    if tests && list.is_empty(resolved_names) {
-        if !option.is_some(cases) && !inspect { return Error(NoTests("\(request.member) has no tests", true)) }
-        return Ok((effective_streams, take resolved_names, [], take cases))
+    if empty {
+        if !option.is_some(cases) { return Error(NoTests("\(request.member) has no tests", true)) }
+        return Ok((effective_streams, [], take cases))
     }
     if list.len(fixtures) == 1 {
         let fx = view fixtures[0]
@@ -169,7 +190,7 @@ fn emit_run(
         },
         Error(_) => return Error(Refused),
     }
-    Ok((effective_streams, take resolved_names, take image, take cases))
+    Ok((effective_streams, take image, take cases))
 }
 
 fn check_case(
@@ -218,4 +239,31 @@ fn prepare_cases(
         ))
     }
     Ok(take cases)
+}
+
+
+fn snapshot_key(revision: String) -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.snapshot.v1/\(revision)"))
+}
+
+pub fn load_baseline(launcher: Launcher, opts: driver.TestOptions, revision: String) -> Result[Option[toolchain.impact.Graph], driver.TestFault] waits {
+    let Some(store) = test_store(launcher, opts, false) ?=> problem else { return Ok(None) }
+    let key = snapshot_key(revision)
+    let cached = self_host.cache_lookup(store.cache, key, key) ?=> |why| driver.TestProblem(1u8, clone(why))
+    let Some((take data, _)) = take cached else { return Ok(None) }
+    let codec: std.codec.Codec[toolchain.impact.Graph] = std.codec.of()
+    let graph = std.codec.decode(codec, data) ?=> |_| driver.TestProblem(1u8, "invalid test snapshot")
+    if graph.revision != revision { return Error(driver.TestProblem(1, "mismatched test snapshot")) }
+    Ok(Some(take graph))
+}
+
+pub fn save_baseline(launcher: Launcher, opts: driver.TestOptions, graph: toolchain.impact.Graph) -> Result[(), driver.TestFault] waits {
+    if !opts.write || !opts.explain || opts.cache == None || string.is_empty(graph.launch) { return Ok(()) }
+    let Some(store) = test_store(launcher, opts, true) ?=> problem else { return Ok(()) }
+    let key = snapshot_key(graph.revision)
+    let codec: std.codec.Codec[toolchain.impact.Graph] = std.codec.of()
+    let mut data: Bytes = []
+    std.codec.encode(codec, mut data, graph) ?=> |_| driver.TestProblem(1u8, "cannot encode test snapshot")
+    let _ = self_host.cache_store(store.cache, key, key, data) ?=> |why| driver.TestProblem(1u8, clone(why))
+    Ok(())
 }

@@ -136,7 +136,7 @@ def run_models(law, make_host) -> None:
         host = make_host(f"model-{kind}")
         write(host.path("app/hirsel.hcfg"), law("model-manifest"))
         write(host.path("app/main.hirsel"), law("model-source", kind, stdin=raw_fixture))
-        out = host.pass_("test", "app", "--laws", *extra)
+        out = host.pass_("test", "--all", "app", "--laws", *extra)
         law("model-check", kind, stdin=out)
         print(f"model_{kind}: PASS", flush=True)
 
@@ -146,16 +146,16 @@ def run_refusal_corpus(law, law_bytes, make_host) -> None:
     libs = str(library_tree(host, ["claim_rule", "store", "runner"]))
     root = "work/programs/runner"
     cases = [tuple(line.split("\t")) for line in law("refusal-list").splitlines() if line]
-    res = host.run("test", root, "--libraries", libs, "--filter", "no test has this name")
+    res = host.run("test", "--all", root, "--libraries", libs, "--filter", "no test has this name")
     law_bytes("refusal-check-filter", stdin=frame_strs(str(res.returncode), res.stderr))
-    res = host.run("test", root, "--libraries", libs, "--failed", "--json")
+    res = host.run("test", "--all", root, "--libraries", libs, "--failed", "--json")
     law_bytes("refusal-check-report", "true", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
     originals = [(p, (host.path(root) / p).read_text()) for p, _, _ in cases]
     for mode in ("wrong-rule", "wrong-line"):
         for (p, rule, at), (_, orig) in zip(cases, originals):
             mutated = law("refusal-mutate", mode, rule, at, stdin=orig)
             write(host.path(root) / p, mutated)
-        res = host.run("test", root, "--libraries", libs, "--failed", "--json")
+        res = host.run("test", "--all", root, "--libraries", libs, "--failed", "--json")
         law_bytes("refusal-check-report", "false", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
     print("refusal_cases_keep_their_corpus_rules: PASS", flush=True)
 
@@ -168,11 +168,11 @@ def run_libraries(law, law_bytes, make_host) -> None:
     write(host.path("app/hirsel.hcfg"), law("lib-app-manifest"))
     write(host.path("app/main.hirsel"), law("lib-app-main"))
     write(host.path("app/laws.hirsel"), law("lib-app-laws"))
-    res = host.run("test", "app", "--libraries", libs)
+    res = host.run("test", "--all", "app", "--libraries", libs)
     law_bytes("lib-check-mutant", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))
     manifest = host.path("work/programs/store/hirsel.hcfg")
     write(manifest, law("lib-mutate-manifest", stdin=manifest.read_text()))
-    res = host.run("test", "app", "--libraries", libs)
+    res = host.run("test", "--all", "app", "--libraries", libs)
     law_bytes("lib-check-mismatch", stdin=frame_strs(libs, str(res.returncode), res.stdout, res.stderr))
     print("libraries_supply_a_toolchain_dependency_from_source: PASS", flush=True)
 
@@ -183,7 +183,7 @@ def run_report_killed(law, make_host) -> None:
     write(host.path("app/main.hirsel"), law("report-kill-main"))
     report = host.path("tests.jsonl")
     report.write_text("")
-    cmd = [host.compiler, *host.request_args(["test", "app", "--laws", "--json", "-j", "1"], "packages")]
+    cmd = [host.compiler, *host.request_args(["test", "--all", "app", "--laws", "--json", "-j", "1"], "packages")]
     proc = subprocess.Popen(
         cmd,
         cwd=host.root,
@@ -231,7 +231,7 @@ def run_report_cached(law, make_host, link_kit: str) -> None:
     installed = str(prefix / "hirsel")
     write(host.path("app/hirsel.hcfg"), law("report-manifest"))
     write(host.path("app/main.hirsel"), law("report-cache-ok"))
-    base_args = ["test", "app", "--laws", "--json", "--test-cache", "passes"]
+    base_args = ["test", "--all", "app", "--laws", "--json", "--test-cache", "passes"]
     warm_cmd = [installed, *host.request_args([*base_args, "--exact", "local/app@1/main/first"], "packages")]
     warm = subprocess.run(warm_cmd, cwd=host.root, env=host.env(remove_ld=True), text=True, capture_output=True)
     if warm.returncode != 0:

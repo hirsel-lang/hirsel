@@ -44,7 +44,7 @@ def run_controls(log, checks):
 def store_control(args, name):
     libraries = staged_libraries(args.manifest.parent)
     law = STORE_CONTROLS[name]
-    result = run([args.compiler, "test", "--backend", "cranelift", "--runtime", args.runtime,
+    result = run([args.compiler, "test", "--all", "--backend", "cranelift", "--runtime", args.runtime,
                   "--libraries", libraries, "--store", args.work / "store-objects",
                   "--json", "--exact", law, libraries / "programs" / "store"], cwd=args.work)
     if result.returncode:

@@ -341,7 +341,7 @@ tests: Some(Tests(
 ```
 
 ```sh
-hirsel test
+hirsel test --all
 hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.0.1/32 8080-8080'
 ```
 
@@ -807,11 +807,11 @@ fn law_addition_commutes() -> Result[(), ()] {
 }
 ```
 
-For the simulation recipe, include `Tasks` and `Env(["HIRSEL_TEST_SIM_SEED"])` in `tests`'s `grants`, then run `hirsel test --sim --seeds 100`.
+For the simulation recipe, include `Tasks` and `Env(["HIRSEL_TEST_SIM_SEED"])` in `tests`'s `grants`, then run `hirsel test --all --sim --seeds 100`.
 
 ```sh
-hirsel test --sim --seeds 10 --filter simulated_network_round_trip
-hirsel test --laws
+hirsel test --all --sim --seeds 10 --filter simulated_network_round_trip
+hirsel test --all --laws
 ```
 
 ### A test with a simulated clock
@@ -1312,11 +1312,11 @@ elements as `u64`.
 For a law over many inputs, use `std.prop.check(config, gen, law)` as in §6: an `assert` that
 fails inside the law fails that case, and the case is shrunk and reported. For time and the
 network, run the test against `std.sim.world` and `provide.net` (§6) and sweep seeds with
-`hirsel test --sim --seeds 100`.
+`hirsel test --all --sim --seeds 100`.
 
 When a test fails, `hirsel test` prints a `repro:` line under the row, one command that reruns
-that test alone at its seed with the same settings. `hirsel test --failed` reruns what failed
-last time, and `hirsel test --list` prints the selection without running it
+that test alone at its seed with the same settings. `hirsel test --all --failed` reruns what failed
+last time, and `hirsel test --all --list` prints the selection without running it
 ([test selection](spec/cli.md#test-selection-and-scheduling)).
 
 ## 10. Single-task reactor with `SharedReceive`

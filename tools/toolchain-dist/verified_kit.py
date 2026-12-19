@@ -140,7 +140,7 @@ def kit_smoke(kit, scratch, env):
     packages = installed_packages(kit)
     demo = scratch / 'demo'
     command(compiler, 'new', demo, cwd=scratch, env=env)
-    replay = request(compiler, demo, env, 'test', '--frozen', '-j1', '--replay',
+    replay = request(compiler, demo, env, 'test', '--all', '--frozen', '-j1', '--replay',
                      '--expect-verdict', 'Sealed', '--rerun')
     recording = test_definitions(replay, 'passed', expected={STARTER})
 
@@ -169,7 +169,7 @@ def parallel_smoke(compiler, scratch, env):
 
     def link(project):
         app, unique = project
-        report = request(compiler, app, env, 'test', '--frozen', '--backend', 'llvm', '--link-only')
+        report = request(compiler, app, env, 'test', '--all', '--frozen', '--backend', 'llvm', '--link-only')
         return test_definitions(report, 'linked', expected={STARTER, unique})
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -186,7 +186,7 @@ def figments_smoke(compiler, repo, sha, scratch, env, cache, cap):
         archive.extractall(app, filter='data')
     snapshot.unlink()
     command(compiler, 'lock', '.', '--offline', cwd=app, env=env)
-    control = request(compiler, app, env, 'test', 'packages/control', '--frozen',
+    control = request(compiler, app, env, 'test', '--all', 'packages/control', '--frozen',
                       '--exact', CONTROL, '--rerun', '-j1', '--test-timeout', '300', cap=cap)
     control = test_definitions(control, 'passed', expected={CONTROL})
     print('verified kit: Figments fixed-class control law passed', file=sys.stderr)
@@ -194,7 +194,7 @@ def figments_smoke(compiler, repo, sha, scratch, env, cache, cap):
     # Keep package products in the shared cache while forcing fresh native objects.
     cold_store = scratch / 'cold-store'
     stats = scratch / 'cold-rss.json'
-    mcp = request(compiler, app, env, 'test', 'packages/mcp', '--frozen', '--backend',
+    mcp = request(compiler, app, env, 'test', '--all', 'packages/mcp', '--frozen', '--backend',
                   'llvm', '--link-only', '--store', cold_store, '--core-product', cache / 'products',
                   cap=cap, stats=stats)
     linked = test_definitions(mcp, 'linked')

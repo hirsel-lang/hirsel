@@ -31,7 +31,7 @@ def run(compiler, libraries, verb, package, *args):
 
 
 def witness(compiler, libraries, backend, selector, *profile):
-    result = run(compiler, libraries, "test", "runner", "--backend", backend, *profile,
+    result = run(compiler, libraries, "test", "--all", "runner", "--backend", backend, *profile,
                  "--exact", selector, "--rerun", "--test-timeout", "300", "--json")
     if result.stdout:
         print(result.stdout, end="", flush=True)
@@ -47,7 +47,7 @@ def witness(compiler, libraries, backend, selector, *profile):
 
 def laws(compiler, libraries, backend, prefix, *profile):
     """Run every Runner test whose definition starts with `prefix`; each must execute and pass."""
-    result = run(compiler, libraries, "test", "runner", "--backend", backend, *profile,
+    result = run(compiler, libraries, "test", "--all", "runner", "--backend", backend, *profile,
                  "--filter", prefix, "--rerun", "--test-timeout", "300", "--json")
     if result.stdout:
         print(result.stdout, end="", flush=True)
@@ -90,7 +90,7 @@ def exact(compiler, libraries, backend, *flags):
         else:
             raise ValueError(f"unknown exact flag {flag!r}")
     selectors = [argument for name in names for argument in ("--exact", name)]
-    result = run(compiler, libraries, "test", "runner", "--backend", backend, *selectors,
+    result = run(compiler, libraries, "test", "--all", "runner", "--backend", backend, *selectors,
                  "--rerun", "--test-timeout", "300", "--json")
     if result.stdout:
         print(result.stdout, end="", flush=True)

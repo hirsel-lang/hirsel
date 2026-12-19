@@ -372,7 +372,7 @@ def flow(hirsel, work, registry):
     main.write_bytes(plain + b"\npub fn borrowed() -> u64 {\n    beta.lib.doubled()\n}\n")
     tests.write_bytes(plain_tests + b"\n@test\nfn test_borrowed() -> Result[(), ()] {\n    assert(main.borrowed() == 84)\n    Ok(())\n}\n")
     bob.both("A10 check", "check", "--locked", cwd=app)
-    tested, tested_json = bob.both("A10 test", "test", "--locked", cwd=app)
+    tested, tested_json = bob.both("A10 test", "test", "--all", "--locked", cwd=app)
     require("test_borrowed" in tested and "2 passed, 0 failed" in tested, f"the dependency's test did not pass:\n{tested}")
     require("test_borrowed" in json.dumps(tested_json), f"the JSON test report does not name test_borrowed: {tested_json}")
     bob.both("A10 build", "build", "--locked", cwd=app)

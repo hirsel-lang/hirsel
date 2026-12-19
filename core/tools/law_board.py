@@ -146,7 +146,7 @@ def run_package(args, member, env, compiler_scratch):
     inputs = [str(package), "--libraries", str(ROOT / "core")]
     logs = args.logs / member
     logs.mkdir(parents=True, exist_ok=True)
-    command = [str(args.compiler), "test", *inputs,
+    command = [str(args.compiler), "test", "--all", *inputs,
                "--locked", "--laws", "--json", "--test-timeout", "300",
                "--test-cache", str(args.test_cache), "--store", str(compiler_scratch / member)]
     manifest = hcfg.read(package / "hirsel.hcfg", "pkg_v1.Package", args.compiler)
@@ -211,7 +211,7 @@ def run_pins(args, compiler_scratch, cohorts=external_pins.COHORTS, pinset=None)
             logs = args.logs / "pins" / member.label
             logs.mkdir(parents=True, exist_ok=True)
             frozen = ["--frozen", "--package-store", str(store)]
-            command = [str(args.compiler), "test", str(directory), *frozen,
+            command = [str(args.compiler), "test", "--all", str(directory), *frozen,
                        "--laws", "--json", "--test-timeout", "300", "--test-cache", str(args.test_cache)]
             with removed(compiler_scratch / "pins-builds" / member.label) as build:
                 tested = run_tests(member.label, command + ["--store", str(build)], env, logs)
@@ -280,7 +280,7 @@ def run_durable_counts(compiler, logs, compiler_scratch):
         try:
             with package_environment(package, compiler_scratch) as env, \
                     removed(compiler_scratch / package) as store:
-                command = [compiler, "test", WORKSPACE / package, "--libraries", ROOT / "core",
+                command = [compiler, "test", "--all", WORKSPACE / package, "--libraries", ROOT / "core",
                            "--locked", "--backend", "cranelift", "--json", "--rerun", "--test-timeout", "300",
                            "--store", store]
                 for case in expected:

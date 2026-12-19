@@ -204,7 +204,7 @@ def run_packages_core(law, law_bytes, make_host) -> None:
     write(host.path("jx/json.hirsel"), law("arch-file", "jx.hirsel"))
     write(host.path("jx/json_laws.hirsel"), law("pkgc-file", "l5.jx.laws"))
     law("arch-check-pack", "jx", stdin=host.cli_pass("pack", "jx", "--output", "jx.hpkg"))
-    test_out = host.cli_pass("test", "jx", "--json")
+    test_out = host.cli_pass("test", "--all", "jx", "--json")
     law_bytes("pkgc-check-l5-test", stdin=test_out.encode("utf-8"))
     print("package_l5_test_files_do_not_enter_content: PASS", flush=True)
 
@@ -428,14 +428,14 @@ def run_packages_policy(law, law_bytes, make_host) -> None:
     write(host.path("guest_test/hirsel.hcfg"), law("pkgp-file", "guest_test.hcfg"))
     write(host.path("guest_test/main.hirsel"), law("pkgp-file", "guest_test.main"))
     host.cli_pass(
-        "test", "guest_test", "--source-core", "--backend", "cranelift",
+        "test", "--all", "guest_test", "--source-core", "--backend", "cranelift",
         "--set", "host.registry.check.cpu_seconds=20",
         "--set", "host.registry.check.wall_ms=20000",
         "--set", "host.registry.check.memory_bytes=536870912",
         "--set", "host.registry.check.raw_bytes=4096",
     )
     res = host.cli(
-        "test", "guest_test", "--source-core", "--backend", "cranelift",
+        "test", "--all", "guest_test", "--source-core", "--backend", "cranelift",
         "--set", "host.registry.check.cpu_seconds=0",
     )
     law_bytes("pkgp-check", "guest-test-zero-cpu", stdin=frame_strs(str(res.returncode), res.stdout, res.stderr))

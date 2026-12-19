@@ -241,7 +241,7 @@ class LawReceiptTest(unittest.TestCase):
                             failure=dict(kind="stopped", detail="foreign recording")), Terminal.STOPPED, False),
             "capacity": (row("capacity", source="executed", passed=False, timed_out=False, wall_ms=1, status=101,
                              failure=dict(kind="Capacity", detail="requested: 8", site="std@1/codec.hirsel:3:2"),
-                             repro="hirsel test --exact pkg/capacity", laws=[]), Terminal.FAILED, True),
+                             repro="hirsel test --all --exact pkg/capacity", laws=[]), Terminal.FAILED, True),
             "refused": (row("refused", source="checked", passed=False, refusal=True,
                             failures=["missing refusal E0001"]), Terminal.FAILED, False),
             "cached": (row("cached", source="cached", passed=True, wall_ms=None, laws=[]), Terminal.CACHED, False),
@@ -297,7 +297,7 @@ class LawReceiptTest(unittest.TestCase):
             self.assertIn("failure: pkg/refused (missing refusal E0001) (see tests.jsonl)", details)
             self.assertIn("failure: pkg/capacity (Capacity: requested: 8 at std@1/codec.hirsel:3:2)"
                           " [status 101] (see tests.jsonl)", details)
-            self.assertIn("repro: hirsel test --exact pkg/capacity", details)
+            self.assertIn("repro: hirsel test --all --exact pkg/capacity", details)
             receipt = law_receipt(logs, 1, root=logs)
             self.assertEqual((receipt.outcome, receipt.checked, receipt.expected, receipt.complete),
                              ("timed-out", 3, None, False))
@@ -385,7 +385,7 @@ class LawReceiptTest(unittest.TestCase):
                         "status": 101,
                         "failure": {"kind": "Capacity", "detail": "requested: 8, available: 0",
                                     "site": "@toolchain/std@1/codec.hirsel:366:26"},
-                        "repro": "hirsel test core/programs/store --exact store@1/tests/capacity_case --laws",
+                        "repro": "hirsel test --all core/programs/store --exact store@1/tests/capacity_case --laws",
                         "laws": [],
                     }],
                 }
@@ -396,7 +396,7 @@ class LawReceiptTest(unittest.TestCase):
                 self.assertEqual(w.run(laws), 1)
             run_log = (w.out / "run.log").read_text()
             self.assertIn("Capacity: requested: 8, available: 0 at @toolchain/std@1/codec.hirsel:366:26", run_log)
-            self.assertIn("repro: hirsel test core/programs/store --exact store@1/tests/capacity_case --laws", run_log)
+            self.assertIn("repro: hirsel test --all core/programs/store --exact store@1/tests/capacity_case --laws", run_log)
             self.assertIn("laws/store/tests.jsonl", run_log)
             status, = store.check_status(job="laws")
             self.assertEqual(status["outcome"], "failed")

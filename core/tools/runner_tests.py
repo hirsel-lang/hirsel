@@ -561,7 +561,7 @@ def dir_for(store):
 def native_run(args, engine, inputs_path, store, prefix, cc=None, runtime=None, output=None, use_dir=True, fault=None,
                root_limit=64 * 1024 * 1024):
     runtime = runtime or args.runtime
-    command = [str(args.compiler.resolve()), 'test', '--inputs', str(inputs_path), '--source-core',
+    command = [str(args.compiler.resolve()), 'test', '--all', '--inputs', str(inputs_path), '--source-core',
                '--source-std', '--backend', engine, '--runtime', str(runtime.resolve()),
                '--store', str(store), '--json', '--filter', prefix,
                '--set', f'tests.root_limit={root_limit}', '--grant', 'Clock', '--grant', 'Tasks', '--grant', 'Random', '--grant', 'Telemetry',

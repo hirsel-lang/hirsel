@@ -77,7 +77,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         package = stage_admission(work)
-        subprocess.run([hirsel, "test", package.name, *sys.argv[2:], "--rerun",
+        subprocess.run([hirsel, "test", "--all", package.name, *sys.argv[2:], "--rerun",
                         "--fixture", f"wasm_laws={ROOT / 'core/programs/wasm_laws'}",
                         "--exact", "local/hirsel_code_admission@0/net_host/admission_checks_the_issued_root_before_activation"],
                        cwd=work, check=True)

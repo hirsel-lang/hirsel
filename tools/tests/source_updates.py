@@ -111,7 +111,7 @@ class SourceUpdates(unittest.TestCase):
         self.start()
         source = self.owner / "source"
         write(source / "bonus.hirsel", "fn bonus() -> u64 { 1u64 }\n")
-        self.run_cli(self.owner, "test", "consumer", "--offline", "--rerun", "--backend", "eval")
+        self.run_cli(self.owner, "test", "--all", "consumer", "--offline", "--rerun", "--backend", "eval")
         subprocess.run([HIRSEL, "build", "source", "--offline", "-o", self.root / "app"],
                        env=self.env, cwd=self.owner, check=True)
         self.assertTrue((self.root / "app").is_file())
@@ -317,7 +317,7 @@ class SourceUpdates(unittest.TestCase):
         for excluded in [b"laws.hirsel", b"proposal.json", b".hirsel-origin.json", b"cases.json"]:
             self.assertNotIn(excluded, independent.read_bytes())
         self.assertEqual(self.update(target, "--plan")["local_changes"], [])
-        self.run_cli(target, "test", "consumer", "--backend", "eval", "--frozen", "--rerun",
+        self.run_cli(target, "test", "--all", "consumer", "--backend", "eval", "--frozen", "--rerun",
                      "--no-cache-write", "--package-store", target / "packages")
         package(self.after, version="1.3.0", value=1)
         regression = self.trial("regression", owner=target)

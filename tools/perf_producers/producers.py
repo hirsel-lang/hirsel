@@ -178,7 +178,7 @@ def live(options, fixture):
 def build_test(compiler, app, env, hit):
     start = now()
     build = command(app, env, compiler, "build", "--frozen", "--json", "-o", "../program")
-    tests = command(app, env, compiler, "test", "--frozen", "-j1", "--json")
+    tests = command(app, env, compiler, "test", "--all", "--frozen", "-j1", "--json")
     elapsed = now() - start
     native = json.loads(build)["result"]["native"]
     rows = json.loads(tests)["result"]["tests"]

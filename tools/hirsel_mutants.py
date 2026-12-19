@@ -285,7 +285,7 @@ def _run_hirsel_test(
 ) -> subprocess.CompletedProcess[str]:
     cmd = [
         str(compiler),
-        "test",
+        "test", "--all",
         str(pkg_dir),
         "--libraries",
         str(libraries),

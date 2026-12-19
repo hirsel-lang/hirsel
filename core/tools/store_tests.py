@@ -496,7 +496,7 @@ def main():
             else:
                 if args.compiler is None or args.runtime is None:
                     p.error('native backends require --compiler and --runtime')
-                package = [str(args.compiler.resolve()), 'test', str(args.root.resolve() / 'core/programs/store'),
+                package = [str(args.compiler.resolve()), 'test', '--all', str(args.root.resolve() / 'core/programs/store'),
                            '--libraries', str(args.root.resolve() / 'core'), '--source-core', '--source-std',
                            '--backend', 'llvm' if engine == 'llvm-release' else engine,
                            '--store', str(work / engine), '--json']

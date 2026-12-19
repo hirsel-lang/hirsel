@@ -78,7 +78,7 @@ def run(args, package, work, env):
         extra = ["--exact", f"{PREFIX}/tests/{case}"] if len(wanted) == 1 else [
             "--filter", case]
         outputs = work / "outputs"
-        result = call([args.hirsel, "test", package, *common, *extra,
+        result = call([args.hirsel, "test", "--all", package, *common, *extra,
                        "--json", "--test-timeout", "20", "--test-outputs", outputs,
                        *[argument for grant in GRANTS for argument in ("--grant", grant)]], env=env)
         rows = json.loads(result.stdout)["tests"]

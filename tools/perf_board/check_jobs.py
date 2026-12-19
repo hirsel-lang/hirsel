@@ -414,7 +414,7 @@ TRACES = {
 def trace(w):
     package, case, verifier = TRACES[w.job]
     evidence = w.out / "tests.json"
-    code = w.command([w.toolchain(), "test", ROOT / "core/programs" / package, "--libraries", ROOT / "core",
+    code = w.command([w.toolchain(), "test", "--all", ROOT / "core/programs" / package, "--libraries", ROOT / "core",
                       "--exact", case, "--json", "--test-timeout", "300", "--store", w.out / "objects"], timeout=900, output=evidence)
     if code:
         status = verdict(code)

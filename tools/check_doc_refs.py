@@ -77,20 +77,13 @@ def cli_names(root):
         elif match := re.match(r'[\w-]+ ([a-z][\w-]*)\b', usage):
             children.add(match[1])
 
-    flag_source = driver.with_name('flags.rs').read_text(encoding='utf-8')
-    options = flag_source.split('\nflags! {', 1)[1].split('\n}', 1)[0]
+    declarations = root / 'compiler/hirsel-cli-args'
     flags = {
         flag
-        for names in re.findall(r'^\s*\w+ \[([^\]]+)\]', options, re.M)
+        for unit in ('flags.hirsel', 'tool_flags.hirsel', 'types.hirsel')
+        for names in re.findall(r'\bnames: \[([^\]]+)\]', (declarations / unit).read_text(encoding='utf-8'))
         for flag in FLAG.findall(names)
     }
-    if not flags:
-        raise ValueError('empty flag declarations')
-    help_flag = source.split('\nconst HELP: Flag = Flag {', 1)[1].split('\n};', 1)[0]
-    flags.update(FLAG.findall(help_flag))
-    # Top-level switches such as --version are handled directly by parse().
-    parser = driver.with_name('parsing.rs').read_text(encoding='utf-8')
-    flags.update(re.findall(r'\bif name == "(--[\w-]+)"', parser))
     if not commands or not flags:
         raise ValueError('empty command or option catalogue')
     return commands, flags

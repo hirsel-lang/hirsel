@@ -106,8 +106,8 @@ Three enforcement gates keep native FFI visible from manifest to launch:
 Native archive code is trusted and unchecked: Hirsel cannot observe its syscalls, memory writes, or hidden threads. Because of that, any program whose checked call graph reaches a native foreign function is **refused by recording and replay**:
 
 - `hirsel tape replay` exits 2 before building or executing native code.
-- `hirsel test --replay` fails each native-foreign test individually.
-- `hirsel test --laws` runs native-foreign tests in the ordinary build and marks them unobserved.
+- `hirsel test --all --replay` fails each native-foreign test individually.
+- `hirsel test --all --laws` runs native-foreign tests in the ordinary build and marks them unobserved.
 - `PROG-4` never caches or reuses a passing test verdict for any test that reaches native foreign code.
 
 For the normative rules covering handles, loans, pinned threads (`Own` / `Initial`), and ABI headers (`hirsel inspect --foreign-header` and `hirsel inspect --foreign-abi`), read the [Foreign specification](/docs/spec/foreign/).

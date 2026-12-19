@@ -1094,7 +1094,7 @@ Its outcome kind is `Published` with effect `committed`, and its `result` is
 ### Workspace commands
 
 `hirsel check --workspace [DIR]`, `hirsel build --workspace [DIR]` and
-`hirsel test --workspace [DIR]` run the
+`hirsel test --all --workspace [DIR]` run the
 request across the workspace whose root manifest is in DIR, the
 current directory by default, in one compiler session. A DIR without a
 workspace record is refused. The members are the root's `members` in the
@@ -1110,7 +1110,7 @@ parse, resolution and materialized instances of a package that several
 members supply are made once, and their check, instance walk, code generation
 and link run on the `HIRSEL_JOBS` threads at once.
 
-`hirsel test --workspace --exact DEFINITION` routes each fully qualified definition to
+`hirsel test --all --workspace --exact DEFINITION` routes each fully qualified definition to
 its workspace member by package name and major version. Repeat `--exact` to select tests
 in one or several members. Repeating a definition selects it once. Members with no
 requested definition are skipped. The command refuses malformed paths, unknown definitions,
@@ -1125,8 +1125,8 @@ matching test instances`; if no member runs a test or refusal case under `--fail
 exits 2. Each filter must match a checked test allowed by the exact selectors, before failure
 history is considered. A filter that matches no such test in any
 member, or in the one package of a direct invocation, is refused with status 2 naming that
-filter, whether or not the other filters match. A direct invocation refuses before it runs
-any test. A workspace refuses after its members have run and reported. To select one
+filter, whether or not the other filters match. Both package and workspace invocations refuse before running
+any test. To select one
 package, pass its directory to `hirsel test`.
 
 The command prints each member's standard output after a line `== MEMBER`,
@@ -1137,14 +1137,14 @@ on standard error, `hirsel: members that failed: MEMBER (exit CODE), ...`,
 names each member that exited nonzero, and the command exits with the first
 such member's code, or 0.
 
-`hirsel test --workspace --list` lists every member in manifest order and gives a
+`hirsel test --all --workspace --list` lists every member in manifest order and gives a
 reason for each skip. `--json` writes one document with `mode: "list"` and a
 `members` array. Each row has a directory path in `member`, a `status`, and
 a `tests` array. Skipped rows give a `reason` of `no_test_suite`, `not_selected`
 or `no_matching_tests`. A member whose listing fails has status `failed` and an
 `exit_code`. Diagnostics go to standard error. Listed members have status `listed`.
 
-`hirsel test --workspace --json` writes one document with `mode: "run"`,
+`hirsel test --all --workspace --json` writes one document with `mode: "run"`,
 an overall `passed` boolean, and a `members` array in manifest order.
 Completed members include the same `tests`, `summary` and optional coverage or
 reach report as a package run. A passing test row with `source: "executed"`
@@ -1155,8 +1155,8 @@ and failed members give an `exit_code`. Skipped members give a `reason` of
 before reporting any verdicts have an empty `tests` array. The exit code
 and standard error follow the workspace rules above.
 
-Workspace JSON is available for tests. It cannot be combined with
-`--explain` or `--link-only`. `--workspace` refuses
+Workspace JSON is available for tests, including
+`--explain` and `--link-only`. `--workspace` refuses
 `-o`, `--entry`, `--recipe`, `--inputs`, `--against`, `--emit`,
 `--metrics`, `--manifest`,
 `--logical-charge-report` and `--coverage-out`, which
@@ -1250,7 +1250,7 @@ the guest exit code or signal.
 
 `hirsel run DIR --rebind-dir PARAM=ABS_PATH` replaces the root of an existing
 manifest `Dir`, `ReadOnlyDir` or `InstalledDir` grant for the named parameter of the checked
-entry. `hirsel test DIR --exact DEFINITION --rebind-dir PARAM=ABS_PATH` does the
+entry. `hirsel test --all DIR --exact DEFINITION --rebind-dir PARAM=ABS_PATH` does the
 same for one checked test, using that test's effective manifest grants.
 Repeat the flag for distinct parameters. The first `=` separates the parameter
 from an absolute path to an existing directory.
@@ -2113,7 +2113,7 @@ tape needs `HIRSEL_TAPE_KEY_FILE`. `MOMENT` is `UNIT@N+K` or `TAPE-ID:UNIT@N+K`
 | `hirsel debug diff TAPE (--candidate DIR|BUNDLE | TAPE-B) [--json]`<!-- doc-ref: planned --> | Replays the tape on a candidate revision beside the recorded one, or aligns two tapes frame by frame. Prints the first moment either run enters changed code and the diverging frame of each. The kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
 | `hirsel debug note TAPE MOMENT TEXT`<!-- doc-ref: planned --> | Appends the moment and one line of text to the tape's notes file. |
 | `hirsel debug anchors TAPE [--unit NAME] [--out DIR]`<!-- doc-ref: planned --> | Replays the unit on a capture build and writes its [anchors](../recording.md#native-fast-forward) to `DIR`. |
-| `hirsel test --debug` | Runs the selected tests on a recording build and keeps the tape of each failing determined run ([test debugging](#test-debugging)). |
+| `hirsel test --all --debug` | Runs the selected tests on a recording build and keeps the tape of each failing determined run ([test debugging](#test-debugging)). |
 
 `QUESTION` is one of:
 
@@ -2276,7 +2276,7 @@ flag (R28).
 
 | Form | Does |
 |---|---|
-| `hirsel test [package-dir] --coverage [--json]` | builds the coverage build, runs the selected tests and reports reached entries and arms; with `--laws`, also each test's law rows |
+| `hirsel test --all [package-dir] --coverage [--json]` | builds the coverage build, runs the selected tests and reports reached entries and arms; with `--laws`, also each test's law rows |
 | `--coverage-out FILE` | also writes the merged profile |
 | `--coverage-base FILE` | adds a diff against an earlier profile |
 | `--coverage-targets FILE` | restricts the uncovered list to the source ranges in FILE |
@@ -2297,8 +2297,8 @@ Coverage never enters a law row.
 
 | Form | Runs |
 |---|---|
-| `hirsel test PKG` | One round with no seed. |
-| `hirsel test PKG --doc` | Run the fenced Hirsel examples in the package's module documentation. |
+| `hirsel test --all PKG` | One round with no seed. |
+| `hirsel test --all PKG --doc` | Run the fenced Hirsel examples in the package's module documentation. |
 | `--sim` | One round with seed zero. |
 | `--seed S` | One round with seed S. |
 | `--sim --seeds N [--seed-base K]` | N rounds beginning at K, or zero if omitted. A zero round count or a range past the last u64 is refused. |
@@ -2310,17 +2310,37 @@ documented package's public API as `package.member` for the root module and
 source file and line.
 An empty set of module examples passes. Publication runs these examples before signing.
 
-`--explain` checks the selected package and prints the plan digest and each selected
-test and seed's bindings, eligibility, action and reason. It runs no tests and publishes
-no pass. When the `--test-cache` pass store exists, it stores the plan's snapshot there
-under the printed digest, so a later `--since DIGEST` compares against it; a snapshot of an earlier format
-is refused. `--since BASE` compares that plan to a stored snapshot digest or
-a checked Git revision. Snapshot v3 stores ordered `(definition, optional seed, plan reference)`
-rows and shares plans and closure leaves. The comparison reports added and removed test
-instances and changes to their reached instances and launch inputs. A revision comparison
-uses the current selection intersected with the revision's checked inventory; it never
-reads failure history from the temporary checkout. Comparison is independent of whether
-the current pass is in the store.
+Choose exactly one scope before listing, explaining or running tests in a
+package or workspace. `--all` keeps the tests selected by the other flags.
+`--affected --since BASE` intersects those tests with the impact of a change.
+Omitting or repeating a scope, combining scopes or supplying an empty base
+exits 2 before any package or cache access. Help, settings and linking an
+explicit entry with `--entry DEF -o FILE` do not select tests.
+
+```sh
+hirsel test --workspace --all
+hirsel test --workspace --affected --since previous --explain --json
+hirsel test --all --exact local/app@1/tests/test_twice
+```
+
+The native client accepts a checked package or workspace directory relative
+to the working directory, or the digest of a checked snapshot. Supply a
+matching package directory for a package comparison. With `--test-cache DIR`,
+`--explain` saves the checked snapshot under its head digest unless
+`--no-cache-write` is set. An explanation executes no bodies and publishes no
+pass. `--all --explain --since BASE` compares without pruning. A revision
+comparison conflicts with `--watch`.
+
+The plan records requested and selected definitions, the base and head,
+completeness, decisions with resolved package paths, removed definitions
+and affected packages without checked tests. Production changes follow
+bindings in both revisions. A package's own test sources and test-only
+dependencies affect its suite. A changed launch identity or an uncertain
+dependency keeps the corresponding candidates. A missing affected baseline
+expands to the requested set and marks the comparison incomplete. Invalid
+workspaces and stale locks fail. A valid empty intersection reports zero
+affected tests and creates no pass. A cache hit remains distinct from an
+impact exclusion. `--rerun` forces the retained tests to execute.
 
 A seeded determined run also derives a closed single-unit dispatch schedule
 from its seed. The schedule stream is independent of the world seed supplied
@@ -2419,7 +2439,7 @@ reports the same `timed_out` verdict as native engines.
 
 Every unsuccessful run carries the same two facts on both outputs:
 
-- **Repro line.** One POSIX shell command, `hirsel test DIR --exact DEFINITION [--seed S]
+- **Repro line.** One POSIX shell command, `hirsel test --all DIR --exact DEFINITION [--seed S]
   [--backend ENGINE] SETTINGS…`, that run from the same directory selects only that test
   at that seed and reproduces its run. `--backend ENGINE` names the run's one engine when
   the command named several. DIR is the package operand as typed (`.` when omitted).
@@ -2476,7 +2496,7 @@ tapes individually.
 
 ### Admission sweeps
 
-`hirsel test --fail-each admission` uses the diagnostic runtime to count the
+`hirsel test --all --fail-each admission` uses the diagnostic runtime to count the
 test's positive byte admissions that fit ([MEM-21](budgets.md#mem-21-admission)). After the
 baseline passes, the runner starts one fresh process per admission
 and refuses that admission once with `Capacity`. Each process uses the same
@@ -2505,7 +2525,7 @@ with its own output.
 
 ### I/O sweeps
 
-`hirsel test --fail-each io` runs each selected test once to record the guest
+`hirsel test --all --fail-each io` runs each selected test once to record the guest
 I/O operations it issues, in order, and then runs it in a fresh process for
 each recorded operation. Each pass uses the same seed, a fresh private
 working directory and its own report. The operation at the selected one-based
@@ -2575,7 +2595,7 @@ Setting the variable runs the request in the invoking process rather than the
 
 ### Test debugging
 
-`hirsel test --debug` builds the selected tests on the recording build and records each
+`hirsel test --all --debug` builds the selected tests on the recording build and records each
 determined run. Each invocation owns one report, shared across its workspace members.
 Only a failed run with a complete, validated tape can publish a file at
 `TEST_CACHE/test-reports/REPORT/ROW.tape`. The absolute path names an owner-private
@@ -2627,7 +2647,7 @@ strings. `hirsel test` exits 0 when every selected test and every case passes,
 1 when any fails, and 2 when the package has neither a selected test nor a
 refusal case.
 
-A local `hirsel test --fixture NAME=DIR` makes an existing directory available
+A local `hirsel test --all --fixture NAME=DIR` makes an existing directory available
 to a test's `Dir` parameter named `NAME`, with read-only authority. A manifest's
 `ReadOnlyDir("NAME")` or `InstalledDir("NAME")` can also refer to the binding. A relative `DIR` resolves
 from the invoking directory. A workspace test passes explicit `--grant Exec=…`
@@ -2957,7 +2977,7 @@ can assert `subject.display(2u64) == 4u64`. Keep your fixtures here too.
 hirsel update --customize release-1 --checks my-tests -o mine
 cd mine
 # Edit source/ with your usual editor.
-hirsel test consumer --offline
+hirsel test --all consumer --offline
 hirsel update --incoming ../release-2 --plan
 hirsel update --incoming ../release-2 --try -o ../review --json
 hirsel update --review ../review
@@ -3001,7 +3021,7 @@ This local workflow accepts `--offline` and never requests a remote release.
 Supply a complete source directory with a manifest and all listed inputs.
 Unresolved pins, symbolic links, special files, foreign modules and additional
 authority are refused. For an accepted archive binding, use
-`hirsel test consumer --frozen --package-store packages` in the output.
+`hirsel test --all consumer --frozen --package-store packages` in the output.
 See [editable releases](packages.md#editable-releases-and-retained-checks).
 
 `--budget N,WORK,SECONDS,BYTES` defaults to `16,128,300,67108864`. It bounds

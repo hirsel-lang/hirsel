@@ -71,7 +71,7 @@ def main():
                                               cwd=app, capture_output=True, text=True)
                     self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
                     self.assertTrue(json.loads(check.stdout)['result']['accepted'])
-                    test = self.progress.run([str(compiler), 'test', '--runtime', str(runtime),
+                    test = self.progress.run([str(compiler), 'test', '--all', '--runtime', str(runtime),
                                               '--libraries', str(ROOT / 'core')],
                                              cwd=app, capture_output=True, text=True)
                     self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
@@ -294,7 +294,7 @@ def main():
                         self.assertTrue(json.loads(invoke('build', str(app), *flags, '--dir', str(work / 'data'), '-o', str(program), '--json').stdout)['result']['native']['linked'])
                         self.assertTrue(static_pie(program.read_bytes(), host_machine), program)
                         check_directory_grants(*flags)
-                        invoke('test', str(app), '--backend', engine, *profile, '--set', 'tests.root_limit=67108864')
+                        invoke('test', '--all', str(app), '--backend', engine, *profile, '--set', 'tests.root_limit=67108864')
                 trace = work / 'loader'
                 traced = self.progress.run([str(installed), 'build', str(app), '--backend', 'llvm', '--release', *limit, '--dir', str(work / 'data'),
                                          '--store', str(work / 'traced-store'), '-o', str(work / 'traced'), '--json'],
@@ -559,7 +559,7 @@ def main():
                         manifest.write_text(config)
                         common = ['--runtime', str(runtime), '--libraries', str(ROOT / 'core')]
                         tested = self.progress.run(
-                            [str(compiler), 'test', *common], cwd=app,
+                            [str(compiler), 'test', '--all', *common], cwd=app,
                             capture_output=True, text=True)
                         self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
                         self.assertIn('/' + test, tested.stdout)

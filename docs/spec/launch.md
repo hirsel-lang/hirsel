@@ -246,7 +246,7 @@ read-only, like `ReadOnlyDir`, and binds the next `Dir` parameter in slot order.
   a Store, a staged asset tree, a work directory or the application's XDG home) and an
   in-process execution have no installation, and refuse an `InstalledDir` slot before
   `main`. The [law gate](#the-law-gate-and-the-settler) denies the grant.
-  `hirsel run --rebind-dir` and `hirsel test --fixture` can stand in another directory for
+  `hirsel run --rebind-dir` and `hirsel test --all --fixture` can stand in another directory for
   the parameter ([cli](cli.md#rebinding-a-local-directory)). An installed Exec helper's cwd
   label uses the [same root rule](exec.md#installed-profiles) from its policy file, and an
   `InstalledExec` grant finds that policy file beneath this root
@@ -2968,7 +2968,7 @@ nothing:
 
    This is the gate's own rule, beside the group's approved bindings. A test's authority is
    never approved by a decision, because a test runs before any decision.
-2. **The run.** `hirsel test PACKAGE --frozen` runs as the launcher's child in the same
+2. **The run.** `hirsel test --all PACKAGE --frozen` runs as the launcher's child in the same
    scratch, on the same files and `hirsel.lock`. It uses the launcher's compiler store,
    package store and the pass cache at `STATE/test-results` (passed as the run's cache
    root, never the user's default cache), the toolchain's memory limit and no test filter, so it runs

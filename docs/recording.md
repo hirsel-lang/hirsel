@@ -39,8 +39,8 @@ the recording runtime. These commands make one:
 | `hirsel build app --set build.recording=true -o OUT` | builds a recording executable; it records only when started with `HIRSEL_RECORD` |
 | `hirsel run app --record PATH [grants] [-- arguments...]` | builds the recording build and runs it with recording on, into PATH |
 | `hirsel tape replay app --tape PATH` | builds the recording build and replays PATH with it |
-| `hirsel test app --set tests.root_limit=N --replay` | runs each selected test in the recording build, recording on, then replays it ([Testing with recordings](#testing-with-recordings)) |
-| `hirsel test app --set tests.root_limit=N --laws` | observes law outcomes in selected tests ([law table](laws.md#observation)) |
+| `hirsel test --all app --set tests.root_limit=N --replay` | runs each selected test in the recording build, recording on, then replays it ([Testing with recordings](#testing-with-recordings)) |
+| `hirsel test --all app --set tests.root_limit=N --laws` | observes law outcomes in selected tests ([law table](laws.md#observation)) |
 
 **Law observation** is part of the recording runtime. A
 recording executable started with `HIRSEL_LAWS=PATH` writes into PATH the settled outcomes of
@@ -55,8 +55,8 @@ A program whose root unit reaches a **native** foreign function has no recording
 Checked per-unit native reach is cut at `task.spawn_unit` boundaries and includes unexecuted
 paths, type hooks, and conservative signature matches for escaping callables. Recording and
 replay commands refuse a root-foreign-reaching program before building, reading a tape or
-running native code: `hirsel tape replay` exits 2 with a refusal message, `hirsel test --replay`
-fails each root-foreign-reaching test alone, and `hirsel test --laws` runs those tests in the
+running native code: `hirsel tape replay` exits 2 with a refusal message, `hirsel test --all --replay`
+fails each root-foreign-reaching test alone, and `hirsel test --all --laws` runs those tests in the
 ordinary build and reports them as unobserved. When only spawned helper units reach native
 foreign code, the recording build succeeds, marks those helper spawn entries opaque, emits
 one `OPAQUE` tombstone block per opaque helper stream, and replays all non-opaque units with
@@ -869,7 +869,7 @@ Recording stays explicit. The debugger adds no capture path of its own.
 | Source | Path |
 |---|---|
 | Local run | `hirsel run --record`. |
-| Test | `hirsel test --debug` keeps complete tapes of determined failures within the invocation's report budget. The paths remain valid until explicit `hirsel cache gc --test-reports` ([test debugging](spec/cli.md#test-debugging)). |
+| Test | `hirsel test --all --debug` keeps complete tapes of determined failures within the invocation's report budget. The paths remain valid until explicit `hirsel cache gc --test-reports` ([test debugging](spec/cli.md#test-debugging)). |
 | Serving | An operator records a serving start ([above](#recording-a-serving-place)). The tape leaves the host sealed with `hirsel tape export`. |
 
 ## Unit recordings
@@ -2099,7 +2099,7 @@ Block 1 (stream 0, seq 1, flags `END`, 29-byte payload), 57 bytes:
 | FoundationDB simulation | The simulated network advances its clock, processes timers and drains a common ready queue. [sim2.cpp](https://github.com/apple/foundationdb/blob/main/fdbrpc/sim2.cpp) | **ADAPTED.** The point where a task becomes ready matters across simulated processes. A live provider supplies outcomes a simulator could generate. |
 | Shuttle | Its replay scheduler reads the next task from the recorded schedule and checks it against the runnable set. [replay.rs](https://github.com/awslabs/shuttle/blob/main/shuttle-schedulers/src/replay.rs) | **ADAPTED.** Check selection against the shared queue. Hirsel must also reproduce how each waiter got there. |
 | loom | One execution branches over the state of its threads and tracks accesses to shared objects. [execution.rs](https://github.com/tokio-rs/loom/blob/master/src/rt/execution.rs) | **ADAPTED.** The shared scheduler determines the scope of a choice. Searching alternative interleavings belongs to model checking. |
-| [TigerBeetle VOPR](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/internals/vopr.md) | Records nothing. The whole cluster, replicas and network alike, is a deterministic function of one seed, and the network is a simulator drawing loss, replay and partitions from that seed's PRNG | **NOT TAKEN** for recordings: a live Hirsel run's inputs come from the host, so they cannot be regenerated from a seed. It stays the model for `hirsel test --sim`, which already plays that part. Win noted: replaying a single actor needs only its own inputs, which is what per-unit streams give. |
+| [TigerBeetle VOPR](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/internals/vopr.md) | Records nothing. The whole cluster, replicas and network alike, is a deterministic function of one seed, and the network is a simulator drawing loss, replay and partitions from that seed's PRNG | **NOT TAKEN** for recordings: a live Hirsel run's inputs come from the host, so they cannot be regenerated from a seed. It stays the model for `hirsel test --all --sim`, which already plays that part. Win noted: replaying a single actor needs only its own inputs, which is what per-unit streams give. |
 | Antithesis | A deterministic hypervisor controls the whole environment around ordinary software. [Deterministic simulation testing](https://antithesis.com/docs/resources/deterministic_simulation_testing/) | **NOT TAKEN** for a unit capture. The tape supplies the inputs crossing that unit's boundary so a helper can replay alone. |
 | [Goose](https://github.com/aardappel/goose/blob/master/README.md#threads-with-no-shared-memory) | Threads share no mutable memory and meet only through typed queues of flat values; it has no record or replay | **ADOPTED** as confirmation of the input model: when actors meet only through queues, each actor's queue takes are its whole outside input, and that is the `TAKE` frame. |
 
@@ -2107,7 +2107,7 @@ Block 1 (stream 0, seq 1, flags `END`, 29-byte payload), 57 bytes:
 
 Each verification property runs in an existing harness: the tape tests (`crates/hirsel-core-rt/src/tape/tests.rs`)
 for frames, the unit ledger trace (`crates/hirsel-core-rt/src/units_ledger_law.rs`) for
-take order, and `hirsel test --replay` for whole programs.
+take order, and `hirsel test --all --replay` for whole programs.
 
 | property | bug caught | verification setup |
 |---|---|---|
@@ -2213,7 +2213,7 @@ prefix through the launch arguments to find and verify the pin.
 
 ## Testing with recordings
 
-A test written in Hirsel makes ordinary assertions and never starts a replay. `hirsel test
+A test written in Hirsel makes ordinary assertions and never starts a replay. `hirsel test --all
 app --set tests.root_limit=N --replay` adds the replay check to each selected test: the runner runs the
 test live in the recording build with recording on and requires its assertions to pass, then
 replays that recording and requires `Sealed`. A test fails on a failed assertion, a verdict
@@ -2221,7 +2221,7 @@ other than `Sealed`, or a truncated recording. `--expect-verdict VERDICT` makes 
 test pass only when its replay ends with that verdict.
 
 `--replay --tape TAPE` replays an existing tape of the selected test, such as one
-`hirsel test --debug` kept ([test debugging](spec/cli.md#test-debugging)), and records
+`hirsel test --all --debug` kept ([test debugging](spec/cli.md#test-debugging)), and records
 nothing. The row passes when the replay ends `Sealed`: the run reached the recorded
 outcome, so a kept failure that replays `Sealed` has reproduced. `--tape` requires `--replay`, and `--seed S` names the seed of
 the run the tape recorded; otherwise `--replay` refuses `--sim` and `--seed`.

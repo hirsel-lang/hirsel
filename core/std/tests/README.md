@@ -159,7 +159,7 @@ status and exact cause as before. A wrong result, unexpected failure or crash
 still fails the law. Evaluator adapters remain scalar entries for their model
 comparison; native-only and evaluator-only accounting is unchanged.
 
-Each generated adapter runs through `hirsel test --inputs <manifest>`,
+Each generated adapter runs through `hirsel test --all --inputs <manifest>`,
 with an explicit 64 MiB root limit and the case's grants. The driver discovers
 and executes exactly one adapter in an independent process. The walker checks
 that identity and rejects empty or partial discovery. It compares captured

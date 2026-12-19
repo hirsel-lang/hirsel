@@ -422,7 +422,7 @@ def darwin_links(compiler, runtime, engines, root, store, packages, cc=None, deb
         grants = [flag for grant in tests.get('grants', []) if grant['case'] == 'Foreign'
                   for flag in ('--grant', 'Foreign=' + grant['fields'][0])]
         for engine in engines:
-            command = [str(compiler), 'test', str(directory), '--link-only', '--json',
+            command = [str(compiler), 'test', '--all', str(directory), '--link-only', '--json',
                        '--libraries', str(root / 'core'), '--target', DARWIN_TARGET,
                        '--backend', engine, '--runtime', str(runtime),
                        '--store', str(store / package / engine), *grants]

@@ -263,7 +263,7 @@ def keyed_replay(compiler, runtime, engine, cc, work, part):
     for package, cases in KEYED_REPLAY_CASES.items():
         if part not in ("all", package):
             continue
-        command = [compiler, "test", RUNNER.parent / package, "--libraries", ROOT / "core",
+        command = [compiler, "test", "--all", RUNNER.parent / package, "--libraries", ROOT / "core",
                    "--backend", engine, "--source-std", "--replay", "--rerun", "--cc", cc, "-j", "1", "--json",
                    "--test-timeout", "300", "--test-outputs", work / "test-outputs" / package]
         if runtime is not None:
@@ -330,7 +330,7 @@ def main():
         work = Path(temp)
         cc = delivery_linker(work)
         verdict = run([
-            compiler, "test", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
+            compiler, "test", "--all", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
             "--libraries", ROOT / "core", "--exact", "runner@1/runner/test_l15", "--cc", cc,
             "-o", work / "l15-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l15-outputs",
@@ -340,7 +340,7 @@ def main():
             raise RuntimeError(f"L15 trace missing from test verdict {verdict}")
         print("L15 | 3 body runs, bounded expiry and retirement")
         joined = run([
-            compiler, "test", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
+            compiler, "test", "--all", RUNNER, "--backend", "cranelift", "--source-std", *runtime,
             "--libraries", ROOT / "core", "--exact", "runner@1/runner/keyed_http_join_on_cold_read", "--cc", cc,
             "-o", work / "l17-programs", "-j", "2", "--json", "--rerun", "--test-timeout", "300",
             "--test-outputs", work / "l17-outputs",

@@ -338,7 +338,7 @@ The StoreCatchUp cell replays the archived `traces/catchup-trace-green.ndjson`.
 For a fresh comparison run the Directory law and supply its successful test report.
 
 ```sh
-hirsel test core/programs/store --libraries core --exact store@1/store/test_store_catchup_trace --rerun --test-timeout 300 --json > catchup.json
+hirsel test --all core/programs/store --libraries core --exact store@1/store/test_store_catchup_trace --rerun --test-timeout 300 --json > catchup.json
 python3 proofs/store/check_proofs.py --module StoreCatchUp --trace-only --trace-from-tests catchup.json
 ```
 

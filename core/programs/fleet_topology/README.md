@@ -55,8 +55,8 @@ a production Store fence.
 Run focused laws from the repository root with, for example,
 
 ```sh
-hirsel test core/programs/fleet_topology --libraries core --filter topology_interleavings
-hirsel test core/programs/fleet --libraries core --filter topology_shrink_outrun
+hirsel test --all core/programs/fleet_topology --libraries core --filter topology_interleavings
+hirsel test --all core/programs/fleet --libraries core --filter topology_shrink_outrun
 ```
 
 The latter checks the broken reducer, its serialized failure and the same

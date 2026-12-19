@@ -35,7 +35,7 @@ def drill(hirsel, work, source_args=(), link_args=(), recorded=True):
             assert p.returncode != 0 and refusal in p.stderr and not p.stdout, transcript
         return p.stdout
 
-    seed = json.loads(run("test", app, "--json", *source_args, *link_args))
+    seed = json.loads(run("test", "--all", app, "--json", *source_args, *link_args))
     row, = seed["result"]["tests"]
     point = row["stdout"].strip()
     saved = {p.name: p.read_bytes() for p in backup.iterdir()}

@@ -27,7 +27,7 @@ def directory_route(compiler, runtime, directory):
     stats = directory / 'usage.json'
     law = 'platform@1/local_laws/test_local_one_head'
     command = [ROOT / 'tools/capped', '--stats', stats,
-               compiler, 'test', '--inputs', manifest, '--runtime', runtime,
+               compiler, 'test', '--all', '--inputs', manifest, '--runtime', runtime,
                '--set', 'tests.root_limit=134217728', '--dir', grant, '--grant', 'Clock',
                '--grant', 'Random', '--grant', 'Tasks', '--grant', 'Telemetry',
                '--grant', 'Env=HIRSEL_TEST_SIM_SEED',

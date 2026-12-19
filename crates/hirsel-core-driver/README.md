@@ -440,7 +440,7 @@ The report describes the observed schedule. Serial replay can have a different
 high water. Ordinary builds omit the scope table and its hooks. Live sampled
 memory profiles retain their own sampling and refusal rules.
 
-`hirsel test <package-dir> --set tests.root_limit=BYTES --runtime <archive>` discovers
+`hirsel test --all <package-dir> --set tests.root_limit=BYTES --runtime <archive>` discovers
 `@test` functions in the request's source modules, including private functions.
 Installed dependency tests are not rediscovered. Tests take only unmarked
 capabilities, no `Args` or type parameters, and return `Result[(), E]`; only

@@ -217,7 +217,7 @@ def run_laws(root, hirsel):
         "local/hirsel_compiler@0/laws/guest_archive_reopens_integer_failure_at_both_limits",
         "local/hirsel_compiler@0/laws/guest_service_distinguishes_metered_stops_from_unpublished_refusals",
     )
-    subprocess.run([hirsel.absolute(), "test", "hirsel-compiler", "--offline", "--frozen",
+    subprocess.run([hirsel.absolute(), "test", "--all", "hirsel-compiler", "--offline", "--frozen",
                     "--rerun", "-j", "2", "--test-timeout", "300",
                     *(arg for case in cases for arg in ("--exact", case))], cwd=root, check=True)
 

@@ -241,7 +241,7 @@ Open a new terminal and start a minimal project.
 
 ```sh
 hirsel new app && cd app
-hirsel check && hirsel test && hirsel run
+hirsel check && hirsel test --all && hirsel run
 ```
 
 The Place quickstart needs `v0.4.4-pre` or later. Dev generates the browser SDK and prints a local sign-in link.

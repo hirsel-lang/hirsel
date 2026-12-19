@@ -158,14 +158,14 @@ class Drill:
         start = time.monotonic()
         self.cli("new", 2, "new", path.name)
         self.cli("check", 5, "check", cwd=path)
-        self.cli("test", 10, "test", "--json", cwd=path, validate=executed_tests)
+        self.cli("test", 10, "test", "--all", "--json", cwd=path, validate=executed_tests)
         self.record("new-through-test", time.monotonic() - start, 20, 0, None)
         self.cli("run", 5, "run", cwd=path, validate=lambda text: require(
             b"Hello, Hirsel!" in text, "starter greeting missing"))
         self.cli("add-registry", 30, "add", "hirsel.ai/json@1", "--json", cwd=path)
         self.cli("add-git", 30, "add", "github:hirsel-lang/regex", "--json", cwd=path)
         self.cli("audit", 15, "audit", "--json", cwd=path)
-        self.cli("test-deps", 60, "test", "--rerun", "--json", cwd=path, validate=executed_tests)
+        self.cli("test-deps", 60, "test", "--all", "--rerun", "--json", cwd=path, validate=executed_tests)
 
         source = path / "main.hirsel"
         saved = source.read_bytes()
@@ -202,7 +202,7 @@ class Drill:
         path = self.work / "notes"
         self.cli("new-place", 2, "new", path.name, "--place")
         self.cli("place-check", 20, "check", cwd=path)
-        self.cli("place-test", 30, "test", "--json", cwd=path, validate=executed_tests)
+        self.cli("place-test", 30, "test", "--all", "--json", cwd=path, validate=executed_tests)
         self.cli("sdk", 30, "sdk", "ts", ".", "--output", "web/dist/sdk/main", cwd=path)
         out, err = self.output / "dev.out", self.output / "dev.err"
         start = time.monotonic()
@@ -275,7 +275,7 @@ class Drill:
                      validate=lambda report: require(
                          report["result"]["evidence"]["root"] == published["root"],
                          "installed dependency root differs from verified publication"))
-            self.cli("test-own", 60, "test", "--rerun", "--json", cwd=app, validate=executed_tests)
+            self.cli("test-own", 60, "test", "--all", "--rerun", "--json", cwd=app, validate=executed_tests)
             for label, name, route in (("package-page", package, f"/p/{package}@1"),
                                        ("scope-page", scope, f"/s/{scope}")):
                 self.step(label, 10, self.curl, "--disable", "-fsS", ORIGIN + route,

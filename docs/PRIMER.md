@@ -360,7 +360,7 @@ hirsel check --json
 hirsel explain OWN-7
 hirsel fix
 hirsel fmt .
-hirsel test
+hirsel test --all
 hirsel run
 hirsel build --release --set build.root_limit=1048576 -o program
 ```

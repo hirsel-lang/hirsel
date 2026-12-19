@@ -47,7 +47,7 @@ hirsel version
 hirsel new hello
 cd hello
 hirsel check
-hirsel test
+hirsel test --all
 hirsel run
 ```
 

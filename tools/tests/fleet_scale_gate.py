@@ -16,7 +16,7 @@ def main():
     parser.add_argument("--hosts", type=int, choices=(50, 1000), required=True)
     args = parser.parse_args()
     law = f"hirsel.ai/fleet@1/laws/sim_fleet_scale_{args.hosts}_hosts"
-    command = [args.compiler.resolve(), "test", "core/programs/fleet", "--libraries", "core",
+    command = [args.compiler.resolve(), "test", "--all", "core/programs/fleet", "--libraries", "core",
                "--release", "--rerun", "--exact", law, "--json"]
     if args.runtime is not None:
         command.extend(("--runtime", args.runtime.resolve()))

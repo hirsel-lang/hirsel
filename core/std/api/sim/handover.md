@@ -1,6 +1,6 @@
 # Simulated TCP handover
 
-Use a world-level `Net` from `hirsel test --sim` to exercise
+Use a world-level `Net` from `hirsel test --all --sim` to exercise
 [NET-21](../../../../docs/spec/net.md#net-21-live-tcp-handover) across Units.
 The world handles one replacement at a time.
 

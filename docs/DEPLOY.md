@@ -7,7 +7,7 @@ Start with the notes project you ran locally. For a single-host deployment, run 
 From the `notes` directory, check the project and generate bindings for this release.
 
 ```sh
-hirsel test
+hirsel test --all
 hirsel sdk ts . -o web/dist/sdk/main
 ```
 

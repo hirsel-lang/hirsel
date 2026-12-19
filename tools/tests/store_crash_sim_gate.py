@@ -68,7 +68,7 @@ def repro_line(seed: int, backend: str | None = None) -> str:
     """Build the runnable one-line repro matching docs/spec/cli.md."""
     words = [
         "hirsel",
-        "test",
+        "test", "--all",
         PACKAGE_DIR,
         "--exact",
         TEST_DEFINITION,
@@ -91,7 +91,7 @@ def build_command(
 ) -> list[str]:
     command = [
         str(compiler),
-        "test",
+        "test", "--all",
         PACKAGE_DIR,
         "--libraries",
         LIBRARIES_DIR,

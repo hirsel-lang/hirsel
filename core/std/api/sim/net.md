@@ -68,9 +68,9 @@ fn lose_requests(n: Net, server: Socket) -> Result[(), NetError] waits {
 }
 ```
 
-## Cross-Unit simulated world (`hirsel test --sim`)
+## Cross-Unit simulated world (`hirsel test --all --sim`)
 
-When `n` is a world-level simulated `Net` bound by `hirsel test --sim`,
+When `n` is a world-level simulated `Net` bound by `hirsel test --all --sim`,
 `cut`, `restore`, `connect_as`, `black_hole`, `abort`, and `restore_at`
 dispatch directly to `WorldSimNet` and record each mutation as a crossing
 point. Whole plain TCP sockets and listeners on that `Net` cross Units cleanly

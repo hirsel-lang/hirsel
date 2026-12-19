@@ -314,7 +314,7 @@ python3 tools/buck2/fmt.py                       # format changed Rust
 ```
 
 For compiler edits, use `//:hirsel-repro` for packages that need only core
-and std. Run `<printed-prefix>/hirsel test <package>` or use Buck directly.
+and std. Run `<printed-prefix>/hirsel test --all <package>` or use Buck directly.
 For a toolchain dependency, append its name. For example, Runner brings
 Store and claim_rule with it. Set `absolute_cli` to the installed executable
 before changing directories.

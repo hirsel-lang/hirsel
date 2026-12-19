@@ -169,7 +169,7 @@ as its own `proofs-tla` cell when its verification inputs change since the
 tested base; Linux full runs every cell nightly.
 
 ```sh
-hirsel test --libraries core --backend cranelift core/programs/fleet_kernel
+hirsel test --all --libraries core --backend cranelift core/programs/fleet_kernel
 python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --probe-fleet
 python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --check-fleet
 python3 proofs/fleet/check_proofs.py                      # every check
@@ -182,7 +182,7 @@ python3 proofs/fleet/check_proofs.py --module Veil
 ### Reducer observations
 
 For the five Fleet laws with captured standard output, reproduce the input
-rows from the directory passed to `hirsel test --test-outputs` and compare
+rows from the directory passed to `hirsel test --all --test-outputs` and compare
 them with the replay inputs.
 
 ```sh

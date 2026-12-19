@@ -45,7 +45,7 @@ def main():
              'dependencies': [core, std]}]}
         (scratch / 'inputs.json').write_text(json.dumps(inputs))
         result = subprocess.run(
-            [args.compiler, 'test', '--inputs', scratch / 'inputs.json', '--runtime', runtime,
+            [args.compiler, 'test', '--all', '--inputs', scratch / 'inputs.json', '--runtime', runtime,
              '--store', scratch / 'store', '--test-cache', scratch / 'test-cache',
              '-o', scratch / 'programs', '--backend', args.backend, '--grant', 'Tasks',
              '--set', f'tests.root_limit={64 << 20}', *exact, '--json'],

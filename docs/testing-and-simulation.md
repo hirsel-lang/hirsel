@@ -7,8 +7,8 @@ Hirsel tests run under the same capability and budget rules as production binari
 Mark any top-level function with `@test`. `hirsel test` runs each `@test` as its own isolated execution with its own grants and root byte limit (`PROG-4`). Returning `Ok(())` passes; returning `Error`, trapping, or hitting a run stop fails only that test.
 
 ```sh
-hirsel test
-hirsel test --locked --rerun -j 2
+hirsel test --all
+hirsel test --all --locked --rerun -j 2
 ```
 
 A pure `@test` (taking no capabilities and reaching no [`Foreign`](/docs/foreign/) code) is a function of its checked inputs and limits, so `hirsel test` can reuse a passing verdict across runs unless you pass `--rerun`. Test-only library dependencies live under `tests.dependencies` in `hirsel.hcfg` with their own `hirsel.test.lock`, keeping the production dependency closure clean.
@@ -34,9 +34,9 @@ Every generator draws choices from an explicit `std.prop.Source` backed by a `st
 
 Pass explicit `Bounds { depth, states, step_steps, step_bytes }` so exploration stays finite. Use `std.model.explore(m, b, Counts)` to count hits or `std.model.explore(m, b, Examples)` to keep each goal's shortest path too. For a path in `stats.examples[i]`, `std.model.witness_actions(m, b, i, path)` recovers the actions and verifies the last edge. Once the reducer passes BFS, call `model.conforms` on traces recorded from your real implementation to check that every observed step matches a legal transition of the model.
 
-## Law strength and anti-vacuity (`hirsel test --laws`)
+## Law strength and anti-vacuity (`hirsel test --all --laws`)
 
-A property test that rejects every input or a model check whose `Bounds` truncate before reaching interesting transitions can still return `Ok(())`. Running `hirsel test --laws` uses the recording runtime to observe every outermost `std.prop` and `std.model` call and prints a law verdict beside pass or fail:
+A property test that rejects every input or a model check whose `Bounds` truncate before reaching interesting transitions can still return `Ok(())`. Running `hirsel test --all --laws` uses the recording runtime to observe every outermost `std.prop` and `std.model` call and prints a law verdict beside pass or fail:
 
 | Verdict | Meaning |
 | --- | --- |
@@ -52,24 +52,24 @@ A property test that rejects every input or a model check whose `Bounds` truncat
 | `unbounded` | Exhaustive search hit an unbounded generator path |
 | `falsified` / `failed` / `diverged` / `incomplete` | Property counterexample, model violation, trace divergence, or incomplete conformance |
 
-A closed model search fails if a required `sometimes` witness never fires. See the [law table](laws.md) for the exact per-family verdict ordering and tripwire reach reported by `hirsel test --laws`.
+A closed model search fails if a required `sometimes` witness never fires. See the [law table](laws.md) for the exact per-family verdict ordering and tripwire reach reported by `hirsel test --all --laws`.
 
-## Deterministic simulation (`hirsel test --sim`, `std.sim`)
+## Deterministic simulation (`hirsel test --all --sim`, `std.sim`)
 
 Because capabilities are plain parameters, swapping host `Dir`, `Net`, `Clock`, `Random`, and `Telemetry` for virtual implementations runs the same production code under a deterministic, seeded fault injector across both single-Unit and multi-Unit programs.
 
-### Cross-Unit DST (`hirsel test --sim`)
+### Cross-Unit DST (`hirsel test --all --sim`)
 
-Running `hirsel test --sim` links the test-only `sim-world` runtime (production builds link none of it and pay zero overhead) and runs the entire test — including every Unit spawned via `task.spawn_unit` — cooperatively on **one simulated worker (`w = 1`)** owned by `SimCoordinator`:
+Running `hirsel test --all --sim` links the test-only `sim-world` runtime (production builds link none of it and pay zero overhead) and runs the entire test — including every Unit spawned via `task.spawn_unit` — cooperatively on **one simulated worker (`w = 1`)** owned by `SimCoordinator`:
 
 - **Crossing-point scheduling:** `SimCoordinator` intercepts every cross-Unit boundary (`spawn_unit`, `join`/`try_join`/`cancel`/`end`, `conn` send/receive/drop, `Shared` last-release refunds, `Posted` publish/read/release, world-provider ops, and deterministic `StepSlice` preemption) and holds cross-Unit arrivals in per-lane FIFO queues (`InFlightArrivals`), systematically exploring arrival visibility lag while preserving per-connection FIFO ([CONC-15](spec/tasks.md#conc-15-units), [CONC-17](spec/tasks.md#conc-17-connections)).
 - **World-level simulated providers:** Under `--sim`, entry `Clock`, `Net` (TCP and UDP), `Dir`, `Random`, and `Telemetry` capabilities automatically bind to world-level host providers (`WorldSimClock`, `WorldSimNet`, `WorldSimUdp`, `WorldSimFs`, `SimRandom`, `SimTelemetry`). Whole plain simulated TCP sockets, listeners, and UDP sockets cross Units cleanly with zero `UnitSocket` stops and zero host filesystem or socket syscalls.
 - **Whole-world virtual time & seeded clock skew:** Virtual time (`T_world`) advances only at whole-world quiescence across all Units, timers, and in-flight network/UDP/FS events, with Fisher–Yates seeded tie-breaking for simultaneous events. Multi-Unit runs also inject monotonic crossing-point jitter and rare preemption stalls (`SkewMode`), preserving causal monotonicity across shared clocks while exposing non-quiescent deadline races.
 
 ```sh
-hirsel test --sim --seeds 64
-hirsel test --sim --seed 42 --sim-strategy pct3 --sim-skew bounded
-hirsel test --sim --sim-replay hsim1:<build_digest_short>:<root_seed_hex>:<skew_mode>:<overrides>
+hirsel test --all --sim --seeds 64
+hirsel test --all --sim --seed 42 --sim-strategy pct3 --sim-skew bounded
+hirsel test --all --sim --sim-replay hsim1:<build_digest_short>:<root_seed_hex>:<skew_mode>:<overrides>
 ```
 
 Key `--sim` flags:
@@ -96,7 +96,7 @@ Three fail-closed guards keep `--sim` runs honest and reproducible:
 
 ### Stdlib simulation control plane (`std.sim`)
 
-[`std.sim`](/docs/std/sim/) drives both multi-Unit `WorldSim*` capabilities (under `hirsel test --sim`) and legacy single-Unit `provide.*` in-memory mocks:
+[`std.sim`](/docs/std/sim/) drives both multi-Unit `WorldSim*` capabilities (under `hirsel test --all --sim`) and legacy single-Unit `provide.*` in-memory mocks:
 
 - **`std.sim.net` & `std.sim.udp`:** `cut`, `restore`, `connect_as`, `black_hole`, `abort`, `restore_at`, `udp.link`, and `udp.restore` dispatch directly to `WorldSimNet`/`WorldSimUdp` when `n: Net` is a world-level simulated handle (recording each mutation as a crossing point) and continue to control `provide.net` server tasks identically in single-Unit tests. `std.sim.net.configure` and `std.sim.net.set_allowances` adjust `WorldSimNet` latency/buffer physics and simulated host socket allowances.
 - **`std.sim.fs`:** `crash_dir`, `power_cut_dir`, `rot_dir`, `torn_writes_dir`, `name_changes_dir`, and `receipts_dir` inject crash cuts, durable-only 4096-byte torn-sector power cuts, and bit rot directly on a `WorldSimFs` `Dir` capability across Units. Single-Unit tests can also mount an explicit `std.sim.fs.Fs` image with `provide.dir` / `std.sim.fs.mount` and call `std.sim.fs.crash` / `power_cut`.
@@ -137,7 +137,7 @@ The disk never fills. The adapter scripts the refusals at known operations, so t
 says nothing about quotas or real capacity. Run it from the package directory:
 
 ```sh
-hirsel test --rerun
+hirsel test --all --rerun
 ```
 
 ### Reading a simulation failure
@@ -158,13 +158,13 @@ hirsel tape replay app --tape run.hrt
 hirsel tape replay app --tape run.hrt --diagnose
 ```
 
-`hirsel run --record` links the optional recording runtime (ordinary builds link none of it and pay zero overhead) and logs every provider issue, delivery, and non-FIFO scheduler choice into `run.hrt`. `hirsel tape replay` feeds those recorded answers back into the program without opening a file or socket on your machine. `--diagnose` allows a changed build to consume the same tape and reports divergence, and `hirsel test --replay` checks determinism across your test suite automatically.
+`hirsel run --record` links the optional recording runtime (ordinary builds link none of it and pay zero overhead) and logs every provider issue, delivery, and non-FIFO scheduler choice into `run.hrt`. `hirsel tape replay` feeds those recorded answers back into the program without opening a file or socket on your machine. `--diagnose` allows a changed build to consume the same tape and reports divergence, and `hirsel test --all --replay` checks determinism across your test suite automatically.
 
 ### Honest limits of recording and replay
 
 Three boundaries keep tapes honest rather than silently approximate:
 
-1. Native `Foreign` code is refused (`FFI-8`). Any program whose checked call graph reaches a native foreign function cannot be recorded or replayed (`hirsel tape replay` exits 2; `hirsel test --replay` fails that test). Wasmtime-contained `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain recordable.
+1. Native `Foreign` code is refused (`FFI-8`). Any program whose checked call graph reaches a native foreign function cannot be recorded or replayed (`hirsel tape replay` exits 2; `hirsel test --all --replay` fails that test). Wasmtime-contained `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain recordable.
 2. New runtime surfaces fail closed until settled. Some launch and runtime operations are unavailable under recording. See the [recording contract](/docs/recording/) for the supported operations and refusal rules.
 3. Tapes are for debugging, not durability. A tape is never synced as a commit log and nothing resumes from it after a crash. Durable state and crash-safe side effects belong in [Place Store](/docs/place-store/) commits and triggers.
 

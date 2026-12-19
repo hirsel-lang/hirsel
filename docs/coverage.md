@@ -1,6 +1,6 @@
 # Coverage
 
-`hirsel test --coverage` reports which function entries and source control-flow arms the
+`hirsel test --all --coverage` reports which function entries and source control-flow arms the
 selected tests reached. `hirsel coverage` merges, reports and diffs saved profiles without
 running anything.
 
@@ -11,7 +11,7 @@ reversible defaults of the same day:
 - **D1.** Coverage is its own observation switch beside recording, off by default
   ([CAP-9](spec/capabilities.md#cap-9-recording-is-outside-the-program),
   [SEM-8](spec/semantics.md#sem-8-determinism)).
-- **D2.** Coverage runs under `hirsel test --coverage`, alone or with `--laws`. Saved
+- **D2.** Coverage runs under `hirsel test --all --coverage`, alone or with `--laws`. Saved
   profiles are merged and diffed by `hirsel coverage`.
 - **D3.** A site is a one-byte reached flag, not a hit counter.
 - **D4.** Sites are function entries and source control-flow arms. Failure edges are not
@@ -33,7 +33,7 @@ only they are sites. The terminators it generates inside an expression keep thei
 but no longer count. "Sites" states the final rule. Site keys keep their format.
 
 Version note (2026-11-25, coverage-c2-runner-2577): slice C2 built the runner side:
-`hirsel test --coverage`, `--coverage-out`, the text report and `--json`, the joined site
+`hirsel test --all --coverage`, `--coverage-out`, the text report and `--json`, the joined site
 map, cached passes with their profile, and `--replay --coverage`. It amended the empty-arm
 rule ("The site map"), the outcome on the runtime's own exit paths ("The raw file"), which
 runs count as unobserved, the seed framing of `selection.digest`, and where `only` is
@@ -265,7 +265,7 @@ build. A profile counts how many runs reached each site.
 
 | form | does | slice |
 |---|---|---|
-| `hirsel test PKG --coverage [--json]` | builds the coverage build, runs the selected tests, reports | C2 |
+| `hirsel test --all PKG --coverage [--json]` | builds the coverage build, runs the selected tests, reports | C2 |
 | `--coverage-out FILE` | also writes the merged profile to FILE | C2 |
 | `--coverage-base FILE` | adds a diff against an earlier profile | C4 |
 | `--coverage-targets FILE` | restricts the uncovered list to source ranges | C4 |
@@ -595,7 +595,7 @@ since base  +119 sites, -0   2 functions changed
 
 The text report lists at most 20 rows in each section, then the count left. Rows sort by
 `entered_runs`, largest first, then by key. An arm row with a shape shows it after the
-arm. A test row of `hirsel test --coverage` gains its
+arm. A test row of `hirsel test --all --coverage` gains its
 counts after the outcome: `coverage 212 fn, 1490 arms`, the sites that run reached. `only`
 needs every run, so the report ends with one line per test: `TEST  coverage 212 fn,
 1490 arms, 7 only`, its counts over all its runs.
@@ -702,11 +702,11 @@ fn law_tiers_swept(e: Env, tasks: Tasks) -> Result[(), ()] waits {
 Then:
 
 ```sh
-hirsel test PKG --sim --seeds 32 --coverage-out before-fixed.json
-hirsel test PKG --sim --seeds 32 --seed-base 1000000 --coverage-out before-fresh.json
+hirsel test --all PKG --sim --seeds 32 --coverage-out before-fixed.json
+hirsel test --all PKG --sim --seeds 32 --seed-base 1000000 --coverage-out before-fresh.json
 # edit the generator
-hirsel test PKG --sim --seeds 32 --coverage-base before-fixed.json
-hirsel test PKG --sim --seeds 32 --seed-base 1000000 --coverage-base before-fresh.json
+hirsel test --all PKG --sim --seeds 32 --coverage-base before-fixed.json
+hirsel test --all PKG --sim --seeds 32 --seed-base 1000000 --coverage-base before-fresh.json
 ```
 
 Keep the edit when both diffs show `reached` rising and no function in `changed_functions`

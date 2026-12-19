@@ -28,7 +28,7 @@ min_hirsel: "0.6.0",
 hirsel new example.com/bytesize --lib
 cd bytesize
 hirsel check
-hirsel test
+hirsel test --all
 hirsel pack . -o ../bytesize.hpkg
 hirsel inspect ../bytesize.hpkg --interface
 hirsel prepare-closure ../bytesize.hpkg --output ../bytesize.closure --max-bytes 10000000 --max-packages 10

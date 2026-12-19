@@ -55,9 +55,9 @@ the maximum unsigned 64-bit value.
 
 Compute registers the seeded draw and zero-duration recovery checks in
 its [own manifest](../compute/hirsel.hcfg). Run them with
-`hirsel test core/programs/compute --rerun --json`.
+`hirsel test --all core/programs/compute --rerun --json`.
 
-Run the whole lab package with `hirsel test core/programs/compute_lab --rerun --json`.
+Run the whole lab package with `hirsel test --all core/programs/compute_lab --rerun --json`.
 The `selection` module checks the different Compute contract. A waiting
 request competes by exact weight and class first. The exhaustive two-worker
 case covers seeds 1 through 16 and all 15 nonempty subsets of four slots.

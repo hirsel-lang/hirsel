@@ -9,7 +9,7 @@ Install a toolchain that supports Places, then run the starter and its tests. [I
 ```sh
 hirsel new my-place --place
 cd my-place
-hirsel test
+hirsel test --all
 ```
 
 Open `my-place` in your coding agent and have it read the scaffolded `AGENTS.md`. The file points to the installed reference, the interface inspector, and the edit and verification loop. Run `hirsel help`. If it lists `hirsel explain index`, use that command for the [task map](index.md). Without the signed bundle, `hirsel explain cookbook` and `hirsel inspect --std --interface` still work offline. On releases with the bundle, including `v0.5.2-pre`, try these commands.
@@ -89,7 +89,7 @@ Read [Testing and simulation](https://hirsel.ai/docs/testing-and-simulation/) fo
 Run the checks yourself against the saved starter revision.
 
 ```sh
-hirsel check && hirsel audit --since starter && hirsel test
+hirsel check && hirsel audit --since starter && hirsel test --all
 ```
 
 In CI, fetch the pull request's base and use it in the audit, for example `hirsel audit --since origin/main`. `hirsel check` checks types, capabilities, and dependency authority ceilings. The audit exits `2` if a workspace export gains a capability kind and prints the witness call path. Review launch grants too, since changing an allowed host or directory can keep the same capability kind. Read the assertions and the failure cases covered by `hirsel test`. The seeded fault tests belong in the project and run with its other tests. [Dependency audits](https://hirsel.ai/docs/spec/cli/#auditing-dependencies)

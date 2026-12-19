@@ -18,7 +18,7 @@ SEEDS = range(9577, 9585)
 
 def run(package, seeds, probe, *flags):
     command = [
-        sys.argv[1], 'test', package, '--exact', 'local/handover@1/main/handover_l3',
+        sys.argv[1], 'test', '--all', package, '--exact', 'local/handover@1/main/handover_l3',
         '--set', 'tests.root_limit=16777216', '--grant', 'Tasks', '--grant', 'Handover',
         '--libraries', HERE.parents[3] / 'core', '--package-store', package.parent / 'packages',
         '--rerun', '--json', *flags,

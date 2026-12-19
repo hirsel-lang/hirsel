@@ -41,7 +41,7 @@ def front_source():
 def laws(hirsel):
     with front_source() as front:
         run = subprocess.run(
-            [hirsel, "test", ".", "--frozen", "--package-store", "vendor", "--fixture", "files=fixtures",
+            [hirsel, "test", "--all", ".", "--frozen", "--package-store", "vendor", "--fixture", "files=fixtures",
              "--rerun", "--test-timeout", "300"],
             cwd=front, capture_output=True, text=True)
     sys.stdout.write(run.stdout + run.stderr)

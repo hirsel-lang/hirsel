@@ -47,7 +47,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Testing and simulation
 
-- `hirsel test`, property tests (`std.prop`), model checking (`std.model`), seeded faults (`std.sim`, `hirsel test --sim`). `guide/testing-and-simulation`, `guide/cookbook#9-testing`
+- `hirsel test`, property tests (`std.prop`), model checking (`std.model`), seeded faults (`std.sim`, `hirsel test --all --sim`). `guide/testing-and-simulation`, `guide/cookbook#9-testing`
 
 ## Hot reload, debugging and profiling
 
