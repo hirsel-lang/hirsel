@@ -117,6 +117,7 @@ def owner_units(
         *(u for u in compiler if u[0] != "main"),
         *(("driver_call", data) for name, data in compiler if name == "main"),
         ("driver_call", (HERE / "prepared_call.hirsel").read_bytes()),
+        ("driver_call", (HERE / "prepared_eval_engine.hirsel").read_bytes()),
         ("driver_call", pins),
         *(u for u in cli if u not in compiler),
         ("source.hcfg", (HERE / "config-export/root.hirsel").read_bytes()),
@@ -138,6 +139,7 @@ def owner_units(
         ("show_settings_cli", (HERE / "prepared_show_settings.hirsel").read_bytes()),
         ("serve_cli", (HERE / "prepared_serve.hirsel").read_bytes()),
         ("watch_cli", (HERE / "prepared_watch.hirsel").read_bytes()),
+        ("eval_cli", (HERE / "prepared_eval.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 

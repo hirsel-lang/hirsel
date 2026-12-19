@@ -927,6 +927,175 @@ fn run_command_inner(
     Error((None, fail_invalid("command", "unsupported dev control command: \(cmd)")))
 }
 
+const EVAL_REPLY_LIMIT: u64 = 1048576
+const EVAL_WAIT_MS: u64 = 30000
+
+fn eval_json_extract_exit(raw: Bytes) -> u8 {
+    let n = list.len(raw)
+    let start = skip_ws(raw, 0)
+    if start >= n || raw[start] != b'{' { return 1u8 }
+    let mut at = skip_ws(raw, start + 1)
+    while at < n && raw[at] != b'}' {
+        let Some((key, after_k)) = parse_json_string(raw, at) else { return 1u8 }
+        at = skip_ws(raw, after_k)
+        if at >= n || raw[at] != b':' { return 1u8 }
+        let val_start = skip_ws(raw, at + 1)
+        let Some(after_v) = skip_json_value(raw, val_start, 1) else { return 1u8 }
+        if key == "exit_code" {
+            if let Ok(text) = string.from_utf8(clone(list.slice(raw, val_start, after_v))) {
+                if let Some(code) = parse_u64_dec(text) {
+                    return if code <= 255u64 { int.narrow(code) } else { 1u8 }
+                }
+            }
+        }
+        at = skip_ws(raw, after_v)
+        if at < n && raw[at] == b',' {
+            at = skip_ws(raw, at + 1)
+        } else {
+            break
+        }
+    }
+    1u8
+}
+
+fn eval_json_extract_str_field(raw: Bytes, wanted: String) -> Option[String] {
+    let n = list.len(raw)
+    let start = skip_ws(raw, 0)
+    if start >= n || raw[start] != b'{' { return None }
+    let mut at = skip_ws(raw, start + 1)
+    while at < n && raw[at] != b'}' {
+        let Some((key, after_k)) = parse_json_string(raw, at) else { return None }
+        at = skip_ws(raw, after_k)
+        if at >= n || raw[at] != b':' { return None }
+        let val_start = skip_ws(raw, at + 1)
+        if key == wanted && val_start < n && raw[val_start] == b'"' {
+            let Some((s, _)) = parse_json_string(raw, val_start) else { return None }
+            return Some(take s)
+        }
+        let Some(after_v) = skip_json_value(raw, val_start, 1) else { return None }
+        at = skip_ws(raw, after_v)
+        if at < n && raw[at] == b',' {
+            at = skip_ws(raw, at + 1)
+        } else {
+            break
+        }
+    }
+    None
+}
+
+fn eval_json_extract_str_array(raw: Bytes, wanted: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let n = list.len(raw)
+    let start = skip_ws(raw, 0)
+    if start >= n || raw[start] != b'{' { return take out }
+    let mut at = skip_ws(raw, start + 1)
+    while at < n && raw[at] != b'}' {
+        let Some((key, after_k)) = parse_json_string(raw, at) else { return take out }
+        at = skip_ws(raw, after_k)
+        if at >= n || raw[at] != b':' { return take out }
+        let val_start = skip_ws(raw, at + 1)
+        if key == wanted && val_start < n && raw[val_start] == b'[' {
+            let mut p = skip_ws(raw, val_start + 1)
+            while p < n && raw[p] != b']' {
+                if let Some((s, next_p)) = parse_json_string(raw, p) {
+                    list.push(mut out, take s)
+                    p = skip_ws(raw, next_p)
+                } else if let Some(next_p) = skip_json_value(raw, p, 1) {
+                    p = skip_ws(raw, next_p)
+                } else {
+                    break
+                }
+                if p < n && raw[p] == b',' {
+                    p = skip_ws(raw, p + 1)
+                } else {
+                    break
+                }
+            }
+            return take out
+        }
+        let Some(after_v) = skip_json_value(raw, val_start, 1) else { return take out }
+        at = skip_ws(raw, after_v)
+        if at < n && raw[at] == b',' {
+            at = skip_ws(raw, at + 1)
+        } else {
+            break
+        }
+    }
+    take out
+}
+
+fn run_eval_on_socket(
+    client: UnixClient,
+    clk: Clock,
+    socket: String,
+    canonical_dir: String,
+    arg: Option[String],
+    json: bool,
+) -> Output waits {
+    let Some(req_json) = arg else {
+        return Output(status: 2, out: "", err: "hirsel: eval --dev: missing request payload\n")
+    }
+    let raw_req = string.as_bytes(req_json)
+    if list.is_empty(raw_req) || raw_req[0] != b'{' {
+        return Output(status: 2, out: "", err: "hirsel: eval --dev: invalid request payload\n")
+    }
+    let mut wire: Bytes = list.with_capacity(list.len(raw_req) + string.byte_len(canonical_dir) * 2 + 64)
+    list.append(mut wire, b"eval {")
+    push_json_kv(mut wire, "dev_dir", clone(canonical_dir))
+    list.push(mut wire, b',')
+    push_json_kv(mut wire, "in_package", clone(canonical_dir))
+    if list.len(raw_req) > 2 {
+        list.push(mut wire, b',')
+        list.append(mut wire, list.slice(raw_req, 1, list.len(raw_req)))
+    } else {
+        list.push(mut wire, b'}')
+    }
+    let reply_opt = match query_waiting(client, clk, socket, take wire, EVAL_REPLY_LIMIT, Some(EVAL_WAIT_MS)) {
+        Ok(take r) => take r,
+        Error(take f) => {
+            return Output(status: 1, out: "", err: "hirsel: eval --dev: \(f.message)\n")
+        },
+    }
+    let Some(take reply_raw) = reply_opt else {
+        return Output(status: 1, out: "", err: "hirsel: eval --dev: no live hirsel dev session for \(canonical_dir)\n")
+    }
+    let exit_code = eval_json_extract_exit(reply_raw)
+    if json {
+        let text = match string.from_utf8(clone(reply_raw)) {
+            Ok(take s) => take s,
+            Error(_) => return Output(status: 1, out: "", err: "hirsel: eval --dev: invalid UTF-8 reply\n"),
+        }
+        return Output(status: exit_code, out: "\(text)\n", err: "")
+    }
+    if exit_code == 0u8 {
+        let val = match eval_json_extract_str_field(reply_raw, "value") {
+            Some(take s) => take s,
+            None => "()",
+        }
+        let traces = eval_json_extract_str_array(reply_raw, "trace")
+        let mut err_text = string.new()
+        for line in traces {
+            string.push(mut err_text, "trace: \(line)\n")
+        }
+        return Output(status: 0, out: "\(val)\n", err: take err_text)
+    }
+    let causes = eval_json_extract_str_array(reply_raw, "causes")
+    if !list.is_empty(causes) {
+        let mut err_text = string.new()
+        for i in 0u64 .. list.len(causes) {
+            string.push(mut err_text, if i == 0 { "failed: " } else { " -> " })
+            string.push(mut err_text, causes[i])
+        }
+        string.push(mut err_text, "\n")
+        return Output(status: exit_code, out: "", err: take err_text)
+    }
+    let fallback = match string.from_utf8(clone(reply_raw)) {
+        Ok(take s) => "\(s)\n",
+        Error(_) => "hirsel: eval --dev: failed with exit \(exit_code)\n",
+    }
+    Output(status: exit_code, out: "", err: take fallback)
+}
+
 /// Executes one dev control command against an already-verified `(socket, canonical_dir)`.
 pub fn run_on_socket(
     client: UnixClient,
@@ -938,6 +1107,9 @@ pub fn run_on_socket(
     json: bool,
     stop_timeout_ms: Option[u64],
 ) -> Output waits {
+    if cmd == "eval" {
+        return run_eval_on_socket(client, clk, socket, canonical_dir, arg, json)
+    }
     match run_command_inner(client, clk, socket, cmd, arg, stop_timeout_ms) {
         Ok((kind, raw)) => render_ok(cmd, canonical_dir, kind, raw, json),
         Error((result_json, failure)) => render_err(cmd, Some(clone(canonical_dir)), result_json, failure, json),
