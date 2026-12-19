@@ -22,9 +22,9 @@ is its committer date, which `land-main.sh`'s rebase sets at landing.
 It is posted by every tier-M main run and by watchdog.yml from GitHub's schedule, the one clock off
 the host whose timer (cadence.py) dispatches both tiers.
 
-A status is green iff every failing label is in `tools/ci/known-reds.toml`. Known reds still run
-and are listed; a label outside the baseline turns it red, naming the label, the window and the
-owner area. `ci/nightly` is also red when its shard reports do not cover the universe exactly once.
+A status is green iff every failing label is in `tools/ci/known-reds.toml`. The summary separates
+failures, explicit passes and baseline entries with no verdict. A new failure turns the status red
+and names the label, window and owner area. `ci/nightly` also requires exact shard coverage.
 Its summary reports `known-reds:rot`, without turning it red, when a test-target known red passed
 here and on the previous nightly (PREVIOUS, that run's results) after its first_red: two consecutive
 passes, so one lucky pass of an intermittent red does not drop it. It names each rotted entry's owner
@@ -256,7 +256,7 @@ def evaluate(failing, missing, baseline, areas, window, context=CONTEXT):
                        + (f" +{len(new) - 1} more" if len(new) > 1 else ""))
         state = "failure"
     else:
-        description = f"green, {len(known)} known reds"
+        description = f"green, {len(known)} of {len(baseline)} known failures observed" if baseline else "green"
         state = "success"
     lines = [f"## {context}: {state} ({window})", ""]
     if new:
@@ -322,19 +322,21 @@ def read_law_board(reports, parts):
     return labels
 
 
-def failures(needs, found, total, laws=None):
-    """Failing labels from the jobs' results, the shard verdict reports and the law board's labels
-    (LAWS, None when it wrote none); shards with no report."""
-    failing = set()
+def outcomes(needs, found, total, laws=None):
+    """Failing labels, missing shards and explicit job/gate passes. The law board reports failures only."""
+    failing, passed = set(), set()
     for job, need in needs.items():
         if job == LAW_BOARD:
             failing |= {BOARD_INFRA} if laws is None or (need["result"] != "success" and not laws) else laws
             continue
+        if need["result"] == "success":
+            passed.add(f"job:{job}")
         if job in ("plan", "shards"):
             if job == "plan" and need["result"] != "success":
                 failing.add("job:plan")
             continue
         gates = json.loads(need.get("outputs", {}).get("gates") or "{}")
+        passed.update(f"gate:{gate}" for gate, outcome in gates.items() if outcome == "success")
         failed = {f"gate:{gate}" for gate, outcome in gates.items() if outcome in ("failure", "cancelled")}
         failing |= failed
         if need["result"] in ("failure", "cancelled") and not failed:
@@ -342,7 +344,7 @@ def failures(needs, found, total, laws=None):
     missing = [f"{index}/{total}" for index in range(1, total + 1) if index not in found]
     for report in found.values():
         failing |= {canonical(label) for label, verdict in report["verdicts"].items() if verdict != "pass"}
-    return failing, missing
+    return failing, missing, passed
 
 
 def union_problems(found, total, head):
@@ -428,7 +430,7 @@ def status(context, reports, out):
         baseline = {}
     found = read_reports(reports, REPORTS[context], total)
     laws = read_law_board(reports, int(os.environ.get("LAW_PARTS") or 0))
-    failing, missing = failures(needs, found, total, laws)
+    failing, missing, passed_jobs = outcomes(needs, found, total, laws)
     union = union_problems(found, total, os.environ["HEAD_SHA"]) if context == "ci/nightly" else []
     if union:
         failing.add("shard:union")
@@ -450,10 +452,14 @@ def status(context, reports, out):
             lines += [f"- `{label}` (owner {baseline[label]['owner']}):", "", "  ```toml"]
             lines += [f"  {line}" for line in entry_lines(text, label)] + ["  ```", ""]
     source = needs.get("plan", {}).get("outputs", {}).get("source", "")
-    passed = sorted(set(baseline) - failing)
-    lines += [""] + ([f"Target set: {source}."] if source else []) + [
-        f"Known reds that did not fail here ({len(passed)}; passed or not selected): "
-        + ", ".join(f"`{label}`" for label in passed)]
+    if source:
+        lines += ["", f"Target set: {source}."]
+    remaining = baseline.keys() - failing - {f"shard:{name}" for name in missing}
+    passed = remaining & passed_jobs.union(passing)
+    for title, labels in (("Explicit passes", passed), ("No verdict", remaining - passed)):
+        if labels:
+            lines += ["", f"### Known reds · {title} ({len(labels)})", ""]
+            lines += [f"- `{label}`" for label in sorted(labels)]
     result = {"state": state, "description": description}
     if context == "ci/nightly":
         # The next nightly reads this as PREVIOUS to find known reds that passed twice.

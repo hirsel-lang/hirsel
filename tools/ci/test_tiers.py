@@ -1,12 +1,16 @@
 """ci/main and ci/nightly are green iff the failing labels are a subset of the known reds; tier M
 never runs more than the fixed set plus a small affected set; tier N's shards partition one universe."""
 
+from contextlib import redirect_stdout
+import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import tiers
 
@@ -25,10 +29,35 @@ class StatusRule(unittest.TestCase):
     def test_known_reds_only_is_green_and_counted(self):
         state, description, _ = tiers.evaluate(
             {"//:core-store-s2-llvm-c-1", "gate:fmt-full-tree"}, [], BASELINE, AREAS, WINDOW)
-        self.assertEqual((state, description), ("success", "green, 2 known reds"))
+        self.assertEqual((state, description), ("success", "green, 2 of 2 known failures observed"))
 
     def test_no_reds_is_green(self):
-        self.assertEqual(tiers.evaluate(set(), [], BASELINE, AREAS, WINDOW)[:2], ("success", "green, 0 known reds"))
+        self.assertEqual(tiers.evaluate(set(), [], BASELINE, AREAS, WINDOW)[:2],
+                         ("success", "green, 0 of 2 known failures observed"))
+        self.assertEqual(tiers.evaluate(set(), [], {}, AREAS, WINDOW)[:2], ("success", "green"))
+
+    def test_partial_run_separates_passes_from_missing_verdicts(self):
+        leaf = "//:core-store-s2-llvm-c-1"
+        baseline = {**BASELINE, "//:absent": BASELINE[leaf], "gate:skipped": BASELINE[leaf]}
+        needs = {"core": {"result": "failure", "outputs": {
+            "gates": json.dumps({"fmt-full-tree": "failure", "skipped": "skipped"})}}}
+        env = {"NEEDS": json.dumps(needs), "WINDOW": WINDOW, "SHARDS": "1"}
+        with tempfile.TemporaryDirectory() as reports, patch.dict(os.environ, env, clear=True), \
+                patch.object(tiers, "load_baseline", return_value=(baseline, AREAS)):
+            shard = Path(reports) / "tier-m-verdicts-1"
+            shard.mkdir()
+            (shard / "verdicts.json").write_text(json.dumps({"verdicts": {"root" + leaf: "pass"}}))
+            out = Path(reports) / "status.json"
+            with redirect_stdout(io.StringIO()) as summary:
+                tiers.status("ci/main", reports, out)
+            self.assertEqual(json.loads(out.read_text()),
+                             {"state": "success", "description": "green, 1 of 4 known failures observed"})
+            self.assertIn(f"Explicit passes (1)\n\n- `{leaf}`", summary.getvalue())
+            self.assertIn("No verdict (2)\n\n- `//:absent`\n- `gate:skipped`", summary.getvalue())
+            os.environ["STRICT"] = "true"
+            with redirect_stdout(io.StringIO()):
+                tiers.status("ci/main", reports, out)
+            self.assertEqual(json.loads(out.read_text())["state"], "failure")
 
     def test_a_label_outside_the_baseline_is_red_with_window_and_owner(self):
         state, description, lines = tiers.evaluate(
@@ -56,9 +85,10 @@ class StatusRule(unittest.TestCase):
                 path = Path(reports) / f"tier-m-verdicts-{index}"
                 path.mkdir()
                 (path / "verdicts.json").write_text(json.dumps({"verdicts": verdicts}))
-            failing, missing = tiers.failures(needs, tiers.read_reports(reports, "tier-m-verdicts", 3), 3)
+            failing, missing, passed = tiers.outcomes(needs, tiers.read_reports(reports, "tier-m-verdicts", 3), 3)
         self.assertEqual(failing, {"gate:fmt-full-tree", "job:cargo", "//:b", "//:c"})
         self.assertEqual(missing, ["3/3"])
+        self.assertEqual(passed, {"job:plan", "job:proofs", "gate:build"})
 
     def test_an_entry_without_an_owner_is_refused(self):
         with tempfile.NamedTemporaryFile("w", suffix=".toml") as baseline:
@@ -87,7 +117,7 @@ class ClippyGate(unittest.TestCase):
         needs = {name: {"result": "success", "outputs": {}} for name in jobs["status"]["needs"]}
         needs[job] = {"result": "failure", "outputs": {"gates": outcomes}}
         baseline, areas = tiers.load_baseline()
-        failing, missing = tiers.failures(needs, {index: {"verdicts": {}} for index in range(1, 7)}, 6)
+        failing, missing, _ = tiers.outcomes(needs, {index: {"verdicts": {}} for index in range(1, 7)}, 6)
         state, description, _ = tiers.evaluate(failing, missing, baseline, areas, WINDOW)
         self.assertEqual((failing, state), ({f"gate:{step}"}, "failure"))
         self.assertTrue(description.startswith(f"1 new red: gate:{step} "), description)
@@ -111,7 +141,7 @@ class LawBoard(unittest.TestCase):
                     (directory / tiers.LAW_LABELS).write_text(labels)
                 if bodies is not None:
                     (directory / tiers.LAW_BODIES).write_text(bodies)
-            failing, _ = tiers.failures({"law-board": {"result": result, "outputs": {}}}, {}, 0,
+            failing, _, _ = tiers.outcomes({"law-board": {"result": result, "outputs": {}}}, {}, 0,
                                         tiers.read_law_board(reports, len(parts)))
         return tiers.evaluate(failing, [], self.BASELINE, self.AREAS, WINDOW, "ci/nightly")[:2]
 
@@ -121,10 +151,12 @@ class LawBoard(unittest.TestCase):
                          ("failure", f"1 new red: {other} (S&R) in {WINDOW}"))
 
     def test_a_baselined_red_law_alone_is_green(self):
-        self.assertEqual(self.verdict("failure", [(json.dumps([self.LAW]), "2")]), ("success", "green, 1 known reds"))
+        self.assertEqual(self.verdict("failure", [(json.dumps([self.LAW]), "2")]),
+                         ("success", "green, 1 of 1 known failures observed"))
 
     def test_a_part_whose_members_declare_no_tests_is_green_beside_parts_that_ran(self):
-        self.assertEqual(self.verdict("success", [("[]", "0"), ("[]", "4")]), ("success", "green, 0 known reds"))
+        self.assertEqual(self.verdict("success", [("[]", "0"), ("[]", "4")]),
+                         ("success", "green, 0 of 1 known failures observed"))
 
     def test_a_board_with_no_labels_is_never_green(self):
         for result, labels in (("failure", None), ("cancelled", None), ("success", None),
