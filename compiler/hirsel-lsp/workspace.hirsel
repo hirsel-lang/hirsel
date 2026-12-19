@@ -21,6 +21,7 @@ pub type Provider {
     root_lock: Option[Bytes],
     std_capture: Result[Bytes, String],
     std_sources: Result[String, String],
+    published: List[hcompiler.check.VerifiedArchive],
     sources: hcompiler.check.SourceReads,
     sessions: Map[String, hcompiler.check.Session],
     revision: String,
@@ -36,6 +37,7 @@ pub fn new() -> Provider {
         root_lock: None,
         std_capture: Error("the toolchain's std@1 capture was not supplied"),
         std_sources: Error("the toolchain passed no std@1 source directory"),
+        published: list.new(),
         sources: hcompiler.check.source_reads(true),
         sessions: map.new(),
         revision: "",
@@ -52,6 +54,10 @@ pub fn last_work_stats(p: Provider) -> (u64, u64) {
 pub fn set_std(mut p: Provider, take standard: Result[Bytes, String], take sources: Result[String, String]) {
     p.std_capture = take standard
     p.std_sources = take sources
+}
+
+pub fn set_published(mut p: Provider, take archives: List[hcompiler.check.VerifiedArchive]) {
+    p.published = take archives
 }
 
 pub fn diagnostics(p: Provider) -> compiler.WorkspaceAnswer {
@@ -159,7 +165,20 @@ pub fn has_generated_in_sites(p: Provider, root_path: String, sites: List[facts.
 pub fn hover_at(p: Provider, root_path: String, abs_path: String, byte_offset: u64) -> Option[facts.HoverFact] {
     for item in p.cached {
         if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
-            if let Some(h) = facts.hover(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
+            if let Some(mut h) = facts.hover(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
+                if let Some(card) = hover_authority_suffix(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
+                    h.doc = match view h.doc {
+                        Some(existing) => Some("\(existing)\(card)"),
+                        None => Some(card),
+                    }
+                }
+                return Some(take h)
+            }
+        }
+    }
+    for item in p.cached {
+        if let Some(m) = view item.last_parsed {
+            if let Some(h) = unresolved_call_hover(m, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
                 return Some(h)
             }
         }
@@ -171,6 +190,13 @@ pub fn definition_at(p: Provider, root_path: String, abs_path: String, byte_offs
     for item in p.cached {
         if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
             if let Some(d) = facts.definition(m, chk, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
+                return Some(d)
+            }
+        }
+    }
+    for item in p.cached {
+        if let Some(m) = view item.last_parsed {
+            if let Some(d) = unresolved_call_definition(m, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path), byte_offset) {
                 return Some(d)
             }
         }
@@ -326,6 +352,8 @@ fn check_watch_trial(
     trial.root_manifest = clone(p.root_manifest)
     trial.root_lock = clone(p.root_lock)
     trial.std_capture = clone(p.std_capture)
+    trial.std_sources = clone(p.std_sources)
+    trial.published = clone(p.published)
     edit(
         mut trial,
         [
@@ -478,6 +506,16 @@ pub fn document_symbols_in(p: Provider, root_path: String, abs_path: String) -> 
     list.new()
 }
 
+pub fn document_outline_in(p: Provider, root_path: String, abs_path: String) -> List[OutlineSymbol] {
+    for item in p.cached {
+        if let Some(m) = view item.module {
+            let syms = document_outline(m, item.is_single_root, clone(root_path), clone(item.directory), clone(abs_path))
+            if !list.is_empty(syms) { return syms }
+        }
+    }
+    list.new()
+}
+
 pub fn semantic_tokens_in(p: Provider, root_path: String, abs_path: String, raw_text: Bytes) -> List[facts.SemanticTokenFact] {
     for item in p.cached {
         if let Some(m) = view item.module {
@@ -599,6 +637,7 @@ pub fn resolve_abs_origin(root_path: String, member_dir: String, is_single_root:
 
 fn abs_to_member_rel(p: Provider, root_path: String, abs_path: String) -> Option[(String, String)] {
     let rel = strip_prefix_dir(abs_path, root_path)?
+    if string.starts_with(rel, "published@") || string.starts_with(rel, "std@1/") { return None }
     if list.len(p.workspace.members) == 1 && p.workspace.members[0].directory == diagnostics.ROOT_MEMBER {
         return Some((clone(diagnostics.ROOT_MEMBER), rel))
     }
@@ -660,6 +699,8 @@ pub fn validates_rename(
     trial.root_manifest = clone(p.root_manifest)
     trial.root_lock = clone(p.root_lock)
     trial.std_capture = clone(p.std_capture)
+    trial.std_sources = clone(p.std_sources)
+    trial.published = clone(p.published)
     let mut ws_edits: List[compiler.WorkspaceEdit] = list.new()
     let mut seen_paths: Map[String, bool] = map.new()
     for s in sites {
@@ -1416,7 +1457,8 @@ fn synthesize_lock(metas: List[ParsedPkgMeta]) -> Bytes {
     string.into_bytes(take text)
 }
 
-fn stub_fn_body(mut m: source.syntax.Module, fi: u64) {
+fn stub_fn_body(mut m: source.syntax.Module, fi: u64, clear_result: bool) {
+    if clear_result { m.functions[fi].result = None }
     let tok = m.functions[fi].name
     let sp = source.lex.Span(start: source.syntax.token(m, tok).span.start, len: 0)
     let empty_r = source.syntax.Range(start: 0, len: 0)
@@ -1425,7 +1467,7 @@ fn stub_fn_body(mut m: source.syntax.Module, fi: u64) {
     m.functions[fi].body = lp
 }
 
-fn fn_containing_span(m: source.syntax.Module, sp: source.lex.Span) -> Option[u64] {
+fn fn_containing_span(m: source.syntax.Module, sp: source.lex.Span) -> Option[(u64, bool)] {
     let s: u64 = int.widen(sp.start)
     let e: u64 = s + int.widen(sp.len)
     for i in 0u64 .. list.len(m.functions) {
@@ -1434,7 +1476,9 @@ fn fn_containing_span(m: source.syntax.Module, sp: source.lex.Span) -> Option[u6
         let bsp = source.syntax.expr_span(m, f.body)
         let bs: u64 = int.widen(bsp.start)
         let be: u64 = bs + int.widen(bsp.len)
-        if bs <= s && e <= be { return Some(i) }
+        if bs <= s && e <= be { return Some((i, false)) }
+        let ns: u64 = int.widen(source.syntax.token(m, f.name).span.start)
+        if ns <= s && e <= bs { return Some((i, true)) }
     }
     None
 }
@@ -1446,18 +1490,21 @@ fn recover_partial_checked(
 ) -> Option[(source.syntax.Module, hcompiler.check.Checked, List[bool], List[hcompiler.check.Refusal])] {
     let n = list.len(m.functions)
     let mut m_partial = clone(m)
+    let mut cleared_res: List[bool] = list.new()
+    for _ in 0u64 .. n { list.push(mut cleared_res, false) }
     let mut any_stubbed = false
     for fi in 0u64 .. n {
         if fi < list.len(refused_fns) && refused_fns[fi] {
-            stub_fn_body(mut m_partial, fi)
+            stub_fn_body(mut m_partial, fi, false)
             any_stubbed = true
         }
     }
     if let Some(sp) = initial_err {
-        if let Some(fi) = fn_containing_span(m_partial, sp) {
-            if !refused_fns[fi] {
+        if let Some((fi, in_sig)) = fn_containing_span(m, sp) {
+            if !refused_fns[fi] || (in_sig && !cleared_res[fi]) {
                 refused_fns[fi] = true
-                stub_fn_body(mut m_partial, fi)
+                if in_sig { cleared_res[fi] = true }
+                stub_fn_body(mut m_partial, fi, in_sig)
                 any_stubbed = true
             }
         }
@@ -1474,11 +1521,12 @@ fn recover_partial_checked(
                 return Some((take trial, take chk, take out_emits, take extra_refusals))
             },
             Error(take r) => {
-                let Some(fi) = fn_containing_span(m_partial, r.span) else { return None }
-                if refused_fns[fi] { return None }
+                let Some((fi, in_sig)) = fn_containing_span(m, r.span) else { return None }
+                if refused_fns[fi] && (!in_sig || cleared_res[fi]) { return None }
                 refused_fns[fi] = true
+                if in_sig { cleared_res[fi] = true }
                 list.push(mut extra_refusals, take r)
-                stub_fn_body(mut m_partial, fi)
+                stub_fn_body(mut m_partial, fi, in_sig)
             },
         }
     }
@@ -1534,8 +1582,8 @@ fn check_single_member(
             record_file(mut cap, clone(wanted), data)
         }
     }
-    let plan2 = match hcompiler.check.capture_paths(cap, capture_dir, false) {
-        Ok(take s) => s,
+    let (plan2, want_archives) = match hcompiler.check.capture_paths_with_published(cap, capture_dir, false) {
+        Ok(take pair) => pair,
         Error(why) => return manifest_error_member(member_dir, why),
     }
     let lines2 = split_lines_text(plan2)
@@ -1576,7 +1624,8 @@ fn check_single_member(
     } else {
         list.new()
     }
-    let input = match hcompiler.check.member_check_input(cap, capture_dir, std_bytes) {
+    let needed_published = select_published_closure(want_archives, p.published)
+    let input = match hcompiler.check.member_check_input_with_published(cap, capture_dir, std_bytes, needed_published) {
         Ok(take inp) => inp,
         Error(why) => return manifest_error_member(member_dir, why),
     }
@@ -1686,7 +1735,7 @@ fn check_single_member(
             diagnostics: compiler.Report(rows: take rows, dropped: 0), facts: take facts, sources: take sources,
         ),
         module: take cached_mod, checked: take cached_checked, emits: take emits,
-        last_module: None, last_checked: None, last_parsed: None,
+        last_module: None, last_checked: None, last_parsed: Some(take m),
         is_single_root: is_single_root,
     )
 }
@@ -1704,7 +1753,9 @@ fn carry_last_checked(prev: List[CachedMember], mut next: List[CachedMember]) {
                 break
             }
         }
-        next[i].last_parsed = if option.is_some(view next[i].module) { clone(next[i].module) } else { take prev_parsed }
+        if option.is_none(view next[i].last_parsed) {
+            next[i].last_parsed = if option.is_some(view next[i].module) { clone(next[i].module) } else { take prev_parsed }
+        }
         if option.is_some(view next[i].checked) && option.is_some(view next[i].module) {
             next[i].last_module = clone(next[i].module)
             next[i].last_checked = clone(next[i].checked)

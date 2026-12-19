@@ -1,0 +1,198 @@
+// Atomic read-only materialization of verified published package sources for
+// editor go-to-definition and hover. Uses host.create_readonly (0444) so no
+// materialized file is ever created writable, stages through a hidden sibling
+// and renames only after complete write + close, cleans up on any error or on
+// server exit, and refuses if an existing file was modified.
+
+const MAX_FILE_BYTES: u64 = 16777216
+
+pub type Cache {
+    dir_name: Option[String],
+    seq: u64,
+    by_logical: Map[String, String],
+    by_abs: Map[String, (String, String)]
+}
+
+pub fn empty() -> Cache {
+    Cache(
+        dir_name: None,
+        seq: 0,
+        by_logical: map.new(),
+        by_abs: map.new(),
+    )
+}
+
+fn hex_of(d: Inline[u8, 32]) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = list.with_capacity(64)
+    for b in d {
+        list.push(mut out, digits[int.widen(b >> 4u8)])
+        list.push(mut out, digits[int.widen(b & 15u8)])
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => s,
+        Error(_) => string.new(),
+    }
+}
+
+fn valid_hex64(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.len(b) != 64 { return false }
+    for c in b {
+        if !((c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')) { return false }
+    }
+    true
+}
+
+fn split_parent_leaf(rel: String) -> Option[(String, String)] {
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    if n == 0 || b[0] == b'/' || b[n - 1] == b'/' { return None }
+    let mut start = 0u64
+    let mut last_slash: Option[u64] = None
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            if i == start { return None }
+            let seg = string.slice(rel, start, i)
+            if seg == "." || seg == ".." { return None }
+            if i < n { last_slash = Some(i) }
+            start = i + 1
+        } else if b[i] == 0u8 || b[i] == b'\\' {
+            return None
+        }
+    }
+    match last_slash {
+        Some(pos) => Some((clone(string.slice(rel, 0, pos)), clone(string.slice(rel, pos + 1, n)))),
+        None => Some((string.new(), clone(rel))),
+    }
+}
+
+// Parse "published@<64hex>/<rel_file>" -> (root_hex, rel_file).
+pub fn parse_published_unit(unit_name: String) -> Option[(String, String)] {
+    if !string.starts_with(unit_name, "published@") { return None }
+    let n = string.byte_len(unit_name)
+    if n <= 75 { return None }
+    let root_hex = clone(string.slice(unit_name, 10, 74))
+    if !valid_hex64(root_hex) || string.as_bytes(unit_name)[74] != b'/' { return None }
+    let rel_file = clone(string.slice(unit_name, 75, n))
+    let Some(_) = split_parent_leaf(rel_file) else { return None }
+    Some((take root_hex, take rel_file))
+}
+
+fn ensure_cache_dir(root: Dir, mut cache: Cache) -> Result[(Dir, String), String] waits {
+    if let Some(name) = view cache.dir_name {
+        let Ok(d) = host.open_dir(root, name) else {
+            return Error("cannot open editor source cache directory")
+        }
+        return Ok((d, clone(name)))
+    }
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let Ok(d) = std.dir.create_temp(root, mut name) else {
+        return Error("cannot create temporary editor source cache directory")
+    }
+    cache.dir_name = Some(clone(name))
+    Ok((d, take name))
+}
+
+pub fn materialize_file(
+    parent_dir: Dir,
+    leaf: String,
+    content: Bytes,
+    mut seq: u64,
+) -> Result[(), String] waits {
+    if let Ok(_) = std.dir.stat(parent_dir, leaf) {
+        let mut existing: Bytes = list.new()
+        let Ok(()) = std.file.read_bounded(parent_dir, mut existing, leaf, MAX_FILE_BYTES) else {
+            return Error("editor source materialization could not be verified")
+        }
+        if existing == content { return Ok(()) }
+        return Error("editor source materialization was modified")
+    }
+    seq += 1
+    let tmp_name = ".hpkg.\(seq)"
+    let Ok(take f) = host.create_readonly(parent_dir, tmp_name) else {
+        return Error("cannot create read-only editor source file")
+    }
+    let mut f = take f
+    if let Error(_) = std.file.write_all(mut f, content) {
+        let _ = host.close(take f)
+        let _ = host.remove(parent_dir, tmp_name)
+        return Error("failed writing editor source file")
+    }
+    if let Error(_) = host.close(take f) {
+        let _ = host.remove(parent_dir, tmp_name)
+        return Error("failed closing editor source file")
+    }
+    if let Ok(_) = std.dir.stat(parent_dir, leaf) {
+        let _ = host.remove(parent_dir, tmp_name)
+        let mut existing: Bytes = list.new()
+        let Ok(()) = std.file.read_bounded(parent_dir, mut existing, leaf, MAX_FILE_BYTES) else {
+            return Error("editor source materialization could not be verified")
+        }
+        if existing == content { return Ok(()) }
+        return Error("editor source materialization was modified")
+    }
+    if let Error(_) = host.rename(parent_dir, tmp_name, leaf) {
+        let _ = host.remove(parent_dir, tmp_name)
+        return Error("failed exposing editor source file")
+    }
+    Ok(())
+}
+
+pub fn ensure_source(
+    root: Dir,
+    cwd: String,
+    mut cache: Cache,
+    project_key: String,
+    logical_abs: String,
+    unit_name: String,
+    content: Bytes,
+) -> Result[String, String] waits {
+    let Some((root_hex, rel_file)) = parse_published_unit(unit_name) else {
+        return Error("not a verified published unit")
+    }
+    let content_hex = hex_of(std.sha256.hash(content))
+    let cache_key = "\(root_hex)/\(content_hex)/\(rel_file)"
+    if let Some(existing_abs) = map.get(cache.by_logical, cache_key) {
+        map.insert(mut cache.by_abs, clone(existing_abs), (clone(project_key), clone(logical_abs)))
+        return Ok(clone(existing_abs))
+    }
+    let (cache_dir, dir_name) = ensure_cache_dir(root, mut cache)?
+    let Some((sub_dir, leaf)) = split_parent_leaf(rel_file) else {
+        return Error("invalid published source path")
+    }
+    let parent_rel = if string.is_empty(sub_dir) {
+        "\(root_hex)/\(content_hex)"
+    } else {
+        "\(root_hex)/\(content_hex)/\(sub_dir)"
+    }
+    let Ok(parent_dir) = std.dir.create_dir_all(cache_dir, parent_rel) else {
+        return Error("cannot create editor source cache parent directory")
+    }
+    let mut seq = cache.seq
+    materialize_file(parent_dir, clone(leaf), content, mut seq)?
+    cache.seq = seq
+    let abs_path = diagnostics.join_path(diagnostics.join_path(cwd, dir_name), cache_key)
+    map.insert(mut cache.by_logical, take cache_key, clone(abs_path))
+    map.insert(mut cache.by_abs, clone(abs_path), (clone(project_key), clone(logical_abs)))
+    Ok(take abs_path)
+}
+
+pub fn lookup_abs(cache: Cache, abs_path: String) -> Option[(String, String)] {
+    match map.get(cache.by_abs, abs_path) {
+        Some((k, l)) => Some((clone(k), clone(l))),
+        None => None,
+    }
+}
+
+pub fn is_materialized(cache: Cache, abs_path: String) -> bool {
+    option.is_some(map.get(cache.by_abs, abs_path))
+}
+
+pub fn cleanup(root: Dir, mut cache: Cache) waits {
+    if let Some(name) = replace(mut cache.dir_name, None) {
+        let _ = std.dir.remove_all(root, name)
+    }
+    cache.by_logical = map.new()
+    cache.by_abs = map.new()
+}

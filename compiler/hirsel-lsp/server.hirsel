@@ -31,7 +31,9 @@ pub type State {
     std_sources: Result[String, String],
     schemas: config.SchemaStore,
     trace: bool,
-    cancelled: List[String]
+    cancelled: List[String],
+    cache: materialize.Cache,
+    pending_publish: bool
 }
 
 pub fn initial() -> State {
@@ -57,6 +59,8 @@ pub fn initial() -> State {
         schemas: config.empty_store(),
         trace: false,
         cancelled: list.new(),
+        cache: materialize.empty(),
+        pending_publish: false,
     )
 }
 
@@ -324,6 +328,7 @@ pub type Project {
     prov: workspace.Provider,
     opened: bool,
     problem: Option[String],
+    manifest_problems: List[(String, String)],
     published: List[String],
     items: List[String]
 }
@@ -345,6 +350,7 @@ fn new_project(take key: String, detached: bool) -> Project {
         prov: workspace.new(),
         opened: false,
         problem: None,
+        manifest_problems: list.new(),
         published: list.new(),
         items: list.new(),
     )
@@ -510,7 +516,7 @@ fn is_manifest(path: String) -> bool {
 }
 
 fn owns(st: State, path: String) -> bool {
-    if has_string(st.detached, path) {
+    if has_string(st.detached, path) || materialize.is_materialized(st.cache, path) {
         return true
     }
     let Some(folders) = view st.folders else {
@@ -630,6 +636,7 @@ fn open_project(root: Dir, mut st: State, mut p: Project) waits {
     p.prov = workspace.new()
     workspace.set_std(mut p.prov, clone(st.standard), clone(st.std_sources))
     p.problem = None
+    p.manifest_problems = list.new()
     if p.detached {
         p.members = ["."]
         let ws = build_workspace(root, p, st.docs)
@@ -639,6 +646,18 @@ fn open_project(root: Dir, mut st: State, mut p: Project) waits {
     }
     let dir = project_dir(root, mut st, p.path)
     p.members = discover_members(dir, p.path, st.docs)
+    for m in p.members {
+        let rel = if m == "." { "hirsel.hcfg" } else { diagnostics.join_path(m, "hirsel.hcfg") }
+        if let Some(pkg_bytes) = overlay_or_disk(dir, p.path, rel, st.docs) {
+            if let Some(why) = archive.check_manifest_published_store(root, pkg_bytes) {
+                list.push(mut p.manifest_problems, (diagnostics.join_path(p.path, rel), take why))
+            }
+        }
+    }
+    if !list.is_empty(p.manifest_problems) {
+        p.opened = false
+        return
+    }
     let root_manifest = if has_string(p.members, ".") {
         None
     } else {
@@ -651,6 +670,22 @@ fn open_project(root: Dir, mut st: State, mut p: Project) waits {
         return
     }
     let ws = build_workspace(dir, p, st.docs)
+    let want_archives = workspace.required_published_archives(clone(root_manifest), clone(root_lock), ws)
+    let mut verified: List[hcompiler.check.VerifiedArchive] = list.new()
+    let mut seen_ids: Map[String, bool] = map.new()
+    for req in want_archives {
+        if string.is_empty(req.path) { continue }
+        let Some(raw_arc) = read_optional_file(dir, req.path) else { continue }
+        if let Ok(unpacked) = archive.unpack_hpkg(raw_arc, req.id, req.root) {
+            for a in unpacked {
+                if option.is_none(map.get(seen_ids, a.id)) {
+                    map.insert(mut seen_ids, clone(a.id), true)
+                    list.push(mut verified, clone(a))
+                }
+            }
+        }
+    }
+    workspace.set_published(mut p.prov, take verified)
     workspace.open(mut p.prov, take ws, take root_manifest, take root_lock)
     p.opened = true
 }
@@ -681,6 +716,22 @@ fn find_config(configs: List[config.CachedConfig], path: String) -> Option[u64] 
         }
     }
     None
+}
+
+fn lexical_diag_item(doc: text.Document, enc: u8) -> Option[String] {
+    let Error(refusal) = source.lex.scan_source(doc.text, list.len(doc.text)) else { return None }
+    let start: u64 = int.widen(refusal.span.start)
+    let end = start + int.widen(refusal.span.len)
+    let (sl, sc) = text.byte_to_position(doc.text, doc.lines, start, enc)
+    let (el, ec) = text.byte_to_position(doc.text, doc.lines, end, enc)
+    let mut item = "{\"range\":{\"start\":{\"line\":\(sl),\"character\":\(sc)},\"end\":{\"line\":\(el),\"character\":\(ec)}},\"severity\":1,\"source\":\"hirsel\",\"code\":\"LANG-1\""
+    if let Some(href) = diagnostics.rule_href("LANG-1") {
+        string.push(mut item, ",\"codeDescription\":{\"href\":")
+        std.json.push_quoted(mut item, href)
+        string.push(mut item, "}")
+    }
+    string.push(mut item, ",\"message\":\"lexical refusal \(refusal.code)\"}")
+    Some(take item)
 }
 
 fn problem_item(message: String) -> String {
@@ -721,14 +772,18 @@ fn publish_all(
 ) -> Result[bool, WriteError] waits {
     let _ = protocol.poll(input, mut r)
     answer_cancelled(out, r, mut st)?
-    if change_pending(r) {
+    if change_pending(r) || barrier_pending(r) {
         st.projects = take next_projects
         st.configs = clone(next_configs)
+        st.pending_publish = true
         return Ok(false)
     }
     let mut by_uri: Map[String, List[String]] = map.new()
     let mut cfg_has_diags: Map[String, bool] = map.new()
     for doc in st.docs {
+        if materialize.is_materialized(st.cache, doc.path) {
+            continue
+        }
         if owns(st, doc.path) {
             ensure_uri_entry(mut by_uri, doc.uri)
         }
@@ -749,6 +804,19 @@ fn publish_all(
     for i in 0u64 .. list.len(next_projects) {
         if !next_projects[i].opened {
             next_projects[i].items = list.new()
+            for (mpath, msg) in next_projects[i].manifest_problems {
+                let muri = text.file_uri(mpath)
+                put_diag_entry(mut by_uri, muri, problem_item(msg))
+            }
+            if !list.is_empty(next_projects[i].manifest_problems) {
+                for doc in st.docs {
+                    if !config.is_config(doc.path) && in_project(next_projects[i], doc.path) {
+                        if let Some(take litem) = lexical_diag_item(doc, st.encoding) {
+                            put_diag_entry(mut by_uri, doc.uri, take litem)
+                        }
+                    }
+                }
+            }
             if let Some(msg) = view next_projects[i].problem {
                 let item = problem_item(msg)
                 for doc in st.docs {
@@ -830,6 +898,7 @@ fn publish_all(
     st.published_uris = take uris
     st.projects = take next_projects
     st.configs = clone(next_configs)
+    st.pending_publish = false
     Ok(true)
 }
 
@@ -847,6 +916,9 @@ fn sync(
     let mut wanted: List[(String, bool)] = list.new()
     let mut paths: List[String] = list.new()
     for doc in st.docs {
+        if materialize.is_materialized(st.cache, doc.path) {
+            continue
+        }
         list.push(mut paths, clone(doc.path))
     }
     let mut changed_key = string.new()
@@ -989,14 +1061,74 @@ fn answer_config_request(method: String, pv: std.json.Json, st: State, path: Str
 }
 
 fn answer_request(
+    root: Dir,
     method: String,
     pv: std.json.Json,
-    st: State,
-    prov: workspace.Provider,
-    root_path: String,
-    items: List[String],
+    mut st: State,
+    proj_idx: Option[u64],
+    empty: workspace.Provider,
 ) -> Option[Result[String, (i64, String)]] waits {
+    let (proj_key, root_path, items) = match proj_idx {
+        Some(i) => (clone(st.projects[i].key), clone(st.projects[i].path), clone(st.projects[i].items)),
+        None => ("", "", list.new()),
+    }
     let req_path = request_path(pv)
+    if method == "textDocument/definition" && !config.is_config(req_path) {
+        let found = {
+            let prov = match proj_idx {
+                Some(i) => view st.projects[i].prov,
+                None => view empty,
+            }
+            match requests.definition_at_params(pv, prov, root_path, st.docs, st.encoding) {
+                Some((orig_path, def)) => {
+                    let pub_src = workspace.published_unit_source(prov, root_path, def.target_path)
+                    Some((orig_path, def, pub_src))
+                },
+                None => None,
+            }
+        }
+        let Some((orig_path, def, pub_src)) = take found else { return Some(Ok("null")) }
+        if let Some((unit_name, content)) = take pub_src {
+            let cwd = match view st.cwd {
+                Some(c) => clone(c),
+                None => clone(root_path),
+            }
+            match materialize.ensure_source(root, cwd, mut st.cache, proj_key, clone(def.target_path), unit_name, content) {
+                Ok(abs_path) => {
+                    let u = text.file_uri(abs_path)
+                    let prov2 = match proj_idx {
+                        Some(i) => view st.projects[i].prov,
+                        None => view empty,
+                    }
+                    return Some(Ok(requests.format_definition_json(prov2, root_path, st.docs, orig_path, def, u, st.encoding, st.link_support)))
+                },
+                Error(why) => return Some(Error((-32803, why))),
+            }
+        }
+        let prov3 = match proj_idx {
+            Some(i) => view st.projects[i].prov,
+            None => view empty,
+        }
+        return requests.handle_request_opts(method, pv, prov3, root_path, st.docs, st.encoding, st.link_support, st.sig_label_offsets)
+    }
+    let prov = match proj_idx {
+        Some(i) => view st.projects[i].prov,
+        None => view empty,
+    }
+    if let Some((_, logical_abs)) = materialize.lookup_abs(st.cache, req_path) {
+        if method == "textDocument/formatting" || method == "textDocument/rangeFormatting" || method == "textDocument/codeAction" {
+            return Some(Ok("[]"))
+        }
+        if method == "textDocument/prepareRename" {
+            return Some(Ok("null"))
+        }
+        if method == "textDocument/rename" {
+            return Some(Error((-32602, "Rename requires a writable, unambiguous binding and complete scope")))
+        }
+        if method == "textDocument/hover" {
+            return Some(Ok(requests.hover_for_path(pv, prov, root_path, st.docs, logical_abs, req_path, st.encoding)))
+        }
+    }
     if config.is_config(req_path) {
         if method == "textDocument/formatting" || method == "textDocument/rangeFormatting" {
             return editor.handle(method, pv, prov, root_path, st.docs, st.encoding)
@@ -1021,6 +1153,11 @@ fn answer_request(
 }
 
 fn project_for(st: State, path: String) -> Option[u64] {
+    if let Some((proj_key, _)) = materialize.lookup_abs(st.cache, path) {
+        for i in 0u64 .. list.len(st.projects) {
+            if st.projects[i].key == proj_key { return Some(i) }
+        }
+    }
     let mut best: Option[u64] = None
     let mut best_len = 0u64
     for i in 0u64 .. list.len(st.projects) {
@@ -1413,6 +1550,26 @@ fn change_pending(r: protocol.StreamReader) -> bool {
     false
 }
 
+fn barrier_pending(r: protocol.StreamReader) -> bool {
+    for take body in protocol.buffered(r) {
+        let Ok(text) = string.from_utf8(take body) else {
+            continue
+        }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text) else {
+                continue
+            }
+            let Some(m) = jfield(msg, "method") else {
+                continue
+            }
+            if jstr(m) == Some("hirsel/testBarrier") {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
     for take body in protocol.buffered(r) {
         let Ok(text) = string.from_utf8(take body) else {
@@ -1496,12 +1653,21 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
     workspace.set_std(mut empty, clone(st.standard), clone(st.std_sources))
     let mut r = protocol.reader()
     loop {
+        if st.pending_publish && st.phase == PHASE_RUNNING {
+            let _ = protocol.poll(input, mut r)
+            if list.is_empty(protocol.buffered(r)) {
+                st.pending_publish = false
+                let _ = sync(root, out, input, mut r, mut st, "", list.new(), false, false) ?=> |_| "stdout write failed"
+            }
+        }
         let frame = match protocol.read_frame(input, mut r) {
             Ok(None) => {
+                materialize.cleanup(root, mut st.cache)
                 return Ok(0u8)
             },
             Ok(Some(take b)) => b,
             Error(take msg) => {
+                materialize.cleanup(root, mut st.cache)
                 return Error(take msg)
             },
         }
@@ -1588,10 +1754,8 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                     } else if cancel_pending(r, id_raw) {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32800, "Request cancelled")) ?=> |_| "stdout write failed"
                     } else if let Some(pv) = jfield(msg, "params") {
-                        let answer = match project_for(st, request_path(pv)) {
-                            Some(i) => answer_request(method, pv, st, st.projects[i].prov, st.projects[i].path, st.projects[i].items),
-                            None => answer_request(method, pv, st, empty, "", list.new()),
-                        }
+                        let pidx = project_for(st, request_path(pv))
+                        let answer = answer_request(root, method, pv, mut st, pidx, empty)
                         match answer {
                             Some(Ok(take res_json)) => {
                                 if method == "textDocument/codeAction" {
@@ -1613,6 +1777,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                     protocol.write_frame(out, protocol.json_error(id_raw, -32600, "Invalid request")) ?=> |_| "stdout write failed"
                 }
             } else if method == "exit" {
+                materialize.cleanup(root, mut st.cache)
                 let code = if st.phase == PHASE_SHUTDOWN { 0u8 } else { 1u8 }
                 return Ok(code)
             } else if st.phase == PHASE_RUNNING {
@@ -1702,6 +1867,9 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                             Some(idx) => { st.docs[idx] = take doc },
                                             None => { list.push(mut st.docs, take doc) },
                                         }
+                                        if materialize.is_materialized(st.cache, path) {
+                                            continue
+                                        }
                                         if !owns(st, path) && !has_string(st.detached, path) {
                                             let lone = ends_with(path, ".hcfg") || (ends_with(path, ".hirsel") && option.is_none(manifest_directory(root, mut st, path)))
                                             if lone {
@@ -1728,7 +1896,9 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 st.docs[idx].version = ver
                                                 st.docs[idx].text = clone(updated_bytes)
                                                 st.docs[idx].lines = take updated_lines
-                                                let pending = change_pending(r)
+                                                let _ = protocol.poll(input, mut r)
+                                                let pending = change_pending(r) || barrier_pending(r)
+                                                if pending { st.pending_publish = true }
                                                 trace_work(err, st, "checking", "")
                                                 let published = sync(root, out, input, mut r, mut st, path, take updated_bytes, false, pending) ?=> |_| "stdout write failed"
                                                 trace_work(err, st, if published { "published" } else { "discarded" }, path)

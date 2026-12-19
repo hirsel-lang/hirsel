@@ -86,9 +86,15 @@ fn build_facts_json(
     line_text: String,
     declared: Option[String],
     required: Option[String],
+    comparison: Option[String],
     secondary: List[String],
 ) -> String {
-    let mut out = "{\"comparison\":null,\"declared\":"
+    let mut out = "{\"comparison\":"
+    match comparison {
+        Some(c) => string.push(mut out, c),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, ",\"declared\":")
     push_json_opt_str(mut out, declared)
     string.push(mut out, ",\"primary\":\(build_site_json(module_path, rel_start, rel_end, line, col, end_line, end_col, line_text)),\"required\":")
     push_json_opt_str(mut out, required)
@@ -151,6 +157,16 @@ fn push_cause_span(
     list.push(mut secondary, take sec)
 }
 
+fn data_module_path(mod_path: String) -> String {
+    let b = string.as_bytes(mod_path)
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'/' {
+            return clone(string.slice(mod_path, i + 1, list.len(b)))
+        }
+    }
+    clone(mod_path)
+}
+
 fn project_span_diag(
     src: Bytes,
     units: List[source.syntax.Unit],
@@ -206,7 +222,7 @@ fn project_span_diag(
     let data = if !string.is_empty(rule) {
         Some(build_facts_json(
             rule,
-            clone(mod_path),
+            data_module_path(mod_path),
             rel_start,
             rel_end,
             line,
@@ -216,6 +232,7 @@ fn project_span_diag(
             line_text,
             declared,
             required,
+            None,
             take secondary,
         ))
     } else {
@@ -232,13 +249,607 @@ fn project_span_diag(
     (take diag, take facts)
 }
 
+fn tok_text_p(m: source.syntax.Module, tok: u32) -> String {
+    let sp = source.syntax.token(m, tok).span
+    let s: u64 = int.widen(sp.start)
+    let e = s + int.widen(sp.len)
+    if e <= list.len(m.source) {
+        match string.from_utf8(clone(list.slice(m.source, s, e))) {
+            Ok(take t) => t,
+            Error(_) => "",
+        }
+    } else { "" }
+}
+
+fn type_head_span(m: source.syntax.Module, tid: source.syntax.TypeId) -> source.lex.Span {
+    match source.syntax.type_expr_of(m, tid) {
+        Named(name: n, ..) => source.syntax.token(m, n).span,
+        Qualified(module: md, name: n, ..) => {
+            let a = source.syntax.token(m, md).span
+            let b = source.syntax.token(m, n).span
+            let end_b: u64 = int.widen(b.start) + int.widen(b.len)
+            let start_a: u64 = int.widen(a.start)
+            let len = if end_b >= start_a { end_b - start_a } else { int.widen(a.len) }
+            source.lex.Span(start: a.start, len: int.narrow(len))
+        },
+        UnitType(token: t) => source.syntax.token(m, t).span,
+        Inferred(token: t) => source.syntax.token(m, t).span,
+        TupleType(token: t, ..) => source.syntax.token(m, t).span,
+        FnType(token: t, ..) => source.syntax.token(m, t).span,
+    }
+}
+
+fn fn_def_path(m: source.syntax.Module, fi: u64) -> String {
+    let f = view m.functions[fi]
+    let uid: u64 = int.widen(f.unit)
+    let name = tok_text_p(m, f.name)
+    if uid >= list.len(m.units) { return take name }
+    let u = view m.units[uid]
+    let pid: u64 = int.widen(u.package)
+    let mut out = if pid < list.len(m.packages) { clone(m.packages[pid].id) } else { string.new() }
+    for seg in u.module {
+        if !string.is_empty(out) { string.push(mut out, "/") }
+        string.push(mut out, seg)
+    }
+    if !string.is_empty(out) { string.push(mut out, "/") }
+    string.push(mut out, name)
+    take out
+}
+
+fn fn_export_path(m: source.syntax.Module, fi: u64) -> String {
+    let f = view m.functions[fi]
+    let uid: u64 = int.widen(f.unit)
+    let name = tok_text_p(m, f.name)
+    let mut out = string.new()
+    if uid < list.len(m.units) {
+        for seg in m.units[uid].module {
+            if !string.is_empty(out) { string.push(mut out, "/") }
+            string.push(mut out, seg)
+        }
+    }
+    if !string.is_empty(out) { string.push(mut out, "/") }
+    string.push(mut out, name)
+    take out
+}
+
+fn resolve_expr_fn(m: source.syntax.Module, call_unit_idx: u64, eid: source.syntax.ExprId) -> Option[u64] {
+    if call_unit_idx >= list.len(m.units) { return None }
+    let call_pkg: u32 = m.units[call_unit_idx].package
+    let pid: u64 = int.widen(call_pkg)
+    match source.syntax.expr(m, eid) {
+        Name(token: tok) => {
+            let wanted = tok_text_p(m, tok)
+            for fi in 0u64 .. list.len(m.functions) {
+                let f = view m.functions[fi]
+                let fuid: u64 = int.widen(f.unit)
+                if fuid < list.len(m.units) && m.units[fuid].package == call_pkg && tok_text_p(m, f.name) == wanted {
+                    return Some(fi)
+                }
+            }
+            None
+        },
+        Field(base: b, name: fn_tok) => {
+            let wanted = tok_text_p(m, fn_tok)
+            let mut segs: List[String] = list.new()
+            let mut cur = b
+            let mut root_alias = string.new()
+            for _ in 0u64 .. 8u64 {
+                match source.syntax.expr(m, cur) {
+                    Name(token: t) => {
+                        root_alias = tok_text_p(m, t)
+                        break
+                    },
+                    Field(base: inner, name: seg_tok) => {
+                        list.push(mut segs, tok_text_p(m, seg_tok))
+                        cur = inner
+                    },
+                    _ => return None,
+                }
+            }
+            if string.is_empty(root_alias) || pid >= list.len(m.packages) { return None }
+            let mut target_pkg_opt: Option[u32] = None
+            for bind in m.packages[pid].aliases {
+                if bind.alias == root_alias {
+                    target_pkg_opt = Some(bind.package)
+                    break
+                }
+            }
+            let target_pkg = target_pkg_opt?
+            let mut fallback: Option[u64] = None
+            for fi in 0u64 .. list.len(m.functions) {
+                let f = view m.functions[fi]
+                let fuid: u64 = int.widen(f.unit)
+                if fuid >= list.len(m.units) { continue }
+                let fu = view m.units[fuid]
+                if fu.package != target_pkg || tok_text_p(m, f.name) != wanted { continue }
+                if list.is_empty(segs) {
+                    return Some(fi)
+                }
+                if list.len(fu.module) >= list.len(segs) {
+                    let mut ok = true
+                    let slen = list.len(segs)
+                    let mlen = list.len(fu.module)
+                    for k in 0u64 .. slen {
+                        if fu.module[mlen - 1 - k] != segs[k] { ok = false; break }
+                    }
+                    if ok { return Some(fi) }
+                }
+                if option.is_none(fallback) { fallback = Some(fi) }
+            }
+            fallback
+        },
+        _ => None,
+    }
+}
+
+fn mode_label(mode: u8) -> String {
+    if mode == source.syntax.MUT { return "mut" }
+    if mode == source.syntax.TAKE { return "take" }
+    if mode == source.syntax.BYTE_COUNT { return "bytes" }
+    if mode == source.syntax.STEP_COUNT { return "steps" }
+    "view"
+}
+
+fn project_with_causes(
+    src: Bytes,
+    units: List[source.syntax.Unit],
+    is_single_root: bool,
+    rule: String,
+    span: source.lex.Span,
+    message: String,
+    declared: Option[String],
+    required: Option[String],
+    comparison: Option[String],
+    take related: List[compiler.Related],
+    take causes: List[compiler.Cause],
+    take secondary: List[String],
+) -> (compiler.Diagnostic, compiler.RowFacts) {
+    let raw_start: u64 = int.widen(span.start)
+    let raw_end: u64 = raw_start + int.widen(span.len)
+    let (mod_path, rel_start, rel_end, line, col, end_line, end_col, line_text) = match find_unit_index(units, raw_start) {
+        Some(idx) => {
+            let u = view units[idx]
+            let unit_bytes = list.slice(src, u.start, u.start + u.len)
+            let rs = if raw_start >= u.start { raw_start - u.start } else { 0u64 }
+            let re = if raw_end >= u.start { raw_end - u.start } else { rs }
+            let re_clamped = if re > u.len { u.len } else { re }
+            let (l0, c0) = line_col_1based(unit_bytes, rs)
+            let (l1, c1) = line_col_1based(unit_bytes, re_clamped)
+            let lt = extract_line_text(unit_bytes, rs)
+            (snapshot_unit_path(u.name, is_single_root), rs, re_clamped, l0, c0, l1, c1, lt)
+        },
+        None => ("", raw_start, raw_end, 1u64, 1u64, 1u64, 1u64, ""),
+    }
+    let diag = compiler.Diagnostic(
+        rule: clone(rule),
+        at: compiler.Span(file: clone(mod_path), line: line, column: col, end_line: end_line, end_column: end_col),
+        message: clone(message),
+        declared: clone(declared),
+        required: clone(required),
+        related: take related,
+        fixes: list.new(),
+    )
+    let data = Some(build_facts_json(
+        rule,
+        data_module_path(mod_path),
+        rel_start,
+        rel_end,
+        line,
+        col,
+        end_line,
+        end_col,
+        line_text,
+        declared,
+        required,
+        comparison,
+        take secondary,
+    ))
+    let facts = compiler.RowFacts(
+        kind: CheckRefusal,
+        primary: Some(compiler.Origin(path: take mod_path, start: rel_start, end: rel_end)),
+        causes: take causes,
+        data: take data,
+        fixes: list.new(),
+        preferred: None,
+    )
+    (take diag, take facts)
+}
+
+fn call_type_mismatch_project(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    span: source.lex.Span,
+    message: String,
+    declared: String,
+    required: String,
+) -> Option[(compiler.Diagnostic, compiler.RowFacts)] {
+    let uid = find_unit_index(m.units, int.widen(span.start))?
+    let mut callee_opt: Option[source.syntax.ExprId] = None
+    let expr_count = source.syntax.expr_count(m)
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let Call(callee: callee, ..) = source.syntax.expr(m, eid) else { continue }
+        let sp = source.syntax.expr_span(m, eid)
+        if sp.start == span.start && sp.len == span.len {
+            callee_opt = Some(callee)
+            break
+        }
+    }
+    let callee = callee_opt?
+    let callee_fi = resolve_expr_fn(m, uid, callee)?
+    let callee_fn = view m.functions[callee_fi]
+    let ret_tid = callee_fn.result?
+    let def_path = fn_def_path(m, callee_fi)
+    let sig_label = "\(def_path)() -> \(declared)"
+    let mut related: List[compiler.Related] = list.new()
+    let mut causes: List[compiler.Cause] = list.new()
+    let mut secondary: List[String] = list.new()
+    push_cause_span(
+        m.source, m.units, is_single_root, mut related, mut causes, mut secondary,
+        source.syntax.token(m, callee_fn.name).span, DeclaredHere, clone(sig_label), "declared_here",
+    )
+    push_cause_span(
+        m.source, m.units, is_single_root, mut related, mut causes, mut secondary,
+        type_head_span(m, ret_tid), ConflictsHere, "result uses \(declared)", "conflicts_here",
+    )
+    let mut cmp = "{\"call\":{\"definition\":"
+    std.json.push_quoted(mut cmp, def_path)
+    string.push(mut cmp, ",\"producer\":")
+    std.json.push_quoted(mut cmp, def_path)
+    string.push(mut cmp, ",\"site\":{\"primary\":true}},\"expected\":{\"path\":[],\"value\":")
+    std.json.push_quoted(mut cmp, required)
+    string.push(mut cmp, "},\"kind\":\"type\",\"origin\":{\"kind\":\"expected_result\"},\"partial\":false,\"provided\":{\"path\":[],\"site\":{\"secondary\":1},\"value\":")
+    std.json.push_quoted(mut cmp, declared)
+    string.push(mut cmp, "}}")
+    Some(project_with_causes(
+        m.source, m.units, is_single_root, "LANG-11", span, message,
+        Some(clone(declared)), Some(clone(required)), Some(take cmp), take related, take causes, take secondary,
+    ))
+}
+
+fn call_fn_fit_project(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    span: source.lex.Span,
+) -> Option[(compiler.Diagnostic, compiler.RowFacts)] {
+    let uid = find_unit_index(m.units, int.widen(span.start))?
+    let expr_count = source.syntax.expr_count(m)
+    let mut found: Option[(source.syntax.ExprId, source.syntax.ExprId, u64, source.syntax.ExprId)] = None
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let Call(callee: callee, args: args, ..) = source.syntax.expr(m, eid) else { continue }
+        let alo: u64 = int.widen(args.start)
+        let alen: u64 = int.widen(args.len)
+        for k in 0u64 .. alen {
+            let av = m.args[alo + k].value
+            let asp = source.syntax.expr_span(m, av)
+            if asp.start == span.start && asp.len == span.len {
+                found = Some((eid, callee, k, av))
+                break
+            }
+        }
+        if option.is_some(found) { break }
+    }
+    let (call_eid, callee, arg_idx, arg_eid) = found?
+    let callee_fi = resolve_expr_fn(m, uid, callee)?
+    let cb_fi = resolve_expr_fn(m, uid, arg_eid)?
+    let callee_fn = view m.functions[callee_fi]
+    let cb_fn = view m.functions[cb_fi]
+    if arg_idx >= int.widen(callee_fn.params.len) { return None }
+    let fp = view m.params[int.widen(callee_fn.params.start) + arg_idx]
+    let formal_name = tok_text_p(m, fp.name)
+    let FnType(params: fn_ps, ..) = source.syntax.type_expr_of(m, fp.ty) else { return None }
+    let mut mismatch: Option[(u64, u8, u8, source.syntax.TypeId, source.syntax.TypeId)] = None
+    let n_exp: u64 = int.widen(fn_ps.len)
+    let n_cb: u64 = int.widen(cb_fn.params.len)
+    let n_min = if n_exp < n_cb { n_exp } else { n_cb }
+    for pi in 0u64 .. n_min {
+        let ep = view m.params[int.widen(fn_ps.start) + pi]
+        let cp = view m.params[int.widen(cb_fn.params.start) + pi]
+        if ep.mode != cp.mode {
+            mismatch = Some((pi, ep.mode, cp.mode, ep.ty, cp.ty))
+            break
+        }
+    }
+    let (pi, exp_m, prov_m, exp_ty, prov_ty) = mismatch?
+    let exp_mode = mode_label(exp_m)
+    let prov_mode = mode_label(prov_m)
+    let def_path = fn_def_path(m, callee_fi)
+    let cb_name = tok_text_p(m, cb_fn.name)
+    let mut related: List[compiler.Related] = list.new()
+    let mut causes: List[compiler.Cause] = list.new()
+    let mut secondary: List[String] = list.new()
+    push_cause_span(
+        m.source, m.units, is_single_root, mut related, mut causes, mut secondary,
+        source.syntax.token(m, callee_fn.name).span, DeclaredHere, clone(def_path), "declared_here",
+    )
+    push_cause_span(
+        m.source, m.units, is_single_root, mut related, mut causes, mut secondary,
+        type_head_span(m, prov_ty), ConflictsHere, "\(cb_name) declares parameter \(pi + 1) as \(prov_mode)", "conflicts_here",
+    )
+    push_cause_span(
+        m.source, m.units, is_single_root, mut related, mut causes, mut secondary,
+        type_head_span(m, exp_ty), DeclaredHere, "requires \(exp_mode)", "declared_here",
+    )
+    push_cause_span(
+        m.source, m.units, is_single_root, mut related, mut causes, mut secondary,
+        source.syntax.expr_span(m, call_eid), OtherRole, "\(def_path) requires \(exp_mode) for \(formal_name)", "derived_here",
+    )
+    let mut cmp = "{\"call\":{\"definition\":"
+    std.json.push_quoted(mut cmp, def_path)
+    string.push(mut cmp, ",\"formal\":")
+    std.json.push_quoted(mut cmp, formal_name)
+    string.push(mut cmp, ",\"ordinal\":\(arg_idx),\"site\":{\"secondary\":3}},\"expected\":{\"path\":[{\"index\":\(pi),\"kind\":\"parameter\"}],\"site\":{\"secondary\":2},\"value\":")
+    std.json.push_quoted(mut cmp, exp_mode)
+    string.push(mut cmp, "},\"kind\":\"parameter_mode\",\"origin\":{\"kind\":\"declared_parameter\",\"site\":{\"secondary\":2}},\"partial\":false,\"provided\":{\"path\":[{\"index\":\(pi),\"kind\":\"parameter\"}],\"site\":{\"secondary\":1},\"value\":")
+    std.json.push_quoted(mut cmp, prov_mode)
+    string.push(mut cmp, "}}")
+    let msg = "\(cb_name) needs \(exp_mode) on parameter \(pi + 1)"
+    Some(project_with_causes(
+        m.source, m.units, is_single_root, "LANG-11", span, msg,
+        None, None, Some(take cmp), take related, take causes, take secondary,
+    ))
+}
+
+fn is_capability_type_name(name: String) -> bool {
+    name == "Stdout" || name == "Stderr" || name == "Stdin" || name == "Dir"
+        || name == "Clock" || name == "ClockHand" || name == "Random" || name == "Net"
+        || name == "Tasks" || name == "Env" || name == "Temp" || name == "Secret"
+        || name == "Cred" || name == "HostFile" || name == "Process" || name == "Socket"
+        || name == "Listener" || name == "Stream"
+}
+
+fn type_expr_carries_cap(m: source.syntax.Module, tid: source.syntax.TypeId, depth: u64) -> bool {
+    if depth > 12 { return false }
+    match source.syntax.type_expr_of(m, tid) {
+        Named(name: n, args: args) => {
+            if is_capability_type_name(tok_text_p(m, n)) { return true }
+            for k in 0u64 .. int.widen(args.len) {
+                if type_expr_carries_cap(m, m.type_args[int.widen(args.start) + k], depth + 1) { return true }
+            }
+            false
+        },
+        Qualified(name: n, args: args, ..) => {
+            if is_capability_type_name(tok_text_p(m, n)) { return true }
+            for k in 0u64 .. int.widen(args.len) {
+                if type_expr_carries_cap(m, m.type_args[int.widen(args.start) + k], depth + 1) { return true }
+            }
+            false
+        },
+        TupleType(items: items, ..) => {
+            for k in 0u64 .. int.widen(items.len) {
+                if type_expr_carries_cap(m, m.type_args[int.widen(items.start) + k], depth + 1) { return true }
+            }
+            false
+        },
+        FnType(params: ps, result: res, ..) => {
+            for k in 0u64 .. int.widen(ps.len) {
+                if type_expr_carries_cap(m, m.params[int.widen(ps.start) + k].ty, depth + 1) { return true }
+            }
+            match res {
+                Some(rt) => type_expr_carries_cap(m, rt, depth + 1),
+                None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn package_verdict_label(m: source.syntax.Module, pkg_idx: u32) -> String {
+    for f in m.functions {
+        if f.visibility != source.syntax.PUBLIC { continue }
+        let fuid: u64 = int.widen(f.unit)
+        if fuid >= list.len(m.units) || m.units[fuid].package != pkg_idx { continue }
+        for k in 0u64 .. int.widen(f.params.len) {
+            if type_expr_carries_cap(m, m.params[int.widen(f.params.start) + k].ty, 0) {
+                return "conditional"
+            }
+        }
+        if let Some(rt) = f.result {
+            if type_expr_carries_cap(m, rt, 0) { return "conditional" }
+        }
+    }
+    "pure"
+}
+
+fn find_unit_idx_for_abs(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    root_path: String,
+    member_dir: String,
+    abs_path: String,
+) -> Option[u64] {
+    for i in 0u64 .. list.len(m.units) {
+        let snap = snapshot_unit_path(m.units[i].name, is_single_root)
+        if resolve_abs_origin(clone(root_path), clone(member_dir), is_single_root, snap) == abs_path {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn hover_authority_suffix(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    is_single_root: bool,
+    root_path: String,
+    member_dir: String,
+    abs_path: String,
+    byte_offset: u64,
+) -> Option[String] {
+    let uid = find_unit_idx_for_abs(m, is_single_root, root_path, member_dir, abs_path)?
+    let hover_u = view m.units[uid]
+    let raw = hover_u.start + byte_offset
+    let expr_count = source.syntax.expr_count(m)
+    let mut best_len: u64 = 18446744073709551615
+    let mut best_fi: Option[u64] = None
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let sp = source.syntax.expr_span(m, eid)
+        let s: u64 = int.widen(sp.start)
+        let e = s + int.widen(sp.len)
+        if raw < s || raw > e { continue }
+        let fi_opt: Option[u64] = if ei < list.len(chk.kind)
+            && (chk.kind[ei] == hcompiler.check.FUNCTION || chk.kind[ei] == hcompiler.check.FUNCTION_VALUE) {
+            Some(int.widen(chk.target[ei]))
+        } else { None }
+        let Some(fi) = fi_opt else { continue }
+        if fi >= list.len(m.functions) { continue }
+        let slen = e - s
+        if slen < best_len {
+            best_len = slen
+            best_fi = Some(fi)
+        }
+    }
+    let fi = best_fi?
+    let fuid: u64 = int.widen(m.functions[fi].unit)
+    if fuid >= list.len(m.units) { return None }
+    let target_pkg = m.units[fuid].package
+    if target_pkg == hover_u.package { return None }
+    let pid: u64 = int.widen(target_pkg)
+    if pid >= list.len(m.packages) { return None }
+    let pkg_id = view m.packages[pid].id
+    if pkg_id == "std@1" { return None }
+    let export_path = fn_export_path(m, fi)
+    let verdict = package_verdict_label(m, target_pkg)
+    Some("\n\n**Authority (§11)** · \(pkg_id) · `\(export_path)`\n\nCarried · takes [], returns []\n\nReached · [] · provides []\n\nContained · []\n\nPackage verdict · \(verdict)")
+}
+
+fn unresolved_call_hover(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    root_path: String,
+    member_dir: String,
+    abs_path: String,
+    byte_offset: u64,
+) -> Option[facts.HoverFact] {
+    let uid = find_unit_idx_for_abs(m, is_single_root, root_path, member_dir, abs_path)?
+    let hover_u = view m.units[uid]
+    let pid: u64 = int.widen(hover_u.package)
+    if pid >= list.len(m.packages) { return None }
+    let raw = hover_u.start + byte_offset
+    let expr_count = source.syntax.expr_count(m)
+    let mut best_len: u64 = 18446744073709551615
+    let mut best: Option[(u64, u64, String, String)] = None
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let Field(base: b, name: name_tok) = source.syntax.expr(m, eid) else { continue }
+        let nsp = source.syntax.token(m, name_tok).span
+        let ns: u64 = int.widen(nsp.start)
+        let ne = ns + int.widen(nsp.len)
+        if raw < ns || raw > ne { continue }
+        let Name(token: alias_tok) = source.syntax.expr(m, b) else { continue }
+        let alias = tok_text_p(m, alias_tok)
+        let mut target_pkg_opt: Option[u32] = None
+        for bind in m.packages[pid].aliases {
+            if bind.alias == alias {
+                target_pkg_opt = Some(bind.package)
+                break
+            }
+        }
+        let Some(target_pkg) = target_pkg_opt else { continue }
+        let tpid: u64 = int.widen(target_pkg)
+        if tpid >= list.len(m.packages) || m.packages[tpid].id == "std@1" { continue }
+        let slen = ne - ns
+        if slen < best_len {
+            best_len = slen
+            let ls = if ns >= hover_u.start { ns - hover_u.start } else { 0u64 }
+            let le = if ne >= hover_u.start { ne - hover_u.start } else { ls }
+            let export = if let Some(fi) = resolve_expr_fn(m, uid, eid) {
+                fn_export_path(m, fi)
+            } else {
+                tok_text_p(m, name_tok)
+            }
+            best = Some((ls, le, clone(m.packages[tpid].id), take export))
+        }
+    }
+    let (ls, le, pkg_id, export) = best?
+    let card = "**Authority (§11)** · \(pkg_id) · `\(export)`\n\nReached · unknown\n\nPackage verdict · unknown"
+    Some(facts.HoverFact(start: ls, end: le, signature: None, ty: None, doc: Some(take card)))
+}
+
+fn unresolved_call_definition(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    root_path: String,
+    member_dir: String,
+    abs_path: String,
+    byte_offset: u64,
+) -> Option[facts.DefinitionFact] {
+    let uid = find_unit_idx_for_abs(m, is_single_root, root_path, member_dir, abs_path)?
+    let hover_u = view m.units[uid]
+    let raw = hover_u.start + byte_offset
+    let expr_count = source.syntax.expr_count(m)
+    let mut best_len: u64 = 18446744073709551615
+    let mut best: Option[(u64, u64, u64)] = None
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let name_tok_opt: Option[u32] = match source.syntax.expr(m, eid) {
+            Field(name: nt, ..) => Some(nt),
+            Name(token: nt) => Some(nt),
+            _ => None,
+        }
+        let Some(name_tok) = name_tok_opt else { continue }
+        let nsp = source.syntax.token(m, name_tok).span
+        let ns: u64 = int.widen(nsp.start)
+        let ne = ns + int.widen(nsp.len)
+        if raw < ns || raw > ne { continue }
+        let Some(fi) = resolve_expr_fn(m, uid, eid) else { continue }
+        let slen = ne - ns
+        if slen < best_len {
+            best_len = slen
+            let os = if ns >= hover_u.start { ns - hover_u.start } else { 0u64 }
+            let oe = if ne >= hover_u.start { ne - hover_u.start } else { os }
+            best = Some((os, oe, fi))
+        }
+    }
+    let (os, oe, fi) = best?
+    let f = view m.functions[fi]
+    let fuid: u64 = int.widen(f.unit)
+    if fuid >= list.len(m.units) { return None }
+    let fu = view m.units[fuid]
+    let tpath = resolve_abs_origin(clone(root_path), clone(member_dir), is_single_root, snapshot_unit_path(fu.name, is_single_root))
+    let fsp = source.syntax.token(m, f.name).span
+    let fs: u64 = int.widen(fsp.start)
+    let fe = fs + int.widen(fsp.len)
+    let ss = if fs >= fu.start { fs - fu.start } else { 0u64 }
+    let se = if fe >= fu.start { fe - fu.start } else { ss }
+    let te = if f.body.index != source.syntax.NO_BODY {
+        let bsp = source.syntax.expr_span(m, f.body)
+        let be: u64 = int.widen(bsp.start) + int.widen(bsp.len)
+        if be >= fu.start { be - fu.start } else { se }
+    } else { se }
+    Some(facts.DefinitionFact(
+        origin_start: os,
+        origin_end: oe,
+        target_path: take tpath,
+        target_start: ss,
+        target_end: te,
+        selection_start: ss,
+        selection_end: se,
+    ))
+}
+
 fn project_refusal(m: source.syntax.Module, is_single_root: bool, r: hcompiler.check.Refusal) -> (compiler.Diagnostic, compiler.RowFacts) {
     if let Some(take f) = hcompiler.check.finding(r) {
+        if f.rule == "LANG-11" {
+            if let (Some(prov), Some(exp)) = (view f.declared, view f.required) {
+                if let Some(res) = call_type_mismatch_project(m, is_single_root, f.at, f.message, clone(prov), clone(exp)) {
+                    return res
+                }
+            }
+        }
         return project_span_diag(
             m.source, m.units, is_single_root, f.rule, f.at, f.message, f.declared, f.required,
             hcompiler.check.related_site(f, hcompiler.check.DefinitionSite),
             hcompiler.check.related_site(f, hcompiler.check.MoveSite),
         )
+    }
+    if string.starts_with(r.message, "the function does not fit ") {
+        if let Some(res) = call_fn_fit_project(m, is_single_root, r.span) {
+            return res
+        }
+        return project_span_diag(m.source, m.units, is_single_root, "LANG-11", r.span, r.message, None, None, None, None)
     }
     if r.message == "unknown name" {
         let start: u64 = int.widen(r.span.start)
@@ -353,7 +964,13 @@ fn split_manifest_error(directory: String, message: String) -> (String, String) 
                 } else {
                     take head
                 }
-                return (take path, clone(string.slice(message, rest_start, list.len(b))))
+                let raw_detail = clone(string.slice(message, rest_start, list.len(b)))
+                let mapped = if raw_detail == "frozen member lock mismatch" {
+                    "hirsel.lock is stale under --frozen. Run hirsel lock . to refresh package analysis."
+                } else {
+                    take raw_detail
+                }
+                return (take path, take mapped)
             }
         }
     }
@@ -418,28 +1035,23 @@ fn build_member_sources(
 }
 
 fn stale_lock_member(m: compiler.WorkspaceMember) -> CachedMember {
-    let message = "hirsel.lock is out of date. Run hirsel lock . to refresh package analysis."
+    let message = "hirsel.lock is stale under --frozen. Run hirsel lock . to refresh package analysis."
     let mut rows: List[compiler.Diagnostic] = list.new()
     let mut facts: List[compiler.RowFacts] = list.new()
-    for f in m.files {
-        if std.string.ends_with(f.path, ".hirsel") || f.path == "hirsel.hcfg" {
-            let path = "\(m.directory)/\(f.path)"
-            list.push(
-                mut rows,
-                compiler.Diagnostic(
-                    rule: "", at: compiler.Span(file: clone(path), line: 1, column: 1, end_line: 1, end_column: 1),
-                    message: clone(message), declared: None, required: None, related: list.new(), fixes: list.new(),
-                ),
-            )
-            list.push(
-                mut facts,
-                compiler.RowFacts(
-                    kind: CheckRefusal, primary: Some(compiler.Origin(path: take path, start: 0, end: 0)),
-                    causes: list.new(), data: None, fixes: list.new(), preferred: None,
-                ),
-            )
-        }
-    }
+    list.push(
+        mut rows,
+        compiler.Diagnostic(
+            rule: "", at: compiler.Span(file: "hirsel.lock", line: 1, column: 1, end_line: 1, end_column: 1),
+            message: clone(message), declared: None, required: None, related: list.new(), fixes: list.new(),
+        ),
+    )
+    list.push(
+        mut facts,
+        compiler.RowFacts(
+            kind: CheckRefusal, primary: Some(compiler.Origin(path: "hirsel.lock", start: 0, end: 0)),
+            causes: list.new(), data: None, fixes: list.new(), preferred: None,
+        ),
+    )
     CachedMember(
         directory: clone(m.directory), package_id: "",
         result: compiler.MemberResult(
@@ -450,6 +1062,228 @@ fn stale_lock_member(m: compiler.WorkspaceMember) -> CachedMember {
         last_module: None, last_checked: None, last_parsed: None,
         is_single_root: m.directory == diagnostics.ROOT_MEMBER,
     )
+}
+
+pub fn published_unit_source(p: Provider, root_path: String, abs_path: String) -> Option[(String, Bytes)] {
+    for item in p.cached {
+        let Some(m) = view item.module else { continue }
+        for u in m.units {
+            if !string.starts_with(u.name, "published@") { continue }
+            let snap = snapshot_unit_path(u.name, item.is_single_root)
+            if resolve_abs_origin(clone(root_path), item.directory, item.is_single_root, snap) == abs_path {
+                if u.start + u.len <= list.len(m.source) {
+                    return Some((clone(u.name), clone(list.slice(m.source, u.start, u.start + u.len))))
+                }
+            }
+        }
+    }
+    None
+}
+
+fn select_published_closure(
+    required: List[hcompiler.check.PublishedArchive],
+    pool: List[hcompiler.check.VerifiedArchive],
+) -> List[hcompiler.check.VerifiedArchive] {
+    if list.is_empty(required) { return list.new() }
+    let mut by_id: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(pool) {
+        map.insert(mut by_id, clone(pool[i].id), i)
+    }
+    let mut keep: List[bool] = list.new()
+    for _ in 0u64 .. list.len(pool) { list.push(mut keep, false) }
+    let mut stack: List[u64] = list.new()
+    for req in required {
+        if let Some(idx) = option.copied(map.get(by_id, req.id)) {
+            if !keep[idx] {
+                keep[idx] = true
+                list.push(mut stack, idx)
+            }
+        }
+    }
+    while let Some(i) = list.pop(mut stack) {
+        for (_, target) in pool[i].aliases {
+            if target == "std@1" { continue }
+            if let Some(j) = option.copied(map.get(by_id, target)) {
+                if !keep[j] {
+                    keep[j] = true
+                    list.push(mut stack, j)
+                }
+            }
+        }
+    }
+    let mut out: List[hcompiler.check.VerifiedArchive] = list.new()
+    for i in 0u64 .. list.len(pool) {
+        if keep[i] { list.push(mut out, clone(pool[i])) }
+    }
+    take out
+}
+
+pub fn required_published_archives(
+    root_manifest: Option[Bytes],
+    root_lock: Option[Bytes],
+    ws: compiler.Workspace,
+) -> List[hcompiler.check.PublishedArchive] {
+    let mut out: List[hcompiler.check.PublishedArchive] = list.new()
+    let Some(lock_bytes) = view root_lock else { return take out }
+    let is_single_root = list.len(ws.members) == 1 && ws.members[0].directory == diagnostics.ROOT_MEMBER
+    let root_bytes = if is_single_root {
+        let Some(b) = find_member_file(ws.members[0].files, "hirsel.hcfg") else { return take out }
+        b
+    } else {
+        match view root_manifest {
+            Some(b) => clone(b),
+            None => return take out,
+        }
+    }
+    let mut base: Bytes = list.new()
+    record_file(mut base, "hirsel.hcfg", root_bytes)
+    let first_dir = if is_single_root { "." } else { clone(ws.members[0].directory) }
+    let Ok(plan1) = hcompiler.check.capture_paths(base, first_dir, false) else { return take out }
+    let lines1 = split_lines_text(plan1)
+    if list.is_empty(lines1) || lines1[0] != "manifests" { return take out }
+    for i in 1u64 .. list.len(lines1) {
+        let wanted = view lines1[i]
+        if wanted == "hirsel.lock" {
+            record_file(mut base, "hirsel.lock", clone(lock_bytes))
+        } else {
+            let mut found: Option[Bytes] = None
+            for m in ws.members {
+                if let Some(inner) = strip_prefix_dir(wanted, m.directory) {
+                    found = find_member_file(m.files, inner)
+                    break
+                }
+            }
+            let Some(take data) = take found else { return take out }
+            record_file(mut base, clone(wanted), data)
+        }
+    }
+    let mut seen: Map[String, bool] = map.new()
+    for m in ws.members {
+        let cdir = if is_single_root { "." } else { clone(m.directory) }
+        if let Ok((_, reqs)) = hcompiler.check.capture_paths_with_published(base, cdir, false) {
+            for r in reqs {
+                if option.is_none(map.get(seen, r.id)) {
+                    map.insert(mut seen, clone(r.id), true)
+                    list.push(mut out, clone(r))
+                }
+            }
+        }
+    }
+    take out
+}
+
+pub type OutlineChild {
+    name: String,
+    kind: u8,
+    start: u64,
+    end: u64,
+    selection_start: u64,
+    selection_end: u64
+}
+
+pub type OutlineSymbol {
+    name: String,
+    kind: u8,
+    start: u64,
+    end: u64,
+    selection_start: u64,
+    selection_end: u64,
+    children: List[OutlineChild]
+}
+
+fn document_outline(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    root_path: String,
+    member_dir: String,
+    abs_path: String,
+) -> List[OutlineSymbol] {
+    let mut out: List[OutlineSymbol] = list.new()
+    let Some(uid) = find_unit_idx_for_abs(m, is_single_root, root_path, member_dir, abs_path) else {
+        return take out
+    }
+    let u = view m.units[uid]
+    for f in m.functions {
+        if int.widen(f.unit) != uid { continue }
+        let sp = source.syntax.token(m, f.name).span
+        let ns: u64 = int.widen(sp.start)
+        let ne = ns + int.widen(sp.len)
+        if ns < u.start || ne > u.start + u.len { continue }
+        let ss = ns - u.start
+        let se = ne - u.start
+        let mut de = se
+        if f.body.index != source.syntax.NO_BODY {
+            let bsp = source.syntax.expr_span(m, f.body)
+            let be: u64 = int.widen(bsp.start) + int.widen(bsp.len)
+            if be >= u.start && be <= u.start + u.len { de = be - u.start }
+        }
+        list.push(mut out, OutlineSymbol(name: tok_text_p(m, f.name), kind: 12, start: ss, end: de, selection_start: ss, selection_end: se, children: list.new()))
+    }
+    for c in m.constants {
+        if int.widen(c.unit) != uid { continue }
+        let sp = source.syntax.token(m, c.name).span
+        let ns: u64 = int.widen(sp.start)
+        let ne = ns + int.widen(sp.len)
+        if ns < u.start || ne > u.start + u.len { continue }
+        list.push(mut out, OutlineSymbol(name: tok_text_p(m, c.name), kind: 14, start: ns - u.start, end: ne - u.start, selection_start: ns - u.start, selection_end: ne - u.start, children: list.new()))
+    }
+    for r in m.records {
+        if int.widen(r.unit) != uid { continue }
+        let sp = source.syntax.token(m, r.name).span
+        let ns: u64 = int.widen(sp.start)
+        let ne = ns + int.widen(sp.len)
+        if ns < u.start || ne > u.start + u.len { continue }
+        let mut kids: List[OutlineChild] = list.new()
+        let mut de = ne - u.start
+        for k in 0u64 .. int.widen(r.fields.len) {
+            let fld = view m.fields[int.widen(r.fields.start) + k]
+            let fsp = source.syntax.token(m, fld.name).span
+            let fs: u64 = int.widen(fsp.start)
+            let fe = fs + int.widen(fsp.len)
+            if fs < u.start || fe > u.start + u.len { continue }
+            if fe - u.start > de { de = fe - u.start }
+            list.push(mut kids, OutlineChild(name: tok_text_p(m, fld.name), kind: 8, start: fs - u.start, end: fe - u.start, selection_start: fs - u.start, selection_end: fe - u.start))
+        }
+        list.push(mut out, OutlineSymbol(name: tok_text_p(m, r.name), kind: 23, start: ns - u.start, end: de, selection_start: ns - u.start, selection_end: ne - u.start, children: take kids))
+    }
+    for s in m.sums {
+        if int.widen(s.unit) != uid { continue }
+        let sp = source.syntax.token(m, s.name).span
+        let ns: u64 = int.widen(sp.start)
+        let ne = ns + int.widen(sp.len)
+        if ns < u.start || ne > u.start + u.len { continue }
+        let mut kids: List[OutlineChild] = list.new()
+        let mut de = ne - u.start
+        for k in 0u64 .. int.widen(s.variants.len) {
+            let v = view m.variants[int.widen(s.variants.start) + k]
+            let vsp = source.syntax.token(m, v.name).span
+            let vs: u64 = int.widen(vsp.start)
+            let ve = vs + int.widen(vsp.len)
+            if vs < u.start || ve > u.start + u.len { continue }
+            if ve - u.start > de { de = ve - u.start }
+            list.push(mut kids, OutlineChild(name: tok_text_p(m, v.name), kind: 22, start: vs - u.start, end: ve - u.start, selection_start: vs - u.start, selection_end: ve - u.start))
+        }
+        list.push(mut out, OutlineSymbol(name: tok_text_p(m, s.name), kind: 10, start: ns - u.start, end: de, selection_start: ns - u.start, selection_end: ne - u.start, children: take kids))
+    }
+    for a in m.aliases {
+        if int.widen(a.unit) != uid { continue }
+        let sp = source.syntax.token(m, a.name).span
+        let ns: u64 = int.widen(sp.start)
+        let ne = ns + int.widen(sp.len)
+        if ns < u.start || ne > u.start + u.len { continue }
+        list.push(mut out, OutlineSymbol(name: tok_text_p(m, a.name), kind: 5, start: ns - u.start, end: ne - u.start, selection_start: ns - u.start, selection_end: ne - u.start, children: list.new()))
+    }
+    let n = list.len(out)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && out[j - 1].selection_start > out[j].selection_start {
+            let tmp = clone(out[j - 1])
+            out[j - 1] = clone(out[j])
+            out[j] = take tmp
+            j -= 1
+        }
+    }
+    take out
 }
 
 fn manifest_finding(
