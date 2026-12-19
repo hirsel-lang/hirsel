@@ -10,10 +10,9 @@ use hirsel_core_ids::prof_job::ProfImageHelper;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
@@ -84,21 +83,8 @@ impl ProfImageExec {
         })
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "spawns the inventory-verified prof-image helper with Stdio::null()"
-    )]
     fn command(&self, args: &[&OsStr]) -> Command {
-        #[cfg(target_os = "linux")]
-        let mut cmd = if let Some(fd) = &self.fd {
-            let mut c = Command::new(format!("/proc/self/fd/{}", fd.as_raw_fd()));
-            c.arg0(&self.path);
-            c
-        } else {
-            Command::new(&self.path)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let mut cmd = Command::new(&self.path);
+        let mut cmd = crate::host::helper_command(&self.path, self.fd.as_ref());
         cmd.args(args).stdin(Stdio::null());
         cmd
     }

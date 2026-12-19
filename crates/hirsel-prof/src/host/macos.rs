@@ -5,10 +5,12 @@
 //! stream with the mappings of its images. The importer symbolizes them
 //! against the same image the way Linux perf samples are, so the profile,
 //! queries and exports are the shared ones.
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::process::ExitStatus;
+use std::process::{Command, ExitStatus};
 
 use crate::capture::{
     Capture, CaptureOptions, Launch, MemMode, ObservationOptions, Provenance, SymbolSource,
@@ -218,4 +220,12 @@ pub(crate) fn mapped_file(_pid: u32, mapping: &Mapping) -> Result<File> {
 
 pub(crate) fn vdso(_pid: u32, _mapping: &Mapping) -> Result<Vec<u8>> {
     Err("macOS has no vDSO".into())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "spawns the inventory-verified prof-image helper with Stdio::null()"
+)]
+pub(crate) fn helper_command(path: &OsStr, _fd: Option<&OwnedFd>) -> Command {
+    Command::new(path)
 }
