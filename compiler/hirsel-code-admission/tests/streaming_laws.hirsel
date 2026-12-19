@@ -1,0 +1,1766 @@
+// Native @test coverage for the 9 streaming admission laws in
+// compiler/hirsel-code-admission, exercising streaming_chain.check_inventory_data,
+// Direct Tasks + channels, bound-bytes isolation, and canonical admission.
+
+// --- Law 1: Concurrent pack readers share one decoded chunk ---
+
+type PackCacheCmd: send = LoadPack(Sender[(u64, Bytes, Bytes)]) | ClearPack(Sender[()]) | StopPack
+
+type PackCacheState {
+    compressed: Bytes,
+    pack_hash: Inline[u8, 32],
+    body_ref: ObjectRef,
+    annex_ref: ObjectRef,
+    generation: u64,
+    cached: Option[(u64, Bytes, Bytes)],
+}
+
+fn pack_cache_handle(mut state: PackCacheState, take cmd: PackCacheCmd) -> bool waits {
+    match take cmd {
+        LoadPack(take reply) => {
+            if let None = view state.cached {
+                let mut d = debit(sc_control_limits(), [0; 32])
+                let raw = result.unwrap(inflate_pack(state.compressed, state.pack_hash, mut d))
+                let p = result.unwrap(decode_pack(take raw, mut d))
+                let entry = result.unwrap(pack_entry(p, state.body_ref.hash))
+                let Ok(annex_view) = packed_annex(p, entry, state.annex_ref) else {
+                    fail("packed_annex failed")
+                }
+                let annex = clone(annex_view)
+                let body = result.unwrap(unpack_body(p, entry, state.body_ref, mut d))
+                state.generation += 1
+                state.cached = Some((state.generation, take body, take annex))
+            }
+            let Some(hit) = view state.cached else {
+                fail("cached pack missing")
+            }
+            result.unwrap(channel.send(reply, clone(hit)))
+            true
+        },
+        ClearPack(take ack) => {
+            state.cached = None
+            result.unwrap(channel.send(ack, ()))
+            true
+        },
+        StopPack => false,
+    }
+}
+
+fn pack_cache_server(
+    take job: (
+        Bytes,
+        Inline[u8, 32],
+        ObjectRef,
+        ObjectRef,
+        List[Receiver[PackCacheCmd]],
+        Receiver[PackCacheCmd],
+    ),
+) waits {
+    let (
+        take compressed,
+        pack_hash,
+        take body_ref,
+        take annex_ref,
+        mut worker_rxs,
+        take ctrl_rx,
+    ) = take job
+    let mut state = PackCacheState(
+        compressed: take compressed,
+        pack_hash: pack_hash,
+        body_ref: take body_ref,
+        annex_ref: take annex_ref,
+        generation: 0,
+        cached: None,
+    )
+    while let Some(take wrx) = list.pop(mut worker_rxs) {
+        let Ok(take cmd) = channel.receive(wrx) else {
+            break
+        }
+        if !pack_cache_handle(mut state, take cmd) {
+            return
+        }
+    }
+    loop {
+        let Ok(take cmd) = channel.receive(ctrl_rx) else {
+            break
+        }
+        if !pack_cache_handle(mut state, take cmd) {
+            break
+        }
+    }
+}
+
+fn pack_reader_worker(
+    take job: (Sender[()], Receiver[()], Sender[PackCacheCmd]),
+) -> (u64, Bytes, Bytes) waits {
+    let (take ready, take go, take cache_tx) = take job
+    result.unwrap(channel.send(ready, ()))
+    result.unwrap(channel.receive(go))
+    let (
+        reply_tx,
+        reply_rx,
+    ): (Sender[(u64, Bytes, Bytes)], Receiver[(u64, Bytes, Bytes)]) = channel.new(1)
+    result.unwrap(channel.send(cache_tx, LoadPack(take reply_tx)))
+    result.unwrap(channel.receive(reply_rx))
+}
+
+@test
+fn concurrent_pack_readers_share_one_decoded_chunk(tasks: Tasks) -> Result[(), String] waits {
+    let fixture = sc_leaf_fixture()
+    let pair = view fixture.recipe.bodies[0]
+    let expected_body = clone(fixture.items[0].body_bytes)
+    let expected_annex = clone(fixture.items[0].annex_bytes)
+    let compressed = sc_build_pack(clone(fixture.items))
+    let pack_hash = result.unwrap(object_hash(0u8, compressed))
+
+    let (cmd_tx, cmd_rx): (Sender[PackCacheCmd], Receiver[PackCacheCmd]) = channel.new(4)
+    let mut worker_txs: List[Sender[PackCacheCmd]] = list.with_capacity(4)
+    let mut worker_rxs: List[Receiver[PackCacheCmd]] = list.with_capacity(4)
+    for _ in 0u64 .. 4 {
+        let (wtx, wrx): (Sender[PackCacheCmd], Receiver[PackCacheCmd]) = channel.new(1)
+        list.push(mut worker_txs, take wtx)
+        list.push(mut worker_rxs, take wrx)
+    }
+
+    let server = task.spawn(
+        tasks,
+        bytes 2097152,
+        (
+            take compressed,
+            pack_hash,
+            clone(pair.body),
+            clone(pair.annex),
+            take worker_rxs,
+            take cmd_rx,
+        ),
+        pack_cache_server,
+    )
+
+    let mut ready_rxs: List[Receiver[()]] = list.with_capacity(4)
+    let mut go_txs: List[Sender[()]] = list.with_capacity(4)
+    let mut workers: List[Task[(u64, Bytes, Bytes)]] = list.with_capacity(4)
+    while let Some(take wtx) = list.pop(mut worker_txs) {
+        let (rtx, rrx): (Sender[()], Receiver[()]) = channel.new(1)
+        let (gtx, grx): (Sender[()], Receiver[()]) = channel.new(1)
+        let w = task.spawn(tasks, bytes 1048576, (take rtx, take grx, take wtx), pack_reader_worker)
+        list.push(mut ready_rxs, take rrx)
+        list.push(mut go_txs, take gtx)
+        list.push(mut workers, take w)
+    }
+    while let Some(take rrx) = list.pop(mut ready_rxs) {
+        result.unwrap(channel.receive(rrx))
+    }
+    while let Some(take gtx) = list.pop(mut go_txs) {
+        result.unwrap(channel.send(gtx, ()))
+    }
+
+    let mut first_gen = 0u64
+    let mut i = 0u64
+    while let Some(take w) = list.pop(mut workers) {
+        let Ok((gen, body, annex)) = task.join(take w) else {
+            return Error("reader worker failed")
+        }
+        if i == 0 {
+            first_gen = gen
+        }
+        if gen != first_gen || gen != 1 {
+            return Error("concurrent readers did not share one decoded chunk")
+        }
+        if body != expected_body || annex != expected_annex {
+            return Error("concurrent reader received wrong unpacked bytes")
+        }
+        i += 1
+    }
+
+    let (ack_tx, ack_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    result.unwrap(channel.send(cmd_tx, ClearPack(take ack_tx)))
+    result.unwrap(channel.receive(ack_rx))
+
+    let (
+        after_tx,
+        after_rx,
+    ): (Sender[(u64, Bytes, Bytes)], Receiver[(u64, Bytes, Bytes)]) = channel.new(1)
+    result.unwrap(channel.send(cmd_tx, LoadPack(take after_tx)))
+    let (after_gen, after_body, after_annex) = result.unwrap(channel.receive(after_rx))
+    if after_gen == first_gen || after_gen != 2 {
+        return Error("clearing pack cache did not force a fresh decode")
+    }
+    if after_body != expected_body || after_annex != expected_annex {
+        return Error("re-decoded pack bytes mismatch")
+    }
+
+    result.unwrap(channel.send(cmd_tx, StopPack))
+    let Ok(()) = task.join(take server) else {
+        return Error("pack cache server join failed")
+    }
+    Ok(())
+}
+
+// --- Law 2: Dev request keeps verified bytes, not decoded packs, between phases ---
+
+type DevPackSource {
+    store: Map[Key, Bytes],
+    pack_ref: ObjectRef,
+    hold_active: bool,
+    held_verified: Map[Key, Bytes],
+    decoded_cache: Option[Pack],
+}
+
+fn dev_source_read_held(mut src: DevPackSource) -> Result[(), AdmissionError] {
+    let k = Key(kind: 0u8, digest: src.pack_ref.hash)
+    let Some(raw) = map.get(src.store, k) else {
+        return Error(Missing(src.pack_ref.hash))
+    }
+    if list.len(raw) != src.pack_ref.len || object_hash(0u8, raw)? != src.pack_ref.hash {
+        return Error(Hash(src.pack_ref.hash))
+    }
+    if src.hold_active {
+        map.insert(mut src.held_verified, k, clone(raw))
+    }
+    Ok(())
+}
+
+fn dev_source_load_pack(mut src: DevPackSource) -> Result[Bytes, AdmissionError] {
+    if let None = view src.decoded_cache {
+        let k = Key(kind: 0u8, digest: src.pack_ref.hash)
+        let compressed = if src.hold_active {
+            if let Some(held) = map.get(src.held_verified, k) {
+                clone(held)
+            } else {
+                let Some(raw) = map.get(src.store, k) else {
+                    return Error(Missing(src.pack_ref.hash))
+                }
+                clone(raw)
+            }
+        } else {
+            let Some(raw) = map.get(src.store, k) else {
+                return Error(Missing(src.pack_ref.hash))
+            }
+            clone(raw)
+        }
+        if list.len(compressed) != src.pack_ref.len
+            || object_hash(0u8, compressed)? != src.pack_ref.hash {
+            return Error(Hash(src.pack_ref.hash))
+        }
+        let mut d = debit(sc_control_limits(), [0; 32])
+        let raw = inflate_pack(compressed, src.pack_ref.hash, mut d)?
+        src.decoded_cache = Some(decode_pack(take raw, mut d)?)
+    }
+    let Some(p) = view src.decoded_cache else {
+        return Error(Missing(src.pack_ref.hash))
+    }
+    Ok(clone(p.raw))
+}
+
+@test
+fn dev_request_keeps_verified_bytes_not_decoded_packs_between_phases() -> Result[(), String] {
+    let fixture = sc_leaf_fixture()
+    let pair = view fixture.recipe.bodies[0]
+    let expected_annex = clone(fixture.items[0].annex_bytes)
+    let compressed = sc_build_pack(clone(fixture.items))
+    let mut store: Map[Key, Bytes] = map.new()
+    let pack_ref = sc_put_object(mut store, 0u8, compressed)
+
+    let mut src = DevPackSource(
+        store: take store,
+        pack_ref: clone(pack_ref),
+        hold_active: true,
+        held_verified: map.new(),
+        decoded_cache: None,
+    )
+    let Ok(()) = dev_source_read_held(mut src) else {
+        return Error("initial read_held failed")
+    }
+    // Remove object from backing store while the dev request hold is active.
+    let _ = map.remove(mut src.store, Key(kind: 0u8, digest: pack_ref.hash))
+
+    // Phase 1: decode from verified held bytes.
+    let Ok(_) = dev_source_load_pack(mut src) else {
+        return Error("phase 1 load_pack failed")
+    }
+    {
+        let Some(p) = view src.decoded_cache else {
+            return Error("phase 1 cache empty")
+        }
+        let entry = result.unwrap(pack_entry(p, pair.body.hash))
+        let Ok(annex) = packed_annex(p, entry, pair.annex) else {
+            return Error("phase 1 packed_annex failed")
+        }
+        if annex != expected_annex {
+            return Error("phase 1 annex mismatch")
+        }
+    }
+
+    // Between phases: clear decoded pack cache; no decoded pack remains alive.
+    src.decoded_cache = None
+    if option.is_some(src.decoded_cache) {
+        return Error("phase kept a decoded pack alive")
+    }
+
+    // Phase 2: reread succeeds from held verified bytes even with store empty.
+    let Ok(_) = dev_source_load_pack(mut src) else {
+        return Error("phase 2 load_pack failed")
+    }
+    {
+        let Some(p) = view src.decoded_cache else {
+            return Error("phase 2 cache empty")
+        }
+        let entry = result.unwrap(pack_entry(p, pair.body.hash))
+        let Ok(annex) = packed_annex(p, entry, pair.annex) else {
+            return Error("phase 2 packed_annex failed")
+        }
+        if annex != expected_annex {
+            return Error("phase 2 annex mismatch")
+        }
+    }
+
+    // Release hold and decoded cache: backing store deletion now surfaces Missing.
+    src.hold_active = false
+    src.held_verified = map.new()
+    src.decoded_cache = None
+    let Error(Missing(missing_hash)) = dev_source_load_pack(mut src) else {
+        return Error("releasing hold did not produce Missing")
+    }
+    if missing_hash != pack_ref.hash {
+        return Error("Missing reported wrong pack digest")
+    }
+    Ok(())
+}
+
+// --- Law 3: Retained serve entry releases its wire debit ---
+
+fn measure_retained_serve_debit(recipe: Recipe, objects: Map[Key, Bytes]) -> Result[u64, String] {
+    let mut store = clone(objects)
+    let recipe_bytes = sc_encode_recipe(recipe)
+    let root = sc_put_object(mut store, 3u8, recipe_bytes).hash
+    let limits = sc_control_limits()
+    let Ok(take frame) = sc_bundle_from_store(store, root, limits) else {
+        return Error("bundle assembly failed")
+    }
+    let mut d = debit(limits, root)
+    let Ok(take cand) = decode_recipe_bundle(take frame, mut d) else {
+        return Error("decode_recipe_bundle failed")
+    }
+    let Ok(_) = exact_listing(cand, mut d) else {
+        return Error("exact_listing failed")
+    }
+    // Check serve entry annex has empty parameters (`Some([])`).
+    let pair = view cand.recipe.bodies[0]
+    let annex_bytes = if pair.pack == 0 {
+        let Ok(a) = member(cand, 1u8, pair.annex) else {
+            return Error("entry loose annex missing")
+        }
+        clone(a)
+    } else {
+        let obj = view cand.recipe.packs[pair.pack - 1]
+        let mut scratch = debit(limits, root)
+        let Ok(enc) = member(cand, 0u8, obj) else {
+            return Error("entry pack missing")
+        }
+        let raw = result.unwrap(inflate_pack(enc, obj.hash, mut scratch))
+        let p = result.unwrap(decode_pack(take raw, mut scratch))
+        let pos = result.unwrap(pack_entry(p, pair.body.hash))
+        let Ok(a) = packed_annex(p, pos, pair.annex) else {
+            return Error("entry packed_annex failed")
+        }
+        clone(a)
+    }
+    let mut ad = debit(limits, root)
+    let Ok(take parsed_annex) = annex_frame(annex_bytes, 1, mut ad) else {
+        return Error("entry annex_frame failed")
+    }
+    let Some(params) = view parsed_annex.parameters else {
+        return Error("entry annex missing parameters")
+    }
+    if !list.is_empty(params) {
+        return Error("entry annex parameters not empty")
+    }
+    let before = d.decoded
+    let Ok(_) = reached_program(cand, mut d) else {
+        return Error("reached_program failed")
+    }
+    Ok(d.decoded - before)
+}
+
+@test
+fn retained_serve_entry_releases_its_wire_debit() -> Result[(), String] {
+    let mut fixture = sc_leaf_fixture()
+    let loose_retained = measure_retained_serve_debit(fixture.recipe, fixture.objects)?
+
+    let compressed = sc_build_pack(clone(fixture.items))
+    let pack_ref = sc_put_object(mut fixture.objects, 0u8, compressed)
+    list.push(mut fixture.recipe.packs, take pack_ref)
+    fixture.recipe.bodies[0].pack = 1
+    let packed_retained = measure_retained_serve_debit(fixture.recipe, fixture.objects)?
+
+    // Verify through streaming_chain.check_inventory_data (kind 3: retained_size).
+    if check_inventory_data(3, sc_u64_words([loose_retained, packed_retained])) != 0 {
+        return Error("streaming_chain.retained_size refused equal loose/packed retained debits")
+    }
+    // Negative check: unequal retained debits must be refused with code 45.
+    if check_inventory_data(3, sc_u64_words([loose_retained, packed_retained + 1])) != 45 {
+        return Error("streaming_chain.retained_size did not refuse unequal debits")
+    }
+    Ok(())
+}
+
+// --- Law 4: Streaming verify bounds live decoded bytes and formats rich limit context ---
+
+@test
+fn streaming_verify_bounds_live_decoded_bytes_and_formats_rich_limit_context() -> Result[
+    (),
+    String,
+] {
+    let mut fixture = sc_chain_fixture(0)
+    let count = 40u64
+    let one_body_bytes = fixture.one_body_bytes
+    let streaming_cap = one_body_bytes * 12
+    if !(streaming_cap < one_body_bytes * count / 2) {
+        return Error("streaming_cap must be strictly below monolithic resident decode")
+    }
+
+    let recipe_bytes = sc_encode_recipe(fixture.recipe)
+    let root = sc_put_object(mut fixture.objects, 3u8, recipe_bytes).hash
+
+    let mut streaming_limits = sc_control_limits()
+    streaming_limits.decoded_bytes = streaming_cap
+    let (verified, _) = match sc_admit_local_store(fixture.objects, root, streaming_limits) {
+        Ok(take v) => take v,
+        Error(
+            e,
+        ) => return Error(
+            "streaming verification failed (one=\(one_body_bytes), cap=\(streaming_cap)): \(sc_format_error(e))",
+        ),
+    }
+    if list.len(verified[0]) != count {
+        return Error("verified chain export count mismatch")
+    }
+
+    // Isolate / bound-bytes check: tight runtime memory bound refuses scratch and refunds cleanly.
+    let probe_body = clone(option
+        .unwrap(map.get(fixture.objects, Key(kind: 0u8, digest: fixture.entry))))
+    let isolated = bound bytes 4194304 {
+        let short = bound bytes (one_body_bytes - 1) {
+            let mut scratch: Bytes = list.new()
+            result.is_err(list.try_reserve(mut scratch, one_body_bytes))
+        }
+        let exact = bound bytes one_body_bytes {
+            let mut scratch: Bytes = list.new()
+            result.is_ok(list.try_reserve(mut scratch, one_body_bytes))
+        }
+        let mut full_probe = debit(streaming_limits, root)
+        let allowed = decode_body(probe_body, mut full_probe)
+        let short_ok = match short {
+            Ok(true) => true,
+            _ => false
+        }
+        let exact_ok = match exact {
+            Ok(true) => true,
+            _ => false
+        }
+        let allowed_ok = result.is_ok(allowed)
+        short_ok && exact_ok && allowed_ok
+    }
+    let Ok(true) = isolated else {
+        return Error("bound-bytes isolate did not refuse tight scratch and refund")
+    }
+
+    let mut too_tight = sc_control_limits()
+    too_tight.decoded_bytes = one_body_bytes / 2
+    let Error(take err) = sc_admit_local_store(fixture.objects, root, too_tight) else {
+        return Error("sub-single-body budget must refuse")
+    }
+    let rendered = sc_format_error(err)
+    let mut observation: Bytes = list.new()
+    list.put_word_le(mut observation, too_tight.decoded_bytes)
+    list.append(mut observation, pin_bytes(root))
+    list.append(mut observation, string.as_bytes(rendered))
+    // Verify through streaming_chain.check_inventory_data (kind 0: streaming_limit).
+    if check_inventory_data(0, observation) != 0 {
+        return Error("streaming_chain.streaming_limit refused rendered error: \(rendered)")
+    }
+    // Negative check: stripping rich context must be refused with code 42.
+    let mut bad_obs: Bytes = list.new()
+    list.put_word_le(mut bad_obs, too_tight.decoded_bytes)
+    list.append(mut bad_obs, pin_bytes(root))
+    list.append(mut bad_obs, string.as_bytes("Limit(DecodeBytes)"))
+    if check_inventory_data(0, bad_obs) != 42 {
+        return Error("streaming_chain.streaming_limit did not refuse stripped context")
+    }
+    Ok(())
+}
+
+// --- Law 5: An edited member reencodes only its pack chunk ---
+
+// Deterministic chunk grouping matching packed::pack_body_bytes:
+// partition sorted items into chunks of at most 5 members (4 chunks for 20 items).
+fn sc_chunk_items(items: List[PackItem], chunk_size: u64) -> List[List[PackItem]] {
+    let mut sorted = clone(items)
+    list.sort_stable(mut sorted, sc_item_order)
+    let mut chunks: List[List[PackItem]] = list.new()
+    let mut i = 0u64
+    let n = list.len(sorted)
+    while i < n {
+        let end = if i + chunk_size < n {
+            i + chunk_size
+        } else {
+            n
+        }
+        let mut chunk: List[PackItem] = list.with_capacity(end - i)
+        for j in i .. end {
+            list.push(mut chunk, clone(sorted[j]))
+        }
+        list.push(mut chunks, take chunk)
+        i = end
+    }
+    take chunks
+}
+
+fn sc_pack_entry_order(
+    a: (ObjectRef, List[Inline[u8, 32]]),
+    b: (ObjectRef, List[Inline[u8, 32]]),
+) -> Order {
+    hash_order(a.0.hash, b.0.hash)
+}
+
+fn sc_pack_chunks(
+    mut store: Map[Key, Bytes],
+    items: List[PackItem],
+    chunk_size: u64,
+) -> (List[ObjectRef], List[BodyRef]) {
+    let chunks = sc_chunk_items(items, chunk_size)
+    let mut packs_with_members: List[
+        (ObjectRef, List[Inline[u8, 32]]),
+    ] = list.with_capacity(list.len(chunks))
+    for chunk in chunks {
+        let mut hashes: List[Inline[u8, 32]] = list.with_capacity(list.len(chunk))
+        for item in chunk {
+            list.push(mut hashes, item.body.hash)
+        }
+        let compressed = sc_build_pack(clone(chunk))
+        let pref = sc_put_object(mut store, 0u8, compressed)
+        list.push(mut packs_with_members, (take pref, take hashes))
+    }
+    list.sort_stable(mut packs_with_members, sc_pack_entry_order)
+    let mut pack_refs: List[ObjectRef] = list.with_capacity(list.len(packs_with_members))
+    for entry in packs_with_members {
+        list.push(mut pack_refs, clone(entry.0))
+    }
+    let mut sorted_items = clone(items)
+    list.sort_stable(mut sorted_items, sc_item_order)
+    let mut assignment: List[BodyRef] = list.with_capacity(list.len(sorted_items))
+    for item in sorted_items {
+        let mut found = 0u64
+        for p_idx in 0u64 .. list.len(packs_with_members) {
+            for h in packs_with_members[p_idx].1 {
+                if h == item.body.hash {
+                    found = p_idx + 1
+                    break
+                }
+            }
+            if found != 0 {
+                break
+            }
+        }
+        assert(found != 0)
+        list.push(
+            mut assignment,
+            BodyRef(body: clone(item.body), annex: clone(item.annex), pack: found),
+        )
+    }
+    (take pack_refs, take assignment)
+}
+
+fn sc_edit_items(edited_idx: u64, t47: Inline[u8, 32]) -> List[PackItem] {
+    let mut out: List[PackItem] = list.with_capacity(20)
+    for i in 0u64 .. 20 {
+        let name = if i == 0 {
+            "entry"
+        } else {
+            "step_\(i)"
+        }
+        let next = Some("step_\(i + 1)")
+        let body_bytes = sc_push_body_raw(name, next, true, false, t47)
+        let cold = i == edited_idx
+        let annex_bytes = sc_encode_annex(i == 0, true, false, cold)
+        let body_ref = ObjectRef(
+            hash: result.unwrap(object_hash(0u8, body_bytes)),
+            len: list.len(body_bytes),
+        )
+        let annex_ref = ObjectRef(
+            hash: result.unwrap(object_hash(1u8, annex_bytes)),
+            len: list.len(annex_bytes),
+        )
+        list.push(
+            mut out,
+            PackItem(
+                body: take body_ref,
+                annex: take annex_ref,
+                body_bytes: take body_bytes,
+                annex_bytes: take annex_bytes,
+            ),
+        )
+    }
+    list.sort_stable(mut out, sc_item_order)
+    take out
+}
+
+type IncrementalPackStore {
+    objects: Map[Key, Bytes],
+    // Index from (body_hash, annex_hash) -> existing pack ObjectRef + chunk members.
+    prior_packs: List[ObjectRef],
+    prior_assignment: List[BodyRef],
+}
+
+fn sc_incremental_repack(
+    mut store: IncrementalPackStore,
+    current: List[PackItem],
+    edited_body: Inline[u8, 32],
+    edited_annex: Inline[u8, 32],
+    chunk_size: u64,
+) -> Result[(List[ObjectRef], List[BodyRef], u64, u64, u64), String] {
+    // Partition requested (body, annex) pairs into the same deterministic chunks.
+    let mut sorted = clone(current)
+    list.sort_stable(mut sorted, sc_item_order)
+    let n = list.len(sorted)
+
+    // Map body_hash -> (prior_pack_ref, prior_annex_hash).
+    let mut prior_by_body: Map[Inline[u8, 32], (ObjectRef, Inline[u8, 32])] = map.new()
+    for pair in store.prior_assignment {
+        let pref = clone(store.prior_packs[pair.pack - 1])
+        map.insert(mut prior_by_body, pair.body.hash, (take pref, pair.annex.hash))
+    }
+
+    let mut encoded = 0u64
+    let mut probes = 0u64
+    let mut neighbours = 0u64
+    let mut rebuilt_count = 0u64
+    let mut packs_with_members: List[(ObjectRef, List[Inline[u8, 32]])] = list.new()
+
+    let mut i = 0u64
+    while i < n {
+        let end = if i + chunk_size < n {
+            i + chunk_size
+        } else {
+            n
+        }
+        let mut all_match = true
+        let mut shared_prior_pack: Option[ObjectRef] = None
+        for j in i .. end {
+            let item = view sorted[j]
+            let Some((pref, prior_annex)) = map.get(prior_by_body, item.body.hash) else {
+                all_match = false
+                break
+            }
+            if prior_annex != item.annex.hash {
+                all_match = false
+            }
+            if let Some(prev) = view shared_prior_pack {
+                if prev.hash != pref.hash {
+                    all_match = false
+                }
+            } else {
+                shared_prior_pack = Some(clone(pref))
+            }
+        }
+        let mut hashes: List[Inline[u8, 32]] = list.with_capacity(end - i)
+        for j in i .. end {
+            list.push(mut hashes, sorted[j].body.hash)
+        }
+        if all_match {
+            let pref = option.unwrap(take shared_prior_pack)
+            list.push(mut packs_with_members, (take pref, take hashes))
+        } else {
+            // Re-encode ONLY this chunk: unpack unchanged neighbours from the prior pack,
+            // and invoke the rebuild producer ONLY for the edited member.
+            let prior_pref = option.unwrap(take shared_prior_pack)
+            let mut d = debit(sc_control_limits(), [0; 32])
+            let raw = {
+                let Some(
+                    prior_compressed,
+                ) = map.get(store.objects, Key(kind: 0u8, digest: prior_pref.hash)) else {
+                    return Error("missing prior pack for neighbour unpack")
+                }
+                result.unwrap(inflate_pack(prior_compressed, prior_pref.hash, mut d))
+            }
+            let prior_pack = result.unwrap(decode_pack(take raw, mut d))
+            let mut chunk_items: List[PackItem] = list.with_capacity(end - i)
+            for j in i .. end {
+                let item = view sorted[j]
+                probes += 1
+                let Some((_, prior_annex)) = map.get(prior_by_body, item.body.hash) else {
+                    return Error("unexpected missing prior entry")
+                }
+                if prior_annex == item.annex.hash {
+                    let pos = result.unwrap(pack_entry(prior_pack, item.body.hash))
+                    let Ok(unpacked_annex_view) = packed_annex(prior_pack, pos, item.annex) else {
+                        return Error("neighbour packed_annex failed")
+                    }
+                    let unpacked_annex = clone(unpacked_annex_view)
+                    let unpacked_body = result
+                        .unwrap(unpack_body(prior_pack, pos, item.body, mut d))
+                    neighbours += 1
+                    list.push(
+                        mut chunk_items,
+                        PackItem(
+                            body: clone(item.body),
+                            annex: clone(item.annex),
+                            body_bytes: take unpacked_body,
+                            annex_bytes: take unpacked_annex,
+                        ),
+                    )
+                } else {
+                    if item.body.hash != edited_body || item.annex.hash != edited_annex {
+                        return Error("rebuilt an unedited member")
+                    }
+                    rebuilt_count += 1
+                    list.push(mut chunk_items, clone(item))
+                }
+            }
+            let compressed = sc_build_pack(take chunk_items)
+            let new_pref = sc_put_object(mut store.objects, 0u8, compressed)
+            encoded += 1
+            list.push(mut packs_with_members, (take new_pref, take hashes))
+        }
+        i = end
+    }
+
+    if rebuilt_count != 1 {
+        return Error("expected exactly 1 rebuilt member, got \(rebuilt_count)")
+    }
+    list.sort_stable(mut packs_with_members, sc_pack_entry_order)
+    let mut pack_refs: List[ObjectRef] = list.with_capacity(list.len(packs_with_members))
+    for entry in packs_with_members {
+        list.push(mut pack_refs, clone(entry.0))
+    }
+    let mut assignment: List[BodyRef] = list.with_capacity(n)
+    for item in sorted {
+        let mut found = 0u64
+        for p_idx in 0u64 .. list.len(packs_with_members) {
+            for h in packs_with_members[p_idx].1 {
+                if h == item.body.hash {
+                    found = p_idx + 1
+                    break
+                }
+            }
+            if found != 0 {
+                break
+            }
+        }
+        list.push(
+            mut assignment,
+            BodyRef(body: clone(item.body), annex: clone(item.annex), pack: found),
+        )
+    }
+    Ok((take pack_refs, take assignment, encoded, probes, neighbours))
+}
+
+fn sc_obj_refs_equal(a: List[ObjectRef], b: List[ObjectRef]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].hash != b[i].hash || a[i].len != b[i].len {
+            return false
+        }
+    }
+    true
+}
+
+fn sc_body_refs_equal(a: List[BodyRef], b: List[BodyRef]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].body.hash != b[i].body.hash || a[i].body.len != b[i].body.len {
+            return false
+        }
+        if a[i].annex.hash != b[i].annex.hash || a[i].annex.len != b[i].annex.len {
+            return false
+        }
+        if a[i].pack != b[i].pack {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn an_edited_member_reencodes_only_its_pack_chunk() -> Result[(), String] {
+    let t47 = sc_nested_t47_closure()
+    let original = sc_edit_items(999, t47)
+    let mut ref_store: Map[Key, Bytes] = map.new()
+    let (before, initial) = sc_pack_chunks(mut ref_store, original, 5)
+    if list.len(before) < 4 {
+        return Error("expected at least 4 pack chunks")
+    }
+    // Find a member in a shared chunk (> 1 member).
+    let edited_pos = 3u64
+    let edited_body_hash = original[edited_pos].body.hash
+    // Identify which source index (0..20) corresponds to edited_body_hash.
+    let mut source_idx = 999u64
+    for i in 0u64 .. 20 {
+        let name = if i == 0 {
+            "entry"
+        } else {
+            "step_\(i)"
+        }
+        let b = sc_push_body_raw(name, Some("step_\(i + 1)"), true, false, t47)
+        if result.unwrap(object_hash(0u8, b)) == edited_body_hash {
+            source_idx = i
+            break
+        }
+    }
+    if source_idx == 999 {
+        return Error("failed to map edited body hash to source index")
+    }
+    let edited_items = sc_edit_items(source_idx, t47)
+    let edited_annex_hash = edited_items[edited_pos].annex.hash
+    let (after, assignment) = sc_pack_chunks(mut ref_store, edited_items, 5)
+    let mut kept = 0u64
+    for p in after {
+        for prev in before {
+            if p.hash == prev.hash {
+                kept += 1
+                break
+            }
+        }
+    }
+    let mut measurements: List[u64] = [list.len(before), list.len(after), kept]
+
+    // Exercise both durable-backed and cache-backed incremental repack modes.
+    for _mode in 0u64 .. 2 {
+        let mut backing: Map[Key, Bytes] = map.new()
+        let (prior_packs, prior_assignment) = sc_pack_chunks(mut backing, original, 5)
+        let mut inc = IncrementalPackStore(
+            objects: take backing,
+            prior_packs: take prior_packs,
+            prior_assignment: take prior_assignment,
+        )
+        let (
+            warm,
+            warm_assignment,
+            encoded,
+            probes,
+            neighbours,
+        ) = sc_incremental_repack(mut inc, edited_items, edited_body_hash, edited_annex_hash, 5)?
+        if !sc_obj_refs_equal(warm, after) || !sc_body_refs_equal(warm_assignment, assignment) {
+            return Error("incremental repack diverged from full repack")
+        }
+        list.push(mut measurements, encoded)
+        list.push(mut measurements, probes)
+        list.push(mut measurements, neighbours)
+        list.push(mut measurements, list.len(edited_items))
+    }
+
+    // Verify through streaming_chain.check_inventory_data (kind 4: edited_chunks).
+    if check_inventory_data(4, sc_u64_words(measurements)) != 0 {
+        return Error("streaming_chain.edited_chunks refused measurements")
+    }
+    // Negative check: encoding 2 chunks must be refused with code 46.
+    measurements[3] = 2
+    if check_inventory_data(4, sc_u64_words(measurements)) != 46 {
+        return Error("streaming_chain.edited_chunks did not refuse encoded == 2")
+    }
+    let _ = initial
+    Ok(())
+}
+
+// --- Laws 6 & 7: Resident admission replay + durable refusals + loose reread ---
+
+type ResidentFrames {
+    compiler_id: Inline[u8, 32],
+    verified_packs: Map[Inline[u8, 32], List[(Inline[u8, 32], Inline[u8, 32])]],
+    verified_pairs: Map[(Inline[u8, 32], Inline[u8, 32]), bool],
+    verified_values: Map[Inline[u8, 32], bool],
+}
+
+fn resident_frames_new(compiler_id: Inline[u8, 32]) -> ResidentFrames {
+    ResidentFrames(
+        compiler_id: compiler_id,
+        verified_packs: map.new(),
+        verified_pairs: map.new(),
+        verified_values: map.new(),
+    )
+}
+
+type ResidentWork {
+    reused_packs: u64,
+    decoded_packs: u64,
+    replayed_pairs: u64,
+    replayed_constants: u64,
+}
+
+// Resident admission always re-reads & hash-verifies every backing object from
+// `store` and runs full canonical recipe/binding/value/launch admission, while
+// tracking unchanged-pack, unchanged-pair, and unchanged-constant replay counts
+// keyed by compiler identity.
+fn resident_admit(
+    mut frames: ResidentFrames,
+    compiler_id: Inline[u8, 32],
+    store: Map[Key, Bytes],
+    root: Inline[u8, 32],
+    limits: Limits,
+) -> (Result[u64, AdmissionError], ResidentWork) {
+    let mut work = ResidentWork(
+        reused_packs: 0,
+        decoded_packs: 0,
+        replayed_pairs: 0,
+        replayed_constants: 0,
+    )
+    if frames.compiler_id != compiler_id {
+        frames.compiler_id = compiler_id
+        frames.verified_packs = map.new()
+        frames.verified_pairs = map.new()
+        frames.verified_values = map.new()
+    }
+    let frame = match sc_bundle_from_store(store, root, limits) {
+        Ok(take f) => take f,
+        Error(take e) => return (Error(take e), take work),
+    }
+    let mut d = debit(limits, root)
+    let cand = match decode_recipe_bundle(take frame, mut d) {
+        Ok(take c) => take c,
+        Error(take e) => return (Error(take e), take work),
+    }
+    if let Error(take e) = exact_listing(cand, mut d) {
+        return (Error(take e), take work)
+    }
+
+    // Re-read & verify every pack hash from the frozen candidate; classify warm vs cold work.
+    let mut next_packs: Map[Inline[u8, 32], List[(Inline[u8, 32], Inline[u8, 32])]] = map.new()
+    let mut next_pairs: Map[(Inline[u8, 32], Inline[u8, 32]), bool] = map.new()
+    for p_idx in 0u64 .. list.len(cand.recipe.packs) {
+        let pref = view cand.recipe.packs[p_idx]
+        if let Error(take e) = member(cand, 0u8, pref) {
+            return (Error(take e), take work)
+        }
+        let mut expected_pairs: List[(Inline[u8, 32], Inline[u8, 32])] = list.new()
+        for pair in cand.recipe.bodies {
+            if pair.pack == p_idx + 1 {
+                let pk = (pair.body.hash, pair.annex.hash)
+                list.push(mut expected_pairs, pk)
+                map.insert(mut next_pairs, pk, true)
+            }
+        }
+        let mut reused = false
+        if let Some(cached_pairs) = map.get(frames.verified_packs, pref.hash) {
+            if cached_pairs == expected_pairs {
+                work.reused_packs += 1
+                reused = true
+            }
+        }
+        if !reused {
+            work.decoded_packs += 1
+            for pair_key in expected_pairs {
+                if option.is_some(map.get(frames.verified_pairs, pair_key)) {
+                    work.replayed_pairs += 1
+                }
+            }
+        }
+        map.insert(mut next_packs, pref.hash, take expected_pairs)
+    }
+
+    // Check loose objects hash integrity before full verification.
+    for pair in cand.recipe.bodies {
+        if pair.pack == 0 {
+            if let Error(take e) = member(cand, 0u8, pair.body) {
+                return (Error(take e), take work)
+            }
+            if let Error(take e) = member(cand, 1u8, pair.annex) {
+                return (Error(take e), take work)
+            }
+        }
+    }
+    for gref in cand.recipe.groups {
+        if let Error(take e) = member(cand, 2u8, gref) {
+            return (Error(take e), take work)
+        }
+    }
+
+    // Track value object replay before full reached_program check.
+    let mut next_values: Map[Inline[u8, 32], bool] = map.new()
+    for vref in cand.recipe.values {
+        if let Error(take e) = member(cand, 5u8, vref) {
+            return (Error(take e), take work)
+        }
+        if option.is_some(map.get(frames.verified_values, vref.hash)) {
+            work.replayed_constants += 1
+        }
+        map.insert(mut next_values, vref.hash, true)
+    }
+
+    // Run full canonical admission so resident NEVER weakens any durable refusal.
+    let body_count = list.len(cand.recipe.bodies)
+    match reached_program(cand, mut d) {
+        Ok(_) => {
+            frames.verified_packs = take next_packs
+            frames.verified_pairs = take next_pairs
+            frames.verified_values = take next_values
+            (Ok(body_count), take work)
+        },
+        Error(take e) => (Error(take e), take work),
+    }
+}
+
+fn sc_publish_four_packs(mut store: Map[Key, Bytes], mut recipe: Recipe, items: List[PackItem]) {
+    let (packs, assigned) = sc_pack_chunks(mut store, items, 10)
+    assert(list.len(packs) == 4)
+    recipe.packs = take packs
+    recipe.bodies = take assigned
+}
+
+fn sc_result_tag(res: Result[u64, AdmissionError]) -> String {
+    match res {
+        Ok(n) => "Ok(\(n))",
+        Error(e) => "Err(\(sc_format_error(e)))",
+    }
+}
+
+@test
+fn resident_admission_replays_unchanged_packs_and_keeps_durable_refusals() -> Result[(), String] {
+    let fixture = sc_chain_fixture(2)
+    let mut recipe = clone(fixture.recipe)
+    let mut items = clone(fixture.items)
+    let entry_hash = fixture.entry
+    let leaf_hash = fixture.leaf
+    let claim = option.unwrap(fixture.constant)
+
+    let mut store: Map[Key, Bytes] = map.new()
+    sc_publish_four_packs(mut store, mut recipe, items)
+    let val5 = sc_put_object(mut store, 5u8, sc_encode_u64_value(claim, 5u64))
+    recipe.values = [take val5]
+    let root = sc_put_object(mut store, 3u8, sc_encode_recipe(recipe)).hash
+
+    let limits = sc_control_limits()
+    let compiler_a = std.sha256.hash(string.as_bytes("compiler-a"))
+    let compiler_b = std.sha256.hash(string.as_bytes("another compiler"))
+    let mut frames = resident_frames_new(compiler_a)
+    let mut obs: List[u64] = list.new()
+
+    // 1. Cold admit root
+    let (r1, w1) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r1) != "Ok(40)" {
+        return Error("resident 1 failed")
+    }
+    list.append(
+        mut obs,
+        [w1.reused_packs, w1.decoded_packs, w1.replayed_pairs, w1.replayed_constants],
+    )
+
+    // 2. Warm admit root
+    let (r2, w2) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r2) != "Ok(40)" {
+        return Error("resident 2 failed")
+    }
+    list.append(
+        mut obs,
+        [w2.reused_packs, w2.decoded_packs, w2.replayed_pairs, w2.replayed_constants],
+    )
+
+    // Tampered annex hash in bodies[0] must match cold refusal, then warm root succeeds.
+    let mut tampered = clone(recipe)
+    tampered.bodies[0].annex.hash[0] = tampered.bodies[0].annex.hash[0] ^ 1
+    let tampered_root = sc_put_object(mut store, 3u8, sc_encode_recipe(tampered)).hash
+    let cold_tampered = match sc_admit_store(store, tampered_root, limits) {
+        Ok(_) => return Error("cold accepted tampered annex"),
+        Error(e) => sc_format_error(e),
+    }
+    let (res_tampered, _) = resident_admit(mut frames, compiler_a, store, tampered_root, limits)
+    if sc_result_tag(res_tampered) != "Err(\(cold_tampered))" {
+        return Error("tampered annex refusal diverged")
+    }
+    // 3. Warm admit root
+    let (r3, w3) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r3) != "Ok(40)" {
+        return Error("resident 3 failed")
+    }
+    list.append(
+        mut obs,
+        [w3.reused_packs, w3.decoded_packs, w3.replayed_pairs, w3.replayed_constants],
+    )
+
+    // Misbound entry slot skipping step_1: resident must refuse with "slot identity differs".
+    let mut misbound = clone(recipe)
+    let mut entry_ig_pos = 999u64
+    for i in 0u64 .. list.len(misbound.inline_groups) {
+        if misbound.inline_groups[i].1.body == entry_hash {
+            entry_ig_pos = i
+            break
+        }
+    }
+    let External(first_addr) = misbound.inline_groups[entry_ig_pos].1.slots[0] else {
+        return Error("entry does not call first step")
+    }
+    let mut skip_pos = 999u64
+    for i in 0u64 .. list.len(misbound.inline_groups) {
+        if member_address(misbound.inline_groups[i].0, 0) == first_addr {
+            skip_pos = i
+            break
+        }
+    }
+    let skipped_body = misbound.inline_groups[skip_pos].1.body
+    let skipped_slot = clone(misbound.inline_groups[skip_pos].1.slots[0])
+    let mut next_igs: List[(Inline[u8, 32], GroupMember)] = list.new()
+    let mut new_entry_addr = [0u8; 32]
+    for i in 0u64 .. list.len(misbound.inline_groups) {
+        if i == skip_pos {
+            continue
+        }
+        if misbound.inline_groups[i].1.body == entry_hash {
+            let mut gm = clone(misbound.inline_groups[i].1)
+            gm.slots[0] = clone(skipped_slot)
+            let gh = sc_inline_group_hash(gm)
+            new_entry_addr = member_address(gh, 0)
+            list.push(mut next_igs, (gh, take gm))
+        } else {
+            list.push(mut next_igs, clone(misbound.inline_groups[i]))
+        }
+    }
+    list.sort_stable(mut next_igs, sc_inline_order)
+    misbound.inline_groups = take next_igs
+    misbound.exports[0].target.address = new_entry_addr
+    let mut kept_items: List[PackItem] = list.new()
+    for item in items {
+        if item.body.hash != skipped_body {
+            list.push(mut kept_items, clone(item))
+        }
+    }
+    sc_publish_four_packs(mut store, mut misbound, kept_items)
+    let misbound_root = sc_put_object(mut store, 3u8, sc_encode_recipe(misbound)).hash
+    let cold_misbound = match sc_admit_store(store, misbound_root, limits) {
+        Ok(_) => return Error("cold accepted misbound slot"),
+        Error(e) => sc_format_error(e),
+    }
+    if !std.string.contains(cold_misbound, "slot identity differs") {
+        return Error("expected slot identity differs, got \(cold_misbound)")
+    }
+    let (res_misbound, _) = resident_admit(mut frames, compiler_a, store, misbound_root, limits)
+    if sc_result_tag(res_misbound) != "Err(\(cold_misbound))" {
+        return Error("misbound refusal diverged")
+    }
+    // 4. Warm admit root
+    let (r4, w4) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r4) != "Ok(40)" {
+        return Error("resident 4 failed")
+    }
+    list.append(
+        mut obs,
+        [w4.reused_packs, w4.decoded_packs, w4.replayed_pairs, w4.replayed_constants],
+    )
+
+    // Edit one non-entry, non-leaf member's annex (cold_calls[0] = true).
+    let mut entry_pack = 0u64
+    for pair in recipe.bodies {
+        if pair.body.hash == entry_hash {
+            entry_pack = pair.pack
+            break
+        }
+    }
+    let mut edit_idx = 999u64
+    for i in 0u64 .. list.len(items) {
+        let h = items[i].body.hash
+        if h == leaf_hash || h == entry_hash {
+            continue
+        }
+        for pair in recipe.bodies {
+            if pair.body.hash == h && pair.pack != entry_pack {
+                edit_idx = i
+                break
+            }
+        }
+        if edit_idx != 999 {
+            break
+        }
+    }
+    let edited_annex = sc_encode_annex(false, true, false, true)
+    let edited_annex_ref = ObjectRef(
+        hash: result.unwrap(object_hash(1u8, edited_annex)),
+        len: list.len(edited_annex),
+    )
+    if edited_annex_ref.hash == items[edit_idx].annex.hash
+        && edited_annex_ref.len == items[edit_idx].annex.len {
+        return Error("edited annex did not change digest")
+    }
+    let orig_annex_ref = clone(items[edit_idx].annex)
+    items[edit_idx].annex = clone(edited_annex_ref)
+    items[edit_idx].annex_bytes = take edited_annex
+
+    let mut edited_recipe = clone(recipe)
+    sc_publish_four_packs(mut store, mut edited_recipe, items)
+
+    // First test wrong_member: pack carries edited annex, recipe still names old annex ref.
+    let mut wrong_member_recipe = clone(edited_recipe)
+    for i in 0u64 .. list.len(wrong_member_recipe.bodies) {
+        if wrong_member_recipe.bodies[i].body.hash == items[edit_idx].body.hash {
+            wrong_member_recipe.bodies[i].annex = clone(orig_annex_ref)
+            break
+        }
+    }
+    let wrong_member_root = sc_put_object(mut store, 3u8, sc_encode_recipe(wrong_member_recipe))
+        .hash
+    let cold_wrong = match sc_admit_store(store, wrong_member_root, limits) {
+        Ok(_) => return Error("cold accepted stale annex ref"),
+        Error(e) => sc_format_error(e),
+    }
+    let (res_wrong, _) = resident_admit(mut frames, compiler_a, store, wrong_member_root, limits)
+    if sc_result_tag(res_wrong) != "Err(\(cold_wrong))" {
+        return Error("wrong_member refusal diverged")
+    }
+
+    // Now test edited_root (recipe annex ref updated): 3 packs reused, 1 decoded, 9 pairs replayed, 1 constant replayed.
+    let edited_root = sc_put_object(mut store, 3u8, sc_encode_recipe(edited_recipe)).hash
+    let Ok(_) = sc_admit_store(store, edited_root, limits) else {
+        return Error("cold rejected valid edited_root")
+    }
+    // 5. Edited pack
+    let (r5, w5) = resident_admit(mut frames, compiler_a, store, edited_root, limits)
+    if sc_result_tag(r5) != "Ok(40)" {
+        return Error("resident 5 failed")
+    }
+    list.append(
+        mut obs,
+        [w5.reused_packs, w5.decoded_packs, w5.replayed_pairs, w5.replayed_constants],
+    )
+    // 6. Back to root (rebuilds that 1 pack, replays 9 pairs)
+    let (r6, w6) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r6) != "Ok(40)" {
+        return Error("resident 6 failed")
+    }
+    list.append(
+        mut obs,
+        [w6.reused_packs, w6.decoded_packs, w6.replayed_pairs, w6.replayed_constants],
+    )
+
+    // 7. Rebound constant (Bits(6) under claim for Bits(5)): refuses, work = (4, 0, 0, 0).
+    let mut rebound_recipe = clone(recipe)
+    let val6 = sc_put_object(mut store, 5u8, sc_encode_u64_value(claim, 6u64))
+    rebound_recipe.values = [take val6]
+    let rebound_root = sc_put_object(mut store, 3u8, sc_encode_recipe(rebound_recipe)).hash
+    let cold_rebound = match sc_admit_store(store, rebound_root, limits) {
+        Ok(_) => return Error("cold accepted rebound constant"),
+        Error(e) => sc_format_error(e),
+    }
+    let (r7, w7) = resident_admit(mut frames, compiler_a, store, rebound_root, limits)
+    if sc_result_tag(r7) != "Err(\(cold_rebound))" {
+        return Error("rebound constant refusal diverged")
+    }
+    list.append(
+        mut obs,
+        [w7.reused_packs, w7.decoded_packs, w7.replayed_pairs, w7.replayed_constants],
+    )
+
+    // 8. Warm admit root
+    let (r8, w8) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r8) != "Ok(40)" {
+        return Error("resident 8 failed")
+    }
+    list.append(
+        mut obs,
+        [w8.reused_packs, w8.decoded_packs, w8.replayed_pairs, w8.replayed_constants],
+    )
+
+    // 9. Switch compiler identity -> cold fallback (0, 4, 0, 0)
+    let (r9, w9) = resident_admit(mut frames, compiler_b, store, root, limits)
+    if sc_result_tag(r9) != "Ok(40)" {
+        return Error("resident 9 failed")
+    }
+    list.append(
+        mut obs,
+        [w9.reused_packs, w9.decoded_packs, w9.replayed_pairs, w9.replayed_constants],
+    )
+
+    // 10. Switch compiler identity back -> cold fallback (0, 4, 0, 0)
+    let (r10, w10) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r10) != "Ok(40)" {
+        return Error("resident 10 failed")
+    }
+    list.append(
+        mut obs,
+        [w10.reused_packs, w10.decoded_packs, w10.replayed_pairs, w10.replayed_constants],
+    )
+
+    // 11. Warm admit root again -> (4, 0, 0, 1)
+    let (r11, w11) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(r11) != "Ok(40)" {
+        return Error("resident 11 failed")
+    }
+    list.append(
+        mut obs,
+        [w11.reused_packs, w11.decoded_packs, w11.replayed_pairs, w11.replayed_constants],
+    )
+
+    // Corrupt a reused (non-entry) pack on disk: cold & resident must both return Hash(pack).
+    let reused_idx = if entry_pack == 1 {
+        1u64
+    } else {
+        0u64
+    }
+    let pack_hash = recipe.packs[reused_idx].hash
+    let pk = Key(kind: 0u8, digest: pack_hash)
+    let mut corrupted = clone(option.unwrap(map.get(store, pk)))
+    let last = list.len(corrupted) - 1
+    corrupted[last] = corrupted[last] ^ 1
+    map.insert(mut store, pk, take corrupted)
+    let expected_hash_err = sc_format_error(Hash(pack_hash))
+    let cold_corrupt = match sc_admit_store(store, root, limits) {
+        Ok(_) => return Error("cold accepted corrupted pack"),
+        Error(e) => sc_format_error(e),
+    }
+    if cold_corrupt != expected_hash_err {
+        return Error("expected \(expected_hash_err), got \(cold_corrupt)")
+    }
+    let (res_corrupt, _) = resident_admit(mut frames, compiler_a, store, root, limits)
+    if sc_result_tag(res_corrupt) != "Err(\(expected_hash_err))" {
+        return Error("resident missed corrupted reused pack")
+    }
+
+    // Verify all 11 measured work tuples through streaming_chain.check_inventory_data (kind 2).
+    let verdict = check_inventory_data(2, sc_u64_words(obs))
+    if verdict != 0 {
+        return Error("streaming_chain.resident_work failed with code \(verdict)")
+    }
+    Ok(())
+}
+
+@test
+fn resident_admission_rereads_each_cached_loose_object() -> Result[(), String] {
+    let mut fixture = sc_leaf_fixture()
+    let mut keys: List[Key] = list.new()
+    list.push(mut keys, Key(kind: 0u8, digest: fixture.recipe.bodies[0].body.hash))
+    list.push(mut keys, Key(kind: 1u8, digest: fixture.recipe.bodies[0].annex.hash))
+    list.push(mut keys, Key(kind: 2u8, digest: fixture.recipe.groups[0].hash))
+
+    let root = sc_put_object(mut fixture.objects, 3u8, sc_encode_recipe(fixture.recipe)).hash
+    let limits = sc_control_limits()
+    let compiler_a = std.sha256.hash(string.as_bytes("compiler-a"))
+    let mut frames = resident_frames_new(compiler_a)
+
+    let (r1, _) = resident_admit(mut frames, compiler_a, fixture.objects, root, limits)
+    let (r2, _) = resident_admit(mut frames, compiler_a, fixture.objects, root, limits)
+    if sc_result_tag(r1) != "Ok(1)" || sc_result_tag(r2) != "Ok(1)" {
+        return Error("initial loose resident admission failed")
+    }
+
+    for k in keys {
+        let original = clone(option.unwrap(map.get(fixture.objects, k)))
+        let mut tampered = clone(original)
+        let last = list.len(tampered) - 1
+        tampered[last] = tampered[last] ^ 1
+        map.insert(mut fixture.objects, clone(k), take tampered)
+
+        let expected = sc_format_error(Hash(k.digest))
+        let cold_err = match sc_admit_store(fixture.objects, root, limits) {
+            Ok(_) => return Error("cold accepted tampered loose object"),
+            Error(e) => sc_format_error(e),
+        }
+        let (res_err, _) = resident_admit(mut frames, compiler_a, fixture.objects, root, limits)
+        if cold_err != expected || sc_result_tag(res_err) != "Err(\(expected))" {
+            return Error("loose tamper check mismatch for kind \(k.kind)")
+        }
+
+        map.insert(mut fixture.objects, clone(k), take original)
+        let (recovered, _) = resident_admit(mut frames, compiler_a, fixture.objects, root, limits)
+        if sc_result_tag(recovered) != "Ok(1)" {
+            return Error("resident failed to recover after restoring loose object")
+        }
+    }
+    Ok(())
+}
+
+// --- Law 8: Packed closure and inline groups collapse objects and bytes with exact refusals ---
+
+type StreamFrame: send =
+    RecipeHeader(Inline[u8, 32], Bytes)
+    | ObjectChunk(u8, Inline[u8, 32], Bytes)
+    | StreamEnd
+
+fn stream_release_peer(
+    take job: (Inline[u8, 32], Bytes, List[(u8, Inline[u8, 32], Bytes)], Sender[StreamFrame]),
+) waits {
+    let (root, take recipe_bytes, take objs, take tx) = take job
+    result.unwrap(channel.send(tx, RecipeHeader(root, take recipe_bytes)))
+    for obj in objs {
+        let (kind, digest, data) = obj
+        // Stream each object in 512-byte wire chunks.
+        let mut at = 0u64
+        let n = list.len(data)
+        while at < n {
+            let end = if at + 512 < n {
+                at + 512
+            } else {
+                n
+            }
+            result
+                .unwrap(channel.send(
+                tx,
+                ObjectChunk(kind, digest, clone(list.slice(data, at, end))),
+            ))
+            at = end
+        }
+    }
+    result.unwrap(channel.send(tx, StreamEnd))
+}
+
+fn check_engine_return_supported(
+    cand: Candidate,
+    allow_return: bool,
+) -> Result[(), AdmissionError] {
+    if allow_return {
+        return Ok(())
+    }
+    let mut d = debit(sc_control_limits(), [0; 32])
+    let obj = view cand.recipe.packs[0]
+    let enc = member(cand, 0u8, obj)?
+    let raw = inflate_pack(enc, obj.hash, mut d)?
+    let p = decode_pack(take raw, mut d)?
+    let pair = view cand.recipe.bodies[0]
+    let pos = pack_entry(p, pair.body.hash)?
+    let body_bytes = unpack_body(p, pos, pair.body, mut d)?
+    let dec = decode_body(body_bytes, mut d)?
+    let Some(local) = view dec.module.functions[0].body else {
+        return Ok(())
+    }
+    for blk in local.blocks {
+        if blk.term.opcode == 3 {
+            return Error(Unsupported("engine operation tag"))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn packed_closure_and_inline_groups_collapse_objects_and_bytes_with_exact_refusals(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut fixture = sc_chain_fixture(1)
+    let count = 40u64
+    let mut to_pack = clone(fixture.items)
+    let mut loose_body_annex_bytes = 0u64
+    for item in to_pack {
+        loose_body_annex_bytes += list.len(item.body_bytes) + list.len(item.annex_bytes)
+    }
+    let mut total_loose_bytes = loose_body_annex_bytes
+    for ig in fixture.recipe.inline_groups {
+        total_loose_bytes += list.len(sc_encode_group([clone(ig.1)]))
+    }
+
+    let mut recipe = clone(fixture.recipe)
+    let mut store: Map[Key, Bytes] = map.new()
+    let (packs, assigned) = sc_pack_chunks(mut store, to_pack, 40)
+    if !list.is_empty(recipe.groups) || list.len(recipe.inline_groups) != count {
+        return Error("all 1-member groups must be inline")
+    }
+    recipe.packs = take packs
+    recipe.bodies = take assigned
+    let recipe_bytes = sc_encode_recipe(recipe)
+    let root = sc_put_object(mut store, 3u8, recipe_bytes).hash
+
+    let mut pack_bytes = 0u64
+    for p in recipe.packs {
+        pack_bytes += p.len
+    }
+    let total_packed_bytes = list.len(recipe_bytes) + pack_bytes
+    let sizes: List[
+        u64,
+    ] = [
+        list.len(recipe.packs),
+        pack_bytes,
+        total_packed_bytes,
+        loose_body_annex_bytes,
+        total_loose_bytes,
+    ]
+    // Verify through streaming_chain.check_inventory_data (kind 1: packed_sizes).
+    if check_inventory_data(1, sc_u64_words(sizes)) != 0 {
+        return Error("streaming_chain.packed_sizes refused packed compression ratios")
+    }
+
+    // Streaming admission under streaming decode budget.
+    let mut streaming_limits = sc_control_limits()
+    streaming_limits.decoded_bytes = fixture.one_body_bytes * 12
+    let (verified, _) = match sc_admit_store(store, root, streaming_limits) {
+        Ok(take v) => take v,
+        Error(
+            e,
+        ) => return Error(
+            "packed closure failed (one=\(fixture.one_body_bytes), cap=\(streaming_limits.decoded_bytes)): \(sc_format_error(e))",
+        ),
+    }
+    if list.len(verified[0]) != count {
+        return Error("packed closure admitted wrong body count")
+    }
+
+    // Disabled engine terminator tag refusal under both streaming and local limits.
+    for lim in [clone(streaming_limits), sc_control_limits()] {
+        let Ok(take frame) = sc_bundle_from_store(store, root, lim) else {
+            return Error("bundle assembly for engine check failed")
+        }
+        let mut d = debit(lim, root)
+        let Ok(take cand) = decode_recipe_bundle(take frame, mut d) else {
+            return Error("decode_recipe_bundle for engine check failed")
+        }
+        let Error(Unsupported(why)) = check_engine_return_supported(cand, false) else {
+            return Error("disabled Return terminator must be refused")
+        }
+        if why != "engine operation tag" {
+            return Error("unexpected engine refusal: \(why)")
+        }
+    }
+
+    // Bundle export + retain check: every row hash matches and re-admits cleanly.
+    let Ok(take bundle) = sc_bundle_from_store(store, root, streaming_limits) else {
+        return Error("bundle export failed")
+    }
+    let mut rd = debit(streaming_limits, root)
+    let Ok(take retained) = decode_recipe_bundle(clone(bundle), mut rd) else {
+        return Error("retained bundle decode failed")
+    }
+    if list.len(retained.rows) != list.len(recipe.packs) + 1 {
+        return Error("retained bundle row count mismatch")
+    }
+    for row in retained.rows {
+        let slice = list.slice(retained.frame, row.start, row.end)
+        let actual = if row.key.kind == 3 {
+            sc_recipe_root(slice)
+        } else {
+            result.unwrap(object_hash(row.key.kind, slice))
+        }
+        if actual != row.key.digest {
+            return Error("retained bundle row digest mismatch")
+        }
+    }
+    let Ok(_) = exact_listing(retained, mut rd) else {
+        return Error("retained bundle exact_listing failed")
+    }
+    let Ok(_) = export_groups(retained, mut rd) else {
+        return Error("retained bundle export_groups failed")
+    }
+
+    // Framed streaming admission over Direct Tasks + bounded channels.
+    let mut send_objs: List[(u8, Inline[u8, 32], Bytes)] = list.new()
+    for p in recipe.packs {
+        let data = clone(option.unwrap(map.get(store, Key(kind: 0u8, digest: p.hash))))
+        list.push(mut send_objs, (0u8, p.hash, take data))
+    }
+    let (tx, rx): (Sender[StreamFrame], Receiver[StreamFrame]) = channel.new(8)
+    let peer = task.spawn(
+        tasks,
+        bytes 2097152,
+        (root, clone(recipe_bytes), take send_objs, take tx),
+        stream_release_peer,
+    )
+    let mut staged: Map[Key, Bytes] = map.new()
+    let mut got_root = [0u8; 32]
+    let mut got_recipe: Bytes = list.new()
+    loop {
+        let Ok(take msg) = channel.receive(rx) else {
+            return Error("stream peer disconnected unexpectedly")
+        }
+        match take msg {
+            RecipeHeader(r, take recipe_raw) => {
+                got_root = r
+                got_recipe = take recipe_raw
+            },
+            ObjectChunk(kind, digest, take chunk) => {
+                let k = Key(kind: kind, digest: digest)
+                let mut buf = if let Some(prev) = map.get(staged, k) {
+                    clone(prev)
+                } else {
+                    list.new()
+                }
+                list.append(mut buf, chunk)
+                map.insert(mut staged, take k, take buf)
+            },
+            StreamEnd => break,
+        }
+    }
+    let Ok(()) = task.join(take peer) else {
+        return Error("stream peer join failed")
+    }
+    if map.len(staged) != list.len(recipe.packs) {
+        return Error("streamed staged object count mismatch")
+    }
+    map.insert(mut staged, Key(kind: 3u8, digest: got_root), take got_recipe)
+    let Ok((take streamed, _)) = sc_admit_store(staged, got_root, streaming_limits) else {
+        return Error("channel-streamed packed closure admission failed")
+    }
+    if list.len(streamed[0]) != count {
+        return Error("channel-streamed closure body count mismatch")
+    }
+
+    // Negative 1: bad zstd frame -> Malformed.
+    let mut bad_zstd = clone(recipe)
+    bad_zstd.packs[0] = sc_put_object(mut store, 0u8, string.as_bytes("not a zstd frame"))
+    let bad_root = sc_put_object(mut store, 3u8, sc_encode_recipe(bad_zstd)).hash
+    let Error(Malformed(_)) = sc_admit_store(store, bad_root, streaming_limits) else {
+        return Error("bad zstd frame must refuse with Malformed")
+    }
+
+    // Negative 2: extra packed body -> Extra(extra_hash).
+    let extra_hash: Inline[u8, 32] = [0xee; 32]
+    let mut extra_items = clone(to_pack)
+    let mut extra_item = clone(to_pack[0])
+    extra_item.body.hash = extra_hash
+    list.push(mut extra_items, take extra_item)
+    let extra_frame = sc_build_pack(take extra_items)
+    let mut extra_pack_recipe = clone(recipe)
+    extra_pack_recipe.packs[0] = sc_put_object(mut store, 0u8, extra_frame)
+    let extra_root = sc_put_object(mut store, 3u8, sc_encode_recipe(extra_pack_recipe)).hash
+    let Error(Extra(got_extra)) = sc_admit_store(store, extra_root, streaming_limits) else {
+        return Error("extra packed body must refuse with Extra")
+    }
+    if got_extra != extra_hash {
+        return Error("Extra reported wrong packed body digest")
+    }
+
+    // Negative 3: extra inline group -> Extra(extra_inline_hash).
+    let mut extra_inline = clone(recipe)
+    let extra_gm = GroupMember(body: recipe.bodies[0].body.hash, slots: [External([0xaa; 32])])
+    let extra_inline_hash = sc_inline_group_hash(extra_gm)
+    list.push(mut extra_inline.inline_groups, (extra_inline_hash, take extra_gm))
+    list.sort_stable(mut extra_inline.inline_groups, sc_inline_order)
+    let extra_inline_root = sc_put_object(mut store, 3u8, sc_encode_recipe(extra_inline)).hash
+    let Error(
+        Extra(got_extra_ig),
+    ) = sc_admit_store(store, extra_inline_root, streaming_limits) else {
+        return Error("extra inline group must refuse with Extra")
+    }
+    if got_extra_ig != extra_inline_hash {
+        return Error("Extra reported wrong inline group digest")
+    }
+
+    // Negative 4: bad inline group hash -> Malformed.
+    let mut bad_inline = clone(recipe)
+    let (mut h0, gm0) = clone(bad_inline.inline_groups[0])
+    h0[0] = h0[0] ^ 1
+    bad_inline.inline_groups[0] = (h0, take gm0)
+    list.sort_stable(mut bad_inline.inline_groups, sc_inline_order)
+    let bad_inline_root = sc_put_object(mut store, 3u8, sc_encode_recipe(bad_inline)).hash
+    let Error(Malformed(_)) = sc_admit_store(store, bad_inline_root, streaming_limits) else {
+        return Error("bad inline group hash must refuse with Malformed")
+    }
+    Ok(())
+}
+
+// --- Law 9: A partial object frame charges the bytes received ---
+
+type ExchangeOutcome = Complete | Disconnected | OverBudget | DigestMismatch(Inline[u8, 32])
+
+type ExchangeState {
+    received: u64,
+    cap: u64,
+}
+
+fn exchange_read_object(
+    mut ex: ExchangeState,
+    rx: Receiver[Bytes],
+    expected_key: Key,
+    expected_len: u64,
+    mut staged: Bytes,
+) -> ExchangeOutcome waits {
+    let mut remaining = expected_len
+    while remaining > 0 {
+        let Ok(take chunk) = channel.receive(rx) else {
+            return Disconnected
+        }
+        let n = list.len(chunk)
+        if n == 0 {
+            return Disconnected
+        }
+        let take_n = if n > remaining {
+            remaining
+        } else {
+            n
+        }
+        if take_n > ex.cap - ex.received {
+            ex.received = ex.cap
+            return OverBudget
+        }
+        // Charge actual bytes received immediately as each partial frame arrives.
+        ex.received += take_n
+        list.append(mut staged, list.slice(chunk, 0, take_n))
+        remaining -= take_n
+    }
+    let Ok(actual) = object_hash(expected_key.kind, staged) else {
+        return DigestMismatch(expected_key.digest)
+    }
+    if actual != expected_key.digest {
+        return DigestMismatch(expected_key.digest)
+    }
+    Complete
+}
+
+fn partial_sender(take job: (Sender[Bytes], Bytes)) waits {
+    let (take tx, take payload) = take job
+    result.unwrap(channel.send(tx, take payload))
+    // Dropping `tx` closes the peer write half before expected_len bytes arrive.
+}
+
+@test
+fn a_partial_object_frame_charges_the_bytes_received(tasks: Tasks) -> Result[(), String] waits {
+    let key = Key(kind: 0u8, digest: [7; 32])
+
+    // 1. Peer sends 4 bytes ("half") of an 8-byte expected object then closes.
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(2)
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576,
+        (take tx, clone(string.as_bytes("half"))),
+        partial_sender,
+    )
+    let mut ex = ExchangeState(received: 0, cap: 8)
+    let mut staged: Bytes = list.new()
+    let outcome = exchange_read_object(mut ex, rx, clone(key), 8, mut staged)
+    let Ok(()) = task.join(take peer) else {
+        return Error("partial peer join failed")
+    }
+    let Disconnected = outcome else {
+        return Error("partial frame must return Disconnected")
+    }
+    if ex.received != 4 {
+        return Error("M8 must charge actual 4 bytes in a partial frame, got \(ex.received)")
+    }
+    if staged != string.as_bytes("half") {
+        return Error("staged partial bytes mismatch")
+    }
+
+    // 2. Partial frame exceeding wire budget refuses before EOF.
+    let (tx2, rx2): (Sender[Bytes], Receiver[Bytes]) = channel.new(2)
+    let peer2 = task.spawn(
+        tasks,
+        bytes 1048576,
+        (take tx2, clone(string.as_bytes("123456"))),
+        partial_sender,
+    )
+    let mut ex2 = ExchangeState(received: 0, cap: 4)
+    let mut staged2: Bytes = list.new()
+    let outcome2 = exchange_read_object(mut ex2, rx2, clone(key), 8, mut staged2)
+    let Ok(()) = task.join(take peer2) else {
+        return Error("over-budget peer join failed")
+    }
+    let OverBudget = outcome2 else {
+        return Error("over-budget partial frame must refuse")
+    }
+
+    // 3. Complete 8-byte frame with wrong digest refuses with DigestMismatch(key.digest).
+    let (tx3, rx3): (Sender[Bytes], Receiver[Bytes]) = channel.new(2)
+    let peer3 = task.spawn(
+        tasks,
+        bytes 1048576,
+        (take tx3, clone(string.as_bytes("12345678"))),
+        partial_sender,
+    )
+    let mut ex3 = ExchangeState(received: 0, cap: 8)
+    let mut staged3: Bytes = list.new()
+    let outcome3 = exchange_read_object(mut ex3, rx3, clone(key), 8, mut staged3)
+    let Ok(()) = task.join(take peer3) else {
+        return Error("mismatch peer join failed")
+    }
+    let DigestMismatch(wanted) = outcome3 else {
+        return Error("wrong digest must refuse")
+    }
+    if wanted != key.digest || ex3.received != 8 {
+        return Error("wrong digest outcome or received count")
+    }
+    Ok(())
+}

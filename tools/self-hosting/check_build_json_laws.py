@@ -200,11 +200,11 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
     if has_repo_wasm:
         rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture",
                              f"wasm_laws={repo_wasm_laws}"], compiler)
-        assert rc == 0 and err == "" and len(json.loads(out)["result"]["tests"]) == 28, (rc, out, err)
+        assert rc == 0 and err == "" and len(json.loads(out)["result"]["tests"]) == 37, (rc, out, err)
         if staged_rec.get("tasks_shell_digest"):
             rc, out, err = _run(["test", "hirsel-code-admission", "--json", "--rerun",
                                  "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
-            assert rc == 0 and err == "" and json.loads(out)["result"]["summary"]["passed"] == 28, (rc, out, err)
+            assert rc == 0 and err == "" and json.loads(out)["result"]["summary"]["passed"] == 37, (rc, out, err)
         else:
             rc, out, err = _run(["test", "hirsel-code-admission", "--exact",
                                  "local/hirsel_code_admission@0/publication/pinned_box",
