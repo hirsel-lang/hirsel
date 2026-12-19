@@ -32,6 +32,17 @@ pub(super) fn entry(args: &mut Vec<String>) {
     let Some(request) = requested(args) else {
         return;
     };
+    if crate::native_cli::watch_arm_eligible(&request) {
+        let status = match crate::native_cli::run(args) {
+            Ok(status) => status,
+            Err(error) if request.options.contains(&Opt::Json) => {
+                super::envelope::error_to_envelope(request.command.name.into(), args, error.into())
+                    .render(true)
+            }
+            Err(error) => super::launch::report_request_error(&error),
+        };
+        std::process::exit(status);
+    }
     let status = match run(args, &request) {
         Ok(status) => status,
         Err(error) if request.options.contains(&Opt::Json) => {

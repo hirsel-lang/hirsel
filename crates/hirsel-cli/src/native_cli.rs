@@ -1,9 +1,16 @@
+use hirsel_cli_args::{CompilerOption as Opt, Request};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+#[cfg(target_arch = "aarch64")]
+const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
+#[cfg(not(target_arch = "aarch64"))]
+const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Dispatch a displaced CLI command directly to standalone native `hirsel`
 /// (`libexec/hirsel/hirsel-native` in an installed toolchain, or the staged
@@ -131,4 +138,357 @@ fn real_user_home() -> Option<PathBuf> {
     };
     let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
     path.is_absolute().then_some(path)
+}
+
+fn is_relative_in_cwd(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') || path.contains('\\') {
+        return false;
+    }
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return false;
+    }
+    p.components().all(|c| {
+        !matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+fn is_host_target(target: &str) -> bool {
+    target == HOST_TARGET
+}
+
+fn is_native_backend(value: &str) -> bool {
+    matches!(value, "cranelift" | "llvm")
+}
+
+fn non_empty_env(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn has_rust_only_env() -> bool {
+    use hirsel_core_ids::dev_diag::DevDiag;
+    DevDiag::ForceIce.is_set()
+        || DevDiag::TraceRequestPhases.is_set()
+        || non_empty_env("HIRSEL_DIAGNOSTIC_PATHS")
+        || non_empty_env("HIRSEL_LAW_REPORT")
+        || non_empty_env("HIRSEL_TEST_COLLECT_VERDICTS")
+        || non_empty_env("HIRSEL_PUBLISH_SOURCE_ROOT")
+        || non_empty_env("HIRSEL_PUBLISH_EVIDENCE")
+        || std::env::var_os(crate::NO_RESIDENT_VARIABLE).as_deref() == Some(OsStr::new("0"))
+}
+
+fn workspace_has_lock() -> bool {
+    Path::new("hirsel.lock").is_file()
+}
+
+fn fixture_in_cwd(value: &str) -> bool {
+    value
+        .split_once('=')
+        .is_some_and(|(_, dir)| is_relative_in_cwd(dir))
+}
+
+fn test_option_eligible(opt: &Opt) -> bool {
+    match opt {
+        Opt::ListTests
+        | Opt::Json
+        | Opt::Rerun
+        | Opt::TestJobs(_)
+        | Opt::TestTimeout(_)
+        | Opt::Filter(_)
+        | Opt::TestExact(_)
+        | Opt::Release
+        | Opt::Locked
+        | Opt::Offline
+        | Opt::Frozen => true,
+        Opt::TestFixture(spec) => fixture_in_cwd(spec),
+        Opt::Target(target) => is_host_target(target),
+        Opt::Backend(b) | Opt::TestBackend(b) => is_native_backend(b),
+        Opt::Emit(kind) => kind == "exe",
+        Opt::PackageStore(path) => is_relative_in_cwd(path),
+        _ => false,
+    }
+}
+
+fn check_option_eligible(opt: &Opt) -> bool {
+    match opt {
+        Opt::Json | Opt::Workspace | Opt::Locked | Opt::Offline | Opt::Frozen => true,
+        Opt::PackageStore(path) => is_relative_in_cwd(path),
+        _ => false,
+    }
+}
+
+pub(crate) fn watch_arm_eligible(request: &Request<Opt>) -> bool {
+    !has_rust_only_env() && workspace_has_lock() && watch_request_eligible(request)
+}
+
+fn watch_request_eligible(request: &Request<Opt>) -> bool {
+    if !request.arguments.is_empty()
+        || !request.positional.as_deref().is_none_or(is_relative_in_cwd)
+    {
+        return false;
+    }
+    match request.command.name {
+        "check" => request
+            .options
+            .iter()
+            .all(|o| matches!(o, Opt::Watch) || check_option_eligible(o)),
+        "test" => request
+            .options
+            .iter()
+            .all(|o| matches!(o, Opt::Watch) || test_option_eligible(o)),
+        _ => false,
+    }
+}
+
+pub(crate) fn app_distribution_eligible(request: &Request<Opt>) -> bool {
+    !has_rust_only_env() && app_distribution_request_eligible(request)
+}
+
+fn app_distribution_request_eligible(request: &Request<Opt>) -> bool {
+    if !request.arguments.is_empty()
+        || !request.positional.as_deref().is_none_or(is_relative_in_cwd)
+    {
+        return false;
+    }
+    match request.command.name {
+        "pack" => request.options.iter().all(|o| match o {
+            Opt::Output(path) | Opt::PackageStore(path) => is_relative_in_cwd(path),
+            Opt::Locked | Opt::Offline | Opt::Frozen | Opt::Json => true,
+            _ => false,
+        }),
+        "inspect" => request.options.iter().all(|o| match o {
+            Opt::PackageStore(path) => is_relative_in_cwd(path),
+            Opt::Locked | Opt::Offline | Opt::Frozen | Opt::Json => true,
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+pub(crate) fn app_selected(request: &Request<Opt>) -> bool {
+    if request
+        .options
+        .iter()
+        .any(|o| matches!(o, Opt::DevMember(_)))
+    {
+        return true;
+    }
+    let target = Path::new(request.positional.as_deref().unwrap_or("."));
+    if target.extension().is_some_and(|e| e == "hirsel") {
+        target.is_file()
+    } else {
+        target.join("app.hirsel").is_file()
+    }
+}
+
+pub(crate) fn app_cli_eligible(request: &Request<Opt>) -> bool {
+    if has_rust_only_env() || !app_selected(request) {
+        return false;
+    }
+    if request.command.name != "inspect" && !workspace_has_lock() {
+        return false;
+    }
+    app_cli_request_eligible(request)
+}
+
+fn app_cli_request_eligible(request: &Request<Opt>) -> bool {
+    if !request.positional.as_deref().is_none_or(is_relative_in_cwd) {
+        return false;
+    }
+    if request.command.name != "run" && !request.arguments.is_empty() {
+        return false;
+    }
+    match request.command.name {
+        "inspect" => request.options.iter().all(|o| match o {
+            Opt::DevMember(_) | Opt::Json | Opt::Locked | Opt::Offline | Opt::Frozen => true,
+            Opt::PackageStore(path) => is_relative_in_cwd(path),
+            _ => false,
+        }),
+        "build" => request.options.iter().all(|o| match o {
+            Opt::DevMember(_)
+            | Opt::Json
+            | Opt::Locked
+            | Opt::Offline
+            | Opt::Frozen
+            | Opt::Release => true,
+            Opt::Output(path) | Opt::PackageStore(path) => is_relative_in_cwd(path),
+            Opt::Target(target) => is_host_target(target),
+            Opt::Backend(b) => is_native_backend(b),
+            _ => false,
+        }),
+        "run" => request.options.iter().all(|o| match o {
+            Opt::DevMember(_) | Opt::Locked | Opt::Offline | Opt::Frozen | Opt::Release => true,
+            Opt::PackageStore(path) => is_relative_in_cwd(path),
+            Opt::Target(target) => is_host_target(target),
+            Opt::Backend(b) => is_native_backend(b),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+pub(crate) fn compiler_arm_eligible(request: &Request<Opt>) -> bool {
+    !has_rust_only_env() && workspace_has_lock() && compiler_request_eligible(request)
+}
+
+fn compiler_request_eligible(request: &Request<Opt>) -> bool {
+    if !request.positional.as_deref().is_none_or(is_relative_in_cwd) {
+        return false;
+    }
+    match request.command.name {
+        "check" => {
+            request.arguments.is_empty() && request.options.iter().all(check_option_eligible)
+        }
+        "test" => request.arguments.is_empty() && request.options.iter().all(test_option_eligible),
+        "run" => request.options.iter().all(|o| match o {
+            Opt::Release | Opt::Locked | Opt::Offline | Opt::Frozen => true,
+            Opt::Target(target) => is_host_target(target),
+            Opt::Backend(b) => is_native_backend(b),
+            Opt::Emit(kind) => kind == "exe",
+            Opt::PackageStore(path) => is_relative_in_cwd(path),
+            _ => false,
+        }),
+        "build" => {
+            request.arguments.is_empty()
+                && request.options.iter().all(|o| match o {
+                    Opt::Json
+                    | Opt::Release
+                    | Opt::Locked
+                    | Opt::Offline
+                    | Opt::Frozen
+                    | Opt::Recipe(_) => true,
+                    Opt::Output(path) | Opt::CodeStore(path) | Opt::PackageStore(path) => {
+                        is_relative_in_cwd(path)
+                    }
+                    Opt::Target(target) => is_host_target(target),
+                    Opt::Backend(b) => is_native_backend(b),
+                    Opt::Emit(kind) => matches!(kind.as_str(), "exe" | "recipe"),
+                    Opt::Product(kind) => kind == "place",
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_compiler(args: &str) -> Request<Opt> {
+        let Ok(hirsel_cli_args::Action::Invoke(hirsel_cli_args::Invocation::Compiler(request))) =
+            hirsel_cli_args::parse(args.split_whitespace().map(str::to_owned))
+        else {
+            panic!("expected compiler request for `{args}`");
+        };
+        request
+    }
+
+    #[test]
+    fn relative_path_containment() {
+        assert!(is_relative_in_cwd("."));
+        assert!(is_relative_in_cwd("app.hirsel"));
+        assert!(is_relative_in_cwd("sub/out.bin"));
+        assert!(!is_relative_in_cwd(""));
+        assert!(!is_relative_in_cwd("/tmp/out"));
+        assert!(!is_relative_in_cwd("../escape"));
+        assert!(!is_relative_in_cwd("a/../b"));
+        assert!(!is_relative_in_cwd("a\\b"));
+    }
+
+    #[test]
+    fn compiler_arm_routing_boundaries() {
+        assert!(compiler_request_eligible(&parse_compiler("check . --json")));
+        assert!(compiler_request_eligible(&parse_compiler(
+            "check --workspace --locked"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "check . --libraries /tmp/libs"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "check /tmp/pkg"
+        )));
+
+        assert!(compiler_request_eligible(&parse_compiler(
+            "test . --list --json --filter foo -j 2"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "test . --backend eval"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "test . --workspace"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "test . --runtime /tmp/rt.a"
+        )));
+
+        assert!(compiler_request_eligible(&parse_compiler(
+            "run . --release -- arg1 arg2"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler("run . --json")));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "run . --grant Env=HOME"
+        )));
+
+        assert!(compiler_request_eligible(&parse_compiler(
+            "build . -o out/app --release --backend llvm"
+        )));
+        assert!(compiler_request_eligible(&parse_compiler(
+            "build . --emit recipe --code-store cs --json"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "build . -o /tmp/app"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "build . --product compute"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "build . --target wasm32-unknown-unknown"
+        )));
+        assert!(!compiler_request_eligible(&parse_compiler(
+            "build . --no-debug-bundle"
+        )));
+    }
+
+    #[test]
+    fn watch_and_app_routing_boundaries() {
+        assert!(watch_request_eligible(&parse_compiler(
+            "check --watch --json"
+        )));
+        assert!(watch_request_eligible(&parse_compiler(
+            "test --watch --filter smoke"
+        )));
+        assert!(!watch_request_eligible(&parse_compiler(
+            "test --watch --backend eval --set tests.root_limit=67108864"
+        )));
+
+        assert!(app_distribution_request_eligible(&parse_compiler(
+            "pack app.hirsel -o app.hpkg --json"
+        )));
+        assert!(!app_distribution_request_eligible(&parse_compiler(
+            "pack app.hirsel -o app.hpkg --version 1.0.0 --app-name acme/demo"
+        )));
+        assert!(app_distribution_request_eligible(&parse_compiler(
+            "inspect app.hpkg --json"
+        )));
+        assert!(!app_distribution_request_eligible(&parse_compiler(
+            "inspect app.hpkg --member web"
+        )));
+
+        assert!(app_cli_request_eligible(&parse_compiler(
+            "inspect app.hirsel --member web --json"
+        )));
+        assert!(app_cli_request_eligible(&parse_compiler(
+            "build app.hirsel -o dist --release"
+        )));
+        assert!(app_cli_request_eligible(&parse_compiler(
+            "run app.hirsel -- arg1"
+        )));
+        assert!(!app_cli_request_eligible(&parse_compiler(
+            "run app.hirsel --rebind-dir data=local"
+        )));
+    }
 }

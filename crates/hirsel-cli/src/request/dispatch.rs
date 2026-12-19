@@ -378,7 +378,7 @@ pub(super) fn run(
         | Invocation::ConfigVectorPackage(_) => {
             conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
-        Invocation::Lsp(_) => conclude(Outcome::Exit(crate::language_server::run()?)),
+        Invocation::Lsp(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
         Invocation::Eval(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
         Invocation::Compiler(request)
             if matches!(request.command.name, "lock" | "fetch" | "fix") =>
@@ -408,15 +408,32 @@ pub(super) fn run(
             conclude(result?)
         }
         Invocation::Compiler(request) if request.options.contains(&Opt::ShowSettings) => {
-            run_compiler(compiler, request, None, false)
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
         Invocation::Compiler(request) if remote_test::requested(&request) => {
             conclude(Outcome::Exit(remote_test::client(compiler, request)?))
         }
         Invocation::Compiler(request) if crate::app_cli::distribution::applies(&request)? => {
-            conclude(Outcome::Exit(crate::app_cli::distribution::run(
-                compiler, request,
-            )?))
+            if crate::native_cli::app_distribution_eligible(&request) {
+                conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
+            } else {
+                conclude(Outcome::Exit(crate::app_cli::distribution::run(
+                    compiler, request,
+                )?))
+            }
+        }
+        Invocation::Compiler(request)
+            if crate::app_cli::applies(&request)
+                && crate::native_cli::app_cli_eligible(&request) =>
+        {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
+        }
+        Invocation::Compiler(request)
+            if !sdk_describe
+                && !crate::native_cli::app_selected(&request)
+                && crate::native_cli::compiler_arm_eligible(&request) =>
+        {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
         Invocation::Compiler(request) if crate::app_cli::applies(&request) => {
             let mut ordinary = |request| {
@@ -456,7 +473,12 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
         };
         std::process::exit(status);
     }
-    if args.first().is_some_and(|arg| arg == "builtin-rules") {
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "builtin-rules" | "build-describe" | "self-host" | "app-review"
+        )
+    }) {
         let status = match crate::native_cli::run(&args) {
             Ok(code) => code,
             Err(error) => report_request_error(&error),
@@ -542,16 +564,12 @@ pub(in crate::request) fn run_compiler(
     sdk_describe: bool,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     let remote_build = remote_build_worker::admit(&invocation)?;
-    let show_settings = invocation.options.contains(&Opt::ShowSettings);
     if invocation.command.name == "replay" {
         return conclude(Outcome::Exit(replay::run(compiler, invocation)?));
     }
     if invocation.command.name == "build"
         && compute::build_product(&mut invocation.options)? == compute::Product::Compute
     {
-        if show_settings {
-            return Err("--show-settings currently requires a native build target".into());
-        }
         compute::build(compiler, invocation.positional, invocation.options, false)?;
         return conclude(Outcome::Exit(0));
     }
@@ -564,7 +582,7 @@ pub(in crate::request) fn run_compiler(
     }
     let structured = matches!(invocation.command.name, "run" | "prof run")
         && invocation.options.contains(&Opt::Json);
-    let streams = if structured && !show_settings {
+    let streams = if structured {
         match launch::guest_streams() {
             Ok(streams) => Some(streams),
             Err(error) => {
@@ -650,15 +668,6 @@ pub(in crate::request) fn run_compiler(
             &mut invocation,
             config.as_ref().and_then(|c| c.foreign.as_ref()),
         )?;
-    }
-    if show_settings {
-        return environment_worker::show_settings(
-            invocation,
-            package_mode,
-            package_store,
-            output_kind,
-            emit_recipe,
-        );
     }
     let cache = super::remote_test::leaf_reader(config.and_then(|c| c.cache))?;
     let builder = remote_build

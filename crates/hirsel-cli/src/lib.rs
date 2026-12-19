@@ -32,7 +32,6 @@ pub(crate) use hirsel_cli_launcher::{
 };
 pub(crate) use hirsel_cli_operator::operator_cli;
 mod inspect;
-mod language_server;
 mod link_only;
 #[cfg(test)]
 mod lsp_laws;
