@@ -419,20 +419,33 @@ def _write_library(directory: Path, source: str, lock: bool) -> None:
 
 def verify_live_check_watch() -> None:
     """Every material edit yields a fresh-equal envelope under plain and driver-served
-    (`--offline`) watches; a comment-only save yields none and leaves the watch alive."""
+    (`--offline`) watches; a comment-only save yields none and leaves the watch alive.
+
+    `rechecked` counts the distinct bodies each route entered. One-shot checks enter every
+    concrete body, including the one that refuses; the plain watch's resident session enters
+    only bodies it cannot replay. Generic instances count; templates, whose header walk runs
+    on every request, do not. A parse or manifest refusal enters none."""
     body = lambda expr: f"pub fn value() -> u64 {{ {expr} }}\n"
+    generic = "fn id[T](take x: T) -> T { x }\n" + body("id(45u64)")
+    many = generic + "".join(f"pub fn f{i}() -> u64 {{ {i}u64 }}\n" for i in range(40))
+    touch = lambda f: f.with_name("hirsel.hcfg").write_text(f.with_name("hirsel.hcfg").read_text() + "\n")
+    # (name, edit, one-shot rechecked, resident-session rechecked)
     edits = [
-        ("in-place type error", lambda f: f.write_text(body("true"))),
-        ("atomic rename repair", lambda f: _atomic_write(f, body("42u64"))),
-        ("equal-length edit", lambda f: f.write_text(body("43u64"))),
-        ("ignored comment", lambda f: f.write_text(body("43u64") + "// note\n")),
-        ("syntax error", lambda f: f.write_text(body("43u64 +"))),
-        ("delete source", lambda f: f.unlink()),
-        ("recreate source", lambda f: _atomic_write(f, body("44u64"))),
+        ("manifest save, same source", touch, 1, 0),
+        ("in-place type error", lambda f: f.write_text(body("true")), 1, 1),
+        ("atomic rename repair", lambda f: _atomic_write(f, body("42u64")), 1, 1),
+        ("equal-length edit", lambda f: f.write_text(body("43u64")), 1, 1),
+        ("ignored comment", lambda f: f.write_text(body("43u64") + "// note\n"), None, None),
+        ("syntax error", lambda f: f.write_text(body("43u64 +")), 0, 0),
+        ("delete source", lambda f: f.unlink(), 0, 0),
+        ("recreate source", lambda f: _atomic_write(f, body("44u64")), 1, 1),
+        ("generic instance", lambda f: f.write_text(generic), 2, 2),
+        ("forty more bodies", lambda f: f.write_text(many), 42, 40),
     ]
     with tempfile.TemporaryDirectory() as tmp:
         for layout in ("package", "member"):
             for opts in ([], ["--offline"]):
+                resident = not opts
                 ws = Path(tmp) / f"{layout}{'-'.join([''] + [o.strip('-') for o in opts])}"
                 if layout == "package":
                     _write_library(ws, body("41u64"), True)
@@ -447,14 +460,16 @@ def verify_live_check_watch() -> None:
                 watch = _Watch(["check", operand, "--watch", "--json", *opts], ws)
                 try:
                     rc, out, _ = fresh()
+                    want = json.loads(out)
                     first = watch.next_doc(60)
                     assert first is not None, (layout, opts, "no initial result")
-                    assert _watch_verdict(first) == _watch_verdict(json.loads(out)), (layout, opts, first, out)
+                    assert _watch_verdict(first) == _watch_verdict(want), (layout, opts, first, out)
                     assert first["exit"] == 0, (layout, opts, first)
-                    for name, edit in edits:
+                    assert want["result"]["rechecked"] == first["result"]["rechecked"] == 1, (layout, opts, want, first)
+                    for name, edit, one_shot, session in edits:
                         time.sleep(0.1)
                         edit(src)
-                        if name == "ignored comment":
+                        if one_shot is None:
                             assert watch.next_doc(1.5) is None, (layout, opts, name)
                             continue
                         got = watch.next_doc(30)
@@ -462,6 +477,9 @@ def verify_live_check_watch() -> None:
                         rc, out, _ = fresh()
                         want = json.loads(out)
                         assert rc == want["exit"] and _watch_verdict(got) == _watch_verdict(want), (layout, opts, name, got, want)
+                        checked = lambda doc: doc["result"]["rechecked"] if isinstance(doc["result"], dict) else 0
+                        assert checked(want) == one_shot, (layout, opts, name, want)
+                        assert checked(got) == (session if resident else one_shot), (layout, opts, name, got)
                 finally:
                     watch.close()
 
