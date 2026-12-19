@@ -7,6 +7,7 @@ use hirsel_core_driver::native::recipe_build::packed_module;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -118,60 +119,63 @@ fn unread_notices_close_the_host_instead_of_hanging() {
 
 #[test]
 fn packed_open_place_serves_with_store_authority_only() {
-    packed_open_place_serves("cranelift", false);
+    if in_installed_home("packed_open_place_serves_with_store_authority_only") {
+        packed_open_place_serves("cranelift", false);
+    }
 }
 
 #[test]
 fn packed_open_place_serves_with_llvm_partitioned_module() {
-    packed_open_place_serves("llvm", true);
+    if in_installed_home("packed_open_place_serves_with_llvm_partitioned_module") {
+        packed_open_place_serves("llvm", true);
+    }
 }
 
 #[path = "dev_hub_law.rs"]
 mod dev_hub_law;
 
-fn fixture_sources(repo: &Path, libraries: &Path) -> PathBuf {
-    let workspace = libraries.join("programs");
-    let sources = workspace.join("place");
-    fs::create_dir_all(&sources).unwrap();
-    let repo = repo.canonicalize().unwrap();
-    for lib in ["core", "std"] {
-        std::os::unix::fs::symlink(repo.join("core").join(lib), libraries.join(lib)).unwrap();
+/// Builds on prepared std/core and the installed toolchain packages.
+fn installed_hirsel(repo: &Path) -> PathBuf {
+    repo.join(std::env::var_os("HIRSEL_PLACE_TEST_INSTALL").unwrap())
+        .canonicalize()
+        .unwrap()
+        .join("hirsel")
+}
+
+const INSTALLED_HOME: &str = "HIRSEL_PACK_HOST_INSTALLED_HOME";
+
+/// Admission resolves prepared libraries beside the running executable, so
+/// `law` reruns from a home holding them; true in that rerun.
+fn in_installed_home(law: &str) -> bool {
+    if std::env::var_os(INSTALLED_HOME).is_some() {
+        return true;
     }
-    for package in ["runner", "store", "claim_rule"] {
-        let path = workspace.join(package);
-        fs::create_dir(&path).unwrap();
-        let package_sources = repo.join("core/programs").join(package);
-        let manifest = fs::read_to_string(package_sources.join("hirsel.hcfg")).unwrap();
-        match manifest.split_once("    tests: Some(Tests(") {
-            Some((production, _)) => {
-                fs::write(path.join("hirsel.hcfg"), format!("{production})\n"))
-            }
-            None => fs::write(path.join("hirsel.hcfg"), manifest),
-        }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let home = tempfile::tempdir().unwrap();
+    let hirsel = installed_hirsel(&repo);
+    for entry in ["hirsel-core-toolchain.json", "core-packages"] {
+        symlink(hirsel.with_file_name(entry), home.path().join(entry)).unwrap();
+    }
+    let harness = home.path().join("law");
+    fs::copy(std::env::current_exe().unwrap(), &harness).unwrap();
+    let law = format!("launcher::pack_host::open_place_law::{law}");
+    let output = Command::new(harness)
+        .args(["--exact", &law])
+        .env(INSTALLED_HOME, "1")
+        .output()
         .unwrap();
-        for entry in fs::read_dir(&package_sources).unwrap() {
-            let entry = entry.unwrap();
-            if entry.path().extension().is_some_and(|ext| ext == "hirsel") {
-                fs::copy(entry.path(), path.join(entry.file_name())).unwrap();
-            }
-        }
-        let observe = package_sources.join("observe");
-        if observe.is_dir() {
-            let target = path.join("observe");
-            fs::create_dir(&target).unwrap();
-            for entry in fs::read_dir(observe).unwrap() {
-                let entry = entry.unwrap();
-                if entry.path().extension().is_some_and(|ext| ext == "hirsel") {
-                    fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
-                }
-            }
-        }
-    }
-    fs::write(
-        workspace.join("hirsel.hcfg"),
-        "pkg_v1.Workspace(members: [\"place\", \"runner\", \"store\", \"claim_rule\"])\n",
-    )
-    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+fn fixture_sources(dir: &Path) -> PathBuf {
+    let sources = dir.join("place");
+    fs::create_dir_all(&sources).unwrap();
     fs::write(
         sources.join("hirsel.hcfg"),
         include_str!("../../testdata/hosted_open_place/hirsel.hcfg"),
@@ -182,7 +186,7 @@ fn fixture_sources(repo: &Path, libraries: &Path) -> PathBuf {
 
 fn packed_open_place_serves(backend: &str, optimize: bool) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let compiler = repo.join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
+    let compiler = installed_hirsel(&repo);
     let work = tempfile::tempdir().unwrap();
     let artifacts = match std::env::var_os("HIRSEL_PACKED_TEST_ARTIFACTS") {
         Some(path) => tempfile::tempdir_in(path),
@@ -193,8 +197,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
     let code = dir.join("code");
     let module = dir.join("place.mod");
     let compiler_store = work.path().join("compiler-store");
-    let libraries = dir.join("libraries");
-    let sources = fixture_sources(&repo, &libraries);
+    let sources = fixture_sources(dir);
     fs::write(
         sources.join("main.hirsel"),
         include_str!("../../testdata/hosted_open_place/main.hirsel"),
@@ -204,10 +207,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
         let build = Command::new(&compiler)
             .arg("build")
             .arg(&sources)
-            .arg("--libraries")
-            .arg(&libraries)
             .args([
-                "--source-core",
                 "--backend",
                 backend,
                 "--emit",

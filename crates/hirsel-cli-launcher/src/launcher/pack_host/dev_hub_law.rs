@@ -106,8 +106,12 @@ fn consult(life: &mut UnixStream, sequence: u64, release: &[u8], subject: &[u8])
 
 #[test]
 fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
+    let law = "dev_hub_law::fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler";
+    if !in_installed_home(law) {
+        return;
+    }
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let driver = repo.join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
+    let driver = installed_hirsel(&repo);
     let work = tempfile::tempdir().unwrap();
     let artifacts = match std::env::var_os("HIRSEL_PACKED_TEST_ARTIFACTS") {
         Some(path) => tempfile::tempdir_in(path),
@@ -115,8 +119,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
     }
     .unwrap();
     let dir = artifacts.path();
-    let libraries = dir.join("libraries");
-    let sources = fixture_sources(&repo, &libraries);
+    let sources = fixture_sources(dir);
     let compiler = hirsel_compiler_id::IDENTITY;
     // The local compiler store holds the checked cursor receipt for each
     // published recipe. The exchangeable code store never grants this right.
@@ -136,10 +139,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
         let build = Command::new(&driver)
             .arg("build")
             .arg(&sources)
-            .arg("--libraries")
-            .arg(&libraries)
             .args([
-                "--source-core",
                 "--backend",
                 "cranelift",
                 "--emit",
