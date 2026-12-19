@@ -1,0 +1,353 @@
+// Retention: 30-day rows and 7-day evidence by arrival, with pins. The plan is a pure
+// function of the state; the run commits it, then unlinks only owned objects that the
+// committed state still says are expired and unreferenced, then compacts.
+
+/// The suite whose samples are flows.
+pub const FLOWS: String = "flows"
+
+/// Digests listed here (one per line) belong to the migration archive and are never unlinked.
+pub const ARCHIVE_PINS: String = "PINS"
+
+pub const ARCHIVE_PINS_MAX: u64 = 268435456u64
+
+pub type Plan: key {
+    /// retire records, in sample order.
+    retire: List[List[String]],
+    /// Evidence references to expire.
+    expire: List[String],
+    /// Pinned sample keys, for reporting.
+    pinned: u64
+}
+
+/// Seconds since the epoch of an RFC 3339 time, or None.
+pub fn unix(t: String) -> Option[u64] {
+    match std.time.parse_rfc3339(t) {
+        Ok((ts, _)) => {
+            let n = std.time.unix_secs(ts)
+            if n < 0 {
+                None
+            } else {
+                Some(int.narrow(n))
+            }
+        },
+        Error(_) => None,
+    }
+}
+
+fn pin_attempt(s: fold.State, mut pins: Map[String, bool], attempt: String) {
+    for (k, x) in s.samples {
+        if x.attempt == attempt {
+            map.insert(mut pins, clone(k), true)
+        }
+    }
+}
+
+fn pin_event(s: fold.State, mut pins: Map[String, bool], event_id: String) {
+    for (k, x) in s.samples {
+        if x.event_id == event_id {
+            map.insert(mut pins, clone(k), true)
+        }
+    }
+}
+
+fn pin_cell(mut pins: Map[String, bool], c: history.Cell) {
+    map.insert(mut pins, fold.sample_key(c.attempt, c.row, c.engine, c.arm), true)
+}
+
+fn series_key(c: history.Cell) -> String {
+    fold
+        .join([
+        clone(c.suite),
+        clone(c.row),
+        clone(c.host_class),
+        clone(c.engine),
+        clone(c.arm),
+        clone(c.metric),
+    ])
+}
+
+/// The sample keys retention must keep whatever their age.
+pub fn pins(s: fold.State) -> Map[String, bool] {
+    let mut pins: Map[String, bool] = map.new()
+    let cells = history.display_cells(s)
+    // Visible samples, their comparison baselines and their first-parent anchors.
+    for c in cells {
+        pin_cell(mut pins, c)
+        if let Some(cmp) = c.comparison {
+            if let Some(b) = cmp.baseline {
+                pin_attempt(s, mut pins, b)
+            }
+        }
+        if let Some(a) = history.anchor(s, c.attempt, c.row, c.engine, c.arm, c.metric) {
+            pin_cell(mut pins, a)
+        }
+    }
+    // Seven distinct trend acquisitions per displayed series.
+    let mut series: Map[String, List[history.Cell]] = map.new()
+    for c in history.row_results(s) {
+        let k = series_key(c)
+        let mut xs = match map.get(series, k) {
+            Some(found) => clone(found),
+            None => list.new(),
+        }
+        list.push(mut xs, clone(c))
+        map.insert(mut series, take k, take xs)
+    }
+    for c in cells {
+        let Some(found) = map.get(series, series_key(c)) else {
+            continue
+        }
+        let mut xs = clone(found)
+        list.sort(
+            mut xs,
+            fn(a: history.Cell, b: history.Cell) -> Order {
+                if history.above(a.generation, a.order, b.generation, b.order) {
+                    Less
+                } else if history.above(b.generation, b.order, a.generation, a.order) {
+                    Greater
+                } else {
+                    Equal
+                }
+            },
+        )
+        list.truncate(mut xs, model.policy.TREND_ACQUISITIONS_PINNED)
+        for x in xs {
+            pin_cell(mut pins, x)
+        }
+    }
+    // Live work, pending deliveries and the last complete run per scope.
+    let mut last: Map[String, fold.Attempt] = map.new()
+    for (_, a) in s.attempts {
+        let pending = match map.get(s.finishes, a.id) {
+            Some(f) => {
+                let have = fold.delivered(s, a.id)
+                let mut missing = false
+                for d in f.delivery {
+                    if !list.contains(have, d) {
+                        missing = true
+                    }
+                }
+                missing
+            },
+            None => a.fenced_at == None,
+        }
+        if fold.is_live(a) || pending {
+            pin_attempt(s, mut pins, a.id)
+        }
+        if a.purpose == fold.ORDINARY && fold.complete(s, a.id) {
+            let k = fold.scope_key(a.suite, a.shard, a.host_class)
+            let newer = match map.get(last, k) {
+                Some(b) => history.above(a.generation, a.order, b.generation, b.order),
+                None => true,
+            }
+            if newer {
+                map.insert(mut last, take k, clone(a))
+            }
+        }
+    }
+    for (_, a) in last {
+        pin_attempt(s, mut pins, a.id)
+    }
+    // Open incidents keep their candidate and baseline samples.
+    for i in history.unresolved(s) {
+        if let Some(e) = i.candidate {
+            pin_event(s, mut pins, e)
+        }
+        if let Some(e) = i.baseline {
+            pin_event(s, mut pins, e)
+        }
+    }
+    // The newest flows, plus the last measured sample of every flow.
+    let mut flows: List[fold.Attempt] = list.new()
+    for (_, a) in s.attempts {
+        if a.suite == FLOWS {
+            list.push(mut flows, clone(a))
+        }
+    }
+    list.sort(
+        mut flows,
+        fn(a: fold.Attempt, b: fold.Attempt) -> Order {
+            if history.above(a.generation, a.order, b.generation, b.order) {
+                Less
+            } else if history.above(b.generation, b.order, a.generation, a.order) {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    let mut kept = 0u64
+    let mut measured: Map[String, bool] = map.new()
+    for a in flows {
+        let mut any = false
+        for (k, x) in s.samples {
+            if x.attempt != a.id {
+                continue
+            }
+            any = true
+            if kept < model.policy.FLOWS_RETAINED {
+                map.insert(mut pins, clone(k), true)
+            }
+            let flow = fold.join([clone(x.row), clone(x.engine), clone(x.arm)])
+            if x.status == "ok" && !map.contains(measured, flow) {
+                map.insert(mut measured, take flow, true)
+                map.insert(mut pins, clone(k), true)
+            }
+        }
+        if any {
+            kept += 1u64
+        }
+    }
+    take pins
+}
+
+fn age(s: fold.State, event_id: String, now: u64) -> Option[u64] {
+    let e = map.get(s.events, event_id)?
+    let at = unix(e.arrived_at)?
+    if at > now {
+        return Some(0u64)
+    }
+    Some(now - at)
+}
+
+/// Evidence some kept sample or any check still needs: samples whose arrival is unreadable
+/// or whose evidence is pinned or young enough.
+pub fn needed(s: fold.State, pinned: Map[String, bool], now: u64) -> Map[String, bool] {
+    let mut out: Map[String, bool] = map.new()
+    for (k, x) in s.samples {
+        let keep = match age(s, x.event_id, now) {
+            Some(a) => model.policy.retained(EvidenceRecord, a, map.contains(pinned, k)),
+            None => true,
+        }
+        if keep {
+            map.insert(mut out, clone(x.evidence), true)
+        }
+    }
+    for (_, c) in s.checks {
+        map.insert(mut out, clone(c.evidence), true)
+    }
+    take out
+}
+
+/// What retention does at `now` (unix seconds). Samples whose arrival cannot be read are
+/// kept. Evidence expires only when no kept sample or check still needs it.
+pub fn plan(s: fold.State, now: u64) -> Plan {
+    let pinned = pins(s)
+    let need = needed(s, pinned, now)
+    let mut retire: List[List[String]] = list.new()
+    let mut expire: List[String] = list.new()
+    for (k, x) in s.samples {
+        let Some(a) = age(s, x.event_id, now) else {
+            continue
+        }
+        if !model.policy.retained(RowRecord, a, map.contains(pinned, k)) {
+            list.push(
+                mut retire,
+                ["retire", clone(x.attempt), clone(x.row), clone(x.engine), clone(x.arm)],
+            )
+        }
+        let p = x.evidence
+        if string.is_empty(p)
+            || map.contains(need, p)
+            || list.contains(s.expired, p)
+            || list.contains(expire, p) {
+            continue
+        }
+        list.push(mut expire, clone(p))
+    }
+    Plan(retire: retire, expire: expire, pinned: map.len(pinned))
+}
+
+pub fn records(p: Plan) -> List[List[String]] {
+    let mut out = clone(p.retire)
+    for e in p.expire {
+        list.push(mut out, ["expire", clone(e)])
+    }
+    take out
+}
+
+/// Digests the migration archive references; they are never unlinked.
+pub fn archive_pins(root: Dir) -> Result[Map[String, bool], index.IndexError] waits {
+    let mut out: Map[String, bool] = map.new()
+    let archive = match std.dir.narrow(root, index.ARCHIVE) {
+        Ok(d) => d,
+        Error(NotFound) => return Ok(take out),
+        Error(e) => return Error(Io("open archive: \(host.durable.io_text(e))")),
+    }
+    let mut text = string.new()
+    match std.file.read_string_bounded(archive, mut text, ARCHIVE_PINS, ARCHIVE_PINS_MAX) {
+        Ok(()) => (),
+        Error(ReadError(Io(NotFound))) => return Ok(take out),
+        Error(_) => return Error(Io("read archive pins")),
+    }
+    let end = string.byte_len(text)
+    let mut at = 0u64
+    while at < end {
+        let nl = match string.find(text, at, "\n") {
+            Some(i) => i,
+            None => end,
+        }
+        if nl > at {
+            map.insert(mut out, string.from(string.slice(text, at, nl)), true)
+        }
+        at = nl + 1u64
+    }
+    Ok(take out)
+}
+
+pub type Report: key {
+    retired: u64,
+    expired: u64,
+    unlinked: List[String],
+    compacted: List[String]
+}
+
+/// Retires and expires at `now`, commits, rechecks, unlinks owned expired objects and
+/// compacts. Call with the writer Lock held.
+pub fn run(
+    held: std.file.Lock,
+    mut l: index.Ledger,
+    now: u64,
+) -> Result[Report, index.IndexError] waits {
+    let p = plan(l.state, now)
+    let rs = records(p)
+    if list.is_empty(rs) {
+        return Ok(Report(retired: 0u64, expired: 0u64, unlinked: list.new(), compacted: list.new()))
+    }
+    index.commit(held, mut l, take rs)?
+    let keep = archive_pins(l.root)?
+    // Recheck against the committed state before touching any file.
+    let need = needed(l.state, pins(l.state), now)
+    let mut unlinked: List[String] = list.new()
+    for d in p.expire {
+        if !model.wire.is_hex(d, 64u64)
+            || !list.contains(l.state.expired, d)
+            || map.contains(need, d)
+            || map.contains(keep, d) {
+            continue
+        }
+        match std.dir.stat(l.objects, d) {
+            Ok(st) => match st.kind {
+                File => (),
+                _ => continue,
+            },
+            Error(_) => continue,
+        }
+        match std.file.remove(l.objects, d) {
+            Ok(()) => list.push(mut unlinked, clone(d)),
+            Error(NotFound) => (),
+            Error(e) => return Error(Io("unlink \(d): \(host.durable.io_text(e))")),
+        }
+    }
+    let compacted = if list.is_empty(p.retire) {
+        list.new()
+    } else {
+        index.compact(held, mut l)?
+    }
+    Ok(Report(
+        retired: list.len(p.retire),
+        expired: list.len(p.expire),
+        unlinked: unlinked,
+        compacted: compacted,
+    ))
+}

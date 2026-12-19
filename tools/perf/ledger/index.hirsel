@@ -1,0 +1,536 @@
+// The ledger root: LOCK, HEAD, segments/, objects/ and archive/. HEAD is the only name that
+// ever changes; everything it reaches is immutable and content addressed, so a crash or a
+// refused write leaves at most orphans that no reader can reach. One writer holds LOCK;
+// readers take no lock and pin the generation they loaded.
+
+pub const HEAD_NAME: String = "HEAD"
+
+pub const HEAD_FORMAT: String = "hirsel.perf.head"
+
+pub const CHECKPOINT_FORMAT: String = "hirsel.perf.checkpoint"
+
+pub const SEGMENTS: String = "segments"
+
+pub const OBJECTS: String = "objects"
+
+/// Migration archives live here and are never collected.
+pub const ARCHIVE: String = "archive"
+
+pub const HEAD_BYTES_MAX: u64 = 4096u64
+
+/// Replayed suffix bytes past which a commit also writes a checkpoint.
+pub const CHECKPOINT_BYTES: u64 = 16777216u64
+
+pub const CHECKPOINT_MAX: u64 = 1073741824u64
+
+/// Reloads a reader attempts when compaction unlinks its segments under it.
+const READ_TRIES: u64 = 4u64
+
+pub type Head: key {
+    generation: u64,
+    tip: String,
+    checkpoint: String,
+    covers: String
+}
+
+pub fn empty_head() -> Head {
+    Head(generation: 0u64, tip: string.new(), checkpoint: string.new(), covers: string.new())
+}
+
+pub fn render_head(h: Head) -> String {
+    segment
+        .line([
+        string.from(HEAD_FORMAT),
+        string.from(segment.VERSION), "\(h.generation)",
+        clone(h.tip),
+        clone(h.checkpoint),
+        clone(h.covers),
+    ])
+}
+
+/// HEAD's exact bytes: one canonical line naming a segment, and optionally a checkpoint
+/// object together with the chain segment it covers.
+pub fn parse_head(src: String) -> Option[Head] {
+    if !string.ends_with(src, "\n") {
+        return None
+    }
+    let body = string.from(string.slice(src, 0u64, string.byte_len(src) - 1u64))
+    let Ok(fs) = segment.parse_line(body) else {
+        return None
+    }
+    if list.len(fs) != 6u64 || fs[0u64] != HEAD_FORMAT || fs[1u64] != segment.VERSION {
+        return None
+    }
+    let generation = segment.parse_u64(fs[2u64])?
+    let h = Head(
+        generation: generation,
+        tip: clone(fs[3u64]),
+        checkpoint: clone(fs[4u64]),
+        covers: clone(fs[5u64]),
+    )
+    let tip_ok = if string.is_empty(h.tip) {
+        h.generation == 0u64
+    } else {
+        segment.parse_name(h.tip) != None && h.generation > 0u64
+    }
+    let checkpoint_ok = if string.is_empty(h.checkpoint) {
+        string.is_empty(h.covers)
+    } else {
+        model.wire.is_hex(h.checkpoint, 64u64) && segment.parse_name(h.covers) != None
+    }
+    if !tip_ok || !checkpoint_ok || render_head(h) != src {
+        return None
+    }
+    Some(h)
+}
+
+pub type IndexError =
+    Locked
+    | LockFailed(String)
+    | Io(String)
+    | BadHead
+    | Chain(segment.SegmentError)
+    | Object(host.durable.ObjectError)
+    | Replay(String, u64, fold.FoldError)
+    | Moved(u64, u64)
+    | Unsettled
+    | Kept(String)
+    | Indeterminate(String)
+    | Oversize(u64)
+
+pub fn error_text(e: IndexError) -> String {
+    match e {
+        Locked => "another writer holds the ledger lock",
+        LockFailed(why) => "ledger lock failed: \(why)",
+        Io(why) => "ledger I/O failed: \(why)",
+        BadHead => "HEAD is not a valid ledger head",
+        Chain(s) => "segment chain: \(segment.error_text(s))",
+        Object(o) => host.durable.object_error_text(o),
+        Replay(name, i, f) => "record \(i) of \(name) does not replay: \(fold.error_text(f))",
+        Moved(had, now) => "HEAD moved from generation \(had) to \(now) under the writer",
+        Unsettled => "an earlier HEAD write is visible but unsynced; settle before writing",
+        Kept(why) => "HEAD write refused, nothing committed: \(why)",
+        Indeterminate(why) => "HEAD written but its directory sync failed: \(why)",
+        Oversize(n) => "a commit of \(n) records exceeds one segment",
+    }
+}
+
+/// A loaded ledger, pinned to one HEAD generation.
+pub type Ledger {
+    root: Dir,
+    segments: Dir,
+    objects: Dir,
+    head: Head,
+    state: fold.State,
+    tip_sequence: u64,
+    /// Segment bytes replayed on top of the checkpoint (or from the base).
+    suffix_bytes: u64,
+    /// The checkpoint was absent from the chain, unreadable or did not replay.
+    rebuilt: bool,
+    /// A HEAD write became visible without a directory sync.
+    unsettled: bool
+}
+
+/// Creates the root's directories. Idempotent.
+pub fn prepare(root: Dir) -> Result[(), IndexError] waits {
+    for d in [SEGMENTS, OBJECTS, ARCHIVE] {
+        match std.dir.create_dir_all(root, string.from(d)) {
+            Ok(_) => (),
+            Error(e) => return Error(Io("create \(d): \(host.durable.io_text(e))")),
+        }
+    }
+    Ok(())
+}
+
+pub fn read_head(root: Dir) -> Result[Head, IndexError] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(root, mut raw, HEAD_NAME, HEAD_BYTES_MAX) {
+        Ok(()) => (),
+        Error(ReadError(Io(NotFound))) => return Ok(empty_head()),
+        Error(TooLarge(_)) => return Error(BadHead),
+        Error(_) => return Error(Io("read HEAD")),
+    }
+    let Ok(src) = string.from_utf8(take raw) else {
+        return Error(BadHead)
+    }
+    match parse_head(src) {
+        Some(h) => Ok(h),
+        None => Error(BadHead),
+    }
+}
+
+fn dirs(root: Dir) -> Result[(Dir, Dir), IndexError] waits {
+    let segments = match std.dir.narrow(root, SEGMENTS) {
+        Ok(d) => d,
+        Error(e) => return Error(Io("open segments: \(host.durable.io_text(e))")),
+    }
+    let objects = match std.dir.narrow(root, OBJECTS) {
+        Ok(d) => d,
+        Error(e) => return Error(Io("open objects: \(host.durable.io_text(e))")),
+    }
+    Ok((segments, objects))
+}
+
+// ---- checkpoints ---------------------------------------------------------------------
+
+/// The checkpoint object's bytes: a header naming the covered segment, then the export.
+pub fn encode_checkpoint(covers: String, records: List[List[String]]) -> Bytes {
+    let mut out = segment
+        .line([
+        string.from(CHECKPOINT_FORMAT),
+        string.from(segment.VERSION),
+        clone(covers), "\(list.len(records))",
+    ])
+    for r in records {
+        segment.push_line(mut out, r)
+    }
+    string.into_bytes(take out)
+}
+
+/// The covered segment and records of checkpoint bytes, or None.
+pub fn decode_checkpoint(data: Bytes) -> Option[(String, List[List[String]])] {
+    let Ok(src) = string.from_utf8(clone(data)) else {
+        return None
+    }
+    let end = string.byte_len(src)
+    let mut at = 0u64
+    let mut header: Option[List[String]] = None
+    let mut records: List[List[String]] = list.new()
+    while at < end {
+        let nl = string.find(src, at, "\n")?
+        let Ok(fs) = segment.parse_line(string.from(string.slice(src, at, nl))) else {
+            return None
+        }
+        if header == None {
+            header = Some(fs)
+        } else {
+            list.push(mut records, take fs)
+        }
+        at = nl + 1u64
+    }
+    let h = header?
+    if list.len(h) != 4u64 || h[0u64] != CHECKPOINT_FORMAT || h[1u64] != segment.VERSION {
+        return None
+    }
+    if segment.parse_u64(h[3u64]) != Some(list.len(records))
+        || segment.parse_name(h[2u64]) == None {
+        return None
+    }
+    Some((clone(h[2u64]), records))
+}
+
+fn checkpoint_state(objects: Dir, h: Head) -> Option[fold.State] waits {
+    let data = match host.durable.get_object(objects, h.checkpoint, CHECKPOINT_MAX) {
+        Ok(d) => d,
+        Error(_) => return None,
+    }
+    let (covers, records) = decode_checkpoint(data)?
+    if covers != h.covers {
+        return None
+    }
+    match fold.apply_all(fold.empty(), records) {
+        Ok(s) => Some(s),
+        Error(_) => None,
+    }
+}
+
+// ---- loading -------------------------------------------------------------------------
+
+fn replay(mut s: fold.State, name: String, seg: segment.Segment) -> Result[(), IndexError] {
+    let mut i = 0u64
+    for r in seg.records {
+        match fold.apply(mut s, r) {
+            Ok(()) => (),
+            Error(e) => return Error(Replay(clone(name), i, e)),
+        }
+        i += 1u64
+    }
+    Ok(())
+}
+
+/// The state HEAD names: the checkpoint when it is valid and on the chain, with the
+/// suffix after it replayed; otherwise every segment from the base. Returns the state,
+/// the suffix bytes replayed and whether the checkpoint had to be bypassed.
+pub fn state_at(
+    segments: Dir,
+    objects: Dir,
+    h: Head,
+) -> Result[(fold.State, u64, bool), IndexError] waits {
+    if string.is_empty(h.tip) {
+        return Ok((fold.empty(), 0u64, false))
+    }
+    let wants = !string.is_empty(h.checkpoint)
+    let mut chain: List[(String, segment.Segment)] = list.new()
+    let mut found = false
+    let mut name = clone(h.tip)
+    while !string.is_empty(name) {
+        if wants && name == h.covers {
+            found = true
+            break
+        }
+        let seg = match segment.load(segments, name) {
+            Ok(s) => s,
+            Error(e) => return Error(Chain(e)),
+        }
+        let next = clone(seg.predecessor)
+        list.push(mut chain, (take name, take seg))
+        name = next
+    }
+    let mut rebuilt = wants && !found
+    let mut s = if found {
+        match checkpoint_state(objects, h) {
+            Some(s) => s,
+            None => {
+                rebuilt = true
+                // Walk on past the covered segment to the base.
+                let mut more = clone(h.covers)
+                while !string.is_empty(more) {
+                    let seg = match segment.load(segments, more) {
+                        Ok(s) => s,
+                        Error(e) => return Error(Chain(e)),
+                    }
+                    let next = clone(seg.predecessor)
+                    list.push(mut chain, (take more, take seg))
+                    more = next
+                }
+                fold.empty()
+            },
+        }
+    } else {
+        fold.empty()
+    }
+    let mut size = 0u64
+    let mut i = list.len(chain)
+    while i > 0u64 {
+        i -= 1u64
+        let (n, seg) = chain[i]
+        replay(mut s, n, seg)?
+        size += string.byte_len(segment.encode(seg))
+    }
+    Ok((take s, size, rebuilt))
+}
+
+fn load(root: Dir, take h: Head) -> Result[Ledger, IndexError] waits {
+    let (segments, objects) = dirs(root)?
+    let (s, size, rebuilt) = state_at(segments, objects, h)?
+    let tip_sequence = match segment.parse_name(h.tip) {
+        Some(n) => n.sequence,
+        None => 0u64,
+    }
+    Ok(Ledger(
+        root: root,
+        segments: segments,
+        objects: objects,
+        head: h,
+        state: s,
+        tip_sequence: tip_sequence,
+        suffix_bytes: size,
+        rebuilt: rebuilt,
+        unsettled: false,
+    ))
+}
+
+/// A reader's consistent view. If compaction unlinks a segment while it loads, it rereads
+/// HEAD and loads the newer generation; a missing segment under an unchanged HEAD is an error.
+pub fn read(root: Dir) -> Result[Ledger, IndexError] waits {
+    let mut tries = 0u64
+    loop {
+        let h = read_head(root)?
+        match load(root, clone(h)) {
+            Ok(l) => return Ok(l),
+            Error(Chain(Missing(name))) => {
+                tries += 1u64
+                let now = read_head(root)?
+                if now == h || tries >= READ_TRIES {
+                    return Error(Chain(Missing(name)))
+                }
+            },
+            Error(e) => return Error(e),
+        }
+    }
+}
+
+/// Takes the writer lock. Hold the Lock for as long as the Ledger is written.
+pub fn lock(root: Dir) -> Result[std.file.Lock, IndexError] waits {
+    match host.durable.lock(root) {
+        Ok(take l) => Ok(take l),
+        Error(Busy) => Error(Locked),
+        Error(LockIo(e)) => Error(LockFailed(host.durable.io_text(e))),
+    }
+}
+
+/// The writer's view: call with the Lock held. Prepares the root and loads HEAD.
+pub fn open(held: std.file.Lock, root: Dir) -> Result[Ledger, IndexError] waits {
+    prepare(root)?
+    let h = read_head(root)?
+    load(root, take h)
+}
+
+fn switch(mut l: Ledger, next: Head) -> Result[(), IndexError] waits {
+    match host.durable.publish(l.root, HEAD_NAME, string.into_bytes(render_head(next))) {
+        Committed => Ok(()),
+        Kept(e) => Error(Kept(host.durable.io_text(e))),
+        Indeterminate(e) => {
+            l.unsettled = true
+            Error(Indeterminate(host.durable.io_text(e)))
+        },
+    }
+}
+
+/// After Indeterminate: rereads HEAD, writes the same bytes again so the directory is
+/// synced, and reloads whatever HEAD now names.
+pub fn settle(held: std.file.Lock, mut l: Ledger) -> Result[(), IndexError] waits {
+    let h = read_head(l.root)?
+    if !string.is_empty(h.tip) {
+        match host.durable.publish(l.root, HEAD_NAME, string.into_bytes(render_head(h))) {
+            Committed => (),
+            Kept(e) => return Error(Kept(host.durable.io_text(e))),
+            Indeterminate(e) => return Error(Indeterminate(host.durable.io_text(e))),
+        }
+    }
+    l = load(l.root, take h)?
+    Ok(())
+}
+
+fn guard(mut l: Ledger) -> Result[(), IndexError] waits {
+    if l.unsettled {
+        return Error(Unsettled)
+    }
+    let h = read_head(l.root)?
+    if h != l.head {
+        return Error(Moved(l.head.generation, h.generation))
+    }
+    Ok(())
+}
+
+/// Appends records as one segment and moves HEAD to it, all or nothing. Every record is
+/// folded first; any refusal leaves disk and l untouched. Past CHECKPOINT_BYTES of suffix
+/// (or after a rebuild) the same HEAD write also names a fresh checkpoint.
+pub fn commit(
+    held: std.file.Lock,
+    mut l: Ledger,
+    take records: List[List[String]],
+) -> Result[(), IndexError] waits {
+    guard(mut l)?
+    if list.is_empty(records) {
+        return Ok(())
+    }
+    if list.len(records) > segment.RECORDS_MAX {
+        return Error(Oversize(list.len(records)))
+    }
+    let mut next_state = clone(l.state)
+    let seg = segment.Segment(
+        sequence: l.tip_sequence + 1u64,
+        predecessor: clone(l.head.tip),
+        records: records,
+    )
+    replay(mut next_state, "commit", seg)?
+    let size = string.byte_len(segment.encode(seg))
+    if size > segment.SEGMENT_BYTES_MAX {
+        return Error(Oversize(list.len(seg.records)))
+    }
+    let name = match segment.store(l.segments, seg, false) {
+        Ok(n) => n,
+        Error(e) => return Error(Chain(e)),
+    }
+    let mut next = Head(
+        generation: l.head.generation + 1u64,
+        tip: clone(name),
+        checkpoint: clone(l.head.checkpoint),
+        covers: clone(l.head.covers),
+    )
+    let mut suffix = l.suffix_bytes + size
+    if l.rebuilt || suffix > CHECKPOINT_BYTES {
+        let data = encode_checkpoint(name, snapshot.records(next_state))
+        match host.durable.put_object(l.objects, data) {
+            Ok(digest) => {
+                next.checkpoint = digest
+                next.covers = clone(name)
+                suffix = 0u64
+            },
+            Error(e) => return Error(Object(e)),
+        }
+    }
+    switch(mut l, next)?
+    l.head = next
+    l.state = next_state
+    l.tip_sequence = l.tip_sequence + 1u64
+    l.suffix_bytes = suffix
+    l.rebuilt = false
+    Ok(())
+}
+
+/// Writes a checkpoint of l's state covering the current tip and names it in HEAD now.
+pub fn checkpoint(held: std.file.Lock, mut l: Ledger) -> Result[(), IndexError] waits {
+    guard(mut l)?
+    if string.is_empty(l.head.tip) {
+        return Ok(())
+    }
+    let data = encode_checkpoint(l.head.tip, snapshot.records(l.state))
+    let digest = match host.durable.put_object(l.objects, data) {
+        Ok(d) => d,
+        Error(e) => return Error(Object(e)),
+    }
+    let next = Head(
+        generation: l.head.generation + 1u64,
+        tip: clone(l.head.tip),
+        checkpoint: digest,
+        covers: clone(l.head.tip),
+    )
+    switch(mut l, next)?
+    l.head = next
+    l.suffix_bytes = 0u64
+    l.rebuilt = false
+    Ok(())
+}
+
+/// Replaces the chain with one cold base segment holding the export of l's state, moves
+/// HEAD to it and only then unlinks every other segment and the old checkpoint. Readers
+/// pinned to the old generation reload. Returns the names unlinked.
+pub fn compact(held: std.file.Lock, mut l: Ledger) -> Result[List[String], IndexError] waits {
+    guard(mut l)?
+    let base = segment.Segment(
+        sequence: l.tip_sequence + 1u64,
+        predecessor: string.new(),
+        records: snapshot.records(l.state),
+    )
+    let name = match segment.store(l.segments, base, true) {
+        Ok(n) => n,
+        Error(e) => return Error(Chain(e)),
+    }
+    let next = Head(
+        generation: l.head.generation + 1u64,
+        tip: clone(name),
+        checkpoint: string.new(),
+        covers: string.new(),
+    )
+    let old_checkpoint = clone(l.head.checkpoint)
+    switch(mut l, next)?
+    l.head = next
+    l.tip_sequence = l.tip_sequence + 1u64
+    l.suffix_bytes = 0u64
+    l.rebuilt = false
+    let mut gone: List[String] = list.new()
+    let mut entries: List[std.dir.Entry] = list.new()
+    match std.dir.list(l.segments, mut entries, None) {
+        Ok(()) => (),
+        Error(_) => return Error(Io("list segments")),
+    }
+    for e in entries {
+        if e.name != name {
+            match std.file.remove(l.segments, e.name) {
+                Ok(()) => list.push(mut gone, clone(e.name)),
+                Error(NotFound) => (),
+                Error(err) => return Error(Io("unlink \(e.name): \(host.durable.io_text(err))")),
+            }
+        }
+    }
+    if !string.is_empty(old_checkpoint) {
+        match std.file.remove(l.objects, old_checkpoint) {
+            Ok(()) => list.push(mut gone, take old_checkpoint),
+            Error(NotFound) => (),
+            Error(err) => return Error(Io("unlink checkpoint: \(host.durable.io_text(err))")),
+        }
+    }
+    Ok(take gone)
+}

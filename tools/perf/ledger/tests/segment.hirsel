@@ -1,0 +1,167 @@
+const D0: String = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+fn sample() -> segment.Segment {
+    segment.Segment(
+        sequence: 7u64,
+        predecessor: "0000000000000003-00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff.ndjson",
+        records: [["sample", "a\nb", "q\"uote\\", "\u{7f}é\u{1}"], [], [""]],
+    )
+}
+
+fn hot_name(raw: String, sequence: u64) -> String {
+    segment
+        .file_name(segment.Name(
+        sequence: sequence,
+        digest: std.sha256.hex(string.as_bytes(raw)),
+        cold: false,
+    ))
+}
+
+fn decoded(raw: String, sequence: u64) -> Result[segment.Segment, segment.SegmentError] {
+    segment.decode(hot_name(raw, sequence), string.into_bytes(clone(raw)))
+}
+
+fn header(sequence: String) -> String {
+    segment.line([segment.FORMAT, segment.VERSION, clone(sequence), ""])
+}
+
+fn trailer(count: String, body: String) -> String {
+    segment.line([segment.TRAILER, clone(count), std.sha256.hex(string.as_bytes(body))])
+}
+
+// Hand-built bytes: the layout is the format, not whatever encode happens to print.
+@test
+fn hand_built_bytes_decode_and_encode_identically() -> Result[(), ()] {
+    let body = "[\"x\",\"y\\n\"]\n[]\n"
+    let mut raw = header("9")
+    string.push(mut raw, body)
+    string.push(mut raw, trailer("2", body))
+    let Ok(s) = decoded(raw, 9u64) else {
+        return Error(())
+    }
+    assert(s.records == [["x", "y\n"], []])
+    assert(segment.encode(s) == raw)
+    Ok(())
+}
+
+@test
+fn hot_and_cold_round_trip_escapes_and_empty_records() -> Result[(), ()] {
+    let s = sample()
+    let (n, raw) = segment.seal(s)
+    let Ok(hot) = segment.decode(segment.file_name(n), string.into_bytes(clone(raw))) else {
+        return Error(())
+    }
+    assert(segment.same(hot, s))
+    let cold = segment.Name(sequence: n.sequence, digest: clone(n.digest), cold: true)
+    let Ok(back) = segment.decode(segment.file_name(cold), segment.freeze(raw)) else {
+        return Error(())
+    }
+    assert(segment.same(back, s))
+    Ok(())
+}
+
+// Every content check holds even when the name's digest is recomputed to match.
+@test
+fn content_checks_hold_under_a_matching_digest() -> Result[(), ()] {
+    let body = "[\"x\"]\n"
+    let cases: List[
+        (String, u64),
+    ] = [
+        ("\(header("8"))\(body)\(trailer("1", body))", 1u64),
+        ("\(header("9"))\(body)\(trailer("2", body))", 2u64),
+        ("\(header("9"))\(body)\(trailer("1", "[\"z\"]\n"))", 3u64),
+        ("\(header("9"))[ \"x\"]\n\(trailer("1", "[ \"x\"]\n"))", 4u64),
+        ("\(header("9"))\(body)", 5u64),
+        ("\(header("9"))\(body)\(trailer("1", body))[]", 6u64),
+        (
+            "\(segment.line(["hirsel.perf.segment", "2", "9", ""]))\(body)\(trailer("1", body))",
+            7u64,
+        ),
+        ("\(header("09"))\(body)\(trailer("1", body))", 7u64),
+        ("\(header("9")){\"a\":1}\n\(trailer("1", "{\"a\":1}\n"))", 8u64),
+    ]
+    for (raw, want) in cases {
+        let got = match decoded(raw, 9u64) {
+            Ok(_) => 0u64,
+            Error(WrongSequence(_, 8)) => 1u64,
+            Error(CountMismatch(_, 2)) => 2u64,
+            Error(BodyMismatch(_)) => 3u64,
+            Error(NotCanonical(_, 1)) => 4u64,
+            Error(BadTrailer(_)) => 5u64,
+            Error(Torn(_)) => 6u64,
+            Error(BadHeader(_)) => 7u64,
+            Error(BadLine(_, 1)) => 8u64,
+            Error(_) => 99u64,
+        }
+        assert(got == want)
+    }
+    Ok(())
+}
+
+// A crash can leave any prefix on disk; no proper prefix of a segment is a segment.
+@test
+fn no_proper_prefix_decodes_even_with_its_own_digest() -> Result[(), ()] {
+    let (n, raw) = segment.seal(sample())
+    for cut in 0u64 .. string.byte_len(raw) {
+        let bytes_cut = list.slice(string.as_bytes(raw), 0u64, cut)
+        let Ok(prefix) = string.from_utf8(clone(bytes_cut)) else {
+            continue
+        }
+        assert(
+            match decoded(prefix, n.sequence) {
+                Ok(_) => false,
+                Error(_) => true,
+            },
+        )
+    }
+    Ok(())
+}
+
+@test
+fn a_name_binds_the_bytes_and_a_cold_frame_must_be_zstd() -> Result[(), ()] {
+    let (n, raw) = segment.seal(sample())
+    let mut flipped = string.into_bytes(clone(raw))
+    flipped[3u64] = flipped[3u64] ^ 1u8
+    assert(
+        match segment.decode(segment.file_name(n), flipped) {
+            Error(DigestMismatch(_)) => true,
+            _ => false,
+        },
+    )
+    let cold = segment.Name(sequence: n.sequence, digest: clone(n.digest), cold: true)
+    assert(
+        match segment.decode(segment.file_name(cold), string.into_bytes(clone(raw))) {
+            Error(Corrupt(_)) => true,
+            _ => false,
+        },
+    )
+    Ok(())
+}
+
+@test
+fn names_are_canonical_and_predecessors_strictly_older() -> Result[(), ()] {
+    let good = "0000000000000012-\(D0).ndjson.zst"
+    assert(segment.parse_name(good) == Some(segment.Name(sequence: 12u64, digest: D0, cold: true)))
+    let bad: List[
+        String,
+    ] = [
+        "000000000000012-\(D0).ndjson",
+        "0000000000000012-00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff.ndjson", "0000000000000012_\(D0).ndjson", "0000000000000012-\(D0).json", "+000000000000012-\(D0).ndjson", "../0000000000000012-\(D0).ndjson",
+    ]
+    for b in bad {
+        assert(segment.parse_name(b) == None)
+    }
+    let s = segment.Segment(
+        sequence: 3u64,
+        predecessor: "0000000000000003-\(D0).ndjson",
+        records: [],
+    )
+    let (n, raw) = segment.seal(s)
+    assert(
+        match segment.decode(segment.file_name(n), string.into_bytes(clone(raw))) {
+            Error(WrongPredecessor(_)) => true,
+            _ => false,
+        },
+    )
+    Ok(())
+}

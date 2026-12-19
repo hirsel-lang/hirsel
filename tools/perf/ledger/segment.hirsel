@@ -1,0 +1,418 @@
+// Immutable, content-addressed NDJSON segments. A segment is one header line binding
+// (version, sequence, predecessor), its record lines, and one trailer line binding
+// (record count, body hash). Every line is one canonical JSON array of strings, so a
+// decoded segment re-encodes to exactly the bytes it was read from. A cold segment is
+// the zstd frame of the same bytes. A segment's file name carries the sha256 of its
+// decoded bytes, so a name read from HEAD or from a predecessor link names one byte
+// string and nothing else.
+
+pub const FORMAT: String = "hirsel.perf.segment"
+
+pub const VERSION: String = "1"
+
+pub const TRAILER: String = "trailer"
+
+/// The largest decoded segment. Cold frames never decode past it.
+pub const SEGMENT_BYTES_MAX: u64 = 268435456
+
+/// The largest line, checked before it is parsed.
+pub const LINE_BYTES_MAX: u64 = 1048576
+
+pub const FIELDS_MAX: u64 = 512
+
+pub const RECORDS_MAX: u64 = 4194304
+
+pub const WINDOW_MAX: u64 = 8388608
+
+const LEVEL: u8 = 3
+
+const SEQUENCE_DIGITS: u64 = 16
+
+/// One record line: its fields in order. Meaning belongs to the fold.
+pub type Fields = List[String]
+
+pub type Segment {
+    sequence: u64,
+    /// The predecessor's file name, empty for the first segment of a chain.
+    predecessor: String,
+    records: List[List[String]]
+}
+
+/// Field equality. Derived record equality over nested lists crashes the seed backend.
+pub fn same(a: Segment, b: Segment) -> bool {
+    a.sequence == b.sequence && a.predecessor == b.predecessor && a.records == b.records
+}
+
+/// A parsed segment file name `<sequence>-<digest>.ndjson[.zst]`.
+pub type Name: key {
+    sequence: u64,
+    digest: String,
+    cold: bool
+}
+
+pub type SegmentError: key =
+    BadName(String)
+    | TooLarge(String)
+    | NotUtf8(String)
+    | Torn(String)
+    | BadLine(String, u64)
+    | NotCanonical(String, u64)
+    | BadHeader(String)
+    | WrongSequence(String, u64)
+    | WrongPredecessor(String)
+    | BadTrailer(String)
+    | CountMismatch(String, u64)
+    | BodyMismatch(String)
+    | DigestMismatch(String)
+    | Corrupt(String)
+    | Missing(String)
+    | Unreadable(String)
+    | Collision(String)
+    | NotStored(String)
+    | Unsettled(String)
+
+pub fn error_text(e: SegmentError) -> String {
+    match e {
+        BadName(n) => "\(n) is not a segment name",
+        TooLarge(n) => "segment \(n) exceeds its decoded size bound",
+        NotUtf8(n) => "segment \(n) is not UTF-8",
+        Torn(n) => "segment \(n) does not end with a trailer line",
+        BadLine(n, i) => "segment \(n) line \(i) is not an array of strings",
+        NotCanonical(n, i) => "segment \(n) line \(i) is not canonical",
+        BadHeader(n) => "segment \(n) has no valid header",
+        WrongSequence(n, s) => "segment \(n) header names sequence \(s)",
+        WrongPredecessor(n) => "segment \(n) names another predecessor",
+        BadTrailer(n) => "segment \(n) has no valid trailer",
+        CountMismatch(n, c) => "segment \(n) trailer counts \(c) records",
+        BodyMismatch(n) => "segment \(n) body hash differs from its trailer",
+        DigestMismatch(n) => "segment \(n) bytes differ from its name",
+        Corrupt(n) => "segment \(n) is not a valid zstd frame",
+        Missing(n) => "segment \(n) is missing",
+        Unreadable(n) => "segment \(n) could not be read",
+        Collision(n) => "segment \(n) already holds different bytes",
+        NotStored(n) => "segment \(n) was not stored",
+        Unsettled(n) => "segment \(n) is visible but its directory sync failed",
+    }
+}
+
+// ---- lines ---------------------------------------------------------------------------
+
+/// Appends one canonical line with its newline.
+pub fn push_line(mut out: String, fields: List[String]) {
+    string.push(mut out, "[")
+    let mut first = true
+    for f in fields {
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        std.json.push_quoted(mut out, f)
+    }
+    string.push(mut out, "]\n")
+}
+
+pub fn line(fields: List[String]) -> String {
+    let mut out = string.new()
+    push_line(mut out, fields)
+    take out
+}
+
+fn fields_of(doc: std.json.Json) -> Option[List[String]] {
+    match doc {
+        Arr(xs) => {
+            if seq.len(xs) > FIELDS_MAX {
+                return None
+            }
+            let mut out: List[String] = list.new()
+            for x in xs {
+                match x {
+                    Str(t) => list.push(mut out, string.from(text.as_string(t))),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        },
+        _ => None,
+    }
+}
+
+pub type LineError: key = LineTooLong | NotArray | LineNotCanonical
+
+/// Parses one line without its newline. It must re-encode to exactly the same bytes.
+pub fn parse_line(src: String) -> Result[List[String], LineError] {
+    if string.byte_len(src) > LINE_BYTES_MAX {
+        return Error(LineTooLong)
+    }
+    let parsed = region r {
+        match std.json.parse(r, src) {
+            Ok(doc) => fields_of(doc),
+            Error(_) => None,
+        }
+    }
+    let Some(fs) = parsed else {
+        return Error(NotArray)
+    }
+    let mut again = line(fs)
+    string.truncate(mut again, string.byte_len(again) - 1u64)
+    if again != src {
+        return Error(LineNotCanonical)
+    }
+    Ok(fs)
+}
+
+// ---- names ---------------------------------------------------------------------------
+
+pub fn file_name(n: Name) -> String {
+    let mut out = string.new()
+    string.push_uint(mut out, n.sequence, 10u32, SEQUENCE_DIGITS, '0')
+    string.push(mut out, "-")
+    string.push(mut out, n.digest)
+    if n.cold {
+        string.push(mut out, ".ndjson.zst")
+    } else {
+        string.push(mut out, ".ndjson")
+    }
+    take out
+}
+
+/// The canonical decimal spelling of a u64, refusing signs, leading zeros and overflow.
+pub fn parse_u64(s: String) -> Option[u64] {
+    match int.parse::[u64](s) {
+        Ok(n) => if "\(n)" == s {
+            Some(n)
+        } else {
+            None
+        },
+        Error(_) => None,
+    }
+}
+
+pub fn parse_name(s: String) -> Option[Name] {
+    let (stem, cold) = if string.ends_with(s, ".ndjson.zst") {
+        (string.from(string.slice(s, 0u64, string.byte_len(s) - 11u64)), true)
+    } else if string.ends_with(s, ".ndjson") {
+        (string.from(string.slice(s, 0u64, string.byte_len(s) - 7u64)), false)
+    } else {
+        return None
+    }
+    if string.byte_len(stem) != SEQUENCE_DIGITS + 1u64 + 64u64 {
+        return None
+    }
+    let digits = string.from(string.slice(stem, 0u64, SEQUENCE_DIGITS))
+    if string.slice(stem, SEQUENCE_DIGITS, SEQUENCE_DIGITS + 1u64) != "-" {
+        return None
+    }
+    let digest = string.from(string.slice(stem, SEQUENCE_DIGITS + 1u64, string.byte_len(stem)))
+    if !model.wire.is_hex(digest, 64u64) {
+        return None
+    }
+    let mut sequence = 0u64
+    for c in string.as_bytes(digits) {
+        if !int.is_ascii_digit(c) {
+            return None
+        }
+        let d: u64 = int.widen(c - b'0')
+        sequence = sequence * 10u64 + d
+    }
+    let n = Name(sequence: sequence, digest: digest, cold: cold)
+    if file_name(n) != s {
+        return None
+    }
+    Some(n)
+}
+
+// ---- segments ------------------------------------------------------------------------
+
+fn body_of(records: List[List[String]]) -> String {
+    let mut body = string.new()
+    for r in records {
+        push_line(mut body, r)
+    }
+    take body
+}
+
+/// The exact segment bytes.
+pub fn encode(s: Segment) -> String {
+    let body = body_of(s.records)
+    let mut out = line([
+        string.from(FORMAT),
+        string.from(VERSION), "\(s.sequence)",
+        clone(s.predecessor),
+    ])
+    string.push(mut out, body)
+    push_line(
+        mut out,
+        [string.from(TRAILER), "\(list.len(s.records))", std.sha256.hex(string.as_bytes(body))],
+    )
+    take out
+}
+
+/// The segment's hot name and its bytes.
+pub fn seal(s: Segment) -> (Name, String) {
+    let raw = encode(s)
+    let digest = std.sha256.hex(string.as_bytes(raw))
+    (Name(sequence: s.sequence, digest: digest, cold: false), take raw)
+}
+
+/// The zstd frame of hot segment bytes.
+pub fn freeze(raw: String) -> Bytes {
+    let mut frame: Bytes = list.new()
+    let Some(level) = std.zstd.checked_level(LEVEL) else {
+        fail("zstd level 3 is valid")
+    }
+    std.zstd.encode(mut frame, string.as_bytes(raw), level)
+    take frame
+}
+
+/// Decodes the bytes stored under `name`. Every line is checked: header, each record,
+/// trailer count and body hash, then the digest the name carries.
+pub fn decode(name: String, data: Bytes) -> Result[Segment, SegmentError] {
+    let Some(n) = parse_name(name) else {
+        return Error(BadName(clone(name)))
+    }
+    let mut plain: Bytes = list.new()
+    if n.cold {
+        match std.zstd.decode(mut plain, data, SEGMENT_BYTES_MAX, WINDOW_MAX) {
+            Ok(()) => (),
+            Error(Data(TooLarge)) => return Error(TooLarge(clone(name))),
+            Error(_) => return Error(Corrupt(clone(name))),
+        }
+    } else {
+        if list.len(data) > SEGMENT_BYTES_MAX {
+            return Error(TooLarge(clone(name)))
+        }
+        plain = clone(data)
+    }
+    if std.sha256.hex(plain) != n.digest {
+        return Error(DigestMismatch(clone(name)))
+    }
+    let src = match string.from_utf8(take plain) {
+        Ok(t) => t,
+        Error(_) => return Error(NotUtf8(clone(name))),
+    }
+    parse(name, n.sequence, src)
+}
+
+fn parse(name: String, sequence: u64, src: String) -> Result[Segment, SegmentError] {
+    let end = string.byte_len(src)
+    if end == 0u64 || !string.ends_with(src, "\n") {
+        return Error(Torn(clone(name)))
+    }
+    let mut lines: List[List[String]] = list.new()
+    let mut at = 0u64
+    let mut body_start = 0u64
+    let mut body_end = 0u64
+    let mut index = 0u64
+    while at < end {
+        let Some(nl) = string.find(src, at, "\n") else {
+            return Error(Torn(clone(name)))
+        }
+        let fs = match parse_line(string.from(string.slice(src, at, nl))) {
+            Ok(fs) => fs,
+            Error(LineNotCanonical) => return Error(NotCanonical(clone(name), index)),
+            Error(_) => return Error(BadLine(clone(name), index)),
+        }
+        if index == 0u64 {
+            body_start = nl + 1u64
+        }
+        body_end = at
+        list.push(mut lines, take fs)
+        if list.len(lines) > RECORDS_MAX + 2u64 {
+            return Error(TooLarge(clone(name)))
+        }
+        index += 1u64
+        at = nl + 1u64
+    }
+    let count = list.len(lines)
+    if count < 2u64 {
+        return Error(Torn(clone(name)))
+    }
+    let header = lines[0u64]
+    if list.len(header) != 4u64 || header[0u64] != FORMAT || header[1u64] != VERSION {
+        return Error(BadHeader(clone(name)))
+    }
+    match parse_u64(header[2u64]) {
+        Some(s) => if s != sequence {
+            return Error(WrongSequence(clone(name), s))
+        },
+        None => return Error(BadHeader(clone(name))),
+    }
+    let predecessor = clone(header[3u64])
+    if !string.is_empty(predecessor) {
+        match parse_name(predecessor) {
+            Some(p) => if p.sequence >= sequence {
+                return Error(WrongPredecessor(clone(name)))
+            },
+            None => return Error(WrongPredecessor(clone(name))),
+        }
+    }
+    let trailer = lines[count - 1u64]
+    if list.len(trailer) != 3u64 || trailer[0u64] != TRAILER {
+        return Error(BadTrailer(clone(name)))
+    }
+    let records_n = count - 2u64
+    match parse_u64(trailer[1u64]) {
+        Some(c) => if c != records_n {
+            return Error(CountMismatch(clone(name), c))
+        },
+        None => return Error(BadTrailer(clone(name))),
+    }
+    let body = string.slice(src, body_start, body_end)
+    if std.sha256.hex(string.as_bytes(body)) != trailer[2u64] {
+        return Error(BodyMismatch(clone(name)))
+    }
+    let mut records: List[List[String]] = list.with_capacity(records_n)
+    for i in 1u64 .. count - 1u64 {
+        list.push(mut records, clone(lines[i]))
+    }
+    Ok(Segment(sequence: sequence, predecessor: predecessor, records: records))
+}
+
+// ---- storage -------------------------------------------------------------------------
+
+fn read_raw(segments: Dir, name: String) -> Result[Option[Bytes], SegmentError] waits {
+    let mut data: Bytes = list.new()
+    match std.file.read_bounded(segments, mut data, name, SEGMENT_BYTES_MAX) {
+        Ok(()) => Ok(Some(take data)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(TooLarge(_)) => Error(TooLarge(clone(name))),
+        Error(_) => Error(Unreadable(clone(name))),
+    }
+}
+
+/// Reads and verifies the segment stored under name.
+pub fn load(segments: Dir, name: String) -> Result[Segment, SegmentError] waits {
+    match read_raw(segments, name)? {
+        Some(data) => decode(name, data),
+        None => Error(Missing(clone(name))),
+    }
+}
+
+/// Persists s under its content name and returns that name. An existing file of the same
+/// name must decode to exactly the same segment; anything else is a Collision and nothing
+/// is overwritten. A cold segment is stored as its zstd frame.
+pub fn store(segments: Dir, s: Segment, cold: bool) -> Result[String, SegmentError] waits {
+    let (hot, raw) = seal(s)
+    let n = Name(sequence: hot.sequence, digest: clone(hot.digest), cold: cold)
+    let name = file_name(n)
+    if let Some(existing) = read_raw(segments, name)? {
+        return match decode(name, existing) {
+            Ok(got) => if same(got, s) {
+                Ok(take name)
+            } else {
+                Error(Collision(take name))
+            },
+            Error(_) => Error(Collision(take name)),
+        }
+    }
+    let data = if cold {
+        freeze(raw)
+    } else {
+        string.into_bytes(take raw)
+    }
+    match std.file.replace(segments, name, data) {
+        Ok(()) => Ok(take name),
+        Error(NotReplaced(_)) => Error(NotStored(take name)),
+        Error(Unsynced(_)) => Error(Unsettled(take name)),
+    }
+}

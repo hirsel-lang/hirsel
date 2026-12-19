@@ -1,0 +1,301 @@
+// The board's one immutable view. The caller supplies plain facts (control maps the ledger
+// onto Input); everything shown, including staleness and next actions, is derived here so
+// every renderer says the same thing. Times are unix seconds.
+
+pub const SCHEMA: String = "hirsel.perf.board"
+
+pub const VERSION: u64 = 1u64
+
+/// A last eligible value older than this is stale.
+pub const LAST_VALID_S: u64 = 259200u64
+
+/// One published value: the last eligible measurement of a row and metric.
+pub type Eligible: key {
+    value: String,
+    unit: String,
+    commit: String,
+    attempt: String,
+    measured_at: u64,
+    support: u64,
+    denominator: String,
+    baseline: Option[String],
+    verdict: String,
+    /// The first and last commit of the range a regression was bisected to.
+    culprit: Option[(String, String)],
+    evidence: Option[String]
+}
+
+/// The newest attempt of the row's scope, kept apart from the eligible value.
+pub type Latest: key {
+    attempt: String,
+    commit: String,
+    /// running, ok, failed, deferred, fenced: <reason>, silent ...
+    status: String,
+    at: u64
+}
+
+pub type RowIn: key {
+    id: String,
+    metric: String,
+    host_class: String,
+    target: Option[String],
+    eligible: Option[Eligible],
+    latest: Option[Latest],
+    pending: List[String],
+    /// The catalog's reason when the row is not scheduled.
+    disabled: Option[String]
+}
+
+pub type FamilyIn: key {
+    id: String,
+    title: String,
+    rows: List[RowIn],
+    /// Nights (YYYY-MM-DD) inside the window that recorded nothing.
+    missing_nights: List[String]
+}
+
+pub type Line: key {
+    label: String,
+    value: String,
+    link: Option[String]
+}
+
+/// VOPR, SpeedTest and Kyber: each refuses alone.
+pub type SectionIn: key {
+    id: String,
+    title: String,
+    updated_at: Option[u64],
+    refusal: Option[String],
+    lines: List[Line]
+}
+
+pub type BoatIn: key {
+    perf_day: u64,
+    perf_cap: u64,
+    perf_live: u64,
+    perf_active_cap: u64,
+    ambiguous: u64,
+    law_day: u64,
+    law_reserve: u64,
+    vopr_day: u64
+}
+
+pub type Input: key {
+    generation: u64,
+    now: u64,
+    families: List[FamilyIn],
+    sections: List[SectionIn],
+    boat: BoatIn,
+    health: health.Facts
+}
+
+pub type RowView: key {
+    id: String,
+    metric: String,
+    host_class: String,
+    target: Option[String],
+    eligible: Option[Eligible],
+    age_s: Option[u64],
+    latest: Option[Latest],
+    pending: List[String],
+    stale: Option[String],
+    next: String
+}
+
+pub type FamilyView: key {
+    id: String,
+    title: String,
+    rows: List[RowView],
+    missing_nights: List[String],
+    stale_rows: u64
+}
+
+pub type BoatView: key {
+    boat: BoatIn,
+    perf_left: u64,
+    perf_slots_left: u64
+}
+
+pub type BoardView: key {
+    generation: u64,
+    now: u64,
+    families: List[FamilyView],
+    sections: List[SectionIn],
+    boat: BoatView,
+    health: List[health.Finding]
+}
+
+fn saturating(a: u64, b: u64) -> u64 {
+    if a > b {
+        a - b
+    } else {
+        0u64
+    }
+}
+
+/// Why a row is not current, worst first, or None.
+pub fn stale_reason(r: RowIn, now: u64) -> Option[String] {
+    if let Some(why) = r.disabled {
+        return Some("disabled: \(why)")
+    }
+    let Some(e) = r.eligible else {
+        return Some(string.from("never measured"))
+    }
+    if saturating(now, e.measured_at) > LAST_VALID_S {
+        return Some(string.from("last valid value is older than 72h"))
+    }
+    if let Some(l) = r.latest {
+        if l.attempt != e.attempt && l.status != "ok" && l.status != "running" {
+            return Some("latest attempt \(l.attempt) \(l.status)")
+        }
+    }
+    None
+}
+
+/// The one action that moves the row forward.
+pub fn next_action(r: RowIn, now: u64) -> String {
+    if option.is_some(r.disabled) {
+        return string.from("none (disabled)")
+    }
+    if !list.is_empty(r.pending) {
+        return "await \(list.len(r.pending)) pending deliveries or fence the attempt"
+    }
+    if let Some(l) = r.latest {
+        if l.status == "running" {
+            return string.from("wait for the running attempt")
+        }
+    }
+    match r.eligible {
+        None => "run \(r.id)",
+        Some(e) => if saturating(now, e.measured_at) > LAST_VALID_S {
+            "rerun \(r.id)"
+        } else if option.is_some(e.culprit) {
+            string.from("triage the culprit range")
+        } else {
+            string.from("none")
+        },
+    }
+}
+
+pub fn row_view(r: RowIn, now: u64) -> RowView {
+    let age = match r.eligible {
+        Some(e) => Some(saturating(now, e.measured_at)),
+        None => None,
+    }
+    RowView(
+        id: clone(r.id),
+        metric: clone(r.metric),
+        host_class: clone(r.host_class),
+        target: clone(r.target),
+        eligible: clone(r.eligible),
+        age_s: age,
+        latest: clone(r.latest),
+        pending: clone(r.pending),
+        stale: stale_reason(r, now),
+        next: next_action(r, now),
+    )
+}
+
+/// The view of every declared family, in the order given; rows sorted by id then metric.
+pub fn build(i: Input) -> BoardView {
+    let mut families: List[FamilyView] = list.new()
+    for f in i.families {
+        let mut rows: List[RowView] = list.new()
+        let mut stale = 0u64
+        for r in f.rows {
+            let v = row_view(r, i.now)
+            if option.is_some(v.stale) {
+                stale += 1u64
+            }
+            list.push(mut rows, take v)
+        }
+        list.sort(
+            mut rows,
+            fn(a: RowView, b: RowView) -> Order {
+                match order.compare(a.id, b.id) {
+                    Equal => order.compare(a.metric, b.metric),
+                    o => o,
+                }
+            },
+        )
+        list.push(
+            mut families,
+            FamilyView(
+                id: clone(f.id),
+                title: clone(f.title),
+                rows: rows,
+                missing_nights: clone(f.missing_nights),
+                stale_rows: stale,
+            ),
+        )
+    }
+    let b = clone(i.boat)
+    let perf_left = saturating(b.perf_cap, b.perf_day)
+    let slots = saturating(b.perf_active_cap, b.perf_live)
+    BoardView(
+        generation: i.generation,
+        now: i.now,
+        families: families,
+        sections: clone(i.sections),
+        boat: BoatView(boat: b, perf_left: perf_left, perf_slots_left: slots),
+        health: health.evaluate(i.health, i.now),
+    )
+}
+
+/// "3d 4h", "5h 2m", "42s": a compact age for humans.
+pub fn age_text(s: u64) -> String {
+    if s >= 86400u64 {
+        return "\(s / 86400u64)d \((s % 86400u64) / 3600u64)h"
+    }
+    if s >= 3600u64 {
+        return "\(s / 3600u64)h \((s % 3600u64) / 60u64)m"
+    }
+    if s >= 60u64 {
+        return "\(s / 60u64)m"
+    }
+    "\(s)s"
+}
+
+/// UTC "YYYY-MM-DD HH:MMZ" of unix seconds.
+pub fn time_text(t: u64) -> String {
+    let days: i64 = int.narrow(t / 86400u64)
+    let Some(d) = std.time.from_days(days) else {
+        return "\(t)"
+    }
+    let mut out = string.new()
+    std.time.push_date(mut out, d)
+    let rem = t % 86400u64
+    let h = rem / 3600u64
+    let m = (rem % 3600u64) / 60u64
+    string.push(mut out, " ")
+    string.push_uint(mut out, h, 10u32, 2u64, '0')
+    string.push(mut out, ":")
+    string.push_uint(mut out, m, 10u32, 2u64, '0')
+    string.push(mut out, "Z")
+    take out
+}
+
+/// Links are kept only when they are https URLs or plain relative paths; anything else is
+/// shown as text.
+pub fn safe_link(url: String) -> bool {
+    if string.is_empty(url) || string.byte_len(url) > 2048u64 {
+        return false
+    }
+    for c in string.as_bytes(url) {
+        if c <= b' '
+            || c >= 127u8
+            || c == b'"'
+            || c == b'\''
+            || c == b'<'
+            || c == b'>'
+            || c == b'\\'
+            || c == b'('
+            || c == b')' {
+            return false
+        }
+    }
+    if string.starts_with(url, "https://") {
+        return true
+    }
+    !string.contains(url, ":") && !string.starts_with(url, "/") && !string.starts_with(url, "//")
+}

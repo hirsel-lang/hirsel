@@ -1,0 +1,210 @@
+// Real-filesystem proof of the ledger root protocol. Run from this directory:
+//   mkdir -p -m 0700 /tmp/hirsel-perf-ledger-real
+//   hirsel run . --grant Stdout --dir /tmp/hirsel-perf-ledger-real
+// It works below root/ in the granted directory and removes it first.
+
+const D: String = "1111111111111111111111111111111111111111111111111111111111111111"
+
+fn batch(from: u64, to: u64) -> List[List[String]] {
+    let mut out: List[List[String]] = list.new()
+    for i in from .. to {
+        list.push(mut out, ["catalog", "rev\(i)", D])
+        list.push(mut out, ["ticket", "t\(i)", "runner", "rev\(i)", D, "2026-01-01T00:00:00Z"])
+    }
+    take out
+}
+
+fn why(step: String, e: perf_ledger.index.IndexError) -> String {
+    "\(step): \(perf_ledger.index.error_text(e))"
+}
+
+fn read(root: Dir, step: String) -> Result[perf_ledger.index.Ledger, String] waits {
+    match perf_ledger.index.read(root) {
+        Ok(l) => Ok(l),
+        Error(e) => Error(why(step, e)),
+    }
+}
+
+fn same(a: perf_ledger.index.Ledger, b: perf_ledger.index.Ledger) -> bool {
+    perf_ledger.snapshot.records(a.state) == perf_ledger.snapshot.records(b.state)
+}
+
+fn segment_files(l: perf_ledger.index.Ledger) -> Result[List[String], String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    match std.dir.list(l.segments, mut entries, None) {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("list segments")),
+    }
+    let mut out: List[String] = list.new()
+    for e in entries {
+        list.push(mut out, clone(e.name))
+    }
+    Ok(take out)
+}
+
+fn prove(root: Dir) -> Result[String, String] waits {
+    let held = match perf_ledger.index.lock(root) {
+        Ok(take h) => take h,
+        Error(e) => return Error(why("lock", e)),
+    }
+    // A second writer is refused while the first holds the lock.
+    match perf_ledger.index.lock(root) {
+        Error(Locked) => (),
+        Ok(_) => return Error(string.from("a second writer took the lock")),
+        Error(e) => return Error(why("second lock", e)),
+    }
+    let mut l = match perf_ledger.index.open(held, root) {
+        Ok(l) => l,
+        Error(e) => return Error(why("open", e)),
+    }
+    perf_ledger.index.commit(held, mut l, batch(0u64, 3u64)) ?=> |e| why("commit 1", e)
+    perf_ledger.index.commit(held, mut l, batch(3u64, 6u64)) ?=> |e| why("commit 2", e)
+    let r = read(root, "read after commits")?
+    if r.head.generation != 2u64 || !same(r, l) {
+        return Error("reader saw generation \(r.head.generation), not the writer's 2")
+    }
+
+    // A refused batch commits nothing: no record of it is visible and HEAD is unchanged.
+    let mut bad = batch(6u64, 7u64)
+    list.push(mut bad, ["ticket", "tx", "runner", "missing", D, "2026-01-01T00:00:00Z"])
+    match perf_ledger.index.commit(held, mut l, take bad) {
+        Error(Replay(_, _, _)) => (),
+        Ok(()) => return Error(string.from("a batch with an unknown catalog committed")),
+        Error(e) => return Error(why("refused batch", e)),
+    }
+    let r = read(root, "read after refusal")?
+    if r.head.generation != 2u64 || !same(r, l) || map.contains(r.state.catalogs, "rev6") {
+        return Error(string.from("a refused batch became visible"))
+    }
+
+    // Orphans: a stored but unreferenced segment and a stray temp file are invisible.
+    let orphan = perf_ledger.segment.Segment(
+        sequence: l.tip_sequence + 1u64,
+        predecessor: clone(l.head.tip),
+        records: [["catalog", "orphan", D]],
+    )
+    match perf_ledger.segment.store(l.segments, orphan, false) {
+        Ok(_) => (),
+        Error(e) => return Error("store orphan: \(perf_ledger.segment.error_text(e))"),
+    }
+    match std.file.write(l.segments, ".hirsel-tmp-0stray", b"half a segment") {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("write stray temp")),
+    }
+    let r = read(root, "read with orphans")?
+    if !same(r, l) || map.contains(r.state.catalogs, "orphan") {
+        return Error(string.from("an orphan segment became visible"))
+    }
+    perf_ledger.index.commit(held, mut l, batch(6u64, 8u64)) ?=> |e| why("commit over orphan", e)
+    let r = read(root, "read past orphan")?
+    if !same(r, l)
+        || map.contains(r.state.catalogs, "orphan")
+        || !map.contains(r.state.catalogs, "rev7") {
+        return Error(string.from("the chain adopted the orphan"))
+    }
+
+    // A checkpoint replaces replay; a corrupt or missing one is bypassed by a full rebuild.
+    perf_ledger.index.checkpoint(held, mut l) ?=> |e| why("checkpoint", e)
+    let r = read(root, "read via checkpoint")?
+    if r.rebuilt || r.suffix_bytes != 0u64 || !same(r, l) {
+        return Error(string.from("the checkpoint did not serve the reader"))
+    }
+    let digest = clone(l.head.checkpoint)
+    match std.file.replace(l.objects, digest, b"not a zstd frame") {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("corrupt checkpoint")),
+    }
+    let r = read(root, "read with corrupt checkpoint")?
+    if !r.rebuilt || !same(r, l) {
+        return Error(string.from("a corrupt checkpoint was trusted"))
+    }
+    match std.file.remove(l.objects, digest) {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("remove checkpoint")),
+    }
+    let r = read(root, "read with missing checkpoint")?
+    if !r.rebuilt || !same(r, l) {
+        return Error(string.from("a missing checkpoint broke the reader"))
+    }
+    // A writer that loaded by rebuilding checkpoints again on its next commit.
+    let mut l = match perf_ledger.index.open(held, root) {
+        Ok(l) => l,
+        Error(e) => return Error(why("reopen", e)),
+    }
+    if !l.rebuilt {
+        return Error(string.from("the writer did not notice the missing checkpoint"))
+    }
+    perf_ledger.index.commit(held, mut l, batch(8u64, 9u64)) ?=> |e| why("commit after rebuild", e)
+    let r = read(root, "read after re-checkpoint")?
+    if r.rebuilt
+        || r.head.checkpoint == digest
+        || string.is_empty(r.head.checkpoint)
+        || !same(r, l) {
+        return Error(string.from("no fresh checkpoint after the rebuild"))
+    }
+
+    // Compaction: one cold base segment, identical state, older readers keep their view.
+    let pinned = read(root, "pinned reader")?
+    let gone = match perf_ledger.index.compact(held, mut l) {
+        Ok(g) => g,
+        Error(e) => return Error(why("compact", e)),
+    }
+    let files = segment_files(l)?
+    if files != [clone(l.head.tip)] || !string.ends_with(l.head.tip, ".ndjson.zst") {
+        return Error("after compaction segments/ holds \(list.len(files)) files")
+    }
+    let r = read(root, "read after compaction")?
+    if !same(r, pinned)
+        || r.head.generation != pinned.head.generation + 1u64
+        || r.tip_sequence <= pinned.tip_sequence {
+        return Error(string.from("compaction changed the state"))
+    }
+    perf_ledger.index.commit(held, mut l, batch(9u64, 10u64))
+        ?=> |e| why("commit after compaction", e)
+    let r = read(root, "read after compaction commit")?
+    if !same(r, l) || !map.contains(r.state.catalogs, "rev9") {
+        return Error(string.from("a commit on the compacted chain was lost"))
+    }
+
+    // A corrupt committed link fails closed; it is never read as an empty ledger.
+    let base = clone(files[0u64])
+    match std.file.replace(l.segments, base, b"garbage") {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("corrupt base")),
+    }
+    match perf_ledger.index.read(root) {
+        Error(Chain(_)) => (),
+        Ok(_) => return Error(string.from("a corrupt committed segment was read")),
+        Error(e) => return Error(why("corrupt base", e)),
+    }
+    Ok("ledger root ok: \(list.len(gone)) unlinked by compaction, generation \(l.head.generation)")
+}
+
+pub fn main(d: Dir, out: Stdout) -> Result[(), Exit] waits {
+    let _ = std.dir.remove_all(d, "root")
+    let root = match std.dir.create_dir_all(d, "root") {
+        Ok(r) => r,
+        Error(_) => {
+            let _ = stdout.write(out, "ledger proof FAILED: cannot create root\n")
+            return Error(Exit(status: 1))
+        },
+    }
+    let result = match prove(root) {
+        Ok(line) => match perf_ledger.index.lock(root) {
+            // The proof's Lock was dropped on return, so the root is free again.
+            Ok(_) => Ok(line),
+            Error(e) => Error(why("lock after release", e)),
+        },
+        Error(e) => Error(e),
+    }
+    match result {
+        Ok(line) => {
+            let _ = stdout.write(out, "\(line)\n")
+            Ok(())
+        },
+        Error(e) => {
+            let _ = stdout.write(out, "ledger proof FAILED: \(e)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}
