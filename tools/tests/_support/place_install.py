@@ -44,9 +44,11 @@ def assert_inputs(case, profile, name, prefix, helpers):
     actions = case.actions(profile, f'{root} + deps(attrfilter(category, place_assemble, {root}), 1)')
     native = sys.platform == 'linux' and platform.machine() == 'x86_64'
     native_dirs = ['symlinked_dir'] if native else []
-    packed_place = ['copy' if native else 'source_tool', 'source_registration']
+    source_tools = ['copy' if native else 'source_tool', 'source_registration'] * 3 + [
+        'source_tool', 'source_registration',
+    ]
     case.assertCountEqual([row['category'] for row in actions.values() if 'category' in row],
-                          ['symlinked_dir', *native_dirs, *packed_place, 'place_assemble', 'place_images', 'rustc'] +
+                          ['symlinked_dir', *native_dirs, *source_tools, 'place_assemble', 'place_images', 'rustc'] +
                           ['toolchain_helper'] * (len(helpers) - 1))
     assembly, = [v['cmd'] for v in actions.values() if v.get('category') == 'place_assemble']
     case.assertIn(f'__{prefix}-images__', assembly)

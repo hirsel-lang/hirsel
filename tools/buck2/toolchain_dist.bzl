@@ -377,9 +377,16 @@ def _place_test_install_impl(ctx):
         category = "place_assemble",
     )
     packed_place = ctx.attrs.packed_place[DefaultInfo]
+    read_source = ctx.attrs.read_source[DefaultInfo]
+    read_source_pin = read_source.sub_targets["pin"][DefaultInfo].default_outputs[0]
     extras = {
         "libexec/hirsel/hirsel-packed-place": packed_place.default_outputs[0],
         "libexec/hirsel/hirsel-packed-place.pin": packed_place.sub_targets["pin"][DefaultInfo].default_outputs[0],
+        "libexec/hirsel/hirsel-read-source": read_source.default_outputs[0],
+        "libexec/hirsel/" + read_source_pin.basename: read_source_pin,
+    } | {
+        "libexec/hirsel/" + name: path
+        for name, path in (plans_files(ctx.attrs.plans) | os_worker_files(ctx.attrs.os_worker)).items()
     }
     if ctx.attrs.native_cli:
         native_cli = ctx.attrs.native_cli[DefaultInfo].default_outputs[0]
@@ -400,6 +407,9 @@ _place_test_install = rule(
         "helpers": attrs.dict(attrs.string(), attrs.dep()),
         "native_cli": attrs.option(attrs.dep(), default = None),
         "packed_place": attrs.dep(default = "root//:hirsel-packed-place"),
+        "plans": attrs.dep(default = "root//:hirsel-plans"),
+        "os_worker": attrs.dep(default = "root//:hirsel-os-worker"),
+        "read_source": attrs.dep(default = "root//:hirsel-read-source"),
     },
 )
 
