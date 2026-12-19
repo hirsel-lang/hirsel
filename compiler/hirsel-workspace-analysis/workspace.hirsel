@@ -18,6 +18,7 @@ type CachedMember {
 pub type Workspace {
     snapshot: WorkspaceSnapshot,
     std_capture: Result[Bytes, String],
+    toolchains: Map[String, List[hcompiler.check.VerifiedArchive]],
     published: List[hcompiler.check.VerifiedArchive],
     sources: hcompiler.check.SourceReads,
     sessions: Map[String, hcompiler.check.Session],
@@ -37,6 +38,7 @@ pub fn new() -> Workspace {
             include_tests: true,
         ),
         std_capture: Error("the toolchain's std@1 capture was not supplied"),
+        toolchains: map.new(),
         published: list.new(),
         sources: hcompiler.check.source_reads(true),
         sessions: map.new(),
@@ -51,8 +53,49 @@ pub fn set_std(mut ws: Workspace, take standard: Result[Bytes, String]) {
     ws.std_capture = take standard
 }
 
+pub fn set_toolchain(mut ws: Workspace, id: String, raw: Bytes) -> Result[(), String] {
+    if id == "std@1" {
+        ws.std_capture = Ok(clone(raw))
+        return Ok(())
+    }
+    let archives = unpack_toolchain_hpkg(raw, clone(id))?
+    map.insert(mut ws.toolchains, clone(id), take archives)
+    Ok(())
+}
+
+pub fn set_toolchain_hpkg(mut ws: Workspace, id: String, raw: Bytes) -> Result[(), String] {
+    set_toolchain(mut ws, id, raw)
+}
+
 pub fn set_published(mut ws: Workspace, take archives: List[hcompiler.check.VerifiedArchive]) {
     ws.published = take archives
+}
+
+pub fn set_published_hpkg(mut ws: Workspace, frames: List[(String, Bytes)]) -> Result[(), String] {
+    let mut out: List[hcompiler.check.VerifiedArchive] = list.new()
+    let mut seen: Map[String, String] = map.new()
+    for (root, raw) in frames {
+        let unpacked = if string.is_empty(root) {
+            unpack_hpkg_bytes(raw)?
+        } else {
+            unpack_hpkg_by_root(raw, root)?
+        }
+        for a in unpacked {
+            match map.get(seen, a.id) {
+                Some(prev_root) => {
+                    if prev_root != a.root {
+                        return Error("conflicting published archive root for \(a.id)")
+                    }
+                },
+                None => {
+                    map.insert(mut seen, clone(a.id), clone(a.root))
+                    list.push(mut out, clone(a))
+                },
+            }
+        }
+    }
+    ws.published = take out
+    Ok(())
 }
 
 pub fn revision(ws: Workspace) -> String {
@@ -110,6 +153,26 @@ pub fn source_bytes(ws: Workspace, path: String) -> Option[Bytes] {
         }
     }
     None
+}
+
+fn combined_archive_pool(ws: Workspace) -> List[hcompiler.check.VerifiedArchive] {
+    let mut out: List[hcompiler.check.VerifiedArchive] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    for a in ws.published {
+        if option.is_none(map.get(seen, a.id)) {
+            map.insert(mut seen, clone(a.id), true)
+            list.push(mut out, clone(a))
+        }
+    }
+    for (_, arcs) in ws.toolchains {
+        for a in arcs {
+            if option.is_none(map.get(seen, a.id)) {
+                map.insert(mut seen, clone(a.id), true)
+                list.push(mut out, clone(a))
+            }
+        }
+    }
+    take out
 }
 
 fn select_published_closure(
@@ -408,7 +471,7 @@ fn check_single_member(
     if list.is_empty(lines2) || (lines2[0] != "sources" && lines2[0] != "sources std@1") {
         return manifest_error_member(member_dir, "unreadable source capture plan")
     }
-    let needs_std = lines2[0] == "sources std@1"
+    let mut needs_std = lines2[0] == "sources std@1"
     for i in 1u64 .. list.len(lines2) {
         let wanted = view lines2[i]
         if wanted == "hirsel.test.lock" {
@@ -431,6 +494,15 @@ fn check_single_member(
         }
         record_capture_file(mut cap, clone(wanted), data)
     }
+    let pool = combined_archive_pool(ws)
+    let needed_published = select_published_closure(want_archives, take pool)
+    for a in needed_published {
+        for (_, tgt) in a.aliases {
+            if tgt == "std@1" {
+                needs_std = true
+            }
+        }
+    }
     let std_bytes = if needs_std {
         match view ws.std_capture {
             Ok(s) => clone(s),
@@ -439,7 +511,6 @@ fn check_single_member(
     } else {
         list.new()
     }
-    let needed_published = select_published_closure(want_archives, ws.published)
     let input_res = if test_mode {
         hcompiler.check.member_test_check_input_with_published(
             cap,
@@ -674,11 +745,21 @@ fn check_all(mut ws: Workspace) {
         }
         let lock_bytes = match view snap.root_lock {
             Some(b) => clone(b),
-            None => synthesize_member_lock([clone(meta)], false, ws.published),
+            None => synthesize_member_lock_with_toolchains(
+                [clone(meta)],
+                false,
+                ws.published,
+                ws.toolchains,
+            ),
         }
         let test_lock_bytes = match view snap.root_test_lock {
             Some(b) => clone(b),
-            None => synthesize_member_lock([take meta], true, ws.published),
+            None => synthesize_member_lock_with_toolchains(
+                [take meta],
+                true,
+                ws.published,
+                ws.toolchains,
+            ),
         }
         let res = check_single_member(
             mut ws,
@@ -736,11 +817,21 @@ fn check_all(mut ws: Workspace) {
     }
     let lock_bytes = match view snap.root_lock {
         Some(b) => clone(b),
-        None => synthesize_member_lock(parsed_metas, false, ws.published),
+        None => synthesize_member_lock_with_toolchains(
+            parsed_metas,
+            false,
+            ws.published,
+            ws.toolchains,
+        ),
     }
     let test_lock_bytes = match view snap.root_test_lock {
         Some(b) => clone(b),
-        None => synthesize_member_lock(take parsed_metas, true, ws.published),
+        None => synthesize_member_lock_with_toolchains(
+            take parsed_metas,
+            true,
+            ws.published,
+            ws.toolchains,
+        ),
     }
     for m in snap.members {
         let res = check_single_member(
