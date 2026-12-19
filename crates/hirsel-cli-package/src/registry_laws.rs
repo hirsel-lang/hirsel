@@ -95,9 +95,44 @@ pub(crate) fn auth() -> serde_json::Value {
     ])
 }
 
-#[path = "../../hirsel-pkg-registry/src/registry_verify/laws/takedown.rs"]
-mod takedown;
-pub(crate) use takedown::signed_takedown;
+pub(crate) fn signed_takedown(
+    authority: &str,
+    scope: &str,
+    root: [u8; 32],
+    previous: serde_json::Value,
+    message: &str,
+    seed: u8,
+) -> (serde_json::Value, Vec<u8>) {
+    let key = signer(seed);
+    let intent = serde_json::to_vec(&json!([
+        "hirsel-intent-v1",
+        format!("https://{authority}"),
+        "takedown",
+        scope,
+        "0",
+        hex(&root),
+        [previous, ["legal", message]]
+    ]))
+    .unwrap();
+    let auth = json!([
+        ["ed25519", b64(key.public_key().as_ref())],
+        hex(&Sha256::digest(&intent)),
+        null,
+        b64(key.sign(&intent).as_ref())
+    ]);
+    (
+        json!([
+            "takedown",
+            hex(&root),
+            previous,
+            "legal",
+            message,
+            "30",
+            auth
+        ]),
+        intent,
+    )
+}
 
 fn release_row(root: Root) -> Vec<u8> {
     serde_json::to_vec(&json!([
