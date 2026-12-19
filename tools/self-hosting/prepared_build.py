@@ -176,6 +176,8 @@ def owner_units(
         ("eval_cli", (HERE / "prepared_eval.hirsel").read_bytes()),
         ("audit_cli", (HERE / "prepared_audit_model.hirsel").read_bytes()),
         ("audit_cli", (HERE / "prepared_audit.hirsel").read_bytes()),
+        ("dep_edit_cli", (HERE / "prepared_dep_edit_hcfg.hirsel").read_bytes()),
+        ("dep_edit_cli", (HERE / "prepared_dep_edit.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 
