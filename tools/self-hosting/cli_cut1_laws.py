@@ -337,6 +337,82 @@ def check_version_and_upgrade() -> None:
     assert rut.returncode == 1 and rut.stdout == "" and "hirsel: unowned_prefix:" in rut.stderr, rut
 
 
+def check_vendor_info_and_docs() -> None:
+    import hashlib
+
+    # 1. `vendor info` requires --json
+    r = subprocess.run([str(HIRSEL), "vendor", "info"], cwd=ROOT, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 2 and "vendor info requires --json" in r.stderr, r
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        # No workspace -> skip="no-workspace", key=null
+        r0 = subprocess.run([str(HIRSEL), "vendor", "info", "--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert r0.returncode == 0 and r0.stderr == "", r0
+        e0 = json.loads(r0.stdout)
+        assert e0["command"] == "vendor info" and e0["result"]["skip"] == "no-workspace" and e0["result"]["key"] is None, e0
+
+        # Workspace without lock -> skip="no-lock", workspace digest computed from sorted member IDs
+        (cwd / "pkg-b").mkdir()
+        (cwd / "pkg-a").mkdir()
+        (cwd / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["pkg-b", "pkg-a"])\n')
+        (cwd / "pkg-b/hirsel.hcfg").write_text('pkg_v1.Package(name: "local/b", version: "2.1.0", charge: ChargeV1, sources: [], dependencies: [])\n')
+        (cwd / "pkg-a/hirsel.hcfg").write_text('pkg_v1.Package(name: "local/a", version: "1.0.0", charge: ChargeV1, sources: [], dependencies: [])\n')
+        want_ws = hashlib.sha256(b"local/a@1\nlocal/b@2").hexdigest()
+        r1 = subprocess.run([str(HIRSEL), "vendor", "info", "--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert r1.returncode == 0 and r1.stderr == "", r1
+        e1 = json.loads(r1.stdout)
+        assert e1["result"]["skip"] == "no-lock" and e1["result"]["workspace"] == want_ws and e1["result"]["key"] is None, e1
+
+        # With hirsel.lock -> key matches exact Rust preimage JSON hash
+        lock_bytes = b'pkg_v1.Lock(packages: [])\n'
+        (cwd / "hirsel.lock").write_bytes(lock_bytes)
+        want_lock = hashlib.sha256(lock_bytes).hexdigest()
+        preimage = json.dumps(
+            {"schema": 1, "release_record_sha256": None, "workspace": want_ws, "lock_sha256": want_lock},
+            separators=(",", ":"),
+        ).encode()
+        want_key = hashlib.sha256(preimage).hexdigest()
+        r2 = subprocess.run([str(HIRSEL), "vendor", "info", "--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert r2.returncode == 0 and r2.stderr == "", r2
+        e2 = json.loads(r2.stdout)
+        assert e2["result"] == {
+            "schema": 1,
+            "key": want_key,
+            "skip": None,
+            "release_record_sha256": None,
+            "workspace": want_ws,
+            "lock_sha256": want_lock,
+        }, e2
+
+    # 2. `docs search`, `docs show`, `docs dump` argument validation & missing-sidecar contract
+    for args, cmd, contract, field, substr in (
+        (["docs", "search", "--json"], "docs search", "read", "arguments", "docs search requires QUERY"),
+        (["docs", "show", "--json"], "docs show", "read", "arguments", "docs show requires ID"),
+        (["docs", "dump", "--json"], "docs dump", "execute", "arguments", "docs dump requires DIR"),
+        (["docs", "search", "foo", "--limit", "0", "--json"], "docs search", "read", "limit", "between 1 and 100"),
+        (["docs", "search", "foo", "--limit", "101", "--json"], "docs search", "read", "limit", "between 1 and 100"),
+    ):
+        rd = subprocess.run([str(HIRSEL), *args], capture_output=True, text=True, timeout=30)
+        assert rd.returncode == 2 and rd.stderr == "", (args, rd)
+        denv = json.loads(rd.stdout)
+        assert denv["command"] == cmd and denv["contract"] == contract and denv["exit"] == 2, (args, denv)
+        assert denv["error"]["code"] == "invalid_input" and denv["error"]["field"] == field and substr in denv["error"]["message"], (args, denv)
+
+    for args, cmd, contract in (
+        (["docs", "search", "hot reload", "--json"], "docs search", "read"),
+        (["docs", "show", "guide/primer", "--json"], "docs show", "read"),
+        (["docs", "dump", "out-dir", "--json"], "docs dump", "execute"),
+    ):
+        rd = subprocess.run([str(HIRSEL), *args], capture_output=True, text=True, timeout=30)
+        assert rd.returncode == 66 and rd.stderr == "", (args, rd)
+        denv = json.loads(rd.stdout)
+        assert denv["command"] == cmd and denv["contract"] == contract and denv["exit"] == 66 and denv["exit_class"] == "missing", (args, denv)
+        assert denv["error"]["code"] == "missing_file" and "hirsel explain index" in denv["error"]["message"], (args, denv)
+    rdt = subprocess.run([str(HIRSEL), "docs", "search", "hot reload"], capture_output=True, text=True, timeout=30)
+    assert rdt.returncode == 66 and rdt.stdout == "" and "hirsel: missing_file:" in rdt.stderr, rdt
+
+
 def main() -> None:
     check_settings_describe()
     check_simple_namespaces()
@@ -344,7 +420,8 @@ def main() -> None:
     check_config_vector_package()
     check_data_check()
     check_version_and_upgrade()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, and upgrade passed")
+    check_vendor_info_and_docs()
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, and docs passed")
 
 
 if __name__ == "__main__":

@@ -1481,3 +1481,250 @@ pub fn serve_data_check(
     }
     data_check_report(given, raw, root_name, schema_json, loaded.plan.schema, loaded.rules, checked.report, json)
 }
+
+fn json_opt_str(value: Option[String]) -> String {
+    match value {
+        Some(v) => json_quoted(v),
+        None => "null",
+    }
+}
+
+fn sha256_hex(data: Bytes) -> String {
+    let digest = standalone.sha256_bytes(data)
+    "\(digest:x)"
+}
+
+fn join_rel(prefix: String, name: String) -> String {
+    if string.is_empty(prefix) || prefix == "." {
+        return clone(name)
+    }
+    "\(prefix)/\(name)"
+}
+
+fn normalize_dir_rel(given: String) -> Option[String] {
+    if string.is_empty(given) || given == "." {
+        return Some("")
+    }
+    let b = string.as_bytes(given)
+    let n = list.len(b)
+    if b[0] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(given, start, i)
+            if part == ".." {
+                return None
+            }
+            if !string.is_empty(part) && part != "." {
+                list.push(mut parts, clone(part))
+            }
+            start = i + 1
+        }
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+fn version_major_str(ver: String) -> Option[u32] {
+    let b = string.as_bytes(ver)
+    let mut i = 0u64
+    while i < list.len(b) && b[i] >= b'0' && b[i] <= b'9' {
+        i += 1
+    }
+    if i == 0 || i >= list.len(b) || b[i] != b'.' {
+        return None
+    }
+    let Ok(n) = int.parse_decimal_span(b, 0, i, 4294967295) else {
+        return None
+    }
+    Some(int.narrow(n))
+}
+
+fn parse_package_id(doc: source.hcfg.Document, pkg_node: source.hcfg.NodeId) -> Option[(String, u32)] {
+    let Some(name_id) = find_labelled_child(doc, pkg_node, "name") else { return None }
+    let Some(ver_id) = find_labelled_child(doc, pkg_node, "version") else { return None }
+    let Some(name) = decode_str(doc, name_id) else { return None }
+    let Some(ver) = decode_str(doc, ver_id) else { return None }
+    let Some(major) = version_major_str(ver) else { return None }
+    Some((take name, major))
+}
+
+fn read_manifest_if_present(d: Dir, rel: String) -> Result[Option[Bytes], String] waits {
+    let mut file = match host.open(d, rel, Read) {
+        Ok(take f) => take f,
+        Error(NotFound) => return Ok(None),
+        Error(Denied) => return Error("Permission denied (os error 13)"),
+        Error(_) => return Error("cannot open \(rel)"),
+    }
+    let maximum = source.hcfg.limits().bytes + 1
+    let mut raw: Bytes = list.new()
+    while list.len(raw) < maximum {
+        let mut chunk: Bytes = list.with_capacity(order.min(65536u64, maximum - list.len(raw)))
+        let Ok(n) = host.read(mut file, mut chunk) else {
+            let _ = host.close(take file)
+            return Error("cannot read \(rel)")
+        }
+        if n == 0 {
+            break
+        }
+        list.append(mut raw, list.slice(chunk, 0, n))
+    }
+    let _ = host.close(take file)
+    Ok(Some(take raw))
+}
+
+fn vendor_info_invalid(message: String) -> render.Output {
+    let q = json_quoted(message)
+    render.Output(
+        status: 2,
+        out: "{\"v\":2,\"command\":\"vendor info\",\"contract\":\"read\",\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Invalid\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"invalid_input\",\"message\":\(q),\"field\":\"arguments\"}],\"error\":{\"code\":\"invalid_input\",\"exit_class\":\"invalid\",\"message\":\(q),\"retry\":{\"kind\":\"none\"},\"field\":\"arguments\"},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn vendor_info_ok(
+    key: Option[String],
+    skip: Option[String],
+    ws: Option[String],
+    lock_hash: Option[String],
+) -> render.Output {
+    let result = "{\"schema\":1,\"key\":\(json_opt_str(key)),\"skip\":\(json_opt_str(skip)),\"release_record_sha256\":null,\"workspace\":\(json_opt_str(ws)),\"lock_sha256\":\(json_opt_str(lock_hash))}"
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"vendor info\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn member_id_less(a: (String, u32), b: (String, u32)) -> bool {
+    if a.0 != b.0 {
+        return str_less(a.0, b.0)
+    }
+    a.1 < b.1
+}
+
+pub fn serve_vendor_info(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    if !json {
+        return supplied.refusal("vendor info requires --json")
+    }
+    let given = match request.positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    let Some(dir_rel) = normalize_dir_rel(given) else {
+        return vendor_info_invalid("cannot inspect \(given): path must be relative to the current working directory")
+    }
+    let manifest_rel = join_rel(dir_rel, "hirsel.hcfg")
+    let raw_opt = match read_manifest_if_present(d, manifest_rel) {
+        Ok(take r) => take r,
+        Error(take msg) => return vendor_info_invalid(take msg),
+    }
+    let Some(take raw) = take raw_opt else {
+        return vendor_info_ok(None, Some("no-workspace"), None, None)
+    }
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    let doc = match source.hcfg.read(clone(raw), syntax) {
+        Ok(take d) => take d,
+        Error(_) => return vendor_info_invalid("invalid manifest \(manifest_rel)"),
+    }
+    let first = source.hcfg.node(doc, source.hcfg.root()).token
+    let last = source.hcfg.root_name(doc)
+    let module = token_text(doc, first)
+    let root = token_text(doc, last)
+    if module != "pkg_v1" || (root != "Package" && root != "Workspace") {
+        return vendor_info_invalid("expected pkg_v1.Package or pkg_v1.Workspace in \(manifest_rel)")
+    }
+    let mut ids: List[(String, u32)] = list.new()
+    if root == "Package" {
+        let Some(id) = parse_package_id(doc, source.hcfg.root()) else {
+            return vendor_info_invalid("invalid pkg_v1.Package in \(manifest_rel)")
+        }
+        list.push(mut ids, take id)
+    } else {
+        if let Some(root_pkg) = find_labelled_child(doc, source.hcfg.root(), "root_package") {
+            let rnode = source.hcfg.node(doc, root_pkg)
+            if rnode.kind == source.hcfg.CALL && token_text(doc, rnode.token) == "Some" && rnode.count == 1 {
+                let inner = source.hcfg.child(doc, root_pkg, 0)
+                let Some(id) = parse_package_id(doc, inner) else {
+                    return vendor_info_invalid("invalid root_package in \(manifest_rel)")
+                }
+                list.push(mut ids, take id)
+            }
+        }
+        if let Some(members_id) = find_labelled_child(doc, source.hcfg.root(), "members") {
+            let mnode = source.hcfg.node(doc, members_id)
+            for k in 0u32 .. mnode.count {
+                let item = source.hcfg.child(doc, members_id, k)
+                let Some(mrel) = decode_str(doc, item) else {
+                    return vendor_info_invalid("invalid workspace member path in \(manifest_rel)")
+                }
+                let Some(norm) = normalize_dir_rel(join_rel(dir_rel, mrel)) else {
+                    return vendor_info_invalid("invalid workspace member path \(mrel)")
+                }
+                let member_manifest = join_rel(norm, "hirsel.hcfg")
+                let mraw = match read_bounded(d, member_manifest, member_manifest) {
+                    Ok(take data) => take data,
+                    Error(take msg) => return vendor_info_invalid(take msg),
+                }
+                let mdoc = match source.hcfg.read(clone(mraw), syntax) {
+                    Ok(take md) => take md,
+                    Error(_) => return vendor_info_invalid("invalid member manifest \(member_manifest)"),
+                }
+                let Some(id) = parse_package_id(mdoc, source.hcfg.root()) else {
+                    return vendor_info_invalid("invalid pkg_v1.Package in \(member_manifest)")
+                }
+                list.push(mut ids, take id)
+            }
+        }
+    }
+    let _ = t
+    // Sort by (name, major) matching BTreeMap<Id, Member>.
+    let n = list.len(ids)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && member_id_less(ids[j], ids[j - 1]) {
+            let a = clone(ids[j - 1])
+            let b = clone(ids[j])
+            ids[j - 1] = take b
+            ids[j] = take a
+            j -= 1
+        }
+    }
+    let mut joined = string.new()
+    for i in 0u64 .. list.len(ids) {
+        if i > 0 {
+            string.push_char(mut joined, '\n')
+        }
+        let (name, major) = view ids[i]
+        string.push(mut joined, "\(name)@\(major)")
+    }
+    let ws_hash = sha256_hex(clone(string.as_bytes(joined)))
+    let lock_rel = join_rel(dir_rel, "hirsel.lock")
+    let lock_opt = match read_manifest_if_present(d, lock_rel) {
+        Ok(take r) => take r,
+        Error(take msg) => return vendor_info_invalid(take msg),
+    }
+    let Some(take lock_bytes) = take lock_opt else {
+        return vendor_info_ok(None, Some("no-lock"), Some(ws_hash), None)
+    }
+    let lock_hash = sha256_hex(take lock_bytes)
+    let preimage = "{\"schema\":1,\"release_record_sha256\":null,\"workspace\":\(json_quoted(ws_hash)),\"lock_sha256\":\(json_quoted(lock_hash))}"
+    let key_hash = sha256_hex(clone(string.as_bytes(preimage)))
+    vendor_info_ok(Some(key_hash), None, Some(ws_hash), Some(lock_hash))
+}
