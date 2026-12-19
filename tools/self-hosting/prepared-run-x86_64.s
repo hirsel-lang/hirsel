@@ -1650,4 +1650,194 @@ prepared_open_default_store:
     pop rbx
     finish
 .size prepared_open_default_store, .-prepared_open_default_store
+
+# Atomically write a regular file under a writable Dir with exact mode 0400 or 0500.
+# rdi = sret (Result[(), IoError]), rsi = dir, rdx = name Bytes*, rcx = data Bytes*, r8 = mode.
+.globl prepared_write_staged
+.hidden prepared_write_staged
+.type prepared_write_staged,@function
+prepared_write_staged:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 640
+    mov r12, rdi
+    mov rax, rsi
+    shr rax, 32
+    test rax, rax
+    jnz .Lws_denied
+    cmp esi, 3
+    jb .Lws_denied
+    mov [rsp + 560], rsi
+    cmp r8, 0x100                     # 0400
+    je .Lws_mode_ok
+    cmp r8, 0x140                     # 0500
+    jne .Lws_denied
+.Lws_mode_ok:
+    mov [rsp + 552], r8
+    mov rax, [rcx]
+    mov [rsp + 536], rax
+    mov rax, [rcx + 8]
+    mov [rsp + 544], rax
+    mov r13, [rdx]
+    mov r14, [rdx + 8]
+    test r14, r14
+    jz .Lws_denied
+    cmp r14, 200
+    ja .Lws_denied
+    cmp r14, 1
+    jne .Lws_chk_dotdot
+    cmp byte ptr [r13], 46
+    je .Lws_denied
+    jmp .Lws_copy_name_init
+.Lws_chk_dotdot:
+    cmp r14, 2
+    jne .Lws_copy_name_init
+    cmp byte ptr [r13], 46
+    jne .Lws_copy_name_init
+    cmp byte ptr [r13 + 1], 46
+    je .Lws_denied
+.Lws_copy_name_init:
+    mov rdi, r13
+    mov rsi, rsp
+    mov rcx, r14
+.Lws_copy_name:
+    movzx eax, byte ptr [rdi]
+    test eax, eax
+    jz .Lws_denied
+    cmp eax, 47                       # '/'
+    je .Lws_denied
+    mov [rsi], al
+    add rdi, 1
+    add rsi, 1
+    sub rcx, 1
+    jnz .Lws_copy_name
+    mov byte ptr [rsi], 0
+    # Build ".stage.<8-hex-pid>.<name>\0" at [rsp + 256]
+    mov eax, 39                       # getpid
+    syscall
+    mov r15d, eax
+    mov byte ptr [rsp + 256], '.'
+    mov byte ptr [rsp + 257], 's'
+    mov byte ptr [rsp + 258], 't'
+    mov byte ptr [rsp + 259], 'a'
+    mov byte ptr [rsp + 260], 'g'
+    mov byte ptr [rsp + 261], 'e'
+    mov byte ptr [rsp + 262], '.'
+    lea rdi, [rsp + 263]
+    mov ecx, 8
+.Lws_hex_loop:
+    rol r15d, 4
+    mov eax, r15d
+    and eax, 15
+    cmp eax, 10
+    jb .Lws_hex_digit
+    add eax, 87                       # 'a' - 10
+    jmp .Lws_hex_store
+.Lws_hex_digit:
+    add eax, 48                       # '0'
+.Lws_hex_store:
+    mov [rdi], al
+    add rdi, 1
+    sub ecx, 1
+    jnz .Lws_hex_loop
+    mov byte ptr [rdi], '.'
+    add rdi, 1
+    mov rsi, rsp
+    mov rcx, r14
+    rep movsb
+    mov byte ptr [rdi], 0
+    # openat2(dir_fd, tmp_name, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600, strict)
+    lea rdx, [rsp + 512]
+    mov qword ptr [rdx], 0xa00c1
+    mov qword ptr [rdx + 8], 0x180
+    mov qword ptr [rdx + 16], 0x0e
+    mov edi, dword ptr [rsp + 560]
+    lea rsi, [rsp + 256]
+    mov r10d, 24
+    mov eax, 437                      # openat2
+    syscall
+    test rax, rax
+    js .Lws_err
+    mov ebx, eax
+    mov r13, [rsp + 536]
+    mov r14, [rsp + 544]
+.Lws_write_loop:
+    test r14, r14
+    jz .Lws_written
+    mov edi, ebx
+    mov rsi, r13
+    mov rdx, r14
+    mov eax, 1                        # write
+    syscall
+    cmp rax, -4                       # EINTR
+    je .Lws_write_loop
+    test rax, rax
+    js .Lws_fail_unlink
+    jz .Lws_fail_io
+    add r13, rax
+    sub r14, rax
+    jmp .Lws_write_loop
+.Lws_written:
+    mov edi, ebx
+    mov rsi, [rsp + 552]
+    mov eax, 91                       # fchmod
+    syscall
+    test rax, rax
+    js .Lws_fail_unlink
+    mov edi, ebx
+    mov eax, 74                       # fsync
+    syscall
+    test rax, rax
+    js .Lws_fail_unlink
+    mov edi, ebx
+    mov eax, 3                        # close
+    syscall
+    test rax, rax
+    js .Lws_unlink_only
+    mov edi, dword ptr [rsp + 560]
+    lea rsi, [rsp + 256]
+    mov edx, edi
+    mov r10, rsp
+    xor r8d, r8d
+    mov eax, 316                      # renameat2
+    syscall
+    test rax, rax
+    js .Lws_unlink_only
+    mov qword ptr [r12], 0
+    mov qword ptr [r12 + 8], 0
+    mov qword ptr [r12 + 16], 0
+    jmp .Lws_done
+.Lws_fail_io:
+    mov rax, -5
+.Lws_fail_unlink:
+    mov r15, rax
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    mov rax, r15
+.Lws_unlink_only:
+    mov r15, rax
+    mov edi, dword ptr [rsp + 560]
+    lea rsi, [rsp + 256]
+    xor edx, edx
+    mov eax, 263                      # unlinkat
+    syscall
+    mov rax, r15
+    jmp .Lws_err
+.Lws_denied:
+    mov rax, -13
+.Lws_err:
+    call .Lps_write_io_err
+.Lws_done:
+    add rsp, 640
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_write_staged, .-prepared_write_staged
 .section .note.GNU-stack,"",@progbits

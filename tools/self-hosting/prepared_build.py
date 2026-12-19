@@ -27,7 +27,7 @@ import secret_tool
 import settings_data
 from source_tools import _read_regular_nofollow
 import toolchain_programs
-from tools.compiler_cycle import dev_control, development, producer, seed, session
+from tools.compiler_cycle import dev_control, development, empty_shell, producer, seed, session
 from tools.compiler_cycle.build_cache import ComponentSpec
 from tools.compiler_cycle.errors import Refused
 from tools.lib.atomic import atomic_write_bytes
@@ -101,10 +101,13 @@ def owner_units(
     compiler, pin, standard, schemas, cli,
     lsp_digest, lsp_std_digest, lsp_hcfg_schemas_digest,
     dev_control_digest, place_starter_digest, secret_tool_digest,
+    empty_shell_digest, empty_shell_descriptor,
     tasks_shell_digest="",
 ):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
             + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR)
+            + constant("empty_shell_pin", empty_shell_digest)
+            + constant("empty_shell_descriptor_pin", empty_shell_descriptor)
             + constant("tasks_shell_pin", tasks_shell_digest)
             + constant("lsp_pin", lsp_digest) + constant("lsp_std_pin", lsp_std_digest)
             + constant("lsp_hcfg_schemas_pin", lsp_hcfg_schemas_digest)
@@ -212,6 +215,8 @@ def owner_units(
         ("checker_scope", (ROOT / "tools/compiler_cycle/hirsel-build-cache/checker_scope.hirsel").read_bytes()),
         ("root_state", (ROOT / "tools/compiler_cycle/hirsel-build-cache/root_state.hirsel").read_bytes()),
         ("self_host", (HERE / "prepared_build_cache.hirsel").read_bytes()),
+        ("self_host", (HERE / "prepared_self_host_gen.hirsel").read_bytes()),
+        ("self_host", (HERE / "prepared_self_host_helpers.hirsel").read_bytes()),
         ("self_host", (HERE / "prepared_self_host.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
@@ -237,7 +242,7 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
                    ".Lopen_installed_file", ".Linstalled_dir_path", ".Lissue_installed", ".Lissue_libexec",
                    "prepared_parallelism", "prepared_poll_ready",
                    ".Lopen_readonly_dir", ".Lstat_dir", ".Lopen_default_store",
-                   ".Lissue_piped",
+                   ".Lissue_piped", ".Lwrite_staged",
                    ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace",
                    ".Lgen_image", ".Lgen_named", ".Lgen_slot", ".Lgen_compiler",
                    ".Lgen_home", ".Lgen_open", ".Lgen_dir_meta", ".Lgen_file_meta", ".Lgen_inherit")
@@ -350,6 +355,14 @@ def launcher(cache, work):
     diag_data = diag_catalogue.explain_data_cached(cache, ROOT)
     cli = cli_args_differential.units(diag_data)
     tools = cli_dev_loop.toolchain(work, loaded["kit"])
+    empty_info = empty_shell.ensure_empty_shell()
+    empty_shell_bytes = empty_info["shell"].read_bytes()
+    empty_shell_digest = empty_info["receipt"]["image_sha256"]
+    empty_shell_descriptor = empty_info["receipt"]["descriptor_digest"]
+    if sha256(empty_shell_bytes).hexdigest() != empty_shell_digest:
+        raise Refused("empty-shell changed after verification")
+    atomic_write_bytes(tools / "empty-shell", empty_shell_bytes, mode=0o400)
+    atomic_write_bytes(tools / "empty-shell.descriptor", empty_shell_descriptor.encode("ascii"), mode=0o400)
     live_tasks = _load_live_tasks_shell()
     tasks_shell_digest = ""
     if live_tasks is not None:
@@ -371,11 +384,12 @@ def launcher(cache, work):
     owner = owner_units(
         compiler[1], built.digest, standard, schemas, cli,
         lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
-        dev_ctrl.digest, starter.digest, sec_tool.digest, tasks_shell_digest,
+        dev_ctrl.digest, starter.digest, sec_tool.digest,
+        empty_shell_digest, empty_shell_descriptor, tasks_shell_digest,
     )
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
-        "23664f0f825336b4c999a46c2072ec170e489e583fef343833f47f7082bb9efd",
+        "bad713e6673f1fb1f91b74662be5b2bcc0e074c4722ef988547c878d9e31ac4d",
         "f44364bab39479c8b0eb9e4c7d669eebbc751de19d7ac03427d8797d971ac441",
         "26544751dcf0968982c5f1e30bdb63680fac0ade341a4095e63f4d1e2ea97eba",
     ):
@@ -414,7 +428,8 @@ def launcher(cache, work):
     if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(
             compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"]),
             lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
-            dev_ctrl.digest, starter.digest, sec_tool.digest, tasks_shell_digest):
+            dev_ctrl.digest, starter.digest, sec_tool.digest,
+            empty_shell_digest, empty_shell_descriptor, tasks_shell_digest):
         raise Refused("launcher sources changed during build or reuse")
     atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
     return result, owner

@@ -309,6 +309,9 @@ _start:
     xor edx, edx
     ret
 
+.Lwrite_staged:
+    jmp prepared_write_staged
+
 .section .note.GNU-stack,"",@progbits
 
 .section .rodata,"a",@progbits
