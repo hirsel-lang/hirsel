@@ -68,7 +68,7 @@ def main():
            constant("UTF8_SOURCE", declarations("string", "Utf8Head utf8_head", core)),
            constant("VALIDATE_UTF8", declarations("string", """
                UTF8_BYTE1_HIGH UTF8_BYTE1_LOW UTF8_BYTE2_HIGH utf8_ascii_prefix ascii_run ascii_block
-               utf8_block_valid validate_utf8 is_utf8
+               utf8_block_errors validate_utf8 is_utf8
            """, core)),
            constant("UTF8_REPAIR", declarations("string", """
                utf8_repair_run append_utf8_lossy_bytes append_utf8_lossy lossy_utf8 lossy_utf8_range

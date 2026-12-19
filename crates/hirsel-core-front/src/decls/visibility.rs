@@ -190,7 +190,7 @@ pub(super) fn cursor_source(
         "p384" => "4e219e1f8961b0cafa6543b5efa9b4a0c48f64bca2640af66248a5a4f7995ea0",
         "rsa" => "ade977a3ec00fee923c1dfb80eddf61a2b523a10c5df63c8ba727391ff099193",
         "sha3" => "6d78e2e9c264b629e6104b72ce10325dd96e61022287b045d413cb2041f04b5a",
-        "string" => "f02acf2840f03e01e46cfa9021d879691ce95b1effcdfaa5364efd90950892f4",
+        "string" => "bbe51e6f4b0c926e827dbffe6abea2a088c459e7e5d578022d2a1800fb88d3a0",
         "verify_ecdsa" => "6268181df823a458710d0e246abc03ae8dd8f797e9354de7b31655dc687baf63",
         "verify_ed" => "65d579ef6fc6eb5f7d6ffb8204fb927e069cddec80b8e9d3a990cb259d46736b",
         "verify_hash" => "7627c9db16eaf0c21b9fe351fb30e084996786b65d0345a5ab4eae371ea74a7c",
