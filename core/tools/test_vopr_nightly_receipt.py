@@ -9,9 +9,6 @@ import unittest
 
 from sim_campaign import CANARY
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from perf_board.store import Store
-from perf_board.vopr_status import ingest
 from vopr_nightly_shards import history, join, pack, shard_laws, verdict
 
 
@@ -41,32 +38,6 @@ class NightlyReceipt(unittest.TestCase):
             for payload, kind in ((revision, 3), (revision[:28], 4)):
                 with self.subTest(length=len(payload), kind=kind), self.assertRaises(ValueError):
                     code_revision(revision_executable(root, payload, kind))
-
-    def test_only_a_completed_full_seeded_receipt_refreshes_the_sweep(self):
-        previous = {"night": "2026-11-28T011500Z-abcdef", "scope": "full", "phase": "finished",
-                    "status": 3, "commit": "a" * 40, "finished_utc": "2026-11-28T06:00:00Z",
-                    "seeds_executed": 2048, "full_sweep": True,
-                    "first_seed_red": {"law": "store@1/store/sweep", "seed": 874}}
-        with tempfile.TemporaryDirectory() as directory:
-            store = Store(directory)
-            prefix = "evidence/vopr"
-            ingest(store, [previous], prefix)
-            completed, = store.check_status(job="vopr")
-            self.assertEqual((completed["checked"], completed["first_error"], completed["last_completed_at"]),
-                             (2048, "store@1/store/sweep seed 874", "2026-11-28T06:00:00.000000Z"))
-            for day, scope, phase, expected, seeds in (
-                ("2026-11-29", "full", "sweep-not-run", "zero-seeds", 0),
-                ("2026-12-01", "focused", "finished", "zero-seeds", 17),
-                ("2026-12-02", "full", "prepare", "startup-failed", 0),
-            ):
-                night = f"{day}T011500Z-abcdef"
-                date = night.split("T", 1)[0]
-                later = previous | {"night": night, "scope": scope, "phase": phase, "status": 75,
-                                    "seeds_executed": seeds, "finished_utc": f"{date}T06:00:00Z"}
-                ingest(store, [later, previous, later], prefix)
-                current, = store.check_status(job="vopr")
-                self.assertEqual((current["outcome"], current["checked"]), (expected, 0))
-                self.assertEqual(current["last_completed_at"], completed["last_completed_at"])
 
     def test_negative_controls_reject_survival_and_infrastructure_errors(self):
         from vopr_nightly_negative import run_controls
@@ -595,10 +566,6 @@ class HostedShards(unittest.TestCase):
             self.assertEqual(failure["command"][0], sys.executable)
             self.assertIn("pins sha256:f0 exactly", receipt["stderr_tail"])
             self.assertNotIn("BUILD SUCCEEDED", receipt["stderr_tail"])
-            store = Store(root / "store")
-            ingest(store, [receipt | {"commit": "a" * 40}], "evidence/vopr")
-            current, = store.check_status(job="vopr")
-            self.assertIn("pins sha256:f0 exactly", current["first_error"])
 
     def test_a_packed_shard_keeps_only_the_recordings_its_tapes_replay_on(self):
         with tempfile.TemporaryDirectory() as directory:

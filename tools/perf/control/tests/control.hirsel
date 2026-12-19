@@ -1,0 +1,516 @@
+/// 2026-03-01T00:00:00Z.
+const NOW: u64 = 1772323200u64
+
+fn apply(mut s: ledger.fold.State, rs: List[List[String]]) -> Result[(), String] {
+    for r in rs {
+        match ledger.fold.apply(mut s, r) {
+            Ok(()) => (),
+            Error(e) => return Error("\(r[0u64]): \(ledger.fold.error_text(e))"),
+        }
+    }
+    Ok(())
+}
+
+fn job(shard: String, phase: String) -> queue.Job {
+    queue.Job(
+        suite: "awfy",
+        shard: clone(shard),
+        host: "i9",
+        phase: clone(phase),
+        pool: "i9",
+        interval: queue.TICK_S,
+        offset: 0u64,
+        seconds: 300u64,
+        transfer: true,
+        rows: ["awfy/bounce"],
+    )
+}
+
+fn kinds(rs: List[List[String]]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for r in rs {
+        list.push(mut out, clone(r[0u64]))
+    }
+    out
+}
+
+fn count(rs: List[List[String]], kind: String) -> u64 {
+    let mut n = 0u64
+    for r in rs {
+        if r[0u64] == kind {
+            n += 1u64
+        }
+    }
+    n
+}
+
+@test
+fn a_repeated_tick_books_nothing_twice() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    let b = queue.Build(platform: "x86_64-linux", config: "release")
+    let js: List[queue.Job] = [job("s0", queue.MEASURE), job("s1", queue.MEASURE)]
+    let first = queue.select(s, js, "c1", b, "controller", NOW)
+    // Two measures share one deduplicated build of the same SHA.
+    assert(count(first, "queue") == 3u64)
+    apply(mut s, first)?
+    let again = queue.select(s, js, "c1", b, "controller", NOW + 30u64)
+    assert(list.is_empty(again))
+    Ok(())
+}
+
+@test
+fn a_measure_waits_for_its_build_and_a_busy_shard_is_claimed_once() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    let b = queue.Build(platform: "x86_64-linux", config: "release")
+    let one: List[queue.Job] = [job("s0", queue.MEASURE)]
+    let picked = queue.select(s, one, "c1", b, "controller", NOW)
+    apply(mut s, picked)?
+    // Only the build is claimable before its artifact exists.
+    let c = queue.claim(s, b, NOW)
+    assert(count(c, "try") == 1u64)
+    apply(mut s, c)?
+    let again = queue.claim(s, b, NOW + 1u64)
+    assert(count(again, "try") == 0u64)
+    Ok(())
+}
+
+@test
+fn an_unstarted_claim_expires_as_infrastructure_and_backs_off() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    let b = queue.Build(platform: "x86_64-linux", config: "release")
+    let one: List[queue.Job] = [job("s0", queue.MEASURE)]
+    let picked = queue.select(s, one, "c1", b, "controller", NOW)
+    apply(mut s, picked)?
+    let claimed = queue.claim(s, b, NOW)
+    apply(mut s, claimed)?
+    // Inside the claim window nothing expires.
+    assert(list.is_empty(queue.expire(s, list.new(), NOW + queue.CLAIM_START_S - 1u64)))
+    let x = queue.expire(s, list.new(), NOW + queue.CLAIM_START_S + 1u64)
+    assert(count(x, "end") == 1u64)
+    apply(mut s, x)?
+    // The expired build is requeued once behind the backoff; the waiting measure is untouched.
+    let mut retried = 0u64
+    for (_, q) in s.selections {
+        assert(q.state == queue.QUEUED)
+        if q.retries == 1u64 {
+            assert(q.due == NOW + queue.CLAIM_START_S + 1u64 + queue.BACKOFF_S)
+            retried += 1u64
+        } else {
+            assert(q.due == NOW)
+        }
+    }
+    assert(retried == 1u64)
+    Ok(())
+}
+
+@test
+fn law_batches_keep_heavy_subjects_alone_and_fit_the_capacity() -> Result[(), String] {
+    let cap = queue.capacity(1200u64)
+    assert(cap == 900u64)
+    let mut seen: Map[String, u64] = map.new()
+    map.insert(mut seen, "package/a", 500u64)
+    map.insert(mut seen, "package/b", 30u64)
+    map.insert(mut seen, "package/c", 200u64)
+    let subjects: List[String] = ["package/a", "package/b", "package/c", "pins/x", "package/new"]
+    let laws = queue.price(subjects, seen, cap)
+    for l in laws {
+        if l.subject == "package/b" {
+            assert(l.seconds == queue.LAW_FLOOR_S)
+        }
+        if l.subject == "pins/x" {
+            assert(l.seconds == queue.LAW_PIN_S)
+        }
+        if l.subject == "package/new" {
+            // Unseen is 1800 s, clamped to the batch capacity.
+            assert(l.seconds == cap)
+        }
+    }
+    for g in queue.batches(laws, cap) {
+        let mut total = 0u64
+        let mut heavy = false
+        for l in g {
+            total += l.seconds
+            if 2u64 * l.seconds > cap {
+                heavy = true
+            }
+        }
+        assert(total <= cap)
+        if heavy {
+            assert(list.len(g) == 1u64)
+        }
+    }
+    Ok(())
+}
+
+fn bjob(lane: String, seconds: u64) -> boat.Job {
+    boat.Job(
+        lane: clone(lane),
+        bundle: "/b",
+        seconds: seconds,
+        command: "true",
+        fetch: list.new(),
+        controller: None,
+    )
+}
+
+@test
+fn boat_batches_find_the_fewest_vms_first_fit_misses() -> Result[(), String] {
+    // First-fit decreasing packs 4+4, 3+3+3, 3 into three VMs; 4+3+3 twice fits in two.
+    let js: List[
+        boat.Job,
+    ] = [
+        bjob("a", 4u64),
+        bjob("b", 4u64),
+        bjob("c", 3u64),
+        bjob("d", 3u64),
+        bjob("e", 3u64),
+        bjob("f", 3u64),
+    ]
+    let Ok(gs) = boat.batches(js, 10u64) else {
+        return Error("refused")
+    }
+    assert(list.len(gs) == 2u64)
+    let mut lanes = 0u64
+    for g in gs {
+        let mut total = 0u64
+        for j in g {
+            total += j.seconds
+            lanes += 1u64
+        }
+        assert(total <= 10u64)
+    }
+    assert(lanes == 6u64)
+    let big: List[boat.Job] = [bjob("big", 11u64)]
+    match boat.batches(big, 10u64) {
+        Ok(_) => return Error("an oversize job was packed"),
+        Error(_) => (),
+    }
+    Ok(())
+}
+
+@test
+fn boat_refuses_local_only_bundle_inputs_and_bad_manifests() -> Result[(), String] {
+    let fine: List[String] = ["src/main.hirsel", "toolchain/hirsel"]
+    assert(boat.bundle_refusal(fine) == None)
+    for bad in [
+        "a/.git/HEAD",
+        "x/.env.local",
+        "keys/server.PEM",
+        "db/starts.sqlite-wal",
+        "home/.ssh/config",
+        "id_ed25519",
+    ] {
+        let one: List[String] = [clone(bad)]
+        if let None = boat.bundle_refusal(one) {
+            return Error("\(bad) was bundled")
+        }
+    }
+    match boat.manifest("[]", "/m") {
+        Ok(_) => return Error("an empty manifest was accepted"),
+        Error(_) => (),
+    }
+    match boat.manifest(
+        "[{\"lane\":\"-x\",\"bundle\":\"b\",\"seconds\":1,\"command\":\"true\"}]",
+        "/m",
+    ) {
+        Ok(_) => return Error("a lane starting with - was accepted"),
+        Error(_) => (),
+    }
+    match boat.manifest(
+        "[{\"lane\":\"x\",\"bundle\":\"../b\",\"seconds\":1,\"command\":\"true\"}]",
+        "/m",
+    ) {
+        Ok(_) => return Error("a bundle escaping the manifest was accepted"),
+        Error(_) => (),
+    }
+    let Ok(
+        js,
+    ) = boat.manifest(
+        "[{\"lane\":\"vopr-1\",\"bundle\":\"bundle\",\"seconds\":900,\"command\":\"run\",\"fetch\":[\"out:results\"]}]",
+        "/m",
+    ) else {
+        return Error("a valid manifest was refused")
+    }
+    assert(js[0u64].bundle == "/m/bundle")
+    assert(js[0u64].fetch[0u64].local == "/m/results")
+    Ok(())
+}
+
+@test
+fn boat_quotes_guest_commands_for_the_shell_exactly() -> Result[(), String] {
+    assert(boat.quote("it's") == "'it'\\''s'")
+    assert(boat.quote("") == "''")
+    match boat.created_id("{\"event\":\"progress\"}\n{\"event\":\"created\",\"id\":\"vm-1\"}\n") {
+        Ok(id) => assert(id == "vm-1"),
+        Error(why) => return Error(why),
+    }
+    // Two creations, an error event or a garbled line are ambiguous, never one VM.
+    for bad in [
+        "{\"event\":\"created\",\"id\":\"a\"}\n{\"event\":\"created\",\"id\":\"b\"}\n",
+        "{\"event\":\"error\",\"error\":\"quota\"}\n",
+        "created vm-1\n",
+    ] {
+        match boat.created_id(bad) {
+            Ok(_) => return Error("ambiguous creation accepted"),
+            Error(_) => (),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn boat_reservations_serialize_through_the_ledger_quota() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    let w = ledger.fold.Window(limit: 100u64, used: 0u64, remaining: 100u64)
+    let day = ledger.fold.Window(limit: 100u64, used: 0u64, remaining: 100u64)
+    let l = ledger.fold.Limits(minute: w, hour: w, day: day, active_limit: 10u64, active: 0u64)
+    for i in 0u64 .. ledger.fold.PERF_ACTIVE {
+        apply(mut s, [boat.admit_record("t\(i)", "perf", "p\(i)", NOW + i, 600u64, l)])?
+    }
+    // The fifth live perf VM is refused even though Boat itself reports room.
+    match ledger.fold.apply(mut s, boat.admit_record("t9", "perf", "p9", NOW + 9u64, 600u64, l)) {
+        Ok(()) => return Error("a fifth live perf start was admitted"),
+        Error(_) => (),
+    }
+    // Deleting one frees its slot.
+    apply(mut s, [["boat.deleted", "t0"]])?
+    apply(mut s, [boat.admit_record("t9", "perf", "p9", NOW + 10u64, 600u64, l)])?
+    Ok(())
+}
+
+@test
+fn frames_refuse_another_role_a_padded_body_and_a_changed_digest() -> Result[(), String] {
+    let body = string.into_bytes("{\"plan\":1}")
+    let f = transport.encode("receive", body)
+    match transport.decode("receive", f) {
+        Ok(b) => assert(b == body),
+        Error(e) => return Error(transport.frame_error_text(e)),
+    }
+    match transport.decode("restore", f) {
+        Error(Role(_)) => (),
+        _ => return Error("a frame for another role was accepted"),
+    }
+    let mut padded = clone(f)
+    list.push(mut padded, b'\n')
+    match transport.decode("receive", padded) {
+        Error(Length) => (),
+        _ => return Error("a padded frame was accepted"),
+    }
+    let mut flipped = clone(f)
+    let last = list.len(flipped) - 1u64
+    flipped[last] = b'0'
+    match transport.decode("receive", flipped) {
+        Error(Digest) => (),
+        _ => return Error("a changed body was accepted"),
+    }
+    Ok(())
+}
+
+fn seen(worker: String, draining: bool, actions: u64) -> lease.Observed {
+    lease.Observed(
+        worker: clone(worker),
+        boot: "b1",
+        pid: 7u64,
+        started: 100u64,
+        connected: true,
+        paused: false,
+        draining: draining,
+        actions: actions,
+        load_milli: 200u64,
+    )
+}
+
+fn restores(a: lease.Action) -> Result[(), String] {
+    match a {
+        Restore(w) => if w == "w1" {
+            Ok(())
+        } else {
+            Error("restored \(w), not the owned registration")
+        },
+        _ => Error(string.from("no restore")),
+    }
+}
+
+fn drained(mut l: lease.Lease) -> Result[(), String] {
+    let _ = lease.step(mut l, lease.LockHeld, 0u64)
+    let _ = lease.step(mut l, lease.Probe(seen("w1", false, 0u64)), 1u64)
+    let _ = lease.step(mut l, lease.WatchdogArmed, 2u64)
+    match lease.step(mut l, lease.DrainSet, 3u64) {
+        Wait(_) => Ok(()),
+        _ => Error(string.from("drain did not wait")),
+    }
+}
+
+@test
+fn every_failure_after_the_drain_restores_only_the_owned_registration() -> Result[(), String] {
+    // A replaced registration ends the window with a restore, never a measurement.
+    let mut l = lease.begin("l1", "measure-1")
+    drained(mut l)?
+    restores(lease.step(mut l, lease.Poll(seen("w2", true, 0u64)), 40u64))?
+    // A drain that never goes idle restores at the drain deadline.
+    let mut d = lease.begin("l2", "measure-1")
+    drained(mut d)?
+    match lease.step(mut d, lease.Poll(seen("w1", true, 3u64)), 1u64 + lease.DRAIN_S) {
+        Wait(_) => (),
+        _ => return Error("a busy drain gave up before its deadline"),
+    }
+    restores(lease.step(mut d, lease.Poll(seen("w1", true, 3u64)), 2u64 + lease.DRAIN_S))?
+    // An interrupted measurement restores; acquisition is bounded by the ceiling.
+    let mut m = lease.begin("l3", "measure-1")
+    drained(mut m)?
+    // Drained at 2 s and idle at 33 s leaves 1,030 - 31 s of acquisition.
+    match lease.step(mut m, lease.Poll(seen("w1", true, 0u64)), 33u64) {
+        Measure(left) => assert(left == 999u64),
+        _ => return Error("an idle drained executor was not measured"),
+    }
+    restores(lease.step(mut m, lease.Interrupted("SIGHUP"), 40u64))?
+    // The owned registration still draining after restore quarantines the host.
+    let a = lease.step(mut m, lease.RestoreDone(seen("w1", true, 0u64)), 50u64)
+    match m.phase {
+        Quarantined(_) => (),
+        _ => return Error("a failed restore did not quarantine"),
+    }
+    match a {
+        Alert(_) => (),
+        _ => return Error("a quarantine raised no alert"),
+    }
+    assert(!lease.admits([clone(m.phase)]))
+    Ok(())
+}
+
+@test
+fn a_busy_executor_or_denied_pmu_blocks_instead_of_measuring() -> Result[(), String] {
+    let mut l = lease.begin("l1", "measure-2")
+    let _ = lease.step(mut l, lease.LockHeld, 0u64)
+    match lease.step(mut l, lease.Probe(seen("w1", true, 0u64)), 1u64) {
+        Stop => (),
+        _ => return Error("a draining executor was leased"),
+    }
+    match l.phase {
+        Blocked(_) => (),
+        _ => return Error("a draining executor did not block"),
+    }
+    assert(l.started == None)
+    if let None = lease.preflight(4u64, list.new()) {
+        return Error("perf_event_paranoid=4 was admitted")
+    }
+    let missing: List[String] = ["perf"]
+    if let None = lease.preflight(2u64, missing) {
+        return Error("a missing tool was admitted")
+    }
+    assert(lease.preflight(2u64, list.new()) == None)
+    Ok(())
+}
+
+@test
+fn admission_errors_are_exact_ceilings() -> Result[(), String] {
+    assert(qualify.error_ppm(1000000u64, 1000001u64) == Some(1u64))
+    assert(qualify.error_ppm(3u64, 2u64) == Some(500000u64))
+    assert(qualify.error_ppm(3000000u64, 3000001u64) == Some(1u64))
+    assert(qualify.error_ppm(7u64, 7u64) == Some(0u64))
+    assert(qualify.error_ppm(0u64, 5u64) == None)
+    Ok(())
+}
+
+@test
+fn failed_or_empty_nights_never_advance_base() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    let evening = NOW + nightly.START_S + 60u64
+    let rows: List[String] = ["awfy/bounce"]
+    // No base yet: the first night is an explicit rebase.
+    let Fly(f) = nightly.decide(s, evening, "c1", false, rows) else {
+        return Error("first night did not fly")
+    }
+    assert(f.rebase)
+    apply(mut s, [nightly.close(f, 0u64, None)])?
+    assert(nightly.base(s) == Some("c1"))
+    let next = evening + 86400u64
+    match nightly.decide(s, next, "c1", false, rows) {
+        NoWork(_) => (),
+        _ => return Error("an unchanged head flew"),
+    }
+    let Fly(g) = nightly.decide(s, next, "c2", false, rows) else {
+        return Error("a new head did not fly")
+    }
+    apply(mut s, [nightly.close(g, 0u64, None)])?
+    assert(nightly.base(s) == Some("c1"))
+    let third = next + 86400u64
+    let Fly(h) = nightly.decide(s, third, "c2", false, rows) else {
+        return Error("a retried head did not fly")
+    }
+    apply(mut s, [nightly.close(h, 5u64, Some("lease quarantined"))])?
+    assert(nightly.base(s) == Some("c1"))
+    // Past the last lease start nothing new begins.
+    match nightly.decide(s, NOW + 3u64 * 86400u64 + nightly.LAST_START_S, "c3", false, rows) {
+        Closed(_) => (),
+        _ => return Error("a night began after the last lease start"),
+    }
+    Ok(())
+}
+
+@test
+fn an_unacknowledged_generation_is_replayed_and_alerts_wait_for_acknowledgement() -> Result[
+    (),
+    String,
+] {
+    let mut s = ledger.fold.empty()
+    assert(publish.next_generation(s) == 1u64)
+    apply(
+        mut s,
+        [
+            ["open", "1", "regression", "awfy/x", "2026-01-01T00:00:00Z", "", "", ""],
+            ["alert", "1", "1", "opened", "2026-01-01T00:00:00Z", "r"],
+        ],
+    )?
+    let i = publish.input(
+        s,
+        list.new(),
+        list.new(),
+        publish.Service(tick_exit: None, units: list.new()),
+        1u64,
+        NOW,
+    )
+    let p = publish.page(i)
+    assert(p.through == 1u64)
+    // Until the page record lands the same generation is next again.
+    assert(publish.next_generation(s) == 1u64)
+    let ack = publish.acknowledge(s, p, NOW)
+    apply(mut s, ack)?
+    assert(publish.next_generation(s) == 2u64)
+    let q = publish
+        .page(publish.input(
+        s,
+        list.new(),
+        list.new(),
+        publish.Service(tick_exit: None, units: list.new()),
+        2u64,
+        NOW,
+    ))
+    assert(q.through == 0u64)
+    assert(kinds(publish.acknowledge(s, q, NOW)) == ["page"])
+    Ok(())
+}
+
+@test
+fn deployments_refuse_unknown_fields_and_unauthorized_measuring_drains() -> Result[(), String] {
+    let head = "{\"schema\":\"hirsel.perf.deployment\",\"version\":1,\"hosts\":["
+    let ok =
+        "{\"id\":\"bb04\",\"class\":\"i9\",\"enabled\":true,\"provides\":[\"pmu\"],\"cpus\":[],\"remote\":null,\"authorized\":false}"
+    match plan.deployment("\(head)\(ok)]}") {
+        Ok(d) => assert(d.hosts[0u64].decl.id == "bb04"),
+        Error(e) => return Error(plan.error_text(e)),
+    }
+    let extra =
+        "{\"id\":\"bb04\",\"class\":\"i9\",\"enabled\":true,\"provides\":[],\"cpus\":[],\"remote\":null,\"authorized\":false,\"fallback\":\"bb03\"}"
+    match plan.deployment("\(head)\(extra)]}") {
+        Ok(_) => return Error("an unknown host field was accepted"),
+        Error(_) => (),
+    }
+    let measuring =
+        "{\"id\":\"bb03\",\"class\":\"store-r1\",\"enabled\":true,\"provides\":[],\"cpus\":[],\"remote\":{\"destination\":\"bb03\",\"known_hosts\":\"/k\",\"entry\":\"/e\",\"lock\":\"/l\",\"drain\":\"measuring\",\"unit\":\"kiln-executor.service\"},\"authorized\":false}"
+    match plan.deployment("\(head)\(measuring)]}") {
+        Ok(_) => return Error("an unauthorized measuring drain was accepted"),
+        Error(_) => (),
+    }
+    Ok(())
+}

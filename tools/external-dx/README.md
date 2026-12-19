@@ -14,13 +14,12 @@ Use a fresh unprivileged user on each disposable guest. Take the live measuremen
 
 Run `drill.sh` with Python 3, curl, and Git in the guest. Arm A also needs `ssh-keygen`. The process starts each finite CLI command with stdin closed and retains stdout and stderr independently. The selected release must report a standalone installation receipt at the default prefix. Use the same entry point for fixtures and live arms.
 
-Create a directory containing only `drill.sh` and `drill.py`. Supply the name or share code of the stock Boat snapshot. Snapshot provisioning and hardware availability belong to the live run. The dispatcher always passes Boat's `--no-env` and removes the guest after fetching the output. Use a separate dispatch per arm. The command below uses arm A.
-
-~~~sh
-tools/boat-dispatch dx-a "$script_dir" \
-  "./drill.sh --arm A --release '$release' --live --registry-open --output result" \
-  --clean-image "$stock_noble_amd64" --ttl 2700 --fetch "result:$receipts"
-~~~
+Create a directory containing only `drill.sh` and `drill.py`. Each arm is one job of a
+`hirsel-perf boat dispatch MANIFEST --job-class law --ttl 2700` manifest: `lane` `dx-a`, the
+directory as `bundle`, `./drill.sh --arm A --release "$release" --live --registry-open --output result`
+as `command`, and `result` under `fetch`. The dispatcher removes the guest after fetching the
+output. The live arms need a stock Boat snapshot, which the native dispatcher cannot select
+yet.
 
 Use `--arm D` with the same arguments on `macos-26`. Stage only the two scripts on the guest and attach the transcript directory as the workflow artifact. Keep the project's generated files and the guest's signing keys outside the transcript. The default CLI dev listener uses an OS-assigned port. The drill connects to the address it announces and verifies HTTP after a rebuild. The fixed-port squatting step in the original proposal needs a fixed-listen dev interface.
 

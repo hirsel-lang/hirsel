@@ -1,6 +1,5 @@
 """Buck runners for Python tool unit suites."""
 
-import ast
 import json
 
 from runner_gates import RUNNER_PLACES_ENV, WORKSPACE
@@ -23,7 +22,12 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-runner-subscriptions",
                             script="core/programs/runner/models/subs_model.py", needs_llvm=False,
                             data=["core/programs/runner/models/shared_views.py"]))
-    netns = "core/programs/fleet/netns"
+    out.append("\n" + call("hirsel_script_test", name="test-ownership-soundness-fuzz",
+                            script="core/tools/test_ownership_soundness_fuzz.py", needs_llvm=False,
+                            data=Raw('glob(["core/tools/ownership_soundness_*.py"]) + '
+                                     '["core/tools/contract_exec.py", "core/tools/case_progress.py", '
+                                     '"tools/sanitizers/run.py"]')))
+    netns ="core/programs/fleet/netns"
     hooks = [f"{netns}/{name}.py" for name in ("observers", "holder", "two_hub", "run")]
     hooks.extend(["core/tools/bench_cpus.py", "//tools/toolchain-dist:hcfg.py", "//tools/lib:hcfg.py"])
     out.append("\n" + call("hirsel_script_test", name="test-fleet-holder", script=f"{netns}/test_holder.py",
@@ -51,9 +55,6 @@ def python_gates(out, reads, root):
                                          '"core/programs/runner/tests/http_*_trace.c", '
                                          '"crates/hirsel-core-rt/include/**", ' + WORKSPACE + '])')))
     exporter = {"HIRSEL_CONFIG_EXPORTER": "//:config-exporter"}
-    perf_feed = ["tools/perf-board", "tools/perf_board/catalog.py", "tools/perf_board/store.py", "tools/perf_board/wire.py",
-                 "tools/perf_board/projection.py", "tools/perf_board/reader.py",
-                 "tools/perf_board/retention.py", "bench/awfy/receipt_identity.py"]
     inventory = "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg"
     product = ["//tools/toolchain-dist:product.py", "//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", inventory]
     sync_test_sources = ["//tools/buck2:" + file for file in (
@@ -77,14 +78,6 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-toolchain-std-closure", script="tools/tests/buck2_toolchain.py",
                             args=["ToolchainStdClosure.test_only_the_bundle_targets_contribute_release_std"], needs_llvm=False,
                             data=sync_test_sources + ["BUCK", "//third-party:reindeer.toml"], files_env=exporter))
-    # Built inputs only: the producer and its sources run from the checkout (law_board.run_transfer_counts).
-    out.append("\n" + call("filegroup", name="bench-store-transfer", copy=False, srcs={
-        "libhirsel_core_rt.a": "//:runtime-contained-pic",
-        "node": "//tools/buck2:sdk-node",
-        "typescript.tgz": "//tools/buck2:sdk-typescript",
-        "node-types.tgz": "//tools/buck2:sdk-node-types",
-        "undici-types.tgz": "//tools/buck2:sdk-undici-types",
-    }))
     out.append("\n" + call("filegroup", name="perf-native-sources", copy=False,
                             visibility=["//bench/perf-canary:"], srcs={
         "hirsel": "//:hirsel-cli-bin-hirsel",
@@ -121,7 +114,7 @@ def python_gates(out, reads, root):
         out.append("\n" + call("http_archive", name="perf-peer-crate-" + key,
                    urls=[f"https://static.crates.io/crates/{name}/{name}-{version}.crate"],
                    type="tar.gz", sha256=checksum, strip_prefix=key))
-    out.append("\n" + call("filegroup", name="perf-board-crates", copy=False,
+    out.append("\n" + call("filegroup", name="perf-peer-crates", copy=False,
                             visibility=["//bench/perf-canary:"], srcs={
                                 key: ":perf-peer-crate-" + key for key in sorted(crates)}))
     std_inputs = ["core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py",
@@ -130,54 +123,6 @@ def python_gates(out, reads, root):
         f"tools/lib/{name}": f"//tools/lib:{name}"
         for name in ("__init__.py", "atomic.py", "hashutil.py", "hcfg.py")
     }
-    std_inventory_tools = tools_lib_map | {"config-exporter": ":config-exporter"}
-    core_std_globs = ["core/core/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
-    core_std_exclude = ["core/std/tests/**"]
-
-    def bench_sources(globs=(), extras=(), excludes=(), mappings=None, include_std_inputs=True):
-        patterns = list(globs) + core_std_globs
-        files = list(extras) + (std_inputs if include_std_inputs else [])
-        excluded = core_std_exclude + list(excludes)
-        expr = f"{{p: p for p in glob({patterns!r}, exclude = {excluded!r}) + {files!r}}}"
-        if mappings:
-            expr += f" | {mappings!r}"
-        return Raw(expr)
-
-    out.append("\n" + call("filegroup", name="perf-board-kit-sources", copy=False,
-                            visibility=["//bench/perf-canary:"],
-                            srcs=bench_sources(
-                                globs=[
-                                    "bench/awfy/**", "bench/core-std/**", "bench/cross-place/**", "bench/sampling/**", "bench/structures/**", "bench/wire/**", "core/langarena/**",
-                                    "core/tools/*.py", "core/programs/checkbox/**", "core/programs/checkbox_rules/*",
-                                    "core/programs/wasm_numbers/*", "core/programs/store/*.hirsel",
-                                    "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel",
-                                    "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/**/*.hirsel",
-                                    "core/programs/runner/hirsel.hcfg", "core/programs/runner/fixtures/**",
-                                    "core/programs/bench_stats/*", "core/programs/core_std_bench/*",
-                                    "core/programs/runner/tests/**", "core/programs/runner/frame-vectors.json", "core/vendor/**", "crates/hirsel-client/src/**",
-                                    "crates/hirsel-sdk/client/**", "tools/perf_board/*.py",
-                                    # The core-std kit's Unicode `source` group: each compiler module.
-                                    "compiler/**/*.hirsel",
-                                ],
-                                excludes=["crates/hirsel-sdk/client/node_modules/**"],
-                                extras=[
-                                    "bench/http/controls.py", "bench/units/build.py",
-                                    "tools/capped", "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_sr.py",
-                                    "tools/perf_core_lease.py", "tools/tests/library_root.py", "tools/tests/wire_process.py",
-                                ],
-                                mappings={
-                                    "bench/perf-canary/rows.json": "//bench/perf-canary:rows.json",
-                                    "tools/buck2/toolchains/llvm-files": "toolchains//:llvm",
-                                    "tools/toolchain-dist/hcfg.py": "//tools/toolchain-dist:hcfg.py",
-                                    **std_inventory_tools,
-                                },
-                                include_std_inputs=False,
-                            )))
-    out.append("\n" + call("filegroup", name="perf-dev-tools", copy=False,
-                            visibility=["//bench/perf-canary:"], srcs={
-        "edit-latency": "//:edit-latency",
-        "runtime.a": "//:runtime-contained-pic",
-    }))
     out.append("\n" + call("hirsel_script_test", name="test-affected", script="tools/tests/affected.py", host=True,
                            data=["tools/affected", "//tools/toolchain-dist:hcfg.py"], files_env=exporter))
     qualification = ["//tools/toolchain-dist:full-tests", "//tools/buck2:event_logs.py",
@@ -201,37 +146,6 @@ def python_gates(out, reads, root):
                            data=["tools/external-dx/drill.sh", "tools/external-dx/drill.py",
                                  "tools/external-dx/fixtures/install.sh", "tools/external-dx/fixtures/curl",
                                  "tools/external-dx/fixtures/hirsel"]))
-    check_jobs = ["tools/perf_board/check_jobs.py", "core/tools/pinned_workspace.py",
-                  "//tools/toolchain-dist:hcfg.py"]
-    perf_page = perf_feed + [
-        "tools/tests/perf_board_fixture.py",
-        "tools/perf_board/output.py", "tools/perf_board/render.py", "tools/perf_board/nightly.py",
-        "tools/perf_board/live.py", "tools/perf_board/vopr_status.py", "tools/perf_board/speedtest.py",
-        "tools/perf_board/speedtest_contract.py",
-        "tools/perf_board/kyber.py", "tools/perf_schedule.py", "tools/perf_build.py", "bench/core-std/cases.json",
-    ] + check_jobs
-    perf_scheduler = [
-        "tools/perf-schedule", "tools/perf_schedule.py", "tools/perf_schedule_worker.py",
-        "tools/perf_board/deployment.py", "tools/perf_producer.py",
-        "tools/boat-dispatch", "tools/perf_board_transport.py", "tools/perf_build.py",
-        "tools/perf_core_lease.py", "tools/perf_board_guest.py",
-        "core/tools/bench_cpus.py",
-    ]
-    perf_test_git = {"HIRSEL_PERF_TEST_GIT": "//tools/buck2/native-toolchain:git"}
-    freshness_script = "tools/tests/test_board_freshness.py"
-    freshness_owners = {
-        "PerfScheduleLaw": ("test-perf-schedule", perf_scheduler + perf_feed + check_jobs, perf_test_git),
-        "PerfBoardPageTest": ("test-perf-board-page", perf_page, {}),
-    }
-    classes = {node.name for node in ast.parse(reads.text(root / freshness_script)).body
-               if isinstance(node, ast.ClassDef)}
-    if classes != freshness_owners.keys():
-        raise ValueError(f"{freshness_script} classes and Buck owners differ: {sorted(classes ^ freshness_owners.keys())}")
-    for owner, (name, data, files_env) in freshness_owners.items():
-        out.append("\n" + call("hirsel_script_test", name=name, script=freshness_script, args=[owner],
-                               data=data, needs_llvm=False, files_env=files_env or None))
-    out.append("\n" + call("suite", name="test-board-freshness",
-                           tests=[":" + name for name, _, _ in freshness_owners.values()]))
     out.append("\n" + call("hirsel_script_test", name="test-fmt", script="tools/tests/fmt.py", host=True,
                            data=["//tools/buck2:" + file for file in ("fmt.py", "lint.py", "ci_gates.py", "gate_paths.py")]
                                 + ["tools/fmt_corpus.py", "tools/format_printer.py", "tools/format_cases.py"]))
@@ -256,26 +170,6 @@ def python_gates(out, reads, root):
                                  "//tools/buck2:client.py", "//tools/buck2:generated.py", "//tools/buck2:merging.py",
                                  "//tools/buck2:llvm-cxx-headers-lock.json", "tools/native-toolchain/native.lock.json",
                                  "//tools/buck2:pins.json", "tools/native-toolchain/llvm-23.lock", "tools/native-toolchain/llvm_lock.py", *product]))
-    nightly_inputs = (
-        [f"bench/awfy/{name}.py" for name in (
-            "arena", "awfy_measure", "build", "pair_frames", "perf_language", "perf_pair",
-            "profile_diff", "profile_peer", "receipt", "receipt_identity")]
-        + [f"core/tools/{name}.py" for name in (
-            "bench_cpus", "case_progress", "contract_exec", "frame_timing", "langarena", "measure",
-            "measurement_artifacts", "scratch_xdg", "std_contracts", "std_native", "timing_shield")]
-        + ["bench/core-std/cases.json", "//bench/perf-canary:board_kits.py",
-           "bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
-           "bench/wire/load_driver.py", "bench/sampling/launch.py",
-           "tools/perf_board/controller.py", "tools/perf_board/flows.py", "tools/perf_board/nightly.py",
-           "tools/perf_board/incremental.py", "tools/perf_board/shadow.py", "tools/perf_board/shadow_evidence.py",
-           tools_lib_map["tools/lib/hashutil.py"],
-           "tools/perf_board/output.py",
-           "tools/perf_board/render.py", "tools/perf_board/planner.py", "tools/perf_board/wire.py",
-           "tools/perf_board/vopr_status.py", "tools/perf_board/speedtest.py", "tools/perf_board/kyber.py",
-           "tools/perf_board/speedtest_contract.py", "tools/perf_board/README.md", "tools/perf-nightly",
-           tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"],
-           "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_board_guest.py",
-           "tools/perf_core_lease.py", "tools/perf-i9-lease"])
     python_units = [
         ("test-config-exporter-cache", "tools/tests/config_exporter_cache.py",
          ["//tools/buck2:bootstrap_config_exporter.py",
@@ -318,27 +212,7 @@ def python_gates(out, reads, root):
          + [f"core/std/tests/{name}.hirsel" for name in ("io", "http_connection_request", "http_writer", "net", "noalloc")]
          + [f"core/std/http-{name}.hirsel" for name in ("app", "body", "ingress", "promotion", "reader", "server", "serving", "trailers")]
          + std_inputs),
-        ("test-boat-dispatch", "tools/test_boat_dispatch.py", ["tools/boat-dispatch", "tools/perf_board_guest.py",
-                                                             "tools/perf_core_lease.py", "core/tools/bench_cpus.py"]),
         ("test-sim-campaign", "tools/test_sim_campaign.py", ["tools/sim-campaign", "core/tools/vopr_canary.py"]),
-        ("test-perf-nightly", "tools/tests/perf_nightly.py", nightly_inputs),
-        ("test-perf-producer-flows", "tools/perf_producers/test_run_flows.py",
-         ["tools/perf_producers/run_flows.py", "tools/perf_producers/producers.py",
-          "tools/perf_producers/flows.schema.json", "tools/perf_producers/wasm.mjs",
-          "tools/perf_producers/scalar/hirsel.hcfg", "tools/perf_producers/scalar/scalar.hirsel",
-          "tools/tests/deploy_e2e_golden_path.py", "tools/tests/deploy_e2e_processes.py",
-          "tools/tests/deploy_e2e_golden_manifest.py",
-          tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"]]),
-        ("test-perf-board-suites", "tools/tests/perf_board_suites.py",
-         ["tools/perf_board/speedtest.py", "tools/perf_board/speedtest_contract.py", "tools/perf_board/kyber.py",
-          "tools/perf_board/wire.py"]
-         + [f"tools/tests/fixtures/speedtest-contract/{name}"
-            for name in ("cases.json", "harness.py", "valid-8peer.json", "historical-2peer.json")]),
-        ("test-perf-nightly-verdicts", "tools/tests/perf_nightly_verdicts.py",
-         nightly_inputs + ["tools/tests/perf_nightly.py"]),
-        ("test-perf-shadow", "tools/tests/perf_shadow.py", nightly_inputs + ["tools/tests/perf_nightly.py"]),
-        ("test-perf-metric-contract", "tools/tests/perf_metric_contract.py",
-         nightly_inputs + ["tools/tests/perf_nightly.py"]),
         ("test-decoder-core-projections", "tools/tests/decoder_core_projections.py",
          ["//tools/decoder-fuzz:fixtures.py", "core/std/tests/json.hirsel", "core/std/tests/jwt.hirsel",
           "core/programs/store/store_format14_laws.hirsel",
@@ -391,7 +265,7 @@ def python_gates(out, reads, root):
          + ["crates/hirsel-core-driver/src/test_eval.rs"]),
     ]
     for target, script, inputs in python_units:
-        files_env = perf_test_git if target in ("test-perf-nightly", "test-perf-nightly-verdicts") else exporter if product[0] in inputs else {}
+        files_env = exporter if product[0] in inputs else {}
         out.append("\n" + call("hirsel_script_test", name=target, script=script, data=inputs, files_env=files_env))
     out.append("\n" + call("filegroup", name="checker-right-include", copy=True,
                             srcs={"receive_right.inc": "crates/hirsel-core-layout/src/stack/receive_right.inc"}))
@@ -505,42 +379,17 @@ def python_gates(out, reads, root):
                                   "crates/hirsel-distribution/src/statements/fixtures/corpus.json"],
                             files_env={**exporter, "HIRSEL_RELEASE_TOOL": "//:hirsel-distribution-bin-hirsel-release"},
                             needs_llvm=False))
-    out.append("\n" + call("hirsel_script_test", name="test-board-history", script="tools/tests/test_board_history.py",
-                            args=["BoardHistoryTest"],
-                            data=["tools/perf_board/build_diagnostics.py", "core/tools/law_report.py",
-                                  "//tools/buck2:event_logs.py", "tools/perf_sr.py",
-                                  "bench/awfy/sr_perf_fixture.py"] + perf_feed + check_jobs,
-                            needs_llvm=False))
-    out.append("\n" + call("hirsel_script_test", name="test-law-receipt", script="tools/tests/test_law_receipt.py",
-                            data=["core/tools/law_report.py", "core/tools/law_board.py", "core/tools/external_pins.py",
-                                  "core/tools/sdk_package.py", "core/tools/scratch_owner.py"] + perf_feed + check_jobs,
-                            needs_llvm=False))
-    out.append("\n" + call("hirsel_script_test", name="test-perf-board-ranking",
-                           script="tools/tests/test_board_history.py", args=["PerfBoardRankingTest"],
-                           data=perf_page, needs_llvm=False))
     # These tests still use host services or a host checkout. List their
     # source and fixture inputs independently of the host launcher's bind.
     event_log_source = "//tools/buck2:event_logs.py"
     source_checks = ["tools/check_file_lengths.py", "tools/file_length_ratchet.json"]
     vopr = Raw('glob(["core/tools/*.py", "core/tools/*.json", "core/programs/**/*.hirsel", '
-               '"core/programs/**/*.hcfg", "core/programs/**/*.lock", "core/core/**", "core/std/**", "core/vendor/**", '
-               '"tools/perf_board/*.py"]) + ["tools/nightly-vopr.sh", "tools/sim-campaign", '
-               '"tools/loopback_peer.py", "tools/boat-dispatch", "//tools/toolchain-dist:hcfg.py", "core/tools/sim_campaign.py"]')
+               '"core/programs/**/*.hcfg", "core/programs/**/*.lock", "core/core/**", "core/std/**", "core/vendor/**"]) '
+               '+ ["tools/nightly-vopr.sh", "tools/sim-campaign", '
+               '"tools/loopback_peer.py", "//tools/toolchain-dist:hcfg.py", "core/tools/sim_campaign.py"]')
     arena = Raw('glob(["core/langarena/**/*.py", "core/langarena/**/*.rs", "core/langarena/**/*.hirsel", '
                 '"core/langarena/**/*.toml", "core/langarena/**/*.lock", "core/tools/*.py", "core/tools/*.json", '
                 '"core/core/**", "core/std/**"]) + ["tools/capped", "//tools/toolchain-dist:hcfg.py"]')
-    awfy_fixtures = Raw('glob(["bench/**/*.py", "bench/**/*.json", "bench/**/*.toml", "bench/**/*.hirsel", '
-                        '"bench/**/*.hcfg", "bench/**/*.goose", "bench/**/*.rs", "core/tools/*.py", '
-                        '"core/tools/*.json", "core/core/**", "core/std/**", "core/programs/**/*.hcfg", '
-                        '"tools/perf_board/*.py", "tools/perf_schedule*.py"])'
-                        ' + ["tools/perf-schedule", "tools/capped", "tools/boat-dispatch", '
-                        '"tools/perf_core_lease.py", "tools/perf_board_transport.py", "tools/perf_board_guest.py", '
-                        '"tools/perf_producer.py", "tools/perf-board", "//tools/toolchain-dist:hcfg.py", "core/std/hirsel.hcfg"]')
-    store_transfer = Raw('glob(["bench/store-transfer/*.py", "bench/store-transfer/*.hirsel", "bench/store-transfer/*.c", '
-                         '"bench/store-transfer/*.hcfg", "bench/store-transfer/*.ts", "core/core/**", "core/std/**", '
-                         '"core/tools/*.py", "core/programs/**/*.hirsel", "core/programs/**/*.hcfg"]) '
-                         '+ ["core/tools/law_board.py", "tools/loopback_peer.py", '
-                         '"crates/hirsel-sdk/client/tests/packed-counts.json"]')
     for target, script, data in [
         ("test-capped", "tools/tests/capped.py",
          ["tools/capped", "//tools/buck2:stall_watch.py", "core/tools/timing_shield.py", "core/tools/bench_cpus.py"]),
@@ -561,20 +410,12 @@ def python_gates(out, reads, root):
         ("test-ignored-tests", "tools/tests/ignored_tests.py", ["tools/check_test_runners.py", event_log_source]),
         ("test-vopr-failure-groups", "core/tools/test_vopr_failure_groups.py", vopr),
         ("test-vopr-nightly-receipt", "core/tools/test_vopr_nightly_receipt.py", vopr),
-        ("test-place-density-dispatch", "tools/tests/test_place_density_dispatch.py",
-         Raw('glob(["tools/perf_board/*.py", "bench/place-density/**", "core/tools/*.py"]) + ' +
-             starlark(list(dict.fromkeys(perf_page + perf_scheduler))))),
         ("test-store-cross-build", "core/tools/test_store_cross_build.py", vopr),
-        ("test-board-build-diagnostics", "tools/tests/test_board_build_diagnostics.py", awfy_fixtures),
         ("test-driver-acceptance-harness", "tools/tests/test_driver_acceptance_harness.py",
          ["tools/tests/driver_acceptance_harness.py"]),
         ("test-hot-files", "tools/tests/hot_files.py",
          [".gitattributes", "tools/check-hot-files", "//tools/buck2:merging.py", "//tools/buck2:fmt.py",
           "//tools/buck2:gate_paths.py"]),
-        ("bench-awfy-measure", "bench/awfy/test_measure.py", awfy_fixtures),
-        ("bench-awfy-receipt", "bench/awfy/test_receipt.py", awfy_fixtures),
-        ("bench-awfy-weekly", "bench/awfy/test_weekly.py", awfy_fixtures),
-        ("bench-store-transfer-producer", "bench/store-transfer/test_producer.py", store_transfer),
         ("test-langarena-peak", "core/langarena/layout/test_peak.py", ["core/langarena/layout/peak.py"]),
         ("test-langarena-service-build", "core/langarena/layout/test_service_build.py", arena),
     ]:
@@ -582,15 +423,3 @@ def python_gates(out, reads, root):
     out.append("\n" + call("hirsel_script_test", name="test-langarena", script="core/langarena/test_run.py",
                             data=arena, host=True, files_env={"HIRSEL_LANGARENA": "//bench/perf-canary:arena-peer",
                                                          "HIRSEL_LANGARENA_MATCHED": "//:langarena-matched"}))
-    out.append("\n" + call("hirsel_script_test", name="bench-http-services", script="bench/http/test_services.py",
-                            data=["bench/http/services.py", "bench/http/b1.py", "bench/http/allocations.py"],
-                            needs_llvm=False))
-    out.append("\n" + call("hirsel_script_test", name="bench-concurrent-claims-results",
-                            script="bench/concurrent-claims/test_results.py",
-                            data=["bench/concurrent-claims/run.py", "bench/concurrent-claims/results.py",
-                                  "bench/concurrent-claims/service.py", "bench/concurrent-claims/cell.py",
-                                  "core/tools/timing_shield.py",
-                                  "core/tools/bench_cpus.py"],
-                            needs_llvm=False))
-    out.append("\n" + call("hirsel_script_test", name="bench-micro-http-instructions", script="bench/micro/http/test_instructions.py",
-                            data=Raw('glob(["bench/micro/http/**"])')))

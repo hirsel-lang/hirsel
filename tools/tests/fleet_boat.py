@@ -24,6 +24,10 @@ import time
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[2]
+# The installed `hirsel-perf boat dispatch` stages bundles below its data root and launches there.
+DATA = Path.home() / ".local/share/hirsel-perf-native"
+DISPATCHER = DATA / "bin/hirsel-perf"
+NATIVE_EXEC = "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census"
 HELPERS = {"controller": ("fleet_control", "fleet_ask"), "worker": ("fleet_link", "fleet_redeem")}
 SOURCES = ("core/tools/operator_fixture.py", "core/tools/scratch_xdg.py",
            "tools/tests/_support/harness.py", "tools/tests/store_object_server.py",
@@ -48,7 +52,7 @@ def stage(bundle, kit, role):
 
 
 def ssh():
-    # boat-dispatch captures controller output. Route SSH directly to the private
+    # The dispatcher captures controller output. Route SSH directly to the private
     # socket before exec so no guest bytes reach that log, even on failure.
     with socket.socket(socket.AF_UNIX) as wire:
         wire.connect(os.environ["FLEET_BOAT_SOCKET"])
@@ -147,8 +151,8 @@ def run(kit, work):
                    command=f"exec timeout -k 5 180 python3 tools/tests/fleet_boat_guest.py {role}")
         manifest = work / f"{role}.json"
         manifest.write_text(json.dumps([job]))
-        jobs[role] = [ROOT / "tools/boat-dispatch", "--ttl", str(TTL), "--batch-seconds", "180",
-                      "--bundle-cache", work / "cache", "--manifest", manifest]
+        jobs[role] = [DISPATCHER, NATIVE_EXEC, "boat", "dispatch", manifest.relative_to(DATA),
+                      "--ttl", str(TTL), "--batch-seconds", "180"]
 
     children = {}
     try:
@@ -161,7 +165,7 @@ def run(kit, work):
                 listener.listen(1)
                 listener.settimeout(1)
                 listeners[role] = listener
-                children[role] = subprocess.Popen(command, env=dict(os.environ, FLEET_BOAT_SOCKET=path))
+                children[role] = subprocess.Popen(command, cwd=DATA, env=dict(os.environ, FLEET_BOAT_SOCKET=path))
             peers = {}
             deadline = time.monotonic() + TTL
             for role, listener in listeners.items():
@@ -193,6 +197,6 @@ if __name__ == "__main__":
         ssh()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kit", required=True, type=Path)
-    with tempfile.TemporaryDirectory(prefix="fleet-boat-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fleet-boat-", dir=DATA) as tmp:
         run(parser.parse_args().kit.resolve(), Path(tmp))
-    print("Both Fleet guests passed and boat-dispatch requested both deletions")
+    print("Both Fleet guests passed and hirsel-perf requested both deletions")

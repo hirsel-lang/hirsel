@@ -16,7 +16,7 @@ Passed plus failed are the supported cases. The summary reports `passed/supporte
 supported coverage, and the status counts, which add up to the total inventory.
 
 The suite is a conformance report. It is not a benchmark, it is separate from
-`tools/perf_board`, and it does not count toward any speed score.
+`hirsel-perf` (`tools/perf`), and it does not count toward any speed score.
 
 ## Running
 

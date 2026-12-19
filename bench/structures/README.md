@@ -19,8 +19,8 @@ both programs reimplement them, nothing is vendored, and neither uses FFI,
 - `hirsel/`: `support` (driver helpers and the gate), one module per structure
   with its cases, `main` dispatching `<structure> <case> <n> <gate>`.
 - The Rust twin is a frozen offline control at `1163d25ed7fd1151459fc48aa21dac0392a6eb7f`
-  (supplied via `--rust-control`, verified by `bench/http/controls.py`).
-- `structures_bench.py`: `prepare`, `check` and `measure`.
+  (pinned by SHA-256 in `bench/perf-canary/BUCK`).
+- The `structures/` rows of `tools/perf/runners/awfy.hirsel` prepare, check and measure it.
 
 ## Correctness
 
@@ -37,11 +37,8 @@ unsigned byte order, subtree counts after splits and merges, and caller-owned
 buffers. Autocomplete returns at most eight values. Churn seeds at most 16,384
 keys and draws operations from a pool of at most 32,768 keys.
 
-```
-control=$(mktemp -d)
-git -C "$upstream" archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/structures/rust | tar -x -C "$control"
-python3 bench/structures/structures_bench.py prepare --out <dir> --rust-control "$control"
-tools/capped python3 bench/structures/structures_bench.py check --out <dir>
+```sh
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run structures
 ```
 
 ## Rows
@@ -67,13 +64,9 @@ both arms of every row run on the same VM.
 
 Every row reports its own Hirsel/Rust ratio; there is no geomean.
 
-The performance controller uses the Structures producer in
-`bench/awfy/perf_suites.py` to acquire the expected workloads and publish each
-qualified result.
-
-Set `HIRSEL_BRIEFS` to the operations checkout to dispatch a remote run.
+`hirsel-perf` acquires the expected workloads and publishes each qualified
+result. Run them ad hoc with:
 
 ```sh
-"$HIRSEL_BRIEFS/tools/boat-dispatch" --ttl 3600 structures <dir> \
-  "python3 structures_bench.py measure --out . --perf 'sudo -n perf' --cpu 1" --fetch structures.json:<local>
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run structures
 ```

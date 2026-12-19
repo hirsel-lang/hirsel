@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Measure std.omap operation phases against Rust twins."""
 import argparse
-from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -256,7 +255,7 @@ def resident(pid):
 
 def measure(argv, directory, env, tag, expected, recording=False, host_directory=None,
             events="instructions:u", before_phase=None, unshielded=False, deadline_s=None, phase=None,
-            *, canary=False, perf_board=False):
+            *, canary=False):
     work = directory / tag
     work.mkdir()
     host = host_directory or directory / 'host'
@@ -281,7 +280,6 @@ def measure(argv, directory, env, tag, expected, recording=False, host_directory
     peak = None
     code = None
     timed_out = None
-    started_at = measured_at = None
     killed_groups = []
     with (work / 'stderr').open('w') as err:
         command_line = [] if canary else [ROOT / 'tools/capped']
@@ -292,8 +290,6 @@ def measure(argv, directory, env, tag, expected, recording=False, host_directory
                      '--call-graph', 'fp'] if recording else ['stat', '-x', '\t', '-e', events])
             if canary:
                 mode = ['stat', '--no-big-num', '--no-scale', '-x,', '-e', events]
-            elif perf_board:
-                mode = ['stat', '--no-big-num', '--no-scale', '-x', '\t', '-e', events]
             command_line += ['perf', *mode, '-D', '-1',
                              '--control=fifo:' + str(work / 'control') + ',' + str(work / 'ack'),
                              '-o', perf, '--']
@@ -308,7 +304,7 @@ def measure(argv, directory, env, tag, expected, recording=False, host_directory
             return PhaseTimeout(phase_name, deadline_s, started)
 
         process = subprocess.Popen(list(map(str, command_line)), env=env, stdout=subprocess.PIPE,
-                                   stderr=err, cwd=host.resolve() if canary or perf_board else None, start_new_session=True)
+                                   stderr=err, cwd=host.resolve() if canary else None, start_new_session=True)
         reader = OutputReader(process.stdout)
         try:
             ready = reader.readline(deadline_at, timeout_error)
@@ -325,14 +321,10 @@ def measure(argv, directory, env, tag, expected, recording=False, host_directory
                 start_resident = resident(pid)
                 Path('/proc', str(pid), 'clear_refs').write_text('5\n')
                 counter_command(controls, 'enable', deadline_at, timeout_error)
-            if perf_board:
-                started_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
             os.write(gate, b's')
             done = reader.readline(deadline_at, timeout_error)
             match = re.fullmatch(r'DONE (\d+) (\d+)\n', done)
             if match:
-                if perf_board:
-                    measured_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 if use_perf:
                     counter_command(controls, 'disable', deadline_at, timeout_error)
                     peak = resident(pid)
@@ -356,7 +348,7 @@ def measure(argv, directory, env, tag, expected, recording=False, host_directory
     for line in raw.splitlines():
         cols = line.split(',' if canary else '\t')
         if len(cols) > 2 and cols[0].replace(',', '').isdigit():
-            if (canary or perf_board) and cols[2] in counts:
+            if canary and cols[2] in counts:
                 counts[cols[2]] = None
                 continue
             counts[cols[2]] = int(cols[0].replace(',', ''))
@@ -376,8 +368,6 @@ def measure(argv, directory, env, tag, expected, recording=False, host_directory
                resident_before_kib=start_resident['VmRSS'] if start_resident else None,
                peak_rss_kib=peak['VmHWM'] if peak else None,
                censored=None if ok else (work / 'stderr').read_text()[-1000:])
-    if perf_board:
-        row.update(started_at=started_at, measured_at=measured_at, phase_verified=phase_verified)
     if timed_out is not None:
         row.update(timeout_fields(timed_out), process_groups=killed_groups)
     if recording and ok:

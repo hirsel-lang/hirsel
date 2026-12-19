@@ -1,0 +1,463 @@
+// The operator surface: one parse of argv into a command and the global options. Pure, so
+// the refusals below are laws rather than run-time surprises.
+
+pub const USAGE: String =
+    "usage: hirsel-perf [--state DIR] [--at UNIX] [--head SHA] COMMAND\n  plan [--configure DEPLOYMENT] [--json]\n  tick [--dry-run]\n  status [--json]\n  nightly [--dry-run]\n  qualify (--all | --rows PREFIX) [--windows 1|3]\n  run SUITE [--rows PREFIX]\n  kit FAMILY --source DIR --out DIR\n  compare BASE HEAD\n  budget --base DIR --head DIR\n  inspect (size FILE | diff BEFORE AFTER | bisect SERIES | profile FILE | history SERIES)\n  render --out DIR\n  health [--json]\n  ingest (vopr|speedtest|kyber) FILE [--etag ETAG]\n  boat (dispatch MANIFEST [--job-class CLASS] [--ttl S] [--batch-seconds S] [--perf-machine-type default|large] [--log-dir DIR] [--dry-run] | spend [--json])\n  maintain (verify | compact)\n--state names the ledger root below the data grant (default: the grant itself).\n--at and --head substitute recorded time and head for dry runs, render, health and plan."
+
+pub type Boat: key {
+    manifest: String,
+    class: String,
+    ttl: u64,
+    batch: u64,
+    machine: String,
+    log_dir: Option[String],
+    dry_run: bool
+}
+
+pub type Command: key =
+    Plan(Option[String], bool)
+    | Tick(bool)
+    | Status(bool)
+    | Nightly(bool)
+    | Qualify(Option[String], u64)
+    | Run(String, Option[String])
+    | Kit(String, String, String)
+    | Compare(String, String)
+    | Budget(String, String)
+    | Inspect(String, List[String])
+    | Render(String)
+    | Health(bool)
+    | Ingest(String, String, Option[String])
+    | BoatDispatch(Boat)
+    | BoatSpend(bool)
+    | Maintain(String)
+    | Worker(String)
+    | Receive(String)
+
+pub type Invocation: key {
+    state: String,
+    at: Option[u64],
+    head: Option[String],
+    command: Command
+}
+
+type Cursor {
+    words: List[String],
+    at: u64
+}
+
+fn next(mut c: Cursor) -> Option[String] {
+    if c.at >= list.len(c.words) {
+        return None
+    }
+    let w = clone(c.words[c.at])
+    c.at += 1u64
+    Some(w)
+}
+
+fn value(mut c: Cursor, flag: String) -> Result[String, String] {
+    match next(mut c) {
+        Some(v) => if string.is_empty(v) || string.starts_with(v, "--") {
+            Error("\(flag) needs a value")
+        } else {
+            Ok(v)
+        },
+        None => Error("\(flag) needs a value"),
+    }
+}
+
+fn number(mut c: Cursor, flag: String) -> Result[u64, String] {
+    let v = value(mut c, flag)?
+    match ledger.segment.parse_u64(v) {
+        Some(n) => Ok(n),
+        None => Error("\(flag) takes a whole number, not \(v)"),
+    }
+}
+
+/// A row selector: a full row or a nonempty family/path prefix. Slash-only, empty and
+/// dot segments are refused here; unknown and zero-eligible ones by the plan.
+pub fn selector(v: String) -> Result[String, String] {
+    if string.is_empty(v) {
+        return Error(string.from("an empty --rows selector selects nothing"))
+    }
+    let mut seen = false
+    for part in parts(v) {
+        if string.is_empty(part) {
+            if seen {
+                return Error("--rows \(v) has an empty path component")
+            }
+            continue
+        }
+        if part == "." || part == ".." {
+            return Error("--rows \(v) has a dot component")
+        }
+        seen = true
+    }
+    if !seen || string.starts_with(v, "/") {
+        return Error("--rows \(v) is not a family or row path")
+    }
+    if string.ends_with(v, "/") {
+        return Error("--rows \(v) ends with a slash; name the family without it")
+    }
+    Ok(clone(v))
+}
+
+fn parts(v: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    loop {
+        match string.next_split(v, at, "/") {
+            Some((part, after)) => {
+                list.push(mut out, clone(part))
+                at = after
+            },
+            None => break,
+        }
+    }
+    out
+}
+
+fn flag_only(mut c: Cursor, allowed: List[String]) -> Result[Map[String, bool], String] {
+    let mut out: Map[String, bool] = map.new()
+    loop {
+        let Some(w) = next(mut c) else {
+            break
+        }
+        if !list.contains(allowed, w) {
+            return Error("unexpected argument \(w)")
+        }
+        if map.contains(out, w) {
+            return Error("\(w) given twice")
+        }
+        map.insert(mut out, take w, true)
+    }
+    Ok(take out)
+}
+
+fn has(m: Map[String, bool], k: String) -> bool {
+    map.contains(m, k)
+}
+
+fn end(mut c: Cursor) -> Result[(), String] {
+    match next(mut c) {
+        Some(w) => Error("unexpected argument \(w)"),
+        None => Ok(()),
+    }
+}
+
+fn positional(mut c: Cursor, what: String) -> Result[String, String] {
+    match next(mut c) {
+        Some(w) => if string.starts_with(w, "--") || string.is_empty(w) {
+            Error("expected \(what), found \(w)")
+        } else {
+            Ok(w)
+        },
+        None => Error("missing \(what)"),
+    }
+}
+
+fn qualify(mut c: Cursor) -> Result[Command, String] {
+    let mut rows: Option[String] = None
+    let mut all = false
+    let mut windows: Option[u64] = None
+    loop {
+        let Some(w) = next(mut c) else {
+            break
+        }
+        if w == "--all" && !all {
+            all = true
+        } else if w == "--rows" && rows == None {
+            rows = Some(selector(value(mut c, w)?)?)
+        } else if w == "--windows" && windows == None {
+            let n = number(mut c, w)?
+            if n != 1u64 && n != 3u64 {
+                return Error("--windows takes 1 or 3")
+            }
+            windows = Some(n)
+        } else {
+            return Error("unexpected argument \(w)")
+        }
+    }
+    if all == (rows != None) {
+        return Error(string.from("qualify takes exactly one of --all and --rows PREFIX"))
+    }
+    Ok(Qualify(
+        rows,
+        match windows {
+            Some(n) => n,
+            None => 3u64,
+        },
+    ))
+}
+
+fn boat(mut c: Cursor) -> Result[Command, String] {
+    let sub = positional(mut c, "dispatch or spend")?
+    if sub == "spend" {
+        let f = flag_only(mut c, ["--json"])?
+        return Ok(BoatSpend(has(f, "--json")))
+    }
+    if sub != "dispatch" {
+        return Error("unknown boat command \(sub)")
+    }
+    let manifest = positional(mut c, "MANIFEST")?
+    let mut b = Boat(
+        manifest: manifest,
+        class: string.from("law"),
+        ttl: 3600u64,
+        batch: 900u64,
+        machine: string.from("default"),
+        log_dir: None,
+        dry_run: false,
+    )
+    let mut seen: List[String] = list.new()
+    loop {
+        let Some(w) = next(mut c) else {
+            break
+        }
+        if list.contains(seen, w) {
+            return Error("\(w) given twice")
+        }
+        list.push(mut seen, clone(w))
+        if w == "--job-class" {
+            b.class = value(mut c, w)?
+        } else if w == "--ttl" {
+            b.ttl = number(mut c, w)?
+        } else if w == "--batch-seconds" {
+            b.batch = number(mut c, w)?
+        } else if w == "--perf-machine-type" {
+            b.machine = value(mut c, w)?
+        } else if w == "--log-dir" {
+            b.log_dir = Some(value(mut c, w)?)
+        } else if w == "--dry-run" {
+            b.dry_run = true
+        } else {
+            return Error("unexpected argument \(w)")
+        }
+    }
+    if b.ttl == 0u64 || b.batch == 0u64 {
+        return Error(string.from("--ttl and --batch-seconds must be positive"))
+    }
+    Ok(BoatDispatch(b))
+}
+
+fn pair_flags(mut c: Cursor, a: String, b: String) -> Result[(String, String), String] {
+    let mut x: Option[String] = None
+    let mut y: Option[String] = None
+    loop {
+        let Some(w) = next(mut c) else {
+            break
+        }
+        if w == a && x == None {
+            x = Some(value(mut c, w)?)
+        } else if w == b && y == None {
+            y = Some(value(mut c, w)?)
+        } else {
+            return Error("unexpected argument \(w)")
+        }
+    }
+    match (x, y) {
+        (Some(p), Some(q)) => Ok((clone(p), clone(q))),
+        _ => Error("needs \(a) DIR and \(b) DIR"),
+    }
+}
+
+fn command(mut c: Cursor) -> Result[Command, String] {
+    let name = positional(mut c, "a command")?
+    if name == "plan" {
+        let mut configure: Option[String] = None
+        let mut json = false
+        loop {
+            let Some(w) = next(mut c) else {
+                break
+            }
+            if w == "--configure" && configure == None {
+                configure = Some(value(mut c, w)?)
+            } else if w == "--json" && !json {
+                json = true
+            } else {
+                return Error("unexpected argument \(w)")
+            }
+        }
+        return Ok(Plan(configure, json))
+    }
+    if name == "tick" || name == "nightly" {
+        let f = flag_only(mut c, ["--dry-run"])?
+        return Ok(
+            if name == "tick" {
+                Tick(has(f, "--dry-run"))
+            } else {
+                Nightly(has(f, "--dry-run"))
+            },
+        )
+    }
+    if name == "status" || name == "health" {
+        let f = flag_only(mut c, ["--json"])?
+        return Ok(
+            if name == "status" {
+                Status(has(f, "--json"))
+            } else {
+                Health(has(f, "--json"))
+            },
+        )
+    }
+    if name == "qualify" {
+        return qualify(mut c)
+    }
+    if name == "run" {
+        let suite = positional(mut c, "SUITE")?
+        let mut rows: Option[String] = None
+        loop {
+            let Some(w) = next(mut c) else {
+                break
+            }
+            if w == "--rows" && rows == None {
+                rows = Some(selector(value(mut c, w)?)?)
+            } else {
+                return Error("unexpected argument \(w)")
+            }
+        }
+        return Ok(Run(suite, rows))
+    }
+    if name == "kit" {
+        let family = positional(mut c, "FAMILY")?
+        let (source, out) = pair_flags(mut c, "--source", "--out")?
+        return Ok(Kit(family, source, out))
+    }
+    if name == "compare" {
+        let base = positional(mut c, "BASE")?
+        let head = positional(mut c, "HEAD")?
+        end(mut c)?
+        return Ok(Compare(base, head))
+    }
+    if name == "budget" {
+        let (base, head) = pair_flags(mut c, "--base", "--head")?
+        return Ok(Budget(base, head))
+    }
+    if name == "inspect" {
+        let what = positional(mut c, "size, diff, bisect, profile or history")?
+        let want = if what == "diff" {
+            2u64
+        } else if what == "size" || what == "bisect" || what == "profile" || what == "history" {
+            1u64
+        } else {
+            return Error("unknown inspect view \(what)")
+        }
+        let mut rest: List[String] = list.new()
+        for _ in 0u64 .. want {
+            list.push(mut rest, positional(mut c, "an argument of inspect \(what)")?)
+        }
+        end(mut c)?
+        return Ok(Inspect(what, rest))
+    }
+    if name == "render" {
+        let Some(flag) = next(mut c) else {
+            return Error(string.from("render needs --out DIR"))
+        }
+        if flag != "--out" {
+            return Error("unexpected argument \(flag)")
+        }
+        let out = value(mut c, flag)?
+        end(mut c)?
+        return Ok(Render(out))
+    }
+    if name == "ingest" {
+        let kind = positional(mut c, "vopr, speedtest or kyber")?
+        if kind != "vopr" && kind != "speedtest" && kind != "kyber" {
+            return Error("unknown ingest source \(kind)")
+        }
+        let file = positional(mut c, "FILE")?
+        let mut etag: Option[String] = None
+        loop {
+            let Some(w) = next(mut c) else {
+                break
+            }
+            if w == "--etag" && etag == None && kind == "vopr" {
+                etag = Some(value(mut c, w)?)
+            } else {
+                return Error("unexpected argument \(w)")
+            }
+        }
+        return Ok(Ingest(kind, file, etag))
+    }
+    if name == "boat" {
+        return boat(mut c)
+    }
+    if name == "maintain" {
+        let what = positional(mut c, "verify or compact")?
+        if what != "verify" && what != "compact" {
+            return Error("unknown maintain command \(what)")
+        }
+        end(mut c)?
+        return Ok(Maintain(what))
+    }
+    // Internal roles: launched by the tick's worker unit and the fixed SSH entry point.
+    if name == "worker" {
+        let id = positional(mut c, "TRY")?
+        end(mut c)?
+        return Ok(Worker(id))
+    }
+    if name == "receive" || name == "restore" || name == "probe" {
+        end(mut c)?
+        return Ok(Receive(name))
+    }
+    Error("unknown command \(name)")
+}
+
+fn dry(cmd: Command) -> bool {
+    match cmd {
+        Tick(d) => d,
+        Nightly(d) => d,
+        Render(_) => true,
+        Health(_) => true,
+        Plan(None, _) => true,
+        _ => false,
+    }
+}
+
+/// Parses the whole invocation. Recorded substitutions are refused on any command that
+/// would act on them.
+pub fn parse(words: List[String]) -> Result[Invocation, String] {
+    let mut c = Cursor(words: clone(words), at: 0u64)
+    let mut state = string.from(".")
+    let mut at: Option[u64] = None
+    let mut head: Option[String] = None
+    let mut seen: List[String] = list.new()
+    loop {
+        if c.at >= list.len(c.words) || !string.starts_with(c.words[c.at], "--") {
+            break
+        }
+        let Some(w) = next(mut c) else {
+            break
+        }
+        if list.contains(seen, w) {
+            return Error("\(w) given twice")
+        }
+        list.push(mut seen, clone(w))
+        if w == "--state" {
+            let v = value(mut c, w)?
+            if string.starts_with(v, "/") || list.contains(parts(v), "..") {
+                return Error("--state \(v) must be a path below the data grant")
+            }
+            state = v
+        } else if w == "--at" {
+            at = Some(number(mut c, w)?)
+        } else if w == "--head" {
+            let v = value(mut c, w)?
+            if !model.wire.is_hex(v, 40u64) {
+                return Error("--head takes a full 40-digit commit")
+            }
+            head = Some(v)
+        } else if w == "--help" {
+            return Error(string.from(USAGE))
+        } else {
+            return Error("unknown option \(w)")
+        }
+    }
+    let cmd = command(mut c)?
+    if (at != None || head != None) && !dry(cmd) {
+        return Error(string.from(
+            "--at and --head only substitute inputs for dry runs, render, health and plan",
+        ))
+    }
+    Ok(Invocation(state: state, at: at, head: head, command: cmd))
+}

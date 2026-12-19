@@ -10,15 +10,7 @@ staging them with the current load tool and shared frame vectors. It uses
 only the local Cargo cache for dependencies. The source directory is temporary.
 
 ```sh
-set -e
-rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
-control=$(mktemp -d)
-target=$(mktemp -d)
-git -C "$upstream" archive "$rev" bench/wire | tar -x -C "$control"
-for command in build test clippy fmt; do
-    HIRSEL_MEMORY_LIMIT=2G tools/capped python3 bench/wire/control.py \
-        --rust-control "$control" --target-dir "$target" "$command"
-done
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run units/wire
 ```
 
 Run each process on the allowed host CPUs under `tools/capped`, with
@@ -123,10 +115,9 @@ population if an admission limit prevents the requested sample.
 
 `wire-load codec` reads one binary Frame from stdin and writes its strict
 re-encoding to stdout for the third-codec differential driver. `wire-load` is
-built from Hirsel (`bench/wire/load/main.hirsel`) via `bench/wire/build.py`
-and invoked through `bench/wire/load_driver.py` (which routes `run`/`echo`
-through `bench/sampling/launch.py:wire` for `/proc/self/stat` ticks and reads
-`/proc/<pid>` snapshots at `MEM_PHASE` barriers for memory modes). The original
+built from Hirsel (`bench/wire/load/main.hirsel`); the `units/wire` rows run it
+(`tools/perf/suites/units.hirsel`) and read `/proc/self/stat` ticks and
+`/proc/<pid>` snapshots at `MEM_PHASE` barriers for memory modes. The original
 Rust `bench/wire/load/{main,mod}.rs` sources are frozen at `1163d25e` in
 `control.json`.
 
@@ -157,13 +148,10 @@ reordering. They assert behavior and remain valid across internal refactors.
 
 ## Private checkbox memory sweep
 
-Run `python3 bench/awfy/checkbox_memory.py OUT --artifacts TOOLCHAIN
---rust-control "$control" --build-cpus BUILD_CPUS --measure-cpus MEASURE_CPUS` on the board host.
-Use at least two measurement CPUs for the server and loader. It launches a new private Hirsel server for each subscribed and
-unsubscribed point at 64, 1,000 and 10,000 sessions. Pass any positive client count or list of counts with `--clients`.
-Replace `--rust-control "$control"` with `--wire-tools DIRECTORY` to reuse a release wire build.
-Use `--mode memory-subscribed` or `--mode memory-unsubscribed` to select one
-mode. The sweep retains the verified session count, highest
+The `checkbox/memory-subscribed` and `checkbox/memory-unsubscribed` rows run this sweep on the
+perf host (`hirsel-perf run checkbox`), with separate CPUs for the server and loader. Each
+launches a new private Hirsel server for each subscribed and unsubscribed point at 64, 1,000
+and 10,000 sessions. The sweep retains the verified session count, highest
 complete point per mode, and Linux `smaps`, `smaps_rollup` and `status`
 snapshots with the seeded server idle, the sessions held, and 500 ms after
 closing their transports. A completed point accounts for every held

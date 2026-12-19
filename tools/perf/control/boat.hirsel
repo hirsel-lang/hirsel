@@ -1,0 +1,598 @@
+// Native Boat dispatch for every class (law, vopr, chaos, perf). Admission is the ledger's:
+// a `boat.admit` record commits only when ledger.fold.decide admits it against the service
+// limits read just before, so reservation is serialized by the ledger lock and precedes
+// creation. Perf starts carry a token charged until `boat.created` (TTL) or `boat.deleted`;
+// an ambiguous creation stays charged for the grace. Bundles are checked for local-only
+// names before they are archived; jobs pack into VMs by estimated seconds.
+
+pub const SNAPSHOT: String = "hirsel-runner-base"
+
+pub const TTL_DEFAULT: u64 = 3600u64
+
+pub const BATCH_DEFAULT: u64 = 900u64
+
+pub const MANIFEST_BYTES_MAX: u64 = 1048576u64
+
+pub const LIMITS_BYTES_MAX: u64 = 1048576u64
+
+/// Exit statuses the callers (sim-campaign, Fleet) already distinguish.
+pub const EXIT_DAY_EXHAUSTED: u8 = 73u8
+
+pub const EXIT_UNAVAILABLE: u8 = 75u8
+
+pub const EXIT_USAGE: u8 = 64u8
+
+pub fn classes() -> List[String] {
+    ["law", "vopr", "chaos", "perf"]
+}
+
+pub fn machine_types() -> List[String] {
+    ["default", "large"]
+}
+
+pub type Fetch: key {
+    remote: String,
+    local: String
+}
+
+pub type Job: key {
+    lane: String,
+    /// Absolute directory whose contents are the guest's working tree.
+    bundle: String,
+    seconds: u64,
+    command: String,
+    fetch: List[Fetch],
+    /// A controller executable that owns the guest's ssh invocation.
+    controller: Option[String]
+}
+
+fn alnum(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9')
+}
+
+/// [A-Za-z0-9][A-Za-z0-9_.-]{0,119}
+pub fn lane_ok(s: String) -> bool {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0u64 || n > 120u64 || !alnum(b[0]) {
+        return false
+    }
+    for i in 1u64 .. n {
+        let c = b[i]
+        if !(alnum(c) || c == b'_' || c == b'.' || c == b'-') {
+            return false
+        }
+    }
+    true
+}
+
+fn parts(p: String, sep: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(p, at, sep) {
+        at = next
+        list.push(mut out, string.from(w))
+    }
+    out
+}
+
+/// A path component that must never leave the controller: VCS and build state,
+/// credentials, keys, environment files and databases.
+pub fn local_only(part: String) -> bool {
+    let named = [
+        ".git",
+        "buck-out",
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".config",
+        ".kube",
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "secrets",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "id_xmss",
+    ]
+    for x in named {
+        if part == x {
+            return true
+        }
+    }
+    if part == ".env" || string.starts_with(part, ".env.") {
+        return true
+    }
+    let mut lower = string.new()
+    string.push_lower(mut lower, part)
+    for ext in [".pem", ".key", ".p12", ".pfx", ".db", ".db-wal", ".db-shm"] {
+        if string.ends_with(lower, ext) {
+            return true
+        }
+    }
+    string.contains(lower, ".sqlite")
+}
+
+/// The first bundle path (relative, '/'-separated) with a local-only component.
+pub fn bundle_refusal(paths: List[String]) -> Option[String] {
+    for p in paths {
+        for part in parts(p, "/") {
+            if local_only(part) {
+                return Some("local-only input in bundle: \(p)")
+            }
+        }
+    }
+    None
+}
+
+fn relative_ok(p: String) -> bool {
+    if string.is_empty(p) || string.starts_with(p, "/") {
+        return false
+    }
+    for part in parts(p, "/") {
+        if part == ".." || part == "" {
+            return false
+        }
+    }
+    true
+}
+
+fn join(base: String, rel: String) -> String {
+    if rel == "." {
+        return clone(base)
+    }
+    "\(base)/\(rel)"
+}
+
+fn job_of(x: std.json.Json, base: String, at: String) -> Result[Job, String] {
+    plan.closed(x, at, ["lane", "bundle", "worktree", "seconds", "command", "fetch", "controller"])?
+    if let Some(_) = std.json.field(x, "worktree") {
+        return Error("\(at): worktree staging is retired; stage a bundle directory")
+    }
+    let lane = plan.text_at(x, "lane", at)?
+    if !lane_ok(lane) {
+        return Error("invalid Boat lane name: \(lane)")
+    }
+    let rel = plan.text_at(x, "bundle", at)?
+    if rel != "." && !relative_ok(rel) {
+        return Error("\(at).bundle must be a relative directory below the manifest")
+    }
+    let seconds = plan.u64_at(x, "seconds", at)?
+    if seconds == 0u64 {
+        return Error("manifest job seconds must be a positive integer")
+    }
+    let command = plan.text_at(x, "command", at)?
+    if string.is_empty(string.trim(command)) {
+        return Error("\(lane) needs a command")
+    }
+    let mut fetch: List[Fetch] = list.new()
+    if let Some(_) = std.json.field(x, "fetch") {
+        for spec in plan.texts_at(x, "fetch", at)? {
+            let Some((remote, local)) = string.split_once(spec, ":") else {
+                return Error("expected a bundle-relative path and local directory: \(spec)")
+            }
+            if !relative_ok(string.from(remote)) || string.is_empty(local) {
+                return Error("expected a bundle-relative path and local directory: \(spec)")
+            }
+            let local = if string.starts_with(local, "/") {
+                string.from(local)
+            } else {
+                join(base, string.from(local))
+            }
+            list.push(mut fetch, Fetch(remote: string.from(remote), local: local))
+        }
+    }
+    let controller = match std.json.field(x, "controller") {
+        Some(_) => {
+            let c = plan.text_at(x, "controller", at)?
+            if string.is_empty(c) {
+                return Error("manifest job controller must be a path string")
+            }
+            Some(
+                if string.starts_with(c, "/") {
+                    c
+                } else {
+                    join(base, c)
+                },
+            )
+        },
+        None => None,
+    }
+    Ok(Job(
+        lane: lane,
+        bundle: join(base, rel),
+        seconds: seconds,
+        command: command,
+        fetch: fetch,
+        controller: controller,
+    ))
+}
+
+/// Decodes a manifest: a nonempty JSON array of timed jobs, paths relative to `base`
+/// (the manifest's absolute directory).
+pub fn manifest(src: String, base: String) -> Result[List[Job], String] {
+    if string.byte_len(src) > MANIFEST_BYTES_MAX {
+        return Error(string.from("manifest larger than 1 MiB"))
+    }
+    let decoded: Result[List[Job], String] = region r {
+        match std.json.parse(r, src) {
+            Ok(doc) => {
+                match std.json.array_len(doc) {
+                    Some(n) => {
+                        if n == 0u64 {
+                            Error(string.from(
+                                "manifest must be a nonempty JSON array of timed jobs",
+                            ))
+                        } else {
+                            let mut jobs: List[Job] = list.new()
+                            let mut bad: Option[String] = None
+                            for i in 0u64 .. n {
+                                match std.json.array_get(doc, i) {
+                                    Some(e) => match job_of(e, base, "$[\(i)]") {
+                                        Ok(take j) => list.push(mut jobs, take j),
+                                        Error(why) => {
+                                            bad = Some(why)
+                                            break
+                                        },
+                                    },
+                                    None => {
+                                        bad = Some("$[\(i)] is missing")
+                                        break
+                                    },
+                                }
+                            }
+                            match bad {
+                                Some(why) => Error(clone(why)),
+                                None => Ok(take jobs),
+                            }
+                        }
+                    },
+                    None => Error(string.from(
+                        "manifest must be a nonempty JSON array of timed jobs",
+                    )),
+                }
+            },
+            Error(_) => Error(string.from("manifest is not JSON")),
+        }
+    }
+    match decoded {
+        Ok(js) => Ok(clone(js)),
+        Error(why) => Error(clone(why)),
+    }
+}
+
+fn longer(a: Job, b: Job) -> Order {
+    match order.compare(b.seconds, a.seconds) {
+        Equal => order.compare(a.lane, b.lane),
+        o => o,
+    }
+}
+
+const SEARCH_STEPS: u64 = 200000u64
+
+fn fit(js: List[Job], i: u64, mut free: List[u64], mut slot_of: List[u64], mut steps: u64) -> bool {
+    if i == list.len(js) {
+        return true
+    }
+    if steps == 0u64 {
+        return false
+    }
+    steps -= 1u64
+    let mut seen: List[u64] = list.new()
+    let n = list.len(free)
+    for k in 0u64 .. n {
+        let room = free[k]
+        if room >= js[i].seconds && !list.contains(seen, room) {
+            list.push(mut seen, room)
+            free[k] = room - js[i].seconds
+            slot_of[i] = k
+            if fit(js, i + 1u64, mut free, mut slot_of, mut steps) {
+                return true
+            }
+            free[k] = room
+        }
+    }
+    false
+}
+
+/// Packs serial jobs into as few VMs as a bounded exact search finds within `cap` seconds
+/// each, starting from first-fit decreasing. A job longer than cap is refused.
+pub fn batches(jobs: List[Job], cap: u64) -> Result[List[List[Job]], String] {
+    let mut js = clone(jobs)
+    list.sort(mut js, longer)
+    if list.is_empty(js) {
+        return Ok(list.new())
+    }
+    if js[0].seconds > cap {
+        return Error("\(js[0].lane) has a shard larger than \(cap)s")
+    }
+    let mut greedy: List[List[Job]] = list.new()
+    let mut free: List[u64] = list.new()
+    for j in js {
+        let mut placed = false
+        let n = list.len(free)
+        for k in 0u64 .. n {
+            if j.seconds <= free[k] {
+                list.push(mut greedy[k], clone(j))
+                free[k] = free[k] - j.seconds
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            list.push(mut greedy, [clone(j)])
+            list.push(mut free, cap - j.seconds)
+        }
+    }
+    let mut total = 0u64
+    let mut heavy = 0u64
+    for j in js {
+        total += j.seconds
+        if j.seconds * 2u64 > cap {
+            heavy += 1u64
+        }
+    }
+    let mut lower = (total + cap - 1u64) / cap
+    if heavy > lower {
+        lower = heavy
+    }
+    if lower == 0u64 {
+        lower = 1u64
+    }
+    let mut count = lower
+    while count < list.len(greedy) {
+        let mut room: List[u64] = list.new()
+        for _ in 0u64 .. count {
+            list.push(mut room, cap)
+        }
+        let mut slot_of: List[u64] = list.new()
+        for _ in js {
+            list.push(mut slot_of, 0u64)
+        }
+        let mut steps = SEARCH_STEPS
+        if fit(js, 0u64, mut room, mut slot_of, mut steps) {
+            let mut out: List[List[Job]] = list.new()
+            for _ in 0u64 .. count {
+                list.push(mut out, list.new())
+            }
+            let mut i = 0u64
+            for j in js {
+                list.push(mut out[slot_of[i]], clone(j))
+                i += 1u64
+            }
+            return Ok(out)
+        }
+        count += 1u64
+    }
+    Ok(greedy)
+}
+
+fn window_of(x: std.json.Json, name: String) -> Result[ledger.fold.Window, String] {
+    let Some(w) = std.json.field(x, name) else {
+        return Error("limits.starts.\(name) is missing")
+    }
+    let at = "limits.starts.\(name)"
+    Ok(ledger.fold.Window(
+        limit: plan.u64_at(w, "limit", at)?,
+        used: plan.u64_at(w, "used", at)?,
+        remaining: plan.u64_at(w, "remaining", at)?,
+    ))
+}
+
+fn limits_of(doc: std.json.Json) -> Result[ledger.fold.Limits, String] {
+    let Some(starts) = std.json.field(doc, "starts") else {
+        return Error(string.from("limits.starts is missing"))
+    }
+    Ok(ledger.fold.Limits(
+        minute: window_of(starts, "minute")?,
+        hour: window_of(starts, "hour")?,
+        day: window_of(starts, "day")?,
+        active_limit: plan.u64_at(doc, "maxActiveSandboxes", "limits")?,
+        active: plan.u64_at(doc, "activeSandboxes", "limits")?,
+    ))
+}
+
+/// Decodes `boat --json limits --all`.
+pub fn limits(src: String) -> Result[ledger.fold.Limits, String] {
+    if string.byte_len(src) > LIMITS_BYTES_MAX {
+        return Error(string.from("limits larger than 1 MiB"))
+    }
+    let decoded = region r {
+        match std.json.parse(r, string.trim(src)) {
+            Ok(doc) => limits_of(doc),
+            Error(_) => Error(string.from("limits are not JSON")),
+        }
+    }
+    match decoded {
+        Ok(l) => Ok(clone(l)),
+        Error(why) => Error(clone(why)),
+    }
+}
+
+/// The reservation record; `token` is empty except for perf, which must carry one.
+pub fn admit_record(
+    token: String,
+    class: String,
+    lane: String,
+    now: u64,
+    ttl: u64,
+    l: ledger.fold.Limits,
+) -> List[String] {
+    let mut out: List[
+        String,
+    ] = ["boat.admit", clone(token), clone(class), clone(lane), "\(now)", "\(ttl)"]
+    for w in [l.minute, l.hour, l.day] {
+        list.push(mut out, "\(w.limit)")
+        list.push(mut out, "\(w.used)")
+        list.push(mut out, "\(w.remaining)")
+    }
+    list.push(mut out, "\(l.active_limit)")
+    list.push(mut out, "\(l.active)")
+    out
+}
+
+/// The one created sandbox id in `boat --json new` output. Any malformed line, error event
+/// or count other than one is a failure, and a perf token stays charged.
+pub fn created_id(stdout: String) -> Result[String, String] {
+    let mut ids: List[String] = list.new()
+    for line in parts(stdout, "\n") {
+        let t = string.trim(line)
+        if string.is_empty(t) {
+            continue
+        }
+        let got = region r {
+            match std.json.parse(r, t) {
+                Ok(doc) => {
+                    let ev = match std.json.field(doc, "event") {
+                        Some(e) => match std.json.as_text(e) {
+                            Some(s) => string.from(s),
+                            None => string.new(),
+                        },
+                        None => string.new(),
+                    }
+                    if ev == "created" {
+                        match plan.text_at(doc, "id", "created") {
+                            Ok(id) => Ok(Some(id)),
+                            Error(why) => Error(why),
+                        }
+                    } else if ev == "error" {
+                        Error(string.from("Boat reported an error event"))
+                    } else {
+                        Ok(None)
+                    }
+                },
+                Error(_) => Error(string.from("malformed Boat output line")),
+            }
+        }
+        match got {
+            Ok(Some(id)) => list.push(mut ids, clone(id)),
+            Ok(None) => (),
+            Error(why) => return Error(clone(why)),
+        }
+    }
+    if list.len(ids) != 1u64 {
+        return Error("expected one created sandbox, saw \(list.len(ids))")
+    }
+    Ok(clone(ids[0]))
+}
+
+pub fn refusal_exit(e: ledger.fold.BoatRefusal) -> u8 {
+    match e {
+        DayExhausted(_) => EXIT_DAY_EXHAUSTED,
+        Unavailable(_) => EXIT_UNAVAILABLE,
+        BadLimits => EXIT_UNAVAILABLE,
+    }
+}
+
+pub fn refusal_text(e: ledger.fold.BoatRefusal) -> String {
+    match e {
+        DayExhausted(why) => "Boat day starts exhausted: \(why)",
+        Unavailable(why) => "Boat start unavailable: \(why)",
+        BadLimits => string.from("Boat reported zero limits"),
+    }
+}
+
+// ---- Boat CLI argv (profile "boat"; never through a local shell) --------------------------
+
+pub fn limits_args() -> List[String] {
+    ["--no-update", "--json", "limits", "--all"]
+}
+
+pub fn new_args(machine: String, lane: String, ttl: u64) -> List[String] {
+    [
+        "--no-update",
+        "--json",
+        "new",
+        "--type",
+        clone(machine),
+        "--no-env",
+        "--from",
+        SNAPSHOT,
+        "--name",
+        clone(lane),
+        "--ttl", "\(ttl)",
+    ]
+}
+
+pub fn delete_args(vm: String) -> List[String] {
+    ["--no-update", "--json", "delete", clone(vm), "--yes"]
+}
+
+pub fn upload_args(vm: String, archive: String, remote: String) -> List[String] {
+    ["--no-update", "scp", clone(archive), "\(vm):\(remote)"]
+}
+
+pub fn ssh_args(vm: String, command: String) -> List[String] {
+    ["--no-update", "ssh", clone(vm), clone(command)]
+}
+
+pub fn fetch_args(vm: String, remote: String, local: String) -> List[String] {
+    ["--no-update", "scp", "-r", "\(vm):\(remote)", clone(local)]
+}
+
+/// POSIX single-quoted text: the guest shell sees exactly s.
+pub fn quote(s: String) -> String {
+    let mut out = string.from("'")
+    let pieces = parts(s, "'")
+    let mut first = true
+    for piece in pieces {
+        if !first {
+            string.push(mut out, "'\\''")
+        }
+        first = false
+        string.push(mut out, piece)
+    }
+    string.push(mut out, "'")
+    out
+}
+
+/// Unpacks an uploaded archive into a private stage directory and removes the archive.
+pub fn unpack_command(stage: String, archive: String) -> String {
+    "mkdir -p -m 700 -- \(quote(stage)) && tar -xzf \(quote(archive)) -C \(quote(stage)) && rm -f -- \(quote(archive))"
+}
+
+/// The guest command for one job: a fresh copy of its stage (removing the previous job's
+/// copy), the staged toolchain first on PATH, raised soft fd limit, then the manifest's
+/// command under bash. Perf jobs learn their VM id.
+pub fn guest_command(
+    stage: String,
+    work: String,
+    previous: Option[String],
+    perf_vm: Option[String],
+    command: String,
+) -> String {
+    let mut out = string.new()
+    if let Some(p) = previous {
+        string.push(mut out, "rm -rf -- \(quote(p)) && ")
+    }
+    string.push(
+        mut out, "cp -a --reflink=auto -- \(quote(stage)) \(quote(work)) && cd \(quote(work)) && ",
+    )
+    string.push(
+        mut out,
+        "export PATH=\"$PWD/toolchain:$PATH\" HIRSEL_BOAT_DISK_TMPDIR=\"$PWD\" && ",
+    )
+    string.push(mut out, "ulimit -Sn \"$(ulimit -Hn)\" && ")
+    if let Some(vm) = perf_vm {
+        string.push(mut out, "export HIRSEL_BOAT_VM_ID=\(quote(vm)) && ")
+    }
+    string.push(mut out, "exec bash -c \(quote(command))")
+    out
+}
+
+/// The dry-run line for one VM's batch.
+pub fn summary(vm: String, group: List[Job]) -> String {
+    let mut total = 0u64
+    let mut items: List[String] = list.new()
+    for j in group {
+        total += j.seconds
+        list.push(mut items, "\(j.lane):\(j.seconds)s")
+    }
+    let mut joined = string.new()
+    string.join(mut joined, items, ", ")
+    "\(vm) (\(total)s): \(joined)"
+}

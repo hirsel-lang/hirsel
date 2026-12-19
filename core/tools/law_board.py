@@ -337,42 +337,19 @@ def transfer_count_row(stdout, error=None):
     return row | ({"reason": error} if error else {"status": "ok"})
 
 
-def run_transfer_counts(compiler, logs, env, scratch, fixture=None):
-    output = logs / "transfer.stdout"
-    error = None
-    try:
-        if fixture is None:
-            target = "root//:bench-store-transfer"
-            targets = subprocess.check_output([ROOT / ".buck2/bin/buck2", "build", "-j4", "--show-json-output",
-                                               target], cwd=ROOT, text=True)
-            fixture = ROOT / json.loads(targets)[target]
-        command = [sys.executable, ROOT / "bench/store-transfer/producer.py",
-                   "--compiler", compiler, "--runtime", fixture / "libhirsel_core_rt.a",
-                   "--node", fixture / "node/bin/node", "--typescript", fixture / "typescript.tgz",
-                   "--node-types", fixture / "node-types.tgz", "--undici-types", fixture / "undici-types.tgz",
-                   "--out", Path(env["TMPDIR"]) / "transfer-producer",
-                   "--compile-store", scratch / "transfer-compile-store"]
-        with output.open("w") as stdout, output.with_suffix(".stderr").open("w") as stderr, \
-                removed(scratch / "transfer-compile-store"):
-            status = subprocess.run(command, cwd=ROOT, stdout=stdout, stderr=stderr, env=env).returncode
-        if status:
-            lines = output.with_suffix(".stderr").read_text(errors="replace").split("\n")
-            cause = next((line.strip() for line in reversed(lines) if line.strip()), "no stderr")
-            error = f"fixed transfer producer exit {status}: {cause[:300]}. See the nightly log."
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as problem:
-        print(f"fixed transfer producer failed: {problem}", file=sys.stderr)
-        error = "fixed transfer producer failed. See the nightly log."
-    return transfer_count_row(output.read_text() if output.is_file() else "", error)
+def run_transfer_counts():
+    # The fixed transfer producer was Python and is gone with the native perf cutover; until it is
+    # ported to Hirsel the row stays incomplete and says why.
+    return transfer_count_row("", "fixed transfer producer has no native port yet")
 
 
-def collect_s4(compiler, logs, compiler_scratch, *, sdk=None, transfer=None, subjects=None):
+def collect_s4(compiler, logs, compiler_scratch, *, sdk=None, subjects=None):
     logs.mkdir(parents=True, exist_ok=True)
     if subjects is None:
         subjects = S4_SUBJECTS
     rows = {}
     if "transfer/body" in subjects:
-        with package_environment("transfer", compiler_scratch) as env:
-            rows["transfer/body"] = run_transfer_counts(compiler, logs, env, compiler_scratch, transfer)
+        rows["transfer/body"] = run_transfer_counts()
     if "sdk/steady/one" in subjects:
         with package_environment("sdk", compiler_scratch) as env:
             rows["sdk/steady/one"] = run_sdk_counts(compiler, logs, env, compiler_scratch, sdk)

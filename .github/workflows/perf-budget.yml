@@ -5,9 +5,9 @@ on:
       - "core/**"
       - "crates/**"
       - "bench/core-std/**"
-      - "bench/awfy/hirsel/**"
-      - "bench/awfy/build.py"
-      - "bench/perf-canary/**"
+      - "tools/perf/**"
+      - "core/programs/elf_census/**"
+      - "deploy/perf-board/install.sh"
       - ".github/workflows/perf-budget.yml"
   push:
     branches: [main]
@@ -15,9 +15,9 @@ on:
       - "core/**"
       - "crates/**"
       - "bench/core-std/**"
-      - "bench/awfy/hirsel/**"
-      - "bench/awfy/build.py"
-      - "bench/perf-canary/**"
+      - "tools/perf/**"
+      - "core/programs/elf_census/**"
+      - "deploy/perf-board/install.sh"
       - ".github/workflows/perf-budget.yml"
   workflow_dispatch:
     inputs:
@@ -32,9 +32,10 @@ concurrency:
 permissions:
   contents: read
 
-# Counted budgets of a change against its base, built and run on one runner:
-# Callgrind Ir of the core-std utf8, zstd, flate and http1 cases (+1.5%), .text of the
-# core-std arm (+2%), and the AWFY original-14 harness (.text +2%, 514720 stripped bytes).
+# Counted budgets of a change against its base, built and run on one runner by the native
+# hirsel-perf: each side's own toolchain installs hirsel-perf and builds the core-std kit, then
+# `hirsel-perf budget` fails on .text growth past 2% and Callgrind Ir of the core-std utf8, zstd,
+# flate and http1 cases past 1.5%.
 jobs:
   budget:
     if: ${{ !github.event.deleted }}
@@ -79,45 +80,52 @@ jobs:
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/budget"
+          mkdir -p "$out/shims" "$out/briefs" "$out/sentinel"
+          # The exec policy pins every tool hirsel-perf may start; the runner has no Boat, and
+          # no budget command starts one.
+          ln -s /bin/false "$out/shims/boat"
+          export PATH="$out/shims:$PATH"
+          cp deploy/perf-board/install.sh "$out/install.sh"
           for side in base head; do
             if [[ "$side" == base ]]; then sha=$BASE_SHA; else sha=$HEAD_SHA; fi
             git checkout --quiet --detach --force "$sha"
             rustup toolchain install --no-self-update
             cargo fetch --locked
             python3 tools/buck2/prepare.py --local
-            mkdir -p "$out/$side"
-            kit=$(.buck2/bin/buck2 build -j4 --show-simple-output //bench/perf-canary:board-core-std)
-            cp -a "$kit" "$out/$side/kit"
-            python3 core/tools/measurement_artifacts.py > "$out/$side/toolchain.json"
-            upstream=$(.buck2/bin/buck2 build --show-simple-output //bench/perf-canary:awfy-peer)
-            python3 bench/awfy/build.py "$out/$side/awfy" --upstream "$upstream" \
-              --artifacts "$out/$side/toolchain.json" --hirsel-entries harness
-            strip --strip-all -R .comment -o "$out/$side/awfy-harness" "$out/$side/awfy/hirsel-harness"
+            install -D -m 0755 "$(.buck2/bin/buck2 build --show-simple-output //:hirsel-repro)/hirsel" "$out/$side/hirsel"
           done
-          install -m 0755 "$(.buck2/bin/buck2 build --show-simple-output //:hirsel-repro)/hirsel" "$out/hirsel"
+          git checkout --quiet --detach --force "$HEAD_SHA"
+          for side in base head; do
+            if [[ "$side" == base ]]; then sha=$BASE_SHA; else sha=$HEAD_SHA; fi
+            root="$out/$side/root"
+            sh "$out/install.sh" "$out/$side/hirsel" "$root" "$root/site" "$out/briefs" "$out/sentinel"
+            git worktree add --quiet --detach "$root/source" "$sha"
+            (cd "$root" && bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census" \
+              kit core-std --source source --out kit)
+          done
+          cp -a "$out/base/root/kit" "$out/head/root/base-kit"
       - name: Gate ELF size
         id: gate-elf
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/budget"
-          census() { ./hirsel run "$GITHUB_WORKSPACE/core/programs/elf_census" --libraries "$GITHUB_WORKSPACE/core" -- "$@"; }
-          status=0
-          census diff base/kit/core-std-hirsel head/kit/core-std-hirsel --text-budget-pct 2 || status=1
-          census diff base/awfy-harness head/awfy-harness --text-budget-pct 2 --max-bytes 514720 || status=1
-          exit "$status"
+          cd "$RUNNER_TEMP/budget/head/root"
+          bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,hirsel,elf-census" \
+            budget --base base-kit --head kit
       - name: Gate Callgrind instructions
         id: gate-ir
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/budget"
+          cd "$RUNNER_TEMP/budget/head/root"
+          ln -sfn "$RUNNER_TEMP/budget/head/root/base-kit" base
+          ln -sfn "$RUNNER_TEMP/budget/head/root/kit" head
           digest=$(sha256sum /usr/bin/time | cut -d' ' -f1)
           cat > exec.hcfg <<EOF
           exec_v1.Policy(profiles: [
-              ("time", Profile(image: "/usr/bin/time", sha256: "$digest", argv0: "time", args: [[Lit("-f"), Lit("%M"), Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("LC_ALL", Fixed("C"))], dirs: [("base", "$PWD/base/kit"), ("head", "$PWD/head/kit")])),
+              ("time", Profile(image: "/usr/bin/time", sha256: "$digest", argv0: "time", args: [[Lit("-f"), Lit("%M"), Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("LC_ALL", Fixed("C"))], dirs: [("base", "$PWD/base-kit"), ("head", "$PWD/kit")])),
           ])
           EOF
-          ./hirsel run "$GITHUB_WORKSPACE/core/programs/core_std_bench" --libraries "$GITHUB_WORKSPACE/core" \
+          "$RUNNER_TEMP/budget/head/hirsel" run "$GITHUB_WORKSPACE/core/programs/core_std_bench" --libraries "$GITHUB_WORKSPACE/core" \
             --dir . --grant Stdout --grant Stderr --grant Tasks --grant "Exec=$PWD/exec.hcfg time" -- \
-            compare base/kit head/kit --counter callgrind --samples 3 --instructions-budget-pct 1.5 \
+            compare base head --counter callgrind --samples 3 --instructions-budget-pct 1.5 \
             --only utf8-validate,zstd-decode,zstd-encode-l3,gzip-inflate,gzip-deflate-l6,http1-request,http1-response

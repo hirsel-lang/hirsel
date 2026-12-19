@@ -25,16 +25,32 @@ from botocore.exceptions import BotoCoreError, ClientError, ConnectionClosedErro
 from history import History
 from relay import running
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / 'bench/objstore'))
-from object_live import cleanup
-
 DATA = b'0123456789abcdef' * 4096
 
 
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def cleanup(s3, name, prefix):
+    """Abort every upload and delete every object under the run prefix, then prove none remain."""
+    for page in s3.get_paginator('list_multipart_uploads').paginate(Bucket=name, Prefix=prefix):
+        for upload in page.get('Uploads', ()):
+            key = upload['Key']
+            if not key.startswith(prefix):
+                raise RuntimeError('S3 returned a multipart key outside the run prefix')
+            s3.abort_multipart_upload(Bucket=name, Key=key, UploadId=upload['UploadId'])
+    for page in s3.get_paginator('list_objects_v2').paginate(Bucket=name, Prefix=prefix):
+        for entry in page.get('Contents', ()):
+            key = entry['Key']
+            if not key.startswith(prefix):
+                raise RuntimeError('S3 returned an object key outside the run prefix')
+            s3.delete_object(Bucket=name, Key=key)
+    if s3.list_objects_v2(Bucket=name, Prefix=prefix, MaxKeys=1).get('KeyCount'):
+        raise RuntimeError('live smoke cleanup left objects')
+    if s3.list_multipart_uploads(Bucket=name, Prefix=prefix, MaxUploads=1).get('Uploads'):
+        raise RuntimeError('live smoke cleanup left multipart uploads')
 
 
 def client(endpoint, ca, region, read_timeout=12):

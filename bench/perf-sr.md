@@ -1,19 +1,10 @@
-# Store and Runner performance producers
+# Store and Runner performance rows
 
-`tools/perf-sr [--submit-command CMD] REQUEST.json` runs one booked shard
-and sends each row as soon as its oracle completes. The request carries the
-dispatcher's `sha`, `ticket`, `host`, `measurement_cpu`, `affinity`,
-`reserved_cpus`, `artifacts`, `calibration`, `evidence_output` and
-`evidence_dir`. The latter is relative to the controller artifact root or
-an allowlisted HTTPS URL. The producer needs these suite-specific inputs.
-
-- `contracts` maps full row IDs to the claimed catalog's contract digests.
-- `measurements` lists `{row, engine, assets}` records. Each `assets` object
-  names the prepared `commit`, the immutable `pins` and the suite inputs
-  below. For shipped files, use an `assets.files` mapping from role to
-  `{target, path}`. Resolve each path through the dispatched artifact
-  and record its target digest alongside the evidence. Paths are relative
-  to the worker's kit directory unless the request supplies `kit_root`.
+`tools/perf/suites/sr.hirsel` declares the Store (`store/`), Checkbox (`checkbox/`) and Metal
+(`metal/`) rows; `hirsel-perf run store` (or `checkbox`, `metal`) measures a selection on the
+booked host, and the nightly flight records each row in the native ledger as soon as its
+oracle completes. A row's measurement names the prepared `commit`, the immutable `pins` and
+the suite inputs below, and records its target digests alongside the evidence.
 
 ## Prepared inputs
 
@@ -30,9 +21,9 @@ an allowlisted HTTPS URL. The producer needs these suite-specific inputs.
   `store/<phase>/<profile>/i<index>`. The real-disk row is
   `store/r4/release/fsync`. Mount the same grant on the target. Book an
   i9-13900 P-core for R1 and an admitted Boat disk for fsync.
-- **Checkbox.** Prepare the Hirsel server and protocol wants with
-  `python3 bench/awfy/checkbox_perf.py ARTIFACTS.json OUT`. Use the paired
-  `wire-reference` and `wire-load` binaries from the same pinned wire build.
+- **Checkbox.** Prepare the Hirsel server and protocol wants from the
+  same pinned wire build as the paired
+  `wire-reference` and `wire-load` binaries.
   Each arm names its `image`, shared `loader` and shared `wants`, whose
   digests are `pins.image`, `pins.client` and `pins.sdk`. The request's
   `checkbox_protocol` records the common `client` and `sdk` digests.
@@ -49,12 +40,3 @@ an allowlisted HTTPS URL. The producer needs these suite-specific inputs.
   `durability` mode. Use `durable-before-client-ack` for the qualified
   mode. Row IDs are `metal/<cell>/place-cpu` or `metal/<cell>/tps`.
   Use independent, non-overlapping acquisitions for the two metrics.
-
-## Delivery
-
-The producer writes immutable event files under `evidence_output/events`.
-On Boat it passes each file to `$HIRSEL_PERF_EMIT`. Off Boat it calls
-`tools/perf-board submit`, or the restricted receiver in `--submit-command`,
-with the file contents on stdin. The finish lists the emitted IDs, including
-documents whose acknowledgements are still outstanding. Retry delivery with
-the same files.

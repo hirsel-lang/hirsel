@@ -1,0 +1,231 @@
+// A/A qualification. A window is one complete qualify attempt that delivered both arms (a
+// and b, the same build twice) of a row with integer values for the metric; its error is
+// the exact relative difference in ppm, rounded up. Admission takes the newest three
+// windows under the current method (model.policy.admit); requalification reuses three
+// existing sealed windows without new runs. Standing replays scored nights after the
+// admission: three genuine failures evict, keeping the denominator the series was admitted
+// with, until a fresh admission replaces it.
+
+pub const PURPOSE: String = "qualify"
+
+pub const ARM_A: String = "a"
+
+pub const ARM_B: String = "b"
+
+/// The series key of a row's metric.
+pub fn series(row: String, metric: String) -> String {
+    "\(row)/\(metric)"
+}
+
+/// ceil(|a - b| * 1e6 / min(a, b)), exact over u128; None when either value is zero.
+pub fn error_ppm(a: u64, b: u64) -> Option[u64] {
+    let lo = order.min(a, b)
+    let hi = order.max(a, b)
+    if lo == 0u64 {
+        return None
+    }
+    let (h, l) = int.mul_wide(hi - lo, model.policy.PPM)
+    let Some((q, r)) = int.div_wide(h, l, lo) else {
+        return Some(int.U64_MAX)
+    }
+    if r == 0u64 {
+        Some(q)
+    } else {
+        Some(int.saturating_add(q, 1u64))
+    }
+}
+
+fn integer(m: List[ledger.fold.Metric], name: String) -> Option[u64] {
+    for x in m {
+        if x.name == name {
+            return ledger.segment.parse_u64(x.value)
+        }
+    }
+    None
+}
+
+fn complete(s: ledger.fold.State, attempt: String) -> bool {
+    match map.get(s.finishes, attempt) {
+        Some(f) => f.disposition == "complete",
+        None => false,
+    }
+}
+
+/// One qualify attempt's window for row/metric, newest first by selection order.
+pub type Found: key {
+    attempt: String,
+    order: u64,
+    window: model.policy.Window
+}
+
+/// Every sealed or unsealed window of row/metric under any method, newest first. A window
+/// is sealed when its attempt finished complete.
+pub fn windows(s: ledger.fold.State, row: String, metric: String) -> List[Found] {
+    let mut out: List[Found] = list.new()
+    for (_, a) in s.attempts {
+        if a.purpose != PURPOSE {
+            continue
+        }
+        let mut va: Option[(u64, String)] = None
+        let mut vb: Option[(u64, String)] = None
+        for (_, x) in s.samples {
+            if x.attempt != a.id || x.row != row || x.status != "ok" {
+                continue
+            }
+            if let Some(v) = integer(x.metrics, metric) {
+                if x.arm == ARM_A {
+                    va = Some((v, clone(x.contract)))
+                } else if x.arm == ARM_B {
+                    vb = Some((v, clone(x.contract)))
+                }
+            }
+        }
+        if let (Some((ia, ma)), Some((ib, mb))) = (va, vb) {
+            if ma != mb {
+                continue
+            }
+            let Some(e) = error_ppm(ia, ib) else {
+                continue
+            }
+            list.push(
+                mut out,
+                Found(
+                    attempt: clone(a.id),
+                    order: a.order,
+                    window: model.policy.Window(
+                        id: clone(a.id),
+                        method: clone(ma),
+                        sealed: complete(s, a.id),
+                        error_ppm: e,
+                    ),
+                ),
+            )
+        }
+    }
+    list.sort(
+        mut out,
+        fn(x: Found, y: Found) -> Order {
+            order.compare(y.order, x.order)
+        },
+    )
+    out
+}
+
+pub type Outcome: key {
+    qualification: model.policy.Qualification,
+    spread_ppm: u64,
+    record: List[String]
+}
+
+pub fn error_text(e: model.policy.AdmissionError) -> String {
+    match e {
+        TooFewWindows(n) => "only \(n) sealed A/A windows under the current method",
+        Unsealed(id) => "window \(id) is not sealed",
+        StaleMethod(id) => "window \(id) ran under another method",
+        RepeatedWindow(id) => "window \(id) repeats",
+    }
+}
+
+/// Qualifies row/metric from its newest ADMISSION_WINDOWS sealed windows under `method`.
+/// The admission record replaces any earlier one; an unqualified metric records its spread
+/// with no bound, visibly.
+pub fn qualify(
+    s: ledger.fold.State,
+    row: String,
+    metric: String,
+    class: model.policy.Class,
+    method: String,
+    at: String,
+) -> Result[Outcome, String] {
+    let mut picked: List[model.policy.Window] = list.new()
+    let mut ids: List[String] = list.new()
+    for f in windows(s, row, metric) {
+        if f.window.method != method || !f.window.sealed {
+            continue
+        }
+        list.push(mut picked, clone(f.window))
+        list.push(mut ids, clone(f.attempt))
+        if list.len(picked) == model.policy.ADMISSION_WINDOWS {
+            break
+        }
+    }
+    let q = match model.policy.admit(class, method, picked) {
+        Ok(q) => q,
+        Error(e) => return Error(error_text(e)),
+    }
+    let mut worst = 0u64
+    for w in picked {
+        worst = order.max(worst, w.error_ppm)
+    }
+    let spread = int.saturating_mul(worst, 2u64)
+    let bound = match q {
+        Admitted(b) => "=\(b)",
+        Unqualified(_) => string.new(),
+    }
+    let mut record: List[
+        String,
+    ] = ["admission", series(row, metric), clone(method), "\(spread)", bound, clone(at)]
+    for id in ids {
+        list.push(mut record, clone(id))
+    }
+    Ok(Outcome(qualification: q, spread_ppm: spread, record: record))
+}
+
+/// A night's effect on standing: missing data is excused, a night scored under another
+/// admission is stale, and a worse-direction delta beyond the bound is a genuine failure.
+pub fn night_of(n: ledger.fold.Night, admission: String, bound_ppm: u64) -> model.policy.Night {
+    let Some(d) = n.delta else {
+        return Excused
+    }
+    if n.admission != admission {
+        return StaleFailure
+    }
+    let delta = match float.parse64(d) {
+        Ok(x) => if float.is_finite(x) {
+            x
+        } else {
+            return Excused
+        },
+        Error(_) => return Excused,
+    }
+    let ratio: f64 = float.from_int(bound_ppm) / float.from_int(model.policy.PPM)
+    let limit = std.float.log1p(ratio)
+    if delta > limit {
+        GenuineFailure
+    } else {
+        Passed
+    }
+}
+
+/// The standing of a series: its admission replayed through every scored night after it.
+/// None when the series has no bounded admission.
+pub fn standing(s: ledger.fold.State, key: String) -> Option[model.policy.Standing] {
+    let Some(a) = map.get(s.admissions, key) else {
+        return None
+    }
+    let Some(bound) = a.bound_ppm else {
+        return None
+    }
+    let from = match ledger.retain.unix(a.at) {
+        Some(t) => t / 86400u64,
+        None => 0u64,
+    }
+    let admission_id = clone(a.at)
+    let mut st = model.policy.admitted(bound, model.wire.Int(a.spread_ppm))
+    let mut ns: List[ledger.fold.Night] = list.new()
+    for (_, n) in s.nights {
+        if n.series == key && n.day > from {
+            list.push(mut ns, clone(n))
+        }
+    }
+    list.sort(
+        mut ns,
+        fn(x: ledger.fold.Night, y: ledger.fold.Night) -> Order {
+            order.compare(x.day, y.day)
+        },
+    )
+    for n in ns {
+        st = model.policy.after(st, night_of(n, admission_id, bound))
+    }
+    Some(st)
+}

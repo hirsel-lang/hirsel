@@ -429,7 +429,7 @@ first.
 
 The same fork trace is also checked against `StoreForkJournal` (below).
 
-The nightly Store retention check (`tools/perf-check-worker`) runs the green law once, fresh, and
+The nightly Store retention check (the `store-retention-trace` job of `tools/perf/suites/checks.hirsel`) runs the green law once, fresh, and
 `check_proofs.py --trace-only --trace-from-tests` on its report; a red law or a refused trace
 is a Store law red (about 10 s). A report that does not run `test_store_fork_retention_trace`
 replays the archived fork trace instead. Removal is observed by listing the directory after

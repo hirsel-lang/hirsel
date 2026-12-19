@@ -4,10 +4,7 @@ Run from a prepared Hirsel checkout on Linux with perf user-instruction access,
 Valgrind, Cargo, Go 1.22 or later, a C compiler, and llvm-symbolizer on PATH.
 
 ```sh
-control=$(mktemp -d)
-rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
-git archive "$rev" bench/micro/http bench/http/rust | tar -x -C "$control"
-python3 bench/http/run.py --output /path/to/http-results --rust-control "$control"
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run http
 ```
 
 The Rust B1 and Hyper+Axum peers are the original sources at that revision of
@@ -71,8 +68,7 @@ separately linked measurement executables. The report includes per-minute
 ratios and flags when median RSS in the last third exceeds the first third
 by more than 5%. The run exits nonzero when Hirsel's does.
 
-Run `python3 bench/http/check_allocations.py` to check successful and failed
-allocator calls from C, Rust and cgo. Run `go test ./server -run TestPublishAllocations`
+Run `go test ./server -run TestPublishAllocations`
 from `bench/http/go` to check the Go heap counter.
 
 ## Large responses

@@ -1,0 +1,768 @@
+// The dispatch queue: every function here is a pure decision over the folded ledger. A tick
+// takes the writer lock, computes `tick` from the state it loaded, commits the records and
+// only then launches work. Replaying the same tick against the committed state yields no new
+// records, so repeated or overlapping ticks are idempotent.
+
+/// The service budget of one tick.
+pub const TICK_BUDGET_S: u64 = 55u64
+
+pub const TICK_S: u64 = 60u64
+
+/// A claimed try must start within this.
+pub const CLAIM_START_S: u64 = 120u64
+
+/// Capacity deferrals and a first infrastructure failure come back after this.
+pub const BACKOFF_S: u64 = 60u64
+
+pub const BUILD_S: u64 = 2700u64
+
+/// Extra budget for a try whose kit crosses to a Boat VM or a measurement host.
+pub const TRANSFER_S: u64 = 600u64
+
+pub const DAY_S: u64 = 86400u64
+
+pub const WEEK_S: u64 = 604800u64
+
+/// Daily checks run at 03:15 UTC.
+pub const DAILY_OFFSET_S: u64 = 11700u64
+
+/// Weekly work runs Sunday 03:15 UTC; 1970-01-01 was a Thursday.
+pub const WEEKLY_OFFSET_S: u64 = 270900u64
+
+pub const LAW_FLOOR_S: u64 = 60u64
+
+pub const LAW_UNKNOWN_S: u64 = 1800u64
+
+pub const LAW_PIN_S: u64 = 600u64
+
+pub const LAW_WINDOW_S: u64 = 604800u64
+
+/// The share of a law job's budget one VM batch may carry.
+pub const BATCH_PERCENT: u64 = 75u64
+
+pub const BUILD: String = "build"
+
+pub const MEASURE: String = "measure"
+
+pub const CHECK: String = "check"
+
+/// The Boat law pool runs up to four batches at once; every other pool one try.
+pub const BOAT_LAW_POOL: String = "boat-law"
+
+pub const BOAT_LAW_ACTIVE: u64 = 4u64
+
+pub const QUEUED: String = "queued"
+
+pub const LEASED: String = "leased"
+
+pub const RUNNING: String = "running"
+
+pub const TERMINAL: String = "terminal"
+
+pub const DEFERRED: String = "deferred-capacity"
+
+pub const INFRASTRUCTURE: String = "infrastructure"
+
+/// Outcomes a try may end with.
+pub fn outcomes() -> List[String] {
+    [
+        "ok",
+        "failed",
+        "failed-oracle",
+        "regression",
+        "blocked",
+        "timeout",
+        "build-error",
+        INFRASTRUCTURE,
+        DEFERRED,
+        "superseded",
+    ]
+}
+
+/// One first-parent commit, newest first, with the sentinel's verdict on it.
+pub type Commit: key {
+    sha: String,
+    green: bool
+}
+
+/// A scheduled unit of work: one shard of one route on one host.
+pub type Job: key {
+    suite: String,
+    shard: String,
+    host: String,
+    phase: String,
+    pool: String,
+    interval: u64,
+    offset: u64,
+    seconds: u64,
+    transfer: bool,
+    rows: List[String]
+}
+
+pub type Build: key {
+    platform: String,
+    config: String
+}
+
+pub fn build_address(sha: String, b: Build) -> String {
+    "\(sha)/\(b.platform)/\(b.config)"
+}
+
+/// The slot a job is due in at `now`: the latest `offset + k * interval` not after `now`.
+pub fn slot(now: u64, interval: u64, offset: u64) -> u64 {
+    if interval <= 1u64 {
+        return now
+    }
+    let off = offset % interval
+    if now < off {
+        return 0u64
+    }
+    now - (now - off) % interval
+}
+
+fn cadence(c: model.catalog.Cadence, k: model.catalog.RowKind) -> Option[(u64, u64)] {
+    match c {
+        PerTick => Some((TICK_S, 0u64)),
+        Nightly => match k {
+            // Nightly perf rows run in the 18:30 nightly flight, not on the tick.
+            PerfRow => None,
+            CheckRow => Some((DAY_S, DAILY_OFFSET_S)),
+        },
+        Weekly => Some((WEEK_S, WEEKLY_OFFSET_S)),
+        PerPr => None,
+    }
+}
+
+/// The tick's jobs: one per scheduled shard with a tick cadence, placed on its resolved host.
+/// Shards whose class has no enabled host are refused by `plan.compile` before this runs.
+pub fn jobs(p: plan.Plan) -> List[Job] {
+    let mut out: List[Job] = list.new()
+    for s in p.shards {
+        let Some((interval, offset)) = cadence(s.cadence, s.kind) else {
+            continue
+        }
+        let mut host = string.new()
+        for h in p.catalog.hosts {
+            if h.enabled && h.class == s.host_class {
+                host = clone(h.id)
+                break
+            }
+        }
+        if string.is_empty(host) {
+            continue
+        }
+        let pool = if s.host_class == "boat" && s.kind == CheckRow {
+            string.from(BOAT_LAW_POOL)
+        } else {
+            clone(host)
+        }
+        list.push(
+            mut out,
+            Job(
+                suite: model.catalog.suite_of(s.rows[0u64]),
+                shard: clone(s.shard),
+                host: host,
+                phase: string.from(
+                    match s.kind {
+                        PerfRow => MEASURE,
+                        CheckRow => CHECK,
+                    },
+                ),
+                pool: pool,
+                interval: interval,
+                offset: offset,
+                seconds: s.wall_s,
+                transfer: s.host_class != "controller",
+                rows: clone(s.rows),
+            ),
+        )
+    }
+    out
+}
+
+fn payload(j: Job) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "seconds", j.seconds)
+    std.json.builder_field_bool(mut b, "transfer", j.transfer)
+    std.json.builder_key(mut b, "rows")
+    std.json.begin_array(mut b)
+    for r in j.rows {
+        std.json.builder_string(mut b, r)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub type Payload: key {
+    seconds: u64,
+    transfer: bool,
+    rows: List[String]
+}
+
+pub fn read_payload(text: String) -> Option[Payload] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return None
+        }
+        let sv = std.json.field(doc, "seconds")?
+        let seconds = std.json.as_u64(sv)?
+        let tv = std.json.field(doc, "transfer")?
+        let transfer = std.json.as_bool(tv)?
+        let rv = std.json.field(doc, "rows")?
+        let n = std.json.array_len(rv)?
+        let mut rows: List[String] = list.new()
+        for i in 0u64 .. n {
+            let e = std.json.array_get(rv, i)?
+            let x = std.json.as_text(e)?
+            list.push(mut rows, string.from(x))
+        }
+        Some(Payload(seconds: seconds, transfer: transfer, rows: rows))
+    }
+}
+
+fn key(
+    phase: String,
+    suite: String,
+    shard: String,
+    host: String,
+    slot: u64,
+    sha: String,
+) -> String {
+    ledger.fold.join([clone(phase), clone(suite), clone(shard), clone(host), "\(slot)", clone(sha)])
+}
+
+fn next_number(s: ledger.fold.State) -> u64 {
+    let mut n = 0u64
+    for (k, _) in s.selections {
+        n = order.max(n, k)
+    }
+    n + 1u64
+}
+
+fn build_ok(s: ledger.fold.State, sha: String, b: Build) -> bool {
+    for (_, q) in s.selections {
+        if q.phase == BUILD
+            && q.sha == sha
+            && q.shard == b.platform
+            && q.host == b.config
+            && q.outcome == Some(string.from("ok")) {
+            return true
+        }
+    }
+    false
+}
+
+fn build_failed(s: ledger.fold.State, sha: String, b: Build) -> bool {
+    for (_, q) in s.selections {
+        if q.phase == BUILD
+            && q.sha == sha
+            && q.shard == b.platform
+            && q.host == b.config
+            && q.state == TERMINAL
+            && q.outcome != Some(string.from("ok")) {
+            return true
+        }
+    }
+    false
+}
+
+/// The one SHA this tick measures: the sentinel's newest green first-parent head when its
+/// build has not failed and it is newer than the newest built SHA, else the newest built SHA.
+/// A red or unchecked head is never built.
+pub fn measured_sha(s: ledger.fold.State, chain: List[Commit], b: Build) -> Option[String] {
+    let mut built: Option[(u64, String)] = None
+    let mut green: Option[(u64, String)] = None
+    for i in 0u64 .. list.len(chain) {
+        let c = chain[i]
+        if built == None && build_ok(s, c.sha, b) {
+            built = Some((i, clone(c.sha)))
+        }
+        if green == None && c.green {
+            green = Some((i, clone(c.sha)))
+        }
+    }
+    match green {
+        Some((gi, g)) => {
+            let newer = match built {
+                Some((bi, _)) => gi < bi,
+                None => true,
+            }
+            if newer && !build_failed(s, g, b) {
+                return Some(clone(g))
+            }
+        },
+        None => (),
+    }
+    match built {
+        Some((_, sha)) => Some(clone(sha)),
+        None => None,
+    }
+}
+
+fn queue_record(
+    number: u64,
+    phase: String,
+    suite: String,
+    shard: String,
+    host: String,
+    pool: String,
+    sha: String,
+    slot: u64,
+    now: u64,
+    payload: String,
+) -> List[String] {
+    [
+        "queue", "\(number)",
+        clone(suite),
+        clone(shard),
+        clone(host),
+        clone(phase),
+        clone(pool),
+        clone(sha), "\(slot)", "\(now)",
+        clone(payload), "\(now)",
+        QUEUED,
+        "0",
+        "",
+        "",
+    ]
+}
+
+/// Records the due selections for this tick's SHA and the one deduplicated build each
+/// waiting SHA needs. A slot already selected is never selected again.
+pub fn select(
+    s: ledger.fold.State,
+    js: List[Job],
+    sha: String,
+    b: Build,
+    controller: String,
+    now: u64,
+) -> List[List[String]] {
+    let mut out: List[List[String]] = list.new()
+    let mut n = next_number(s)
+    let mut seen = clone(s.selection_keys)
+    let mut wants_build = false
+    for j in js {
+        let at = slot(now, j.interval, j.offset)
+        let k = key(j.phase, j.suite, j.shard, j.host, at, sha)
+        if map.contains(seen, k) {
+            continue
+        }
+        // A newer selection of the same shard supersedes a waiting older one.
+        for (_, q) in s.selections {
+            if q.phase == j.phase
+                && q.suite == j.suite
+                && q.shard == j.shard
+                && q.host == j.host
+                && q.state == QUEUED
+                && q.slot < at {
+                list.push(
+                    mut out,
+                    [
+                        "settle", "\(q.number)",
+                        TERMINAL, "\(q.retries)",
+                        "=superseded",
+                        "", "\(q.due)",
+                    ],
+                )
+            }
+        }
+        list.push(
+            mut out,
+            queue_record(n, j.phase, j.suite, j.shard, j.host, j.pool, sha, at, now, payload(j)),
+        )
+        map.insert(mut seen, take k, true)
+        n += 1u64
+        if j.phase == MEASURE {
+            wants_build = true
+        }
+    }
+    let bk = key(BUILD, BUILD, b.platform, b.config, 0u64, sha)
+    if wants_build && !map.contains(seen, bk) {
+        let bj = Job(
+            suite: string.from(BUILD),
+            shard: clone(b.platform),
+            host: clone(b.config),
+            phase: string.from(BUILD),
+            pool: clone(controller),
+            interval: 0u64,
+            offset: 0u64,
+            seconds: BUILD_S,
+            transfer: false,
+            rows: list.new(),
+        )
+        list.push(
+            mut out,
+            queue_record(
+                n,
+                BUILD,
+                BUILD,
+                b.platform,
+                b.config,
+                controller,
+                sha,
+                0u64,
+                now,
+                payload(bj),
+            ),
+        )
+    }
+    let mut tip = true
+    for (k, _) in s.tips {
+        if k == sha {
+            tip = false
+        }
+    }
+    if tip {
+        list.push(mut out, ["tip", clone(sha), "\(now)"])
+    }
+    take out
+}
+
+/// The deterministic ID of a selection's `n`th try.
+pub fn try_id(number: u64, n: u64) -> String {
+    model.identity.event_id("selection-\(number)", "try", "\(n)")
+}
+
+fn tries_of(s: ledger.fold.State, number: u64) -> u64 {
+    let mut n = 0u64
+    for (_, t) in s.tries {
+        if t.selection == number {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn by_place(a: ledger.fold.Selection, b: ledger.fold.Selection) -> Order {
+    match order.compare(a.selected, b.selected) {
+        Equal => order.compare(a.number, b.number),
+        o => o,
+    }
+}
+
+fn pool_cap(pool: String) -> u64 {
+    if pool == BOAT_LAW_POOL {
+        BOAT_LAW_ACTIVE
+    } else {
+        1u64
+    }
+}
+
+/// Issues fenced claims for due work in selection order. A measure waits for its build; a
+/// busy shard or a full pool defers with a visible reason. Every claim must start within
+/// CLAIM_START_S or it expires.
+pub fn claim(s: ledger.fold.State, b: Build, now: u64) -> List[List[String]] {
+    let mut active: Map[String, bool] = map.new()
+    let mut counts: Map[String, u64] = map.new()
+    let mut queued: List[ledger.fold.Selection] = list.new()
+    for (_, q) in s.selections {
+        if q.state == LEASED || q.state == RUNNING {
+            map.insert(
+                mut active,
+                ledger.fold.join([clone(q.suite), clone(q.shard), clone(q.host)]),
+                true,
+            )
+            let c = match map.get(counts, q.pool) {
+                Some(x) => clone(x),
+                None => 0u64,
+            }
+            map.insert(mut counts, clone(q.pool), c + 1u64)
+        } else if q.state == QUEUED && q.due <= now {
+            list.push(mut queued, clone(q))
+        }
+    }
+    list.sort(mut queued, by_place)
+    let mut out: List[List[String]] = list.new()
+    for q in queued {
+        if q.phase == MEASURE && !build_ok(s, q.sha, b) {
+            continue
+        }
+        let k = ledger.fold.join([clone(q.suite), clone(q.shard), clone(q.host)])
+        let used = match map.get(counts, q.pool) {
+            Some(x) => clone(x),
+            None => 0u64,
+        }
+        if map.contains(active, k) || used >= pool_cap(q.pool) {
+            if q.outcome != Some(string.from(DEFERRED)) {
+                list.push(
+                    mut out,
+                    [
+                        "settle", "\(q.number)",
+                        QUEUED, "\(q.retries)", "=\(DEFERRED)", "=\(q.pool) reservation is busy", "\(q.due)",
+                    ],
+                )
+            }
+            continue
+        }
+        let id = try_id(q.number, tries_of(s, q.number))
+        list.push(
+            mut out,
+            ["try", clone(id), "\(q.number)", "\(now)", "", "\(now + CLAIM_START_S)"],
+        )
+        list.push(mut out, ["settle", "\(q.number)", LEASED, "\(q.retries)", "", "", "\(q.due)"])
+        map.insert(mut active, take k, true)
+        map.insert(mut counts, clone(q.pool), used + 1u64)
+    }
+    take out
+}
+
+/// Starts a claimed try: it must still be live, unstarted and inside its claim window.
+pub fn start(s: ledger.fold.State, id: String, now: u64) -> Result[List[List[String]], String] {
+    let Some(t) = map.get(s.tries, id) else {
+        return Error("unknown try \(id)")
+    }
+    if t.ended != None || t.started != None || now >= t.deadline {
+        return Error("try \(id) is no longer startable")
+    }
+    let Some(q) = map.get(s.selections, t.selection) else {
+        return Error("try \(id) has no selection")
+    }
+    let Some(p) = read_payload(q.payload) else {
+        return Error("selection \(q.number) has an unreadable payload")
+    }
+    let budget = if p.transfer {
+        p.seconds + TRANSFER_S
+    } else {
+        p.seconds
+    }
+    Ok([
+        ["run", clone(id), "\(now)", "\(now + budget)"],
+        ["settle", "\(q.number)", RUNNING, "\(q.retries)", "", "", "\(q.due)"],
+    ])
+}
+
+/// Ends a try. A capacity deferral, or the first infrastructure failure of a selection,
+/// requeues it after BACKOFF_S; anything else is terminal.
+pub fn finish(
+    s: ledger.fold.State,
+    id: String,
+    outcome: String,
+    result: String,
+    now: u64,
+) -> Result[List[List[String]], String] {
+    if !list.contains(outcomes(), outcome) {
+        return Error("unknown outcome \(outcome)")
+    }
+    let Some(t) = map.get(s.tries, id) else {
+        return Error("unknown try \(id)")
+    }
+    if t.ended != None {
+        return Error("try \(id) already ended")
+    }
+    let Some(q) = map.get(s.selections, t.selection) else {
+        return Error("try \(id) has no selection")
+    }
+    let mut out: List[List[String]] = [["end", clone(id), "\(now)", "=\(outcome)", "=\(result)"]]
+    let infra = outcome == INFRASTRUCTURE
+    if outcome == DEFERRED || (infra && q.retries == 0u64) {
+        let retries = if infra {
+            q.retries + 1u64
+        } else {
+            q.retries
+        }
+        list.push(
+            mut out,
+            [
+                "settle", "\(q.number)",
+                QUEUED, "\(retries)", "=\(outcome)", "=\(result)", "\(now + BACKOFF_S)",
+            ],
+        )
+    } else {
+        list.push(
+            mut out,
+            [
+                "settle", "\(q.number)",
+                TERMINAL, "\(q.retries)", "=\(outcome)", "=\(result)", "\(q.due)",
+            ],
+        )
+    }
+    Ok(take out)
+}
+
+/// Ends every try past its deadline whose worker is no longer live. An unstarted claim never
+/// acquired its lease (infrastructure); a started one ran out of budget (timeout).
+pub fn expire(s: ledger.fold.State, live: List[String], now: u64) -> List[List[String]] {
+    let mut out: List[List[String]] = list.new()
+    let mut st = clone(s)
+    let mut ids: List[String] = list.new()
+    for (id, t) in s.tries {
+        if t.ended == None && t.deadline <= now && !list.contains(live, id) {
+            list.push(mut ids, clone(id))
+        }
+    }
+    list.sort(
+        mut ids,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    for id in ids {
+        let started = match map.get(st.tries, id) {
+            Some(t) => clone(t.started),
+            None => continue,
+        }
+        let outcome = if started == None {
+            INFRASTRUCTURE
+        } else {
+            "timeout"
+        }
+        let why = if started == None {
+            "worker never acquired its lease"
+        } else {
+            "worker budget expired"
+        }
+        match finish(st, id, string.from(outcome), string.from(why), now) {
+            Ok(rs) => {
+                for r in rs {
+                    let _ = ledger.fold.apply(mut st, r)
+                    list.push(mut out, clone(r))
+                }
+            },
+            Error(_) => (),
+        }
+    }
+    take out
+}
+
+// ---- laws ---------------------------------------------------------------------------------
+
+pub type Law: key {
+    subject: String,
+    seconds: u64
+}
+
+/// One VM's share of a law job's budget.
+pub fn capacity(job_seconds: u64) -> u64 {
+    job_seconds * BATCH_PERCENT / 100u64
+}
+
+/// The longest timed run of each law subject in the seven days before `now`. The maximum
+/// keeps a fast startup failure from hiding a subject's real cost.
+pub fn observed(s: ledger.fold.State, job: String, now: u64) -> Map[String, u64] {
+    let mut out: Map[String, u64] = map.new()
+    for (_, c) in s.checks {
+        if c.job != job {
+            continue
+        }
+        let (Some(a), Some(b)) = (c.started_at, c.finished_at) else {
+            continue
+        }
+        let (Some(from), Some(to)) = (ledger.retain.unix(a), ledger.retain.unix(b)) else {
+            continue
+        }
+        if to < from || now < to || now - to > LAW_WINDOW_S {
+            continue
+        }
+        let took = to - from
+        let prev = match map.get(out, c.subject) {
+            Some(x) => clone(x),
+            None => 0u64,
+        }
+        map.insert(mut out, clone(c.subject), order.max(prev, took))
+    }
+    take out
+}
+
+/// Prices each subject: pin sets at LAW_PIN_S, unseen subjects at LAW_UNKNOWN_S, everything
+/// clamped to [LAW_FLOOR_S, cap].
+pub fn price(subjects: List[String], seen: Map[String, u64], cap: u64) -> List[Law] {
+    let mut out: List[Law] = list.new()
+    for x in subjects {
+        let raw = if string.starts_with(x, "pins/") {
+            LAW_PIN_S
+        } else {
+            match map.get(seen, x) {
+                Some(v) => v,
+                None => LAW_UNKNOWN_S,
+            }
+        }
+        list.push(
+            mut out,
+            Law(subject: clone(x), seconds: order.min(cap, order.max(LAW_FLOOR_S, raw))),
+        )
+    }
+    take out
+}
+
+fn heavier(a: Law, b: Law) -> Order {
+    match order.compare(b.seconds, a.seconds) {
+        Equal => order.compare(a.subject, b.subject),
+        o => o,
+    }
+}
+
+/// Packs priced laws into VM batches: a subject over half the capacity runs alone so an
+/// overrun starves nobody; the rest pack first-fit decreasing. Batches are ordered by their
+/// least subject and list their subjects in order.
+pub fn batches(laws: List[Law], cap: u64) -> List[List[Law]] {
+    let mut sorted = clone(laws)
+    list.sort(mut sorted, heavier)
+    let mut groups: List[List[Law]] = list.new()
+    let mut free: List[u64] = list.new()
+    let mut light: List[Law] = list.new()
+    for l in sorted {
+        if l.seconds * 2u64 > cap {
+            list.push(mut groups, [clone(l)])
+            list.push(mut free, 0u64)
+        } else {
+            list.push(mut light, clone(l))
+        }
+    }
+    let heavy = list.len(groups)
+    for l in light {
+        let mut placed = false
+        for i in heavy .. list.len(groups) {
+            if l.seconds <= free[i] {
+                let mut g = clone(groups[i])
+                list.push(mut g, clone(l))
+                list.set(mut groups, i, take g)
+                list.set(mut free, i, free[i] - l.seconds)
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            list.push(mut groups, [clone(l)])
+            list.push(mut free, cap - l.seconds)
+        }
+    }
+    let mut out: List[List[Law]] = list.new()
+    for g in groups {
+        let mut x = clone(g)
+        list.sort(
+            mut x,
+            fn(a: Law, b: Law) -> Order {
+                order.compare(a.subject, b.subject)
+            },
+        )
+        list.push(mut out, take x)
+    }
+    list.sort(
+        mut out,
+        fn(a: List[Law], b: List[Law]) -> Order {
+            order.compare(a[0u64].subject, b[0u64].subject)
+        },
+    )
+    take out
+}
+
+/// The law shards for a tick: one `batch-N` job per packed batch, every subject exactly once.
+pub fn law_jobs(base: Job, subjects: List[String], seen: Map[String, u64]) -> List[Job] {
+    let cap = capacity(base.seconds)
+    let mut out: List[Job] = list.new()
+    let bs = batches(price(subjects, seen, cap), cap)
+    for i in 0u64 .. list.len(bs) {
+        let mut j = clone(base)
+        j.shard = "batch-\(i + 1u64)"
+        j.pool = string.from(BOAT_LAW_POOL)
+        let mut rows: List[String] = list.new()
+        for l in bs[i] {
+            list.push(mut rows, clone(l.subject))
+        }
+        j.rows = rows
+        list.push(mut out, take j)
+    }
+    take out
+}

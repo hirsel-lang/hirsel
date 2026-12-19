@@ -110,11 +110,16 @@ printf 'hirsel-laws-observation 4\nwitness\t100\t6465707468\ncase-coverage\t1\t1
             root = Path(scratch)
             law(root, "startup", "exit 0")
             law(root, "socket", 'test "$HIRSEL_TEST_SIM_SEED" != 8')
-            backend = root / "dispatcher"
+            # Stands in for DATA/bin/hirsel-perf: launched from DATA, the manifest relative to it.
+            backend = root / "data/bin/hirsel-perf"
+            backend.parent.mkdir(parents=True)
             backend.write_text('''#!/usr/bin/env python3
 import json, sys, subprocess
 from pathlib import Path
-manifest = Path(sys.argv[-1])
+approval, boat, dispatch, manifest, *rest = sys.argv[1:]
+assert approval.startswith("--hirsel-exec=exec.policy ") and (boat, dispatch) == ("boat", "dispatch"), sys.argv
+manifest = Path(manifest)
+assert not manifest.is_absolute() and Path.cwd() == Path(__file__).resolve().parents[1]
 job, = json.loads(manifest.read_text())
 raise SystemExit(subprocess.call(job["command"], shell=True, cwd=manifest.parent / job["bundle"]))
 ''')

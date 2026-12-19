@@ -3,17 +3,13 @@
 From the repository root, with Cargo, Python 3 and Valgrind installed:
 
 ```sh
-control=$(mktemp -d)
-git archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/micro/http | tar -x -C "$control"
-HIRSEL_MEMORY_LIMIT=2G taskset -c 0-11,16-27 tools/capped bench/micro/http/instructions tokio --rust-control "$control"
-HIRSEL_MEMORY_LIMIT=2G taskset -c 0-11,16-27 tools/capped bench/micro/http/instructions hyper --rust-control "$control"
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run http/b1
 ```
 
 The Rust peers are frozen external controls: the original workspace at that
 revision of https://github.com/hirsel-lang/hirsel.git, extracted offline from a
-full clone outside the checkout. `bench/http/controls.py` pins every file by
-SHA-256 and stages only verified bytes; a missing or altered file refuses
-before Cargo runs.
+full clone outside the checkout. The `http/b1` row measures it through
+`hirsel-perf`.
 
 Each command builds the isolated benchmark workspace in the locked release
 profile, pins itself and its children to one inherited CPU in 0-11 or 16-27,

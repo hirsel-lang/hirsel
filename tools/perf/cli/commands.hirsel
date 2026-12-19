@@ -1,0 +1,1263 @@
+// The operator commands. Every effect goes through the grants this executable was built
+// with: the data directory (state roots, checkouts, kits), the published site, the briefs
+// checkout for PERF.md, the read-only sentinel directory and the exec profiles named below.
+
+/// Exec profiles of the installed policy (deploy/perf-board/install.sh writes them).
+pub const GIT: String = "git"
+
+pub const SYSTEMCTL: String = "systemctl"
+
+pub const HIRSEL: String = "hirsel"
+
+pub const SSH: String = "ssh"
+
+pub const BOAT: String = "boat"
+
+pub const TAR: String = "tar"
+
+/// The ELF size gate, built from core/programs/elf_census with the data grant.
+pub const ELF_CENSUS: String = "elf-census"
+
+/// The cwd label every profile shares: the data directory.
+pub const DATA: String = "data"
+
+/// The controller checkout below the data directory that ticks and kits read.
+pub const CHECKOUT: String = "checkout"
+
+/// The sentinel's state file inside the read-only sentinel grant.
+pub const SENTINEL_STATE: String = "state.json"
+
+/// Units the health check watches, as installed from deploy/perf-board.
+pub fn units() -> List[String] {
+    [
+        "hirsel-perf-tick.service",
+        "hirsel-perf-status.service",
+        "hirsel-perf-nightly.service",
+        "hirsel-perf-tick.timer",
+        "hirsel-perf-status.timer",
+        "hirsel-perf-nightly.timer",
+    ]
+}
+
+pub type Env {
+    data: Dir,
+    root: Dir,
+    site: Dir,
+    briefs: Dir,
+    sentinel: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+    now: u64,
+    head: Option[String]
+}
+
+/// Why a command did not succeed: a refused contract, capacity that is not there now, a
+/// producer that failed, or a measured regression. main maps each to its own exit status.
+pub type Fail: key = Invalid(String) | Unavailable(String) | Producer(String) | Regression(String)
+
+/// What a command prints. A report can still carry a negative verdict (an unhealthy
+/// health check) whose structured body is the output and whose class sets the exit status.
+/// text goes to stdout, note to stderr: a Boat dispatch prints only its guests' output on
+/// stdout, so a caller can parse it line by line.
+pub type Report: key {
+    text: String,
+    json: Option[String],
+    refused: Option[Fail],
+    note: String
+}
+
+fn pick(b: bool, yes: String, no: String) -> String {
+    if b {
+        clone(yes)
+    } else {
+        clone(no)
+    }
+}
+
+fn said(text: String) -> Report {
+    Report(text: clone(text), json: None, refused: None, note: string.new())
+}
+
+// ---- grants -------------------------------------------------------------------------------
+
+fn read_text(d: Dir, name: String, max: u64) -> Result[Option[String], Fail] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, name, max) {
+        Ok(()) => (),
+        Error(ReadError(Io(NotFound))) => return Ok(None),
+        Error(TooLarge(_)) => return Error(Invalid("\(name) is larger than \(max) bytes")),
+        Error(_) => return Error(Unavailable("cannot read \(name)")),
+    }
+    match string.from_utf8(take raw) {
+        Ok(s) => Ok(Some(s)),
+        Error(_) => Error(Invalid("\(name) is not UTF-8")),
+    }
+}
+
+fn need_text(d: Dir, name: String, max: u64) -> Result[String, Fail] waits {
+    match read_text(d, name, max)? {
+        Some(s) => Ok(s),
+        None => Error(Invalid("\(name) does not exist")),
+    }
+}
+
+fn put(d: Dir, name: String, text: String) -> Result[(), Fail] waits {
+    match host.durable.publish(d, name, string.into_bytes(clone(text))) {
+        Committed => Ok(()),
+        Kept(e) => Error(Unavailable("\(name) kept: \(host.durable.io_text(e))")),
+        Indeterminate(e) => Error(Unavailable("\(name) unsynced: \(host.durable.io_text(e))")),
+    }
+}
+
+fn subdir(d: Dir, path: String) -> Result[Dir, Fail] waits {
+    match std.dir.create_dir_all(d, path) {
+        Ok(take x) => Ok(take x),
+        Error(e) => Error(Unavailable("create \(path): \(host.durable.io_text(e))")),
+    }
+}
+
+fn spawn(
+    env: Env,
+    profile: String,
+    args: List[String],
+    path: String,
+    timeout_s: u64,
+) -> Result[host.command.Ran, Fail] waits {
+    let mut argv: List[Bytes] = list.new()
+    for a in args {
+        list.push(mut argv, string.into_bytes(clone(a)))
+    }
+    let spec = host.command.Spec(
+        program: clone(profile),
+        args: take argv,
+        env: list.new(),
+        dir: string.from(DATA),
+        path: clone(path),
+        stdout_max: 16777216u64,
+        stderr_max: 65536u64,
+        timeout_ns: int.saturating_mul(timeout_s, 1000000000u64),
+    )
+    match host.command.run(env.tasks, env.e, env.c, spec) {
+        Ok(take r) => Ok(take r),
+        Error(Denied(p)) => Error(Unavailable("exec profile \(p) is not granted")),
+        Error(e) => Error(Unavailable("\(profile): \(host.command.error_text(e))")),
+    }
+}
+
+fn text_of(b: Bytes, what: String) -> Result[String, Fail] {
+    match string.from_utf8(clone(b)) {
+        Ok(s) => Ok(s),
+        Error(_) => Error(Producer("\(what) is not UTF-8")),
+    }
+}
+
+fn exec(
+    env: Env,
+    profile: String,
+    args: List[String],
+    path: String,
+    timeout_s: u64,
+) -> Result[String, Fail] waits {
+    let r = spawn(env, profile, args, path, timeout_s)?
+    if !host.command.clean(r) {
+        let raw = text_of(r.stderr.data, "\(profile) stderr")?
+        let why = string.trim(raw)
+        return Error(Producer("\(profile) \(args[0u64]) failed: \(why)"))
+    }
+    text_of(r.stdout.data, "\(profile) stdout")
+}
+
+/// elf-census: exit 0 within budget, exit 1 over it, anything else a producer failure.
+fn census(env: Env, args: List[String]) -> Result[(bool, String), Fail] waits {
+    let r = spawn(env, ELF_CENSUS, args, ".", 120u64)?
+    let out = text_of(r.stdout.data, "elf-census stdout")?
+    match r.termination {
+        Exited(0) => Ok((false, out)),
+        Exited(1) => Ok((true, out)),
+        _ => {
+            let raw = text_of(r.stderr.data, "elf-census stderr")?
+            let why = string.trim(raw)
+            Error(Invalid("elf-census \(args[0u64]): \(why)"))
+        },
+    }
+}
+
+// ---- ledger -------------------------------------------------------------------------------
+
+fn index_fail(e: ledger.index.IndexError) -> Fail {
+    match e {
+        Locked => Unavailable(string.from("another writer holds the ledger lock")),
+        _ => Invalid("ledger: \(ledger.index.error_text(e))"),
+    }
+}
+
+pub fn read(env: Env) -> Result[ledger.index.Ledger, Fail] waits {
+    ledger.index.prepare(env.root) ?=> |e| index_fail(e)
+    Ok(ledger.index.read(env.root) ?=> |e| index_fail(e))
+}
+
+/// Commits one batch under the writer lock and returns the new generation.
+fn commit(env: Env, records: List[List[String]]) -> Result[u64, Fail] waits {
+    if list.is_empty(records) {
+        return Ok(0u64)
+    }
+    let held = match ledger.index.lock(env.root) {
+        Ok(take h) => take h,
+        Error(e) => return Error(index_fail(e)),
+    }
+    let mut l = ledger.index.open(held, env.root) ?=> |e| index_fail(e)
+    ledger.index.commit(held, mut l, clone(records)) ?=> |e| index_fail(e)
+    Ok(l.head.generation)
+}
+
+/// Folds records onto a scratch copy, so one batch can be planned from several steps.
+fn fold(
+    mut s: ledger.fold.State,
+    rs: List[List[String]],
+    mut into: List[List[String]],
+) -> Result[(), Fail] {
+    for r in rs {
+        match ledger.fold.apply(mut s, r) {
+            Ok(()) => list.push(mut into, clone(r)),
+            Error(
+                e,
+            ) => return Error(Invalid("\(r[0u64]) would not fold: \(ledger.fold.error_text(e))")),
+        }
+    }
+    Ok(())
+}
+
+fn line(r: List[String]) -> String {
+    let mut out = string.new()
+    std.string.join(mut out, r, "\t")
+    out
+}
+
+fn lines(rs: List[List[String]]) -> String {
+    let mut out = string.new()
+    for r in rs {
+        string.push(mut out, line(r))
+        string.push_char(mut out, '\n')
+    }
+    out
+}
+
+// ---- plan ---------------------------------------------------------------------------------
+
+fn plan_fail(e: control.plan.PlanError) -> Fail {
+    Invalid(control.plan.error_text(e))
+}
+
+pub fn load(env: Env) -> Result[(control.plan.Deployment, control.plan.Plan), Fail] waits {
+    let Some(
+        src,
+    ) = read_text(env.root, registry.DEPLOYMENT, control.plan.DEPLOYMENT_BYTES_MAX)? else {
+        return Error(Invalid(
+            "no deployment in this state root; run `hirsel-perf plan --configure DEPLOYMENT`",
+        ))
+    }
+    let d = control.plan.deployment(src) ?=> |e| plan_fail(e)
+    let p = registry.compile(d) ?=> |e| plan_fail(e)
+    Ok((d, p))
+}
+
+pub fn plan(env: Env, configure: Option[String], json: bool) -> Result[Report, Fail] waits {
+    let (_, p) = match configure {
+        Some(path) => {
+            let src = need_text(env.data, path, control.plan.DEPLOYMENT_BYTES_MAX)?
+            let d = control.plan.deployment(src) ?=> |e| plan_fail(e)
+            let p = registry.compile(d) ?=> |e| plan_fail(e)
+            put(env.root, registry.DEPLOYMENT, src)?
+            (d, p)
+        },
+        None => load(env)?,
+    }
+    let jobs = control.queue.jobs(p)
+    let mut scheduled = 0u64
+    let mut receipts = 0u64
+    let mut disabled = 0u64
+    for r in p.catalog.rows {
+        match r.disposition {
+            Scheduled => {
+                scheduled += 1u64
+            },
+            ReceiptOnly => {
+                receipts += 1u64
+            },
+            Disabled(_) => {
+                disabled += 1u64
+            },
+        }
+    }
+    let mut text = "plan \(p.hash)\n\(list.len(p.catalog.rows)) rows: \(scheduled) scheduled, \(receipts) receipt-only, \(disabled) disabled\n\(list.len(p.shards)) shards, \(list.len(jobs)) tick jobs\n"
+    for j in jobs {
+        string.push(
+            mut text, "  \(j.suite)/\(j.shard) \(j.phase) on \(j.host) every \(j.interval) s, \(j.seconds) s budget\n",
+        )
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "outcome", "ok")
+    std.json.builder_field_str(mut b, "hash", p.hash)
+    std.json.builder_field_u64(mut b, "rows", list.len(p.catalog.rows))
+    std.json.builder_field_u64(mut b, "scheduled", scheduled)
+    std.json.builder_field_u64(mut b, "receipt_only", receipts)
+    std.json.builder_field_u64(mut b, "disabled", disabled)
+    std.json.builder_field_array(mut b, "shards")
+    for s in p.shards {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "route", s.route)
+        std.json.builder_field_str(mut b, "shard", s.shard)
+        std.json.builder_field_str(mut b, "host_class", s.host_class)
+        std.json.builder_field_str(mut b, "kind", registry.kind_text(s.kind))
+        std.json.builder_field_str(mut b, "cadence", registry.cadence_text(s.cadence))
+        std.json.builder_field_u64(mut b, "wall_s", s.wall_s)
+        std.json.builder_field_u64(mut b, "rows", list.len(s.rows))
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "jobs")
+    for j in jobs {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "suite", j.suite)
+        std.json.builder_field_str(mut b, "shard", j.shard)
+        std.json.builder_field_str(mut b, "phase", j.phase)
+        std.json.builder_field_str(mut b, "host", j.host)
+        std.json.builder_field_str(mut b, "pool", j.pool)
+        std.json.builder_field_u64(mut b, "interval_s", j.interval)
+        std.json.builder_field_u64(mut b, "seconds", j.seconds)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    Ok(Report(
+        text: take text,
+        json: if json {
+            Some(std.json.finish_builder(take b))
+        } else {
+            None
+        },
+        refused: None,
+        note: string.new(),
+    ))
+}
+
+// ---- head ---------------------------------------------------------------------------------
+
+/// The sentinel-qualified head: the sentinel's last green SHA, required to lie on the
+/// controller checkout's first-parent main. A recorded `--head` replaces both for dry runs.
+fn head(env: Env) -> Result[String, Fail] waits {
+    if let Some(h) = env.head {
+        return Ok(clone(h))
+    }
+    let Some(src) = read_text(env.sentinel, SENTINEL_STATE, 1048576u64)? else {
+        return Error(Unavailable("the main sentinel has no state.json"))
+    }
+    let sha: Result[String, String] = region r {
+        match std.json.parse(r, src) {
+            Ok(doc) => match control.plan.text_at(doc, "last_green_sha", "sentinel") {
+                Ok(s) => Ok(clone(s)),
+                Error(why) => Error(clone(why)),
+            },
+            Error(_) => Error(string.from("sentinel state is not JSON")),
+        }
+    }
+    let sha = match sha {
+        Ok(s) => clone(s),
+        Error(why) => return Error(Unavailable(clone(why))),
+    }
+    if !model.wire.is_hex(sha, 40u64) {
+        return Error(Unavailable("sentinel last_green_sha \(sha) is not a commit"))
+    }
+    let _ = exec(env, GIT, ["fetch", "--quiet", "origin", "main"], CHECKOUT, 120u64)?
+    let chain = exec(
+        env,
+        GIT,
+        ["rev-list", "--first-parent", "--max-count=2000", "origin/main"],
+        CHECKOUT,
+        30u64,
+    )?
+    let mut at = 0u64
+    loop {
+        match string.next_line(chain, at) {
+            Some((l, after)) => {
+                if string.trim(l) == sha {
+                    return Ok(sha)
+                }
+                at = after
+            },
+            None => break,
+        }
+    }
+    Error(Unavailable("sentinel head \(sha) is not on first-parent origin/main"))
+}
+
+// ---- tick ---------------------------------------------------------------------------------
+
+fn worker_unit(id: String) -> String {
+    "hirsel-perf-worker@\(id).service"
+}
+
+/// Tries whose worker unit is still active. A dry run asks nothing and treats every started
+/// try as live, so it never predicts an expiry the real tick would not make.
+fn live(env: Env, s: ledger.fold.State, dry: bool) -> Result[List[String], Fail] waits {
+    let mut out: List[String] = list.new()
+    for (id, t) in s.tries {
+        if t.ended != None {
+            continue
+        }
+        if dry {
+            if t.started != None {
+                list.push(mut out, clone(id))
+            }
+            continue
+        }
+        match exec(env, SYSTEMCTL, ["--user", "is-active", worker_unit(id)], ".", 10u64) {
+            Ok(_) => list.push(mut out, clone(id)),
+            Error(Producer(_)) => (),
+            Error(f) => return Error(f),
+        }
+    }
+    Ok(take out)
+}
+
+pub fn tick(env: Env, dry: bool) -> Result[Report, Fail] waits {
+    let (_, p) = load(env)?
+    let l = read(env)?
+    let sha = head(env)?
+    let b = control.queue.Build(platform: "x86_64-linux", config: "release")
+    let alive = live(env, l.state, dry)?
+    let mut st = clone(l.state)
+    let mut recs: List[List[String]] = list.new()
+    let expired = control.queue.expire(st, alive, env.now)
+    fold(mut st, expired, mut recs)?
+    let picked = control.queue.select(st, control.queue.jobs(p), sha, b, "controller", env.now)
+    fold(mut st, picked, mut recs)?
+    let claimed = control.queue.claim(st, b, env.now)
+    fold(mut st, claimed, mut recs)?
+    let mut text = "tick at \(control.publish.stamp(env.now)) on \(sha): \(list.len(recs)) records\n"
+    string.push(mut text, lines(recs))
+    if dry {
+        string.push(mut text, "dry run: nothing committed, no worker started\n")
+        return Ok(said(text))
+    }
+    let wide: Option[i64] = int.try_narrow(env.now)
+    if wide == None {
+        return Error(Invalid(string.from("clock out of range")))
+    }
+    list.push(mut recs, ["cursor", "tick", "\(env.now)"])
+    let generation = commit(env, recs)?
+    string.push(mut text, "committed generation \(generation)\n")
+    for r in claimed {
+        if r[0u64] == "try" {
+            let unit = worker_unit(r[1u64])
+            let _ = exec(
+                env,
+                SYSTEMCTL,
+                ["--user", "start", "--no-block", clone(unit)],
+                ".",
+                10u64,
+            )?
+            string.push(mut text, "started \(unit)\n")
+        }
+    }
+    Ok(said(text))
+}
+
+// ---- worker -------------------------------------------------------------------------------
+
+/// The worker unit's role: start the try, run its phase, finish it. A phase whose native
+/// producer is not wired here ends `blocked` with the reason, never a synthetic success.
+pub fn worker(env: Env, id: String) -> Result[Report, Fail] waits {
+    let l = read(env)?
+    let started = control.queue.start(l.state, id, env.now) ?=> |why| Invalid(why)
+    commit(env, started)?
+    let l = read(env)?
+    let Some(t) = map.get(l.state.tries, id) else {
+        return Error(Invalid("unknown try \(id)"))
+    }
+    let Some(q) = map.get(l.state.selections, t.selection) else {
+        return Error(Invalid("try \(id) has no selection"))
+    }
+    let (outcome, result) = run_phase(env, clone(q))
+    let l = read(env)?
+    let done = control.queue.finish(
+        l.state,
+        id,
+        outcome,
+        result,
+        core.host.wall_ms(env.c) / 1000u64,
+    )
+        ?=> |why| Invalid(why)
+    commit(env, done)?
+    let text = "try \(id) \(q.phase) \(q.suite)/\(q.shard) at \(q.sha): \(outcome): \(result)\n"
+    if outcome == "ok" {
+        Ok(said(text))
+    } else if outcome == "blocked" {
+        Error(Unavailable(text))
+    } else {
+        Error(Producer(text))
+    }
+}
+
+fn run_phase(env: Env, q: ledger.fold.Selection) -> (String, String) waits {
+    if q.phase == control.queue.BUILD {
+        let Some(k) = registry.kit(q.suite) else {
+            return (
+                string.from(
+                    "blocked",
+                ), "no native kit recipe for \(q.suite); kits: \(registry.kit_families())",
+            )
+        }
+        let out = "kits/\(q.sha)/\(k.family)"
+        return match build_kit(env, k, CHECKOUT, out) {
+            Ok(n) => (string.from("ok"), "\(out): \(n)"),
+            Error(f) => (string.from("build-error"), fail_text(f)),
+        }
+    }
+    if q.phase == control.queue.MEASURE {
+        return (
+            string.from(
+                "blocked",
+            ), "measurement of \(q.suite)/\(q.shard) on \(q.host) needs the leased receive entry, which reports: \(RECEIVE_BLOCKED)",
+        )
+    }
+    (
+        string.from(
+            "blocked",
+        ), "check \(q.suite)/\(q.shard) has no native producer in this binary yet",
+    )
+}
+
+/// What the remote receive role answers until gated measurement under a lease is proven on
+/// the box: the transport, frame and lease policy are in place; the timed acquisition is not.
+pub const RECEIVE_BLOCKED: String =
+    "gated measurement under a live lease is not proven on this host"
+
+// ---- nightly ------------------------------------------------------------------------------
+
+pub fn nightly(env: Env, dry: bool) -> Result[Report, Fail] waits {
+    let (d, p) = load(env)?
+    let l = read(env)?
+    let sha = head(env)?
+    let day = control.nightly.day_of(env.now)
+    match control.nightly.decide(l.state, env.now, sha, false, registry.nightly_rows(p)) {
+        Closed(why) => Ok(said("nightly closed: \(why)\n")),
+        NoWork(why) => {
+            let base = match control.nightly.base(l.state) {
+                Some(b) => b,
+                None => clone(sha),
+            }
+            let r = control.nightly.record(day, control.nightly.NO_WORK, base, sha, why)
+            if dry {
+                return Ok(said("nightly no work: \(why)\nwould record: \(line(r))\n"))
+            }
+            commit(env, [r])?
+            Ok(said("nightly no work: \(why)\n"))
+        },
+        Fly(f) => {
+            let mut text = "nightly flight day \(f.day): base \(f.base) head \(f.head)\(pick(f.rebase, " (rebase)", "")), \(list.len(f.rows)) rows, prep \(f.prep_left) s, last lease start in \(f.lease_left) s\n"
+            if dry {
+                string.push(mut text, "dry run: no lease, kit or record\n")
+                return Ok(said(text))
+            }
+            commit(
+                env,
+                [
+                    control.nightly.record(
+                        f.day,
+                        control.nightly.PLANNED,
+                        f.base,
+                        f.head,
+                        string.from("flying"),
+                    ),
+                ],
+            )?
+            let failure = fly(env, d, f)
+            let closing = control.nightly.close(f, 0u64, failure)
+            commit(env, [clone(closing)])?
+            string.push(mut text, "closed: \(line(closing))\n")
+            if closing[2u64] == control.nightly.FAILED {
+                Error(Unavailable(text))
+            } else {
+                Ok(said(text))
+            }
+        },
+    }
+}
+
+/// Probes every remote measurement host the flight needs. A host that does not answer, or
+/// whose receive role refuses, fails the night with its reason; BASE does not advance.
+fn fly(env: Env, d: control.plan.Deployment, f: control.nightly.Flight) -> Option[String] waits {
+    for h in d.hosts {
+        if !h.decl.enabled || h.decl.class != "i9" {
+            continue
+        }
+        let Some(r) = h.remote else {
+            return Some("\(h.decl.id) has no remote transport for timed windows")
+        }
+        let body = string.into_bytes("{\"day\":\(f.day),\"head\":\"\(f.head)\"}")
+        match probe(env, r, body) {
+            Ok(reply) => return Some("\(h.decl.id): \(reply)"),
+            Error(why) => return Some("\(h.decl.id): \(why)"),
+        }
+    }
+    Some(string.from("no enabled i9 host in the deployment"))
+}
+
+fn probe(env: Env, r: control.plan.Remote, body: Bytes) -> Result[String, String] waits {
+    let mut argv: List[Bytes] = list.new()
+    for a in control.transport.ssh_args(r, "probe") {
+        list.push(mut argv, string.into_bytes(clone(a)))
+    }
+    let spec = host.command.Spec(
+        program: string.from(SSH),
+        args: take argv,
+        env: list.new(),
+        dir: string.from(DATA),
+        path: string.from("."),
+        stdout_max: control.transport.FRAME_BYTES_MAX,
+        stderr_max: 65536u64,
+        timeout_ns: 60000000000u64,
+    )
+    let frame = control.transport.encode("probe", body)
+    let deadline = int.saturating_add(core.host.mono_ns(env.c), 60000000000u64)
+    let reply = control.transport.exchange(
+        env.e,
+        env.c,
+        spec,
+        frame,
+        control.transport.FRAME_BYTES_MAX,
+        deadline,
+    )?
+    let got = control.transport.decode("probe", reply.stdout)
+        ?=> |e| control.transport.frame_error_text(e)
+    match string.from_utf8(take got) {
+        Ok(s) => Ok(s),
+        Error(_) => Error(string.from("reply is not UTF-8")),
+    }
+}
+
+/// The remote side of the fixed SSH entry: one bounded frame in, one frame out.
+pub fn receive(role: String, input: Bytes) -> Bytes {
+    match control.transport.decode(role, input) {
+        Ok(_) => control.transport.encode(role, string.into_bytes("blocked: \(RECEIVE_BLOCKED)")),
+        Error(
+            e,
+        ) => control.transport.encode(
+            role,
+            string.into_bytes("refused: \(control.transport.frame_error_text(e))"),
+        ),
+    }
+}
+
+// ---- publication ---------------------------------------------------------------------------
+
+fn service(
+    env: Env,
+    s: ledger.fold.State,
+    ask: bool,
+) -> Result[control.publish.Service, Fail] waits {
+    let tick = match map.get(s.cursors, "tick") {
+        Some(t) => Some(clone(t)),
+        None => None,
+    }
+    let mut us: List[board.health.Unit] = list.new()
+    if ask {
+        for u in units() {
+            let failed = match exec(env, SYSTEMCTL, ["--user", "is-failed", clone(u)], ".", 10u64) {
+                Ok(_) => Some(string.from("failed")),
+                Error(Producer(_)) => None,
+                Error(f) => Some(fail_text(f)),
+            }
+            list.push(mut us, board.health.Unit(name: clone(u), failed: failed))
+        }
+    }
+    Ok(control.publish.Service(tick_exit: tick, units: us))
+}
+
+fn input(
+    env: Env,
+    s: ledger.fold.State,
+    generation: u64,
+    ask: bool,
+) -> Result[board.board.Input, Fail] waits {
+    let (_, p) = load(env)?
+    let svc = service(env, s, ask)?
+    let sections = inbox(env)?
+    Ok(control.publish.input(s, registry.perf_rows(p), sections, svc, generation, env.now))
+}
+
+/// Status: publish the next generation to the site and PERF.md, then acknowledge it. An
+/// interrupted export is replayed under the same generation by the next status.
+pub fn status(env: Env, json: bool) -> Result[Report, Fail] waits {
+    let l = read(env)?
+    let generation = control.publish.next_generation(l.state)
+    let i = input(env, l.state, generation, true)?
+    let p = control.publish.page(i)
+    control.publish.export(env.site, p) ?=> |why| Unavailable(why)
+    control.publish.perf_md(env.briefs, p) ?=> |why| Unavailable(why)
+    let l = read(env)?
+    commit(env, control.publish.acknowledge(l.state, p, env.now))?
+    let text = "published generation \(p.generation), alerts through \(p.through), \(pick(p.healthy, "healthy", "unhealthy"))\n"
+    Ok(Report(
+        text: text,
+        json: if json {
+            Some(clone(p.board))
+        } else {
+            None
+        },
+        refused: None,
+        note: string.new(),
+    ))
+}
+
+/// Render a preview generation below the data directory. Read-only on the ledger.
+pub fn render(env: Env, out: String) -> Result[Report, Fail] waits {
+    let l = read(env)?
+    let generation = control.publish.next_generation(l.state)
+    let i = input(env, l.state, generation, false)?
+    let p = control.publish.page(i)
+    let dir = subdir(env.data, out)?
+    control.publish.export(dir, p) ?=> |why| Unavailable(why)
+    Ok(said(
+        "rendered generation \(p.generation) into \(out): \(control.publish.INDEX_HTML), \(control.publish.BOARD_JSON), \(control.publish.ALERTS_JSON), \(control.publish.PERF_MD)\n",
+    ))
+}
+
+pub fn health(env: Env, json: bool) -> Result[Report, Fail] waits {
+    let l = read(env)?
+    let ask = env.head == None
+    let i = input(env, l.state, control.publish.next_generation(l.state), ask)?
+    let fs = board.health.evaluate(i.health, env.now)
+    let ok = board.health.healthy(fs)
+    let mut text = string.new()
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(
+        mut b,
+        "outcome",
+        if ok {
+            "ok"
+        } else {
+            "unavailable"
+        },
+    )
+    std.json.builder_field_bool(mut b, "healthy", ok)
+    std.json.builder_field_array(mut b, "findings")
+    for f in fs {
+        let level = match f.level {
+            Warn => "warn",
+            Fail => "fail",
+        }
+        string.push(mut text, "\(level) \(f.code): \(f.text)\n")
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "level", level)
+        std.json.builder_field_str(mut b, "code", f.code)
+        std.json.builder_field_str(mut b, "text", f.text)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    if ok {
+        string.push(mut text, "healthy\n")
+    }
+    let refused = if ok {
+        None
+    } else {
+        Some(Unavailable(string.from("the controller is unhealthy")))
+    }
+    Ok(Report(
+        text: text,
+        json: if json {
+            Some(std.json.finish_builder(take b))
+        } else {
+            None
+        },
+        refused: refused,
+        note: string.new(),
+    ))
+}
+
+// ---- external sections ---------------------------------------------------------------------
+
+fn inbox(env: Env) -> Result[List[board.board.SectionIn], Fail] waits {
+    let dir = subdir(env.root, registry.INBOX)?
+    let mut out: List[board.board.SectionIn] = list.new()
+    let Some(raw) = read_text(dir, "vopr.ndjson", 67108864u64)? else {
+        list.push(
+            mut out,
+            board.board.SectionIn(
+                id: "vopr",
+                title: "VOPR",
+                updated_at: None,
+                refusal: Some(string.from("no VOPR receipts ingested yet")),
+                lines: list.new(),
+            ),
+        )
+        return Ok(take out)
+    }
+    let etag = match read_text(dir, "vopr.etag", 4096u64)? {
+        Some(t) => clone(string.trim(t)),
+        None => string.new(),
+    }
+    let got = suites.peers.vopr(raw, etag, etag)
+    list.push(
+        mut out,
+        match got.verdict {
+            Ok(
+                v,
+            ) => board.board.SectionIn(
+                id: "vopr",
+                title: "VOPR",
+                updated_at: None,
+                refusal: None,
+                lines: [
+                    board.board.Line(
+                        label: "night \(v.night)",
+                        link: None,
+                        value: "\(v.seeds) seeds at \(v.commit)\(pick(v.failed, ", FAILED", ""))",
+                    ),
+                ],
+            ),
+            Error(
+                why,
+            ) => board.board.SectionIn(
+                id: "vopr",
+                title: "VOPR",
+                updated_at: None,
+                refusal: Some(clone(why)),
+                lines: list.new(),
+            ),
+        },
+    )
+    Ok(take out)
+}
+
+/// Ingest validates at the named boundary and keeps the raw input only when it is accepted;
+/// a refusal keeps the previous input and says why.
+pub fn ingest(
+    env: Env,
+    kind: String,
+    file: String,
+    etag: Option[String],
+) -> Result[Report, Fail] waits {
+    if kind != "vopr" {
+        return Error(Invalid(
+            "\(kind) results arrive as typed producer samples; only vopr receipts are ingested from a file",
+        ))
+    }
+    let raw = need_text(env.data, file, 67108864u64)?
+    let Some(tag) = etag else {
+        return Error(Invalid(string.from("ingest vopr needs --etag of the published release")))
+    }
+    let got = suites.peers.vopr(raw, tag, tag)
+    match got.verdict {
+        Ok(v) => {
+            let dir = subdir(env.root, registry.INBOX)?
+            put(dir, "vopr.ndjson", raw)?
+            put(dir, "vopr.etag", tag)?
+            Ok(said("ingested VOPR night \(v.night) at \(v.commit): \(v.seeds) seeds\n"))
+        },
+        Error(why) => Error(Invalid("VOPR receipts refused: \(why)")),
+    }
+}
+
+// ---- maintenance ---------------------------------------------------------------------------
+
+pub fn maintain(env: Env, what: String) -> Result[Report, Fail] waits {
+    if what == "compact" {
+        let held = match ledger.index.lock(env.root) {
+            Ok(take h) => take h,
+            Error(e) => return Error(index_fail(e)),
+        }
+        let mut l = ledger.index.open(held, env.root) ?=> |e| index_fail(e)
+        let r = ledger.retain.run(held, mut l, env.now) ?=> |e| index_fail(e)
+        return Ok(said(
+            "retired \(r.retired), expired \(r.expired), unlinked \(list.len(r.unlinked)) objects, compacted \(list.len(r.compacted)) segments\n",
+        ))
+    }
+    let l = read(env)?
+    let records = ledger.snapshot.records(l.state)
+    let mut text = if l.head.generation == 0u64 {
+        string.from("fresh native root: no committed generation\n")
+    } else {
+        "ledger generation \(l.head.generation), tip sequence \(l.tip_sequence), \(list.len(records)) live records, checkpoint \(pick(l.rebuilt, "rebuilt from segments", "verified"))\n"
+    }
+    match read_text(env.root, registry.DEPLOYMENT, control.plan.DEPLOYMENT_BYTES_MAX)? {
+        Some(_) => {
+            let (_, p) = load(env)?
+            string.push(
+                mut text, "plan \(p.hash): \(list.len(p.catalog.rows)) rows, \(list.len(p.shards)) shards\n",
+            )
+        },
+        None => string.push(mut text, "no deployment configured\n"),
+    }
+    Ok(said(text))
+}
+
+// ---- kits and budgets ---------------------------------------------------------------------
+
+/// Builds a kit's Hirsel arm with `hirsel build --release`, never `--debug-lines on`, so the
+/// measured image is the shipping one, then lays out its case declarations. The corpora and
+/// the SOTA arm have no native generator yet, so the kit is reported incomplete, not staged.
+fn build_kit(env: Env, k: registry.Kit, source: String, out: String) -> Result[String, Fail] waits {
+    let dir = subdir(env.data, out)?
+    let image = "\(out)/\(k.image)"
+    let _ = exec(
+        env,
+        HIRSEL,
+        ["build", "\(source)/\(k.package)", "--release", "-o", clone(image)],
+        ".",
+        2700u64,
+    )?
+    let cases = need_text(env.data, "\(source)/bench/core-std/cases.json", 1048576u64)?
+    put(dir, "cases.json", cases)?
+    Error(Unavailable(
+        "built \(image) (release, no debug lines) and cases.json; the core-std corpora and SOTA arm have no native generator, so \(out) is not a complete kit",
+    ))
+}
+
+pub fn kit(env: Env, family: String, source: String, out: String) -> Result[Report, Fail] waits {
+    let Some(k) = registry.kit(family) else {
+        return Error(Invalid(
+            "no native kit recipe for \(family); kits: \(registry.kit_families())",
+        ))
+    }
+    let made = build_kit(env, k, source, out)?
+    Ok(said("kit \(family) in \(out): \(made)\n"))
+}
+
+/// The ELF budget of every image present in both kits: `.text` growth past 2% fails.
+pub fn budget(env: Env, base: String, head: String) -> Result[Report, Fail] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    let hd = match std.dir.narrow(env.data, head) {
+        Ok(d) => d,
+        Error(_) => return Error(Invalid("cannot open \(head)")),
+    }
+    match std.dir.list(hd, mut entries, None) {
+        Ok(()) => (),
+        Error(_) => return Error(Invalid("cannot list \(head)")),
+    }
+    let mut text = string.new()
+    let mut failed = false
+    let mut compared = 0u64
+    for en in entries {
+        let before = "\(base)/\(en.name)"
+        match census(env, ["diff", clone(before), "\(head)/\(en.name)", "--text-budget-pct", "2"]) {
+            Ok((over, report)) => {
+                compared += 1u64
+                failed = failed || over
+                string.push(mut text, "== \(en.name)\n\(report)")
+            },
+            Error(Invalid(_)) => continue,
+            Error(f) => return Error(f),
+        }
+    }
+    if compared == 0u64 {
+        return Error(Invalid("no ELF image is present in both \(base) and \(head)"))
+    }
+    if failed {
+        return Error(Regression(text))
+    }
+    Ok(said(text))
+}
+
+// ---- comparison and history -----------------------------------------------------------------
+
+fn cells_at(s: ledger.fold.State, commit: String) -> Map[String, ledger.history.Cell] {
+    let mut out: Map[String, ledger.history.Cell] = map.new()
+    for c in ledger.history.accepted(s) {
+        if c.commit == commit {
+            map.insert(mut out, "\(c.row)/\(c.metric)", clone(c))
+        }
+    }
+    out
+}
+
+/// Compares the verified observations of two commits. Instructions and other integer costs
+/// use the exact widened gate `200 * head > 201 * base`.
+pub fn compare(env: Env, base: String, head: String) -> Result[Report, Fail] waits {
+    let l = read(env)?
+    let a = cells_at(l.state, base)
+    let b = cells_at(l.state, head)
+    let mut text = string.new()
+    let mut shared = 0u64
+    let mut worse = 0u64
+    for (k, hc) in b {
+        let Some(bc) = map.get(a, k) else {
+            continue
+        }
+        let (
+            Some(x),
+            Some(y),
+        ) = (ledger.segment.parse_u64(bc.value), ledger.segment.parse_u64(hc.value)) else {
+            continue
+        }
+        shared += 1u64
+        let over = int.mul_wide(200u64, y) > int.mul_wide(201u64, x)
+        if over {
+            worse += 1u64
+        }
+        string.push(mut text, "\(pick(over, "FAIL", "ok  ")) \(k): \(x) -> \(y) \(hc.unit)\n")
+    }
+    if shared == 0u64 {
+        return Error(Unavailable(
+            "no verified integer observation is shared by \(base) and \(head)",
+        ))
+    }
+    if worse > 0u64 {
+        return Error(Regression(text))
+    }
+    Ok(said(text))
+}
+
+pub fn inspect(env: Env, what: String, rest: List[String]) -> Result[Report, Fail] waits {
+    if what == "size" {
+        let (_, j) = census(env, ["census", clone(rest[0u64])])?
+        return Ok(Report(text: clone(j), json: Some(j), refused: None, note: string.new()))
+    }
+    if what == "diff" {
+        let (_, t) = census(env, ["diff", clone(rest[0u64]), clone(rest[1u64])])?
+        return Ok(said(t))
+    }
+    if what == "history" {
+        let l = read(env)?
+        let mut text = string.new()
+        for c in ledger.history.accepted(l.state) {
+            if "\(c.row)/\(c.metric)" == rest[0u64] || c.row == rest[0u64] {
+                string.push(mut text, "\(c.commit) \(c.row) \(c.metric) \(c.value) \(c.unit)\n")
+            }
+        }
+        if string.is_empty(text) {
+            return Error(Unavailable("no verified observation of \(rest[0u64])"))
+        }
+        return Ok(said(text))
+    }
+    if what == "bisect" {
+        return Error(Unavailable(
+            "bisect needs materialized observations across a first-parent range; none are bounded for \(rest[0u64])",
+        ))
+    }
+    Error(Unavailable(string.from(
+        "profiles are inspected only from a demonstrated readable hirsel prof capture",
+    )))
+}
+
+// ---- selection-driven work -------------------------------------------------------------------
+
+fn selected(p: control.plan.Plan, prefix: Option[String]) -> Result[List[String], Fail] {
+    let s = match prefix {
+        Some(x) => model.catalog.Prefixes([clone(x)]),
+        None => model.catalog.All,
+    }
+    Ok(control.plan.select(p, s) ?=> |e| plan_fail(e))
+}
+
+/// Qualification and ad hoc runs validate their selection before any build or lease, then
+/// need the same leased measurement path as the nightly flight.
+pub fn qualify(env: Env, rows: Option[String], windows: u64) -> Result[Report, Fail] waits {
+    let (d, p) = load(env)?
+    let picked = selected(p, rows)?
+    let f = control.nightly.Flight(
+        day: control.nightly.day_of(env.now),
+        base: string.new(),
+        head: string.new(),
+        rebase: true,
+        prep_left: 0u64,
+        lease_left: 0u64,
+        end_left: 0u64,
+        rows: clone(picked),
+    )
+    match fly(env, d, f) {
+        Some(
+            why,
+        ) => Error(Unavailable("qualify \(list.len(picked)) rows over \(windows) windows: \(why)")),
+        None => Ok(said("qualified \(list.len(picked)) rows\n")),
+    }
+}
+
+pub fn run(env: Env, suite: String, rows: Option[String]) -> Result[Report, Fail] waits {
+    let (d, p) = load(env)?
+    let mut prefix = clone(suite)
+    if let Some(r) = rows {
+        if !model.catalog.covers(suite, r) {
+            return Error(Invalid("--rows \(r) is outside suite \(suite)"))
+        }
+        prefix = clone(r)
+    }
+    let picked = selected(p, Some(prefix))?
+    let f = control.nightly.Flight(
+        day: control.nightly.day_of(env.now),
+        base: string.new(),
+        head: string.new(),
+        rebase: true,
+        prep_left: 0u64,
+        lease_left: 0u64,
+        end_left: 0u64,
+        rows: clone(picked),
+    )
+    match fly(env, d, f) {
+        Some(why) => Error(Unavailable("run \(suite): \(list.len(picked)) rows: \(why)")),
+        None => Ok(said("ran \(list.len(picked)) rows\n")),
+    }
+}
+
+// ---- Boat ---------------------------------------------------------------------------------
+
+pub fn spend(env: Env, json: bool) -> Result[Report, Fail] waits {
+    let l = read(env)?
+    let s = ledger.history.spend(l.state, env.now)
+    let text = "perf starts today \(s.perf_day)/\(s.perf_cap), live \(s.perf_live)/\(s.perf_active_cap), ambiguous \(s.ambiguous); law \(s.law_day) (reserve \(s.law_reserve)), vopr \(s.vopr_day), other \(s.other_day)\n"
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "perf_day", s.perf_day)
+    std.json.builder_field_u64(mut b, "perf_cap", s.perf_cap)
+    std.json.builder_field_u64(mut b, "perf_live", s.perf_live)
+    std.json.builder_field_u64(mut b, "perf_active_cap", s.perf_active_cap)
+    std.json.builder_field_u64(mut b, "ambiguous", s.ambiguous)
+    std.json.builder_field_u64(mut b, "law_day", s.law_day)
+    std.json.builder_field_u64(mut b, "law_reserve", s.law_reserve)
+    std.json.builder_field_u64(mut b, "vopr_day", s.vopr_day)
+    std.json.builder_field_u64(mut b, "other_day", s.other_day)
+    std.json.end_object(mut b)
+    Ok(Report(
+        text: text,
+        json: if json {
+            Some(std.json.finish_builder(take b))
+        } else {
+            None
+        },
+        refused: None,
+        note: string.new(),
+    ))
+}
+
+fn manifest_base(path: String) -> String {
+    let b = string.as_bytes(path)
+    let mut cut = 0u64
+    let mut found = false
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'/' {
+            cut = i
+            found = true
+        }
+    }
+    if !found {
+        return string.from(".")
+    }
+    clone(string.slice(path, 0u64, cut))
+}
+
+/// Dispatches a Boat manifest: every VM start is reserved through the shared ledger quota
+/// before `boat new`, so concurrent dispatchers can never overspend one day.
+pub fn dispatch(env: Env, o: args.Boat) -> Result[Report, Fail] waits {
+    if !list.contains(control.boat.classes(), o.class) {
+        return Error(Invalid("unknown job class \(o.class)"))
+    }
+    if !list.contains(control.boat.machine_types(), o.machine) {
+        return Error(Invalid("unknown perf machine type \(o.machine)"))
+    }
+    let src = need_text(env.data, o.manifest, control.boat.MANIFEST_BYTES_MAX)?
+    let jobs = control.boat.manifest(src, manifest_base(o.manifest)) ?=> |why| Invalid(why)
+    for j in jobs {
+        if j.controller != None {
+            return Error(Unavailable("\(j.lane): controller guest ssh has no native exec profile"))
+        }
+    }
+    let groups = control.boat.batches(jobs, o.batch) ?=> |why| Invalid(why)
+    let mut text = string.new()
+    for i in 0u64 .. list.len(groups) {
+        let g = groups[i]
+        string.push(mut text, "vm \(i): \(control.boat.summary("vm\(i)", g))\n")
+    }
+    if o.dry_run {
+        string.push(mut text, "dry run: \(list.len(groups)) VMs, nothing reserved or created\n")
+        return Ok(said(text))
+    }
+    let limits_src = exec(env, BOAT, control.boat.limits_args(), ".", 60u64)?
+    let lim = control.boat.limits(limits_src) ?=> |why| Unavailable(why)
+    let mut guests = string.new()
+    for i in 0u64 .. list.len(groups) {
+        let g = groups[i]
+        let lane = clone(g[0u64].lane)
+        let token = "\(o.class)-\(env.now)-\(i)"
+        let l = read(env)?
+        let mut st = clone(l.state)
+        let admit = control.boat.admit_record(token, o.class, lane, env.now, o.ttl, lim)
+        match ledger.fold.apply(mut st, admit) {
+            Ok(()) => (),
+            Error(
+                e,
+            ) => return Error(Unavailable(
+                "Boat quota refused \(lane): \(ledger.fold.error_text(e))",
+            )),
+        }
+        commit(env, [clone(admit)])?
+        let created = exec(env, BOAT, control.boat.new_args(o.machine, lane, o.ttl), ".", 600u64)?
+        let vm = control.boat.created_id(created) ?=> |why| Producer("boat new \(lane): \(why)")
+        commit(env, [["boat.created", clone(token), clone(vm)]])?
+        string.push(mut text, "created \(vm) for \(lane)\n")
+        let ran = run_group(env, vm, g, mut guests)
+        let _ = exec(env, BOAT, control.boat.delete_args(vm), ".", 300u64)
+        commit(env, [["boat.deleted", clone(token)]])?
+        match ran {
+            Ok(()) => string.push(mut text, "\(vm) done\n"),
+            Error(f) => return Error(clone(f)),
+        }
+    }
+    Ok(Report(text: take guests, json: None, refused: None, note: take text))
+}
+
+/// Runs one VM's jobs in order and appends each guest command's stdout to `guests`.
+fn run_group(
+    env: Env,
+    vm: String,
+    g: List[control.boat.Job],
+    mut out: String,
+) -> Result[(), Fail] waits {
+    let mut previous: Option[String] = None
+    for j in g {
+        let stage = "/tmp/boat-\(j.lane)"
+        let archive = "boat-\(j.lane).tar.gz"
+        let _ = exec(env, TAR, ["-czf", clone(archive), "-C", clone(j.bundle), "."], ".", 600u64)?
+        let _ = exec(
+            env,
+            BOAT,
+            control.boat.upload_args(vm, archive, "\(stage).tar.gz"),
+            ".",
+            control.queue.TRANSFER_S,
+        )?
+        let _ = exec(
+            env,
+            BOAT,
+            control.boat.ssh_args(vm, control.boat.unpack_command(stage, "\(stage).tar.gz")),
+            ".",
+            600u64,
+        )?
+        let cmd = control.boat.guest_command(stage, "\(stage)/work", previous, None, j.command)
+        let said = exec(env, BOAT, control.boat.ssh_args(vm, cmd), ".", j.seconds + 300u64)?
+        string.push(mut out, said)
+        for f in j.fetch {
+            let _ = exec(
+                env,
+                BOAT,
+                control.boat.fetch_args(vm, f.remote, f.local),
+                ".",
+                control.queue.TRANSFER_S,
+            )?
+        }
+        previous = Some(clone(j.lane))
+    }
+    Ok(())
+}
+
+pub fn fail_text(f: Fail) -> String {
+    match f {
+        Invalid(w) => clone(w),
+        Unavailable(w) => clone(w),
+        Producer(w) => clone(w),
+        Regression(w) => clone(w),
+    }
+}

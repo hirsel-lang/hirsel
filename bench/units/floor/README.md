@@ -12,25 +12,7 @@ the host's fixed CPU layout. Run each load once. Allow about 40 minutes
 for the five loads at a saturation rate of 140,000 echoes/s.
 
 ```sh
-set -e
-export TMPDIR=/dev/shm/hirsel-floor
-mkdir -p "$TMPDIR"
-out=$(mktemp -d "$HOME/.cache/hirsel-scratch/floor.XXXXXXXX")
-control=$(mktemp -d)
-rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
-mkdir -p "$control/bench/units/floor"
-for path in bench/units/floor/main.rs bench/units/floor/uring.rs bench/units/floor/generator.rs bench/units/floor/trace.rs; do
-    git -C "$upstream" show "$rev:$path" > "$control/$path"
-done
-python3 tools/buck2/prepare.py
-taskset -c 8-11 python3 bench/units/floor/build.py "$out/bin" --rust-control "$control"
-python3 bench/units/floor/run.py "$out/bin" "$out" smoke
-python3 bench/units/floor/analyze.py "$out" smoke
-python3 bench/units/floor/run.py "$out/bin" "$out" calibrate
-for load in sparse 5 30 60 85; do
-    python3 bench/units/floor/run.py "$out/bin" "$out" "$load"
-done
-python3 bench/units/floor/analyze.py "$out" > "$out/summary.jsonl"
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run units/floor
 ```
 
 Set `UNITS_HIRSEL` to the installed producer and `UNITS_HIRSEL_SHA256` to its

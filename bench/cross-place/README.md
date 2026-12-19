@@ -50,9 +50,8 @@ deployment checks the kit's sources with the kit's toolchain, requires the
 three locked hashes, and gives the launcher that same cache.
 
 The row contracts hash the method: its version, both class memory allowances,
-the publication mode, and each arm's placement and transport. A kit locked under another method is refused. For a private local integration smoke, run
-`python3 bench/cross-place/cross_place_bench.py smoke KIT OUTPUT`. It runs
-two warmup and three measured calls per workload and arm. The smoke needs
+the publication mode, and each arm's placement and transport. A kit locked under another method is refused. The rows run through
+`hirsel-perf run cross-place` (`tools/perf/runners/cross_place.hirsel`); they need
 local loopback sockets and a disk-backed temporary directory.
 
 The rows follow the same A/A admission and A/B receipt rules as the existing
@@ -64,11 +63,7 @@ path if the previous baseline lacks that kit.
 Build the law kit from the release toolchain, then run the cases. The crash case uses the ordinary Directory filesystem.
 
 ```sh
-export HIRSEL_CACHE_DIR="${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}"
-export HIRSEL_JOBS=2 HIRSEL_MEMORY_LIMIT=8G
-tools/capped python3 bench/cross-place/cross_place_bench.py prepare TOOLCHAIN LAW_KIT --laws
-tools/capped python3 bench/cross-place/cross_place_bench.py \
-    laws LAW_KIT OUTPUT covered-reads idle-floor admission held-release drain mid-call-close
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run cross-place
 ```
 
 The covered-reads case sends two 64-byte arguments, a 65-byte argument and

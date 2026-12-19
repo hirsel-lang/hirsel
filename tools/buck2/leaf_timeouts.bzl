@@ -3,10 +3,6 @@
 LEAF_TIMEOUT_DEFAULT_S = 1800
 
 LEAF_TIMEOUTS_S = {
-    "bench-awfy-measure": 600,
-    "bench-awfy-receipt": 600,
-    "bench-awfy-weekly": 600,
-    "bench-store-transfer-producer": 600,
     "check-installer": 600,
     "cli-native-openat2.native.tests.desk_replays_retained_http_release": 2121,
     "cli-native-openat2.native.tests.dev_laws.commit_law.dev_save_pack_commit_budget": 2121,
@@ -292,8 +288,6 @@ LEAF_TIMEOUTS_S = {
     "ingress-front": 2270,
     "store-host-recovery": 1815,
     "test-action-sizes": 600,
-    "test-board-history": 600,
-    "test-boat-dispatch": 600,
     "test-bootstrap-llvm": 600,
     "test-check-pool-budgets": 600,
     "test-check-target": 600,
@@ -312,9 +306,6 @@ LEAF_TIMEOUTS_S = {
     "test-main-sentinel": 600,
     "test-native-scratch-tools": 600,
     "test-native-toolchain": 600,
-    "test-perf-board-page": 600,
-    "test-perf-board-ranking": 600,
-    "test-perf-schedule": 600,
     "test-qualification-coordinator": 600,
     "test-recovery-fuzz": 600,
     "test-redteam-ctf": 600,

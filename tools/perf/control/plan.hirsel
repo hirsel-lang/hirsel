@@ -1,0 +1,420 @@
+// The one plan: the registry's routes and rows plus the deployment's hosts, validated as a
+// single catalog and frozen by its hash. There is no second mutable catalog or registration
+// file; a deployment names hosts and lease/transport settings only.
+
+pub const DEPLOYMENT_SCHEMA: String = "hirsel.perf.deployment"
+
+pub const DEPLOYMENT_VERSION: u64 = 1u64
+
+pub const DEPLOYMENT_BYTES_MAX: u64 = 1048576u64
+
+/// How a host's timed windows are made exclusive: the authenticated NativeLink drain API for
+/// exactly one registered worker (worker, executor unit), the `measuring.md` stop/start of the
+/// executor unit under the same box lock, or nothing for a disposable VM or the controller.
+pub type Drain: key = NativeLink(String, String) | Measuring(String) | NoDrain
+
+pub type Remote: key {
+    /// The SSH destination, e.g. `perf@measure-1`.
+    destination: String,
+    /// The pinned known_hosts file checked with StrictHostKeyChecking.
+    known_hosts: String,
+    /// The fixed, operator-installed entry point; the only remote command.
+    entry: String,
+    /// The exclusive box lock held across each timed window.
+    lock: String,
+    drain: Drain
+}
+
+pub type HostConfig: key {
+    decl: model.catalog.HostDecl,
+    remote: Option[Remote],
+    /// Set only by the operator for a timed bb03 drain; never inferred.
+    authorized: bool
+}
+
+/// The scheduling topology. Where the controller publishes, the checkout it builds from, the
+/// sentinel it reads and the briefs checkout that receives PERF.md are install-time grants
+/// baked into the executable and its exec policy, never configuration.
+pub type Deployment: key {
+    hosts: List[HostConfig]
+}
+
+pub type Shard: key {
+    route: String,
+    shard: String,
+    host_class: String,
+    kind: model.catalog.RowKind,
+    cadence: model.catalog.Cadence,
+    rows: List[String],
+    wall_s: u64
+}
+
+pub type Plan: key {
+    catalog: model.catalog.Catalog,
+    hash: String,
+    roster: model.catalog.Roster,
+    shards: List[Shard]
+}
+
+pub type PlanError: key =
+    Catalog(model.catalog.CatalogError)
+    | Select(model.catalog.SelectError)
+    | Deployment(String)
+
+pub fn catalog_text(e: model.catalog.CatalogError) -> String {
+    match e {
+        BadId(x) => "malformed id \(x)",
+        DuplicateRow(x) => "row \(x) is declared twice",
+        NestedRow(a, b) => "row \(a) nests row \(b)",
+        DuplicateRoute(x) => "route \(x) is declared twice",
+        UnknownRoute(r, x) => "row \(r) names unknown route \(x)",
+        UnusedRoute(x) => "route \(x) serves no row",
+        DuplicateHost(x) => "host \(x) is declared twice",
+        Unresolved(x) => "scheduled row \(x) has no enabled host that provides its needs",
+        NoReason(x) => "disabled row \(x) gives no reason",
+        CheckWithMetrics(x) => "check row \(x) declares metrics",
+        PerfWithoutMetrics(x) => "perf row \(x) declares no metrics",
+        Metrics(x, _) => "row \(x) has invalid metric declarations",
+        NoPerfRows => string.from("the enabled perf set is empty"),
+    }
+}
+
+pub fn select_text(e: model.catalog.SelectError) -> String {
+    match e {
+        NoSelector => string.from("name --all or at least one --rows prefix"),
+        Empty => string.from("an empty --rows prefix selects nothing"),
+        SlashOnly(p) => "--rows \(p) is only slashes",
+        Malformed(p) => "--rows \(p) is not a row path",
+        Unknown(p) => "--rows \(p) matches no declared row",
+        NotComponent(p) => "--rows \(p) matches only part of a path component",
+        ZeroEligible(p) => "--rows \(p) matches no scheduled row",
+    }
+}
+
+pub fn error_text(e: PlanError) -> String {
+    match e {
+        Catalog(c) => catalog_text(c),
+        Select(s) => select_text(s),
+        Deployment(why) => "deployment: \(why)",
+    }
+}
+
+fn by_text(a: String, b: String) -> Order {
+    order.compare(a, b)
+}
+
+fn shard_key(r: model.catalog.Row) -> String {
+    "\(r.route)\u{1f}\(r.shard)\u{1f}\(r.host_class)"
+}
+
+/// Groups scheduled rows into dispatchable shards: one per route, shard and host class.
+pub fn shards(c: model.catalog.Catalog) -> List[Shard] {
+    let mut by: Map[String, Shard] = map.new()
+    for r in c.rows {
+        if r.disposition != Scheduled {
+            continue
+        }
+        let k = shard_key(r)
+        let mut s = match map.get(by, k) {
+            Some(found) => clone(found),
+            None => Shard(
+                route: clone(r.route),
+                shard: clone(r.shard),
+                host_class: clone(r.host_class),
+                kind: r.kind,
+                cadence: r.cadence,
+                rows: list.new(),
+                wall_s: 0u64,
+            ),
+        }
+        list.push(mut s.rows, clone(r.id))
+        s.wall_s = int.saturating_add(s.wall_s, r.budget.wall_s)
+        // A shard holding any perf row is a perf shard; the slowest cadence wins.
+        if r.kind == PerfRow {
+            s.kind = PerfRow
+        }
+        map.insert(mut by, take k, take s)
+    }
+    let mut out: List[Shard] = list.new()
+    for (_, s) in by {
+        let mut x = clone(s)
+        list.sort(mut x.rows, by_text)
+        list.push(mut out, take x)
+    }
+    out
+}
+
+/// Compiles the single immutable plan, or refuses the whole inventory before activation:
+/// duplicate or unused routes, unresolved enabled hosts and an empty enabled perf set fail.
+pub fn compile(
+    routes: List[String],
+    rows: List[model.catalog.Row],
+    hosts: List[model.catalog.HostDecl],
+) -> Result[Plan, PlanError] {
+    let c = model.catalog.Catalog(routes: clone(routes), hosts: clone(hosts), rows: clone(rows))
+    match model.catalog.check(c) {
+        Ok(()) => (),
+        Error(e) => return Error(Catalog(e)),
+    }
+    Ok(Plan(
+        hash: model.identity.catalog_hash(c),
+        roster: model.catalog.roster(c),
+        shards: shards(c),
+        catalog: c,
+    ))
+}
+
+/// The scheduled rows a request names; slash-only, empty, unknown, partial and zero-eligible
+/// selectors are refused before any build or lease.
+pub fn select(p: Plan, s: model.catalog.Selector) -> Result[List[String], PlanError] {
+    match model.catalog.select(p.catalog, s) {
+        Ok(rows) => Ok(rows),
+        Error(e) => Error(Select(e)),
+    }
+}
+
+/// The host decls of a deployment, as the catalog sees them.
+pub fn host_decls(d: Deployment) -> List[model.catalog.HostDecl] {
+    let mut out: List[model.catalog.HostDecl] = list.new()
+    for h in d.hosts {
+        list.push(mut out, clone(h.decl))
+    }
+    out
+}
+
+pub fn host(d: Deployment, id: String) -> Option[HostConfig] {
+    for h in d.hosts {
+        if h.decl.id == id {
+            return Some(clone(h))
+        }
+    }
+    None
+}
+
+// ---- deployment decoding --------------------------------------------------------------------
+
+pub fn closed(x: std.json.Json, at: String, allowed: List[String]) -> Result[(), String] {
+    match x {
+        Obj(ms) => {
+            for m in ms {
+                let k = text.as_string(m.key)
+                if !list.contains(allowed, string.from(k)) {
+                    return Error("\(at).\(k) is not a recognized field")
+                }
+            }
+            Ok(())
+        },
+        _ => Error("\(at) is not an object"),
+    }
+}
+
+pub fn text_at(x: std.json.Json, key: String, at: String) -> Result[String, String] {
+    match std.json.field(x, key) {
+        Some(v) => match std.json.as_text(v) {
+            Some(s) => Ok(string.from(s)),
+            None => Error("\(at).\(key) is not a string"),
+        },
+        None => Error("\(at).\(key) is missing"),
+    }
+}
+
+pub fn bool_at(x: std.json.Json, key: String, at: String) -> Result[bool, String] {
+    match std.json.field(x, key) {
+        Some(v) => match std.json.as_bool(v) {
+            Some(b) => Ok(b),
+            None => Error("\(at).\(key) is not a boolean"),
+        },
+        None => Error("\(at).\(key) is missing"),
+    }
+}
+
+pub fn u64_at(x: std.json.Json, key: String, at: String) -> Result[u64, String] {
+    match std.json.field(x, key) {
+        Some(v) => match std.json.as_u64(v) {
+            Some(n) => Ok(n),
+            None => Error("\(at).\(key) is not an unsigned integer"),
+        },
+        None => Error("\(at).\(key) is missing"),
+    }
+}
+
+pub fn texts_at(x: std.json.Json, key: String, at: String) -> Result[List[String], String] {
+    let Some(v) = std.json.field(x, key) else {
+        return Error("\(at).\(key) is missing")
+    }
+    let Some(n) = std.json.array_len(v) else {
+        return Error("\(at).\(key) is not an array")
+    }
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. n {
+        let Some(e) = std.json.array_get(v, i) else {
+            return Error("\(at).\(key)[\(i)] is missing")
+        }
+        match std.json.as_text(e) {
+            Some(s) => {
+                let s = string.from(s)
+                if list.contains(out, s) {
+                    return Error("\(at).\(key) repeats \(s)")
+                }
+                list.push(mut out, take s)
+            },
+            None => return Error("\(at).\(key)[\(i)] is not a string"),
+        }
+    }
+    Ok(take out)
+}
+
+pub fn absolute(p: String) -> bool {
+    string.starts_with(p, "/") && !string.contains(p, "/../") && !string.ends_with(p, "/..")
+}
+
+fn remote_of(x: std.json.Json, at: String) -> Result[Remote, String] {
+    closed(x, at, ["destination", "known_hosts", "entry", "lock", "drain", "worker", "unit"])?
+    let destination = text_at(x, "destination", at)?
+    for b in string.as_bytes(destination) {
+        let ok = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'.'
+            || b == b'_'
+            || b == b'@'
+        if !ok {
+            return Error("\(at).destination may hold only a user@host name")
+        }
+    }
+    if string.starts_with(destination, "-") || string.is_empty(destination) {
+        return Error("\(at).destination may not be empty or start with '-'")
+    }
+    let known_hosts = text_at(x, "known_hosts", at)?
+    let entry = text_at(x, "entry", at)?
+    let lock = text_at(x, "lock", at)?
+    for (
+        name,
+        p,
+    ) in [("known_hosts", clone(known_hosts)), ("entry", clone(entry)), ("lock", clone(lock))] {
+        if !absolute(p) {
+            return Error("\(at).\(name) must be an absolute path")
+        }
+    }
+    let kind = text_at(x, "drain", at)?
+    let drain = if kind == "nativelink" {
+        NativeLink(text_at(x, "worker", at)?, text_at(x, "unit", at)?)
+    } else if kind == "measuring" {
+        Measuring(text_at(x, "unit", at)?)
+    } else if kind == "none" {
+        NoDrain
+    } else {
+        return Error("\(at).drain must be nativelink, measuring or none")
+    }
+    Ok(Remote(
+        destination: destination,
+        known_hosts: known_hosts,
+        entry: entry,
+        lock: lock,
+        drain: drain,
+    ))
+}
+
+fn host_of(x: std.json.Json, at: String) -> Result[HostConfig, String] {
+    closed(x, at, ["id", "class", "enabled", "provides", "cpus", "remote", "authorized"])?
+    let id = text_at(x, "id", at)?
+    if !model.wire.is_id(id) {
+        return Error("\(at).id \(id) is not an id")
+    }
+    let class = text_at(x, "class", at)?
+    let mut cpus: List[model.wire.CpuRole] = list.new()
+    let Some(cv) = std.json.field(x, "cpus") else {
+        return Error("\(at).cpus is missing")
+    }
+    let Some(n) = std.json.array_len(cv) else {
+        return Error("\(at).cpus is not an array")
+    }
+    for i in 0u64 .. n {
+        let Some(c) = std.json.array_get(cv, i) else {
+            return Error("\(at).cpus[\(i)] is missing")
+        }
+        let place = "\(at).cpus[\(i)]"
+        closed(c, place, ["role", "cpu"])?
+        list.push(
+            mut cpus,
+            model.wire.CpuRole(role: text_at(c, "role", place)?, cpu: u64_at(c, "cpu", place)?),
+        )
+    }
+    let remote = match std.json.field(x, "remote") {
+        Some(r) => match r {
+            Null => None,
+            _ => Some(remote_of(r, "\(at).remote")?),
+        },
+        None => None,
+    }
+    let authorized = match std.json.field(x, "authorized") {
+        Some(_) => bool_at(x, "authorized", at)?,
+        None => false,
+    }
+    match remote {
+        Some(Remote(drain: Measuring(_), ..)) => if !authorized {
+            return Error("\(at): a measuring.md drain needs an explicit operator authorization")
+        },
+        _ => (),
+    }
+    Ok(HostConfig(
+        decl: model.catalog.HostDecl(
+            id: id,
+            class: class,
+            cpus: cpus,
+            provides: texts_at(x, "provides", at)?,
+            enabled: bool_at(x, "enabled", at)?,
+        ),
+        remote: remote,
+        authorized: authorized,
+    ))
+}
+
+fn deployment_of(doc: std.json.Json) -> Result[Deployment, String] {
+    closed(doc, "$", ["schema", "version", "hosts"])?
+    if text_at(doc, "schema", "$")? != DEPLOYMENT_SCHEMA {
+        return Error("$.schema is not \(DEPLOYMENT_SCHEMA)")
+    }
+    let v = u64_at(doc, "version", "$")?
+    if v != DEPLOYMENT_VERSION {
+        return Error("unknown deployment version \(v)")
+    }
+    let Some(hv) = std.json.field(doc, "hosts") else {
+        return Error("$.hosts is missing")
+    }
+    let Some(n) = std.json.array_len(hv) else {
+        return Error("$.hosts is not an array")
+    }
+    let mut hosts: List[HostConfig] = list.new()
+    for i in 0u64 .. n {
+        let Some(h) = std.json.array_get(hv, i) else {
+            return Error("$.hosts[\(i)] is missing")
+        }
+        let c = host_of(h, "$.hosts[\(i)]")?
+        for other in hosts {
+            if other.decl.id == c.decl.id {
+                return Error("host \(c.decl.id) is declared twice")
+            }
+        }
+        list.push(mut hosts, take c)
+    }
+    Ok(Deployment(hosts: hosts))
+}
+
+/// Decodes a deployment, refusing unknown fields, versions and implicit authorizations.
+pub fn deployment(src: String) -> Result[Deployment, PlanError] {
+    if string.byte_len(src) > DEPLOYMENT_BYTES_MAX {
+        return Error(Deployment(string.from("larger than 1 MiB")))
+    }
+    let decoded = region r {
+        match std.json.parse(r, src) {
+            Ok(doc) => deployment_of(doc),
+            Error(_) => Error(string.from("not JSON")),
+        }
+    }
+    match decoded {
+        Ok(d) => Ok(clone(d)),
+        Error(why) => Error(Deployment(clone(why))),
+    }
+}

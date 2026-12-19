@@ -1,0 +1,205 @@
+// Pinned transport to a measurement host. The controller runs `ssh` (exec profile "ssh")
+// with batch mode, strict host-key checking against the deployment's known_hosts file and
+// keepalives, and names only the host's fixed entry point and a role. Everything else
+// travels as one bounded, digest-checked frame on stdin: no command payload is ever
+// interpolated into a remote shell line.
+
+pub const FRAME: String = "hirsel.perf.frame"
+
+pub const FRAME_VERSION: u64 = 1u64
+
+pub const FRAME_BYTES_MAX: u64 = 16777216u64
+
+pub const KEEPALIVE_S: u64 = 15u64
+
+pub const KEEPALIVE_COUNT: u64 = 4u64
+
+pub const CONNECT_S: u64 = 10u64
+
+/// The roles a remote entry point accepts.
+pub fn roles() -> List[String] {
+    ["receive", "restore", "probe"]
+}
+
+/// The full ssh argv after argv0.
+pub fn ssh_args(r: plan.Remote, role: String) -> List[String] {
+    [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o", "UserKnownHostsFile=\(r.known_hosts)",
+        "-o",
+        "GlobalKnownHostsFile=/dev/null",
+        "-o", "ServerAliveInterval=\(KEEPALIVE_S)",
+        "-o", "ServerAliveCountMax=\(KEEPALIVE_COUNT)",
+        "-o", "ConnectTimeout=\(CONNECT_S)",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "--",
+        clone(r.destination),
+        clone(r.entry),
+        clone(role),
+    ]
+}
+
+/// `FRAME VERSION ROLE LENGTH SHA256\n` then exactly LENGTH body bytes.
+pub fn encode(role: String, body: Bytes) -> Bytes {
+    let head = "\(FRAME) \(FRAME_VERSION) \(role) \(list.len(body)) \(std.sha256.hex(body))\n"
+    let mut out = string.into_bytes(take head)
+    for b in body {
+        list.push(mut out, b)
+    }
+    out
+}
+
+pub type FrameError: key = Header | Version(String) | Role(String) | Length | Digest | Oversize(u64)
+
+pub fn frame_error_text(e: FrameError) -> String {
+    match e {
+        Header => string.from("frame header is malformed"),
+        Version(v) => "unknown frame version \(v)",
+        Role(r) => "frame is for role \(r)",
+        Length => string.from("frame body length does not match its header"),
+        Digest => string.from("frame body digest does not match its header"),
+        Oversize(n) => "frame body of \(n) bytes exceeds the bound",
+    }
+}
+
+/// Decodes a whole frame for `role`, refusing any other role, a truncated or padded body
+/// and a digest mismatch.
+pub fn decode(role: String, data: Bytes) -> Result[Bytes, FrameError] {
+    let mut nl = 0u64
+    let mut found = false
+    while nl < list.len(data) && nl < 512u64 {
+        if data[nl] == b'\n' {
+            found = true
+            break
+        }
+        nl += 1u64
+    }
+    if !found {
+        return Error(Header)
+    }
+    let mut headb: Bytes = list.new()
+    for i in 0u64 .. nl {
+        list.push(mut headb, data[i])
+    }
+    let Ok(head) = string.from_utf8(take headb) else {
+        return Error(Header)
+    }
+    let mut fs: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(head, at, " ") {
+        at = next
+        list.push(mut fs, string.from(w))
+    }
+    if list.len(fs) != 5u64 || fs[0] != FRAME {
+        return Error(Header)
+    }
+    if fs[1] != "\(FRAME_VERSION)" {
+        return Error(Version(clone(fs[1])))
+    }
+    if fs[2] != role {
+        return Error(Role(clone(fs[2])))
+    }
+    let Some(n) = ledger.segment.parse_u64(fs[3]) else {
+        return Error(Header)
+    }
+    if n > FRAME_BYTES_MAX {
+        return Error(Oversize(n))
+    }
+    if list.len(data) - nl - 1u64 != n {
+        return Error(Length)
+    }
+    let mut body: Bytes = list.new()
+    for i in nl + 1u64 .. list.len(data) {
+        list.push(mut body, data[i])
+    }
+    if std.sha256.hex(body) != fs[4] {
+        return Error(Digest)
+    }
+    Ok(take body)
+}
+
+pub type Reply {
+    termination: Termination,
+    stdout: Bytes,
+    truncated: bool
+}
+
+/// Runs the pinned ssh launch, writes the whole frame to its stdin, closes it, then reads
+/// stdout up to max bytes until the monotonic deadline. Stderr is discarded; every
+/// diagnostic the entry point owes the controller travels on stdout.
+pub fn exchange(
+    e: Exec,
+    c: Clock,
+    s: host.command.Spec,
+    frame: Bytes,
+    max: u64,
+    deadline_ns: u64,
+) -> Result[Reply, String] waits {
+    let l = host.command.launch(s, Piped, Piped, Discard)
+    let spawned = match std.process.spawn(e, l) {
+        Ok(take x) => take x,
+        Error(GrantDenied(p)) => return Error("exec grant refused profile \(p)"),
+        Error(Failed(_)) => return Error(string.from("ssh failed to start")),
+    }
+    let Spawned(proc, stdin, stdout, _) = take spawned
+    let mut child = take proc
+    let until: Until = At(c, deadline_ns)
+    let Some(input) = take stdin else {
+        return Error(string.from("ssh stdin was not piped"))
+    }
+    let mut w = take input
+    let mut sent = 0u64
+    let empty: Bytes = list.new()
+    while sent < list.len(frame) {
+        let mut rest: Bytes = list.new()
+        for i in sent .. list.len(frame) {
+            list.push(mut rest, frame[i])
+        }
+        match core.host.send_pair(mut w, rest, empty, until) {
+            Ok(0) => return Error(string.from("ssh stdin closed early")),
+            Ok(n) => {
+                sent += n
+            },
+            Error(_) => return Error(string.from("ssh stdin write failed")),
+        }
+    }
+    drop(take w)
+    let Some(output) = take stdout else {
+        return Error(string.from("ssh stdout was not piped"))
+    }
+    let mut r = take output
+    let mut buf: Bytes = list.new()
+    let mut truncated = false
+    loop {
+        let room = if list.len(buf) < max {
+            max - list.len(buf)
+        } else {
+            0u64
+        }
+        let mut chunk: Bytes = list.new()
+        match core.host.recv_bounded(mut r, mut chunk, order.max(room, 1u64), until) {
+            Ok(0) => break,
+            Ok(_) => {
+                if room == 0u64 {
+                    truncated = true
+                } else {
+                    for b in chunk {
+                        list.push(mut buf, b)
+                    }
+                }
+            },
+            Error(_) => return Error(string.from("ssh stdout read failed or timed out")),
+        }
+    }
+    match std.process.wait(mut child, until) {
+        Ok(t) => Ok(Reply(termination: t, stdout: take buf, truncated: truncated)),
+        Error(_) => Error(string.from("ssh did not exit before its deadline")),
+    }
+}

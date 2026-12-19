@@ -59,17 +59,8 @@ two original files from https://github.com/hirsel-lang/hirsel.git. From a full
 clone, extract them offline to a new directory outside the checkout. The build
 requires both SHA-256 pins and records them and the revision in its manifest.
 
-```bash
-control=$(mktemp -d)
-rev=1163d25ed7fd1151459fc48aa21dac0392a6eb7f
-for file in concurrent_claims.rs workload.rs; do
-    git show "$rev:bench/concurrent-claims/rust/$file" > "$control/$file"
-done
-python3 bench/concurrent-claims/test_results.py
-python3 bench/concurrent-claims/run.py build --out /tmp/claims-bins --hirsel /path/to/kit/hirsel --rust-src "$control/concurrent_claims.rs"
-python3 bench/concurrent-claims/run.py verify --bins /tmp/claims-bins --seed 101
-python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-shared --regime shared --seed 42 --repeats 5
-python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-ded --regime dedicated --seed 42 --repeats 5
+```sh
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run units/concurrent-claims
 ```
 
 Measurement requires the configured Linux timing shield, four physical CPUs 16–19,
@@ -88,9 +79,8 @@ policy first and the caller policy second. The nine combinations include each
 single-role change against parked/parked and both ways to pair fixed with adaptive
 polling. Compare within a repeat and CPU layout, keeping the other role fixed.
 
-```bash
-python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-waits --regime policies --seed 42 --repeats 5
-python3 bench/concurrent-claims/run.py measure --bins /tmp/claims-bins --out /tmp/claims-waits-ded --regime policies --dedicated --seed 42 --repeats 5
+```sh
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run units/concurrent-claims
 ```
 
 Parked goes straight to `conn.receive`. Fixed tries up to 64 nonblocking receives

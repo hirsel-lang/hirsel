@@ -2,7 +2,6 @@
 """Regenerate the client conformance corpus from Runner sessions checked against Store."""
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -487,24 +486,6 @@ def rust_check(root, compiler, runtime, rustc, corpus, frames=None, seconds=10):
               % tuple(map(len, products)), flush=True)
 
 
-def frames_kit(root, compiler, runtime, rustc, control, kit):
-    """Builds the Frames workload: the release Place and the plain Rust client, whose source is the
-    frozen control at CONTROL (bench/http/controls.py), checked before it is compiled."""
-    spec = importlib.util.spec_from_file_location('frames_controls', root / 'bench/http/controls.py')
-    controls = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(controls)
-    kit.mkdir()
-    with tempfile.TemporaryDirectory(prefix='hirsel-frames-kit-') as directory:
-        work = Path(directory).resolve()
-        client = controls.stage(control, 'frames', work / 'control')
-        executable, _, outputs = rust_clients(root, compiler, runtime, rustc, work, (('plain', []),), client,
-                                              release=True, directory='.')
-        shutil.copy2(executable, kit / 'place')
-        shutil.copy2(outputs['plain'] / 'corpus', kit / 'corpus')
-    return {'place': {'flags': place_flags(True, '.'), 'grants': list(PLACE_GRANTS)},
-            'client': {'flags': list(RUSTC_FLAGS)}}
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
@@ -516,30 +497,17 @@ def main():
     parser.add_argument('--frames', type=int, action='append',
                         help='with --rust: also run the frame workload at this rate')
     parser.add_argument('--frame-seconds', type=int, default=10, help='how long each --frames rate runs')
-    parser.add_argument('--frames-kit', type=Path, metavar='OUT',
-                        help='with --rust and --rust-control: build the release Place and plain client of the '
-                             'frame workload into OUT')
-    parser.add_argument('--rust-control', type=Path, metavar='ROOT',
-                        help='the frozen Frames client source root (bench/http/controls.py)')
     parser.add_argument('--control', action='append', default=[],
                         help='a mutation control the replay must reject; "all" runs each')
     parser.add_argument('--room-playout', action='store_true', help='replay only the shared native Room playout traces')
     parser.add_argument('--check', action='store_true')
     args = parser.parse_args()
-    if (args.frames or args.frames_kit) and not args.rust:
+    if args.frames and not args.rust:
         parser.error('frame workloads require --rust')
-    if args.frames_kit and args.frames:
-        parser.error('--frames-kit builds the frame workload and runs nothing')
-    if args.frames_kit and not args.rust_control:
-        parser.error('--frames-kit requires --rust-control')
     if args.frames and (min(args.frames) <= 0 or args.frame_seconds <= 0):
         parser.error('frame rates and duration must be positive')
     path = ROOT / 'core/programs/runner/tests/client-corpus.json'
     runtime = args.runtime.resolve() if args.runtime else None
-    if args.frames_kit:
-        print(json.dumps(frames_kit(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(),
-                                    args.rust_control.resolve(), args.frames_kit)))
-        return
     if args.rust:
         rust_check(ROOT, args.compiler.resolve(), runtime, args.rust.resolve(), path, args.frames, args.frame_seconds)
         return

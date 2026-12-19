@@ -1,0 +1,386 @@
+// Publication: one generation of the board rendered from one folded state into immutable
+// files, then its index and PERF.md switched atomically, then acknowledged in the ledger.
+// The caller holds the ledger lock across render, export and acknowledgement, which
+// serializes publishers. An export interrupted before its `page` record is replayed under
+// the same generation (its files were never indexed), and alerts stay pending until the
+// acknowledging `cursor alerts` record lands after every sync.
+
+/// The per-generation directory under the site root.
+pub fn generation_dir(generation: u64) -> String {
+    "g\(generation)"
+}
+
+pub const INDEX_HTML: String = "index.html"
+
+pub const BOARD_JSON: String = "board.json"
+
+pub const ALERTS_JSON: String = "alerts.json"
+
+pub const PERF_MD: String = "PERF.md"
+
+pub const CURRENT: String = "CURRENT"
+
+pub type Page: key {
+    generation: u64,
+    html: String,
+    board: String,
+    markdown: String,
+    alerts: String,
+    /// The newest alert id this generation carries; acknowledged only after every sync.
+    through: u64,
+    healthy: bool
+}
+
+/// The unacknowledged generation: one past the newest page record.
+pub fn next_generation(s: ledger.fold.State) -> u64 {
+    let mut top = 0u64
+    for (g, _) in s.pages {
+        if g > top {
+            top = g
+        }
+    }
+    top + 1u64
+}
+
+/// RFC 3339 UTC text of a unix second.
+pub fn stamp(now: u64) -> String {
+    let mut out = string.new()
+    let wide: Option[i64] = int.try_narrow(now)
+    let Some(n) = wide else {
+        return out
+    }
+    if let Some(t) = std.time.from_unix(n, 0u32) {
+        match std.time.push_rfc3339(mut out, t, 0i32, 0u8) {
+            Ok(()) => (),
+            Error(_) => (),
+        }
+    }
+    out
+}
+
+fn secs(t: String) -> u64 {
+    match ledger.retain.unix(t) {
+        Some(n) => n,
+        None => 0u64,
+    }
+}
+
+fn progress_text(s: ledger.fold.State, a: ledger.fold.Attempt) -> String {
+    match ledger.history.progress(s, a) {
+        Running => string.from("running"),
+        Finished(d) => clone(d),
+        Fenced(why) => "fenced: \(why)",
+        Silent => string.from("silent"),
+    }
+}
+
+/// Recorded facts the ledger alone does not hold: systemd unit states and the last clean
+/// tick exit. They come from the service owner, never from the page's own mtime.
+pub type Service: key {
+    tick_exit: Option[u64],
+    units: List[board.health.Unit]
+}
+
+fn eligible_of(c: ledger.history.Cell) -> board.board.Eligible {
+    let (baseline, verdict) = match c.comparison {
+        Some(k) => (clone(k.baseline), clone(k.verdict)),
+        None => (None, string.from("unscored")),
+    }
+    let measured = match c.measured_at {
+        Some(m) => secs(m),
+        None => 0u64,
+    }
+    board.board.Eligible(
+        value: clone(c.value),
+        unit: clone(c.unit),
+        commit: clone(c.commit),
+        attempt: clone(c.attempt),
+        measured_at: measured,
+        support: 1u64,
+        denominator: string.from("1 sample"),
+        baseline: baseline,
+        verdict: verdict,
+        culprit: None,
+        evidence: if string.is_empty(c.evidence) {
+            None
+        } else {
+            Some(clone(c.evidence))
+        },
+    )
+}
+
+fn pending_for(s: ledger.fold.State, row: model.catalog.Row) -> List[String] {
+    let mut out: List[String] = list.new()
+    for (_, q) in s.selections {
+        if q.suite == row.route && q.shard == row.shard && q.outcome == None {
+            list.push(mut out, "\(q.phase) \(q.state) at \(q.sha)")
+        }
+    }
+    list.sort(
+        mut out,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    out
+}
+
+/// Every declared perf row and metric, grouped by route in catalog order, with its last
+/// eligible value, newest attempt and pending work. A row without data still appears.
+pub fn families(s: ledger.fold.State, rows: List[model.catalog.Row]) -> List[board.board.FamilyIn] {
+    let cells = ledger.history.display_cells(s)
+    let mut order_of: List[String] = list.new()
+    let mut fams: Map[String, List[board.board.RowIn]] = map.new()
+    for row in rows {
+        if row.kind != model.catalog.PerfRow {
+            continue
+        }
+        let disabled = match row.disposition {
+            Disabled(why) => Some(clone(why)),
+            ReceiptOnly => Some(string.from("receipt only")),
+            Scheduled => None,
+        }
+        let latest = match ledger.history.latest_attempt(s, row.route, row.shard, row.host_class) {
+            Some(
+                a,
+            ) => Some(board.board.Latest(
+                attempt: clone(a.id),
+                commit: clone(a.commit),
+                status: progress_text(s, a),
+                at: secs(a.selected_at),
+            )),
+            None => None,
+        }
+        let pending = pending_for(s, row)
+        let mut out = match map.get(fams, row.route) {
+            Some(found) => clone(found),
+            None => {
+                list.push(mut order_of, clone(row.route))
+                list.new()
+            },
+        }
+        for m in row.metrics {
+            let mut eligible: Option[board.board.Eligible] = None
+            for c in cells {
+                if c.suite == row.route && c.row == row.id && c.metric == m.name {
+                    eligible = Some(eligible_of(c))
+                }
+            }
+            list.push(
+                mut out,
+                board.board.RowIn(
+                    id: clone(row.id),
+                    metric: clone(m.name),
+                    host_class: clone(row.host_class),
+                    target: None,
+                    eligible: take eligible,
+                    latest: clone(latest),
+                    pending: clone(pending),
+                    disabled: clone(disabled),
+                ),
+            )
+        }
+        map.insert(mut fams, clone(row.route), take out)
+    }
+    let mut result: List[board.board.FamilyIn] = list.new()
+    for id in order_of {
+        let got = match map.get(fams, id) {
+            Some(x) => clone(x),
+            None => list.new(),
+        }
+        list.push(
+            mut result,
+            board.board.FamilyIn(
+                id: clone(id),
+                title: clone(id),
+                rows: got,
+                missing_nights: list.new(),
+            ),
+        )
+    }
+    result
+}
+
+/// The board input for state s as of now. `sections` are the VOPR, SpeedTest and Kyber
+/// sections, each already refused or filled by its own ingest.
+pub fn input(
+    s: ledger.fold.State,
+    rows: List[model.catalog.Row],
+    sections: List[board.board.SectionIn],
+    service: Service,
+    generation: u64,
+    now: u64,
+) -> board.board.Input {
+    let fams = families(s, rows)
+    let mut newest = 0u64
+    let mut present: Map[String, bool] = map.new()
+    for f in fams {
+        for r in f.rows {
+            if let Some(e) = r.eligible {
+                map.insert(mut present, clone(f.id), true)
+                if e.measured_at > newest {
+                    newest = e.measured_at
+                }
+            }
+        }
+    }
+    let mut expected: List[String] = list.new()
+    for f in fams {
+        list.push(mut expected, clone(f.id))
+    }
+    let mut present_suites: List[String] = list.new()
+    for (k, _) in present {
+        list.push(mut present_suites, clone(k))
+    }
+    let mut claim = 0u64
+    for (_, t) in s.tries {
+        if t.claimed > claim {
+            claim = t.claimed
+        }
+    }
+    for (_, a) in s.attempts {
+        if let Some(at) = a.claimed_at {
+            let x = secs(at)
+            if x > claim {
+                claim = x
+            }
+        }
+    }
+    let mut nightly = 0u64
+    for (_, n) in s.nights {
+        let at = n.day * 86400u64
+        if at > nightly {
+            nightly = at
+        }
+    }
+    let mut unresolved: List[board.health.Alert] = list.new()
+    for a in ledger.history.pending_alerts(s) {
+        list.push(
+            mut unresolved,
+            board.health.Alert(
+                id: a.id,
+                incident: a.incident,
+                transition: clone(a.transition),
+                at: secs(a.at),
+                details: clone(a.details),
+            ),
+        )
+    }
+    let sp = ledger.history.spend(s, now)
+    board.board.Input(
+        generation: generation,
+        now: now,
+        families: fams,
+        sections: clone(sections),
+        boat: board.board.BoatIn(
+            perf_day: sp.perf_day,
+            perf_cap: sp.perf_cap,
+            perf_live: sp.perf_live,
+            perf_active_cap: sp.perf_active_cap,
+            ambiguous: sp.ambiguous,
+            law_day: sp.law_day,
+            law_reserve: sp.law_reserve,
+            vopr_day: sp.vopr_day,
+        ),
+        health: board.health.Facts(
+            tick_exit: service.tick_exit,
+            claim: if claim > 0u64 {
+                Some(claim)
+            } else {
+                None
+            },
+            nightly: if nightly > 0u64 {
+                Some(nightly)
+            } else {
+                None
+            },
+            last_valid: if newest > 0u64 {
+                Some(newest)
+            } else {
+                None
+            },
+            expected_suites: expected,
+            present_suites: present_suites,
+            units: clone(service.units),
+            unresolved: unresolved,
+        ),
+    )
+}
+
+/// Renders every file of one generation from one view.
+pub fn page(i: board.board.Input) -> Page {
+    let v = board.board.build(i)
+    let mut through = 0u64
+    let mut alerts: List[board.health.Alert] = list.new()
+    for a in i.health.unresolved {
+        if a.id > through {
+            through = a.id
+        }
+        list.push(mut alerts, clone(a))
+    }
+    Page(
+        generation: i.generation,
+        html: board.html.render(v),
+        board: board.json.render(v),
+        markdown: board.markdown.render(v),
+        alerts: board.json.alerts(i.generation, through, alerts),
+        through: through,
+        healthy: board.health.healthy(v.health),
+    )
+}
+
+/// Writes the generation's immutable files, then switches the site index to them. Each
+/// file is replaced atomically, so a crash leaves either the old index or the new one.
+pub fn export(site: Dir, p: Page) -> Result[(), String] waits {
+    let gdir = match std.dir.create_dir_all(site, generation_dir(p.generation)) {
+        Ok(take d) => take d,
+        Error(
+            e,
+        ) => return Error("create \(generation_dir(p.generation)): \(host.durable.io_text(e))"),
+    }
+    let files: List[
+        (String, String),
+    ] = [
+        (string.from(INDEX_HTML), clone(p.html)),
+        (string.from(BOARD_JSON), clone(p.board)),
+        (string.from(ALERTS_JSON), clone(p.alerts)),
+        (string.from(PERF_MD), clone(p.markdown)),
+    ]
+    for (name, text) in files {
+        put(gdir, name, text)?
+    }
+    for (name, text) in files {
+        put(site, name, text)?
+    }
+    put(site, CURRENT, "\(p.generation)\n")
+}
+
+/// Replaces PERF.md in the briefs checkout with the same generation's Markdown.
+pub fn perf_md(briefs: Dir, p: Page) -> Result[(), String] waits {
+    put(briefs, PERF_MD, p.markdown)
+}
+
+fn put(d: Dir, name: String, text: String) -> Result[(), String] waits {
+    match host.durable.publish(d, name, string.into_bytes(clone(text))) {
+        Committed => Ok(()),
+        Kept(e) => Error("\(name) kept: \(host.durable.io_text(e))"),
+        Indeterminate(e) => Error("\(name) unsynced: \(host.durable.io_text(e))"),
+    }
+}
+
+/// The records that acknowledge a fully synced generation: its page and, when it carried
+/// new alerts, the alert export cursor.
+pub fn acknowledge(s: ledger.fold.State, p: Page, now: u64) -> List[List[String]] {
+    let mut out: List[List[String]] = list.new()
+    let gen = "\(p.generation)"
+    list.push(mut out, ["page", gen, stamp(now)])
+    let current = match map.get(s.cursors, "alerts") {
+        Some(n) => clone(n),
+        None => 0u64,
+    }
+    if p.through > current {
+        let through = "\(p.through)"
+        list.push(mut out, ["cursor", "alerts", through])
+    }
+    out
+}

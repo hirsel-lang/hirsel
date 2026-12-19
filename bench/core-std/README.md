@@ -7,12 +7,11 @@ same corpus and the same fold over the outputs:
 - `hirsel/`: the Hirsel arm (`core-std-hirsel`), built `--backend llvm --release --debug-lines on`
   by the pinned compiler, with its detached DWARF in the kit's `.hirsel-debug/`.
 - The SOTA Rust arm (`core-std-sota`) is a frozen offline control at
-  `1163d25ed7fd1151459fc48aa21dac0392a6eb7f` (pinned in `control.json` and
-  `bench/http/controls.py`), built with cargo from vendored crates. CRC32C and the
+  `1163d25ed7fd1151459fc48aa21dac0392a6eb7f` (pinned in `control.json`), built with cargo from vendored crates. CRC32C and the
   WebSocket mask are short inline Rust, as the audit specifies.
 - `cases.json`: lists each case with its baseline, starting `iters`, target ratio, tradeoff tag
   and parity oracle.
-- `corpora.py`: writes the corpus files into the kit. `fixtures/crypto.json` holds the signature
+- The kit carries the corpus files; `hirsel-perf kit core-std` does not generate them yet. `fixtures/crypto.json` holds the signature
   and key fixtures.
 - Regime rows (`case` and `fixture` keys) rerun an existing checksum case from their own
   `regimes/<name>` directory: gzip inflate at 1 KiB, 1 MB and incompressible 64 KiB, and HTTP/1
@@ -27,9 +26,8 @@ region, print all four RESULT fields, and run the configured `iters`, and both a
 same RESULT bytes. A pair that fails invalidates its own row only.
 
 The kit's runner is `core-std-bench`, the native `core/programs/core_std_bench` package, built
-into the kit beside an installed `exec.hcfg` that pins both arms. The kit build
-(`root//bench/perf-canary:board-core-std`) runs its `check` and refuses a kit whose arms
-disagree. Checksum cases must match exactly. A case whose output bytes differ by design is
+into the kit beside an installed `exec.hcfg` that pins both arms. `hirsel-perf kit core-std --source CHECKOUT --out KIT` builds the Hirsel arm; a complete
+kit runs its `check` and refuses a kit whose arms disagree. Checksum cases must match exactly. A case whose output bytes differ by design is
 checked against an independent decoder:
 
 - zstd and gzip output must decode with `std.zstd` or `std.flate` back to the corpus.
@@ -65,72 +63,6 @@ different work. Grant it a host policy whose `time` profile runs `/usr/bin/time`
       --samples 3 --only utf8-validate,zstd-decode
 
 `.github/workflows/perf-budget.yml` runs this gate on pull requests.
-
-## Focused Zstandard comparisons
-
-Build the release arms once. The nightly kit uses this same target.
-
-    .buck2/bin/buck2 build --target-platforms //tools/buck2:release //bench/perf-canary:core-std-arms --show-full-output
-    python3 bench/core-std/zstd_bench.py ARMS INPUT --profile package --mode warm stream --chunk 8192
-
-The input is one nonempty uncompressed block. Supply a corpus digest with
-`--sha256` and an optional original compressed frame with `--frame`.
-Use the frozen Store `core/programs/store/corpus/format-25/zstd1/p-11-72.raw`
-and its sibling `.zst` for a small Store control. For synthetic multi-block
-inputs use 131073 bytes from the shared Zstandard conformance generator
-at 0, 50, 95 and 100 percent matches, automatic literals and seed zero.
-The matching digests are in the conformance corpus's `reference.json`.
-Keep release and application inputs outside the checkout.
-
-`--control std` and `--control package` fix the input digest, profile, modes
-and chunk for two size controls with a pinned libzstd 1.5.7 frame:
-
-| Control | Input | Profile | Modes | libzstd frame |
-|---|---|---|---|---:|
-| std | 495196-byte uncompressed release std pack (not in the checkout) | stdlib | fresh | 59257 |
-| package | `core/vendor/5d/c62a4f52…` (179626 B) | package | warm, stream with 8192-byte chunks | 41246 |
-
-Beyond the full cross-decoding above, each arm must give the same frame in
-every listed mode, the peer frame must equal the pinned SHA-256, and the
-native frame must be no larger than the peer. The last JSON line reports
-both sizes and their difference.
-
-| Profile | Level | Window log | Checksum |
-|---|---:|---:|---|
-| store | 1 | 17 | off |
-| publication | 1 | 17 | on |
-| instance | 1 | 19 | off |
-| compiler | 3 | 21 | off |
-| text | 3 | 18 | on |
-| stdlib | 9 | 22 | off |
-| package | 19 | 23 | off |
-| host | 19 | 27 | on |
-
-Each arm uses one thread, no dictionary, a pledged content size and the same
-destination capacity. The host preset refuses inputs above 64 MiB. At larger sizes libzstd can
-automatically enable long-distance matching, which the native arm lacks. `fresh` and `fresh-stream` build and
-drop a context per frame. `warm` and `stream` prime and reuse it.
-Streaming uses chunks of `--chunk` input bytes followed by a finish step.
-The destination is pre-touched outside the gate. The timed loop folds the
-length and a rotating output byte for every iteration.
-
-By default the command checks full output bytes only. Each decoder must read
-both encoders' frames and the optional original back to the exact input.
-`--calibrate-ms 3000` separately exercises the native adaptive timer with
-one-second batches. For paired measurements use `--samples N --iters I`
-with a fixed positive I for both arms. Add `--perf perf` for gated instructions
-and cycles. JSON lines retain every alternating pair, throughput, process peak
-RSS, exact Hirsel/Rust time fractions and a distribution-free median interval
-when at least six pairs are available. Compare the compressed sizes as well
-as time. A larger frame or an interval extending above one leaves parity open.
-
-For publication, add `--profile publication --mode warm --compare-publication`.
-This retains the cross-decoder checks and requires the complete frame to
-match a direct native `std.zstd.encode` at level 1. The measured pair is
-then reused/direct within the Hirsel binary. Each path gets one untimed
-warm-up and retains its output buffer. Only the reusable path keeps an
-encoder between frames. The ordinary `fresh` mode constructs a bounded
-encoder per frame and is a separate operation.
 
 ### Native latency cases
 

@@ -7,23 +7,11 @@ compiler. The Go reference used Go 1.26.4. The Rust reference uses the standalon
 benchmark crate's pinned Rust 1.99.0 and its lockfile. That crate, with the
 langarena matmul sources it includes, is the original at
 `1163d25ed7fd1151459fc48aa21dac0392a6eb7f`, kept outside the tree as a frozen
-offline control. `build.py` checks each pinned file with
-`bench/http/controls.py`, refuses a missing or altered file, and builds only
-the checked bytes. Every Rust build needs `--rust-control`.
+offline control. The `systems/multicore` rows (`tools/perf/suites/systems.hirsel`) build
+and measure every arm on the leased perf host.
 
 ```sh
-taskset -c 0-11,16-27 .buck2/bin/buck2 build \
-  --target-platforms //tools/buck2:release --show-full-output \
-  //:hirsel-cli-bin-hirsel //:hirsel-core-rt-archives
-
-git clone https://salsa.debian.org/benchmarksgame-team/benchmarksgame.git /tmp/benchmarks-game
-control=$(mktemp -d)
-git archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/multicore/rust \
-  core/langarena/rust-matched/matmul.rs core/langarena/rust-matched/support.rs |
-  tar -x -C "$control"
-taskset -c 0-1 ./bench/multicore/build.py --out "$benchmark_bins" --rust-control "$control" \
-  --game /tmp/benchmarks-game --hirsel "$release_driver" \
-  --runtime "$shipping_archive" --go /path/to/go --goose /path/to/goose
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run systems/multicore
 ```
 
 `build.py` extracts the Program-page source at Benchmarks Game revision
@@ -77,11 +65,7 @@ completed iterations and checksum. Both fields must match the hand-derived
 oracle independently on each side.
 
 ```sh
-taskset -c 0-1 ./bench/multicore/build.py --s0 --out "$benchmark_bins" --rust-control "$control" \
-  --hirsel "$release_driver" --runtime "$shipping_archive"
-./bench/multicore/run.py --s0 \
-  --build-cpus "$build_cpus" --measure-cpus "$measure_cpus" \
-  --bins "$benchmark_bins" --out "$new_evidence_directory"
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run systems/multicore
 ```
 
 For Matmul scaling, use `--case matmul_t16 --workers 1 16` with the same
@@ -93,9 +77,7 @@ With the binaries built, run the following command and optionally select one
 or more workloads with `--case` and widths with `--workers`. The default widths are 1, 2, 4, 8, 12 and 16.
 
 ```sh
-./bench/multicore/run.py \
-  --build-cpus "$build_cpus" --measure-cpus "$measure_cpus" \
-  --bins "$benchmark_bins" --out "$new_evidence_directory"
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run systems/multicore
 ```
 
 Use the kernel-speedup table for shared Mandelbrot scaling. It times the
@@ -119,11 +101,7 @@ build directory. This keeps the FASTA input at n=25000000 distinct
 from the compact shared FASTA fixture.
 
 ```sh
-taskset -c 0-1 ./bench/multicore/build.py --standard-rust --rust-control "$control" \
-  --out "$rust_scale_bins" --game /tmp/benchmarks-game
-./bench/multicore/run.py --standard-rust \
-  --build-cpus "$build_cpus" --measure-cpus "$measure_cpus" \
-  --bins "$rust_scale_bins" --out "$new_evidence_directory"
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run systems/multicore
 ```
 
 The standard Rust measurements use Mandelbrot 16000, spectral norm 5500,
@@ -207,30 +185,7 @@ cannot cross units. The checkbox fixture runs the existing application in
 one owned unit with its original unit-local store and WebSocket tasks.
 
 ```sh
-taskset -c "$build_cpus" python3 tools/buck2/prepare.py
-taskset -c "$build_cpus" .buck2/bin/buck2 build -j2 \
-  --target-platforms //tools/buck2:release --show-full-output \
-  //:hirsel-cli-bin-hirsel //:hirsel-core-rt-archives
-git archive 1163d25ed7fd1151459fc48aa21dac0392a6eb7f bench/wire | tar -x -C "$control"
-taskset -c "$build_cpus" ./bench/multicore/build.py --regimes --rust-control "$control" \
-  --out "$benchmark_bins" --hirsel "$release_driver" --runtime "$shipping_archive" --go "$go"
-
-rounds=(0 64 640 6400 64000)
-taskset -c "$assigned_cpus" ./bench/multicore/run.py --regimes \
-  --case calibrate --workers 1 --size 4000 --repeats 1 --rounds "${rounds[@]}" \
-  --bins "$benchmark_bins" --out "$calibration_dir" --lock "$lane_lock" \
-  --build-cpus "$build_cpus" --measure-cpus "$measure_cpus"
-
-taskset -c "$assigned_cpus" ./bench/multicore/run.py --regimes \
-  --workers "${workers[@]}" --rounds "${rounds[@]}" --bins "$benchmark_bins" \
-  --build-cpus "$build_cpus" --measure-cpus "$measure_cpus" --load-cpus "$load_cpus" \
-  --lock "$lane_lock" --out "$evidence_dir"
-./bench/multicore/run.py --regimes --read "$evidence_dir/samples.json" --crossover-width 8
-
-taskset -c "$assigned_cpus" ./bench/multicore/run.py --regimes --profile --languages Hirsel Tokio \
-  --case "$case" --grain-ns "$grain" --rounds "$round_count" --workers 8 --repeats 1 \
-  --bins "$benchmark_bins" --out "$profile_dir" --lock "$lane_lock" \
-  --build-cpus "$build_cpus" --measure-cpus "$measure_cpus" --load-cpus "$load_cpus"
+hirsel-perf "--hirsel-exec=exec.policy PROFILES" run systems/multicore
 ```
 
 Each repetition pairs the ports under one lock and alternates the order.

@@ -4,42 +4,12 @@ The x86-64 Linux launcher and generator must both opt in. Normal builds do
 not include these files. The controller owns the server, places the threads
 and runs one generator per trial. This directory has no timing driver.
 
-From a prepared checkout, set `compiler` and `runtime` to the release outputs
-of `//:hirsel-cli-bin-hirsel` and `//:hirsel-core-rt-archives[x86_64]`. Use a
-fresh output directory for each generator. Run the following in the admitted
-consumer environment. Set `main` to a standalone generator source or one of
-the two probes here.
-
-```sh
-llvm=$PWD/tools/buck2/toolchains/llvm-files
-export LD_LIBRARY_PATH=$llvm/lib
-python3 -B bench/sampling/build.py --private-samples --main "$main" \
-    --compiler "$compiler" --runtime "$runtime" --out "$out"
-"$compiler" build "$out/generator" --entry hirsel.ai/sampling@1/main/main \
-    --grant Foreign=hirsel.ai/sampling@1/samples/Session \
-    --libraries "$PWD/core" --source-core --source-std --release --backend llvm \
-    --runtime "$out/runtime.a" --cc "$llvm/bin/clang" --set build.workers=1 \
-    --set build.root_limit=67108864 -o "$out/probe"
-```
-
-The example grants cover the probes. Keep the actual generator's additional
-grants and settings. The staging command compiles the checked foreign header,
-pins the archive digest in the private package and adds a hidden tick-rate
-reader to a copy of the runtime. It leaves the host import lists unchanged.
-
-Import `launch` from this directory in the supervisor. For a live floor trial call `launch.floor(argv, server=server, port=port, arm=arm)` inside the existing
-echo process scope. Pass the child object returned by that scope. The launcher
-uses the owner's existing listener and meter checks and pins the generator to
-CPU 17. It creates the channels itself. For Wire use `launch.wire(argv, mode="run")`
-or `launch.wire(argv, mode="echo")`. Both calls wait for exit, inherit the
-controller's streams and raise on failure; pass `cwd=` to set the child's
-working directory and `capture_stdout=True` to capture and return stdout as
-`bytes` (also attached to `CalledProcessError.output`). For the Units load generator use
-`launch.units(argv)` (with `taskset -c 24` or `taskset -c 24,25` in `argv`); it
-sets `HIRSEL_UDP_MEASURE_CLOCK=1`, reads the pre-user-code `UDP_CLOCK_EPOCH <ns>`
-line from stderr, writes `<ns>\n` to stdin, and returns `(epoch, stdout, stderr)`.
-It leaves the inherited CPU affinity mask unchanged. Remote floor or unmeasured
-Wire modes use their own ordinary build and launch.
+A staged generator compiles the checked foreign header, pins the archive digest
+in the private package and adds a hidden tick-rate reader to a copy of the
+runtime. It leaves the host import lists unchanged. The generator pins to CPU 17
+for floor trials; the Units load generator reads the pre-user-code
+`UDP_CLOCK_EPOCH <ns>` line from stderr. Remote floor or unmeasured Wire modes
+use their own ordinary build and launch.
 
 The entry takes `s: Foreign[samples.Session]`. Preallocate a mutable
 `List[u64]` with the indicated **length**. A return of `1u8` publishes the
@@ -80,7 +50,7 @@ then CPU A and wall B then CPU B. Both self descriptors open in the generator
 at launch. Each read obtains current process ticks and calls
 `sysconf(_SC_CLK_TCK)`. Divide each sample independently before subtraction.
 
-Build `wire_probe.hirsel` and `floor_probe.hirsel` as above, then run
-`tools/nightly-sampling.sh --private-samples "$wire/probe" "$floor/probe"` on a host
-with the floor CPU and hardware counter permissions. The probes do not
-report or qualify timings.
+The `units/sampling/overhead` row in tools/perf/suites/units.hirsel measures these
+probes on a host with the floor CPU and hardware counter permissions:
+`hirsel-perf run units/sampling`. The probes do not report or qualify
+timings themselves.

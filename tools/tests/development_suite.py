@@ -5,7 +5,8 @@ Run: python3 -B tools/tests/development_suite.py
 These laws read the installed development binding from the host cache and the
 pinned Darwin downloads under native-kit/downloads. Buck gates give each script
 test a private XDG_CACHE_HOME, and hosted CI has no development input yet, so
-neither can run them. Reuse this command once empty-cache CI inputs exist.
+neither can run them. fresh_worktree.py also needs a git worktree of this
+checkout and a prepared Buck2. Reuse this command once empty-cache CI inputs exist.
 
 tools/check_test_runners.py reads SUITE as the runner of these files. Each file
 runs in its own process. The run fails closed on a missing development state, a
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SUITE = (
     "tools/self-hosting/resolver_nss_laws.py",
     "tools/self-hosting/resolver_row_laws.py",
+    "tools/tests/fresh_worktree.py",
     "tools/tests/resolver_build_cache.py",
     "tools/tests/split_bytes_cache.py",
     "tools/tests/test_darwin_link_trust.py",

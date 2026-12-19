@@ -645,4 +645,4 @@ a new session.
 - [DTLS OpenSSL and dimpl interoperability runner](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/dtls/interop.py)
 - [SRTP laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/srtp/laws.hirsel)
 - [SRTP packet vectors](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/srtp/vectors.hirsel)
-- [SRTP allocation check](../../bench/srtp/cost.py)
+- [SRTP allocation row](../../tools/perf/suites/network.hirsel) (`network/srtp`)
