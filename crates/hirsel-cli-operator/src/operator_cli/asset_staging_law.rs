@@ -79,7 +79,8 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         operator::*,
     };
     use hirsel_cli_args::{Action, Invocation, parse};
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
         Identity,
@@ -131,7 +132,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let limits = hirsel_core_driver::code_admission::limits::control_limits();
+    let limits = hirsel_code_admission::limits::control_limits();
     let policy = crate::launch_settings::HostPolicy {
         source_bytes: 256,
         ..Default::default()

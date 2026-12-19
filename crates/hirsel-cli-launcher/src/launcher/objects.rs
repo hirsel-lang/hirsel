@@ -121,7 +121,7 @@ impl Records {
             }
             let Some(key) = name
                 .to_str()
-                .and_then(|s| hirsel_core_driver::native::recipe_build::parse_root(s).ok())
+                .and_then(|s| hirsel_code_admission::parse_root(s).ok())
             else {
                 continue;
             };
@@ -189,7 +189,7 @@ impl Records {
             let name = entry?.file_name();
             let Some(key) = name
                 .to_str()
-                .and_then(|s| hirsel_core_driver::native::recipe_build::parse_root(s).ok())
+                .and_then(|s| hirsel_code_admission::parse_root(s).ok())
             else {
                 continue;
             };
@@ -296,9 +296,7 @@ impl Records {
             .parent()
             .filter(|dir| dir.ends_with("objects/modules"))?;
         let objects = Self::read_only(module_dir.parent()?).ok()?;
-        let assembly =
-            hirsel_core_driver::native::recipe_build::parse_root(abs.file_name()?.to_str()?)
-                .ok()?;
+        let assembly = hirsel_code_admission::parse_root(abs.file_name()?.to_str()?).ok()?;
         let record = objects.assembly(assembly).ok()?;
         if !record.packed {
             return None;
@@ -382,7 +380,7 @@ impl Records {
                     continue;
                 }
                 if let Some(name) = row.file_name().to_str()
-                    && let Ok(hash) = hirsel_core_driver::native::recipe_build::parse_root(name)
+                    && let Ok(hash) = hirsel_code_admission::parse_root(name)
                     && !keep.contains(&hash)
                 {
                     fs::remove_file(row.path())?;

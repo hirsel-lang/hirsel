@@ -94,7 +94,7 @@ fn revision_rollback_end_to_end_without_manifest() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     crate::launcher::admit::write_envelope(
         &state,
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         Default::default(),
     )
     .unwrap();
@@ -469,7 +469,7 @@ fn revision_rollback_end_to_end_without_manifest() {
             hirsel_core_driver::app::distribution::review_digest(
                 host.try_into().unwrap(),
                 crate::TEST_COMPILER,
-                hirsel_core_driver::host::HOST_TARGET.triple(),
+                hirsel_code::TARGET.triple(),
             )
         );
         write_ans(

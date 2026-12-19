@@ -14,10 +14,12 @@ use hirsel_core_driver::driver_inventory::{
 };
 use hirsel_core_driver::native::{Link, NativeOptions};
 use hirsel_core_driver::prelude::*;
-use hirsel_core_driver::{CheckProduct, CheckRequest, Driver, LibraryInput, Meter, OutputKind};
+use hirsel_core_driver::{CheckProduct, CheckRequest, Driver, LibraryInput};
 use hirsel_core_ids::DefPath;
+use hirsel_core_layout::OutputKind;
 use hirsel_core_layout::driver_abi::inventory::Call;
 use hirsel_core_resolve::{DriverProgram, DriverProgramEntry, PackageNamespace};
+use hirsel_meter::Meter;
 use hirsel_mod::Module;
 use hirsel_pkg::package_content::DriverContent;
 use hirsel_pkg::package_manifest::{Callable, DriverEntry, DriverProtocol};
@@ -255,7 +257,8 @@ fn delivered(linked: &LinkedDriver) -> Delivered {
 /// The text offset of the module entry whose descriptor carries the PROG-9
 /// identity the check gives `name`.
 fn text_of(module: &[u8], product: &CheckProduct, name: &str) -> u64 {
-    let identity = product.pack_exports[&hirsel_core_driver::ExportSelection::plain(path(name))]
+    let identity = product.pack_exports
+        [&hirsel_core_ids::module_build::ExportSelection::plain(path(name))]
         .code_identity
         .clone()
         .unwrap();
@@ -430,7 +433,8 @@ fn two_clients_compile_into_their_own_modules_and_launch_with_public_closed() {
         .unwrap_err();
     let client_identities: Vec<_> = ["configure", "enlist"]
         .map(|name| {
-            alpha_check.pack_exports[&hirsel_core_driver::ExportSelection::plain(path(name))]
+            alpha_check.pack_exports
+                [&hirsel_core_ids::module_build::ExportSelection::plain(path(name))]
                 .code_identity
                 .clone()
                 .unwrap()

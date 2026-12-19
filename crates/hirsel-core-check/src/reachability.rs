@@ -861,5 +861,4 @@ pub fn default_target() -> hirsel_core_layout::Target {
         .expect("a supported target")
 }
 
-pub use unit_opacity::foreign_recording_refusal;
-use unit_opacity::recording_refusal;
+use hirsel_code_admission::recording_refusal;

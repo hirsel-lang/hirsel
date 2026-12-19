@@ -165,7 +165,7 @@ impl TemplatePreflight {
         store: &hirsel_core_driver::code_store::CodeStore,
         recipe: hirsel_core_ids::ContentHash,
         launch: &hirsel_core_ir::release_recipe::Launch,
-        limits: &hirsel_core_driver::code_admission::AdmissionLimits,
+        limits: &hirsel_code_admission::AdmissionLimits,
     ) -> Result<bool, String> {
         if let Some(verdict) = self.verdicts.get(&recipe) {
             return verdict.clone();
@@ -190,9 +190,9 @@ fn template_pack7(
     store: &hirsel_core_driver::code_store::CodeStore,
     recipe: hirsel_core_ids::ContentHash,
     launch: &hirsel_core_ir::release_recipe::Launch,
-    limits: &hirsel_core_driver::code_admission::AdmissionLimits,
+    limits: &hirsel_code_admission::AdmissionLimits,
 ) -> Result<bool, String> {
-    if launch.target != hirsel_core_driver::host::HOST_TARGET.triple() {
+    if launch.target != hirsel_code::TARGET.triple() {
         return Ok(false);
     }
     let Ok((installed, _)) = assembly_options(
@@ -318,7 +318,7 @@ pub(crate) fn check_registered_runtime(recording: bool) -> io::Result<()> {
         return Ok(());
     };
     installed.check_registered_runtime(
-        hirsel_core_driver::host::HOST_TARGET.triple(),
+        hirsel_code::TARGET.triple(),
         Flavour {
             record: recording,
             ..Flavour::PLAIN

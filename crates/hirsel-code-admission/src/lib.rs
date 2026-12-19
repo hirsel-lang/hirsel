@@ -6,6 +6,12 @@ pub mod contained;
 mod dev_frames;
 pub mod engine;
 pub mod entry_show;
+pub mod exec_launch;
+mod foreign_grants;
+pub use foreign_grants::{
+    foreign_grant_refusal, foreign_recording_refusal, native_bindings, recording_refusal,
+    unapproved_foreign,
+};
 mod identity_ids;
 pub(crate) mod fast_map {
     use std::collections::HashMap;
@@ -92,6 +98,8 @@ pub mod packed;
 pub mod placement;
 pub mod prepared;
 pub mod publication;
+mod recipe_root;
+pub use recipe_root::{packed_build_key, parse_root};
 mod types;
 mod verify_core;
 #[cfg(test)]

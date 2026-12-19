@@ -87,7 +87,7 @@ impl Images for Scripts {
     fn collect(
         &self,
         keep: &BTreeSet<[u8; 32]>,
-        _: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+        _: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
         _: &mut dyn FnMut(),
     ) -> std::io::Result<u64> {
         let kept: BTreeSet<_> = keep.iter().map(|k| hex::encode(k)).collect();
@@ -112,7 +112,7 @@ fn images(dir: &Path, scripts: &[&str]) -> Scripts {
         .map(|(i, body)| {
             let path = dir.join(format!("image-{i}"));
             let script = format!("#!/bin/sh\n{body}\n");
-            hirsel_core_driver::executable::write(&path, script.as_bytes(), 0o755).unwrap();
+            hirsel_store::executable::write(&path, script.as_bytes(), 0o755).unwrap();
             path
         })
         .collect();
@@ -252,7 +252,8 @@ mod store_control_law;
 fn launch_identity_is_the_verified_image() {
     use super::objects::Records;
     use super::stores::Stores;
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{Identity, release_recipe};
     use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
@@ -279,7 +280,7 @@ fn launch_identity_is_the_verified_image() {
         fn collect(
             &self,
             keep: &BTreeSet<[u8; 32]>,
-            reserved: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+            reserved: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
             checkpoint: &mut dyn FnMut(),
         ) -> std::io::Result<u64> {
             self.stores.collect(keep, reserved, checkpoint)
@@ -400,7 +401,7 @@ int main(int argc, char **argv) {
         recipe,
         toolchain,
         ContentHash::default(),
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64,
+        hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
         &bytes,
         false,
     );
@@ -711,7 +712,7 @@ include!("../host/linux/cgroup_law.rs");
 
 #[test]
 fn session_admission() {
-    use hirsel_core_driver::code_admission::ObjectKind;
+    use hirsel_code_admission::ObjectKind;
     use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
     use std::sync::Arc;
@@ -735,7 +736,7 @@ fn session_admission() {
     .unwrap();
     rig.launcher.admit_with(admission).unwrap();
     let mut fixture = Fixture::leaf();
-    fixture.recipe.launch.target = hirsel_core_driver::host::HOST_TARGET.triple().to_owned();
+    fixture.recipe.launch.target = hirsel_code::TARGET.triple().to_owned();
     let (root, _) = fixture.request();
     let admit = |a: u64, root: &[u8], deadline_ms| {
         Request::Admit(

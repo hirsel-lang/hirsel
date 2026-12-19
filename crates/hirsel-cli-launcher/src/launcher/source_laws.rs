@@ -110,7 +110,8 @@ fn law_tree_limits_agree_with_launcher_hirsel() {
 #[test]
 fn source_publishes_with_the_normal_checker() {
     use super::stores::Stores;
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
@@ -193,7 +194,7 @@ fn source_publishes_with_the_normal_checker() {
     assert_eq!(status, Some(0), "{stdout}\n{stderr}");
     let (status, stdout, stderr) = oracle(&["build", "--emit", "recipe", ".", "--frozen"]);
     assert_eq!(status, Some(0), "{stdout}\n{stderr}");
-    let published = hirsel_core_driver::native::recipe_build::parse_root(stdout.trim()).unwrap();
+    let published = hirsel_code_admission::parse_root(stdout.trim()).unwrap();
 
     let state = root.join("state");
     fs::create_dir_all(&state).unwrap();
@@ -282,7 +283,7 @@ fn source_publishes_with_the_normal_checker() {
         "();".repeat(1_300_000)
     );
     fs::write(app.join("main.hirsel"), large).unwrap();
-    let cap = match hirsel_core_driver::host::HOST_TARGET.os() {
+    let cap = match hirsel_code::TARGET.os() {
         hirsel_core_layout::Os::Linux => 8 << 20,
         hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => 32 << 20,
     };
@@ -615,7 +616,8 @@ fn published_child_uses_only_the_submitted_workspace() {
 #[test]
 fn law_gate_denies_authority_and_reads_the_verdict() {
     use super::stores::Stores;
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_ids::ContentHash;
     use sha2::Digest as _;
 

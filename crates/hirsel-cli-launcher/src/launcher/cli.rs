@@ -471,7 +471,7 @@ pub(super) fn open_admission(
     compiler: hirsel_core_ids::CompilerIdentity,
     state: &Path,
     records: std::sync::Arc<super::objects::Records>,
-    envelope: hirsel_core_driver::code_admission::AdmissionLimits,
+    envelope: hirsel_code_admission::AdmissionLimits,
     policy: settings::HostPolicy,
     production: bool,
 ) -> io::Result<Admission> {

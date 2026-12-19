@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_driver::code_admission::limits::control_limits;
+use hirsel_code_admission::limits::control_limits;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -45,7 +45,7 @@ fn same_user_cannot_offer_a_compiler_socket_or_a_writable_module() {
 fn invalid_compiler_replies_do_not_become_products() {
     let root = ContentHash([9; 32]);
     let toolchain = ContentHash([3; 32]);
-    let key = hirsel_core_driver::native::recipe_build::packed_build_key(root, toolchain).unwrap();
+    let key = hirsel_code_admission::packed_build_key(root, toolchain).unwrap();
     let mut temp = tempfile::NamedTempFile::new().unwrap();
     let bytes = b"untrusted bytes";
     temp.write_all(bytes).unwrap();
@@ -93,7 +93,7 @@ fn invalid_compiler_replies_do_not_become_products() {
 fn metadata_round_trips_nonzero_assembly_work_into_tally() {
     let root = ContentHash([11; 32]);
     let toolchain = ContentHash([5; 32]);
-    let key = hirsel_core_driver::native::recipe_build::packed_build_key(root, toolchain).unwrap();
+    let key = hirsel_code_admission::packed_build_key(root, toolchain).unwrap();
     let bytes = b"sealed packed module payload";
     let mut sealed = hirsel_host_tools::SealedFile::new(c"hirsel-packed-work-test").unwrap();
     std::fs::OpenOptions::new()

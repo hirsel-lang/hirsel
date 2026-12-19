@@ -363,7 +363,7 @@ impl Declaration {
             settings.insert(assignment)?;
         }
         if let Some(target) = settings.take("deploy.target")
-            && target != hirsel_core_driver::host::HOST_TARGET.triple()
+            && target != hirsel_code::TARGET.triple()
         {
             return Err(format!("{target}: target is incompatible with the selected host").into());
         }

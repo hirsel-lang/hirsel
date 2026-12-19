@@ -31,7 +31,7 @@ fn publish(dir: &Path, extra: &[&str]) -> (Option<i32>, String, String) {
 fn admitted<T>(dir: &Path, extra: &[&str], read: impl FnOnce(&Recipe) -> T) -> T {
     let (status, stdout, stderr) = publish(dir, extra);
     assert_eq!(status, Some(0), "{stdout}\n{stderr}");
-    let root = crate::native::recipe_build::parse_root(stdout.trim()).unwrap();
+    let root = hirsel_code_admission::parse_root(stdout.trim()).unwrap();
     let store = CodeStore::new(dir.join("code"));
     read(
         admit_local(COMPILER, &store, root, &limits(), &NativeSemantics)

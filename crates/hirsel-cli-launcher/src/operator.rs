@@ -2,7 +2,7 @@ use crate::launcher::session::{
     Attempt, Grants, Group, Reader, Wire, Writer, get_object_key, malformed, put_object_key,
 };
 use crate::operator_cli::transport::ClientRelay;
-use hirsel_core_driver::code_admission::ObjectKey;
+use hirsel_code_admission::ObjectKey;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;

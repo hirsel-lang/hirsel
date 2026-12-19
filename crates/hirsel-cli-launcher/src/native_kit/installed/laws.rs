@@ -1,7 +1,7 @@
 use super::*;
 use crate::native_kit_laws::edge;
+use hirsel_code::TARGET as HOST_TARGET;
 use hirsel_config_schema::install_layout::REGISTRATION;
-use hirsel_core_driver::host::HOST_TARGET;
 use hirsel_rt_host::native_kit::{Engine, digest, operation_table, shell::image::read_shell_image};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::time::Duration;

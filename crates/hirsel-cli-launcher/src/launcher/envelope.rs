@@ -1,6 +1,7 @@
 use crate::launch_settings::{self as settings, Assignments, HostPolicy, Number};
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::limits::DECODER_NESTING;
 use hirsel_config_schema::host_v1::AdmissionSettings;
-use hirsel_core_driver::code_admission::{AdmissionLimits, limits::DECODER_NESTING};
 use std::io::{self, Write};
 use std::path::Path;
 

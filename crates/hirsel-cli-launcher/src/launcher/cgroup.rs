@@ -443,7 +443,7 @@ mod laws {
             fn collect(
                 &self,
                 _: &BTreeSet<[u8; 32]>,
-                _: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+                _: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
                 _: &mut dyn FnMut(),
             ) -> io::Result<u64> {
                 Ok(0)

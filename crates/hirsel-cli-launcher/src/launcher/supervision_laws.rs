@@ -46,7 +46,7 @@ impl Images for TestImages {
     fn collect(
         &self,
         _: &BTreeSet<[u8; 32]>,
-        _: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+        _: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
         _: &mut dyn FnMut(),
     ) -> std::io::Result<u64> {
         Ok(0)
@@ -254,7 +254,7 @@ fn recording_image_requires_capture_to_serve() {
             },
             ordinary_recipe,
             ordinary_recipe,
-            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64,
+            hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
             bytes,
             recording,
         );
@@ -852,7 +852,7 @@ fn launch_resolves_launched_recipe_and_refuses_missing_recipe() {
         fn collect(
             &self,
             _: &BTreeSet<[u8; 32]>,
-            _: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+            _: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
             _: &mut dyn FnMut(),
         ) -> std::io::Result<u64> {
             Ok(0)

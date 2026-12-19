@@ -24,14 +24,15 @@ use hirsel_pkg::grant::{GRANT_NAMES, kind};
 pub(crate) mod assembly;
 #[path = "publication_dispatch.rs"]
 mod dispatch;
+pub use assembly::LIBRARY_OBJECTS;
 use assembly::launch_options;
-pub use assembly::{LIBRARY_OBJECTS, parse_root};
 pub use dispatch::run_publication_worker;
+pub use hirsel_code_admission::parse_root;
 #[path = "release_recipe_foreign.rs"]
 pub(crate) mod foreign;
 #[path = "replay_dispatch.rs"]
 mod replay_dispatch;
-pub use foreign::{foreign_grant_lines, foreign_grant_refusal, unapproved_foreign};
+pub use foreign::foreign_grant_lines;
 #[path = "recipe_binding.rs"]
 pub(in crate::native) mod binding;
 use binding::{Bindings, bind_module, source_bindings};
@@ -59,7 +60,7 @@ pub use place_image::ServingInput;
 pub use place_image::{
     DescribeProduct, DescribeReader, DescribeReads, DescribeView, EvaluatorPlace,
     PackedLaunchProof, PackedProduct, PackedSource, ServingExecutor, StreamReader, dev_config,
-    evaluate_packed_describe, packed_build_key, packed_module, packed_product, read_packed_launch,
+    evaluate_packed_describe, packed_module, packed_product, read_packed_launch,
     read_serve_bindings, read_serve_services, writer,
 };
 pub use place_members::PlaceLink;

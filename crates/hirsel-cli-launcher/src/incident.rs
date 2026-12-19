@@ -3,11 +3,14 @@ use crate::{
     owner_publications::OwnerPublications,
 };
 use hirsel_cli_args::ReplayExport;
+use hirsel_code_admission::AdmissionError;
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::Limit;
 use hirsel_core_driver::AssemblyRecord;
-use hirsel_core_driver::code_admission::{
-    AdmissionError, AdmissionLimits, Limit,
-    incident::{check_record, recipe_limits, recording_image, recording_limits, verify},
-    publication_bundle_limit as frame_limit,
+use hirsel_core_driver::{
+    code_admission::incident::check_record, code_admission::incident::recipe_limits,
+    code_admission::incident::recording_image, code_admission::incident::recording_limits,
+    code_admission::incident::verify, code_admission::publication_bundle_limit as frame_limit,
 };
 use hirsel_core_ids::ContentHash;
 use std::{
@@ -32,7 +35,7 @@ fn take_file(mut file: File, room: u64) -> Result<Vec<u8>, Error> {
         .ok_or_else(|| {
             AdmissionError::limit_with(
                 Limit::ObjectBytes,
-                hirsel_core_driver::code_admission::LimitContext {
+                hirsel_code_admission::LimitContext {
                     used: Some(raw_len),
                     limit: Some(room),
                     ..Default::default()
@@ -43,7 +46,7 @@ fn take_file(mut file: File, room: u64) -> Result<Vec<u8>, Error> {
     bytes.try_reserve_exact(len).map_err(|_| {
         AdmissionError::limit_with(
             Limit::ObjectBytes,
-            hirsel_core_driver::code_admission::LimitContext {
+            hirsel_code_admission::LimitContext {
                 used: Some(raw_len),
                 limit: Some(room),
                 ..Default::default()

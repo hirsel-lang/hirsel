@@ -653,14 +653,15 @@ impl RuntimeRelease {
         &self,
         compiler: CompilerIdentity,
         recording: bool,
-        policy: crate::exec_launch::PolicyDir<'_>,
+        policy: hirsel_code_admission::exec_launch::PolicyDir<'_>,
     ) -> Result<String, AdmissionError> {
         crate::foreign_archive::late_load::require_installed_p3(
             compiler,
             self.recipe(),
             recording,
         )?;
-        crate::exec_launch::approval_lines(self.recipe(), policy).map_err(AdmissionError::Refused)
+        hirsel_code_admission::exec_launch::approval_lines(self.recipe(), policy)
+            .map_err(AdmissionError::Refused)
     }
 }
 
@@ -673,7 +674,10 @@ impl AdmissionStore {
         semantics: &impl BackendSemantics,
         recording: bool,
         foreign: Option<&BTreeSet<String>>,
-        exec: Option<(&BTreeSet<String>, crate::exec_launch::PolicyDir<'_>)>,
+        exec: Option<(
+            &BTreeSet<String>,
+            hirsel_code_admission::exec_launch::PolicyDir<'_>,
+        )>,
         attested: Option<ContentHash>,
         retained_link: Option<ContentHash>,
         passes: &Verdicts,

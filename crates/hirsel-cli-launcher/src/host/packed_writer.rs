@@ -367,7 +367,7 @@ pub fn run_packed_writer(
         identity,
         store: AdmissionStore::open(
             dir.path(),
-            hirsel_core_driver::code_admission::limits::control_limits().object_bytes,
+            hirsel_code_admission::limits::control_limits().object_bytes,
         )?,
         passes: if session_cache {
             Verdicts::private_session(identity)

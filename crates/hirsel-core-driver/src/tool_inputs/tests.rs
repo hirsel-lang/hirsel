@@ -15,7 +15,7 @@ fn sealed_foreign_archives_check_pin_object_features_and_abi() {
 
     let target = "x86_64-unknown-linux-gnu";
     let module = DefPath::from_full("ffi_laws@1/native").unwrap();
-    let digest = |text| crate::native::recipe_build::parse_root(text).unwrap();
+    let digest = |text| hirsel_code_admission::parse_root(text).unwrap();
     let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let open = |bytes, hash, len| {

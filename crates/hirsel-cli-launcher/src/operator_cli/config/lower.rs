@@ -320,7 +320,7 @@ impl DevRecipes {
             let (key, hash) = binding
                 .split_once('=')
                 .ok_or("--recipe requires MEMBER=HASH")?;
-            let root = hirsel_core_driver::native::recipe_build::parse_root(hash)?;
+            let root = hirsel_code_admission::parse_root(hash)?;
             if roots.insert(key.to_owned(), root).is_some() {
                 return Err(format!("duplicate --recipe binding for {key}").into());
             }
@@ -352,7 +352,7 @@ impl DevRecipes {
             let root = roots.get(key).ok_or_else(|| missing_recipe(fact))?;
             let recipe = read_stored_recipe(&store, *root, &limits)
                 .map_err(|why| format!("template {key} recipe {root}: {why}"))?;
-            if recipe.launch.target != hirsel_core_driver::host::HOST_TARGET.triple() {
+            if recipe.launch.target != hirsel_code::TARGET.triple() {
                 return Err(
                     format!("template {key}: attested recipe cannot run on this host").into(),
                 );

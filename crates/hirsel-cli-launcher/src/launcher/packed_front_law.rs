@@ -7,10 +7,8 @@ use crate::launcher::{
     pack_host::{WorkspaceSettings, front::Publication},
     stores::Stores,
 };
-use hirsel_core_driver::{
-    AssemblyRecord,
-    code_store::{CodeStore, ObjectKind},
-};
+use hirsel_code_admission::ObjectKind;
+use hirsel_core_driver::{AssemblyRecord, code_store::CodeStore};
 use hirsel_core_ids::ContentHash;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -76,7 +74,7 @@ fn build(state: &Path, stores: &Stores, name: &str) -> Vec<u8> {
     let record = AssemblyRecord::new_packed(
         hirsel_core_ir::release_recipe::ObjectRef { hash, len },
         ContentHash::default(),
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64,
+        hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
         &module,
     );
     stores

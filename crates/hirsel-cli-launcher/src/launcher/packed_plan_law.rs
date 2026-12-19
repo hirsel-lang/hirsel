@@ -147,7 +147,7 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
     let (launcher, mut session) = bound_launcher(launch, &state);
     let planned = plan(&clean);
     assert!(planned.status.success(), "{planned:?}");
-    let root = hirsel_core_driver::native::recipe_build::parse_root(&clean).unwrap();
+    let root = hirsel_code_admission::parse_root(&clean).unwrap();
     let offered = |session: &mut _, n, approvals| {
         ask(
             session,
@@ -249,7 +249,7 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
     let digest = records.assembly(identity).unwrap().digest;
     drop((launcher, session));
     crate::packed_writer::laws::separate_receiver(&install, &code, root, digest);
-    let other_root = hirsel_core_driver::native::recipe_build::parse_root(&clean_other).unwrap();
+    let other_root = hirsel_code_admission::parse_root(&clean_other).unwrap();
     crate::packed_writer::laws::session_reuses_compiled_units_and_cleans_up_on_drop(
         &install, &code, root, other_root,
     );
@@ -265,7 +265,8 @@ fn offline_plan_refuses_pinned_template_violating_pack7() {
 
 #[test]
 fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
-    use hirsel_core_driver::code_admission::{limits::control_limits, read_stored_recipe};
+    use hirsel_code_admission::limits::control_limits;
+    use hirsel_core_driver::code_admission::read_stored_recipe;
     use hirsel_core_driver::code_store::CodeStore;
     use hirsel_meter::trace;
     let test = concat!(
@@ -305,10 +306,8 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
             .output()
             .unwrap();
         assert!(built.status.success(), "{built:?}");
-        let root = hirsel_core_driver::native::recipe_build::parse_root(
-            String::from_utf8_lossy(&built.stdout).trim(),
-        )
-        .unwrap();
+        let root = hirsel_code_admission::parse_root(String::from_utf8_lossy(&built.stdout).trim())
+            .unwrap();
         (
             root,
             read_stored_recipe(&store, root, &limits).unwrap().launch,
@@ -331,7 +330,7 @@ fn offline_bound_is_positive_only_and_never_a_submission_verdict() {
     assert!(checks > 0);
     assert_eq!(check(&mut offline, &clean), Ok(true));
     assert_eq!(trace::work("admission body WF checks"), checks);
-    let fast = match hirsel_core_driver::host::HOST_TARGET.object_format() {
+    let fast = match hirsel_code::TARGET.object_format() {
         hirsel_core_layout::ObjectFormat::Elf => 1,
         hirsel_core_layout::ObjectFormat::MachO => 0,
     };

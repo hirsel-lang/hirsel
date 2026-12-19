@@ -34,8 +34,7 @@ fn s1_assembly_cache_key_and_artifact_separation_law() {
     let link_a = ContentHash([0x31; 32]);
     let link_b = ContentHash([0x32; 32]);
 
-    let decoded_limit =
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+    let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let mod_bytes = b"fake-hirsel-mod-payload";
     let packed = AssemblyRecord::new_packed(recipe, toolchain_a, decoded_limit, mod_bytes);
     assert!(packed.packed);
@@ -380,10 +379,9 @@ fn check_release_boundary(
     record: &AssemblyRecord,
     law_runtime: &Path,
 ) {
+    use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_core_driver::{
-        host::HOST_TARGET,
-        installation::{Flavour, Installed},
-        test_fixtures::check_static_pie,
+        installation::Flavour, installation::Installed, test_fixtures::check_static_pie,
     };
     use hirsel_test_platform::fault::{
         Action, Controller, INSTALL_FLAG, InstallScope, Plan, Point,
@@ -453,8 +451,9 @@ fn check_registered_archive_substitution(
     root: ContentHash,
     replacement: &Path,
 ) {
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
-    use hirsel_core_driver::host::HOST_TARGET;
+    use hirsel_code::TARGET as HOST_TARGET;
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_driver::installation::{Flavour, Installed};
     use std::os::unix::fs::symlink;
 
@@ -574,7 +573,7 @@ fn start_launcher(command: &mut Command, state: &Path) -> (UnixStream, LauncherP
 }
 
 fn launcher_assembly(fault_runtime: Option<&Path>) {
-    use hirsel_core_driver::native::recipe_build::parse_root;
+    use hirsel_code_admission::parse_root;
     use object::Object;
 
     let install = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -636,7 +635,7 @@ fn launcher_assembly(fault_runtime: Option<&Path>) {
         if let Some(runtime) = fault_runtime {
             use hirsel_pkg::installed::registration::runtime_path;
             use sha2::{Digest, Sha256};
-            let target = hirsel_core_driver::host::HOST_TARGET.triple();
+            let target = hirsel_code::TARGET.triple();
             let override_path = app.join(runtime_path(target, ContentHash::default()));
             fs::create_dir_all(override_path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(runtime, &override_path).unwrap();

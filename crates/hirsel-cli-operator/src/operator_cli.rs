@@ -1,7 +1,8 @@
 use crate::launcher::session::{Attempt, Group};
 use crate::operator::{self, Class, Pause, Phase, Report};
+use hirsel_code_admission::parse_root;
+use hirsel_code_admission::unapproved_foreign;
 use hirsel_core_driver::code_store::CodeStore;
-use hirsel_core_driver::native::recipe_build::{parse_root, unapproved_foreign};
 use hirsel_core_ids::{ContentHash, hex};
 use hirsel_core_ir::release_recipe::Recipe;
 use std::collections::BTreeSet;
@@ -97,7 +98,7 @@ impl Approvals {
             });
         }
         let exec = self.exec.iter().cloned().collect();
-        let request = hirsel_core_driver::exec_launch::unapproved(recipe, &exec)?;
+        let request = hirsel_code_admission::exec_launch::unapproved(recipe, &exec)?;
         let (file, names) = request.split_once(' ').unwrap_or((&request, ""));
         let profiles: Vec<String> = names
             .split(',')
@@ -131,7 +132,7 @@ struct Upload {
     store: CodeStore,
     root: ContentHash,
     recipe: Recipe,
-    limits: hirsel_core_driver::code_admission::AdmissionLimits,
+    limits: hirsel_code_admission::AdmissionLimits,
 }
 
 impl Upload {

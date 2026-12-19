@@ -43,32 +43,6 @@ impl UnitOpacity {
     }
 }
 
-/// FFI-8 for a recipe: refused iff its root unit reaches native foreign code.
-pub fn foreign_recording_refusal(
-    recipe: &hirsel_core_ir::release_recipe::Recipe,
-) -> Option<String> {
-    if !recipe.root_reaches_native {
-        return None;
-    }
-    let native = recipe
-        .foreign_modules
-        .iter()
-        .filter(|leaf| leaf.wasm().is_none());
-    let functions = native.flat_map(|leaf| &leaf.functions);
-    let function = functions
-        .map(|f| &f.identity.definition)
-        .min_by_key(|path| path.definition_identity())?;
-    Some(recording_refusal(
-        &recipe.serve()?.identity.definition,
-        function,
-    ))
-}
-
-pub(super) fn recording_refusal(entry: &DefPath, function: impl std::fmt::Display) -> String {
-    let entry = entry.to_string();
-    format!("FFI-8: a recording build cannot reach foreign code: {entry} reaches {function}")
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Node {
     External(Identity),

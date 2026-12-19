@@ -53,10 +53,9 @@ fn prepare(compiler: hirsel_core_ids::CompilerIdentity, args: &[OsString]) -> Re
         }
         _ => return Err("invalid Prepare entry rights flag".into()),
     };
-    let root = hirsel_core_driver::native::recipe_build::parse_root(
-        root.to_str().ok_or("invalid Prepare recipe root")?,
-    )
-    .map_err(|_| "invalid Prepare recipe root")?;
+    let root =
+        hirsel_code_admission::parse_root(root.to_str().ok_or("invalid Prepare recipe root")?)
+            .map_err(|_| "invalid Prepare recipe root")?;
     let root = ObjectRef {
         hash: root,
         len: recipe_len

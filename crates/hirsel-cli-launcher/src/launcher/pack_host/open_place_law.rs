@@ -1,7 +1,8 @@
 use super::super::session::{HostCommand, HostReply, Role, tests::serve_fixture};
 use super::retirement_law::{notice, order, reply};
 use super::*;
-use hirsel_core_driver::native::recipe_build::{packed_module, parse_root};
+use hirsel_code_admission::parse_root;
+use hirsel_core_driver::native::recipe_build::packed_module;
 use hirsel_core_driver::native::recipe_grants::grant_units;
 use std::collections::BTreeSet;
 use std::fs;
@@ -234,8 +235,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
     };
     let root = build_recipe(&code);
     let compiler = hirsel_compiler_id::IDENTITY;
-    let decoded_limit =
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+    let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let n_place = {
         let (release, _) =
             admit_packed(compiler, &code, listed(&code, root), decoded_limit, None).unwrap();
@@ -248,7 +248,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
     };
     let mut options = NativeOptions::development(
         compiler,
-        hirsel_core_driver::host::HOST_TARGET.triple().to_owned(),
+        hirsel_code::TARGET.triple().to_owned(),
         PathBuf::new(),
         Link::Driver(PathBuf::new()),
         module.clone(),
@@ -654,7 +654,7 @@ fn listed(code: &Path, root: ContentHash) -> hirsel_core_ir::release_recipe::Obj
     hirsel_core_ir::release_recipe::ObjectRef {
         hash: root,
         len: CodeStore::new(code)
-            .open(hirsel_core_driver::code_store::ObjectKind::Recipe, root)
+            .open(hirsel_code_admission::ObjectKind::Recipe, root)
             .unwrap()
             .len(),
     }

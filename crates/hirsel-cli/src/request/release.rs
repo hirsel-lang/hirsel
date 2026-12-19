@@ -551,7 +551,7 @@ pub(super) fn write_manifest(
         timeout,
         &crate::describe::empty_preview_input(),
         None,
-        &hirsel_core_driver::exec_launch::arguments(recipe).collect::<Vec<_>>(),
+        &hirsel_code_admission::exec_launch::arguments(recipe).collect::<Vec<_>>(),
     ) {
         Ok(bytes) => bytes,
         Err(crate::describe::DescribeError::PlaceError(bytes)) => {

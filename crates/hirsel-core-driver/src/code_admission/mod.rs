@@ -239,7 +239,7 @@ impl AdmissionStore {
         approved_foreign: Option<&std::collections::BTreeSet<String>>,
         approved_exec: Option<(
             &std::collections::BTreeSet<String>,
-            crate::exec_launch::PolicyDir<'_>,
+            hirsel_code_admission::exec_launch::PolicyDir<'_>,
         )>,
         attested: Option<ContentHash>,
         check_recipe: impl FnOnce(&Recipe) -> Result<(), AdmissionError>,
@@ -270,21 +270,24 @@ impl AdmissionStore {
                 Some(root),
             )
         })?;
-        if recording && let Some(reason) = crate::reachability::foreign_recording_refusal(&recipe) {
+        if recording && let Some(reason) = hirsel_code_admission::foreign_recording_refusal(&recipe)
+        {
             return Err(AdmissionError::RecordingForeign(reason));
         }
         if let Some(approved) = approved_foreign
-            && let Some(reason) =
-                crate::native::recipe_build::foreign_grant_refusal(&recipe, approved)
+            && let Some(reason) = hirsel_code_admission::foreign_grant_refusal(&recipe, approved)
         {
             return Err(AdmissionError::Refused(reason));
         }
         check_recipe(&recipe)?;
         let exec_lines = if let Some((approved, at)) = approved_exec {
-            if let Some(reason) = crate::exec_launch::refuse_missing(&recipe, approved) {
+            if let Some(reason) =
+                hirsel_code_admission::exec_launch::refuse_missing(&recipe, approved)
+            {
                 return Err(AdmissionError::Refused(reason));
             }
-            crate::exec_launch::approval_lines(&recipe, at).map_err(AdmissionError::Refused)?
+            hirsel_code_admission::exec_launch::approval_lines(&recipe, at)
+                .map_err(AdmissionError::Refused)?
         } else {
             String::new()
         };

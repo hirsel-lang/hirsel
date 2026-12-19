@@ -2,6 +2,7 @@
 use super::writer::{self, Product, Provenance};
 use super::*;
 use crate::code_admission::{AdmissionLimits, ReleaseLease, RuntimeRelease};
+use hirsel_code_admission::packed_build_key;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 

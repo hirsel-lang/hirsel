@@ -6,14 +6,20 @@ use super::session::{
     Summary,
 };
 use super::{Conn, Readiness};
-use hirsel_core_driver::code_admission::{
-    AdmissionError, AdmissionLimits, AdmissionStore, AdmittedRelease, ControlConnection,
-    NativeSemantics, ObjectKey, ObjectKind, RuntimeRelease, Verdicts, send_release_until,
-};
+use hirsel_code_admission::AdmissionError;
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::NativeSemantics;
+use hirsel_code_admission::ObjectKey;
+use hirsel_code_admission::ObjectKind;
 use hirsel_core_driver::code_store::{CodeStore, PUBLISH_RECIPE_STAGE};
 use hirsel_core_driver::native::recipe_build::foreign_grant_lines;
 use hirsel_core_driver::native::recipe_grants::grant_units;
 use hirsel_core_driver::{AssemblyRecord, NativeStop, native::NativeOptions, native::Publication};
+use hirsel_core_driver::{
+    code_admission::AdmissionStore, code_admission::AdmittedRelease,
+    code_admission::ControlConnection, code_admission::RuntimeRelease, code_admission::Verdicts,
+    code_admission::send_release_until,
+};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::Recipe;
 use std::collections::BTreeSet;
@@ -700,7 +706,7 @@ fn publish<'a>(
         .stdout
         .strip_suffix(b"\n")
         .and_then(|line| std::str::from_utf8(line).ok())
-        .and_then(|line| hirsel_core_driver::native::recipe_build::parse_root(line).ok());
+        .and_then(|line| hirsel_code_admission::parse_root(line).ok());
     let Some(root) = root else {
         return Some(Err(Failure::Invalid(
             "publish source printed no recipe".into(),

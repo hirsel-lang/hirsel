@@ -1,13 +1,15 @@
 use hirsel_core_driver::prelude::*;
 #[test]
 fn fixed_class_projects_the_verified_secret_slots() {
-    use hirsel_core_driver::code_admission::{ObjectKind, limits::control_limits};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_code_admission::limits::control_limits;
     use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_driver::native::recipe_grants::EntryBinding;
     use hirsel_core_driver::test_fixtures::{native_options, source_request};
-    use hirsel_core_driver::{Driver, Meter, native::Backend};
+    use hirsel_core_driver::{Driver, native::Backend};
     use hirsel_core_ids::DefPath;
     use hirsel_core_ids::launch::GrantKind;
+    use hirsel_meter::Meter;
     use std::sync::Arc;
 
     let mut rig = rig(&[SLEEP]);

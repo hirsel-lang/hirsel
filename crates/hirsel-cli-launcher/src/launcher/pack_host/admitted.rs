@@ -351,7 +351,7 @@ pub(in crate::launcher) fn admit_packed(
         local_admission_limits,
     };
     let store = CodeStore::new(code);
-    let limits = hirsel_core_driver::code_admission::AdmissionLimits {
+    let limits = hirsel_code_admission::AdmissionLimits {
         recipe_bytes: usize::try_from(root.len).map_err(|_| "recipe length exceeds the host")?,
         decoded_bytes: usize::try_from(decoded_bytes)
             .map_err(|_| "decoded length exceeds the host")?,

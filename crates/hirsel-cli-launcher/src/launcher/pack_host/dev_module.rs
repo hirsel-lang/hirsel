@@ -5,8 +5,9 @@ use crate::driver_release::{
     AdmittedDriver, Approval, DriverAuthority, DriverRefusal, Installation, ServedRoots,
 };
 use crate::launcher::{Artifact, Image, PackedRelease, sealed};
-use hirsel_core_driver::code_admission::{DevFrames, limits};
-use hirsel_core_driver::code_store::ObjectKind;
+use hirsel_code_admission::ObjectKind;
+use hirsel_code_admission::limits;
+use hirsel_core_driver::code_admission::DevFrames;
 use hirsel_core_driver::driver_inventory::{DRIVER_RELEASE_RECIPE_MAGIC, DriverReleaseRecipe};
 use hirsel_core_ids::CompilerIdentity;
 use std::io::Read;

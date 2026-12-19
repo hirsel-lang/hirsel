@@ -1,7 +1,8 @@
 use crate::operator_cli::store_process;
-use hirsel_core_driver::code_admission::{
-    AdmissionError, AdmissionLimits, ObjectKind, send_candidate,
-};
+use hirsel_code_admission::AdmissionError;
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::ObjectKind;
+use hirsel_core_driver::code_admission::send_candidate;
 use hirsel_core_driver::code_store::CodeStore;
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::{CheckProduct, native::NativeOptions};

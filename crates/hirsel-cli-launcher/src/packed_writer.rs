@@ -1,13 +1,11 @@
 use crate::fd_message::{read_bounded, write_message};
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::NativeSemantics;
 use hirsel_core_driver::{
-    NativeStop,
-    code_admission::{
-        AdmissionLimits, AdmissionStore, ControlConnection, NativeSemantics, Verdicts,
-        send_release_until,
-    },
-    code_store::CodeStore,
-    installation::{Flavour, Installed},
-    native::recipe_build::{PackedProduct, PackedSource, packed_product},
+    NativeStop, code_admission::AdmissionStore, code_admission::ControlConnection,
+    code_admission::Verdicts, code_admission::send_release_until, code_store::CodeStore,
+    installation::Flavour, installation::Installed, native::recipe_build::PackedProduct,
+    native::recipe_build::PackedSource, native::recipe_build::packed_product,
 };
 use hirsel_core_ids::{
     CompilerIdentity, ContentHash,
@@ -56,7 +54,7 @@ impl Request {
     }
 
     fn limits(&self) -> AdmissionLimits {
-        let mut limits = hirsel_core_driver::code_admission::limits::control_limits();
+        let mut limits = hirsel_code_admission::limits::control_limits();
         limits.recipe_bytes = limits.recipe_bytes.min(self.recipe);
         limits.object_bytes = limits.object_bytes.min(self.bytes);
         limits.closure_objects = limits.closure_objects.min(self.objects);
@@ -103,9 +101,7 @@ impl From<&PackedProduct> for Metadata {
 
 impl Metadata {
     pub(crate) fn check(&self, file: &File, root: ContentHash) -> Result<(), NativeStop> {
-        if self.key
-            != hirsel_core_driver::native::recipe_build::packed_build_key(root, self.toolchain)?
-        {
+        if self.key != hirsel_code_admission::packed_build_key(root, self.toolchain)? {
             return Err(invalid("invalid packed compiler build identity").into());
         }
         if !host::sealed(file)? {
@@ -180,7 +176,7 @@ pub(crate) fn build(
     limits: &AdmissionLimits,
     until: Instant,
     cancel: &AtomicBool,
-    send: impl FnOnce(&mut UnixStream) -> Result<(), hirsel_core_driver::code_admission::AdmissionError>,
+    send: impl FnOnce(&mut UnixStream) -> Result<(), hirsel_code_admission::AdmissionError>,
 ) -> Result<Option<Product>, NativeStop> {
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "packed assembly cancelled").into());
@@ -340,7 +336,7 @@ impl Compiler {
         let mut stream = connection.into_stream()?;
         let (release, lease) = admitted.into_parts();
         let launch = &release.recipe().launch;
-        if launch.target != hirsel_core_driver::host::HOST_TARGET.triple() {
+        if launch.target != hirsel_code::TARGET.triple() {
             return Err(invalid("packed compiler requires a local target"));
         }
         let (installation, mut options) = crate::toolchain::assembly_options(
@@ -429,8 +425,9 @@ pub(crate) fn send_lease(
     lease: &hirsel_core_driver::code_admission::ReleaseLease<'_>,
     limits: &AdmissionLimits,
     deadline: Instant,
-) -> Result<(), hirsel_core_driver::code_admission::AdmissionError> {
-    use hirsel_core_driver::code_admission::{ObjectKind, send_fetched_release};
+) -> Result<(), hirsel_code_admission::AdmissionError> {
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_admission::send_fetched_release;
     use std::io::Read;
     let staged: std::collections::BTreeMap<_, _> = lease.staged_objects().collect();
     send_fetched_release(

@@ -27,14 +27,14 @@ pub fn fill(file: &mut File, bytes: &[u8], source: Option<&File>) -> io::Result<
     {
         return Ok(());
     }
-    crate::store::write_bounded(file, &[bytes])
+    crate::write_bounded(file, &[bytes])
 }
 
 pub fn write_from(path: &Path, bytes: &[u8], source: Option<&File>, mode: u32) -> io::Result<()> {
     write_with(path, mode, |file| fill(file, bytes, source))
 }
 
-pub(crate) fn write_with(
+fn write_with(
     path: &Path,
     mode: u32,
     fill: impl FnOnce(&mut File) -> io::Result<()> + Send,

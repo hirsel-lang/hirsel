@@ -5,13 +5,14 @@ use super::stores::Stores;
 use super::{Launcher, Lifecycle, private_dir};
 use crate::operator::{Answer, Ask, Resolved};
 use crate::owner_publications::OwnerPublications;
-use hirsel_core_driver::code_admission::AdmissionError;
-use hirsel_core_driver::code_admission::limits::control_limits as limits;
+use hirsel_code_admission::AdmissionError;
+use hirsel_code_admission::limits::control_limits as limits;
 use hirsel_core_driver::code_store::CodeStore;
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::test_fixtures::{native_options, source_request};
-use hirsel_core_driver::{AssemblyRecord, Driver, Meter, native::Backend};
+use hirsel_core_driver::{AssemblyRecord, Driver, native::Backend};
 use hirsel_core_ids::DefPath;
+use hirsel_meter::Meter;
 use std::fs;
 use std::io::Read;
 use std::os::unix::net::UnixListener;
@@ -134,7 +135,7 @@ fn incident_retain_refuses_wrong_build_and_defers_admission() {
     .unwrap();
     crate::launcher::admit::write_envelope(
         &state,
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         Default::default(),
     )
     .unwrap();

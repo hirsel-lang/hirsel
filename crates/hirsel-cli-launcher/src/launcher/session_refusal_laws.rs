@@ -1,9 +1,10 @@
 use super::super::*;
 use super::hex;
-use hirsel_core_driver::code_admission::{
-    AdmissionError, AdmissionLimits, AdmissionStore, ControlConnection, NativeSemantics,
-    limits::control_limits,
-};
+use hirsel_code_admission::AdmissionError;
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::NativeSemantics;
+use hirsel_code_admission::limits::control_limits;
+use hirsel_core_driver::{code_admission::AdmissionStore, code_admission::ControlConnection};
 use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath};
 use hirsel_core_ir::{
     Identity,
@@ -41,7 +42,7 @@ fn pre_a1_runner_child_is_refused_before_serving() {
         prepared: vec![ContentHash([0xaa; 32])],
         launch: RecipeLaunch {
             backend: Backend::Cranelift,
-            target: hirsel_core_driver::host::HOST_TARGET.triple().into(),
+            target: hirsel_code::TARGET.triple().into(),
             root_limit: 1,
             n_place: 1,
             unit: false,

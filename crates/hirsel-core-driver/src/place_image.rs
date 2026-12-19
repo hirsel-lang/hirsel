@@ -36,11 +36,10 @@ pub use describe::{
 };
 #[path = "place_image/build_identity.rs"]
 mod build_identity;
-#[path = "place_image/roots.rs"]
-mod roots;
-pub use build_identity::packed_build_key;
 #[path = "place_image/product.rs"]
 mod product;
+#[path = "place_image/roots.rs"]
+mod roots;
 #[path = "place_image/writer.rs"]
 pub mod writer;
 pub use product::{PackedProduct, PackedSource, packed_product};

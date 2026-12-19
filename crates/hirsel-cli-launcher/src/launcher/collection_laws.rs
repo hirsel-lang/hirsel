@@ -72,8 +72,9 @@ fn a_failed_sweep_is_reported_and_ends_its_fence() {
 #[test]
 fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
     use super::stores::Stores;
-    use hirsel_core_driver::code_admission::ObjectKey;
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::ObjectKey;
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::Identity;
@@ -135,7 +136,7 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
             recipe,
             ContentHash([0; 32]),
             ContentHash::default(),
-            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64,
+            hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
             image,
             false,
         );
@@ -230,7 +231,8 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
 #[test]
 fn collection_allows_only_the_adjacent_bind_and_joins_before_session_replacement() {
     use super::{bind_control, objects::AssembledArtifact, stores::Stores};
-    use hirsel_core_driver::{AssemblyRecord, code_admission::ObjectKey};
+    use hirsel_code_admission::ObjectKey;
+    use hirsel_core_driver::AssemblyRecord;
     use hirsel_core_ids::ContentHash;
     use std::{cell::RefCell, sync::mpsc};
 
@@ -275,7 +277,7 @@ fn collection_allows_only_the_adjacent_bind_and_joins_before_session_replacement
                 len: 0,
             },
             ContentHash([8; 32]),
-            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64,
+            hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
             bytes,
         );
         records
@@ -395,7 +397,7 @@ fn read_event(peer: &mut UnixStream) -> Event {
 
 #[test]
 fn a_bind_during_the_sweep_is_answered_before_the_asset_sweep_ends() {
-    use hirsel_core_driver::code_admission::ObjectKey;
+    use hirsel_code_admission::ObjectKey;
     use std::{cell::RefCell, sync::mpsc};
 
     struct Gated {

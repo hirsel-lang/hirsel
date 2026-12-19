@@ -264,8 +264,7 @@ impl Inputs {
                 return Err(super::repair::unapproved(&self.manifest, missing));
             }
             if registration.record.is_some()
-                && let Some(why) =
-                    hirsel_core_driver::reachability::foreign_recording_refusal(&u.recipe)
+                && let Some(why) = hirsel_code_admission::foreign_recording_refusal(&u.recipe)
             {
                 return Err(Failure::input("recording", why));
             }

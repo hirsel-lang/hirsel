@@ -186,7 +186,7 @@ fn open_publish_memory_guard_stops_unbounded_allocation() {
         .join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap())
         .canonicalize()
         .unwrap();
-    let cap = match hirsel_core_driver::host::HOST_TARGET.os() {
+    let cap = match hirsel_code::TARGET.os() {
         hirsel_core_layout::Os::Linux => 8 << 20,
         hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => 32 << 20,
     };
@@ -771,7 +771,7 @@ include!("packed_plan_law.rs");
 
 #[test]
 fn cold_fleet_place_assembles_under_two_gib() {
-    use hirsel_core_driver::native::recipe_build::parse_root;
+    use hirsel_code_admission::parse_root;
     use hirsel_core_ids::ContentHash;
 
     let dir = tempfile::tempdir().unwrap();

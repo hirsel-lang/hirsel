@@ -395,7 +395,7 @@ fn op_get_await_decision_flattens_plan_drops_uncomputed_and_keeps_u32_numeric() 
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     crate::launcher::admit::write_envelope(
         &state,
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         Default::default(),
     )
     .unwrap();
@@ -561,7 +561,7 @@ fn op_get_await_decision_flattens_plan_drops_uncomputed_and_keeps_u32_numeric() 
 #[test]
 fn attested_submission_filters_grants_and_new_group_requires_trusted_flag() {
     use crate::{launcher::session::Wire, operator::*};
-    use hirsel_core_driver::code_admission::ObjectKind;
+    use hirsel_code_admission::ObjectKind;
     use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::Identity;
@@ -588,7 +588,7 @@ fn attested_submission_filters_grants_and_new_group_requires_trusted_flag() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     crate::launcher::admit::write_envelope(
         &state,
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         Default::default(),
     )
     .unwrap();

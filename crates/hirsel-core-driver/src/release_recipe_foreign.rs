@@ -45,7 +45,7 @@ pub(super) fn check_launch_foreign(
         .identity
         .definition;
     if options.recording
-        && let Some(reason) = crate::reachability::foreign_recording_refusal(recipe)
+        && let Some(reason) = hirsel_code_admission::foreign_recording_refusal(recipe)
     {
         return Err(NativeStop::ForeignRecording {
             reason,
@@ -499,26 +499,11 @@ pub(crate) fn bindings(
     Ok(bound)
 }
 
-pub fn foreign_grant_refusal(recipe: &Recipe, approved: &BTreeSet<String>) -> Option<String> {
-    let interface = unapproved_foreign(recipe, approved)?;
-    Some(format!(
-        "the recipe grants Foreign={interface}; pass --grant Foreign={interface}"
-    ))
-}
-
-/// The first Foreign interface `recipe` binds that `approved` lacks.
-pub fn unapproved_foreign<'a>(recipe: &'a Recipe, approved: &BTreeSet<String>) -> Option<&'a str> {
-    crate::foreign_archive::native_bindings(recipe)
-        .filter_map(|grant| grant.values.first())
-        .find(|interface| !approved.contains(*interface))
-        .map(String::as_str)
-}
-
 pub fn foreign_grant_lines(
     recipe: &Recipe,
     root: ContentHash,
 ) -> impl Iterator<Item = String> + '_ {
-    crate::foreign_archive::native_bindings(recipe).filter_map(move |grant| {
+    hirsel_code_admission::native_bindings(recipe).filter_map(move |grant| {
         let interface = grant.values.first()?;
         let target = &recipe.launch.target;
         let Some(archive) = grant.archive else {

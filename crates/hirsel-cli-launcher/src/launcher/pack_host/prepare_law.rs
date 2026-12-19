@@ -37,8 +37,7 @@ impl Candidate {
             .join(std::env::var_os("HIRSEL_PACK_HOST_TEST_HELPER").unwrap())
             .canonicalize()
             .unwrap();
-        let decoded_limit =
-            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+        let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
         let mut command = Command::new(helper);
         command
             .arg("--prepare")

@@ -270,11 +270,12 @@ pub(super) fn assemble<'a>(
         publish()
     };
     if wants_packed {
-        use hirsel_core_driver::native::recipe_build::packed_build_key;
+        use hirsel_code_admission::packed_build_key;
         let toolchain = verified
             .packed_toolchain(&native)
             .map_err(native_assembly_failure)?;
-        let key = packed_build_key(root, toolchain).map_err(native_assembly_failure)?;
+        let key =
+            packed_build_key(root, toolchain).map_err(|e| native_assembly_failure(e.into()))?;
         let cached = cached_assembly(&ad.publish, || {
             ad.records
                 .cached_packed(root, toolchain, ad.limits.object_bytes)

@@ -2,12 +2,11 @@
 //! Neither proofs nor exact fallback verdicts can enter a submitter's cache.
 use super::{Flavour, NativeStop, assembly_options, template_pack7};
 use crate::packed_writer;
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::NativeSemantics;
 use hirsel_core_driver::{
-    code_admission::{
-        AdmissionLimits, AdmissionStore, ControlConnection, NativeSemantics, Verdicts,
-        send_release_until,
-    },
-    code_store::CodeStore,
+    code_admission::AdmissionStore, code_admission::ControlConnection, code_admission::Verdicts,
+    code_admission::send_release_until, code_store::CodeStore,
 };
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::release_recipe::{Backend, Launch};
@@ -92,9 +91,7 @@ impl OfflinePreflight {
         launch: &Launch,
         limits: &AdmissionLimits,
     ) -> Result<Result<bool, String>, NativeStop> {
-        if launch.target != hirsel_core_driver::host::HOST_TARGET.triple()
-            || launch.backend != Backend::Llvm
-        {
+        if launch.target != hirsel_code::TARGET.triple() || launch.backend != Backend::Llvm {
             return Ok(self.exact(store, root, launch, limits));
         }
         let (installed, mut options) = assembly_options(

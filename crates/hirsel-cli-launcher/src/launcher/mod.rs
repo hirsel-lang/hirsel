@@ -109,7 +109,7 @@ use supervision::{ChildNotice, ChildSupervisor, GroupAdmitState};
 pub use admit::deploy_foreign_lines;
 pub use admit::{Admission, Compiler};
 #[cfg(test)]
-use hirsel_core_driver::code_admission::limits::control_limits as limits;
+use hirsel_code_admission::limits::control_limits as limits;
 
 pub fn private_dir(path: PathBuf) -> io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -204,7 +204,7 @@ pub(crate) trait Images {
     fn collect(
         &self,
         keep: &BTreeSet<[u8; 32]>,
-        reserved: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+        reserved: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
         checkpoint: &mut dyn FnMut(),
     ) -> io::Result<u64>;
 }

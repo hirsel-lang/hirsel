@@ -1,16 +1,16 @@
 use crate::owner_publications::OwnerPublications;
+use hirsel_code_admission::NativeSemantics;
+use hirsel_code_admission::limits::control_limits as limits;
 use hirsel_compiler::{Caps, PublishRequest, Refusal};
-use hirsel_core_driver::code_admission::limits::control_limits as limits;
-use hirsel_core_driver::code_admission::{NativeSemantics, admit_bundle};
+use hirsel_core_driver::code_admission::admit_bundle;
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::test_fixtures::native_options;
-use hirsel_core_driver::{
-    CheckRequest, Driver, LibraryInput, Meter, PackageProduct, native::Backend,
-};
+use hirsel_core_driver::{CheckRequest, Driver, LibraryInput, PackageProduct, native::Backend};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::{FuncId, address::Group};
 use hirsel_core_layout::OutputKind;
 use hirsel_core_resolve::CorpusManifest;
+use hirsel_meter::Meter;
 use hirsel_rt_kernel::{
     Context,
     run_stop::{Execution, run_contained_worker},
@@ -509,9 +509,12 @@ fn original_inventory(
     publication: &hirsel_core_driver::native::Publication,
     code: &hirsel_core_driver::code_store::CodeStore,
 ) -> (Key, Rows) {
-    use hirsel_core_driver::code_store::ObjectKind::{
-        Annex, Body, ForeignArchive, Group, Recipe, Value,
-    };
+    use hirsel_code_admission::ObjectKind::Annex;
+    use hirsel_code_admission::ObjectKind::Body;
+    use hirsel_code_admission::ObjectKind::ForeignArchive;
+    use hirsel_code_admission::ObjectKind::Group;
+    use hirsel_code_admission::ObjectKind::Recipe;
+    use hirsel_code_admission::ObjectKind::Value;
     let recipe = publication.recipe();
     let root = publication.root();
     let rows = recipe
@@ -583,7 +586,7 @@ fn assert_inventory(bundle: &[u8], root: Key, expected: &Rows) {
 fn refuse_bundle(
     helper: &Path,
     store: &Path,
-    limits: &hirsel_core_driver::code_admission::AdmissionLimits,
+    limits: &hirsel_code_admission::AdmissionLimits,
     root: Key,
     bundle: Vec<u8>,
     refusal: &str,

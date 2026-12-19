@@ -1,6 +1,7 @@
 use crate::launch_settings::{self as settings, HostPolicy};
 use crate::operator::Bounds;
-use hirsel_core_driver::code_admission::{AdmissionLimits, limits::DECODER_NESTING};
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::limits::DECODER_NESTING;
 use std::{io, path::Path};
 
 pub fn to_wire(limits: &AdmissionLimits, policy: HostPolicy, state: &Path) -> io::Result<Bounds> {
@@ -18,7 +19,7 @@ pub fn to_wire(limits: &AdmissionLimits, policy: HostPolicy, state: &Path) -> io
         manifest_bytes: policy.manifest_bytes,
         reply_bytes: policy.reply_bytes,
         state: state.into(),
-        target: hirsel_core_driver::host::HOST_TARGET.triple().into(),
+        target: hirsel_code::TARGET.triple().into(),
     })
 }
 

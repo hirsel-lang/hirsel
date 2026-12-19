@@ -16,7 +16,8 @@ fn single_group_rollback_registers_the_historical_release_assets() {
         operator::Needed,
     };
     use hirsel_cli_args::{Action, Invocation, parse};
-    use hirsel_core_driver::{AssemblyRecord, code_admission::ObjectKind, code_store::CodeStore};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::{AssemblyRecord, code_store::CodeStore};
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
         Identity,
@@ -68,7 +69,7 @@ fn single_group_rollback_registers_the_historical_release_assets() {
     let state = root.join("state");
     fs::create_dir_all(state.join("objects")).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    let limits = hirsel_core_driver::code_admission::limits::control_limits();
+    let limits = hirsel_code_admission::limits::control_limits();
     crate::launcher::admit::write_envelope(&state, &limits, Default::default()).unwrap();
     let (read_limits, policy) = crate::launcher::admit::read_envelope(&state).unwrap();
     let bounds = crate::operator_cli::bounds::to_wire(&read_limits, policy, &state).unwrap();

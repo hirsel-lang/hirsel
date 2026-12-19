@@ -8,14 +8,6 @@
 use super::*;
 
 const TOOLCHAIN: &str = "hirsel.packed-assembly-toolchain.v2";
-const IDENTITY: &str = "hirsel.packed-build-identity.v1";
-
-pub fn packed_build_key(
-    root: ContentHash,
-    toolchain: ContentHash,
-) -> Result<ContentHash, NativeStop> {
-    Ok(key(IDENTITY, &(root, toolchain))?)
-}
 
 /// The module options a release selects under `options`: its launch
 /// options, Module output and, under LLVM, the Speed profile.

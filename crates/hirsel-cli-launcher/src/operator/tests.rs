@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_driver::code_admission::ObjectKind;
+use hirsel_code_admission::ObjectKind;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::launch::GrantKind;
 

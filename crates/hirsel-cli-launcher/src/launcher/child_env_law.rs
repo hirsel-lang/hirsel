@@ -110,7 +110,7 @@ impl Images for Granted {
     fn collect(
         &self,
         keep: &BTreeSet<[u8; 32]>,
-        reserved: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+        reserved: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
         checkpoint: &mut dyn FnMut(),
     ) -> std::io::Result<u64> {
         self.0.collect(keep, reserved, checkpoint)

@@ -98,7 +98,7 @@ pub fn describe_child_at(
         let assembly = abs
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| hirsel_core_driver::native::recipe_build::parse_root(name).ok())
+            .and_then(|name| hirsel_code_admission::parse_root(name).ok())
             .ok_or_else(sibling)?;
         let record = crate::launcher::objects::read_assembly(
             &objects.join("assemblies").join(assembly.to_string()),
@@ -388,7 +388,7 @@ mod tests {
     fn script(root: &Path, body: &str) -> std::path::PathBuf {
         let path = root.join("describe-child");
         let script = format!("#!/bin/sh\n{body}\n");
-        hirsel_core_driver::executable::write(&path, script.as_bytes(), 0o700).unwrap();
+        hirsel_store::executable::write(&path, script.as_bytes(), 0o700).unwrap();
         path
     }
 

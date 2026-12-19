@@ -1,11 +1,13 @@
 use hirsel_core_driver::prelude::*;
 #[test]
 fn code_job_names_every_object_the_release_was_emitted_with() {
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::{native_options, source_request};
-    use hirsel_core_driver::{AssemblyRecord, Driver, Meter, native::Backend};
+    use hirsel_core_driver::{AssemblyRecord, Driver, native::Backend};
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::release_recipe::ObjectRef;
+    use hirsel_meter::Meter;
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -85,8 +87,7 @@ fn code_job_names_every_object_the_release_was_emitted_with() {
     fs::create_dir_all(work.join("objects")).unwrap();
     let records = super::objects::Records::open(&work.join("objects")).unwrap();
     let toolchain = ContentHash([9; 32]);
-    let decoded_limit =
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+    let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let prior = AssemblyRecord::new_packed(prior_recipe, toolchain, decoded_limit, b"prior");
     records
         .put_assembly(&prior, super::objects::AssembledArtifact::Packed(b"prior"))

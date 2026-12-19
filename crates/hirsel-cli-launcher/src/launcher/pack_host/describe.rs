@@ -8,9 +8,8 @@ pub fn inspect_admitted_place(args: &[std::ffi::OsString]) -> i32 {
         let [root, digest, bytes, extra @ ..] = args else {
             return Err("expected an admitted Describe view and its assembly binding".into());
         };
-        let hash = |hex: &std::ffi::OsStr| {
-            hirsel_core_driver::native::recipe_build::parse_root(hex.to_str().unwrap_or(""))
-        };
+        let hash =
+            |hex: &std::ffi::OsStr| hirsel_code_admission::parse_root(hex.to_str().unwrap_or(""));
         let (root, digest) = (hash(root)?, hash(digest)?);
         use hirsel_core_driver::native::recipe_build::{StreamReader, evaluate_packed_describe};
         let max_frame = bytes.to_str().unwrap_or("").parse::<u64>()?;
@@ -74,7 +73,7 @@ pub fn inspect_packed_place(
         eprintln!("hirsel pack host {flag}: invalid root");
         return 2;
     };
-    let Ok(hash) = hirsel_core_driver::native::recipe_build::parse_root(root_str) else {
+    let Ok(hash) = hirsel_code_admission::parse_root(root_str) else {
         eprintln!("hirsel pack host {flag}: invalid root hash");
         return 2;
     };

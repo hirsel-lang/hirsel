@@ -23,8 +23,8 @@ pub(super) fn work(
     mut deadline: Instant,
     tell: &impl Fn(Note),
 ) -> Option<Note> {
-    fn policy_dir(directory: &PolicyDir) -> hirsel_core_driver::exec_launch::PolicyDir<'_> {
-        hirsel_core_driver::exec_launch::PolicyDir {
+    fn policy_dir(directory: &PolicyDir) -> hirsel_code_admission::exec_launch::PolicyDir<'_> {
+        hirsel_code_admission::exec_launch::PolicyDir {
             dir: directory.0.as_ref().map(std::os::fd::AsFd::as_fd),
             display: &directory.1,
         }

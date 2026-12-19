@@ -1,7 +1,9 @@
 use crate::operator_cli::bucket;
-use hirsel_core_driver::code_admission::{
-    AdmissionError, AdmissionLimits, ObjectKey, ObjectKind, send_fetched_release,
-};
+use hirsel_code_admission::AdmissionError;
+use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::ObjectKey;
+use hirsel_code_admission::ObjectKind;
+use hirsel_core_driver::code_admission::send_fetched_release;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::Recipe;
 use std::io::{self, Read, Write};
@@ -134,11 +136,12 @@ mod tests {
         recovery::{Release, retained},
     };
     use crate::operator::RestoreCode;
-    use hirsel_core_driver::code_admission::{
-        AdmissionStore, ControlConnection, NativeSemantics, Verdicts,
-    };
+    use hirsel_code_admission::NativeSemantics;
     use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
+    use hirsel_core_driver::{
+        code_admission::AdmissionStore, code_admission::ControlConnection, code_admission::Verdicts,
+    };
 
     #[test]
     fn restored_release_fetches_needed_code_when_assembly_was_collected() {

@@ -4,8 +4,8 @@ use super::session::{Approvals, Attempt, Event, Failure, Group, Input, Request};
 use super::stores::Stores;
 use super::{Launcher, Lifecycle};
 use crate::launch_settings::{ADMISSION_OBJECT, Assignments, HostPolicy};
+use hirsel_code_admission::limits::control_limits;
 use hirsel_config_schema::{Config, Limits, host_v1};
-use hirsel_core_driver::code_admission::limits::control_limits;
 use hirsel_core_driver::test_fixtures::admission::Fixture;
 use hirsel_core_ir::release_recipe::Recipe;
 use std::fs;
@@ -214,7 +214,8 @@ fn staging_limit_defaults_to_2gib_and_honors_host_hcfg() {
 
 #[test]
 fn absent_publication_root_is_missing_recipe() {
-    use hirsel_core_driver::{code_admission::ObjectKind, code_store::CodeStore};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     let (dir, mut launcher, _) = open_launcher_from_hcfg(None);
     let (absent, _) = attested_with_body_len(1);
     let held = CodeStore::new(dir.path().join("state/code"))

@@ -189,7 +189,7 @@ pub fn verify<'a>(
     if verified.recipe().launch.target != crate::host::HOST_TARGET.triple() {
         return Err(AdmissionError::Unsupported("incident image target"));
     }
-    if let Some(reason) = crate::reachability::foreign_recording_refusal(verified.recipe()) {
+    if let Some(reason) = hirsel_code_admission::foreign_recording_refusal(verified.recipe()) {
         return Err(AdmissionError::RecordingForeign(reason));
     }
     Ok(VerifiedIncident {

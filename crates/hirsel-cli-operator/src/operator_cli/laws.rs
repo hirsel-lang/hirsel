@@ -12,7 +12,7 @@ fn source_walk_manifest_approvals_and_refusals() {
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     crate::launcher::admit::write_envelope(
         &state,
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         Default::default(),
     )
     .unwrap();
@@ -154,7 +154,7 @@ fn source_walk_manifest_approvals_and_refusals() {
     };
     crate::launcher::admit::write_envelope(
         &state,
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         smaller,
     )
     .unwrap();

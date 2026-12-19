@@ -2,8 +2,8 @@ use crate::launcher::session::Wire;
 use crate::operator::{self, Answer, Ask, Class};
 use hirsel_cli_args::{CompilerOption, HostOption, LauncherOption, ReplayExport, Request};
 use hirsel_cli_output as finite;
+use hirsel_code_admission::parse_root;
 use hirsel_core_driver::code_store::CodeStore;
-use hirsel_core_driver::native::recipe_build::parse_root;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::hex;
 use std::io;
@@ -388,7 +388,7 @@ fn pinned_image(
         return Ok(None);
     }
     let recipe = assembly.read_recipe(&CodeStore::new(state.join("code")))?;
-    if let Some(reason) = hirsel_core_driver::reachability::foreign_recording_refusal(&recipe) {
+    if let Some(reason) = hirsel_code_admission::foreign_recording_refusal(&recipe) {
         eprintln!("replay: refused: {reason}");
         return Ok(None);
     }

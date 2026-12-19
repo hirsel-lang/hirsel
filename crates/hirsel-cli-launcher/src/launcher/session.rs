@@ -1,4 +1,4 @@
-use hirsel_core_driver::code_admission::ObjectKey;
+use hirsel_code_admission::ObjectKey;
 use std::io;
 
 pub use super::{grants::Grants, package_staging::PackageRoot, places::InstallRefusal};

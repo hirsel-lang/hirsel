@@ -79,11 +79,10 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
         );
         let recipe = packed_module_recipe(&module).expect("a Packed Place");
         let recipe_len = hirsel_core_driver::code_store::CodeStore::new(&code)
-            .open(hirsel_core_driver::code_store::ObjectKind::Recipe, recipe)
+            .open(hirsel_code_admission::ObjectKind::Recipe, recipe)
             .unwrap()
             .len();
-        let decoded_limit =
-            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+        let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
         let describe = |len: u64, decoded: u64| {
             let mut command = Command::new(&pack_host);
             command
@@ -200,11 +199,13 @@ fn describe_held_release(
     decoded_limit: u64,
     standalone: &[u8],
 ) {
-    use hirsel_core_driver::code_admission::{
-        AdmissionStore, ControlConnection, NativeSemantics, Verdicts, limits::control_limits,
-        send_release_until,
-    };
+    use hirsel_code_admission::NativeSemantics;
+    use hirsel_code_admission::limits::control_limits;
     use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_core_driver::{
+        code_admission::AdmissionStore, code_admission::ControlConnection,
+        code_admission::Verdicts, code_admission::send_release_until,
+    };
     use std::{os::unix::net::UnixStream, time::Instant};
 
     let staging = scratch.join("admitted");
@@ -352,12 +353,11 @@ fn verify_packed_launch_and_cached_describe(
     let listed = hirsel_core_ir::release_recipe::ObjectRef {
         hash: recipe,
         len: CodeStore::new(code)
-            .open(hirsel_core_driver::code_store::ObjectKind::Recipe, recipe)
+            .open(hirsel_code_admission::ObjectKind::Recipe, recipe)
             .unwrap()
             .len(),
     };
-    let decoded_limit =
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+    let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let over_decode = read_packed_launch(
         &CodeStore::new(code),
         listed,
@@ -436,9 +436,12 @@ fn verify_packed_launch_and_cached_describe(
 
 #[test]
 fn private_writer_replays_only_authenticated_packs() {
+    use hirsel_code_admission::AdmissionLimits;
+    use hirsel_code_admission::ObjectKey;
+    use hirsel_code_admission::ObjectKind;
     use hirsel_core_driver::{
-        code_admission::{AdmissionLimits, ObjectKey, ObjectKind},
-        test_fixtures::admission::{Fixture, limits, read_need},
+        test_fixtures::admission::Fixture, test_fixtures::admission::limits,
+        test_fixtures::admission::read_need,
     };
     use hirsel_core_layout::{Arch, Target};
     use std::{
@@ -460,7 +463,7 @@ fn private_writer_replays_only_authenticated_packs() {
     // Use the writer's inherited control channel in both modes. A recognized
     // non-host target stops a successful admission just before code generation.
     // No failed control may reach that point or return a launchable product.
-    let target = match hirsel_core_driver::host::HOST_TARGET.arch() {
+    let target = match hirsel_code::TARGET.arch() {
         Arch::X86_64 => Target::Aarch64Linux,
         Arch::Aarch64 => Target::X86_64Linux,
     };

@@ -1,7 +1,8 @@
 use super::objects::Records;
 use super::{Artifact, Image, ImageFile, Images};
-use hirsel_core_driver::code_admission::ObjectKey;
-use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+use hirsel_code_admission::ObjectKey;
+use hirsel_code_admission::ObjectKind;
+use hirsel_core_driver::code_store::CodeStore;
 use hirsel_core_ids::ContentHash;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -156,7 +157,7 @@ impl Stores {
             n_place: recipe.launch.n_place,
             place,
             recording: record.recording,
-            prefix: hirsel_core_driver::exec_launch::arguments(&recipe).collect(),
+            prefix: hirsel_code_admission::exec_launch::arguments(&recipe).collect(),
             edge: None,
             env: env_grant(&recipe),
         })
@@ -368,8 +369,7 @@ pub(super) mod tests {
             .put(ObjectKind::Recipe, &fixture.recipe.encode())
             .unwrap();
         let module_bytes = minimal_hmod(recipe_ref.hash, text_seed);
-        let decoded_limit =
-            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+        let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
         let record = AssemblyRecord::new_packed(
             recipe_ref,
             ContentHash([text_seed; 32]),

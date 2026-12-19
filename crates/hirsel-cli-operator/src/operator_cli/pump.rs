@@ -1,9 +1,10 @@
 use super::{CHUNK, Upload};
 use crate::launcher::session::Attempt;
 use crate::operator::{self, Ask};
-use hirsel_core_driver::code_admission::{
-    AdmissionError, ObjectKey, ObjectKind, send_release_objects,
-};
+use hirsel_code_admission::AdmissionError;
+use hirsel_code_admission::ObjectKey;
+use hirsel_code_admission::ObjectKind;
+use hirsel_core_driver::code_admission::send_release_objects;
 use hirsel_rt_kernel::Joined;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;

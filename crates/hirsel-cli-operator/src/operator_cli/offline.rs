@@ -182,7 +182,7 @@ pub(super) fn offline_plan(
     )
     .map_err(Failure::damaged)?;
     let bounds = super::bounds::to_wire(
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         policy,
         offline_state,
     )

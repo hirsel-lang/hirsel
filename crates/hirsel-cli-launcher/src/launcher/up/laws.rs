@@ -471,7 +471,7 @@ fn host_ready_fast_fails_when_mainpid_exits_and_succeeds_when_catalog_and_fleet_
         "expected dead PID in diagnostic: {already_dead}"
     );
 
-    let envelope = hirsel_core_driver::code_admission::limits::control_limits();
+    let envelope = hirsel_code_admission::limits::control_limits();
     let policy =
         crate::launch_settings::HostPolicy::resolve(&mut Default::default(), None).unwrap();
     crate::launcher::admit::write_envelope(state.path(), &envelope, policy).unwrap();
@@ -796,7 +796,7 @@ fn joined_host_retries_enroll_after_a_read_timeout() {
         .unwrap();
     crate::launcher::admit::write_envelope(
         state.path(),
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         Default::default(),
     )
     .unwrap();

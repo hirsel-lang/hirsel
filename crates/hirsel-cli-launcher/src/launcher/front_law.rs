@@ -114,7 +114,7 @@ fn declared_front_admission() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
     let child = work.join("place");
-    hirsel_core_driver::executable::write(
+    hirsel_store::executable::write(
         &child,
         include_bytes!("../testdata/front_admission_place.py"),
         0o755,
@@ -268,10 +268,10 @@ fn stock_ingress_funds_a_thousand_class_fronts() {
 }
 
 include!("front_route_law.rs");
-#[path = "front_stream_law.rs"]
-mod front_stream;
 #[path = "fleet_stream_law.rs"]
 mod fleet_stream;
+#[path = "front_stream_law.rs"]
+mod front_stream;
 
 const UNIT: &str = r#"#!/usr/bin/env python3
 import mmap, os, socket, struct

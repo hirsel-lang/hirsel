@@ -249,7 +249,7 @@ pub(super) fn confirm(
         } else {
             let recipe =
                 record.read_recipe(&hirsel_core_driver::code_store::CodeStore::new(code))?;
-            hirsel_core_driver::exec_launch::arguments(&recipe).collect()
+            hirsel_code_admission::exec_launch::arguments(&recipe).collect()
         };
         crate::describe::describe_child_at(
             &records.image_path(record.digest),

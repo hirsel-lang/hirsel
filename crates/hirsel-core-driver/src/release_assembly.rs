@@ -963,12 +963,6 @@ impl Publication {
     }
 }
 
-pub fn parse_root(text: &str) -> Result<ContentHash, &'static str> {
-    hirsel_core_ids::hex::decode_lower_32(text)
-        .map(ContentHash)
-        .ok_or("recipe hash must contain 64 lowercase hexadecimal digits")
-}
-
 #[cfg(any(test, feature = "native-test-fixtures"))]
 #[path = "release_builtin_fixture.rs"]
 mod builtin_fixture;

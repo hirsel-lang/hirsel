@@ -34,7 +34,7 @@ impl MockHost {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         crate::launcher::admit::write_envelope(
             &state,
-            &hirsel_core_driver::code_admission::limits::control_limits(),
+            &hirsel_code_admission::limits::control_limits(),
             Default::default(),
         )
         .unwrap();
@@ -74,7 +74,8 @@ impl MockHost {
     }
 
     fn recipe(&self, name: &str, inputs: u64) -> hirsel_core_ids::ContentHash {
-        use hirsel_core_driver::{code_admission::ObjectKind, code_store::CodeStore};
+        use hirsel_code_admission::ObjectKind;
+        use hirsel_core_driver::code_store::CodeStore;
         use hirsel_core_ids::{ContentHash, DefPath};
         use hirsel_core_ir::{
             Identity,
@@ -241,7 +242,8 @@ impl MockHost {
 #[test]
 fn held_decision_reopens_the_pinned_recipe_under_current_limits() {
     use crate::operator_cli::{bounds, receipt::Inputs};
-    use hirsel_core_driver::{code_admission::ObjectKind, code_store::CodeStore};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use std::fs;
 
     let host = MockHost::new();
@@ -419,7 +421,8 @@ fn dogfood_revision_over_frame_uploads_recipes_on_demand() {
         launcher::session::{Attempt, Group, Wire},
         operator::*,
     };
-    use hirsel_core_driver::{code_admission::ObjectKind, code_store::CodeStore};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use std::io::Read;
 
     let host = MockHost::new();

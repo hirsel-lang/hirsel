@@ -124,8 +124,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
     let compiler_store = std::env::var_os("HIRSEL_CACHE_DIR")
         .map(|dir| PathBuf::from(dir).join("store"))
         .unwrap_or_else(|| work.path().join("compiler-store"));
-    let decoded_bytes =
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+    let decoded_bytes = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let child = Child {
         group: crate::launcher::laws::group(),
         role: Role::Serving(1),

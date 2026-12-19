@@ -17,20 +17,6 @@ mod imports {
 #[cfg(test)]
 mod macho;
 
-/// The recipe's `Foreign` bindings that carry FFI-1's launch rules: a
-/// binding whose pin is a contained module's gives no process authority, so
-/// it needs no `--grant` approval and writes no `foreign:` line (FFI-14).
-pub fn native_bindings(
-    recipe: &hirsel_core_ir::release_recipe::Recipe,
-) -> impl Iterator<Item = &hirsel_core_ir::release_recipe::GrantBinding> {
-    let contained =
-        |pin: ObjectRef| (recipe.foreign_modules.iter()).any(|leaf| leaf.wasm() == Some(pin));
-    recipe.launch.grants.iter().filter(move |grant| {
-        grant.kind == hirsel_core_ids::launch::GrantKind::Foreign
-            && !grant.archive.is_some_and(contained)
-    })
-}
-
 /// FFI-3: a linked module's archive for `target`, of its `archives`.
 pub(crate) fn select<'a>(
     module: &DefPath,

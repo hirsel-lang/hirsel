@@ -15,9 +15,10 @@ impl Image {
         module: std::path::PathBuf,
         digest: hirsel_core_ids::ContentHash,
     ) -> Result<(Self, hirsel_mod::ServingRecipe, String), Box<dyn std::error::Error>> {
+        use hirsel_code_admission::ObjectKind;
+        use hirsel_code_admission::limits;
         use hirsel_core_driver::{
-            code_admission::{limits, read_listed_recipe},
-            code_store::{CodeStore, ObjectKind},
+            code_admission::read_listed_recipe, code_store::CodeStore,
             native::recipe_build::read_packed_launch,
         };
         let (header, actual) = hirsel_mod::named(&File::open(&module)?)
@@ -197,7 +198,7 @@ impl Images for DevImages {
     fn collect(
         &self,
         keep: &BTreeSet<[u8; 32]>,
-        reserved: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+        reserved: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
         checkpoint: &mut dyn FnMut(),
     ) -> io::Result<u64> {
         self.published.collect(keep, reserved, checkpoint)
@@ -300,8 +301,9 @@ mod tests {
     fn sealed_place(work: &Path, name: &str) -> io::Result<Image> {
         use hirsel_core_driver::prelude::*;
         use hirsel_core_driver::test_fixtures::{native_options, source_request};
-        use hirsel_core_driver::{Driver, Meter, native::Backend};
+        use hirsel_core_driver::{Driver, native::Backend};
         use hirsel_core_ids::{DefPath, PackageId};
+        use hirsel_meter::Meter;
         use std::fs;
 
         let mut inputs = hirsel_driver_fixtures::native_source_inputs(
@@ -454,7 +456,8 @@ mod tests {
     #[test]
     fn dev_child_cannot_supply_compiler_policy_or_gain_a_designation() {
         use crate::launcher::objects::AssembledArtifact;
-        use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+        use hirsel_code_admission::ObjectKind;
+        use hirsel_core_driver::code_store::CodeStore;
         use hirsel_core_driver::test_fixtures::admission::Fixture;
         use hirsel_core_ids::ContentHash;
 
@@ -468,7 +471,7 @@ mod tests {
             recipe,
             ContentHash::default(),
             ContentHash::default(),
-            hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64,
+            hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
             &bytes,
             false,
         );

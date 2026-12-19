@@ -87,8 +87,7 @@ impl Images for Modules {
                 hash: hirsel_core_ids::ContentHash(assembly),
                 len: 0,
             },
-            decoded_bytes: hirsel_core_driver::code_admission::limits::control_limits()
-                .decoded_bytes as u64,
+            decoded_bytes: hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
             module: path.clone(),
         };
         if matches!(assembly[0], 0 | 2) {
@@ -104,7 +103,7 @@ impl Images for Modules {
     fn collect(
         &self,
         keep: &BTreeSet<[u8; 32]>,
-        reserved: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+        reserved: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
         checkpoint: &mut dyn FnMut(),
     ) -> std::io::Result<u64> {
         self.0.collect(keep, reserved, checkpoint)
@@ -465,8 +464,7 @@ impl Images for SeedModules {
                     hash: hirsel_core_ids::ContentHash(assembly),
                     len: 0,
                 },
-                decoded_bytes: hirsel_core_driver::code_admission::limits::control_limits()
-                    .decoded_bytes as u64,
+                decoded_bytes: hirsel_code_admission::limits::control_limits().decoded_bytes as u64,
                 module: path.clone(),
             });
             image.services.places = Some(hirsel_launch::PlacesService {
@@ -485,7 +483,7 @@ impl Images for SeedModules {
     fn collect(
         &self,
         keep: &BTreeSet<[u8; 32]>,
-        reserved: &dyn Fn(hirsel_core_driver::code_admission::ObjectKey) -> bool,
+        reserved: &dyn Fn(hirsel_code_admission::ObjectKey) -> bool,
         checkpoint: &mut dyn FnMut(),
     ) -> std::io::Result<u64> {
         self.0.collect(keep, reserved, checkpoint)
@@ -531,7 +529,7 @@ fn packed_child_gets_its_group_directory_and_serves_seed_before_started() {
     fs::write(work.join("group"), group.to_str().unwrap()).unwrap();
 
     let host = work.join("seed-pack-host");
-    hirsel_core_driver::executable::write(&host, SEED_PACK_HOST.as_bytes(), 0o755).unwrap();
+    hirsel_store::executable::write(&host, SEED_PACK_HOST.as_bytes(), 0o755).unwrap();
     rig.launcher.supervise_pack_host(
         host,
         crate::launcher::pack_host::WorkspaceSettings::DEFAULT,
@@ -738,7 +736,7 @@ fn packed_child_stderr_reaches_the_launcher_log_on_failure() {
         fs::write(work.join(name), serving(generation).encode()).unwrap();
     }
     let host = work.join("stderr-pack-host");
-    hirsel_core_driver::executable::write(&host, STDERR_PACK_HOST.as_bytes(), 0o755).unwrap();
+    hirsel_store::executable::write(&host, STDERR_PACK_HOST.as_bytes(), 0o755).unwrap();
     rig.launcher.supervise_pack_host(
         host,
         crate::launcher::pack_host::WorkspaceSettings::DEFAULT,

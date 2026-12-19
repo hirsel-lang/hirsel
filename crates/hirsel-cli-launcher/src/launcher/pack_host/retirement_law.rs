@@ -196,17 +196,15 @@ fn release(work: &Path, name: &str) -> Release {
     let mut recipes = fs::read_dir(code.join("recipes")).unwrap();
     let root = recipes.next().unwrap().unwrap().file_name();
     assert!(recipes.next().is_none());
-    let root =
-        hirsel_core_driver::native::recipe_build::parse_root(root.to_str().unwrap()).unwrap();
+    let root = hirsel_code_admission::parse_root(root.to_str().unwrap()).unwrap();
     let root = hirsel_core_ir::release_recipe::ObjectRef {
         hash: root,
         len: hirsel_core_driver::code_store::CodeStore::new(&code)
-            .open(hirsel_core_driver::code_store::ObjectKind::Recipe, root)
+            .open(hirsel_code_admission::ObjectKind::Recipe, root)
             .unwrap()
             .len(),
     };
-    let decoded_limit =
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+    let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let (release, plan) = admit_packed(
         hirsel_compiler_id::IDENTITY,
         &code,
@@ -340,8 +338,7 @@ fn switch(install: &Path, work: &Path) {
     let mut serve = serve_fixture(0, None);
     serve.room = crate::launcher::session::ServingRoom::OwnerPool("apps".into());
     serve.idle = 0;
-    let decoded_limit =
-        hirsel_core_driver::code_admission::limits::control_limits().decoded_bytes as u64;
+    let decoded_limit = hirsel_code_admission::limits::control_limits().decoded_bytes as u64;
     let start = Start {
         dev: false,
         launch: Launch {

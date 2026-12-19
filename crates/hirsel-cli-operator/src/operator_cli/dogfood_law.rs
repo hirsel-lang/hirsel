@@ -8,7 +8,7 @@ fn offline_fixture(
     root: &std::path::Path,
     store: &hirsel_core_driver::code_store::CodeStore,
 ) -> String {
-    use hirsel_core_driver::code_admission::ObjectKind;
+    use hirsel_code_admission::ObjectKind;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
         Identity,
@@ -36,7 +36,7 @@ fn offline_fixture(
         prepared: vec![],
         launch: Launch {
             backend: Backend::Cranelift,
-            target: hirsel_core_driver::host::HOST_TARGET.triple().into(),
+            target: hirsel_code::TARGET.triple().into(),
             root_limit: 1,
             n_place: 1,
             unit: false,
@@ -131,9 +131,10 @@ fn dogfood_standalone_source_names_its_package() {
 
 #[test]
 fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
+    use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_core_driver::{
-        Driver, Meter, code_store::CodeStore, host::HOST_TARGET, native::Link,
-        native::NativeOptions, test_fixtures::source_request,
+        Driver, Meter, code_store::CodeStore, native::Link, native::NativeOptions,
+        test_fixtures::source_request,
     };
     const FIXTURE: &str = "HIRSEL_TEST_OFFLINE_COMPILER_STORE";
     let Some(path) = std::env::var_os(FIXTURE) else {
@@ -247,7 +248,8 @@ fn deploy_already_at_single_and_mixed_members() {
         operator::*,
     };
     use hirsel_cli_args::{Action, Invocation, parse};
-    use hirsel_core_driver::{code_admission::ObjectKind, code_store::CodeStore};
+    use hirsel_code_admission::ObjectKind;
+    use hirsel_core_driver::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath, hex};
     use hirsel_core_ir::{
         Identity,
@@ -276,7 +278,7 @@ fn deploy_already_at_single_and_mixed_members() {
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     crate::launcher::admit::write_envelope(
         &state,
-        &hirsel_core_driver::code_admission::limits::control_limits(),
+        &hirsel_code_admission::limits::control_limits(),
         Default::default(),
     )
     .unwrap();
