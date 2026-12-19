@@ -127,7 +127,7 @@ class AggregateTest(unittest.TestCase):
             if job in ("mac_driver", "mac_compute"):
                 self.assertIn("DRIVER_SHA256: ${{ needs.mac_driver_build.outputs.sha256 }}", block)
                 self.assertLess(block.index('test "${digest%% *}" = "$DRIVER_SHA256"'), block.index("tar -xf"))
-        self.assertIn("part: [unit, integration, tools, fault]", workflow)
+        self.assertIn("part: [unit, tools, fault]", workflow)
         self.assertIn("shard: [0, 1, 2, 3, 4, 5, 6, 7]", workflow)
         self.assertIn('core/tools/client_corpus.py --compiler "$RUNNER_TEMP/driver-binaries/compiler"', workflow)
 

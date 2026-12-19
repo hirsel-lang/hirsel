@@ -9,7 +9,6 @@ FAULT_LAW_FILES = {
 }
 
 TEST_FILES_ENV = {
-    "hirsel-check-tests-test-link": {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
     "hirsel-sdk-unittest": {
         "HIRSEL_SDK_NODE": "//tools/buck2:sdk-node[bin/node]",
         "HIRSEL_SDK_TYPESCRIPT": "//tools/buck2:sdk-typescript",
@@ -113,7 +112,6 @@ DOC_REGISTRY = "docs/gated-documents.txt"
 
 TEST_DATA = {
     "hirsel-native-link-unittest": ["//tools/target-shell:aarch64-unknown-linux-gnu.s", "//tools/target-shell:shell.ld"],
-    "hirsel-check-tests-test-link": ["core/core/**", "core/std/**"],
     "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
     "hirsel-core-diag-unittest": ["docs/spec/**", "crates/hirsel-core-syntax/src/**", "crates/hirsel-core-resolve/src/**", "crates/hirsel-core-front/src/**"],

@@ -15,7 +15,6 @@ load(":ios_gate.bzl", _hirsel_ios_gate_inputs = "hirsel_ios_gate_inputs")
 load(":native_tests.bzl",
      _hirsel_core_driver_native_test = "hirsel_core_driver_native_test",
      _hirsel_core_llvm_native_test = "hirsel_core_llvm_native_test",
-     _hirsel_driver_archive_test = "hirsel_driver_archive_test",
 )
 load(":runtime_archives.bzl",
      _hirsel_core_runtime_archives = "hirsel_core_runtime_archives",
@@ -101,7 +100,6 @@ hirsel_core_llvm_native_test = _hirsel_core_llvm_native_test
 hirsel_core_runtime_archives = _hirsel_core_runtime_archives
 hirsel_darwin_foreign_kit = _hirsel_darwin_foreign_kit
 hirsel_dev_fixture_cache = _hirsel_dev_fixture_cache
-hirsel_driver_archive_test = _hirsel_driver_archive_test
 hirsel_ios_gate_inputs = _hirsel_ios_gate_inputs
 hirsel_library = _hirsel_library
 hirsel_pic_staticlib = _hirsel_pic_staticlib

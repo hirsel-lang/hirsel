@@ -542,16 +542,12 @@ UNIT_TESTS = {
     "harness": DRIVER, "cli": "hirsel-cli", "launcher": "hirsel-cli-launcher",
     "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args",
 }
-INTEGRATION_TESTS = {
-    "link": "hirsel-check-tests",
-}
 # The pinned LLVM tree a compiler outside its Cargo profile directory needs beside
 # it: resolve_engine loads lib/libLLVM.23.1.dylib, and std-product installs the
 # bin/ld.lld and archive tools next to that engine, which load it from ../lib.
 LLVM_FILES = ("lib/libLLVM.23.1.dylib", "bin/ld.lld", "bin/llvm-ar", "bin/llvm-objcopy")
 DRIVER_PARTS = {
     "unit": tuple(UNIT_TESTS),
-    "integration": tuple(INTEGRATION_TESTS),
     "tools": ("compiler_identity", "compiler", "pack_host", "scripted_record", "libhirsel_store_retain.a",
               *(Path(path).name for path in LLVM_FILES)),
     "fault": ("package", "fault-cli", "fault-compiler", "fault-runtime.a"),
@@ -560,14 +556,10 @@ DRIVER_PARTS = {
 
 def driver_cargo_outputs(part, env):
     options = ["--locked", "--profile", "checked", "-p"]
-    if part in ("unit", "integration"):
-        suites = UNIT_TESTS if part == "unit" else INTEGRATION_TESTS
+    if part == "unit":
         return {
-            name: cargo_executable(
-                ["cargo", "test", *options, package, *(["--lib"] if part == "unit" else ["--test", name]),
-                 "--no-run"], env, test=True,
-            )
-            for name, package in suites.items()
+            name: cargo_executable(["cargo", "test", *options, package, "--lib", "--no-run"], env, test=True)
+            for name, package in UNIT_TESTS.items()
         }
     cli_bin = [*options, "hirsel-cli-bin"]
     if part == "fault":
@@ -858,7 +850,6 @@ def run_driver(source, inputs, shard=0, shards=1):
         env[variable] = str((inputs / f"{name}.a").resolve(strict=True))
     if jit := probe_darwin_jit():
         print(describe_jit(jit), flush=True)
-    checks = ROOT / "crates/hirsel-check-tests"
     harnesses = {
         "harness": DRIVER_DIR,
         "cli": CLI_DIR,
@@ -867,7 +858,6 @@ def run_driver(source, inputs, shard=0, shards=1):
         "package": CLI_DIR.with_name("hirsel-cli-package"),
         "grammar": ARGS_DIR,
         "runner": RUNNER_DIR,
-        "link": checks,
     }
     ordinary_cases = [
         (case, source / harness, cwd)

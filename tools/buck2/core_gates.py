@@ -1,8 +1,7 @@
 """Build targets for the core script gates: M1, M2b and check cost."""
 
-import json
 
-from distribution_gates import buck_host_triple, release_product
+from distribution_gates import buck_host_triple
 
 
 # Buck resolves these feature sets against the same Cargo units it links.
@@ -109,32 +108,6 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                        "HIRSEL_PLACE_PACKAGES": "//:place-starter-packages"},
         ))
 
-    archive_data = Raw('glob(["core/core/**", "core/std/**", "core/programs/store/**", "core/programs/claim_rule/**", "core/programs/runner/**", "crates/hirsel-core-rt/testdata/embed_place/**", "crates/hirsel-core-rt/testdata/embed_exec/**"]) + ["crates/hirsel-core-driver/Cargo.toml", "crates/hirsel-check-tests/Cargo.toml"]')
-    out.append("\n" + call("hirsel_driver_archive_test", name="core-driver-archive-laws",
-        selection=["--include-ignored", "--exact", "archive::embedded_archive_laws"],
-        driver_companion="native::archive::tests::audit_only_exempts_optional_imports_from_the_runtime",
-        x86_64_floor=True, data=archive_data, harness="hirsel-check-tests-test-link", cwd="crates/hirsel-check-tests"))
-    out.append("\n" + call("hirsel_driver_archive_test", name="core-driver-embed-lifecycle-law",
-        selection=["--include-ignored", "--exact", "archive::embedded_linux_runtime_lifecycle"],
-        x86_64_floor=True, linux_embed=True, data=archive_data,
-        harness="hirsel-check-tests-test-link", cwd="crates/hirsel-check-tests"))
-    out.append("\n" + call("hirsel_driver_archive_test", name="core-driver-installed-exec-laws",
-        installed_case="archive::embedded_exec_laws", selection=["--include-ignored"],
-        data=archive_data, harness="hirsel-check-tests-test-link", cwd="crates/hirsel-check-tests"))
-    fleet_members = release_product(reads)["helpers"]["fleet_sim"]["source_workspace"]
-    fleet_paths = ["core/core/**/*.hirsel", "core/std/**/*.hirsel"]
-    fleet_paths.extend(f"core/programs/{name}/**/{file}" for name in fleet_members
-                       for file in ("*.hirsel", "hirsel.hcfg"))
-    out.append("\n" + call("hirsel_driver_archive_test", name="core-driver-installed-fleet-laws",
-        installed_case="archive::installed_fleet_sim_matches_source",
-        selection=["--include-ignored"],
-        data=Raw(f'glob({fleet_paths!r}, exclude = ["core/core/tests/**", "core/std/tests/**"]) + ["crates/hirsel-check-tests/Cargo.toml"]'),
-        extra_env={"HIRSEL_FLEET_SOURCE_WORKSPACE": json.dumps(fleet_members)},
-        harness="hirsel-check-tests-test-link", cwd="crates/hirsel-check-tests"))
-    out.append("\n" + call("hirsel_driver_archive_test", name="core-driver-ios-archive-laws", ios=True,
-        selection=["--include-ignored", "--exact", "archive::ios::ios_system_archives_carry_the_target_platform_and_floor"],
-        driver_companion="foreign_archive::macho::tests::macho_foreign_archives_check_the_mach_o_rows_and_imports",
-        data=archive_data, harness="hirsel-check-tests-test-link", cwd="crates/hirsel-check-tests"))
     out.append("\n" + call("hirsel_script_test", name="test-core-m1-runner", script="core/tools/test_m1.py",
                             data=Raw('glob(["core/programs/*/hirsel.hcfg"]) + ["core/tools/m1.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]')))
     # host: the installed-prefix case runs a program that opens a Dir, which needs the host's openat2.

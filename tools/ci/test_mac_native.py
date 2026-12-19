@@ -34,8 +34,6 @@ elif args == ["--list"] and binary in ("launcher", "operator", "package"):
     print(f"{binary}_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list", "--ignored"] and binary in ("launcher", "operator", "package"):
     print("0 tests, 0 benchmarks")
-elif args == ["--list"] and os.getcwd().endswith("hirsel-check-tests"):
-    print(f"{os.path.basename(sys.argv[0])}_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"] and os.getcwd().endswith("hirsel-test-runner"):
     print("runner_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"] and os.getcwd().endswith("hirsel-cli-args"):
@@ -44,7 +42,7 @@ elif args == ["--list"] and os.getcwd().endswith("hirsel-cli"):
     print("cli_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"]:
     print("first: test\\nsecond: test\\nopt_in: test\\n\\n3 tests, 0 benchmarks")
-elif args == ["--list", "--ignored"] and os.getcwd().endswith(("hirsel-cli", "hirsel-cli-args", "hirsel-check-tests", "hirsel-test-runner")):
+elif args == ["--list", "--ignored"] and os.getcwd().endswith(("hirsel-cli", "hirsel-cli-args", "hirsel-test-runner")):
     print("0 tests, 0 benchmarks")
 elif args == ["--list", "--ignored"]:
     print("opt_in: test\\n\\n1 test, 0 benchmarks")
@@ -57,7 +55,7 @@ else:
         assert os.path.isdir(os.environ["HIRSEL_DEV_FAULT_CACHE"])
         assert os.path.isdir(os.environ["HIRSEL_PLACE_FAULT_INSTALL"])
     else:
-        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
+        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
     assert os.environ["HIRSEL_JOBS"] == "1"
     for variable, staged in (("HIRSEL_PLACE_TEST_INSTALL", "place-install"), ("HIRSEL_DEV_TEST_CACHE", "dev-cache"),
                              ("HIRSEL_PLACE_FAULT_INSTALL", "fault-install"), ("HIRSEL_DEV_FAULT_CACHE", "fault-dev-cache")):
@@ -87,7 +85,7 @@ class NativeDriverTest(unittest.TestCase):
         self.binaries = work / "binaries"
         self.binaries.mkdir()
         for name in ("harness", "cli", "launcher", "operator", "package", "grammar", "runner",
-                     "link", "compiler_identity", "fault-cli"):
+                     "compiler_identity", "fault-cli"):
             (self.binaries / name).symlink_to(self.harness)
         for name in ("scripted_record", "store-retain", "fault-runtime.a", "fault-compiler"):
             (self.binaries / name).touch()
@@ -116,7 +114,7 @@ class NativeDriverTest(unittest.TestCase):
         self.assertIn("PASS first\n", summary)
         self.assertIn("PASS second\n", summary)
         self.assertIn("PASS a_link_id_is_not_the_compiler\n", summary)
-        self.assertIn("14/14 default driver tests passed (shard 1/1, inventory 14).", summary)
+        self.assertIn("13/13 default driver tests passed (shard 1/1, inventory 13).", summary)
         self.assertIn("1 explicitly ignored driver tests\nopt_in\n", summary)
         self.assertIn("launcher::laws::cgroup_lifecycle (Linux cgroups)", summary)
 
@@ -124,7 +122,7 @@ class NativeDriverTest(unittest.TestCase):
         with patch.dict(os.environ, SKIP_CASE="first"):
             self.assertTrue(mac_native.run_driver(self.binaries, self.inputs))
         self.assertIn("FAIL first (exit 0)", self.output.getvalue())
-        self.assertIn("13/14 default driver tests passed (shard 1/1, inventory 14).", self.output.getvalue())
+        self.assertIn("12/13 default driver tests passed (shard 1/1, inventory 13).", self.output.getvalue())
 
     def test_cli_summary_does_not_count_as_a_libtest_summary(self):
         with patch.dict(os.environ, CLI_SUMMARY_CASE="first"):
@@ -157,7 +155,7 @@ class NativeDriverTest(unittest.TestCase):
             self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=2))
         summary = self.output.getvalue()
         for case in ("first", "second", "cli_case", "grammar_case", "runner_case",
-                     "link_case", "launcher_case", "operator_case", "package_case",
+                     "launcher_case", "operator_case", "package_case",
                      "a_link_id_is_not_the_compiler", *mac_native.FAULT_DEV_CASES):
             self.assertEqual(summary.count(f"PASS {case}\n"), 1)
 
@@ -216,7 +214,7 @@ class NativeDriverTest(unittest.TestCase):
                 self.assertIn("FAIL first (exit 101)", summary)
                 self.assertIn(f"JIT first: {attribution}", summary)
                 self.assertNotIn("JIT second", summary)
-                self.assertIn("13/14 default driver tests passed", summary)
+                self.assertIn("12/13 default driver tests passed", summary)
 
     def test_logs_darwin_jit_probe_result_before_running_cases(self):
         probe = {
@@ -356,7 +354,7 @@ class DriverBuildTest(unittest.TestCase):
               patch.object(mac_native, "staged_cargo_fixtures", staged),
               patch.object(mac_native, "cargo_executable", self.cargo),
               patch.object(subprocess, "run", execute)):
-            for part in ("unit", "integration", "tools", "fault"):
+            for part in ("unit", "tools", "fault"):
                 self.part = part
                 (self.root / part).mkdir()
                 path = self.parts / f"mac-driver-part-3-{part}"
@@ -365,7 +363,6 @@ class DriverBuildTest(unittest.TestCase):
         expected = {
             "unit": {"harness": "hirsel-core-driver", "cli": "hirsel-cli", "launcher": "hirsel-cli-launcher",
                      "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args"},
-            "integration": {"link": "link"},
             "tools": {"compiler_identity": "compiler_identity", "compiler": "hirsel", "pack_host": "hirsel-pack-host",
                       "scripted_record": "libhirsel_core_rt.a", "libhirsel_store_retain.a": "libhirsel_store_retain.a"},
             "fault": {"package": "hirsel-cli-package", "fault-cli": "hirsel-cli", "fault-compiler": "hirsel",

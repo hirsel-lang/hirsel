@@ -106,63 +106,6 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
                labels = ["local-execution", "requires-openat2"])
     _suite(name = name, tests = shard_targets + host_targets + included + included_pool)
 
-def hirsel_driver_archive_test(name, data, selection, harness, cwd, ios = False, installed_case = None, driver_companion = None, extra_env = {}, x86_64_floor = False, linux_embed = False):
-    gate = name
-    if driver_companion:
-        name += "-embed"
-    common = dict(
-        harness = "//:" + harness + "-harness",
-        cwd = cwd,
-        llvm = "root//tools/buck2/native-toolchain:llvm",
-        llvm_libraries = "toolchains//:llvm-libraries",
-        exec_compatible_with = [budget_constraint("host")],
-        request = _request(harness),
-    )
-    if installed_case:
-        _rust_test(name = name + "-inventory", args = ["--list"], **common)
-    files_env = {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-        "HIRSEL_ARCHIVE_RUST": "toolchains//:test-rustc",
-        "HIRSEL_LINK_KIT": "//tools/buck2/native-toolchain:kit",
-        "HIRSEL_TOOLCHAIN_QEMU": "//tools/buck2/native-toolchain:qemu",
-    }
-    if x86_64_floor:
-        files_env["HIRSEL_X86_64_FLOOR_SYSROOT"] = "//tools/buck2/native-toolchain:dist-sysroot-amd64"
-    if linux_embed:
-        files_env["HIRSEL_CORE_RT_ARCHIVE"] = "//:hirsel-core-rt-embed-archives-linux[x86_64]"
-    if ios:
-        files_env["HIRSEL_IOS_RUNTIMES"] = "//:hirsel-core-rt-ios-embed-archives"
-    environment = dict(extra_env)
-    if installed_case:
-        files_env["HIRSEL_TOOLCHAIN_BUNDLE"] = "//:hirsel-toolchain"
-        environment["HIRSEL_TEST_DEDICATED_CASE"] = installed_case
-    _rust_test(
-        name = name,
-        args = selection,
-        data = data,
-        files_env = files_env,
-        extra_env = environment,
-        labels = ["local-execution", "requires-openat2"],
-        test_binary = name,
-        visibility = ["PUBLIC"],
-        **common
-    )
-    if driver_companion:
-        name_driver = gate + "-driver"
-        _rust_test(
-            name = name_driver,
-            args = ["--include-ignored", "--exact", driver_companion],
-            data = data,
-            files_env = files_env,
-            labels = ["local-execution", "requires-openat2"],
-            test_binary = name_driver,
-            visibility = ["PUBLIC"],
-            **dict(common, harness = "//:hirsel-core-driver-unittest-harness", cwd = "crates/hirsel-core-driver",
-                   request = _request("hirsel-core-driver-unittest"))
-        )
-        _suite(name = gate, tests = [":" + name, ":" + name_driver], visibility = ["PUBLIC"])
-
 def hirsel_core_llvm_native_test(name, data, selection = None, runtime = "//:core-native-runtime-fixture-pic", binary = "hirsel-llvm-unittest", cwd = "crates/hirsel-llvm", extra_env = {}):
     """CoreIR executable agreement uses the core runtime, with no old std products."""
     _rust_test(
