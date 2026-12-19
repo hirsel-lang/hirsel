@@ -13,7 +13,7 @@ kit binds its `TargetShellDescriptor` digest, which
 # Pin the names and this inventory together in native_kit/shell/image.rs.
 _TASK_LAYOUT = [
     "hirsel-direct-tasks-v2 linux-lp64 live",
-    "Context(current_limit@0,events@8,steps@16,map_strong_key@96,site_owner@128,allocation_custody@136)",
+    "Context(current_limit@0,events@8,steps@16,stack_limit@24,map_strong_key@96,site_owner@128,allocation_custody@136)",
     "Limit(available@0,outstanding@8) Bound(48,8) WorkCursor(48,8)",
     "Entry=u8(ctx,ptr,ptr) Body=u8(ctx,ptr,ptr) Clean=bool(ctx,ptr,ptr,ptr)",
     "Value=(u64,u64,u64,Clean) Layout=(Value,Value) Spawn=(ptr,u64,u8)",
@@ -21,6 +21,7 @@ _TASK_LAYOUT = [
     "Cause=(ptr,u64,u64,u64) Cell(value@0,next@32,owner@40)",
     "Buffer=(ptr,u64,u64) IoError=(u8,u32) Outcome=(u64,IoError,u64,u8,u8)",
     "Process=(Outcome,u64,u64,u64)",
+    "ChannelNew=(ptr,ptr,u64,u8) Transfer=(bool,u8) IsolateEnter=(bool,u64) IsolateCatch=(ptr,u8)",
 ]
 
 _TASK_FUNCTIONS = {
@@ -30,6 +31,7 @@ _TASK_FUNCTIONS = {
     "cause_value": "ptr(ptr)",
     "causes_drop": "void(ptr)",
     "causes_take": "ptr(ctx)",
+    "channel_new": "ChannelNew(ctx,u64,Value,u64)",
     "check_cancel": "u8(ctx,u64)",
     "data_decode": "u8(ctx,ptr,ptr,u64,u64,u64,u64,u64,u64,u64,u64,u64,ptr,u64)",
     "exec_signal": "Outcome(ctx,u64,u8,u64)",
@@ -45,6 +47,9 @@ _TASK_FUNCTIONS = {
     "host_dir_entry": "Outcome(ctx,u8,u64,ptr,ptr,u64)",
     "host_dir_restrict": "Outcome(ctx,u64,u8,u64)",
     "host_recv_bounded": "Outcome(ctx,u64,ptr,u64,u8,u64,u64,u64)",
+    "isolate_catch": "IsolateCatch(ctx)",
+    "isolate_enter": "IsolateEnter(ctx)",
+    "isolate_leave": "void(ctx)",
     "join": "Join(ctx,ptr,ptr,u64)",
     "limit_enter": "Allocation(ctx,u64)",
     "limit_exit": "void(ctx)",
@@ -56,6 +61,9 @@ _TASK_FUNCTIONS = {
     "raise_builtin": "void(ctx,u8,u64)",
     "raise_capacity": "void(ctx,u64,u64,u64)",
     "raise_string": "void(ctx,u64,ptr,u64,u64)",
+    "receive": "Transfer(ctx,ptr,ptr,u64)",
+    "receiver_drop": "u8(ctx,ptr)",
+    "receiver_release": "bool(ctx,ptr,ptr,u64)",
     "refund": "void(ptr,u64)",
     "refunds_drain": "void(ctx)",
     "release": "bool(ctx,ptr,ptr,u64)",
@@ -63,6 +71,8 @@ _TASK_FUNCTIONS = {
     "release_buffer_enqueue": "void(ptr,ptr,u64,ptr,Clean,u64)",
     "resource_release": "bool(ctx,ptr,Clean,u64,u64)",
     "resource_stage": "void(ptr,Clean,u64,ptr,u64)",
+    "send": "Transfer(ctx,ptr,ptr,u64)",
+    "sender_drop": "void(ptr)",
     "socket_drop": "void(ctx,u64)",
     "spawn": "Spawn(ctx,u64,u64,ptr,Body,Layout,u64)",
     "stack_out": "u8(ctx,u64)",
@@ -76,6 +86,8 @@ _TASK_FUNCTIONS = {
     "task_drop": "u8(ctx,ptr)",
     "task_release": "bool(ctx,ptr,ptr,u64)",
     "try_join": "TryJoin(ctx,ptr,ptr)",
+    "try_receive": "u8(ptr,ptr)",
+    "try_send": "u8(ptr,ptr)",
     "work_begin": "u8(ctx,ptr,u64,u64,u64,u64)",
     "work_next": "u8(ctx,ptr,u64)",
     "work_open": "u8(ctx,ptr,u64,u64,u64,u64)",

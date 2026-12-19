@@ -16,8 +16,8 @@ from registered_shell import standalone
 HERE = Path(__file__).resolve().parent
 COMPILER = HERE.parents[1] / "compiler"
 ABIS = (
-    "32a1653e759a266d63b6d9c179a6ecf1d50fb880c2f5bb1c4b909f419d07ffcb",
-    "3738fd842c474c45d1caa88160c9f40966aed91068918c3e4683482bf344c2b2",
+    "4e7bab64ada40b3590f02ea21942766f58422e840e8b6ba055de91eeab06141e",
+    "2c132ea0820d51a94c6c5fa6ed8acc759c7b4fe9236aabf8a1402c29f45ba0b7",
 )
 
 
