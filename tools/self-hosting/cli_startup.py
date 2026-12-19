@@ -85,6 +85,9 @@ def cli_args_units(data):
             "build_describe_core.hirsel",
             "ed25519_core.hirsel",
             "dev_launch_core.hirsel",
+            "app_review_core.hirsel",
+            "app_review_verify.hirsel",
+            "app_review_plan.hirsel",
         )
     )
     return units

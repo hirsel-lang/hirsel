@@ -121,3 +121,194 @@ pub fn content_sources(encoded: Bytes) -> Result[List[DecodedSource], String] {
     }
     Ok(take out)
 }
+
+pub type UnpackedAppArchiveParts {
+    root: Inline[u8, 32],
+    signed_release: Option[Bytes],
+    record: Bytes,
+    blobs_by_hex: Map[String, Bytes],
+    total_blobs: u64,
+    libs_by_hex: Map[String, Bytes],
+    lib_roots: List[Inline[u8, 32]],
+}
+
+fn app_env_key_lt(ak: u8, ad: Inline[u8, 32], bk: u8, bd: Inline[u8, 32]) -> bool {
+    if ak != bk {
+        return ak < bk
+    }
+    for i in 0u64 .. 32u64 {
+        if ad[i] != bd[i] {
+            return ad[i] < bd[i]
+        }
+    }
+    false
+}
+
+fn app_env_domain_hash(domain: Bytes, payload: Bytes) -> Inline[u8, 32] {
+    let mut buf: Bytes = list.with_capacity(16u64 + list.len(domain) + list.len(payload))
+    list.put_word_le(mut buf, list.len(domain))
+    list.append(mut buf, domain)
+    list.put_word_le(mut buf, list.len(payload))
+    list.append(mut buf, payload)
+    std.sha256.hash(take buf)
+}
+
+fn app_env_take(data: Bytes, mut at: u64, n: u64) -> Result[Bytes, String] {
+    if n > list.len(data) - at {
+        return Error("truncated App archive")
+    }
+    let out = clone(list.slice(data, at, at + n))
+    at += n
+    Ok(take out)
+}
+
+pub fn unpack_app_archive_envelope(
+    raw: Bytes,
+    expected_root: Option[Inline[u8, 32]],
+    require_unsigned: bool,
+) -> Result[UnpackedAppArchiveParts, String] {
+    let kind_lib = 6u8
+    let kind_app = 12u8
+    let kind_blob = 13u8
+    let max_archive = 536870912u64
+    let max_header = 8388608u64
+    let max_payloads = 65536u64
+    let max_content = 67108864u64
+    let max_libs = 4096u64
+    if list.len(raw) > max_archive || list.len(raw) < 10u64 {
+        return Error("unsupported or oversized App archive")
+    }
+    let magic = b"HIRSCLOS\x01\x0c"
+    for i in 0u64 .. 10u64 {
+        if raw[i] != magic[i] {
+            return Error("unsupported or oversized App archive")
+        }
+    }
+    let mut at = 10u64
+    let root = read_digest(raw, mut at)?
+    if let Some(pin) = expected_root {
+        if !digests_equal(pin, root) {
+            return Error("App root mismatch")
+        }
+    }
+    let hlen = read_uleb(raw, mut at, max_header)?
+    let header = app_env_take(raw, mut at, hlen)?
+    if at > max_header {
+        return Error("App header exceeds 8 MiB")
+    }
+    let mut hat = 0u64
+    let signed_flag = read_uleb(header, mut hat, 1u64)?
+    let mut signed_release: Option[Bytes] = None
+    if signed_flag == 1u64 {
+        if require_unsigned {
+            return Error("registry App closure must be unsigned")
+        }
+        let slen = read_uleb(header, mut hat, max_header)?
+        let stmt_bytes = app_env_take(header, mut hat, slen)?
+        let sig_len = read_uleb(header, mut hat, max_header)?
+        let _ = app_env_take(header, mut hat, sig_len)?
+        let stmt = app_review_core.decode_release_statement(clone(stmt_bytes))?
+        if !app_review_core.digests_eq(stmt.root, root) {
+            return Error("wrong signed App root")
+        }
+        signed_release = Some(take stmt_bytes)
+    }
+    let pcount = read_uleb(header, mut hat, max_payloads)?
+    let mut has_prev = false
+    let mut prev_kind = 0u8
+    let mut prev_digest: Inline[u8, 32] = [0u8; 32]
+    let mut left = max_archive
+    let mut lib_count = 0u64
+    let mut record_opt: Option[Bytes] = None
+    let mut blobs_by_hex: Map[String, Bytes] = map.new()
+    let mut total_blobs = 0u64
+    let mut libs_by_hex: Map[String, Bytes] = map.new()
+    let mut lib_roots: List[Inline[u8, 32]] = list.new()
+    for _ in 0u64 .. pcount {
+        if hat >= list.len(header) {
+            return Error("truncated App record")
+        }
+        let kind = header[hat]
+        hat += 1u64
+        let kdigest = read_digest(header, mut hat)?
+        if kind != kind_app && kind != kind_blob && kind != kind_lib {
+            return Error("unsupported App payload")
+        }
+        let compressed = read_uleb(header, mut hat, 1u64)?
+        if compressed
+            != (
+                if kind == kind_lib {
+                    1u64
+                } else {
+                    0u64
+                }
+            ) {
+            return Error("unsupported App payload")
+        }
+        let stored = read_uleb(header, mut hat, max_archive)?
+        let wire_digest = read_digest(header, mut hat)?
+        let exp_limit = if kind == kind_lib {
+            max_content
+        } else {
+            max_archive
+        }
+        let expanded = read_uleb(header, mut hat, exp_limit)?
+        if kind != kind_lib && stored != expanded {
+            return Error("wrong raw App length")
+        }
+        if has_prev && !app_env_key_lt(prev_kind, prev_digest, kind, kdigest) {
+            return Error("duplicate or unordered App payload")
+        }
+        has_prev = true
+        prev_kind = kind
+        prev_digest = kdigest
+        if expanded > left {
+            return Error("App exceeds 512 MiB")
+        }
+        left -= expanded
+        let payload = app_env_take(raw, mut at, stored)?
+        if !digests_equal(std.sha256.hash(payload), wire_digest) {
+            return Error("App wire digest mismatch")
+        }
+        if kind == kind_app {
+            if !digests_equal(kdigest, root)
+                || !digests_equal(app_env_domain_hash(b"hirsel.app-root.v1", payload), root) {
+                return Error("invalid App payload digest")
+            }
+            record_opt = Some(take payload)
+        } else if kind == kind_blob {
+            if !digests_equal(kdigest, wire_digest) {
+                return Error("invalid App payload digest")
+            }
+            map.insert(mut blobs_by_hex, hex_digest(wire_digest), take payload)
+            total_blobs += 1u64
+        } else {
+            lib_count += 1u64
+            if lib_count > max_libs {
+                return Error("too many App libraries")
+            }
+            let inflated = zstd_decode_frame(take payload, max_content)?
+            if list.len(inflated) != expanded {
+                return Error("App library size mismatch")
+            }
+            let _ = decode_store_entry_bytes(clone(inflated), kdigest)?
+            map.insert(mut libs_by_hex, hex_digest(kdigest), take inflated)
+            list.push(mut lib_roots, kdigest)
+        }
+    }
+    if hat != list.len(header) || at != list.len(raw) {
+        return Error("trailing App archive bytes")
+    }
+    let Some(take record) = take record_opt else {
+        return Error("missing App root record")
+    }
+    Ok(UnpackedAppArchiveParts(
+        root: root,
+        signed_release: take signed_release,
+        record: take record,
+        blobs_by_hex: take blobs_by_hex,
+        total_blobs: total_blobs,
+        libs_by_hex: take libs_by_hex,
+        lib_roots: take lib_roots,
+    ))
+}

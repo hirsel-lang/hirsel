@@ -1319,3 +1319,652 @@ pub fn serve(
         save_exe,
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Native `app-review` (v1) command surface (`review`, `revalidate`,
+// `check_app_recipe`, `publication_input`) over stdin/stdout `HIRAPPRV` v1
+// ---------------------------------------------------------------------------
+
+fn app_review_load_packages_from_mem(
+    files_map: Map[String, Bytes],
+) -> Result[(Bytes, Map[String, AppPackage]), String] {
+    let Some(root_bytes) = map.get(files_map, "hirsel.hcfg") else {
+        return Error("missing archived hirsel.hcfg")
+    }
+    let rdoc = match source.hcfg.read(clone(root_bytes), source.hcfg.limits()) {
+        Ok(take parsed) => take parsed,
+        Error(_) => return Error("invalid archived hirsel.hcfg"),
+    }
+    let rnode = source.hcfg.root()
+    let rsp = source.hcfg.token(rdoc, source.hcfg.root_name(rdoc)).span
+    let mut packages: Map[String, AppPackage] = map.new()
+    if source.lex.spelled(rdoc.source, rsp, "Package") {
+        let pkg = dist_parse_one_package_mem(".", rdoc, rnode, clone(root_bytes), files_map)?
+        map.insert(mut packages, ".", take pkg)
+    } else if source.lex.spelled(rdoc.source, rsp, "Workspace") {
+        if let Ok(Some(rpn)) = source.hcfg.field(rdoc, rnode, "root_package") {
+            if let Some(inner) = hcfg_unwrap_some(rdoc, rpn) {
+                let pkg = dist_parse_one_package_mem(
+                    ".",
+                    rdoc,
+                    inner,
+                    clone(root_bytes),
+                    files_map,
+                )?
+                map.insert(mut packages, ".", take pkg)
+            }
+        }
+        if let Ok(Some(mn)) = source.hcfg.field(rdoc, rnode, "members") {
+            let mnode = source.hcfg.node(rdoc, mn)
+            if mnode.kind == source.hcfg.LIST {
+                for i in 0u32 .. mnode.count {
+                    if let Some(mrel) = hcfg_str(rdoc, source.hcfg.child(rdoc, mn, i)) {
+                        let mm_rel = "\(mrel)/hirsel.hcfg"
+                        let Some(mbytes) = map.get(files_map, mm_rel) else {
+                            return Error("missing archived member manifest \(mm_rel)")
+                        }
+                        let mdoc = match source.hcfg.read(clone(mbytes), source.hcfg.limits()) {
+                            Ok(take parsed) => take parsed,
+                            Error(_) => return Error("invalid archived manifest \(mm_rel)"),
+                        }
+                        let pkg = dist_parse_one_package_mem(
+                            clone(mrel),
+                            mdoc,
+                            source.hcfg.root(),
+                            clone(mbytes),
+                            files_map,
+                        )?
+                        map.insert(mut packages, take mrel, take pkg)
+                    }
+                }
+            }
+        }
+    } else {
+        return Error("invalid archived root manifest")
+    }
+    Ok((clone(root_bytes), take packages))
+}
+
+fn op_review(
+    d: Dir,
+    t: Dir,
+    req: app_review_core.ReviewRequest,
+) -> app_review_core.WireReply waits {
+    let op = app_review_core.OP_REVIEW
+    let bindings = match app_review_core.decode_site_bindings(clone(req.bindings_raw)) {
+        Ok(take b) => take b,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let expected_stmt = match app_review_core.decode_expected_release(req.expected, req.pin) {
+        Ok(take st) => take st,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let unpacked = match app_review_unpack_archive(
+        req.archive,
+        req.pin,
+        option.is_some(expected_stmt),
+    ) {
+        Ok(take u) => take u,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let Some(app_bytes) = map.get(unpacked.files_map, "app.hirsel") else {
+        return app_review_core.err_simple(op, "APP-DISCOVERY", "missing app.hirsel in archive")
+    }
+    let (
+        root_manifest_bytes,
+        packages,
+    ) = match app_review_load_packages_from_mem(unpacked.files_map) {
+        Ok(take pair) => take pair,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let mut std_bytes: Bytes = list.new()
+    if let Error(_) = std.file.read(t, mut std_bytes, "std@1.capture") {
+        return app_review_core.err_simple(
+            op,
+            "APP-CHECK",
+            "the development toolchain has no std@1.capture",
+        )
+    }
+    let helper_capture: Option[
+        (Bytes, String),
+    ] = match map.get(unpacked.files_map, "app/hirsel.hcfg") {
+        Some(hb) => Some((clone(hb), "app")),
+        None => None,
+    }
+    let (att_tuples, bind_tuples) = driver_call.app_eval_tuples(req.selection, bindings)
+    let eval_res = driver_call.eval_app_composition_with_sites(
+        d,
+        t,
+        "app.hirsel",
+        clone(app_bytes),
+        true,
+        app_review_core.cmd_name(req.selection.command),
+        clone(req.selection.members),
+        take att_tuples,
+        req.selection.disconnected,
+        req.selection.offline,
+        take bind_tuples,
+        helper_capture,
+        take std_bytes,
+    )
+    let (app_key, rows, raw_selected, choices, eval_sites) = match eval_res {
+        driver_call.AppEvalNotApp => return app_review_core.err_simple(
+            op,
+            "APP-DISCOVERY",
+            "missing App composition",
+        ),
+        driver_call.AppEvalError(category: cat, message: msg, key: k, slot: sl, sites: ss) => {
+            return driver_call.app_eval_error_reply(
+                op,
+                clone(cat),
+                clone(msg),
+                clone(k),
+                clone(sl),
+                ss,
+            )
+        },
+        driver_call.AppEvalOk(
+            key: take k,
+            rows: take rs,
+            selected: take sel,
+            choices: take chs,
+            sites: take ss,
+        ) => (take k, take rs, take sel, take chs, take ss),
+    }
+
+    let (site_slots, unresolved) = match driver_call.app_collect_site_slots(rows, bindings) {
+        Ok(take pair) => take pair,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+
+    let mut selected = clone(raw_selected)
+    app_sort_strings(mut selected)
+    selected = app_dedup_sorted(selected)
+    let mut functions: Map[String, String] = map.new()
+    let mut roots_map: Map[String, String] = map.new()
+    let mut narrowed_grants: Map[String, List[String]] = map.new()
+    let mut class_ceilings: Map[String, List[String]] = map.new()
+    let mut root_limits: Map[String, u64] = map.new()
+    let mut asset_dirs: List[String] = list.new()
+    let mut bundle_edges: Map[String, List[String]] = map.new()
+    let mut bundle_nodes: List[String] = list.new()
+    for r in rows {
+        if r.kind == KIND_ENTRY
+            || r.kind == KIND_LOCAL_PROGRAM
+            || r.kind == KIND_HOST
+            || r.kind == KIND_LOCAL
+            || r.kind == KIND_JOB {
+            map.insert(mut functions, clone(r.key), clone(r.value))
+            map.insert(mut roots_map, clone(r.key), clone(r.package))
+        }
+        if r.kind == KIND_CLASS {
+            map.insert(mut roots_map, clone(r.peer), clone(r.selector))
+            if let Some(p) = map.get(packages, r.selector) {
+                map.insert(mut class_ceilings, clone(r.peer), clone(p.grants))
+            }
+        }
+        if r.kind == KIND_GRANTS {
+            let mut gs = match map.get(narrowed_grants, r.key) {
+                Some(prev) => clone(prev),
+                None => list.new()
+            }
+            if !app_list_contains(gs, r.value) {
+                list.push(mut gs, clone(r.value))
+                app_sort_strings(mut gs)
+            }
+            map.insert(mut narrowed_grants, clone(r.key), take gs)
+        }
+    }
+    for r in rows {
+        if r.kind == KIND_WORKDIR && option.is_none(map.get(unpacked.dirs_map, r.value)) {
+            return app_review_core.err_simple(
+                op,
+                "APP-CHECK", "missing archived workdir \(r.value)",
+            )
+        }
+        if r.kind == KIND_ROOT_LIMIT && r.value == "template" {
+            map.insert(mut root_limits, clone(r.key), r.amount)
+            continue
+        }
+        if r.kind == KIND_TEMPLATE_SDK || r.kind == KIND_PROTOCOL_SDK {
+            continue
+        }
+        let Some(owner) = map.get(packages, r.package) else {
+            return app_review_core.err_simple(
+                op,
+                "APP-CHECK", "unknown member package \(r.package)",
+            )
+        }
+        if r.kind == KIND_BUNDLE {
+            if option.is_none(map.get(packages, r.value)) || r.package == r.value {
+                return app_review_core.err_simple(
+                    op,
+                    "APP-CHECK",
+                    "unknown or circular bundle package",
+                )
+            }
+            let mut edges_out = match map.get(bundle_edges, r.package) {
+                Some(xs) => clone(xs),
+                None => {
+                    list.push(mut bundle_nodes, clone(r.package));
+                    list.new()
+                },
+            }
+            list.push(mut edges_out, clone(r.value))
+            map.insert(mut bundle_edges, clone(r.package), take edges_out)
+        }
+        if r.kind == KIND_ROOT_LIMIT {
+            map.insert(mut root_limits, clone(r.key), r.amount)
+        }
+        let fn_name = match map.get(functions, r.key) {
+            Some(s) => clone(s),
+            None => ""
+        }
+        if let Error(take why) = check_pkg_fact(owner, r, fn_name) {
+            return app_review_core.err_key(op, "APP-CHECK", take why, clone(r.key), clone(r.slot))
+        }
+        if (r.kind == KIND_ASSETS || r.kind == KIND_PLACE_ASSETS)
+            && !app_list_contains(asset_dirs, r.value) {
+            list.push(mut asset_dirs, clone(r.value))
+        }
+    }
+    if let Error(take why) = check_bundle_cycles_map(bundle_edges, bundle_nodes) {
+        return app_review_core.err_simple(op, "APP-CHECK", take why)
+    }
+
+    let assets = app_review_mem_assets(unpacked.files_map, asset_dirs)
+    let mut pkg_selectors: List[String] = list.new()
+    for (sel, _) in packages {
+        list.push(mut pkg_selectors, clone(sel))
+    }
+    let lock_bytes: Option[Bytes] = match map.get(unpacked.files_map, "hirsel.lock") {
+        Some(lb) => Some(clone(lb)),
+        None => None
+    }
+    let capture_digest = compute_capture_digest(
+        "app.hirsel",
+        true,
+        clone(app_bytes),
+        root_manifest_bytes,
+        lock_bytes,
+        packages,
+        assets,
+        pkg_selectors,
+        asset_dirs,
+    )
+
+    let baseline_plan = match dist_build_plan_from_mem(
+        d,
+        t,
+        unpacked.files_map,
+        unpacked.dirs_map,
+    ) {
+        Ok(take bp) => take bp,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let portable = match dist_collect_portable(
+        d,
+        ".",
+        take baseline_plan,
+        Some(clone(unpacked.files_map)),
+        Some(clone(unpacked.libs_by_hex)),
+        None,
+    ) {
+        Ok(take p) => take p,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    if !dist_bytes_eq(portable.record, unpacked.record)
+        || list.len(portable.libraries) != list.len(unpacked.lib_roots) {
+        return app_review_core.err_simple(op, "APP-CHECK", "App closure or declaration mismatch")
+    }
+    for i in 0u64 .. list.len(unpacked.lib_roots) {
+        if !pkg_archive.digests_equal(portable.libraries[i].0, unpacked.lib_roots[i]) {
+            return app_review_core.err_simple(
+                op,
+                "APP-CHECK",
+                "App closure or declaration mismatch",
+            )
+        }
+    }
+    let out_release = match app_review_core.check_review_release_match(
+        portable.root,
+        portable.declarations,
+        portable.requirements_encoded,
+        req.expected,
+        expected_stmt,
+        unpacked.signed_release,
+    ) {
+        Ok(take rel) => take rel,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+
+    let (
+        plan_rows,
+        class_fronts,
+        plan_row_sites,
+        plan_choices,
+    ) = driver_call.app_eval_to_plan_inputs(rows, eval_sites, choices)
+    let mut plan_assets: Map[String, List[app_review_core.PlanAssetFile]] = map.new()
+    for (ak, afiles) in assets {
+        let mut pfs: List[app_review_core.PlanAssetFile] = list.new()
+        for cf in afiles {
+            list.push(
+                mut pfs,
+                app_review_core.PlanAssetFile(
+                    path: clone(cf.path),
+                    digest: clone(cf.digest),
+                    len: cf.len,
+                ),
+            )
+        }
+        map.insert(mut plan_assets, clone(ak), take pfs)
+    }
+    let mut pkg_grants: Map[String, List[String]] = map.new()
+    let mut pkg_list: List[(String, String)] = list.new()
+    let mut pk_keys: List[String] = list.new()
+    for (pk, _) in packages {
+        list.push(mut pk_keys, clone(pk))
+    }
+    app_sort_strings(mut pk_keys)
+    for pk in pk_keys {
+        if let Some(p) = map.get(packages, pk) {
+            list.push(mut pkg_list, (clone(pk), clone(p.id)))
+            map.insert(mut pkg_grants, clone(pk), clone(p.grants))
+        }
+    }
+    let assembled = app_review_core
+        .assemble_review_plan(app_review_core.PlanAssemblyInput(
+        selection: clone(req.selection),
+        key: take app_key,
+        source: "app.hirsel",
+        workspace: ".",
+        explicit: true,
+        capture_digest: take capture_digest,
+        selected: take selected,
+        rows: clone(plan_rows),
+        row_sites: take plan_row_sites,
+        choices: take plan_choices,
+        assets: take plan_assets,
+        sites: take site_slots,
+        roots_map: take roots_map,
+        narrowed_grants: take narrowed_grants,
+        pkg_grants: take pkg_grants,
+        class_ceilings: clone(class_ceilings),
+        root_limits: take root_limits,
+        packages: take pkg_list,
+        unresolved: take unresolved,
+    ))
+    let pubs_json = match app_review_core.build_review_publications(
+        take plan_rows,
+        take class_fronts,
+        class_ceilings,
+        assembled.effective_grants,
+        unpacked.files_map,
+    ) {
+        Ok(take pj) => take pj,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+
+    app_review_core
+        .ReplyReviewOk(app_review_core.ReviewOk(
+        root: portable.root,
+        declarations: portable.declarations,
+        release: take out_release,
+        permissions: app_review_core.encode_permissions_json(list.new()),
+        publications: take pubs_json,
+        plan: clone(assembled.plan_bytes),
+        plan_digest: clone(assembled.plan_digest),
+        unresolved: clone(assembled.unresolved),
+        prefix: None,
+    ))
+}
+
+fn op_check_recipe(
+    d: Dir,
+    req: app_review_core.CheckRecipeRequest,
+) -> app_review_core.WireReply waits {
+    let op = app_review_core.OP_CHECK_RECIPE
+    let summary = match app_review_core.parse_checked_plan_summary(req.plan) {
+        Ok(take s) => take s,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let recipe = match app_review_core.decode_recipe_summary(req.recipe) {
+        Ok(take r) => take r,
+        Error(
+            take why,
+        ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
+    }
+    let Some(root_fact) = app_review_core.find_recipe_owner_fact(summary, clone(req.key)) else {
+        return app_review_core.err_key(op, "APP-CHECK", "missing recipe owner", clone(req.key), "")
+    }
+    let selector = if root_fact.kind == "Class" {
+        clone(root_fact.selector)
+    } else {
+        clone(root_fact.package)
+    }
+    let (
+        packages,
+        expected_sources,
+    ): (
+        Map[String, AppPackage],
+        Map[String, (String, Inline[u8, 32])],
+    ) = if let Some(archive_bytes) = req.archive {
+        let unpacked = match app_review_unpack_archive(archive_bytes, None, false) {
+            Ok(take u) => take u,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
+        }
+        let (_, pkgs) = match app_review_load_packages_from_mem(unpacked.files_map) {
+            Ok(take pair) => take pair,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
+        }
+        let mut src_map: Map[String, (String, Inline[u8, 32])] = map.new()
+        for (sel, p) in pkgs {
+            for sp in p.source_paths {
+                let rel = app_review_core.app_review_member_rel(sel, sp)
+                if let Some(raw_src) = map.get(unpacked.files_map, sp) {
+                    map.insert(
+                        mut src_map, "\(p.id)/\(rel)",
+                        (clone(p.id), std.sha256.hash(raw_src)),
+                    )
+                }
+            }
+        }
+        (take pkgs, take src_map)
+    } else {
+        let (ws_dir, ws_rel) = match app_review_open_ws(d, summary.workspace) {
+            Ok(take pair) => take pair,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
+        }
+        let (_, pkgs) = match load_workspace_packages(ws_dir, clone(ws_rel)) {
+            Ok(take pair) => take pair,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
+        }
+        let mut src_map: Map[String, (String, Inline[u8, 32])] = map.new()
+        for (sel, p) in pkgs {
+            for sp in p.source_paths {
+                let rel = app_review_core.app_review_member_rel(sel, sp)
+                if let Ok(
+                    raw_src,
+                ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, sp), MAX_APP_FILE_BYTES) {
+                    map.insert(
+                        mut src_map, "\(p.id)/\(rel)",
+                        (clone(p.id), std.sha256.hash(raw_src)),
+                    )
+                }
+            }
+        }
+        (take pkgs, take src_map)
+    }
+    let Some(owner_pkg) = map.get(packages, selector) else {
+        return app_review_core.err_key(
+            op,
+            "APP-CHECK",
+            "missing captured recipe member",
+            clone(req.key),
+            "",
+        )
+    }
+    match app_review_core.check_recipe_for_summary(
+        summary,
+        clone(req.key),
+        clone(owner_pkg.id),
+        clone(owner_pkg.grants),
+        take root_fact,
+        expected_sources,
+        recipe,
+    ) {
+        Ok(()) => app_review_core.ReplyCheckRecipeOk,
+        Error(take why) => app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
+    }
+}
+
+fn op_publication_input(
+    d: Dir,
+    req: app_review_core.PublicationInputRequest,
+) -> app_review_core.WireReply waits {
+    let op = app_review_core.OP_PUBLICATION_INPUT
+    let summary = match app_review_core.parse_checked_plan_summary(req.plan) {
+        Ok(take s) => take s,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let (
+        child,
+        cls,
+    ) = match app_review_core.find_publication_facts(summary, clone(req.hub), clone(req.param)) {
+        Ok(take pair) => take pair,
+        Error(
+            take why,
+        ) => return app_review_core.err_key(
+            op,
+            "APP-CHECK",
+            take why,
+            clone(req.hub),
+            clone(req.param),
+        ),
+    }
+    let files_map: Map[String, Bytes] = if !list.is_empty(req.capture) {
+        match app_review_unpack_archive(req.capture, None, false) {
+            Ok(u) => clone(u.files_map),
+            Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+        }
+    } else {
+        let (ws_dir, ws_rel) = match app_review_open_ws(d, summary.workspace) {
+            Ok(take pair) => take pair,
+            Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+        }
+        let mut fm: Map[String, Bytes] = map.new()
+        let root_m = match app_read_file_rel(
+            ws_dir,
+            app_join_rel(ws_rel, "hirsel.hcfg"),
+            MAX_APP_FILE_BYTES,
+        ) {
+            Ok(take b) => take b,
+            Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+        }
+        map.insert(mut fm, "hirsel.hcfg", take root_m)
+        if let Ok(
+            take lb,
+        ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, "hirsel.lock"), MAX_APP_FILE_BYTES) {
+            map.insert(mut fm, "hirsel.lock", take lb)
+        }
+        if let Ok((_, pkgs)) = load_workspace_packages(ws_dir, clone(ws_rel)) {
+            if let Some(p) = map.get(pkgs, child.selector) {
+                let mrel = if child.selector == "." {
+                    "hirsel.hcfg"
+                } else {
+                    "\(child.selector)/hirsel.hcfg"
+                }
+                if let Ok(
+                    take mb,
+                ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, mrel), MAX_APP_FILE_BYTES) {
+                    map.insert(mut fm, clone(mrel), take mb)
+                }
+                for sp in p.source_paths {
+                    if let Ok(
+                        take sb,
+                    ) = app_read_file_rel(ws_dir, app_join_rel(ws_rel, sp), MAX_APP_FILE_BYTES) {
+                        map.insert(mut fm, clone(sp), take sb)
+                    }
+                }
+            }
+        }
+        for f in summary.provenance {
+            if f.kind == "PlaceAssets" && f.key == child.peer {
+                if let Ok(afiles) = walk_assets_tree(ws_dir, clone(ws_rel), clone(f.value)) {
+                    for cf in afiles {
+                        if let Ok(
+                            take ab,
+                        ) = app_read_file_rel(
+                            ws_dir,
+                            app_join_rel(ws_rel, cf.path),
+                            MAX_APP_FILE_BYTES,
+                        ) {
+                            map.insert(mut fm, clone(cf.path), take ab)
+                        }
+                    }
+                }
+            }
+        }
+        take fm
+    }
+    match app_review_core.finalize_publication_input(summary, take child, take cls, files_map) {
+        Ok(take encoded) => app_review_core.ReplyPublicationInputOk(data: take encoded),
+        Error(
+            take why,
+        ) => app_review_core.err_key(op, "APP-CHECK", take why, clone(req.hub), clone(req.param)),
+    }
+}
+
+pub fn serve_app_review(
+    d: Dir,
+    t: Dir,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    raw_words: List[String],
+) -> Result[(), Exit] waits {
+    let argc = list.len(raw_words)
+    if argc >= 2u64 && (raw_words[1u64] == "--describe" || raw_words[1u64] == "describe") {
+        let desc = "\(app_review_core.describe_schema_json())\n"
+        stdout.write_bytes(out, string.as_bytes(desc)) ?=> |_| Exit(status: 74u8)
+        return Ok(())
+    }
+    if argc > 2u64 || (argc == 2u64 && raw_words[1u64] != "v1") {
+        let _ = stderr.write(err, "hirsel: app-review usage: hirsel app-review [v1|--describe]\n")
+        return Error(Exit(status: 2u8))
+    }
+    let mut req_bytes: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536u64)
+    loop {
+        list.clear(mut chunk)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 74u8)
+        if n == 0u64 {
+            break
+        }
+        list.append(mut req_bytes, chunk)
+    }
+    let req = match app_review_core.decode_request(take req_bytes) {
+        Ok(take r) => take r,
+        Error(why) => {
+            let _ = stderr.write(err, "hirsel: app-review invalid v1 request: \(why)\n")
+            return Error(Exit(status: 2u8))
+        },
+    }
+    let reply = match req {
+        app_review_core.ReqReview(r) => op_review(d, t, r),
+        app_review_core.ReqRevalidate(r) => op_revalidate(d, r),
+        app_review_core.ReqCheckRecipe(r) => op_check_recipe(d, r),
+        app_review_core.ReqPublicationInput(r) => op_publication_input(d, r),
+    }
+    let reply_bytes = app_review_core.encode_reply(take reply)
+    stdout.write_bytes(out, take reply_bytes) ?=> |_| Exit(status: 74u8)
+    Ok(())
+}
