@@ -1,0 +1,930 @@
+// In-memory workspace parsing, offline published dependency resolution,
+// and canonical `hirsel.lock` / `hirsel.test.lock` encoding, parsing, and verification.
+
+fn cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: String) -> bool {
+    hcfg_edit.cfg_is(doc, id, kind, name)
+}
+
+fn cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[String, String] {
+    match hcfg_edit.cfg_text(doc, id) {
+        Some(take s) => Ok(take s),
+        None => Error("expected string literal in manifest"),
+    }
+}
+
+fn cfg_u32(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[u32, String] {
+    match hcfg_edit.cfg_u32(doc, id) {
+        Some(v) => Ok(v),
+        None => Error("expected u32 literal in manifest"),
+    }
+}
+
+fn cfg_field(doc: source.hcfg.Document, container: source.hcfg.NodeId, name: String) -> Option[source.hcfg.NodeId] {
+    match hcfg_edit.find_field(doc, container, name) {
+        Some((_, v)) => Some(v),
+        None => None,
+    }
+}
+
+fn cfg_opt_field(doc: source.hcfg.Document, container: source.hcfg.NodeId, name: String) -> Option[source.hcfg.NodeId] {
+    let Some(v) = cfg_field(doc, container, name) else {
+        return None
+    }
+    hcfg_edit.cfg_some(doc, v)
+}
+
+fn parse_authority_mask(doc: source.hcfg.Document, node: source.hcfg.NodeId) -> Result[u32, String] {
+    let n = source.hcfg.node(doc, node)
+    if n.kind != source.hcfg.LIST {
+        return Error("expected authority list")
+    }
+    let mut mask = 0u32
+    for i in 0u32 .. n.count {
+        let item = source.hcfg.child(doc, node, i)
+        let name = match hcfg_edit.cfg_name(doc, item) {
+            Some(take s) => take s,
+            None => match hcfg_edit.cfg_text(doc, item) {
+                Some(take s) => take s,
+                None => return Error("invalid capability name in authority"),
+            },
+        }
+        let Some(bit) = wire.grant_bit_of(name) else {
+            return Error("unknown capability \"\(name)\"")
+        }
+        mask = mask | bit
+    }
+    Ok(mask)
+}
+
+fn parse_locator(doc: source.hcfg.Document, node: source.hcfg.NodeId) -> Result[Option[dp_types.SourceLoc], String] {
+    if cfg_is(doc, node, source.hcfg.NAME, "Store") {
+        return Ok(None)
+    }
+    let n = source.hcfg.node(doc, node)
+    if cfg_is(doc, node, source.hcfg.CALL, "Archive") && n.count == 1 {
+        return Ok(Some(dp_types.SrcArchive(cfg_text(doc, source.hcfg.child(doc, node, 0))?)))
+    }
+    if cfg_is(doc, node, source.hcfg.CALL, "Url") && n.count == 1 {
+        return Ok(Some(dp_types.SrcUrl(cfg_text(doc, source.hcfg.child(doc, node, 0))?)))
+    }
+    if cfg_is(doc, node, source.hcfg.CALL, "Registry") && n.count == 1 {
+        return Ok(Some(dp_types.SrcRegistry(cfg_text(doc, source.hcfg.child(doc, node, 0))?)))
+    }
+    if cfg_is(doc, node, source.hcfg.CALL, "Git") {
+        let Some(un) = cfg_field(doc, node, "url") else { return Error("missing git url") }
+        let Some(rn) = cfg_field(doc, node, "rev") else { return Error("missing git rev") }
+        let url = cfg_text(doc, un)?
+        let rev = cfg_text(doc, rn)?
+        let reference = match cfg_opt_field(doc, node, "reference") {
+            Some(v) => Some(cfg_text(doc, v)?),
+            None => None,
+        }
+        let dir = match cfg_opt_field(doc, node, "dir") {
+            Some(v) => Some(cfg_text(doc, v)?),
+            None => None,
+        }
+        return Ok(Some(dp_types.SrcGit(url: take url, rev: take rev, reference: take reference, dir: take dir)))
+    }
+    Error("invalid dependency locator")
+}
+
+fn strip_sha256_prefix(root: String) -> Result[String, String] {
+    let Some(rest) = string.strip_prefix(root, "sha256:") else {
+        return Error("invalid package root \"\(root)\"")
+    }
+    let hex = clone(rest)
+    if !option.is_some(hcfg_edit.parse_hex32(hex)) {
+        return Error("invalid package root \"\(root)\"")
+    }
+    Ok(take hex)
+}
+
+fn parse_dep_entry(doc: source.hcfg.Document, dep: source.hcfg.NodeId) -> Result[dp_types.DepSpec, String] {
+    if cfg_is(doc, dep, source.hcfg.NAME, "Inherit") {
+        return Ok(dp_types.DepInherited)
+    }
+    if cfg_is(doc, dep, source.hcfg.CALL, "Toolchain") {
+        let Some(pn) = cfg_field(doc, dep, "package") else { return Error("missing Toolchain package") }
+        let Some(mn) = cfg_field(doc, dep, "major") else { return Error("missing Toolchain major") }
+        let name = cfg_text(doc, pn)?
+        let major = cfg_u32(doc, mn)?
+        return Ok(dp_types.DepToolchain(id: dp_types.PkgId(name: take name, major: major)))
+    }
+    if cfg_is(doc, dep, source.hcfg.CALL, "Path") {
+        let Some(pn) = cfg_field(doc, dep, "package") else { return Error("missing Path package") }
+        let Some(mn) = cfg_field(doc, dep, "major") else { return Error("missing Path major") }
+        let Some(pathn) = cfg_field(doc, dep, "path") else { return Error("missing Path path") }
+        let name = cfg_text(doc, pn)?
+        let major = cfg_u32(doc, mn)?
+        let path = cfg_text(doc, pathn)?
+        let ceiling = match cfg_field(doc, dep, "authority") {
+            Some(an) => parse_authority_mask(doc, an)?,
+            None => 0u32,
+        }
+        return Ok(dp_types.DepMember(
+            id: dp_types.PkgId(name: take name, major: major),
+            path: take path,
+            ceiling: ceiling,
+        ))
+    }
+    if cfg_is(doc, dep, source.hcfg.CALL, "Published") {
+        let Some(pn) = cfg_field(doc, dep, "package") else { return Error("missing Published package") }
+        let Some(mn) = cfg_field(doc, dep, "major") else { return Error("missing Published major") }
+        let Some(rn) = cfg_field(doc, dep, "root") else { return Error("missing Published root") }
+        let name = cfg_text(doc, pn)?
+        let major = cfg_u32(doc, mn)?
+        let root_hex = strip_sha256_prefix(cfg_text(doc, rn)?)?
+        let loc = match cfg_field(doc, dep, "locator") {
+            Some(ln) => parse_locator(doc, ln)?,
+            None => None,
+        }
+        let ceiling = match cfg_field(doc, dep, "authority") {
+            Some(an) => parse_authority_mask(doc, an)?,
+            None => 0u32,
+        }
+        return Ok(dp_types.DepPublished(
+            id: dp_types.PkgId(name: take name, major: major),
+            root_hex: take root_hex,
+            source: take loc,
+            ceiling: ceiling,
+        ))
+    }
+    Error("unsupported dependency entry in manifest")
+}
+
+pub fn parse_dep_map(doc: source.hcfg.Document, list_node: source.hcfg.NodeId) -> Result[List[(String, dp_types.DepSpec)], String] {
+    let n = source.hcfg.node(doc, list_node)
+    if n.kind != source.hcfg.LIST {
+        return Error("expected dependency list")
+    }
+    let mut out: List[(String, dp_types.DepSpec)] = list.new()
+    for i in 0u32 .. n.count {
+        let pair = source.hcfg.child(doc, list_node, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind != source.hcfg.TUPLE || pn.count != 2 {
+            return Error("expected (alias, dependency) pair")
+        }
+        let alias = cfg_text(doc, source.hcfg.child(doc, pair, 0))?
+        let spec = parse_dep_entry(doc, source.hcfg.child(doc, pair, 1))?
+        list.push(mut out, (take alias, take spec))
+    }
+    list.sort_stable(mut out, scoped fn(a: (String, dp_types.DepSpec), b: (String, dp_types.DepSpec)) -> Order {
+        order.compare(a.0, b.0)
+    })
+    Ok(take out)
+}
+
+fn parse_sources_node(doc: source.hcfg.Document, sn: source.hcfg.NodeId) -> Result[List[(String, List[String])], String] {
+    let n = source.hcfg.node(doc, sn)
+    if n.kind != source.hcfg.LIST {
+        return Error("expected sources list")
+    }
+    let mut out: List[(String, List[String])] = list.new()
+    for i in 0u32 .. n.count {
+        let pair = source.hcfg.child(doc, sn, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind != source.hcfg.TUPLE || pn.count != 2 {
+            return Error("expected (path, module) pair in sources")
+        }
+        let path = cfg_text(doc, source.hcfg.child(doc, pair, 0))?
+        let mod_text = cfg_text(doc, source.hcfg.child(doc, pair, 1))?
+        let Some(parts) = hcfg_edit.split_dot_module(mod_text) else {
+            return Error("invalid module path \"\(mod_text)\"")
+        }
+        list.push(mut out, (take path, take parts))
+    }
+    Ok(take out)
+}
+
+fn parse_sources_list(doc: source.hcfg.Document, pkg_node: source.hcfg.NodeId) -> Result[List[(String, List[String])], String] {
+    let Some(sn) = cfg_field(doc, pkg_node, "sources") else {
+        return Error("missing sources field")
+    }
+    parse_sources_node(doc, sn)
+}
+
+fn parse_package_node(
+    doc: source.hcfg.Document,
+    pkg_node: source.hcfg.NodeId,
+    take dir: String,
+    take manifest_path: String,
+    take raw_manifest: Bytes,
+) -> Result[dp_types.ParsedMember, String] {
+    let Some(nn) = cfg_field(doc, pkg_node, "name") else { return Error("missing package name") }
+    let Some(vn) = cfg_field(doc, pkg_node, "version") else { return Error("missing package version") }
+    let name = cfg_text(doc, nn)?
+    let version_text = cfg_text(doc, vn)?
+    let version = dp_types.parse_semver(version_text)?
+    let id = dp_types.PkgId(name: take name, major: version.major)
+    let sources = parse_sources_list(doc, pkg_node)?
+    let deps = match cfg_field(doc, pkg_node, "dependencies") {
+        Some(dn) => parse_dep_map(doc, dn)?,
+        None => list.new(),
+    }
+    let mut test_sources: List[(String, List[String])] = list.new()
+    let mut test_deps: List[(String, dp_types.DepSpec)] = list.new()
+    if let Some(tests_rec) = cfg_opt_field(doc, pkg_node, "tests") {
+        if let Some(tsn) = cfg_field(doc, tests_rec, "sources") {
+            let list_node = match hcfg_edit.cfg_some(doc, tsn) {
+                Some(inner) => inner,
+                None => tsn,
+            }
+            if source.hcfg.node(doc, list_node).kind == source.hcfg.LIST {
+                test_sources = parse_sources_node(doc, list_node)?
+            }
+        }
+        if let Some(tdn) = cfg_opt_field(doc, tests_rec, "dependencies") {
+            test_deps = parse_dep_map(doc, tdn)?
+        }
+    }
+    let has_test_deps = !list.is_empty(test_deps)
+    Ok(dp_types.ParsedMember(
+        dir: take dir,
+        manifest_path: take manifest_path,
+        id: take id,
+        version_text: take version_text,
+        version: version,
+        sources: take sources,
+        test_sources: take test_sources,
+        deps: take deps,
+        test_deps: take test_deps,
+        has_test_deps: has_test_deps,
+        raw_manifest: take raw_manifest,
+    ))
+}
+
+fn parse_selections(doc: source.hcfg.Document, root: source.hcfg.NodeId) -> Result[List[dp_types.SelectionEntry], String] {
+    let Some(sn) = cfg_opt_field(doc, root, "selections") else {
+        return Ok(list.new())
+    }
+    let n = source.hcfg.node(doc, sn)
+    if n.kind != source.hcfg.LIST {
+        return Error("expected selections list")
+    }
+    let mut out: List[dp_types.SelectionEntry] = list.new()
+    for i in 0u32 .. n.count {
+        let pair = source.hcfg.child(doc, sn, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind != source.hcfg.TUPLE || pn.count != 2 {
+            return Error("invalid selection entry")
+        }
+        let id = dp_types.parse_id(cfg_text(doc, source.hcfg.child(doc, pair, 0))?)?
+        let val = source.hcfg.child(doc, pair, 1)
+        let Some(rn) = cfg_field(doc, val, "root") else { return Error("missing selection root") }
+        let root_hex = strip_sha256_prefix(cfg_text(doc, rn)?)?
+        let source = match cfg_field(doc, val, "locator") {
+            Some(ln) => parse_locator(doc, ln)?,
+            None => None,
+        }
+        list.push(mut out, dp_types.SelectionEntry(id: take id, root_hex: take root_hex, source: take source))
+    }
+    list.sort_stable(mut out, scoped fn(a: dp_types.SelectionEntry, b: dp_types.SelectionEntry) -> Order {
+        if dp_types.id_eq(a.id, b.id) { Equal } else if dp_types.id_lt(a.id, b.id) { Less } else { Greater }
+    })
+    Ok(take out)
+}
+
+pub fn parse_workspace(
+    files: List[(String, Bytes)],
+    member_rel: String,
+    max_packages: u64,
+) -> Result[dp_types.ParsedWorkspace, String] {
+    let Some(root_idx) = dp_types.find_file(files, "hirsel.hcfg") else {
+        return Error("missing hirsel.hcfg")
+    }
+    let raw = clone(files[root_idx].1)
+    let Ok(doc) = source.hcfg.read(clone(raw), source.hcfg.limits()) else {
+        return Error("hirsel.hcfg: invalid HCFG manifest")
+    }
+    let kind = hcfg_edit.manifest_root_kind(doc)
+    let root = source.hcfg.root()
+    if kind == 1u8 {
+        if !string.is_empty(member_rel) {
+            return Error("member \"\(member_rel)\" not found in single-package workspace")
+        }
+        if max_packages < 1 {
+            return Error("package limit exceeded")
+        }
+        let m = parse_package_node(doc, root, "", "hirsel.hcfg", take raw)?
+        let selected = Some(clone(m.id))
+        return Ok(dp_types.ParsedWorkspace(
+            is_workspace: false,
+            selected_id: take selected,
+            member_rel: "",
+            members: [take m],
+            workspace_deps: list.new(),
+            selections: list.new(),
+        ))
+    }
+    if kind != 2u8 {
+        return Error("hirsel.hcfg: expected pkg_v1.Package or pkg_v1.Workspace")
+    }
+    let ws_deps = match cfg_opt_field(doc, root, "dependencies") {
+        Some(dn) => parse_dep_map(doc, dn)?,
+        None => list.new(),
+    }
+    let selections = parse_selections(doc, root)?
+    let mut members: List[dp_types.ParsedMember] = list.new()
+    let mut selected_id: Option[dp_types.PkgId] = None
+    if let Some(rp) = cfg_opt_field(doc, root, "root_package") {
+        let m = parse_package_node(doc, rp, "", "hirsel.hcfg", take raw)?
+        if string.is_empty(member_rel) {
+            selected_id = Some(clone(m.id))
+        }
+        list.push(mut members, take m)
+    }
+    if let Some(mn) = cfg_field(doc, root, "members") {
+        let n = source.hcfg.node(doc, mn)
+        if n.kind != source.hcfg.LIST {
+            return Error("hirsel.hcfg: expected members list")
+        }
+        for i in 0u32 .. n.count {
+            let dir = cfg_text(doc, source.hcfg.child(doc, mn, i))?
+            let mpath = "\(dir)/hirsel.hcfg"
+            let Some(midx) = dp_types.find_file(files, mpath) else {
+                return Error("missing member manifest \(mpath)")
+            }
+            let mraw = clone(files[midx].1)
+            let Ok(mdoc) = source.hcfg.read(clone(mraw), source.hcfg.limits()) else {
+                return Error("\(mpath): invalid HCFG manifest")
+            }
+            if hcfg_edit.manifest_root_kind(mdoc) != 1u8 {
+                return Error("\(mpath): expected pkg_v1.Package")
+            }
+            let m = parse_package_node(mdoc, source.hcfg.root(), clone(dir), take mpath, take mraw)?
+            if dir == member_rel {
+                selected_id = Some(clone(m.id))
+            }
+            list.push(mut members, take m)
+        }
+    }
+    if list.len(members) > max_packages {
+        return Error("package limit exceeded")
+    }
+    list.sort_stable(mut members, scoped fn(a: dp_types.ParsedMember, b: dp_types.ParsedMember) -> Order {
+        if dp_types.id_eq(a.id, b.id) { Equal } else if dp_types.id_lt(a.id, b.id) { Less } else { Greater }
+    })
+    Ok(dp_types.ParsedWorkspace(
+        is_workspace: true,
+        selected_id: take selected_id,
+        member_rel: clone(member_rel),
+        members: take members,
+        workspace_deps: take ws_deps,
+        selections: take selections,
+    ))
+}
+
+pub fn declares_test_dependencies(ws: dp_types.ParsedWorkspace) -> bool {
+    for m in ws.members {
+        if m.has_test_deps {
+            return true
+        }
+    }
+    false
+}
+
+pub fn lock_file_name(ws: dp_types.ParsedWorkspace, tests: bool) -> String {
+    if tests && declares_test_dependencies(ws) {
+        "hirsel.test.lock"
+    } else {
+        "hirsel.lock"
+    }
+}
+
+pub fn resolve_dep_spec(ws: dp_types.ParsedWorkspace, alias: String, spec: dp_types.DepSpec) -> Result[dp_types.DepSpec, String] {
+    match spec {
+        dp_types.DepInherited => {
+            for (k, v) in ws.workspace_deps {
+                if k == alias {
+                    return Ok(clone(v))
+                }
+            }
+            Error("inherited dependency \"\(alias)\" is not declared in workspace.dependencies")
+        },
+        other => Ok(clone(other)),
+    }
+}
+
+pub fn member_resolution_edges(
+    ws: dp_types.ParsedWorkspace,
+    m: dp_types.ParsedMember,
+    include_tests: bool,
+) -> Result[List[(String, dp_types.DepSpec)], String] {
+    let mut out: List[(String, dp_types.DepSpec)] = list.new()
+    for (alias, spec) in m.deps {
+        list.push(mut out, (clone(alias), resolve_dep_spec(ws, alias, spec)?))
+    }
+    if include_tests {
+        for (alias, spec) in m.test_deps {
+            list.push(mut out, (clone(alias), resolve_dep_spec(ws, alias, spec)?))
+        }
+    }
+    Ok(take out)
+}
+
+fn find_member_by_id(ws: dp_types.ParsedWorkspace, id: dp_types.PkgId) -> Option[u64] {
+    for i in 0u64 .. list.len(ws.members) {
+        if dp_types.id_eq(ws.members[i].id, id) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_selection(ws: dp_types.ParsedWorkspace, id: dp_types.PkgId) -> Option[u64] {
+    for i in 0u64 .. list.len(ws.selections) {
+        if dp_types.id_eq(ws.selections[i].id, id) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_declared_source(declared: List[(String, dp_types.PkgId, dp_types.SourceLoc)], root_hex: String) -> Option[dp_types.SourceLoc] {
+    for (r, _, s) in declared {
+        if r == root_hex {
+            return Some(clone(s))
+        }
+    }
+    None
+}
+
+fn pin_binding_root_hex(pin: dp_types.PinEntry, b: reader.content.Bound) -> Option[String] {
+    if b.tag == 0 {
+        return None
+    }
+    let slice = list.slice(pin.raw, b.pin, b.pin + 32)
+    let mut d: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        d[i] = slice[i]
+    }
+    Some(hcfg_edit.hex_of(d))
+}
+
+fn find_via_binder(
+    pins: List[dp_types.PinEntry],
+    active_roots: List[String],
+    target_root: String,
+) -> Option[dp_types.PkgId] {
+    let mut best: Option[dp_types.PkgId] = None
+    for r in active_roots {
+        let Some(pidx) = dp_types.find_pin(pins, r) else { continue }
+        let pin = view pins[pidx]
+        let mut binds_target = false
+        for b in pin.archive.bindings {
+            if let Some(br) = pin_binding_root_hex(pin, b) {
+                if br == target_root {
+                    binds_target = true
+                    break
+                }
+            }
+        }
+        if binds_target {
+            let cur = take best
+            best = match take cur {
+                None => Some(clone(pin.id)),
+                Some(take prev) => if dp_types.id_lt(pin.id, prev) { Some(clone(pin.id)) } else { Some(take prev) },
+            }
+        }
+    }
+    take best
+}
+
+fn lock_source_for(
+    declared: List[(String, dp_types.PkgId, dp_types.SourceLoc)],
+    pins: List[dp_types.PinEntry],
+    active_roots: List[String],
+    root_hex: String,
+) -> dp_types.LockSource {
+    if let Some(src) = find_declared_source(declared, root_hex) {
+        return dp_types.lock_source_from_loc(src)
+    }
+    if let Some(binder) = find_via_binder(pins, active_roots, root_hex) {
+        return dp_types.LockVia(binder)
+    }
+    dp_types.LockStore
+}
+
+pub fn resolve_workspace(
+    ws: dp_types.ParsedWorkspace,
+    pins: List[dp_types.PinEntry],
+    include_tests: bool,
+    has_policy: bool,
+) -> Result[dp_types.ResolvedGraph, String] {
+    let mut declared: List[(String, dp_types.PkgId, dp_types.SourceLoc)] = list.new()
+    let mut queue: List[(dp_types.PkgId, String)] = list.new()
+    let mut toolchain: List[dp_types.PkgId] = list.new()
+    for m in ws.members {
+        let edges = member_resolution_edges(ws, m, include_tests)?
+        for (_, spec) in edges {
+            match spec {
+                dp_types.DepPublished(id: id, root_hex: root_hex, source: src, ceiling: _) => {
+                    if let Some(dp_types.SrcRegistry(origin)) = src {
+                        if !has_policy {
+                            return Error("registry origin \(origin) is not configured in the supplied registry policy")
+                        }
+                    }
+                    if let Some(dp_types.SrcGit(..)) = src {
+                        return Error("\(dp_types.id_str(id)): git provenance unavailable for sha256:\(root_hex)")
+                    }
+                    if !option.is_some(find_member_by_id(ws, id)) {
+                        let effective_root = match find_selection(ws, id) {
+                            Some(si) => clone(ws.selections[si].root_hex),
+                            None => clone(root_hex),
+                        }
+                        if let Some(s) = src {
+                            let use_src = match find_selection(ws, id) {
+                                Some(si) => ws.selections[si].root_hex == root_hex && !option.is_some(ws.selections[si].source),
+                                None => true,
+                            }
+                            if use_src && !option.is_some(find_declared_source(declared, root_hex)) {
+                                list.push(mut declared, (clone(root_hex), clone(id), clone(s)))
+                            }
+                        }
+                        list.push(mut queue, (clone(id), take effective_root))
+                    }
+                },
+                dp_types.DepToolchain(id: id) => {
+                    if !option.is_some(find_member_by_id(ws, id)) {
+                        list.push(mut toolchain, clone(id))
+                    }
+                },
+                dp_types.DepMember(..) | dp_types.DepInherited => {},
+            }
+        }
+    }
+    for sel in ws.selections {
+        if let Some(s) = sel.source {
+            if let dp_types.SrcRegistry(origin) = s {
+                if !has_policy {
+                    return Error("registry origin \(origin) is not configured in the supplied registry policy")
+                }
+            }
+            if !option.is_some(find_declared_source(declared, sel.root_hex)) {
+                list.push(mut declared, (clone(sel.root_hex), clone(sel.id), clone(s)))
+            }
+        }
+    }
+    let mut active_roots: List[String] = list.new()
+    let mut published_map: List[(dp_types.PkgId, String)] = list.new()
+    let mut visited_roots: Map[String, bool] = map.new()
+    let mut qi = 0u64
+    while qi < list.len(queue) {
+        let (expected_id, root_hex) = clone(queue[qi])
+        qi += 1
+        if option.is_some(find_member_by_id(ws, expected_id)) {
+            continue
+        }
+        let Some(pidx) = dp_types.find_pin(pins, root_hex) else {
+            let src = lock_source_for(declared, pins, active_roots, root_hex)
+            return Error("\(dp_types.id_str(expected_id)) sha256:\(root_hex) is not in the package store, and --offline does not fetch (source \(dp_types.lock_source_display(src)))")
+        }
+        let pin = view pins[pidx]
+        if !dp_types.id_eq(pin.id, expected_id) {
+            return Error("sha256:\(root_hex) is \(dp_types.id_str(pin.id)), not \(dp_types.id_str(expected_id))")
+        }
+        // Check conflicting root selection for the same PkgId.
+        let mut already_id = false
+        for (pid, pr) in published_map {
+            if dp_types.id_eq(pid, expected_id) {
+                if pr != root_hex {
+                    return Error("\(dp_types.id_str(expected_id)): conflicting pins sha256:\(pr) and sha256:\(root_hex)")
+                }
+                already_id = true
+                break
+            }
+        }
+        if !already_id {
+            list.push(mut published_map, (clone(expected_id), clone(root_hex)))
+        }
+        if option.is_some(map.get(visited_roots, root_hex)) {
+            continue
+        }
+        map.insert(mut visited_roots, clone(root_hex), true)
+        list.push(mut active_roots, clone(root_hex))
+        for b in pin.archive.bindings {
+            let child_id = dp_types.PkgId(name: clone(b.name), major: b.major)
+            match pin_binding_root_hex(pin, b) {
+                None => {
+                    if !option.is_some(find_member_by_id(ws, child_id)) {
+                        list.push(mut toolchain, take child_id)
+                    }
+                },
+                Some(take child_root) => {
+                    let eff_root = match find_selection(ws, child_id) {
+                        Some(si) => clone(ws.selections[si].root_hex),
+                        None => take child_root,
+                    }
+                    list.push(mut queue, (take child_id, take eff_root))
+                },
+            }
+        }
+    }
+    list.sort_stable(mut published_map, scoped fn(a: (dp_types.PkgId, String), b: (dp_types.PkgId, String)) -> Order {
+        if dp_types.id_eq(a.0, b.0) { Equal } else if dp_types.id_lt(a.0, b.0) { Less } else { Greater }
+    })
+    let toolchain_sorted = dp_types.sort_ids_dedup(toolchain)
+    let rows = make_lock_rows(ws, pins, include_tests, published_map, toolchain_sorted, declared, active_roots)?
+    Ok(dp_types.ResolvedGraph(
+        workspace: clone(ws),
+        include_tests: include_tests,
+        published: take published_map,
+        toolchain: take toolchain_sorted,
+        declared_sources: take declared,
+        rows: take rows,
+    ))
+}
+
+fn lookup_published_root(published: List[(dp_types.PkgId, String)], id: dp_types.PkgId) -> Option[String] {
+    for (pid, r) in published {
+        if dp_types.id_eq(pid, id) {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+fn make_lock_rows(
+    ws: dp_types.ParsedWorkspace,
+    pins: List[dp_types.PinEntry],
+    include_tests: bool,
+    published: List[(dp_types.PkgId, String)],
+    toolchain: List[dp_types.PkgId],
+    declared: List[(String, dp_types.PkgId, dp_types.SourceLoc)],
+    active_roots: List[String],
+) -> Result[List[dp_types.LockRowData], String] {
+    let mut rows: List[dp_types.LockRowData] = list.new()
+    let mut has_std_edge = false
+    for m in ws.members {
+        let edges_specs = member_resolution_edges(ws, m, include_tests)?
+        let mut edge_ids: List[dp_types.PkgId] = list.new()
+        for (_, spec) in edges_specs {
+            match spec {
+                dp_types.DepPublished(id: id, ..) | dp_types.DepMember(id: id, ..) | dp_types.DepToolchain(id: id) => {
+                    if id.name == "std" && id.major == 1 {
+                        has_std_edge = true
+                    }
+                    list.push(mut edge_ids, clone(id))
+                },
+                dp_types.DepInherited => {},
+            }
+        }
+        let dir = if string.is_empty(m.dir) { "." } else { clone(m.dir) }
+        list.push(mut rows, dp_types.LockRowData(
+            id: clone(m.id),
+            kind: dp_types.RowMember(version: clone(m.version_text), dir: take dir, exact_root: None),
+            edges: dp_types.sort_ids_dedup(edge_ids),
+        ))
+    }
+    for (id, root_hex) in published {
+        if option.is_some(find_member_by_id(ws, id)) {
+            continue
+        }
+        let Some(pidx) = dp_types.find_pin(pins, root_hex) else { continue }
+        let pin = view pins[pidx]
+        let mut edge_ids: List[dp_types.PkgId] = list.new()
+        let mut tested: List[dp_types.TestedOverride] = list.new()
+        for b in pin.archive.bindings {
+            let child_id = dp_types.PkgId(name: clone(b.name), major: b.major)
+            if child_id.name == "std" && child_id.major == 1 {
+                has_std_edge = true
+            }
+            list.push(mut edge_ids, clone(child_id))
+            if let Some(take rec) = pin_binding_root_hex(pin, b) {
+                let eff = lookup_published_root(published, child_id)
+                let differs = match eff {
+                    Some(e) => e != rec,
+                    None => true,
+                }
+                if differs {
+                    list.push(mut tested, dp_types.TestedOverride(edge: take child_id, root_hex: take rec))
+                }
+            }
+        }
+        list.sort_stable(mut tested, scoped fn(a: dp_types.TestedOverride, b: dp_types.TestedOverride) -> Order {
+            if dp_types.id_eq(a.edge, b.edge) { Equal } else if dp_types.id_lt(a.edge, b.edge) { Less } else { Greater }
+        })
+        let src = lock_source_for(declared, pins, active_roots, root_hex)
+        list.push(mut rows, dp_types.LockRowData(
+            id: clone(id),
+            kind: dp_types.RowPublished(
+                version: clone(pin.version_text),
+                root_hex: clone(root_hex),
+                source: take src,
+                tested: take tested,
+            ),
+            edges: dp_types.sort_ids_dedup(edge_ids),
+        ))
+    }
+    for tid in toolchain {
+        list.push(mut rows, dp_types.LockRowData(
+            id: clone(tid),
+            kind: dp_types.RowToolchain,
+            edges: list.new(),
+        ))
+    }
+    if has_std_edge {
+        let std_id = dp_types.PkgId(name: "std", major: 1)
+        let mut present = false
+        for r in rows {
+            if dp_types.id_eq(r.id, std_id) {
+                present = true
+                break
+            }
+        }
+        if !present {
+            list.push(mut rows, dp_types.LockRowData(
+                id: take std_id,
+                kind: dp_types.RowToolchain,
+                edges: list.new(),
+            ))
+        }
+    }
+    list.sort_stable(mut rows, scoped fn(a: dp_types.LockRowData, b: dp_types.LockRowData) -> Order {
+        if dp_types.id_eq(a.id, b.id) { Equal } else if dp_types.id_lt(a.id, b.id) { Less } else { Greater }
+    })
+    Ok(take rows)
+}
+
+pub fn encode_lock_named(rows: List[dp_types.LockRowData], name: String) -> String {
+    let mut out = "// \(name): written by hirsel; do not edit.\n"
+    if list.is_empty(rows) {
+        string.push(mut out, "pkg_v1.Lock(packages: [])\n")
+        return take out
+    }
+    string.push(mut out, "pkg_v1.Lock(\n    packages: [\n")
+    for row in rows {
+        string.push(mut out, "        (\(dp_types.hcfg_quote(dp_types.id_str(row.id))), LockRow(\n")
+        match row.kind {
+            dp_types.RowToolchain => {
+                string.push(mut out, "            kind: Toolchain,\n")
+            },
+            dp_types.RowMember(version: ver, dir: dir, exact_root: exact) => {
+                string.push(mut out, "            kind: Member(\n")
+                string.push(mut out, "                version: \(dp_types.hcfg_quote(ver)),\n")
+                string.push(mut out, "                dir: \(dp_types.hcfg_quote(dir)),\n")
+                if let Some(r) = exact {
+                    string.push(mut out, "                exact_root: Some(\(dp_types.hcfg_quote("sha256:\(r)"))),\n")
+                }
+                string.push(mut out, "            ),\n")
+            },
+            dp_types.RowPublished(version: ver, root_hex: r, source: src, tested: tested) => {
+                string.push(mut out, "            kind: Published(\n")
+                string.push(mut out, "                version: \(dp_types.hcfg_quote(ver)),\n")
+                string.push(mut out, "                root: \(dp_types.hcfg_quote("sha256:\(r)")),\n")
+                string.push(mut out, "                source: \(dp_types.lock_source_hcfg(src)),\n")
+                if !list.is_empty(tested) {
+                    string.push(mut out, "                tested: Some([\n")
+                    for item in tested {
+                        string.push(
+                            mut out,
+                            "                    TestedOverride(edge: \(dp_types.hcfg_quote(dp_types.id_str(item.edge))), root: \(dp_types.hcfg_quote("sha256:\(item.root_hex)"))),\n",
+                        )
+                    }
+                    string.push(mut out, "                ]),\n")
+                }
+                string.push(mut out, "            ),\n")
+            },
+        }
+        string.push(mut out, "            edges: [")
+        for i in 0u64 .. list.len(row.edges) {
+            if i > 0 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, dp_types.hcfg_quote(dp_types.id_str(row.edges[i])))
+        }
+        string.push(mut out, "],\n        )),\n")
+    }
+    string.push(mut out, "    ],\n)\n")
+    take out
+}
+
+fn parse_lock_source(doc: source.hcfg.Document, node: source.hcfg.NodeId) -> Result[dp_types.LockSource, String] {
+    if cfg_is(doc, node, source.hcfg.NAME, "Store") {
+        return Ok(dp_types.LockStore)
+    }
+    let n = source.hcfg.node(doc, node)
+    if cfg_is(doc, node, source.hcfg.CALL, "Via") && n.count == 1 {
+        return Ok(dp_types.LockVia(dp_types.parse_id(cfg_text(doc, source.hcfg.child(doc, node, 0))?)?))
+    }
+    if cfg_is(doc, node, source.hcfg.CALL, "Registry") && n.count == 1 {
+        return Ok(dp_types.LockRegistry(cfg_text(doc, source.hcfg.child(doc, node, 0))?))
+    }
+    if cfg_is(doc, node, source.hcfg.CALL, "Archive") && n.count == 1 {
+        return Ok(dp_types.LockArchive(cfg_text(doc, source.hcfg.child(doc, node, 0))?))
+    }
+    if cfg_is(doc, node, source.hcfg.CALL, "Url") && n.count == 1 {
+        return Ok(dp_types.LockUrl(cfg_text(doc, source.hcfg.child(doc, node, 0))?))
+    }
+    if cfg_is(doc, node, source.hcfg.CALL, "Git") {
+        let Some(un) = cfg_field(doc, node, "url") else { return Error("missing git url") }
+        let Some(rn) = cfg_field(doc, node, "rev") else { return Error("missing git rev") }
+        let dir = match cfg_opt_field(doc, node, "dir") {
+            Some(v) => Some(cfg_text(doc, v)?),
+            None => None,
+        }
+        return Ok(dp_types.LockGit(url: cfg_text(doc, un)?, rev: cfg_text(doc, rn)?, dir: take dir))
+    }
+    Error("invalid lock source")
+}
+
+pub fn parse_lock_rows(raw: Bytes, name: String) -> Result[List[dp_types.LockRowData], String] {
+    let Ok(doc) = source.hcfg.read(clone(raw), source.hcfg.limits()) else {
+        return Error("\(name): invalid lockfile")
+    }
+    let root = source.hcfg.root()
+    let Some(pkgs_node) = cfg_field(doc, root, "packages") else {
+        return Error("\(name): missing packages field")
+    }
+    let pn = source.hcfg.node(doc, pkgs_node)
+    if pn.kind != source.hcfg.LIST {
+        return Error("\(name): invalid packages list")
+    }
+    let mut rows: List[dp_types.LockRowData] = list.new()
+    for i in 0u32 .. pn.count {
+        let pair = source.hcfg.child(doc, pkgs_node, i)
+        let pairn = source.hcfg.node(doc, pair)
+        if pairn.kind != source.hcfg.TUPLE || pairn.count != 2 {
+            return Error("\(name): invalid lock row")
+        }
+        let id = dp_types.parse_id(cfg_text(doc, source.hcfg.child(doc, pair, 0))?)?
+        let rnode = source.hcfg.child(doc, pair, 1)
+        let Some(knode) = cfg_field(doc, rnode, "kind") else {
+            return Error("\(name): missing kind")
+        }
+        let kind = if cfg_is(doc, knode, source.hcfg.NAME, "Toolchain") {
+            dp_types.RowToolchain
+        } else if cfg_is(doc, knode, source.hcfg.CALL, "Member") {
+            let Some(vn) = cfg_field(doc, knode, "version") else { return Error("\(name): missing member version") }
+            let Some(dn) = cfg_field(doc, knode, "dir") else { return Error("\(name): missing member dir") }
+            let exact = match cfg_opt_field(doc, knode, "exact_root") {
+                Some(en) => Some(strip_sha256_prefix(cfg_text(doc, en)?)?),
+                None => None,
+            }
+            dp_types.RowMember(version: cfg_text(doc, vn)?, dir: cfg_text(doc, dn)?, exact_root: take exact)
+        } else if cfg_is(doc, knode, source.hcfg.CALL, "Published") {
+            let Some(vn) = cfg_field(doc, knode, "version") else { return Error("\(name): missing published version") }
+            let Some(rn) = cfg_field(doc, knode, "root") else { return Error("\(name): missing published root") }
+            let Some(sn) = cfg_field(doc, knode, "source") else { return Error("\(name): missing published source") }
+            let mut tested: List[dp_types.TestedOverride] = list.new()
+            if let Some(tn) = cfg_opt_field(doc, knode, "tested") {
+                let tln = source.hcfg.node(doc, tn)
+                for j in 0u32 .. tln.count {
+                    let item = source.hcfg.child(doc, tn, j)
+                    let Some(en) = cfg_field(doc, item, "edge") else { return Error("\(name): missing tested edge") }
+                    let Some(trn) = cfg_field(doc, item, "root") else { return Error("\(name): missing tested root") }
+                    list.push(mut tested, dp_types.TestedOverride(
+                        edge: dp_types.parse_id(cfg_text(doc, en)?)?,
+                        root_hex: strip_sha256_prefix(cfg_text(doc, trn)?)?,
+                    ))
+                }
+            }
+            dp_types.RowPublished(
+                version: cfg_text(doc, vn)?,
+                root_hex: strip_sha256_prefix(cfg_text(doc, rn)?)?,
+                source: parse_lock_source(doc, sn)?,
+                tested: take tested,
+            )
+        } else {
+            return Error("\(name): unknown lock row kind")
+        }
+        let mut edges: List[dp_types.PkgId] = list.new()
+        if let Some(en) = cfg_field(doc, rnode, "edges") {
+            let eln = source.hcfg.node(doc, en)
+            for j in 0u32 .. eln.count {
+                list.push(mut edges, dp_types.parse_id(cfg_text(doc, source.hcfg.child(doc, en, j))?)?)
+            }
+        }
+        list.push(mut rows, dp_types.LockRowData(id: take id, kind: take kind, edges: dp_types.sort_ids_dedup(edges)))
+    }
+    list.sort_stable(mut rows, scoped fn(a: dp_types.LockRowData, b: dp_types.LockRowData) -> Order {
+        if dp_types.id_eq(a.id, b.id) { Equal } else if dp_types.id_lt(a.id, b.id) { Less } else { Greater }
+    })
+    Ok(take rows)
+}
+
+pub fn require_frozen_lock(
+    res: dp_types.ResolvedGraph,
+    supplied: Option[Bytes],
+    name: String,
+) -> Result[(), String] {
+    let derived = encode_lock_named(res.rows, name)
+    let refresh = if name == "hirsel.lock" {
+        "hirsel lock ."
+    } else {
+        "hirsel test . --workspace"
+    }
+    match supplied {
+        None => {
+            let remedy = if name == "hirsel.lock" { "hirsel lock" } else { refresh }
+            Error("\(name) is missing under --frozen; run \(remedy)")
+        },
+        Some(prior) => {
+            if prior == string.as_bytes(derived) {
+                Ok(())
+            } else {
+                Error("\(name) is stale under --frozen:\n  Review the changes, then run `\(refresh)` from the workspace root with this toolchain to refresh \(name).")
+            }
+        },
+    }
+}

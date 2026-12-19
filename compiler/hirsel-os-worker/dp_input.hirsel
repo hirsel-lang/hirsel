@@ -1,0 +1,278 @@
+// Decode and validate a `HIRSELDP` request frame (matching
+// `crates/hirsel-cli-package/src/dependencies/input.rs`).
+
+pub const MAGIC: String = "HIRSELDP"
+
+fn is_valid_logical_path(path: String) -> bool {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n == 0 {
+        return false
+    }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let seg = string.slice(path, start, i)
+            if string.is_empty(seg) || seg == "." || seg == ".." {
+                return false
+            }
+            start = i + 1
+        } else if b[i] == 0u8 || b[i] == b'\\' {
+            return false
+        }
+    }
+    true
+}
+
+fn validate_path(take path: String) -> Result[String, wire.WorkerError] {
+    if !is_valid_logical_path(path) {
+        return Error(wire.Rejected("invalid logical path \"\(path)\""))
+    }
+    Ok(take path)
+}
+
+fn is_manifest_path(path: String) -> bool {
+    path == "hirsel.hcfg" || string.ends_with(path, "/hirsel.hcfg")
+}
+
+fn read_file_map(
+    mut r: wire.FrameReader,
+    duplicate_msg: String,
+) -> Result[List[(String, Bytes)], wire.WorkerError] {
+    let count = wire.read_u64(mut r)?
+    let mut out: List[(String, Bytes)] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    for _ in 0u64 .. count {
+        let path = validate_path(wire.read_text(mut r)?)?
+        let data = wire.read_bytes(mut r)?
+        if option.is_some(map.get(seen, path)) {
+            return Error(wire.Rejected(clone(duplicate_msg)))
+        }
+        map.insert(mut seen, clone(path), true)
+        list.push(mut out, (take path, take data))
+    }
+    list.sort_stable(mut out, scoped fn(a: (String, Bytes), b: (String, Bytes)) -> Order {
+        order.compare(a.0, b.0)
+    })
+    Ok(take out)
+}
+
+fn read_root_hex(mut r: wire.FrameReader) -> Result[(String, Inline[u8, 32]), wire.WorkerError] {
+    let text = wire.read_text(mut r)?
+    let Some(digest) = hcfg_edit.parse_hex32(text) else {
+        return Error(wire.Rejected("invalid dependency request"))
+    }
+    Ok((take text, digest))
+}
+
+fn validate_origin(take origin: String) -> Result[String, wire.WorkerError] {
+    if !string.starts_with(origin, "https://") {
+        return Error(wire.Rejected("invalid registry origin \"\(origin)\""))
+    }
+    {
+        let rest = string.slice(origin, 8, string.byte_len(origin))
+        if string.is_empty(rest) {
+            return Error(wire.Rejected("invalid registry origin \"\(origin)\""))
+        }
+        let b = string.as_bytes(rest)
+        for c in b {
+            if c == b'/' || c == b'?' || c == b'#' || c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                return Error(wire.Rejected("invalid registry origin \"\(origin)\""))
+            }
+        }
+    }
+    Ok(take origin)
+}
+
+fn parse_capability_names(mut r: wire.FrameReader) -> Result[u32, wire.WorkerError] {
+    let count = wire.read_u64(mut r)?
+    let mut mask = 0u32
+    for _ in 0u64 .. count {
+        let kind = wire.read_text(mut r)?
+        if string.contains(kind, ",") {
+            return Error(wire.Rejected("invalid dependency request"))
+        }
+        let Some(bit) = wire.grant_bit_of(kind) else {
+            return Error(wire.Rejected("unknown capability \"\(kind)\""))
+        }
+        mask = mask | bit
+    }
+    Ok(mask)
+}
+
+fn check_user_config_no_git_auth(raw: Bytes) -> Result[(), wire.WorkerError] {
+    let Ok(doc) = source.hcfg.read(clone(raw), source.hcfg.limits()) else {
+        return Error(wire.Rejected("invalid registry user config"))
+    }
+    let root = source.hcfg.root()
+    if let Ok(Some(val)) = source.hcfg.field(doc, root, "git_auth") {
+        let n = source.hcfg.node(doc, val)
+        if n.kind == source.hcfg.LIST && n.count > 0 {
+            return Error(wire.Rejected("registry policy cannot include credentials"))
+        }
+        if n.kind == source.hcfg.CALL && n.count == 1 {
+            let inner = source.hcfg.node(doc, source.hcfg.child(doc, val, 0))
+            if inner.kind == source.hcfg.LIST && inner.count > 0 {
+                return Error(wire.Rejected("registry policy cannot include credentials"))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_archive_version(a: reader.content.Archive) -> String {
+    if string.is_empty(a.pre) {
+        "\(a.major).\(a.minor).\(a.patch)"
+    } else {
+        "\(a.major).\(a.minor).\(a.patch)-\(a.pre)"
+    }
+}
+
+pub fn decode_request(
+    bounds: wire.Bounds,
+    frame: Bytes,
+    take std_capture: Bytes,
+) -> Result[dp_types.DpRequest, wire.WorkerError] {
+    if list.len(frame) > bounds.total {
+        return Error(wire.LimitInput)
+    }
+    let mut r = wire.reader_new(clone(frame), bounds.raw)
+    let mode = wire.read_u8(mut r)?
+    if mode > 2u8 {
+        return Error(wire.Rejected("invalid dependency request"))
+    }
+    let member_raw = wire.read_text(mut r)?
+    let member = if member_raw == "." {
+        string.new()
+    } else {
+        validate_path(take member_raw)?
+    }
+    let files = read_file_map(mut r, "duplicate workspace path")?
+    let mut manifest_count = 0u64
+    for (p, _) in files {
+        if is_manifest_path(p) {
+            manifest_count += 1
+        }
+    }
+    let pin_count = wire.read_u64(mut r)?
+    if pin_count > bounds.packages || manifest_count > bounds.packages - pin_count {
+        return Error(wire.LimitInput)
+    }
+    let policy = reader.content.policy(reader.content.Release(major: 0, minor: 0, patch: 0))
+    let mut pins: List[dp_types.PinEntry] = list.new()
+    let mut seen_pins: Map[String, bool] = map.new()
+    for _ in 0u64 .. pin_count {
+        let (root_hex, root_bytes) = read_root_hex(mut r)?
+        let raw = wire.read_bytes(mut r)?
+        let actual = hcfg_edit.library_root_digest(raw)
+        if !hcfg_edit.digest_eq(actual, root_bytes) {
+            return Error(wire.Rejected("content does not match sha256:\(root_hex)"))
+        }
+        if option.is_some(map.get(seen_pins, root_hex)) {
+            return Error(wire.Rejected("duplicate pin sha256:\(root_hex)"))
+        }
+        let archive = match reader.content.decode_verified(clone(raw), policy, "") {
+            Ok(take a) => take a,
+            Error(why) => return Error(wire.Rejected(take why)),
+        }
+        let id = dp_types.PkgId(name: clone(archive.name), major: archive.major)
+        let version = dp_types.SemVer(major: archive.major, minor: archive.minor, patch: archive.patch)
+        let version_text = format_archive_version(archive)
+        map.insert(mut seen_pins, clone(root_hex), true)
+        list.push(mut pins, dp_types.PinEntry(
+            root_hex: take root_hex,
+            root_bytes: root_bytes,
+            raw: take raw,
+            archive: take archive,
+            id: take id,
+            version_text: take version_text,
+            version: version,
+        ))
+    }
+    let edit_count = wire.read_u64(mut r)?
+    let mut edits: List[dp_types.DepEdit] = list.new()
+    let mut seen_aliases: Map[String, bool] = map.new()
+    for _ in 0u64 .. edit_count {
+        let tag = wire.read_u8(mut r)?
+        let alias = wire.read_text(mut r)?
+        if tag > 3u8
+            || !hcfg_edit.valid_alias(alias)
+            || option.is_some(map.get(seen_aliases, alias)) {
+            return Error(wire.Rejected("invalid or repeated dependency edit \"\(alias)\""))
+        }
+        map.insert(mut seen_aliases, clone(alias), true)
+        let (root_hex, _) = read_root_hex(mut r)?
+        let is_bind = tag < 2u8
+        let mut origin: Option[String] = None
+        let mut allow_mask = 0u32
+        if is_bind {
+            let origin_text = wire.read_text(mut r)?
+            if !string.is_empty(origin_text) {
+                origin = Some(validate_origin(take origin_text)?)
+            }
+            allow_mask = parse_capability_names(mut r)?
+        }
+        let table = if (tag & 1u8) != 0u8 {
+            dp_types.TABLE_TESTS
+        } else {
+            dp_types.TABLE_PACKAGE
+        }
+        list.push(mut edits, dp_types.DepEdit(
+            table: table,
+            alias: take alias,
+            root_hex: take root_hex,
+            is_bind: is_bind,
+            origin: take origin,
+            allow_mask: allow_mask,
+        ))
+    }
+    let policy_tag = wire.read_u8(mut r)?
+    let mut has_policy = false
+    let mut policy_config: Bytes = list.new()
+    let mut policy_now = 0u64
+    let mut policy_proofs: List[dp_types.RegistryProof] = list.new()
+    if policy_tag == 0u8 {
+        has_policy = false
+    } else if policy_tag == 1u8 {
+        has_policy = true
+        policy_config = wire.read_bytes(mut r)?
+        check_user_config_no_git_auth(policy_config)?
+        policy_now = wire.read_u64(mut r)?
+        let proof_count = wire.read_u64(mut r)?
+        let mut seen_proofs: Map[String, bool] = map.new()
+        for _ in 0u64 .. proof_count {
+            let name = wire.read_text(mut r)?
+            let objs_raw = read_file_map(mut r, "duplicate registry object")?
+            if option.is_some(map.get(seen_proofs, name)) {
+                return Error(wire.Rejected("duplicate registry proof"))
+            }
+            map.insert(mut seen_proofs, clone(name), true)
+            let mut objects: List[dp_types.RegistryProofFile] = list.new()
+            for (op, ob) in objs_raw {
+                list.push(mut objects, dp_types.RegistryProofFile(path: clone(op), bytes: clone(ob)))
+            }
+            list.push(mut policy_proofs, dp_types.RegistryProof(name: take name, objects: take objects))
+        }
+    } else {
+        return Error(wire.Rejected("invalid dependency request"))
+    }
+    wire.finish(r)?
+    let remaining_packages = if bounds.packages >= pin_count {
+        bounds.packages - pin_count
+    } else {
+        0u64
+    }
+    Ok(dp_types.DpRequest(
+        mode: mode,
+        member: take member,
+        files: take files,
+        pins: take pins,
+        edits: take edits,
+        has_policy: has_policy,
+        policy_config: take policy_config,
+        policy_now: policy_now,
+        policy_proofs: take policy_proofs,
+        max_packages: remaining_packages,
+        std_capture: take std_capture,
+    ))
+}

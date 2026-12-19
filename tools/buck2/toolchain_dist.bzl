@@ -1,7 +1,7 @@
 """Toolchain distribution, core image, fixture cache, and package bundle rules."""
 
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST", "BUILT_HELPERS", "EMBED_RUNTIME_TARGETS", "EXEC_HELPER_TARGETS", "RUNTIME_TARGETS")
-load(":compiler_pair.bzl", "guest_files", "plans_files")
+load(":compiler_pair.bzl", "guest_files", "os_worker_files", "plans_files")
 load(":platforms.bzl", "budget_constraint", "pool_budget_name")
 load(":exec_sizes.bzl", "SPECIAL_REQUESTS")
 load(":rust_rules.bzl", "DIST_BOLT", "SCRATCH_SH")
@@ -712,10 +712,10 @@ def _toolchain_bundle_impl(ctx):
         cmd_args("/bin/sh", "-c",
                  'set -eu; root="$2"; mkdir -p "$root"; cp -RPp "$1/." "$root/"; ' +
                  'chmod u+w "$root" "$root/hirsel"; mkdir -p "$root/libexec/hirsel"; chmod u+w "$root/libexec/hirsel"; ' +
-                 'objcopy="$3"; retain="$4"; prof="$5"; host="$6"; pack="$7"; reader="$8"; shift 8; pin="$1"; guest="$2"; plans="$3"; shift 3; ' +
+                 'objcopy="$3"; retain="$4"; prof="$5"; host="$6"; pack="$7"; reader="$8"; shift 8; pin="$1"; guest="$2"; plans="$3"; os_worker="$4"; shift 4; ' +
                  'for helper in "$@"; do cp -R "$helper/." "$root/libexec/hirsel/"; done; ' +
                  'cp "$retain" "$root/libexec/hirsel/store_retain"; cp "$prof" "$root/libexec/hirsel/prof"; ' +
-                 'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; cp -R "$guest/." "$root/libexec/hirsel/"; cp -R "$plans/." "$root/libexec/hirsel/"; ' +
+                 'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; cp -R "$guest/." "$root/libexec/hirsel/"; cp -R "$plans/." "$root/libexec/hirsel/"; cp -R "$os_worker/." "$root/libexec/hirsel/"; ' +
                  '"$objcopy" --add-section ".hirsel_host=$host" "$root/hirsel"', "sh",
                  images, bundle.as_output(),
                  cmd_args(ctx.attrs._clang[DefaultInfo].default_outputs[0], format = "{}/bin/llvm-objcopy"),
@@ -727,6 +727,7 @@ def _toolchain_bundle_impl(ctx):
                  ctx.attrs.reader[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0],
                  ctx.actions.copied_dir("guest", guest_files(ctx.attrs.guest, ctx.attrs.guest_target)),
                  ctx.actions.copied_dir("plans", plans_files(ctx.attrs.plans)),
+                 ctx.actions.copied_dir("os_worker", os_worker_files(ctx.attrs.os_worker)),
                  [helpers[name][DefaultInfo].default_outputs[0] for name, embed in BUILT_HELPERS.items() if not embed]),
         env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
         category = "toolchain_bundle",
@@ -768,6 +769,7 @@ _toolchain_bundle = rule(
         "guest": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "guest_target": attrs.string(),
         "plans": attrs.one_of(attrs.configured_dep(), attrs.dep()),
+        "os_worker": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "retain_helper": attrs.dep(),
         "prof_helper": attrs.dep(),
         "_clang": attrs.dep(default = "toolchains//:clang"),
@@ -781,6 +783,7 @@ def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
     helpers = [kwargs[key] for key in ["helpers", "pack_host", "retain_helper", "prof_helper"]]
     host_reader = "//:hirsel-read-source-dist" if name.endswith("-dist") and BUCK_HOST == "x86_64-unknown-linux-gnu" else "//:hirsel-read-source"
     host_plans = "//:hirsel-plans-dist" if name.endswith("-dist") and BUCK_HOST == "x86_64-unknown-linux-gnu" else "//:hirsel-plans"
+    host_os_worker = "//:hirsel-os-worker-dist" if name.endswith("-dist") and BUCK_HOST == "x86_64-unknown-linux-gnu" else "//:hirsel-os-worker"
     _toolchain_bundle(
         name = name,
         images = ":" + images,
@@ -788,8 +791,9 @@ def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
         guest = _arm_cross_value(("//:hirsel-guest-check", ARM_DIST_BUILDER), "//:hirsel-guest-check"),
         guest_target = _arm_cross_value("aarch64-unknown-linux-gnu", BUCK_HOST),
         plans = _arm_cross_value(("//:hirsel-plans-arm", ARM_DIST_BUILDER), host_plans),
-        fault_inputs = _arm_cross_value(_fault_inputs(helpers + ["//:hirsel-read-source-arm", "//:hirsel-plans-arm"]),
-                                        _fault_inputs(helpers + [host_reader, host_plans])),
+        os_worker = _arm_cross_value(("//:hirsel-os-worker-arm", ARM_DIST_BUILDER), host_os_worker),
+        fault_inputs = _arm_cross_value(_fault_inputs(helpers + ["//:hirsel-read-source-arm", "//:hirsel-plans-arm", "//:hirsel-os-worker-arm"]),
+                                        _fault_inputs(helpers + [host_reader, host_plans, host_os_worker])),
         commit = read_root_config("hirsel", "commit", "") if name == "hirsel-toolchain" else "",
         **kwargs
     )

@@ -23,6 +23,7 @@ mod grant_settings;
 pub use grant_settings::GrantSettings;
 mod host;
 mod module_settings;
+pub mod os_worker;
 mod pinned;
 pub mod plans;
 pub use pinned::{PinnedWorker, WORKER_DIGEST_DOMAIN, worker_digest};
@@ -169,6 +170,8 @@ pub struct Service {
     pub(crate) read_source: Result<(pinned::Pinned, hirsel_core_ids::hirsel_version::Core), String>,
     /// The pinned plans executable that serves every argv of this service.
     pub(crate) plans: Option<pinned::Pinned>,
+    /// The pinned OS compiler worker that serves `--hirsel-plan-dependencies`.
+    pub(crate) os_worker: Result<pinned::Pinned, String>,
     pub(crate) scratch: PathBuf,
     caps: Caps,
     grant: Grant,
@@ -243,6 +246,7 @@ impl Service {
             worker,
             read_source: Err(read_source::UNBOUND.into()),
             plans: None,
+            os_worker: Err(os_worker::UNBOUND.into()),
             scratch,
             caps,
             grant: Grant::new(workers, queue, input_allowance),
@@ -273,6 +277,19 @@ impl Service {
         self
     }
 
+    /// Serve OS compiler worker commands (`--hirsel-plan-dependencies`) with
+    /// the pinned `worker`, verifying it before every run.
+    pub fn with_os_worker(mut self, worker: PinnedWorker) -> Self {
+        self.os_worker = Ok(pinned::Pinned::new(os_worker::WORKER_NAME, worker));
+        self
+    }
+
+    /// Refuse every OS worker call for `why`.
+    pub(crate) fn without_os_worker(mut self, why: String) -> Self {
+        self.os_worker = Err(why);
+        self
+    }
+
     /// The executable that serves the worker `arg`.
     pub(crate) fn executable(&self, arg: &str) -> Result<PathBuf, Refusal> {
         if let Some(plans) = &self.plans {
@@ -281,6 +298,10 @@ impl Service {
         match arg {
             read_source::WORKER_ARG => match &self.read_source {
                 Ok((pinned, _)) => pinned.verify(),
+                Err(why) => Err(unavailable(why)),
+            },
+            grant::dependencies::WORKER_ARG => match &self.os_worker {
+                Ok(pinned) => pinned.verify(),
                 Err(why) => Err(unavailable(why)),
             },
             _ => Ok(self.worker.clone()),

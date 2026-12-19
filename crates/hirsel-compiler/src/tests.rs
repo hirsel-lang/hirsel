@@ -257,6 +257,10 @@ fn read_source_worker_path() -> PathBuf {
     test_executable("HIRSEL_READ_SOURCE_WORKER")
 }
 
+fn os_worker_path() -> PathBuf {
+    test_executable("HIRSEL_OS_WORKER")
+}
+
 fn assert_scratch_empty(scratch: &Path) {
     if !scratch.exists() {
         return;

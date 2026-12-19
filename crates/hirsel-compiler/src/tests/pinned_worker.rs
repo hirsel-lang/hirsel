@@ -244,3 +244,44 @@ fn the_read_source_binding_serves_that_argv_alone() {
     );
     assert_eq!(served(hirsel_core_ids::module_build::WORKER), hirsel);
 }
+
+/// The installed `hirsel-os-worker` is verified against `hirsel-os-worker.pin`
+/// before any dependency planning request runs; missing or substituted bytes
+/// are refused without spawning it.
+#[test]
+fn the_os_worker_pin_guards_dependency_planning() {
+    use hirsel_config_schema::install_layout::{LIBEXEC, REGISTRATION};
+    let root = tempfile::tempdir().unwrap();
+    let compiler = root.path().join("hirsel");
+    script(&compiler, "exit 1");
+    std::fs::write(root.path().join(REGISTRATION), b"{}").unwrap();
+    let helper = root.path().join(LIBEXEC);
+    std::fs::create_dir_all(&helper).unwrap();
+    let worker = helper.join(os_worker::WORKER_NAME);
+    let pin = helper.join(os_worker::PIN_NAME);
+    let settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
+    let request = b"HIRSELDP\x00\x00";
+    let (tag, reason) = grant::Designation::new(compiler.clone(), settings.clone()).check(request);
+    assert_eq!(tag, 9);
+    assert!(
+        String::from_utf8_lossy(&reason).contains(os_worker::WORKER_NAME),
+        "{}",
+        String::from_utf8_lossy(&reason)
+    );
+    script(&worker, "cat >/dev/null; printf '\\001ok'");
+    std::fs::write(&pin, worker_digest(&worker).unwrap().0).unwrap();
+    let bound = grant::Designation::new(compiler, settings);
+    if super::host::missing_confinement().is_none() {
+        assert_eq!(bound.check(request), (1, b"ok".to_vec()));
+    }
+    let marker = root.path().join("os-worker-ran");
+    script(&worker, &format!("touch '{}'", marker.display()));
+    let (tag, reason) = bound.check(request);
+    assert_eq!(tag, 9);
+    assert!(
+        String::from_utf8_lossy(&reason).contains("substituted"),
+        "{}",
+        String::from_utf8_lossy(&reason)
+    );
+    assert!(!marker.exists());
+}

@@ -1,0 +1,1015 @@
+// `Plan` JSON builder, `GraphDelta` / export-signature / authority-diff
+// projection, and `HIRSELDP` request orchestration (`plan_dependencies` and
+// `effective_lock`).
+
+fn dep_kind_name(spec: dp_types.DepSpec) -> String {
+    match spec {
+        dp_types.DepPublished(..) => "published",
+        dp_types.DepMember(..) => "path",
+        dp_types.DepToolchain(..) => "toolchain",
+        dp_types.DepInherited => "inherit",
+    }
+}
+
+fn push_binding_json(mut out: String, opt: Option[dp_types.DepSpec]) {
+    let Some(spec) = opt else {
+        string.push(mut out, "null")
+        return
+    }
+    string.push(mut out, "{\"kind\":")
+    wire.json_push_str(mut out, dep_kind_name(spec))
+    match spec {
+        dp_types.DepPublished(id: id, root_hex: r, source: src, ceiling: mask) => {
+            string.push(mut out, ",\"id\":")
+            wire.json_push_str(mut out, dp_types.id_str(id))
+            string.push(mut out, ",\"root\":")
+            wire.json_push_str(mut out, "sha256:\(r)")
+            string.push(mut out, ",\"source\":")
+            let sopt = match src {
+                Some(s) => Some(dp_types.source_loc_display(s)),
+                None => None,
+            }
+            wire.json_push_opt_str(mut out, sopt)
+            string.push(mut out, ",\"authority\":")
+            wire.json_push_str_list(mut out, wire.grant_names_from_mask(mask))
+        },
+        dp_types.DepMember(id: id, path: p, ceiling: mask) => {
+            string.push(mut out, ",\"id\":")
+            wire.json_push_str(mut out, dp_types.id_str(id))
+            string.push(mut out, ",\"root\":null,\"source\":")
+            wire.json_push_str(mut out, p)
+            string.push(mut out, ",\"authority\":")
+            wire.json_push_str_list(mut out, wire.grant_names_from_mask(mask))
+        },
+        dp_types.DepToolchain(id: id) => {
+            string.push(mut out, ",\"id\":")
+            wire.json_push_str(mut out, dp_types.id_str(id))
+            string.push(mut out, ",\"root\":null,\"source\":null,\"authority\":[]")
+        },
+        dp_types.DepInherited => {
+            string.push(mut out, ",\"id\":null,\"root\":null,\"source\":null,\"authority\":null")
+        },
+    }
+    string.push_char(mut out, '}')
+}
+
+fn push_lock_row_json(mut out: String, opt: Option[dp_types.LockRowData]) {
+    let Some(row) = opt else {
+        string.push(mut out, "null")
+        return
+    }
+    string.push(mut out, "{\"root\":")
+    let ropt = match dp_types.row_root_hex(row) {
+        Some(r) => Some("sha256:\(r)"),
+        None => None,
+    }
+    wire.json_push_opt_str(mut out, ropt)
+    string.push(mut out, ",\"version\":")
+    wire.json_push_opt_str(mut out, dp_types.row_version(row))
+    string.push(mut out, ",\"source\":")
+    wire.json_push_str(mut out, dp_types.row_source_display(row))
+    string.push(mut out, ",\"edges\":")
+    let mut edge_names: List[String] = list.new()
+    for e in row.edges {
+        list.push(mut edge_names, dp_types.id_str(e))
+    }
+    wire.json_push_str_list(mut out, edge_names)
+    string.push(mut out, ",\"tested\":")
+    let mut tested_names: List[String] = list.new()
+    for t in dp_types.row_tested(row) {
+        list.push(mut tested_names, "\(dp_types.id_str(t.edge)) sha256:\(t.root_hex)")
+    }
+    wire.json_push_str_list(mut out, tested_names)
+    string.push_char(mut out, '}')
+}
+
+fn parse_manifest_tables(raw: Bytes) -> Result[List[(String, List[(String, dp_types.DepSpec)])], String] {
+    let Ok(doc) = source.hcfg.read(clone(raw), source.hcfg.limits()) else {
+        return Error("invalid manifest")
+    }
+    let kind = hcfg_edit.manifest_root_kind(doc)
+    let root = source.hcfg.root()
+    let pkg_opt = if kind == 1u8 {
+        Some(root)
+    } else if kind == 2u8 {
+        match hcfg_edit.find_field(doc, root, "root_package") {
+            Some((_, v)) => hcfg_edit.cfg_some(doc, v),
+            None => None,
+        }
+    } else {
+        None
+    }
+    let mut test_deps: List[(String, dp_types.DepSpec)] = list.new()
+    let mut pkg_deps: List[(String, dp_types.DepSpec)] = list.new()
+    let mut ws_deps: List[(String, dp_types.DepSpec)] = list.new()
+    if let Some(pn) = pkg_opt {
+        if let Some((_, dn)) = hcfg_edit.find_field(doc, pn, "dependencies") {
+            pkg_deps = dp_workspace.parse_dep_map(doc, dn)?
+        }
+        if let Some((_, tn)) = hcfg_edit.find_field(doc, pn, "tests") {
+            if let Some(trec) = hcfg_edit.cfg_some(doc, tn) {
+                if let Some((_, tdn)) = hcfg_edit.find_field(doc, trec, "dependencies") {
+                    if let Some(tlist) = hcfg_edit.cfg_some(doc, tdn) {
+                        test_deps = dp_workspace.parse_dep_map(doc, tlist)?
+                    }
+                }
+            }
+        }
+    }
+    if kind == 2u8 {
+        if let Some((_, wdn)) = hcfg_edit.find_field(doc, root, "dependencies") {
+            if let Some(wlist) = hcfg_edit.cfg_some(doc, wdn) {
+                ws_deps = dp_workspace.parse_dep_map(doc, wlist)?
+            }
+        }
+    }
+    Ok([
+        ("tests.dependencies", take test_deps),
+        ("dependencies", take pkg_deps),
+        ("workspace.dependencies", take ws_deps),
+    ])
+}
+
+fn find_dep_opt(list_deps: List[(String, dp_types.DepSpec)], alias: String) -> Option[dp_types.DepSpec] {
+    for (k, v) in list_deps {
+        if k == alias {
+            return Some(clone(v))
+        }
+    }
+    None
+}
+
+fn build_graph_delta_json(
+    member: dp_types.PkgId,
+    before_ws: dp_types.ParsedWorkspace,
+    baseline: dp_types.ResolvedGraph,
+    trial: dp_types.ResolvedGraph,
+) -> Result[String, String] {
+    let mut input: Bytes = list.new()
+    wire.bin_put_str(mut input, member.name)
+    wire.bin_put_u32(mut input, member.major)
+    // old: all reachable PkgIds in baseline starting from member
+    let mut old_ids: List[dp_types.PkgId] = list.new()
+    let mut queue: List[dp_types.PkgId] = [clone(member)]
+    let mut seen: Map[String, bool] = map.new()
+    let mut qi = 0u64
+    while qi < list.len(queue) {
+        let cur = clone(queue[qi])
+        qi += 1
+        let key = dp_types.id_str(cur)
+        if option.is_some(map.get(seen, key)) {
+            continue
+        }
+        map.insert(mut seen, clone(key), true)
+        list.push(mut old_ids, clone(cur))
+        for row in baseline.rows {
+            if dp_types.id_eq(row.id, cur) {
+                for e in row.edges {
+                    list.push(mut queue, clone(e))
+                }
+                break
+            }
+        }
+    }
+    let old_sorted = dp_types.sort_ids_dedup(old_ids)
+    wire.bin_put_u64(mut input, list.len(old_sorted))
+    for id in old_sorted {
+        wire.bin_put_str(mut input, id.name)
+        wire.bin_put_u32(mut input, id.major)
+    }
+    // old_direct: member's direct edges in `before_ws` (prod deps, matching `before.members[member].edges`)
+    let mut old_direct: List[dp_types.PkgId] = list.new()
+    for m in before_ws.members {
+        if dp_types.id_eq(m.id, member) {
+            let edges = dp_workspace.member_resolution_edges(before_ws, m, false)?
+            for (_, spec) in edges {
+                match spec {
+                    dp_types.DepPublished(id: id, ..) | dp_types.DepMember(id: id, ..) | dp_types.DepToolchain(id: id) => {
+                        list.push(mut old_direct, clone(id))
+                    },
+                    dp_types.DepInherited => {},
+                }
+            }
+            break
+        }
+    }
+    let direct_sorted = dp_types.sort_ids_dedup(old_direct)
+    wire.bin_put_u64(mut input, list.len(direct_sorted))
+    for id in direct_sorted {
+        wire.bin_put_str(mut input, id.name)
+        wire.bin_put_u32(mut input, id.major)
+    }
+    // rows: Vec<((name, major), is_member, is_toolchain, edges)>
+    wire.bin_put_u64(mut input, list.len(trial.rows))
+    for row in trial.rows {
+        wire.bin_put_str(mut input, row.id.name)
+        wire.bin_put_u32(mut input, row.id.major)
+        let is_member = match row.kind {
+            dp_types.RowMember(..) => true,
+            _ => false,
+        }
+        let is_toolchain = match row.kind {
+            dp_types.RowToolchain => true,
+            _ => false,
+        }
+        wire.bin_put_bool(mut input, is_member)
+        wire.bin_put_bool(mut input, is_toolchain)
+        wire.bin_put_u64(mut input, list.len(row.edges))
+        for e in row.edges {
+            wire.bin_put_str(mut input, e.name)
+            wire.bin_put_u32(mut input, e.major)
+        }
+    }
+    let out = evaluator.graph_delta.worker(take input)
+    if list.is_empty(out) || out[0] != 0u8 {
+        return Error("graph_delta failed")
+    }
+    let mut at = 1u64
+    let mut json = string.from("{\"added\":{\"direct\":")
+    push_additions_from_bin(mut json, out, mut at)?
+    string.push(mut json, ",\"transitive\":")
+    push_additions_from_bin(mut json, out, mut at)?
+    string.push(mut json, "},\"removed\":{\"direct\":")
+    wire.json_push_str_list(mut json, wire.bin_read_str_list(out, mut at)?)
+    string.push(mut json, ",\"transitive\":")
+    wire.json_push_str_list(mut json, wire.bin_read_str_list(out, mut at)?)
+    string.push(mut json, "},\"outside\":")
+    wire.json_push_str_list(mut json, wire.bin_read_str_list(out, mut at)?)
+    string.push_char(mut json, '}')
+    Ok(take json)
+}
+
+fn push_additions_from_bin(mut out: String, data: Bytes, mut at: u64) -> Result[(), String] {
+    let count = wire.bin_read_u64(data, mut at)?
+    string.push_char(mut out, '[')
+    for i in 0u64 .. count {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        let id = wire.bin_read_str(data, mut at)?
+        let path = wire.bin_read_str_list(data, mut at)?
+        let intro = wire.bin_read_str_list(data, mut at)?
+        string.push(mut out, "{\"id\":")
+        wire.json_push_str(mut out, id)
+        string.push(mut out, ",\"path\":")
+        wire.json_push_str_list(mut out, path)
+        string.push(mut out, ",\"introduced_by\":")
+        wire.json_push_str_list(mut out, intro)
+        string.push_char(mut out, '}')
+    }
+    string.push_char(mut out, ']')
+    Ok(())
+}
+
+fn pin_interface(pin: dp_types.PinEntry) -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    for mem in pin.archive.members {
+        let src = clone(list.slice(pin.raw, mem.start, mem.start + mem.len))
+        let sigs = hcompiler.check.source_public_signatures(take src, clone(mem.module))
+        for (name, sig) in sigs {
+            list.push(mut out, (clone(name), clone(sig)))
+        }
+    }
+    list.sort_stable(mut out, scoped fn(a: (String, String), b: (String, String)) -> Order {
+        order.compare(a.0, b.0)
+    })
+    take out
+}
+
+fn lookup_sig(items: List[(String, String)], key: String) -> Option[String] {
+    for (k, v) in items {
+        if k == key {
+            return Some(clone(v))
+        }
+    }
+    None
+}
+
+fn lookup_row(rows: List[dp_types.LockRowData], id: dp_types.PkgId) -> Option[dp_types.LockRowData] {
+    for r in rows {
+        if dp_types.id_eq(r.id, id) {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+fn lookup_pub(pubs: List[(dp_types.PkgId, String)], id: dp_types.PkgId) -> Option[String] {
+    for (pid, r) in pubs {
+        if dp_types.id_eq(pid, id) {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+fn build_exports_diff(
+    old_rows: List[dp_types.LockRowData],
+    baseline: dp_types.ResolvedGraph,
+    trial: dp_types.ResolvedGraph,
+    pins: List[dp_types.PinEntry],
+) -> Result[(String, List[String]), String] {
+    let mut all_ids: List[dp_types.PkgId] = list.new()
+    for r in old_rows {
+        list.push(mut all_ids, clone(r.id))
+    }
+    for (pid, _) in trial.published {
+        list.push(mut all_ids, clone(pid))
+    }
+    let sorted_ids = dp_types.sort_ids_dedup(all_ids)
+    let mut input: Bytes = list.new()
+    wire.bin_put_u8(mut input, 4u8)
+    let count_pos = list.len(input)
+    wire.bin_put_u64(mut input, 0u64)
+    let mut changed_pkgs = 0u64
+    let mut export_keys: List[String] = list.new()
+    for id in sorted_ids {
+        let old_root = match lookup_row(old_rows, id) {
+            Some(r) => match dp_types.row_root_hex(r) {
+                Some(h) => Some(h),
+                None => lookup_pub(baseline.published, id),
+            },
+            None => lookup_pub(baseline.published, id),
+        }
+        let new_root = lookup_pub(trial.published, id)
+        if old_root == new_root {
+            continue
+        }
+        let old_iface = match old_root {
+            Some(r) => match dp_types.find_pin(pins, r) {
+                Some(pi) => Some(pin_interface(pins[pi])),
+                None => None,
+            },
+            None => None,
+        }
+        let new_iface = match new_root {
+            Some(r) => match dp_types.find_pin(pins, r) {
+                Some(pi) => Some(pin_interface(pins[pi])),
+                None => None,
+            },
+            None => None,
+        }
+        let unavailable = option.is_some(old_root) && !option.is_some(old_iface)
+        let left = match take old_iface {
+            Some(take v) => take v,
+            None => list.new(),
+        }
+        let right = match take new_iface {
+            Some(take v) => take v,
+            None => list.new(),
+        }
+        let mut names: List[String] = list.new()
+        for (k, _) in left { list.push(mut names, clone(k)) }
+        for (k, _) in right { list.push(mut names, clone(k)) }
+        list.sort_ordered(mut names)
+        list.dedup(mut names)
+
+        let id_text = dp_types.id_str(id)
+        list.push(mut export_keys, clone(id_text))
+        wire.bin_put_str(mut input, take id_text)
+        wire.bin_put_bool(mut input, unavailable)
+        wire.bin_put_u64(mut input, list.len(names))
+        for n in names {
+            wire.bin_put_str(mut input, clone(n))
+            wire.bin_put_opt_str(mut input, lookup_sig(left, n))
+            wire.bin_put_opt_str(mut input, lookup_sig(right, n))
+        }
+        changed_pkgs += 1
+    }
+    list.set_word_le(mut input, count_pos, changed_pkgs)
+    let out = evaluator.package_consent.worker(take input)
+    if list.is_empty(out) || out[0] != 0u8 {
+        return Error("export signatures diff failed")
+    }
+    let mut at = 1u64
+    let pkg_count = wire.bin_read_u64(out, mut at)?
+    let mut json = string.from("{")
+    for i in 0u64 .. pkg_count {
+        if i > 0 { string.push_char(mut json, ',') }
+        let pkg_name = wire.bin_read_str(out, mut at)?
+        wire.json_push_str(mut json, pkg_name)
+        string.push(mut json, ":{")
+        let item_count = wire.bin_read_u64(out, mut at)?
+        for j in 0u64 .. item_count {
+            if j > 0 { string.push_char(mut json, ',') }
+            let ename = wire.bin_read_str(out, mut at)?
+            let change = wire.bin_read_str(out, mut at)?
+            let bopt = wire.bin_read_opt_str(out, mut at)?
+            let aopt = wire.bin_read_opt_str(out, mut at)?
+            wire.json_push_str(mut json, ename)
+            string.push(mut json, ":{\"change\":")
+            wire.json_push_str(mut json, change)
+            string.push(mut json, ",\"before\":")
+            wire.json_push_opt_str(mut json, bopt)
+            string.push(mut json, ",\"after\":")
+            wire.json_push_opt_str(mut json, aopt)
+            string.push_char(mut json, '}')
+        }
+        string.push_char(mut json, '}')
+    }
+    string.push_char(mut json, '}')
+    Ok((take json, take export_keys))
+}
+
+fn push_verdict_json(mut out: String, opt: Option[hcompiler.check.RawLibraryCard]) {
+    let Some(card) = opt else {
+        string.push(mut out, "null")
+        return
+    }
+    if option.is_some(view card.unresolved) {
+        string.push(mut out, "\"unknown\"")
+        return
+    }
+    if card.kinds != 0 {
+        wire.json_push_str_list(mut out, wire.grant_names_from_mask(card.kinds))
+        return
+    }
+    for ex in card.exports {
+        if (ex.takes | ex.returns) != 0 {
+            string.push(mut out, "\"conditional\"")
+            return
+        }
+    }
+    string.push(mut out, "\"pure\"")
+}
+
+fn find_card_opt(
+    cards: List[(String, hcompiler.check.RawLibraryCard)],
+    key: String,
+) -> Option[hcompiler.check.RawLibraryCard] {
+    for (k, v) in cards {
+        if k == key {
+            return Some(clone(v))
+        }
+    }
+    None
+}
+
+fn find_export_opt(
+    exports: List[hcompiler.check.RawExportCard],
+    name: String,
+) -> Option[hcompiler.check.RawExportCard] {
+    for e in exports {
+        if e.name == name {
+            return Some(clone(e))
+        }
+    }
+    None
+}
+
+fn put_export_reach_bin(mut out: Bytes, opt: Option[hcompiler.check.RawExportCard]) {
+    let Some(e) = opt else {
+        wire.bin_put_bool(mut out, false)
+        return
+    }
+    wire.bin_put_bool(mut out, true)
+    wire.bin_put_u32(mut out, e.takes)
+    wire.bin_put_u32(mut out, e.returns)
+    wire.bin_put_u32(mut out, e.kinds)
+    wire.bin_put_u32(mut out, e.provided)
+    // contained: []
+    wire.bin_put_u64(mut out, 0u64)
+    wire.bin_put_opt_str(mut out, clone(e.unresolved))
+    wire.bin_put_u64(mut out, list.len(e.witnesses))
+    for (bit, path) in e.witnesses {
+        wire.bin_put_u8(mut out, bit)
+        wire.bin_put_str(mut out, path)
+    }
+    // promise: Some(e.noalloc)
+    wire.bin_put_bool(mut out, true)
+    wire.bin_put_bool(mut out, e.noalloc)
+}
+
+fn build_authority_diff_json(
+    export_keys: List[String],
+    old_cards: Option[List[(String, hcompiler.check.RawLibraryCard)]],
+    new_cards: List[(String, hcompiler.check.RawLibraryCard)],
+) -> Result[(String, bool), String] {
+    let mut keys = clone(export_keys)
+    list.sort_ordered(mut keys)
+    list.dedup(mut keys)
+    let mut json = string.from("{")
+    let mut first = true
+    let mut expanded = false
+    for key in keys {
+        let Some(after) = find_card_opt(new_cards, key) else { continue }
+        let before = match old_cards {
+            Some(c) => find_card_opt(c, key),
+            None => None,
+        }
+        let before_kinds = match before {
+            Some(b) => b.kinds,
+            None => 0u32,
+        }
+        if (after.kinds & ~before_kinds) != 0 {
+            expanded = true
+        }
+        // Gather changed exports.
+        let mut ex_names: List[String] = list.new()
+        if let Some(b) = before {
+            for e in b.exports { list.push(mut ex_names, clone(e.name)) }
+        }
+        for e in after.exports { list.push(mut ex_names, clone(e.name)) }
+        list.sort_ordered(mut ex_names)
+        list.dedup(mut ex_names)
+
+        let mut pairs: List[(String, Option[hcompiler.check.RawExportCard], Option[hcompiler.check.RawExportCard])] = list.new()
+        for en in ex_names {
+            let l = match before {
+                Some(b) => find_export_opt(b.exports, en),
+                None => None,
+            }
+            let r = find_export_opt(after.exports, en)
+            let same = match l {
+                Some(a) => match r {
+                    Some(b) => {
+                        a.takes == b.takes && a.returns == b.returns && a.kinds == b.kinds
+                            && a.provided == b.provided && a.operations == b.operations
+                            && a.unresolved == b.unresolved && a.noalloc == b.noalloc
+                    },
+                    None => false,
+                },
+                None => false,
+            }
+            if !same {
+                list.push(mut pairs, (clone(en), take l, take r))
+            }
+        }
+        let mut input: Bytes = list.new()
+        wire.bin_put_u8(mut input, 3u8)
+        wire.bin_put_str_list(mut input, wire.grant_names_all())
+        wire.bin_put_str_list(mut input, wire.carried_labels_32())
+        wire.bin_put_u64(mut input, list.len(pairs))
+        for (en, l, r) in pairs {
+            wire.bin_put_str(mut input, en)
+            put_export_reach_bin(mut input, l)
+            put_export_reach_bin(mut input, r)
+        }
+        let out = evaluator.package_consent.worker(take input)
+        if list.is_empty(out) || out[0] != 0u8 {
+            return Error("authority diff failed")
+        }
+        if !first { string.push_char(mut json, ',') }
+        first = false
+        wire.json_push_str(mut json, key)
+        string.push(mut json, ":{\"before\":")
+        push_verdict_json(mut json, before)
+        string.push(mut json, ",\"after\":")
+        push_verdict_json(mut json, Some(clone(after)))
+        string.push(mut json, ",\"exports\":{")
+        let mut at = 1u64
+        let n = wire.bin_read_u64(out, mut at)?
+        for i in 0u64 .. n {
+            if i > 0 { string.push_char(mut json, ',') }
+            let ename = wire.bin_read_str(out, mut at)?
+            let change = wire.bin_read_opt_str(out, mut at)?
+            let r_add = wire.bin_read_str_list(out, mut at)?
+            let r_rem = wire.bin_read_str_list(out, mut at)?
+            let w_cnt = wire.bin_read_u64(out, mut at)?
+            let mut w_pairs: List[(String, String)] = list.new()
+            for _ in 0u64 .. w_cnt {
+                let wk = wire.bin_read_str(out, mut at)?
+                let wp = wire.bin_read_str(out, mut at)?
+                list.push(mut w_pairs, (take wk, take wp))
+            }
+            let t_add = wire.bin_read_str_list(out, mut at)?
+            let t_rem = wire.bin_read_str_list(out, mut at)?
+            let ret_add = wire.bin_read_str_list(out, mut at)?
+            let ret_rem = wire.bin_read_str_list(out, mut at)?
+            let p_add = wire.bin_read_str_list(out, mut at)?
+            let p_rem = wire.bin_read_str_list(out, mut at)?
+            let c_add = wire.bin_read_str_list(out, mut at)?
+            let c_rem = wire.bin_read_str_list(out, mut at)?
+            let unres = wire.bin_read_opt_str(out, mut at)?
+            let na_tag = wire.bin_read_u8(out, mut at)?
+            let mut na_json = string.new()
+            if na_tag == 1u8 {
+                let nb = wire.bin_read_u8(out, mut at)? != 0u8
+                let na = wire.bin_read_u8(out, mut at)? != 0u8
+                let nbr = wire.bin_read_u8(out, mut at)? != 0u8
+                let bstr = if nb { "true" } else { "false" }
+                let astr = if na { "true" } else { "false" }
+                let brstr = if nbr { "true" } else { "false" }
+                na_json = ",\"noalloc\":{\"before\":\(bstr),\"after\":\(astr),\"breaking\":\(brstr)}"
+            }
+            wire.json_push_str(mut json, ename)
+            string.push(mut json, ":{\"change\":")
+            wire.json_push_opt_str(mut json, change)
+            string.push(mut json, ",\"reached\":{\"added\":")
+            wire.json_push_str_list(mut json, r_add)
+            string.push(mut json, ",\"removed\":")
+            wire.json_push_str_list(mut json, r_rem)
+            string.push(mut json, "},\"witness\":{")
+            for wi in 0u64 .. list.len(w_pairs) {
+                if wi > 0 { string.push_char(mut json, ',') }
+                wire.json_push_str(mut json, w_pairs[wi].0)
+                string.push_char(mut json, ':')
+                wire.json_push_str(mut json, w_pairs[wi].1)
+            }
+            string.push(mut json, "},\"takes\":{\"added\":")
+            wire.json_push_str_list(mut json, t_add)
+            string.push(mut json, ",\"removed\":")
+            wire.json_push_str_list(mut json, t_rem)
+            string.push(mut json, "},\"returns\":{\"added\":")
+            wire.json_push_str_list(mut json, ret_add)
+            string.push(mut json, ",\"removed\":")
+            wire.json_push_str_list(mut json, ret_rem)
+            string.push(mut json, "},\"provided\":{\"added\":")
+            wire.json_push_str_list(mut json, p_add)
+            string.push(mut json, ",\"removed\":")
+            wire.json_push_str_list(mut json, p_rem)
+            string.push(mut json, "},\"contained\":{\"added\":")
+            wire.json_push_str_list(mut json, c_add)
+            string.push(mut json, ",\"removed\":")
+            wire.json_push_str_list(mut json, c_rem)
+            string.push(mut json, "},\"unresolved\":")
+            wire.json_push_opt_str(mut json, unres)
+            string.push(mut json, na_json)
+            string.push_char(mut json, '}')
+        }
+        string.push(mut json, "}}")
+    }
+    string.push_char(mut json, '}')
+    Ok((take json, expanded))
+}
+
+fn write_projected_report(
+    mut out: wire.ReplyWriter,
+    json: String,
+    expanded: Option[bool],
+) -> Result[(), wire.WorkerError] {
+    let extra: u64 = if option.is_some(expanded) { 5 } else { 4 }
+    let needed = list.len(out.bytes) + string.byte_len(json) + extra
+    if needed > out.limit {
+        return Error(wire.LimitOutput)
+    }
+    let proj_limit = out.limit - needed
+    let mut input: Bytes = list.new()
+    wire.bin_put_u8(mut input, 5u8)
+    wire.bin_put_u64(mut input, proj_limit)
+    wire.bin_put_str(mut input, clone(json))
+    let resp = evaluator.package_consent.worker(take input)
+    if list.is_empty(resp) || resp[0] != 0u8 {
+        let msg = if list.len(resp) > 1 {
+            match string.from_utf8(clone(list.slice(resp, 1, list.len(resp)))) {
+                Ok(take s) => take s,
+                Error(_) => "report projection failed",
+            }
+        } else {
+            "report projection failed"
+        }
+        return Error(wire.Internal(take msg))
+    }
+    let mut at = 1u64
+    let Ok(opt) = wire.bin_read_u8(resp, mut at) else {
+        return Error(wire.Internal("invalid projection tag"))
+    }
+    if opt == 0u8 {
+        return Error(wire.LimitOutput)
+    }
+    let Ok(proj_len) = wire.bin_read_u64(resp, mut at) else {
+        return Error(wire.Internal("invalid projection length"))
+    }
+    if proj_len > list.len(resp) - at {
+        return Error(wire.Internal("truncated projection"))
+    }
+    let proj = clone(list.slice(resp, at, at + proj_len))
+    wire.write_raw(mut out, take proj)?
+    if let Some(exp) = expanded {
+        wire.write_u8(mut out, if exp { 1u8 } else { 0u8 })?
+    }
+    wire.write_text(mut out, json)
+}
+
+type ProposalItem {
+    path: String,
+    lock: String,
+    plan_json: String,
+    expanded: bool,
+}
+
+type ProposeResult =
+    PropOk(ProposalItem)
+    | PropDiag(code: String, message: String, diagnostics_json: String)
+
+fn propose_one(
+    req: dp_types.DpRequest,
+    edited_files: List[(String, Bytes)],
+    before_ws: dp_types.ParsedWorkspace,
+    after_ws: dp_types.ParsedWorkspace,
+    tests: bool,
+) -> Result[ProposeResult, String] {
+    let lock_path = dp_workspace.lock_file_name(after_ws, tests)
+    let baseline = dp_workspace.resolve_workspace(before_ws, req.pins, tests, req.has_policy)?
+    let trial = dp_workspace.resolve_workspace(after_ws, req.pins, tests, req.has_policy)?
+
+    let prior_bytes = match dp_types.find_file(req.files, lock_path) {
+        Some(idx) => Some(clone(req.files[idx].1)),
+        None => None,
+    }
+    let old_rows = match prior_bytes {
+        Some(pb) => {
+            let parsed = dp_workspace.parse_lock_rows(pb, lock_path)?
+            for r in parsed {
+                if let dp_types.RowPublished(version: ver, root_hex: rh, ..) = r.kind {
+                    let Some(pi) = dp_types.find_pin(req.pins, rh) else {
+                        return Error("\(lock_path): missing prior root sha256:\(rh)")
+                    }
+                    if !dp_types.id_eq(req.pins[pi].id, r.id) || req.pins[pi].version_text != ver {
+                        return Error("\(lock_path): sha256:\(rh) is not \(dp_types.id_str(r.id)) \(ver)")
+                    }
+                }
+            }
+            take parsed
+        },
+        None => list.new(),
+    }
+
+    let lock_text = dp_workspace.encode_lock_named(trial.rows, lock_path)
+    let include_tests = tests || !dp_workspace.declares_test_dependencies(trial.workspace)
+    let (trial_prod_lock, trial_test_lock) = if lock_path == "hirsel.test.lock" {
+        let prod_res = dp_workspace.resolve_workspace(after_ws, req.pins, false, req.has_policy)?
+        (dp_workspace.encode_lock_named(prod_res.rows, "hirsel.lock"), Some(clone(lock_text)))
+    } else {
+        (clone(lock_text), None)
+    }
+
+    // Check trial workspace & CAP-10 authority ceilings.
+    let trial_checked = match dp_check.check_workspace(
+        trial,
+        edited_files,
+        req.pins,
+        trial_prod_lock,
+        trial_test_lock,
+        include_tests,
+        req.std_capture,
+    )? {
+        dp_check.CheckOk(take c) => take c,
+        dp_check.CheckFailed(code: take c, message: take m, diagnostics_json: take dj) => {
+            return Ok(PropDiag(code: take c, message: take m, diagnostics_json: take dj))
+        },
+    }
+    if !list.is_empty(trial_checked.violations) {
+        let (code, msg, diag_json) = dp_check.build_authority_refusal(
+            trial_checked,
+            req.edits,
+            req.pins,
+            tests,
+        )?
+        return Ok(PropDiag(code: take code, message: take msg, diagnostics_json: take diag_json))
+    }
+
+    // Check baseline workspace for authority diff (ignore package check failures on baseline).
+    let base_lock_text = dp_workspace.encode_lock_named(baseline.rows, lock_path)
+    let base_include_tests = tests || !dp_workspace.declares_test_dependencies(baseline.workspace)
+    let (base_prod_lock, base_test_lock) = if lock_path == "hirsel.test.lock" {
+        let bprod_res = dp_workspace.resolve_workspace(before_ws, req.pins, false, req.has_policy)?
+        (dp_workspace.encode_lock_named(bprod_res.rows, "hirsel.lock"), Some(clone(base_lock_text)))
+    } else {
+        (clone(base_lock_text), None)
+    }
+    let old_cards = match dp_check.check_workspace(
+        baseline,
+        req.files,
+        req.pins,
+        base_prod_lock,
+        base_test_lock,
+        base_include_tests,
+        req.std_capture,
+    )? {
+        dp_check.CheckOk(dp_check.CheckedWorkspace(cards: take cards, ..)) => Some(take cards),
+        dp_check.CheckFailed(..) => None,
+    }
+
+    // Build `files` and `bindings` diffs.
+    let mut files_json = string.from("[")
+    let mut files_first = true
+    let mut bindings_json = string.from("[")
+    let mut bindings_first = true
+    for (p, new_bytes) in edited_files {
+        if !(p == "hirsel.hcfg" || string.ends_with(p, "/hirsel.hcfg")) {
+            continue
+        }
+        let Some(oidx) = dp_types.find_file(req.files, p) else { continue }
+        let old_bytes = view req.files[oidx].1
+        if old_bytes == new_bytes {
+            continue
+        }
+        let old_tables = parse_manifest_tables(old_bytes)?
+        let new_tables = parse_manifest_tables(new_bytes)?
+        for ti in 0u64 .. list.len(old_tables) {
+            let tname = view old_tables[ti].0
+            let olist = view old_tables[ti].1
+            let nlist = view new_tables[ti].1
+            let mut aliases: List[String] = list.new()
+            for (a, _) in olist { list.push(mut aliases, clone(a)) }
+            for (a, _) in nlist { list.push(mut aliases, clone(a)) }
+            list.sort_ordered(mut aliases)
+            list.dedup(mut aliases)
+            for alias in aliases {
+                let left = find_dep_opt(olist, alias)
+                let right = find_dep_opt(nlist, alias)
+                if left != right {
+                    if !bindings_first { string.push_char(mut bindings_json, ',') }
+                    bindings_first = false
+                    string.push(mut bindings_json, "{\"manifest\":")
+                    wire.json_push_str(mut bindings_json, p)
+                    string.push(mut bindings_json, ",\"table\":")
+                    wire.json_push_str(mut bindings_json, tname)
+                    string.push(mut bindings_json, ",\"alias\":")
+                    wire.json_push_str(mut bindings_json, alias)
+                    string.push(mut bindings_json, ",\"before\":")
+                    push_binding_json(mut bindings_json, left)
+                    string.push(mut bindings_json, ",\"after\":")
+                    push_binding_json(mut bindings_json, right)
+                    string.push_char(mut bindings_json, '}')
+                }
+            }
+        }
+        if !files_first { string.push_char(mut files_json, ',') }
+        files_first = false
+        string.push(mut files_json, "{\"path\":")
+        wire.json_push_str(mut files_json, p)
+        string.push(mut files_json, ",\"before\":")
+        wire.json_push_str(mut files_json, wire.sha256_root_display(old_bytes))
+        string.push(mut files_json, ",\"after\":")
+        wire.json_push_str(mut files_json, wire.sha256_root_display(new_bytes))
+        string.push_char(mut files_json, '}')
+    }
+    let lock_changed = match prior_bytes {
+        Some(pb) => pb != string.as_bytes(lock_text),
+        None => true,
+    }
+    if lock_changed {
+        if !files_first { string.push_char(mut files_json, ',') }
+        string.push(mut files_json, "{\"path\":")
+        wire.json_push_str(mut files_json, lock_path)
+        string.push(mut files_json, ",\"before\":")
+        let bdig = match prior_bytes {
+            Some(pb) => Some(wire.sha256_root_display(pb)),
+            None => None,
+        }
+        wire.json_push_opt_str(mut files_json, bdig)
+        string.push(mut files_json, ",\"after\":")
+        wire.json_push_str(mut files_json, wire.sha256_root_display(string.as_bytes(lock_text)))
+        string.push_char(mut files_json, '}')
+    }
+    string.push_char(mut files_json, ']')
+    string.push_char(mut bindings_json, ']')
+
+    // Build `locks` diff.
+    let mut lock_ids: List[dp_types.PkgId] = list.new()
+    for r in old_rows { list.push(mut lock_ids, clone(r.id)) }
+    for r in trial.rows { list.push(mut lock_ids, clone(r.id)) }
+    let sorted_lock_ids = dp_types.sort_ids_dedup(lock_ids)
+    let mut locks_json = string.from("[")
+    let mut locks_first = true
+    for id in sorted_lock_ids {
+        let l = lookup_row(old_rows, id)
+        let r = lookup_row(trial.rows, id)
+        if l != r {
+            if !locks_first { string.push_char(mut locks_json, ',') }
+            locks_first = false
+            string.push(mut locks_json, "{\"id\":")
+            wire.json_push_str(mut locks_json, dp_types.id_str(id))
+            string.push(mut locks_json, ",\"before\":")
+            push_lock_row_json(mut locks_json, l)
+            string.push(mut locks_json, ",\"after\":")
+            push_lock_row_json(mut locks_json, r)
+            string.push_char(mut locks_json, '}')
+        }
+    }
+    string.push_char(mut locks_json, ']')
+
+    // Build `graph_delta`, `exports`, `authority`.
+    let gd_json = match before_ws.selected_id {
+        Some(sel) => build_graph_delta_json(sel, before_ws, baseline, trial)?,
+        None => string.from("null"),
+    }
+    let (exports_json, export_keys) = build_exports_diff(old_rows, baseline, trial, req.pins)?
+    let (authority_json, expanded) = build_authority_diff_json(export_keys, old_cards, trial_checked.cards)?
+
+    let mut plan_json = string.from("{\"workspace\":\"\",\"member\":")
+    let mem_opt = match before_ws.selected_id {
+        Some(sel) => Some(dp_types.id_str(sel)),
+        None => None,
+    }
+    wire.json_push_opt_str(mut plan_json, mem_opt)
+    string.push(mut plan_json, ",\"files\":")
+    string.push(mut plan_json, files_json)
+    string.push(mut plan_json, ",\"bindings\":")
+    string.push(mut plan_json, bindings_json)
+    string.push(mut plan_json, ",\"selections\":[],\"locks\":")
+    string.push(mut plan_json, locks_json)
+    string.push(mut plan_json, ",\"graph_delta\":")
+    string.push(mut plan_json, gd_json)
+    string.push(mut plan_json, ",\"exports\":")
+    string.push(mut plan_json, exports_json)
+    string.push(mut plan_json, ",\"authority\":")
+    string.push(mut plan_json, authority_json)
+    string.push(mut plan_json, ",\"registry\":[],\"held\":[]}")
+
+    Ok(PropOk(ProposalItem(
+        path: take lock_path,
+        lock: take lock_text,
+        plan_json: take plan_json,
+        expanded: expanded,
+    )))
+}
+
+pub fn serve_dp(
+    bounds: wire.Bounds,
+    frame: Bytes,
+    take std_capture: Bytes,
+) -> Result[Bytes, wire.WorkerError] {
+    let req = dp_input.decode_request(bounds, frame, take std_capture)?
+    let mut out = wire.writer_new(bounds.output)
+    if req.mode != 0u8 {
+        if !list.is_empty(req.edits) {
+            return Error(wire.Rejected("effective lock requires an unedited workspace"))
+        }
+        let tests = req.mode == 2u8
+        let ws = dp_workspace.parse_workspace(req.files, req.member, req.max_packages) ?=> |take e| wire.Rejected(take e)
+        let lock_name = dp_workspace.lock_file_name(ws, tests)
+        let res = dp_workspace.resolve_workspace(ws, req.pins, tests, req.has_policy) ?=> |take e| wire.Rejected(take e)
+        let supplied = match dp_types.find_file(req.files, lock_name) {
+            Some(idx) => Some(clone(req.files[idx].1)),
+            None => None,
+        }
+        dp_workspace.require_frozen_lock(res, clone(supplied), lock_name) ?=> |take e| wire.Rejected(take e)
+        let Some(take content) = take supplied else {
+            return Error(wire.Rejected("missing lockfile"))
+        }
+        let mut roots: List[String] = list.new()
+        for (pid, rh) in res.published {
+            let mut is_mem = false
+            for m in res.workspace.members {
+                if dp_types.id_eq(m.id, pid) {
+                    is_mem = true
+                    break
+                }
+            }
+            if !is_mem {
+                list.push(mut roots, clone(rh))
+            }
+        }
+        wire.write_text(mut out, lock_name)?
+        wire.write_bytes(mut out, content)?
+        wire.write_strings(mut out, roots)?
+        return Ok(wire.finish_writer(take out))
+    }
+
+    let before_ws = dp_workspace.parse_workspace(req.files, req.member, req.max_packages) ?=> |take e| wire.Rejected(take e)
+    let edited_files = dp_edit.apply_edits(req, before_ws) ?=> |take e| wire.Rejected(take e)
+    let after_ws = dp_workspace.parse_workspace(edited_files, req.member, req.max_packages) ?=> |take e| wire.Rejected(take e)
+    let has_tests = dp_workspace.declares_test_dependencies(after_ws)
+
+    let mut proposals: List[ProposalItem] = list.new()
+    match propose_one(req, edited_files, before_ws, after_ws, false) ?=> |take e| wire.Rejected(take e) {
+        PropOk(take p) => list.push(mut proposals, take p),
+        PropDiag(code: c, message: m, diagnostics_json: dj) => {
+            wire.write_u8(mut out, 1u8)?
+            wire.write_text(mut out, c)?
+            wire.write_text(mut out, m)?
+            write_projected_report(mut out, dj, None)?
+            return Ok(wire.finish_writer(take out))
+        },
+    }
+    if has_tests {
+        let before2 = dp_workspace.parse_workspace(req.files, req.member, req.max_packages) ?=> |take e| wire.Rejected(take e)
+        let after2 = dp_workspace.parse_workspace(edited_files, req.member, req.max_packages) ?=> |take e| wire.Rejected(take e)
+        match propose_one(req, edited_files, before2, after2, true) ?=> |take e| wire.Rejected(take e) {
+            PropOk(take p) => list.push(mut proposals, take p),
+            PropDiag(code: c, message: m, diagnostics_json: dj) => {
+                wire.write_u8(mut out, 1u8)?
+                wire.write_text(mut out, c)?
+                wire.write_text(mut out, m)?
+                write_projected_report(mut out, dj, None)?
+                return Ok(wire.finish_writer(take out))
+            },
+        }
+    }
+
+    // Collect changed manifests.
+    let mut changed: List[(String, Bytes)] = list.new()
+    for (p, new_bytes) in edited_files {
+        if let Some(oidx) = dp_types.find_file(req.files, p) {
+            if req.files[oidx].1 != new_bytes {
+                list.push(mut changed, (clone(p), clone(new_bytes)))
+            }
+        }
+    }
+    wire.write_u8(mut out, 0u8)?
+    wire.write_count(mut out, list.len(changed))?
+    for (p, data) in changed {
+        wire.write_text(mut out, p)?
+        wire.write_bytes(mut out, data)?
+    }
+    wire.write_count(mut out, list.len(proposals))?
+    for item in proposals {
+        wire.write_text(mut out, item.path)?
+        wire.write_text(mut out, item.lock)?
+        write_projected_report(mut out, item.plan_json, Some(item.expanded))?
+    }
+    Ok(wire.finish_writer(take out))
+}

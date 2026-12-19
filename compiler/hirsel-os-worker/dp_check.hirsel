@@ -1,0 +1,673 @@
+// Workspace member checking, CAP-10 authority card extraction, and refusal
+// diagnostic formatting matching `crates/hirsel-cli-package/src/package_audit.rs`
+// and `crates/hirsel-cli-package/src/package_add.rs::consent`.
+
+const CAP10_COMMAND: String = "hirsel explain CAP-10"
+const CAP10_SPEC_URL: String = "https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/capabilities.md#cap-10-reachability"
+const CAP10_STATEMENT: String = "A value of capability type is reachable by a run's code only: - from `main`'s parameters, which the run's configuration grants (CAP-4); - from a `provide.*` call in code that runs at run time, which makes a capability of virtual construction (CAP-2, [core](core.md#provide); `core/core/provide.hirsel`); - by attenuating a capability already reachable (CAP-7), which never permits more than its source."
+
+pub type CheckedWorkspace {
+    cards: List[(String, hcompiler.check.RawLibraryCard)],
+    violations: List[hcompiler.check.CeilingViolation],
+}
+
+pub type CheckOutcome =
+    CheckOk(CheckedWorkspace)
+    | CheckFailed(code: String, message: String, diagnostics_json: String)
+
+fn put_u32_le(mut out: Bytes, n: u64) {
+    let v: u32 = int.narrow(n)
+    list.put_word_le(mut out, v)
+}
+
+fn push_capture_file(mut out: Bytes, path: String, data: Bytes) {
+    put_u32_le(mut out, string.byte_len(path))
+    list.append(mut out, string.as_bytes(path))
+    put_u32_le(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn member_rel_path(dir: String, rel: String) -> String {
+    if string.is_empty(dir) || dir == "." {
+        clone(rel)
+    } else {
+        "\(dir)/\(rel)"
+    }
+}
+
+fn push_unique_capture_file(
+    mut out: Bytes,
+    mut seen: Map[String, bool],
+    path: String,
+    data: Bytes,
+) {
+    if option.is_some(map.get(seen, path)) {
+        return
+    }
+    map.insert(mut seen, clone(path), true)
+    push_capture_file(mut out, path, data)
+}
+
+fn build_member_capture_bytes(
+    ws: dp_types.ParsedWorkspace,
+    member: dp_types.ParsedMember,
+    files: List[(String, Bytes)],
+    prod_lock_text: String,
+    test_lock_text: Option[String],
+    use_test_mode: bool,
+) -> Result[Bytes, String] {
+    let mut out: Bytes = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    if let Some(ridx) = dp_types.find_file(files, "hirsel.hcfg") {
+        push_unique_capture_file(mut out, mut seen, "hirsel.hcfg", files[ridx].1)
+    } else {
+        return Error("missing hirsel.hcfg")
+    }
+    for wm in ws.members {
+        if let Some(midx) = dp_types.find_file(files, wm.manifest_path) {
+            push_unique_capture_file(mut out, mut seen, wm.manifest_path, files[midx].1)
+        } else {
+            return Error("missing member manifest \(wm.manifest_path)")
+        }
+    }
+    push_unique_capture_file(mut out, mut seen, "hirsel.lock", string.as_bytes(prod_lock_text))
+    if use_test_mode && dp_workspace.declares_test_dependencies(ws) {
+        let ttext = match test_lock_text {
+            Some(t) => clone(t),
+            None => clone(prod_lock_text),
+        }
+        push_unique_capture_file(mut out, mut seen, "hirsel.test.lock", string.as_bytes(ttext))
+    }
+    for wm in ws.members {
+        for (spath, _) in wm.sources {
+            let full = member_rel_path(wm.dir, spath)
+            if let Some(fidx) = dp_types.find_file(files, full) {
+                push_unique_capture_file(mut out, mut seen, full, files[fidx].1)
+            }
+        }
+    }
+    if use_test_mode {
+        for (spath, _) in member.test_sources {
+            let full = member_rel_path(member.dir, spath)
+            if let Some(fidx) = dp_types.find_file(files, full) {
+                push_unique_capture_file(mut out, mut seen, full, files[fidx].1)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn member_root_name(name: String) -> String {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            start = i + 1
+        }
+    }
+    let mut out: Bytes = list.new()
+    for i in start .. n {
+        let c = b[i]
+        list.push(mut out, if c == b'-' { b'_' } else { c })
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+fn build_verified_archive(pin: dp_types.PinEntry) -> hcompiler.check.VerifiedArchive {
+    let mut aliases: List[(String, String)] = list.new()
+    for b in pin.archive.bindings {
+        list.push(mut aliases, (clone(b.alias), "\(b.name)@\(b.major)"))
+    }
+    let mut units: List[hcompiler.check.VerifiedArchiveUnit] = list.new()
+    for mem in pin.archive.members {
+        let content = clone(list.slice(pin.raw, mem.start, mem.start + mem.len))
+        list.push(mut units, hcompiler.check.VerifiedArchiveUnit(
+            name: clone(mem.path),
+            module: clone(mem.module),
+            content: take content,
+        ))
+    }
+    hcompiler.check.VerifiedArchive(
+        id: dp_types.id_str(pin.id),
+        root: "sha256:\(pin.root_hex)",
+        root_module: member_root_name(pin.id.name),
+        aliases: take aliases,
+        units: take units,
+        comptime: hcompiler.check.default_comptime(),
+    )
+}
+
+fn member_edges_for_check(
+    res: dp_types.ResolvedGraph,
+    cur: dp_types.PkgId,
+    selected: dp_types.PkgId,
+    use_test_mode: bool,
+) -> Result[List[dp_types.PkgId], String] {
+    for wm in res.workspace.members {
+        if dp_types.id_eq(wm.id, cur) {
+            let inc = use_test_mode && dp_types.id_eq(cur, selected)
+            let specs = dp_workspace.member_resolution_edges(res.workspace, wm, inc)?
+            let mut edges: List[dp_types.PkgId] = list.new()
+            for (_, spec) in specs {
+                match spec {
+                    dp_types.DepPublished(id: id, ..) | dp_types.DepMember(id: id, ..) | dp_types.DepToolchain(id: id) => {
+                        list.push(mut edges, clone(id))
+                    },
+                    dp_types.DepInherited => {},
+                }
+            }
+            return Ok(dp_types.sort_ids_dedup(edges))
+        }
+    }
+    for row in res.rows {
+        if dp_types.id_eq(row.id, cur) {
+            return Ok(clone(row.edges))
+        }
+    }
+    Ok(list.new())
+}
+
+fn reachable_published_for_member(
+    res: dp_types.ResolvedGraph,
+    pins: List[dp_types.PinEntry],
+    member_id: dp_types.PkgId,
+    use_test_mode: bool,
+) -> Result[List[hcompiler.check.VerifiedArchive], String] {
+    let mut visited: Map[String, bool] = map.new()
+    let mut queue: List[dp_types.PkgId] = [clone(member_id)]
+    let mut out: List[hcompiler.check.VerifiedArchive] = list.new()
+    let mut qi = 0u64
+    while qi < list.len(queue) {
+        let cur = clone(queue[qi])
+        qi += 1
+        let key = dp_types.id_str(cur)
+        if option.is_some(map.get(visited, key)) {
+            continue
+        }
+        map.insert(mut visited, clone(key), true)
+        for row in res.rows {
+            if dp_types.id_eq(row.id, cur) {
+                if let dp_types.RowPublished(root_hex: r, ..) = row.kind {
+                    if let Some(pidx) = dp_types.find_pin(pins, r) {
+                        list.push(mut out, build_verified_archive(pins[pidx]))
+                    }
+                }
+                break
+            }
+        }
+        let edges = member_edges_for_check(res, cur, member_id, use_test_mode)?
+        for edge in edges {
+            list.push(mut queue, clone(edge))
+        }
+    }
+    Ok(take out)
+}
+
+fn member_needs_std(
+    res: dp_types.ResolvedGraph,
+    member_id: dp_types.PkgId,
+    use_test_mode: bool,
+) -> Result[bool, String] {
+    let mut visited: Map[String, bool] = map.new()
+    let mut queue: List[dp_types.PkgId] = [clone(member_id)]
+    let mut qi = 0u64
+    while qi < list.len(queue) {
+        let cur = clone(queue[qi])
+        qi += 1
+        if cur.name == "std" && cur.major == 1 {
+            return Ok(true)
+        }
+        let key = dp_types.id_str(cur)
+        if option.is_some(map.get(visited, key)) {
+            continue
+        }
+        map.insert(mut visited, clone(key), true)
+        let edges = member_edges_for_check(res, cur, member_id, use_test_mode)?
+        for edge in edges {
+            list.push(mut queue, clone(edge))
+        }
+    }
+    Ok(false)
+}
+
+fn find_pkg_index(m: source.syntax.Module, id_str: String) -> Option[u32] {
+    for i in 0u64 .. list.len(m.packages) {
+        if m.packages[i].id == id_str {
+            return Some(int.narrow(i))
+        }
+    }
+    None
+}
+
+fn merge_u8_witnesses(
+    mut dst: List[(u8, String)],
+    src: List[(u8, String)],
+) {
+    for (k, p) in src {
+        let mut found = false
+        for (ek, _) in dst {
+            if ek == k {
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut dst, (k, clone(p)))
+        }
+    }
+    list.sort_stable(mut dst, scoped fn(a: (u8, String), b: (u8, String)) -> Order {
+        order.compare(a.0, b.0)
+    })
+}
+
+fn merge_str_set(mut dst: List[String], src: List[String]) {
+    for s in src {
+        list.push(mut dst, clone(s))
+    }
+    list.sort_ordered(mut dst)
+    list.dedup(mut dst)
+}
+
+fn merge_card(
+    mut cards: List[(String, hcompiler.check.RawLibraryCard)],
+    take pkg_id: String,
+    card: hcompiler.check.RawLibraryCard,
+) {
+    for i in 0u64 .. list.len(cards) {
+        if cards[i].0 == pkg_id {
+            cards[i].1.kinds = cards[i].1.kinds | card.kinds
+            cards[i].1.provided = cards[i].1.provided | card.provided
+            merge_str_set(mut cards[i].1.operations, card.operations)
+            if !option.is_some(view cards[i].1.unresolved) {
+                cards[i].1.unresolved = clone(card.unresolved)
+            }
+            merge_u8_witnesses(mut cards[i].1.witnesses, card.witnesses)
+            for ex in card.exports {
+                let mut found = false
+                for j in 0u64 .. list.len(cards[i].1.exports) {
+                    if cards[i].1.exports[j].name == ex.name {
+                        cards[i].1.exports[j].takes = cards[i].1.exports[j].takes | ex.takes
+                        cards[i].1.exports[j].returns = cards[i].1.exports[j].returns | ex.returns
+                        cards[i].1.exports[j].kinds = cards[i].1.exports[j].kinds | ex.kinds
+                        cards[i].1.exports[j].provided = cards[i].1.exports[j].provided | ex.provided
+                        merge_str_set(mut cards[i].1.exports[j].operations, ex.operations)
+                        if !option.is_some(view cards[i].1.exports[j].unresolved) {
+                            cards[i].1.exports[j].unresolved = clone(ex.unresolved)
+                        }
+                        merge_u8_witnesses(mut cards[i].1.exports[j].witnesses, ex.witnesses)
+                        cards[i].1.exports[j].noalloc = ex.noalloc
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    list.push(mut cards[i].1.exports, clone(ex))
+                }
+            }
+            return
+        }
+    }
+    list.push(mut cards, (take pkg_id, clone(card)))
+}
+
+fn check_failed_diag_json(message: String) -> String {
+    let mut out = string.from("[{\"severity\":\"error\",\"kind\":\"refusal\",\"code\":\"package_check_failed\",\"message\":")
+    wire.json_push_str(mut out, clone(message))
+    string.push(mut out, ",\"rendered\":")
+    wire.json_push_str(mut out, message)
+    string.push(mut out, "}]")
+    take out
+}
+
+pub fn check_workspace(
+    res: dp_types.ResolvedGraph,
+    files: List[(String, Bytes)],
+    pins: List[dp_types.PinEntry],
+    prod_lock_text: String,
+    test_lock_text: Option[String],
+    include_tests: bool,
+    std_capture: Bytes,
+) -> Result[CheckOutcome, String] {
+    let mut cards: List[(String, hcompiler.check.RawLibraryCard)] = list.new()
+    let mut violations: List[hcompiler.check.CeilingViolation] = list.new()
+
+    for m in res.workspace.members {
+        let dir = if string.is_empty(m.dir) { "." } else { clone(m.dir) }
+        let use_test_mode = include_tests
+        let capture = build_member_capture_bytes(
+            res.workspace,
+            m,
+            files,
+            prod_lock_text,
+            test_lock_text,
+            use_test_mode,
+        )?
+        let pub_closure = reachable_published_for_member(res, pins, m.id, use_test_mode)?
+        let std_bytes = if member_needs_std(res, m.id, use_test_mode)? {
+            clone(std_capture)
+        } else {
+            list.new()
+        }
+        let inp_res = if use_test_mode {
+            hcompiler.check.member_test_check_input_with_published(take capture, clone(dir), std_bytes, take pub_closure)
+        } else {
+            hcompiler.check.member_check_input_with_published(take capture, clone(dir), std_bytes, take pub_closure)
+        }
+        let inp = match take inp_res {
+            Ok(take v) => take v,
+            Error(take why) => return Error(take why),
+        }
+        let prior = hcompiler.check.source_reads(false)
+        let mut next = hcompiler.check.source_reads(false)
+        let mut module = match hcompiler.check.read_member(inp, 67108864, prior, mut next) {
+            Ok(take mod_v) => take mod_v,
+            Error(source.syntax.Lexical(r)) => {
+                let msg = "\(dp_types.id_str(m.id)) does not check"
+                return Ok(CheckFailed(
+                    code: "package_check_failed",
+                    message: clone(msg),
+                    diagnostics_json: check_failed_diag_json("lexical refusal \(r.code)"),
+                ))
+            },
+            Error(source.syntax.Syntax(code: code, span: _)) => {
+                let msg = "\(dp_types.id_str(m.id)) does not check"
+                return Ok(CheckFailed(
+                    code: "package_check_failed",
+                    message: clone(msg),
+                    diagnostics_json: check_failed_diag_json(source.syntax.fault_text(code)),
+                ))
+            },
+        }
+        let _ = match hcompiler.check.member_entry(inp, module, true) {
+            Ok(take e) => take e,
+            Error(take why) => {
+                let msg = "\(dp_types.id_str(m.id)) does not check"
+                return Ok(CheckFailed(
+                    code: "package_check_failed",
+                    message: clone(msg),
+                    diagnostics_json: check_failed_diag_json(take why),
+                ))
+            },
+        }
+        // Check all items without entry/dependency authority ceilings so
+        // `library_authority_raw` computes every package card and CAP-10 violation.
+        let mut sess = hcompiler.check.session()
+        let checked = match hcompiler.check.check_session_entry(mut sess, mut module, None) {
+            Ok((take chk, _)) => take chk,
+            Error(refusal) => {
+                let msg = "\(dp_types.id_str(m.id)) does not check"
+                return Ok(CheckFailed(
+                    code: "package_check_failed",
+                    message: clone(msg),
+                    diagnostics_json: check_failed_diag_json(clone(refusal.message)),
+                ))
+            },
+        }
+
+        // Collect all published package indices present in `module`.
+        let mut pkg_indices: List[u32] = list.new()
+        for (pid, _) in res.published {
+            let pid_str = dp_types.id_str(pid)
+            if let Some(pidx) = find_pkg_index(module, pid_str) {
+                list.push(mut pkg_indices, pidx)
+            }
+        }
+        // Build CAP-10 ceilings for this member's dependency rows (and workspace members in closure).
+        let mut ceilings: List[hcompiler.check.RawCeiling] = list.new()
+        for wm in res.workspace.members {
+            let wm_inc = use_test_mode && dp_types.id_eq(wm.id, m.id)
+            let edges = dp_workspace.member_resolution_edges(res.workspace, wm, wm_inc)?
+            for (alias, spec) in edges {
+                let (target_id, allowed_mask, table_name) = match spec {
+                    dp_types.DepPublished(id: tid, root_hex: _, source: _, ceiling: mask) => {
+                        let mut is_test_row = false
+                        for (ta, _) in wm.test_deps {
+                            if ta == alias {
+                                is_test_row = true
+                            }
+                        }
+                        let mut in_main = false
+                        for (da, _) in wm.deps {
+                            if da == alias {
+                                in_main = true
+                            }
+                        }
+                        let tname = if is_test_row && !in_main {
+                            "tests.dependencies"
+                        } else {
+                            "dependencies"
+                        }
+                        (clone(tid), mask, tname)
+                    },
+                    _ => continue,
+                }
+                let Some(tidx) = find_pkg_index(module, dp_types.id_str(target_id)) else {
+                    continue
+                }
+                let row = "\(wm.manifest_path): \(table_name).\(alias)"
+                list.push(mut ceilings, hcompiler.check.RawCeiling(
+                    row: take row,
+                    target: tidx,
+                    allowed_grants: allowed_mask,
+                ))
+            }
+        }
+        let (mcards, mviols) = hcompiler.check.library_authority_raw(
+            module,
+            checked,
+            take pkg_indices,
+            take ceilings,
+        )
+        for (pidx, card) in mcards {
+            let pid_str = clone(module.packages[int.widen(pidx)].id)
+            merge_card(mut cards, take pid_str, card)
+        }
+        for v in mviols {
+            let mut dup = false
+            for ev in violations {
+                if ev.row == v.row && ev.package_id == v.package_id {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                list.push(mut violations, clone(v))
+            }
+        }
+    }
+    Ok(CheckOk(CheckedWorkspace(cards: take cards, violations: take violations)))
+}
+
+pub fn render_violation_message(v: hcompiler.check.CeilingViolation) -> String {
+    let prefix = "\(v.row): \(v.package_id)"
+    if let Some(err) = view v.unresolved {
+        return "\(prefix): \(err)"
+    }
+    let mut granted_q = string.new()
+    for i in 0u64 .. list.len(v.granted) {
+        if i > 0 {
+            string.push(mut granted_q, ", ")
+        }
+        wire.json_push_str(mut granted_q, v.granted[i])
+    }
+    let mut denied_s = string.new()
+    for i in 0u64 .. list.len(v.denied) {
+        if i > 0 {
+            string.push(mut denied_s, ", ")
+        }
+        string.push(mut denied_s, v.denied[i])
+    }
+    let mut msg = "\(prefix) reaches \(denied_s), which authority = [\(granted_q)] does not grant"
+    for (kind, hops) in v.witnesses {
+        string.push(mut msg, "\n  \(kind): ")
+        for i in 0u64 .. list.len(hops) {
+            if i > 0 {
+                string.push(mut msg, " -> ")
+            }
+            string.push(mut msg, hops[i])
+        }
+    }
+    take msg
+}
+
+fn push_violation_diagnostic_json(mut out: String, v: hcompiler.check.CeilingViolation) {
+    let msg = render_violation_message(v)
+    string.push(mut out, "{\"severity\":\"error\",\"kind\":\"authority\",\"code\":\"authority_denied\",\"rule\":\"CAP-10\",\"explain\":{\"command\":")
+    wire.json_push_str(mut out, CAP10_COMMAND)
+    string.push(mut out, ",\"spec_url\":")
+    wire.json_push_str(mut out, CAP10_SPEC_URL)
+    string.push(mut out, ",\"statement\":")
+    wire.json_push_str(mut out, CAP10_STATEMENT)
+    string.push(mut out, "},\"message\":")
+    wire.json_push_str(mut out, clone(msg))
+    if !option.is_some(view v.unresolved) {
+        let mut allow_values: List[String] = clone(v.granted)
+        for d in v.denied {
+            let mut present = false
+            for g in allow_values {
+                if g == d {
+                    present = true
+                    break
+                }
+            }
+            if !present {
+                list.push(mut allow_values, clone(d))
+            }
+        }
+        string.push(mut out, ",\"repair\":{\"kind\":\"authority_exceeds_ceiling\",\"package\":")
+        wire.json_push_str(mut out, v.package_id)
+        string.push(mut out, ",\"denied\":")
+        wire.json_push_str_list(mut out, v.denied)
+        string.push(mut out, ",\"granted\":")
+        wire.json_push_str_list(mut out, v.granted)
+        string.push(mut out, ",\"allow_values\":")
+        wire.json_push_str_list(mut out, allow_values)
+        string.push_char(mut out, '}')
+        if !list.is_empty(v.witnesses) {
+            string.push(mut out, ",\"cause_chain\":[")
+            for i in 0u64 .. list.len(v.witnesses) {
+                if i > 0 {
+                    string.push_char(mut out, ',')
+                }
+                let (kind, hops) = view v.witnesses[i]
+                let mut hop_msg = "\(kind): "
+                for j in 0u64 .. list.len(hops) {
+                    if j > 0 {
+                        string.push(mut hop_msg, " -> ")
+                    }
+                    string.push(mut hop_msg, hops[j])
+                }
+                string.push(mut out, "{\"kind\":\"authority_hop\",\"code\":\"authority_denied\",\"rule\":\"CAP-10\",\"message\":")
+                wire.json_push_str(mut out, hop_msg)
+                string.push(mut out, ",\"data\":{\"capability\":")
+                wire.json_push_str(mut out, kind)
+                string.push(mut out, ",\"hops\":")
+                wire.json_push_str_list(mut out, hops)
+                string.push(mut out, ",\"package\":")
+                wire.json_push_str(mut out, v.package_id)
+                string.push(mut out, ",\"row\":")
+                wire.json_push_str(mut out, v.row)
+                string.push(mut out, "}}")
+            }
+            string.push_char(mut out, ']')
+        }
+    }
+    string.push(mut out, ",\"rendered\":")
+    wire.json_push_str(mut out, msg)
+    string.push_char(mut out, '}')
+}
+
+fn split_csv(s: String) -> List[String] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut out: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b',' {
+            if i > start {
+                list.push(mut out, clone(string.slice(s, start, i)))
+            }
+            start = i + 1
+        }
+    }
+    take out
+}
+
+pub fn build_authority_refusal(
+    checked: CheckedWorkspace,
+    edits: List[dp_types.DepEdit],
+    pins: List[dp_types.PinEntry],
+    tests: bool,
+) -> Result[(String, String, String), String] {
+    // Call `evaluator.package_consent.worker` opcode 1 (`run_needs_allow`)!
+    let mut input: Bytes = list.new()
+    wire.bin_put_u8(mut input, 1u8)
+    wire.bin_put_str_list(mut input, wire.grant_names_all())
+    let mut reach_rows: List[(String, bool, u64, u64)] = list.new()
+    for e in edits {
+        if !e.is_bind {
+            continue
+        }
+        if !tests && e.table != dp_types.TABLE_PACKAGE {
+            continue
+        }
+        let Some(pidx) = dp_types.find_pin(pins, e.root_hex) else { continue }
+        let id_text = dp_types.id_str(pins[pidx].id)
+        for (cid, card) in checked.cards {
+            if cid == id_text {
+                list.push(mut reach_rows, (
+                    clone(id_text),
+                    option.is_some(view card.unresolved),
+                    int.widen(card.kinds),
+                    int.widen(e.allow_mask),
+                ))
+                break
+            }
+        }
+    }
+    wire.bin_put_u64(mut input, list.len(reach_rows))
+    for (id_s, unres, kinds, allow) in reach_rows {
+        wire.bin_put_str(mut input, id_s)
+        wire.bin_put_bool(mut input, unres)
+        wire.bin_put_u64(mut input, kinds)
+        wire.bin_put_u64(mut input, allow)
+    }
+    let out = evaluator.package_consent.worker(take input)
+    if list.is_empty(out) || out[0] != 0u8 {
+        return Error("package consent needs_allow failed")
+    }
+    let mut at = 1u64
+    let opt_tag = wire.bin_read_u8(out, mut at)?
+    if opt_tag == 1u8 {
+        let detail = wire.bin_read_str(out, mut at)?
+        let allow_arg = wire.bin_read_str(out, mut at)?
+        let values = split_csv(allow_arg)
+        let mut diag_json = string.from("[{\"severity\":\"error\",\"kind\":\"authority\",\"code\":\"needs_allow\",\"message\":")
+        wire.json_push_str(mut diag_json, clone(detail))
+        string.push(mut diag_json, ",\"repair\":{\"kind\":\"needs_consent_flag\",\"flag\":\"--allow\",\"values\":")
+        wire.json_push_str_list(mut diag_json, values)
+        string.push(mut diag_json, "},\"field\":\"allow\"}")
+        for v in checked.violations {
+            string.push_char(mut diag_json, ',')
+            push_violation_diagnostic_json(mut diag_json, v)
+        }
+        string.push_char(mut diag_json, ']')
+        return Ok(("needs_allow", take detail, take diag_json))
+    }
+    let mut detail = string.new()
+    let mut diag_json = string.from("[")
+    for i in 0u64 .. list.len(checked.violations) {
+        if i > 0 {
+            string.push(mut detail, "\n")
+            string.push_char(mut diag_json, ',')
+        }
+        string.push(mut detail, render_violation_message(checked.violations[i]))
+        push_violation_diagnostic_json(mut diag_json, checked.violations[i])
+    }
+    string.push_char(mut diag_json, ']')
+    Ok(("authority_denied", take detail, take diag_json))
+}

@@ -34,9 +34,11 @@ TEST_FILES_ENV = {
     },
     "hirsel-cli-unittest": FAULT_LAW_FILES | {
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
-        # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
+        # The plans and OS worker beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
         "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
         "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
+        "HIRSEL_DEV_TEST_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
+        "HIRSEL_DEV_TEST_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
         "HIRSEL_DEV_TEST_CACHE": "//:dev-fixture-cache",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
@@ -49,17 +51,21 @@ TEST_FILES_ENV = {
     },
     "hirsel-cli-operator-unittest": {
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
-        # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
+        # The plans and OS worker beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
         "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
         "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
+        "HIRSEL_DEV_TEST_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
+        "HIRSEL_DEV_TEST_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
         "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
     },
     "hirsel-cli-launcher-unittest": {
         "HIRSEL_DEV_FAULT_RUNTIME": "//:runtime-fault-pic",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
-        # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
+        # The plans and OS worker beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
         "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
         "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
+        "HIRSEL_DEV_TEST_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
+        "HIRSEL_DEV_TEST_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
         "HIRSEL_PLACE_TEST_NODE": "//tools/buck2:sdk-node[bin/node]",
@@ -73,11 +79,15 @@ TEST_FILES_ENV = {
     },
     "hirsel-core-rt-test-compiler_input": {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
+        "HIRSEL_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
+        "HIRSEL_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
     },
     "hirsel-compiler-unittest": {
         "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_READ_SOURCE_WORKER": "//:hirsel-read-source",
+        "HIRSEL_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
+        "HIRSEL_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
         # The guest producer beside HIRSEL_COMPILER_WORKER, as an installation holds it.
         "HIRSEL_GUEST_WORKER": "//:hirsel-compiler-pair[hirsel-guest]",
         "HIRSEL_GUEST_MANIFEST": "//:hirsel-compiler-pair[hirsel-guest.manifest]",

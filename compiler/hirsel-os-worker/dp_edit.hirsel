@@ -1,0 +1,200 @@
+// Apply `HIRSELDP` dependency edits to workspace manifests (matching
+// `crates/hirsel-cli-package/src/dependencies.rs::Request::apply` + `edit.rs`).
+
+fn is_local_name(name: String) -> bool {
+    string.starts_with(name, "local/")
+}
+
+fn find_selected_member(ws: dp_types.ParsedWorkspace) -> Result[u64, String] {
+    let Some(sel) = ws.selected_id else {
+        return Error("no workspace member selected")
+    }
+    for i in 0u64 .. list.len(ws.members) {
+        if dp_types.id_eq(ws.members[i].id, sel) {
+            return Ok(i)
+        }
+    }
+    Error("selected workspace member not found")
+}
+
+fn find_dep_in(deps: List[(String, dp_types.DepSpec)], alias: String) -> Option[dp_types.DepSpec] {
+    for (k, v) in deps {
+        if k == alias {
+            return Some(clone(v))
+        }
+    }
+    None
+}
+
+fn build_published_literal(
+    id: dp_types.PkgId,
+    root_hex: String,
+    source: Option[dp_types.SourceLoc],
+    ceiling_mask: u32,
+) -> Result[String, String] {
+    // Call `evaluator.package_consent.worker` opcode 2 (`binding_literal`)
+    // so the generated HCFG binding literal matches `edit.rs` byte-for-byte!
+    let mut input: Bytes = list.new()
+    wire.bin_put_u8(mut input, 2u8)
+    // Some((quote(id.name), id.major, Some(ceiling_str)))
+    wire.bin_put_u8(mut input, 1u8)
+    wire.bin_put_str(mut input, dp_types.hcfg_quote(id.name))
+    wire.bin_put_u32(mut input, id.major)
+    let names = wire.grant_names_from_mask(ceiling_mask)
+    let mut ceiling = string.from("[")
+    for i in 0u64 .. list.len(names) {
+        if i > 0 {
+            string.push(mut ceiling, ", ")
+        }
+        string.push(mut ceiling, names[i])
+    }
+    string.push(mut ceiling, "]")
+    wire.bin_put_opt_str(mut input, Some(take ceiling))
+    // root: Some((quote("sha256:root_hex"), locator_hcfg))
+    wire.bin_put_u8(mut input, 1u8)
+    wire.bin_put_str(mut input, dp_types.hcfg_quote("sha256:\(root_hex)"))
+    wire.bin_put_str(mut input, dp_types.source_loc_hcfg(source))
+    // path: None
+    wire.bin_put_u8(mut input, 0u8)
+
+    let out = evaluator.package_consent.worker(take input)
+    if list.is_empty(out) {
+        return Error("empty binding literal response")
+    }
+    if out[0] != 0u8 {
+        let msg = match string.from_utf8(clone(list.slice(out, 1, list.len(out)))) {
+            Ok(take s) => take s,
+            Error(_) => "binding literal error",
+        }
+        return Error(take msg)
+    }
+    let mut at = 1u64
+    wire.bin_read_str(out, mut at)
+}
+
+fn check_source_conflict(
+    ws: dp_types.ParsedWorkspace,
+    source: dp_types.SourceLoc,
+    root_hex: String,
+    id: dp_types.PkgId,
+) -> Result[(), String] {
+    for m in ws.members {
+        for (_, spec) in m.deps {
+            if let dp_types.DepPublished(id: oid, root_hex: oroot, source: Some(osrc), ceiling: _) = spec {
+                if oroot == root_hex && dp_types.id_eq(oid, id)
+                    && dp_types.source_loc_display(osrc) != dp_types.source_loc_display(source) {
+                    return Error("\(dp_types.id_str(id)): conflicting sources for sha256:\(root_hex)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_edits(
+    req: dp_types.DpRequest,
+    before: dp_types.ParsedWorkspace,
+) -> Result[List[(String, Bytes)], String] {
+    let midx = find_selected_member(before)?
+    let member = view before.members[midx]
+    let mpath = clone(member.manifest_path)
+    let mut files = clone(req.files)
+    let Some(fidx) = dp_types.find_file(files, mpath) else {
+        return Error("missing member manifest \(mpath)")
+    }
+    for change in req.edits {
+        let Some(pidx) = dp_types.find_pin(req.pins, change.root_hex) else {
+            return Error("missing requested root sha256:\(change.root_hex)")
+        }
+        let lib = view req.pins[pidx]
+        let id = clone(lib.id)
+        if is_local_name(id.name) {
+            return Error("\(dp_types.id_str(id)) has a local name; only a workspace member can have one")
+        }
+        let prev = if change.table == dp_types.TABLE_TESTS {
+            find_dep_in(member.test_deps, change.alias)
+        } else {
+            find_dep_in(member.deps, change.alias)
+        }
+        let mut new_source: Option[dp_types.SourceLoc] = None
+        let mut new_ceiling = 0u32
+        let mut skip = false
+        if change.is_bind {
+            let req_src = match change.origin {
+                Some(o) => Some(dp_types.SrcRegistry(clone(o))),
+                None => None,
+            }
+            match prev {
+                None => {
+                    if let Some(s) = clone(req_src) {
+                        check_source_conflict(before, s, change.root_hex, id)?
+                    }
+                    new_source = take req_src
+                    new_ceiling = change.allow_mask
+                },
+                Some(dp_types.DepPublished(id: old_id, root_hex: old_pin, source: old_loc, ceiling: old_mask)) => {
+                    let same_src = match old_loc {
+                        None => !option.is_some(req_src),
+                        Some(a) => match req_src {
+                            Some(b) => dp_types.source_loc_display(a) == dp_types.source_loc_display(b),
+                            None => false,
+                        },
+                    }
+                    if dp_types.id_eq(old_id, id) && same_src && old_pin == change.root_hex && old_mask == change.allow_mask {
+                        skip = true
+                    } else {
+                        return Error("\(change.alias) is already bound; use an update for an existing published dependency")
+                    }
+                },
+                Some(_) => {
+                    return Error("\(change.alias) is already bound; use an update for an existing published dependency")
+                },
+            }
+        } else {
+            match prev {
+                Some(dp_types.DepPublished(id: old_id, root_hex: old_pin, source: old_loc, ceiling: old_mask)) => {
+                    if !dp_types.id_eq(old_id, id) {
+                        return Error("\(change.alias) is not a published binding of \(dp_types.id_str(id))")
+                    }
+                    if old_pin == change.root_hex {
+                        skip = true
+                    } else {
+                        if let Some(dp_types.SrcRegistry(_)) = old_loc {
+                            let Some(old_pidx) = dp_types.find_pin(req.pins, old_pin) else {
+                                return Error("missing previous root sha256:\(old_pin)")
+                            }
+                            let prev_ver = req.pins[old_pidx].version
+                            let cur_ver = lib.version
+                            if dp_types.semver_lt(cur_ver, prev_ver)
+                                || (prev_ver.major == 0 && prev_ver.minor != cur_ver.minor) {
+                                return Error("\(dp_types.id_str(id)): cannot update \(req.pins[old_pidx].version_text) to \(lib.version_text)")
+                            }
+                        }
+                        new_source = clone(old_loc)
+                        new_ceiling = old_mask
+                    }
+                },
+                _ => {
+                    return Error("\(change.alias) is not a published binding of \(dp_types.id_str(id))")
+                },
+            }
+        }
+        if skip {
+            continue
+        }
+        let lit = build_published_literal(id, change.root_hex, new_source, new_ceiling)?
+        let edit_table = if change.table == dp_types.TABLE_TESTS {
+            hcfg_edit.TABLE_TESTS
+        } else {
+            hcfg_edit.TABLE_PACKAGE
+        }
+        let updated = hcfg_edit.set_binding(
+            clone(files[fidx].1),
+            edit_table,
+            change.alias,
+            take lit,
+        )?
+        files[fidx].1 = take updated
+    }
+    Ok(take files)
+}

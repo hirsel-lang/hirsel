@@ -1,5 +1,5 @@
-use super::{Designation, refusal, workspace};
-use crate::{CheckLibraryCaps, Limit, Refusal, workspace::Reader};
+use super::{Designation, refusal};
+use crate::{CheckLibraryCaps, Limit, Refusal, os_worker, workspace::Reader};
 use std::sync::atomic::AtomicBool;
 
 pub const WORKER_ARG: &str = "--hirsel-plan-dependencies";
@@ -19,7 +19,7 @@ pub(super) fn run(grant: &Designation, frame: &[u8], cancelled: &AtomicBool) -> 
     if let Err(error) = admit(frame, grant.bounds) {
         return refusal(error);
     }
-    let (tag, bytes) = workspace::run_worker(grant, WORKER_ARG, frame, cancelled);
+    let (tag, bytes) = os_worker::run_framed(grant, WORKER_ARG, frame, cancelled);
     if tag == 0 && validate(Reader(&bytes), frame[0]).is_err() {
         return refusal(Refusal::Internal("invalid dependency plan reply".into()));
     }

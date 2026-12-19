@@ -45,6 +45,7 @@ load(":rust_rules.bzl",
 load(":compiler_pair.bzl", _hirsel_compiler_pair = "hirsel_compiler_pair")
 load(":script_tests.bzl", _hirsel_script_test = "hirsel_script_test")
 load(":source_tools.bzl",
+     _hirsel_os_worker = "hirsel_os_worker",
      _hirsel_packed_place_worker = "hirsel_packed_place_worker",
      _hirsel_plans_worker = "hirsel_plans_worker",
      _hirsel_read_source_worker = "hirsel_read_source_worker",
@@ -105,6 +106,7 @@ hirsel_darwin_foreign_kit = _hirsel_darwin_foreign_kit
 hirsel_dev_fixture_cache = _hirsel_dev_fixture_cache
 hirsel_ios_gate_inputs = _hirsel_ios_gate_inputs
 hirsel_library = _hirsel_library
+hirsel_os_worker = _hirsel_os_worker
 hirsel_pic_staticlib = _hirsel_pic_staticlib
 hirsel_place_test_install = _hirsel_place_test_install
 hirsel_packed_place_worker = _hirsel_packed_place_worker

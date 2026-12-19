@@ -518,7 +518,10 @@ fn guest_evaluate_worker_seals_before_reading_a_request() {
 #[test]
 fn dependency_worker_seals_before_reading_a_request() {
     if super::host::seccomp_filters(std::process::id()).is_some() {
-        worker_seals_before_reading_a_request(&real_worker_path(), grant::dependencies::WORKER_ARG);
+        worker_seals_before_reading_a_request(
+            &super::os_worker_path(),
+            grant::dependencies::WORKER_ARG,
+        );
     }
 }
 
@@ -614,26 +617,35 @@ fn run_workspace_program(source: &str, dependencies: &str) {
 #[test]
 fn framed_child_runs_with_designated_resources() {
     use crate::GrantSettings;
+    use hirsel_config_schema::install_layout::LIBEXEC;
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let worker = dir.path().join("hirsel");
+    let compiler = dir.path().join("hirsel");
+    std::fs::write(&compiler, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let libexec = dir.path().join(LIBEXEC);
+    std::fs::create_dir_all(&libexec).unwrap();
+    let worker = libexec.join(crate::os_worker::WORKER_NAME);
+    let pin = libexec.join(crate::os_worker::PIN_NAME);
+    let install = |body: &str| {
+        std::fs::write(&worker, body).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&pin, crate::worker_digest(&worker).unwrap().0).unwrap();
+    };
     let bind = |values: &[&str]| {
         grant::Designation::new(
-            worker.clone(),
+            compiler.clone(),
             GrantSettings::read(None, values, 2 << 30).unwrap(),
         )
     };
-    std::fs::write(
-        &worker,
+    install(
         r#"#!/usr/bin/python3 -S
 import os, resource, sys
 sys.stdin.buffer.read()
 cpu = resource.getrlimit(resource.RLIMIT_CPU)[0]
 sys.stdout.buffer.write(b"\x01" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".encode())
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let request = b"HIRSELDP\x00\x00";
     if let Some(reason) = super::host::missing_confinement() {
         assert!(std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none());
@@ -659,11 +671,7 @@ sys.stdout.buffer.write(b"\x01" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".e
             format!("{} {}", d.cpu_seconds, d.memory_bytes).into_bytes()
         )
     );
-    std::fs::write(
-        &worker,
-        "#!/usr/bin/python3 -S\nimport sys, time\nsys.stdin.buffer.read()\ntime.sleep(10)\n",
-    )
-    .unwrap();
+    install("#!/usr/bin/python3 -S\nimport sys, time\nsys.stdin.buffer.read()\ntime.sleep(10)\n");
     assert_eq!(
         bind(&["host.registry.check.wall_ms=100"]).check(request),
         (5, vec![])

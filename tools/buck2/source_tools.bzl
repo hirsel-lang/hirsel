@@ -5,6 +5,23 @@ load(":rust_rules.bzl", "SCRATCH_SH")
 
 def _source_tool_impl(ctx):
     files = {f.short_path: f for f in ctx.attrs.srcs}
+    if ctx.attrs.checker_only:
+        manifest = ctx.actions.declare_output("compiler-checker.hcfg")
+        ctx.actions.run(
+            cmd_args("python3", "-c",
+                     'import pathlib, re, sys; ' +
+                     't = pathlib.Path(sys.argv[1]).read_text().split("\\n    tests:", 1)[0]; ' +
+                     'keep = {"ir","types","check","patterns","intrinsic","pack_export","driver","closed","test_selection"}; ' +
+                     'rows = [f\'        ("{f}", "{u}"),\\n\' for f, u in re.findall(r\'\\("([^"]+)",\\s*"([^"]+)"\\)\', t) ' +
+                     'if u in keep or (u == "standalone" and f == "standalone_sha256.hirsel") or (u == "native" and f == "native_par.hirsel")]; ' +
+                     'm = re.search(r"(    sources:\\s*\\[\\n).*?(\\n    \\],)", t, re.S); ' +
+                     't = t[:m.start(1)] + m.group(1) + "".join(rows) + "    ]," + t[m.end(2):]; ' +
+                     't = t.replace("    dependencies: [\\n", \'    dependencies: [\\n        ("std", Toolchain(package: "std", major: 1, authority: [])),\\n\', 1); ' +
+                     'pathlib.Path(sys.argv[2]).write_text(t.rstrip() + "\\n)\\n")',
+                     files["compiler/hirsel-compiler/hirsel.hcfg"], manifest.as_output()),
+            category = "source_tool_manifest",
+        )
+        files["compiler/hirsel-compiler/hirsel.hcfg"] = manifest
     if ctx.attrs.members:
         files["compiler/hirsel.hcfg"] = ctx.actions.write("hirsel.hcfg", "pkg_v1.Workspace(\n    members: [\n" +
             "".join(['        "{}",\n'.format(m) for m in ctx.attrs.members]) + "    ],\n)\n")
@@ -45,6 +62,7 @@ _source_tool = rule(
     attrs = {
         "program": attrs.string(),
         "binder": attrs.option(attrs.dep(), default = None),
+        "checker_only": attrs.bool(default = False),
         "hirsel": attrs.dep(),
         "members": attrs.list(attrs.string()),
         "arm": attrs.option(attrs.dep(), default = None),
@@ -122,4 +140,16 @@ def hirsel_packed_place_worker(name, hirsel, base_runtime, **kwargs):
                             binary = "toolchains//:hirsel-packed-place", binder = ":hirsel-pin-source", **kwargs)
         return
     _source_tool(name = name, program = "hirsel-packed-place", hirsel = hirsel, runtime = base_runtime,
+                 members = members, binder = ":hirsel-pin-source", srcs = srcs, **kwargs)
+
+def hirsel_os_worker(name, hirsel, base_runtime, **kwargs):
+    members = ["hirsel-os-worker", "hirsel-compiler", "hirsel-read-source", "hirsel-guest-eval", "hirsel-format", "hirsel-source"]
+    srcs = native.glob(["core/core/**", "core/std/**"] + ["compiler/{}/**".format(m) for m in members]) + ["compiler/hirsel.lock"]
+    if BUCK_HOST == "x86_64-unknown-linux-gnu" and not kwargs.get("arm"):
+        _source_tool(name = name, program = "hirsel-os-worker", checker_only = True, hirsel = hirsel, runtime = base_runtime,
+                     members = members, binder = ":hirsel-pin-source", srcs = srcs, **kwargs)
+        _source_tool(name = name + "-dist", program = "hirsel-os-worker", checker_only = True, hirsel = hirsel, runtime = base_runtime,
+                     members = members, binder = ":hirsel-pin-source-dist", srcs = srcs, **kwargs)
+        return
+    _source_tool(name = name, program = "hirsel-os-worker", checker_only = True, hirsel = hirsel, runtime = base_runtime,
                  members = members, binder = ":hirsel-pin-source", srcs = srcs, **kwargs)

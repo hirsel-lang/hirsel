@@ -131,10 +131,7 @@ fn run_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if matches!(
-        arg,
-        MODULE_WORKER | crate::grant::dependencies::WORKER_ARG | crate::grant::app::WORKER_ARG
-    ) {
+    if matches!(arg, MODULE_WORKER | crate::grant::app::WORKER_ARG) {
         use crate::check_library::wire::{STORE_ENV, TOOLCHAIN_ENV};
         command.env(STORE_ENV, job.0.join("store"));
         let worker = host::canonicalize(&service.worker).map_err(unavailable)?;
@@ -184,7 +181,9 @@ fn run_with(
             if (service.plans.is_some()
                 || matches!(
                     arg,
-                    crate::read_source::WORKER_ARG | crate::check_library::WORKER_ARG
+                    crate::read_source::WORKER_ARG
+                        | crate::check_library::WORKER_ARG
+                        | crate::grant::dependencies::WORKER_ARG
                 ))
                 && reply.diagnostics.ends_with(HOST_MEMORY_STOP) =>
         {

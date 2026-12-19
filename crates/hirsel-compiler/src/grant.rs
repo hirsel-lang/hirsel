@@ -21,9 +21,9 @@ pub mod module;
 mod prepared;
 mod workspace;
 
-struct Bound {
+pub(crate) struct Bound {
     admitted_bytes: Mutex<u64>,
-    service: Service,
+    pub(crate) service: Service,
     guest: OnceLock<Result<crate::worker::guest::Producer, String>>,
     _scratch: tempfile::TempDir,
 }
@@ -34,7 +34,7 @@ pub struct Designation {
     worker: PathBuf,
     source_pin: Option<ContentHash>,
     guest_pin: Option<ContentHash>,
-    bounds: CheckLibraryCaps,
+    pub(crate) bounds: CheckLibraryCaps,
     image_bytes: u64,
     evaluate: EvaluateLimits,
     workers: usize,
@@ -69,7 +69,7 @@ impl Designation {
         }
     }
 
-    fn service(&self) -> std::io::Result<Arc<Bound>> {
+    pub(crate) fn service(&self) -> std::io::Result<Arc<Bound>> {
         if !self.worker.is_absolute() {
             return Err(std::io::Error::other(
                 "compiler worker requires an absolute path",
@@ -106,6 +106,12 @@ impl Designation {
             Some(Ok((worker, running))) => service.with_read_source(worker, running),
             Some(Err(error)) => service.without_read_source(format!("source worker: {error}")),
             None => service,
+        };
+        let service = match crate::os_worker::binding(&compiler) {
+            Ok(worker) => service.with_os_worker(worker),
+            Err(error) => {
+                service.without_os_worker(format!("{}: {error}", crate::os_worker::WORKER_NAME))
+            }
         };
         let service = Arc::new(Bound {
             admitted_bytes: Mutex::default(),
