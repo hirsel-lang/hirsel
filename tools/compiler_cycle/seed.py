@@ -131,7 +131,9 @@ def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:
     modules = {"ir", "types", "check", "patterns", "intrinsic", "pack_export", "driver", "closed", "test_selection"}
 
     def selected(file: str, unit: str) -> bool:
-        return unit in modules or (unit == "standalone" and Path(file).name == "standalone_sha256.hirsel")
+        name = Path(file).name
+        return (unit in modules or (unit == "standalone" and name == "standalone_sha256.hirsel")
+                or (unit == "native" and name == "native_par.hirsel"))
 
     text, inventory = _package_inventory(package, select=selected)
     sources = []
