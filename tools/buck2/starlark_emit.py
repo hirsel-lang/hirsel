@@ -282,6 +282,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          name="hirsel-compiler-pair", hirsel="//:hirsel-cli-bin-hirsel",
          read_source="//:hirsel-read-source",
          plans="//:hirsel-plans", os_worker="//:hirsel-os-worker",
+         packed_place="//:hirsel-packed-place",
          guest="//:hirsel-guest-check", visibility=["PUBLIC"])
     emit(out, "hirsel_compiler_pair", name="hirsel-compiler-pair-arm", hirsel="//:hirsel-cli-bin-hirsel",
          read_source="//:hirsel-read-source-arm",

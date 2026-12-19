@@ -63,11 +63,13 @@ TEST_FILES_ENV = {
         "HIRSEL_NATIVE_CLI_DIR": "toolchains//:hirsel-native",
         "HIRSEL_DEV_FAULT_RUNTIME": "//:runtime-fault-pic",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
-        # The plans and OS worker beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
+        # The plans, OS worker and packed-place tool beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
         "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
         "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
         "HIRSEL_DEV_TEST_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
         "HIRSEL_DEV_TEST_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
+        "HIRSEL_DEV_TEST_PACKED_PLACE": "//:hirsel-compiler-pair[hirsel-packed-place]",
+        "HIRSEL_DEV_TEST_PACKED_PLACE_PIN": "//:hirsel-compiler-pair[hirsel-packed-place.pin]",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
         "HIRSEL_PLACE_TEST_NODE": "//tools/buck2:sdk-node[bin/node]",

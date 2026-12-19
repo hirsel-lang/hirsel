@@ -28,6 +28,13 @@ def os_worker_files(os_worker):
         "hirsel-os-worker.pin": os_worker[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0],
     }
 
+def packed_place_files(packed_place):
+    # The packed-place tool and its pin, by installed name in libexec/hirsel.
+    return {
+        "hirsel-packed-place": packed_place[DefaultInfo].default_outputs[0],
+        "hirsel-packed-place.pin": packed_place[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0],
+    }
+
 def _compiler_pair_impl(ctx):
     # A Buck-built hirsel finds its source, guest, and plans workers in
     # libexec/hirsel, as an installation holds them. Content-based paths would
@@ -50,6 +57,10 @@ def _compiler_pair_impl(ctx):
     for name, path in os_worker_files(ctx.attrs.os_worker).items():
         outputs[name] = ctx.actions.copy_file(ctx.actions.declare_output(
             "libexec/hirsel/" + name, has_content_based_path = False), path)
+    if ctx.attrs.packed_place:
+        for name, path in packed_place_files(ctx.attrs.packed_place).items():
+            outputs[name] = ctx.actions.copy_file(ctx.actions.declare_output(
+                "libexec/hirsel/" + name, has_content_based_path = False), path)
     if ctx.attrs.guest:
         for name, path in guest_files(ctx.attrs.guest, BUCK_HOST).items():
             key = "guest-pin" if name.endswith(".pin") else name
@@ -69,6 +80,7 @@ hirsel_compiler_pair = rule(
         "read_source": attrs.dep(),
         "plans": attrs.dep(),
         "os_worker": attrs.dep(),
+        "packed_place": attrs.option(attrs.dep(), default = None),
         "guest": attrs.option(attrs.dep(), default = None),
     },
 )

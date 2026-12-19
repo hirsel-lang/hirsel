@@ -22,11 +22,10 @@ fn build_fixture(dir: &Path) -> PathBuf {
         .args([
             "--backend",
             "cranelift",
-            "--no-debug-bundle",
             "--entry",
             "platform@1/platform/live_handover",
             "--set",
-            "build.root_limit=536870912",
+            "tests.root_limit=536870912",
             "--dir",
             ".",
             "--grant",

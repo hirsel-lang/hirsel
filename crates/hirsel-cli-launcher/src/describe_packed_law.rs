@@ -19,7 +19,12 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
     let home = work.path().join("install");
     let libexec = home.join("libexec/hirsel");
     fs::create_dir_all(&libexec).unwrap();
-    for item in ["hirsel-core-toolchain.json", "core-packages"] {
+    for item in [
+        "hirsel-core-toolchain.json",
+        "core-packages",
+        "libexec/hirsel/hirsel-packed-place",
+        "libexec/hirsel/hirsel-packed-place.pin",
+    ] {
         symlink(install.join(item), home.join(item)).unwrap();
     }
     const CHILD: &str = "HIRSEL_PACKED_DESCRIBE_LAW_CHILD";

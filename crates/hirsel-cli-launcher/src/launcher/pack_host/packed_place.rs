@@ -18,12 +18,14 @@ use std::io::Read;
 use std::path::Path;
 
 /// The recipe at `root` and every object its closure lists, framed as the
-/// publication bundle the tool admits.
+/// publication bundle the tool admits, with `limits` narrowed to the closure
+/// the frame holds. The tool bounds a frame by finite object counts and bytes,
+/// and a host re-reading its own store admits under unbounded ones.
 pub(in crate::launcher) fn recipe_frame(
     store: &CodeStore,
     root: ContentHash,
     limits: &AdmissionLimits,
-) -> Result<Vec<u8>, AdmissionError> {
+) -> Result<(Vec<u8>, AdmissionLimits), AdmissionError> {
     let budget = hirsel_code_admission::limits::budget(limits, None);
     let held = budget.debit();
     let read = |kind, hash, len: u64| -> Result<Vec<u8>, AdmissionError> {
@@ -44,7 +46,14 @@ pub(in crate::launcher) fn recipe_frame(
         }
         members.push((key.kind, key.hash, bytes));
     }
-    Ok(encode_closure_bundle(root, members)?)
+    let framed = AdmissionLimits {
+        closure_objects: limits.closure_objects.min(members.len()),
+        object_bytes: limits
+            .object_bytes
+            .min(members.iter().map(|(_, _, bytes)| bytes.len() as u64).sum()),
+        ..*limits
+    };
+    Ok((encode_closure_bundle(root, members)?, framed))
 }
 
 hirsel_client::wire! {
@@ -181,14 +190,16 @@ impl Check {
                     return Some(why.to_owned());
                 }
                 let approved = approved?;
-                (!approved.exec.contains(&request))
-                    .then(|| format!("the recipe grants Exec={request}; pass --grant 'Exec={request}'"))
-            }
-            (Some(GrantKind::Foreign), [interface]) if let Some(approved) = approved => {
-                (!approved.foreign.contains(interface)).then(|| {
-                    format!("the recipe grants Foreign={interface}; pass --grant Foreign={interface}")
+                (!approved.exec.contains(&request)).then(|| {
+                    format!("the recipe grants Exec={request}; pass --grant 'Exec={request}'")
                 })
             }
+            (Some(GrantKind::Foreign), [interface]) if let Some(approved) = approved => (!approved
+                .foreign
+                .contains(interface))
+            .then(|| {
+                format!("the recipe grants Foreign={interface}; pass --grant Foreign={interface}")
+            }),
             _ => invalid(),
         }
     }
@@ -393,8 +404,8 @@ impl<'a> Serving<'a> {
                 Ok(answer)
             },
         )?;
-        let admitted = Admitted::new(plan)
-            .ok_or("admit-serving: the launch plan does not parse")?;
+        let admitted =
+            Admitted::new(plan).ok_or("admit-serving: the launch plan does not parse")?;
         Ok(Approved {
             admitted,
             audits,

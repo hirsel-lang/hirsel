@@ -359,7 +359,8 @@ pub(in crate::launcher) fn packed_serving<R>(
     serve: impl FnOnce(&mut super::packed_place::Serving<'_>) -> Result<R, String>,
 ) -> Result<R, Error> {
     let limits = admission_limits(root, decoded_bytes)?;
-    let frame = super::packed_place::recipe_frame(&CodeStore::new(code), root.hash, &limits)?;
+    let (frame, limits) =
+        super::packed_place::recipe_frame(&CodeStore::new(code), root.hash, &limits)?;
     let installation = hirsel_code_admission::installation::Installed::discover(
         &hirsel_host_tools::compiler_executable()?,
     )?;
