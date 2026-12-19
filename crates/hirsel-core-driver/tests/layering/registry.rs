@@ -41,8 +41,6 @@ pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-driver-fixtures", Class::TestFixture),
     ("hirsel-test-platform", Class::TestFixture),
     ("hirsel-native-fixtures", Class::TestFixture),
-    ("hirsel-driver-tests", Class::TestFixture),
-    ("hirsel-check-tests", Class::TestFixture),
     ("hirsel-rt-crash-model", Class::TestFixture),
     ("hirsel-rt-sim", Class::TestFixture),
     ("hirsel-bundled", Class::Data),
@@ -107,6 +105,5 @@ pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-exec-helper", Class::Wiring),
     ("hirsel-pack", Class::Wiring),
     ("hirsel-native-host", Class::Wiring),
-    ("hirsel-core-program-tests", Class::Tool),
     ("hirsel-store-retain", Class::Tool),
 ];

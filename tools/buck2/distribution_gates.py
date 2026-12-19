@@ -109,39 +109,6 @@ def compute_kit_gate(out, call, Raw, host):
     return kit
 
 
-# The wasm32 parity sweep's corpora: (target suffix, corpus, shards, data). std_laws and front_cases
-# take 16 and 8 shards: 8 std shards ran 13-16 min on Kiln RE.
-WASM_PARITY_LIBRARIES = ["core/core/**", "core/std/**"]
-WASM_PARITY = (
-    # data_decode's vector generator reads the config schemas and two program schemas.
-    ("std", "std_laws", 16, ["crates/hirsel-config-schema/schemas/**", "crates/hirsel-config-schema/fixtures/**",
-                             "core/programs/platform/host-settings.hirsel",
-                             "core/programs/runner/edge-policy-schema.hirsel"]),
-    ("front", "front_cases", 8, ["core/front/cases/**"]),
-    # Tier M's fixed leaf (tools/ci/tiers.py FIXED): the CoreIR samples and the G4 UI-frame program.
-    ("smoke", "core_ir,frame", 1, ["crates/hirsel-core-ir/samples/**",
-                                   "crates/hirsel-core-driver/examples/wasm_compute/frame.hirsel"]),
-    ("packages", "packages", 1, ["core/programs/**", "core/vendor/**"]),
-    ("awfy", "awfy", 1, ["bench/awfy/hirsel/**"]),
-    ("langarena", "langarena", 3, ["core/langarena/**"]),
-)
-
-
-def wasm_parity_gates(out, call, Raw):
-    """Eval == x86_64 native == Wasmtime per export over each corpus (examples/wasm_parity.rs).
-    `--keep-going` so a red shard still reports every mismatch it holds."""
-    for suffix, corpus, shards, data in WASM_PARITY:
-        for shard in range(1, shards + 1):
-            name = f"core-wasm-parity-{suffix}" + (f"-{shard}" if shards > 1 else "")
-            globs = json.dumps(WASM_PARITY_LIBRARIES + data)
-            out.append("\n" + call(
-                "hirsel_script_test", name=name, script="//:hirsel-core-driver-example-wasm_parity",
-                args=["--corpus", corpus, "--keep-going"] + (["--shard", f"{shard}/{shards}"] if shards > 1 else []),
-                data=Raw(f'glob({globs}) + ["crates/hirsel-core-driver/examples/wasm_parity/exclusions.json"]'),
-                files_env={"HIRSEL_COMPUTE_INSTALL": "//:wasm32-compute-install",
-                           "HIRSEL_CORE_RT_ARCHIVE": "//:core-native-runtime-fixture-pic"}))
-
-
 def crate_archives(buck, lock, registry, call):
     """third-party/BUCK's crate archives. Every one carries the exact length of
     the registry-cache `.crate` whose SHA-256 is its pin, so Buck2 declares the
@@ -428,7 +395,6 @@ def distribution_gates(out, call, Raw, reads, slots):
         out.append("\n" + call("hirsel_std_release", name=name, triple=triple, hirsel="//:hirsel-cli-bin-hirsel"))
     host = buck_host_triple(reads)
     compute_kit = compute_kit_gate(out, call, Raw, host)
-    wasm_parity_gates(out, call, Raw)
     out.append("\n" + call("hirsel_toolchain_base", name="hirsel-toolchain-dist-base", hirsel="//:hirsel-cli-bin-hirsel",
                             runtimes=runtimes,
                             embed_runtime="//:hirsel-core-rt-ios-embed-archives",

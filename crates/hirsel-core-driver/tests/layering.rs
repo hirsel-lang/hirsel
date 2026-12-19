@@ -150,7 +150,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-code-admission"
                         | "hirsel-core-check"
                         | "hirsel-core-driver"
-                        | "hirsel-core-program-tests"
                 )
         }
         _ if from == "hirsel-cli" => {
@@ -455,7 +454,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                 from,
                 "hirsel-core-check"
                     | "hirsel-core-driver"
-                    | "hirsel-core-program-tests"
                     | "hirsel-code-admission"
                     | "hirsel-store-retain"
                     | "hirsel-code-admission-host"

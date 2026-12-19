@@ -108,6 +108,10 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                        "HIRSEL_PLACE_PACKAGES": "//:place-starter-packages"},
         ))
 
+    # In-memory object files; ignored only because the retired archive laws ran it.
+    out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-archive-audit",
+        case_filter="native::archive::tests::audit_only_exempts_optional_imports_from_the_runtime",
+        data=["crates/hirsel-core-driver/Cargo.toml"], files_env={}, shard=True))
     out.append("\n" + call("hirsel_script_test", name="test-core-m1-runner", script="core/tools/test_m1.py",
                             data=Raw('glob(["core/programs/*/hirsel.hcfg"]) + ["core/tools/m1.py", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]')))
     # host: the installed-prefix case runs a program that opens a Dir, which needs the host's openat2.
