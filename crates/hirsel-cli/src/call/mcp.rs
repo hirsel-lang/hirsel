@@ -544,20 +544,10 @@ pub(super) fn entry_help(entry: &Entry) -> Result<String, Error> {
     run_mcp_schema(3, public_entry(entry))
 }
 
-type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
-
 fn run_mcp_schema<T: serde::de::DeserializeOwned>(mode: u8, payload: Value) -> Result<T, Error> {
-    static PROGRAM: std::sync::LazyLock<Result<Box<Program>, String>> =
-        std::sync::LazyLock::new(|| {
-            Ok(Box::new(hirsel_core_eval::validate::prepare_program(
-                "hirsel.mcp-schema.v1",
-                include_bytes!(concat!("../../mcp-schema.", "ir")),
-                include_bytes!(concat!("../../mcp-schema.", "digest")),
-            )?))
-        });
     let mut input = vec![mode];
     serde_json::to_writer(&mut input, &payload)?;
-    let reply = PROGRAM.as_ref().map_err(Clone::clone)?(input)?;
+    let reply = hirsel_cli_launcher::plan("mcp-schema", input)?;
     match reply.split_first() {
         Some((0, body)) => Ok(serde_json::from_slice(body)?),
         Some((1, reason)) => Err(String::from_utf8_lossy(reason).into_owned().into()),

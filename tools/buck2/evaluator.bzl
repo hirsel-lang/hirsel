@@ -146,10 +146,10 @@ _eval_package = rule(
     },
 )
 
-_PLANS = ["compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["aws_endpoint", "fleet_settings", "net_allowances", "saved_plan", "sizing_evidence", "source_tree", "suggestions", "operator_preview", "tape_report", "tape_verdict"]]
+_PLANS = ["compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["aws_endpoint", "fleet_settings", "net_allowances", "saved_plan", "sizing_evidence", "source_tree", "suggestions", "operator_preview", "tape_report", "tape_verdict", "fleet_cli", "dns_providers", "mcp_schema", "place_url"]]
 
 def evaluator_packages(scratch_sh):
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "compute_operations", "compute_signature", "compute_parity_plan", "compiler_flags_plan", "cache_cli", "fleet_cli", "ci_oidc", "git_source", "dev_classes", "dev_history_desk", "dev_history_image", "dev_session_plan", "graph_delta", "package_add_options", "package_consent", "diagnostic", "dns_providers", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "lean_bindings", "lean_audit", "lean_syntax", "lean_stmt_emit", "lean_expr_emit", "lean_extract", "foreign_header", "foreign_imports", "foreign_late_load", "interface_view", "request_envelope", "request_fix", "request_output_plan", "rebind_plan", "recipe_grants", "remote_build_plan", "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan", "environment_plan", "internal_route", "lsp_format", "mcp_schema", "place_url", "resident_route", "show_settings", "sim_boundary", "sim_flags", "test_report", "test_selection", "test_session_row", "package_report", "release_manifest", "elf_strip", "release_partition", "std_partition", "std_record_select", "std_side_select", "launch_config"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "compute_operations", "compute_signature", "compute_parity_plan", "compiler_flags_plan", "cache_cli", "ci_oidc", "git_source", "dev_classes", "dev_history_desk", "dev_history_image", "dev_session_plan", "graph_delta", "package_add_options", "package_consent", "diagnostic", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "lean_bindings", "lean_audit", "lean_syntax", "lean_stmt_emit", "lean_expr_emit", "lean_extract", "foreign_header", "foreign_imports", "foreign_late_load", "interface_view", "request_envelope", "request_fix", "request_output_plan", "rebind_plan", "recipe_grants", "remote_build_plan", "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan", "environment_plan", "internal_route", "lsp_format", "resident_route", "show_settings", "sim_boundary", "sim_flags", "test_report", "test_selection", "test_session_row", "package_report", "release_manifest", "elf_strip", "release_partition", "std_partition", "std_record_select", "std_side_select", "launch_config"]}
     for name in _COMPILER_WORKERS:
         workers[name] = "compiler/hirsel-compiler/" + name + ".hirsel"
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
@@ -200,7 +200,7 @@ def evaluator_packages(scratch_sh):
         ]
     ]
     for name, source in workers.items():
-        inputs = common + [source] + (lock_guest if name == "release_manifest" else []) + (std if name in ["ci_oidc", "package_consent", "dns_providers", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "mcp_schema", "show_settings", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
+        inputs = common + [source] + (lock_guest if name == "release_manifest" else []) + (std if name in ["ci_oidc", "package_consent", "docs_library", "dev_classes", "dev_history_desk", "dev_history_image", "lean_syntax", "compute_descriptor", "interface_view", "request_envelope", "show_settings", "test_report", "test_session_row", "package_report", "release_manifest"] else [])
         _eval_package(
             name = name.replace("_", "-") + "-package",
             program = name,

@@ -31,14 +31,16 @@ pub mod toolchain;
 use hirsel_core_ids::{DefPath, encoding};
 use std::io;
 
-pub(crate) fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+pub fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
     #[cfg(any(test, feature = "host-test-fixtures"))]
     {
         static FIXTURE: std::sync::Once = std::sync::Once::new();
         FIXTURE.call_once(|| {
             if let Some(driver) = std::env::var_os("HIRSEL_DEV_TEST_DRIVER") {
                 let compiler = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../..")
+                    .ancestors()
+                    .nth(2)
+                    .expect("CARGO_MANIFEST_DIR names crates/<crate>")
                     .join(driver)
                     .canonicalize()
                     .expect("HIRSEL_DEV_TEST_DRIVER");

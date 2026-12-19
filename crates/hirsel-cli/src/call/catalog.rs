@@ -143,12 +143,7 @@ pub(crate) mod url {
         }
 
         pub(crate) fn parse(text: &str) -> Result<Self, Error> {
-            let reply = hirsel_core_eval::validate::run_program(
-                "hirsel.place-url.v1",
-                include_bytes!(concat!("../../place-url.", "ir")),
-                include_bytes!(concat!("../../place-url.", "digest")),
-                text.as_bytes().to_vec(),
-            )?;
+            let reply = hirsel_cli_launcher::plan("place-url", text.as_bytes().to_vec())?;
             let bad = || Error::from("malformed place-url reply");
             let (&status, rest) = reply.split_first().ok_or_else(bad)?;
             if status == 1 {

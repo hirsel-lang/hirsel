@@ -228,7 +228,6 @@ fn main() -> io::Result<()> {
     } else {
         let name = program.to_str().unwrap_or_default();
         let domain = match name {
-            "fleet_cli" => "hirsel.fleet-cli.v1",
             "ci_oidc" => "hirsel.ci-oidc.v1",
             "git_source" => "hirsel.git-source.v1",
             "graph_delta" => "hirsel.graph-delta.v1",
@@ -262,7 +261,6 @@ fn main() -> io::Result<()> {
             "dev_history_image" => "hirsel.dev-history-image.v1",
             "dev_session_plan" => "hirsel.dev-session-plan.v1",
             "diagnostic" => "hirsel.diagnostic.v1",
-            "dns_providers" => "hirsel.dns-providers.v1",
             "doc_examples" => "hirsel.doc-examples.v1",
             "docs_library" => "hirsel.docs-library.v1",
             "eval_desk_package" => "hirsel.eval-desk-package.v1",
@@ -290,8 +288,6 @@ fn main() -> io::Result<()> {
             "test_session_row" => "hirsel.test-session-row.v1",
             "sim_flags" => "hirsel.sim-flags.v1",
             "lsp_format" => "hirsel.lsp-format.v1",
-            "mcp_schema" => "hirsel.mcp-schema.v1",
-            "place_url" => "hirsel.place-url.v1",
             "resident_route" => "hirsel.resident-route.v1",
             "submission" => "hirsel.guest-submission.v4",
             "module_plan" => "hirsel.module-plan.v2",

@@ -5,23 +5,11 @@ use hirsel_core_ids::encoding::{encode_fixed, read_fixed};
 use hirsel_host_tools::compiler_executable;
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 
 type Error = Box<dyn std::error::Error>;
 
 fn call<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Result<T, Error> {
-    type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
-    static PROGRAM: LazyLock<Box<Program>> = LazyLock::new(|| {
-        Box::new(
-            hirsel_core_eval::validate::prepare_program(
-                "hirsel.fleet-cli.v1",
-                include_bytes!(concat!("../fleet-cli.", "ir")),
-                include_bytes!(concat!("../fleet-cli.", "digest")),
-            )
-            .expect("sealed fleet cli"),
-        )
-    });
-    let reply = PROGRAM(encode_fixed(&input)?)?;
+    let reply = hirsel_cli_launcher::plan("fleet-cli", encode_fixed(&input)?)?;
     match reply.split_first() {
         Some((0, payload)) => Ok(read_fixed(payload)?),
         Some((1, message)) => Err(std::str::from_utf8(message)?.into()),

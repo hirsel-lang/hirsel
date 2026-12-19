@@ -357,12 +357,7 @@ enum R53Plan {
 
 fn dns_worker<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> Result<T, Error> {
     let encoded = hirsel_core_ids::encoding::encode_fixed(&input)?;
-    let reply = hirsel_core_eval::validate::run_program(
-        "hirsel.dns-providers.v1",
-        include_bytes!(concat!("../dns-providers.", "ir")),
-        include_bytes!(concat!("../dns-providers.", "digest")),
-        encoded,
-    )?;
+    let reply = hirsel_cli_launcher::plan("dns-providers", encoded)?;
     match reply.split_first() {
         Some((0, payload)) => Ok(hirsel_core_ids::encoding::read_fixed(payload)?),
         Some((1, msg)) => Err(String::from_utf8_lossy(msg).into_owned().into()),
