@@ -470,7 +470,7 @@ fn budget_of(m: source.syntax.Module, selected: Option[MemberEntry], def: source
 }
 
 // This evaluator's own host limits. Passing one is host exhaustion, not a budget refusal.
-const CT_MAX_DEPTH: u64 = 256
+const CT_MAX_DEPTH: u64 = 65536
 
 const CT_MAX_POOL: u64 = 65536
 
@@ -637,345 +637,185 @@ fn ct_match_pat(
     false
 }
 
-fn ct_eval_const(
-    m: source.syntax.Module,
-    c: Ctx,
-    local_base: List[u32],
-    mut ev: CtEval,
-    e: source.syntax.ExprId,
-) -> CtStep {
-    if is_constant(c, e) {
-        return CtOk(CtBits(bits_of(c, e)))
-    }
-    let at: u64 = int.widen(e.index)
-    if ev.depth >= CT_MAX_DEPTH {
-        return CtDeep
-    }
-    let k: u64 = int.widen(c.target[at])
-    if m.constants[k].value.index == source.syntax.NO_BODY { return CtNonConst }
-    let saved_frame = ev.frame
-    let (steps, active) = (ev.steps, ev.active)
-    ev.steps = 0
-    ev.active = 0
-    ev.frame = list.len(ev.locals)
-    ev.depth += 1
-    let floors = ct_run_begin(mut ev)
-    let value = m.constants[k].value
-    let res = if c.const_state[k] == DEFERRED {
-        ct_run(m, c, local_base, mut ev, value)
-    } else {
-        ct_eval(m, c, local_base, mut ev, value)
-    }
-    ev.depth -= 1
-    ev.steps = steps
-    ev.active = active
-    list.truncate(mut ev.locals, ev.frame)
-    list.truncate(mut ev.vals, ev.frame)
-    ev.frame = saved_frame
-    ct_run_end(mut ev, floors, res)
-    res
-}
-
-fn ct_eval_call(
+// Start call `e`: a guest function, a constructor, or a core operation over its arguments.
+fn ct_called(
     m: source.syntax.Module,
     c: Ctx,
     local_base: List[u32],
     mut ev: CtEval,
     e: source.syntax.ExprId,
     args: source.syntax.Range,
+) -> CtGo {
+    let at: u64 = int.widen(e.index)
+    let kind = c.kind[at]
+    if kind != FUNCTION && kind != RECORD && kind != VARIANT {
+        match ct_enter(mut ev) {
+            CtOk(_) => {}
+            other => return GoDone(other),
+        }
+    }
+    if kind == FUNCTION {
+        let f = m.functions[int.widen(c.target[at])]
+        if signature_only(f) || f.generics.len > 0 && !f.codec_value {
+            return GoDone(CtNonConst)
+        }
+        return ct_params(m, c, local_base, mut ev, e, args, 0, list.len(ev.ops), list.len(ev.held))
+    }
+    if kind == RECORD || kind == VARIANT {
+        return ct_items(m, c, mut ev, e, JOB_FIELDS, args, 0, list.len(ev.ops))
+    }
+    if kind == STATIC_TEXT || kind == LIST_NEW && args.len == 0
+        && types.element(c.tys, c.types[at]) == Some(types.U8) {
+        return GoDone(ct_buffer(mut ev, list.new()))
+    }
+    if kind == LIST_APPEND || kind == LIST_PUSH {
+        if c.kind[int.widen(arg(m, args, 0).value.index)] != LOCAL { return GoDone(CtNonConst) }
+        ct_job(mut ev, e, JOB_APPEND, 0, 0, 0, CtUnit)
+        return GoEval(arg(m, args, 1).value)
+    }
+    let frozen = kind == FREEZE_BYTES
+        || kind == SAME_WORDS
+            && types.element(c.tys, c.types[at]) == Some(types.U8)
+            && types.static_buffer(c.tys, c.types[int.widen(arg(m, args, 0).value.index)])
+    if kind == SAME_WORDS && !frozen && !scalar(c.types[at]) {
+        return GoDone(CtNonConst)
+    }
+    let n: u64 = if kind == FLOAT_CALL {
+        if is_constant(c, e) { 1 } else { 0 }
+    } else if kind == CHECKED || kind == WRAPPING || kind == SATURATING || kind == DIV_FLOOR || kind == UNWRAP_OR {
+        2
+    } else if kind == ORDER {
+        if c.target[at] < 2 { 2 } else { 3 }
+    } else if kind == ASSERT || kind == FAIL || kind == LIST_LEN || kind == LIST_IS_EMPTY || kind == FREEZE_BYTES
+        || kind == SAME_WORDS || kind == CLONE || kind == NARROW || kind == TRY_NARROW || kind == TRUNCATE
+        || kind == WRAPPING_NEG || kind == COUNT_ONES || kind == LEADING_ZEROS || kind == TRAILING_ZEROS
+        || kind == ILOG2 || kind == UNSIGNED_ABS || kind == INT_ABS || kind == TAG_IS || kind == UNWRAP
+        || kind == CHAR_FROM {
+        1
+    } else {
+        0
+    }
+    if n == 0 {
+        return GoDone(CtNonConst)
+    }
+    ct_job(mut ev, e, JOB_ARG, 0, list.len(ev.ops), n, CtUnit)
+    GoEval(arg(m, args, 0).value)
+}
+
+// Whether argument `i` of a core operation of `kind` may be `v`; past one that may not, the
+// operation's later arguments are not evaluated.
+fn ct_admits(kind: u8, i: u64, v: CtVal) -> bool {
+    if kind == UNWRAP_OR {
+        return i > 0 || match v {
+            CtTag(..) => true,
+            _ => false,
+        }
+    }
+    if kind == FAIL || kind == LIST_LEN || kind == LIST_IS_EMPTY || kind == FREEZE_BYTES || kind == SAME_WORDS
+        || kind == CLONE || kind == TAG_IS || kind == UNWRAP {
+        return true
+    }
+    match v {
+        CtBits(_) => true,
+        _ => false,
+    }
+}
+
+// Core operation `e` over its evaluated arguments `vals`.
+fn ct_builtin(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut ev: CtEval,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    vals: List[CtVal],
 ) -> CtStep {
     let at: u64 = int.widen(e.index)
     let kind = c.kind[at]
     let target = c.target[at]
-    if kind != FUNCTION && kind != RECORD && kind != VARIANT {
-        match ct_enter(mut ev) {
-            CtOk(_) => {}
-            other => return other,
-        }
+    let x = vals[0]
+    let a = match x {
+        CtBits(v) => v,
+        _ => 0,
     }
-    if kind == FLOAT_CALL && is_constant(c, e) {
-        return match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(_)) => CtOk(CtBits(bits_of(c, e))),
-            CtOk(_) => CtNonConst,
-            other => other,
+    let b = if list.len(vals) > 1 {
+        match vals[1] {
+            CtBits(v) => v,
+            _ => 0,
         }
+    } else {
+        0
+    }
+    if kind == FLOAT_CALL {
+        return CtOk(CtBits(bits_of(c, e)))
     }
     if kind == ASSERT {
-        match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(b)) => if b == 0 {
-                return CtFail
-            } else {
-                return CtOk(CtUnit)
-            },
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
+        return if a == 0 { CtFail } else { CtOk(CtUnit) }
     }
     if kind == FAIL {
-        match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(_) => return CtFail,
-            other => return other,
-        }
-    }
-    if kind == FUNCTION {
-        let fn_idx: u64 = int.widen(target)
-        let f = m.functions[fn_idx]
-        if signature_only(f) {
-            return CtNonConst
-        }
-        if f.generics.len > 0 && !f.codec_value {
-            return CtNonConst
-        }
-        let held = list.len(ev.held)
-        let mut arg_vals: List[CtVal] = list.new()
-        let mut mut_locals: List[u32] = list.new()
-        for i in 0u64 .. int.widen(args.len) {
-            let a = arg(m, args, i)
-            if a.mode == source.syntax.MUT {
-                let Name(..) = source.syntax.expr(m, a.value) else {
-                    return CtNonConst
-                }
-                let aat: u64 = int.widen(a.value.index)
-                if c.kind[aat] != LOCAL {
-                    return CtNonConst
-                }
-                let Some(v) = ct_get(ev, c.target[aat]) else {
-                    return CtNonConst
-                }
-                list.push(mut arg_vals, v)
-                list.push(mut mut_locals, c.target[aat])
-            } else {
-                match ct_eval(m, c, local_base, mut ev, a.value) {
-                    CtOk(v) => list.push(mut arg_vals, v),
-                    other => return other,
-                }
-                if a.mode == source.syntax.TAKE { ct_moved(m, c, mut ev, a.value) }
-                list.push(mut mut_locals, NONE)
-            }
-        }
-        ct_enter_takes(m, mut ev, args, arg_vals, held)
-        match ct_enter(mut ev) {
-            CtOk(_) => {}
-            other => return other,
-        }
-        if ev.depth >= CT_MAX_DEPTH {
-            return CtDeep
-        }
-        let saved_frame = ev.frame
-        let base = list.len(ev.locals)
-        ev.frame = base
-        let param_base = local_base[fn_idx]
-        for i in 0u64 .. list.len(arg_vals) {
-            let p_local: u32 = param_base + int.narrow(i)
-            ct_bind(mut ev, p_local, arg_vals[i])
-        }
-        ev.depth += 1
-        ev.active += 1
-        let res = ct_eval(m, c, local_base, mut ev, f.body)
-        ev.active -= 1
-        ev.depth -= 1
-        let mut out_muts: List[CtVal] = list.new()
-        for i in 0u64 .. list.len(mut_locals) {
-            if mut_locals[i] != NONE {
-                let p_local: u32 = param_base + int.narrow(i)
-                match ct_get(ev, p_local) {
-                    Some(v) => list.push(mut out_muts, v),
-                    None => list.push(mut out_muts, CtUnit),
-                }
-            } else {
-                list.push(mut out_muts, CtUnit)
-            }
-        }
-        list.truncate(mut ev.locals, base)
-        list.truncate(mut ev.vals, base)
-        ev.frame = saved_frame
-        for i in 0u64 .. list.len(mut_locals) {
-            if mut_locals[i] != NONE {
-                let _ = ct_set(mut ev, mut_locals[i], out_muts[i])
-            }
-        }
-        return match res {
-            CtOk(v) | CtReturn(v) => CtOk(v),
-            other => other,
-        }
-    }
-    if kind == RECORD || kind == VARIANT {
-        let n: u64 = int.widen(args.len)
-        let mut vals: List[CtVal] = list.new()
-        let named = n > 0 && c.arg_field[low(args)] != NONE
-        if named {
-            list.fill(mut vals, n, CtUnit)
-        }
-        for i in 0u64 .. n {
-            let v = match ct_eval(m, c, local_base, mut ev, arg(m, args, i).value) {
-                CtOk(v) => v,
-                other => return other,
-            }
-            ct_moved(m, c, mut ev, arg(m, args, i).value)
-            if named {
-                vals[int.widen(c.arg_field[low(args) + i])] = v
-            } else {
-                list.push(mut vals, v)
-            }
-        }
-        let Some((start, len)) = ct_pool_push(mut ev, vals) else {
-            return CtHost
-        }
-        if kind == RECORD { return CtOk(CtGroup(start: start, len: len)) }
-        return CtOk(CtTag(tag: target, start: start, len: len))
-    }
-    if kind == STATIC_TEXT || kind == LIST_NEW && args.len == 0
-        && types.element(c.tys, c.types[at]) == Some(types.U8) {
-        return ct_buffer(mut ev, list.new())
-    }
-    if kind == LIST_APPEND || kind == LIST_PUSH {
-        return ct_append(m, c, local_base, mut ev, args, kind == LIST_PUSH)
+        return CtFail
     }
     if kind == LIST_LEN || kind == LIST_IS_EMPTY {
-        let i = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBuffer(i)) => i,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
+        let CtBuffer(i) = x else { return CtNonConst }
         let n = list.len(ev.buffers[i])
         return CtOk(CtBits(if kind == LIST_LEN { n } else if n == 0 { 1 } else { 0 }))
     }
-    if kind == FREEZE_BYTES
-        || kind == SAME_WORDS
-            && types.element(c.tys, c.types[at]) == Some(types.U8)
-            && types.static_buffer(c.tys, c.types[int.widen(arg(m, args, 0).value.index)]) {
-        return ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value)
-    }
-    if kind == SAME_WORDS {
-        if !scalar(c.types[at]) {
-            return CtNonConst
-        }
-        return ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value)
+    if kind == FREEZE_BYTES || kind == SAME_WORDS {
+        return CtOk(x)
     }
     if kind == CLONE {
-        let x = arg(m, args, 0).value
-        let v = match ct_eval(m, c, local_base, mut ev, x) {
-            CtOk(v) => v,
-            other => return other,
-        }
-        let Some(size) = types.logical_size(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) else {
+        let Some(size) = types.logical_size(m, c.tys, c.field_ty, c.types[int.widen(arg(m, args, 0).value.index)]) else {
             return CtNonConst
         }
-        let rows = match v {
+        let rows = match x {
             CtBuffer(i) => list.len(ev.buffers[i]),
             _ => 0,
         }
         if !ct_work(mut ev, size, 4096) || !ct_work(mut ev, rows, 4096) { return CtOutOfTime }
-        return ct_copy(mut ev, v)
+        return ct_copy(mut ev, x)
     }
     if kind == NARROW {
-        let v = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        if !ct_fits_from(target, c.types[at], v) {
+        if !ct_fits_from(target, c.types[at], a) {
             return CtOverflow
         }
-        return CtOk(CtBits(v))
+        return CtOk(CtBits(a))
     }
     if kind == TRY_NARROW {
-        let v = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         let Some(to) = types.option_of(c.tys, c.types[at]) else {
             return CtNonConst
         }
-        if ct_fits_from(target, to, v) {
-            let Some((start, len)) = ct_pool_push(mut ev, [CtBits(v)]) else {
-                return CtHost
-            }
-            return CtOk(CtTag(tag: 1, start: start, len: len))
+        if ct_fits_from(target, to, a) {
+            return ct_some(mut ev, a)
         }
         return CtOk(CtTag(tag: 0, start: 0, len: 0))
     }
     if kind == TRUNCATE {
-        let v = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        return CtOk(CtBits(ct_mask(c.types[at], v)))
+        return CtOk(CtBits(ct_mask(c.types[at], a)))
     }
     if kind == CHECKED {
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        let b = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         let op: u8 = int.narrow(target)
-        let ty = c.types[int.widen(arg(m, args, 0).value.index)]
-        return match evaluate(op, ty, a, b) {
-            Some(r) => match ct_pool_push(mut ev, [CtBits(r)]) {
-                Some((start, len)) => CtOk(CtTag(tag: 1, start: start, len: len)),
-                None => CtHost,
-            },
+        return match evaluate(op, c.types[int.widen(arg(m, args, 0).value.index)], a, b) {
+            Some(r) => ct_some(mut ev, r),
             None => CtOk(CtTag(tag: 0, start: 0, len: 0)),
         }
     }
     if kind == WRAPPING {
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        let b = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         let op: u8 = int.narrow(target)
         return CtOk(CtBits(ct_wrapping(op, c.types[at], a, b)))
     }
     if kind == WRAPPING_NEG {
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         return CtOk(CtBits(ct_mask(c.types[at], int.wrapping_sub(0u64, a))))
     }
     if kind == SATURATING {
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        let b = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         let op: u8 = int.narrow(target)
         return CtOk(CtBits(ct_saturating(op, c.types[at], a, b)))
     }
     if kind == COUNT_ONES || kind == LEADING_ZEROS || kind == TRAILING_ZEROS || kind == ILOG2 {
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         let w = types.width(target)
         let masked = a & unsigned_max(target)
         if kind == ILOG2 {
             if masked == 0 { return CtOk(CtTag(tag: 0, start: 0, len: 0)) }
-            let log = 63u64 - int.widen(int.leading_zeros(masked))
-            let Some((start, len)) = ct_pool_push(mut ev, [CtBits(log)]) else {
-                return CtHost
-            }
-            return CtOk(CtTag(tag: 1, start: start, len: len))
+            return ct_some(mut ev, 63u64 - int.widen(int.leading_zeros(masked)))
         }
         let r: u64 = if kind == COUNT_ONES {
             int.widen(int.count_ones(masked))
@@ -988,11 +828,6 @@ fn ct_eval_call(
         return CtOk(CtBits(r))
     }
     if kind == UNSIGNED_ABS || kind == INT_ABS {
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         let r = if types.is_signed(target) {
             let s: i64 = int.truncate(a)
             if kind == INT_ABS && a == ct_signed_min(target) { return CtOverflow }
@@ -1003,41 +838,17 @@ fn ct_eval_call(
         return CtOk(CtBits(r))
     }
     if kind == DIV_FLOOR {
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        let b = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         return ct_div_floor(c.types[at], a, b)
     }
     if kind == ORDER {
         let ty = c.types[at]
-        let a = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        let b = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
         if target == 0 {
             return CtOk(CtBits(if ct_compare(source.syntax.LT, ty, b, a) { b } else { a }))
         }
         if target == 1 {
             return CtOk(CtBits(if ct_compare(source.syntax.LT, ty, b, a) { a } else { b }))
         }
-        let hi = match ct_eval(m, c, local_base, mut ev, arg(m, args, 2).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
+        let CtBits(hi) = vals[2] else { return CtNonConst }
         if ct_compare(source.syntax.GT, ty, b, hi) {
             return CtFail
         }
@@ -1046,21 +857,13 @@ fn ct_eval_call(
         return CtOk(CtBits(clamped))
     }
     if kind == TAG_IS {
-        let val = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(v) => v,
-            other => return other,
-        }
-        let CtTag(tag: t, ..) = val else {
+        let CtTag(tag: t, ..) = x else {
             return CtNonConst
         }
         return CtOk(CtBits(if t == target { 1 } else { 0 }))
     }
     if kind == UNWRAP {
-        let val = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(v) => v,
-            other => return other,
-        }
-        let CtTag(tag: t, start: start, len: len) = val else {
+        let CtTag(tag: t, start: start, len: len) = x else {
             return CtNonConst
         }
         if t == target && len == 1 {
@@ -1069,61 +872,132 @@ fn ct_eval_call(
         return CtUnwrap
     }
     if kind == UNWRAP_OR {
-        let first_ty = c.types[int.widen(arg(m, args, 0).value.index)]
-        let val = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(v) => v,
-            other => return other,
-        }
-        let CtTag(tag: t, start: start, len: len) = val else {
+        let CtTag(tag: t, start: start, len: len) = x else {
             return CtNonConst
         }
-        let fallback = match ct_eval(m, c, local_base, mut ev, arg(m, args, 1).value) {
-            CtOk(v) => v,
-            other => return other,
-        }
-        let ok_tag: u32 = if types.option_of(c.tys, first_ty) != None { 1 } else { 0 }
+        let ok_tag: u32 = if types.option_of(c.tys, c.types[int.widen(arg(m, args, 0).value.index)]) != None { 1 } else { 0 }
         if t == ok_tag && len == 1 {
             return CtOk(ev.pool[int.widen(start)])
         }
-        return CtOk(fallback)
+        return CtOk(vals[1])
     }
     if kind == CHAR_FROM {
-        let x = match ct_eval(m, c, local_base, mut ev, arg(m, args, 0).value) {
-            CtOk(CtBits(v)) => v,
-            CtOk(_) => return CtNonConst,
-            other => return other,
-        }
-        if x <= 1114111 && !(x >= 55296 && x <= 57343) {
-            let Some((start, len)) = ct_pool_push(mut ev, [CtBits(x)]) else {
-                return CtHost
-            }
-            return CtOk(CtTag(tag: 1, start: start, len: len))
+        if a <= 1114111 && !(a >= 55296 && a <= 57343) {
+            return ct_some(mut ev, a)
         }
         return CtOk(CtTag(tag: 0, start: 0, len: 0))
     }
     CtNonConst
 }
 
-// A group read as a value may outlive the next write to its source. Freeze
-// the pool prefix it sees. Reading through a projection alone creates no alias.
-fn ct_eval(
+// `Some(x)` of a word.
+fn ct_some(mut ev: CtEval, x: u64) -> CtStep {
+    let Some((start, len)) = ct_pool_push(mut ev, [CtBits(x)]) else {
+        return CtHost
+    }
+    CtOk(CtTag(tag: 1, start: start, len: len))
+}
+
+// Gather guest call `e`'s arguments from `i` on the operands from `base`, each its value
+// and the local a `mut` argument writes back to, then enter the callee.
+fn ct_params(
     m: source.syntax.Module,
     c: Ctx,
     local_base: List[u32],
     mut ev: CtEval,
     e: source.syntax.ExprId,
-) -> CtStep {
-    let before: u64 = list.len(ev.pool)
-    let step = ct_read(m, c, local_base, mut ev, e)
-    let CtOk(v) = step else { return step }
-    if ct_holds(v) { list.push(mut ev.held, v) }
-    let held = match v {
-        CtGroup(start: s, ..) => int.widen(s) < before,
-        CtTag(start: s, ..) => int.widen(s) < before,
-        _ => false,
+    args: source.syntax.Range,
+    i: u64,
+    base: u64,
+    held: u64,
+) -> CtGo {
+    for k in i .. int.widen(args.len) {
+        let a = arg(m, args, k)
+        if a.mode != source.syntax.MUT {
+            ct_job(mut ev, e, JOB_PARAM, k, base, held, CtUnit)
+            return GoEval(a.value)
+        }
+        let Name(..) = source.syntax.expr(m, a.value) else {
+            return ct_drop(mut ev, base, CtNonConst)
+        }
+        let aat: u64 = int.widen(a.value.index)
+        if c.kind[aat] != LOCAL {
+            return ct_drop(mut ev, base, CtNonConst)
+        }
+        let Some(v) = ct_get(ev, c.target[aat]) else {
+            return ct_drop(mut ev, base, CtNonConst)
+        }
+        list.push(mut ev.ops, v)
+        list.push(mut ev.ops, CtBits(int.widen(c.target[aat])))
     }
-    if held { ct_share(mut ev, v) }
-    step
+    let mut arg_vals: List[CtVal] = list.new()
+    for k in 0u64 .. int.widen(args.len) {
+        list.push(mut arg_vals, ev.ops[base + 2 * k])
+    }
+    ct_enter_takes(m, mut ev, args, arg_vals, held)
+    match ct_enter(mut ev) {
+        CtOk(_) => {}
+        other => return ct_drop(mut ev, base, other),
+    }
+    if ev.depth >= CT_MAX_DEPTH {
+        return ct_drop(mut ev, base, CtDeep)
+    }
+    let at: u64 = int.widen(e.index)
+    let fn_idx: u64 = int.widen(c.target[at])
+    let saved_frame = ev.frame
+    let locals = list.len(ev.locals)
+    ev.frame = locals
+    let param_base = local_base[fn_idx]
+    for k in 0u64 .. list.len(arg_vals) {
+        let p_local: u32 = param_base + int.narrow(k)
+        ct_bind(mut ev, p_local, arg_vals[k])
+    }
+    ev.depth += 1
+    ev.active += 1
+    ct_job(mut ev, e, JOB_CALL, locals, base, saved_frame, CtUnit)
+    GoEval(m.functions[fn_idx].body)
+}
+
+// Return from guest call job `j` with `r`: the callee's frame ends and each `mut`
+// argument's local takes the value its parameter last held.
+fn ct_returned(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    mut ev: CtEval,
+    j: CtJob,
+    r: CtStep,
+) -> CtGo {
+    ev.active -= 1
+    ev.depth -= 1
+    let Call(args: args, ..) = source.syntax.expr(m, j.e) else { return ct_drop(mut ev, j.a, CtNonConst) }
+    let param_base = local_base[int.widen(c.target[int.widen(j.e.index)])]
+    let mut out_muts: List[CtVal] = list.new()
+    for k in 0u64 .. int.widen(args.len) {
+        let v = if ct_word(ev, j.a + 2 * k + 1) != int.widen(NONE) {
+            let p_local: u32 = param_base + int.narrow(k)
+            match ct_get(ev, p_local) {
+                Some(v) => v,
+                None => CtUnit,
+            }
+        } else {
+            CtUnit
+        }
+        list.push(mut out_muts, v)
+    }
+    list.truncate(mut ev.locals, j.i)
+    list.truncate(mut ev.vals, j.i)
+    ev.frame = j.b
+    for k in 0u64 .. int.widen(args.len) {
+        let local = ct_word(ev, j.a + 2 * k + 1)
+        if local != int.widen(NONE) {
+            let _ = ct_set(mut ev, int.narrow(local), out_muts[k])
+        }
+    }
+    ct_drop(mut ev, j.a, match r {
+        CtOk(v) | CtReturn(v) => CtOk(v),
+        other => other,
+    })
 }
 
 // True when more than one value may hold the group at `start`.
@@ -1156,38 +1030,6 @@ fn ct_share(mut ev: CtEval, v: CtVal) {
     }
 }
 
-// Resolve indices once, from the local outwards, before the right hand side.
-fn ct_place(
-    m: source.syntax.Module,
-    c: Ctx,
-    local_base: List[u32],
-    mut ev: CtEval,
-    x: source.syntax.ExprId,
-    mut path: List[u64],
-) -> CtStep {
-    let at: u64 = int.widen(x.index)
-    match source.syntax.expr(m, x) {
-        Name(..) if c.kind[at] == LOCAL => CtOk(CtBits(int.widen(c.target[at]))),
-        Field(base: b, ..) if c.kind[at] == FIELD => {
-            let root = ct_place(m, c, local_base, mut ev, b, mut path)
-            list.push(mut path, int.widen(c.target[at]))
-            root
-        }
-        Index(base: b, index: ix, ..) => {
-            let root = ct_place(m, c, local_base, mut ev, b, mut path)
-            if let CtOk(_) = root {
-                match ct_eval(m, c, local_base, mut ev, ix) {
-                    CtOk(CtBits(i)) => list.push(mut path, i),
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                }
-            }
-            root
-        }
-        _ => CtNonConst,
-    }
-}
-
 // Copy only shared groups along the written path. Repeated element stores
 // into a private array reuse the same storage under the original pool cap.
 fn ct_store(mut ev: CtEval, group: CtVal, path: List[u64], depth: u64, value: CtVal) -> CtStep {
@@ -1213,549 +1055,6 @@ fn ct_store(mut ev: CtEval, group: CtVal, path: List[u64], depth: u64, value: Ct
     }
     ev.pool[dst + i] = next
     CtOk(CtGroup(start: int.narrow(dst), len: n))
-}
-
-fn ct_read(
-    m: source.syntax.Module,
-    c: Ctx,
-    local_base: List[u32],
-    mut ev: CtEval,
-    e: source.syntax.ExprId,
-) -> CtStep {
-    let at: u64 = int.widen(e.index)
-    let ty = c.types[at]
-    match source.syntax.expr(m, e) {
-        Unit(..) => CtOk(CtUnit),
-        SizeOf(..) => if is_constant(c, e) {
-            CtOk(CtBits(bits_of(c, e)))
-        } else {
-            CtNonConst
-        },
-        Literal(token: t) => if is_constant(c, e) {
-            CtOk(CtBits(bits_of(c, e)))
-        } else if types.static_buffer(c.tys, ty) {
-            let at = static_offset(c.bits[at])
-            let n: u64 = int.widen(list.word_le::[u32](c.statics, at))
-            if ev.byte_count + n > CT_MAX_POOL { return CtHost }
-            ct_buffer(mut ev, clone(list.slice(c.statics, at + 8, at + 8 + n)))
-        } else if source.syntax.token(m, t).kind == source.lex.BYTES {
-            let mut data: Bytes = list.new()
-            if !source.lex.decode(m.source, source.syntax.token(m, t), mut data, CT_MAX_POOL - ev.byte_count) {
-                return CtHost
-            }
-            ct_buffer(mut ev, take data)
-        } else {
-            CtNonConst
-        },
-        Name(..) => if c.kind[at] == LOCAL {
-            match ct_get(ev, c.target[at]) {
-                Some(v) => CtOk(v),
-                None => CtNonConst,
-            }
-        } else if c.kind[at] == CONSTANT {
-            ct_eval_const(m, c, local_base, mut ev, e)
-        } else if c.kind[at] == VARIANT {
-            CtOk(CtTag(tag: c.target[at], start: 0, len: 0))
-        } else if is_constant(c, e) {
-            CtOk(CtBits(bits_of(c, e)))
-        } else {
-            CtNonConst
-        },
-        Field(base: b, ..) => if c.kind[at] == CONSTANT {
-            ct_eval_const(m, c, local_base, mut ev, e)
-        } else if c.kind[at] == VARIANT {
-            CtOk(CtTag(tag: c.target[at], start: 0, len: 0))
-        } else if is_constant(c, e) {
-            CtOk(CtBits(bits_of(c, e)))
-        } else if c.kind[at] == FIELD {
-            match ct_read(m, c, local_base, mut ev, b) {
-                CtOk(CtGroup(start: start, len: len)) => {
-                    let idx: u64 = int.widen(c.target[at])
-                    if idx < int.widen(len) {
-                        CtOk(ev.pool[int.widen(start) + idx])
-                    } else {
-                        CtNonConst
-                    }
-                }
-                CtOk(_) => CtNonConst,
-                other => other,
-            }
-        } else {
-            CtNonConst
-        },
-        Unary(op: op, operand: x, ..) => {
-            if is_constant(c, e) {
-                return CtOk(CtBits(bits_of(c, e)))
-            }
-            let v = match ct_eval(m, c, local_base, mut ev, x) {
-                CtOk(CtBits(v)) => v,
-                CtOk(_) => return CtNonConst,
-                other => return other,
-            }
-            if op == source.syntax.NEG {
-                if types.is_float(ty) {
-                    CtOk(CtBits(float_negate(float_width(ty), v)))
-                } else {
-                    match evaluate(source.syntax.SUB, ty, 0, v) {
-                        Some(r) => CtOk(CtBits(r)),
-                        None => CtOverflow,
-                    }
-                }
-            } else if op == source.syntax.NOT {
-                CtOk(CtBits(1 - v))
-            } else if op == source.syntax.INVERT {
-                CtOk(CtBits(v ^ invert_mask(ty)))
-            } else {
-                CtNonConst
-            }
-        }
-        Binary(op: op, left: l, right: r, ..) => {
-            if op == source.syntax.AND || op == source.syntax.OR {
-                let held = list.len(ev.held)
-                let a = match ct_eval(m, c, local_base, mut ev, l) {
-                    CtOk(CtBits(v)) => v,
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                }
-                ct_release(mut ev, held)
-                if op == source.syntax.AND && a == 0 {
-                    return CtOk(CtBits(0))
-                }
-                if op == source.syntax.OR && a != 0 {
-                    return CtOk(CtBits(1))
-                }
-                let right = ct_eval(m, c, local_base, mut ev, r)
-                ct_release(mut ev, held)
-                return right
-            }
-            let vl = match ct_eval(m, c, local_base, mut ev, l) {
-                CtOk(v) => v,
-                other => return other,
-            }
-            let vr = match ct_eval(m, c, local_base, mut ev, r) {
-                CtOk(v) => v,
-                other => return other,
-            }
-            let lty = c.types[int.widen(l.index)]
-            let order = op >= source.syntax.LT && op <= source.syntax.GE
-            let equal = op == source.syntax.EQ || op == source.syntax.NE
-            if equal {
-                if let CtBuffer(i) = vl {
-                    if let CtBuffer(j) = vr {
-                        let units = list.len(ev.buffers[i]) + list.len(ev.buffers[j])
-                        if !ct_work(mut ev, units, 4096) { return CtOutOfTime }
-                    }
-                }
-                let Some(eq) = ct_equal(ev, vl, vr) else {
-                    return CtNonConst
-                }
-                let holds = if op == source.syntax.EQ { eq } else { !eq }
-                return CtOk(CtBits(if holds { 1 } else { 0 }))
-            }
-            let CtBits(a) = vl else {
-                return CtNonConst
-            }
-            let CtBits(b) = vr else {
-                return CtNonConst
-            }
-            if order {
-                let holds = if types.is_float(lty) {
-                    float_order(op, float_width(lty), a, b)
-                } else {
-                    ct_compare(op, lty, a, b)
-                }
-                return CtOk(CtBits(if holds { 1 } else { 0 }))
-            }
-            ct_arith(op, ty, a, b)
-        }
-        Call(args: args, ..) => ct_eval_call(m, c, local_base, mut ev, e, args),
-        If(condition: x, yes: y, no: n, ..) => {
-            let held = list.len(ev.held)
-            let cond = match ct_eval(m, c, local_base, mut ev, x) {
-                CtOk(CtBits(v)) => v,
-                CtOk(_) => return CtNonConst,
-                other => return other,
-            }
-            ct_release(mut ev, held)
-            if cond != 0 {
-                ct_eval(m, c, local_base, mut ev, y)
-            } else {
-                match n {
-                    Some(other) => ct_eval(m, c, local_base, mut ev, other),
-                    None => CtOk(CtUnit),
-                }
-            }
-        }
-        Block(stmts: stmts, tail: tail, ..) => {
-            let (mark, held) = (list.len(ev.locals), list.len(ev.held))
-            let res = ct_block(m, c, local_base, mut ev, stmts, tail)
-            list.truncate(mut ev.locals, mark)
-            list.truncate(mut ev.vals, mark)
-            ct_release(mut ev, held)
-            res
-        }
-        Return(value: v, ..) => match v {
-            Some(x) => match ct_eval(m, c, local_base, mut ev, x) {
-                CtOk(val) => CtReturn(val),
-                other => other,
-            },
-            None => CtReturn(CtUnit),
-        },
-        Break(value: v, ..) => match v {
-            Some(x) => match ct_eval(m, c, local_base, mut ev, x) {
-                CtOk(val) => CtBreak(val),
-                other => other,
-            },
-            None => CtBreak(CtUnit),
-        },
-        Continue(..) => CtContinue,
-        Loop(body: b, limit: lim, ..) => {
-            let max_iters: Option[u64] = match lim {
-                Some(lx) => match ct_eval(m, c, local_base, mut ev, lx) {
-                    CtOk(CtBits(n)) => Some(n),
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                },
-                None => None,
-            }
-            let mut count = 0u64
-            loop {
-                if let Some(n) = max_iters {
-                    if count >= n {
-                        return CtFail
-                    }
-                    count += 1
-                }
-                match ct_eval(m, c, local_base, mut ev, b) {
-                    CtOk(_) | CtContinue => {}
-                    CtBreak(val) => return CtOk(val),
-                    other => return other,
-                }
-                if !ct_tick(mut ev) {
-                    return CtOutOfTime
-                }
-            }
-        }
-        While(condition: x, body: b, limit: lim, ..) => {
-            let max_iters: Option[u64] = match lim {
-                Some(lx) => match ct_eval(m, c, local_base, mut ev, lx) {
-                    CtOk(CtBits(n)) => Some(n),
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                },
-                None => None,
-            }
-            let mut count = 0u64
-            loop {
-                let held = list.len(ev.held)
-                let cond = match ct_eval(m, c, local_base, mut ev, x) {
-                    CtOk(CtBits(v)) => v,
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                }
-                ct_release(mut ev, held)
-                if cond == 0 {
-                    return CtOk(CtUnit)
-                }
-                if let Some(n) = max_iters {
-                    if count >= n {
-                        return CtFail
-                    }
-                    count += 1
-                }
-                match ct_eval(m, c, local_base, mut ev, b) {
-                    CtOk(_) | CtContinue => {}
-                    CtBreak(_) => return CtOk(CtUnit),
-                    other => return other,
-                }
-                if !ct_tick(mut ev) {
-                    return CtOutOfTime
-                }
-            }
-        }
-        For(pattern: pt, iter: it, body: b, ..) => {
-            if let Interval(low: lo, high: hi, inclusive: inc, ..) = source.syntax.expr(m, it) {
-                let start = match ct_eval(m, c, local_base, mut ev, lo) {
-                    CtOk(CtBits(v)) => v,
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                }
-                let end = match ct_eval(m, c, local_base, mut ev, hi) {
-                    CtOk(CtBits(v)) => v,
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                }
-                let ity = c.types[int.widen(it.index)]
-                let signed = types.is_signed(ity)
-                let mut cur = start
-                loop {
-                    let done = if inc {
-                        if signed {
-                            let sc: i64 = int.truncate(cur)
-                            let se: i64 = int.truncate(end)
-                            sc > se
-                        } else {
-                            cur > end
-                        }
-                    } else if signed {
-                        let sc: i64 = int.truncate(cur)
-                        let se: i64 = int.truncate(end)
-                        sc >= se
-                    } else {
-                        cur >= end
-                    }
-                    if done {
-                        return CtOk(CtUnit)
-                    }
-                    if !ct_match_pat(m, c, mut ev, pt, CtBits(cur)) {
-                        return CtFail
-                    }
-                    match ct_eval(m, c, local_base, mut ev, b) {
-                        CtOk(_) | CtContinue => {}
-                        CtBreak(_) => return CtOk(CtUnit),
-                        other => return other,
-                    }
-                    if !ct_tick(mut ev) {
-                        return CtOutOfTime
-                    }
-                    if inc && cur == end {
-                        return CtOk(CtUnit)
-                    }
-                    cur = int.wrapping_add(cur, 1)
-                }
-            }
-            let iv = match ct_eval(m, c, local_base, mut ev, it) {
-                CtOk(v) => v,
-                other => return other,
-            }
-            let CtGroup(start: start, len: len) = iv else {
-                return CtNonConst
-            }
-            for i in 0u64 .. int.widen(len) {
-                let item = ev.pool[int.widen(start) + i]
-                if !ct_match_pat(m, c, mut ev, pt, item) {
-                    return CtFail
-                }
-                match ct_eval(m, c, local_base, mut ev, b) {
-                    CtOk(_) | CtContinue => {}
-                    CtBreak(_) => return CtOk(CtUnit),
-                    other => return other,
-                }
-                if !ct_tick(mut ev) {
-                    return CtOutOfTime
-                }
-            }
-            CtOk(CtUnit)
-        }
-        Match(subject: x, arms: arms, ..) => {
-            let sv = match ct_eval(m, c, local_base, mut ev, x) {
-                CtOk(v) => v,
-                other => return other,
-            }
-            for i in low(arms) .. high(arms) {
-                let arm = m.arms[i]
-                let mark = list.len(ev.locals)
-                if !ct_match_pat(m, c, mut ev, arm.pattern, sv) {
-                    list.truncate(mut ev.locals, mark)
-                    list.truncate(mut ev.vals, mark)
-                    continue
-                }
-                let held = list.len(ev.held)
-                if let Some(g) = arm.guard {
-                    let ok = match ct_eval(m, c, local_base, mut ev, g) {
-                        CtOk(CtBits(v)) => v != 0,
-                        CtOk(_) => return CtNonConst,
-                        other => return other,
-                    }
-                    ct_release(mut ev, held)
-                    if !ok {
-                        list.truncate(mut ev.locals, mark)
-                        list.truncate(mut ev.vals, mark)
-                        continue
-                    }
-                }
-                let value = ct_eval(m, c, local_base, mut ev, arm.body)
-                ct_release(mut ev, held)
-                return value
-            }
-            CtFail
-        }
-        Try(value: v, ..) => {
-            let vty = c.types[int.widen(v.index)]
-            let tv = match ct_eval(m, c, local_base, mut ev, v) {
-                CtOk(val) => val,
-                other => return other,
-            }
-            let CtTag(tag: tag, start: start, len: len) = tv else {
-                return CtNonConst
-            }
-            if types.option_of(c.tys, vty) != None {
-                if tag == 1 && len == 1 {
-                    CtOk(ev.pool[int.widen(start)])
-                } else {
-                    CtReturn(CtTag(tag: 0, start: 0, len: 0))
-                }
-            } else if tag == 0 && len == 1 {
-                CtOk(ev.pool[int.widen(start)])
-            } else {
-                CtReturn(CtTag(tag: 1, start: start, len: len))
-            }
-        }
-        Ascribe(value: v, ..) | Moved(operand: v, ..) | Entered(body: v, ..) => {
-            ct_eval(m, c, local_base, mut ev, v)
-        }
-        Tuple(items: r, ..) | Elements(items: r, ..) => {
-            let mut vals: List[CtVal] = list.new()
-            for i in 0u64 .. int.widen(r.len) {
-                match ct_eval(m, c, local_base, mut ev, arg(m, r, i).value) {
-                    CtOk(v) => list.push(mut vals, v),
-                    other => return other,
-                }
-                ct_moved(m, c, mut ev, arg(m, r, i).value)
-            }
-            let Some((start, len)) = ct_pool_push(mut ev, vals) else {
-                return CtHost
-            }
-            CtOk(CtGroup(start: start, len: len))
-        }
-        Repeat(value: x, count: k, ..) => {
-            let Some(n) = repeat_count(m, k) else {
-                return CtNonConst
-            }
-            let val = match ct_eval(m, c, local_base, mut ev, x) {
-                CtOk(v) => v,
-                other => return other,
-            }
-            if ev.active > 1 {
-                let Some(size) = types.logical_size(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) else {
-                    return CtNonConst
-                }
-                if !ct_work(mut ev, n * size, 4096) { return CtOutOfTime }
-            }
-            if list.len(ev.pool) + n > CT_MAX_POOL {
-                return CtHost
-            }
-            if n > 1 { ct_share(mut ev, val) }
-            let start: u32 = int.narrow(list.len(ev.pool))
-            for _ in 0u64 .. n {
-                list.push(mut ev.pool, val)
-            }
-            CtOk(CtGroup(start: start, len: int.narrow(n)))
-        }
-        Index(base: b, index: ix, ..) => {
-            let bv = match ct_read(m, c, local_base, mut ev, b) {
-                CtOk(v) => v,
-                other => return other,
-            }
-            let idx = match ct_eval(m, c, local_base, mut ev, ix) {
-                CtOk(CtBits(v)) => v,
-                CtOk(_) => return CtNonConst,
-                other => return other,
-            }
-            match bv {
-                CtGroup(start: start, len: len) => if idx >= int.widen(len) {
-                    CtBounds
-                } else {
-                    CtOk(ev.pool[int.widen(start) + idx])
-                },
-                CtBuffer(i) => if idx >= list.len(ev.buffers[i]) {
-                    CtBounds
-                } else {
-                    CtOk(CtBits(int.widen(ev.buffers[i][idx])))
-                },
-                _ => CtNonConst,
-            }
-        }
-        Format(fields: r, ..) => {
-            for i in 0u64 .. int.widen(r.len) {
-                match ct_eval(m, c, local_base, mut ev, arg(m, r, i).value) {
-                    CtOk(_) => {}
-                    other => return other,
-                }
-            }
-            CtOk(CtText)
-        }
-        _ => CtNonConst,
-    }
-}
-
-// A block's statements, each ending its temporaries, then its tail.
-fn ct_block(
-    m: source.syntax.Module,
-    c: Ctx,
-    local_base: List[u32],
-    mut ev: CtEval,
-    stmts: source.syntax.Range,
-    tail: Option[source.syntax.ExprId],
-) -> CtStep {
-    let held = list.len(ev.held)
-    for i in 0u64 .. int.widen(stmts.len) {
-        let s = int.widen(stmts.start) + i
-        match m.stmts[s] {
-            Let(value: v, ..) => {
-                let val = match ct_eval(m, c, local_base, mut ev, v) {
-                    CtOk(val) => val,
-                    other => return other,
-                }
-                if c.binds[s] != NONE {
-                    if !c.local_view[int.widen(c.binds[s])] { ct_moved(m, c, mut ev, v) }
-                    ct_bind(mut ev, c.binds[s], val)
-                }
-            }
-            Eval(x) => match ct_eval(m, c, local_base, mut ev, x) {
-                CtOk(_) => {}
-                other => return other,
-            },
-            Assign(op: op, target: x, value: v, ..) => {
-                let mut path: List[u64] = list.new()
-                let local: u32 = match ct_place(m, c, local_base, mut ev, x, mut path) {
-                    CtOk(CtBits(root)) => int.narrow(root),
-                    CtOk(_) => return CtNonConst,
-                    other => return other,
-                }
-                let xat: u64 = int.widen(x.index)
-                let Some(current) = ct_get(ev, local) else { return CtNonConst }
-                let mut old = current
-                for i in path {
-                    let CtGroup(start: start, len: len) = old else { return CtNonConst }
-                    if i >= int.widen(len) { return CtBounds }
-                    old = ev.pool[int.widen(start) + i]
-                }
-                let val = if op == source.syntax.SET {
-                    match ct_eval(m, c, local_base, mut ev, v) {
-                        CtOk(val) => { ct_moved(m, c, mut ev, v); val },
-                        other => return other,
-                    }
-                } else {
-                    let CtBits(a) = old else {
-                        return CtNonConst
-                    }
-                    let b = match ct_eval(m, c, local_base, mut ev, v) {
-                        CtOk(CtBits(b)) => b,
-                        CtOk(_) => return CtNonConst,
-                        other => return other,
-                    }
-                    match ct_arith(op, c.types[xat], a, b) {
-                        CtOk(val) => val,
-                        other => return other,
-                    }
-                }
-                let Some(root) = ct_get(ev, local) else { return CtNonConst }
-                let updated = match ct_store(mut ev, root, path, 0, val) {
-                    CtOk(v) => v,
-                    other => return other,
-                }
-                if !ct_set(mut ev, local, updated) {
-                    return CtNonConst
-                }
-            }
-        }
-        ct_release(mut ev, held)
-    }
-    match tail {
-        Some(x) => ct_eval(m, c, local_base, mut ev, x),
-        None => CtOk(CtUnit),
-    }
 }
 
 // Charge a returned run of `def` to its package; the first past its budget is refused (MEM-34).
