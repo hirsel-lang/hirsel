@@ -188,6 +188,10 @@ def owner_units(
         ("dep_edit_cli", (HERE / "prepared_fix.hirsel").read_bytes()),
         ("sdk_protocol_data", sdk_protocol_data.unit_bytes(ROOT)),
         ("sdk_cli", (HERE / "prepared_sdk.hirsel").read_bytes()),
+        ("builtin_rules_cli", (HERE / "config-export/identity.hirsel").read_bytes()),
+        ("builtin_rules_cli", (HERE / "prepared_builtin_rules.hirsel").read_bytes()),
+        ("builtin_rules_cli", config_pins),
+        ("build_describe_cli", (HERE / "prepared_build_describe.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 

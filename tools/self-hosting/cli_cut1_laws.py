@@ -540,6 +540,105 @@ def check_standalone_boot_and_libexec() -> None:
             dev_ctrl_bin.chmod(0o500)
 
 
+def check_builtin_rules_and_build_describe() -> None:
+    import hashlib
+    import shutil
+    import struct
+
+    def verify_seal(raw: bytes) -> tuple[str, bytes]:
+        parts = raw.split(b"\n", 3)
+        assert len(parts) == 4 and parts[0] == b"hirsel.builtin.rules.v3", parts[:3]
+        schema_line = parts[1].decode("ascii")
+        seal_line = parts[2].decode("ascii")
+        assert schema_line.startswith("schema ") and seal_line.startswith("seal "), (schema_line, seal_line)
+        binding = bytes.fromhex(schema_line[len("schema "):])
+        envelope = parts[3]
+        h = hashlib.sha256()
+        for piece in (b"hirsel.builtin.rules.v3", binding, envelope):
+            h.update(struct.pack("<Q", len(piece)))
+            h.update(piece)
+        assert h.hexdigest() == seal_line[len("seal "):], "seal mismatch"
+        return schema_line, envelope
+
+    with tempfile.TemporaryDirectory(prefix="hirsel-cut1-br-") as td:
+        tmp = Path(td)
+        fake_repo = tmp / "repo"
+        for rel in (
+            "crates/hirsel-config-schema/schemas",
+            "core/std/lock-schema.hirsel",
+            "core/programs/platform/host-settings.hirsel",
+            "core/programs/runner/edge-policy-schema.hirsel",
+            "core/programs/registry_policy/policy-schema.hirsel",
+        ):
+            src = ROOT / rel
+            dst = fake_repo / rel
+            if src.is_dir():
+                shutil.copytree(src, dst)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+        # Usage and path-escape guards
+        bad_arity = subprocess.run([str(HIRSEL), "builtin-rules", "a", "b"], cwd=tmp, capture_output=True, text=True)
+        assert bad_arity.returncode == 2 and "usage: hirsel builtin-rules [REPO]" in bad_arity.stderr, bad_arity
+        bad_escape = subprocess.run([str(HIRSEL), "builtin-rules", ".."], cwd=tmp, capture_output=True, text=True)
+        assert bad_escape.returncode == 1 and "Dir=." in bad_escape.stderr, bad_escape
+
+        # Full repo (with pkg_v1.Lock hooked) fails closed cleanly naming missing closed*.hirsel Map/View ops
+        full = subprocess.run([str(HIRSEL), "builtin-rules", "repo"], cwd=tmp, capture_output=True, text=True)
+        assert full.returncode == 1 and "pkg_v1.Lock" in full.stderr and "closed*.hirsel" in full.stderr, full
+        assert not (fake_repo / "crates/hirsel-config-schema/rules").exists(), "fail-closed must write no partial files"
+
+        # With pkg_v1.Lock unhooked in the temp copy, Package, Workspace, and Settings emit
+        # sealed witnesses whose plans and slots match checked-in witnesses byte-for-byte.
+        ls = fake_repo / "core/std/lock-schema.hirsel"
+        ls.write_text(ls.read_text().replace("@validate(check_lock)", "// unhooked for 3-root test"))
+        gen = subprocess.run([str(HIRSEL), "builtin-rules", "repo"], cwd=tmp, capture_output=True, text=True)
+        assert gen.returncode == 0 and gen.stderr == "", gen
+        gen_dir = fake_repo / "crates/hirsel-config-schema/rules"
+        orig_dir = ROOT / "crates/hirsel-config-schema/rules"
+        expected_names = ["pkg_v1.Package.witness", "pkg_v1.Workspace.witness", "registry.Settings.witness"]
+        assert sorted(p.name for p in gen_dir.iterdir()) == expected_names
+        for name in expected_names:
+            gen_schema, gbody = verify_seal((gen_dir / name).read_bytes())
+            orig_schema, obody = verify_seal((orig_dir / name).read_bytes())
+            assert gbody[:56] == obody[:56], f"{name}: envelope header/digest/slot mismatch"
+            glen = int.from_bytes(gbody[56:64], "little")
+            olen = int.from_bytes(obody[56:64], "little")
+            assert glen == olen and gbody[64:64 + glen] == obody[64:64 + olen], f"{name}: plan bytes differ"
+            if name == "registry.Settings.witness":
+                assert gen_schema == orig_schema, f"{name}: schema binding hash mismatch"
+
+        # --build-sdk-describe and build-describe emit working executables + DescribeLaunch JSON
+        subprocess.run([str(HIRSEL), "new", "demo"], cwd=tmp, check=True, capture_output=True, text=True)
+        d1 = subprocess.run(
+            [str(HIRSEL), "--build-sdk-describe", "demo", "--no-debug-bundle", "-o", "demo-bin"],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert d1.returncode == 0 and d1.stderr == "", d1
+        assert json.loads(d1.stdout) == {"n_place": 16777216, "exec": []}, d1.stdout
+        run_bin = subprocess.run([str(tmp / "demo-bin")], capture_output=True, text=True)
+        assert run_bin.returncode == 0 and "Hello, Hirsel!" in run_bin.stdout, run_bin
+
+        d2 = subprocess.run(
+            [str(HIRSEL), "build-describe", "demo", "--set", "place.n_place=33554432", "--grant", "Exec=profiles.hcfg probe", "-o", "demo-bin2"],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert d2.returncode == 0 and d2.stderr == "", d2
+        assert json.loads(d2.stdout) == {"n_place": 33554432, "exec": ["--hirsel-exec=profiles.hcfg probe"]}, d2.stdout
+
+        for bad_args in (
+            ["--set", "place.n_place=0"],
+            ["--set", "unknown.key=1"],
+            ["--set", "place.n_place=65536", "--set", "place.n_place=65536"],
+        ):
+            bad = subprocess.run(
+                [str(HIRSEL), "--build-sdk-describe", "demo", *bad_args, "-o", "demo-bad"],
+                cwd=tmp, capture_output=True, text=True,
+            )
+            assert bad.returncode == 2, (bad_args, bad)
+
+
 def main() -> None:
     global HIRSEL
     HIRSEL = dev_entry.ensure_staged()
@@ -551,6 +650,7 @@ def main() -> None:
     check_version_and_upgrade()
     check_vendor_info_and_docs()
     check_standalone_boot_and_libexec()
+    check_builtin_rules_and_build_describe()
     import pkg_archive_cli_laws
     pkg_archive_cli_laws.main()
     import secret_runner_cli_laws
@@ -561,7 +661,7 @@ def main() -> None:
     cache_discovery_registry_laws.main()
     import sdk_keygen_cli_laws
     sdk_keygen_cli_laws.main()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, builtin-rules, build-describe, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
 
 
 if __name__ == "__main__":

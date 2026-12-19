@@ -5,46 +5,132 @@ pub type Validation {
     sites: List[Site],
 }
 
-pub type CompileError = Schema(LowerRefusal) | Emit(hcompiler.closed.Issue) | Open(evaluator.hook_ops.Refusal) | Layout(u32)
+pub type CompileError =
+    Schema(LowerRefusal)
+    | Emit(hcompiler.closed.Issue)
+    | Open(evaluator.hook_ops.Refusal)
+    | Layout(u32)
 
 /// Produce a validation-only plan. Its nodes describe hook arguments and
 /// sinks. There is no data.decode result slot or executable authority.
 pub fn compile(
-    m: source.syntax.Module, c: hcompiler.check.Checked, module: String, root: u32,
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    module: String,
+    root: u32,
+) -> Result[Validation, CompileError] {
+    compile_plan(m, c, module, root, None)
+}
+
+fn find_or_push_type(mut tys: List[hcompiler.types.TypeRow], row: hcompiler.types.TypeRow) -> u32 {
+    for i in 0u64 .. list.len(tys) {
+        if tys[i] == row {
+            return int.narrow(i)
+        }
+    }
+    let idx: u32 = int.narrow(list.len(tys))
+    list.push(mut tys, row)
+    idx
+}
+
+fn find_data_report_record(m: source.syntax.Module) -> Option[u32] {
+    for i in 0u64 .. list.len(m.records) {
+        let rec = view m.records[i]
+        let owner = view m.units[int.widen(rec.unit)]
+        if owner.package == hcompiler.check.STD_PACKAGE
+            && owner.module == ["data"]
+            && hcompiler.check.spelled(m, rec.name, "Report") {
+            return Some(int.narrow(i))
+        }
+    }
+    None
+}
+
+/// Produce a full decode-witness plan whose `plan.result` is `Result[T, std.data.Report]`
+/// (`Ok`/`Error` cases) so the sealed envelope can be executed by `evaluator.decode`.
+pub fn compile_witness(
+    m: source.syntax.Module,
+    mut c: hcompiler.check.Checked,
+    module: String,
+    root: u32,
+) -> Result[Validation, CompileError] {
+    let Some(report_row) = find_data_report_record(m) else {
+        return Error(Schema(InvalidHook))
+    }
+    let root_ty = find_or_push_type(mut c.tys, hcompiler.types.RecordOf(root))
+    let report_ty = find_or_push_type(mut c.tys, hcompiler.types.RecordOf(report_row))
+    let result_ty = find_or_push_type(
+        mut c.tys,
+        hcompiler.types.ResultOf(ok: root_ty, err: report_ty),
+    )
+    let result_layouts = hcompiler.closed.construction_layouts(m, c, result_ty) ?=> |e| Emit(take e)
+    compile_plan(m, c, module, root, Some((result_ty, take result_layouts)))
+}
+
+fn compile_plan(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    module: String,
+    root: u32,
+    decode_result: Option[(u32, Map[u32, hcompiler.closed.Construction])],
 ) -> Result[Validation, CompileError] {
     let lowered = lower(m, c, module, root) ?=> |e| Schema(take e)
     let mut paths: List[String] = list.new()
-    for u in m.units { list.push(mut paths, clone(u.name)) }
+    for u in m.units {
+        list.push(mut paths, clone(u.name))
+    }
     let mut ops: Bytes = list.new()
     if !list.is_empty(lowered.rules) {
         list.put_word_le(mut ops, 4u32)
         list.put_word_le(mut ops, int.narrow::[u64, u32](list.len(lowered.rules)))
     }
     let mut builder = Builder(nodes: [], seen: map.new())
+    let result_node = match decode_result {
+        Some((result_ty, result_layouts)) => node(m, c, result_layouts, mut builder, result_ty)?,
+        None => 0u32,
+    }
     let mut hooks: List[evaluator.plan.Hook] = list.new()
     for binding in lowered.rules {
-        let row = hcompiler.closed.hook(m, c, paths, binding.function, binding.nominal, module) ?=> |e| Emit(take e)
+        let row = hcompiler.closed.hook(m, c, paths, binding.function, binding.nominal, module)
+            ?=> |e| Emit(take e)
         list.put_word_le(mut ops, int.narrow::[u64, u32](list.len(row.body)))
         list.append(mut ops, row.body)
         let sig = view c.signatures[int.widen(binding.function)]
         let input = node(m, c, row.layouts, mut builder, sig.params[0])?
         let sink = node(m, c, row.layouts, mut builder, sig.params[1])?
-        list.push(mut hooks, evaluator.plan.Hook(nominal: binding.nominal, value: input, check: sink))
+        list.push(
+            mut hooks,
+            evaluator.plan.Hook(nominal: binding.nominal, value: input, check: sink),
+        )
     }
-    let rules: List[evaluator.hook_ops.Rule] = if list.is_empty(ops) { list.new() } else {
+    let rules: List[evaluator.hook_ops.Rule] = if list.is_empty(ops) {
+        list.new()
+    } else {
         evaluator.hook_ops.open(ops) ?=> |e| Open(take e)
     }
     let Builder(nodes: take nodes, ..) = take builder
-    if list.len(rules) != list.len(hooks) { return Error(Schema(InvalidHook)) }
+    if list.len(rules) != list.len(hooks) {
+        return Error(Schema(InvalidHook))
+    }
     for i in 0u64 .. list.len(hooks) {
         let h = hooks[i]
         if rules[i].nominal != h.nominal
-            || !evaluator.hook_ops.binds(ops, rules[i], nodes[int.widen(h.value)], nodes[int.widen(h.check)]) {
+            || !evaluator.hook_ops.binds(
+                ops,
+                rules[i],
+                nodes[int.widen(h.value)],
+                nodes[int.widen(h.check)],
+            ) {
             return Error(Schema(InvalidHook))
         }
     }
     let Lowered(schema: take document, sites: take sites, ..) = take lowered
-    let plan = evaluator.plan.Plan(schema: take document, nodes: take nodes, result: 0, hooks: take hooks)
+    let plan = evaluator.plan.Plan(
+        schema: take document,
+        nodes: take nodes,
+        result: result_node,
+        hooks: take hooks,
+    )
     Ok(Validation(plan: take plan, ops: take ops, rules: take rules, sites: take sites))
 }
 
@@ -56,53 +142,98 @@ type Builder {
 // Read the exact tag emitted by closed.measure, including the niche shared
 // by Option and its dataful arm. Offsets are physical, charges are logical.
 fn tag(raw: Bytes) -> Option[evaluator.plan.Tag] {
-    if raw[0] == 0 { return None }
-    let niche = if raw[10] == 0 { None } else {
+    if raw[0] == 0 {
+        return None
+    }
+    let niche = if raw[10] == 0 {
+        None
+    } else {
         Some(evaluator.plan.Niche(
-            dataful: list.word_le(raw, 11), first: list.word_le(raw, 15),
-            last: list.word_le(raw, 19), start: list.word_le(raw, 23),
+            dataful: list.word_le(raw, 11),
+            first: list.word_le(raw, 15),
+            last: list.word_le(raw, 19),
+            start: list.word_le(raw, 23),
         ))
     }
-    Some(evaluator.plan.Tag(offset: list.word_le(raw, 1), width: int.widen(raw[9]), niche: take niche))
+    Some(evaluator.plan.Tag(
+        offset: list.word_le(raw, 1),
+        width: int.widen(raw[9]),
+        niche: take niche,
+    ))
 }
 
 fn node(
-    m: source.syntax.Module, c: hcompiler.check.Checked, layouts: Map[u32, hcompiler.closed.Construction],
-    mut b: Builder, t: u32,
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    layouts: Map[u32, hcompiler.closed.Construction],
+    mut b: Builder,
+    t: u32,
 ) -> Result[u32, CompileError] {
-    if let Some(id) = map.get(b.seen, t) { return Ok(id) }
+    if let Some(id) = map.get(b.seen, t) {
+        return Ok(id)
+    }
     let i = list.len(b.nodes)
     let id: u32 = int.narrow(i)
     map.insert(mut b.seen, t, id)
     list.push(mut b.nodes, evaluator.plan.Node(size: 0, logical: 0, align: 1, body: Unit))
-    if t == hcompiler.types.UNIT { return Ok(id) }
+    if t == hcompiler.types.UNIT {
+        return Ok(id)
+    }
     let n = if t == hcompiler.types.STRING {
         evaluator.plan.Node(size: 24, logical: 24, align: 8, body: Text)
     } else if let Ok(word) = scalar(t) {
-        let Some(width) = hcompiler.types.logical_size(m, c.tys, c.field_ty, t) else { return Error(Layout(t)) }
+        let Some(width) = hcompiler.types.logical_size(m, c.tys, c.field_ty, t) else {
+            return Error(Layout(t))
+        }
         evaluator.plan.Node(size: width, logical: width, align: width, body: Number(word))
     } else if let ListOf(child) = c.tys[int.widen(t)] {
         let item = node(m, c, layouts, mut b, child)?
         let graph = !hcompiler.types.plain(m, c.tys, c.field_ty, child)
-        evaluator.plan.Node(size: 24, logical: 24, align: 8, body: Sequence(item: item, graph: graph))
+        evaluator.plan.Node(
+            size: 24,
+            logical: 24,
+            align: 8,
+            body: Sequence(item: item, graph: graph),
+        )
     } else if let MapOf(k: key_ty, v: val_ty) = c.tys[int.widen(t)] {
-        if key_ty != hcompiler.types.STRING { return Error(Layout(t)) }
+        if key_ty != hcompiler.types.STRING {
+            return Error(Layout(t))
+        }
         let item = node(m, c, layouts, mut b, val_ty)?
         let v_size = b.nodes[int.widen(item)].size
         let v_align = b.nodes[int.widen(item)].align
         let entries = map_entries(item, v_size, v_align)
         evaluator.plan.Node(size: 24, logical: 24, align: 8, body: Map(entries))
     } else {
-        let Some(layout) = map.get(layouts, t) else { return Error(Layout(t)) }
+        let Some(layout) = map.get(layouts, t) else {
+            return Error(Layout(t))
+        }
         let mut cases: List[evaluator.plan.Case] = list.new()
         let mut body: evaluator.plan.Body = Unit
         for arm in 0u64 .. list.len(layout.offsets) {
             let (name, start) = match c.tys[int.widen(t)] {
                 RecordOf(r) => ("", m.records[int.widen(r)].fields.start),
                 TupleOf(..) => ("", source.syntax.NO_TOKEN),
-                OptionOf(_) => (if arm == 0 { "None" } else { "Some" }, source.syntax.NO_TOKEN),
+                OptionOf(_) => (
+                    if arm == 0 {
+                        "None"
+                    } else {
+                        "Some"
+                    },
+                    source.syntax.NO_TOKEN,
+                ),
+                ResultOf(..) => (
+                    if arm == 0 {
+                        "Ok"
+                    } else {
+                        "Error"
+                    },
+                    source.syntax.NO_TOKEN,
+                ),
                 SumOf(s) => {
-                    let v = m.variants[int.widen::[u32, u64](m.sums[int.widen(s)].variants.start) + arm]
+                    let v = m.variants[
+                        int.widen::[u32, u64](m.sums[int.widen(s)].variants.start) + arm
+                    ]
                     (hcompiler.check.token_text(m, v.name), v.fields.start)
                 },
                 _ => return Error(Layout(t)),
@@ -110,12 +241,25 @@ fn node(
             let parts = hcompiler.types.payload(m, c.tys, c.field_ty, t, int.narrow(arm))
             let mut fields: List[evaluator.plan.Field] = list.new()
             for k in 0u64 .. list.len(parts) {
-                let token = if start == source.syntax.NO_TOKEN { start } else {
+                let token = if start == source.syntax.NO_TOKEN {
+                    start
+                } else {
                     m.fields[int.widen::[u32, u64](start) + k].name
                 }
-                let label = if token == source.syntax.NO_TOKEN { "\(k)" } else { hcompiler.check.token_text(m, token) }
+                let label = if token == source.syntax.NO_TOKEN {
+                    "\(k)"
+                } else {
+                    hcompiler.check.token_text(m, token)
+                }
                 let child = node(m, c, layouts, mut b, parts[k])?
-                list.push(mut fields, evaluator.plan.Field(name: take label, node: child, offset: layout.offsets[arm][k]))
+                list.push(
+                    mut fields,
+                    evaluator.plan.Field(
+                        name: take label,
+                        node: child,
+                        offset: layout.offsets[arm][k],
+                    ),
+                )
             }
             if layout.tag[0] == 0 {
                 body = Record(take fields)
@@ -123,8 +267,15 @@ fn node(
                 list.push(mut cases, evaluator.plan.Case(name: take name, fields: take fields))
             }
         }
-        if !list.is_empty(cases) { body = Sum(tag: tag(layout.tag), cases: take cases) }
-        evaluator.plan.Node(size: layout.size, logical: layout.logical, align: layout.align, body: take body)
+        if !list.is_empty(cases) {
+            body = Sum(tag: tag(layout.tag), cases: take cases)
+        }
+        evaluator.plan.Node(
+            size: layout.size,
+            logical: layout.logical,
+            align: layout.align,
+            body: take body,
+        )
     }
     b.nodes[i] = take n
     Ok(id)
@@ -139,7 +290,10 @@ fn map_entries(item: u32, val_size: u64, val_align: u64) -> evaluator.plan.Entri
             let a = ids[i]
             let b = ids[j]
             if aligns[a] < aligns[b]
-                || (aligns[a] == aligns[b] && (sizes[a] < sizes[b] || (sizes[a] == sizes[b] && a > b))) {
+                || (
+                    aligns[a] == aligns[b]
+                        && (sizes[a] < sizes[b] || (sizes[a] == sizes[b] && a > b))
+                ) {
                 ids[i] = b
                 ids[j] = a
             }
@@ -205,7 +359,9 @@ fn digest_shape(mut out: String, s: evaluator.validate.Schema, index: u32) {
             string.push(mut out, "{\"Tuple\":[")
             let items = view s.tuples[int.widen(k)]
             for i in 0u64 .. list.len(items) {
-                if i > 0 { string.push(mut out, ",") }
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
                 digest_shape(mut out, s, items[i])
             }
             string.push(mut out, "]}")
@@ -222,19 +378,30 @@ fn digest_default(mut out: String, s: evaluator.validate.Schema, f: evaluator.va
     match d {
         Empty => string.push(mut out, "[]"),
         Chars(b) => {
-            let Ok(text) = string.from_utf8(clone(b)) else { fail("default utf8") }
+            let Ok(text) = string.from_utf8(clone(b)) else {
+                fail("default utf8")
+            }
             std.json.push_quoted(mut out, text)
         },
         Raw(b) => {
             string.push(mut out, "[")
             for i in 0u64 .. list.len(b) {
-                if i > 0 { string.push(mut out, ",") }
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
                 string.push(mut out, "\(b[i])")
             }
             string.push(mut out, "]")
         },
         Bits(word) => match s.shapes[int.widen(f.shape)] {
-            Leaf(Bool) => string.push(mut out, if word == 0 { "false" } else { "true" }),
+            Leaf(Bool) => string.push(
+                mut out,
+                if word == 0 {
+                    "false"
+                } else {
+                    "true"
+                },
+            ),
             Leaf(U64) => string.push(mut out, "\"\(word)\""),
             Leaf(U8 | U16 | U32) => string.push(mut out, "\(word)"),
             _ => fail("unsupported default scalar"),
@@ -242,10 +409,17 @@ fn digest_default(mut out: String, s: evaluator.validate.Schema, f: evaluator.va
     }
 }
 
-fn digest_fields(mut out: String, s: evaluator.validate.Schema, fs: List[evaluator.validate.Field], labelled: bool) {
+fn digest_fields(
+    mut out: String,
+    s: evaluator.validate.Schema,
+    fs: List[evaluator.validate.Field],
+    labelled: bool,
+) {
     string.push(mut out, "[")
     for i in 0u64 .. list.len(fs) {
-        if i > 0 { string.push(mut out, ",") }
+        if i > 0 {
+            string.push(mut out, ",")
+        }
         let f = view fs[i]
         if labelled {
             string.push(mut out, "{\"name\":")
@@ -268,7 +442,9 @@ pub fn schema_digest(s: evaluator.validate.Schema, hook_names: List[String]) -> 
     std.json.push_quoted(mut canonical, s.module)
     string.push(mut canonical, ",[")
     for i in 0u64 .. list.len(s.nominals) {
-        if i > 0 { string.push(mut canonical, ",") }
+        if i > 0 {
+            string.push(mut canonical, ",")
+        }
         let n = view s.nominals[i]
         string.push(mut canonical, "{\"module\":")
         std.json.push_quoted(mut canonical, s.module)
@@ -284,11 +460,15 @@ pub fn schema_digest(s: evaluator.validate.Schema, hook_names: List[String]) -> 
             Sum(cases) => {
                 string.push(mut canonical, "{\"Sum\":[")
                 for k in 0u64 .. list.len(cases) {
-                    if k > 0 { string.push(mut canonical, ",") }
+                    if k > 0 {
+                        string.push(mut canonical, ",")
+                    }
                     let c = view cases[k]
                     string.push(mut canonical, "{\"name\":")
                     std.json.push_quoted(mut canonical, c.name)
-                    string.push(mut canonical, ",\"fields\":{\"\(if c.labelled { "Labelled" } else { "Positional" })\":")
+                    string.push(
+                        mut canonical, ",\"fields\":{\"\(if c.labelled { "Labelled" } else { "Positional" })\":",
+                    )
                     digest_fields(mut canonical, s, c.fields, c.labelled)
                     string.push(mut canonical, "}}")
                 }
