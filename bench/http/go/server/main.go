@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -14,8 +13,6 @@ import (
 	"strconv"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
-
 	"hirsel-http-bench/payload"
 )
 
@@ -23,35 +20,11 @@ type message struct {
 	Message string `json:"message"`
 }
 
-func increment(db *sql.DB) (int64, error) {
-	read, err := db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer read.Rollback()
-	var value int64
-	if err := read.QueryRow("SELECT value FROM counter WHERE id = 1").Scan(&value); err != nil {
-		return 0, err
-	}
-	if err := read.Commit(); err != nil {
-		return 0, err
-	}
-	write, err := db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer write.Rollback()
-	if _, err := write.Exec("UPDATE counter SET value = ? WHERE id = 1", value+1); err != nil {
-		return 0, err
-	}
-	return value + 1, write.Commit()
-}
-
-func serveStore(listener net.Listener, db *sql.DB) {
+func serveStore(listener net.Listener, c *counter) error {
 	for {
 		client, err := listener.Accept()
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		var hello [1]byte
 		client.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -60,7 +33,7 @@ func serveStore(listener net.Listener, db *sql.DB) {
 			client.Close()
 			continue
 		}
-		value, err := increment(db)
+		value, err := c.increment()
 		if err != nil {
 			log.Println(err)
 		} else {
@@ -94,28 +67,6 @@ func storeValue(address string) (uint64, error) {
 	return binary.LittleEndian.Uint64(reply[:]), err
 }
 
-func openStore(path string) *sql.DB {
-	db, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_synchronous=FULL")
-	if err != nil {
-		log.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	var mode string
-	var synchronous int
-	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
-		log.Fatalf("SQLite journal_mode = %q, %v", mode, err)
-	}
-	if err := db.QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil || synchronous != 2 {
-		log.Fatalf("SQLite synchronous = %d, %v", synchronous, err)
-	}
-	_, err = db.Exec(`CREATE TABLE counter (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
-INSERT INTO counter VALUES (1, 0)`)
-	if err != nil {
-		log.Fatal(err)
-	}
-	return db
-}
-
 func publishAllocations(file *os.File) {
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
@@ -143,16 +94,19 @@ func main() {
 	runtime.GOMAXPROCS(1)
 	bulkMode := len(os.Args) == 3 && os.Args[2] == "--bulk"
 	if len(os.Args) != 2 && !bulkMode {
-		log.Fatal("expected a fresh SQLite path and an optional --bulk")
+		log.Fatal("expected a fresh counter path and an optional --bulk")
 	}
-	db := openStore(os.Args[1])
-	defer db.Close()
+	store, err := createCounter(os.Args[1])
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer store.Close()
 	place, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer place.Close()
-	go serveStore(place, db)
+	go func() { log.Fatal(serveStore(place, store)) }()
 	placeAddress := place.Addr().String()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /plaintext", func(w http.ResponseWriter, _ *http.Request) {

@@ -43,9 +43,11 @@ server sends one request to an in-process counter owner over loopback and gets
 the updated value back after durability.
 Hirsel uses a place-store read transaction and one write transaction per
 request, and replies to a group of requests after one `store.durable` covers
-its last commit. Hyper+Axum and Go use one SQLite read transaction and one
-write transaction with WAL and synchronous=FULL. All trial databases live on
-the same filesystem. The store route includes a short-lived local connection
+its last commit. Hyper+Axum uses one SQLite read transaction and one write
+transaction with WAL and synchronous=FULL. Go reads its 16-byte counter record
+(value and complement) back from a fresh file, rewrites it in place and fsyncs
+before replying; a reopen refuses a torn record. All trial stores live on the
+same filesystem. The store route includes a short-lived local connection
 in every implementation.
 
 The client schedules arrivals at fixed intervals across 64 HTTP/1.1
