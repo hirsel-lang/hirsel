@@ -7,31 +7,78 @@ fn trusted_input(tools: Dir, name: String, pin: Bytes) -> Result[Bytes, PrepareE
     Ok(take data)
 }
 
-fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result[(u32, Bytes), PrepareError] waits {
+fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result[(u32, List[String], Bytes), PrepareError] waits {
     let tests = match request.invocation {
-        Tests(_, _) => true,
+        Tests(_, _) | TestsSelect(_, _, _) => true,
         Member(_) => false,
     }
-    let standard = if check.requested_std(request.capture, request.member, tests) ?=> |_| Refused {
+    let select_mode = match request.invocation {
+        TestsSelect(_, _, _) => true,
+        _ => false,
+    }
+    let uses_std = match check.requested_std(request.capture, request.member, tests) {
+        Ok(flag) => flag,
+        Error(why) => return Error(if select_mode { CheckFailed(clone(why)) } else { Refused }),
+    }
+    let standard = if uses_std {
         trusted_input(tools, "std@1.capture", standard_pin())?
     } else {
         b""
     }
     let input = if tests {
-        check.member_test_input(request.capture, request.member, standard) ?=> |_| Refused
+        match check.member_test_input(request.capture, request.member, standard) {
+            Ok(take x) => take x,
+            Error(why) => return Error(if select_mode { CheckFailed(clone(why)) } else { Refused }),
+        }
     } else {
         check.member_input(request.capture, request.member, standard) ?=> |_| Refused
     }
     let mut next = check.source_reads(false)
-    let mut m = check.read_member(input, 67108864, check.source_reads(false), mut next)
-        ?=> |_| Refused
-    let shell = trusted_input(tools, "shell", shell_pin())?
-    standalone.bind_target(mut m, shell) ?=> |_| Refused
-    let entry = match request.invocation {
-        Member(_) => check.member_entry(input, m, false) ?=> |_| Refused,
-        Tests(names, fixtures) => check.member_test_suite_with_fixtures(input, m, names, fixtures) ?=> |_| Refused,
+    let mut m = match check.read_member(input, 67108864, check.source_reads(false), mut next) {
+        Ok(take parsed) => take parsed,
+        Error(take fault) => return Error(if select_mode {
+            CheckFailed(driver_call.format_fault(input.text, input.units, take fault))
+        } else {
+            Refused
+        }),
     }
-    let mut checked = check.check_entry(mut m, Some(entry)) ?=> |_| Refused
+    let shell = trusted_input(tools, "shell", shell_pin())?
+    if let Error(_) = standalone.bind_target(mut m, shell) {
+        return Error(if select_mode { CheckFailed("invalid core.target declarations") } else { Refused })
+    }
+    let (take resolved_names, take entry) = match view request.invocation {
+        Member(_) => {
+            let e = check.member_entry(input, m, false) ?=> |_| Refused
+            let empty: List[String] = list.new()
+            (take empty, take e)
+        },
+        Tests(names, fx_names) => {
+            let e = check.member_test_suite_with_fixtures(input, m, names, fx_names) ?=> |_| Refused
+            (clone(names), take e)
+        },
+        TestsSelect(filters, exact, fx_names) => {
+            match check.select_test_suite_with_fixtures(input, m, filters, exact, fx_names) {
+                Ok((take names, take e)) => (take names, take e),
+                Error((code, take why)) => {
+                    if code == 2 {
+                        let (list_entry, _) = check.prepare_test_list_with_fixtures(input, m, fx_names)
+                            ?=> |e| CheckFailed(clone(e.1))
+                        let _ = check.check_entry(mut m, Some(list_entry))
+                            ?=> |r| CheckFailed(driver_call.format_refusal(m, r))
+                        if string.is_empty(why) {
+                            return Error(NoTests("\(request.member) has no tests", true))
+                        }
+                        return Error(NoTests(take why, false))
+                    }
+                    return Error(CheckFailed(take why))
+                },
+            }
+        },
+    }
+    let mut checked = match check.check_entry(mut m, Some(entry)) {
+        Ok(take c) => take c,
+        Error(r) => return Error(if select_mode { CheckFailed(driver_call.format_refusal(m, r)) } else { Refused }),
+    }
     if list.len(fixtures) == 1 {
         let fx = view fixtures[0]
         check.bind_test_fixture(mut checked, fx.name, fx.device, fx.inode) ?=> |why| Compile(clone(why))
@@ -58,5 +105,5 @@ fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result
         },
         Error(_) => return Error(Refused),
     }
-    Ok((input.streams, take image))
+    Ok((input.streams, take resolved_names, take image))
 }

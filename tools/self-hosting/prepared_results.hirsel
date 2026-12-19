@@ -6,6 +6,7 @@ pub type TestResult {
     stdout: Bytes,
     stderr: Bytes,
     elapsed_ns: u64,
+    timed_out: bool,
     cause: Option[String],
     site: Option[String],
     detail: Option[String],
@@ -93,43 +94,215 @@ fn failure(mut row: TestResult) {
     }
 }
 
-fn one_test(p: Prepared, name: String, argv: List[Bytes]) -> Result[TestResult, ExecError] waits {
-    let start = sample_time()
+resource type ActiveTest {
+    index: u64,
+    name: String,
+    start_ns: u64,
+    out: HostFile,
+    err: HostFile,
+}
+
+fn spawn_test(p: Prepared, index: u64, name: String, argv: List[Bytes]) -> Result[(Proc, ActiveTest), ExecError] waits {
+    let start_ns = sample_time()
     let (take proc, take out, take err) = if list.is_empty(p.fixtures) {
         issue_test(p.image, p.device, p.inode, p.workspace, argv)?
     } else {
         let fx = view p.fixtures[0]
         issue_test_fixture(p.image, p.workspace, argv, fx.fd, [p.device, p.inode, fx.device, fx.inode])?
     }
-    let mut child = take proc
-    let status = exec.wait(mut child, Never)?
-    let elapsed_ns = sample_time() - start
+    match ActiveTest(index: index, name: clone(name), start_ns: start_ns, out: take out, err: take err) {
+        Ok(take active) => Ok((take proc, take active)),
+        Error(_) => Error(Other(12)),
+    }
+}
+
+fn finish_active(
+    take slot: ActiveTest,
+    status: Termination,
+    elapsed_ns: u64,
+    timed_out: bool,
+    timeout_secs: u64,
+) -> Result[TestResult, ExecError] waits {
+    let ActiveTest(index: _, name: take name, start_ns: _, out: take out, err: take err) = take slot
     let mut row = TestResult(
-        name: clone(name),
-        status,
-        elapsed_ns,
+        name: take name,
+        status: status,
         stdout: captured(take out)?,
         stderr: captured(take err)?,
-        cause: None,
+        elapsed_ns: elapsed_ns,
+        timed_out: timed_out,
+        cause: if timed_out { Some("timed_out") } else { None },
         site: None,
-        detail: None,
+        detail: if timed_out { Some("timed out after \(timeout_secs)s") } else { None },
     )
-    failure(mut row)
+    if !timed_out {
+        failure(mut row)
+    }
     Ok(take row)
 }
 
-pub fn run(take p: Prepared, stdio: Stdio) -> Result[Outcome, ExecError] waits {
+fn one_test(p: Prepared, name: String, argv: List[Bytes]) -> Result[TestResult, ExecError] waits {
+    let (take proc, take slot) = spawn_test(p, 0, name, argv)?
+    let mut child = take proc
+    let status = exec.wait(mut child, Never)?
+    let elapsed_ns = sample_time() - slot.start_ns
+    finish_active(take slot, status, elapsed_ns, false, 0)
+}
+
+fn run_suite(
+    p: Prepared,
+    names: List[String],
+    jobs: Option[u64],
+    timeout_secs: Option[u64],
+) -> Result[List[TestResult], ExecError] waits {
+    let total = list.len(names)
+    if total == 0 {
+        return Ok(list.new())
+    }
+    if total == 1 && timeout_secs == None {
+        return Ok([one_test(p, names[0], p.argv)?])
+    }
+    let mut limit = match jobs {
+        Some(n) => if n == 0 {
+            1u64
+        } else if n > 256 {
+            256u64
+        } else {
+            n
+        },
+        None => test_parallelism(),
+    }
+    if limit > total {
+        limit = total
+    }
+    let limit_ns: Option[u64] = match timeout_secs {
+        Some(secs) => Some(
+            if secs > 86400000u64 {
+                86400000000000000u64
+            } else {
+                secs * 1000000000u64
+            },
+        ),
+        None => None,
+    }
+    let timeout_label: u64 = option.unwrap_or(timeout_secs, 0u64)
+    let mut slots: List[Option[TestResult]] = list.with_capacity(total)
+    for _ in 0u64 .. total {
+        list.push(mut slots, None)
+    }
+    let mut procs: List[Proc] = list.with_capacity(limit)
+    let mut active: List[ActiveTest] = list.with_capacity(limit)
+    let mut next = 0u64
+    while list.len(procs) < limit && next < total {
+        let argv = if total == 1 {
+            clone(p.argv)
+        } else {
+            [clone(p.argv[0]), argument(names[next])?]
+        }
+        let (take proc, take item) = spawn_test(p, next, names[next], argv)?
+        list.push(mut procs, take proc)
+        list.push(mut active, take item)
+        next += 1
+    }
+    while !list.is_empty(procs) {
+        let poll_ms: i64 = match limit_ns {
+            None => -1i64,
+            Some(max_ns) => {
+                let now = sample_time()
+                let mut earliest = active[0].start_ns + max_ns
+                for i in 1u64 .. list.len(active) {
+                    let dl = active[i].start_ns + max_ns
+                    if dl < earliest {
+                        earliest = dl
+                    }
+                }
+                if now >= earliest {
+                    0i64
+                } else {
+                    let rem_ms = (earliest - now + 999999u64) / 1000000u64
+                    if rem_ms > 2147483647u64 {
+                        2147483647i64
+                    } else {
+                        int.narrow(rem_ms)
+                    }
+                }
+            },
+        }
+        let mut ready = poll_ready(procs, poll_ms)?
+        while ready < list.len(procs) {
+            let last = list.len(procs) - 1
+            if ready != last {
+                list.swap(mut procs, ready, last)
+                list.swap(mut active, ready, last)
+            }
+            let Some(take proc) = list.pop(mut procs) else { return Error(Other(5)) }
+            let Some(take slot) = list.pop(mut active) else { return Error(Other(5)) }
+            let mut child = take proc
+            let status = exec.wait(mut child, Never)?
+            let elapsed_ns = sample_time() - slot.start_ns
+            let idx = slot.index
+            let row = finish_active(take slot, status, elapsed_ns, false, 0)?
+            let _ = list.set(mut slots, idx, Some(take row))
+            if list.is_empty(procs) {
+                break
+            }
+            ready = poll_ready(procs, 0i64)?
+        }
+        if let Some(max_ns) = limit_ns {
+            let now = sample_time()
+            let mut i = 0u64
+            while i < list.len(procs) {
+                if now >= active[i].start_ns && now - active[i].start_ns >= max_ns {
+                    let last = list.len(procs) - 1
+                    if i != last {
+                        list.swap(mut procs, i, last)
+                        list.swap(mut active, i, last)
+                    }
+                    let Some(take proc) = list.pop(mut procs) else { return Error(Other(5)) }
+                    let Some(take slot) = list.pop(mut active) else { return Error(Other(5)) }
+                    // Dropping `proc` kills its process group and reaps the leader via exec_drop.
+                    let _ = take proc
+                    let elapsed_ns = now - slot.start_ns
+                    let idx = slot.index
+                    let row = finish_active(take slot, Signalled(9u8), elapsed_ns, true, timeout_label)?
+                    let _ = list.set(mut slots, idx, Some(take row))
+                } else {
+                    i += 1
+                }
+            }
+        }
+        while list.len(procs) < limit && next < total {
+            let argv = if total == 1 {
+                clone(p.argv)
+            } else {
+                [clone(p.argv[0]), argument(names[next])?]
+            }
+            let (take proc, take item) = spawn_test(p, next, names[next], argv)?
+            list.push(mut procs, take proc)
+            list.push(mut active, take item)
+            next += 1
+        }
+    }
+    let mut rows: List[TestResult] = list.with_capacity(total)
+    for i in 0u64 .. total {
+        let Some(take row) = list.set(mut slots, i, None) else { return Error(Other(5)) }
+        list.push(mut rows, take row)
+    }
+    Ok(take rows)
+}
+
+pub fn run_tests(
+    take p: Prepared,
+    stdio: Stdio,
+    jobs: Option[u64],
+    timeout_secs: Option[u64],
+) -> Result[Outcome, ExecError] waits {
     let Tests(names, _) = view p.invocation else {
         return Ok(Program(execute(p, p.argv)?))
     }
-    let mut rows: List[TestResult] = list.new()
-    for name in names {
-        let row = if list.len(names) == 1 {
-            one_test(p, name, p.argv)?
-        } else {
-            one_test(p, name, [clone(p.argv[0]), argument(name)?])?
-        }
-        list.push(mut rows, take row)
-    }
-    Ok(Suite(take rows))
+    Ok(Suite(run_suite(p, names, jobs, timeout_secs)?))
+}
+
+pub fn run(take p: Prepared, stdio: Stdio) -> Result[Outcome, ExecError] waits {
+    run_tests(take p, stdio, None, None)
 }

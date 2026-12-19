@@ -985,4 +985,148 @@ prepared_issue_installed:
 .hidden prepared_time
 .set prepared_time, .text.mono_ns
 .include "libexec-helper-x86_64.s"
+
+.section .text,"ax",@progbits
+# Return the number of CPUs in the current process affinity mask, clamped to [1, 32].
+.globl prepared_parallelism
+.hidden prepared_parallelism
+.type prepared_parallelism,@function
+prepared_parallelism:
+    sub rsp, 128
+    xor eax, eax
+    mov ecx, 16
+    mov rdi, rsp
+    rep stosq
+    xor edi, edi                     # pid = 0 (self)
+    mov esi, 128
+    mov rdx, rsp
+    mov eax, 204                     # sched_getaffinity
+    syscall
+    cmp rax, 0
+    jle .Lpar_one
+    cmp rax, 128
+    jbe .Lpar_count
+    mov eax, 128
+.Lpar_count:
+    mov rcx, rax
+    xor eax, eax
+    xor r8d, r8d
+.Lpar_byte:
+    movzx edx, byte ptr [rsp + r8]
+.Lpar_bit:
+    test edx, edx
+    jz .Lpar_next
+    mov r9d, edx
+    and r9d, 1
+    add eax, r9d
+    shr edx, 1
+    jmp .Lpar_bit
+.Lpar_next:
+    inc r8
+    cmp r8, rcx
+    jb .Lpar_byte
+    test eax, eax
+    jz .Lpar_one
+    cmp eax, 32
+    jbe .Lpar_done
+    mov eax, 32
+    jmp .Lpar_done
+.Lpar_one:
+    mov eax, 1
+.Lpar_done:
+    add rsp, 128
+    finish
+.size prepared_parallelism, .-prepared_parallelism
+
+# Poll up to 256 active Proc pidfds (packed in the high 32 bits of each Proc word).
+# Direct ABI: rdi = sret Result[u64, ExecError], rsi = &List[Proc], rdx = timeout_ms (i64).
+# Returns Ok(index) for the first ready slot, Ok(n) on timeout/timed-EINTR, or Error(Other(errno)).
+.globl prepared_poll_ready
+.hidden prepared_poll_ready
+.type prepared_poll_ready,@function
+prepared_poll_ready:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2048
+    mov r12, rdi
+    mov r13, [rsi]
+    mov r14, [rsi + 8]
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], 3
+    mov qword ptr [r12 + 16], 22
+    test r14, r14
+    jz .Lpr_done
+    cmp r14, 256
+    jbe .Lpr_clamp_to
+    mov r14, 256
+.Lpr_clamp_to:
+    test rdx, rdx
+    js .Lpr_inf
+    mov rax, 2147483647
+    cmp rdx, rax
+    cmova rdx, rax
+    mov r15d, edx
+    jmp .Lpr_fill
+.Lpr_inf:
+    mov r15d, -1
+.Lpr_fill:
+    xor ecx, ecx
+.Lpr_fill_loop:
+    mov eax, dword ptr [r13 + rcx * 8 + 4]
+    mov dword ptr [rsp + rcx * 8], eax
+    mov word ptr [rsp + rcx * 8 + 4], 1
+    mov word ptr [rsp + rcx * 8 + 6], 0
+    inc rcx
+    cmp rcx, r14
+    jb .Lpr_fill_loop
+.Lpr_poll:
+    mov rdi, rsp
+    mov rsi, r14
+    mov edx, r15d
+    mov eax, 7                       # poll
+    syscall
+    cmp rax, -4                      # EINTR
+    jne .Lpr_after_eintr
+    test r15d, r15d
+    js .Lpr_poll
+    jmp .Lpr_timeout
+.Lpr_after_eintr:
+    test rax, rax
+    js .Lpr_err
+    jz .Lpr_timeout
+    xor ecx, ecx
+.Lpr_scan:
+    movzx eax, word ptr [rsp + rcx * 8 + 6]
+    test eax, eax
+    jnz .Lpr_ready
+    inc rcx
+    cmp rcx, r14
+    jb .Lpr_scan
+.Lpr_timeout:
+    mov qword ptr [r12], 0
+    mov [r12 + 8], r14
+    mov qword ptr [r12 + 16], 0
+    jmp .Lpr_done
+.Lpr_ready:
+    mov qword ptr [r12], 0
+    mov [r12 + 8], rcx
+    mov qword ptr [r12 + 16], 0
+    jmp .Lpr_done
+.Lpr_err:
+    neg rax
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], 3
+    mov [r12 + 16], rax
+.Lpr_done:
+    add rsp, 2048
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_poll_ready, .-prepared_poll_ready
 .section .note.GNU-stack,"",@progbits

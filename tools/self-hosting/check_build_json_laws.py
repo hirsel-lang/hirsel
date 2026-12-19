@@ -10,9 +10,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -78,7 +80,7 @@ def assert_envelope(doc, *, command, contract, exit_code):
     else:
         assert doc["exit_class"] != "ok" and isinstance(doc["error"], dict), doc
         err = doc["error"]
-        codes = VALID_CODES | ({"no_tests", "test_failed"} if command == "test" else set())
+        codes = VALID_CODES | ({"no_tests", "test_failed", "timed_out"} if command == "test" else set())
         kinds = VALID_DIAG_KINDS | ({"compiler"} if command == "test" else set())
         assert err["code"] in codes and err["exit_class"] == doc["exit_class"], err
         assert isinstance(err["message"], str) and err["message"], err
@@ -621,11 +623,156 @@ def verify_test_rerun(*, require_repo_wasm_laws: bool = False) -> None:
         assert row["passed"] is True and row["source"] == "executed" and row["engine"] == "direct", row
 
 
+def verify_test_parallel() -> None:
+    with tempfile.TemporaryDirectory(prefix="parallel-laws-") as tmp:
+        ws = Path(tmp)
+        files = dict(cli_dev_loop.workspace())
+        laws = []
+        for k in range(8):
+            laws.append(
+                f"@test\n"
+                f"fn a_slow_{k:02d}() -> Result[(), ()] {{\n"
+                f"    let mut x = 0u64\n"
+                f"    for i in 0u64 .. 250000000u64 {{\n"
+                f"        x = x + (i & 1u64)\n"
+                f"    }}\n"
+                f"    assert(x == 125000000u64)\n"
+                f"    Ok(())\n"
+                f"}}\n"
+            )
+        for k in range(6):
+            laws.append(
+                f"@test\n"
+                f"fn b_fast_{k:02d}() -> Result[(), ()] {{\n"
+                f"    assert({k}u64 + 1u64 == {k + 1}u64)\n"
+                f"    Ok(())\n"
+                f"}}\n"
+            )
+        files["app/tests/laws.hirsel"] = "\n".join(laws).encode()
+        cli_dev_loop.write(ws, files)
+
+        expected_defs = (
+            [f"local/app@1/laws/a_slow_{k:02d}" for k in range(8)]
+            + [f"local/app@1/laws/b_fast_{k:02d}" for k in range(6)]
+        )
+
+        t0 = time.monotonic()
+        rc1, out1, err1 = _run(["test", "app", "-j", "1", "--json", "--rerun"], ws)
+        dt1 = time.monotonic() - t0
+        assert rc1 == 0 and err1 == "", (rc1, out1, err1)
+        doc1 = json.loads(out1)
+        assert_envelope(doc1, command="test", contract="execute", exit_code=0)
+        assert [t["definition"] for t in doc1["result"]["tests"]] == expected_defs
+        assert doc1["result"]["summary"] == {"passed": 14, "failed": 0, "timed_out": 0, "cached": 0, "not_run": 0}
+
+        t0 = time.monotonic()
+        rc8, out8, err8 = _run(["test", "app", "-j", "8", "--json", "--rerun"], ws)
+        dt8 = time.monotonic() - t0
+        assert rc8 == 0 and err8 == "", (rc8, out8, err8)
+        doc8 = json.loads(out8)
+        assert_envelope(doc8, command="test", contract="execute", exit_code=0)
+        assert [t["definition"] for t in doc8["result"]["tests"]] == expected_defs
+        assert doc8["result"]["summary"] == doc1["result"]["summary"]
+        # Parallel execution must run materially faster than serial and never starve fast slots.
+        if (os.cpu_count() or 1) >= 4:
+            assert dt8 < dt1, f"expected -j 8 ({dt8:.2f}s) < -j 1 ({dt1:.2f}s)"
+        fast_walls = [float(t["wall_ms"]) for t in doc8["result"]["tests"] if "b_fast_" in t["definition"]]
+        assert all(w < 2000.0 for w in fast_walls), fast_walls
+
+        rc_txt1, txt1, err_txt1 = _run(["test", "app", "-j", "1", "--rerun"], ws)
+        rc_txt8, txt8, err_txt8 = _run(["test", "app", "-j", "8", "--rerun"], ws)
+        assert rc_txt1 == 0 and err_txt1 == "" and rc_txt8 == 0 and err_txt8 == ""
+        assert re.findall(r"^pass executed ([^\s]+)", txt1, re.M) == expected_defs
+        assert re.findall(r"^pass executed ([^\s]+)", txt8, re.M) == expected_defs
+
+        # Concurrent --fixture fd-8 read-only handoff across parallel workers.
+        fx_dir = ws / "fixtures/fx"
+        fx_dir.mkdir(parents=True)
+        (fx_dir / "hello.txt").write_bytes(b"parallel-fixture-ok")
+        fx_laws = []
+        for k in range(8):
+            fx_laws.append(
+                f"@test\n"
+                f"fn fx_{k:02d}(fx: Dir) -> Result[(), String] waits {{\n"
+                f"    let Ok(take mut f) = host.open(fx, \"hello.txt\", Read) else {{\n"
+                f"        return Error(\"open failed\")\n"
+                f"    }}\n"
+                f"    let mut buf: Bytes = list.new()\n"
+                f"    list.reserve(mut buf, 64)\n"
+                f"    let Ok(n) = host.read_at(mut f, 0, mut buf) else {{ return Error(\"read failed\") }}\n"
+                f"    if n != 19u64 || buf[0] != b'p' || buf[18] != b'k' {{ return Error(\"bad bytes\") }}\n"
+                f"    if let Ok(_) = host.open(fx, \"nope.txt\", CreateNew) {{\n"
+                f"        return Error(\"write succeeded\")\n"
+                f"    }}\n"
+                f"    Ok(())\n"
+                f"}}\n"
+            )
+        (ws / "app/tests/laws.hirsel").write_text("\n".join(fx_laws))
+        rc_fx, out_fx, err_fx = _run(
+            ["test", "app", "-j", "8", "--json", "--rerun", "--fixture", "fx=fixtures/fx"], ws,
+        )
+        assert rc_fx == 0 and err_fx == "", (rc_fx, out_fx, err_fx)
+        doc_fx = json.loads(out_fx)
+        assert_envelope(doc_fx, command="test", contract="execute", exit_code=0)
+        assert doc_fx["result"]["summary"] == {"passed": 8, "failed": 0, "timed_out": 0, "cached": 0, "not_run": 0}
+        assert [t["definition"] for t in doc_fx["result"]["tests"]] == [f"local/app@1/laws/fx_{k:02d}" for k in range(8)]
+        assert not (fx_dir / "nope.txt").exists()
+
+        # Per-test --test-timeout enforcement kills hanging tests while passing fast siblings.
+        (ws / "app/tests/laws.hirsel").write_text(
+            "@test\nfn a_fast() -> Result[(), ()] { Ok(()) }\n"
+            "@test\nfn b_hang() -> Result[(), ()] { loop {} }\n"
+            "@test\nfn c_fast() -> Result[(), ()] { Ok(()) }\n"
+        )
+        t0 = time.monotonic()
+        rc_to, out_to, err_to = _run(["test", "app", "-j", "3", "--test-timeout", "1", "--json", "--rerun"], ws)
+        dt_to = time.monotonic() - t0
+        assert rc_to == 1 and err_to == "" and dt_to < 10.0, (rc_to, dt_to, out_to, err_to)
+        doc_to = json.loads(out_to)
+        assert_envelope(doc_to, command="test", contract="execute", exit_code=1)
+        assert doc_to["result"]["summary"] == {"passed": 2, "failed": 0, "timed_out": 1, "cached": 0, "not_run": 0}, doc_to
+        assert doc_to["error"]["message"] == "0 failed, 1 timed out", doc_to
+        rows_to = doc_to["result"]["tests"]
+        assert [r["definition"] for r in rows_to] == [
+            "local/app@1/laws/a_fast",
+            "local/app@1/laws/b_hang",
+            "local/app@1/laws/c_fast",
+        ], rows_to
+        assert rows_to[0]["passed"] is True and rows_to[0]["timed_out"] is False
+        assert rows_to[1]["passed"] is False and rows_to[1]["timed_out"] is True
+        assert rows_to[1]["repro"] == "hirsel test app --exact local/app@1/laws/b_hang --test-timeout 1 --rerun", rows_to[1]
+        assert rows_to[2]["passed"] is True and rows_to[2]["timed_out"] is False
+
+        rc_tot, out_tot, err_tot = _run(["test", "app", "-j", "3", "--test-timeout", "1", "--rerun"], ws)
+        assert rc_tot == 1 and err_tot == "", (rc_tot, out_tot, err_tot)
+        assert "timed out after 1s" in out_tot, out_tot
+        assert "test result: 2 passed, 0 failed, 1 timed out, 0 cached, 0 not run" in out_tot, out_tot
+        assert "repro: hirsel test app --exact local/app@1/laws/b_hang --test-timeout 1 --rerun\n" in out_tot, out_tot
+
+        # Invalid -j and --test-timeout values refuse with exit 2 in both text and JSON.
+        for bad_flags in (
+            ["-j", "0"],
+            ["-j", "abc"],
+            ["-j"],
+            ["--test-timeout", "0"],
+            ["--test-timeout", "abc"],
+            ["--test-timeout"],
+        ):
+            rc_j, out_j, err_j = _run(["test", "app", "--json", *bad_flags], ws)
+            assert rc_j == 2 and err_j == "", (bad_flags, rc_j, out_j, err_j)
+            doc_j = json.loads(out_j)
+            assert_envelope(doc_j, command="test", contract="execute", exit_code=2)
+            assert doc_j["error"]["code"] == "invalid_input", (bad_flags, doc_j)
+            rc_t, out_t, err_t = _run(["test", "app", *bad_flags], ws)
+            assert rc_t == 2 and err_t != "", (bad_flags, rc_t, out_t, err_t)
+
+
 def verify_all(workspace_member: str = "hirsel-source", *, require_repo_wasm_laws: bool = False) -> None:
     verify_compiler_workspace(workspace_member)
     verify_acceptance_cases()
     verify_test_fixtures(require_repo_wasm_laws=require_repo_wasm_laws)
     verify_test_rerun(require_repo_wasm_laws=require_repo_wasm_laws)
+    verify_test_parallel()
     lsp_dev_laws.verify_lsp(HIRSEL)
 
 

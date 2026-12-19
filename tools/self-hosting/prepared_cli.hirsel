@@ -218,6 +218,7 @@ fn push_failure_group(mut groups: Bytes, result: prepared_run.TestResult, comman
 fn report_json(evidence: List[prepared_run.TestResult], operand: String, settings: List[String]) -> render.Output {
     let mut rows = "["
     let mut failed = 0u64
+    let mut timed_out_count = 0u64
     let mut groups: Bytes = list.new()
     let mut first = true
     for result in evidence {
@@ -225,7 +226,7 @@ fn report_json(evidence: List[prepared_run.TestResult], operand: String, setting
             string.push(mut rows, ",")
         }
         first = false
-        let ok = passed(result.status)
+        let ok = !result.timed_out && passed(result.status)
         let command = repro(operand, result.name, settings)
         string.push(mut rows, "{\"definition\":")
         std.json.push_quoted(mut rows, result.name)
@@ -237,11 +238,15 @@ fn report_json(evidence: List[prepared_run.TestResult], operand: String, setting
         }
         string.push(mut rows, ",\"stdout\":")
         std.json.push_quoted(mut rows, lossy(result.stdout))
-        string.push(mut rows, ",\"timed_out\":false,\"wall_ms\":")
+        string.push(mut rows, if result.timed_out { ",\"timed_out\":true,\"wall_ms\":" } else { ",\"timed_out\":false,\"wall_ms\":" })
         string.push(mut rows, millis(result.elapsed_ns))
         string.push(mut rows, ",\"original_wall_ms\":null")
         if !ok {
-            failed += 1
+            if result.timed_out {
+                timed_out_count += 1
+            } else {
+                failed += 1
+            }
             push_failure_group(mut groups, result, clone(command))
             let kind = match result.cause {
                 Some(k) => clone(k),
@@ -269,9 +274,9 @@ fn report_json(evidence: List[prepared_run.TestResult], operand: String, setting
         string.push(mut rows, ",\"engine\":\"direct\"}")
     }
     string.push(mut rows, "]")
-    let passed_count = list.len(evidence) - failed
-    let result_json = "{\"passed\":\(if failed == 0 { "true" } else { "false" }),\"tests\":\(rows),\"summary\":{\"passed\":\(passed_count),\"failed\":\(failed),\"timed_out\":0,\"cached\":0,\"not_run\":0}}"
-    if failed == 0 {
+    let passed_count = list.len(evidence) - failed - timed_out_count
+    let result_json = "{\"passed\":\(if failed == 0 && timed_out_count == 0 { "true" } else { "false" }),\"tests\":\(rows),\"summary\":{\"passed\":\(passed_count),\"failed\":\(failed),\"timed_out\":\(timed_out_count),\"cached\":0,\"not_run\":0}}"
+    if failed == 0 && timed_out_count == 0 {
         return render.Output(
             status: 0,
             out: "{\"v\":2,\"command\":\"test\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Passed\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
@@ -282,7 +287,7 @@ fn report_json(evidence: List[prepared_run.TestResult], operand: String, setting
     fact_flag(mut summary_facts, true)
     fact_word(mut summary_facts, passed_count)
     fact_word(mut summary_facts, failed)
-    fact_word(mut summary_facts, 0)
+    fact_word(mut summary_facts, timed_out_count)
     fact_word(mut summary_facts, 0)
     let summary_msg = lossy(evaluator.test_report.worker(take summary_facts))
     let mut diag_facts: Bytes = [1u8]
@@ -305,9 +310,10 @@ fn report(evidence: List[prepared_run.TestResult], operand: String, settings: Li
     let mut summary: Bytes = [10u8]
     fact_flag(mut summary, false)
     let mut failed = 0u64
+    let mut timed_out_count = 0u64
     let mut groups: Bytes = list.new()
     for result in evidence {
-        let ok = passed(result.status)
+        let ok = !result.timed_out && passed(result.status)
         let command = repro(operand, result.name, settings)
         let mut row: Bytes = [12u8]
         fact_text(mut row, "executed")
@@ -319,32 +325,36 @@ fn report(evidence: List[prepared_run.TestResult], operand: String, settings: Li
         fact_flag(mut row, false)
         fact_flag(mut row, !ok)
         if !ok {
-            failed += 1
+            if result.timed_out {
+                timed_out_count += 1
+            } else {
+                failed += 1
+            }
             fact_text(mut row, result.name)
             fact_text(mut row, command)
             fact_text(mut row, lossy(result.stdout))
             fact_text(mut row, lossy(result.stderr))
             fact_flag(mut row, false)
             fact_flag(mut row, false)
-            fact_text(mut row, termination(result.status))
+            fact_text(mut row, if result.timed_out { "execution timed out" } else { termination(result.status) })
             fact_flag(mut row, false)
-            fact_flag(mut row, false)
+            fact_flag(mut row, result.timed_out)
             fact_flag(mut row, false)
             fact_flag(mut row, false)
             push_failure_group(mut groups, result, clone(command))
         }
         string.push(mut out, lossy(evaluator.test_report.worker(take row)))
     }
-    fact_word(mut summary, list.len(evidence) - failed)
+    fact_word(mut summary, list.len(evidence) - failed - timed_out_count)
     fact_word(mut summary, failed)
-    fact_word(mut summary, 0)
+    fact_word(mut summary, timed_out_count)
     fact_word(mut summary, 0)
     fact_word(mut summary, 0)
     fact_word(mut summary, 0)
     list.append(mut summary, groups)
     string.push(mut out, lossy(evaluator.test_report.worker(take summary)))
     render.Output(
-        status: if failed == 0 {
+        status: if failed == 0 && timed_out_count == 0 {
             0
         } else {
             1
@@ -370,12 +380,25 @@ fn launch(
     ) = take handoff
     let mut test_json = false
     let mut repro_settings: List[String] = list.new()
+    let mut test_jobs: Option[u64] = None
+    let mut test_timeout: Option[u64] = None
     let invocation = match take launched {
         Entry(take arguments) => prepared_run.Member(take arguments),
-        Selected(take names, take fixtures, take settings, json) => {
+        Selected(take spec) => {
+            let driver.TestSpec(
+                filters: take filters,
+                exact: take exact,
+                fixtures: take fx_names,
+                repro: take settings,
+                json: json,
+                jobs: jobs,
+                timeout_secs: timeout_secs,
+            ) = take spec
             test_json = json
             repro_settings = take settings
-            prepared_run.Tests(take names, take fixtures)
+            test_jobs = jobs
+            test_timeout = timeout_secs
+            prepared_run.TestsSelect(take filters, take exact, take fx_names)
         },
     }
     let request = prepared_run.Request(
@@ -387,6 +410,19 @@ fn launch(
     )
     let prepared = match prepared_run.prepare(launcher, take request, take fixtures) {
         Ok(take p) => take p,
+        Error(CheckFailed(take reason)) => {
+            if test_json {
+                return driver.json_test_check_refusal(take reason)
+            }
+            return render.Output(status: 1, out: "", err: "\(reason)\n")
+        },
+        Error(NoTests(take reason, prefix_hirsel)) => {
+            if test_json {
+                return driver.json_test_no_tests(take reason)
+            }
+            let err_text = if prefix_hirsel { "hirsel: \(reason)\n" } else { "\(reason)\n" }
+            return render.Output(status: 2, out: "", err: take err_text)
+        },
         Error(Compile(take reason)) => {
             if test_json {
                 return json_launch_error(70, "compiler", take reason)
@@ -410,7 +446,7 @@ fn launch(
             return render.Output(status: 70, out: "", err: "hirsel: cannot prepare \(member)\n")
         },
     }
-    match prepared_run.run(take prepared, prepared_run.Stdio(input: input, out: out, err: err)) {
+    match prepared_run.run_tests(take prepared, prepared_run.Stdio(input: input, out: out, err: err), test_jobs, test_timeout) {
         Ok(Program(status)) => render.Output(status: status, out: "", err: ""),
         Ok(Suite(take evidence)) => report(take evidence, operand, repro_settings, test_json),
         Error(Denied) => {
@@ -433,7 +469,7 @@ fn launch_lsp(launcher: prepared_run.Launcher) -> render.Output waits {
         Ok(status) => render.Output(status: status, out: "", err: ""),
         Error(Refused) => render.Output(status: 1, out: "", err: "hirsel: the launcher refused lsp\n"),
         Error(Compile(take reason)) => render.Output(status: 70, out: "", err: "\(reason)\n"),
-        Error(Failed(_)) => render.Output(status: 70, out: "", err: "hirsel: cannot run lsp\n"),
+        Error(_) => render.Output(status: 70, out: "", err: "hirsel: cannot run lsp\n"),
     }
 }
 
@@ -484,7 +520,7 @@ fn launch_dev_control(
         Error(Failed(Other(20))) => dev_control_dir_error(cmd, json, "Not a directory (os error 20)"),
         Error(Failed(Other(13))) => dev_control_dir_error(cmd, json, "Permission denied (os error 13)"),
         Error(Failed(Other(n))) => dev_control_dir_error(cmd, json, "os error \(n)"),
-        Error(Failed(_)) => render.Output(status: 70, out: "", err: "hirsel: cannot run dev-control\n"),
+        Error(_) => render.Output(status: 70, out: "", err: "hirsel: cannot run dev-control\n"),
     }
 }
 
@@ -499,7 +535,7 @@ fn launch_place_starter(
         Ok(status) => render.Output(status: status, out: "", err: ""),
         Error(Refused) => render.Output(status: 69, out: "", err: "hirsel: the staged place-starter image is invalid\n"),
         Error(Compile(take reason)) => render.Output(status: 70, out: "", err: "\(reason)\n"),
-        Error(Failed(_)) => render.Output(status: 70, out: "", err: "hirsel: cannot run place-starter\n"),
+        Error(_) => render.Output(status: 70, out: "", err: "hirsel: cannot run place-starter\n"),
     }
 }
 
