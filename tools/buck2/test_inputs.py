@@ -8,42 +8,12 @@ FAULT_LAW_FILES = {
     "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic",
 }
 
-TEST_NATIVE_FILES = {
-    "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit",
-    "HIRSEL_PROVIDER_M3_RUNTIME": "//:core-provider-m3-runtime",
-    "HIRSEL_RL8_RUNTIME": "//:core-rl8-runtime",
-    "HIRSEL_LINK_TEST_AARCH64_RUNTIME": "//:hirsel-core-rt-archives[aarch64]",
-    "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-    "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
-    "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
-    "HIRSEL_RUNTIME_LAUNCHER": "//:hirsel-cli-bin-hirsel",
-    "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
-    "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-worker-bin-hirsel-worker",
-}
-
 TEST_FILES_ENV = {
     "hirsel-check-tests-test-link": {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
-    "hirsel-driver-tests-test-command": {
-        "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-    },
-    "hirsel-driver-tests-test-native": {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
-    },
-    "hirsel-driver-tests-test-record": {
-        "HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
-        "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
-    },
     "hirsel-sdk-unittest": {
         "HIRSEL_SDK_NODE": "//tools/buck2:sdk-node[bin/node]",
         "HIRSEL_SDK_TYPESCRIPT": "//tools/buck2:sdk-typescript",
     },
-    "hirsel-driver-tests-test-native_laws": TEST_NATIVE_FILES,
     "hirsel-core-driver-unittest": {
         "HIRSEL_LINK_TEST_AARCH64_RUNTIME": "//:hirsel-core-rt-archives[aarch64]",
         "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
@@ -124,12 +94,6 @@ TEST_FILES_ENV = {
         "HIRSEL_SWIFT_MAC_EMBED": "//:hirsel-core-rt-embed-archives[aarch64-apple-darwin]",
         "HIRSEL_SWIFT_IOS_EMBED": "//:hirsel-core-rt-ios-embed-archives",
     },
-    "hirsel-core-program-tests-test-cranelift_source_aarch64": {
-        "HIRSEL_CONTAINED_DRIVER_TESTS": "//:hirsel-driver-tests-test-native_laws-harness",
-        "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-        "HIRSEL_CONTAINED_RUNTIME": "//:hirsel-core-rt-archives[aarch64]",
-        "HIRSEL_CONTAINED_RECORD_RUNTIME": "//:hirsel-core-rt-record-archives[aarch64]",
-    },
 }
 
 # What each crate's tests read at run time outside their crate: repository
@@ -145,57 +109,16 @@ RUNTIME_DATA = {}
 # invalidate another binary's passing verdicts. A source change still reruns
 # every test whose harness it changes.
 DOC_REGISTRY = "docs/gated-documents.txt"
-DOC_CHECK_HARNESS = "hirsel-core-program-tests-unittest"
-
-
-def gated_doc_inputs(registry):
-    """Literal sources for the fence and command checks."""
-    paths = [DOC_REGISTRY]
-    checkable = {"fences", "fences-std", "commands"}
-    for line in registry.splitlines():
-        words = line.split()
-        if not words or words[0].startswith("#"):
-            continue
-        path, *gates = words
-        if gates and gates[0] != "exempt:" and checkable.intersection(gates):
-            paths.append(path)
-    return paths
 
 
 TEST_DATA = {
     "hirsel-native-link-unittest": ["//tools/target-shell:aarch64-unknown-linux-gnu.s", "//tools/target-shell:shell.ld"],
     "hirsel-check-tests-test-link": ["core/core/**", "core/std/**"],
-    "hirsel-driver-tests-test-native": [
-        "core/core/**", "core/std/**", "core/front/runtime/**",
-        "core/front/fixtures/numeric-generics/oracle/**",
-    ],
-    "hirsel-driver-tests-test-command": ["core/core/**", "core/std/**"],
-    "hirsel-driver-tests-test-record": ["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
     "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
     "hirsel-core-diag-unittest": ["docs/spec/**", "crates/hirsel-core-syntax/src/**", "crates/hirsel-core-resolve/src/**", "crates/hirsel-core-front/src/**"],
-    "hirsel-core-program-tests-unittest": [
-        "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/toolchain-packages.hcfg",
-        "core/front/**", "core/core/**", "core/std/**", "core/programs/m1/**",
-        "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",
-        "core/programs/**/*.a", "core/programs/**/*.wasm",
-        "crates/hirsel-core-rt/fixtures/order/step-bounds.hirsel",
-        "crates/hirsel-config-schema/schemas/**", "crates/hirsel-config-schema/fixtures/**",
-        "docs/spec/**", "compiler/hirsel-source-laws/**",
-    ],
-    "hirsel-core-program-tests-test-cranelift_source_aarch64": [
-        "core/front/**", "core/core/**", "core/std/**", "core/programs/wasm_laws/**", "core/programs/checkbox_rules/**", "core/programs/wasm_numbers/**",
-        "crates/hirsel-driver-tests/Cargo.toml", "crates/hirsel-core-rt/include/**",
-    ],
     "hirsel-pkg-unittest": ["crates/hirsel-reviewed-corpus/fixtures/archive.json"],
     "hirsel-core-driver-unittest": [
-        "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/toolchain-packages.hcfg",
-        "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",
-        "core/programs/**/*.a", "core/programs/**/*.wasm",
-        "core/vendor/**", "core/programs/store-crash/*.hirsel", "core/programs/store-crash/hirsel.hcfg", "core/programs/jwtbind/*.hirsel", "core/programs/jwtbind/hirsel.hcfg", "core/programs/platform/*.hirsel", "core/programs/platform/hirsel.hcfg", "crates/hirsel-config-schema/schemas/*.hirsel", "crates/hirsel-config-schema/rules/*", "core/programs/registry_policy/policy-schema.hirsel",
-        "core/tools/store_tests.py", "core/tools/case_progress.py", "core/tools/std_native.py",
-        "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/core/**", "core/programs/ffi_laws/**", "core/programs/wasm_laws/**", "core/programs/checkbox_rules/**", "core/programs/wasm_numbers/**", "core/front/**", "core/std/**", "core/programs/m1/**", "core/programs/m2b/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/runner/tests/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/langarena/**/*.hirsel", "core/HOOK-ALLOWLIST", "crates/hirsel-core-rt/include/**"],
-    "hirsel-driver-tests-test-native_laws": [
         "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/toolchain-packages.hcfg",
         "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",
         "core/programs/**/*.a", "core/programs/**/*.wasm",

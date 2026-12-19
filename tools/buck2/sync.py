@@ -77,7 +77,7 @@ from starlark_emit import (
     std_schema_vector_expr,
     third_party_manifest,
 )
-from test_inputs import DOC_CHECK_HARNESS, DOC_REGISTRY, RUNTIME_DATA, TEST_DATA, TEST_FILES_ENV, gated_doc_inputs
+from test_inputs import RUNTIME_DATA, TEST_DATA, TEST_FILES_ENV
 from build_script_inputs import workspace_inputs
 from core_gates import NATIVE_RUNTIME_FIXTURES, core_gates, native_host, runtime_fixtures
 from test_sizes_from_usage import requests_bzl
@@ -343,9 +343,6 @@ def test_data(binary: str, package: str, package_dir: pathlib.Path, src: pathlib
     expression = f"glob({starlark([path for path in paths if path not in labels], 4)})"
     if labels:
         expression += f" + {starlark(labels, 4)}"
-    if binary == DOC_CHECK_HARNESS:
-        docs = gated_doc_inputs(READS.text(ROOT / DOC_REGISTRY))
-        expression += f" + {starlark(docs, 4)}"
     if binary == "hirsel-core-driver-test-layering":
         expression += ' + ["//tools/buck2:workspace-metadata.json"]'
     own = target_dir(package_dir, src)
@@ -509,13 +506,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
 
         def test_attrs(binary: str, src: pathlib.Path) -> dict:
             sdk_manifest = binary == "hirsel-cli-test-sdk_manifest"
-            arm = binary == "hirsel-core-program-tests-test-cranelift_source_aarch64"
-            core_native = arm
-            files_env = ({"HIRSEL_CORE_RT_ARCHIVE": "//:core-cranelift-runtime-fixtures[aarch64]",
-                          "HIRSEL_TOOLCHAIN_ARM": "//tools/buck2/native-toolchain:arm",
-                          "HIRSEL_TOOLCHAIN_QEMU": "//tools/buck2/native-toolchain:qemu"} if arm else
-                         {"HIRSEL_CORE_RT_ARCHIVE": "//:core-native-runtime-fixture-pic"} if core_native
-                          else {
+            files_env = ({
                               "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic", "HIRSEL_STORE_RETAIN": "//:store-retain",
                               "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:core-driver-base-runtime-pic",
                               "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
@@ -525,12 +516,12 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                               "HIRSEL_CORE_RT_PROF_ARCHIVE": "//:hirsel-core-rt-prof-archives[x86_64]",
                               "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
                               "HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic",
-                          } if binary in ("hirsel-core-driver-unittest", "hirsel-driver-tests-test-native_laws", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest")
+                          } if binary in ("hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest")
                           else {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"} if sdk_manifest
                           else None)
             return dict(data=test_data(binary, name, package_dir, src),
                         files_env=(files_env or {}) | TEST_FILES_ENV.get(binary, {}) or None,
-                        native_tools=True if core_native or sdk_manifest or name == "hirsel-driver-tests" or binary in ("hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest", "hirsel-cli-operator-unittest") else None)
+                        native_tools=True if sdk_manifest or binary in ("hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest", "hirsel-cli-operator-unittest") else None)
         lib = next((t for t in package["targets"] if set(t["kind"]) & {"lib", "rlib", "staticlib"}), None)
         build = next((t for t in package["targets"] if t["kind"] == ["custom-build"]), None)
         build_script = None

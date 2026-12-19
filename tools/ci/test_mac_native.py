@@ -30,20 +30,12 @@ if args == ["--list"] and binary == "fault-cli":
         print(f"{case}: test")
     print()
     print(f"{len(FAULT_CASES)} tests, 0 benchmarks")
-elif args == ["--list"] and binary == "fault-resolver":
-    print(f"{RESOLVER_CASE}: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"] and binary in ("launcher", "operator", "package"):
     print(f"{binary}_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list", "--ignored"] and binary in ("launcher", "operator", "package"):
     print("0 tests, 0 benchmarks")
 elif args == ["--list"] and os.getcwd().endswith("hirsel-check-tests"):
     print(f"{os.path.basename(sys.argv[0])}_case: test\\n\\n1 test, 0 benchmarks")
-elif args == ["--list"] and os.path.basename(sys.argv[0]) == "native":
-    print("native_case: test\\n\\n1 test, 0 benchmarks")
-elif args == ["--list"] and os.path.basename(sys.argv[0]) == "record":
-    print("record_case: test\\n\\n1 test, 0 benchmarks")
-elif args == ["--list"] and os.getcwd().endswith("hirsel-driver-tests"):
-    print("command_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"] and os.getcwd().endswith("hirsel-test-runner"):
     print("runner_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"] and os.getcwd().endswith("hirsel-cli-args"):
@@ -52,7 +44,7 @@ elif args == ["--list"] and os.getcwd().endswith("hirsel-cli"):
     print("cli_case: test\\n\\n1 test, 0 benchmarks")
 elif args == ["--list"]:
     print("first: test\\nsecond: test\\nopt_in: test\\n\\n3 tests, 0 benchmarks")
-elif args == ["--list", "--ignored"] and os.getcwd().endswith(("hirsel-driver-tests", "hirsel-cli", "hirsel-cli-args", "hirsel-check-tests", "hirsel-test-runner")):
+elif args == ["--list", "--ignored"] and os.getcwd().endswith(("hirsel-cli", "hirsel-cli-args", "hirsel-check-tests", "hirsel-test-runner")):
     print("0 tests, 0 benchmarks")
 elif args == ["--list", "--ignored"]:
     print("opt_in: test\\n\\n1 test, 0 benchmarks")
@@ -64,11 +56,8 @@ else:
         assert os.path.isfile(os.environ["HIRSEL_DEV_FAULT_RUNTIME"])
         assert os.path.isdir(os.environ["HIRSEL_DEV_FAULT_CACHE"])
         assert os.path.isdir(os.environ["HIRSEL_PLACE_FAULT_INSTALL"])
-    elif binary == "fault-resolver":
-        assert case == RESOLVER_CASE
-        assert os.path.isfile(os.environ["HIRSEL_RESOLVER_FAULT_COMPILER"])
     else:
-        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
+        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
     assert os.environ["HIRSEL_JOBS"] == "1"
     for variable, staged in (("HIRSEL_PLACE_TEST_INSTALL", "place-install"), ("HIRSEL_DEV_TEST_CACHE", "dev-cache"),
                              ("HIRSEL_PLACE_FAULT_INSTALL", "fault-install"), ("HIRSEL_DEV_FAULT_CACHE", "fault-dev-cache")):
@@ -93,13 +82,12 @@ class NativeDriverTest(unittest.TestCase):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.harness = work / "libtest"
         self.harness.write_text(f"#!{sys.executable}\n"
-                                f"FAULT_CASES = {sorted(mac_native.FAULT_DEV_CASES)!r}\n"
-                                f"RESOLVER_CASE = {mac_native.FAULT_RESOLVER_CASE!r}\n{HARNESS}")
+                                f"FAULT_CASES = {sorted(mac_native.FAULT_DEV_CASES)!r}\n{HARNESS}")
         self.harness.chmod(0o755)
         self.binaries = work / "binaries"
         self.binaries.mkdir()
-        for name in ("harness", "cli", "launcher", "operator", "package", "grammar", "runner", "command",
-                     "record", "native", "link", "compiler_identity", "fault-cli", "fault-resolver"):
+        for name in ("harness", "cli", "launcher", "operator", "package", "grammar", "runner",
+                     "link", "compiler_identity", "fault-cli"):
             (self.binaries / name).symlink_to(self.harness)
         for name in ("scripted_record", "store-retain", "fault-runtime.a", "fault-compiler"):
             (self.binaries / name).touch()
@@ -128,8 +116,7 @@ class NativeDriverTest(unittest.TestCase):
         self.assertIn("PASS first\n", summary)
         self.assertIn("PASS second\n", summary)
         self.assertIn("PASS a_link_id_is_not_the_compiler\n", summary)
-        self.assertIn(f"PASS {mac_native.FAULT_RESOLVER_CASE}\n", summary)
-        self.assertIn("18/18 default driver tests passed (shard 1/1, inventory 18).", summary)
+        self.assertIn("14/14 default driver tests passed (shard 1/1, inventory 14).", summary)
         self.assertIn("1 explicitly ignored driver tests\nopt_in\n", summary)
         self.assertIn("launcher::laws::cgroup_lifecycle (Linux cgroups)", summary)
 
@@ -137,7 +124,7 @@ class NativeDriverTest(unittest.TestCase):
         with patch.dict(os.environ, SKIP_CASE="first"):
             self.assertTrue(mac_native.run_driver(self.binaries, self.inputs))
         self.assertIn("FAIL first (exit 0)", self.output.getvalue())
-        self.assertIn("17/18 default driver tests passed (shard 1/1, inventory 18).", self.output.getvalue())
+        self.assertIn("13/14 default driver tests passed (shard 1/1, inventory 14).", self.output.getvalue())
 
     def test_cli_summary_does_not_count_as_a_libtest_summary(self):
         with patch.dict(os.environ, CLI_SUMMARY_CASE="first"):
@@ -169,9 +156,9 @@ class NativeDriverTest(unittest.TestCase):
         for shard in range(2):
             self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=2))
         summary = self.output.getvalue()
-        for case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case",
-                     "native_case", "link_case", "launcher_case", "operator_case", "package_case",
-                     "a_link_id_is_not_the_compiler", mac_native.FAULT_RESOLVER_CASE, *mac_native.FAULT_DEV_CASES):
+        for case in ("first", "second", "cli_case", "grammar_case", "runner_case",
+                     "link_case", "launcher_case", "operator_case", "package_case",
+                     "a_link_id_is_not_the_compiler", *mac_native.FAULT_DEV_CASES):
             self.assertEqual(summary.count(f"PASS {case}\n"), 1)
 
     def test_absent_scripted_record_runtime_fails_before_running_tests(self):
@@ -229,7 +216,7 @@ class NativeDriverTest(unittest.TestCase):
                 self.assertIn("FAIL first (exit 101)", summary)
                 self.assertIn(f"JIT first: {attribution}", summary)
                 self.assertNotIn("JIT second", summary)
-                self.assertIn("17/18 default driver tests passed", summary)
+                self.assertIn("13/14 default driver tests passed", summary)
 
     def test_logs_darwin_jit_probe_result_before_running_cases(self):
         probe = {
@@ -378,11 +365,11 @@ class DriverBuildTest(unittest.TestCase):
         expected = {
             "unit": {"harness": "hirsel-core-driver", "cli": "hirsel-cli", "launcher": "hirsel-cli-launcher",
                      "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args"},
-            "integration": {name: name for name in ("command", "record", "native", "link")},
+            "integration": {"link": "link"},
             "tools": {"compiler_identity": "compiler_identity", "compiler": "hirsel", "pack_host": "hirsel-pack-host",
                       "scripted_record": "libhirsel_core_rt.a", "libhirsel_store_retain.a": "libhirsel_store_retain.a"},
             "fault": {"package": "hirsel-cli-package", "fault-cli": "hirsel-cli", "fault-compiler": "hirsel",
-                      "fault-resolver": "native_laws", "fault-runtime.a": "libhirsel_core_rt.a"},
+                      "fault-runtime.a": "libhirsel_core_rt.a"},
         }
         self.assertCountEqual(self.commands, [(part, target) for part, files in expected.items()
                                               for target in files.values()])

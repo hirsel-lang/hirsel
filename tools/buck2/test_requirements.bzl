@@ -27,10 +27,7 @@ OPERATOR_ROOT_TEST_CASES = (
     OPERATOR_COMMAND_ROOT_TEST_CASES + LAUNCHER_OPERATOR_ROOT_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES
 )
 
-# cranelift_source_aarch64 only runs wasm_laws, which needs openat2 through QEMU.
-HOST_TEST_BINARIES = [
-    "hirsel-core-program-tests-test-cranelift_source_aarch64",
-]
+HOST_TEST_BINARIES = []
 
 # Split ordinary compiled test names. Dedicated cases keep their owners.
 PARALLEL_TEST_SHARDS = {
@@ -67,19 +64,12 @@ FILE_RING_TEST_CASES = {
     ],
 }
 
-DRIVER_WORKSPACE_CASES = [
-    "native::tests::ordinary_place_workspace_from_hirsel",
-    "native::tests::workspace_revalidates_transitive_toolchain_before_reusing_facts",
-    "native::tests::workspace_shared_pins_and_tests_fit_the_worker_budget",
-]
-
 # These laws create delegated systemd user scopes or measure their io.pressure.
 USER_SCOPE_TEST_CASES = {
     "hirsel-cli-unittest": [
         "request::dispatch::internal::check_app::tests::check_app_reopens_two_places_with_tested_and_selected_libraries",
         "request::dispatch::internal::check_app::tests::prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries",
     ],
-    "hirsel-driver-tests-test-native_laws": DRIVER_WORKSPACE_CASES,
     "hirsel-compiler-unittest": [
         "tests::check_library_reply::a_new_revision_needs_its_own_root_and_authority_card",
         "tests::check_library_reply::check_library_worker_reply_matches_strict_reader",
@@ -110,21 +100,8 @@ GATE_TEST_CASES = {
     },
 }
 
-# Only the listed laws need an installed compiler. Keep the full Place
-# installation for the installed std ownership check.
-DRIVER_IMAGE_CASES = [
-    "native::tests::executable_recipe_links_prepared_dependencies_and_launches",
-    "native::tests::package_l57_an_installed_toolchain_reads_its_shipped_images",
-    "native::tests::package_l58_non_test_requests_compose_shipped_package_images",
-    "native::tests::tenant_assembly_memory_phases",
-]
-PLACE_INSTALL_CASES = {
-    "hirsel-driver-tests-test-native_laws": {
-        "native::tests::installed_packed_std_owners_match_recipe": "//:place-test-install",
-    } | {case: "//:driver-image-install" for case in DRIVER_IMAGE_CASES} | {
-        case: "//:place-test-images" for case in DRIVER_WORKSPACE_CASES
-    },
-}
+# Only the listed laws need an installed compiler.
+PLACE_INSTALL_CASES = {}
 
 # Give these laws their own action on the pool.
 POOL_TEST_CASES = {
@@ -137,11 +114,6 @@ POOL_TEST_CASES = {
         "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_query_place_fits_64_mib_image",
         "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_web_place_fits_64_mib_image",
         "launcher::source_laws::publish_bounds_laws::dedicated_image_laws::cold_dedicated_image_over_limit_refuses_before_retention",
-    ],
-    "hirsel-driver-tests-test-native_laws": [
-        case for case in PLACE_INSTALL_CASES["hirsel-driver-tests-test-native_laws"] if case not in DRIVER_WORKSPACE_CASES
-    ] + [
-        "native::tests::store_recovery::allocation_sweep",
     ],
     "hirsel-core-rt-unittest": ["units::check::tests::" + case for case in [
         "busy_slot_deadline",
@@ -164,16 +136,7 @@ POOL_TEST_CASES = {
     ]],
 }
 
-PERF_TEST_CASES = {
-    "hirsel-driver-tests-test-native_laws": [
-        "native::tests::profiler_attributes_a_hot_and_a_cold_definition_on_both_backends",
-        "native::tests::profiler_attach_uses_snapshot_before_sampling_existing_mappings",
-        "native::tests::profiler_attaches_to_release_with_only_its_debug_bundle",
-        "native::tests::profiler_keeps_interleaved_fibers_and_source_lines_on_both_backends",
-        "native::tests::profiler_labels_foreign_callback_as_host_stack",
-        "native::tests::profiler_resolves_a_slab_programs_hot_definition_launched_and_attached",
-    ],
-}
+PERF_TEST_CASES = {}
 
 # L42 uses strace inside Linux user and network namespaces.
 NAMESPACE_TEST_CASES = {
@@ -192,7 +155,6 @@ NATIVE_EXEC_TEST_CASES = [
     "provider_tests::exec_provider_tests::exec_provider_refuses_post_launch_modification_replacement_and_symlink_swap",
     "provider_tests::exec_provider_tests::exec_provider_runs_system_shells_and_origin_tools",
     "provider_tests::exec_provider_tests::exec_install_tests::exec_installed_helper_runs_after_the_installation_moves",
-    "native::tests::exec_unix_recording_replays_without_host_resources",
     "native::tests::exec_child_records_its_own_replayable_output",
 ]
 
@@ -272,65 +234,11 @@ def host_case_target(suite, requirement, case):
 
 # These bodies use the real Linux OS Dir provider. Compile on the pool, execute
 # only on the invoking host; each body executes the shared fail-loud precondition.
-# The key is the owning test suite. core-driver-native is the native-integration
-# projection of the driver harness, so its ignored native::tests bodies have no
-# second shards under hirsel-core-driver-unittest.
+# The key is the owning test suite.
 OPENAT2_TEST_CASES = {
     # The native closure trace must open SQLite's WAL through the real Linux VFS.
     "core-driver-static-pie": [
         "tool_inputs::tests::static_pie::closure_review::audited_closures_match_traced_launch",
-    ],
-    "core-driver-backend-native": [
-        "startup::prog3_startup_refusals_llvm",
-        "startup::prog3_startup_refusals_cranelift",
-        "startup::installed_dir_moves_with_its_image_cranelift",
-    ],
-    "core-driver-record-native": [
-        "replay::run_tape_replays_fifo_after_eventless_receive",
-        "units::steps::steps_helper_residual_replays",
-        "units::steps::steps_shared_turns_replay",
-        "units::kinds::u5_held_lists_replay",
-        "units::kinds::u5_shared_and_socket_arrivals_replay",
-        "units::kinds::u5_waiting_sends_and_settlements_replay",
-        "units::kinds::standalone_helper_replays_served_udp_admission",
-        "units::refunds::u5_survivors_and_refunds_replay",
-        "units::kinds::u5_capabilities_replay_where_they_arrive",
-        "units::kinds::u5_items_with_sequences_replay_by_case",
-        "units::clients::u5_clients_cross_and_drop_in_another_unit",
-        "units::capacity::replay_admits_history_beyond_the_unit_sizing_hint",
-        "units::imports::tls8_import_verdict_and_custody_replay",
-        "units::helpers::u5_key_shares_cross_and_agree",
-        "units::helpers::u5_secrets_cross_in_items_entries_and_results",
-        "units::helpers::u5_items_replay_from_their_takes",
-        "units::helpers::u5_failed_and_cancelled_helper_ends_replay",
-        "units::helpers::u4_root_replays_its_helper_takes",
-        "units::entries::missing_cross_function_diverges_at_take_and_entry",
-        "units::entries::spawn_entries_start_each_helper_as_its_spawn_does",
-        "units::variants::rl9_variants_cross_by_case",
-        "units::variants::rl9_key_objects_cross_as_snapshots",
-        "units::variants::rl9_helper_key_object_survives_by_name",
-        "units::variants::rl9_variant_capabilities_cross",
-        "units::sockets::rl9_accepted_socket_crosses",
-        "units::handles::rl9_helper_secret_charges_survive_by_designation",
-        "units::handles::rl9_secret_crosses_with_its_designation",
-        "units::handles::rl9_list_elements_cross",
-        "units::handles::rl9_array_elements_cross",
-        "units::handles::rl9_nested_shared_crosses",
-        "units::handles::rl9_result_crosses_with_its_handles",
-        "units::handles::rl9_env_and_cred_cross_in_an_item_and_an_entry",
-        "units::handles::rl9_net_crosses_in_an_item_and_an_entry",
-        "units::roots::rl9_capability_crosses_in_an_item",
-        "units::roots::rl9_waiting_send_is_accepted",
-        "units::roots::rl9_shared_survives_its_helper",
-        "units::roots::rl9_shared_crosses_into_a_helper",
-        "units::roots::rl9_sent_items_match_their_takes",
-        "units::roots::rl7_helpers_record_their_own_streams",
-        "replay::tape_run_replays_cranelift",
-        "replay::tape_run_replays_llvm",
-        "replay::run_tape_replays_stdin_and_env_without_host_sources",
-        "replay::recording_schedule_replays_across_engines",
-        "replay::run_tape_replays_process_stop",
-        "replay::rl2_divergence_ends_replay_at_position",
     ],
     "hirsel-core-rt-unittest": [
         "entry_tests::c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv",
@@ -382,12 +290,6 @@ OPENAT2_TEST_CASES = {
     "hirsel-cli-unittest": DEV_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES + [
         "native::tests::exec_child_records_its_own_replayable_output",
     ],
-    "hirsel-driver-tests-test-native_laws": [
-        "native::tests::installed_exec_moves_with_its_bundle",
-        "native::tests::profiler_replay_memory_peaks_match_the_runtime_metrics",
-        "native::tests::profiler_replays_an_explicit_inputs_entry_and_checks_its_identity",
-        "native::tests::exec_unix_recording_replays_without_host_resources",
-    ],
     "hirsel-core-driver-unittest": [
         "secret_prompt_fixture::a_line_becomes_a_secret_and_is_not_echoed",
         "secret_prompt_fixture::b_terminating_signals_restore_the_modes",
@@ -408,45 +310,4 @@ OPENAT2_TEST_CASES = {
         "native::tests::telemetry_replay_regenerates_live_records",
         "native::tests::telemetry_export_preserves_journal_and_checkpoint_bytes",
     ] + DEV_TEST_CASES + ["native::tests::exec_child_records_its_own_replayable_output"],
-    "core-driver-native": [
-        "native::tests::rl9_narrowed_exec_crosses",
-        "native::tests::place_words_are_plain_arguments_to_a_program",
-        "native::tests::run_tape_replays_granted_terminal_bits",
-        "native::tests::run_tape_records_scram_outcome_without_key_material",
-        "native::tests::cr2_replay_without_the_endpoint",
-        "native::tests::tls_serve_laws::tl3_server_authority_before_effect",
-        "native::tests::tls_serve_laws::tl18_sni_selects_the_chain",
-        "native::tests::https_serve_laws::https_ingress_verifies_the_run_ca_by_san",
-        "native::tests::tls_serve_laws::tl19_wrong_key_or_chain_refused",
-        "native::tests::tls_serve_laws::tl20_the_key_never_leaves_the_provider",
-        "native::tests::tls_serve_laws::tl21_a_server_half_authorizes_no_secret",
-        "native::tests::tls_serve_laws::tl22_server_alpn",
-        "native::tests::tls_serve_laws::tl23_decline_and_version",
-        "native::tests::tls_serve_laws::tl24_no_server_key_in_a_recording",
-        "native::tests::cr4_sts_web_identity",
-        "native::tests::tape_code_revision_is_the_entry_revision",
-        "native::tests::tape_http_replays_both_native_engines",
-        "native::tests::rl3_replays_tls_offline",
-        "native::tests::rl4_rl5_replays_tls_without_secret_sources",
-        "native::tests::simd_versions_preserve_run_tape_and_revision",
-        "native::tests::rl1_recording_changes_nothing",
-        "native::tests::u4d_helper_streams_replay_as_units",
-        "native::tests::u5_replays_at_another_worker_count",
-        "native::tests::rl8_take_positions_natively",
-        "native::tests::test_replay_flag_records_and_replays",
-        "native::tests::contained_tests_record_and_replay",
-        "native::tests::package_cred_grants_are_per_test_and_replay_uses_the_tape",
-        "native::tests::served_scram_replays_with_the_same_send_calls",
-        "native::tests::host_ready_wait_replays_exactly",
-        "native::tests::recording_cli_replays",
-        "native::tests::parallel_test_cli_preserves_rows_and_isolates_shared_directory",
-        "native::tests::recording_switch_preserves_native_observations",
-        "native::tests::profiler_replay_memory_peaks_match_the_runtime_metrics",
-        "native::tests::profiler_replays_an_explicit_inputs_entry_and_checks_its_identity",
-        "native::tests::build_identity::grant_binding_order",
-        "native::tests::build_identity::test_binaries_take_no_place",
-        "native::tests::cli_replays_resolution_without_resolver",
-        "native::tests::cli_replays_public_reach",
-    ] + ["native::tests::exec_unix_recording_replays_without_host_resources"] + [
-    ],
 }

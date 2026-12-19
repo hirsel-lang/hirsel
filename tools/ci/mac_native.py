@@ -100,7 +100,6 @@ MULTI_BUILD_DEV_CASES = {
         "package_dev_releases_held_runs",
     )
 }
-FAULT_RESOLVER_CASE = "native::tests::cli_replays_resolution_without_resolver"
 FAULT_DEV_CASES = {
     case for case in MULTI_BUILD_DEV_CASES
     if "recovers_" in case or case.endswith("::package_dev_releases_held_runs")
@@ -113,8 +112,6 @@ PLACE_CASE_SETUP_SECONDS = {
     PLACE_STARTER + "workspace_serves_edits_and_restarts": 60,
     PLACE_STARTER + "nested_exec_dies_with_its_caller": 60,
 }
-COMMAND = "hirsel-driver-tests"
-COMMAND_DIR = ROOT / "crates" / COMMAND
 LINUX_ONLY = "launcher::laws::cgroup_lifecycle"
 COMPILER_IDENTITY_LAW = "a_link_id_is_not_the_compiler"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
@@ -546,7 +543,6 @@ UNIT_TESTS = {
     "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args",
 }
 INTEGRATION_TESTS = {
-    "command": COMMAND, "record": COMMAND, "native": COMMAND,
     "link": "hirsel-check-tests",
 }
 # The pinned LLVM tree a compiler outside its Cargo profile directory needs beside
@@ -558,7 +554,7 @@ DRIVER_PARTS = {
     "integration": tuple(INTEGRATION_TESTS),
     "tools": ("compiler_identity", "compiler", "pack_host", "scripted_record", "libhirsel_store_retain.a",
               *(Path(path).name for path in LLVM_FILES)),
-    "fault": ("package", "fault-cli", "fault-compiler", "fault-resolver", "fault-runtime.a"),
+    "fault": ("package", "fault-cli", "fault-compiler", "fault-runtime.a"),
 }
 
 
@@ -604,10 +600,6 @@ def fault_outputs(options, cli_bin, fault_env):
         ["cargo", "test", *options, "hirsel-cli-package", "--lib", "--no-run"], fault_env, test=True,
     )
     fault_cli = cargo_executable(["cargo", "test", *cli, "--lib", "--no-run"], fault_env, test=True)
-    fault_resolver = cargo_executable(
-        ["cargo", "test", "--locked", "--profile", "checked", "-p", COMMAND,
-         "--test", "native_laws", "--no-run"], fault_env, test=True,
-    )
     fault_compiler = cargo_executable(["cargo", "build", *cli_bin, "--bin", "hirsel"], fault_env, test=False)
     subprocess.run(
         ["cargo", "rustc", "--locked", "--profile", "checked", "-p", "hirsel-core-rt", "--lib",
@@ -615,7 +607,7 @@ def fault_outputs(options, cli_bin, fault_env):
     )
     return {
         "package": package, "fault-cli": fault_cli, "fault-compiler": fault_compiler,
-        "fault-resolver": fault_resolver, "fault-runtime.a": Path(fault_compiler).parent / "libhirsel_core_rt.a",
+        "fault-runtime.a": Path(fault_compiler).parent / "libhirsel_core_rt.a",
     }
 
 
@@ -875,9 +867,6 @@ def run_driver(source, inputs, shard=0, shards=1):
         "package": CLI_DIR.with_name("hirsel-cli-package"),
         "grammar": ARGS_DIR,
         "runner": RUNNER_DIR,
-        "command": COMMAND_DIR,
-        "record": COMMAND_DIR,
-        "native": COMMAND_DIR,
         "link": checks,
     }
     ordinary_cases = [
@@ -888,12 +877,8 @@ def run_driver(source, inputs, shard=0, shards=1):
     fault_cases = set(driver_cases(source / "fault-cli", env, cwd=CLI_DIR))
     if missing := FAULT_DEV_CASES - fault_cases:
         raise SystemExit(f"Fault dev laws missing from the Mac harness: {sorted(missing)}")
-    resolver = source / "fault-resolver"
-    if FAULT_RESOLVER_CASE not in driver_cases(resolver, env, cwd=COMMAND_DIR):
-        raise SystemExit(f"Resolver law missing from the Mac harness: {FAULT_RESOLVER_CASE}")
     all_cases = sorted(ordinary_cases
-                       + [(case, source / "fault-cli", CLI_DIR) for case in FAULT_DEV_CASES]
-                       + [(FAULT_RESOLVER_CASE, resolver, COMMAND_DIR)])
+                       + [(case, source / "fault-cli", CLI_DIR) for case in FAULT_DEV_CASES])
     cases = all_cases[shard::shards]
     if not cases:
         raise SystemExit(f"Empty shard {shard} of {shards} for {len(all_cases)} driver cases")

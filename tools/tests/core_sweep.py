@@ -41,7 +41,7 @@ class Sweep(unittest.TestCase):
 
     def test_zero_and_ignored_only_selections_are_red(self):
         for name, details in (
-            ('core-driver-native', 'test skipped ... ignored\n'),
+            ('cli-native', 'test skipped ... ignored\n'),
             ('core-native-laws-cranelift', 'Ran 0 tests in 0.0s\nOK\n'),
             ('core-native-laws-cranelift', 'Ran 1 test in 0.0s\nOK (skipped=1)\n'),
         ):
@@ -52,14 +52,14 @@ class Sweep(unittest.TestCase):
 
     def test_a_red_keeps_its_body_and_full_diagnostic(self):
         details = 'test native::tests::one ... FAILED\nfirst failing line\n'
-        row = SWEEP['summarize']([('core-driver-native-shard-1', result(details, 2))], 'core-driver-native')
+        row = SWEEP['summarize']([('cli-native-shard-1', result(details, 2))], 'cli-native')
         self.assertEqual(row['bodies'], 1)
         self.assertTrue(row['errors'])
         self.assertEqual(row['targets'][0]['details'], details)
 
     def test_missing_results_and_wrong_suite_are_red(self):
         self.assertEqual(SWEEP['summarize']([], 'core-native-laws-cranelift')['errors'], ['core-native-laws-cranelift: no test results'])
-        self.assertTrue(SWEEP['summarize']([('other', result(RUST))], 'core-driver-native')['errors'])
+        self.assertTrue(SWEEP['summarize']([('other', result(RUST))], 'cli-native')['errors'])
 
     def test_only_native_receives_the_serial_libtest_argument(self):
         execute = SWEEP['execute']
@@ -71,7 +71,7 @@ class Sweep(unittest.TestCase):
                                          [(target, result(PYTHON if target in SWEEP['UNITTEST_SUITES'] else RUST))])
                 row = execute(suite, Path(directory) / 'result', logger)
                 self.assertEqual(row['errors'], [])
-                self.assertEqual('--test-arg=--test-threads=1' in row['command'], target in ('core-driver-native', 'cli-native'))
+                self.assertEqual('--test-arg=--test-threads=1' in row['command'], target == 'cli-native')
                 self.assertIn('//:' + target, row['command'])
 
     def test_a_red_does_not_prevent_the_other_suite_and_the_dated_report(self):
@@ -82,7 +82,7 @@ class Sweep(unittest.TestCase):
                 descriptor, path = tempfile.mkstemp(suffix='.json', dir=directory)
                 def execute(suite, base, logger):
                     return dict(suite=suite[1], bodies=1, duration_seconds=1.0, log='log',
-                                errors=['native red'] if red and suite[0] == 'native' else [])
+                                errors=['native red'] if red and suite[0] == 'cli-native' else [])
                 with patch.dict(main.__globals__, ROOT=directory, wait_load=lambda: 0, execute=execute), \
                      patch.dict(sys.modules, event_logs=SimpleNamespace()), \
                      patch.object(sys, 'argv', ['sweep']), \

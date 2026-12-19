@@ -200,7 +200,7 @@ def _codegen_flags(name):
 _FAULT_CFG = "root//tools/buck2:fault_laws_enabled"
 _DISTRIBUTION_FAULT_WORKER = "hirsel-distribution-example-fault-worker"
 _FAULT_PROTOCOL = "hirsel-test-platform-fault-protocol"
-_FAULT_PACKAGES = ["hirsel-cli", "hirsel-cli-bin", "hirsel-cli-launcher", "hirsel-cli-package", "hirsel-core-rt", "hirsel-driver-tests", "hirsel-launch", "hirsel-pkg", "hirsel-pkg-registry", "hirsel-resolver", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform", "hirsel-test-runner"]
+_FAULT_PACKAGES = ["hirsel-cli", "hirsel-cli-bin", "hirsel-cli-launcher", "hirsel-cli-package", "hirsel-core-rt", "hirsel-launch", "hirsel-pkg", "hirsel-pkg-registry", "hirsel-resolver", "hirsel-rt-host", "hirsel-rt-kernel", "hirsel-rt-reactor", "hirsel-test-platform", "hirsel-test-runner"]
 
 def _flags(manifest_dir, extra = [], host_code = False, target = None):
     if target in [_DISTRIBUTION_FAULT_WORKER, _FAULT_PROTOCOL]:
@@ -209,8 +209,6 @@ def _flags(manifest_dir, extra = [], host_code = False, target = None):
         extra = extra + ["--check-cfg=cfg(hirsel_fault_laws)"] + select({
             _FAULT_CFG: ["--cfg=hirsel_fault_laws"], "DEFAULT": [],
         })
-    if manifest_dir == "crates/hirsel-driver-tests":
-        extra = extra + ["--check-cfg=cfg(test)"]
     if manifest_dir in ["crates/hirsel-llvm", "crates/hirsel-llvm-lazy"]:
         extra = extra + ["--check-cfg=cfg(hirsel_lazy_core)"]
     if manifest_dir == "crates/hirsel-llvm-lazy":
@@ -583,7 +581,6 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     decode = package_name == "hirsel-pack" or name in [
         "hirsel-core-rt-unittest", "hirsel-core-rt-test-compiler_input",
         "hirsel-cli-launcher-unittest",
-        "hirsel-driver-tests-test-native_laws",
     ]
     harness = name + "-harness"
     bin_exe_dir = "{}/{}".format(BIN_EXE_DIR, harness)

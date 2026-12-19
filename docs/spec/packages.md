@@ -2056,21 +2056,21 @@ give the input bytes and expected results. Each law links to its fixture owner.
 
 | Law | Rule | Fixture |
 |---|---|---|
-| L1 | §5 | [Diamond refusal, equal roots and distinct majors][test_run_native] |
+| L1 | §5 | Diamond refusal, equal roots and distinct majors |
 | L1b | §5 | Floor selection and version collisions |
-| L2 | §8 | [Stale locks, including transitive changes][test_run_native] |
-| L3 | §8 | [Absent and damaged content under locked and offline modes][test_run_native] |
-| L4 | §1 | [Member source link containment][package_command_laws] |
-| L5 | §1 | [Test-only files in a library module][package_command_laws] |
-| L6 | §7 | [Self-contained archive closure and atomic refusal][test_run_native] |
-| L7 | §10 | [Rebinding, affected tests and recipe identity][test_run_native] |
-| L8 | §10 | [Foreign metadata and warm link admission][test_run_native] |
-| L9 | §10 | [A changed site under an equal code address][test_run_native] |
-| L10 | §8 | [Lock obligation for a coalesced member][test_run_native] |
-| L11 | §5 | [Identity validation on every incoming edge][test_run_native] |
-| L12 | §1 | [Member directory boundary throughout the walk][package_command_laws] |
-| L13 | §5 | [Image admission for the resolved closure][test_run_native] |
-| L14 | §10 | [File renames in images, sites and recipes][test_run_native] |
+| L2 | §8 | Stale locks, including transitive changes |
+| L3 | §8 | Absent and damaged content under locked and offline modes |
+| L4 | §1 | Member source link containment |
+| L5 | §1 | Test-only files in a library module |
+| L6 | §7 | Self-contained archive closure and atomic refusal |
+| L7 | §10 | Rebinding, affected tests and recipe identity |
+| L8 | §10 | Foreign metadata and warm link admission |
+| L9 | §10 | A changed site under an equal code address |
+| L10 | §8 | Lock obligation for a coalesced member |
+| L11 | §5 | Identity validation on every incoming edge |
+| L12 | §1 | Member directory boundary throughout the walk |
+| L13 | §5 | Image admission for the resolved closure |
+| L14 | §10 | File renames in images, sites and recipes |
 | L15 (L6.1) | §12 | Workspace state after refused add |
 | L16 (L6.2) | §12 | Independent head root witness |
 | L17 (L6.3) | §8 | Warm and cold use of the committed binding |
@@ -2096,22 +2096,22 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | L37 | GIT-6, GIT-7 | Pack, response and nested fetch bounds |
 | L38 | §1 | Scoped package identity across aliases |
 | L39 | §5 | Major-zero floors and rechecking consumers |
-| L40 | §6 | [Packing a checked, publishable member][package_command_laws] |
-| L41 | §11 | [Per-binding authority and witness paths][package_command_laws] |
+| L40 | §6 | Packing a checked, publishable member |
+| L41 | §11 | Per-binding authority and witness paths |
 | L42 | §8 | [Frozen network and DNS isolation][test_run_namespace_native] |
 | L43 | §7 | Fresh checkout checks offline across a displaced floor |
 | L44 | §7 | Exported store contains exactly the effective workspace roots |
-| L45 | §10 | [A second workspace selecting the same roots checks no dependency body][package_image_native] |
+| L45 | §10 | A second workspace selecting the same roots checks no dependency body |
 | L46 | §10 | A displaced child rechecks its consumers and every package above them, and nothing else |
-| L47 | §10 | [Composed and source checks agree on diagnostics, sites, descriptors, authority and R][package_image_native] |
-| L48 | §10 | [A name outside a package's bindings never changes its image][package_image_native] |
-| L49 | §10 | [Equal image bytes for one key on Linux x86-64, Linux arm64 and macOS arm64][package_image_native] |
-| L50 | §10, [CLI](cli.md#remote-cache) | [Received images: purpose trust, contributors and withdrawal][package_image_native] |
+| L47 | §10 | Composed and source checks agree on diagnostics, sites, descriptors, authority and R |
+| L48 | §10 | A name outside a package's bindings never changes its image |
+| L49 | §10 | Equal image bytes for one key on Linux x86-64, Linux arm64 and macOS arm64 |
+| L50 | §10, [CLI](cli.md#remote-cache) | Received images: purpose trust, contributors and withdrawal |
 | L51 | §7 | A closure archive restores a store that checks offline, under the specified key |
 | L52 | §7 | A damaged, over-bound, unpinned or foreign-lock closure archive installs nothing |
 | L53 | §7 | A workspace with no lock reports a cache skip |
 | L54 | §7, GIT-12 | Warm and cold stores agree after a rev change |
-| L56 | §10 | [A changed toolchain opens no image an earlier toolchain wrote][package_image_native] |
+| L56 | §10 | A changed toolchain opens no image an earlier toolchain wrote |
 | L57 | §5 | A vendored copy that does not hash to its pin is refused, naming the root |
 | L58 | §5 | A manifest naming std@1, which binds a published package, is refused |
 | L59 | §5 | A toolchain package binding a pinned published package checks frozen with an empty store |
@@ -2125,9 +2125,6 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | L67 | §5, GIT-12 | A vendored root answers a Git binding only for its recorded commit: an edited rev is fetched and refused, or refused offline |
 | PKG-UX-1 | §12 | Member reachability, shortest paths and introducing edges |
 
-[test_run_native]: ../../crates/hirsel-driver-tests/tests/native_laws/test_run_native.rs
-[package_image_native]: ../../crates/hirsel-driver-tests/tests/native_laws/package_image_native.rs
-[package_command_laws]: ../../crates/hirsel-driver-tests/tests/command/packages.rs
 [test_run_namespace_native]: ../../crates/hirsel-cli/src/test_run_namespace_native.rs
 
 Multi-member development, packaging, sites, and hosted releases are authored in `app.hirsel` ([APP-1](app.md#app-1-one-value-in-ordinary-hirsel), [APP-8](app.md#app-8-hosted-release-and-durable-identity)). A single standalone Place requires no `app.hirsel`.

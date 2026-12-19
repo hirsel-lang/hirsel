@@ -1557,8 +1557,7 @@ pinned module for its target (FFI-15).
 
 ### Contained laws
 
-The [contained module harness](../../crates/hirsel-driver-tests/tests/native_laws/test_run_contained.rs)
-and [Wasm fixture](../../core/programs/wasm_laws/) own these cases.
+The contained module laws and [Wasm fixture](../../core/programs/wasm_laws/) own these cases.
 [Contained verification](../../core/programs/wasm_laws/VERIFICATION.md) lists the core fixture and refusal oracles.
 
 ## Fixed limits and accounting constants

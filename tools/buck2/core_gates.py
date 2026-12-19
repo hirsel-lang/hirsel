@@ -3,7 +3,6 @@
 import json
 
 from distribution_gates import buck_host_triple, release_product
-from test_inputs import TEST_FILES_ENV
 
 
 # Buck resolves these feature sets against the same Cargo units it links.
@@ -15,7 +14,7 @@ NATIVE_RUNTIME_FIXTURES = {
 
 
 def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests):
-    panic_source = "crates/hirsel-driver-tests/fixtures/panic_fixture.rs"
+    panic_source = "tools/tests/fixtures/panic_fixture.rs"
     for target, build_id, prof in (
         ("panic-fixture", "sha1", True),
         ("panic-ordinary", "sha1", False),
@@ -272,14 +271,6 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
                                        "HIRSEL_RUNNER_TEST_INSTALL": "//:runner-places-test-install"},
                             data=Raw('glob(["core/core/**", "core/std/**", "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/platform/*.hirsel"]) + ["core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/programs/platform/hirsel.hcfg", "core/tools/store_tests.py", "core/tools/std_native.py", "core/tools/std_contracts.py", "core/tools/contract_exec.py", "tools/loopback_peer.py", "core/tools/timing_shield.py", "core/tools/bench_cpus.py", "tools/capped", "core/tools/case_progress.py"]')))
-    out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-backend-native", case_filter="",
-                           harness="hirsel-driver-tests-test-native", cwd="crates/hirsel-driver-tests",
-                           files_env=TEST_FILES_ENV["hirsel-driver-tests-test-native"], shard=False,
-                           data=Raw('glob(["crates/hirsel-driver-tests/Cargo.toml", "core/core/**"])')))
-    out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-record-native", case_filter="",
-                           harness="hirsel-driver-tests-test-record", cwd="crates/hirsel-driver-tests",
-                           files_env=TEST_FILES_ENV["hirsel-driver-tests-test-record"],
-                           data=Raw('glob(["crates/hirsel-driver-tests/Cargo.toml", "core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"])')))
     out.append("\n" + call("hirsel_script_test", name="core-driver-comptime-native", script="core/tools/front_native.py",
                            args=["--backend", "cranelift,llvm", "--dev", "--only", "body/constant-computed-static",
                                  "--compiler", "buck-out/tmp/cargo-bin-exe/core-driver-comptime-native/hirsel"],
@@ -380,12 +371,6 @@ def runtime_fixtures(out, call, Raw, fixture_deps, runtime_deps):
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-base-runtime-pic", library=":hirsel-core-rt-native-host"))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-driver-fault-runtime-pic",
                            library=":hirsel-core-rt-contained-native-host", fault_laws=True))
-    for name, runtime, fixture in (
-        ("core-provider-m3-runtime", "hirsel-core-rt-native-fixture-native-host", "provider_m3.c"),
-        ("core-rl8-runtime", "hirsel-core-rt-record-native-fixture", "recording_rl8.c"),
-    ):
-        out.append("\n" + call("hirsel_pic_staticlib", name=name, library=":" + runtime, fault_laws=True,
-                               fixture="crates/hirsel-driver-tests/tests/native_laws/" + fixture))
     out.append("\n" + call("hirsel_pic_staticlib", name="core-runner-hung-runtime",
                            library=":hirsel-core-rt-native-fixture-native-host", fault_laws=True,
                            fixture="core/tools/runner_count.c",

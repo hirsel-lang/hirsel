@@ -196,8 +196,7 @@ def crate_archives(buck, lock, registry, call):
 
 def apple_metadata_gate(reads, starlark):
     product = release_product(reads)
-    apple = {'aarch64-apple-darwin': ['--workspace', '--tests', '--exclude', 'hirsel-llvm',
-                                     '--exclude', 'hirsel-core-program-tests']}
+    apple = {'aarch64-apple-darwin': ['--workspace', '--tests', '--exclude', 'hirsel-llvm']}
     for triple in ('aarch64-apple-ios', 'aarch64-apple-ios-sim'):
         (slot_name,) = product['runtime_targets'][triple]['slots']
         slot = product['runtime_slots'][slot_name]
