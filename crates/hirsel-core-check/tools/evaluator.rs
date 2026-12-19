@@ -84,6 +84,7 @@ fn main() -> io::Result<()> {
                 ("syntax", "syntax"),
                 ("syntax_items", "syntax"),
                 ("syntax_wire", "syntax"),
+                ("syntax_copy", "syntax"),
             ],
             &["core"],
         ),
