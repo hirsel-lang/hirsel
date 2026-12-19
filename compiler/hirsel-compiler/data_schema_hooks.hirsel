@@ -51,22 +51,45 @@ pub fn compile_witness(
     module: String,
     root: u32,
 ) -> Result[Validation, CompileError] {
+    let result_ty = decode_result(m, mut c, root)?
+    let result_layouts = closed.construction_layouts(m, c, result_ty) ?=> |e| Emit(take e)
+    compile_plan(m, c, module, root, Some(Closed(ty: result_ty, layouts: take result_layouts)))
+}
+
+/// The same plan with its result in a self-hosted program's layout: every
+/// value its words, text, lists and maps behind pointers. Hook rows keep the
+/// closed layouts their operations read.
+pub fn compile_direct_witness(
+    m: source.syntax.Module,
+    mut c: check.Checked,
+    module: String,
+    root: u32,
+) -> Result[Validation, CompileError] {
+    let result_ty = decode_result(m, mut c, root)?
+    compile_plan(m, c, module, root, Some(Direct(result_ty)))
+}
+
+fn decode_result(
+    m: source.syntax.Module,
+    mut c: check.Checked,
+    root: u32,
+) -> Result[u32, CompileError] {
     let Some(report_row) = find_data_report_record(m) else {
         return Error(Schema(InvalidHook))
     }
     let root_ty = find_or_push_type(mut c.tys, types.RecordOf(root))
     let report_ty = find_or_push_type(mut c.tys, types.RecordOf(report_row))
-    let result_ty = find_or_push_type(mut c.tys, types.ResultOf(ok: root_ty, err: report_ty))
-    let result_layouts = closed.construction_layouts(m, c, result_ty) ?=> |e| Emit(take e)
-    compile_plan(m, c, module, root, Some((result_ty, take result_layouts)))
+    Ok(find_or_push_type(mut c.tys, types.ResultOf(ok: root_ty, err: report_ty)))
 }
+
+type Root = Closed(ty: u32, layouts: Map[u32, closed.Construction]) | Direct(u32)
 
 fn compile_plan(
     m: source.syntax.Module,
     c: check.Checked,
     module: String,
     root: u32,
-    decode_result: Option[(u32, Map[u32, closed.Construction])],
+    decode_result: Option[Root],
 ) -> Result[Validation, CompileError] {
     let lowered = lower(m, c, module, root) ?=> |e| Schema(take e)
     let mut paths: List[String] = list.new()
@@ -78,9 +101,12 @@ fn compile_plan(
         list.put_word_le(mut ops, 4u32)
         list.put_word_le(mut ops, int.narrow::[u64, u32](list.len(lowered.rules)))
     }
-    let mut builder = Builder(nodes: [], seen: map.new())
+    let mut builder = Builder(nodes: [], seen: map.new(), direct: map.new())
     let result_node = match decode_result {
-        Some((result_ty, result_layouts)) => node(m, c, result_layouts, mut builder, result_ty)?,
+        Some(
+            Closed(ty: result_ty, layouts: result_layouts),
+        ) => node(m, c, result_layouts, mut builder, result_ty)?,
+        Some(Direct(result_ty)) => direct_node(m, c, mut builder, result_ty, false)?,
         None => 0u32,
     }
     let mut hooks: List[source.plan.Hook] = list.new()
@@ -107,9 +133,12 @@ fn compile_plan(
     Ok(Validation(plan: take plan, ops: take ops, hooks: take names, sites: take sites))
 }
 
+/// Rows in the closed layout by type in `seen`, in the direct layout by type
+/// and whether it is a packed list element in `direct`.
 type Builder {
     nodes: List[source.plan.Node],
     seen: Map[u32, u32],
+    direct: Map[(u32, bool), u32],
 }
 
 // Read the exact tag emitted by closed.measure, including the niche shared
@@ -172,54 +201,18 @@ fn node(
         let Some(layout) = map.get(layouts, t) else {
             return Error(Layout(t))
         }
+        let shapes = arms(m, c, t)?
         let mut cases: List[source.plan.Case] = list.new()
         let mut body: source.plan.Body = Unit
         for arm in 0u64 .. list.len(layout.offsets) {
-            let (name, start) = match c.tys[int.widen(t)] {
-                RecordOf(r) => ("", m.records[int.widen(r)].fields.start),
-                TupleOf(..) => ("", source.syntax.NO_TOKEN),
-                OptionOf(_) => (
-                    if arm == 0 {
-                        "None"
-                    } else {
-                        "Some"
-                    },
-                    source.syntax.NO_TOKEN,
-                ),
-                ResultOf(..) => (
-                    if arm == 0 {
-                        "Ok"
-                    } else {
-                        "Error"
-                    },
-                    source.syntax.NO_TOKEN,
-                ),
-                SumOf(s) => {
-                    let v = m.variants[
-                        int.widen::[u32, u64](m.sums[int.widen(s)].variants.start) + arm
-                    ]
-                    (check.token_text(m, v.name), v.fields.start)
-                },
-                _ => return Error(Layout(t)),
-            }
-            let parts = types.payload(m, c.tys, c.field_ty, t, int.narrow(arm))
+            let (name, parts) = view shapes[arm]
             let mut fields: List[source.plan.Field] = list.new()
             for k in 0u64 .. list.len(parts) {
-                let token = if start == source.syntax.NO_TOKEN {
-                    start
-                } else {
-                    m.fields[int.widen::[u32, u64](start) + k].name
-                }
-                let label = if token == source.syntax.NO_TOKEN {
-                    "\(k)"
-                } else {
-                    check.token_text(m, token)
-                }
-                let child = node(m, c, layouts, mut b, parts[k])?
+                let child = node(m, c, layouts, mut b, parts[k].1)?
                 list.push(
                     mut fields,
                     source.plan.Field(
-                        name: take label,
+                        name: clone(parts[k].0),
                         node: child,
                         offset: layout.offsets[arm][k],
                     ),
@@ -228,7 +221,7 @@ fn node(
             if layout.tag[0] == 0 {
                 body = Record(take fields)
             } else {
-                list.push(mut cases, source.plan.Case(name: take name, fields: take fields))
+                list.push(mut cases, source.plan.Case(name: clone(name), fields: take fields))
             }
         }
         if !list.is_empty(cases) {
@@ -243,6 +236,175 @@ fn node(
     }
     b.nodes[i] = take n
     Ok(id)
+}
+
+/// Each case of a record, tuple, option, result or sum type: its name and its
+/// fields' labels and types. A record or tuple is one unnamed case.
+fn arms(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+) -> Result[List[(String, List[(String, u32)])], CompileError] {
+    let count: u64 = match c.tys[int.widen(t)] {
+        RecordOf(_) | TupleOf(..) => 1,
+        OptionOf(_) | ResultOf(..) => 2,
+        SumOf(s) => int.widen(m.sums[int.widen(s)].variants.len),
+        _ => return Error(Layout(t)),
+    }
+    let mut out: List[(String, List[(String, u32)])] = list.new()
+    for arm in 0u64 .. count {
+        let (name, start) = match c.tys[int.widen(t)] {
+            RecordOf(r) => ("", m.records[int.widen(r)].fields.start),
+            OptionOf(_) => (
+                if arm == 0 {
+                    "None"
+                } else {
+                    "Some"
+                },
+                source.syntax.NO_TOKEN,
+            ),
+            ResultOf(..) => (
+                if arm == 0 {
+                    "Ok"
+                } else {
+                    "Error"
+                },
+                source.syntax.NO_TOKEN,
+            ),
+            SumOf(s) => {
+                let v = m.variants[int.widen::[u32, u64](m.sums[int.widen(s)].variants.start) + arm]
+                (check.token_text(m, v.name), v.fields.start)
+            },
+            _ => ("", source.syntax.NO_TOKEN),
+        }
+        let parts = types.payload(m, c.tys, c.field_ty, t, int.narrow(arm))
+        let mut fields: List[(String, u32)] = list.new()
+        for k in 0u64 .. list.len(parts) {
+            let token = if start == source.syntax.NO_TOKEN {
+                start
+            } else {
+                m.fields[int.widen::[u32, u64](start) + k].name
+            }
+            let label = if token == source.syntax.NO_TOKEN {
+                "\(k)"
+            } else {
+                check.token_text(m, token)
+            }
+            list.push(mut fields, (take label, parts[k]))
+        }
+        list.push(mut out, (take name, take fields))
+    }
+    Ok(out)
+}
+
+fn push_node(mut b: Builder, take n: source.plan.Node) -> u32 {
+    let id: u32 = int.narrow(list.len(b.nodes))
+    list.push(mut b.nodes, take n)
+    id
+}
+
+/// The direct row of `t`, or of a `u8` that is a list element and so one byte.
+/// Every other value is its words; a sum's tag is its first word and each
+/// case's fields follow it.
+fn direct_node(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut b: Builder,
+    t: u32,
+    packed: bool,
+) -> Result[u32, CompileError] {
+    if let Some(id) = map.get(b.direct, (t, packed)) {
+        return Ok(id)
+    }
+    let i = list.len(b.nodes)
+    let id = push_node(mut b, source.plan.Node(size: 0, logical: 0, align: 1, body: Unit))
+    map.insert(mut b.direct, (t, packed), id)
+    if t == types.UNIT {
+        return Ok(id)
+    }
+    let Some(logical) = types.logical_size(m, c.tys, c.field_ty, t) else {
+        return Error(Layout(t))
+    }
+    let n = if t == types.STRING {
+        let text = push_node(mut b, source.plan.Node(size: 24, logical: 24, align: 8, body: Text))
+        source.plan.Node(size: 8, logical: logical, align: 8, body: Boxed(text))
+    } else if let Ok(word) = scalar(t) {
+        let size: u64 = if packed {
+            1
+        } else {
+            8
+        }
+        source.plan.Node(size: size, logical: logical, align: size, body: Number(word))
+    } else if let ListOf(child) = c.tys[int.widen(t)] {
+        let item = direct_node(m, c, mut b, child, child == types.U8)?
+        if words(m, c, child) == 0 {
+            return Error(Layout(t))
+        }
+        let graph = !types.plain(m, c.tys, c.field_ty, child)
+        let items = push_node(
+            mut b,
+            source.plan.Node(
+                size: 24,
+                logical: 24,
+                align: 8,
+                body: Sequence(item: item, graph: graph),
+            ),
+        )
+        source.plan.Node(size: 8, logical: logical, align: 8, body: Boxed(items))
+    } else if let MapOf(k: key_ty, v: val_ty) = c.tys[int.widen(t)] {
+        if key_ty != types.STRING {
+            return Error(Layout(t))
+        }
+        let key = direct_node(m, c, mut b, key_ty, false)?
+        let value = direct_node(m, c, mut b, val_ty, false)?
+        source.plan.Node(size: 8, logical: logical, align: 8, body: Table(key: key, value: value))
+    } else {
+        let tagged = match c.tys[int.widen(t)] {
+            RecordOf(r) => if m.records[int.widen(r)].is_resource {
+                return Error(Layout(t))
+            } else {
+                false
+            },
+            TupleOf(..) => false,
+            _ => true,
+        }
+        let mut cases: List[source.plan.Case] = list.new()
+        let mut body: source.plan.Body = Unit
+        for (name, parts) in arms(m, c, t)? {
+            let mut at: u64 = if tagged {
+                8
+            } else {
+                0
+            }
+            let mut fields: List[source.plan.Field] = list.new()
+            for (label, ty) in parts {
+                let child = direct_node(m, c, mut b, ty, false)?
+                list.push(
+                    mut fields,
+                    source.plan.Field(name: clone(label), node: child, offset: at),
+                )
+                at += 8 * words(m, c, ty)
+            }
+            if tagged {
+                list.push(mut cases, source.plan.Case(name: clone(name), fields: take fields))
+            } else {
+                body = Record(take fields)
+            }
+        }
+        if tagged {
+            body = Sum(
+                tag: Some(source.plan.Tag(offset: 0, width: 8, niche: None)),
+                cases: take cases,
+            )
+        }
+        source.plan.Node(size: 8 * words(m, c, t), logical: logical, align: 8, body: take body)
+    }
+    b.nodes[i] = take n
+    Ok(id)
+}
+
+fn words(m: source.syntax.Module, c: check.Checked, t: u32) -> u64 {
+    types.words(m, c.tys, c.field_ty, t)
 }
 
 fn map_entries(item: u32, val_size: u64, val_align: u64) -> source.plan.Entries {
