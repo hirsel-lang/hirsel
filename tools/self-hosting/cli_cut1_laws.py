@@ -559,7 +559,9 @@ def main() -> None:
     publish_cli_laws.main()
     import cache_discovery_registry_laws
     cache_discovery_registry_laws.main()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, and registry admin passed")
+    import sdk_keygen_cli_laws
+    sdk_keygen_cli_laws.main()
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
 
 
 if __name__ == "__main__":

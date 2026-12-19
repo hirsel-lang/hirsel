@@ -343,6 +343,180 @@ fn write_issuer_key(target_dir: Dir, data: Bytes) -> Result[(), IoError] waits {
     Ok(())
 }
 
+fn keygen_json_escape(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out = "\""
+    for c in b {
+        if c == b'"' {
+            string.push(mut out, "\\\"")
+        } else if c == b'\\' {
+            string.push(mut out, "\\\\")
+        } else if c == b'\n' {
+            string.push(mut out, "\\n")
+        } else if c == b'\r' {
+            string.push(mut out, "\\r")
+        } else if c == b'\t' {
+            string.push(mut out, "\\t")
+        } else if c < 0x20u8 {
+            let hex = string.as_bytes("0123456789abcdef")
+            string.push(mut out, "\\u00")
+            let mut pair: Bytes = list.with_capacity(2)
+            list.push(mut pair, hex[int.widen((c >> 4) & 0x0fu8)])
+            list.push(mut pair, hex[int.widen(c & 0x0fu8)])
+            string.push(mut out, result.unwrap(string.from_utf8(take pair)))
+        } else {
+            let mut one: Bytes = list.with_capacity(1)
+            list.push(mut one, c)
+            string.push(mut out, result.unwrap(string.from_utf8(take one)))
+        }
+    }
+    string.push(mut out, "\"")
+    take out
+}
+
+fn keygen_refusal(
+    out: Stdout,
+    err: Stderr,
+    json: bool,
+    exit_code: u8,
+    exit_class: String,
+    code: String,
+    message: String,
+) -> Result[(), Exit] waits {
+    if !json {
+        stderr.write(err, "\(code): \(message)\n") ?=> |_| Exit(status: 74)
+        return Error(Exit(status: int.widen(exit_code)))
+    }
+    let outcome_kind = if exit_class == "invalid" {
+        "Invalid"
+    } else {
+        "Refused"
+    }
+    let diag_kind = if exit_class == "invalid" {
+        "input"
+    } else {
+        "internal"
+    }
+    let q_msg = keygen_json_escape(clone(message))
+    let line = "{\"v\":2,\"command\":\"registry keygen\",\"contract\":\"execute\",\"exit\":\(exit_code),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(q_msg)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(q_msg),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n"
+    stdout.write(out, line) ?=> |_| Exit(status: 74)
+    Error(Exit(status: int.widen(exit_code)))
+}
+
+fn run_registry_keygen(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    d: Dir,
+    r: Random,
+) -> Result[(), Exit] waits {
+    if args.len(argv) != 3 {
+        return keygen_refusal(out, err, false, 2, "invalid", "invalid_input", "registry keygen requires PATH")
+    }
+    let Some(path_arg) = args.get(argv, 1) else {
+        return keygen_refusal(out, err, false, 2, "invalid", "invalid_input", "registry keygen requires PATH")
+    }
+    let Some(mode_arg) = args.get(argv, 2) else {
+        return keygen_refusal(out, err, false, 2, "invalid", "invalid_input", "registry keygen requires PATH")
+    }
+    let json = mode_arg == "--json"
+    if string.is_empty(path_arg) || string.ends_with(path_arg, "/") {
+        return keygen_refusal(out, err, json, 1, "negative", "internal", "\(path_arg): invalid key file path")
+    }
+    let Some(parts) = new_common.components(clone(path_arg)) else {
+        return keygen_refusal(
+            out,
+            err,
+            json,
+            1,
+            "negative",
+            "internal",
+            "\(path_arg): registry keygen under standalone hirsel requires a relative path inside Dir=.",
+        )
+    }
+    let count = list.len(parts)
+    if count == 0 {
+        return keygen_refusal(out, err, json, 1, "negative", "internal", "\(path_arg): invalid key file path")
+    }
+    let leaf = clone(parts[count - 1])
+    let parent_dir = if count == 1 {
+        d
+    } else {
+        let mut parent_rel = string.new()
+        for i in 0u64 .. count - 1 {
+            if i > 0 {
+                string.push(mut parent_rel, "/")
+            }
+            string.push(mut parent_rel, parts[i])
+        }
+        match std.dir.create_dir_all(d, clone(parent_rel)) {
+            Ok(sub) => sub,
+            Error(_) => {
+                return keygen_refusal(
+                    out,
+                    err,
+                    json,
+                    1,
+                    "negative",
+                    "internal",
+                    "\(path_arg): failed to create parent directory",
+                )
+            },
+        }
+    }
+
+    let mut f = match host.create_private(parent_dir, clone(leaf)) {
+        Ok(take handle) => take handle,
+        Error(Exists) => {
+            return keygen_refusal(out, err, json, 2, "invalid", "invalid_input", "\(path_arg): File exists (os error 17)")
+        },
+        Error(_) => {
+            return keygen_refusal(out, err, json, 1, "negative", "internal", "\(path_arg): cannot create private key file")
+        },
+    }
+
+    let mut seed: Bytes = list.with_capacity(32)
+    host.random(r, mut seed)
+    let mut pem = mldsa65_keygen.pkcs8_pem(seed)
+    let pk = mldsa65_keygen.public_key(seed)
+    mldsa65_keygen.zero_bytes(mut seed)
+
+    let written = std.file.write_all(mut f, pem)
+    mldsa65_keygen.zero_bytes(mut pem)
+    let closed = host.close(take f)
+    if let Error(_) = written {
+        let _ = host.remove(parent_dir, clone(leaf))
+        return keygen_refusal(out, err, json, 1, "negative", "internal", "\(path_arg): failed to write private key")
+    }
+    if let Error(_) = closed {
+        let _ = host.remove(parent_dir, clone(leaf))
+        return keygen_refusal(out, err, json, 1, "negative", "internal", "\(path_arg): failed to flush private key")
+    }
+
+    let pub_b64 = mldsa65_keygen.base64_standard(pk)
+    let digest_arr = std.sha256.hash(pk)
+    let mut digest_bytes: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut digest_bytes, digest_arr[i])
+    }
+    let fp_b64 = mldsa65_keygen.base64_standard_nopad(digest_bytes)
+    let fingerprint = "MLDSA65 SHA256:\(fp_b64)"
+    let subject_json = "[\"ml-dsa-65\",\(keygen_json_escape(clone(pub_b64)))]"
+
+    if json {
+        let q_path = keygen_json_escape(clone(path_arg))
+        let q_fp = keygen_json_escape(clone(fingerprint))
+        let q_pub = keygen_json_escape(clone(pub_b64))
+        let line = "{\"v\":2,\"command\":\"registry keygen\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Committed\",\"effect\":\"committed\"},\"result\":{\"path\":\(q_path),\"algorithm\":\"ml-dsa-65\",\"fingerprint\":\(q_fp),\"public_key\":\(q_pub),\"subject\":\(subject_json)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        stdout.write(out, line) ?=> |_| Exit(status: 74)
+        return Ok(())
+    }
+
+    let text = "path: \(path_arg)\nalgorithm: ml-dsa-65\nfingerprint: \(fingerprint)\nsubject: \(subject_json)\n"
+    stdout.write(out, text) ?=> |_| Exit(status: 74)
+    Ok(())
+}
+
 pub fn main(
     argv: Args,
     out: Stdout,
@@ -350,6 +524,11 @@ pub fn main(
     d: Dir,
     r: Random,
 ) -> Result[(), Exit] waits {
+    if let Some(first) = args.get(argv, 0) {
+        if first == "registry-keygen" {
+            return run_registry_keygen(argv, out, err, d, r)
+        }
+    }
     // 1. Validate arguments, target name, relative path, existing destination, WSL mount,
     //    and file collisions BEFORE consuming any randomness or writing to disk.
     let target_arg = match parse_place_argv(argv) {

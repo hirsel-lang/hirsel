@@ -32,6 +32,7 @@ TEMPLATES = (
 )
 
 CORE_UNITS = (
+    ("core.sha3", "core/core/sha3.hirsel"),
     ("core.verify_hash", "core/core/verify_hash.hirsel"),
     ("core.verify_field", "core/core/verify_field.hirsel"),
     ("core.verify_ed", "core/core/verify_ed.hirsel"),
@@ -41,6 +42,7 @@ CORE_UNITS = (
 STD_STEMS = (
     "string-find", "string-unicode", "string", "char", "list", "int",
     "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "dir", "io",
+    "sha256",
 )
 
 CHUNK = 4096
@@ -115,6 +117,7 @@ def units(root: Path = ROOT) -> list[tuple[str, bytes]]:
                for stem in STD_STEMS)
     out.extend((unit, path.read_bytes()) for path, unit in package_units(root / "compiler/hirsel-format"))
     out.append(("new_common", (root / "compiler/hirsel-cli-args/new_common.hirsel").read_bytes()))
+    out.append(("mldsa65_keygen", (root / "tools/self-hosting/mldsa65_keygen.hirsel").read_bytes()))
     out.append(("place_templates", templates_unit(root)))
     out.append(("main", (root / "tools/self-hosting/place_starter.hirsel").read_bytes()))
     return out

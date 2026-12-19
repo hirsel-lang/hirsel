@@ -22,6 +22,7 @@ import diag_catalogue
 import lock_witness
 import package_capture
 import place_starter
+import sdk_protocol_data
 import secret_tool
 import settings_data
 from source_tools import _read_regular_nofollow
@@ -178,6 +179,8 @@ def owner_units(
         ("audit_cli", (HERE / "prepared_audit.hirsel").read_bytes()),
         ("dep_edit_cli", (HERE / "prepared_dep_edit_hcfg.hirsel").read_bytes()),
         ("dep_edit_cli", (HERE / "prepared_dep_edit.hirsel").read_bytes()),
+        ("sdk_protocol_data", sdk_protocol_data.unit_bytes(ROOT)),
+        ("sdk_cli", (HERE / "prepared_sdk.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 
