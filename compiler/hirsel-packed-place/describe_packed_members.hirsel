@@ -14,6 +14,13 @@ type Unit {
     raw: Bytes,
     body: admission.publication.DecodedBody,
     targets: List[Hash],
+    constants: List[Map[u64, u64]],
+}
+
+type CachedPack {
+    ordinal: u64,
+    cost: u64,
+    pack: admission.publication.Pack,
 }
 
 type Source {
@@ -21,9 +28,10 @@ type Source {
     pairs: Map[Hash, u64],
     loaded: Map[Hash, u64],
     units: List[Unit],
-    active: Option[admission.publication.Pack],
-    ordinal: u64,
-    cost: u64,
+    values: Map[Hash, admission.publication.ValueObject],
+    packs: List[CachedPack],
+    retained: u64,
+    allowance: u64,
 }
 
 fn name(domain: String, pin: Hash, ordinal: Option[u32]) -> Hash {
@@ -43,7 +51,13 @@ fn address(group: Hash, ordinal: u32) -> Hash {
 fn source(r: admit_serving.Release, mut d: Debit) -> Result[Source, Fault] {
     let recipe = view r.candidate.recipe
     let mut s = Source(members: map.new(), pairs: map.new(), loaded: map.new(), units: [],
-        active: None, ordinal: 0, cost: 0)
+        values: map.new(), packs: [], retained: 0, allowance: r.plan.root_limit/8)
+    for obj in recipe.values {
+        let raw = admission.publication.member(r.candidate, 5, obj)?
+        let value = admission.publication.decode_value(raw, mut d)?
+        let claim = value.claim
+        map.insert(mut s.values, claim, take value)
+    }
     for i in 0u64 .. list.len(recipe.bodies) {
         map.insert(mut s.pairs, recipe.bodies[i].body.hash, i)
     }
@@ -67,18 +81,31 @@ fn source(r: admit_serving.Release, mut d: Debit) -> Result[Source, Fault] {
 
 fn load_body(c: Candidate, pair: admission.publication.BodyRef, mut s: Source, mut d: Debit) -> Result[Bytes, Fault] {
     if pair.pack == 0 { return Ok(clone(admission.publication.member(c, 0, pair.body)?)) }
-    if pair.pack != s.ordinal {
-        s.active = None
-        d.decoded -= s.cost
+    // Calls alternate between the same few packs. Keep recent decoded
+    // tables charged while resident, evicting cold packs before a miss.
+    let mut i = 0u64
+    while i < list.len(s.packs) && s.packs[i].ordinal != pair.pack { i += 1 }
+    if i == list.len(s.packs) {
+        while !list.is_empty(s.packs) && (s.retained > s.allowance || s.retained > (d.limits.decoded_bytes-d.decoded)/8) {
+            let Some(take old) = list.pop(mut s.packs) else { break }
+            d.decoded -= old.cost
+            s.retained -= old.cost
+        }
         let before = d.decoded
         let obj = view c.recipe.packs[pair.pack-1]
         let payload = admission.publication.member(c, 0, obj)?
         let raw = admission.publication.inflate_pack(payload, obj.hash, mut d)?
-        s.active = Some(admission.publication.decode_pack(take raw, mut d)?)
-        s.cost = d.decoded-before
-        s.ordinal = pair.pack
+        let pack = admission.publication.decode_pack(take raw, mut d)?
+        let cost = d.decoded-before
+        s.retained += cost
+        i = list.len(s.packs)
+        list.push(mut s.packs, CachedPack(ordinal: pair.pack, cost, pack: take pack))
     }
-    let Some(pack) = view s.active else { return Error(admission.publication.Missing(pair.body.hash)) }
+    while i > 0 {
+        list.swap(mut s.packs, i, i-1)
+        i -= 1
+    }
+    let pack = view s.packs[0].pack
     let at = admission.publication.pack_entry(pack, pair.body.hash)?
     admission.publication.unpack_body(pack, at, pair.body, mut d)
 }
@@ -90,11 +117,27 @@ fn lookup(s: Source, key: Hash) -> Result[u64, Fault] {
     Ok(pair)
 }
 
+fn bind_constants(mut body: admission.publication.DecodedBody, slots: List[admission.publication.Binding],
+                  values: Map[Hash, admission.publication.ValueObject]) -> Result[(), Fault] {
+    let start = list.len(body.external)+list.len(body.builtins)
+    if start+list.len(body.constants) != list.len(slots) { return Error(unsupported("Describe slot count")) }
+    for i in 0u64 .. list.len(body.constants) {
+        let admission.publication.Value(pin) = slots[start+i] else { return Error(unsupported("Describe constant binding")) }
+        let Some(value) = map.get(values, pin) else { return Error(admission.publication.Missing(pin)) }
+        for k in 0u64 .. list.len(body.module.statics) {
+            if let Some(path) = clone(body.module.statics[k].constant) {
+                if path == body.constants[i] { body.module.statics[k].aggregate = clone(value.nodes) }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn load(c: Candidate, key: Hash, mut s: Source, mut d: Debit) -> Result[u64, Fault] {
     if let Some(i) = map.get(s.loaded, key) { return Ok(i) }
     let pair = lookup(s, key)?
     let raw = load_body(c, c.recipe.bodies[pair], mut s, mut d)?
-    let body = admission.publication.decode_body(raw, mut d)?
+    let mut body = admission.publication.decode_body(raw, mut d)?
     let Some(m) = map.get(s.members, key) else { return Error(admission.publication.Missing(key)) }
     let mut targets: List[Hash] = []
     for i in 0u64 .. list.len(body.external) {
@@ -105,8 +148,16 @@ fn load(c: Candidate, key: Hash, mut s: Source, mut d: Debit) -> Result[u64, Fau
         }
         list.push(mut targets, target)
     }
+    bind_constants(mut body, m.binding.slots, s.values)?
+    let mut constants: List[Map[u64, u64]] = []
+    for fn_row in body.module.functions {
+        if let Some(b) = view fn_row.body {
+            let values = admission.publication.layout_constants(raw, body.module, b, mut d)?
+            list.push(mut constants, take values)
+        } else { list.push(mut constants, map.new()) }
+    }
     let id = list.len(s.units)
-    list.push(mut s.units, Unit(raw: take raw, body: take body, targets: take targets))
+    list.push(mut s.units, Unit(raw: take raw, body: take body, targets: take targets, constants: take constants))
     map.insert(mut s.loaded, key, id)
     Ok(id)
 }

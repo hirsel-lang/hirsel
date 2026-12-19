@@ -1,4 +1,5 @@
 type Descriptor {
+    address: u64,
     function: Function,
     identity: Bytes,
     revision: Bytes,
@@ -33,7 +34,9 @@ fn definition(m: admission.publication.Module, index: u32) -> Result[View[String
 fn revision_root(u: Unit, key: Hash, index: u32) -> Result[Hash, Fault] {
     let m = view u.body.module
     let path = definition(m, index)?
-    let Some(split) = std.string.find(path, 0, "%24callable%5B") else {
+    let callable = std.string.find(path, 0, "%24callable%5B")
+    let source_at = if option.is_some(callable) { callable } else { std.string.find(path, 0, "%24pack_export") }
+    let Some(split) = source_at else {
         if index != 0 && option.is_some(m.functions[int.widen(index)].body) {
             return Error(unsupported("Describe local revision root"))
         }
@@ -63,38 +66,24 @@ fn descriptor(u: Unit, key: Hash, refs: List[Ref], mut vm: Machine) -> Result[u6
     let index = refs[1].id
     let target = resolve(u, key, index)?
     for i in 0u64 .. list.len(vm.descriptors) {
-        if vm.descriptors[i].function == target { return Ok(i+1) }
+        if vm.descriptors[i].function == target { return Ok(vm.descriptors[i].address) }
     }
     let identity = literal(u, refs[2])?
     let pin = name("hirsel.code-revision.v2", revision_root(u, key, index)?, None)
     let mut revision: Bytes = []
     for i in 0u64 .. 32 { list.push(mut revision, pin[i]) }
-    list.push(mut vm.descriptors, Descriptor(function: take target, identity: take identity, revision: take revision))
-    Ok(list.len(vm.descriptors))
+    let code = function_word(mut vm, target)
+    let at = cell(mut vm)
+    vm.cells[at].word = code
+    list.push(mut vm.descriptors, Descriptor(address: at, function: take target, identity: take identity, revision: take revision))
+    Ok(at)
 }
 
 fn descriptor_bytes(vm: Machine, word: u64, revision: bool) -> Result[Bytes, Fault] {
-    if word == 0 || word > list.len(vm.descriptors) { return Error(unsupported("Describe invalid descriptor")) }
-    let item = view vm.descriptors[word-1]
-    if revision { Ok(clone(item.revision)) } else { Ok(clone(item.identity)) }
-}
-
-fn carrier(u: Unit, f: Frame, refs: List[Ref], mut vm: Machine) -> Result[(), Fault] {
-    let to = f.places[id(refs[0])]
-    let tag = u.raw[refs[0].end]
-    let data: Bytes = match tag {
-        0 => list.new(),
-        4 => {
-            let content = literal(u, refs[1])?
-            let n: u64 = list.word_le(u.raw, refs[1].end)
-            if n != list.len(content) { return Error(unsupported("Describe non-byte static carrier")) }
-            take content
-        },
-        6 | 7 => descriptor_bytes(vm, f.values[id(refs[1])], tag == 7)?,
-        _ => return Error(unsupported("Describe carrier kind \(tag)")),
+    for item in vm.descriptors {
+        if item.address == word { return if revision { Ok(clone(item.revision)) } else { Ok(clone(item.identity)) } }
     }
-    vm.cells[to].bytes = Some(take data)
-    Ok(())
+    Error(unsupported("Describe invalid descriptor"))
 }
 
 fn transfer(mut vm: Machine, dest: u64, src: u64) {
@@ -102,10 +91,329 @@ fn transfer(mut vm: Machine, dest: u64, src: u64) {
     let mut work: List[(u64, u64)] = [(dest, src)]
     while let Some((to, from)) = list.pop(mut work) {
         let snapshot = clone(vm.cells[from])
-        vm.cells[to] = Cell(word: snapshot.word, tag: snapshot.tag, bytes: clone(snapshot.bytes), fields: map.new())
+        vm.cells[to].word = snapshot.word
+        vm.cells[to].tag = snapshot.tag
+        vm.cells[to].sequence = snapshot.sequence
+        vm.cells[to].fields = map.new()
         for (key, child) in snapshot.fields {
             let target = field(mut vm, to, key.0, key.1)
             list.push(mut work, (target, child))
         }
     }
+}
+
+// Sequence metadata is separate from case and record fields. A pointer into
+// a buffer retains its origin so slices and bulk copies alias the same cells.
+const META: u64 = 0xffffffffffffffff
+
+fn remaining(vm: Machine) -> u64 { vm.room[list.len(vm.room)-1] }
+
+fn debit(mut vm: Machine, n: u64) -> Result[(), Fault] {
+    if n > remaining(vm) { return Error(admission.publication.Refused("Describe allocation")) }
+    let last = list.len(vm.room)-1
+    vm.room[last] -= n
+    Ok(())
+}
+
+fn refund(mut vm: Machine, n: u64) {
+    let last = list.len(vm.room)-1
+    vm.room[last] += n
+}
+
+fn element(mut vm: Machine, base: u64, index: u64) -> Result[u64, Fault] {
+    if base == 0 || base >= list.len(vm.cells) { return Error(unsupported("Describe invalid storage")) }
+    let origin = vm.cells[base].buffer
+    let buffer = if origin == 0 { base } else { origin }
+    let Some(offset) = int.checked_add(vm.cells[base].offset, index) else { return Error(unsupported("Describe offset")) }
+    let ptr = field(mut vm, buffer, 0, offset)
+    vm.cells[ptr].buffer = buffer
+    vm.cells[ptr].offset = offset
+    Ok(ptr)
+}
+
+fn byte_block(mut vm: Machine, data: Bytes) -> u64 {
+    let block = cell(mut vm)
+    for i in 0u64 .. list.len(data) {
+        let ptr = field(mut vm, block, 0, i)
+        vm.cells[ptr].word = int.widen(data[i])
+        vm.cells[ptr].buffer = block
+        vm.cells[ptr].offset = i
+    }
+    block
+}
+
+fn header(mut vm: Machine, to: u64, ptr: u64, len: u64, cap: u64) {
+    vm.cells[to].sequence = true
+    vm.cells[to].word = ptr
+    let size = field(mut vm, to, META, 1)
+    let capacity = field(mut vm, to, META, 2)
+    vm.cells[size].word = len
+    vm.cells[capacity].word = cap
+}
+
+fn put_bytes(mut vm: Machine, to: u64, data: Bytes) {
+    let ptr = byte_block(mut vm, data)
+    header(mut vm, to, ptr, list.len(data), 0)
+}
+
+fn carrier_address(vm: Machine, ptr: u64) -> u64 {
+    let mut base = ptr
+    while !vm.cells[base].sequence && vm.cells[base].word == 0 {
+        let Some(inner) = map.get(vm.cells[base].fields, (0u64, 0u64)) else { break }
+        base = inner
+    }
+    base
+}
+
+fn get_bytes(mut vm: Machine, dest: u64) -> Result[Bytes, Fault] {
+    let to = carrier_address(vm, dest)
+    if !vm.cells[to].sequence { return Error(unsupported("Describe expected a byte carrier")) }
+    let size = field(mut vm, to, META, 1)
+    let ptr = vm.cells[to].word
+    let mut data: Bytes = []
+    for i in 0u64 .. vm.cells[size].word {
+        let at = element(mut vm, ptr, i)?
+        list.push(mut data, int.truncate(vm.cells[at].word))
+    }
+    Ok(take data)
+}
+
+fn carrier(u: Unit, f: Frame, refs: List[Ref], mut vm: Machine) -> Result[(), Fault] {
+    let to = f.places[id(refs[0])]
+    let tag = u.raw[refs[0].end]
+    match tag {
+        0 => header(mut vm, to, 0, 0, 0),
+        1 | 8 => {
+            let ptr = if tag == 1 { f.values[id(refs[1])] } else { f.places[id(refs[1])] }
+            header(mut vm, to, ptr, f.values[id(refs[2])], f.values[id(refs[3])])
+        },
+        2 => {
+            let from = f.places[id(refs[1])]
+            let lo = f.values[id(refs[2])]
+            let hi = f.values[id(refs[3])]
+            if lo > hi { return Error(unsupported("Describe invalid slice")) }
+            let ptr = if vm.cells[from].sequence { vm.cells[from].word } else { from }
+            let start = if ptr == 0 || lo == 0 { ptr } else { element(mut vm, ptr, lo)? }
+            header(mut vm, to, start, hi-lo, hi-lo)
+        },
+        4 => {
+            let content = literal(u, refs[1])?
+            let n: u64 = list.word_le(u.raw, refs[1].end)
+            if n != list.len(content) { return Error(unsupported("Describe non-byte static carrier")) }
+            put_bytes(mut vm, to, content)
+        },
+        6 | 7 => {
+            let data = descriptor_bytes(vm, f.values[id(refs[1])], tag == 7)?
+            put_bytes(mut vm, to, data)
+        },
+        9 => header(mut vm, to, 1, 0, 0),
+        10 => {
+            let from = f.places[id(refs[1])]
+            let capacity = field(mut vm, from, META, 2)
+            let cap = vm.cells[capacity].word
+            let ptr = vm.cells[from].word
+            if cap == 0 || ptr == 0 { header(mut vm, to, 0, 0, 0) }
+            else {
+                if cap > 0x0800000000000000 { return Error(unsupported("Describe map capacity")) }
+                let mut groups = 1u64
+                while groups*8 < cap { groups *= 2 }
+                let size = groups * (if cap > 4294967296 { 144u64 } else { 80u64 })
+                let data = field(mut vm, ptr, 0, 2)
+                header(mut vm, to, data, size, size)
+            }
+        },
+        _ => return Error(unsupported("Describe carrier kind \(tag)")),
+    }
+    Ok(())
+}
+
+fn storage(u: Unit, mut f: Frame, ins: admission.publication.Instruction, mut vm: Machine) -> Result[(), Fault] {
+    let r = view ins.operands.refs
+    let n = list.len(r)
+    let t = ins.opcode
+    if t == 19 || t == 23 {
+        let mut charge = 3u64
+        if t == 19 {
+            charge = ins.results
+            while r[charge].start <= ins.operands.place_at { charge += 1 }
+            let place = u.raw[ins.operands.place_at]
+            if place == 1 || place == 2 || place == 4 || place == 6 || place == 8 { charge += 1 }
+        }
+        let cost = f.values[id(r[charge])]
+        let overflow = u.raw[r[charge].end] == 1 && f.values[id(r[charge+1])] != 0
+        if overflow || cost > remaining(vm) {
+            f.values[id(r[0])] = 0
+            f.values[id(r[1])] = remaining(vm)
+            return Ok(())
+        }
+        debit(mut vm, cost)?
+        let ptr = cell(mut vm)
+        if t == 19 {
+            let at = r[ins.results-1].end + (if ins.results == 2 { 1u64 } else { 0u64 })
+            if u.raw[at] == 0 && (u.raw[at+1] == 4 || u.raw[at+1] == 5) {
+                vm.cells[ptr].counted = true
+                vm.cells[ptr].word = 1
+            }
+        }
+        if t == 23 {
+            let to = f.places[id(r[2])]
+            let old = vm.cells[to].word
+            let size = field(mut vm, to, META, 1)
+            let len = vm.cells[size].word
+            for i in 0u64 .. len {
+                let src = element(mut vm, old, i)?
+                let dst = element(mut vm, ptr, i)?
+                transfer(mut vm, dst, src)
+            }
+            header(mut vm, to, ptr, len, f.values[id(r[n-3])])
+            refund(mut vm, f.values[id(r[n-1])])
+        }
+        f.values[id(r[0])] = ptr
+        f.values[id(r[1])] = 0
+        return Ok(())
+    }
+    if t == 20 {
+        refund(mut vm, f.values[id(r[1])])
+        return Ok(())
+    }
+    let to = f.places[id(r[0])]
+    match t {
+        22 | 44 => {
+            let from = f.places[id(r[1])]
+            if u.raw[r[1].end] == 0 { transfer(mut vm, to, from) }
+            else {
+                for i in 0u64 .. f.values[id(r[2])] {
+                    let src = element(mut vm, from, i)?
+                    let dst = element(mut vm, to, i)?
+                    transfer(mut vm, dst, src)
+                }
+            }
+        },
+        31 => { vm.cells[to] = empty_cell() },
+        56 | 57 => {
+            let other = f.places[id(r[1])]
+            let size = field(mut vm, to, META, 1)
+            let capacity = field(mut vm, to, META, 2)
+            let len = vm.cells[size].word
+            let ptr = vm.cells[to].word
+            if t == 56 {
+                if len >= vm.cells[capacity].word { return Error(unsupported("Describe full sequence")) }
+                let dst = element(mut vm, ptr, len)?
+                transfer(mut vm, dst, other)
+                vm.cells[size].word = len+1
+            } else {
+                if len == 0 { return Error(unsupported("Describe empty sequence")) }
+                let src = element(mut vm, ptr, len-1)?
+                transfer(mut vm, other, src)
+                vm.cells[size].word = len-1
+            }
+        },
+        59 => {
+            let other = f.places[id(r[1])]
+            let saved = cell(mut vm)
+            transfer(mut vm, saved, to)
+            transfer(mut vm, to, other)
+            transfer(mut vm, other, saved)
+        },
+        58 => {
+            let size = field(mut vm, to, META, 1)
+            vm.cells[size].word = f.values[id(r[1])]
+        },
+        _ => return Error(unsupported("Describe storage operation \(t)")),
+    }
+    Ok(())
+}
+
+fn static_address(u: Unit, unit: u64, data: Ref, mut vm: Machine) -> Result[u64, Fault] {
+    let key = (unit, id(data))
+    if let Some(ptr) = map.get(vm.statics, key) { return Ok(ptr) }
+    let item = view u.body.module.statics[id(data)]
+    let ptr = if u.raw[item.row.start] == 0 {
+        byte_block(mut vm, literal(u, data)?)
+    } else {
+        let root = cell(mut vm)
+        let computed = u.raw[item.row.start] == 2
+        let first = if computed { item.row.field_ranges[0].start } else { 0u64 }
+        let mut todo: List[(u64, u64)] = [(root, first)]
+        for node in item.aggregate {
+            let Some((at, ty)) = list.pop(mut todo) else { return Error(unsupported("Describe excess constant field")) }
+            match node {
+                admission.publication.Bits(v) => { vm.cells[at].word = v },
+                admission.publication.Octets(content) => put_bytes(mut vm, at, content),
+                admission.publication.Fields(tag: tag, count: count) => {
+                    let arm: u64 = if let Some(k) = tag { int.widen(k) } else { 0u64 }
+                    vm.cells[at].tag = arm
+                    let mut base = at
+                    let mut part = ty
+                    if ty != 0 && u.raw[ty] == 1 {
+                        let mut cursor = ty+1
+                        let shape = view u.body.module.tables.shapes[read_index(u.raw, mut cursor)]
+                        if u.raw[shape.held_at] == 1 && u.raw[shape.held_at+1] == 7 {
+                            // Inline arrays omit the single-field wrapper from the value tree.
+                            base = field(mut vm, at, 0, 0)
+                            part = shape.held_at+1
+                        } else {
+                            let fields = view shape.cases[arm]
+                            for i in 0u64 .. count {
+                                let child = field(mut vm, at, arm, count-1-i)
+                                list.push(mut todo, (child, shape.field_ranges[fields.end-1-i].start))
+                            }
+                            continue
+                        }
+                    }
+                    let child_ty = if part != 0 && u.raw[part] == 7 { part+1 } else { 0u64 }
+                    for i in 0u64 .. count {
+                        list.push(mut todo, (field(mut vm, base, arm, count-1-i), child_ty))
+                    }
+                },
+            }
+        }
+        if !list.is_empty(todo) { return Error(unsupported("Describe incomplete constant")) }
+        root
+    }
+    map.insert(mut vm.statics, key, ptr)
+    Ok(ptr)
+}
+
+// Fast map placement uses the XOR of both halves of a wide product.
+fn fold_product(a: u64, b: u64) -> u64 {
+    let mask = 4294967295u64
+    let x = a & mask
+    let y = b & mask
+    let hi = a >> 32
+    let other = b >> 32
+    let mid = hi*y+((x*y) >> 32)
+    let upper = hi*other+(mid >> 32)+(((mid & mask)+x*other) >> 32)
+    int.wrapping_mul(a, b) ^ upper
+}
+
+fn place_bytes(mut vm: Machine, ptr: u64, n: u64) -> Result[u64, Fault] {
+    // Placement is private to this evaluation. Use per-image salts so
+    // repeated lookups agree without asking the host for randomness.
+    let mut z: u64 = map_salt(vm.launch.digest, 0)
+    let salt: u64 = map_salt(vm.launch.digest, 8)
+    let mut i = 0u64
+    loop {
+        let mut a = 0u64
+        let mut b = 0u64
+        for j in 0u64 .. 16 {
+            if i == n { break }
+            let at = element(mut vm, ptr, i)?
+            let v = vm.cells[at].word
+            if j < 8 { a |= v << (8*j) }
+            else { b |= v << (8*(j-8)) }
+            i += 1
+        }
+        if i == n {
+            let t = fold_product(z ^ a, int.wrapping_add(salt ^ b, n))
+            return Ok(fold_product(t, 0x9e3779b97f4a7c15))
+        }
+        z = fold_product(z ^ a, salt ^ b)
+    }
+}
+
+fn map_salt(digest: Hash, at: u64) -> u64 {
+    let mut word = 0u64
+    for i in 0u64 .. 8 { word |= (int.widen(digest[at+i]) : u64) << (8*i) }
+    word
 }
