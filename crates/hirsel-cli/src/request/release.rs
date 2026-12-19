@@ -160,7 +160,7 @@ pub(super) fn assemble_native(
         write_manifest(path, &built.executable, root, recipe, place_timeout)?;
     }
     if let (true, Ok(_), Some(recipe)) = (grant_lines, &built, &recipe) {
-        for line in hirsel_core_driver::native::recipe_build::foreign_grant_lines(recipe, root) {
+        for line in hirsel_code_admission::foreign_grant_lines(recipe, root) {
             eprintln!("{line}");
         }
     }

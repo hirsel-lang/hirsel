@@ -1,6 +1,6 @@
 //! A recipe's Foreign launch approvals and the FFI-8 recording refusal.
-use hirsel_core_ids::DefPath;
 use hirsel_core_ids::launch::GrantKind;
+use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::release_recipe::{GrantBinding, ObjectRef, Recipe};
 use std::collections::BTreeSet;
 
@@ -52,4 +52,46 @@ pub fn foreign_recording_refusal(recipe: &Recipe) -> Option<String> {
 pub fn recording_refusal(entry: &DefPath, function: impl std::fmt::Display) -> String {
     let entry = entry.to_string();
     format!("FFI-8: a recording build cannot reach foreign code: {entry} reaches {function}")
+}
+
+/// One `foreign:` line per approved native Foreign binding: its interface,
+/// target, archive and the leaf that links it.
+pub fn foreign_grant_lines(
+    recipe: &Recipe,
+    root: ContentHash,
+) -> impl Iterator<Item = String> + '_ {
+    native_bindings(recipe).filter_map(move |grant| {
+        let interface = grant.values.first()?;
+        let target = &recipe.launch.target;
+        let Some(archive) = grant.archive else {
+            return Some(format!(
+                "foreign: {interface}: target {target}, no archive, not linked, recipe {root}"
+            ));
+        };
+        let definition = DefPath::from_full(interface)?.definition_identity();
+        let linked = recipe.foreign_modules.iter().find_map(|leaf| {
+            let row = leaf
+                .targets()
+                .iter()
+                .find(|row| row.target == *target && row.archive == archive)?;
+            let abi =
+                crate::foreign_header::Abi::parse(&leaf.functions.first()?.header, false, None)?;
+            (abi.interface == definition).then_some((leaf.thread(), &row.system))
+        });
+        let linked = match linked {
+            Some((thread, system)) => {
+                let system = if system.is_empty() {
+                    "none".into()
+                } else {
+                    system.join(" ")
+                };
+                format!("thread {}, system {system}", thread.as_str())
+            }
+            None => "not linked".into(),
+        };
+        Some(format!(
+            "foreign: {interface}: target {target}, archive sha256 {}, {linked}, recipe {root}",
+            archive.hash,
+        ))
+    })
 }

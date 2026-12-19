@@ -12,8 +12,8 @@ pub mod exchange;
 pub mod exec_launch;
 mod foreign_grants;
 pub use foreign_grants::{
-    foreign_grant_refusal, foreign_recording_refusal, native_bindings, recording_refusal,
-    unapproved_foreign,
+    foreign_grant_lines, foreign_grant_refusal, foreign_recording_refusal, native_bindings,
+    recording_refusal, unapproved_foreign,
 };
 mod identity_ids;
 pub(crate) mod fast_map {

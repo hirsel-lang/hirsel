@@ -40,6 +40,7 @@ pub(super) fn summary(
     if let Some(old) = &predecessor {
         summary.old_root_limit = old.launch.root_limit;
     }
-    summary.grants = grant_diff(predecessor.as_ref(), recipe);
+    summary.grants = grant_diff(predecessor.as_ref(), recipe)
+        .map_err(|e| Failure::Invalid(format!("recipe grants: {e}")))?;
     Ok(summary)
 }

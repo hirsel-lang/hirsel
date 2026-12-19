@@ -27,13 +27,12 @@ mod dispatch;
 pub use assembly::LIBRARY_OBJECTS;
 use assembly::launch_options;
 pub use dispatch::run_publication_worker;
+#[path = "recipe_binding.rs"]
+pub(in crate::native) mod binding;
 #[path = "release_recipe_foreign.rs"]
 pub(crate) mod foreign;
 #[path = "replay_dispatch.rs"]
 mod replay_dispatch;
-pub use foreign::foreign_grant_lines;
-#[path = "recipe_binding.rs"]
-pub(in crate::native) mod binding;
 use binding::{Bindings, bind_module, source_bindings};
 pub(super) use binding::{bind_annexes, source_rows, std_sources};
 #[path = "recipe_unit.rs"]

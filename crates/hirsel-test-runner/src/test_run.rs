@@ -793,11 +793,8 @@ impl<'product> TestProduct<'product> {
             hirsel_core_ids::launch::DEFAULT_N_PLACE,
         )?;
         let grant_lines = if foreign_recipe {
-            hirsel_core_driver::native::recipe_build::foreign_grant_lines(
-                publication.recipe(),
-                publication.root(),
-            )
-            .collect()
+            hirsel_code_admission::foreign_grant_lines(publication.recipe(), publication.root())
+                .collect()
         } else {
             vec![]
         };

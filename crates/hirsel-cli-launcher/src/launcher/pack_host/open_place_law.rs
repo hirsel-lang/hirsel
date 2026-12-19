@@ -1,9 +1,9 @@
 use super::super::session::{HostCommand, HostReply, Role, tests::serve_fixture};
 use super::retirement_law::{notice, order, reply};
 use super::*;
+use crate::launcher::admit::grant_units;
 use hirsel_code_admission::parse_root;
 use hirsel_core_driver::native::recipe_build::packed_module;
-use hirsel_core_driver::native::recipe_grants::grant_units;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsRawFd;
@@ -239,7 +239,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
     let n_place = {
         let (release, _) =
             admit_packed(compiler, &code, listed(&code, root), decoded_limit, None).unwrap();
-        let grants = grant_units(release.recipe());
+        let grants = grant_units(release.recipe()).unwrap();
         assert_eq!(
             grants,
             BTreeSet::from(["Clock", "Dir=.", "Random", "Tasks"].map(String::from))

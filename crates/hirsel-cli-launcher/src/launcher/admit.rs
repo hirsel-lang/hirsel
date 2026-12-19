@@ -12,15 +12,14 @@ use hirsel_code_admission::NativeSemantics;
 use hirsel_code_admission::ObjectKey;
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::code_store::{CodeStore, PUBLISH_RECIPE_STAGE};
+use hirsel_code_admission::foreign_grant_lines;
 use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
-use hirsel_core_driver::native::recipe_build::foreign_grant_lines;
-use hirsel_core_driver::native::recipe_grants::grant_units;
 use hirsel_core_driver::{AssemblyRecord, NativeStop, native::NativeOptions, native::Publication};
 use hirsel_core_driver::{
     code_admission::AdmissionStore, code_admission::AdmittedRelease,
     code_admission::RuntimeRelease, code_admission::Verdicts,
 };
-use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::{ContentHash, encoding, launch::GrantKind};
 use hirsel_core_ir::release_recipe::Recipe;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -32,12 +31,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-pub fn grant_diff(old: Option<&Recipe>, new: &Recipe) -> Grants {
-    let (old, new) = (old.map(grant_units).unwrap_or_default(), grant_units(new));
-    Grants {
+/// The recipe's grants as the display units admission compares, from the
+/// `recipe-grants` plan.
+pub fn grant_units(recipe: &Recipe) -> Result<BTreeSet<String>, String> {
+    let rows: Vec<(u32, u8, &[String], Option<String>, Option<String>)> = recipe
+        .launch
+        .grants
+        .iter()
+        .map(|g| {
+            let sts_host = match (g.kind, g.values.as_slice()) {
+                (GrantKind::Cred, [source, _]) => {
+                    match hirsel_core_net::CredSource::parse(source) {
+                        Ok(hirsel_core_net::CredSource::Sts(sts))
+                            if sts.host.parse::<std::net::IpAddr>().is_err() =>
+                        {
+                            Some(sts.host)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            (
+                g.ordinal,
+                g.kind as u8,
+                g.values.as_slice(),
+                g.policy.map(|hash| hash.to_string()),
+                sts_host,
+            )
+        })
+        .collect();
+    let input = encoding::encode_fixed(&(2u8, rows)).map_err(|e| e.to_string())?;
+    let reply = crate::plan("recipe-grants", input)?;
+    let units: Vec<String> = encoding::read_fixed(&reply).map_err(|e| e.to_string())?;
+    Ok(units.into_iter().collect())
+}
+
+pub fn grant_diff(old: Option<&Recipe>, new: &Recipe) -> Result<Grants, String> {
+    let old = old.map(grant_units).transpose()?.unwrap_or_default();
+    let new = grant_units(new)?;
+    Ok(Grants {
         added: new.difference(&old).cloned().collect(),
         removed: old.difference(&new).cloned().collect(),
-    }
+    })
 }
 
 pub fn deploy_foreign_lines(recipe: &Recipe, root: ContentHash) -> String {

@@ -63,7 +63,7 @@ fn grant_diff_names_each_authority() {
         (GrantKind::Secret, &["vault", "api_key"]),
         (GrantKind::Args, &["Args"]),
     ]);
-    let initial = grant_diff(None, &new);
+    let initial = grant_diff(None, &new).unwrap();
     assert_eq!(
         initial.added,
         [
@@ -74,8 +74,8 @@ fn grant_diff_names_each_authority() {
         ]
     );
     assert!(initial.removed.is_empty());
-    let diff = grant_diff(Some(&old), &new);
+    let diff = grant_diff(Some(&old), &new).unwrap();
     assert_eq!(diff.added, ["Net=allow tcp b:2", "Secret=vault api_key"]);
     assert_eq!(diff.removed, ["Clock", "Secret=vault api_*"]);
-    assert_eq!(grant_diff(Some(&new), &new), Grants::default());
+    assert_eq!(grant_diff(Some(&new), &new).unwrap(), Grants::default());
 }
