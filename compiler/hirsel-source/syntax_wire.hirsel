@@ -1,0 +1,1739 @@
+// Single-unit wire encoding and canonical-order assembly for parallel parsing.
+// Every function here is pure Hirsel so serial and parallel callers share the
+// exact same item parser and produce identical Module tables.
+
+fn parse_unit_items(
+    mut p: Parser,
+    unit: u32,
+    staged: bool,
+    mode: Option[DocumentMode],
+    mut functions: List[Function],
+    mut clones: List[Function],
+    mut constants: List[Constant],
+    mut items: Items,
+) -> Result[(), Fault] {
+    while !kind_is(p, lex.EOF) {
+        if !starts_line(p) {
+            return Error(refuse(p, EXPECTED_LINE_END))
+        }
+        if mode == Some(Foreign) && !(keyword_is(p, "pub") && next_word_is(p, lex.KEYWORD, "fn")) {
+            return Error(refuse(p, UNSUPPORTED))
+        }
+        let mut test = false
+        let mut codec_value = false
+        let mut kernel = false
+        let mut compact = NO_TOKEN
+        let mut validate = NO_TOKEN
+        while word_is(p, lex.OPERATOR, "@") {
+            p.at += 1
+            if word_is(p, lex.IDENT, "compact") && compact == NO_TOKEN {
+                compact = compact_width(mut p)?
+            } else if word_is(p, lex.IDENT, "validate") && validate == NO_TOKEN {
+                p.at += 1
+                let _ = expect_kind(mut p, lex.LPAREN)?
+                validate = name(mut p)?
+                let _ = expect_kind(mut p, lex.RPAREN)?
+            } else if !codec_value && word_is(p, lex.IDENT, "codec_value") {
+                codec_value = true
+                p.at += 1
+            } else if !kernel && word_is(p, lex.IDENT, "private_kernel") {
+                kernel = true
+                p.at += 1
+            } else if !test && word_is(p, lex.IDENT, "test") {
+                test = true
+                p.at += 1
+                if !starts_line(p) {
+                    return Error(refuse(p, EXPECTED_LINE_END))
+                }
+            } else {
+                return Error(refuse(p, UNSUPPORTED))
+            }
+        }
+        if !test
+            && !codec_value
+            && !kernel
+            && compact == NO_TOKEN
+            && validate == NO_TOKEN
+            && word_is(p, lex.IDENT, "clone")
+            && (next_is(p, lex.LBRACKET) || next_is(p, lex.LPAREN)) {
+            if p.document {
+                let n = name(mut p)?
+                let hook = declared(
+                    mut p,
+                    n,
+                    MODULE,
+                    false,
+                    false,
+                    false,
+                    false,
+                    unit,
+                    false,
+                    false,
+                )?
+                list.push(mut functions, take hook)
+            } else if staged {
+                list.push(mut clones, clone_hook(mut p, unit)?)
+            } else {
+                return Error(refuse(p, UNSUPPORTED))
+            }
+            continue
+        }
+        let mut visibility = MODULE
+        if keyword_is(p, "pub") {
+            visibility = PUBLIC
+            p.at += 1
+        } else if word_is(p, lex.IDENT, "pkg") {
+            visibility = PACKAGE
+            p.at += 1
+        }
+        let sealed = visibility != MODULE && keyword_is(p, "opaque")
+        if sealed {
+            p.at += 1
+        }
+        let is_resource = keyword_is(p, "resource")
+        let is_scoped = keyword_is(p, "scoped")
+        if is_resource || is_scoped {
+            p.at += 1
+        }
+        if (sealed || is_resource || is_scoped) && !keyword_is(p, "type") {
+            return Error(refuse(p, UNSUPPORTED))
+        }
+        let secret_fn = word_is(p, lex.IDENT, "secret") && next_word_is(p, lex.KEYWORD, "fn")
+        if secret_fn {
+            p.at += 1
+        } else if word_is(p, lex.IDENT, "cold") {
+            if !next_word_is(p, lex.KEYWORD, "fn") {
+                return Error(refuse(p, MISPLACED_COLD))
+            }
+            p.at += 1
+        }
+        if (compact != NO_TOKEN || validate != NO_TOKEN) && !keyword_is(p, "type") {
+            return Error(refuse(p, UNSUPPORTED))
+        }
+        if keyword_is(p, "fn") {
+            let f = function(mut p, visibility, test, codec_value, kernel, secret_fn, unit, staged)?
+            if mode == Some(Foreign) && f.body.index != NO_BODY {
+                return Error(refuse(p, UNSUPPORTED))
+            }
+            list.push(mut functions, take f)
+        } else if test || codec_value || kernel {
+            return Error(refuse(p, UNSUPPORTED))
+        } else if word_is(p, lex.IDENT, "bound") {
+            bound_alias(mut p)?
+        } else if keyword_is(p, "const") {
+            list.push(mut constants, constant(mut p, visibility, unit, staged)?)
+        } else if keyword_is(p, "type") {
+            let records = list.len(items.records)
+            type_item(
+                mut p,
+                visibility,
+                sealed,
+                unit,
+                compact,
+                is_resource,
+                is_scoped,
+                staged,
+                mut items,
+            )?
+            if validate != NO_TOKEN {
+                if list.len(items.records) == records {
+                    return Error(Syntax(code: UNSUPPORTED, span: p.toks[int.widen(validate)].span))
+                }
+                items.records[records].validate = validate
+            }
+        } else if keyword_is(p, "use") || word_is(p, lex.OPERATOR, "@") {
+            return Error(refuse(p, UNSUPPORTED))
+        } else {
+            return Error(refuse(p, EXPECTED_ITEM))
+        }
+    }
+    Ok(())
+}
+
+fn w_u32(mut out: Bytes, v: u32) {
+    list.put_word_le(mut out, v)
+}
+
+fn w_len(mut out: Bytes, v: u64) {
+    list.put_word_le(mut out, int.narrow::[u64, u32](v))
+}
+
+fn w_bool(mut out: Bytes, v: bool) {
+    list.push(
+        mut out,
+        if v {
+            1u8
+        } else {
+            0u8
+        },
+    )
+}
+
+fn w_range(mut out: Bytes, r: Range) {
+    w_u32(mut out, r.start)
+    w_u32(mut out, r.len)
+}
+
+fn w_type_id(mut out: Bytes, t: TypeId) {
+    w_u32(mut out, t.index)
+    w_u32(mut out, t.anchor)
+}
+
+fn w_opt_expr(mut out: Bytes, e: Option[ExprId]) {
+    match e {
+        Some(x) => {
+            list.push(mut out, 1u8);
+            w_u32(mut out, x.index)
+        },
+        None => list.push(mut out, 0u8),
+    }
+}
+
+fn w_opt_type(mut out: Bytes, t: Option[TypeId]) {
+    match t {
+        Some(x) => {
+            list.push(mut out, 1u8);
+            w_type_id(mut out, x)
+        },
+        None => list.push(mut out, 0u8),
+    }
+}
+
+fn w_opt_via(mut out: Bytes, v: Option[CodecVia]) {
+    match v {
+        Some(x) => {
+            list.push(mut out, 1u8)
+            w_u32(mut out, x.token)
+            w_type_id(mut out, x.wire)
+            w_u32(mut out, x.to)
+            w_u32(mut out, x.from)
+        },
+        None => list.push(mut out, 0u8),
+    }
+}
+
+fn r_u8(buf: Bytes, mut pos: u64, mut ok: bool) -> u8 {
+    if !ok || pos >= list.len(buf) {
+        ok = false;
+        return 0u8
+    }
+    let v = buf[pos]
+    pos += 1
+    v
+}
+
+fn r_u32(buf: Bytes, mut pos: u64, mut ok: bool) -> u32 {
+    if !ok || pos + 4 > list.len(buf) {
+        ok = false;
+        return 0u32
+    }
+    let v: u32 = list.word_le(buf, pos)
+    pos += 4
+    v
+}
+
+fn r_tok(buf: Bytes, mut pos: u64, base: u32, mut ok: bool) -> u32 {
+    let t = r_u32(buf, mut pos, mut ok)
+    if t == NO_TOKEN {
+        NO_TOKEN
+    } else {
+        t + base
+    }
+}
+
+fn r_expr(buf: Bytes, mut pos: u64, base: u32, mut ok: bool) -> ExprId {
+    let i = r_u32(buf, mut pos, mut ok)
+    if i == NO_BODY {
+        ExprId(index: NO_BODY)
+    } else {
+        ExprId(index: i + base)
+    }
+}
+
+fn r_opt_expr(buf: Bytes, mut pos: u64, base: u32, mut ok: bool) -> Option[ExprId] {
+    if r_u8(buf, mut pos, mut ok) == 0 {
+        None
+    } else {
+        Some(r_expr(buf, mut pos, base, mut ok))
+    }
+}
+
+fn r_type_id(buf: Bytes, mut pos: u64, base_ty: u32, base_tok: u32, mut ok: bool) -> TypeId {
+    let idx = r_u32(buf, mut pos, mut ok)
+    let anc = r_tok(buf, mut pos, base_tok, mut ok)
+    TypeId(index: idx + base_ty, anchor: anc)
+}
+
+fn r_opt_type(
+    buf: Bytes,
+    mut pos: u64,
+    base_ty: u32,
+    base_tok: u32,
+    mut ok: bool,
+) -> Option[TypeId] {
+    if r_u8(buf, mut pos, mut ok) == 0 {
+        None
+    } else {
+        Some(r_type_id(buf, mut pos, base_ty, base_tok, mut ok))
+    }
+}
+
+fn r_range(buf: Bytes, mut pos: u64, base: u32, mut ok: bool) -> Range {
+    let s = r_u32(buf, mut pos, mut ok)
+    let l = r_u32(buf, mut pos, mut ok)
+    Range(start: s + base, len: l)
+}
+
+fn r_ta_range(buf: Bytes, mut pos: u64, base_ta: u32, mut ok: bool) -> Range {
+    let s = r_u32(buf, mut pos, mut ok)
+    let l = r_u32(buf, mut pos, mut ok)
+    if s == 0 {
+        Range(start: 0, len: 0)
+    } else {
+        Range(start: s - 1 + base_ta, len: l)
+    }
+}
+
+fn r_opt_via(
+    buf: Bytes,
+    mut pos: u64,
+    base_ty: u32,
+    base_tok: u32,
+    mut ok: bool,
+) -> Option[CodecVia] {
+    if r_u8(buf, mut pos, mut ok) == 0 {
+        return None
+    }
+    let tok = r_tok(buf, mut pos, base_tok, mut ok)
+    let wire = r_type_id(buf, mut pos, base_ty, base_tok, mut ok)
+    let to = r_tok(buf, mut pos, base_tok, mut ok)
+    let from = r_tok(buf, mut pos, base_tok, mut ok)
+    Some(CodecVia(token: tok, wire: wire, to: to, from: from))
+}
+
+fn encode_expr(mut out: Bytes, e: Expr) {
+    match e {
+        Literal(token: a) => {
+            list.push(mut out, 0u8);
+            w_u32(mut out, a)
+        },
+        Name(token: a) => {
+            list.push(mut out, 1u8);
+            w_u32(mut out, a)
+        },
+        Unit(token: a) => {
+            list.push(mut out, 2u8);
+            w_u32(mut out, a)
+        },
+        Unary(op: a, operand: b, token: c) => {
+            list.push(mut out, 3u8);
+            list.push(mut out, a);
+            w_u32(mut out, b.index);
+            w_u32(mut out, c)
+        },
+        Binary(op: a, left: b, right: c, token: z) => {
+            list.push(mut out, 4u8);
+            list.push(mut out, a)
+            w_u32(mut out, b.index);
+            w_u32(mut out, c.index);
+            w_u32(mut out, z)
+        },
+        Call(callee: a, args: b, token: c) => {
+            list.push(mut out, 5u8);
+            w_u32(mut out, a.index);
+            w_range(mut out, b);
+            w_u32(mut out, c)
+        },
+        Field(base: a, name: b) => {
+            list.push(mut out, 6u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b)
+        },
+        Index(base: a, index: b, token: c) => {
+            list.push(mut out, 7u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b.index);
+            w_u32(mut out, c)
+        },
+        If(condition: a, yes: b, no: c, token: z) => {
+            list.push(mut out, 8u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b.index)
+            w_opt_expr(mut out, c);
+            w_u32(mut out, z)
+        },
+        Block(stmts: a, tail: b, token: c) => {
+            list.push(mut out, 9u8);
+            w_range(mut out, a);
+            w_opt_expr(mut out, b);
+            w_u32(mut out, c)
+        },
+        Return(value: a, token: b) => {
+            list.push(mut out, 10u8);
+            w_opt_expr(mut out, a);
+            w_u32(mut out, b)
+        },
+        Loop(body: a, limit: b, token: c) => {
+            list.push(mut out, 11u8);
+            w_u32(mut out, a.index);
+            w_opt_expr(mut out, b);
+            w_u32(mut out, c)
+        },
+        While(condition: a, body: b, limit: c, token: z) => {
+            list.push(mut out, 12u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b.index)
+            w_opt_expr(mut out, c);
+            w_u32(mut out, z)
+        },
+        For(pattern: a, iter: b, body: c, token: z) => {
+            list.push(mut out, 13u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b.index)
+            w_u32(mut out, c.index);
+            w_u32(mut out, z)
+        },
+        Interval(low: a, high: b, inclusive: c, token: z) => {
+            list.push(mut out, 14u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b.index)
+            w_bool(mut out, c);
+            w_u32(mut out, z)
+        },
+        Break(value: a, token: b) => {
+            list.push(mut out, 15u8);
+            w_opt_expr(mut out, a);
+            w_u32(mut out, b)
+        },
+        Continue(token: a) => {
+            list.push(mut out, 16u8);
+            w_u32(mut out, a)
+        },
+        Try(value: a, token: b) => {
+            list.push(mut out, 17u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b)
+        },
+        TryMap(value: a, param: b, mapper: c, token: z) => {
+            list.push(mut out, 18u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b)
+            w_u32(mut out, c.index);
+            w_u32(mut out, z)
+        },
+        Match(subject: a, arms: b, token: c) => {
+            list.push(mut out, 19u8);
+            w_u32(mut out, a.index);
+            w_range(mut out, b);
+            w_u32(mut out, c)
+        },
+        Elements(items: a, token: b) => {
+            list.push(mut out, 20u8);
+            w_range(mut out, a);
+            w_u32(mut out, b)
+        },
+        Repeat(value: a, count: b, token: c) => {
+            list.push(mut out, 21u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b);
+            w_u32(mut out, c)
+        },
+        Format(fields: a, token: b) => {
+            list.push(mut out, 22u8);
+            w_range(mut out, a);
+            w_u32(mut out, b)
+        },
+        Tuple(items: a, token: b) => {
+            list.push(mut out, 23u8);
+            w_range(mut out, a);
+            w_u32(mut out, b)
+        },
+        Ascribe(value: a, ty: b, token: c) => {
+            list.push(mut out, 24u8);
+            w_u32(mut out, a.index);
+            w_type_id(mut out, b);
+            w_u32(mut out, c)
+        },
+        Moved(mode: a, operand: b, token: c) => {
+            list.push(mut out, 25u8);
+            list.push(mut out, a);
+            w_u32(mut out, b.index);
+            w_u32(mut out, c)
+        },
+        Explicit(callee: a, types: b, token: c) => {
+            list.push(mut out, 26u8);
+            w_u32(mut out, a.index);
+            w_range(mut out, b);
+            w_u32(mut out, c)
+        },
+        Closure(scope: a, params: b, result: c, waits: z, noalloc: e, body: f, token: g) => {
+            list.push(mut out, 27u8);
+            list.push(mut out, a);
+            w_range(mut out, b)
+            w_opt_type(mut out, c);
+            w_bool(mut out, z);
+            w_bool(mut out, e)
+            w_u32(mut out, f.index);
+            w_u32(mut out, g)
+        },
+        Bound(size: a, body: b, token: c) => {
+            list.push(mut out, 28u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b.index);
+            w_u32(mut out, c)
+        },
+        StepBound(size: a, body: b, at_most: c, token: z) => {
+            list.push(mut out, 29u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b.index)
+            w_bool(mut out, c);
+            w_u32(mut out, z)
+        },
+        RegionBlock(name: a, body: b, token: c) => {
+            list.push(mut out, 30u8);
+            w_u32(mut out, a);
+            w_u32(mut out, b.index);
+            w_u32(mut out, c)
+        },
+        SizeOf(ty: a, token: b) => {
+            list.push(mut out, 31u8);
+            w_type_id(mut out, a);
+            w_u32(mut out, b)
+        },
+        Entered(body: a, token: b) => {
+            list.push(mut out, 32u8);
+            w_u32(mut out, a.index);
+            w_u32(mut out, b)
+        },
+        Update(source: a, fields: b, token: c) => {
+            list.push(mut out, 33u8);
+            w_u32(mut out, a.index);
+            w_range(mut out, b);
+            w_u32(mut out, c)
+        },
+    }
+}
+
+fn decode_expr(buf: Bytes, mut pos: u64, now: Bases, mut ok: bool) -> Expr {
+    let tag = r_u8(buf, mut pos, mut ok)
+    if tag == 0 {
+        Literal(token: r_tok(buf, mut pos, now.tokens, mut ok))
+    } else if tag == 1 {
+        Name(token: r_tok(buf, mut pos, now.tokens, mut ok))
+    } else if tag == 2 {
+        Unit(token: r_tok(buf, mut pos, now.tokens, mut ok))
+    } else if tag == 3 {
+        let op = r_u8(buf, mut pos, mut ok)
+        let operand = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Unary(op: op, operand: operand, token: token)
+    } else if tag == 4 {
+        let op = r_u8(buf, mut pos, mut ok)
+        let left = r_expr(buf, mut pos, now.exprs, mut ok)
+        let right = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Binary(op: op, left: left, right: right, token: token)
+    } else if tag == 5 {
+        let callee = r_expr(buf, mut pos, now.exprs, mut ok)
+        let args = r_range(buf, mut pos, now.args, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Call(callee: callee, args: args, token: token)
+    } else if tag == 6 {
+        let base = r_expr(buf, mut pos, now.exprs, mut ok)
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        Field(base: base, name: nm)
+    } else if tag == 7 {
+        let base = r_expr(buf, mut pos, now.exprs, mut ok)
+        let idx = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Index(base: base, index: idx, token: token)
+    } else if tag == 8 {
+        let cond = r_expr(buf, mut pos, now.exprs, mut ok)
+        let yes = r_expr(buf, mut pos, now.exprs, mut ok)
+        let no = r_opt_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        If(condition: cond, yes: yes, no: no, token: token)
+    } else if tag == 9 {
+        let stmts = r_range(buf, mut pos, now.stmts, mut ok)
+        let tail = r_opt_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Block(stmts: stmts, tail: tail, token: token)
+    } else if tag == 10 {
+        let value = r_opt_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Return(value: value, token: token)
+    } else if tag == 11 {
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let limit = r_opt_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Loop(body: body, limit: limit, token: token)
+    } else if tag == 12 {
+        let cond = r_expr(buf, mut pos, now.exprs, mut ok)
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let limit = r_opt_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        While(condition: cond, body: body, limit: limit, token: token)
+    } else if tag == 13 {
+        let pat = PatId(index: r_u32(buf, mut pos, mut ok) + now.patterns)
+        let iter = r_expr(buf, mut pos, now.exprs, mut ok)
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        For(pattern: pat, iter: iter, body: body, token: token)
+    } else if tag == 14 {
+        let low = r_expr(buf, mut pos, now.exprs, mut ok)
+        let high = r_expr(buf, mut pos, now.exprs, mut ok)
+        let inc = r_u8(buf, mut pos, mut ok) != 0
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Interval(low: low, high: high, inclusive: inc, token: token)
+    } else if tag == 15 {
+        let value = r_opt_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Break(value: value, token: token)
+    } else if tag == 16 {
+        Continue(token: r_tok(buf, mut pos, now.tokens, mut ok))
+    } else if tag == 17 {
+        let value = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Try(value: value, token: token)
+    } else if tag == 18 {
+        let value = r_expr(buf, mut pos, now.exprs, mut ok)
+        let param = r_tok(buf, mut pos, now.tokens, mut ok)
+        let mapper = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        TryMap(value: value, param: param, mapper: mapper, token: token)
+    } else if tag == 19 {
+        let subject = r_expr(buf, mut pos, now.exprs, mut ok)
+        let arms = r_range(buf, mut pos, now.arms, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Match(subject: subject, arms: arms, token: token)
+    } else if tag == 20 {
+        let items = r_range(buf, mut pos, now.args, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Elements(items: items, token: token)
+    } else if tag == 21 {
+        let value = r_expr(buf, mut pos, now.exprs, mut ok)
+        let count = r_tok(buf, mut pos, now.tokens, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Repeat(value: value, count: count, token: token)
+    } else if tag == 22 {
+        let fields = r_range(buf, mut pos, now.args, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Format(fields: fields, token: token)
+    } else if tag == 23 {
+        let items = r_range(buf, mut pos, now.args, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Tuple(items: items, token: token)
+    } else if tag == 24 {
+        let value = r_expr(buf, mut pos, now.exprs, mut ok)
+        let ty = r_type_id(buf, mut pos, now.types, now.tokens, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Ascribe(value: value, ty: ty, token: token)
+    } else if tag == 25 {
+        let mode = r_u8(buf, mut pos, mut ok)
+        let operand = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Moved(mode: mode, operand: operand, token: token)
+    } else if tag == 26 {
+        let callee = r_expr(buf, mut pos, now.exprs, mut ok)
+        let types = r_ta_range(buf, mut pos, now.type_args, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Explicit(callee: callee, types: types, token: token)
+    } else if tag == 27 {
+        let scope = r_u8(buf, mut pos, mut ok)
+        let params = r_range(buf, mut pos, now.params, mut ok)
+        let result = r_opt_type(buf, mut pos, now.types, now.tokens, mut ok)
+        let waits = r_u8(buf, mut pos, mut ok) != 0
+        let noalloc = r_u8(buf, mut pos, mut ok) != 0
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Closure(
+            scope: scope,
+            params: params,
+            result: result,
+            waits: waits,
+            noalloc: noalloc,
+            body: body,
+            token: token,
+        )
+    } else if tag == 28 {
+        let size = r_expr(buf, mut pos, now.exprs, mut ok)
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Bound(size: size, body: body, token: token)
+    } else if tag == 29 {
+        let size = r_expr(buf, mut pos, now.exprs, mut ok)
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let at_most = r_u8(buf, mut pos, mut ok) != 0
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        StepBound(size: size, body: body, at_most: at_most, token: token)
+    } else if tag == 30 {
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        RegionBlock(name: nm, body: body, token: token)
+    } else if tag == 31 {
+        let ty = r_type_id(buf, mut pos, now.types, now.tokens, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        SizeOf(ty: ty, token: token)
+    } else if tag == 32 {
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Entered(body: body, token: token)
+    } else if tag == 33 {
+        let src = r_expr(buf, mut pos, now.exprs, mut ok)
+        let fields = r_range(buf, mut pos, now.args, mut ok)
+        let token = r_tok(buf, mut pos, now.tokens, mut ok)
+        Update(source: src, fields: fields, token: token)
+    } else {
+        ok = false
+        Unit(token: 0)
+    }
+}
+
+fn encode_function(mut out: Bytes, f: Function) {
+    w_u32(mut out, f.name)
+    w_range(mut out, f.generics)
+    w_range(mut out, f.params)
+    w_opt_type(mut out, f.result)
+    w_u32(mut out, f.body.index)
+    list.push(mut out, f.visibility)
+    let flags: u8 = (
+        if f.waits {
+            1u8
+        } else {
+            0u8
+        }
+    )
+        | (
+            if f.noalloc {
+                2u8
+            } else {
+                0u8
+            }
+        )
+        | (
+            if f.test {
+                4u8
+            } else {
+                0u8
+            }
+        )
+        | (
+            if f.codec_value {
+                8u8
+            } else {
+                0u8
+            }
+        )
+        | (
+            if f.private_kernel {
+                16u8
+            } else {
+                0u8
+            }
+        )
+        | (
+            if f.secret_fn {
+                32u8
+            } else {
+                0u8
+            }
+        )
+    list.push(mut out, flags)
+    w_range(mut out, f.outlives)
+}
+
+fn decode_function(buf: Bytes, mut pos: u64, now: Bases, unit: u32, mut ok: bool) -> Function {
+    let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+    let generics = r_range(buf, mut pos, now.generics, mut ok)
+    let params = r_range(buf, mut pos, now.params, mut ok)
+    let result = r_opt_type(buf, mut pos, now.types, now.tokens, mut ok)
+    let body = r_expr(buf, mut pos, now.exprs, mut ok)
+    let vis = r_u8(buf, mut pos, mut ok)
+    let flags = r_u8(buf, mut pos, mut ok)
+    let outlives = r_range(buf, mut pos, now.outlives, mut ok)
+    Function(
+        name: nm,
+        generics: generics,
+        params: params,
+        result: result,
+        body: body,
+        visibility: vis,
+        waits: (flags & 1u8) != 0,
+        noalloc: (flags & 2u8) != 0,
+        test: (flags & 4u8) != 0,
+        codec_value: (flags & 8u8) != 0,
+        private_kernel: (flags & 16u8) != 0,
+        secret_fn: (flags & 32u8) != 0,
+        outlives: outlives,
+        unit: unit,
+    )
+}
+
+/// Lex-filtered tokens of one source slice parsed and encoded into `out` in a
+/// self-contained binary format. Returns `false` on any syntax fault so the
+/// caller can fall back to the serial parser for canonical error reporting.
+pub fn parse_unit_wire(
+    piece: Bytes,
+    all_tokens: List[lex.Token],
+    staged: bool,
+    mut out: Bytes,
+) -> bool {
+    let mut toks: List[lex.Token] = list.with_capacity(list.len(all_tokens))
+    let mut first: List[bool] = list.with_capacity(list.len(all_tokens))
+    let mut last = 0u64
+    let mut fresh = true
+    for t in all_tokens {
+        if t.kind == lex.COMMENT || t.kind == lex.DOC {
+            continue
+        }
+        let start: u64 = int.widen(t.span.start)
+        for i in last .. start {
+            if piece[i] == b'\n' {
+                fresh = true
+            }
+        }
+        list.push(mut toks, t)
+        list.push(mut first, fresh)
+        fresh = t.kind == lex.EOF
+        last = start + int.widen(t.span.len)
+    }
+    let mut p = Parser(
+        document: false,
+        details: list.new(),
+        src: clone(piece),
+        toks: take toks,
+        first: take first,
+        at: 0,
+        depth: 0,
+        wide: 0,
+        exprs: expr_table(),
+        stmts: list.new(),
+        args: list.new(),
+        generics: list.new(),
+        params: list.new(),
+        fields: list.new(),
+        types: list.new(),
+        // Reserve row 0 as a sentinel so literal empty bound ranges (0, 0) stay
+        // distinguishable from real empty type-argument ranges during assembly.
+        type_args: [TypeId(index: 0, anchor: NO_TOKEN)],
+        variants: list.new(),
+        patterns: list.new(),
+        pat_fields: list.new(),
+        arms: list.new(),
+        outlives: list.new(),
+    )
+    let mut functions: List[Function] = list.new()
+    let mut clones: List[Function] = list.new()
+    let mut constants: List[Constant] = list.new()
+    let mut items = Items(records: list.new(), sums: list.new(), aliases: list.new())
+    match parse_unit_items(
+        mut p,
+        0,
+        staged,
+        None,
+        mut functions,
+        mut clones,
+        mut constants,
+        mut items,
+    ) {
+        Ok(()) => {},
+        Error(_) => return false,
+    }
+    // 20 u32 table counts (80-byte fixed header).
+    w_len(mut out, list.len(p.toks))
+    w_len(mut out, p.exprs.len)
+    w_len(mut out, list.len(p.stmts))
+    w_len(mut out, list.len(p.args))
+    w_len(mut out, list.len(p.generics))
+    w_len(mut out, list.len(p.params))
+    w_len(mut out, list.len(p.fields))
+    w_len(mut out, list.len(p.types))
+    w_len(mut out, list.len(p.type_args) - 1)
+    w_len(mut out, list.len(p.variants))
+    w_len(mut out, list.len(p.patterns))
+    w_len(mut out, list.len(p.pat_fields))
+    w_len(mut out, list.len(p.arms))
+    w_len(mut out, list.len(p.outlives))
+    w_len(mut out, list.len(functions))
+    w_len(mut out, list.len(clones))
+    w_len(mut out, list.len(constants))
+    w_len(mut out, list.len(items.records))
+    w_len(mut out, list.len(items.sums))
+    w_len(mut out, list.len(items.aliases))
+
+    let mut prev_start = 0u32
+    for t in p.toks {
+        list.push(mut out, t.kind)
+        let d = if t.span.start >= prev_start {
+            t.span.start - prev_start
+        } else {
+            255u32
+        }
+        if d < 255 && t.span.start >= prev_start {
+            list.push(mut out, int.narrow(d))
+        } else {
+            list.push(mut out, 255u8)
+            w_u32(mut out, t.span.start)
+        }
+        prev_start = t.span.start
+        if t.span.len < 255 {
+            list.push(mut out, int.narrow(t.span.len))
+        } else {
+            list.push(mut out, 255u8)
+            w_u32(mut out, t.span.len)
+        }
+    }
+    for i in 0u64 .. p.exprs.len {
+        let sp = expr_span_row(p.exprs, i)
+        w_u32(mut out, sp.start)
+        w_u32(mut out, sp.len)
+        encode_expr(mut out, expr_row(p.exprs, i))
+    }
+    for s in p.stmts {
+        match s {
+            Let(name: a, mutable: b, ty: c, last_anchor: z, value: e) => {
+                list.push(mut out, 0u8);
+                w_u32(mut out, a);
+                w_bool(mut out, b)
+                w_opt_type(mut out, c);
+                w_u32(mut out, z);
+                w_u32(mut out, e.index)
+            },
+            Eval(a) => {
+                list.push(mut out, 1u8);
+                w_u32(mut out, a.index)
+            },
+            Assign(op: a, target: b, value: c, token: z) => {
+                list.push(mut out, 2u8);
+                list.push(mut out, a)
+                w_u32(mut out, b.index);
+                w_u32(mut out, c.index);
+                w_u32(mut out, z)
+            },
+        }
+    }
+    for a in p.args {
+        w_u32(mut out, a.label);
+        list.push(mut out, a.mode);
+        w_u32(mut out, a.value.index)
+    }
+    for g in p.generics {
+        w_bool(mut out, g.is_region);
+        w_u32(mut out, g.name);
+        w_range(mut out, g.bounds)
+    }
+    for pm in p.params {
+        w_u32(mut out, pm.name);
+        w_type_id(mut out, pm.ty);
+        list.push(mut out, pm.mode)
+    }
+    for fd in p.fields {
+        w_u32(mut out, fd.name);
+        w_type_id(mut out, fd.ty)
+        w_u32(mut out, fd.wire);
+        w_u32(mut out, fd.default_value)
+    }
+    for te in p.types {
+        match te {
+            Named(name: a, args: b) => {
+                list.push(mut out, 0u8);
+                w_u32(mut out, a);
+                w_range(mut out, b)
+            },
+            Qualified(module: a, name: b, args: c) => {
+                list.push(mut out, 1u8);
+                w_u32(mut out, a);
+                w_u32(mut out, b);
+                w_range(mut out, c)
+            },
+            UnitType(token: a) => {
+                list.push(mut out, 2u8);
+                w_u32(mut out, a)
+            },
+            Inferred(token: a) => {
+                list.push(mut out, 3u8);
+                w_u32(mut out, a)
+            },
+            TupleType(items: a, token: b) => {
+                list.push(mut out, 4u8);
+                w_range(mut out, a);
+                w_u32(mut out, b)
+            },
+            FnType(scope: a, params: b, result: c, waits: z, noalloc: e, token: f) => {
+                list.push(mut out, 5u8);
+                list.push(mut out, a);
+                w_range(mut out, b)
+                w_opt_type(mut out, c);
+                w_bool(mut out, z);
+                w_bool(mut out, e);
+                w_u32(mut out, f)
+            },
+        }
+    }
+    for i in 1u64 .. list.len(p.type_args) {
+        w_type_id(mut out, p.type_args[i])
+    }
+    for v in p.variants {
+        w_u32(mut out, v.name);
+        w_range(mut out, v.fields)
+        w_u32(mut out, v.wire);
+        w_u32(mut out, v.previous);
+        w_u32(mut out, v.removed)
+    }
+    for pt in p.patterns {
+        match pt {
+            Wild(token: a) => {
+                list.push(mut out, 0u8);
+                w_u32(mut out, a)
+            },
+            Bind(name: a, mutable: b) => {
+                list.push(mut out, 1u8);
+                w_u32(mut out, a);
+                w_bool(mut out, b)
+            },
+            Scalar(token: a, negative: b) => {
+                list.push(mut out, 2u8);
+                w_u32(mut out, a);
+                w_bool(mut out, b)
+            },
+            ScalarRange(low: a, high: b, low_negative: c, high_negative: z) => {
+                list.push(mut out, 3u8);
+                w_u32(mut out, a);
+                w_u32(mut out, b)
+                w_bool(mut out, c);
+                w_bool(mut out, z)
+            },
+            Ctor(module: a, name: b, fields: c, rest: z) => {
+                list.push(mut out, 4u8);
+                w_u32(mut out, a);
+                w_u32(mut out, b)
+                w_range(mut out, c);
+                w_bool(mut out, z)
+            },
+            Alt(items: a) => {
+                list.push(mut out, 5u8);
+                w_range(mut out, a)
+            },
+            TuplePattern(items: a, token: b) => {
+                list.push(mut out, 6u8);
+                w_range(mut out, a);
+                w_u32(mut out, b)
+            },
+        }
+    }
+    for pf in p.pat_fields {
+        w_u32(mut out, pf.label);
+        w_u32(mut out, pf.pattern.index)
+    }
+    for arm in p.arms {
+        w_u32(mut out, arm.pattern.index);
+        w_opt_expr(mut out, arm.guard);
+        w_u32(mut out, arm.body.index)
+    }
+    for pair in p.outlives {
+        w_u32(mut out, pair.0);
+        w_u32(mut out, pair.1)
+    }
+    for f in functions {
+        encode_function(mut out, f)
+    }
+    for f in clones {
+        encode_function(mut out, f)
+    }
+    for k in constants {
+        w_u32(mut out, k.name);
+        w_type_id(mut out, k.ty);
+        w_u32(mut out, k.value.index)
+        list.push(mut out, k.visibility)
+    }
+    for r in items.records {
+        let flags: u8 = (
+            if r.is_resource {
+                1u8
+            } else {
+                0u8
+            }
+        )
+            | (
+                if r.is_scoped {
+                    2u8
+                } else {
+                    0u8
+                }
+            )
+            | (
+                if r.sealed {
+                    4u8
+                } else {
+                    0u8
+                }
+            )
+            | (
+                if r.key {
+                    8u8
+                } else {
+                    0u8
+                }
+            )
+            | (
+                if r.finalizer != None {
+                    16u8
+                } else {
+                    0u8
+                }
+            )
+        list.push(mut out, flags)
+        w_u32(mut out, r.grant_bytes)
+        if let Some(fin) = r.finalizer {
+            w_u32(mut out, fin.name);
+            w_bool(mut out, fin.noalloc);
+            w_u32(mut out, fin.body.index)
+        }
+        w_u32(mut out, r.name);
+        w_range(mut out, r.generics);
+        w_range(mut out, r.fields)
+        list.push(mut out, r.visibility);
+        w_u32(mut out, r.plain);
+        w_range(mut out, r.bounds)
+        w_u32(mut out, r.compact);
+        w_opt_via(mut out, r.via);
+        w_u32(mut out, r.validate)
+    }
+    for s in items.sums {
+        let flags: u8 = (
+            if s.is_scoped {
+                1u8
+            } else {
+                0u8
+            }
+        )
+            | (
+                if s.sealed {
+                    2u8
+                } else {
+                    0u8
+                }
+            )
+            | (
+                if s.key {
+                    4u8
+                } else {
+                    0u8
+                }
+            )
+        list.push(mut out, flags)
+        w_opt_type(mut out, s.previous);
+        w_u32(mut out, s.untagged)
+        w_u32(mut out, s.name);
+        w_range(mut out, s.generics);
+        w_range(mut out, s.variants)
+        list.push(mut out, s.visibility);
+        w_u32(mut out, s.plain);
+        w_range(mut out, s.bounds)
+        w_u32(mut out, s.compact);
+        w_opt_via(mut out, s.via)
+    }
+    for a in items.aliases {
+        w_u32(mut out, a.name);
+        w_range(mut out, a.generics);
+        w_type_id(mut out, a.ty)
+        list.push(mut out, a.visibility)
+    }
+    true
+}
+
+fn decode_unit_into(
+    buf: Bytes,
+    start_pos: u64,
+    unit: u32,
+    base_byte: u32,
+    mut p: Parser,
+    mut functions: List[Function],
+    mut clones: List[Function],
+    mut constants: List[Constant],
+    mut items: Items,
+) -> bool {
+    let mut pos = start_pos
+    let mut ok = true
+    let n_tok: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_ex: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_st: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_ar: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_ge: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_pa: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_fi: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_ty: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_ta: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_va: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_pt: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_pf: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_am: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_ol: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_fn: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_cl: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_co: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_rc: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_su: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    let n_al: u64 = int.widen(r_u32(buf, mut pos, mut ok))
+    if !ok {
+        return false
+    }
+
+    let now = Bases(
+        tokens: int.narrow(list.len(p.toks)),
+        exprs: int.narrow(p.exprs.len),
+        stmts: int.narrow(list.len(p.stmts)),
+        args: int.narrow(list.len(p.args)),
+        generics: int.narrow(list.len(p.generics)),
+        params: int.narrow(list.len(p.params)),
+        fields: int.narrow(list.len(p.fields)),
+        types: int.narrow(list.len(p.types)),
+        type_args: int.narrow(list.len(p.type_args)),
+        variants: int.narrow(list.len(p.variants)),
+        patterns: int.narrow(list.len(p.patterns)),
+        pat_fields: int.narrow(list.len(p.pat_fields)),
+        arms: int.narrow(list.len(p.arms)),
+        outlives: int.narrow(list.len(p.outlives)),
+        functions: int.narrow(list.len(functions)),
+        clones: int.narrow(list.len(clones)),
+        constants: int.narrow(list.len(constants)),
+        records: int.narrow(list.len(items.records)),
+        sums: int.narrow(list.len(items.sums)),
+        aliases: int.narrow(list.len(items.aliases)),
+    )
+    let mut prev_start = 0u32
+    for _ in 0u64 .. n_tok {
+        let kind = r_u8(buf, mut pos, mut ok)
+        let db = r_u8(buf, mut pos, mut ok)
+        let st = if db < 255 {
+            prev_start + int.widen(db)
+        } else {
+            r_u32(buf, mut pos, mut ok)
+        }
+        prev_start = st
+        let lb = r_u8(buf, mut pos, mut ok)
+        let ln = if lb < 255 {
+            int.widen(lb)
+        } else {
+            r_u32(buf, mut pos, mut ok)
+        }
+        list.push(mut p.toks, lex.Token(kind: kind, span: lex.Span(start: st + base_byte, len: ln)))
+    }
+    p.at = list.len(p.toks)
+    for _ in 0u64 .. n_ex {
+        let st = r_u32(buf, mut pos, mut ok) + base_byte
+        let ln = r_u32(buf, mut pos, mut ok)
+        let e = decode_expr(buf, mut pos, now, mut ok)
+        let _ = add_expr(mut p.exprs, e, lex.Span(start: st, len: ln))
+    }
+    for _ in 0u64 .. n_st {
+        let tag = r_u8(buf, mut pos, mut ok)
+        if tag == 0 {
+            let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+            let mutable = r_u8(buf, mut pos, mut ok) != 0
+            let ty = r_opt_type(buf, mut pos, now.types, now.tokens, mut ok)
+            let la = r_tok(buf, mut pos, now.tokens, mut ok)
+            let val = r_expr(buf, mut pos, now.exprs, mut ok)
+            list.push(
+                mut p.stmts,
+                Let(name: nm, mutable: mutable, ty: ty, last_anchor: la, value: val),
+            )
+        } else if tag == 1 {
+            list.push(mut p.stmts, Eval(r_expr(buf, mut pos, now.exprs, mut ok)))
+        } else if tag == 2 {
+            let op = r_u8(buf, mut pos, mut ok)
+            let target = r_expr(buf, mut pos, now.exprs, mut ok)
+            let val = r_expr(buf, mut pos, now.exprs, mut ok)
+            let tok = r_tok(buf, mut pos, now.tokens, mut ok)
+            list.push(mut p.stmts, Assign(op: op, target: target, value: val, token: tok))
+        } else {
+            ok = false
+        }
+    }
+    for _ in 0u64 .. n_ar {
+        let label = r_tok(buf, mut pos, now.tokens, mut ok)
+        let mode = r_u8(buf, mut pos, mut ok)
+        let val = r_expr(buf, mut pos, now.exprs, mut ok)
+        list.push(mut p.args, Arg(label: label, mode: mode, value: val))
+    }
+    for _ in 0u64 .. n_ge {
+        let is_region = r_u8(buf, mut pos, mut ok) != 0
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let bounds = r_ta_range(buf, mut pos, now.type_args, mut ok)
+        list.push(mut p.generics, Generic(is_region: is_region, name: nm, bounds: bounds))
+    }
+    for _ in 0u64 .. n_pa {
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let ty = r_type_id(buf, mut pos, now.types, now.tokens, mut ok)
+        let mode = r_u8(buf, mut pos, mut ok)
+        list.push(mut p.params, Param(name: nm, ty: ty, mode: mode))
+    }
+    for _ in 0u64 .. n_fi {
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let ty = r_type_id(buf, mut pos, now.types, now.tokens, mut ok)
+        let wire = r_tok(buf, mut pos, now.tokens, mut ok)
+        let def = r_tok(buf, mut pos, now.tokens, mut ok)
+        list.push(mut p.fields, FieldDef(name: nm, ty: ty, wire: wire, default_value: def))
+    }
+    for _ in 0u64 .. n_ty {
+        let tag = r_u8(buf, mut pos, mut ok)
+        if tag == 0 {
+            let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+            let args = r_ta_range(buf, mut pos, now.type_args, mut ok)
+            list.push(mut p.types, Named(name: nm, args: args))
+        } else if tag == 1 {
+            let md = r_tok(buf, mut pos, now.tokens, mut ok)
+            let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+            let args = r_ta_range(buf, mut pos, now.type_args, mut ok)
+            list.push(mut p.types, Qualified(module: md, name: nm, args: args))
+        } else if tag == 2 {
+            list.push(mut p.types, UnitType(token: r_tok(buf, mut pos, now.tokens, mut ok)))
+        } else if tag == 3 {
+            list.push(mut p.types, Inferred(token: r_tok(buf, mut pos, now.tokens, mut ok)))
+        } else if tag == 4 {
+            let its = r_ta_range(buf, mut pos, now.type_args, mut ok)
+            let tok = r_tok(buf, mut pos, now.tokens, mut ok)
+            list.push(mut p.types, TupleType(items: its, token: tok))
+        } else if tag == 5 {
+            let scope = r_u8(buf, mut pos, mut ok)
+            let params = r_range(buf, mut pos, now.params, mut ok)
+            let result = r_opt_type(buf, mut pos, now.types, now.tokens, mut ok)
+            let waits = r_u8(buf, mut pos, mut ok) != 0
+            let noalloc = r_u8(buf, mut pos, mut ok) != 0
+            let tok = r_tok(buf, mut pos, now.tokens, mut ok)
+            list.push(
+                mut p.types,
+                FnType(
+                    scope: scope,
+                    params: params,
+                    result: result,
+                    waits: waits,
+                    noalloc: noalloc,
+                    token: tok,
+                ),
+            )
+        } else {
+            ok = false
+        }
+    }
+    for _ in 0u64 .. n_ta {
+        list.push(mut p.type_args, r_type_id(buf, mut pos, now.types, now.tokens, mut ok))
+    }
+    for _ in 0u64 .. n_va {
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let fds = r_range(buf, mut pos, now.fields, mut ok)
+        let wire = r_tok(buf, mut pos, now.tokens, mut ok)
+        let prev = r_tok(buf, mut pos, now.tokens, mut ok)
+        let rem = r_tok(buf, mut pos, now.tokens, mut ok)
+        list.push(
+            mut p.variants,
+            Variant(name: nm, fields: fds, wire: wire, previous: prev, removed: rem),
+        )
+    }
+    for _ in 0u64 .. n_pt {
+        let tag = r_u8(buf, mut pos, mut ok)
+        if tag == 0 {
+            list.push(mut p.patterns, Wild(token: r_tok(buf, mut pos, now.tokens, mut ok)))
+        } else if tag == 1 {
+            let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+            let mutable = r_u8(buf, mut pos, mut ok) != 0
+            list.push(mut p.patterns, Bind(name: nm, mutable: mutable))
+        } else if tag == 2 {
+            let tok = r_tok(buf, mut pos, now.tokens, mut ok)
+            let neg = r_u8(buf, mut pos, mut ok) != 0
+            list.push(mut p.patterns, Scalar(token: tok, negative: neg))
+        } else if tag == 3 {
+            let lo = r_tok(buf, mut pos, now.tokens, mut ok)
+            let hi = r_tok(buf, mut pos, now.tokens, mut ok)
+            let ln = r_u8(buf, mut pos, mut ok) != 0
+            let hn = r_u8(buf, mut pos, mut ok) != 0
+            list.push(
+                mut p.patterns,
+                ScalarRange(low: lo, high: hi, low_negative: ln, high_negative: hn),
+            )
+        } else if tag == 4 {
+            let md = r_tok(buf, mut pos, now.tokens, mut ok)
+            let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+            let fds = r_range(buf, mut pos, now.pat_fields, mut ok)
+            let rest = r_u8(buf, mut pos, mut ok) != 0
+            list.push(mut p.patterns, Ctor(module: md, name: nm, fields: fds, rest: rest))
+        } else if tag == 5 {
+            list.push(mut p.patterns, Alt(items: r_range(buf, mut pos, now.pat_fields, mut ok)))
+        } else if tag == 6 {
+            let its = r_range(buf, mut pos, now.pat_fields, mut ok)
+            let tok = r_tok(buf, mut pos, now.tokens, mut ok)
+            list.push(mut p.patterns, TuplePattern(items: its, token: tok))
+        } else {
+            ok = false
+        }
+    }
+    for _ in 0u64 .. n_pf {
+        let label = r_tok(buf, mut pos, now.tokens, mut ok)
+        let pat = PatId(index: r_u32(buf, mut pos, mut ok) + now.patterns)
+        list.push(mut p.pat_fields, PatField(label: label, pattern: pat))
+    }
+    for _ in 0u64 .. n_am {
+        let pat = PatId(index: r_u32(buf, mut pos, mut ok) + now.patterns)
+        let guard = r_opt_expr(buf, mut pos, now.exprs, mut ok)
+        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        list.push(mut p.arms, Arm(pattern: pat, guard: guard, body: body))
+    }
+    for _ in 0u64 .. n_ol {
+        let a = r_tok(buf, mut pos, now.tokens, mut ok)
+        let b = r_tok(buf, mut pos, now.tokens, mut ok)
+        list.push(mut p.outlives, (a, b))
+    }
+    for _ in 0u64 .. n_fn {
+        list.push(mut functions, decode_function(buf, mut pos, now, unit, mut ok))
+    }
+    for _ in 0u64 .. n_cl {
+        list.push(mut clones, decode_function(buf, mut pos, now, unit, mut ok))
+    }
+    for _ in 0u64 .. n_co {
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let ty = r_type_id(buf, mut pos, now.types, now.tokens, mut ok)
+        let val = r_expr(buf, mut pos, now.exprs, mut ok)
+        let vis = r_u8(buf, mut pos, mut ok)
+        list.push(
+            mut constants,
+            Constant(name: nm, ty: ty, value: val, visibility: vis, unit: unit),
+        )
+    }
+    for _ in 0u64 .. n_rc {
+        let flags = r_u8(buf, mut pos, mut ok)
+        let grant_bytes = r_tok(buf, mut pos, now.tokens, mut ok)
+        let fin: Option[Finalizer] = if (flags & 16u8) != 0 {
+            let fnm = r_tok(buf, mut pos, now.tokens, mut ok)
+            let noalloc = r_u8(buf, mut pos, mut ok) != 0
+            let body = r_expr(buf, mut pos, now.exprs, mut ok)
+            Some(Finalizer(name: fnm, noalloc: noalloc, body: body))
+        } else {
+            None
+        }
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let generics = r_range(buf, mut pos, now.generics, mut ok)
+        let fields = r_range(buf, mut pos, now.fields, mut ok)
+        let vis = r_u8(buf, mut pos, mut ok)
+        let plain = r_tok(buf, mut pos, now.tokens, mut ok)
+        let bounds = r_ta_range(buf, mut pos, now.type_args, mut ok)
+        let compact = r_tok(buf, mut pos, now.tokens, mut ok)
+        let via = r_opt_via(buf, mut pos, now.types, now.tokens, mut ok)
+        let validate = r_tok(buf, mut pos, now.tokens, mut ok)
+        list.push(
+            mut items.records,
+            Record(
+                is_resource: (flags & 1u8) != 0,
+                grant_bytes: grant_bytes,
+                is_scoped: (flags & 2u8) != 0,
+                finalizer: fin,
+                name: nm,
+                generics: generics,
+                fields: fields,
+                visibility: vis,
+                sealed: (flags & 4u8) != 0,
+                unit: unit,
+                key: (flags & 8u8) != 0,
+                plain: plain,
+                bounds: bounds,
+                compact: compact,
+                via: via,
+                validate: validate,
+            ),
+        )
+    }
+    for _ in 0u64 .. n_su {
+        let flags = r_u8(buf, mut pos, mut ok)
+        let previous = r_opt_type(buf, mut pos, now.types, now.tokens, mut ok)
+        let untagged = r_tok(buf, mut pos, now.tokens, mut ok)
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let generics = r_range(buf, mut pos, now.generics, mut ok)
+        let variants = r_range(buf, mut pos, now.variants, mut ok)
+        let vis = r_u8(buf, mut pos, mut ok)
+        let plain = r_tok(buf, mut pos, now.tokens, mut ok)
+        let bounds = r_ta_range(buf, mut pos, now.type_args, mut ok)
+        let compact = r_tok(buf, mut pos, now.tokens, mut ok)
+        let via = r_opt_via(buf, mut pos, now.types, now.tokens, mut ok)
+        list.push(
+            mut items.sums,
+            Sum(
+                previous: previous,
+                untagged: untagged,
+                is_scoped: (flags & 1u8) != 0,
+                name: nm,
+                generics: generics,
+                variants: variants,
+                visibility: vis,
+                sealed: (flags & 2u8) != 0,
+                unit: unit,
+                key: (flags & 4u8) != 0,
+                plain: plain,
+                bounds: bounds,
+                compact: compact,
+                via: via,
+            ),
+        )
+    }
+    for _ in 0u64 .. n_al {
+        let nm = r_tok(buf, mut pos, now.tokens, mut ok)
+        let generics = r_range(buf, mut pos, now.generics, mut ok)
+        let ty = r_type_id(buf, mut pos, now.types, now.tokens, mut ok)
+        let vis = r_u8(buf, mut pos, mut ok)
+        list.push(
+            mut items.aliases,
+            Alias(name: nm, generics: generics, ty: ty, visibility: vis, unit: unit),
+        )
+    }
+    ok
+}
+
+/// Assemble a canonical `Module` from `pre_count` wire-encoded pre-parsed units
+/// followed by any trailing synthesized library units parsed serially.
+pub fn assemble_parallel_units(
+    take source: Bytes,
+    names: List[String],
+    owners: List[Owner],
+    ends: List[u64],
+    take packages: List[Package],
+    max_bytes: u64,
+    signatures: List[bool],
+    pre_count: u64,
+    unit_owners: List[u64],
+    bufs: List[Bytes],
+    unit_offsets: List[u64],
+) -> Result[Module, Fault] {
+    let total_units = list.len(ends)
+    let mut units: List[Unit] = list.with_capacity(total_units)
+    let mut begin = 0u64
+    for u in 0u64 .. total_units {
+        let stop = ends[u]
+        let owner = view owners[u]
+        list.push(
+            mut units,
+            Unit(
+                name: clone(names[u]),
+                package: owner.package,
+                module: clone(owner.module),
+                start: begin,
+                len: stop - begin,
+            ),
+        )
+        begin = stop
+    }
+    let mut n_tok = 0u64;
+    let mut n_st = 0u64;
+    let mut n_ar = 0u64;
+    let mut n_ge = 0u64
+    let mut n_pa = 0u64;
+    let mut n_fi = 0u64;
+    let mut n_ty = 0u64;
+    let mut n_ta = 0u64
+    let mut n_va = 0u64;
+    let mut n_pt = 0u64;
+    let mut n_pf = 0u64;
+    let mut n_am = 0u64
+    let mut n_ol = 0u64;
+    let mut n_fn = 0u64;
+    let mut n_cl = 0u64;
+    let mut n_co = 0u64
+    let mut n_rc = 0u64;
+    let mut n_su = 0u64;
+    let mut n_al = 0u64
+    let mut ok = true
+    for u in 0u64 .. pre_count {
+        let b = view bufs[unit_owners[u]]
+        let mut pos = unit_offsets[u]
+        n_tok += int.widen(r_u32(b, mut pos, mut ok))
+        let _ = r_u32(b, mut pos, mut ok) // exprs (chunked)
+        n_st += int.widen(r_u32(b, mut pos, mut ok))
+        n_ar += int.widen(r_u32(b, mut pos, mut ok))
+        n_ge += int.widen(r_u32(b, mut pos, mut ok))
+        n_pa += int.widen(r_u32(b, mut pos, mut ok))
+        n_fi += int.widen(r_u32(b, mut pos, mut ok))
+        n_ty += int.widen(r_u32(b, mut pos, mut ok))
+        n_ta += int.widen(r_u32(b, mut pos, mut ok))
+        n_va += int.widen(r_u32(b, mut pos, mut ok))
+        n_pt += int.widen(r_u32(b, mut pos, mut ok))
+        n_pf += int.widen(r_u32(b, mut pos, mut ok))
+        n_am += int.widen(r_u32(b, mut pos, mut ok))
+        n_ol += int.widen(r_u32(b, mut pos, mut ok))
+        n_fn += int.widen(r_u32(b, mut pos, mut ok))
+        n_cl += int.widen(r_u32(b, mut pos, mut ok))
+        n_co += int.widen(r_u32(b, mut pos, mut ok))
+        n_rc += int.widen(r_u32(b, mut pos, mut ok))
+        n_su += int.widen(r_u32(b, mut pos, mut ok))
+        n_al += int.widen(r_u32(b, mut pos, mut ok))
+    }
+    if !ok {
+        fail("corrupt parallel parse buffer header")
+    }
+    let tail_bytes = if pre_count == 0 {
+        list.len(source)
+    } else {
+        list.len(source) - ends[pre_count - 1]
+    }
+    let tail_toks = tail_bytes / 4 + 64
+    let mut p = Parser(
+        document: false,
+        details: list.new(),
+        src: take source,
+        toks: list.with_capacity(n_tok + tail_toks),
+        first: list.new(),
+        at: 0,
+        depth: 0,
+        wide: 0,
+        exprs: expr_table(),
+        stmts: list.with_capacity(n_st + 256),
+        args: list.with_capacity(n_ar + 256),
+        generics: list.with_capacity(n_ge + 64),
+        params: list.with_capacity(n_pa + 256),
+        fields: list.with_capacity(n_fi + 256),
+        types: list.with_capacity(n_ty + 256),
+        type_args: list.with_capacity(n_ta + 128),
+        variants: list.with_capacity(n_va + 128),
+        patterns: list.with_capacity(n_pt + 128),
+        pat_fields: list.with_capacity(n_pf + 128),
+        arms: list.with_capacity(n_am + 128),
+        outlives: list.with_capacity(n_ol + 32),
+    )
+    let mut functions: List[Function] = list.with_capacity(n_fn + 64)
+    let mut clones: List[Function] = list.with_capacity(n_cl + 16)
+    let mut constants: List[Constant] = list.with_capacity(n_co + 32)
+    let mut items = Items(
+        records: list.with_capacity(n_rc + 64),
+        sums: list.with_capacity(n_su + 64),
+        aliases: list.with_capacity(n_al + 32),
+    )
+    let mut paths = ModulePaths(
+        names: map.new(),
+        parts: map.new(),
+        edges: map.new(),
+        rows: [ModulePath(first: None, staged: None, bound_target: false, longer: false)],
+    )
+    for u in 0u64 .. pre_count {
+        let staged = u < list.len(signatures) && signatures[u]
+        let unit = index_unit(mut paths, int.narrow(u), units[u], staged)
+        let ok_u = decode_unit_into(
+            bufs[unit_owners[u]],
+            unit_offsets[u],
+            unit,
+            int.narrow(units[u].start),
+            mut p,
+            mut functions,
+            mut clones,
+            mut constants,
+            mut items,
+        )
+        if !ok_u {
+            fail("corrupt parallel parse buffer")
+        }
+    }
+    // Parse trailing synthesized library units serially with exact token/first tables.
+    if pre_count < total_units {
+        let pre_toks = list.len(p.toks)
+        list.fill(mut p.first, pre_toks, false)
+        for u in pre_count .. total_units {
+            let start = units[u].start
+            let stop = start + units[u].len
+            let base: u32 = int.narrow(start)
+            let piece = list.slice(p.src, start, stop)
+            let all = match lex.scan_source(piece, max_bytes) {
+                Ok(t) => t,
+                Error(
+                    r,
+                ) => return Error(Lexical(lex.Refusal(
+                    code: r.code,
+                    span: lex.Span(start: r.span.start + base, len: r.span.len),
+                ))),
+            }
+            let mut last = start
+            let mut fresh = true
+            for t in all {
+                if t.kind == lex.COMMENT || t.kind == lex.DOC {
+                    continue
+                }
+                let tstart: u64 = int.widen(t.span.start) + start
+                for i in last .. tstart {
+                    if p.src[i] == b'\n' {
+                        fresh = true
+                    }
+                }
+                list.push(
+                    mut p.toks,
+                    lex.Token(
+                        kind: t.kind,
+                        span: lex.Span(start: t.span.start + base, len: t.span.len),
+                    ),
+                )
+                list.push(mut p.first, fresh)
+                fresh = t.kind == lex.EOF
+                last = tstart + int.widen(t.span.len)
+            }
+        }
+        p.at = pre_toks
+        for u in pre_count .. total_units {
+            let staged = u < list.len(signatures) && signatures[u]
+            let unit = index_unit(mut paths, int.narrow(u), units[u], staged)
+            parse_unit_items(
+                mut p,
+                unit,
+                staged,
+                None,
+                mut functions,
+                mut clones,
+                mut constants,
+                mut items,
+            )?
+            p.at += 1
+        }
+    }
+    let Parser(
+        src: take src,
+        toks: take toks,
+        exprs: take exprs,
+        stmts: take stmts,
+        args: take args,
+        generics: take generics,
+        params: take params,
+        fields: take fields,
+        types: take types,
+        type_args: take type_args,
+        variants: take variants,
+        patterns: take patterns,
+        pat_fields: take pat_fields,
+        arms: take arms,
+        outlives: take outlives,
+        ..,
+    ) = take p
+    let Items(records: take records, sums: take sums, aliases: take aliases) = take items
+    let mut m = Module(
+        symbols: map.new(),
+        paths: take paths,
+        source: take src,
+        tokens: take toks,
+        units: take units,
+        packages: take packages,
+        staged: clone(signatures),
+        outlives: take outlives,
+        functions: take functions,
+        clones: take clones,
+        constants: take constants,
+        records: take records,
+        sums: take sums,
+        variants: take variants,
+        aliases: take aliases,
+        generics: take generics,
+        params: take params,
+        fields: take fields,
+        types: take types,
+        type_args: take type_args,
+        exprs: take exprs,
+        stmts: take stmts,
+        args: take args,
+        patterns: take patterns,
+        pat_fields: take pat_fields,
+        arms: take arms,
+    )
+    index_items(mut m)
+    Ok(take m)
+}

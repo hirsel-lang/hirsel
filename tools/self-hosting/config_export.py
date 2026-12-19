@@ -71,7 +71,7 @@ SCHEMAS = {
     'workloads_v1': (('Config',), (f'{BASE}/workloads_v1.hirsel', GRANTS)),
 }
 GENERATOR = READER + [('source.syntax', f'compiler/hirsel-source/{file}.hirsel')
-                      for file in ('syntax', 'syntax_items', 'syntax_copy')]
+                      for file in ('syntax', 'syntax_items', 'syntax_wire', 'syntax_copy')]
 SCHEMA_ENTRY = [f'{EXPORT}/schema.hirsel', f'{EXPORT}/typed.hirsel', f'{EXPORT}/identity.hirsel']
 EXPORTER = READER + [
     ('std.float', f'core/std/{file}.hirsel') for file in ('float-ieee', 'float-math', 'float')

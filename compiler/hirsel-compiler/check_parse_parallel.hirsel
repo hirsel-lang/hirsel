@@ -1,0 +1,375 @@
+// Bounded multi-process parallel lex + library-use scan + per-unit parsing for
+// one-shot compilations on Linux x86-64 empty-shell binaries. Falls back cleanly
+// to the serial parser on any error, fault, or single-CPU / non-hooked target.
+
+type ParallelParsed {
+    used: LibraryUses,
+    owners: List[u64],
+    bufs: List[Bytes],
+    offsets: List[u64]
+}
+
+fn bit_if(flag: bool, shift: u64) -> u64 {
+    if flag {
+        1u64 << shift
+    } else {
+        0u64
+    }
+}
+
+fn bit_at(bits: u64, shift: u64) -> bool {
+    ((bits >> shift) & 1u64) != 0
+}
+
+fn pack_uses(u: LibraryUses) -> u64 {
+    bit_if(u.target, 0)
+        | bit_if(u.hashbank, 1)
+        | bit_if(u.deque_ring, 2)
+        | bit_if(u.site_word, 3)
+        | bit_if(u.net_errors, 4)
+        | bit_if(u.net_readback, 5)
+        | bit_if(u.charges, 6)
+        | bit_if(u.cell, 7)
+        | bit_if(u.sha3, 8)
+        | bit_if(u.sha384, 9)
+        | bit_if(u.xxh3, 10)
+        | bit_if(u.zstd, 11)
+        | bit_if(u.codec, 12)
+        | bit_if(u.key_codec, 13)
+        | bit_if(u.world_plan, 14)
+        | bit_if(u.network, 15)
+        | bit_if(u.net_class, 16)
+        | bit_if(u.net_join, 17)
+        | bit_if(u.completion, 18)
+        | bit_if(u.index, 19)
+        | bit_if(u.request, 20)
+        | bit_if(u.response, 21)
+        | bit_if(u.outcome, 22)
+        | bit_if(u.text, 23)
+        | bit_if(u.typed_errors, 24)
+        | bit_if(u.format, 25)
+        | bit_if(u.format_hex, 26)
+        | bit_if(u.format_tail, 27)
+        | bit_if(u.uleb, 28)
+        | bit_if(u.format_align, 29)
+        | bit_if(u.field_byte, 30)
+        | bit_if(u.document, 31)
+        | bit_if(u.object_index, 32)
+        | bit_if(u.parse_json, 33)
+        | bit_if(u.plan, 34)
+        | bit_if(u.fill, 35)
+        | bit_if(u.push_uint, 36)
+        | bit_if(u.utf8, 37)
+        | bit_if(u.utf8_tail, 38)
+        | bit_if(u.whitespace, 39)
+        | bit_if(u.lists, 40)
+        | bit_if(u.maps, 41)
+        | bit_if(u.quoted, 42)
+        | bit_if(u.hex, 43)
+}
+
+fn unpack_uses(bits: u64) -> LibraryUses {
+    LibraryUses(
+        target: bit_at(bits, 0),
+        hashbank: bit_at(bits, 1),
+        deque_ring: bit_at(bits, 2),
+        site_word: bit_at(bits, 3),
+        net_errors: bit_at(bits, 4),
+        net_readback: bit_at(bits, 5),
+        charges: bit_at(bits, 6),
+        cell: bit_at(bits, 7),
+        sha3: bit_at(bits, 8),
+        sha384: bit_at(bits, 9),
+        xxh3: bit_at(bits, 10),
+        zstd: bit_at(bits, 11),
+        codec: bit_at(bits, 12),
+        key_codec: bit_at(bits, 13),
+        world_plan: bit_at(bits, 14),
+        network: bit_at(bits, 15),
+        net_class: bit_at(bits, 16),
+        net_join: bit_at(bits, 17),
+        completion: bit_at(bits, 18),
+        index: bit_at(bits, 19),
+        request: bit_at(bits, 20),
+        response: bit_at(bits, 21),
+        outcome: bit_at(bits, 22),
+        text: bit_at(bits, 23),
+        typed_errors: bit_at(bits, 24),
+        format: bit_at(bits, 25),
+        format_hex: bit_at(bits, 26),
+        format_tail: bit_at(bits, 27),
+        uleb: bit_at(bits, 28),
+        format_align: bit_at(bits, 29),
+        field_byte: bit_at(bits, 30),
+        document: bit_at(bits, 31),
+        object_index: bit_at(bits, 32),
+        parse_json: bit_at(bits, 33),
+        plan: bit_at(bits, 34),
+        fill: bit_at(bits, 35),
+        push_uint: bit_at(bits, 36),
+        utf8: bit_at(bits, 37),
+        utf8_tail: bit_at(bits, 38),
+        whitespace: bit_at(bits, 39),
+        lists: bit_at(bits, 40),
+        maps: bit_at(bits, 41),
+        quoted: bit_at(bits, 42),
+        hex: bit_at(bits, 43),
+    )
+}
+
+fn parse_worker_count(units: u64) -> u64 {
+    if units < 16 {
+        return 1
+    }
+    let cpus = native.par_cpus()
+    if cpus <= 1 {
+        return 1
+    }
+    let mut w = if cpus > native.PARALLEL_MAX_WORKERS {
+        native.PARALLEL_MAX_WORKERS
+    } else {
+        cpus
+    }
+    let cap = units / 2
+    if cap < w {
+        w = cap
+    }
+    if w < 2 {
+        1
+    } else {
+        w
+    }
+}
+
+fn assign_parse_owners(ends: List[u64], workers: u64) -> List[u64] {
+    let n = list.len(ends)
+    let mut load: List[u64] = list.new()
+    list.fill(mut load, workers, 0u64)
+    let mut owner: List[u64] = list.new()
+    list.fill(mut owner, n, workers)
+    for tier in 0u64 .. 4 {
+        let min_b = if tier == 0 {
+            65536u64
+        } else if tier == 1 {
+            16384u64
+        } else if tier == 2 {
+            4096u64
+        } else {
+            0u64
+        }
+        for u in 0u64 .. n {
+            if owner[u] < workers {
+                continue
+            }
+            let start = if u == 0 {
+                0u64
+            } else {
+                ends[u - 1]
+            }
+            let cost = (ends[u] - start) + 1
+            if cost < min_b {
+                continue
+            }
+            let mut best = 0u64
+            for w in 1u64 .. workers {
+                if load[w] < load[best] {
+                    best = w
+                }
+            }
+            owner[u] = best
+            load[best] += cost
+        }
+    }
+    take owner
+}
+
+fn close_parse_fds(fds: List[u64], from: u64) {
+    for i in from .. list.len(fds) {
+        let _ = native.par_close(fds[i])
+    }
+}
+
+fn patch_u32_le(mut buf: Bytes, pos: u64, v: u64) {
+    buf[pos] = int.narrow(v & 255u64)
+    buf[pos + 1] = int.narrow((v >> 8) & 255u64)
+    buf[pos + 2] = int.narrow((v >> 16) & 255u64)
+    buf[pos + 3] = int.narrow((v >> 24) & 255u64)
+}
+
+fn parallel_parse_units(
+    text: Bytes,
+    ends: List[u64],
+    max_bytes: u64,
+    staged: List[bool],
+) -> Option[ParallelParsed] {
+    let n = list.len(ends)
+    let workers = parse_worker_count(n)
+    if workers <= 1 {
+        return None
+    }
+    let owner = assign_parse_owners(ends, workers)
+    let mut fds: List[u64] = list.new()
+    for _ in 0u64 .. workers {
+        let fd = native.par_memfd()
+        if fd >= native.PAR_ERR {
+            close_parse_fds(fds, 0)
+            return None
+        }
+        list.push(mut fds, fd)
+    }
+    let mut pids: List[u64] = list.new()
+    for w in 0u64 .. workers {
+        let pid = native.par_fork()
+        if pid == 0 {
+            for j in 0u64 .. workers {
+                if j != w {
+                    let _ = native.par_close(fds[j])
+                }
+            }
+            let mut buf: Bytes = list.with_capacity(524288)
+            list.push(mut buf, 0u8)
+            let mut ok = true
+            for u in 0u64 .. n {
+                if owner[u] != w {
+                    continue
+                }
+                let start = if u == 0 {
+                    0u64
+                } else {
+                    ends[u - 1]
+                }
+                let piece = list.slice(text, start, ends[u])
+                let Ok(tokens) = source.lex.scan_source(piece, max_bytes) else {
+                    ok = false
+                    break
+                }
+                let uses_bits = pack_uses(unit_uses(piece, tokens))
+                let len_pos = list.len(buf)
+                list.put_word_le(mut buf, 0u32)
+                list.put_word_le(mut buf, uses_bits)
+                let body_start = list.len(buf)
+                if !source.syntax.parse_unit_wire(piece, tokens, staged[u], mut buf) {
+                    ok = false
+                    break
+                }
+                patch_u32_le(mut buf, len_pos, list.len(buf) - body_start)
+            }
+            if !ok {
+                buf = [1u8]
+            }
+            let wrote = native.par_write(buf, fds[w])
+            let _ = native.par_close(fds[w])
+            let _ = native.par_exit(
+                if wrote == 0 {
+                    0u64
+                } else {
+                    1u64
+                },
+            )
+            return None
+        }
+        if pid >= native.PAR_ERR {
+            for i in 0u64 .. list.len(pids) {
+                let _ = native.par_wait(pids[i])
+            }
+            close_parse_fds(fds, 0)
+            return None
+        }
+        list.push(mut pids, pid)
+    }
+    let mut waited = true
+    for i in 0u64 .. list.len(pids) {
+        if native.par_wait(pids[i]) != 0 {
+            waited = false
+        }
+    }
+    if !waited {
+        close_parse_fds(fds, 0)
+        return None
+    }
+    let mut bufs: List[Bytes] = list.with_capacity(workers)
+    let mut cursors: List[u64] = list.with_capacity(workers)
+    for w in 0u64 .. workers {
+        let size = native.par_size(fds[w])
+        if size >= native.PAR_ERR || size == 0 {
+            close_parse_fds(fds, w)
+            return None
+        }
+        let mut buf: Bytes = list.with_capacity(size)
+        let got = native.par_read(mut buf, fds[w])
+        let _ = native.par_close(fds[w])
+        if got != size || list.is_empty(buf) || buf[0] != 0u8 {
+            close_parse_fds(fds, w + 1)
+            return None
+        }
+        list.push(mut bufs, take buf)
+        list.push(mut cursors, 1u64)
+    }
+    let mut all_bits = 0u64
+    let mut offsets: List[u64] = list.with_capacity(n)
+    for u in 0u64 .. n {
+        let w = owner[u]
+        let pos = cursors[w]
+        let blen = list.len(bufs[w])
+        if pos + 12 > blen {
+            return None
+        }
+        let plen_w: u32 = list.word_le(bufs[w], pos)
+        let plen: u64 = int.widen(plen_w)
+        let ubits: u64 = list.word_le(bufs[w], pos + 4)
+        let body_pos = pos + 12
+        if body_pos + plen > blen {
+            return None
+        }
+        all_bits = all_bits | ubits
+        list.push(mut offsets, body_pos)
+        cursors[w] = body_pos + plen
+    }
+    Some(ParallelParsed(
+        used: unpack_uses(all_bits),
+        owners: take owner,
+        bufs: take bufs,
+        offsets: take offsets,
+    ))
+}
+
+fn finish_read_sources(
+    par: Option[ParallelParsed],
+    take all: Bytes,
+    every: List[String],
+    held: List[source.syntax.Owner],
+    stops: List[u64],
+    take packages: List[source.syntax.Package],
+    max_bytes: u64,
+    staged: List[bool],
+    pre_count: u64,
+    prior: SourceReads,
+    mut next: SourceReads,
+) -> Result[source.syntax.Module, source.syntax.Fault] {
+    if let Some(take p) = take par {
+        return source.syntax.assemble_parallel_units(
+            take all,
+            every,
+            held,
+            stops,
+            take packages,
+            max_bytes,
+            staged,
+            pre_count,
+            p.owners,
+            p.bufs,
+            p.offsets,
+        )
+    }
+    source.syntax.read_cached(
+        take all,
+        every,
+        held,
+        stops,
+        take packages,
+        max_bytes,
+        staged,
+        prior.rows,
+        mut next.rows,
+    )
+}
