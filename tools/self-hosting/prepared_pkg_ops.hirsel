@@ -186,18 +186,55 @@ type ResolvedPublished {
     pool_roots: List[Inline[u8, 32]],
 }
 
+fn ops_id_lt(a: String, b: String) -> bool {
+    let an = dep_id_name(a)
+    let bn = dep_id_name(b)
+    if an != bn {
+        return dep_str_lt(an, bn)
+    }
+    let la = list.len(string.as_bytes(a))
+    let lb = list.len(string.as_bytes(b))
+    if la != lb {
+        return la < lb
+    }
+    dep_str_lt(a, b)
+}
+
+fn ops_add_binder(mut binders: Map[String, String], root_hex: String, id: String) {
+    let replace = match map.get(binders, root_hex) {
+        Some(prev) => ops_id_lt(id, prev),
+        None => true,
+    }
+    if replace {
+        map.insert(mut binders, clone(root_hex), clone(id))
+    }
+}
+
 fn ops_resolve_published(
     d: Dir,
     ws: DepWorkspace,
     store_dir_opt: Option[Dir],
     include_tests: bool,
 ) -> Result[ResolvedPublished, String] waits {
+    let mut toolchain_table: Map[String, List[ToolchainLockBinding]] = map.new()
+    for entry in toolchain_lock_packages() {
+        map.insert(mut toolchain_table, clone(entry.id), clone(entry.bindings))
+    }
+    let mut vendored: Map[String, ToolchainLockEntry] = map.new()
+    for entry in toolchain_lock_vendored() {
+        map.insert(mut vendored, clone(entry.root), clone(entry))
+    }
     let mut pool: Map[String, pkg_archive.DecodedContent] = map.new()
     let mut pool_roots: List[Inline[u8, 32]] = list.new()
     let mut row_by_id: Map[String, pkg_archive.ParsedLockRow] = map.new()
     let mut row_ids: List[String] = list.new()
-    // Queue items: (dep_id, root, source_kind, source_arg, source_display)
-    let mut queue: List[(String, Inline[u8, 32], String, String, String)] = list.new()
+    // root hex -> (source_kind, source_arg, source_display) a member declared.
+    let mut declared: Map[String, (String, String, String)] = map.new()
+    let mut binders: Map[String, String] = map.new()
+    let mut queue: List[(String, Inline[u8, 32])] = list.new()
+    let mut toolchain_queue: List[String] = list.new()
+    let mut toolchain_seen: Map[String, bool] = map.new()
+    let mut toolchain_ids: List[String] = list.new()
 
     for m in ws.members {
         let mut deps = clone(m.deps)
@@ -207,10 +244,14 @@ fn ops_resolve_published(
             }
         }
         for dep in deps {
+            let dep_id = "\(dep.package_name)@\(dep.major)"
+            if dep.kind == DEP_KIND_TOOLCHAIN {
+                list.push(mut toolchain_queue, take dep_id)
+                continue
+            }
             if dep.kind != DEP_KIND_PUBLISHED {
                 continue
             }
-            let dep_id = "\(dep.package_name)@\(dep.major)"
             let Some(root) = dep.root else {
                 return Error("\(m.id): published dependency \(dep_id) has no pinned root")
             }
@@ -245,90 +286,190 @@ fn ops_resolve_published(
                 src_arg = dep_relative_path(ws.root_rel, arc_rel)
                 src_disp = "archive:\(src_arg)"
             }
-            list.push(mut queue, (take dep_id, root, take src_kind, take src_arg, take src_disp))
+            if src_kind != "store" && option.is_none(map.get(ws.by_id, dep_id)) {
+                let rhex = pkg_archive.hex_digest(root)
+                if option.is_none(map.get(declared, rhex)) {
+                    map.insert(
+                        mut declared,
+                        take rhex,
+                        (take src_kind, take src_arg, take src_disp),
+                    )
+                }
+            }
+            list.push(mut queue, (take dep_id, root))
         }
     }
 
     let mut needs_std_toolchain = false
     let mut head = 0u64
-    while head < list.len(queue) {
-        let (dep_id, root, src_kind, src_arg, src_disp) = clone(queue[head])
-        head += 1
-        if option.is_some(map.get(row_by_id, dep_id)) {
-            continue
+    let mut toolchain_head = 0u64
+    while head < list.len(queue) || toolchain_head < list.len(toolchain_queue) {
+        while toolchain_head < list.len(toolchain_queue) {
+            let tid = clone(toolchain_queue[toolchain_head])
+            toolchain_head += 1
+            if dep_id_name(tid) == "std"
+                || option.is_some(map.get(ws.by_id, tid))
+                || option.is_some(map.get(toolchain_seen, tid)) {
+                continue
+            }
+            let Some(bindings) = map.get(toolchain_table, tid) else {
+                return Error("\(tid) is bound to the toolchain, which supplies no such package")
+            }
+            map.insert(mut toolchain_seen, clone(tid), true)
+            list.push(mut toolchain_ids, clone(tid))
+            for b in bindings {
+                if string.is_empty(b.root) {
+                    list.push(mut toolchain_queue, clone(b.id))
+                    continue
+                }
+                let Some(broot) = pkg_archive.parse_root_hex("sha256:\(b.root)") else {
+                    return Error("\(tid): bad toolchain pin \(b.root)")
+                }
+                ops_add_binder(mut binders, clone(b.root), clone(tid))
+                list.push(mut queue, (clone(b.id), broot))
+            }
         }
-        let rhex = pkg_archive.hex_digest(root)
-        let content = match map.get(pool, rhex) {
-            Some(c) => clone(c),
-            None => match store_dir_opt {
-                Some(sdir) => match ops_load_store_content(sdir, root)? {
-                    Some(take dec) => {
-                        map.insert(mut pool, clone(rhex), clone(dec))
-                        list.push(mut pool_roots, root)
-                        take dec
-                    },
-                    None => {
-                        if src_kind == "registry" || src_kind == "url" || src_kind == "git" {
-                            return Error(
-                                "cannot fetch \(dep_id) from remote \(src_disp) offline: standalone hirsel has no network grant (Net)",
-                            )
+        while head < list.len(queue) {
+            let (dep_id, root) = clone(queue[head])
+            head += 1
+            if option.is_some(map.get(row_by_id, dep_id)) {
+                continue
+            }
+            let rhex = pkg_archive.hex_digest(root)
+            // (bound id, root) per binding of the library.
+            let mut bound: List[(String, Option[Inline[u8, 32]])] = list.new()
+            let mut version = string.new()
+            let mut content_id = string.new()
+            if let Some(c) = map.get(pool, rhex) {
+                content_id = clone(c.id)
+                version = clone(c.version)
+                for b in c.bindings {
+                    list.push(mut bound, (clone(b.id), b.root))
+                }
+            } else if let Some(v) = map.get(vendored, rhex) {
+                content_id = clone(v.id)
+                version = clone(v.version)
+                for b in v.bindings {
+                    if string.is_empty(b.root) {
+                        list.push(mut bound, (clone(b.id), None))
+                    } else {
+                        let Some(broot) = pkg_archive.parse_root_hex("sha256:\(b.root)") else {
+                            return Error("\(v.id): bad vendored pin \(b.root)")
                         }
-                        return Error(
-                            "\(dep_id) \(pkg_archive.format_root_hex(root)) is missing from the local package store",
-                        )
+                        list.push(mut bound, (clone(b.id), Some(broot)))
+                    }
+                }
+            } else {
+                let remote = match map.get(declared, rhex) {
+                    Some(
+                        (kind, _, disp),
+                    ) => if kind == "registry" || kind == "url" || kind == "git" {
+                        clone(disp)
+                    } else {
+                        string.new()
                     },
-                },
-                None => {
-                    if src_kind == "registry" || src_kind == "url" || src_kind == "git" {
-                        return Error(
-                            "cannot fetch \(dep_id) from remote \(src_disp) offline: standalone hirsel has no network grant (Net)",
-                        )
+                    None => string.new(),
+                }
+                let offline = "cannot fetch \(dep_id) from remote \(remote) offline: standalone hirsel has no network grant (Net)"
+                let Some(sdir) = store_dir_opt else {
+                    if !string.is_empty(remote) {
+                        return Error(take offline)
                     }
                     return Error(
                         "\(dep_id) \(pkg_archive.format_root_hex(root)) is missing from local archives and package store; pass --package-store DIR",
                     )
-                },
-            },
-        }
-        if content.id != dep_id {
-            return Error("\(dep_id): \(pkg_archive.format_root_hex(root)) is \(content.id)")
-        }
-        let mut edges: List[String] = list.new()
-        for b in content.bindings {
-            list.push(mut edges, clone(b.id))
-            if b.id == "std@1" && option.is_none(b.root) {
-                needs_std_toolchain = true
+                }
+                let Some(dec) = ops_load_store_content(sdir, root)? else {
+                    if !string.is_empty(remote) {
+                        return Error(take offline)
+                    }
+                    return Error(
+                        "\(dep_id) \(pkg_archive.format_root_hex(root)) is missing from the local package store",
+                    )
+                }
+                content_id = clone(dec.id)
+                version = clone(dec.version)
+                for b in dec.bindings {
+                    list.push(mut bound, (clone(b.id), b.root))
+                }
+                map.insert(mut pool, clone(rhex), take dec)
+                list.push(mut pool_roots, root)
             }
-            if let Some(child_root) = b.root {
-                list.push(
-                    mut queue,
-                    (clone(b.id), child_root, clone(src_kind), clone(src_arg), clone(src_disp)),
-                )
+            if content_id != dep_id {
+                return Error("\(dep_id): \(pkg_archive.format_root_hex(root)) is \(content_id)")
+            }
+            let mut edges: List[String] = list.new()
+            for item in bound {
+                let (bid, broot) = clone(item)
+                list.push(mut edges, clone(bid))
+                match broot {
+                    Some(child_root) => {
+                        ops_add_binder(
+                            mut binders,
+                            pkg_archive.hex_digest(child_root),
+                            clone(dep_id),
+                        )
+                        list.push(mut queue, (take bid, child_root))
+                    },
+                    None => {
+                        if bid == "std@1" {
+                            needs_std_toolchain = true
+                        }
+                        list.push(mut toolchain_queue, take bid)
+                    },
+                }
+            }
+            dep_sort_ids_by_name(mut edges)
+            let clean_edges = dep_dedup_sorted(take edges)
+            list.push(mut row_ids, clone(dep_id))
+            let no_source = string.new()
+            map.insert(
+                mut row_by_id,
+                clone(dep_id),
+                pkg_archive.ParsedLockRow(
+                    id: take dep_id,
+                    kind: pkg_archive.BRIDGE_LOCK_PUBLISHED,
+                    version: take version,
+                    dir: "",
+                    root: Some(root),
+                    source_kind: clone(no_source),
+                    source_arg: clone(no_source),
+                    source_display: take no_source,
+                    edges: take clean_edges,
+                ),
+            )
+        }
+    }
+
+    let no_root: Option[Inline[u8, 32]] = None
+    let mut rows: List[pkg_archive.ParsedLockRow] = list.new()
+    for tid in toolchain_ids {
+        let mut edges: List[String] = list.new()
+        if let Some(bindings) = map.get(toolchain_table, tid) {
+            for b in bindings {
+                if b.id == "std@1" {
+                    needs_std_toolchain = true
+                }
+                list.push(mut edges, clone(b.id))
             }
         }
         dep_sort_ids_by_name(mut edges)
-        let clean_edges = dep_dedup_sorted(take edges)
-        list.push(mut row_ids, clone(dep_id))
-        map.insert(
-            mut row_by_id,
-            clone(dep_id),
+        list.push(
+            mut rows,
             pkg_archive.ParsedLockRow(
-                id: take dep_id,
-                kind: pkg_archive.BRIDGE_LOCK_PUBLISHED,
-                version: clone(content.version),
+                id: clone(tid),
+                kind: pkg_archive.BRIDGE_LOCK_TOOLCHAIN,
+                version: "",
                 dir: "",
-                root: Some(root),
-                source_kind: take src_kind,
-                source_arg: take src_arg,
-                source_display: take src_disp,
-                edges: take clean_edges,
+                root: no_root,
+                source_kind: "",
+                source_arg: "",
+                source_display: "",
+                edges: dep_dedup_sorted(take edges),
             ),
         )
     }
-
-    let mut rows: List[pkg_archive.ParsedLockRow] = list.new()
     if needs_std_toolchain {
-        let no_root: Option[Inline[u8, 32]] = None
         list.push(
             mut rows,
             pkg_archive.ParsedLockRow(
@@ -345,9 +486,27 @@ fn ops_resolve_published(
         )
     }
     for rid in row_ids {
-        if let Some(row) = map.get(row_by_id, rid) {
-            list.push(mut rows, clone(row))
+        let Some(row) = map.get(row_by_id, rid) else {
+            continue
         }
+        let mut out = clone(row)
+        let Some(root) = row.root else {
+            continue
+        }
+        let rhex = pkg_archive.hex_digest(root)
+        if let Some((kind, arg, disp)) = map.get(declared, rhex) {
+            out.source_kind = clone(kind)
+            out.source_arg = clone(arg)
+            out.source_display = clone(disp)
+        } else if let Some(binder) = map.get(binders, rhex) {
+            out.source_kind = "via"
+            out.source_arg = clone(binder)
+            out.source_display = "via:\(binder)"
+        } else {
+            out.source_kind = "store"
+            out.source_display = "store"
+        }
+        list.push(mut rows, take out)
     }
     Ok(ResolvedPublished(rows: take rows, pool: take pool, pool_roots: take pool_roots))
 }

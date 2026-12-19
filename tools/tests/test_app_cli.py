@@ -197,6 +197,39 @@ class CrossPlaceCompilerStoreLaw(unittest.TestCase):
                         pass
 
 
+class LockToolchainClosureLaw(unittest.TestCase):
+    def test_offline_lock_is_the_lock_frozen_check_accepts(self):
+        """Bug: native `lock` wrote a toolchain binding as an edgeless row without its closure,
+        so `check --frozen` from the same toolchain called the lock it had just written stale."""
+        hirsel = discover_hirsel_binary()
+        if hirsel is None:
+            raise RuntimeError("set HIRSEL_CLI_BIN or HIRSEL_TOOLCHAIN_BUNDLE to run real CLI checks")
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            app = workspace / "app"
+            app.mkdir()
+            (workspace / "store").mkdir()
+            (workspace / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["app"])\n')
+            (app / "hirsel.hcfg").write_text(
+                'pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, '
+                'sources: [("main.hirsel", "main")], dependencies: ['
+                '("std", Toolchain(package: "std", major: 1, authority: [])), '
+                '("runner", Toolchain(package: "runner", major: 1, authority: []))])\n'
+            )
+            (app / "main.hirsel").write_text("pub fn answer() -> u64 { 42 }\n")
+            env = dict(os.environ, HOME=str(workspace), XDG_CONFIG_HOME=str(workspace / "config"),
+                       XDG_CACHE_HOME=str(workspace / "cache"))
+
+            def run(*args: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run([str(hirsel), *args, "--package-store", workspace / "store"], cwd=workspace, env=env,
+                                      capture_output=True, text=True, timeout=120)
+
+            locked = run("lock", ".", "--offline")
+            self.assertEqual(locked.returncode, 0, locked.stderr)
+            checked = run("check", "app", "--frozen")
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+
 class AppCliAndRejectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

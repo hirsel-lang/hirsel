@@ -318,6 +318,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"core/programs/hirsel.lock", "core/hosts/**/hirsel.hcfg", "core/hosts/**/hirsel.lock", "core/vendor/**"], '
                                      'exclude = ["core/std/tests/**"]) + glob(["core/programs/runner_driver/**/*.hirsel"]) + ["//tools/toolchain-dist:hcfg.py", "//tools/toolchain-dist:product.hcfg", '
                                      '"core/programs/toolchain-packages.hcfg", "core/tools/toolchain_pins.py", "crates/hirsel-cli-package/src/registry_publish/laws/verify/hirsel.hcfg", '
+                                     '"tools/self-hosting/toolchain_lock_data.py", "tools/self-hosting/prepared_dep_edit_hcfg.hirsel", '
                                      '"//bench/perf-canary:doc-hirsel.hcfg", "//bench/perf-canary:doc-hirsel.lock"]'),
                             files_env={"HIRSEL_PACK_COMPILER": "//:hirsel-cli-bin-hirsel",
                                        "HIRSEL_PACK_PROGRAMS": "//tools/toolchain-dist:toolchain_programs.py",

@@ -64,6 +64,13 @@ class ToolchainPackages(unittest.TestCase):
                                cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
+    def test_native_lock_table_is_what_the_toolchain_regenerates(self):
+        """Oracle: the inventory, the toolchain manifests and core/vendor, read afresh."""
+        compiler = Path(os.environ['HIRSEL_PACK_COMPILER']).resolve()
+        check = subprocess.run([sys.executable, ROOT / 'tools/self-hosting/toolchain_lock_data.py', compiler, '--check'],
+                               cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     def test_pack_member_with_authority(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
