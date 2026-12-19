@@ -196,14 +196,14 @@ class Kit:
 
 
 def load(args):
-    import config_export
+    import bootstrap_release
 
     projection = getattr(args, 'host_projection', None)
     digest = getattr(args, 'host_projection_sha256', None)
     if not projection or not digest:
         raise ValueError('missing host projection')
     path = Path(projection).absolute()
-    config_export.check_host_projection(path, digest)
+    bootstrap_release.check_host_projection(path, digest)
     abi = host_abi(path)
     p, pi, t, ti = args.kit_edge.split(':')
     with tempfile.TemporaryDirectory() as scratch:

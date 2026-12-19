@@ -233,8 +233,8 @@ def _build_package(
     expected_inputs: str,
 ) -> bytes:
     _ensure_paths()
-    import config_export
     import package_capture
+    from tools.compiler_cycle.cache import stage_config_export
     from tools.compiler_cycle.errors import Refused
     from tools.compiler_cycle.session import isolated_command
 
@@ -243,10 +243,8 @@ def _build_package(
     args = ["--package", member, _sha256_bytes(cap_raw)]
     payload = cap_raw
     if uses_std:
-        exp = config_export.ensure_development()
-        std_files = package_capture.standard_library(
-            root / "core/std", Path(exp["binding"]), exp["binding_sha256"]
-        )
+        exp = stage_config_export(root)
+        std_files = package_capture.standard_library(root / "core/std", Path(exp["exporter"]))
         std_raw = package_capture.capture(std_files)
         args.extend(["--std", str(len(std_raw)), _sha256_bytes(std_raw)])
         payload = std_raw + payload

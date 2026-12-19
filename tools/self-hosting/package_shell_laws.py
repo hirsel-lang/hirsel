@@ -650,9 +650,9 @@ def publication_entry(repo, standard, issuer):
 
 
 def publication_standard(repo):
-    import config_export
-    exporter = config_export.ensure_development()
-    return capture(standard_library(repo / "core/std", exporter["binding"], exporter["binding_sha256"]))
+    from tools.compiler_cycle.cache import stage_config_export
+    exporter = stage_config_export(repo)
+    return capture(standard_library(repo / "core/std", Path(exporter["exporter"])))
 
 
 def publication_law(destination=None):

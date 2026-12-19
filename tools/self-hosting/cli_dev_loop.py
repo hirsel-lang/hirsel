@@ -4,6 +4,7 @@ its repair. Usage: cli_dev_loop.py CACHE_DIR (run from the checkout root).
 """
 
 from hashlib import sha256
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -12,12 +13,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
-import config_export
 from package_capture import capture, standard_library
 from package_shell_laws import FILES
 from registered_shell import standalone
 from source_tools import _read_regular_nofollow
-from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel_dir
+from tools.compiler_cycle.cache import stage_config_export, stage_hirsel, staged_hirsel_dir
 from tools.compiler_cycle.session import isolated_command
 
 LIB = "lib/lib.hirsel"
@@ -58,19 +58,19 @@ def workspace():
 
 
 def toolchain(work, kit):
-    config_export.build_development(work / "export")
-    binding = work / "export/binding.json"
-    lib = standard_library(ROOT / "core/std", binding, sha256(binding.read_bytes()).hexdigest())
+    exp = stage_config_export(ROOT)
+    lib = standard_library(ROOT / "core/std", Path(exp["exporter"]))
     # The bound driver verifies each core source independently before use.
     for module in ("verify_hash", "verify_field", "verify_ecdsa", "p256", "p384",
                    "verify_ed", "ed25519", "verify_rsa", "rsa"):
         name = module + ".hirsel"
         lib["core@1/" + name] = _read_regular_nofollow(ROOT / "core/core" / name)
     raw = capture(lib)
+    schema_map = json.loads(Path(exp["sources"]).read_bytes())
     schemas = {
-        f"{module}/{Path(path).name}": _read_regular_nofollow(ROOT / path)
-        for module, (_, paths) in config_export.SCHEMAS.items()
-        for path in paths
+        f"{module}/{filename}": content.encode("utf-8")
+        for module, entries in schema_map.items()
+        for filename, content in entries
     }
     schemas_raw = capture(schemas)
     tools = work / "toolchain"

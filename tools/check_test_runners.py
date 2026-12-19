@@ -611,36 +611,26 @@ def generator_root_rules(root):
 
 @contextmanager
 def ensure_projections(root):
-    """Use existing projections or HIRSEL_CONFIG_EXPORTER; fall back to the zero-import Direct exporter."""
+    """Use existing projections or HIRSEL_CONFIG_EXPORTER; fall back to the native staged exporter."""
     if os.environ.get('HIRSEL_CONFIG_EXPORTER') or hcfg.projection_path(root).is_file():
         yield
         return
-    if root.resolve() != ROOT.resolve() or not (root / 'tools/self-hosting/config_export.py').is_file():
+    if root.resolve() != ROOT.resolve():
         yield
         return
-    self_hosting = str(root / 'tools/self-hosting')
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
-    if self_hosting not in sys.path:
-        sys.path.insert(0, self_hosting)
-    from tools.compiler_cycle import development
+    from tools.compiler_cycle.cache import project_config_corpus, stage_config_export
     from tools.compiler_cycle.errors import Refused
     try:
-        if not development.state_path().is_dir():
-            yield
-            return
+        info = stage_config_export(root)
     except Refused:
         yield
         return
-    import config_export
     previous = os.environ.get('HIRSEL_CONFIG_PROJECTIONS')
     with tempfile.TemporaryDirectory(prefix='hirsel-test-runners-proj-') as tmp:
-        work = Path(tmp)
-        config_export.build_development(work / 'dev')
-        binding = work / 'dev/binding.json'
-        binding_sha = hashlib.sha256(binding.read_bytes()).hexdigest()
-        projections = work / 'projections.json'
-        config_export.project_corpus(binding, binding_sha, projections, root=root)
+        projections = Path(tmp) / 'projections.json'
+        project_config_corpus(Path(info['exporter']), projections, root=root)
         os.environ['HIRSEL_CONFIG_PROJECTIONS'] = str(projections)
         try:
             yield

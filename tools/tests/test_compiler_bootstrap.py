@@ -16,8 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'self-hosting'))
 import bootstrap
 from bootstrap_evidence import check_receipt
 import bootstrap_kit
-from bootstrap_release import check_inputs, check_predecessor, host_projection, package_projection
-import config_export
+from bootstrap_release import HOST, HOST_ROOT, check_inputs, check_predecessor, host_projection, package_projection
 from tools.lib import hcfg
 
 
@@ -146,16 +145,16 @@ class BootstrapEvidence(unittest.TestCase):
             bootstrap_kit.load(SimpleNamespace())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            inventory = bootstrap.ROOT / config_export.HOST
+            inventory = bootstrap.ROOT / HOST
             doc = dict(
-                root=config_export.HOST_ROOT,
+                root=HOST_ROOT,
                 schema_digest=sha(b'schema'),
                 value=dict(hosts=[[bootstrap_kit.TRIPLE, dict(fields=[dict(
                     glibc='2.28', interpreter=bootstrap_kit.LOADER,
                     shared_libraries=list(bootstrap_kit.LIBRARIES))])]]),
                 version=1,
             )
-            key = hcfg.projection_key(config_export.HOST_ROOT, inventory.read_bytes())
+            key = hcfg.projection_key(HOST_ROOT, inventory.read_bytes())
             row = dict(status=0, stderr='', stdout=json.dumps(doc, sort_keys=True) + '\n')
             raw = (json.dumps({key: row}, sort_keys=True) + '\n').encode()
             inputs = root / 'inputs'
@@ -195,9 +194,9 @@ class BootstrapEvidence(unittest.TestCase):
             proj.unlink()
             for label, content, reason in [
                 ('non-canonical', raw[:-1] + b' \n', 'invalid host projection'),
-                ('stale-key', (json.dumps({hcfg.projection_key(config_export.HOST_ROOT, b'old'): row},
+                ('stale-key', (json.dumps({hcfg.projection_key(HOST_ROOT, b'old'): row},
                                           sort_keys=True) + '\n').encode(), 'does not match'),
-                ('extra-key', (json.dumps({key: row, hcfg.projection_key(config_export.HOST_ROOT, b'x'): row},
+                ('extra-key', (json.dumps({key: row, hcfg.projection_key(HOST_ROOT, b'x'): row},
                                           sort_keys=True) + '\n').encode(), 'does not match'),
             ]:
                 with self.subTest(case=label):
@@ -417,9 +416,9 @@ class BootstrapExecution(unittest.TestCase):
 
         inputs = self.root / 'inputs'
         pkg_dir = inputs / 'package-projection'
-        inventory = bootstrap.ROOT / config_export.HOST
+        inventory = bootstrap.ROOT / HOST
         doc = dict(
-            root=config_export.HOST_ROOT,
+            root=HOST_ROOT,
             schema_digest=sha(b'schema'),
             value=dict(hosts=[[bootstrap_kit.TRIPLE, dict(fields=[dict(
                 glibc='2.28', interpreter=bootstrap_kit.LOADER,
@@ -450,7 +449,7 @@ class BootstrapExecution(unittest.TestCase):
         binding_raw = (json.dumps(dict(version=1, producer_sha256=sha(b'p'), files=files),
                                   sort_keys=True) + '\n').encode()
         binding.write_bytes(binding_raw)
-        key = hcfg.projection_key(config_export.HOST_ROOT, inventory.read_bytes())
+        key = hcfg.projection_key(HOST_ROOT, inventory.read_bytes())
         raw = (json.dumps({key: dict(status=0, stderr='', stdout=payload.decode())}, sort_keys=True) + '\n').encode()
         proj = inputs / 'host-projection.json'
         proj.write_bytes(raw)

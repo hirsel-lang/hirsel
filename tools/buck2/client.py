@@ -397,7 +397,7 @@ def main():
                 sys.exit(f'buck2: {error}')
             finally:
                 sys.path.pop(0)
-        if (ROOT / 'crates/hirsel-config-schema/schemas').is_dir() and (ROOT / 'tools/self-hosting/config_export.py').is_file():
+        if (ROOT / 'crates/hirsel-config-schema/schemas').is_dir() and (ROOT / 'tools/buck2/bootstrap_config_exporter.py').is_file():
             try:
                 import bootstrap_config_exporter
 

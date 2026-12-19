@@ -17,6 +17,9 @@ from bootstrap_evidence import inventory
 from bootstrap_seed import ROOT, check_lineage, decode, digest, git, require, signed_seed, verify_seed_kit
 
 LOCK = 'tools/self-hosting/bootstrap.lock.json'
+HOST = 'crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg'
+HOST_ROOT = 'product_v1.HostInventoryV1'
+HEX64 = re.compile('[0-9a-f]{64}')
 SOURCE = ('compiler', 'core/core', 'core/std', 'crates/hirsel-config-schema/schemas',
           'tools/self-hosting/worker-shell')
 PINS = ('record_digest', 'archive_sha256', 'seed_binary_sha256', 'direct_kit_sha256', 'kit_sha256',
@@ -68,15 +71,76 @@ def package_projection(inputs, lock):
     return path, expected
 
 
-def host_projection(inputs, lock, pair):
-    import config_export
+def _canonical_json(records):
+    return (json.dumps(records, sort_keys=True, allow_nan=False) + '\n').encode()
 
+
+def _host_bytes(binding, binding_sha256, inventory):
+    inventory = Path(inventory)
+    if inventory.is_symlink() or not inventory.is_file():
+        raise bootstrap.Refused(f'missing or redirected host inventory: {inventory}')
+    source = inventory.read_bytes()
+    key = bootstrap_kit.hcfg.projection_key(HOST_ROOT, source)
+    with tempfile.TemporaryDirectory() as scratch:
+        command = bootstrap.projection_command(Path(scratch), Path(binding), binding_sha256)
+        proc = subprocess.run([*command, HOST_ROOT, '/dev/stdin'], input=source, capture_output=True, env={})
+    if proc.returncode or proc.stderr:
+        raise bootstrap.Refused(f'{inventory}: host projection failed: {proc.stderr.decode().strip()}')
+    row = {'status': proc.returncode, 'stdout': proc.stdout.decode(), 'stderr': proc.stderr.decode()}
+    bootstrap_kit.hcfg.validate(inventory, HOST_ROOT, json.loads(row['stdout']))
+    return _canonical_json({key: row})
+
+
+def check_host_projection(path, expected_sha256, *, inventory=None, binding=None, binding_sha256=None):
+    path = Path(path)
+    if not path.is_absolute() or path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise bootstrap.Refused(f'missing or redirected host projection: {path}')
+    if not isinstance(expected_sha256, str) or not HEX64.fullmatch(expected_sha256):
+        raise bootstrap.Refused('invalid host projection digest')
+    raw = path.read_bytes()
+    if digest(raw) != expected_sha256:
+        raise bootstrap.Refused('host projection differs from pin')
+    try:
+        records = json.loads(raw)
+    except ValueError as exc:
+        raise bootstrap.Refused('invalid host projection') from exc
+    inv = Path(ROOT / HOST if inventory is None else inventory)
+    if inv.is_symlink() or not inv.is_file():
+        raise bootstrap.Refused(f'missing or redirected host inventory: {inv}')
+    key = bootstrap_kit.hcfg.projection_key(HOST_ROOT, inv.read_bytes())
+    try:
+        canonical = isinstance(records, dict) and raw == _canonical_json(records)
+    except (TypeError, ValueError):
+        canonical = False
+    if not canonical:
+        raise bootstrap.Refused('invalid host projection')
+    if set(records) != {key}:
+        raise bootstrap.Refused(f'host projection does not match {inv}')
+    row = records[key]
+    if (not isinstance(row, dict) or set(row) != {'status', 'stdout', 'stderr'}
+            or type(row['status']) is not int or row['status'] != 0
+            or not isinstance(row['stdout'], str) or row['stderr'] != ''):
+        raise bootstrap.Refused('invalid host projection record')
+    try:
+        document = bootstrap_kit.hcfg.validate(inv, HOST_ROOT, json.loads(row['stdout']))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise bootstrap.Refused('invalid host projection document') from exc
+    if not isinstance(document.get('schema_digest'), str) or not HEX64.fullmatch(document['schema_digest']):
+        raise bootstrap.Refused('invalid host projection schema digest')
+    if binding is not None or binding_sha256 is not None:
+        if not binding or not binding_sha256:
+            raise bootstrap.Refused('missing package projection binding for host verification')
+        if _host_bytes(binding, binding_sha256, inv) != raw:
+            raise bootstrap.Refused('host projection differs from verified exporter')
+    return document
+
+
+def host_projection(inputs, lock, pair):
     path = inputs.absolute() / 'host-projection.json'
     expected = lock.get('projection_sha256')
     require(expected and re.fullmatch('[a-f0-9]{64}', expected), 'missing host projection digest')
     require(path.is_file() and path.resolve() == path, 'missing or redirected host projection')
-    config_export.check_host_projection(path, expected, inventory=ROOT / config_export.HOST,
-                                        binding=pair[0], binding_sha256=pair[1])
+    check_host_projection(path, expected, inventory=ROOT / HOST, binding=pair[0], binding_sha256=pair[1])
     return path
 
 

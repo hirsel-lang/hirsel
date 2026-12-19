@@ -174,6 +174,74 @@ def gen_units(root: Path = ROOT, *, write: bool = True) -> dict:
     return json.loads(proc.stdout)
 
 
+def stage_config_export(
+    root: Path = ROOT,
+    *,
+    out_rel: str = ".buck2/hirsel-config-export",
+    cache_rel: str = "target/hirsel-cache",
+    sources_only: bool = False,
+) -> dict:
+    """Stage zero-import hirsel-config-export, schema-generator, and schema-sources.json via native `hirsel self-host`."""
+    seed = find_hirsel_seed(root)
+    cmd = [str(seed), "self-host", "stage-config-export", "--cache", cache_rel, "--out", out_rel]
+    if sources_only:
+        cmd.append("--sources-only")
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Refused(proc.stderr.strip() or f"hirsel self-host stage-config-export failed ({proc.returncode})")
+    doc = json.loads(proc.stdout)
+    resolved = Path(root).resolve()
+    result = dict(doc)
+    result["dir"] = str(resolved / doc["out"])
+    result["sources"] = str(resolved / doc["sources"])
+    if not sources_only:
+        result["exporter"] = str(resolved / doc["exporter"])
+        result["generator"] = str(resolved / doc["generator"])
+        result["pin"] = {
+            "inputs": doc["inputs_sha256"],
+            "key": doc["key"],
+            "sha256": doc["exporter_sha256"],
+            "generator": doc["generator_sha256"],
+            "sources": doc["sources_sha256"],
+        }
+    return result
+
+
+def emit_config_projections(exporter: Path | str, request: dict[str, str]) -> dict[str, dict]:
+    """Run staged zero-import hirsel-config-export over a {root/sha: hex_bytes} request map."""
+    cmd = [str(exporter)] if isinstance(exporter, (str, os.PathLike)) else list(exporter)
+    records = {}
+    for key, contents in request.items():
+        expected, _ = key.split("/", 1)
+        proc = subprocess.run([*cmd, expected, "/dev/stdin"], input=bytes.fromhex(contents), capture_output=True, env={})
+        records[key] = {
+            "status": proc.returncode,
+            "stdout": proc.stdout.decode(),
+            "stderr": proc.stderr.decode(),
+        }
+    return records
+
+
+def project_config_corpus(exporter: Path | str, output: Path, *, root: Path = ROOT) -> tuple[str, int]:
+    """Emit canonical repository *.hcfg projections using the staged zero-import exporter."""
+    import sys
+
+    tools_dir = str(Path(root) / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from check_boundaries import hcfg, package_manifests
+    from check_file_lengths import git_paths, snapshot
+
+    paths = git_paths(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.hcfg")
+    files = snapshot(root, None, set(paths))
+    staged = package_manifests(root, staged=True)
+    request = {hcfg.projection_key("--auto", data): data.hex() for data in (*files.values(), *staged.values())}
+    records = emit_config_projections(exporter, request)
+    raw = (json.dumps(records, sort_keys=True, allow_nan=False) + "\n").encode()
+    atomic_write_bytes(Path(output), raw, mode=0o444)
+    return sha256_bytes(raw), len(records)
+
+
 def diag_inputs_fingerprint(root: Path = ROOT) -> str:
     """Deterministic SHA-256 of docs/spec/*.md and core/front/cases/**/*.hirsel."""
     h = hashlib.sha256(b"hirsel.core-diag.inputs.v1\0")

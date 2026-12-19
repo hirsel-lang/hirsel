@@ -15,7 +15,7 @@ SUFFIXES = ('.hirsel', '.hcfg')
 SOURCE_ROOTS = ('core/core', 'core/std', 'core/front/cases', 'core/programs', 'core/langarena')
 FIXTURE_EXPECTATION = re.compile(r'^\s*//\s*expect:\s*(refuse|gap|resource)\b', re.MULTILINE)
 HEX64 = re.compile('[0-9a-f]{64}')
-PRODUCER = 'tools/self-hosting/config_export.py corpus'
+PRODUCER = 'python3 tools/buck2/bootstrap_config_exporter.py --projections'
 
 
 def under(path, *roots):
@@ -53,18 +53,18 @@ def declared_projection(path, sha256):
 
 @contextmanager
 def development_projection():
-    """Project the corpus with the exporter the shared development producer builds from this checkout."""
-    sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
-    import config_export
+    """Project the corpus with the native zero-import exporter staged by `hirsel self-host`."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools.compiler_cycle.cache import project_config_corpus, stage_config_export
+    from tools.compiler_cycle.errors import Refused
 
     with tempfile.TemporaryDirectory(prefix='hirsel-corpus-') as scratch:
         work = Path(scratch).resolve()
         try:
-            config_export.build_development(work / 'exporter')
-            binding = work / 'exporter/binding.json'
-            digest, _ = config_export.project_corpus(binding, hashlib.sha256(binding.read_bytes()).hexdigest(),
-                                                     work / 'projections.json', root=ROOT)
-        except config_export.bootstrap.Refused as error:
+            info = stage_config_export(ROOT)
+            digest, _ = project_config_corpus(Path(info['exporter']), work / 'projections.json', root=ROOT)
+        except Refused as error:
             raise ValueError(f'config projections: {error}') from error
         with declared_projection(work / 'projections.json', digest) as project:
             yield project

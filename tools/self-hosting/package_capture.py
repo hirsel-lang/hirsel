@@ -10,7 +10,6 @@ import subprocess
 import tempfile
 
 import bootstrap
-import config_export
 
 
 def capture(files):
@@ -51,7 +50,7 @@ def compiler_member(command, workspace, member, generated):
     return files
 
 
-def standard_library(root, binding, digest):
+def standard_library(root, exporter, digest=None):
     """Capture the full explicitly supplied std package in manifest order."""
     files = {}
     remaining = 16 << 20  # Direct still checks the total request including its shell.
@@ -82,7 +81,11 @@ def standard_library(root, binding, digest):
     base = os.open(root, directory_flags)
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            reader = config_export._exporter_command(Path(tmp), binding, digest)
+            if digest is None:
+                from tools.compiler_cycle.session import isolated_command
+                reader = isolated_command(Path(exporter))
+            else:
+                reader = bootstrap.projection_command(Path(tmp), Path(exporter), digest)
             manifest = read(base, "hirsel.hcfg", "hirsel.hcfg")
             result = subprocess.run([*reader, "pkg_v1.Package", "/dev/stdin"], input=manifest, capture_output=True)
             if result.returncode or result.stderr:

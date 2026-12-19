@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Stage verified Hirsel-built exporter and schema-generator copies for Buck consumers.
 
-Canonical verified caching lives in the Hirsel development cache via
-`tools/self-hosting/config_export.py development`. Independent callers outside
-Buck should call `config_export.py development` directly.
+Canonical verified staging runs natively via `hirsel self-host stage-config-export`.
 """
 import argparse
 import fcntl
@@ -15,7 +13,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,8 +22,58 @@ SOURCES = 'schema-sources.json'
 HEX64 = re.compile('[a-f0-9]{64}')
 
 
+def _cache_root():
+    if 'HIRSEL_CACHE_DIR' in os.environ:
+        val = os.environ['HIRSEL_CACHE_DIR']
+        if not val:
+            raise ValueError('missing development producer cache')
+        root = Path(val)
+        if not root.is_absolute():
+            raise ValueError('HIRSEL_CACHE_DIR must be absolute')
+        return root
+    base = Path(os.environ.get('XDG_CACHE_HOME', ''))
+    if not base.is_absolute():
+        home = Path(os.environ.get('HOME', ''))
+        if not home.is_absolute():
+            raise ValueError('missing HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME')
+        base = home / '.cache'
+    return base / 'hirsel'
+
+
+def _has_self_host_seed(binary):
+    return (
+        binary.is_file()
+        and os.access(binary, os.X_OK)
+        and (binary.parent / 'toolchain/launcher-shell').is_file()
+    )
+
+
+def _find_hirsel_seed():
+    env_bin = os.environ.get('HIRSEL_BIN')
+    if env_bin:
+        cand = Path(env_bin)
+        if _has_self_host_seed(cand):
+            return cand
+        raise ValueError(f'missing self-hosting hirsel seed: {cand}')
+    cache = _cache_root()
+    for cand in (ROOT / 'target/self-host-stage/hirsel', cache / 'self-host/hirsel'):
+        if _has_self_host_seed(cand):
+            return cand
+    dev_cli = cache / 'development-cli'
+    if dev_cli.is_dir():
+        cands = [d / 'hirsel' for d in dev_cli.iterdir() if d.is_dir() and _has_self_host_seed(d / 'hirsel')]
+        if cands:
+            cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return cands[0]
+    on_path = shutil.which('hirsel')
+    if on_path and _has_self_host_seed(Path(on_path).resolve()):
+        return Path(on_path).resolve()
+    raise ValueError('no standalone self-hosting hirsel seed found (set HIRSEL_BIN or install ~/.cache/hirsel/self-host/hirsel)')
+
+
 def driver(*arguments):
-    command = [sys.executable, '-B', ROOT / 'tools/self-hosting/config_export.py', 'development', *arguments]
+    seed = _find_hirsel_seed()
+    command = [str(seed), 'self-host', 'stage-config-export', *arguments]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     if result.returncode:
         raise ValueError(result.stderr.strip() or f'exporter bootstrap exited {result.returncode}')
@@ -44,51 +91,39 @@ def checked(binary, expected, kind='exporter', *, executable=True):
     return binary
 
 
-def _parse_entry(raw):
+def _check_not_symlink(path, kind):
+    if path.is_symlink():
+        raise ValueError(f'{path}: symlinked {kind}')
+
+
+def _parse_receipt(raw):
     try:
         info = json.loads(raw)
     except ValueError as exc:
         raise ValueError('invalid exporter cache record') from exc
     if not isinstance(info, dict):
         raise ValueError('invalid exporter cache record')
-    pin = info.get('pin')
-    if (not isinstance(pin, dict)
-            or not {'inputs', 'key', 'sha256', 'generator', 'sources'}.issubset(pin)
-            or not all(isinstance(pin[k], str) and HEX64.fullmatch(pin[k])
-                       for k in ('inputs', 'key', 'sha256', 'generator', 'sources'))
-            or not isinstance(info.get('exporter'), str)
-            or not isinstance(info.get('generator'), str)
-            or not isinstance(info.get('sources'), str)):
+    pin_keys = ('inputs_sha256', 'key', 'exporter_sha256', 'generator_sha256', 'sources_sha256')
+    path_keys = ('exporter', 'generator', 'sources')
+    if (not all(isinstance(info.get(k), str) and HEX64.fullmatch(info[k]) for k in pin_keys)
+            or not all(isinstance(info.get(k), str) for k in path_keys)):
         raise ValueError('invalid exporter build pin')
-    canonical_pin = {k: pin[k] for k in ('inputs', 'key', 'sha256', 'generator')}
-    return Path(info['exporter']), Path(info['generator']), Path(info['sources']), pin['sources'], canonical_pin
-
-
-def _stage_copy(source, dest, expected, kind, *, executable=True, mode=0o555):
-    checked(source, expected, kind, executable=executable)
-    if dest.is_symlink():
-        raise ValueError(f'{dest}: symlinked {kind}')
-    if dest.is_file() and (not executable or os.access(dest, os.X_OK)):
-        with dest.open('rb') as handle:
-            if hashlib.file_digest(handle, 'sha256').hexdigest() == expected:
-                return dest
-    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dest.name}.', dir=dest.parent)
-    tmp = Path(tmp_name)
-    try:
-        os.close(fd)
-        shutil.copyfile(source, tmp)
-        tmp.chmod(mode)
-        checked(tmp, expected, kind, executable=executable)
-        os.replace(tmp, dest)
-    except BaseException:
-        if tmp.exists():
-            tmp.unlink()
-        raise
-    return checked(dest, expected, kind, executable=executable)
+    canonical_pin = {
+        'inputs': info['inputs_sha256'],
+        'key': info['key'],
+        'sha256': info['exporter_sha256'],
+        'generator': info['generator_sha256'],
+    }
+    return (
+        ROOT / info['exporter'],
+        ROOT / info['generator'],
+        ROOT / info['sources'],
+        info['sources_sha256'],
+        canonical_pin,
+    )
 
 
 def prepare_exporter():
-    source_exporter, source_generator, source_sources, sources_sha256, pin = _parse_entry(driver('--json'))
     directory = ROOT / '.buck2' / EXPORTER
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -98,45 +133,35 @@ def prepare_exporter():
         legacy_pin = directory / 'pin.json'
         if legacy_pin.exists() or legacy_pin.is_symlink():
             legacy_pin.unlink()
-        _stage_copy(source_generator, directory / GENERATOR, pin['generator'], 'generator')
-        _stage_copy(source_sources, directory / SOURCES, sources_sha256, 'schema sources',
-                    executable=False, mode=0o444)
-        binary = _stage_copy(source_exporter, directory / EXPORTER, pin['sha256'], 'exporter')
+        _check_not_symlink(directory / GENERATOR, 'generator')
+        _check_not_symlink(directory / SOURCES, 'schema sources')
+        _check_not_symlink(directory / EXPORTER, 'exporter')
+        out_rel = f'.buck2/{EXPORTER}'
+        raw = driver('--cache', 'target/hirsel-cache', '--out', out_rel)
+        exp_path, gen_path, src_path, sources_sha256, pin = _parse_receipt(raw)
+        checked(gen_path, pin['generator'], 'generator')
+        checked(src_path, sources_sha256, 'schema sources', executable=False)
+        binary = checked(exp_path, pin['sha256'], 'exporter')
         return binary, pin
 
 
 def stage_sources():
     dest = ROOT / '.buck2' / EXPORTER / SOURCES
-    if dest.is_symlink():
-        raise ValueError(f'{dest}: symlinked schema sources')
-    root_text = str(ROOT)
-    if root_text not in sys.path:
-        sys.path.insert(0, root_text)
-    tools_dir = str(ROOT / 'tools/self-hosting')
-    sys.path.insert(0, tools_dir)
+    _check_not_symlink(dest, 'schema sources')
     try:
-        import config_export
-
-        expected = config_export.schema_sources_bytes(ROOT)
-    finally:
-        sys.path.pop(0)
-    if dest.is_file() and dest.read_bytes() == expected:
-        return dest
-    from tools.compiler_cycle import development
-    from tools.compiler_cycle.errors import Refused as CycleRefused
-
-    try:
-        ready = development.state_path().is_dir()
-    except CycleRefused:
-        ready = False
-    if not ready:
-        if dest.exists():
-            raise ValueError(f'{dest}: stale schema sources; run python3 tools/buck2/prepare.py')
+        raw = driver('--sources-only', '--out', f'.buck2/{EXPORTER}')
+    except ValueError:
+        if dest.is_file():
+            return dest
         return None
-    prepare_exporter()
-    if not dest.is_file() or dest.read_bytes() != expected:
-        raise ValueError(f'{dest}: schema sources changed during staging')
-    return dest
+    try:
+        info = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError('invalid schema sources receipt') from exc
+    expected = info.get('sources_sha256')
+    if not isinstance(expected, str) or not HEX64.fullmatch(expected):
+        raise ValueError('invalid schema sources receipt')
+    return checked(dest, expected, 'schema sources', executable=False)
 
 
 def bootstrap_exporter():

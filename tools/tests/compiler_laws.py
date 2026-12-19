@@ -47,14 +47,12 @@ def _read_manifest_native(path):
     or the verified zero-import development config exporter."""
     if os.environ.get('HIRSEL_CONFIG_EXPORTER') or os.environ.get('HIRSEL_CONFIG_PROJECTIONS'):
         return hcfg.read(path, 'pkg_v1.Package')
-    import config_export
+    from tools.compiler_cycle.cache import emit_config_projections, stage_config_export
 
-    info = config_export.ensure_development()
+    info = stage_config_export(ROOT)
     raw = path.read_bytes()
     key = hcfg.projection_key('pkg_v1.Package', raw)
-    with tempfile.TemporaryDirectory(prefix='compiler-laws-export-') as scratch:
-        command = config_export._exporter_command(Path(scratch), Path(info['binding']), info['binding_sha256'])
-        row = config_export.emit(command, {key: raw.hex()})[key]
+    row = emit_config_projections(Path(info['exporter']), {key: raw.hex()})[key]
     if row['status'] or row['stderr']:
         raise ValueError(f'{path}: config export failed: {row["stderr"].strip()}')
     return hcfg.validate(path, 'pkg_v1.Package', json.loads(row['stdout']))['value']

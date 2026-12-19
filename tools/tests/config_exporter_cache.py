@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise canonical Hirsel development-cache reuse and Buck staging."""
+"""Exercise canonical Hirsel native self-host cache reuse and Buck staging."""
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -14,26 +14,25 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = 'compiler/source.hirsel'
 SCHEMA = 'core/programs/platform/host-settings.hirsel'
 TOOLS = ('tools/buck2/bootstrap_config_exporter.py', 'tools/lib/__init__.py', 'tools/lib/hashutil.py')
-DRIVER = '''import argparse, fcntl, hashlib, json, os, sys
+FAKE_HIRSEL = f'''#!{sys.executable}
+import argparse, fcntl, hashlib, json, os, shutil, sys
 from pathlib import Path
 
-assert sys.argv[1] == 'development', sys.argv
+assert sys.argv[1:3] == ['self-host', 'stage-config-export'], sys.argv
 parser = argparse.ArgumentParser()
-parser.add_argument('--json', action='store_true')
-parser.add_argument('--fingerprint', action='store_true')
-args = parser.parse_args(sys.argv[2:])
+parser.add_argument('--cache', default='target/hirsel-cache')
+parser.add_argument('--out', default='.buck2/hirsel-config-export')
+parser.add_argument('--sources-only', action='store_true')
+args = parser.parse_args(sys.argv[3:])
 cache = os.environ.get('HIRSEL_CACHE_DIR', '')
 if not cache:
-    sys.exit('config export: missing development producer cache')
+    sys.exit('hirsel self-host: missing development producer cache')
 cache_root = Path(cache)
 marker = cache_root / 'seed'
 if marker.read_bytes() != b'seed':
-    sys.exit('config export: seed differs from pin')
+    sys.exit('hirsel self-host: seed differs from pin')
 value = Path('compiler/source.hirsel').read_text() + Path('core/programs/platform/host-settings.hirsel').read_text()
 key = hashlib.sha256(value.encode()).hexdigest()
-if args.fingerprint:
-    print(key)
-    raise SystemExit(0)
 parent = cache_root / 'development' / 'config-export'
 parent.mkdir(parents=True, exist_ok=True)
 guard = os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -46,14 +45,14 @@ try:
     pin_file = entry / 'pin.json'
     if entry.exists() or entry.is_symlink():
         if entry.is_symlink() or not entry.is_dir():
-            sys.exit('config export: missing or symlinked cached exporter directory')
+            sys.exit('hirsel self-host: missing or symlinked cached exporter directory')
         pin = json.loads(pin_file.read_bytes())
         for path, expected, kind in ((exp, pin['sha256'], 'exporter'), (gen, pin['generator'], 'generator'),
                                      (srcs, pin['sources'], 'schema sources')):
             if path.is_symlink() or not path.is_file():
-                sys.exit(f'config export: missing cached {kind}')
+                sys.exit(f'hirsel self-host: missing cached {{kind}}')
             if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                sys.exit(f'config export: cached {kind} differs from build receipt')
+                sys.exit(f'hirsel self-host: cached {{kind}} differs from build receipt')
     else:
         assert not os.environ.get('NO_BUILD')
         exp.parent.mkdir(parents=True)
@@ -62,14 +61,34 @@ try:
         exp.chmod(0o555)
         gen.write_text('#!/bin/sh\\necho gen:' + value + '\\n')
         gen.chmod(0o555)
-        srcs.write_text(json.dumps({'host_v1': [['host-settings.hirsel', value]]}, sort_keys=True) + '\\n')
+        srcs.write_text(json.dumps({{'host_v1': [['host-settings.hirsel', value]]}}, sort_keys=True) + '\\n')
         srcs.chmod(0o444)
         pin = dict(inputs=key, key=key, sha256=hashlib.sha256(exp.read_bytes()).hexdigest(),
                    generator=hashlib.sha256(gen.read_bytes()).hexdigest(),
                    sources=hashlib.sha256(srcs.read_bytes()).hexdigest())
         pin_file.write_text(json.dumps(pin, sort_keys=True))
-    info = dict(dir=str(entry), exporter=str(exp), generator=str(gen), sources=str(srcs), pin=pin)
-    print(json.dumps(info, sort_keys=True) if args.json else str(exp))
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for src, dst, mode in ((gen, out_dir / 'schema-generator', 0o500),
+                           (srcs, out_dir / 'schema-sources.json', 0o400),
+                           (exp, out_dir / 'hirsel-config-export', 0o500)):
+        if dst.exists():
+            dst.unlink()
+        shutil.copyfile(src, dst)
+        dst.chmod(mode)
+    info = dict(
+        ok=True,
+        out=args.out,
+        exporter=f'{{args.out}}/hirsel-config-export',
+        generator=f'{{args.out}}/schema-generator',
+        sources=f'{{args.out}}/schema-sources.json',
+        inputs_sha256=pin['inputs'],
+        key=pin['key'],
+        exporter_sha256=pin['sha256'],
+        generator_sha256=pin['generator'],
+        sources_sha256=pin['sources'],
+    )
+    print(json.dumps(info, sort_keys=True))
 finally:
     os.close(guard)
 '''
@@ -82,11 +101,15 @@ class ConfigExporterCache(unittest.TestCase):
         self.cache = self.scratch / 'cache'
         self.cache.mkdir()
         (self.cache / 'seed').write_bytes(b'seed')
+        self.fake_seed = self.scratch / 'seed-bin' / 'hirsel'
+        (self.fake_seed.parent / 'toolchain').mkdir(parents=True)
+        (self.fake_seed.parent / 'toolchain' / 'launcher-shell').write_bytes(b'shell')
+        self.fake_seed.write_text(FAKE_HIRSEL)
+        self.fake_seed.chmod(0o555)
 
     def checkout(self, name):
         root = self.scratch / name
-        for path, content in {SOURCE: 'old', SCHEMA: '', 'tools/self-hosting/config_export.py': DRIVER,
-                              'seed': 'seed'}.items():
+        for path, content in {SOURCE: 'old', SCHEMA: '', 'seed': 'seed'}.items():
             output = root / path
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(content)
@@ -99,6 +122,7 @@ class ConfigExporterCache(unittest.TestCase):
         env = os.environ | {
             'HIRSEL_BUCK2_STORE': 'off', 'HOME': str(self.scratch),
             'HIRSEL_CACHE_DIR': str(self.cache), 'HIRSEL_CONFIG_EXPORTER': '/unused',
+            'HIRSEL_BIN': str(self.fake_seed),
         } | changes
         return subprocess.run([sys.executable, TOOLS[0]], cwd=root, env=env, capture_output=True, text=True)
 
