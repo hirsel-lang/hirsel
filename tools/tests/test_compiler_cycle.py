@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import cases, cli, construction, declared, minimum, producer, runner, scoped, seed, session  # noqa: E402
+from tools.compiler_cycle import cases, cli, construction, declared, minimum, runner, scoped, seed, session  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.tests import checker_custody, generation_platform  # noqa: E402
 from tools.lib.hashutil import sha256_bytes, sha256_file  # noqa: E402
@@ -428,13 +428,13 @@ class SeedAndManifestTest(unittest.TestCase):
                 declared.establish_declared(out, compiler, inputs["seed"], shell, lock, pin)
 
             wrong = {"rc": 0, "candidate_sha256": "0" * 64, "candidate_bytes": len(image), "layout_ms": 1}
-            with patch.object(producer, "fresh_layout", return_value=wrong) as mismatch:
+            with patch.object(session, "fresh_layout", return_value=wrong) as mismatch:
                 with self.assertRaisesRegex(Refused, "c1 differs"):
                     publish(root / "bad")
                 mismatch.assert_called_once()
                 self.assertFalse((root / "bad").exists())
 
-            with patch.object(producer, "fresh_layout", side_effect=layout):
+            with patch.object(session, "fresh_layout", side_effect=layout):
                 change = False
                 publish(root / "good")
                 self.assertEqual((root / "good/producer/compiler").read_bytes(), image)
@@ -568,9 +568,9 @@ class ProducerCycleTest(unittest.TestCase):
             comp = make_fake_compiler_root(root)
             edited = root / "edited"
             state = root / "state"
-            producer.establish_producer(state, compiler_root=comp, **direct_inputs(root))
+            session.establish_producer(state, compiler_root=comp, **direct_inputs(root))
             fixture = resident_fixture(root / "resident", edited, root / "drift")
-            resident = producer.open_producer_session(state, runner_cmd=fixture)
+            resident = session.open_producer_session(state, runner_cmd=fixture)
             self.addCleanup(resident.abort)
             (comp / "hirsel-compiler/liveness.hirsel").write_text("pub fn f() -> u64 { 2 }\n")
 
@@ -641,7 +641,7 @@ class ProducerCycleTest(unittest.TestCase):
                 self.assertIn("/usr/bin/bwrap --unshare-all --clearenv", cmd)
                 self.assertIn(f"/{name} /candidate -- /candidate standalone --shell {len(FAKE_SHELL)} "
                               f"--descriptor {FAKE_DESCRIPTOR} source.lex:", cmd)
-            loaded = producer.load_producer(state)
+            loaded = session.load_producer(state)
             record = loaded["record"]
             self.assertEqual(loaded["path"].read_bytes(), make_static_x86_64_elf(echo_image=True))
             self.assertNotEqual(record["stages"]["c1"]["sha256"], record["producer_sha256"])
@@ -651,7 +651,7 @@ class ProducerCycleTest(unittest.TestCase):
                 self.assertEqual(cli.main(args), 2)
                 self.assertIn("seed digest mismatch", err.getvalue())
             self.assertEqual(log.read_text().splitlines(), calls)
-            self.assertEqual(producer.load_producer(state), loaded)
+            self.assertEqual(session.load_producer(state), loaded)
 
     def test_changed_predecessor_and_stale_record_cannot_replace_the_producer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -659,7 +659,7 @@ class ProducerCycleTest(unittest.TestCase):
             comp = make_fake_compiler_root(root)
             state = root / "state"
             inputs = direct_inputs(root)
-            record = producer.establish_producer(state, compiler_root=comp, **inputs)
+            record = session.establish_producer(state, compiler_root=comp, **inputs)
             wrapper = root / "wrapper"
             wrapper.write_text(
                 "#!/bin/sh\nset -e\n\"$@\"\n"
@@ -668,16 +668,16 @@ class ProducerCycleTest(unittest.TestCase):
             )
             wrapper.chmod(0o755)
             with self.assertRaisesRegex(Refused, "c1 no longer matches"):
-                producer.establish_producer(state, compiler_root=comp, runner_cmd=str(wrapper), **inputs)
-            self.assertEqual(producer.load_producer(state)["record"], record)
+                session.establish_producer(state, compiler_root=comp, runner_cmd=str(wrapper), **inputs)
+            self.assertEqual(session.load_producer(state)["record"], record)
             saved = state / "producer/record.json"
             record["stages"]["c3"]["input_sha256"] = record["seed_sha256"]
             saved.write_text(json.dumps(record))
             with self.assertRaisesRegex(Refused, "broken producer chain at c3"):
-                producer.open_producer_session(state)
+                session.open_producer_session(state)
             saved.write_text(json.dumps({"version": 1}))
             with self.assertRaisesRegex(Refused, "unsupported producer record"):
-                producer.open_producer_session(state)
+                session.open_producer_session(state)
 
     def test_nonconvergent_or_failed_layout_never_publishes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -688,9 +688,9 @@ class ProducerCycleTest(unittest.TestCase):
                                (make_static_x86_64_elf(rc=65), "c3 layout failed"),
                                (b"not an executable", "ELF executable")):
                 with self.subTest(reason=reason), self.assertRaisesRegex(Refused, reason):
-                    producer.establish_producer(state, compiler_root=comp, **direct_inputs(root, c2))
+                    session.establish_producer(state, compiler_root=comp, **direct_inputs(root, c2))
                 with self.assertRaisesRegex(Refused, "no baseline producer"):
-                    producer.load_producer(state)
+                    session.load_producer(state)
 
     def test_edit_refusal_admission_revert_and_tamper(self):
         e2 = cases.resolve_case("e2")
@@ -712,9 +712,9 @@ class ProducerCycleTest(unittest.TestCase):
             )
             runner_script.chmod(0o755)
             state = root / "state"
-            producer.establish_producer(state, compiler_root=comp, **direct_inputs(root))
+            session.establish_producer(state, compiler_root=comp, **direct_inputs(root))
             # Every layout below goes to this one resident producer, started once by the runner.
-            sess = producer.open_producer_session(state, runner_cmd=str(runner_script))
+            sess = session.open_producer_session(state, runner_cmd=str(runner_script))
 
             def cycle(producer_session=sess, **kwargs):
                 return runner.run_cycle(e2, compiler_root=comp, state_dir=state, use_bwrap=False,
@@ -745,7 +745,7 @@ class ProducerCycleTest(unittest.TestCase):
 
             # 3. A runner admission refusal of a new session stays distinct from a refused edit.
             admit.touch()
-            refused = producer.open_producer_session(state, runner_cmd=str(runner_script))
+            refused = session.open_producer_session(state, runner_cmd=str(runner_script))
             ok_adm, rec_adm = cycle(producer_session=refused)
             refused.abort()
             self.assertEqual((ok_adm, rec_adm["status"], rec_adm["candidate_launched"]),
@@ -783,7 +783,7 @@ class ProducerCycleTest(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "changed while it served"):
                 sess.close()
             with self.assertRaisesRegex(Refused, "no longer matches"):
-                producer.open_producer_session(state)
+                session.open_producer_session(state)
 
     def test_generation_platform_reads_only_the_running_image(self):
         generation_platform.reads_only_the_running_image(self)

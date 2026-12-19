@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.development import PIN, check_image
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.producer import cached_driver, fresh_layout
+from tools.compiler_cycle.session import cached_driver, fresh_layout
 from tools.compiler_cycle.seed import load_bootstrap
 from tools.compiler_cycle.session import isolated_command
 from tools.lib.hashutil import sha256_bytes

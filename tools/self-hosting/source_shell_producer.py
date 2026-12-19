@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import development, producer, session
+from tools.compiler_cycle import development, session
 from tools.compiler_cycle.cache import NativeBuildCache
 
 COMPILER_ROOT_LIMIT = 256 << 20
@@ -79,7 +79,7 @@ def build_compiler(work, *, root_limit=COMPILER_ROOT_LIMIT):
     dev_work.mkdir()
     dev_driver = dev_work / "dev-driver"
     with NativeBuildCache.open() as cache:
-        producer.cached_driver(cache, workspace, dev_driver)
+        session.cached_driver(cache, workspace, dev_driver)
     loaded = development.open_development(dev_work)
     shell, descriptor = loaded["kit"]
 

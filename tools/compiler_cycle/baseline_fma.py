@@ -29,7 +29,7 @@ def leaf_sources():
 
 def emit(producer, leaf, work):
     from .development import check_image
-    from .producer import fresh_layout
+    from .session import fresh_layout
     from .session import isolated_command
 
     writer = work / "writer"

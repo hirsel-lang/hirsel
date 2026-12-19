@@ -15,7 +15,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 
-from tools.compiler_cycle import declared, producer, seed, session
+from tools.compiler_cycle import declared, seed, session
 from tools.compiler_cycle.errors import Refused
 from tools.lib.hashutil import sha256_bytes
 
@@ -26,7 +26,7 @@ def build(state, pin, compiler_root, work):
     if manifest["manifest_sha256"] != p["record"]["baseline_manifest_sha256"]:
         raise Refused("compiler sources changed during grant law")
     driver = work / "builder"
-    result = producer.fresh_layout(
+    result = session.fresh_layout(
         p["path"], p["kit"],
         [(name, src) for name, src in units if name != "main"]
         + [("main", (HERE / "checker-grant-leaf.hirsel").read_bytes())],

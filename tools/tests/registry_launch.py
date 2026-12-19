@@ -12,7 +12,7 @@ import tempfile
 from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.producer import ProducerSession, cached_driver
+from tools.compiler_cycle.session import ProducerSession, cached_driver
 from tools.compiler_cycle.session import isolated_command
 from tools.tests.issued_launch import OWNER, ROOT, direct_inputs
 

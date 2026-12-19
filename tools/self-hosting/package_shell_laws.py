@@ -12,7 +12,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from package_capture import capture, standard_library
 from package_shell_cases import dir_build_cases, ordered_key_case, prog3_error_and_default_entry_cases, suite_cases
-from tools.compiler_cycle.producer import load_producer
+from tools.compiler_cycle.session import load_producer
 from tools.compiler_cycle.session import SessionV1Client, isolated_command
 
 
@@ -576,7 +576,7 @@ def publication_units(repo):
 
 def publication_component(cache, name, units, grants, limit, dest, deps=()):
     from registered_shell import standalone
-    from tools.compiler_cycle import producer
+    from tools.compiler_cycle import session as producer
     from tools.compiler_cycle.cache import ComponentSpec
 
     driver = dest.with_name("compiler")

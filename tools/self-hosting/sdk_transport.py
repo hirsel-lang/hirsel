@@ -15,7 +15,7 @@ from registered_shell import WORKER_LIMIT
 from tools.compiler_cycle import development
 from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.producer import ProducerSession
+from tools.compiler_cycle.session import ProducerSession
 from tools.compiler_cycle.seed import guest_producer
 from tools.compiler_cycle.session import isolated_command
 from tools.lib.hashutil import sha256_file

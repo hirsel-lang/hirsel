@@ -13,7 +13,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.producer import establish_producer, load_producer
+from tools.compiler_cycle.session import establish_producer, load_producer
 from tools.compiler_cycle.seed import read_sources
 from tools.lib.atomic import canonical_json
 from tools.lib.hashutil import sha256_bytes, sha256_file

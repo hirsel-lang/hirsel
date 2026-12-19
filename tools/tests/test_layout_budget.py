@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import producer  # noqa: E402
+from tools.compiler_cycle import session as producer  # noqa: E402
 from tools.compiler_cycle.errors import Refused  # noqa: E402
 from tools.lib.hashutil import sha256_file  # noqa: E402
 from tools.tests.test_compiler_cycle import FAKE_DESCRIPTOR, FAKE_SHELL, make_static_x86_64_elf  # noqa: E402

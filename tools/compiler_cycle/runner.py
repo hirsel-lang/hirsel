@@ -24,15 +24,17 @@ from .cases import (
     verify_source_witness,
 )
 from .errors import Refused
-from .producer import (
+from .seed import read_sources
+from .session import (
     ProducerSession,
+    SessionClosed,
+    SessionV1Client,
     establish_producer,
     fresh_layout,
+    isolated_command,
     load_producer,
     open_producer_session,
 )
-from .seed import read_sources
-from .session import SessionClosed, SessionV1Client, isolated_command
 
 ELF_MAGIC = b"\x7fELF"
 

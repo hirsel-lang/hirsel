@@ -491,7 +491,7 @@ class NativeBuildCache:
         builder: Builder | None = None,
     ) -> BuildResult:
         from .development import open_development
-        from .producer import fresh_layout
+        from .session import fresh_layout
 
         started = time.monotonic_ns()
         resolved = self._resolve_units(spec)

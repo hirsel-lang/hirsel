@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from tools.compiler_cycle import development as dev
-from tools.compiler_cycle.producer import ProducerSession, fresh_layout
+from tools.compiler_cycle.session import ProducerSession, fresh_layout
 from tools.compiler_cycle.runner import check_reuse
 from tools.compiler_cycle.session import isolated_command
 

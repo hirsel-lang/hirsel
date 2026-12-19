@@ -8,7 +8,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import producer, seed, session
+from tools.compiler_cycle import seed, session
 from tools.compiler_cycle.cache import ComponentSpec
 from tools.compiler_cycle.errors import Refused
 from tools.lib.hashutil import sha256_bytes, sha256_file
@@ -21,7 +21,7 @@ TARGET = b"launcher x86_64-unknown-linux-gnu"
 def builder(cache, work, extra, name):
     compiler = seed.read_sources(ROOT / "compiler")
     driver = work / "driver"
-    pin = producer.cached_driver(cache, ROOT / "compiler", driver)
+    pin = session.cached_driver(cache, ROOT / "compiler", driver)
     if compiler != seed.read_sources(ROOT / "compiler"):
         raise Refused("compiler changed during resolver build")
     units = [u for u in compiler[1] if u[0] != "main"]
@@ -29,7 +29,7 @@ def builder(cache, work, extra, name):
 
     def build(auth, resolved, tmp):
         dest = tmp / "builder"
-        result = producer.fresh_layout(driver, auth["kit"], resolved, dest, expected_sha256=pin.digest)
+        result = session.fresh_layout(driver, auth["kit"], resolved, dest, expected_sha256=pin.digest)
         if result["rc"]:
             raise Refused(result["stderr"])
         data = dest.read_bytes()

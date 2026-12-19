@@ -13,7 +13,7 @@ from tools.lib.atomic import atomic_write_json
 
 from .cases import CASES, load_manifest, resolve_case
 from .errors import Refused
-from .producer import establish_producer, open_producer_session
+from .session import establish_producer, open_producer_session
 from .runner import run_control, run_cycle
 
 ROOT = Path(__file__).resolve().parents[2]

@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE))
 import cli_args_differential
 from package_capture import capture
 from package_shell_laws import FILES
-from tools.compiler_cycle import development, producer, seed, session
+from tools.compiler_cycle import development, seed, session
 
 
 def check_owner(driver, kit, compiler_units, pin, work):
@@ -36,7 +36,7 @@ def check_owner(driver, kit, compiler_units, pin, work):
     checker = work / "check-owner"
     units = [u for u in compiler_units if u[0] != "main"]
     units.append(("main", (HERE.parent / "tests/dir-view-check.hirsel").read_bytes() + metadata))
-    result = producer.fresh_layout(driver, kit, units, checker, expected_sha256=pin)
+    result = session.fresh_layout(driver, kit, units, checker, expected_sha256=pin)
     assert result["rc"] == 0, result["stderr"]
     bad_exec = b"fn mint_exec(d: Dir) -> Exec { d }\n"
     for extra, error in [(b"", b""), (bad_exec, b"expected Exec, found Dir")]:
@@ -151,7 +151,7 @@ def main():
         loaded = development.open_development(work)
         _, units = seed.read_sources(ROOT / "compiler")
         driver = work / "driver"
-        result = producer.fresh_layout(loaded["path"], loaded["kit"], units, driver,
+        result = session.fresh_layout(loaded["path"], loaded["kit"], units, driver,
                                        expected_sha256=development.SEED)
         assert result["rc"] == 0, result["stderr"]
         check_owner(driver, loaded["kit"], units, result["candidate_sha256"], work)

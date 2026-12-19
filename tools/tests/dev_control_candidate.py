@@ -38,7 +38,7 @@ sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 sys.path.insert(0, str(ROOT / "tools/toolchain-dist"))
 
 import cli_dev_control_laws as laws
-from tools.compiler_cycle import producer
+from tools.compiler_cycle import session as producer
 from tools.compiler_cycle.cache import NativeBuildCache, ensure_empty_shell
 import toolchain_programs
 

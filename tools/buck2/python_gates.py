@@ -407,7 +407,7 @@ def python_gates(out, reads, root):
     compiler_cycle_data = (["tools/self-hosting/registered_shell.py",
                             "tools/tests/checker_custody.py", "tools/tests/generation_platform.py"]
                            + [f"tools/compiler_cycle/{name}" for name in (
-                               "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",
+                               "__init__.py", "cases.py", "cli.py", "errors.py", "runner.py", "seed.py",
                                "construction.py", "declared.py", "fixtures/e1_construction.graph",
                                "minimum.py", "fixtures/e2_literal_range.hirsel", "fixtures/e2_literal_operands.hirsel",
                                "scoped.py", "session.py", "fixtures/e3_driver.json", "fixtures/e5_ripple.json",

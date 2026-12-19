@@ -271,7 +271,7 @@ def _build_binder(
     expected_inputs: str,
 ) -> bytes:
     _ensure_paths()
-    from tools.compiler_cycle import producer
+    from tools.compiler_cycle import session as producer
     from tools.compiler_cycle.errors import Refused
 
     folder = root / "compiler" / BINDER
@@ -337,7 +337,7 @@ def _stage_generated_units(root: Path, cache) -> dict[Path, str]:
 def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str, tuple[bytes, str, str, bool]]:
     """Return {tool: (binary_bytes, binary_sha256, inputs_sha256, cache_hit)} via NativeBuildCache."""
     _ensure_paths()
-    from tools.compiler_cycle import development, producer
+    from tools.compiler_cycle import development, session as producer
     from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
     from tools.compiler_cycle.errors import Refused
     from tools.compiler_cycle.seed import read_sources

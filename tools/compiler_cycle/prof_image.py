@@ -9,7 +9,7 @@ import tempfile
 from .cache import BuildResult, ComponentSpec, NativeBuildCache
 from .development import open_development
 from .errors import Refused
-from .producer import fresh_layout
+from .session import fresh_layout
 
 ROOT = Path(__file__).resolve().parents[2]
 STD_UNITS = (

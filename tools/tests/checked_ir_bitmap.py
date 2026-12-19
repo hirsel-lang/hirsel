@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 
-from tools.compiler_cycle import development, producer
+from tools.compiler_cycle import development, session as producer
 from tools.compiler_cycle.cache import staged_hirsel
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources

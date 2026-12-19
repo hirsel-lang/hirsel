@@ -8,7 +8,7 @@ import cli_args_differential
 from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache, gen_units
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
-from tools.compiler_cycle.producer import _standalone_args
+from tools.compiler_cycle.session import _standalone_args
 from tools.compiler_cycle.session import isolated_command
 
 

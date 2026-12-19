@@ -89,7 +89,7 @@ def run_direct():
         sys.path.insert(0, str(ROOT))
     from tools.compiler_cycle.cache import NativeBuildCache
     from tools.compiler_cycle.development import open_development
-    from tools.compiler_cycle.producer import ProducerSession, cached_driver
+    from tools.compiler_cycle.session import ProducerSession, cached_driver
     from tools.compiler_cycle.session import isolated_command
 
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:

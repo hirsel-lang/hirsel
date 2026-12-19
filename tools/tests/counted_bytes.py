@@ -14,7 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools/self-hosting")]
 import empty_shell_laws
-from tools.compiler_cycle import producer
+from tools.compiler_cycle import session as producer
 from tools.compiler_cycle.cache import NativeBuildCache, ensure_empty_shell
 
 

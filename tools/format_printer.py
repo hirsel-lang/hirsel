@@ -72,7 +72,7 @@ def verified_printer(root, path, pin):
 
 
 def layout_printer(root, compiler, kit, compiler_sha256, program):
-    from tools.compiler_cycle.producer import fresh_layout
+    from tools.compiler_cycle.session import fresh_layout
 
     units, inputs = printer_inputs(root)
     result = fresh_layout(compiler, kit, units, program, expected_sha256=compiler_sha256)
