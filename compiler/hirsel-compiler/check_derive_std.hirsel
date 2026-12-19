@@ -720,10 +720,10 @@ fn sum_codec(m: source.syntax.Module, mut out: String, s: u64, name: String, pat
     emit_function(mut out, mut l, maker_header(key, name), "\(lets)    \(maker_call(key, least, "storage_make"))\(empty))\n")
 }
 
-// Whether `name`, which reaches itself, is a one-member recursive group whose `ranges`
-// fields name it only as `List[name]`, the group `frame_decode` reads. A field naming it
-// directly or as `Option[name]` is refused as a type containing itself.
-fn frame_group(m: source.syntax.Module, graph: List[(String, List[String])], name: String, ranges: List[source.syntax.Range]) -> bool {
+// Whether the `ranges` fields of `name`, a declaration whose only cycle is through itself,
+// name it only as `List[name]`, the group `frame_decode` reads. A field naming it directly
+// or as `Option[name]` is refused as a type containing itself.
+fn frame_group(m: source.syntax.Module, name: String, ranges: List[source.syntax.Range]) -> bool {
     for r in ranges {
         for i in low(r) .. high(r) {
             let ty = m.fields[i].ty
@@ -734,13 +734,7 @@ fn frame_group(m: source.syntax.Module, graph: List[(String, List[String])], nam
             for n in named { if n == name { return false } }
         }
     }
-    let mut others: List[(String, List[String])] = list.new()
-    for node in graph {
-        let mut next: List[String] = list.new()
-        for n in node.1 { if node.0 != name || n != name { list.push(mut next, clone(n)) } }
-        list.push(mut others, (clone(node.0), take next))
-    }
-    !reaches_itself(others, name)
+    true
 }
 
 // Whether a part of shape `s` is a list of its own declaration `name`.
@@ -949,66 +943,163 @@ fn codec_rows(m: source.syntax.Module) -> List[CodecRows] {
     groups
 }
 
-// Each codec declaration of the module with the names its fields mention.
-fn codec_graph(
-    m: source.syntax.Module,
-    rows: CodecRows,
-    mut visits: u64,
-) -> List[(String, List[String])] {
-    let mut graph: List[(String, List[String])] = list.new()
+const NO_VERTEX: u64 = 0xffffffffffffffff
+
+// A module's codec declarations, one vertex per name: whether each mentions itself and
+// whether it shares a cycle with another declaration.
+type CodecGraph {
+    index: Map[String, u64],
+    self_edge: List[bool],
+    mutual: List[bool],
+}
+
+// The index probes, vertex and edge steps and probed name bytes of codec cycle checks.
+pub type CodecGraphWork: plain {
+    index: u64,
+    vertices: u64,
+    edges: u64,
+    spelling: u64,
+}
+
+pub fn codec_graph_work() -> CodecGraphWork {
+    CodecGraphWork(index: 0, vertices: 0, edges: 0, spelling: 0)
+}
+
+fn probe(g: Map[String, u64], name: String, mut work: CodecGraphWork) -> u64 {
+    work.index += 1
+    work.spelling += string.byte_len(name)
+    match map.get(g, name) {
+        Some(v) => v,
+        None => NO_VERTEX,
+    }
+}
+
+fn vertex_of(mut index: Map[String, u64], mut mentions: List[List[String]], name: String, mut work: CodecGraphWork) -> u64 {
+    let v = probe(index, name, mut work)
+    if v != NO_VERTEX { return v }
+    let next = list.len(mentions)
+    map.insert(mut index, clone(name), next)
+    list.push(mut mentions, list.new())
+    next
+}
+
+// The codec declarations of one module and the cycles among them, from one pass of
+// Tarjan's algorithm with explicit stacks.
+fn codec_graph(m: source.syntax.Module, rows: CodecRows, mut visits: u64, mut work: CodecGraphWork) -> CodecGraph {
     visits += list.len(rows.records) + list.len(rows.sums)
+    let mut index: Map[String, u64] = map.new()
+    let mut mentions: List[List[String]] = list.new()
     for i in rows.records {
         let r = m.records[i]
-        if !declares(m, r.bounds, "codec") {
-            continue
-        }
-        let mut named: List[String] = list.new()
+        if !declares(m, r.bounds, "codec") { continue }
+        let v = vertex_of(mut index, mut mentions, token_text(m, r.name), mut work)
         for i in low(r.fields) .. high(r.fields) {
-            codec_mentions(m, m.fields[i].ty, mut named)
+            codec_mentions(m, m.fields[i].ty, mut mentions[v])
         }
         for i in low(r.removed_fields) .. high(r.removed_fields) {
-            codec_mentions(m, m.fields[i].ty, mut named)
+            codec_mentions(m, m.fields[i].ty, mut mentions[v])
         }
-        list.push(mut graph, (token_text(m, r.name), take named))
     }
     for i in rows.sums {
         let s = m.sums[i]
-        if !declares(m, s.bounds, "codec") {
-            continue
-        }
-        let mut named: List[String] = list.new()
+        if !declares(m, s.bounds, "codec") { continue }
+        let v = vertex_of(mut index, mut mentions, token_text(m, s.name), mut work)
         for k in low(s.variants) .. high(s.variants) {
-            let v = m.variants[k]
-            for i in low(v.fields) .. high(v.fields) {
-                codec_mentions(m, m.fields[i].ty, mut named)
+            let fields = m.variants[k].fields
+            for i in low(fields) .. high(fields) {
+                codec_mentions(m, m.fields[i].ty, mut mentions[v])
             }
         }
-        list.push(mut graph, (token_text(m, s.name), take named))
     }
-    graph
+    let n = list.len(mentions)
+    let mut self_edge: List[bool] = list.new()
+    list.fill(mut self_edge, n, false)
+    let mut next: List[List[u64]] = list.with_capacity(n)
+    for v in 0u64 .. n {
+        let mut out: List[u64] = list.new()
+        for name in mentions[v] {
+            let w = probe(index, name, mut work)
+            if w == v {
+                self_edge[v] = true
+            } else if w != NO_VERTEX {
+                list.push(mut out, w)
+            }
+        }
+        list.push(mut next, take out)
+    }
+    let mutual = shared_cycles(next, mut work)
+    CodecGraph(index: take index, self_edge: take self_edge, mutual: take mutual)
 }
 
-// Whether declaration `name` reaches itself through the declarations `graph` names: such a
-// declaration decodes through `frame_decode` when `frame_group` admits it, and has no codec
-// otherwise.
-fn reaches_itself(graph: List[(String, List[String])], name: String) -> bool {
-    let mut seen: List[String] = list.new()
-    let mut work: List[String] = [clone(name)]
-    while let Some(at) = list.pop(mut work) {
-        for node in graph {
-            if node.0 != at { continue }
-            for next in node.1 {
-                if next == name { return true }
-                let mut known = false
-                for s in seen { if s == next { known = true } }
-                if !known {
-                    list.push(mut seen, clone(next))
-                    list.push(mut work, clone(next))
+// Whether each vertex of `next` lies in a strongly connected component of two or more.
+fn shared_cycles(next: List[List[u64]], mut work: CodecGraphWork) -> List[bool] {
+    let n = list.len(next)
+    let mut order: List[u64] = list.new()
+    list.fill(mut order, n, 0u64)
+    let mut low: List[u64] = list.new()
+    list.fill(mut low, n, 0u64)
+    let mut open: List[bool] = list.new()
+    list.fill(mut open, n, false)
+    let mut mutual: List[bool] = list.new()
+    list.fill(mut mutual, n, false)
+    let mut stack: List[u64] = list.new()
+    let mut walk: List[(u64, u64)] = list.new()
+    let mut count = 0u64
+    for root in 0u64 .. n {
+        if order[root] != 0 { continue }
+        count += 1
+        order[root] = count
+        low[root] = count
+        open[root] = true
+        list.push(mut stack, root)
+        list.push(mut walk, (root, 0u64))
+        work.vertices += 1
+        while let Some((v, j)) = list.pop(mut walk) {
+            if j < list.len(next[v]) {
+                list.push(mut walk, (v, j + 1))
+                let w = next[v][j]
+                work.edges += 1
+                if order[w] == 0 {
+                    count += 1
+                    order[w] = count
+                    low[w] = count
+                    open[w] = true
+                    list.push(mut stack, w)
+                    list.push(mut walk, (w, 0u64))
+                    work.vertices += 1
+                } else if open[w] && order[w] < low[v] {
+                    low[v] = order[w]
                 }
+                continue
+            }
+            if low[v] == order[v] {
+                let mut members: List[u64] = list.new()
+                while let Some(w) = list.pop(mut stack) {
+                    open[w] = false
+                    list.push(mut members, w)
+                    if w == v { break }
+                }
+                if list.len(members) > 1 {
+                    for w in members { mutual[w] = true }
+                }
+            }
+            let depth = list.len(walk)
+            if depth > 0 {
+                let p = walk[depth - 1].0
+                if low[v] < low[p] { low[p] = low[v] }
             }
         }
     }
-    false
+    take mutual
+}
+
+// Whether declaration `name` reaches itself, and whether through another declaration: one
+// reaching only itself decodes through `frame_decode` when `frame_group` admits it, and any
+// other has no codec.
+fn cycle_of(g: CodecGraph, name: String, mut work: CodecGraphWork) -> (bool, bool) {
+    let v = probe(g.index, name, mut work)
+    if v == NO_VERTEX { return (false, false) }
+    (g.self_edge[v] || g.mutual[v], g.mutual[v])
 }
 
 fn via_codec(
@@ -1047,27 +1138,30 @@ fn via_codec(
 pub fn standard_codec_source(m: source.syntax.Module, u: u32) -> String {
     let groups = codec_rows(m)
     let mut visits = 0u64
-    standard_codecs(m, u, groups[int.widen(u)], map.new(), mut visits)
+    let mut work = codec_graph_work()
+    standard_codecs(m, u, groups[int.widen(u)], map.new(), mut visits, mut work)
 }
 
-// The record and sum visits and generated bytes of deriving every unit's standard codecs,
-// for compiler laws.
-pub fn standard_codec_work(m: source.syntax.Module) -> (u64, u64) {
+// The record and sum visits, cycle check work and generated bytes of deriving every unit's
+// standard codecs, for compiler laws.
+pub fn standard_codec_work(m: source.syntax.Module) -> (u64, CodecGraphWork, u64) {
     let mut generated: Bytes = list.new()
     let mut visits = 0u64
+    let mut work = codec_graph_work()
     let mut names: List[String] = list.new()
     let mut owners: List[source.syntax.Owner] = list.new()
     let mut ends: List[u64] = list.new()
-    derive_standard_units(m, mut generated, mut visits, mut names, mut owners, mut ends)
-    (visits, list.len(generated))
+    derive_standard_units(m, mut generated, mut visits, mut work, mut names, mut owners, mut ends)
+    (visits, work, list.len(generated))
 }
 
 // The derived codec source of unit `u`'s codec declarations.
 fn standard_codecs(
     m: source.syntax.Module, u: u32, rows: CodecRows, reached: Map[String, bool], mut visits: u64,
+    mut work: CodecGraphWork,
 ) -> String {
     let mut out = string.new()
-    let graph = codec_graph(m, rows, mut visits)
+    let graph = codec_graph(m, rows, mut visits, mut work)
     visits += list.len(rows.records) + list.len(rows.sums)
     let pkg = m.units[int.widen(u)].package
     let core = pkg == CORE_PACKAGE
@@ -1077,14 +1171,14 @@ fn standard_codecs(
         let rec = m.records[r]
         if rec.generics.len != 0 { continue }
         let name = token_text(m, rec.name)
+        let (frames, mutual) = cycle_of(graph, name, mut work)
         if declares(m, rec.bounds, "codec") {
             if let Some(v) = rec.via {
                 if !core || option.is_some(map.get(reached, name)) {
                     via_codec(m, mut out, rec.name, name, definition_path(m, u, name), v, q)
                 }
             } else if !((core || std_pkg) && option.is_none(map.get(reached, name))) {
-                let frames = reaches_itself(graph, name)
-                if !frames || frame_group(m, graph, name, [rec.fields]) {
+                if !frames || !mutual && frame_group(m, name, [rec.fields]) {
                     let path = definition_path(m, u, name)
                     record_codec(m, mut out, r, name, path, package_of(m, u), frames)
                 }
@@ -1092,7 +1186,7 @@ fn standard_codecs(
         }
         if declares(m, rec.bounds, "key") && !std_pkg
             && (!core || option.is_some(map.get(reached, name)))
-            && !reaches_itself(graph, name) && record_key_ok(m, r, 0) {
+            && !frames && record_key_ok(m, r, 0) {
             record_key_codec(m, mut out, r, name)
         }
     }
@@ -1108,10 +1202,11 @@ fn standard_codecs(
             continue
         }
         if (core || std_pkg) && option.is_none(map.get(reached, name)) { continue }
-        let frames = reaches_itself(graph, name)
+        let (frames, mutual) = cycle_of(graph, name, mut work)
+        if mutual { continue }
         let mut ranges: List[source.syntax.Range] = list.new()
         for k in low(sum.variants) .. high(sum.variants) { list.push(mut ranges, m.variants[k].fields) }
-        if frames && !frame_group(m, graph, name, ranges) { continue }
+        if frames && !frame_group(m, name, ranges) { continue }
         let path = definition_path(m, u, name)
         sum_codec(m, mut out, s, name, path, package_of(m, u), frames)
     }
@@ -1361,6 +1456,7 @@ fn derive_standard_units(
     m: source.syntax.Module,
     mut generated: Bytes,
     mut visits: u64,
+    mut work: CodecGraphWork,
     mut names: List[String],
     mut owners: List[source.syntax.Owner],
     mut ends: List[u64],
@@ -1370,7 +1466,7 @@ fn derive_standard_units(
     for u in 0u64 .. list.len(m.units) {
         let unit = m.units[u]
         if unit.name == LIBRARY_START || codec_unit(unit) { continue }
-        let code = standard_codecs(m, int.narrow(u), groups[u], reached, mut visits)
+        let code = standard_codecs(m, int.narrow(u), groups[u], reached, mut visits, mut work)
         if !string.is_empty(code) {
             list.append(mut generated, string.as_bytes(code))
             list.push(mut names, if unit.name == PRELUDE_UNIT { "<core_codecs>" } else if unit.package == STD_PACKAGE { STD_DERIVED } else { clone(unit.name) })

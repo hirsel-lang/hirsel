@@ -720,7 +720,7 @@ fn codec_scaled_work(count: u64) -> (source.syntax.ReadWork, u64, u64) {
     let units = codec_scaled_units(count)
     let mut prior = check.source_reads(true)
     let read = observed_read(mut prior, units, true)
-    let (std_visits, std_bytes) = check.standard_codec_work(inc_read_units(units))
+    let (std_visits, _, std_bytes) = check.standard_codec_work(inc_read_units(units))
     (check.read_work(read), std_visits, std_bytes)
 }
 
@@ -751,5 +751,139 @@ fn codec_derivation_visits_scale_linearly_with_independent_units() -> Result[(),
     let work = check.read_work(warm)
     assert(work.scanned == 1 && work.derived_units == 4 * n)
     assert(work.derived_bytes == four.derived_bytes)
+    Ok(())
+}
+
+// A chain and a diamond over a sum listing itself, in one module: each declaration
+// decodes through the others, and the self-listing sum through its frame loop.
+type ChainHead: codec { mid: ChainMid, tag: u8 }
+type ChainMid: codec { tail: ChainTail }
+type ChainTail: codec { x: u16 }
+type DiamondTop: codec { left: DiamondSide, right: DiamondSide, low: List[DiamondLow] }
+type DiamondSide: codec { low: DiamondLow }
+type DiamondLow: codec = Empty | Leaf(u8) | Branch(List[DiamondLow])
+
+@test
+fn codec_derivation_round_trips_chains_and_diamonds_in_one_module() -> Result[(), ()] {
+    let chains: std.codec.Codec[ChainHead] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let head = ChainHead(mid: ChainMid(tail: ChainTail(x: 0x0102)), tag: 9)
+    let Ok(()) = std.codec.encode(chains, mut out, head) else { fail("chain") }
+    assert(out == b"\x02\x01\x09")
+    let Ok(back) = std.codec.decode(chains, out) else { fail("decode chain") }
+    assert(back.mid.tail.x == 0x0102 && back.tag == 9)
+    let diamonds: std.codec.Codec[DiamondTop] = std.codec.of()
+    let top = DiamondTop(
+        left: DiamondSide(low: Leaf(3)),
+        right: DiamondSide(low: Branch([Empty, Leaf(4)])),
+        low: [Branch([]), Leaf(5)],
+    )
+    let mut wire: Bytes = b"\x01\x00\x00\x00\x03"
+    list.append(mut wire, b"\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x04")
+    list.append(mut wire, b"\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x05")
+    let mut got: Bytes = list.new()
+    let Ok(()) = std.codec.encode(diamonds, mut got, top) else { fail("diamond") }
+    assert(got == wire)
+    let Ok(read) = std.codec.decode(diamonds, wire) else { fail("decode diamond") }
+    let mut again: Bytes = list.new()
+    let Ok(()) = std.codec.encode(diamonds, mut again, read) else { fail("diamond again") }
+    assert(again == wire)
+    let Error(Truncated(_)) = std.codec.decode(diamonds, list.slice(wire, 0, 20)) else { fail("cut") }
+    Ok(())
+}
+
+// Self-lists, self-fields, repeated and disconnected rows and a mutual cycle in one module.
+@test
+fn codec_derivation_classifies_cycles_in_one_module() -> Result[(), ()] {
+    let decls =
+        #|type Own: codec { kids: List[Own], n: u8 }
+        #|type Direct: codec { kid: Direct }
+        #|type Maybe: codec { kid: Option[Maybe] }
+        #|type Twice: codec { a: Lone, b: Lone, c: List[Lone] }
+        #|type Lone: codec + key { y: u16 }
+        #|type Apart: codec { z: u8 }
+        #|type PingA: codec { b: List[PingB] }
+        #|type PingB: codec = Stop | Go(List[PingA])
+        #|type OwnKey: codec + key { s: List[OwnKey] }
+        #|type Nest: codec { kids: List[Nest], removed old: Nest }
+        #|
+    let m = inc_read_units([("std.head", ""), ("m", decls)])
+    let code = check.standard_codec_source(m, 1)
+    for name in ["Own", "Twice", "Lone", "Apart", "OwnKey", "Nest"] {
+        assert(string.contains(code, "-> std.codec.Codec[\(name)]"))
+    }
+    for name in ["Direct", "Maybe", "PingA", "PingB"] {
+        assert(!string.contains(code, "-> std.codec.Codec[\(name)]"))
+    }
+    assert(string.contains(code, "-> std.codec.Key[Lone]") && !string.contains(code, "-> std.codec.Key[OwnKey]"))
+    Ok(())
+}
+
+// `count` declarations of one module, each named by a prefix letter and a three-digit
+// index: a chain ending in a scalar, a ring through lists, or `count` diamonds over a final
+// scalar record.
+fn codec_shape_units(shape: u8, count: u64) -> List[(String, String)] {
+    let mut decls = string.new()
+    for i in 100u64 .. 100 + count {
+        let next = if i + 1 == 100 + count { 100u64 } else { i + 1 }
+        if shape == 0 {
+            let field = if i + 1 == 100 + count { "u8" } else { "N\(i + 1)" }
+            string.push(mut decls, "type N\(i): codec { a: \(field) }\n")
+        } else if shape == 1 {
+            string.push(mut decls, "type C\(next): codec { a: List[C\(i)] }\n")
+        } else {
+            string.push(mut decls, "type D\(i): codec { l: L\(i), r: R\(i) }\n")
+            string.push(mut decls, "type L\(i): codec { d: D\(i + 1) }\ntype R\(i): codec { d: D\(i + 1) }\n")
+        }
+    }
+    if shape == 2 { string.push(mut decls, "type D\(100 + count): codec { a: u8 }\n") }
+    [("std.head", ""), ("m", take decls)]
+}
+
+fn codec_shape_work(shape: u8, count: u64) -> (u64, check.CodecGraphWork, u64) {
+    let (base_visits, base, base_bytes) = check.standard_codec_work(inc_read_units([("std.head", ""), ("m", "")]))
+    let (visits, work, size) = check.standard_codec_work(inc_read_units(codec_shape_units(shape, count)))
+    let delta = check.CodecGraphWork(
+        index: work.index - base.index,
+        vertices: work.vertices - base.vertices,
+        edges: work.edges - base.edges,
+        spelling: work.spelling - base.spelling,
+    )
+    (visits - base_visits, delta, size - base_bytes)
+}
+
+// Cycle checks of one module cost each declaration three index probes (its vertex, its
+// query, the mentions naming it), one vertex step and one step per edge, at every size.
+// Every name is four bytes, `u8` and `List` aside.
+@test
+fn codec_cycle_work_is_linear_in_one_module() -> Result[(), ()] {
+    for n in [4u64, 16, 64] {
+        // Chain: n vertices, n mentions (the last `u8`), n - 1 edges.
+        let (visits, chain, chain_bytes) = codec_shape_work(0, n)
+        assert(visits == 2 * n && chain.index == 3 * n && chain.vertices == n && chain.edges == n - 1)
+        assert(chain.spelling == 4 * n + 4 * (n - 1) + 2 + 4 * n && chain_bytes > 0)
+        // Ring: each declaration mentions `List` and the next, one cycle through all.
+        let (visits, ring, ring_bytes) = codec_shape_work(1, n)
+        assert(visits == 2 * n && ring.index == 4 * n && ring.vertices == n && ring.edges == n)
+        assert(ring.spelling == 16 * n && ring_bytes == 0)
+        // Diamonds: 3n + 1 vertices, 4n + 1 mentions (the last `u8`), 4n edges.
+        let (visits, diamond, diamond_bytes) = codec_shape_work(2, n)
+        let v = 3 * n + 1
+        assert(visits == 2 * v && diamond.index == 2 * v + 4 * n + 1)
+        assert(diamond.vertices == v && diamond.edges == 4 * n)
+        assert(diamond.spelling == 8 * v + 16 * n + 2 && diamond_bytes > chain_bytes)
+    }
+    // A warm one-declaration edit of the largest chain derives the bytes of a fresh read.
+    let mut units = codec_shape_units(2, 64)
+    let mut prior = check.source_reads(true)
+    let cold = observed_read(mut prior, units, true)
+    let cold_bytes = check.read_work(cold).derived_bytes
+    check.commit_reads(mut prior, take cold)
+    units[1].1 = swap(units[1].1, "type L130: codec { d: D131 }", "type L130: codec { d: D132 }")
+    let warm = observed_read(mut prior, units, true)
+    let mut fresh = check.source_reads(true)
+    let edited = observed_read(mut fresh, units, true)
+    assert(check.read_work(warm).derived_bytes == check.read_work(edited).derived_bytes)
+    assert(check.read_work(warm).derived_bytes == cold_bytes)
     Ok(())
 }
