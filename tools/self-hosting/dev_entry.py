@@ -74,7 +74,7 @@ def stage(dest: Path | None = None) -> dict:
     with NativeBuildCache.open() as cache, tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         work = Path(tmp)
         built, _ = prepared_build.launcher(cache, work / "build")
-        starter = place_starter.build(cache, work / "place-build")
+        starter = place_starter.build(cache, work / "place-build", driver=work / "build/driver")
         diag_data_sha, rule_links_sha = diag_catalogue.stage_units(ROOT, cache=cache)
         _, lock_witness_sha = lock_witness.stage_unit(ROOT)
         if launcher_inputs() != inputs:

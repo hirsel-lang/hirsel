@@ -226,6 +226,20 @@ class NativeBuildCacheLaws(unittest.TestCase):
             with self.assertRaises(Refused):
                 NativeBuildCache.open(loose_root, create=True)
 
+    def test_lookup_miss_does_not_scan_unrelated_packs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hirsel-nbc-miss-") as tmp:
+            base = Path(tmp)
+            root = base / "cache"
+            src = base / "main.hirsel"
+            src.write_text("fn main() -> i64 { 11 }\n")
+            spec = ComponentSpec(name="miss-check", units=(("main", src),))
+            with NativeBuildCache.open(root) as cache:
+                built = cache.build_component(spec, builder=lambda p, u, w: b"cached-bytes")
+                self.assertFalse(built.hit)
+                scope = bytes.fromhex(built.scope)
+                with patch.object(cache, "_run_tool", side_effect=AssertionError("miss scanned packs")):
+                    self.assertIsNone(cache.lookup(scope, b"\x00" * 32))
+
 
 if __name__ == "__main__":
     unittest.main()

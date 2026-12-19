@@ -125,19 +125,28 @@ def layout(compiler: Path, kit, work: Path, root: Path = ROOT) -> Path:
     return standalone(compiler, kit, units(root), ["--dir", ".", "--grant", "Random"], work / "place-starter", LIMIT)
 
 
-def build(cache, work: Path, root: Path = ROOT):
+def build(cache, work: Path, root: Path = ROOT, *, driver: Path | None = None, producer_env: dict | None = None):
     """Build or reuse the authenticated cached `place-starter` binary."""
-    dev_dir = work / "place-dev"
-    dev_dir.mkdir(parents=True, exist_ok=True)
-    driver = work / "place-driver"
-    built = producer.cached_driver(cache, root / "compiler", driver)
-    loaded = development.open_development(dev_dir)
+    if producer_env is not None:
+        loaded = producer_env
+    else:
+        dev_dir = work / "place-dev"
+        dev_dir.mkdir(parents=True, exist_ok=True)
+        loaded = development.open_development(dev_dir)
+    if driver is not None:
+        compiler_digest = sha256(_read_regular(driver)).hexdigest()
+        driver_path = driver
+    else:
+        work.mkdir(parents=True, exist_ok=True)
+        driver_path = work / "place-driver"
+        built = producer.cached_driver(cache, root / "compiler", driver_path)
+        compiler_digest = built.digest
     program_units = units(root)
     spec = ComponentSpec(
         "place-starter",
         tuple(program_units),
         deps=(
-            ("compiler", built.digest),
+            ("compiler", compiler_digest),
             ("shell", development.SHELL),
             ("descriptor", development.DESCRIPTOR),
             ("grants", sha256(b"Dir=.\nRandom\n").hexdigest()),
@@ -145,8 +154,10 @@ def build(cache, work: Path, root: Path = ROOT):
     )
 
     def _compile(_seed, resolved, tmp):
+        if sha256(_read_regular(driver_path)).hexdigest() != compiler_digest:
+            raise Refused("place starter compiler driver changed")
         dest = standalone(
-            driver,
+            driver_path,
             loaded["kit"],
             list(resolved),
             ["--dir", ".", "--grant", "Random"],
@@ -155,4 +166,4 @@ def build(cache, work: Path, root: Path = ROOT):
         )
         return dest.read_bytes()
 
-    return cache.build_component(spec, builder=_compile)
+    return cache.build_component(spec, producer=loaded, builder=_compile)

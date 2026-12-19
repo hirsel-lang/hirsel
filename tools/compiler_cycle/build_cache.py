@@ -215,13 +215,6 @@ def ensure_cache_tool(work: Path, producer: dict | None = None, *, repo: Path = 
     return dest, digest
 
 
-def _is_hex32_pack(name: str) -> bool:
-    if len(name) != 38 or not name.endswith(".hpack"):
-        return False
-    stem = name[:-6]
-    return all(c in "0123456789abcdefABCDEF" for c in stem)
-
-
 def _subkey(master: bytes, scope: bytes) -> bytes:
     return hmac.digest(master, b"hirsel.build-cache.subkey.v1\0" + scope, "sha256")
 
@@ -604,21 +597,6 @@ class NativeBuildCache:
             _check_private_dir(gen)
             if preferred.exists() or preferred.is_symlink():
                 return self._read_verified_pack(preferred, scope, key), preferred
-            for entry in sorted(gen.iterdir(), key=lambda p: p.name, reverse=True):
-                if not _is_hex32_pack(entry.name):
-                    continue
-                if entry == preferred:
-                    continue
-                raw = _read_regular_nofollow(entry, max_bytes=MAX_PACK_BYTES, single_link=True)
-                root, tag = _extract_root_and_tag(raw)
-                expected_tag = hmac.digest(_subkey(self._master_key, scope), root, "sha256")
-                if not hmac.compare_digest(expected_tag, tag):
-                    continue
-                try:
-                    body = self._run_tool(b"O" + scope + key + root + tag + _pack_u64(MAX_PACK_BYTES) + raw)
-                except Refused:
-                    continue
-                return body, entry
         return None
 
     def store(self, scope: bytes, key: bytes, data: bytes, *, producer: dict | None = None) -> Path:
