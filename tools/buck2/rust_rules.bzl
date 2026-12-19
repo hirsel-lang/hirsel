@@ -255,7 +255,6 @@ def _check_identity_deps(deps):
     return [component_target(dep) if dep == identities[0] else dep for dep in deps]
 
 _PACKAGE_PROGRAMS = {
-    "crates/hirsel-prof/src/lib.rs": ["post-release"],
     "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map", "compute-operations"],
     "crates/hirsel-core-driver/src/lib.rs": ["archive-object", "module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
     "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-add-options", "package-consent"],

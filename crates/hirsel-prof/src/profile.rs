@@ -142,13 +142,6 @@ impl CaptureMode {
             _ => Err(format!("unsupported .hprof capture_mode {mode:?}").into()),
         }
     }
-
-    pub(crate) fn is_replay(self) -> bool {
-        match self {
-            Self::Replay => true,
-            Self::Run | Self::Attach | Self::Rolling => false,
-        }
-    }
 }
 
 /// Capture provenance. Sample-derived counters are computed during finalization.

@@ -16,15 +16,9 @@ mod rolling;
 use host::rolling_cpu;
 mod runtime_names;
 pub use rolling::{ProfImageExec, run_rolling};
-mod tail;
 mod unwind;
 
 pub use profile::{CaptureMode, Profile, ProfileWriter, RunMeta};
-pub use query::post_release::{
-    ArrivalTotalsNs, DisjointTotalsNs, LatencySummaryNs, PostReleaseReport, ReplyUnitSummary,
-    RequestPostReleaseRow, post_release,
-};
-pub use query::{By, Group, Query, QueryResult, query};
 
 mod capture;
 pub use capture::{CaptureOptions, Launch, MemMode, ObservationOptions, replay};
