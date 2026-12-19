@@ -46,6 +46,11 @@ def ensure_staged(dest: Path | None = None) -> Path:
         image = launcher_image(dest)
         fd = verified_executable(dest, image)
         os.close(fd)
+        want_tasks = os.environ.get("HIRSEL_TARGET_SHELL_X86_64")
+        if want_tasks is not None:
+            record = json.loads((dest / "record.json").read_text())
+            if record.get("tasks_shell_digest") != _read_regular_sha256(Path(want_tasks).resolve(strict=True)):
+                raise Refused("staged live tasks shell differs from HIRSEL_TARGET_SHELL_X86_64")
     except (Refused, OSError, ValueError, KeyError):
         stage(dest)
     return dest / "hirsel"
@@ -129,15 +134,19 @@ def stage(dest: Path | None = None) -> dict:
         )
         dev_control_digest = _read_regular_sha256(new / "toolchain/libexec/hirsel/dev-control")
         place_starter_digest = _read_regular_sha256(new / "toolchain/libexec/hirsel/place-starter")
+        tasks_shell_digest = _read_regular_sha256(new / "toolchain/tasks-shell")
         if (lsp_digest is None or lsp_hcfg_schemas_digest is None
                 or dev_control_digest is None or place_starter_digest is None):
             raise Refused("missing staged lsp or libexec/hirsel helper")
+        if os.environ.get("HIRSEL_TARGET_SHELL_X86_64") is not None and tasks_shell_digest is None:
+            raise Refused("missing staged live tasks target shell")
         record = {
             "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
             "lsp_digest": lsp_digest,
             "lsp_hcfg_schemas_digest": lsp_hcfg_schemas_digest,
             "dev_control_digest": dev_control_digest,
             "place_starter_digest": place_starter_digest,
+            "tasks_shell_digest": tasks_shell_digest,
             "hit": built.hit,
             "diag_data_sha256": diag_data_sha, "rule_links_sha256": rule_links_sha,
             "lock_witness_sha256": lock_witness_sha,

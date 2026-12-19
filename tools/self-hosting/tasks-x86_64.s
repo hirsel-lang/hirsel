@@ -116,14 +116,18 @@
     ENTER_TASK
     mov rdi, rsi
     mov rsi, rdx
+    mov rdx, rcx
 
 .section .text.task_epilogue
     LEAVE_TASK
 
 .section .text.task_status
+    test rdx, rdx
+    je .Lstatus_ok
     sub rsp, 8
     FINISH
     add rsp, 8
+.Lstatus_ok:
     ret
 
 .section .text.task_spawn
@@ -317,4 +321,827 @@
     mov r11, rdx
     xor edx, edx
     add rsp, 8
+    ret
+
+.section .text.task_test_start
+    # Save initial argc/argv pointer (r12 from shell_start) in writable STATE[0].
+    mov eax, 0x3ff000
+    mov [rax], r12
+    sub rsp, 384
+    xor eax, eax
+    mov rdi, rsp
+    mov ecx, 48
+.Ltzero:
+    mov [rdi], rax
+    add rdi, 8
+    sub ecx, 1
+    jne .Ltzero
+    mov QWORD PTR [rsp], 67108864
+    mov QWORD PTR [rsp+40], 512
+    mov DWORD PTR [rsp+48], 1
+    mov DWORD PTR [rsp+52], 2
+    lea rax, [rsp+320]
+    mov [rsp+56], rax
+    mov QWORD PTR [rsp+64], 1
+    mov QWORD PTR [rsp+320], 9
+    mov rax, [rbx]
+    mov [rsp+360], rax
+    lea rax, [rbx+8]
+    mov [rsp+352], rax
+    mov rdi, rsp
+    lea rsi, [rsp+336]
+    lea rdx, [rsp+352]
+    lea rax, [rip+.Ltroot]
+    mov rcx, rax
+    IMPORT
+    movzx edi, al
+    mov eax, 231
+    syscall
+    ud2
+.Ltroot:
+    ENTER_TASK
+    mov r15, [rsi+24]
+    mov rsi, [r15]
+    mov eax, 0x3ff000
+    mov rdi, [rax]
+    sub rsp, 16
+    mov [rsp], rdx
+    .byte 0xe8
+    .long 0
+    mov r15, [rsp]
+    add rsp, 16
+    test rdx, rdx
+    jne .Ltroot_end
+    test rax, rax
+    je .Ltroot_end
+    mov eax, 2
+    mov [r15], al
+    mov [r15+1], r11b
+.Ltroot_end:
+    FINISH
+    LEAVE_TASK
+
+.section .text.task_stack_check
+    mov rax, [r14+24]
+    cmp rsp, rax
+    jb .Lstack_out
+    xor edx, edx
+    ret
+.Lstack_out:
+    STATUS_CALL
+
+.section .text.task_isolate_enter
+    mov rdi, r14
+    sub rsp, 8
+    IMPORT
+    movzx eax, al
+    mov r11, rdx
+    xor edx, edx
+    add rsp, 8
+    ret
+
+.section .text.task_isolate_leave
+    mov rdi, r14
+    VOID_CALL
+
+.section .text.task_isolate_catch
+    sub rsp, 8
+    mov rdx, rdi
+    FINISH
+    mov rdi, r14
+    IMPORT
+    add rsp, 8
+    movzx edx, dl
+    test edx, edx
+    je .Liso_ok
+    mov edx, 255
+.Liso_ok:
+    ret
+
+.section .text.task_fail_causes
+    STATUS_CALL
+
+.section .text.task_clean_fail
+    sub rsp, 24
+    mov [rsp+8], r12
+    mov r12, rsi
+    mov rdx, rdi
+    FINISH
+    test eax, eax
+    je .Lcf_done
+    movzx eax, BYTE PTR [r12+40]
+    or eax, 1
+    mov BYTE PTR [r12+40], al
+.Lcf_done:
+    mov r12, [rsp+8]
+    add rsp, 24
+    xor edx, edx
+    ret
+
+.section .text.task_channel_new
+    # Direct (cap, &Value, site, out_ptr). SysV sret, ctx, cap, site; Value on stack.
+    sub rsp, 72
+    mov [rsp+64], rcx
+    mov rcx, rdx
+    mov rdx, rdi
+    .irp off,0,8,16,24
+    mov r10, [rsi+\off]
+    mov [rsp+\off], r10
+    .endr
+    mov rsi, r14
+    lea rdi, [rsp+32]
+    IMPORT
+    mov r8, [rsp+64]
+    mov rax, [rsp+32]
+    mov [r8], rax
+    mov rax, [rsp+40]
+    mov [r8+8], rax
+    mov rax, [rsp+48]
+    mov [r8+16], rax
+    movzx edx, BYTE PTR [rsp+56]
+    add rsp, 72
+    test edx, edx
+    je .Lcn_ok
+    mov edx, 255
+.Lcn_ok:
+    ret
+
+.section .text.task_channel_send
+    sub rsp, 8
+    mov rcx, rdx
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, r14
+    IMPORT
+    add rsp, 8
+    mov edx, eax
+    shr edx, 8
+    and edx, 255
+    movzx eax, al
+    test edx, edx
+    je .Lcs_ok
+    mov edx, 255
+.Lcs_ok:
+    ret
+
+.section .text.task_channel_try_send
+    sub rsp, 8
+    IMPORT
+    add rsp, 8
+    movzx eax, al
+    xor edx, edx
+    ret
+
+.section .text.task_channel_receive
+    sub rsp, 8
+    mov rcx, rdx
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, r14
+    IMPORT
+    add rsp, 8
+    mov edx, eax
+    shr edx, 8
+    and edx, 255
+    movzx eax, al
+    test edx, edx
+    je .Lcr_ok
+    mov edx, 255
+.Lcr_ok:
+    ret
+
+.section .text.task_channel_try_receive
+    sub rsp, 8
+    IMPORT
+    add rsp, 8
+    movzx eax, al
+    xor edx, edx
+    ret
+
+.section .text.task_sender_drop
+    test rdi, rdi
+    je .Lsd_empty
+    VOID_CALL
+.Lsd_empty:
+    xor edx, edx
+    ret
+
+.section .text.task_receiver_drop
+    xor edx, edx
+    test rdi, rdi
+    je .Lrd_empty
+    STATUS_CALL
+.Lrd_empty:
+    ret
+
+.section .text.task_list_new
+    # Allocates 32-byte list header [data=0, len=0, cap=0, charge=0] with 0 logical charge.
+    sub rsp, 56
+    mov QWORD PTR [rsp], 0
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov ecx, 32
+    mov r8d, 8
+    xor r9d, r9d
+    IMPORT
+    mov rax, [rsp+16]
+    test rax, rax
+    je .Ltln_oom
+    xor ecx, ecx
+    mov [rax], rcx
+    mov [rax+8], rcx
+    mov [rax+16], rcx
+    mov [rax+24], rcx
+    add rsp, 56
+    xor edx, edx
+    ret
+.Ltln_oom:
+    mov rdi, r14
+    xor esi, esi
+    mov rdx, [rsp+24]
+    mov rcx, [rsp+32]
+    IMPORT
+    add rsp, 56
+    mov edx, 255
+    ret
+
+.section .text.task_map_alloc
+    # Direct (physical, charge) -> ptr + 16; stores charge at [ptr].
+    sub rsp, 72
+    mov [rsp+48], rdi
+    mov [rsp+56], rsi
+    mov rcx, rdi
+    add rcx, 16
+    jb .Ltma_ovf
+    mov QWORD PTR [rsp], 0
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov r9, rsi
+    mov rsi, r14
+    xor edx, edx
+    mov r8d, 16
+    IMPORT
+    mov rax, [rsp+16]
+    test rax, rax
+    je .Ltma_oom
+    mov rcx, [rsp+56]
+    mov [rax], rcx
+    xor edx, edx
+    mov [rax+8], rdx
+    add rax, 16
+    mov rdi, rax
+    mov rcx, [rsp+48]
+.Ltma_z8:
+    cmp rcx, 8
+    jb .Ltma_z1
+    mov [rdi], rdx
+    add rdi, 8
+    sub rcx, 8
+    jmp .Ltma_z8
+.Ltma_z1:
+    test rcx, rcx
+    je .Ltma_ok
+    mov BYTE PTR [rdi], dl
+    add rdi, 1
+    sub rcx, 1
+    jmp .Ltma_z1
+.Ltma_ok:
+    add rsp, 72
+    xor edx, edx
+    ret
+.Ltma_ovf:
+    mov QWORD PTR [rsp+24], -1
+    mov QWORD PTR [rsp+32], 0
+.Ltma_oom:
+    mov rdi, r14
+    xor esi, esi
+    mov rdx, [rsp+24]
+    mov rcx, [rsp+32]
+    IMPORT
+    add rsp, 72
+    mov edx, 255
+    ret
+
+.section .text.task_free
+    test rdi, rdi
+    je .Ltf_empty
+    sub rsp, 8
+    sub rdi, 16
+    mov rdx, [rdi]
+    mov rsi, rdi
+    mov rdi, r14
+    IMPORT
+    add rsp, 8
+.Ltf_empty:
+    xor edx, edx
+    ret
+
+.section .text.task_free_list
+    test rdi, rdi
+    je .Ltfl_empty
+    sub rsp, 24
+    mov [rsp+8], rdi
+    mov rsi, [rdi]
+    test rsi, rsi
+    je .Ltfl_hdr
+    mov rdx, [rdi+24]
+    mov rdi, r14
+    IMPORT
+.Ltfl_hdr:
+    mov rsi, [rsp+8]
+    xor edx, edx
+    mov rdi, r14
+    IMPORT
+    add rsp, 24
+.Ltfl_empty:
+    xor edx, edx
+    ret
+
+.section .text.task_list_reserve
+    # Direct (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8) -> element_ptr in rax.
+    sub rsp, 120
+    mov [rsp+48], rdi
+    mov [rsp+56], rsi
+    mov [rsp+64], rdx
+    mov [rsp+72], rcx
+    mov [rsp+80], r8
+    mov r9, [rdi+8]
+    mov r10, [rdi+16]
+    mov rax, r9
+    add rax, rdx
+    jb .Ltlr_ovf
+    mov [rsp+88], rax
+    cmp rax, r10
+    ja .Ltlr_grow
+    mov [rdi+8], rax
+    mov rax, r9
+    mul rsi
+    mov rcx, [rdi]
+    add rax, rcx
+    add rsp, 120
+    xor edx, edx
+    ret
+.Ltlr_grow:
+    # new_cap = max(max(old_cap * 2, need), minimum)
+    mov r11, r10
+    add r11, r10
+    jb .Ltlr_ovf
+    cmp r11, rax
+    jae .Ltlr_c1
+    mov r11, rax
+.Ltlr_c1:
+    cmp r11, r8
+    jae .Ltlr_c2
+    mov r11, r8
+.Ltlr_c2:
+    mov [rsp+96], r11
+    # new_phys = new_cap * stride
+    mov rax, r11
+    mul rsi
+    jo .Ltlr_ovf
+    mov [rsp+104], rax
+    test rax, rax
+    jne .Ltlr_phys_ok
+    mov eax, 8
+.Ltlr_phys_ok:
+    mov r10, rax
+    # new_charge = (new_cap * logical + 7) & ~7
+    mov QWORD PTR [rsp], 0
+    mov rax, r11
+    mov r9, [rsp+72]
+    mul r9
+    jo .Ltlr_chg_ovf
+    add rax, 7
+    jb .Ltlr_chg_ovf
+    and rax, -8
+    jmp .Ltlr_chg_done
+.Ltlr_chg_ovf:
+    mov QWORD PTR [rsp], 1
+    mov rax, -1
+.Ltlr_chg_done:
+    mov [rsp+112], rax
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov rcx, r10
+    mov r8d, 8
+    mov r9, rax
+    IMPORT
+    mov rdi, [rsp+16]
+    test rdi, rdi
+    je .Ltlr_oom
+    # Copy old_len * stride bytes, then zero remaining new_phys - old_bytes.
+    mov r8, [rsp+48]
+    mov rsi, [r8]
+    mov rax, [r8+8]
+    mov r10, [rsp+56]
+    mul r10
+    mov rcx, rax
+    mov r9, rdi
+.Ltlr_cp8:
+    cmp rcx, 8
+    jb .Ltlr_cp1
+    mov r10, [rsi]
+    mov [r9], r10
+    add rsi, 8
+    add r9, 8
+    sub rcx, 8
+    jmp .Ltlr_cp8
+.Ltlr_cp1:
+    test rcx, rcx
+    je .Ltlr_zero_tail
+    movzx r10d, BYTE PTR [rsi]
+    mov BYTE PTR [r9], r10b
+    add rsi, 1
+    add r9, 1
+    sub rcx, 1
+    jmp .Ltlr_cp1
+.Ltlr_zero_tail:
+    mov rcx, [rsp+104]
+    sub rcx, rax
+    xor r10d, r10d
+.Ltlr_zt8:
+    cmp rcx, 8
+    jb .Ltlr_zt1
+    mov [r9], r10
+    add r9, 8
+    sub rcx, 8
+    jmp .Ltlr_zt8
+.Ltlr_zt1:
+    test rcx, rcx
+    je .Ltlr_free_old
+    mov BYTE PTR [r9], r10b
+    add r9, 1
+    sub rcx, 1
+    jmp .Ltlr_zt1
+.Ltlr_free_old:
+    mov r8, [rsp+48]
+    mov rsi, [r8]
+    test rsi, rsi
+    je .Ltlr_commit
+    mov rdx, [r8+24]
+    mov rdi, r14
+    IMPORT
+.Ltlr_commit:
+    mov r8, [rsp+48]
+    mov rax, [r8+8]
+    mov r10, [rsp+56]
+    mul r10
+    mov rdi, [rsp+16]
+    mov [r8], rdi
+    mov rcx, [rsp+88]
+    mov [r8+8], rcx
+    mov rcx, [rsp+96]
+    mov [r8+16], rcx
+    mov rcx, [rsp+112]
+    mov [r8+24], rcx
+    add rax, rdi
+    add rsp, 120
+    xor edx, edx
+    ret
+.Ltlr_ovf:
+    mov QWORD PTR [rsp+24], -1
+    mov QWORD PTR [rsp+32], 0
+.Ltlr_oom:
+    mov rdi, r14
+    xor esi, esi
+    mov rdx, [rsp+24]
+    mov rcx, [rsp+32]
+    IMPORT
+    add rsp, 120
+    mov edx, 255
+    ret
+
+.section .text.task_sha256
+    # Direct (l=rdi) -> digest_ptr in rax (allocated as 16+32 with charge=0 header).
+    # Calls sha256_blocks via direct call ref, imports: alloc, free_value, alloc, raise_capacity.
+    sub rsp, 152
+    mov rax, [rdi]
+    mov [rsp+48], rax
+    mov rax, [rdi+8]
+    mov [rsp+56], rax
+    add rax, 72
+    jb .Ltsh_ovf
+    and rax, -64
+    mov [rsp+64], rax
+    mov QWORD PTR [rsp], 0
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov rcx, rax
+    mov r8d, 8
+    xor r9d, r9d
+    IMPORT
+    mov rdi, [rsp+16]
+    test rdi, rdi
+    je .Ltsh_oom
+    mov [rsp+72], rdi
+    # Zero whole padded buffer, copy input, write 0x80 and big-endian bit length.
+    mov rcx, [rsp+64]
+    mov r9, rdi
+    xor edx, edx
+.Ltsh_z8:
+    test rcx, rcx
+    je .Ltsh_cp
+    mov [r9], rdx
+    add r9, 8
+    sub rcx, 8
+    jmp .Ltsh_z8
+.Ltsh_cp:
+    mov rsi, [rsp+48]
+    mov r9, rdi
+    mov rcx, [rsp+56]
+.Ltsh_c1:
+    test rcx, rcx
+    je .Ltsh_pad
+    movzx edx, BYTE PTR [rsi]
+    mov BYTE PTR [r9], dl
+    add rsi, 1
+    add r9, 1
+    sub rcx, 1
+    jmp .Ltsh_c1
+.Ltsh_pad:
+    mov edx, 0x80
+    mov BYTE PTR [r9], dl
+    mov rax, [rsp+56]
+    shl rax, 3
+    bswap rax
+    mov rcx, [rsp+64]
+    mov [rdi+rcx-8], rax
+    # Initialize SHA-256 IV in [rsp+80..144] (8 qwords).
+    mov DWORD PTR [rsp+80], 0x6a09e667
+    mov DWORD PTR [rsp+88], 0xbb67ae85
+    mov DWORD PTR [rsp+96], 0x3c6ef372
+    mov DWORD PTR [rsp+104], 0xa54ff53a
+    mov DWORD PTR [rsp+112], 0x510e527f
+    mov DWORD PTR [rsp+120], 0x9b05688c
+    mov DWORD PTR [rsp+128], 0x1f83d9ab
+    mov DWORD PTR [rsp+136], 0x5be0cd19
+    lea rdi, [rsp+80]
+    mov rsi, [rsp+72]
+    mov rdx, [rsp+64]
+    shr rdx, 6
+    .byte 0xe8
+    .long 0
+    # Free padded buffer.
+    mov rdi, r14
+    mov rsi, [rsp+72]
+    xor edx, edx
+    IMPORT
+    # Allocate 16 + 32 bytes for digest with charge=0 header.
+    mov QWORD PTR [rsp], 0
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov ecx, 48
+    mov r8d, 16
+    xor r9d, r9d
+    IMPORT
+    mov rax, [rsp+16]
+    test rax, rax
+    je .Ltsh_oom
+    xor edx, edx
+    mov [rax], rdx
+    mov [rax+8], rdx
+    add rax, 16
+    lea rsi, [rsp+80]
+    xor ecx, ecx
+.Ltsh_out:
+    cmp ecx, 8
+    jae .Ltsh_done
+    mov edx, DWORD PTR [rsi+rcx*8]
+    bswap rdx
+    shr rdx, 32
+    mov DWORD PTR [rax+rcx*4], edx
+    add ecx, 1
+    jmp .Ltsh_out
+.Ltsh_done:
+    add rsp, 152
+    xor edx, edx
+    ret
+.Ltsh_ovf:
+    mov QWORD PTR [rsp+24], -1
+    mov QWORD PTR [rsp+32], 0
+.Ltsh_oom:
+    mov rdi, r14
+    xor esi, esi
+    mov rdx, [rsp+24]
+    mov rcx, [rsp+32]
+    IMPORT
+    add rsp, 152
+    mov edx, 255
+    ret
+
+.section .text.task_list_try_reserve
+    # Direct (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, out_cap=r9) -> 0 ok, 1 refused.
+    # Never raises or touches context.primary; writes (requested, available) to out_cap on refusal.
+    sub rsp, 120
+    mov [rsp+48], rdi
+    mov [rsp+56], rsi
+    mov [rsp+64], rdx
+    mov [rsp+72], rcx
+    mov [rsp+80], r8
+    mov [rsp+88], r9
+    mov r9, [rdi+8]
+    mov r10, [rdi+16]
+    mov rax, r9
+    add rax, rdx
+    jb .Ltltr_ovf
+    cmp rax, r10
+    ja .Ltltr_grow
+    add rsp, 120
+    xor eax, eax
+    xor edx, edx
+    ret
+.Ltltr_grow:
+    mov r11, r10
+    add r11, r10
+    jb .Ltltr_ovf
+    cmp r11, rax
+    jae .Ltltr_c1
+    mov r11, rax
+.Ltltr_c1:
+    cmp r11, r8
+    jae .Ltltr_c2
+    mov r11, r8
+.Ltltr_c2:
+    mov [rsp+96], r11
+    mov rax, r11
+    mul rsi
+    jo .Ltltr_ovf
+    mov [rsp+104], rax
+    test rax, rax
+    jne .Ltltr_phys_ok
+    mov eax, 8
+.Ltltr_phys_ok:
+    mov r10, rax
+    mov QWORD PTR [rsp], 0
+    mov rax, r11
+    mov r9, [rsp+72]
+    mul r9
+    jo .Ltltr_chg_ovf
+    add rax, 7
+    jb .Ltltr_chg_ovf
+    and rax, -8
+    jmp .Ltltr_alloc
+.Ltltr_ovf:
+    mov r10d, 8
+.Ltltr_chg_ovf:
+    mov QWORD PTR [rsp], 1
+    mov rax, -1
+.Ltltr_alloc:
+    mov [rsp+112], rax
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov rcx, r10
+    mov r8d, 8
+    mov r9, rax
+    IMPORT
+    mov rdi, [rsp+16]
+    test rdi, rdi
+    je .Ltltr_oom
+    mov r8, [rsp+48]
+    mov rsi, [r8]
+    mov rax, [r8+8]
+    mov r10, [rsp+56]
+    mul r10
+    mov rcx, rax
+    mov r9, rdi
+.Ltltr_cp8:
+    cmp rcx, 8
+    jb .Ltltr_cp1
+    mov r10, [rsi]
+    mov [r9], r10
+    add rsi, 8
+    add r9, 8
+    sub rcx, 8
+    jmp .Ltltr_cp8
+.Ltltr_cp1:
+    test rcx, rcx
+    je .Ltltr_zero_tail
+    movzx r10d, BYTE PTR [rsi]
+    mov BYTE PTR [r9], r10b
+    add rsi, 1
+    add r9, 1
+    sub rcx, 1
+    jmp .Ltltr_cp1
+.Ltltr_zero_tail:
+    mov rcx, [rsp+104]
+    sub rcx, rax
+    xor r10d, r10d
+.Ltltr_zt8:
+    cmp rcx, 8
+    jb .Ltltr_zt1
+    mov [r9], r10
+    add r9, 8
+    sub rcx, 8
+    jmp .Ltltr_zt8
+.Ltltr_zt1:
+    test rcx, rcx
+    je .Ltltr_free_old
+    mov BYTE PTR [r9], r10b
+    add r9, 1
+    sub rcx, 1
+    jmp .Ltltr_zt1
+.Ltltr_free_old:
+    mov r8, [rsp+48]
+    mov rsi, [r8]
+    test rsi, rsi
+    je .Ltltr_commit
+    mov rdx, [r8+24]
+    mov rdi, r14
+    IMPORT
+.Ltltr_commit:
+    mov r8, [rsp+48]
+    mov rdi, [rsp+16]
+    mov [r8], rdi
+    mov rcx, [rsp+96]
+    mov [r8+16], rcx
+    mov rcx, [rsp+112]
+    mov [r8+24], rcx
+    add rsp, 120
+    xor eax, eax
+    xor edx, edx
+    ret
+.Ltltr_oom:
+    mov r8, [rsp+88]
+    mov rax, [rsp+24]
+    mov [r8], rax
+    mov rax, [rsp+32]
+    mov [r8+8], rax
+    add rsp, 120
+    mov eax, 1
+    xor edx, edx
+    ret
+
+.section .text.task_map_try_alloc
+    # Direct (physical=rdi, charge=rsi, overflow=rdx, out_cap=rcx) -> ptr+16 or 0.
+    # Never raises or touches context.primary; writes (requested, available) to out_cap on refusal.
+    sub rsp, 72
+    mov [rsp+48], rdi
+    mov [rsp+56], rsi
+    mov [rsp+64], rcx
+    test rdx, rdx
+    jne .Ltmta_ovf
+    mov rcx, rdi
+    add rcx, 16
+    jb .Ltmta_ovf
+    mov QWORD PTR [rsp], 0
+    mov r9, rsi
+    jmp .Ltmta_alloc
+.Ltmta_ovf:
+    mov QWORD PTR [rsp], 1
+    mov ecx, 16
+    mov r9, -1
+.Ltmta_alloc:
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov r8d, 16
+    IMPORT
+    mov rax, [rsp+16]
+    test rax, rax
+    je .Ltmta_oom
+    mov rcx, [rsp+56]
+    mov [rax], rcx
+    xor edx, edx
+    mov [rax+8], rdx
+    add rax, 16
+    mov rdi, rax
+    mov rcx, [rsp+48]
+.Ltmta_z8:
+    cmp rcx, 8
+    jb .Ltmta_z1
+    mov [rdi], rdx
+    add rdi, 8
+    sub rcx, 8
+    jmp .Ltmta_z8
+.Ltmta_z1:
+    test rcx, rcx
+    je .Ltmta_ok
+    mov BYTE PTR [rdi], dl
+    add rdi, 1
+    sub rcx, 1
+    jmp .Ltmta_z1
+.Ltmta_ok:
+    add rsp, 72
+    xor edx, edx
+    ret
+.Ltmta_oom:
+    mov r8, [rsp+64]
+    mov rax, [rsp+24]
+    mov [r8], rax
+    mov rax, [rsp+32]
+    mov [r8+8], rax
+    add rsp, 72
+    xor eax, eax
+    xor edx, edx
     ret

@@ -1,9 +1,29 @@
-// The isolated live boundary has exactly one Tasks requirement. Reaching
-// task operations from any other root still fails closed.
+// The isolated live boundary has either one Tasks main entry, or a test suite
+// whose selected tests include at least one Tasks parameter alongside Dir/streams.
+fn has_task_param(c: check.Checked, row: u32) -> bool {
+    let params = view c.signatures[int.widen(row)].params
+    let mut found = false
+    for ty in params {
+        if ty == types.TASKS {
+            found = true
+        } else if ty != types.DIR && !types.is_stream(ty) {
+            return false
+        }
+    }
+    found
+}
+
 pub fn task_root(c: check.Checked) -> bool {
     let Some(entry) = c.entry else { return false }
     let params = view c.signatures[int.widen(entry)].params
-    list.len(params) == 1 && params[0] == types.TASKS
+    if list.len(params) == 1 && params[0] == types.TASKS { return true }
+    if !list.is_empty(c.test_dispatch) {
+        for (row, _) in c.test_dispatch {
+            if has_task_param(c, row) { return true }
+        }
+        return false
+    }
+    c.test_fixture != None && has_task_param(c, entry)
 }
 
 // The private client is a different root from the public Tasks entry. These
@@ -59,6 +79,7 @@ pub fn client_entry(m: source.syntax.Module, c: check.Checked) -> Result[ir.Body
 }
 
 const TASK_BODY: u8 = 12
+const TASK_CLEAN: u8 = 18
 
 // Source references stay local to the body across session repairs. The
 // runtime's file directory binds each range to its current source offset.
@@ -76,11 +97,18 @@ fn task_tick(mut l: Lower) {
     }
 }
 
+fn task_stack_check(mut l: Lower) {
+    if l.program.tasks && l.cur != None {
+        let site = task_site(mut l)
+        let _ = runtime(mut l, "task_stack_check", [site], 0, true)
+    }
+}
+
 // One Direct adapter per checked function. The outer SysV callback
 // establishes Context and passes the two pinned, word-aligned slots.
 fn task_body(m: source.syntax.Module, c: check.Checked, f: u32, mut p: Program) -> Result[ir.Body, String] {
     let sig = view c.signatures[int.widen(f)]
-    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let mut l = fresh(c, types.U64, replace(mut p, blank()))
     let first = block(mut l, 2)
     l.cur = Some(first)
     let args = params_of(l, first)
@@ -97,19 +125,48 @@ fn task_body(m: source.syntax.Module, c: check.Checked, f: u32, mut p: Program) 
     }
     let result = direct_result(mut l, f, n, base, take passed)
     store_words(mut l, args[0], 0, result)
-    ret(m, c, mut l, [])
+    let zero = constant(mut l, 0)
+    ret(m, c, mut l, [zero])
     assemble(take l, mut p)
 }
 
-fn task_layout(m: source.syntax.Module, c: check.Checked, mut l: Lower, layout_ptr: ir.ValueId, at: u64, ty: u32) -> Result[u64, String] {
+// Synchronous cleanup recipe for an abandoned task result or queued channel item.
+fn task_clean_body(m: source.syntax.Module, c: check.Checked, ty: u32, mut p: Program) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.U64, replace(mut p, blank()))
+    let first = block(mut l, 3)
+    l.cur = Some(first)
+    let args = params_of(l, first)
+    let vals = read_words(mut l, args[0], 0, words(m, c, ty))
+    let failed = block(mut l, 0)
+    let done = block(mut l, 0)
+    l.fail = Some(ir.BlockId(id: failed))
+    drop_value(m, c, mut l, ty, vals)
+    l.fail = None
+    if l.cur != None { jump(mut l, done, []) }
+    l.cur = Some(failed)
+    let st = one(runtime(mut l, "fail_status", [], 1, false))
+    let _ = runtime(mut l, "task_clean_fail", [st, args[2]], 0, false)
+    jump(mut l, done, [])
+    l.cur = Some(done)
+    let one_v = constant(mut l, 1)
+    ret(m, c, mut l, [one_v])
+    assemble(take l, mut p)
+}
+
+fn task_layout(m: source.syntax.Module, c: check.Checked, mut l: Lower, layout_ptr: ir.ValueId, at: u64, ty: u32, need_clean: bool) -> Result[u64, String] {
     let Some(size) = types.logical_size(m, c.tys, c.field_ty, ty) else { return Error("unsupported task layout") }
-    if needs_drop(m, c, mut l, ty) || types.reader_result(m, c.tys, ty) {
+    if types.reader_result(m, c.tys, ty) {
         return Error("task payload requires a cleanup recipe")
     }
     let count = constant(mut l, 8 * words(m, c, ty))
     let align = constant(mut l, 8)
     let logical = constant(mut l, size)
-    let clean = constant(mut l, 0)
+    let clean = if need_clean && needs_drop(m, c, mut l, ty) {
+        let ir.Direct(adapter) = helper(mut l, TASK_CLEAN, ty) else { fail("missing task clean adapter") }
+        one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
+    } else {
+        constant(mut l, 0)
+    }
     store_words(mut l, layout_ptr, at, [count, align, logical, clean])
     Ok(size)
 }
@@ -131,18 +188,22 @@ fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source
     }
     let grant = one(sub(m, c, mut l, m.args[first].value)?)
     let budget = one(sub(m, c, mut l, m.args[first + 1].value)?)
-    let input = sub(m, c, mut l, m.args[first + 2].value)?
+    let input_ty = sig.params[param]
+    let Some(take input) = value_at(m, c, mut l, m.args[first + 2].value, MOVE)? else { return Ok(None) }
     if l.cur == None { return Ok(None) }
+    let held = needs_drop(m, c, mut l, input_ty)
+    if held { list.push(mut l.scope, Temp(values: clone(input), ty: input_ty)) }
     let data = scratch_words(mut l, list.len(input) + 1)
     store_words(mut l, data, 0, input)
     let layout_ptr = scratch_words(mut l, 8)
-    let _ = task_layout(m, c, mut l, layout_ptr, 0, sig.params[param])?
-    let size = task_layout(m, c, mut l, layout_ptr, 4, sig.result)?
+    let _ = task_layout(m, c, mut l, layout_ptr, 0, input_ty, false)?
+    let size = task_layout(m, c, mut l, layout_ptr, 4, sig.result, true)?
     let ir.Direct(adapter) = helper(mut l, TASK_BODY, f) else { fail("missing task adapter") }
     let body = one(call(mut l, ir.TaskEntry(adapter), [], 1, false))
     let site = task_site(mut l)
     task_tick(mut l)
     let got = runtime(mut l, "task_spawn", [grant, budget, data, body, layout_ptr, site], 2, true)
+    if held { let _ = pop_hold(m, c, mut l) }
     let ok = block(mut l, 0)
     let no = block(mut l, 0)
     let done = block(mut l, words(m, c, ty))
@@ -162,8 +223,10 @@ fn spawn_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source
         let refused = variant_value(m, c, mut l, ty, 1, back)
         jump(mut l, done, refused)
     } else {
+        if held { list.push(mut l.scope, Temp(values: clone(input), ty: input_ty)) }
         let _ = runtime(mut l, "task_raise_capacity", [site, requested, got[1]], 0, true)
         close(mut l, ir.Unreachable)
+        if held { let _ = pop_hold(m, c, mut l) }
     }
     l.cur = Some(done)
     Ok(Some(params_of(l, done)))
@@ -222,31 +285,186 @@ fn join_task(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg: sourc
     Ok(Some(params_of(l, done)))
 }
 
-fn task_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32) -> Result[Values, String] {
-    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, e) else { return Error("expected call") }
-    let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else { return refuse(m, e, "expected task operation") }
-    let source.syntax.Name(token: t) = source.syntax.expr(m, q) else { return refuse(m, e, "expected core module") }
-    if !check.spelled(m, t, "task") { return refuse(m, e, "operation outside the isolated Tasks runtime") }
-    let name = check.token_text(m, n)
-    if name == "spawn" || name == "try_spawn" {
-        return spawn_task(m, c, mut l, e, args, ty, name == "try_spawn")
+fn channel_new_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, ty: u32) -> Result[Values, String] {
+    let pair = types.items(c.tys, ty)
+    if list.len(pair) != 2 { return Error("expected channel pair") }
+    let types.SenderOf(item_ty) = c.tys[int.widen(pair[0])] else { return Error("expected channel sender") }
+    let cap = one(sub(m, c, mut l, m.args[check.low(args)].value)?)
+    if l.cur == None { return Ok(None) }
+    let val_ptr = scratch_words(mut l, 4)
+    let size = task_layout(m, c, mut l, val_ptr, 0, item_ty, true)?
+    let out_ptr = scratch_words(mut l, 3)
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let _ = runtime(mut l, "task_channel_new", [cap, val_ptr, site, out_ptr], 0, true)
+    let sender = read_word(mut l, out_ptr, 0)
+    let receiver = read_word(mut l, out_ptr, 1)
+    let avail = read_word(mut l, out_ptr, 2)
+    let ok = block(mut l, 0)
+    let no = block(mut l, 0)
+    branch(mut l, sender, ok, no)
+    l.cur = Some(no)
+    let max = constant(mut l, 18446744073709551615)
+    let base = constant(mut l, 64)
+    let requested = if size == 0 {
+        base
+    } else {
+        let lim = constant(mut l, (18446744073709551615 - 64) / size)
+        let too_big = compare(mut l, ir.Gt, types.U64, cap, lim)
+        let item_sz = constant(mut l, size)
+        let prod = wrap(mut l, ir.Mul, cap, item_sz)
+        let total = wrap(mut l, ir.Add, prod, base)
+        select(mut l, too_big, max, total)
     }
-    if name == "join" || name == "try_join" {
-        return join_task(m, c, mut l, m.args[check.low(args)].value, ty, name == "try_join")
-    }
-    if name == "cancel" {
-        let h = one(sub(m, c, mut l, m.args[check.low(args)].value)?)
-        task_tick(mut l)
-        let _ = runtime(mut l, "task_cancel", [h], 0, false)
-        return Ok(Some([]))
-    }
-    if name == "check_cancel" {
-        task_tick(mut l)
+    let _ = runtime(mut l, "task_raise_capacity", [site, requested, avail], 0, true)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(ok)
+    Ok(Some([sender, receiver]))
+}
+
+fn channel_send_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, ty: u32, poll: bool) -> Result[Values, String] {
+    let first = check.low(args)
+    let s_ty = type_at(c, m.args[first].value)
+    let types.SenderOf(item_ty) = c.tys[int.widen(s_ty)] else { return Error("expected channel sender") }
+    let Some((_, err_ty)) = result_parts(c, ty) else { return Error("expected send result") }
+    let ch = one(sub(m, c, mut l, m.args[first].value)?)
+    let Some(take val) = value_at(m, c, mut l, m.args[first + 1].value, MOVE)? else { return Ok(None) }
+    if l.cur == None { return Ok(None) }
+    let buf = scratch_words(mut l, list.len(val) + 1)
+    store_words(mut l, buf, 0, val)
+    let done = block(mut l, words(m, c, ty))
+    if poll {
+        let code = one(runtime(mut l, "task_channel_try_send", [ch, buf], 1, false))
+        let zero = constant(mut l, 0)
+        let one_v = constant(mut l, 1)
+        let is_ok = compare(mut l, ir.Eq, types.U64, code, zero)
+        let ok_b = block(mut l, 0)
+        let err_b = block(mut l, 0)
+        branch(mut l, is_ok, ok_b, err_b)
+        l.cur = Some(ok_b)
+        jump(mut l, done, variant_value(m, c, mut l, ty, 0, []))
+        l.cur = Some(err_b)
+        let is_full = compare(mut l, ir.Eq, types.U64, code, one_v)
+        let full_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, is_full, full_b, closed_b)
+        l.cur = Some(full_b)
+        let e0 = variant_value(m, c, mut l, err_ty, 0, clone(val))
+        jump(mut l, done, variant_value(m, c, mut l, ty, 1, e0))
+        l.cur = Some(closed_b)
+        let e1 = variant_value(m, c, mut l, err_ty, 1, val)
+        jump(mut l, done, variant_value(m, c, mut l, ty, 1, e1))
+    } else {
+        let held = needs_drop(m, c, mut l, item_ty)
+        if held { list.push(mut l.scope, Temp(values: clone(val), ty: item_ty)) }
         let site = task_site(mut l)
-        let _ = runtime(mut l, "task_check_cancel", [site], 0, true)
-        return Ok(Some([]))
+        task_tick(mut l)
+        let sent = one(runtime(mut l, "task_channel_send", [ch, buf, site], 1, true))
+        if held { let _ = pop_hold(m, c, mut l) }
+        let ok_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, sent, ok_b, closed_b)
+        l.cur = Some(ok_b)
+        jump(mut l, done, variant_value(m, c, mut l, ty, 0, []))
+        l.cur = Some(closed_b)
+        let cerr = variant_value(m, c, mut l, err_ty, 0, val)
+        jump(mut l, done, variant_value(m, c, mut l, ty, 1, cerr))
     }
-    refuse(m, e, "unsupported task operation")
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn channel_receive_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: source.syntax.Range, ty: u32, poll: bool) -> Result[Values, String] {
+    let first = check.low(args)
+    let r_ty = type_at(c, m.args[first].value)
+    let types.ReceiverOf(item_ty) = c.tys[int.widen(r_ty)] else { return Error("expected channel receiver") }
+    let Some((_, err_ty)) = result_parts(c, ty) else { return Error("expected receive result") }
+    let ch = one(sub(m, c, mut l, m.args[first].value)?)
+    if l.cur == None { return Ok(None) }
+    let n = words(m, c, item_ty)
+    let buf = scratch_words(mut l, n + 1)
+    let done = block(mut l, words(m, c, ty))
+    if poll {
+        let code = one(runtime(mut l, "task_channel_try_receive", [ch, buf], 1, false))
+        let zero = constant(mut l, 0)
+        let one_v = constant(mut l, 1)
+        let is_ok = compare(mut l, ir.Eq, types.U64, code, zero)
+        let ok_b = block(mut l, 0)
+        let err_b = block(mut l, 0)
+        branch(mut l, is_ok, ok_b, err_b)
+        l.cur = Some(ok_b)
+        let got = read_words(mut l, buf, 0, n)
+        jump(mut l, done, variant_value(m, c, mut l, ty, 0, got))
+        l.cur = Some(err_b)
+        let is_empty = compare(mut l, ir.Eq, types.U64, code, one_v)
+        let empty_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, is_empty, empty_b, closed_b)
+        l.cur = Some(empty_b)
+        let e0 = variant_value(m, c, mut l, err_ty, 0, [])
+        jump(mut l, done, variant_value(m, c, mut l, ty, 1, e0))
+        l.cur = Some(closed_b)
+        let e1 = variant_value(m, c, mut l, err_ty, 1, [])
+        jump(mut l, done, variant_value(m, c, mut l, ty, 1, e1))
+    } else {
+        let site = task_site(mut l)
+        task_tick(mut l)
+        let got = one(runtime(mut l, "task_channel_receive", [ch, buf, site], 1, true))
+        let ok_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, got, ok_b, closed_b)
+        l.cur = Some(ok_b)
+        let val = read_words(mut l, buf, 0, n)
+        jump(mut l, done, variant_value(m, c, mut l, ty, 0, val))
+        l.cur = Some(closed_b)
+        let cerr = variant_value(m, c, mut l, err_ty, 0, [])
+        jump(mut l, done, variant_value(m, c, mut l, ty, 1, cerr))
+    }
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn try_task_or_channel_call(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source.syntax.ExprId, args: source.syntax.Range, ty: u32) -> Result[Option[Values], String] {
+    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, e) else { return Ok(None) }
+    let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else { return Ok(None) }
+    let source.syntax.Name(token: t) = source.syntax.expr(m, q) else { return Ok(None) }
+    let name = check.token_text(m, n)
+    if check.spelled(m, t, "task") {
+        if name == "spawn" || name == "try_spawn" {
+            return Ok(Some(spawn_task(m, c, mut l, e, args, ty, name == "try_spawn")?))
+        }
+        if name == "join" || name == "try_join" {
+            return Ok(Some(join_task(m, c, mut l, m.args[check.low(args)].value, ty, name == "try_join")?))
+        }
+        if name == "cancel" {
+            let h = one(sub(m, c, mut l, m.args[check.low(args)].value)?)
+            task_tick(mut l)
+            let _ = runtime(mut l, "task_cancel", [h], 0, false)
+            return Ok(Some(Some([])))
+        }
+        if name == "check_cancel" {
+            task_tick(mut l)
+            let site = task_site(mut l)
+            let _ = runtime(mut l, "task_check_cancel", [site], 0, true)
+            return Ok(Some(Some([])))
+        }
+        let s = source.syntax.token(m, check.token_of(m, e)).span
+        return Error("@\(s.start): unsupported task operation")
+    }
+    if check.spelled(m, t, "channel") {
+        if name == "new" {
+            return Ok(Some(channel_new_call(m, c, mut l, args, ty)?))
+        }
+        if name == "send" || name == "try_send" {
+            return Ok(Some(channel_send_call(m, c, mut l, args, ty, name == "try_send")?))
+        }
+        if name == "receive" || name == "try_receive" {
+            return Ok(Some(channel_receive_call(m, c, mut l, args, ty, name == "try_receive")?))
+        }
+        let s = source.syntax.token(m, check.token_of(m, e)).span
+        return Error("@\(s.start): unsupported channel operation")
+    }
+    Ok(None)
 }
 
 // Byte limits belong to Context. A step scope additionally installs a
@@ -290,4 +508,67 @@ fn task_bound(m: source.syntax.Module, c: check.Checked, mut l: Lower, e: source
     join_legs(m, c, mut l, e, legs, join, ty)?
     l.cur = Some(join)
     Ok(Some(params_of(l, join)))
+}
+
+fn task_causes_loop(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    it: source.syntax.ExprId,
+    pt: source.syntax.PatId,
+    b: source.syntax.ExprId,
+    consuming: bool,
+    before: u64,
+) -> Result[Values, String] {
+    if consuming {
+        return refuse(m, it, "consuming a task cause chain is outside the native subset")
+    }
+    let xs = sub(m, c, mut l, it)?
+    if l.cur == None { return Ok(None) }
+    let s = l.slots
+    l.slots += 1
+    let sa = slot_address(mut l, s)
+    emit(mut l, ir.Store(address: sa, value: xs[0]))
+    let head = block(mut l, 0)
+    let body_b = block(mut l, 0)
+    let step_b = block(mut l, 0)
+    let exit_b = block(mut l, 0)
+    jump(mut l, head, list.new())
+    l.cur = Some(head)
+    let cur = load(mut l, slot_address(mut l, s))
+    branch(mut l, cur, body_b, exit_b)
+    l.cur = Some(body_b)
+    let mark = list.len(l.scope)
+    let w0 = read_word(mut l, cur, 0)
+    let w1 = read_word(mut l, cur, 1)
+    let cap = read_word(mut l, cur, 2)
+    let site_w = read_word(mut l, cur, 3)
+    let shift63 = constant(mut l, 63)
+    let msb = binary_op(mut l, ir.Shr, types.U64, cap, shift63)
+    let mask63 = constant(mut l, 9223372036854775807)
+    let kind_bits = binary_op(mut l, ir.BitAnd, types.U64, cap, mask63)
+    let four_c = constant(mut l, 4)
+    let zero_c = constant(mut l, 0)
+    let tag = select(mut l, msb, kind_bits, four_c)
+    let p0 = select(mut l, msb, w0, cur)
+    let p1 = select(mut l, msb, w1, zero_c)
+    let never = block(mut l, 0)
+    test(m, c, mut l, pt, [tag, p0, p1, site_w], never, true, 0, 0)?
+    let f = Frame(head: step_b, for_step: true, exit: exit_b, scope: mark, count: None)
+    list.push(mut l.loops, f)
+    let _ = sub(m, c, mut l, b)?
+    close_to(m, c, mut l, mark)
+    jump(mut l, step_b, list.new())
+    let _ = list.pop(mut l.loops)
+    l.cur = Some(step_b)
+    task_tick(mut l)
+    let cur2 = load(mut l, slot_address(mut l, s))
+    let next_cell = read_word(mut l, cur2, 4)
+    emit(mut l, ir.Store(address: slot_address(mut l, s), value: next_cell))
+    jump(mut l, head, list.new())
+    l.cur = Some(never)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(exit_b)
+    close_to(m, c, mut l, before)
+    Ok(Some(list.new()))
 }

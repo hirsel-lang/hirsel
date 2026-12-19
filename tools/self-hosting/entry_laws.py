@@ -172,3 +172,91 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
     Ok(())
 }
 """, "Stdout", [], [([], b"", 0, b"ababde", b"")])
+
+
+def check_task_owned_and_channels(paired):
+    paired("task_owned", b"""fn identity(take s: String) -> String { take s }
+fn grow_bytes(take b: Bytes) -> u64 {
+    let mut buf = take b
+    list.push(mut buf, 99u8)
+    list.len(buf)
+}
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let h = task.spawn(t, bytes 1024, string.from("owned"), identity)
+    let Ok(got) = task.join(take h) else { fail("owned join") }
+    assert(got == "owned")
+    let h2 = task.spawn(t, bytes 4096, clone(b"abc"), grow_bytes)
+    let Ok(n) = task.join(take h2) else { fail("bytes join") }
+    assert(n == 4u64)
+    let abandoned = task.spawn(t, bytes 1024, string.from("dropme"), identity)
+    drop(take abandoned)
+    Ok(())
+}
+""")
+    paired("task_channels", b"""resource type Boxed: send {
+    raw: Bytes,
+    dropped: Sender[()],
+} drop(b) {
+    let _ = channel.try_send(b.dropped, ())
+}
+fn worker(take job: (Boxed, Sender[()])) -> bool waits {
+    let (take input, take ready) = take job
+    assert(list.len(input.raw) == 4u64)
+    result.unwrap(channel.send(ready, ()))
+    loop { task.check_cancel() }
+}
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let (ready, started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (dropped, released): (Sender[()], Receiver[()]) = channel.new(1)
+    let Ok(take inp) = Boxed(raw: clone(b"wasm"), dropped: take dropped) else { fail("boxed") }
+    let mut h = task.spawn(t, bytes 4096, (take inp, take ready), worker)
+    result.unwrap(channel.receive(started))
+    task.cancel(mut h)
+    let Error(Cancelled(_)) = task.join(take h) else { fail("cancel") }
+    let Ok(()) = channel.try_receive(released) else { fail("finalizer before join") }
+    Ok(())
+}
+""")
+    paired("task_isolate_stack", b"""fn deep(n: u64) -> u64 {
+    let mut pad: Inline[u64, 512] = [0u64; 512]
+    pad[n % 512u64] = n
+    if n == 0u64 { pad[0u64] } else { deep(n - 1u64) + pad[n % 512u64] - n + 1u64 }
+}
+fn count_stack(take r: Result[Result[u64, Causes], Capacity]) -> u64 {
+    match take r {
+        Ok(Error(causes)) => {
+            let mut n = 0u64
+            for cause in causes {
+                if let Stack = cause.kind { n += 1u64 } else { n += 100u64 }
+            }
+            n
+        },
+        _ => 999u64,
+    }
+}
+pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    let _ = t
+    assert(count_stack(isolate(fn() -> u64 { deep(1000000u64) })) == 1u64)
+    let cap_seen = bound bytes 256 {
+        let r = isolate(fn() -> Bytes {
+            let mut b: Bytes = list.new()
+            list.fill(mut b, 4096u64, 1u8)
+            take b
+        })
+        match take r {
+            Ok(Error(causes)) => {
+                let mut seen = false
+                for cause in causes {
+                    if let Capacity(c) = cause.kind {
+                        if c.requested > c.available { seen = true }
+                    }
+                }
+                seen
+            },
+            _ => false,
+        }
+    }
+    let Ok(true) = cap_seen else { fail("cap") }
+    Ok(())
+}
+""")

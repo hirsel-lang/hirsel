@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from itertools import accumulate
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,6 +29,38 @@ from tools.compiler_cycle.errors import Refused
 from tools.lib.atomic import atomic_write_bytes
 
 
+LIVE_TASKS_V2 = "115a7137803ff3c97a98bc0182653508911d15ceb8acb2754ed2d533e8c54709"
+
+
+def _load_live_tasks_shell():
+    raw_path = os.environ.get("HIRSEL_TARGET_SHELL_X86_64")
+    if raw_path is None:
+        return None
+    if not raw_path:
+        raise Refused("HIRSEL_TARGET_SHELL_X86_64 is empty")
+    try:
+        shell_path = Path(raw_path).resolve(strict=True)
+        data = _read_regular_nofollow(shell_path)
+    except OSError as error:
+        raise Refused(f"cannot read HIRSEL_TARGET_SHELL_X86_64 ({raw_path}): {error}") from None
+    import bootstrap_kit
+    try:
+        names = bootstrap_kit._elf_section(data, b".hirsel_host_names")
+        task_abi = bootstrap_kit._elf_section(data, b".hirsel_task_abi")
+        if names is None or task_abi is None:
+            raise ValueError("missing .hirsel_host_names or .hirsel_task_abi section")
+        exports = [n for n in names.split(b"\0") if n]
+        if len(exports) != 68:
+            raise ValueError(f"expected 68 live task exports, found {len(exports)}")
+        abi = sha256(names + b"\0" + task_abi).hexdigest()
+        if abi != LIVE_TASKS_V2:
+            raise ValueError(f"live task shell ABI digest {abi} != {LIVE_TASKS_V2}")
+        bootstrap_kit.check_abi(data, "full", "live tasks target shell")
+    except ValueError as error:
+        raise Refused(f"invalid HIRSEL_TARGET_SHELL_X86_64: {error}") from None
+    return data, sha256(data).hexdigest()
+
+
 def constant(name, digest):
     literal = "".join(f"\\x{byte:02x}" for byte in bytes.fromhex(digest))
     return f'fn {name}() -> Bytes {{ b"{literal}" }}\n'.encode()
@@ -37,9 +70,11 @@ def owner_units(
     compiler, pin, standard, schemas, cli,
     lsp_digest, lsp_std_digest, lsp_hcfg_schemas_digest,
     dev_control_digest, place_starter_digest,
+    tasks_shell_digest="",
 ):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
             + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR)
+            + constant("tasks_shell_pin", tasks_shell_digest)
             + constant("lsp_pin", lsp_digest) + constant("lsp_std_pin", lsp_std_digest)
             + constant("lsp_hcfg_schemas_pin", lsp_hcfg_schemas_digest)
             + constant("dev_control_pin", dev_control_digest)
@@ -270,6 +305,11 @@ def launcher(cache, work):
     diag_data = diag_catalogue.explain_data_cached(cache, ROOT)
     cli = cli_args_differential.units(diag_data)
     tools = cli_dev_loop.toolchain(work, loaded["kit"])
+    live_tasks = _load_live_tasks_shell()
+    tasks_shell_digest = ""
+    if live_tasks is not None:
+        atomic_write_bytes(tools / "tasks-shell", live_tasks[0], mode=0o400)
+        tasks_shell_digest = live_tasks[1]
     std_kit = (tools / "std@1.capture").read_bytes()
     standard = sha256(std_kit).hexdigest()
     schemas = sha256((tools / "builtin-schemas.capture").read_bytes()).hexdigest()
@@ -284,7 +324,7 @@ def launcher(cache, work):
     owner = owner_units(
         compiler[1], built.digest, standard, schemas, cli,
         lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
-        dev_ctrl.digest, starter.digest,
+        dev_ctrl.digest, starter.digest, tasks_shell_digest,
     )
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
@@ -327,7 +367,7 @@ def launcher(cache, work):
     if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(
             compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"]),
             lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
-            dev_ctrl.digest, starter.digest):
+            dev_ctrl.digest, starter.digest, tasks_shell_digest):
         raise Refused("launcher sources changed during build or reuse")
     atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
     return result, owner

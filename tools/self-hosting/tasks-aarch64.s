@@ -152,15 +152,18 @@
     ENTER_TASK
     mov x0, x1
     mov x1, x2
+    mov x2, x3
     bl .
     bl .
     LEAVE_TASK
 .Lskip:
 
 .section .text.task_status
+    cbz x1, .Lstatus_ok
     str x30, [sp, #-16]!
     FINISH
     ldr x30, [sp], #16
+.Lstatus_ok:
     ret
 
 .macro CALL
@@ -318,3 +321,724 @@
     and w0, w0, #255
     mov x2, x1
     RETURN
+
+.section .text.task_test_start
+    brk #2
+    add x16, x16, #0
+    mov x19, x16
+    ldr x9, [x1, #-8]
+    cmp x9, w0, uxtw
+    b.ne .Ltrefused
+    sub x24, x1, #8
+    ldr x9, [x19], #8
+    mov x20, #0x400000
+    sub x20, x20, #4096
+    sub x21, x20, x9
+    and x22, x21, #-65536
+    mov x23, #0x400000
+    sub x23, x23, x22
+    mov x0, x22
+    mov x1, x23
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, x22
+    b.ne .Ltrefused
+.Ltheaders:
+    cmp x20, x21
+    b.eq .Ltprotect
+    ldp w9, w10, [x19], #8
+    stp x9, x10, [x20, #-16]!
+    str x19, [x20, #-8]!
+    add x19, x19, x9
+    add x19, x19, #7
+    and x19, x19, #-8
+    b .Ltheaders
+.Ltprotect:
+    mov x9, #0x400000
+    sub x9, x9, #4096
+    str x24, [x9]
+    sub x1, x23, #4096
+    cbz x1, .Ltskip_mprot
+    mov x0, x22
+    mov x2, #1
+    mov x8, #226
+    svc #0
+    cbnz x0, .Ltrefused
+.Ltskip_mprot:
+    sub sp, sp, #384
+    mov x9, sp
+    mov x10, #24
+.Ltzero:
+    stp xzr, xzr, [x9], #16
+    subs x10, x10, #1
+    b.ne .Ltzero
+    mov x9, #67108864
+    str x9, [sp]
+    mov x9, #512
+    str x9, [sp, #40]
+    mov x9, #1
+    mov w10, #2
+    stp w9, w10, [sp, #48]
+    add x10, sp, #320
+    stp x10, x9, [sp, #56]
+    mov x9, #9
+    str x9, [sp, #320]
+    ldr x9, [x19], #8
+    stp x19, x9, [sp, #352]
+    mov x0, sp
+    add x1, sp, #336
+    add x2, sp, #352
+    adr x3, .Ltroot
+    IMPORT
+    and w0, w0, #255
+    b .Ltexit
+.Ltrefused:
+    mov w0, #103
+.Ltexit:
+    mov x8, #94
+    svc #0
+    brk #0
+.Ltroot:
+    ENTER_TASK
+    ldr x10, [x1, #24]
+    ldr x1, [x10]
+    mov x9, #0x400000
+    sub x9, x9, #4096
+    ldr x0, [x9]
+    str x2, [sp, #-16]!
+    bl .
+    ldr x9, [sp], #16
+    cbnz x1, .Ltend
+    cbz x0, .Ltend
+    mov w10, #2
+    strb w10, [x9]
+    strb w2, [x9, #1]
+.Ltend:
+    FINISH
+    LEAVE_TASK
+
+.section .text.task_stack_check
+    mov x9, sp
+    ldr x10, [x28, #24]
+    cmp x9, x10
+    b.lo .Lstack_out
+    RETURN
+.Lstack_out:
+    CHECK
+
+.section .text.task_isolate_enter
+    mov x0, x28
+    CALL
+    and w0, w0, #255
+    mov x2, x1
+    RETURN
+
+.section .text.task_isolate_leave
+    mov x0, x28
+    CALL
+    RETURN
+
+.section .text.task_isolate_catch
+    str x30, [sp, #-16]!
+    mov x1, x0
+    FINISH
+    mov x0, x28
+    IMPORT
+    ldr x30, [sp], #16
+    STATUS
+
+.section .text.task_fail_causes
+    CHECK
+
+.section .text.task_clean_fail
+    stp x30, x19, [sp, #-16]!
+    mov x19, x1
+    mov x1, x0
+    FINISH
+    cbz w0, .Lcf_done
+    ldrb w9, [x19, #40]
+    orr w9, w9, #1
+    strb w9, [x19, #40]
+.Lcf_done:
+    ldp x30, x19, [sp], #16
+    RETURN
+
+.section .text.task_channel_new
+    stp x30, x19, [sp, #-48]!
+    mov x19, x3
+    add x8, sp, #16
+    THREE
+    IMPORT
+    ldr x9, [sp, #16]
+    str x9, [x19]
+    ldr x9, [sp, #24]
+    str x9, [x19, #8]
+    ldr x9, [sp, #32]
+    str x9, [x19, #16]
+    ldrb w1, [sp, #40]
+    ldp x30, x19, [sp], #48
+    STATUS
+
+.section .text.task_channel_send
+    THREE
+    CALL
+    lsr w1, w0, #8
+    and w0, w0, #255
+    STATUS
+
+.section .text.task_channel_try_send
+    CALL
+    and w0, w0, #255
+    RETURN
+
+.section .text.task_channel_receive
+    THREE
+    CALL
+    lsr w1, w0, #8
+    and w0, w0, #255
+    STATUS
+
+.section .text.task_channel_try_receive
+    CALL
+    and w0, w0, #255
+    RETURN
+
+.section .text.task_sender_drop
+    cbz x0, .Lsd_empty
+    CALL
+.Lsd_empty:
+    RETURN
+
+.section .text.task_receiver_drop
+    cbz x0, .Lrd_empty
+    CHECK
+.Lrd_empty:
+    RETURN
+
+.section .text.task_list_new
+    str x30, [sp, #-48]!
+    add x8, sp, #16
+    mov x0, x28
+    mov x1, xzr
+    mov x2, #32
+    mov x3, #8
+    mov x4, xzr
+    mov x5, xzr
+    mov x6, xzr
+    IMPORT
+    ldr x0, [sp, #16]
+    cbz x0, .Ltln_oom
+    stp xzr, xzr, [x0]
+    stp xzr, xzr, [x0, #16]
+    ldr x30, [sp], #48
+    RETURN
+.Ltln_oom:
+    mov x0, x28
+    mov x1, xzr
+    ldr x2, [sp, #24]
+    ldr x3, [sp, #32]
+    IMPORT
+    ldr x30, [sp], #48
+    mov w1, #255
+    ret
+
+.section .text.task_map_alloc
+    stp x30, x19, [sp, #-64]!
+    stp x20, x21, [sp, #16]
+    mov x19, x0
+    mov x20, x1
+    adds x2, x0, #16
+    b.cs .Ltma_ovf
+    add x8, sp, #32
+    mov x0, x28
+    mov x1, xzr
+    mov x3, #16
+    mov x4, x20
+    mov x5, xzr
+    mov x6, xzr
+    IMPORT
+    ldr x0, [sp, #32]
+    cbz x0, .Ltma_oom
+    stp x20, xzr, [x0]
+    add x0, x0, #16
+    mov x9, x0
+    mov x10, x19
+.Ltma_z8:
+    cmp x10, #8
+    b.lo .Ltma_z1
+    str xzr, [x9], #8
+    sub x10, x10, #8
+    b .Ltma_z8
+.Ltma_z1:
+    cbz x10, .Ltma_ok
+    strb wzr, [x9], #1
+    sub x10, x10, #1
+    b .Ltma_z1
+.Ltma_ok:
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #64
+    RETURN
+.Ltma_ovf:
+    mov x2, #-1
+    mov x3, xzr
+    b .Ltma_raise
+.Ltma_oom:
+    ldr x2, [sp, #40]
+    ldr x3, [sp, #48]
+.Ltma_raise:
+    mov x0, x28
+    mov x1, xzr
+    IMPORT
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #64
+    mov w1, #255
+    ret
+
+.section .text.task_free
+    cbz x0, .Ltf_empty
+    sub x1, x0, #16
+    ldr x2, [x1]
+    mov x0, x28
+    CALL
+.Ltf_empty:
+    RETURN
+
+.section .text.task_free_list
+    cbz x0, .Ltfl_empty
+    stp x30, x19, [sp, #-16]!
+    mov x19, x0
+    ldr x1, [x19]
+    cbz x1, .Ltfl_hdr
+    ldr x2, [x19, #24]
+    mov x0, x28
+    IMPORT
+.Ltfl_hdr:
+    mov x0, x28
+    mov x1, x19
+    mov x2, xzr
+    IMPORT
+    ldp x30, x19, [sp], #16
+.Ltfl_empty:
+    RETURN
+
+.section .text.task_list_reserve
+    stp x30, x19, [sp, #-112]!
+    stp x20, x21, [sp, #16]
+    stp x22, x23, [sp, #32]
+    stp x24, x25, [sp, #48]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x3
+    ldr x9, [x19, #8]
+    ldr x10, [x19, #16]
+    adds x22, x9, x2
+    b.cs .Ltlr_ovf
+    cmp x22, x10
+    b.hi .Ltlr_grow
+    str x22, [x19, #8]
+    mul x9, x9, x20
+    ldr x0, [x19]
+    add x0, x0, x9
+    b .Ltlr_ret
+.Ltlr_grow:
+    adds x23, x10, x10
+    b.cs .Ltlr_ovf
+    cmp x23, x22
+    csel x23, x23, x22, hs
+    cmp x23, x4
+    csel x23, x23, x4, hs
+    mul x24, x23, x20
+    umulh x9, x23, x20
+    cbnz x9, .Ltlr_ovf
+    mov x2, x24
+    cbnz x2, .Ltlr_phys_ok
+    mov x2, #8
+.Ltlr_phys_ok:
+    mov x5, xzr
+    mul x25, x23, x21
+    umulh x9, x23, x21
+    cbnz x9, .Ltlr_chg_ovf
+    adds x25, x25, #7
+    b.cs .Ltlr_chg_ovf
+    and x25, x25, #-8
+    b .Ltlr_chg_done
+.Ltlr_chg_ovf:
+    mov x5, #1
+    mov x25, #-1
+.Ltlr_chg_done:
+    add x8, sp, #64
+    mov x0, x28
+    mov x1, xzr
+    mov x3, #8
+    mov x4, x25
+    mov x6, xzr
+    IMPORT
+    ldr x11, [sp, #64]
+    cbz x11, .Ltlr_oom
+    ldr x12, [x19]
+    ldr x13, [x19, #8]
+    mul x13, x13, x20
+    mov x9, x11
+    mov x10, x13
+.Ltlr_cp8:
+    cmp x10, #8
+    b.lo .Ltlr_cp1
+    ldr x14, [x12], #8
+    str x14, [x9], #8
+    sub x10, x10, #8
+    b .Ltlr_cp8
+.Ltlr_cp1:
+    cbz x10, .Ltlr_zt
+    ldrb w14, [x12], #1
+    strb w14, [x9], #1
+    sub x10, x10, #1
+    b .Ltlr_cp1
+.Ltlr_zt:
+    sub x10, x24, x13
+.Ltlr_zt8:
+    cmp x10, #8
+    b.lo .Ltlr_zt1
+    str xzr, [x9], #8
+    sub x10, x10, #8
+    b .Ltlr_zt8
+.Ltlr_zt1:
+    cbz x10, .Ltlr_free_old
+    strb wzr, [x9], #1
+    sub x10, x10, #1
+    b .Ltlr_zt1
+.Ltlr_free_old:
+    ldr x1, [x19]
+    cbz x1, .Ltlr_commit
+    ldr x2, [x19, #24]
+    mov x0, x28
+    IMPORT
+.Ltlr_commit:
+    ldr x11, [sp, #64]
+    ldr x13, [x19, #8]
+    mul x13, x13, x20
+    str x11, [x19]
+    str x22, [x19, #8]
+    str x23, [x19, #16]
+    str x25, [x19, #24]
+    add x0, x11, x13
+.Ltlr_ret:
+    ldp x24, x25, [sp, #48]
+    ldp x22, x23, [sp, #32]
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #112
+    RETURN
+.Ltlr_ovf:
+    mov x2, #-1
+    mov x3, xzr
+    b .Ltlr_raise
+.Ltlr_oom:
+    ldr x2, [sp, #72]
+    ldr x3, [sp, #80]
+.Ltlr_raise:
+    mov x0, x28
+    mov x1, xzr
+    IMPORT
+    ldp x24, x25, [sp, #48]
+    ldp x22, x23, [sp, #32]
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #112
+    mov w1, #255
+    ret
+
+.section .text.task_sha256
+    stp x30, x19, [sp, #-160]!
+    stp x20, x21, [sp, #16]
+    stp x22, x23, [sp, #32]
+    ldr x19, [x0]
+    ldr x20, [x0, #8]
+    adds x21, x20, #72
+    b.cs .Ltsh_ovf
+    and x21, x21, #-64
+    add x8, sp, #48
+    mov x0, x28
+    mov x1, xzr
+    mov x2, x21
+    mov x3, #8
+    mov x4, xzr
+    mov x5, xzr
+    mov x6, xzr
+    IMPORT
+    ldr x22, [sp, #48]
+    cbz x22, .Ltsh_oom
+    mov x9, x22
+    mov x10, x21
+.Ltsh_z8:
+    cbz x10, .Ltsh_cp
+    str xzr, [x9], #8
+    sub x10, x10, #8
+    b .Ltsh_z8
+.Ltsh_cp:
+    mov x9, x22
+    mov x10, x19
+    mov x11, x20
+.Ltsh_c1:
+    cbz x11, .Ltsh_pad
+    ldrb w12, [x10], #1
+    strb w12, [x9], #1
+    sub x11, x11, #1
+    b .Ltsh_c1
+.Ltsh_pad:
+    mov w12, #0x80
+    strb w12, [x9]
+    lsl x12, x20, #3
+    rev x12, x12
+    sub x13, x21, #8
+    str x12, [x22, x13]
+    add x9, sp, #80
+    ldr w10, .Ltsh_iv0
+    str x10, [x9]
+    ldr w10, .Ltsh_iv1
+    str x10, [x9, #8]
+    ldr w10, .Ltsh_iv2
+    str x10, [x9, #16]
+    ldr w10, .Ltsh_iv3
+    str x10, [x9, #24]
+    ldr w10, .Ltsh_iv4
+    str x10, [x9, #32]
+    ldr w10, .Ltsh_iv5
+    str x10, [x9, #40]
+    ldr w10, .Ltsh_iv6
+    str x10, [x9, #48]
+    ldr w10, .Ltsh_iv7
+    str x10, [x9, #56]
+    mov x0, x9
+    mov x1, x22
+    lsr x2, x21, #6
+    bl .
+    mov x0, x28
+    mov x1, x22
+    mov x2, xzr
+    IMPORT
+    add x8, sp, #48
+    mov x0, x28
+    mov x1, xzr
+    mov x2, #48
+    mov x3, #16
+    mov x4, xzr
+    mov x5, xzr
+    mov x6, xzr
+    IMPORT
+    ldr x0, [sp, #48]
+    cbz x0, .Ltsh_oom
+    stp xzr, xzr, [x0]
+    add x0, x0, #16
+    add x9, sp, #80
+    mov x10, xzr
+.Ltsh_out:
+    cmp x10, #8
+    b.hs .Ltsh_done
+    ldr x11, [x9, x10, lsl #3]
+    rev w11, w11
+    str w11, [x0, x10, lsl #2]
+    add x10, x10, #1
+    b .Ltsh_out
+.Ltsh_done:
+    ldp x22, x23, [sp, #32]
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #160
+    RETURN
+.Ltsh_ovf:
+    mov x2, #-1
+    mov x3, xzr
+    b .Ltsh_raise
+.Ltsh_oom:
+    ldr x2, [sp, #56]
+    ldr x3, [sp, #64]
+.Ltsh_raise:
+    mov x0, x28
+    mov x1, xzr
+    IMPORT
+    ldp x22, x23, [sp, #32]
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #160
+    mov w1, #255
+    ret
+.Ltsh_iv0:
+    .word 0x6a09e667
+.Ltsh_iv1:
+    .word 0xbb67ae85
+.Ltsh_iv2:
+    .word 0x3c6ef372
+.Ltsh_iv3:
+    .word 0xa54ff53a
+.Ltsh_iv4:
+    .word 0x510e527f
+.Ltsh_iv5:
+    .word 0x9b05688c
+.Ltsh_iv6:
+    .word 0x1f83d9ab
+.Ltsh_iv7:
+    .word 0x5be0cd19
+
+.section .text.task_list_try_reserve
+    # Direct (l=x0, stride=x1, count=x2, logical=x3, minimum=x4, out_cap=x5) -> 0 ok, 1 refused.
+    stp x30, x19, [sp, #-112]!
+    stp x20, x21, [sp, #16]
+    stp x22, x23, [sp, #32]
+    stp x24, x25, [sp, #48]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x3
+    mov x22, x5
+    ldr x9, [x19, #8]
+    ldr x10, [x19, #16]
+    adds x11, x9, x2
+    b.cs .Ltltr_ovf
+    cmp x11, x10
+    b.hi .Ltltr_grow
+    mov x0, xzr
+    b .Ltltr_ret
+.Ltltr_grow:
+    adds x23, x10, x10
+    b.cs .Ltltr_ovf
+    cmp x23, x11
+    csel x23, x23, x11, hs
+    cmp x23, x4
+    csel x23, x23, x4, hs
+    mul x24, x23, x20
+    umulh x9, x23, x20
+    cbnz x9, .Ltltr_ovf
+    mov x2, x24
+    cbnz x2, .Ltltr_phys_ok
+    mov x2, #8
+.Ltltr_phys_ok:
+    mov x5, xzr
+    mul x25, x23, x21
+    umulh x9, x23, x21
+    cbnz x9, .Ltltr_chg_ovf
+    adds x25, x25, #7
+    b.cs .Ltltr_chg_ovf
+    and x25, x25, #-8
+    b .Ltltr_alloc
+.Ltltr_ovf:
+    mov x2, #8
+.Ltltr_chg_ovf:
+    mov x5, #1
+    mov x25, #-1
+.Ltltr_alloc:
+    add x8, sp, #64
+    mov x0, x28
+    mov x1, xzr
+    mov x3, #8
+    mov x4, x25
+    mov x6, xzr
+    IMPORT
+    ldr x11, [sp, #64]
+    cbz x11, .Ltltr_oom
+    ldr x12, [x19]
+    ldr x13, [x19, #8]
+    mul x13, x13, x20
+    mov x9, x11
+    mov x10, x13
+.Ltltr_cp8:
+    cmp x10, #8
+    b.lo .Ltltr_cp1
+    ldr x14, [x12], #8
+    str x14, [x9], #8
+    sub x10, x10, #8
+    b .Ltltr_cp8
+.Ltltr_cp1:
+    cbz x10, .Ltltr_zt
+    ldrb w14, [x12], #1
+    strb w14, [x9], #1
+    sub x10, x10, #1
+    b .Ltltr_cp1
+.Ltltr_zt:
+    sub x10, x24, x13
+.Ltltr_zt8:
+    cmp x10, #8
+    b.lo .Ltltr_zt1
+    str xzr, [x9], #8
+    sub x10, x10, #8
+    b .Ltltr_zt8
+.Ltltr_zt1:
+    cbz x10, .Ltltr_free_old
+    strb wzr, [x9], #1
+    sub x10, x10, #1
+    b .Ltltr_zt1
+.Ltltr_free_old:
+    ldr x1, [x19]
+    cbz x1, .Ltltr_commit
+    ldr x2, [x19, #24]
+    mov x0, x28
+    IMPORT
+.Ltltr_commit:
+    ldr x11, [sp, #64]
+    str x11, [x19]
+    str x23, [x19, #16]
+    str x25, [x19, #24]
+    mov x0, xzr
+.Ltltr_ret:
+    ldp x24, x25, [sp, #48]
+    ldp x22, x23, [sp, #32]
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #112
+    RETURN
+.Ltltr_oom:
+    ldr x9, [sp, #72]
+    ldr x10, [sp, #80]
+    stp x9, x10, [x22]
+    mov x0, #1
+    b .Ltltr_ret
+
+.section .text.task_map_try_alloc
+    # Direct (physical=x0, charge=x1, overflow=x2, out_cap=x3) -> ptr+16 or 0.
+    stp x30, x19, [sp, #-80]!
+    stp x20, x21, [sp, #16]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x3
+    cbnz x2, .Ltmta_ovf
+    adds x2, x0, #16
+    b.cs .Ltmta_ovf
+    mov x4, x1
+    mov x5, xzr
+    b .Ltmta_alloc
+.Ltmta_ovf:
+    mov x2, #16
+    mov x4, #-1
+    mov x5, #1
+.Ltmta_alloc:
+    add x8, sp, #32
+    mov x0, x28
+    mov x1, xzr
+    mov x3, #16
+    mov x6, xzr
+    IMPORT
+    ldr x0, [sp, #32]
+    cbz x0, .Ltmta_oom
+    str x20, [x0]
+    str xzr, [x0, #8]
+    add x0, x0, #16
+    mov x9, x0
+    mov x10, x19
+.Ltmta_z8:
+    cmp x10, #8
+    b.lo .Ltmta_z1
+    str xzr, [x9], #8
+    sub x10, x10, #8
+    b .Ltmta_z8
+.Ltmta_z1:
+    cbz x10, .Ltmta_ret
+    strb wzr, [x9], #1
+    sub x10, x10, #1
+    b .Ltmta_z1
+.Ltmta_ret:
+    ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #80
+    RETURN
+.Ltmta_oom:
+    ldr x9, [sp, #40]
+    ldr x10, [sp, #48]
+    stp x9, x10, [x21]
+    mov x0, xzr
+    b .Ltmta_ret

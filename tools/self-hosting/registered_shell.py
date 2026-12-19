@@ -494,13 +494,8 @@ fn exercise(t: Tasks) waits {
     for grants in ([], ["--grant", "Clock"], grant * 2):
         refuse(active, grants, b"entry capability requires a matching grant")
     refuse(active, grant, b"standalone layout refused: shell descriptor differs from pin", "0" * 64)
-    refuse(b"""fn identity(take s: String) -> String { take s }
-pub fn main(t: Tasks) -> Result[(), Exit] waits {
-    let h = task.spawn(t, bytes 64, "owned", identity)
-    let _ = task.join(take h)
-    Ok(())
-}
-""", grant, b"task payload requires a cleanup recipe")
+    from entry_laws import check_task_owned_and_channels
+    check_task_owned_and_channels(paired)
     obj = subprocess.run([compiler, "native-object", *grant, f"main:{len(active)}"],
                          input=active, capture_output=True)
     expect(obj, 70, b"", b"Tasks requires a verified target shell\n")

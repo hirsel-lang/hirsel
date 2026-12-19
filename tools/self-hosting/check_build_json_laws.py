@@ -286,6 +286,7 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
     rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json"], compiler)
     assert rc == 1 and err == "", (rc, out, err)
     assert "wasm_box.hirsel:148" in json.loads(out)["error"]["message"], out
+    staged_rec = json.loads((dev_entry.staged_dir() / "record.json").read_text())
     if has_repo_wasm:
         for ext in (f"wasm_laws={repo_wasm_laws}", "wasm_laws=../core/programs/wasm_laws"):
             rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture", ext], compiler)
@@ -302,14 +303,23 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
         assert_envelope(doc, command="test", contract="execute", exit_code=0)
         assert doc["result"]["passed"] is True and doc["result"]["summary"]["passed"] == 25, doc
         assert doc["result"]["summary"]["cached"] == 0, doc
-        rc, out, err = _run(["test", "hirsel-code-admission", "--exact",
-                             "local/hirsel_code_admission@0/publication/pinned_box",
-                             "--json", "--rerun", "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
-        assert rc == 70 and err == "", (rc, out, err)
-        doc = json.loads(out)
-        assert doc["v"] == 2 and doc["command"] == "test" and doc["contract"] == "execute" and doc["exit"] == 70, doc
-        assert doc["exit_class"] == "forwarded" and doc["outcome"] == {"kind": "Refused", "effect": "none"}, doc
-        assert doc["result"] is None and doc["error"]["message"] == "unsupported entry capability", doc
+        if staged_rec.get("tasks_shell_digest"):
+            rc, out, err = _run(["test", "hirsel-code-admission", "--json", "--rerun",
+                                 "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
+            assert rc == 0 and err == "", (rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="test", contract="execute", exit_code=0)
+            assert doc["result"]["passed"] is True and doc["result"]["summary"]["passed"] == 28, doc
+        else:
+            rc, out, err = _run(["test", "hirsel-code-admission", "--exact",
+                                 "local/hirsel_code_admission@0/publication/pinned_box",
+                                 "--json", "--rerun", "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
+            assert rc == 70 and err == "", (rc, out, err)
+            doc = json.loads(out)
+            assert doc["v"] == 2 and doc["command"] == "test" and doc["contract"] == "execute" and doc["exit"] == 70, doc
+            assert doc["exit_class"] == "forwarded" and doc["outcome"] == {"kind": "Refused", "effect": "none"}, doc
+            assert (doc["result"] is None
+                    and doc["error"]["message"] == "Tasks requires a staged live target shell (set HIRSEL_TARGET_SHELL_X86_64 and restage)"), doc
 
     # End-to-end Direct @test(wasm_laws: Dir) from an unrelated /tmp project directory:
     # absolute + cwd-relative --fixture, real box.wasm byte/SHA-256 verification,
@@ -469,11 +479,19 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
         assert_envelope(doc, command="test", contract="execute", exit_code=0)
         assert doc["result"]["passed"] is True and doc["result"]["tests"][0]["definition"] == "local/app@1/laws/pure"
 
-        rc, out, err = _run(["test", "app", "--exact", "local/app@1/laws/pinned", "--json",
-                             "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
-        assert rc == 70 and err == "", (rc, out, err)
-        msg = json.loads(out)["error"]["message"]
-        assert "unsupported" in msg and "capability" in msg, msg
+        if staged_rec.get("tasks_shell_digest"):
+            rc, out, err = _run(["test", "app", "--exact", "local/app@1/laws/pinned", "--json",
+                                 "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+            assert rc == 0 and err == "", (rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="test", contract="execute", exit_code=0)
+            assert doc["result"]["passed"] is True and doc["result"]["tests"][0]["definition"] == "local/app@1/laws/pinned"
+        else:
+            rc, out, err = _run(["test", "app", "--exact", "local/app@1/laws/pinned", "--json",
+                                 "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+            assert rc == 70 and err == "", (rc, out, err)
+            msg = json.loads(out)["error"]["message"]
+            assert msg == "Tasks requires a staged live target shell (set HIRSEL_TARGET_SHELL_X86_64 and restage)", msg
 
         # Syntax, bad name, and repeated fixture name refusals -> exit 2 invalid_input.
         for bad_arg, needle in (
