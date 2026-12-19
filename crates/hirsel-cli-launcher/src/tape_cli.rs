@@ -227,13 +227,7 @@ pub fn verification_json(report: &format::verify::VerifyReport) -> io::Result<se
             ),
         )?;
     }
-    let bytes = hirsel_core_eval::validate::run_program(
-        "hirsel.tape-report.v1",
-        include_bytes!(concat!("../tape-report.", "ir")),
-        include_bytes!(concat!("../tape-report.", "digest")),
-        facts,
-    )
-    .map_err(io::Error::other)?;
+    let bytes = crate::plan("tape-report", facts).map_err(io::Error::other)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

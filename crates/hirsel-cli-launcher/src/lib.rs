@@ -31,13 +31,29 @@ pub mod toolchain;
 use hirsel_core_ids::{DefPath, encoding};
 use std::io;
 
+pub(crate) fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    #[cfg(any(test, feature = "host-test-fixtures"))]
+    {
+        static FIXTURE: std::sync::Once = std::sync::Once::new();
+        FIXTURE.call_once(|| {
+            if let Some(driver) = std::env::var_os("HIRSEL_DEV_TEST_DRIVER") {
+                let compiler = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join(driver)
+                    .canonicalize()
+                    .expect("HIRSEL_DEV_TEST_DRIVER");
+                hirsel_compiler::plans::install(
+                    hirsel_compiler::plans::Plans::installed(&compiler)
+                        .expect("plans beside HIRSEL_DEV_TEST_DRIVER"),
+                );
+            }
+        });
+    }
+    hirsel_compiler::plans::run(name, input)
+}
+
 pub fn run_saved_plan(input: Vec<u8>) -> Result<Vec<u8>, String> {
-    hirsel_core_eval::validate::run_program(
-        "hirsel.saved-plan.v1",
-        include_bytes!(concat!("../saved-plan.", "ir")),
-        include_bytes!(concat!("../saved-plan.", "digest")),
-        input,
-    )
+    crate::plan("saved-plan", input)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,13 +65,7 @@ pub(crate) enum AwsEndpointClass {
 
 pub(crate) fn aws_endpoint_class(endpoint: &str, aws_region: &str) -> io::Result<AwsEndpointClass> {
     let facts = encoding::encode_fixed(&(endpoint, aws_region))?;
-    let bytes = hirsel_core_eval::validate::run_program(
-        "hirsel.aws-endpoint.v1",
-        include_bytes!(concat!("../aws-endpoint.", "ir")),
-        include_bytes!(concat!("../aws-endpoint.", "digest")),
-        facts,
-    )
-    .map_err(io::Error::other)?;
+    let bytes = crate::plan("aws-endpoint", facts).map_err(io::Error::other)?;
     match bytes.as_slice() {
         [0] => Ok(AwsEndpointClass::Aws),
         [1] => Ok(AwsEndpointClass::Other),
@@ -143,13 +153,7 @@ pub(crate) fn write_child_network_settings(
             allowances.hw_timestamps,
         ),
     ))?;
-    let rendered = hirsel_core_eval::validate::run_program(
-        "hirsel.net-allowances.v1",
-        include_bytes!(concat!("../net-allowances.", "ir")),
-        include_bytes!(concat!("../net-allowances.", "digest")),
-        facts,
-    )
-    .map_err(io::Error::other)?;
+    let rendered = crate::plan("net-allowances", facts).map_err(io::Error::other)?;
     let path = scratch.join("network-settings.hcfg");
     std::fs::write(&path, rendered)?;
     Ok(path)
@@ -162,13 +166,8 @@ pub(crate) mod fleet_settings {
     type Error = Box<dyn std::error::Error>;
 
     fn run(facts: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let bytes = hirsel_core_eval::validate::run_program(
-            "hirsel.fleet-settings.v1",
-            include_bytes!(concat!("../fleet-settings.", "ir")),
-            include_bytes!(concat!("../fleet-settings.", "digest")),
-            facts,
-        )
-        .map_err(|error| -> Error { error.into() })?;
+        let bytes =
+            crate::plan("fleet-settings", facts).map_err(|error| -> Error { error.into() })?;
         match bytes.split_first() {
             Some((0, payload)) => Ok(payload.to_vec()),
             Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
@@ -228,13 +227,7 @@ pub(crate) mod fleet_settings {
 
 // Definition-miss suggestions use this pinned program. All misses return a message.
 fn suggestion(facts: Vec<u8>) -> io::Result<Vec<u8>> {
-    let bytes = hirsel_core_eval::validate::run_program(
-        "hirsel.suggestions.v1",
-        include_bytes!(concat!("../suggestions.", "ir")),
-        include_bytes!(concat!("../suggestions.", "digest")),
-        facts,
-    )
-    .map_err(io::Error::other)?;
+    let bytes = crate::plan("suggestions", facts).map_err(io::Error::other)?;
     match bytes.split_first() {
         Some((0, _)) => Ok(bytes),
         Some((1, message)) => Err(io::Error::new(
@@ -280,13 +273,8 @@ pub mod sizing {
     type Error = Box<dyn std::error::Error>;
 
     pub fn read(raw: &[u8]) -> Result<Evidence, Error> {
-        let bytes = hirsel_core_eval::validate::run_program(
-            "hirsel.sizing-evidence.v1",
-            include_bytes!(concat!("../sizing-evidence.", "ir")),
-            include_bytes!(concat!("../sizing-evidence.", "digest")),
-            raw.to_vec(),
-        )
-        .map_err(|error| -> Error { error.into() })?;
+        let bytes = crate::plan("sizing-evidence", raw.to_vec())
+            .map_err(|error| -> Error { error.into() })?;
         match bytes.split_first() {
             Some((0, payload)) => {
                 let (json_text, lines, root_limit): (String, Vec<String>, Option<u64>) =

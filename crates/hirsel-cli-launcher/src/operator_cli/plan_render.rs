@@ -5,22 +5,11 @@ use crate::operator::{ClassLine, Decision, Forward, Front, Preview, ProcessReaso
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-type Renderer = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>;
-thread_local! {
-    static PREVIEW: Box<Renderer> = Box::new(hirsel_core_eval::validate::prepare_program(
-        "hirsel.operator-preview.v1",
-        include_bytes!(concat!("../../operator-preview.", "ir")),
-        include_bytes!(concat!("../../operator-preview.", "digest")),
-    ).expect("sealed operator preview"));
-}
-
 fn render<T: DeserializeOwned>(tag: u32, write: impl FnOnce(&mut Writer)) -> T {
     let mut w = Writer::default();
     w.u32(tag);
     write(&mut w);
-    let output = PREVIEW
-        .with(|run| run(w.0))
-        .expect("operator preview wire format");
+    let output = crate::plan("operator-preview", w.0).expect("operator preview wire format");
     serde_json::from_slice(&output).expect("operator preview JSON")
 }
 

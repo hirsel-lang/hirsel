@@ -64,7 +64,10 @@ TEST_FILES_ENV = {
         "HIRSEL_EXPLAIN_HELPER": "//:toolchain-helpers[explain]",
     },
     "hirsel-cli-unittest": FAULT_LAW_FILES | {
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
+        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
+        # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
+        "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
+        "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
         "HIRSEL_DEV_TEST_CACHE": "//:dev-fixture-cache",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
@@ -76,12 +79,18 @@ TEST_FILES_ENV = {
         "HIRSEL_PACK_HOST_TEST_HELPER": "//:hirsel-cli-bin-hirsel-pack-host",
     },
     "hirsel-cli-operator-unittest": {
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
+        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
+        # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
+        "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
+        "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
     },
     "hirsel-cli-launcher-unittest": {
         "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
+        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
+        # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
+        "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
+        "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
         "HIRSEL_PLACE_TEST_NODE": "//tools/buck2:sdk-node[bin/node]",

@@ -269,6 +269,11 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source-arm", hirsel="//:hirsel-cli-bin-hirsel",
          base_runtime="//:hirsel-core-rt-base-archives[aarch64]",
          arm="//tools/buck2/native-toolchain:arm")
+    emit(out, "hirsel_plans_worker", name="hirsel-plans", hirsel="//:hirsel-cli-bin-hirsel",
+         base_runtime="//:core-driver-base-runtime-pic", visibility=["PUBLIC"])
+    emit(out, "hirsel_plans_worker", name="hirsel-plans-arm", hirsel="//:hirsel-cli-bin-hirsel",
+         base_runtime="//:hirsel-core-rt-base-archives[aarch64]",
+         arm="//tools/buck2/native-toolchain:arm")
     emit(out, "hirsel_script_test", name="test-source-worker-pins", script="tools/tests/source_worker_pins.py", data=[],
          needs_llvm=False, files_env={"SOURCE_BINDER": "//:hirsel-pin-source", "SOURCE_WORKER": "//:hirsel-read-source",
                                       "BASE": "//:core-driver-base-runtime-pic",
@@ -277,9 +282,10 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
     emit(out, "hirsel_compiler_pair",
          name="hirsel-compiler-pair", hirsel="//:hirsel-cli-bin-hirsel",
          worker="//:hirsel-worker-bin-hirsel-worker", read_source="//:hirsel-read-source",
-         guest="//:hirsel-guest-check", visibility=["PUBLIC"])
+         plans="//:hirsel-plans", guest="//:hirsel-guest-check", visibility=["PUBLIC"])
     emit(out, "hirsel_compiler_pair", name="hirsel-compiler-pair-arm", hirsel="//:hirsel-cli-bin-hirsel",
-         worker="//:aarch64-std-worker", read_source="//:hirsel-read-source-arm")
+         worker="//:aarch64-std-worker", read_source="//:hirsel-read-source-arm",
+         plans="//:hirsel-plans-arm")
     compiler_bins = {"pin": "//:hirsel-compiler-pair[pin]", "hirsel": "//:hirsel-compiler-pair[hirsel]",
                      "hirsel-worker": "//:hirsel-compiler-pair[hirsel-worker]",
                      "hirsel-read-source": "//:hirsel-compiler-pair[hirsel-read-source]"}

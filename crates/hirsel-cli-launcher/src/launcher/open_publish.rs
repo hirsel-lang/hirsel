@@ -117,13 +117,7 @@ impl Wire for Tree {
 }
 
 fn validate(input: Writer) -> Result<(), Failure> {
-    let reply = hirsel_core_eval::validate::run_program(
-        "hirsel.source-tree.v1",
-        include_bytes!(concat!("../../source-tree.", "ir")),
-        include_bytes!(concat!("../../source-tree.", "digest")),
-        input.0,
-    )
-    .map_err(Failure::Invalid)?;
+    let reply = crate::plan("source-tree", input.0).map_err(Failure::Invalid)?;
     match reply.as_slice() {
         [0] => Ok(()),
         _ => Err(Failure::Invalid(

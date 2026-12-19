@@ -24,6 +24,7 @@ pub use grant_settings::GrantSettings;
 mod host;
 mod module_settings;
 mod pinned;
+pub mod plans;
 pub use pinned::{PinnedWorker, WORKER_DIGEST_DOMAIN, worker_digest};
 mod publication;
 pub use module_settings::{DEFAULT_RETIRED_BYTES, ModulePolicy};
@@ -172,6 +173,8 @@ pub struct Service {
     /// The pinned executable that serves `__read-source` and the release its
     /// archives are read under, or why this service has none.
     pub(crate) read_source: Result<(pinned::Pinned, hirsel_core_ids::hirsel_version::Core), String>,
+    /// The pinned plans executable that serves every argv of this service.
+    pub(crate) plans: Option<pinned::Pinned>,
     pub(crate) scratch: PathBuf,
     caps: Caps,
     grant: Grant,
@@ -246,6 +249,7 @@ impl Service {
             worker,
             engine_free: None,
             read_source: Err(read_source::UNBOUND.into()),
+            plans: None,
             scratch,
             caps,
             grant: Grant::new(workers, queue, input_allowance),
@@ -284,6 +288,9 @@ impl Service {
 
     /// The executable that serves the worker `arg`.
     pub(crate) fn executable(&self, arg: &str) -> Result<PathBuf, Refusal> {
+        if let Some(plans) = &self.plans {
+            return plans.verify();
+        }
         match arg {
             read_source::WORKER_ARG => match &self.read_source {
                 Ok((pinned, _)) => pinned.verify(),

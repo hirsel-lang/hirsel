@@ -157,6 +157,7 @@ fn run_with(
     }
 
     let stage = match arg {
+        _ if service.plans.is_some() => "plan",
         crate::grant::dependencies::WORKER_ARG => "plan-dependencies",
         crate::grant::app::WORKER_ARG => "check-app",
         crate::grant::workspace::WORKER_ARG => "workspace",
@@ -184,10 +185,12 @@ fn run_with(
         // A Hirsel worker's root limit is above any memory cap, so its only
         // memory refusal is the host's: a FAIL-15 run stop.
         (Some(RUN_STOP_STATUS), _)
-            if matches!(
-                arg,
-                crate::read_source::WORKER_ARG | crate::check_library::WORKER_ARG
-            ) && reply.diagnostics.ends_with(HOST_MEMORY_STOP) =>
+            if (service.plans.is_some()
+                || matches!(
+                    arg,
+                    crate::read_source::WORKER_ARG | crate::check_library::WORKER_ARG
+                ))
+                && reply.diagnostics.ends_with(HOST_MEMORY_STOP) =>
         {
             return Err(usage.limited(Limit::Memory));
         }

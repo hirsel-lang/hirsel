@@ -14,6 +14,13 @@ def guest_files(guest, target):
         pin.basename: pin,
     }
 
+def plans_files(plans):
+    # The plan programs and their pin, by installed name in libexec/hirsel.
+    return {
+        "hirsel-plans": plans[DefaultInfo].default_outputs[0],
+        "hirsel-plans.pin": plans[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0],
+    }
+
 def _compiler_pair_impl(ctx):
     # A Buck-built hirsel finds its engine-free worker beside its canonical
     # path, and its source worker in libexec/hirsel, as an installation holds
@@ -31,6 +38,9 @@ def _compiler_pair_impl(ctx):
     pin = ctx.attrs.read_source[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0]
     outputs["pin"] = ctx.actions.copy_file(ctx.actions.declare_output(
         "libexec/hirsel/" + pin.basename, has_content_based_path = False), pin)
+    for name, path in plans_files(ctx.attrs.plans).items():
+        outputs[name] = ctx.actions.copy_file(ctx.actions.declare_output(
+            "libexec/hirsel/" + name, has_content_based_path = False), path)
     if ctx.attrs.guest:
         for name, path in guest_files(ctx.attrs.guest, BUCK_HOST).items():
             key = "guest-pin" if name.endswith(".pin") else name
@@ -48,6 +58,7 @@ hirsel_compiler_pair = rule(
     attrs = {
         "hirsel": attrs.dep(),
         "read_source": attrs.dep(),
+        "plans": attrs.dep(),
         "worker": attrs.dep(),
         "guest": attrs.option(attrs.dep(), default = None),
     },

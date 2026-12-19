@@ -515,13 +515,7 @@ pub fn execute(
     }
     let (status, telemetry) = result?;
     input[0] = status.success() as u8;
-    let bytes = hirsel_core_eval::validate::run_program(
-        "hirsel.tape-verdict.v1",
-        include_bytes!(concat!("../tape-verdict.", "ir")),
-        include_bytes!(concat!("../tape-verdict.", "digest")),
-        input,
-    )
-    .map_err(io::Error::other)?;
+    let bytes = crate::plan("tape-verdict", input).map_err(io::Error::other)?;
     let (action, skipped, fields): (Action, bool, serde_json::Map<String, Value>) =
         serde_json::from_slice(&bytes)?;
     let result = env.result_mut();
