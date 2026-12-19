@@ -1,70 +1,57 @@
-type FlatCell =
-    Flag(bool)
-    | Signed(i64)
-    | Unsigned(u64)
-    | Real(f64)
-    | TextCell(String)
-    | BinaryCell(Bytes)
+// Store's share of a flat export. hirsel.ai/parquet's codec layout owns the
+// value columns and their cells; Store adds the op and key columns, the raw
+// value column of a schemaless collection, JSONL values and CSV text.
 
-type FlatColumn {
-    path: String,
-    hirsel_type: String,
-    encoding: String,
-    physical: analytics.parquet.Kind,
-    nullable: bool
+type ExportPlan {
+    leaves: List[parquet.Leaf],
+    value: Option[parquet.Layout]
 }
 
-type FlatPlan {
-    columns: List[FlatColumn],
-    by_path: Map[String, u64],
-    incremental: bool,
-    raw_value: bool
-}
-
-type FlatVisit = scoped fn(
-    String,
-    String,
-    String,
-    analytics.parquet.Kind,
-    bool,
-    Option[FlatCell],
-) -> Result[(), store.desk_frame.Refusal]
-
-fn flat_type(s: std.codec.Schema, expr: Bytes, at: u64) -> String {
-    let mut text = string.new()
-    if let Error(_) = std.codec_source.type_text(s, expr, at, "", "", mut text) {
-        if expr[at] == 19 {
-            let nominal = std.codec.schema_path(s, std.codec.schema_word(expr, at + 1))
-            if let Ok(take name) = string.from_utf8(clone(nominal)) {
-                return take name
-            }
-        }
-        return "Bytes"
+fn export_nonfinite(x: f64) -> String {
+    if std.float.is_nan(x) {
+        "NaN"
+    } else if (float.to_bits64(x) >> 63) != 0 {
+        "-Infinity"
+    } else {
+        "Infinity"
     }
-    take text
 }
 
-fn flat_atom(op: u8, raw: Bytes, mut pos: u64) -> Result[FlatCell, std.codec.DecodeError] {
+fn export_json_real(mut out: std.json.Builder, x: f64) {
+    if std.float.is_finite(x) {
+        std.json.builder_f64(mut out, x)
+    } else {
+        std.json.builder_string(mut out, export_nonfinite(x))
+    }
+}
+
+fn export_json_atom(
+    op: u8,
+    raw: Bytes,
+    mut p: u64,
+    mut out: std.json.Builder,
+) -> Result[(), std.codec.DecodeError] {
     match op {
-        0 => Ok(TextCell("null")),
-        1 => Ok(Flag(std.codec.take_bool(raw, mut pos)?)),
+        0 => std.json.builder_null(mut out),
+        1 => std.json.builder_bool(mut out, std.codec.take_bool(raw, mut p)?),
         2 => {
             let mut s = string.new()
-            string.push_char(mut s, std.codec.take_char(raw, mut pos)?)
-            Ok(TextCell(take s))
+            string.push_char(mut s, std.codec.take_char(raw, mut p)?)
+            std.json.builder_string(mut out, s)
         },
-        3 => Ok(Unsigned(int.widen(std.codec.take_u8(raw, mut pos)?))),
-        4 => Ok(Unsigned(int.widen(std.codec.take_u16(raw, mut pos)?))),
-        5 => Ok(Unsigned(int.widen(std.codec.take_u32(raw, mut pos)?))),
-        6 => Ok(Unsigned(std.codec.take_u64(raw, mut pos)?)),
-        7 => Ok(Signed(int.widen(std.codec.take_i8(raw, mut pos)?))),
-        8 => Ok(Signed(int.widen(std.codec.take_i16(raw, mut pos)?))),
-        9 => Ok(Signed(int.widen(std.codec.take_i32(raw, mut pos)?))),
-        10 => Ok(Signed(std.codec.take_i64(raw, mut pos)?)),
-        11 => Ok(Real(float.widen(std.codec.take_f32(raw, mut pos)?))),
-        12 => Ok(Real(std.codec.take_f64(raw, mut pos)?)),
-        _ => Ok(TextCell(std.codec.take_string(raw, mut pos)?)),
+        3 => std.json.builder_u64(mut out, int.widen(std.codec.take_u8(raw, mut p)?)),
+        4 => std.json.builder_u64(mut out, int.widen(std.codec.take_u16(raw, mut p)?)),
+        5 => std.json.builder_u64(mut out, int.widen(std.codec.take_u32(raw, mut p)?)),
+        6 => std.json.builder_string(mut out, "\(std.codec.take_u64(raw, mut p)?)"),
+        7 => std.json.builder_i64(mut out, int.widen(std.codec.take_i8(raw, mut p)?)),
+        8 => std.json.builder_i64(mut out, int.widen(std.codec.take_i16(raw, mut p)?)),
+        9 => std.json.builder_i64(mut out, int.widen(std.codec.take_i32(raw, mut p)?)),
+        10 => std.json.builder_string(mut out, "\(std.codec.take_i64(raw, mut p)?)"),
+        11 => export_json_real(mut out, float.widen(std.codec.take_f32(raw, mut p)?)),
+        12 => export_json_real(mut out, std.codec.take_f64(raw, mut p)?),
+        _ => std.json.builder_string(mut out, std.codec.take_string(raw, mut p)?),
     }
+    Ok(())
 }
 
 const EXPORT_JSON_DEPTH: u64 = 64
@@ -72,44 +59,6 @@ const EXPORT_JSON_DEPTH: u64 = 64
 // Export preserves the tagged Option/Result and decimal 64-bit representations.
 // Only maps need extra framing. Each key/value pair occupies its own JSON array.
 type ExportWalk: key = ExportArray | ExportMap(bool) | ExportRecord | ExportParts
-
-fn export_json_atom(
-    op: u8,
-    binary: Bytes,
-    mut p: u64,
-    mut out: std.json.Builder,
-) -> Result[(), store.desk_frame.Refusal] {
-    if op == 0 {
-        std.json.builder_null(mut out)
-        return Ok(())
-    }
-    let cell = flat_atom(op, binary, mut p) ?=> |_| Store("Decode")
-    match cell {
-        Flag(value) => std.json.builder_bool(mut out, value),
-        Unsigned(value) => if op == 6 {
-            std.json.builder_string(mut out, "\(value)")
-        } else {
-            std.json.builder_u64(mut out, value)
-        },
-        Signed(value) => if op == 10 {
-            std.json.builder_string(mut out, "\(value)")
-        } else {
-            std.json.builder_i64(mut out, value)
-        },
-        Real(value) => if std.float.is_finite(value) {
-            std.json.builder_f64(mut out, value)
-        } else if std.float.is_nan(value) {
-            std.json.builder_string(mut out, "NaN")
-        } else if (float.to_bits64(value) >> 63) != 0 {
-            std.json.builder_string(mut out, "-Infinity")
-        } else {
-            std.json.builder_string(mut out, "Infinity")
-        },
-        TextCell(value) => std.json.builder_string(mut out, value),
-        BinaryCell(_) => return Error(Store("Decode")),
-    }
-    Ok(())
-}
 
 fn export_walk_step(
     s: std.codec.Schema,
@@ -163,7 +112,7 @@ fn export_walk_step(
             match step {
                 Scalar(op, from) => {
                     let mut pos = from
-                    export_json_atom(op, binary, mut pos, mut out)?
+                    export_json_atom(op, binary, mut pos, mut out) ?=> |_| Store("Decode")
                 },
                 Blob(
                     lo,
@@ -269,576 +218,155 @@ fn export_write_json_value(
     }
 }
 
-fn flat_json(
-    s: std.codec.Schema,
-    expr: Bytes,
-    at: u64,
-    display: String,
-    raw: Option[Bytes],
-    mut pos: u64,
-    path: String,
-    optional: bool,
-    visit: FlatVisit,
-) -> Result[(), store.desk_frame.Refusal] {
-    let value = match raw {
-        None => None,
-        Some(body) => {
-            let mut text = std.json.builder()
-            export_write_json_value(s, expr, at, body, mut pos, mut text)?
-            Some(TextCell(std.json.finish_builder(take text)))
-        },
-    }
-    visit(path, display, "json", Text, optional, take value)
-}
-
-fn flat_expr(
-    s: std.codec.Schema,
-    expr: Bytes,
-    at: u64,
-    raw: Option[Bytes],
-    mut pos: u64,
-    path: String,
-    nominal: Option[String],
-    optional: bool,
-    mut active: List[u64],
-    visit: FlatVisit,
-) -> Result[(), store.desk_frame.Refusal] {
-    let op = expr[at]
-    let next = at + 1
-    if op <= 13 {
-        let (kind, encoding): (analytics.parquet.Kind, String) = if op == 0 {
-            (Text, "json")
-        } else if op == 1 {
-            (Bool, "boolean")
-        } else if op == 2 || op == 13 {
-            (Text, "utf8")
-        } else if op <= 6 {
-            (Uint, "unsigned")
-        } else if op <= 10 {
-            (Int, "signed")
-        } else {
-            (Double, "float")
-        }
-        let value = match raw {
-            None => None,
-            Some(body) => Some(flat_atom(op, body, mut pos) ?=> |_| Store("Decode")),
-        }
-        return visit(path, flat_display(s, expr, at, nominal), encoding, kind, optional, take value)
-    }
-    if op == 14 && expr[next] == 3 {
-        let value = match raw {
-            None => None,
-            Some(body) => {
-                let width: u64 = int.widen(
-                    std.codec.take_u32(body, mut pos) ?=> |_| Store("Decode"),
-                )
-                std.codec.need(body, pos, width) ?=> |_| Store("Decode")
-                let blob = BinaryCell(clone(list.slice(body, pos, pos + width)))
-                pos += width
-                Some(take blob)
-            },
-        }
-        return visit(path, flat_display(s, expr, at, nominal), "bytes", Blob, optional, take value)
-    }
-    if op == 14 || op == 15 {
-        return flat_json(
-            s,
-            expr,
-            at,
-            flat_display(s, expr, at, nominal),
-            raw,
-            mut pos,
-            path,
-            optional,
-            visit,
-        )
-    }
-    if op == 16 {
-        let mut present: Option[FlatCell] = None
-        if let Some(body) = raw {
-            let tag = std.codec.take_tag(body, mut pos, 2) ?=> |_| Store("Decode")
-            if tag == 0 {
-                return Ok(())
-            }
-            present = Some(Flag(true))
-        }
-        // A composite Option can be Some with every payload column null.
-        if expr[next] >= 16 {
-            visit(
-                "\(path).$present",
-                flat_display(s, expr, at, nominal),
-                "presence",
-                Bool,
-                true,
-                take present,
-            )?
-        }
-        let inner_path = if expr[next] == 16 {
-            "\(path).Some"
-        } else {
-            clone(path)
-        }
-        return flat_expr(s, expr, next, raw, mut pos, inner_path, None, true, mut active, visit)
-    }
-    if op == 17 {
-        let tag = flat_tag(raw, mut pos, 2)?
-        let label = match tag {
-            None => None,
-            Some(0) => Some(TextCell("Ok")),
-            Some(_) => Some(TextCell("Error")),
-        }
-        visit(
-            "\(path).$tag",
-            flat_display(s, expr, at, nominal),
-            "tag",
-            Text,
-            optional,
-            take label,
-        )?
-        if tag != Some(1u32) {
-            flat_expr(s, expr, next, raw, mut pos, "\(path).Ok.0", None, true, mut active, visit)?
-        }
-        if tag != Some(0u32) {
-            flat_expr(
-                s,
-                expr,
-                std.codec.schema_next(expr, next),
-                raw,
-                mut pos, "\(path).Error.0",
-                None,
-                true,
-                mut active,
-                visit,
-            )?
-        }
-        return Ok(())
-    }
-    if op == 18 {
-        let n = std.codec.schema_word(expr, next)
-        let mut start = next + 4
-        for i in 0 .. n {
-            flat_expr(
-                s,
-                expr,
-                start,
-                raw,
-                mut pos, "\(path).\(i)",
-                None,
-                optional,
-                mut active,
-                visit,
-            )?
-            start = std.codec.schema_next(expr, start)
-        }
-        return Ok(())
-    }
-    if op == 19 {
-        let id = std.codec.schema_word(expr, next)
-        let display = flat_display(s, expr, at, nominal)
-        if std.list.contains(active, id) {
-            return flat_json(s, expr, at, display, raw, mut pos, path, optional, visit)
-        }
-        list.push(mut active, id)
-        flat_definition(
-            s,
-            std.codec.schema_definition(s, id),
-            display,
-            raw,
-            mut pos,
-            path,
-            optional,
-            mut active,
-            visit,
-        )?
-        let _ = list.pop(mut active)
-        return Ok(())
-    }
-    if option.is_some(raw) {
-        return Error(Store("Decode"))
-    }
-    Ok(())
-}
-
-fn flat_display(s: std.codec.Schema, expr: Bytes, at: u64, nominal: Option[String]) -> String {
-    match nominal {
-        Some(n) => clone(n),
-        None => flat_type(s, expr, at),
-    }
-}
-
-fn flat_tag(
-    raw: Option[Bytes],
-    mut pos: u64,
-    n: u32,
-) -> Result[Option[u32], store.desk_frame.Refusal] {
-    match raw {
-        None => Ok(None),
-        Some(body) => Ok(Some(std.codec.take_tag(body, mut pos, n) ?=> |_| Store("Decode"))),
-    }
-}
-
-fn flat_definition(
-    s: std.codec.Schema,
-    def: Bytes,
-    display: String,
-    raw: Option[Bytes],
-    mut pos: u64,
-    path: String,
-    optional: bool,
-    mut active: List[u64],
-    visit: FlatVisit,
-) -> Result[(), store.desk_frame.Refusal] {
-    if def[0] == 2 {
-        return flat_expr(
-            s,
-            def,
-            1,
-            raw,
-            mut pos,
-            path,
-            Some(clone(display)),
-            optional,
-            mut active,
-            visit,
-        )
-    }
-    let n = std.codec.schema_word(def, 1)
-    let sum = def[0] == 1
-    let selected = if sum {
-        flat_tag(raw, mut pos, int.narrow(n))?
-    } else {
-        None
-    }
-    if sum && !option.is_some(raw) {
-        visit("\(path).$tag", display, "tag", Text, optional, None)?
-    }
-    let mut field = 5u64
-    for i in 0 .. n {
-        let live = def[field] == 0
-        let mut label = field + 1
-        let name = std.codec.take_string(def, mut label) ?=> |_| Store("Decode")
-        field = label
-        if !sum {
-            if live {
-                flat_expr(
-                    s,
-                    def,
-                    field,
-                    raw,
-                    mut pos, "\(path).\(name)",
-                    None,
-                    optional,
-                    mut active,
-                    visit,
-                )?
-            }
-            field = std.codec.schema_next(def, field)
-            continue
-        }
-        let width = std.codec.schema_word(def, field)
-        field += 4
-        let picked = selected == Some(int.narrow(i))
-        if picked {
-            if !live {
-                return Error(Store("Decode"))
-            }
-            visit("\(path).$tag", display, "tag", Text, optional, Some(TextCell(clone(name))))?
-        }
-        for j in 0 .. width {
-            if live && (selected == None || picked) {
-                flat_expr(
-                    s,
-                    def,
-                    field,
-                    raw,
-                    mut pos, "\(path).\(name).\(j)",
-                    None,
-                    true,
-                    mut active,
-                    visit,
-                )?
-            }
-            field = std.codec.schema_next(def, field)
-        }
-    }
-    Ok(())
-}
-
-fn flat_walk(
-    s: std.codec.Schema,
-    raw: Option[Bytes],
-    visit: FlatVisit,
-) -> Result[(), store.desk_frame.Refusal] {
-    let mut active: List[u64] = list.new()
-    let mut pos = 0u64
-    flat_expr(
-        s,
-        std.codec.schema_root(s),
-        0,
-        raw,
-        mut pos,
-        "value",
-        None,
-        false,
-        mut active,
-        visit,
-    )?
-    if let Some(body) = raw {
-        if pos != list.len(body) {
-            return Error(Store("Decode"))
-        }
-    }
-    Ok(())
-}
-
-fn key_column_meta(form: KeyForm) -> (String, String, analytics.parquet.Kind) {
-    match form {
-        Unsigned(1) => ("u8", "unsigned", Uint),
-        Unsigned(2) => ("u16", "unsigned", Uint),
-        Unsigned(4) => ("u32", "unsigned", Uint),
-        Unsigned(_) => ("u64", "unsigned", Uint),
-        Signed(1) => ("i8", "signed", Int),
-        Signed(2) => ("i16", "signed", Int),
-        Signed(4) => ("i32", "signed", Int),
-        Signed(_) => ("i64", "signed", Int),
+fn export_key_leaf(form: KeyForm) -> parquet.Leaf {
+    let (type_text, encoding, kind): (String, String, parquet.Kind) = match form {
+        Unsigned(1) => ("u8", "unsigned", Uint(8)),
+        Unsigned(2) => ("u16", "unsigned", Uint(16)),
+        Unsigned(4) => ("u32", "unsigned", Uint(32)),
+        Unsigned(_) => ("u64", "unsigned", Uint(64)),
+        Signed(1) => ("i8", "signed", Int(8)),
+        Signed(2) => ("i16", "signed", Int(16)),
+        Signed(4) => ("i32", "signed", Int(32)),
+        Signed(_) => ("i64", "signed", Int(64)),
         Truth => ("bool", "boolean", Bool),
         Text => ("String", "utf8", Text),
         Raw => ("Bytes", "bytes", Blob),
     }
+    parquet.Leaf(path: "key", type_text, encoding, kind, nullable: false)
 }
 
-fn flat_key_cell(form: KeyForm, raw: Bytes) -> FlatCell {
+fn export_key_cell(form: KeyForm, raw: Bytes) -> parquet.Cell {
     match form {
         Unsigned(1) => match std.codec.decode_key(std.codec.key_u8(), raw) {
             Ok(n) => Unsigned(int.widen(n)),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Unsigned(2) => match std.codec.decode_key(std.codec.key_u16(), raw) {
             Ok(n) => Unsigned(int.widen(n)),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Unsigned(4) => match std.codec.decode_key(std.codec.key_u32(), raw) {
             Ok(n) => Unsigned(int.widen(n)),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Unsigned(_) => match std.codec.decode_key(std.codec.key_u64(), raw) {
             Ok(n) => Unsigned(n),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Signed(1) => match std.codec.decode_key(std.codec.key_i8(), raw) {
             Ok(n) => Signed(int.widen(n)),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Signed(2) => match std.codec.decode_key(std.codec.key_i16(), raw) {
             Ok(n) => Signed(int.widen(n)),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Signed(4) => match std.codec.decode_key(std.codec.key_i32(), raw) {
             Ok(n) => Signed(int.widen(n)),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Signed(_) => match std.codec.decode_key(std.codec.key_i64(), raw) {
             Ok(n) => Signed(n),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Truth => match std.codec.decode_key(std.codec.key_bool(), raw) {
             Ok(b) => Flag(b),
-            Error(_) => BinaryCell(clone(raw)),
+            Error(_) => Octets(clone(raw)),
         },
         Text => match std.codec.decode_key(std.codec.key_string(), raw) {
-            Ok(take s) => TextCell(take s),
-            Error(_) => BinaryCell(clone(raw)),
+            Ok(take s) => Chars(take s),
+            Error(_) => Octets(clone(raw)),
         },
-        Raw => BinaryCell(clone(raw)),
+        Raw => Octets(clone(raw)),
     }
 }
 
-fn map_count(m: Map[String, u64], key: String) -> u64 {
-    match map.get(m, key) {
-        Some(n) => clone(n),
-        None => 0u64,
-    }
-}
-
-fn flat_plan(
+// The op column (incremental only), the key column, then the value's layout
+// columns under `value`, or one raw `value` column without schemas. An
+// incremental export's delete rows carry no value, so every value column is
+// nullable there.
+fn export_plan(
     form: KeyForm,
     schemas: List[(u16, std.codec.Schema)],
     incremental: bool,
-) -> Result[FlatPlan, store.desk_frame.Refusal] {
-    let mut columns: List[FlatColumn] = list.new()
-    let mut by_path: Map[String, u64] = map.new()
+) -> Result[ExportPlan, store.desk_frame.Refusal] {
+    let mut leaves: List[parquet.Leaf] = list.new()
     if incremental {
-        map.insert(mut by_path, "op", list.len(columns))
         list.push(
-            mut columns,
-            FlatColumn(
+            mut leaves,
+            parquet.Leaf(
                 path: "op",
-                hirsel_type: "String",
+                type_text: "String",
                 encoding: "utf8",
-                physical: Text,
+                kind: Text,
                 nullable: false,
             ),
         )
     }
-    let (key_type, key_enc, key_kind) = key_column_meta(form)
-    map.insert(mut by_path, "key", list.len(columns))
-    list.push(
-        mut columns,
-        FlatColumn(
-            path: "key",
-            hirsel_type: take key_type,
-            encoding: take key_enc,
-            physical: key_kind,
-            nullable: false,
-        ),
-    )
-    let fixed_prefix = list.len(columns)
-    let schema_count = list.len(schemas)
-    if schema_count == 0 {
-        map.insert(mut by_path, "value", list.len(columns))
+    list.push(mut leaves, export_key_leaf(form))
+    if list.len(schemas) == 0 {
         list.push(
-            mut columns,
-            FlatColumn(
+            mut leaves,
+            parquet.Leaf(
                 path: "value",
-                hirsel_type: "Bytes",
+                type_text: "Bytes",
                 encoding: "bytes",
-                physical: Blob,
+                kind: Blob,
                 nullable: incremental,
             ),
         )
-        return Ok(FlatPlan(
-            columns: take columns,
-            by_path: take by_path,
-            incremental,
-            raw_value: true,
-        ))
+        return Ok(ExportPlan(leaves: take leaves, value: None))
     }
-    let mut appearances: Map[String, u64] = map.new()
-    for (num, schema) in schemas {
-        let mut seen: Map[String, bool] = map.new()
-        flat_walk(
-            schema,
-            None,
-            scoped fn(
-                path: String,
-                display: String,
-                encoding: String,
-                kind: analytics.parquet.Kind,
-                opt: bool,
-                _cell: Option[FlatCell],
-            ) -> Result[(), store.desk_frame.Refusal] {
-                let mut chosen: String = clone(path)
-                if let Some(idx) = map.get(by_path, chosen) {
-                    let i: u64 = clone(idx)
-                    if columns[i].physical != kind {
-                        chosen = "\(path)@\(num)"
-                    } else if opt {
-                        columns[i].nullable = true
-                    }
-                }
-                if !map.contains(by_path, chosen) {
-                    let idx = list.len(columns)
-                    map.insert(mut by_path, clone(chosen), idx)
-                    list.push(
-                        mut columns,
-                        FlatColumn(
-                            path: clone(chosen),
-                            hirsel_type: clone(display),
-                            encoding: clone(encoding),
-                            physical: kind,
-                            nullable: opt || incremental,
-                        ),
-                    )
-                }
-                if !map.contains(seen, chosen) {
-                    map.insert(mut seen, clone(chosen), true)
-                    let prev = map_count(appearances, chosen)
-                    map.insert(mut appearances, take chosen, prev + 1)
-                }
-                Ok(())
-            },
-        )?
+    let value = parquet.layout(schemas, "value") ?=> |_| Store("Decode")
+    for leaf in value.leaves {
+        let mut column = clone(leaf)
+        column.nullable = column.nullable || incremental
+        list.push(mut leaves, take column)
     }
-    for i in fixed_prefix .. list.len(columns) {
-        if map_count(appearances, columns[i].path) < schema_count {
-            columns[i].nullable = true
-        }
-    }
-    Ok(FlatPlan(columns: take columns, by_path: take by_path, incremental, raw_value: false))
+    Ok(ExportPlan(leaves: take leaves, value: Some(take value)))
 }
 
-fn flat_row(
-    plan: FlatPlan,
+fn export_row(
+    plan: ExportPlan,
     form: KeyForm,
-    schemas: List[(u16, std.codec.Schema)],
     op_tag: Option[String],
     raw_key: Bytes,
     stored: Option[Bytes],
-) -> Result[List[Option[FlatCell]], store.desk_frame.Refusal] {
-    let width = list.len(plan.columns)
-    let mut cells: List[Option[FlatCell]] = list.with_capacity(width)
-    for _ in 0 .. width {
-        list.push(mut cells, None)
-    }
-    let mut col_at = 0u64
+) -> Result[List[parquet.Cell], store.desk_frame.Refusal] {
+    let mut cells: List[parquet.Cell] = list.with_capacity(list.len(plan.leaves))
     if let Some(op_name) = op_tag {
-        cells[col_at] = Some(TextCell(clone(op_name)))
-        col_at += 1
+        list.push(mut cells, Chars(clone(op_name)))
     }
-    cells[col_at] = Some(flat_key_cell(form, raw_key))
-    col_at += 1
-    let Some(raw_val) = view stored else {
-        return Ok(take cells)
-    }
-    if plan.raw_value {
-        cells[col_at] = Some(BinaryCell(clone(raw_val)))
-        return Ok(take cells)
-    }
-    if list.len(raw_val) < 2 {
-        return Error(Store("Decode"))
-    }
-    let num = schema_number(raw_val)
-    let mut found: Option[std.codec.Schema] = None
-    for (n, s) in schemas {
-        if n == num {
-            found = Some(clone(s))
-        }
-    }
-    let Some(schema) = take found else {
-        return Error(Store("Decode"))
-    }
-    let body = list.slice(raw_val, 2, list.len(raw_val))
-    flat_walk(
-        schema,
-        Some(clone(body)),
-        scoped fn(
-            path: String,
-            _display: String,
-            _encoding: String,
-            kind: analytics.parquet.Kind,
-            _opt: bool,
-            cell: Option[FlatCell],
-        ) -> Result[(), store.desk_frame.Refusal] {
-            let mut idx_opt: Option[u64] = None
-            if let Some(i) = map.get(plan.by_path, path) {
-                let pos: u64 = clone(i)
-                if plan.columns[pos].physical == kind {
-                    idx_opt = Some(pos)
-                }
-            }
-            if let None = idx_opt {
-                if let Some(i) = map.get(plan.by_path, "\(path)@\(num)") {
-                    idx_opt = Some(clone(i))
-                }
-            }
-            let Some(idx) = idx_opt else {
+    list.push(mut cells, export_key_cell(form, raw_key))
+    if let Some(raw) = view stored {
+        if let Some(layout) = view plan.value {
+            if list.len(raw) < 2 {
                 return Error(Store("Decode"))
             }
-            cells[idx] = clone(cell)
-            Ok(())
-        },
-    )?
+            let body = clone(list.slice(raw, 2, list.len(raw)))
+            let shredded = parquet.shred(layout, schema_number(raw), body) ?=> |_| Store("Decode")
+            for cell in shredded {
+                list.push(mut cells, clone(cell))
+            }
+        } else {
+            list.push(mut cells, Octets(clone(raw)))
+        }
+    }
+    for _ in list.len(cells) .. list.len(plan.leaves) {
+        list.push(mut cells, Missing)
+    }
     Ok(take cells)
+}
+
+fn export_columns(plan: ExportPlan) -> List[parquet.Column] {
+    let mut out: List[parquet.Column] = list.with_capacity(list.len(plan.leaves))
+    for leaf in plan.leaves {
+        list.push(
+            mut out,
+            parquet.Column(name: clone(leaf.path), kind: leaf.kind, nullable: leaf.nullable),
+        )
+    }
+    take out
 }
 
 fn csv_needs_quotes(text: Bytes) -> bool {
@@ -861,12 +389,12 @@ fn csv_quoted(mut out: Bytes, text: Bytes) {
     list.push(mut out, b'"')
 }
 
-fn csv_header(plan: FlatPlan, mut out: Bytes) {
-    for i in 0 .. list.len(plan.columns) {
+fn csv_header(plan: ExportPlan, mut out: Bytes) {
+    for i in 0 .. list.len(plan.leaves) {
         if i != 0 {
             list.push(mut out, b',')
         }
-        let raw = string.as_bytes(plan.columns[i].path)
+        let raw = string.as_bytes(plan.leaves[i].path)
         if csv_needs_quotes(raw) {
             csv_quoted(mut out, raw)
         } else {
@@ -876,8 +404,9 @@ fn csv_header(plan: FlatPlan, mut out: Bytes) {
     list.push(mut out, b'\n')
 }
 
-fn csv_cell(mut out: Bytes, cell: FlatCell) {
+fn csv_cell(mut out: Bytes, cell: parquet.Cell) {
     match cell {
+        Missing => (),
         Flag(x) => list.append(
             mut out,
             string.as_bytes(
@@ -895,62 +424,21 @@ fn csv_cell(mut out: Bytes, cell: FlatCell) {
             if std.float.is_finite(x) {
                 std.float.push_json_f64(mut s, x)
             } else {
-                string.push(
-                    mut s,
-                    if std.float.is_nan(x) {
-                        "NaN"
-                    } else if (float.to_bits64(x) >> 63) != 0 {
-                        "-Infinity"
-                    } else {
-                        "Infinity"
-                    },
-                )
+                string.push(mut s, export_nonfinite(x))
             }
             list.append(mut out, string.as_bytes(s))
         },
-        TextCell(s) => csv_quoted(mut out, string.as_bytes(s)),
-        BinaryCell(b) => {
-            let s = std.base64.encode_string(b)
-            csv_quoted(mut out, string.as_bytes(s))
-        },
+        Chars(s) => csv_quoted(mut out, string.as_bytes(s)),
+        Octets(b) => csv_quoted(mut out, string.as_bytes(std.base64.encode_string(b))),
     }
 }
 
-fn csv_row(cells: List[Option[FlatCell]], mut out: Bytes) {
+fn csv_row(cells: List[parquet.Cell], mut out: Bytes) {
     for i in 0 .. list.len(cells) {
         if i != 0 {
             list.push(mut out, b',')
         }
-        if let Some(cell) = view cells[i] {
-            csv_cell(mut out, clone(cell))
-        }
+        csv_cell(mut out, clone(cells[i]))
     }
     list.push(mut out, b'\n')
-}
-
-fn parquet_columns(plan: FlatPlan) -> List[analytics.parquet.Column] {
-    let mut out: List[analytics.parquet.Column] = list.with_capacity(list.len(plan.columns))
-    for col in plan.columns {
-        list.push(
-            mut out,
-            analytics.parquet.Column(
-                name: clone(col.path),
-                kind: col.physical,
-                nullable: col.nullable,
-            ),
-        )
-    }
-    take out
-}
-
-fn parquet_cell(mut w: analytics.parquet.Writer, x: Option[FlatCell]) {
-    match x {
-        None => analytics.parquet.push_null(mut w),
-        Some(Flag(v)) => analytics.parquet.push_bool(mut w, v),
-        Some(Signed(v)) => analytics.parquet.push_i64(mut w, v),
-        Some(Unsigned(v)) => analytics.parquet.push_u64(mut w, v),
-        Some(Real(v)) => analytics.parquet.push_f64(mut w, v),
-        Some(TextCell(v)) => analytics.parquet.push_bytes(mut w, string.as_bytes(v)),
-        Some(BinaryCell(v)) => analytics.parquet.push_bytes(mut w, v),
-    }
 }

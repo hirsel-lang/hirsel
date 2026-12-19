@@ -226,6 +226,51 @@ fn export_account_rows_csv(text: String) -> List[(u64, u64)] {
     take rows
 }
 
+// Every row of an exported Parquet file, read back through hirsel.ai/parquet's
+// typed reader. Exact binding fails unless the file's columns carry T's
+// layout kinds and nullability.
+fn export_parquet_rows[T: codec](files: Map[String, Bytes], name: String) -> List[T] {
+    let data = export_file_bytes(files, name)
+    let fetch = scoped fn(offset: u64, length: u64) -> Result[Bytes, ()] {
+        parquet.slice_of(data, offset, length)
+    }
+    let Ok(f) = parquet.open(list.len(data), fetch, parquet.limits()) else {
+        fail("\(name) did not open as Parquet")
+    }
+    let bound: Result[parquet.Reader[T], parquet.Fault] = parquet.reader(f, Exact)
+    let Ok(r) = bound else {
+        fail("\(name) columns do not bind exactly to the declared row type")
+    }
+    let Ok(p) = parquet.plan(f, parquet.typed_query(r, None, None)) else {
+        fail("\(name) did not plan a full read")
+    }
+    let mut rows: List[T] = list.new()
+    for n in 0u64 .. list.len(p.groups) {
+        let Ok(group) = parquet.read_rows(r, f, p, n, fetch, parquet.limits()) else {
+            fail("\(name) row group \(n) did not read back")
+        }
+        for row in group {
+            list.push(mut rows, clone(row))
+        }
+    }
+    take rows
+}
+
+type ExportAccountRow: codec {
+    key: u64,
+    value: u64
+}
+
+// Decodes every row of a `Table[u64, u64]` Parquet export, in file order.
+fn export_account_rows_parquet(files: Map[String, Bytes], name: String) -> List[(u64, u64)] {
+    let mut rows: List[(u64, u64)] = list.new()
+    let read_back: List[ExportAccountRow] = export_parquet_rows(files, name)
+    for row in read_back {
+        list.push(mut rows, (row.key, row.value))
+    }
+    take rows
+}
+
 // Balances indexed by key when `rows` holds keys 0..9 exactly once each.
 fn export_account_balances(rows: List[(u64, u64)], table: String) -> Result[List[u64], String] {
     let mut seen = list.filled(10, false)
@@ -314,6 +359,12 @@ fn export_reader_worker(take job: ExportReaderJob) -> Result[(), String] waits {
             if let Error(why) = export_account_law(a, b) {
                 return Error("L-D10: CSV snapshot broke the account law: \(why)")
             }
+        } else {
+            let a = export_account_rows_parquet(files, "part-0000.parquet")
+            let b = export_account_rows_parquet(files, "part-0001.parquet")
+            if let Error(why) = export_account_law(a, b) {
+                return Error("L-D10: Parquet snapshot broke the account law: \(why)")
+            }
         }
         std.clock.sleep_ns(clock, 1000000)
     }
@@ -366,6 +417,33 @@ type ExportRowV1: codec was store_desk.ExportRowV0 {
     dict: Map[String, u64],
     tree: ExportTree,
     added: String = "invented-default"
+}
+
+type ExportRecordRow: codec {
+    key: u64,
+    value: ExportRowV0
+}
+
+// Codec-byte equality, so -0.0 and 0.0 differ and every field is compared.
+fn export_same_records(a: List[ExportRecordRow], b: List[ExportRecordRow]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    let c: std.codec.Codec[ExportRecordRow] = std.codec.of()
+    for i in 0u64 .. list.len(a) {
+        let mut x: Bytes = list.new()
+        let mut y: Bytes = list.new()
+        if let Error(_) = std.codec.encode(c, mut x, a[i]) {
+            return false
+        }
+        if let Error(_) = std.codec.encode(c, mut y, b[i]) {
+            return false
+        }
+        if x != y {
+            return false
+        }
+    }
+    true
 }
 
 @test
@@ -483,6 +561,10 @@ fn export_consistency_and_formats(
         || export_account_rows_csv(export_file_text(fc, "part-0001.csv")) != jb {
         fail("L-D10: CSV rows differ from JSONL rows at the frozen boundary")
     }
+    if export_account_rows_parquet(fp, "part-0000.parquet") != ja
+        || export_account_rows_parquet(fp, "part-0001.parquet") != jb {
+        fail("L-D10: Parquet rows read back differ from JSONL rows at the frozen boundary")
+    }
     if let Error(why) = export_account_law(ja, jb) {
         fail("L-D10: frozen export broke the account law: \(why)")
     }
@@ -584,7 +666,7 @@ fn export_consistency_and_formats(
     let w0 = store.run(
         mut rdb,
         None,
-        (records0, cell_h, take row1, take row2, take row3),
+        (records0, cell_h, clone(row1), clone(row2), clone(row3)),
         fn(
             mut tx: store.Tx,
             env: (
@@ -627,6 +709,24 @@ fn export_consistency_and_formats(
         dict: map.new(),
         tree: Leaf(4u64),
         added: "v1-only",
+    )
+    let row4_v0 = ExportRowV0(
+        sub: clone(row4.sub),
+        opt_u: row4.opt_u,
+        opt_sub: clone(row4.opt_sub),
+        opt_opt: row4.opt_opt,
+        tag: clone(row4.tag),
+        res: clone(row4.res),
+        big_u: row4.big_u,
+        big_i: row4.big_i,
+        num_f: row4.num_f,
+        flag: row4.flag,
+        ch: row4.ch,
+        text: clone(row4.text),
+        raw: clone(row4.raw),
+        items: clone(row4.items),
+        dict: clone(row4.dict),
+        tree: clone(row4.tree),
     )
     let w1 = store.run(
         mut rdb,
@@ -701,6 +801,15 @@ fn export_consistency_and_formats(
         "{\"name\":\"value.added\",\"hirsel_type\":\"String\",\"encoding\":\"utf8\",\"nullable\":true}",
     ) {
         fail("L-D10: Parquet manifest did not mark schema-1 column nullable: \(pmanifest)")
+    }
+    let read_back: List[ExportRecordRow] = export_parquet_rows(pfiles, "part-0001.parquet")
+    let mut written: List[ExportRecordRow] = list.new()
+    list.push(mut written, ExportRecordRow(key: 1u64, value: take row1))
+    list.push(mut written, ExportRecordRow(key: 2u64, value: take row2))
+    list.push(mut written, ExportRecordRow(key: 3u64, value: take row3))
+    list.push(mut written, ExportRecordRow(key: 4u64, value: take row4_v0))
+    if !export_same_records(read_back, written) {
+        fail("L-D10: Parquet records read back differ from the rows written")
     }
     let mut only_meta: List[String] = list.new()
     list.push(mut only_meta, "meta")
