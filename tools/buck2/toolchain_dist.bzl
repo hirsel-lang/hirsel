@@ -1,6 +1,7 @@
 """Toolchain distribution, core image, fixture cache, and package bundle rules."""
 
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST", "BUILT_HELPERS", "EMBED_RUNTIME_TARGETS", "EXEC_HELPER_TARGETS", "RUNTIME_TARGETS")
+load(":compiler_pair.bzl", "guest_files")
 load(":platforms.bzl", "budget_constraint", "pool_budget_name")
 load(":exec_sizes.bzl", "SPECIAL_REQUESTS")
 load(":rust_rules.bzl", "DIST_BOLT", "SCRATCH_SH")
@@ -272,47 +273,6 @@ def hirsel_dev_fixture_cache(name, install, runtime, dedicated = False):
     testdata = ["crates/hirsel-cli/src/testdata/" + file for file in ["dev_diff_entries.hirsel", "dev_diff_fixture.sh", "dev_fixture.sh", "dev_place.hirsel"]]
     _product_rule(_dev_fixture_cache, "dev_fixture_cache", name = name, install = install, runtime = runtime,
                   dedicated = dedicated, libraries = libraries, testdata = testdata, visibility = ["PUBLIC"])
-
-def _pin_source(ctx, binary, worker):
-    out = ctx.actions.declare_output(binary.basename, has_content_based_path = False)
-    ctx.actions.run(
-        cmd_args("/bin/sh", "-c",
-                 'set -eu; worker=$(wc -c < "$4"); binary=$(wc -c < "$1"); ' +
-                 'cat "$4" "$1" | "$3" "$worker" "$binary" > "$2"; if [ -x "$1" ]; then chmod +x "$2"; fi', "sh",
-                 binary, out.as_output(), ctx.attrs._source_pin[DefaultInfo].default_outputs[0], worker),
-        category = "pin_source_worker",
-    )
-    return DefaultInfo(default_output = out)
-
-def _compiler_pair_impl(ctx):
-    # A Buck-built hirsel finds its engine-free worker beside its canonical
-    # path, and its source worker in libexec/hirsel, as an installation holds
-    # them. Content-based paths would put each output in its own directory;
-    # configured paths keep them in one, at the depth of a binary's own output,
-    # where hirsel's $ORIGIN LLVM rpath resolves.
-    outputs = {}
-    for name, path, dep in [
-        ("hirsel", "hirsel", ctx.attrs.hirsel),
-        ("hirsel-worker", "hirsel-worker", ctx.attrs.worker),
-        ("hirsel-read-source", "libexec/hirsel/hirsel-read-source", ctx.attrs.read_source),
-    ]:
-        out = ctx.actions.declare_output(path, has_content_based_path = False)
-        outputs[name] = ctx.actions.copy_file(out, dep[DefaultInfo].default_outputs[0])
-    pin = ctx.attrs.read_source[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0]
-    outputs["pin"] = ctx.actions.copy_file(ctx.actions.declare_output(
-        "libexec/hirsel/" + pin.basename, has_content_based_path = False), pin)
-    targets = {name: [DefaultInfo(default_output = out)] for name, out in outputs.items()}
-    return [DefaultInfo(default_output = outputs["hirsel"], other_outputs = [out for name, out in outputs.items() if name != "hirsel"],
-                        sub_targets = targets)]
-
-hirsel_compiler_pair = rule(
-    impl = _compiler_pair_impl,
-    attrs = {
-        "hirsel": attrs.dep(),
-        "read_source": attrs.dep(),
-        "worker": attrs.dep(),
-    },
-)
 
 def _source_tool_impl(ctx):
     files = {f.short_path: f for f in ctx.attrs.srcs}
@@ -821,10 +781,10 @@ def _toolchain_bundle_impl(ctx):
         cmd_args("/bin/sh", "-c",
                  'set -eu; root="$2"; mkdir -p "$root"; cp -RPp "$1/." "$root/"; ' +
                  'chmod u+w "$root" "$root/hirsel"; mkdir -p "$root/libexec/hirsel"; chmod u+w "$root/libexec/hirsel"; ' +
-                 'objcopy="$3"; retain="$4"; prof="$5"; host="$6"; pack="$7"; worker="$8"; reader="$9"; shift 9; pin="$1"; shift; ' +
+                 'objcopy="$3"; retain="$4"; prof="$5"; host="$6"; pack="$7"; worker="$8"; reader="$9"; shift 9; pin="$1"; guest="$2"; shift 2; ' +
                  'for helper in "$@"; do cp -R "$helper/." "$root/libexec/hirsel/"; done; ' +
                  'cp "$retain" "$root/libexec/hirsel/store_retain"; cp "$prof" "$root/libexec/hirsel/prof"; ' +
-                 'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$worker" "$root/hirsel-worker"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; ' +
+                 'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$worker" "$root/hirsel-worker"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; cp -R "$guest/." "$root/libexec/hirsel/"; ' +
                  '"$objcopy" --add-section ".hirsel_host=$host" "$root/hirsel"', "sh",
                  images, bundle.as_output(),
                  cmd_args(ctx.attrs._clang[DefaultInfo].default_outputs[0], format = "{}/bin/llvm-objcopy"),
@@ -835,6 +795,7 @@ def _toolchain_bundle_impl(ctx):
                  ctx.attrs.compiler_worker[DefaultInfo].default_outputs[0],
                  ctx.attrs.reader[DefaultInfo].default_outputs[0],
                  ctx.attrs.reader[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0],
+                 ctx.actions.copied_dir("guest", guest_files(ctx.attrs.guest, ctx.attrs.guest_target)),
                  [helpers[name][DefaultInfo].default_outputs[0] for name, embed in BUILT_HELPERS.items() if not embed]),
         env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
         category = "toolchain_bundle",
@@ -874,6 +835,8 @@ _toolchain_bundle = rule(
         "pack_host": attrs.dep(),
         "compiler_worker": attrs.dep(),
         "reader": attrs.one_of(attrs.configured_dep(), attrs.dep()),
+        "guest": attrs.one_of(attrs.configured_dep(), attrs.dep()),
+        "guest_target": attrs.string(),
         "retain_helper": attrs.dep(),
         "prof_helper": attrs.dep(),
         "_clang": attrs.dep(default = "toolchains//:clang"),
@@ -890,6 +853,8 @@ def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
         name = name,
         images = ":" + images,
         reader = _arm_cross_value(("//:hirsel-read-source-arm", ARM_DIST_BUILDER), host_reader),
+        guest = _arm_cross_value(("//:hirsel-guest-check", ARM_DIST_BUILDER), "//:hirsel-guest-check"),
+        guest_target = _arm_cross_value("aarch64-unknown-linux-gnu", BUCK_HOST),
         fault_inputs = _arm_cross_value(_fault_inputs(helpers + ["//:hirsel-read-source-arm"]),
                                         _fault_inputs(helpers + [host_reader])),
         commit = read_root_config("hirsel", "commit", "") if name == "hirsel-toolchain" else "",

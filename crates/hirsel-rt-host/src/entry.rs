@@ -124,6 +124,7 @@ pub struct SecretOperations {
 pub struct CompilerOperations {
     pub(crate) table: &'static CompilerTable,
     source_pin: [u8; 32],
+    guest_pin: [u8; 32],
 }
 
 #[repr(C)]
@@ -141,13 +142,18 @@ impl CompilerOperations {
     ) -> io::Result<CompilerBinding> {
         // SAFETY: the immutable grant table binds the linked settings engine.
         unsafe { (self.table.install)() };
-        (self.table.methods.bind)(worker, file, assignments, self.source_pin)
+        (self.table.methods.bind)(worker, file, assignments, self.source_pin, self.guest_pin)
     }
 }
 
 pub(crate) struct CompilerMethods {
-    pub(crate) bind:
-        fn(std::path::PathBuf, Option<&Path>, &[&str], [u8; 32]) -> io::Result<CompilerBinding>,
+    pub(crate) bind: fn(
+        std::path::PathBuf,
+        Option<&Path>,
+        &[&str],
+        [u8; 32],
+        [u8; 32],
+    ) -> io::Result<CompilerBinding>,
     pub(crate) step: unsafe fn(&mut Request, u64, bool) -> hirsel_rt_kernel::provider::Step,
     pub(crate) abort: unsafe fn(&mut Request) -> Outcome,
 }

@@ -116,6 +116,10 @@ pub(super) fn dedicated_setup(
         Some(pin) => key("hirsel.dedicated-source-worker.v1", &(image, pin))?,
         None => image,
     };
+    let image = match options.guest_pin().map_err(NativeStop::Entry)? {
+        Some(pin) => key("hirsel.dedicated-guest-worker.v1", &(image, pin))?,
+        None => image,
+    };
     let codegen = key(
         "hirsel.release-codegen.v2",
         &(

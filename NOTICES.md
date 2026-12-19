@@ -21,6 +21,10 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | `core-packages/*` | the core and std package images and the Store source archive | Hirsel |
 | `libexec/hirsel/hirsel-read-source` | the bounded Hirsel source archive reader | Hirsel |
 | `libexec/hirsel/hirsel-read-source.*.pin` | the source reader digest for the program target | Hirsel |
+| `libexec/hirsel/hirsel-guest` | the self-hosted Hirsel guest producer, linked with the shipped runtime archive | Hirsel |
+| `libexec/hirsel/hirsel-guest.manifest` | the source inventory of the guest producer | Hirsel |
+| `libexec/hirsel/hirsel-guest.providers` | the source provider inventory of the guest producer | Hirsel |
+| `libexec/hirsel/hirsel-guest.*.pin` | the guest producer digest for the program target | Hirsel |
 | `libexec/hirsel/pin_reader` | the Hirsel offline pin reader, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/pack_host` | the dedicated serving entry of the compiler's runtime and pack loader crates | Hirsel |
 | `hirsel-host.json` | the host payload inventory and shared-library floor | Hirsel |
@@ -102,8 +106,8 @@ Every registry package in Cargo.lock that the shipped files' workspace packages 
 | cmov-0.5.4 | Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a` |
 | cobs-0.3.0 | MIT OR Apache-2.0 | `hirsel`, `runtime/*/*/libhirsel_core_rt.a` | `0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1` |
 | const-oid-0.10.3 | Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a` |
-| core-foundation-0.10.1 | MIT OR Apache-2.0 | none | `b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6` |
-| core-foundation-sys-0.8.7 | MIT OR Apache-2.0 | none | `773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b` |
+| core-foundation-0.10.1 | MIT OR Apache-2.0 | `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6` |
+| core-foundation-sys-0.8.7 | MIT OR Apache-2.0 | `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b` |
 | core-models-0.0.7 | Apache-2.0 | none | `ee3344d349528f449816cfa85e558c439bdca5a6d8a738cfb21e69f0b2b1952f` |
 | cpp_demangle-0.5.1 | MIT OR Apache-2.0 | none | `0667304c32ea56cb4cd6d2d7c0cfe9a2f8041229db8c033af7f8d69492429def` |
 | cpubits-0.1.1 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae` |
@@ -221,7 +225,7 @@ Every registry package in Cargo.lock that the shipped files' workspace packages 
 | object-0.39.1 | Apache-2.0 OR MIT | `hirsel`, `runtime/*/*/libhirsel_core_rt.a` | `2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b` |
 | object-0.40.0 | Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof` | `dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c` |
 | once_cell-1.21.4 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50` |
-| openssl-probe-0.2.2 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker` | `7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1` |
+| openssl-probe-0.2.2 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1` |
 | p256-0.14.0 | Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a` |
 | password-hash-0.6.1 | MIT OR Apache-2.0 | none | `aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b` |
 | pastey-0.2.3 | MIT OR Apache-2.0 | none | `2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4` |
@@ -259,15 +263,15 @@ Every registry package in Cargo.lock that the shipped files' workspace packages 
 | rustc_version-0.4.1 | MIT OR Apache-2.0 | none | `cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92` |
 | rustix-1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa` |
 | rustls-0.23.46 | Apache-2.0 OR ISC OR MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf` |
-| rustls-native-certs-0.8.5 | Apache-2.0 OR ISC OR MIT | `hirsel`, `hirsel-worker` | `4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4` |
+| rustls-native-certs-0.8.5 | Apache-2.0 OR ISC OR MIT | `hirsel`, `hirsel-worker`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4` |
 | rustls-pki-types-1.16.0 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb` |
 | rustls-webpki-0.103.17 | ISC | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5` |
 | rustversion-1.0.23 | MIT OR Apache-2.0 | none | `cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f` |
 | ruzstd-0.9.1 | MIT | `libexec/hirsel/prof` | `69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5` |
 | schannel-0.1.30 | MIT | none | `9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5` |
 | sec1-0.8.1 | Apache-2.0 OR MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d` |
-| security-framework-3.7.0 | MIT OR Apache-2.0 | none | `b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d` |
-| security-framework-sys-2.17.0 | MIT OR Apache-2.0 | none | `6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3` |
+| security-framework-3.7.0 | MIT OR Apache-2.0 | `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d` |
+| security-framework-sys-2.17.0 | MIT OR Apache-2.0 | `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3` |
 | semver-1.0.28 | MIT OR Apache-2.0 | `hirsel` | `8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd` |
 | serde-1.0.229 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba` |
 | serde_core-1.0.229 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48` |
@@ -782,13 +786,19 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "checksum": "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6",
    "crate": "core-foundation-0.10.1",
    "license": "MIT OR Apache-2.0",
-   "linked": []
+   "linked": [
+    "runtime/*/*/hirsel-exec-helper",
+    "runtime/*/*/libhirsel_core_rt.a"
+   ]
   },
   {
    "checksum": "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b",
    "crate": "core-foundation-sys-0.8.7",
    "license": "MIT OR Apache-2.0",
-   "linked": []
+   "linked": [
+    "runtime/*/*/hirsel-exec-helper",
+    "runtime/*/*/libhirsel_core_rt.a"
+   ]
   },
   {
    "checksum": "ee3344d349528f449816cfa85e558c439bdca5a6d8a738cfb21e69f0b2b1952f",
@@ -1826,7 +1836,9 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "license": "MIT OR Apache-2.0",
    "linked": [
     "hirsel",
-    "hirsel-worker"
+    "hirsel-worker",
+    "runtime/*/*/hirsel-exec-helper",
+    "runtime/*/*/libhirsel_core_rt.a"
    ]
   },
   {
@@ -2148,7 +2160,9 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "license": "Apache-2.0 OR ISC OR MIT",
    "linked": [
     "hirsel",
-    "hirsel-worker"
+    "hirsel-worker",
+    "runtime/*/*/hirsel-exec-helper",
+    "runtime/*/*/libhirsel_core_rt.a"
    ]
   },
   {
@@ -2211,13 +2225,19 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "checksum": "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d",
    "crate": "security-framework-3.7.0",
    "license": "MIT OR Apache-2.0",
-   "linked": []
+   "linked": [
+    "runtime/*/*/hirsel-exec-helper",
+    "runtime/*/*/libhirsel_core_rt.a"
+   ]
   },
   {
    "checksum": "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3",
    "crate": "security-framework-sys-2.17.0",
    "license": "MIT OR Apache-2.0",
-   "linked": []
+   "linked": [
+    "runtime/*/*/hirsel-exec-helper",
+    "runtime/*/*/libhirsel_core_rt.a"
+   ]
   },
   {
    "checksum": "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd",
@@ -3035,6 +3055,22 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   {
    "contents": "the source reader digest for the program target",
    "path": "libexec/hirsel/hirsel-read-source.*.pin"
+  },
+  {
+   "contents": "the self-hosted Hirsel guest producer, linked with the shipped runtime archive",
+   "path": "libexec/hirsel/hirsel-guest"
+  },
+  {
+   "contents": "the source inventory of the guest producer",
+   "path": "libexec/hirsel/hirsel-guest.manifest"
+  },
+  {
+   "contents": "the source provider inventory of the guest producer",
+   "path": "libexec/hirsel/hirsel-guest.providers"
+  },
+  {
+   "contents": "the guest producer digest for the program target",
+   "path": "libexec/hirsel/hirsel-guest.*.pin"
   },
   {
    "contents": "the Hirsel offline pin reader, linked with the shipped runtime archive",

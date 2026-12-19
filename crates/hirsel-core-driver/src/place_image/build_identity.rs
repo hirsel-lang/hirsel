@@ -58,6 +58,7 @@ pub(super) fn code_inputs(
         registered_runtime_digest,
         // Compiler is process-only. Only Dedicated assembly links its pin.
         source_worker: _,
+        guest_worker: _,
         platform,
         exec_grants,
         // Fixed by the recipe root: the release's launch options replace them.

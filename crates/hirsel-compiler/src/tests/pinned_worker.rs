@@ -62,7 +62,8 @@ fn the_program_pin_controls_the_installed_compiler_grant() {
     std::fs::copy(read_source_worker_path(), &worker).unwrap();
     let digest = worker_digest(&worker).unwrap();
     let settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
-    let grant = |pin| grant::Designation::with_source_pin(compiler.clone(), settings.clone(), pin);
+    let grant =
+        |pin| grant::Designation::with_pins(compiler.clone(), settings.clone(), pin, [0; 32]);
     let read = |grant: &grant::Designation| {
         grant.read_source_cancellable(ARCHIVE, b"\0src/one.hirsel", 13, &AtomicBool::new(false))
     };
@@ -245,6 +246,5 @@ fn the_read_source_binding_serves_that_argv_alone() {
         std::fs::canonicalize(&pinned).unwrap()
     );
     assert_eq!(served(crate::check_library::WORKER_ARG), engine_free);
-    assert_eq!(served(grant::module::EVALUATE_WORKER), engine_free);
     assert_eq!(served(hirsel_core_ids::module_build::WORKER), hirsel);
 }

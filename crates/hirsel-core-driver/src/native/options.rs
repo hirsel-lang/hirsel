@@ -188,16 +188,21 @@ pub(crate) struct SourceRegistration {
     pub(crate) digest: Result<Option<ContentHash>, String>,
 }
 
-fn source_registration(target: &str) -> io::Result<Option<ContentHash>> {
+/// The pin `libexec/hirsel/<name>.<target>.pin` registers for the worker
+/// `name`. An installation must register a `required` worker for its host.
+fn worker_registration(
+    name: &str,
+    target: &str,
+    required: bool,
+) -> io::Result<Option<ContentHash>> {
     use hirsel_config_schema::install_layout::{LIBEXEC, installed_toolchain_root};
     let target = hirsel_core_layout::Target::from_triple(target)
-        .ok_or_else(|| io::Error::other("invalid source worker target"))?;
+        .ok_or_else(|| io::Error::other(format!("invalid {name} target")))?;
     let executable = hirsel_host_tools::compiler_executable()?;
     let installed = installed_toolchain_root(&executable)?;
     let root = installed
         .or_else(|| executable.parent())
         .ok_or_else(|| io::Error::other("compiler has no installation directory"))?;
-    let name = hirsel_config_schema::install_layout::SOURCE_WORKER;
     let path = root
         .join(LIBEXEC)
         .join(format!("{name}.{}.pin", target.triple()));
@@ -205,7 +210,7 @@ fn source_registration(target: &str) -> io::Result<Option<ContentHash>> {
         Ok(file) => file,
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
-                && (installed.is_none() || target != crate::host::HOST_TARGET) =>
+                && (!required || installed.is_none() || target != crate::host::HOST_TARGET) =>
         {
             return Ok(None);
         }
@@ -216,7 +221,7 @@ fn source_registration(target: &str) -> io::Result<Option<ContentHash>> {
     file.read_exact(&mut digest)?;
     if digest == [0; 32] || file.read(&mut [0])? != 0 {
         return Err(io::Error::other(format!(
-            "invalid source worker pin in {}",
+            "invalid {name} pin in {}",
             path.display()
         )));
     }
@@ -256,6 +261,7 @@ pub struct NativeOptions {
     pub registered_runtime_digest: Option<ContentHash>,
     /// One installation observation shared between request, reach and link.
     pub(crate) source_worker: Arc<std::sync::OnceLock<SourceRegistration>>,
+    pub(crate) guest_worker: Arc<std::sync::OnceLock<SourceRegistration>>,
     /// The same flavour's contained runtime archive, the base runtime plus
     /// the contained module engine, when the request has one. A link takes
     /// it exactly when its checked reach calls a contained module.
@@ -549,18 +555,36 @@ impl NativeOptions {
     }
 
     pub(crate) fn source_pin(&self) -> Result<Option<ContentHash>, String> {
+        use hirsel_config_schema::install_layout::SOURCE_WORKER;
+        self.worker_pin(&self.source_worker, SOURCE_WORKER, true)
+    }
+
+    /// The guest producer pin a Compiler grant carries. A target without
+    /// one leaves guest evaluation unavailable.
+    pub(crate) fn guest_pin(&self) -> Result<Option<ContentHash>, String> {
+        use hirsel_config_schema::install_layout::GUEST_WORKER;
+        self.worker_pin(&self.guest_worker, GUEST_WORKER, false)
+    }
+
+    fn worker_pin(
+        &self,
+        cell: &std::sync::OnceLock<SourceRegistration>,
+        name: &str,
+        required: bool,
+    ) -> Result<Option<ContentHash>, String> {
         if self.grant_mask & hirsel_core_ids::launch::GrantKind::Compiler.bit() == 0
             || self.replay.is_some()
             || self.output_kind != OutputKind::Executable
         {
             return Ok(None);
         }
-        let registration = self.source_worker.get_or_init(|| SourceRegistration {
+        let registration = cell.get_or_init(|| SourceRegistration {
             target: self.target.clone(),
-            digest: source_registration(&self.target).map_err(|error| error.to_string()),
+            digest: worker_registration(name, &self.target, required)
+                .map_err(|error| error.to_string()),
         });
         if registration.target != self.target {
-            return Err("source worker target changed within a build".into());
+            return Err(format!("{name} target changed within a build"));
         }
         registration.digest.clone()
     }
@@ -614,6 +638,7 @@ impl NativeOptions {
             runtime,
             registered_runtime_digest: None,
             source_worker: Arc::default(),
+            guest_worker: Arc::default(),
             contained_runtime: RuntimeSlots::Supplied,
             engine: None,
             link,

@@ -51,6 +51,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
         runtime: _,
         registered_runtime_digest: _,
         source_worker: _,
+        guest_worker: _,
         contained_runtime: _,
         link: _,
         // The build key hashes the archive the link selected.
@@ -107,6 +108,7 @@ pub fn policy(options: &NativeOptions) -> Policy<'_> {
     Policy {
         launch,
         source: options.source_pin().transpose(),
+        guest: options.guest_pin().transpose(),
     }
 }
 
@@ -115,6 +117,8 @@ pub struct Policy<'a> {
     launch: Launch<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<Result<hirsel_core_ids::ContentHash, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest: Option<Result<hirsel_core_ids::ContentHash, String>>,
 }
 
 type Launch<'a> = (

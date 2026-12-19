@@ -10,6 +10,7 @@ struct Seats {
     input_bytes: u64,
 }
 
+#[derive(Clone)]
 pub struct Grant {
     workers: usize,
     queue: usize,

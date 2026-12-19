@@ -11,6 +11,7 @@ pub const COMPUTE: &str = "compute";
 pub const LINK_KIT: &str = "link/kit";
 pub const LIBEXEC: &str = "libexec/hirsel";
 pub const SOURCE_WORKER: &str = "hirsel-read-source";
+pub const GUEST_WORKER: &str = "hirsel-guest";
 /// The record of the release an installed toolchain root holds.
 pub const BUILD_RECORD: &str = "hirsel-build.json";
 

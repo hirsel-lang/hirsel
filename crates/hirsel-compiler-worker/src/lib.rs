@@ -13,7 +13,6 @@ pub mod module;
 /// Dispatch the engine-free worker with the programs pinned by its executable.
 pub fn serve(
     compiler: hirsel_core_ids::CompilerIdentity,
-    submission: module::Program,
     registry: Registry,
     format: module::Program,
 ) -> i32 {
@@ -22,9 +21,6 @@ pub fn serve(
     hirsel_core_eval::validate::install();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
-        [arg] if arg == hirsel_compiler::grant::module::EVALUATE_WORKER => {
-            module::serve(compiler, submission, module::Serve::Evaluate)
-        }
         [arg] if arg == hirsel_compiler::grant::workspace::WORKER_ARG => {
             workspace::serve(compiler, format)
         }

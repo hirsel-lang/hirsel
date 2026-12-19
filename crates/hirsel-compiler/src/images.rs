@@ -56,13 +56,6 @@ impl Service {
         Staging::new(cache, job, *limit).map(Some)
     }
 
-    pub(crate) fn stage_guest(&self, job: &str) -> std::io::Result<Option<Staging>> {
-        let Some((_, limit)) = self.images.as_ref().filter(|(_, limit)| *limit > 0) else {
-            return Ok(None);
-        };
-        Staging::new(&self.scratch.join("checked-guests"), job, *limit).map(Some)
-    }
-
     /// Move each image a finished worker staged into the accepted images,
     /// within the byte limit. An image that cannot be kept is dropped with
     /// the staging directory, and costs only a later check.
@@ -87,10 +80,6 @@ impl Staging {
         private(&staging.accepted)?;
         private(&staging.staged)?;
         Ok(staging)
-    }
-
-    pub(crate) fn file_limit(&self, output_bytes: u64) -> u64 {
-        self.limit.min(output_bytes)
     }
 
     fn promote(&self, staged: std::fs::ReadDir, limit: u64, alone: bool) {

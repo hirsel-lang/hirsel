@@ -1,13 +1,8 @@
 use hirsel_compiler::check_library::wire::STORE_ENV;
-use hirsel_compiler::grant::module::{
-    GUEST_CACHE, GUEST_IMAGE_LIMIT, GUEST_STAGING, METRICS, OUTPUT_STATUS,
-};
-use hirsel_core_check::guest_cache::GuestCache;
-use hirsel_core_check::validation::EvaluateRefused;
+use hirsel_compiler::grant::module::METRICS;
 use hirsel_core_check::{
     Applicability, CheckProduct, CheckRequest, Driver, ExportSelection, Meter, SourceSite,
 };
-use hirsel_core_eval::validate::Evaluated;
 use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath, encoding};
 use hirsel_pkg::package_content::{Binding, Id, Library, PACKAGE_LIMIT, PackageArchive, Source};
 use std::io::{self, Read, Write};
@@ -18,7 +13,6 @@ pub enum Failure {
     Unsupported(String),
     Service(String),
     Input,
-    Output,
 }
 
 /// A worker input the supervisor named and the worker cannot use.
@@ -154,12 +148,7 @@ pub struct Program {
 }
 
 impl Program {
-    fn submission(
-        self,
-        input: &[u8],
-        evaluate: bool,
-        diagnostic_limit: usize,
-    ) -> Result<Submission<'_>, Failure> {
+    fn submission(self, input: &[u8], diagnostic_limit: usize) -> Result<Submission<'_>, Failure> {
         use std::ops::Range;
         type Field = Range<usize>;
         type Frame = (
@@ -172,15 +161,8 @@ impl Program {
             usize,
         );
 
-        let malformed = || {
-            Failure::Unsupported(if evaluate {
-                "malformed evaluate request".into()
-            } else {
-                "malformed module request".into()
-            })
-        };
-        let phase = if evaluate { 5u64 } else { 4u64 };
-        let plan = self.run([&phase.to_le_bytes()[..], input].concat())?;
+        let malformed = || Failure::Unsupported("malformed module request".into());
+        let plan = self.run([&4u64.to_le_bytes()[..], input].concat())?;
         if plan.is_empty() {
             return Err(malformed());
         }
@@ -216,15 +198,13 @@ impl Program {
     }
 }
 
-/// The check request for submission `s`, the export it selects and, when
-/// `evaluate`, the adapter that calls it.
+/// The check request for submission `s` and the export it selects.
 fn prepare(
     program: Program,
     s: &Submission<'_>,
     archive_limit: usize,
-    evaluate: bool,
     meter: &mut Meter,
-) -> Result<(CheckRequest, ExportSelection, DefPath), Failure> {
+) -> Result<(CheckRequest, ExportSelection), Failure> {
     let (
         PackageArchive {
             head: template,
@@ -235,13 +215,7 @@ fn prepare(
     ) = PackageArchive::read_bounded(s.archive, false, archive_limit, PACKAGE_LIMIT)
         .map_err(|message| s.issue("", message))?;
     let mut head = entries.remove(&template).unwrap().content;
-    let mut facts = encoding::encode_fixed(&(
-        0u64,
-        s.module,
-        s.export,
-        u64::from(evaluate),
-        s.sources.len(),
-    ))?;
+    let mut facts = encoding::encode_fixed(&(0u64, s.module, s.export, 0u64, s.sources.len()))?;
     for &(path, _) in &s.sources {
         let (foreign, rule) = match head.files.get(path) {
             Some(slot) => (head.foreign.contains_key(&slot.module), String::new()),
@@ -254,18 +228,8 @@ fn prepare(
         };
         encoding::write_fixed_vec(&mut facts, &(path, u64::from(foreign), rule))?;
     }
-    if evaluate {
-        let occupied = head.files.contains_key("hirsel_evaluate.hirsel");
-        let (id, toolchain) = head
-            .bindings
-            .get("std")
-            .map_or_else(Default::default, |(id, binding)| {
-                (id.to_string(), u64::from(binding.root().is_none()))
-            });
-        encoding::write_fixed_vec(&mut facts, &(u64::from(occupied), id, toolchain))?;
-    }
     let plan: Result<String, (String, String)> = encoding::read_fixed(&program.run(facts)?)?;
-    let adapter = plan.map_err(|(path, message)| s.issue(&path, message))?;
+    plan.map_err(|(path, message)| s.issue(&path, message))?;
     for &(path, text) in &s.sources {
         let slot = head.files.entry(path.into()).or_insert_with(|| Source {
             module: path
@@ -277,24 +241,6 @@ fn prepare(
             bytes: Default::default(),
         });
         slot.bytes = text.as_bytes().to_vec().into();
-    }
-    if evaluate {
-        head.bindings.entry("std".into()).or_insert_with(|| {
-            (
-                Id {
-                    name: "std".into(),
-                    major: 1,
-                },
-                Binding::Toolchain,
-            )
-        });
-        head.files.insert(
-            "hirsel_evaluate.hirsel".into(),
-            Source {
-                module: vec!["hirsel_evaluate".into()],
-                bytes: adapter.into(),
-            },
-        );
     }
     let full = format!("{}/{}/{}", head.id, s.module, s.export);
     let path = DefPath::from_full(&full)
@@ -308,7 +254,6 @@ fn prepare(
                 ),
             )
         })?;
-    let adapter = DefPath::from_full(&format!("{}/hirsel_evaluate/run", head.id)).unwrap();
     let (root, encoded) = head
         .inventory()
         .and_then(|i| i.encode())
@@ -335,7 +280,7 @@ fn prepare(
     let mut request = CheckRequest::from_app(app, None, &store)?;
     request.entry = None;
     meter.finish("module/archive");
-    Ok((request, ExportSelection::plain(path), adapter))
+    Ok((request, ExportSelection::plain(path)))
 }
 
 /// Check `request`, refusing unless `selection` is a public callable with the
@@ -399,113 +344,14 @@ fn checked(
     Ok(product)
 }
 
-fn evaluate(
-    program: Program,
-    compiler: CompilerIdentity,
-    request: &Submission<'_>,
-    limit: usize,
-    meter: &mut Meter,
-) -> Result<Vec<u8>, Failure> {
-    let (mut sources, selection, adapter) = prepare(program, request, limit, true, meter)?;
-    let mut driver = Driver::new(compiler);
-    let target = hirsel_core_check::host::HOST_TARGET.into();
-    let cache = (|| {
-        let accepted = std::env::var_os(GUEST_CACHE)?.into();
-        let staged = std::env::var_os(GUEST_STAGING)?.into();
-        let limit = std::env::var(GUEST_IMAGE_LIMIT).ok()?.parse().ok()?;
-        GuestCache::new(
-            (accepted, staged),
-            limit,
-            &driver,
-            &mut sources,
-            &selection,
-            request.signature,
-            meter,
-        )
-        .ok()
-    })();
-    let code = if let Some(code) = cache.as_ref().and_then(|cache| cache.load(meter)) {
-        code
-    } else {
-        let product = checked(program, &mut driver, sources, &selection, request, meter)?;
-        let code = match product.evaluate_code(&adapter, target) {
-            Ok(code) => code,
-            Err(EvaluateRefused::Code(cause)) => {
-                let facts = encoding::encode_fixed(&(2u64, request.module, request.export, cause))?;
-                let verdict: Result<(), (String, String)> =
-                    encoding::read_fixed(&program.run(facts)?)?;
-                let (rule, message) = verdict
-                    .err()
-                    .ok_or_else(|| Failure::Service("missing guest refusal".into()))?;
-                let site = product
-                    .index
-                    .definitions()
-                    .find(|(id, _)| product.index.definition_path(*id) == selection.definition)
-                    .map(|(_, d)| product.source_site(&d.site))
-                    .transpose()?;
-                let at = site
-                    .as_ref()
-                    .map(|site| primary(&product, site))
-                    .unwrap_or_default();
-                return Err(request.rejection(&rule, at, &message, None, None));
-            }
-            Err(EvaluateRefused::Unbuilt(reason)) => return Err(Failure::Unsupported(reason)),
-        };
-        meter.finish("module/admit");
-        if let Some(cache) = cache {
-            cache.stage(&code, meter);
-        }
-        code
-    };
-    let (module, entry) = code;
-    let (ended, taken) = hirsel_core_eval::validate::evaluate(
-        module,
-        entry,
-        request.argument.to_vec(),
-        request.steps,
-        request.bytes,
-    );
-    meter.finish("module/evaluate");
-    let mut facts = encoding::encode_fixed(&(6u64, taken))?;
-    let mut payload = Vec::new();
-    match ended {
-        Evaluated::Returned(output) => {
-            facts.push(0);
-            payload = output;
-        }
-        Evaluated::OutOfTime => facts.push(1),
-        Evaluated::Capacity => facts.push(2),
-        Evaluated::Failed(causes) => encoding::write_fixed_vec(&mut facts, &(3u8, causes))?,
-    }
-    let mut reply = program.run(facts)?;
-    if reply.is_empty() {
-        return Err(Failure::Output);
-    }
-    reply.append(&mut payload);
-    Ok(reply)
-}
-
 /// Generates a module from a checked submission.
 pub type Build =
     fn(CompilerIdentity, &CheckProduct, &ExportSelection, &mut Meter) -> Result<Vec<u8>, Failure>;
 
-/// What a module worker does with its request.
-#[derive(Clone, Copy)]
-pub enum Serve {
-    /// Evaluate the export on the CoreIR interpreter.
-    Evaluate,
-    /// Generate the export's module.
-    Build(Build),
-}
-
-pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
-    let evaluating = matches!(mode, Serve::Evaluate);
+/// Generate the module of the export a framed request submits.
+pub fn serve(compiler: CompilerIdentity, program: Program, build: Build) -> i32 {
     let mut meter = Meter::new(false);
     let mut run = || -> Result<(), Failure> {
-        if evaluating {
-            hirsel_compiler::grant::module::seal_evaluate_worker()
-                .map_err(|error| Failure::Service(format!("seal evaluate worker: {error}")))?;
-        }
         let mut framed = io::stdin().lock();
         let mut length = [0; 8];
         framed.read_exact(&mut length)?;
@@ -517,25 +363,20 @@ pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
         if input.len() as u64 > cap {
             return Err(Failure::Input);
         }
-        let request = program.submission(&input, evaluating, diagnostic_limit)?;
+        let request = program.submission(&input, diagnostic_limit)?;
         let limit = cap as usize - (input.len() - request.archive.len());
         meter.finish("module/request");
-        let module = match mode {
-            Serve::Evaluate => evaluate(program, compiler, &request, limit, &mut meter)?,
-            Serve::Build(build) => {
-                let (sources, selection, _) = prepare(program, &request, limit, false, &mut meter)?;
-                let mut driver = Driver::new(compiler);
-                let product = checked(
-                    program,
-                    &mut driver,
-                    sources,
-                    &selection,
-                    &request,
-                    &mut meter,
-                )?;
-                build(compiler, &product, &selection, &mut meter)?
-            }
-        };
+        let (sources, selection) = prepare(program, &request, limit, &mut meter)?;
+        let mut driver = Driver::new(compiler);
+        let product = checked(
+            program,
+            &mut driver,
+            sources,
+            &selection,
+            &request,
+            &mut meter,
+        )?;
+        let module = build(compiler, &product, &selection, &mut meter)?;
         hirsel_guard::output::stdout().lock().write_all(&module)?;
         meter.finish("module/reply");
         Ok(())
@@ -575,6 +416,5 @@ pub fn serve(compiler: CompilerIdentity, program: Program, mode: Serve) -> i32 {
             3
         }
         Err(Failure::Input) => 4,
-        Err(Failure::Output) => OUTPUT_STATUS,
     }
 }

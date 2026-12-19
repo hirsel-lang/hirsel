@@ -29,7 +29,6 @@ pub mod comptime;
 pub use hirsel_store::executable;
 pub mod flow;
 pub mod foreign_binding;
-pub mod guest_cache;
 pub mod host;
 pub mod install_info;
 pub mod instance_record;

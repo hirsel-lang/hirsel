@@ -102,6 +102,11 @@ TEST_FILES_ENV = {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-compiler-pair[hirsel-worker]",
         "HIRSEL_READ_SOURCE_WORKER": "//:hirsel-read-source",
+        # The guest producer beside HIRSEL_COMPILER_WORKER, as an installation holds it.
+        "HIRSEL_GUEST_WORKER": "//:hirsel-compiler-pair[hirsel-guest]",
+        "HIRSEL_GUEST_MANIFEST": "//:hirsel-compiler-pair[hirsel-guest.manifest]",
+        "HIRSEL_GUEST_PROVIDERS": "//:hirsel-compiler-pair[hirsel-guest.providers]",
+        "HIRSEL_GUEST_PIN": "//:hirsel-compiler-pair[guest-pin]",
     },
     "hirsel-cli-test-sdk_manifest": {
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",

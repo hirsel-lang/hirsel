@@ -51,11 +51,22 @@ def verify(target, reader, worker, manifest, providers, captured, output):
     output.write_text("\n".join([target, *hashes]) + "\n")
 
 
+def pin(target, worker, manifest, providers, output):
+    """The launch binding: the evaluate argv, the executable and both inventories."""
+    def part(data):
+        return len(data).to_bytes(8, "little") + data
+    executable = hashlib.sha256(part(b"hirsel.worker.v1") + part(worker.read_bytes())).digest()
+    fields = (b"hirsel.closed-guest-install.v1", b"__evaluate-guest", executable,
+              manifest.read_bytes(), providers.read_bytes())
+    output.write_bytes(hashlib.sha256(b"".join(part(field) for field in fields)).digest())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     for action, fields in [(stage, ("root", "manifest", "providers")),
-                           (verify, ("reader", "worker", "manifest", "providers", "captured", "output"))]:
+                           (verify, ("reader", "worker", "manifest", "providers", "captured", "output")),
+                           (pin, ("worker", "manifest", "providers", "output"))]:
         command = commands.add_parser(action.__name__)
         command.set_defaults(action=action)
         command.add_argument("target", choices=guest_worker.WORKER_TARGETS)

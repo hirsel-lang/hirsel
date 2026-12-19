@@ -109,8 +109,3 @@ pub(crate) const CONFINES_GUEST: bool = false;
 pub(crate) fn seal_worker() -> std::io::Result<()> {
     Err(std::io::Error::other("compiler confinement unavailable"))
 }
-
-/// The guest evaluate worker has no confinement to seal.
-pub(crate) fn seal_guest() -> std::io::Result<()> {
-    Ok(())
-}

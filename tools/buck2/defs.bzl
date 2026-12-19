@@ -4,6 +4,7 @@ Rule families live in cohesive sibling `.bzl` modules under `tools/buck2/`:
 - `rust_rules.bzl`: Cargo/Rust libraries, binaries, build scripts, and tests.
 - `script_tests.bzl`: Hermetic script test harnesses.
 - `toolchain_dist.bzl`: Core images, fixture caches, and toolchain bundles.
+- `compiler_pair.bzl`: The Buck-built hirsel with its workers and guest producer.
 - `runtime_archives.bzl`: PIC staticlibs, runtime archives, and Darwin archive laws.
 - `native_tests.bzl`: Native driver, archive, and LLVM test macros.
 - `ios_gate.bzl`: iOS SDK gate package and symbol fixture rules.
@@ -42,13 +43,13 @@ load(":rust_rules.bzl",
      _hirsel_test = "hirsel_test",
      _native_tool_inputs = "native_tool_inputs",
 )
+load(":compiler_pair.bzl", _hirsel_compiler_pair = "hirsel_compiler_pair")
 load(":script_tests.bzl", _hirsel_script_test = "hirsel_script_test")
 load(":toolchain_dist.bzl",
      _INSTALLED_SH = "INSTALLED_SH",
      _PRODUCT_MEMORY_LIMIT = "PRODUCT_MEMORY_LIMIT",
      _TAR_SH = "TAR_SH",
      _ToolchainPackageInfo = "ToolchainPackageInfo",
-     _hirsel_compiler_pair = "hirsel_compiler_pair",
      _hirsel_core_image = "hirsel_core_image",
      _hirsel_darwin_foreign_kit = "hirsel_darwin_foreign_kit",
      _hirsel_dev_fixture_cache = "hirsel_dev_fixture_cache",

@@ -59,6 +59,7 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
         runtime: _,
         registered_runtime_digest: _,
         source_worker: _,
+        guest_worker: _,
         contained_runtime: _,
         // The checked reach the key covers selects it.
         engine: _,
@@ -135,6 +136,9 @@ pub(crate) fn native_tuple(options: &NativeOptions) -> io::Result<Vec<u8>> {
     ))?;
     if let Some(pin) = options.source_pin().map_err(io::Error::other)? {
         tuple.extend(encode(&("hirsel.source-worker.v1", pin))?);
+    }
+    if let Some(pin) = options.guest_pin().map_err(io::Error::other)? {
+        tuple.extend(encode(&("hirsel.guest-worker.v1", pin))?);
     }
     if !child_calls.is_empty() {
         tuple.extend(encode(&("hirsel.child-calls.v1", child_calls))?);

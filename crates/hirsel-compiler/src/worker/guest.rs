@@ -1,7 +1,8 @@
 //! Private checked-guest transport. Only the supervisor can open the
 //! designation store. The child sees an input copy and an output pipe.
-use super::{EVALUATE_WORKER, Invocation, Reply, run_with};
-use crate::{Caps, EvaluateLimits, Limit, Refusal, Service, supervise::Capture, unavailable};
+use super::{EVALUATE_WORKER, Reply, run_with};
+use crate::{EvaluateLimits, Limit, Refusal, Service, supervise::Capture, unavailable};
+use hirsel_config_schema::install_layout::{GUEST_WORKER, LIBEXEC, compiler_installation};
 use hirsel_core_ids::ContentHash;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -11,7 +12,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::{NamedTempFile, TempDir};
 
-struct Producer {
+pub(crate) const UNBOUND: &str = "this hirsel pins no __evaluate-guest producer";
+/// The largest source or provider inventory an installed producer carries.
+const INVENTORY_BYTES: u64 = 1 << 20;
+
+pub(crate) struct Producer {
     service: Service,
     executable: crate::pinned::Pinned,
     store: TempDir,
@@ -22,18 +27,20 @@ struct Producer {
 impl Producer {
     // Approval comes from the trusted builder, never a sibling file. The
     // private static executable contains the selected source providers.
-    fn open(
+    // The producer shares the caps, seats and private directory of `host`.
+    pub(crate) fn open(
         path: &Path,
         manifest: &[u8],
         providers: &[u8],
         approved: ContentHash,
-        caps: Caps,
         limit: u64,
+        host: &Service,
     ) -> io::Result<Self> {
+        let caps = host.caps;
         let store = tempfile::Builder::new()
             .prefix(&format!("guest-{approved}-"))
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir_in(&host.scratch)?;
         let worker = store.path().join("producer");
         let mut source = File::options()
             .read(true)
@@ -61,15 +68,15 @@ impl Producer {
             return Err(io::Error::other("guest producer differs from binding"));
         }
         // No path visible to the child permits a write to this copy.
-        let service = Service::new(
+        let mut service = Service::new(
             worker.clone(),
             store.path().join("jobs"),
             caps,
             1,
             0,
             caps.input_bytes,
-        )
-        .with_engine_free(worker.clone());
+        );
+        service.grant = host.grant.clone();
         Ok(Self {
             service,
             executable: crate::pinned::Pinned::new(
@@ -85,7 +92,43 @@ impl Producer {
         })
     }
 
-    fn evaluate(
+    /// The producer installed with the `hirsel` at `compiler`:
+    /// `libexec/hirsel/hirsel-guest` of its toolchain root, or of its own
+    /// directory when it is not installed, with its two inventories.
+    pub(crate) fn installed(
+        compiler: &Path,
+        approved: ContentHash,
+        limit: u64,
+        host: &Service,
+    ) -> io::Result<Self> {
+        let (installed, _) = compiler_installation(compiler)?;
+        let root = installed
+            .or_else(|| compiler.parent())
+            .ok_or_else(|| io::Error::other("hirsel has no directory"))?
+            .join(LIBEXEC);
+        let inventory = |name: &str| -> io::Result<Vec<u8>> {
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(root.join(format!("{GUEST_WORKER}.{name}")))?;
+            let mut bytes = vec![];
+            file.take(INVENTORY_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > INVENTORY_BYTES {
+                return Err(io::Error::other("guest inventory exceeds its limit"));
+            }
+            Ok(bytes)
+        };
+        Self::open(
+            &root.join(GUEST_WORKER),
+            &inventory("manifest")?,
+            &inventory("providers")?,
+            approved,
+            limit,
+            host,
+        )
+    }
+
+    pub(crate) fn evaluate(
         &self,
         input: &[u8],
         limits: EvaluateLimits,
@@ -104,7 +147,7 @@ impl Producer {
         let limit = output.image_limit;
         run_with(
             &self.service,
-            Invocation::Command(EVALUATE_WORKER),
+            EVALUATE_WORKER,
             caps,
             caps.diagnostics_bytes,
             cancelled,
@@ -314,9 +357,10 @@ impl Capture for Transfer<'_> {
     }
 }
 
+#[cfg(test)]
 // An adversarial transport peer. Only the argument changes between calls,
 // so a successful but torn replacement competes with the same accepted file.
-pub(crate) fn check_custody(mut caps: Caps) {
+pub(crate) fn check_custody(mut caps: crate::Caps) {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::ExitStatusExt;
@@ -373,13 +417,20 @@ else:
         ],
     );
     caps.output_bytes = 64;
-    let bind = |m: &[u8], p: &[u8]| Producer::open(&path, m, p, pin, caps, 64);
-    assert!(bind(b"edited", b"providers").is_err());
-    assert!(bind(b"sources", b"changed").is_err());
-    let mut owner = bind(b"sources", b"providers").unwrap();
     // A transport refusal returns while the reaper still owns the seat.
     // Queue the next probe behind it without admitting a second worker.
-    owner.service.grant = crate::Grant::new(1, 1, caps.input_bytes);
+    let host = Service::new(
+        path.clone(),
+        dir.path().into(),
+        caps,
+        1,
+        1,
+        caps.input_bytes,
+    );
+    let bind = |m: &[u8], p: &[u8]| Producer::open(&path, m, p, pin, 64, &host);
+    assert!(bind(b"edited", b"providers").is_err());
+    assert!(bind(b"sources", b"changed").is_err());
+    let owner = bind(b"sources", b"providers").unwrap();
     // Substituting the path cannot change a running designation, and the
     // unapproved replacement cannot start another one.
     fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();

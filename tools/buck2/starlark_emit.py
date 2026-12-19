@@ -262,7 +262,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          runtime="//:core-driver-fault-runtime-pic", dedicated=True)
     emit_distribution_gates()
     emit(out, "hirsel_guest_check", name="hirsel-guest-check", hirsel="//:hirsel-cli-bin-hirsel",
-         base_runtime="//:core-driver-base-runtime-pic")
+         base_runtime="//:core-driver-base-runtime-pic", visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source", hirsel="//:hirsel-cli-bin-hirsel",
          base_runtime="//:core-driver-base-runtime-pic",
          visibility=["PUBLIC"])
@@ -276,7 +276,8 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                                       "SOURCE_PIN": "//:hirsel-read-source[pin]"})
     emit(out, "hirsel_compiler_pair",
          name="hirsel-compiler-pair", hirsel="//:hirsel-cli-bin-hirsel",
-         worker="//:hirsel-worker-bin-hirsel-worker", read_source="//:hirsel-read-source", visibility=["PUBLIC"])
+         worker="//:hirsel-worker-bin-hirsel-worker", read_source="//:hirsel-read-source",
+         guest="//:hirsel-guest-check", visibility=["PUBLIC"])
     emit(out, "hirsel_compiler_pair", name="hirsel-compiler-pair-arm", hirsel="//:hirsel-cli-bin-hirsel",
          worker="//:aarch64-std-worker", read_source="//:hirsel-read-source-arm")
     compiler_bins = {"pin": "//:hirsel-compiler-pair[pin]", "hirsel": "//:hirsel-compiler-pair[hirsel]",

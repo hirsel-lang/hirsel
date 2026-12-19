@@ -1,7 +1,7 @@
 use super::{
     Caps, ContentHash, Limit, PublishRequest, Refusal, Service, assert_scratch_empty, caps,
-    engine_free_worker_path, grant, parse_digest, read_source, read_source_worker_path,
-    real_worker_path, refusal, service, worker,
+    engine_free_worker_path, grant, read_source, read_source_worker_path, real_worker_path,
+    refusal, service, worker,
 };
 
 #[test]
@@ -306,56 +306,15 @@ fn guest_compiles_against_the_pinned_export() {
     }
 }
 
+/// The producer keeps custody of its pinned copy and accepted images, and a
+/// worker's file limit is its output cap.
 #[test]
-fn file_limit_guest_cache_preserves_worker_output_cap() {
-    use std::fmt::Write as _;
-    use std::io::Write as _;
-    use std::process::Command;
+fn guest_producer_keeps_custody_and_output_cap() {
     use std::sync::atomic::AtomicBool;
     if guest_evaluation_unconfined() {
         return;
     }
-
     let dir = tempfile::tempdir().unwrap();
-    let worker_path = real_worker_path();
-    let guest = dir.path().join("guest");
-    std::fs::create_dir(&guest).unwrap();
-    std::fs::write(
-        guest.join("hirsel.hcfg"),
-        r#"pkg_v1.Package(
-            name: "fixture.test/guest",
-            version: "1.0.0",
-            min_hirsel: "0.6.0",
-            charge: ChargeV1,
-            sources: [("guest.hirsel", "guest")],
-            dependencies: [],
-        )"#,
-    )
-    .unwrap();
-    let export = "pub fn run(_input: ()) {}\n";
-    std::fs::write(guest.join("guest.hirsel"), export).unwrap();
-    let packed = Command::new(&worker_path)
-        .current_dir(dir.path())
-        .env("XDG_CACHE_HOME", dir.path().join("cache"))
-        .env("XDG_STATE_HOME", dir.path().join("state"))
-        .args(["pack", "guest", "--offline", "--output", "guest.hpkg"])
-        .output()
-        .unwrap();
-    assert!(
-        packed.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&packed.stdout),
-        String::from_utf8_lossy(&packed.stderr)
-    );
-    let archive = std::fs::read(dir.path().join("guest.hpkg")).unwrap();
-    let mut source = export.to_owned();
-    for n in 0..96 {
-        writeln!(source, "pub fn number_{n}() -> u64 {{ {n} }}").unwrap();
-    }
-
-    // The output cap is the worker's file limit: 256 KiB stays well below a pack's
-    // 64 MiB hold and the ~6 MB guest cache so packs still split, without forcing
-    // thousands of tiny pack flushes under the CPU bound.
     let bounds = Caps {
         cpu_seconds: 30,
         memory_bytes: 512 << 20,
@@ -364,110 +323,7 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
         output_bytes: 256 << 10,
         ..caps()
     };
-    let scratch = dir.path().join("scratch");
-    let compiler = Service::new(worker_path, scratch.clone(), bounds, 1, 0, u64::MAX)
-        .with_engine_free(engine_free_worker_path())
-        .with_images(dir.path().join("images"), u64::MAX);
-    // Neither malformed source counts nor invalid text may reach archive
-    // parsing, the guest cache or evaluation, even with a valid archive.
-    for (count, path) in [(u64::MAX, b"guest.hirsel".as_slice()), (1, &[0xff][..])] {
-        let reply = worker::run_module(
-            &compiler,
-            bounds.input_bytes,
-            &AtomicBool::new(false),
-            worker::Invocation::Evaluate(crate::EvaluateLimits {
-                steps: 10,
-                bytes: 1024,
-            }),
-            bounds,
-            bounds.diagnostics_bytes,
-            |out| {
-                for n in [
-                    bounds.input_bytes,
-                    bounds.diagnostics_bytes as u64,
-                    10,
-                    1024,
-                    2,
-                ] {
-                    out.write_all(&n.to_le_bytes())?;
-                }
-                out.write_all(&[0xff, 0])?;
-                out.write_all(&[0; 32])?;
-                for text in ["fn(())->()", "guest", "run"] {
-                    out.write_all(&(text.len() as u64).to_le_bytes())?;
-                    out.write_all(text.as_bytes())?;
-                }
-                out.write_all(&count.to_le_bytes())?;
-                out.write_all(&(path.len() as u64).to_le_bytes())?;
-                out.write_all(path)?;
-                out.write_all(&0u64.to_le_bytes())?;
-                out.write_all(&archive)
-            },
-        )
-        .unwrap();
-        assert_eq!(reply.status.code(), Some(2));
-        assert_eq!(reply.diagnostics, b"malformed evaluate request");
-        assert!(reply.bytes.is_empty());
-    }
-    let reply = worker::run_module(
-        &compiler,
-        bounds.input_bytes,
-        &AtomicBool::new(false),
-        worker::Invocation::Evaluate(crate::EvaluateLimits {
-            steps: 1_000_000,
-            bytes: 1 << 20,
-        }),
-        bounds,
-        bounds.diagnostics_bytes,
-        |out| {
-            for value in [
-                bounds.input_bytes,
-                bounds.diagnostics_bytes as u64,
-                1_000_000,
-                1 << 20,
-                0, // The canonical codec writes zero bytes for the unit argument.
-            ] {
-                out.write_all(&value.to_le_bytes())?;
-            }
-            // PACK-14 digest for fn(())->() with the v4 closure and ABI signature domains.
-            out.write_all(
-                &parse_digest("d340bd8d9580e78bde686625edbd2aa57acc6f38e7e9a3e5adc2b92db317396d")
-                    .unwrap()
-                    .0,
-            )?;
-            for text in ["fn(())->()", "guest", "run"] {
-                out.write_all(&(text.len() as u64).to_le_bytes())?;
-                out.write_all(text.as_bytes())?;
-            }
-            out.write_all(&1u64.to_le_bytes())?;
-            for text in ["guest.hirsel", &source] {
-                out.write_all(&(text.len() as u64).to_le_bytes())?;
-                out.write_all(text.as_bytes())?;
-            }
-            out.write_all(&archive)
-        },
-    )
-    .expect("guest compilation must fit the worker's per-file limit");
-    assert!(
-        reply.status.success(),
-        "{:?}: {:?}\n{}",
-        reply.status,
-        reply.bytes,
-        String::from_utf8_lossy(&reply.diagnostics)
-    );
-    let (tag, steps) = reply.bytes.split_first().unwrap();
-    assert_eq!(*tag, 0);
-    assert!(u64::from_le_bytes(steps.try_into().unwrap()) > 0);
-    // The confined worker staged the guest's checked image and the host kept it.
-    let kept = std::fs::read_dir(scratch.join("checked-guests/images"))
-        .unwrap()
-        .count();
-    assert_eq!(kept, 1);
-    check_guest_promotion(dir.path(), bounds);
     worker::guest::check_custody(bounds);
-    std::fs::remove_dir_all(scratch.join("checked-guests")).unwrap();
-    assert_scratch_empty(&scratch);
-
     let oversized = service(
         dir.path(),
         "exec /usr/bin/printf '%1000000s' '' > artifact",
@@ -488,68 +344,7 @@ fn file_limit_guest_cache_preserves_worker_output_cap() {
         .err(),
         Some(Refusal::Limit(Limit::Output))
     );
-    assert_scratch_empty(&scratch);
-}
-
-fn check_guest_promotion(root: &std::path::Path, bounds: Caps) {
-    use std::{fs, io::Write, sync::atomic::AtomicBool};
-    let cache = root.join("scratch/checked-guests");
-    let kept = fs::read_dir(cache.join("images"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("adapter");
-    let prior = fs::read(&kept).unwrap();
-    // Try to replace the real checked entry before returning a corrupt reply.
-    let script = r#"exec /usr/bin/python3 -S -c '
-import os, sys
-key, = os.listdir(os.environ["HIRSEL_GUEST_CHECKED"])
-dest = os.path.join(os.environ["HIRSEL_GUEST_CHECKED_STAGING"], key)
-os.mkdir(dest)
-with open(os.path.join(dest, "adapter"), "wb") as f:
-    f.write(b"interrupted")
-status, *reply = sys.stdin.buffer.read()
-sys.stdout.buffer.write(bytes(reply))
-sys.exit(status)
-'"#;
-    let service = service(root, script, bounds, 1, 0).with_images(root.join("images"), u64::MAX);
-    let limits = crate::EvaluateLimits {
-        steps: 10,
-        bytes: 32,
-    };
-    for (status, tag, debit, data) in [
-        (0u8, 0u8, 11u64, &b""[..]),
-        (0, 12, 9, b""),
-        (0, 13, 0, b"extra"),
-        (0, 14, 8, b"\x01\0\0\0\x02\0\0\0x"),
-        (1, 0, 8, b""),
-    ] {
-        let result = worker::run_module(
-            &service,
-            10 + data.len() as u64,
-            &AtomicBool::new(false),
-            worker::Invocation::Evaluate(limits),
-            bounds,
-            bounds.diagnostics_bytes,
-            |out| {
-                out.write_all(&[status, tag])?;
-                out.write_all(&debit.to_le_bytes())?;
-                out.write_all(data)
-            },
-        );
-        if status == 1 {
-            assert_eq!(result.unwrap().status.code(), Some(1));
-        } else {
-            assert_eq!(
-                result.err(),
-                Some(Refusal::Internal("evaluate worker reply".into()))
-            );
-        }
-        assert_eq!(fs::read(&kept).unwrap(), prior);
-        assert_scratch_empty(&cache.join("staging"));
-    }
+    assert_scratch_empty(&dir.path().join("scratch"));
 }
 
 #[test]
@@ -660,8 +455,7 @@ sys.stderr.write('confined\\n')",
         memory_bytes: 128 << 20,
         ..caps()
     };
-    let service = Service::new(worker.clone(), scratch.clone(), bounds, 1, 0, u64::MAX)
-        .with_engine_free(worker);
+    let service = Service::new(worker, scratch.clone(), bounds, 1, 0, u64::MAX);
     let evaluate = || {
         worker::run_module(
             &service,
@@ -714,12 +508,15 @@ fn guest_evaluate_worker_seals_before_reading_a_request() {
         return;
     }
     for arg in [
-        grant::module::EVALUATE_WORKER,
         grant::workspace::WORKER_ARG,
         crate::check_library::WORKER_ARG,
     ] {
         worker_seals_before_reading_a_request(&engine_free_worker_path(), arg);
     }
+    worker_seals_before_reading_a_request(
+        &super::test_executable("HIRSEL_GUEST_WORKER"),
+        grant::module::EVALUATE_WORKER,
+    );
     worker_seals_before_reading_a_request(&read_source_worker_path(), read_source::WORKER_ARG);
 }
 

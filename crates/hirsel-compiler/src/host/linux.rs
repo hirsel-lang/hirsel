@@ -982,10 +982,6 @@ pub(crate) fn seal_worker() -> io::Result<()> {
     install_seccomp(&build_seccomp_filter(false), SECCOMP_FILTER_FLAG_TSYNC)
 }
 
-pub(crate) fn seal_guest() -> io::Result<()> {
-    seal_worker()
-}
-
 #[cfg(test)]
 #[path = "linux_filter_tests.rs"]
 mod tests;

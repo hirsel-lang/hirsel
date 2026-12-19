@@ -1,6 +1,6 @@
 use super::launch::dev::compiler;
 use super::{CheckRequest, Driver, Meter, NativeOptions, Outcome, conclude, output};
-use hirsel_compiler_worker::module::{Failure, Program, Serve, serve};
+use hirsel_compiler_worker::module::{Failure, Program, serve};
 use hirsel_core_driver::checked::Checked;
 use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
 use hirsel_core_driver::dev_build::Build;
@@ -182,7 +182,7 @@ pub(super) fn compile_source(compiler: hirsel_core_ids::CompilerIdentity) -> i32
             code: include_bytes!(concat!("../../submission.", "ir")),
             digest: include_bytes!(concat!("../../submission.", "digest")),
         },
-        Serve::Build(|compiler, product, selection, meter| {
+        |compiler, product, selection, meter| {
             hirsel_core_driver::native::source_module(
                 compiler,
                 product,
@@ -191,7 +191,7 @@ pub(super) fn compile_source(compiler: hirsel_core_ids::CompilerIdentity) -> i32
                 Failure::Unsupported,
                 Failure::Service,
             )
-        }),
+        },
     )
 }
 

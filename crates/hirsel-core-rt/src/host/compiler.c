@@ -16,10 +16,11 @@ static void __hirsel_settings_bind(void) {}
 struct HirselCoreCompilerOperations {
     const struct CompilerTable *table;
     unsigned char source_pin[32];
+    unsigned char guest_pin[32];
 };
 
 const struct CompilerTable hirsel_core_os_compiler_table = {
     &__hirsel_compiler_methods, __hirsel_settings_bind};
 
 const HirselCoreCompilerOperations hirsel_core_os_compiler_ops = {
-    &hirsel_core_os_compiler_table, {0}};
+    &hirsel_core_os_compiler_table, {0}, {0}};

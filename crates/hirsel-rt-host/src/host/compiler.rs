@@ -128,8 +128,8 @@ core::arch::global_asm!(".hidden __hirsel_compiler_methods");
 
 #[unsafe(export_name = "__hirsel_compiler_methods")]
 static METHODS: CompilerMethods = CompilerMethods {
-    bind: |worker, file, assignments, source_pin| {
-        let binding = Binding::new(worker, file, assignments, source_pin)?;
+    bind: |worker, file, assignments, source_pin, guest_pin| {
+        let binding = Binding::new(worker, file, assignments, source_pin, guest_pin)?;
         Ok(CompilerBinding {
             handle: binding.handle(),
             _owner: binding,
@@ -156,10 +156,11 @@ impl Binding {
         file: Option<&std::path::Path>,
         assignments: &[&str],
         source_pin: [u8; 32],
+        guest_pin: [u8; 32],
     ) -> std::io::Result<Box<Self>> {
         #[cfg(target_os = "ios")]
         {
-            let _ = (worker, file, assignments, source_pin);
+            let _ = (worker, file, assignments, source_pin, guest_pin);
             Err(std::io::Error::other(
                 "compiler workers are unavailable on iOS",
             ))
@@ -182,8 +183,8 @@ impl Binding {
                     .output_bytes
                     .max(settings.check.diagnostics_bytes as u64)
                     .max(settings.evaluate.bytes.saturating_add(9)),
-                service: hirsel_compiler::grant::Designation::with_source_pin(
-                    worker, settings, source_pin,
+                service: hirsel_compiler::grant::Designation::with_pins(
+                    worker, settings, source_pin, guest_pin,
                 ),
             }))))
         }

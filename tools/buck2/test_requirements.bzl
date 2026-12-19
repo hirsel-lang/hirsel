@@ -90,7 +90,7 @@ USER_SCOPE_TEST_CASES = {
         "tests::staged_input::cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_seat",
         "tests::staged_input::staged_receiver_checks_real_worker_facts_and_terminal_framing",
         "tests::worker_result_tests::dependency_proposal_from_hirsel",
-        "tests::worker_result_tests::file_limit_guest_cache_preserves_worker_output_cap",
+        "tests::worker_result_tests::guest_producer_keeps_custody_and_output_cap",
         "tests::worker_result_tests::guest_compiles_against_the_pinned_export",
         "tests::worker_result_tests::guest_evaluate_worker_is_confined_to_its_inputs",
         "tests::worker_result_tests::workspace_child_runs_with_designated_resources",

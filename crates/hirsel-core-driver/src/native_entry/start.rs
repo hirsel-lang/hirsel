@@ -207,7 +207,9 @@ pub(super) fn emit(
             )
             .map_err(error)?;
         let mut grant = vec![0; 8];
-        grant.extend_from_slice(&plan.source_pin.map_or([0; 32], |hash| hash.0));
+        for pin in [plan.source_pin, plan.guest_pin] {
+            grant.extend_from_slice(&pin.map_or([0; 32], |hash| hash.0));
+        }
         let grant = data::define(f.object, None, grant, 8, &[(0, methods)])?;
         f.address(grant)
     } else {

@@ -1,4 +1,4 @@
-"""Check target-specific guest executables without installing or registering them."""
+"""Build, verify and pin the target-specific guest producers a toolchain installs."""
 
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":rust_rules.bzl", "SCRATCH_SH")
@@ -40,7 +40,15 @@ def _worker(ctx, sources, compiler, target, runtime):
         category = "guest_verification",
         identifier = target,
     )
-    return [worker, manifest, providers, verified]
+    pin = ctx.actions.declare_output(target + "/hirsel-guest." + target + ".pin")
+    ctx.actions.run(
+        cmd_args("python3", "-B", cmd_args(sources, format = "{}/tools/self-hosting/guest_install.py"),
+                 "pin", target, worker, manifest, providers, pin.as_output(), hidden = verified),
+        category = "guest_registration",
+        identifier = target,
+    )
+    return {"hirsel-guest": worker, "guest.manifest": manifest, "guest.providers": providers,
+            "pin": pin, "verified": verified}
 
 def _guest_impl(ctx):
     files = {f.short_path: f for f in ctx.attrs.srcs}
@@ -50,9 +58,9 @@ def _guest_impl(ctx):
     checks = []
     for target, runtime in ctx.attrs.runtimes.items():
         row = _worker(ctx, sources, compiler, target, runtime)
-        checks.append(row[-1])
-        for file in row:
-            name = file.basename if target == BUCK_HOST else target + "-" + file.basename
+        checks.append(row["pin"])
+        for key, file in row.items():
+            name = key if target == BUCK_HOST else target + "-" + key
             outputs[name] = [DefaultInfo(default_output = file)]
     return [DefaultInfo(default_outputs = checks, sub_targets = outputs)]
 
@@ -68,7 +76,7 @@ _guest = rule(
     },
 )
 
-def hirsel_guest_check(name, hirsel, base_runtime):
+def hirsel_guest_check(name, hirsel, base_runtime, **kwargs):
     runtimes = {BUCK_HOST: base_runtime}
     arm = None
     if BUCK_HOST == "x86_64-unknown-linux-gnu":
@@ -87,4 +95,5 @@ def hirsel_guest_check(name, hirsel, base_runtime):
             "tools/self-hosting/bootstrap.py",
             "tools/self-hosting/guest_worker.py", "tools/self-hosting/guest_install.py",
         ],
+        **kwargs
     )

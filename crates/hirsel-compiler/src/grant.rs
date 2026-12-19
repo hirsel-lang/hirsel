@@ -12,7 +12,7 @@ use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, OnceLock, atomic::AtomicBool};
 
 pub mod app;
 pub mod dependencies;
@@ -23,6 +23,7 @@ pub mod workspace;
 struct Bound {
     admitted_bytes: Mutex<u64>,
     service: Service,
+    guest: OnceLock<Result<crate::worker::guest::Producer, String>>,
     _scratch: tempfile::TempDir,
 }
 
@@ -31,6 +32,7 @@ struct Bound {
 pub struct Designation {
     worker: PathBuf,
     source_pin: Option<ContentHash>,
+    guest_pin: Option<ContentHash>,
     bounds: CheckLibraryCaps,
     images: ImageCache,
     evaluate: EvaluateLimits,
@@ -41,14 +43,22 @@ pub struct Designation {
 
 impl Designation {
     pub fn new(worker: PathBuf, settings: GrantSettings) -> Self {
-        Self::with_source_pin(worker, settings, [0; 32])
+        Self::with_pins(worker, settings, [0; 32], [0; 32])
     }
 
-    /// The program's checked Compiler designation, never the worker's own claim.
-    pub fn with_source_pin(worker: PathBuf, settings: GrantSettings, digest: [u8; 32]) -> Self {
+    /// The program's checked Compiler designation, never the worker's own
+    /// claim: the source worker and guest producer pins its build recorded.
+    pub fn with_pins(
+        worker: PathBuf,
+        settings: GrantSettings,
+        source: [u8; 32],
+        guest: [u8; 32],
+    ) -> Self {
+        let pin = |digest| (digest != [0; 32]).then_some(ContentHash(digest));
         Self {
             worker,
-            source_pin: (digest != [0; 32]).then_some(ContentHash(digest)),
+            source_pin: pin(source),
+            guest_pin: pin(guest),
             bounds: settings.check,
             images: settings.images,
             evaluate: settings.evaluate,
@@ -107,10 +117,32 @@ impl Designation {
         let service = Arc::new(Bound {
             admitted_bytes: Mutex::default(),
             service,
+            guest: OnceLock::new(),
             _scratch: scratch,
         });
         *bound = Some(service.clone());
         Ok(service)
+    }
+
+    /// The guest producer this designation's build pinned, opened once and
+    /// verified again before each evaluation.
+    fn guest<'a>(&self, bound: &'a Bound) -> Result<&'a crate::worker::guest::Producer, Refusal> {
+        bound
+            .guest
+            .get_or_init(|| {
+                let pin = self.guest_pin.ok_or(crate::worker::guest::UNBOUND)?;
+                let compiler =
+                    crate::host::canonicalize(&self.worker).map_err(|e| e.to_string())?;
+                crate::worker::guest::Producer::installed(
+                    &compiler,
+                    pin,
+                    self.images.byte_limit,
+                    &bound.service,
+                )
+                .map_err(|error| format!("guest producer: {error}"))
+            })
+            .as_ref()
+            .map_err(crate::unavailable)
     }
 
     /// Validate the borrowed grant message before a helper can copy it or open scratch.

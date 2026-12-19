@@ -1,7 +1,5 @@
 //! Bounded stdin, stdout and stderr for confined Compiler capability workers.
-use crate::grant::module::{
-    EVALUATE_WORKER, GUEST_CACHE, GUEST_IMAGE_LIMIT, GUEST_STAGING, WORKER as MODULE_WORKER,
-};
+use crate::grant::module::{EVALUATE_WORKER, WORKER as MODULE_WORKER};
 use crate::{Caps, Job, Limit, MEMORY_STATUS, Refusal, Service, host, supervise, unavailable};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -10,21 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use supervise::Reply;
 
-// The private producer is exercised by the supervisor laws only. The
-// installed designation continues to select its existing worker.
-#[cfg(test)]
 pub(crate) mod guest;
-
-pub(crate) enum Invocation<'a> {
-    Command(&'a str),
-    Evaluate(crate::EvaluateLimits),
-}
-
-impl<'a> From<&'a str> for Invocation<'a> {
-    fn from(arg: &'a str) -> Self {
-        Self::Command(arg)
-    }
-}
 
 /// A Hirsel program's exit status for a run stop (programs.md).
 const RUN_STOP_STATUS: i32 = 102;
@@ -41,7 +25,7 @@ pub(crate) fn run(
 ) -> Result<Reply, Refusal> {
     run_with(
         service,
-        arg.into(),
+        arg,
         caps,
         diagnostics_limit,
         cancelled,
@@ -53,20 +37,19 @@ pub(crate) fn run(
     )
 }
 
-/// Use the existing PACK-3 module process caps. Registry admission and, where
-/// the host can confine it, guest evaluation run under OS confinement.
-pub(crate) fn run_module<'a>(
+/// Use the existing PACK-3 module process caps.
+pub(crate) fn run_module(
     service: &Service,
     input_bytes: u64,
     cancelled: &AtomicBool,
-    arg: impl Into<Invocation<'a>>,
+    arg: &str,
     caps: Caps,
     diagnostics_limit: usize,
     write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
 ) -> Result<Reply, Refusal> {
     run_with(
         service,
-        arg.into(),
+        arg,
         caps,
         diagnostics_limit,
         cancelled,
@@ -78,9 +61,11 @@ pub(crate) fn run_module<'a>(
     )
 }
 
+/// Registry admission and, where the host can confine it, guest evaluation
+/// run under OS confinement.
 fn run_with(
     service: &Service,
-    invocation: Invocation<'_>,
+    arg: &str,
     caps: Caps,
     diagnostics_limit: usize,
     cancelled: &AtomicBool,
@@ -93,10 +78,6 @@ fn run_with(
     if cancelled.load(Ordering::Acquire) {
         return Err(unavailable("cancelled"));
     }
-    let arg = match invocation {
-        Invocation::Command(name) => name,
-        Invocation::Evaluate(_) => EVALUATE_WORKER,
-    };
     let executable = service.executable(arg)?;
     let seat = service.seat(input_bytes)?;
 
@@ -119,9 +100,7 @@ fn run_with(
     };
     setup().map_err(unavailable)?;
     let guest = arg == EVALUATE_WORKER;
-    let staging = if matches!(invocation, Invocation::Evaluate(_)) {
-        service.stage_guest(&name).ok().flatten()
-    } else if images {
+    let staging = if images {
         service.stage(&name).map_err(unavailable)?
     } else {
         None
@@ -164,15 +143,6 @@ fn run_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if guest && let Some(staging) = &staging {
-        command
-            .env(GUEST_CACHE, &staging.accepted)
-            .env(GUEST_STAGING, &staging.staged)
-            .env(
-                GUEST_IMAGE_LIMIT,
-                staging.file_limit(caps.output_bytes).to_string(),
-            );
-    }
     if images {
         use crate::check_library::wire::{IMAGES_ENV, STAGING_ENV};
         match &staging {
@@ -183,7 +153,6 @@ fn run_with(
         };
     }
     if images
-        || guest
         || matches!(
             arg,
             MODULE_WORKER
@@ -256,16 +225,10 @@ fn run_with(
         return Err(unavailable("cancelled"));
     }
     capture.complete(&reply)?;
-    let keep = match invocation {
-        Invocation::Evaluate(limits) if status.success() => {
-            crate::grant::module::validate_reply(&reply.bytes, limits)?;
-            true
-        }
-        Invocation::Evaluate(_) => false,
-        // A rejected library head can still have checked dependencies.
-        Invocation::Command(_) => matches!(status.code(), Some(0 | 1)),
-    };
-    if keep && let Some(staging) = &staging {
+    // A rejected library head can still have checked dependencies.
+    if matches!(status.code(), Some(0 | 1))
+        && let Some(staging) = &staging
+    {
         if cancelled.load(Ordering::Acquire) {
             return Err(unavailable("cancelled"));
         }
