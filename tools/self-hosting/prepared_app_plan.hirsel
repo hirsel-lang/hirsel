@@ -1681,3 +1681,253 @@ fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
     Ok(())
 }
 
+fn op_revalidate(
+    d: Dir,
+    req: app_review_core.RevalidateRequest,
+) -> app_review_core.WireReply waits {
+    let op = app_review_core.OP_REVALIDATE
+    let summary = match app_review_core.parse_checked_plan_summary(req.plan) {
+        Ok(take s) => take s,
+        Error(take why) => return app_review_core.err_simple(op, "APP-CHECK", take why),
+    }
+    let mut asset_dirs: List[String] = list.new()
+    for f in summary.provenance {
+        if (f.kind == "Assets" || f.kind == "PlaceAssets")
+            && !app_list_contains(asset_dirs, f.value) {
+            list.push(mut asset_dirs, clone(f.value))
+        }
+    }
+    if let Some(archive_bytes) = req.archive {
+        let unpacked = match app_review_unpack_archive(archive_bytes, None, false) {
+            Ok(take u) => take u,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(
+                op,
+                "APP-STALE", "reviewed inputs changed: \(why)",
+                clone(summary.key),
+                "",
+            ),
+        }
+        let fresh = match app_review_mem_capture_digest(unpacked.files_map, asset_dirs) {
+            Ok(take cd) => take cd,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(
+                op,
+                "APP-STALE", "reviewed inputs changed: \(why)",
+                clone(summary.key),
+                "",
+            ),
+        }
+        if fresh != summary.capture_digest {
+            return app_review_core.err_key(
+                op,
+                "APP-STALE",
+                "reviewed inputs changed: capture fingerprint mismatch",
+                clone(summary.key),
+                "",
+            )
+        }
+        let (_, mem_pkgs) = match app_review_load_packages_from_mem(unpacked.files_map) {
+            Ok(take pair) => take pair,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(
+                op,
+                "APP-STALE", "reviewed inputs changed: \(why)",
+                clone(summary.key),
+                "",
+            ),
+        }
+        let mut msels: List[String] = list.new()
+        for (sel, _) in mem_pkgs {
+            list.push(mut msels, clone(sel))
+        }
+        app_sort_strings(mut msels)
+        let mut manifests: List[(String, Bytes)] = list.new()
+        for sel in msels {
+            let mpath = if sel == "." {
+                "hirsel.hcfg"
+            } else {
+                "\(sel)/hirsel.hcfg"
+            }
+            let Some(mb) = map.get(unpacked.files_map, mpath) else {
+                return app_review_core.err_key(
+                    op,
+                    "APP-STALE", "reviewed inputs changed: missing manifest \(mpath)",
+                    clone(summary.key),
+                    "",
+                )
+            }
+            list.push(mut manifests, (clone(sel), clone(mb)))
+        }
+        return app_review_core.ReplyRevalidateOk(
+            capture_digest: take fresh,
+            manifests: take manifests,
+        )
+    }
+    let (ws_dir, ws_rel) = if string.starts_with(summary.workspace, "/") {
+        match driver_call.open_readonly_dir(clone(summary.workspace)) {
+            Ok((dir, _, _)) => (dir, "."),
+            Error(
+                _,
+            ) => return app_review_core.err_key(
+                op,
+                "APP-STALE",
+                "reviewed inputs changed: cannot open workspace",
+                clone(summary.key),
+                "",
+            ),
+        }
+    } else {
+        (d, clone(summary.workspace))
+    }
+    let src_rel = if string.starts_with(summary.source, "/")
+        && string.starts_with(summary.source, summary.workspace) {
+        let st = string.slice(
+            summary.source,
+            string.byte_len(summary.workspace),
+            string.byte_len(summary.source),
+        )
+        if string.starts_with(st, "/") {
+            clone(string.slice(st, 1u64, string.byte_len(st)))
+        } else {
+            clone(st)
+        }
+    } else {
+        clone(summary.source)
+    }
+    let app_bytes = match app_read_file_rel(ws_dir, clone(src_rel), MAX_APP_FILE_BYTES) {
+        Ok(take b) => take b,
+        Error(
+            take why,
+        ) => return app_review_core.err_key(
+            op,
+            "APP-STALE", "reviewed inputs changed: \(why)",
+            clone(summary.key),
+            "",
+        ),
+    }
+    let (root_manifest_bytes, packages) = match load_workspace_packages(ws_dir, clone(ws_rel)) {
+        Ok(take pair) => take pair,
+        Error(
+            take why,
+        ) => return app_review_core.err_key(
+            op,
+            "APP-STALE", "reviewed inputs changed: \(why)",
+            clone(summary.key),
+            "",
+        ),
+    }
+    let mut pkg_selectors: List[String] = list.new()
+    for (sel, _) in packages {
+        list.push(mut pkg_selectors, clone(sel))
+    }
+    let lock_bytes: Option[
+        Bytes,
+    ] = match app_read_file_rel(ws_dir, app_join_rel(ws_rel, "hirsel.lock"), MAX_APP_FILE_BYTES) {
+        Ok(take b) => Some(take b),
+        Error(_) => None,
+    }
+    let mut assets: Map[String, List[CapturedFile]] = map.new()
+    for ad in asset_dirs {
+        let walked = match walk_assets_tree(ws_dir, clone(ws_rel), clone(ad)) {
+            Ok(take fs) => take fs,
+            Error(
+                take why,
+            ) => return app_review_core.err_key(
+                op,
+                "APP-STALE", "reviewed inputs changed: \(why)",
+                clone(summary.key),
+                "",
+            ),
+        }
+        map.insert(mut assets, clone(ad), take walked)
+    }
+    let fresh = compute_capture_digest(
+        clone(summary.source),
+        summary.explicit,
+        app_bytes,
+        clone(root_manifest_bytes),
+        lock_bytes,
+        packages,
+        assets,
+        clone(pkg_selectors),
+        asset_dirs,
+    )
+    if fresh != summary.capture_digest {
+        return app_review_core.err_key(
+            op,
+            "APP-STALE",
+            "reviewed inputs changed: capture fingerprint mismatch",
+            clone(summary.key),
+            "",
+        )
+    }
+    app_sort_strings(mut pkg_selectors)
+    let mut manifests: List[(String, Bytes)] = list.new()
+    for sel in pkg_selectors {
+        if sel == "." {
+            list.push(mut manifests, (".", clone(root_manifest_bytes)))
+        } else {
+            let mm_rel = app_join_rel(app_join_rel(ws_rel, sel), "hirsel.hcfg")
+            let mbytes = match app_read_file_rel(ws_dir, clone(mm_rel), source.hcfg.limits().bytes) {
+                Ok(take b) => take b,
+                Error(
+                    take why,
+                ) => return app_review_core.err_key(
+                    op,
+                    "APP-STALE", "reviewed inputs changed: \(why)",
+                    clone(summary.key),
+                    "",
+                ),
+            }
+            list.push(mut manifests, (clone(sel), take mbytes))
+        }
+    }
+    app_review_core.ReplyRevalidateOk(capture_digest: take fresh, manifests: take manifests)
+}
+
+type UnpackedArchive {
+    root: Inline[u8, 32],
+    signed_release: Option[Bytes],
+    record: Bytes,
+    files_map: Map[String, Bytes],
+    dirs_map: Map[String, bool],
+    libs_by_hex: Map[String, Bytes],
+    lib_roots: List[Inline[u8, 32]],
+}
+
+fn app_review_unpack_archive(
+    raw: Bytes,
+    expected_root: Option[Inline[u8, 32]],
+    require_unsigned: bool,
+) -> Result[UnpackedArchive, String] {
+    let parts = pkg_archive.unpack_app_archive_envelope(raw, expected_root, require_unsigned)?
+    let (
+        files_map,
+        dirs_map,
+    ) = dist_unpack_record(parts.record, parts.blobs_by_hex, parts.total_blobs)?
+    Ok(UnpackedArchive(
+        root: parts.root,
+        signed_release: clone(parts.signed_release),
+        record: clone(parts.record),
+        files_map: take files_map,
+        dirs_map: take dirs_map,
+        libs_by_hex: clone(parts.libs_by_hex),
+        lib_roots: clone(parts.lib_roots),
+    ))
+}
+
+fn app_review_open_ws(d: Dir, workspace: String) -> Result[(Dir, String), String] waits {
+    if string.starts_with(workspace, "/") {
+        match driver_call.open_readonly_dir(clone(workspace)) {
+            Ok((dir, _, _)) => Ok((dir, ".")),
+            Error(_) => Error("cannot open workspace"),
+        }
+    } else {
+        Ok((d, clone(workspace)))
+    }
+}
+

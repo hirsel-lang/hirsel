@@ -12,6 +12,8 @@ pub const OP_CHECK_RECIPE: u8 = 3u8
 
 pub const OP_PUBLICATION_INPUT: u8 = 4u8
 
+pub const OP_PACK_DIR: u8 = 5u8
+
 pub const STATUS_OK: u8 = 0u8
 
 pub const STATUS_ERR: u8 = 1u8
@@ -132,11 +134,18 @@ pub type PublicationInputRequest {
     param: String,
 }
 
+pub type PackDirRequest {
+    workspace: String,
+    locked: bool,
+    store: Option[String],
+}
+
 pub type WireRequest =
     ReqReview(ReviewRequest)
     | ReqRevalidate(RevalidateRequest)
     | ReqCheckRecipe(CheckRecipeRequest)
     | ReqPublicationInput(PublicationInputRequest)
+    | ReqPackDir(PackDirRequest)
 
 pub type ReviewOk {
     root: Inline[u8, 32],
@@ -150,12 +159,19 @@ pub type ReviewOk {
     prefix: Option[String],
 }
 
+pub type PackDirOk {
+    archive: Bytes,
+    root: Inline[u8, 32],
+    declarations: Inline[u8, 32],
+}
+
 pub type WireReply =
     ReplyErr(op: u8, diag: AppReviewDiag)
     | ReplyReviewOk(ReviewOk)
-    | ReplyRevalidateOk(capture_digest: String)
+    | ReplyRevalidateOk(capture_digest: String, manifests: List[(String, Bytes)])
     | ReplyCheckRecipeOk
     | ReplyPublicationInputOk(data: Bytes)
+    | ReplyPackDirOk(PackDirOk)
 
 // ---------------------------------------------------------------------------
 // Wire primitives (canonical ULEB128 + fixed + bytes + text + sorted)
@@ -1209,6 +1225,25 @@ pub fn encode_request(req: WireRequest) -> Bytes {
             put_text(mut out, r.hub)
             put_text(mut out, r.param)
         },
+        ReqPackDir(r) => {
+            put_magic(mut out, OP_PACK_DIR)
+            put_text(mut out, r.workspace)
+            list.push(
+                mut out,
+                if r.locked {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+            match r.store {
+                Some(st) => {
+                    list.push(mut out, 1u8)
+                    put_text(mut out, st)
+                },
+                None => list.push(mut out, 0u8),
+            }
+        },
     }
     take out
 }
@@ -1314,6 +1349,23 @@ pub fn decode_request(raw: Bytes) -> Result[WireRequest, String] {
             param: take param,
         )))
     }
+    if op == OP_PACK_DIR {
+        let workspace = read_text(raw, mut at)?
+        let locked = read_flag(raw, mut at)?
+        let store = if read_flag(raw, mut at)? {
+            Some(read_text(raw, mut at)?)
+        } else {
+            None
+        }
+        if at != list.len(raw) {
+            return Error("trailing bytes in pack-dir request")
+        }
+        return Ok(ReqPackDir(PackDirRequest(
+            workspace: take workspace,
+            locked: locked,
+            store: take store,
+        )))
+    }
     Error("unsupported app-review operation")
 }
 
@@ -1364,10 +1416,15 @@ pub fn encode_reply(rep: WireReply) -> Bytes {
                 None => list.push(mut out, 0u8),
             }
         },
-        ReplyRevalidateOk(capture_digest: cd) => {
+        ReplyRevalidateOk(capture_digest: cd, manifests: ms) => {
             put_magic(mut out, OP_REVALIDATE)
             list.push(mut out, STATUS_OK)
             put_text(mut out, cd)
+            put_uleb(mut out, list.len(ms))
+            for (sel, mb) in ms {
+                put_text(mut out, sel)
+                put_bytes(mut out, mb)
+            }
         },
         ReplyCheckRecipeOk => {
             put_magic(mut out, OP_CHECK_RECIPE)
@@ -1377,6 +1434,13 @@ pub fn encode_reply(rep: WireReply) -> Bytes {
             put_magic(mut out, OP_PUBLICATION_INPUT)
             list.push(mut out, STATUS_OK)
             put_bytes(mut out, d)
+        },
+        ReplyPackDirOk(p) => {
+            put_magic(mut out, OP_PACK_DIR)
+            list.push(mut out, STATUS_OK)
+            put_bytes(mut out, p.archive)
+            put_digest(mut out, p.root)
+            put_digest(mut out, p.declarations)
         },
     }
     take out
@@ -1466,10 +1530,17 @@ pub fn decode_reply(raw: Bytes) -> Result[WireReply, String] {
     }
     if op == OP_REVALIDATE {
         let cd = read_text(raw, mut at)?
+        let mcount = read_count(raw, mut at, 4096u64)?
+        let mut manifests: List[(String, Bytes)] = list.new()
+        for _ in 0u64 .. mcount {
+            let sel = read_text(raw, mut at)?
+            let mb = read_bytes(raw, mut at, MAX_HEADER_BYTES)?
+            list.push(mut manifests, (take sel, take mb))
+        }
         if at != list.len(raw) {
             return Error("trailing bytes in revalidate reply")
         }
-        return Ok(ReplyRevalidateOk(capture_digest: take cd))
+        return Ok(ReplyRevalidateOk(capture_digest: take cd, manifests: take manifests))
     }
     if op == OP_CHECK_RECIPE {
         if at != list.len(raw) {
@@ -1484,9 +1555,22 @@ pub fn decode_reply(raw: Bytes) -> Result[WireReply, String] {
         }
         return Ok(ReplyPublicationInputOk(data: take data))
     }
+    if op == OP_PACK_DIR {
+        let archive = read_bytes(raw, mut at, MAX_ARCHIVE_BYTES)?
+        let root = read_digest(raw, mut at)?
+        let declarations = read_digest(raw, mut at)?
+        if at != list.len(raw) {
+            return Error("trailing bytes in pack-dir reply")
+        }
+        return Ok(ReplyPackDirOk(PackDirOk(
+            archive: take archive,
+            root: root,
+            declarations: declarations,
+        )))
+    }
     Error("unsupported app-review reply operation")
 }
 
 pub fn describe_schema_json() -> String {
-    "{\"protocol\":\"HIRAPPRV\",\"version\":1,\"transport\":\"stdin/stdout binary\",\"ops\":[{\"id\":1,\"name\":\"review\",\"input\":[\"archive:bytes\",\"selection:{command:u8,members:[text],attached:[(text,text,u8)],disconnected:bool,offline:bool}\",\"pin:Option[hash32]\",\"expected:Option[ReleaseStatement]\",\"bindings:SiteBindings\"],\"ok\":[\"root:hash32\",\"declarations:hash32\",\"release:Option[ReleaseStatement]\",\"permissions:json_bytes\",\"publications:json_bytes\",\"plan:CheckedPlan_json_bytes\",\"plan_digest:text\",\"unresolved:[text]\",\"prefix:Option[text]\"]},{\"id\":2,\"name\":\"revalidate\",\"input\":[\"plan:CheckedPlan_json_bytes\",\"archive:Option[bytes]\"],\"ok\":[\"capture_digest:text\"]},{\"id\":3,\"name\":\"check_app_recipe\",\"input\":[\"plan:CheckedPlan_json_bytes\",\"key:text\",\"recipe:bytes\",\"archive:Option[bytes]\"],\"ok\":[]},{\"id\":4,\"name\":\"publication_input\",\"input\":[\"capture:bytes\",\"plan:CheckedPlan_json_bytes\",\"hub:text\",\"param:text\"],\"ok\":[\"publication_input:bytes\"]}],\"err\":[\"category:APP-DISCOVERY|APP-CHECK|APP-STALE\",\"message:text\",\"key:text\",\"slot:text\",\"sites:[(source,line,column,start,end)]\"]}"
+    "{\"protocol\":\"HIRAPPRV\",\"version\":1,\"transport\":\"stdin/stdout binary\",\"ops\":[{\"id\":1,\"name\":\"review\",\"input\":[\"archive:bytes\",\"selection:{command:u8,members:[text],attached:[(text,text,u8)],disconnected:bool,offline:bool}\",\"pin:Option[hash32]\",\"expected:Option[ReleaseStatement]\",\"bindings:SiteBindings\"],\"ok\":[\"root:hash32\",\"declarations:hash32\",\"release:Option[ReleaseStatement]\",\"permissions:json_bytes\",\"publications:json_bytes\",\"plan:CheckedPlan_json_bytes\",\"plan_digest:text\",\"unresolved:[text]\",\"prefix:Option[text]\"]},{\"id\":2,\"name\":\"revalidate\",\"input\":[\"plan:CheckedPlan_json_bytes\",\"archive:Option[bytes]\"],\"ok\":[\"capture_digest:text\",\"manifests:[(selector:text,manifest:bytes)]\"]},{\"id\":3,\"name\":\"check_app_recipe\",\"input\":[\"plan:CheckedPlan_json_bytes\",\"key:text\",\"recipe:bytes\",\"archive:Option[bytes]\"],\"ok\":[]},{\"id\":4,\"name\":\"publication_input\",\"input\":[\"capture:bytes\",\"plan:CheckedPlan_json_bytes\",\"hub:text\",\"param:text\"],\"ok\":[\"publication_input:bytes\"]},{\"id\":5,\"name\":\"pack_dir\",\"input\":[\"workspace:text\",\"locked:bool\",\"store:Option[text]\"],\"ok\":[\"archive:bytes\",\"root:hash32\",\"declarations:hash32\"]}],\"err\":[\"category:APP-DISCOVERY|APP-CHECK|APP-STALE\",\"message:text\",\"key:text\",\"slot:text\",\"sites:[(source,line,column,start,end)]\"]}"
 }
