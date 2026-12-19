@@ -17,9 +17,31 @@ A document larger than 2^32 - 1 bytes returns `Error(Build(Overflow))`.
 `has_duplicates` checks the index for repeated decoded keys. `as_text` borrows
 the decoded text from a string node without allocating. `as_i64` and
 `as_u64` read canonical decimal integer nodes in range. `as_f64` reads a
-numeric node as a finite binary64. `pointer` resolves an RFC 6901 JSON Pointer
-to a view of the selected node. The empty pointer selects the root. Invalid
-pointers, missing paths and ambiguous duplicate keys return None.
+numeric node as a finite binary64. `as_bool` reads a boolean node, and
+`array_len` / `array_get` inspect array nodes without allocating. `field(x, key)`
+finds the last member named `key` when `x` is an object. `pointer` resolves an
+RFC 6901 JSON Pointer to a view of the selected node. The empty pointer selects
+the root. Invalid pointers, missing paths and ambiguous duplicate keys return None.
+
+Typed field accessors on a parsed `Json` object return `Result[T, FieldError]`,
+reporting `NotObject`, `MissingField`, `UnexpectedKind`, or `NumberRange`:
+`text_field` and `opt_text_field` return owned `String` / `Option[String]`,
+`u64_field` / `opt_u64_field`, `i64_field` / `opt_i64_field`, `f64_field` /
+`opt_f64_field`, and `bool_field` / `opt_bool_field` decode scalars without
+allocating, `array_field` returns a verified `View[Json]` array node (readable
+with `array_len` / `array_get` or `match`), and `object_field` returns a
+verified `View[Json]` object ready for chained lookups.
+Optional field accessors treat both absent members and `null` values as `Ok(None)`
+while rejecting mismatched kinds.
+
+```hirsel
+fn read_request_meta(doc: std.json.Json) -> Result[(String, Option[u64]), std.json.FieldError] {
+    let meta = std.json.object_field(doc, "meta")?
+    let name = std.json.text_field(meta, "name")?
+    let retries = std.json.opt_u64_field(meta, "retries")?
+    Ok((name, retries))
+}
+```
 
 `push_json(mut out, doc)` writes compact JSON. `push_pretty(mut out, doc)`
 adds two-space indentation and line breaks. Both preserve member order,
@@ -39,21 +61,33 @@ before canonicalizing it.
 
 ## Compact builder
 
-Use `builder()`, `begin_object`, `begin_array` and their matching end calls to
-append a compact JSON value. `builder_key` sets up an object member and
-`builder_string` writes an escaped string value. `builder_raw` checks that
-its input contains one complete JSON value before appending it verbatim.
-A raw parse error leaves the builder ready for another value at the same
-position. `finish_builder` takes the builder and returns the finished String.
+Use `builder()`, `builder_with_capacity(bytes)`, `begin_object`, `begin_array`
+and their matching end calls to append a compact JSON value. `builder_key` sets
+up an object member; scalar writers (`builder_string`, `builder_null`,
+`builder_bool`, `builder_i64`, `builder_u64`, `builder_f64`, `builder_finite_f64`,
+`builder_opt_str`, `builder_opt_u64`, `builder_opt_i64`, and `builder_opt_bool`)
+write values at the current position. `builder_raw` checks
+that its input contains one complete JSON value before appending it verbatim.
+For object members, `builder_field_str`, `builder_field_u64`, `builder_field_i64`,
+`builder_field_bool`, `builder_field_f64`, `builder_field_finite_f64`,
+`builder_field_null`, `builder_field_opt_str`, `builder_field_opt_u64`,
+`builder_field_opt_i64`, `builder_field_opt_bool`, `builder_field_raw`,
+`builder_field_object`, and `builder_field_array` write key and value in one
+call. `builder_f64` / `builder_field_f64` emit `null` for non-finite floats,
+while `builder_finite_f64` / `builder_field_finite_f64` return `Error(NotFinite(0))`
+and leave the builder unchanged. A raw parse error likewise leaves the builder
+ready at the same position. `builder_len` reports accumulated bytes and
+`finish_builder` takes the builder and returns the finished `String`.
 Missing values, mismatched close calls, and incomplete documents raise Fail.
 `quote` returns the escaped JSON string literal on its own.
 
 ```hirsel
-fn wrap_raw(raw_value: String) -> Result[String, std.json.Error] {
+fn wrap_raw(raw_value: String, count: u64, note: Option[String]) -> Result[String, std.json.Error] {
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
-    std.json.builder_key(mut b, "content")
-    std.json.builder_raw(mut b, raw_value)?
+    std.json.builder_field_u64(mut b, "count", count)
+    std.json.builder_field_opt_str(mut b, "note", note)
+    std.json.builder_field_raw(mut b, "content", raw_value)?
     std.json.end_object(mut b)
     Ok(std.json.finish_builder(take b))
 }
@@ -288,10 +322,14 @@ parameter. Pass both to each writer operation and nested callback. Call
 value. Pretty mode indents two spaces for each level.
 
 For scalar object members, call `field_string`, `field_i64`, `field_u64`,
-`field_f64` or `field_bool` with the writer, mutable output, mutable
-`Items`, key and value. Each operation writes the separator, escaped
-key, colon and the value's JSON spelling. Compact output can reserve and
-append an unescaped key with its punctuation in one operation.
+`field_f64`, `field_finite_f64`, `field_bool`, `field_null`, `field_opt_string`,
+`field_opt_u64`, `field_opt_i64`, `field_opt_bool`, or `field_raw` with the
+writer, mutable output, mutable `Items`, key and value. Each operation writes
+the separator, escaped key, colon and the value's JSON spelling. Compact output
+can reserve and append an unescaped key with its punctuation in one operation.
+`push_json_f64(mut out, value)` formats a binary64 directly into a `String`
+using shortest round-trip digits (`null` for non-finite), and `write_finite_f64`
+returns `Error(NotFinite(0))` for non-finite values.
 
 `write_u64(w: json.Writer, mut out: String, value: u64) -> ()` appends an
 unsigned decimal. Like `write_i64`, it raises Capacity if output growth is
