@@ -18,7 +18,6 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import check_build_json_laws
 import cli_dev_loop
-import config_export_cli_laws
 import package_store_cli_laws
 from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel, staged_hirsel_dir
 from tools.compiler_cycle.errors import Refused
@@ -793,14 +792,28 @@ def main():
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
     check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
 
-    # Native Hirsel @test laws for hirsel-cli-args (help, explain, fmt, lock inspect, new --place, dispatch)
-    # and end-to-end config export FILE --json laws directly through standalone hirsel.
-    st, out, err = checkout("test", "hirsel-cli-args", "--json")
-    assert st == 0 and err == b"", (st, out[:200], err[:200])
-    cli_doc = json.loads(out)
-    assert cli_doc["result"]["passed"] is True and len(cli_doc["result"]["tests"]) >= 11, cli_doc
-    assert all(row["source"] == "executed" and row["passed"] is True for row in cli_doc["result"]["tests"])
-    config_export_cli_laws.verify_all(str(staged / "hirsel"), base_env=iso)
+    # Native Hirsel @test laws for hirsel-cli-args (help, explain, fmt, lock inspect, new --place,
+    # --show-settings, serve settings, dispatch) and hirsel-data-schema (built-in schema & @validate hooks),
+    # plus a live CLI smoke check of `config export` on real checkout manifests.
+    for member, minimum in (("hirsel-cli-args", 14), ("hirsel-data-schema", 19)):
+        st, out, err = checkout("test", member, "--json")
+        assert st == 0 and err == b"", (member, st, out[:200], err[:200])
+        doc = json.loads(out)
+        assert doc["result"]["passed"] is True and len(doc["result"]["tests"]) >= minimum, (member, doc)
+        assert all(row["source"] == "executed" and row["passed"] is True for row in doc["result"]["tests"])
+    for args, expected_root in (
+        (("config", "export", "core/std/hirsel.hcfg", "--json"), "pkg_v1.Package"),
+        (("--json", "config", "export", "core/std/hirsel.hcfg"), "pkg_v1.Package"),
+        (("config", "export", "compiler/hirsel.lock", "--json"), "pkg_v1.Lock"),
+    ):
+        r = subprocess.run([str(staged / "hirsel"), *args], cwd=ROOT, env=iso, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stderr == "", (args, r.returncode, r.stderr)
+        env = json.loads(r.stdout)
+        assert env["v"] == 2 and env["command"] == "config export" and env["result"]["root"] == expected_root, env
+    no_json = subprocess.run([str(staged / "hirsel"), "config", "export", "core/std/hirsel.hcfg"], cwd=ROOT, env=iso, capture_output=True, text=True)
+    assert no_json.returncode == 2 and no_json.stderr == "hirsel: config export requires --json\n", no_json
+    bad_rel = subprocess.run([str(staged / "hirsel"), "config", "export", "../outside.hcfg", "--json"], cwd=ROOT, env=iso, capture_output=True, text=True)
+    assert bad_rel.returncode == 2 and "relative to the current working directory" in bad_rel.stdout, bad_rel
 
     assert checkout("check", "hirsel-read-source") == accepted
     assert not any(writes.rglob("*")), sorted(writes.rglob("*"))

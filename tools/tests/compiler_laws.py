@@ -198,6 +198,7 @@ def main(argv=None):
             problems += run_native(member, hirsel=hirsel)
         if not problems and args.members == list(DEFAULT_MEMBERS):
             problems += run_native('hirsel-cli-args', hirsel=hirsel)
+            problems += run_native('hirsel-data-schema', hirsel=hirsel)
         if not problems and args.members == list(DEFAULT_MEMBERS):
             import check_build_json_laws
             check_build_json_laws.verify_all("hirsel-source", hirsel=hirsel)

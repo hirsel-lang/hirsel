@@ -56,11 +56,17 @@ def cli_args_units(data):
         ("lock_witness_data", (PACKAGE / "lock_witness_data.hirsel").read_bytes()),
         ("settings_data", (PACKAGE / "settings_data.hirsel").read_bytes()),
     ])
-    manifest = (PACKAGE / "hirsel.hcfg").read_text()
+    manifest = (PACKAGE / "hirsel.hcfg").read_text().partition("tests:")[0]
     units.extend(
         (m, (PACKAGE / f).read_bytes())
         for f, m in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest)
-        if f not in ("diag_data.hirsel", "lock_witness_data.hirsel", "settings_data.hirsel")
+        if f not in (
+            "diag_data.hirsel",
+            "lock_witness_data.hirsel",
+            "settings_data.hirsel",
+            "show_settings_cli.hirsel",
+            "serve_settings_cli.hirsel",
+        )
     )
     return units
 

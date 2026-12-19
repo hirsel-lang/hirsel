@@ -1,0 +1,491 @@
+// Native Hirsel @test laws covering built-in config schema catalog, structural
+// validation/error contracts, and `@validate` hook validation laws migrated from
+// `tools/self-hosting/config_export_cli_laws.py`.
+
+fn compile_named(
+    module: String,
+    root_name: String,
+    take source_text: String,
+) -> schema.Validation {
+    let mut raw = b(hook_source())
+    let mut ends: List[u64] = [list.len(raw)]
+    list.append(mut raw, string.as_bytes(source_text))
+    list.push(mut ends, list.len(raw))
+    let Ok(
+        take parsed,
+    ) = hcompiler.check.read_units(take raw, ["std.data", "main"], ends, 1048576) else {
+        fail("read schema \(module).\(root_name)")
+    }
+    let mut m = take parsed
+    let c = match hcompiler.check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(e) => fail("check \(module).\(root_name): \(e.message)"),
+    }
+    for i in 0u64 .. list.len(m.records) {
+        if hcompiler.check.spelled(m, m.records[i].name, root_name) {
+            return match schema.compile(m, c, module, int.narrow(i)) {
+                Ok(take v) => take v,
+                Error(Schema(Root)) => fail("compile \(module).\(root_name): Schema(Root)"),
+                Error(Schema(Unsupported)) => fail("compile \(module).\(root_name): Schema(Unsupported)"),
+                Error(Schema(InvalidDefault)) => fail("compile \(module).\(root_name): Schema(InvalidDefault)"),
+                Error(Schema(InvalidHook)) => fail("compile \(module).\(root_name): Schema(InvalidHook)"),
+                Error(Schema(Depth)) => fail("compile \(module).\(root_name): Schema(Depth)"),
+                Error(Schema(Nodes)) => fail("compile \(module).\(root_name): Schema(Nodes)"),
+                Error(Emit(Expression(expr))) => fail("compile \(module).\(root_name): expr \(expr)"),
+                Error(Emit(Layout(ty))) => fail("compile \(module).\(root_name): layout \(ty)"),
+                Error(Emit(Unbound(f))) => fail("compile \(module).\(root_name): unbound \(f)"),
+                Error(Emit(_)) => fail("compile \(module).\(root_name): emit"),
+                Error(Open(_)) => fail("compile \(module).\(root_name): open"),
+                Error(Layout(ty)) => fail("compile \(module).\(root_name): plan layout \(ty)"),
+            }
+        }
+    }
+    fail("root \(root_name) not found")
+}
+
+fn assert_rule_msg(report: evaluator.validate.Report, expected: String) {
+    assert(report.verdict == Invalid && list.len(report.issues) >= 1)
+    let mut found = false
+    for issue in report.issues {
+        if issue.code == Rule {
+            if let Some((_, msg)) = view issue.detail {
+                if string.contains(msg, expected) {
+                    found = true
+                }
+            }
+        }
+    }
+    assert(found)
+}
+
+@test
+fn builtin_catalog_and_schema_digest_contracts() -> Result[(), ()] {
+    let Some(pkg) = schema.catalog("pkg_v1") else { fail("pkg_v1 catalog") }
+    assert(
+        pkg.roots
+            == ["Package", "Workspace", "VectorTests", "Lock", "EdgePolicy", "SavedAssets"],
+    )
+    let Some(reg) = schema.catalog("registry") else { fail("registry catalog") }
+    assert(reg.roots == ["Settings"])
+    let Some(usr) = schema.catalog("user_v1") else { fail("user_v1 catalog") }
+    assert(usr.roots == ["Config"])
+    let Some(hst) = schema.catalog("host_v1") else { fail("host_v1 catalog") }
+    assert(list.len(hst.roots) == 7u64)
+    let Some(exc) = schema.catalog("exec_v1") else { fail("exec_v1 catalog") }
+    assert(exc.roots == ["Policy"])
+    let Some(prd) = schema.catalog("product_v1") else { fail("product_v1 catalog") }
+    assert(prd.roots == ["Product", "HostInventoryV1"])
+    assert(option.is_none(schema.catalog("unknown_v1")))
+
+    // Schema digest is 64-hex deterministic and commits to attached hook names.
+    let v = with_hook(orders())
+    let d1 = schema.schema_digest(v.plan.schema, ["check_site"])
+    let d2 = schema.schema_digest(v.plan.schema, ["check_site"])
+    let d3 = schema.schema_digest(v.plan.schema, ["other_site"])
+    assert(string.byte_len(d1) == 64u64 && d1 == d2 && d1 != d3)
+    Ok(())
+}
+
+@test
+fn config_export_structural_defaults_and_malformed_contracts() -> Result[(), ()] {
+    // Built-in schema defaults (omitted git_auth defaults to empty list via builtin()).
+    let user_parts: List[(String, Bytes)] = [
+        ("user_v1.hirsel", b"pub type Config { routes: List[Route], git_auth: List[GitAuth] }\n"),
+        ("grants.hirsel", b"pub type Route { prefix: String }\npub type GitAuth { name: String }\n"),
+    ]
+    let Ok(take user_mod) = schema.read_builtin("user_v1", user_parts, 4096) else {
+        fail("read user_v1")
+    }
+    let Ok(take user_out) = schema.builtin(user_mod, "Config") else { fail("lower user_v1") }
+    assert(report(user_out, b"user_v1.Config(routes: [])\n").verdict == Valid)
+
+    // Unknown field, duplicate field, missing required field, wrong root, syntax error.
+    let unk = report(user_out, b"user_v1.Config(routes: [], bogus: 1)\n")
+    assert(unk.verdict == Invalid && unk.issues[0].code == UnknownField)
+
+    let dup = report(user_out, b"user_v1.Config(routes: [], routes: [])\n")
+    assert(dup.verdict == Invalid && dup.issues[0].code == DuplicateField)
+
+    let miss = report(user_out, b"user_v1.Config()\n")
+    assert(miss.verdict == Invalid && miss.issues[0].code == MissingField)
+
+    let wrong_root = report(user_out, b"unknown_v1.Thing()\n")
+    assert(wrong_root.verdict == Invalid && wrong_root.issues[0].code == WrongRoot)
+
+    let syntax = report(user_out, b"user_v1.Config(\n")
+    assert(syntax.verdict == Invalid)
+    let evaluator.validate.Syntax(_) = view syntax.issues[0].code else {
+        fail("expected Syntax issue")
+    }
+
+    // Wrong scalar for collection field on exec_v1.Policy.
+    let exec_v = compile_named(
+        "exec_v1",
+        "Policy",
+        #|pub type Profile { name: String }
+        #|pub type Policy { profiles: List[Profile] }
+        #|
+        ,
+    )
+    assert(run_hook(exec_v, b"exec_v1.Policy(profiles: [])\n").verdict == Valid)
+    let bad_scalar = run_hook(exec_v, b"exec_v1.Policy(profiles: 123)\n")
+    assert(bad_scalar.verdict == Invalid)
+    let evaluator.validate.Structure(_) = view bad_scalar.issues[0].code else {
+        fail("expected Structure issue for profiles: 123")
+    }
+    Ok(())
+}
+
+fn pkg_workspace_hook_source() -> String {
+    #|pub type Compute: codec { wire_bytes: u64 }
+    #|@validate(check_package)
+    #|pub type Package: codec {
+    #|    name: String,
+    #|    version: String,
+    #|    description: Option[String] = None,
+    #|    topics: Option[List[String]] = None,
+    #|    compute: Option[Compute] = None,
+    #|}
+    #|pub type Workspace: codec {
+    #|    members: List[String],
+    #|    root_package: Option[Package] = None,
+    #|}
+    #|fn is_space(cp: u32) -> bool {
+    #|    cp == 0x20 || cp == 0x09 || cp == 0x0a || cp == 0x0d || cp == 0x00a0 || cp == 0x3000
+    #|}
+    #|fn valid_description(s: String) -> bool {
+    #|    let mut at = 0u64
+    #|    let mut non_ws = false
+    #|    while let Some((ch, next)) = string.next_scalar(s, at) {
+    #|        let cp = char.to_u32(ch)
+    #|        if cp == 0x0a || cp == 0x0d || cp == 0x2028 || cp == 0x2029 {
+    #|            return false
+    #|        }
+    #|        if !is_space(cp) {
+    #|            non_ws = true
+    #|        }
+    #|        at = next
+    #|    }
+    #|    non_ws
+    #|}
+    #|fn valid_topic(t: String) -> bool {
+    #|    let raw = string.as_bytes(t)
+    #|    let n = list.len(raw)
+    #|    if n < 2 || n > 24 { return false }
+    #|    if raw[0] < b'a' || raw[0] > b'z' { return false }
+    #|    for i in 1u64 .. n {
+    #|        let c = raw[i]
+    #|        if !(c >= b'a' && c <= b'z') && !(c >= b'0' && c <= b'9') && c != b'-' {
+    #|            return false
+    #|        }
+    #|    }
+    #|    true
+    #|}
+    #|fn check_package(p: Package, mut c: std.data.Check[Package]) -> () {
+    #|    if let Some(desc) = p.description {
+    #|        if !valid_description(desc) {
+    #|            std.data.issue(
+    #|                mut c,
+    #|                "pkg.description",
+    #|                "description is not a nonempty single line",
+    #|                std.data.path(p, "description"),
+    #|                None,
+    #|            )
+    #|        }
+    #|    }
+    #|    if let Some(topics) = p.topics {
+    #|        for t in topics {
+    #|            if !valid_topic(t) {
+    #|                std.data.issue(
+    #|                    mut c,
+    #|                    "pkg.topics",
+    #|                    "topics must match [a-z][a-z0-9-]{1,23}",
+    #|                    std.data.path(p, "topics"),
+    #|                    None,
+    #|                )
+    #|                break
+    #|            }
+    #|        }
+    #|    }
+    #|    if let Some(comp) = p.compute {
+    #|        if comp.wire_bytes == 0 || comp.wire_bytes > 1073741824 {
+    #|            std.data.issue(
+    #|                mut c,
+    #|                "compute.wire_bytes",
+    #|                "compute.wire_bytes: value is outside 1 through 1073741824",
+    #|                std.data.path(p, "compute.wire_bytes"),
+    #|                None,
+    #|            )
+    #|        }
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn config_export_package_workspace_and_registry_hook_laws() -> Result[(), ()] {
+    let pkg_v = compile_named("pkg_v1", "Package", pkg_workspace_hook_source())
+    assert(
+        run_hook(
+            pkg_v,
+            b"pkg_v1.Package(name: \"local/u\", version: \"0.1.0\", description: Some(\"  hello caf\xc3\xa9 \xe2\x9c\x93 \xf0\x9f\x9a\x80  \"), topics: Some([\"abc-1\", \"z9\"]), compute: Some(Compute(wire_bytes: 1024)))\n",
+        )
+            .verdict
+            == Valid,
+    )
+    assert_rule_msg(
+        run_hook(
+            pkg_v,
+            b"pkg_v1.Package(name: \"local/x\", version: \"0.1.0\", description: Some(\"   \"))\n",
+        ),
+        "description is not a nonempty single line",
+    )
+    assert_rule_msg(
+        run_hook(
+            pkg_v,
+            b"pkg_v1.Package(name: \"local/x\", version: \"0.1.0\", description: Some(\"a\\nb\"))\n",
+        ),
+        "description is not a nonempty single line",
+    )
+    assert_rule_msg(
+        run_hook(
+            pkg_v,
+            b"pkg_v1.Package(name: \"local/x\", version: \"0.1.0\", description: Some(\"\xe3\x80\x80\xc2\xa0\"))\n",
+        ),
+        "description is not a nonempty single line",
+    )
+    assert_rule_msg(
+        run_hook(
+            pkg_v,
+            b"pkg_v1.Package(name: \"local/x\", version: \"0.1.0\", compute: Some(Compute(wire_bytes: 0)))\n",
+        ),
+        "compute.wire_bytes: value is outside 1 through 1073741824",
+    )
+    assert_rule_msg(
+        run_hook(
+            pkg_v,
+            b"pkg_v1.Package(name: \"local/x\", version: \"0.1.0\", compute: Some(Compute(wire_bytes: 1073741825)))\n",
+        ),
+        "compute.wire_bytes: value is outside 1 through 1073741824",
+    )
+    assert_rule_msg(
+        run_hook(
+            pkg_v,
+            b"pkg_v1.Package(name: \"local/x\", version: \"0.1.0\", topics: Some([\"BAD\"]))\n",
+        ),
+        "topics must match [a-z][a-z0-9-]{1,23}",
+    )
+
+    // Workspace propagates Package @validate hook on root_package.
+    let ws_v = compile_named("pkg_v1", "Workspace", pkg_workspace_hook_source())
+    assert_rule_msg(
+        run_hook(
+            ws_v,
+            b"pkg_v1.Workspace(members: [], root_package: Some(Package(name: \"local/x\", version: \"0.1.0\", compute: Some(Compute(wire_bytes: 0)))))\n",
+        ),
+        "compute.wire_bytes: value is outside 1 through 1073741824",
+    )
+
+    // Registry Settings upload frame_bytes/total_bytes invariants.
+    let reg_v = compile_named(
+        "registry",
+        "Settings",
+        #|pub type Upload: codec { frame_bytes: Option[u64] = None, total_bytes: Option[u64] = None }
+        #|pub type Registry: codec { upload: Option[Upload] = None }
+        #|pub type Host: codec { registry: Option[Registry] = None }
+        #|@validate(check_settings)
+        #|pub type Settings { host: Host }
+        #|fn check_settings(s: Settings, mut c: std.data.Check[Settings]) -> () {
+        #|    if let Some(reg) = s.host.registry {
+        #|        if let Some(up) = reg.upload {
+        #|            if let Some(fb) = up.frame_bytes {
+        #|                if fb == 0 {
+        #|                    std.data.issue(mut c, "registry.frame", "host.registry.upload.frame_bytes must be positive", std.data.path(s, "host.registry.upload.frame_bytes"), None)
+        #|                } else {
+        #|                    if let Some(tb) = up.total_bytes {
+        #|                        if fb > tb {
+        #|                            std.data.issue(mut c, "registry.order", "host.registry.upload.frame_bytes exceeds host.registry.upload.total_bytes", std.data.path(s, "host.registry.upload.frame_bytes"), None)
+        #|                        }
+        #|                    }
+        #|                }
+        #|            }
+        #|        }
+        #|    }
+        #|}
+        #|
+        ,
+    )
+    assert(
+        run_hook(
+            reg_v,
+            b"registry.Settings(host: Host(registry: Some(Registry(upload: Some(Upload(frame_bytes: Some(1024), total_bytes: Some(2048)))))))\n",
+        )
+            .verdict
+            == Valid,
+    )
+    assert_rule_msg(
+        run_hook(
+            reg_v,
+            b"registry.Settings(host: Host(registry: Some(Registry(upload: Some(Upload(frame_bytes: Some(0)))))))\n",
+        ),
+        "host.registry.upload.frame_bytes must be positive",
+    )
+    assert_rule_msg(
+        run_hook(
+            reg_v,
+            b"registry.Settings(host: Host(registry: Some(Registry(upload: Some(Upload(frame_bytes: Some(4096), total_bytes: Some(2048)))))))\n",
+        ),
+        "host.registry.upload.frame_bytes exceeds host.registry.upload.total_bytes",
+    )
+    Ok(())
+}
+
+@test
+fn config_export_lock_hook_normalization_map_growth_and_refusals() -> Result[(), ()] {
+    let lock_v = compile_named(
+        "pkg_v1",
+        "Lock",
+        #|pub type Source = Store | Registry(String)
+        #|pub type LockKind = Toolchain
+        #|    | Member(version: String, dir: String)
+        #|    | Published(version: String, root: String, source: Source, tested: Option[List[String]])
+        #|pub type LockRow { kind: LockKind, edges: List[String] }
+        #|@validate(check_lock)
+        #|pub type Lock { packages: Map[String, LockRow] }
+        #|fn norm_id(id: String) -> Option[(String, String)] {
+        #|    let raw = string.as_bytes(id)
+        #|    let n = list.len(raw)
+        #|    let mut at = n
+        #|    for i in 0u64 .. n {
+        #|        if raw[i] == b'@' { at = i }
+        #|    }
+        #|    if at == n || at + 1 >= n { return None }
+        #|    let mut start = at + 1
+        #|    if raw[start] == b'+' { start += 1 }
+        #|    if start >= n { return None }
+        #|    Some((string.from(string.slice(id, 0, at)), string.from(string.slice(id, start, n))))
+        #|}
+        #|fn version_major(ver: String) -> String {
+        #|    let raw = string.as_bytes(ver)
+        #|    for i in 0u64 .. list.len(raw) {
+        #|        if raw[i] == b'.' { return string.from(string.slice(ver, 0, i)) }
+        #|    }
+        #|    string.from(ver)
+        #|}
+        #|fn valid_registry_origin(origin: String) -> bool {
+        #|    let mut lowered = string.from(origin)
+        #|    string.make_ascii_lower(mut lowered)
+        #|    let raw = string.as_bytes(lowered)
+        #|    let n = list.len(raw)
+        #|    if n < 9 { return false }
+        #|    if string.slice(lowered, 0, 8) != "https://" { return false }
+        #|    if raw[8] == b'[' {
+        #|        // Reject IPv4 address enclosed in brackets like [127.0.0.1].
+        #|        let mut has_colon = false
+        #|        let mut i = 9u64
+        #|        while i < n && raw[i] != b']' {
+        #|            if raw[i] == b':' { has_colon = true }
+        #|            i += 1
+        #|        }
+        #|        if i >= n || !has_colon { return false }
+        #|    }
+        #|    true
+        #|}
+        #|fn check_row(mut seen: Map[(String, String), u64], id: String, row: LockRow) -> Option[String] {
+        #|    let Some((name, major)) = norm_id(id) else {
+        #|        return Some("invalid lock id")
+        #|    }
+        #|    if map.contains(seen, (string.from(name), string.from(major))) {
+        #|        return Some("duplicate lock entry")
+        #|    }
+        #|    map.insert(mut seen, (string.from(name), string.from(major)), 1)
+        #|    let mut seen_edges: Map[(String, String), u64] = map.new()
+        #|    for edge in row.edges {
+        #|        if let Some((en, em)) = norm_id(edge) {
+        #|            if map.contains(seen_edges, (string.from(en), string.from(em))) {
+        #|                return Some("duplicate edge")
+        #|            }
+        #|            map.insert(mut seen_edges, (string.from(en), string.from(em)), 1)
+        #|        }
+        #|    }
+        #|    match row.kind {
+        #|        Member(version: ver, ..) => {
+        #|            if version_major(ver) != major {
+        #|                return Some("invalid version or version does not match package major")
+        #|            }
+        #|            None
+        #|        },
+        #|        Published(version: ver, source: src, tested: tested, ..) => {
+        #|            if version_major(ver) != major {
+        #|                return Some("invalid version or version does not match package major")
+        #|            }
+        #|            if let Registry(origin) = src {
+        #|                if !valid_registry_origin(origin) {
+        #|                    return Some("invalid lock source")
+        #|                }
+        #|            }
+        #|            if let Some(items) = tested {
+        #|                if list.is_empty(items) {
+        #|                    return Some("tested list must be omitted when empty")
+        #|                }
+        #|            }
+        #|            None
+        #|        },
+        #|        Toolchain => None,
+        #|    }
+        #|}
+        #|fn check_lock(lock: Lock, mut c: std.data.Check[Lock]) -> () {
+        #|    let mut seen: Map[(String, String), u64] = map.new()
+        #|    let mut ordinal = 0u64
+        #|    for (id, row) in lock.packages {
+        #|        if let Some(msg) = check_row(mut seen, id, row) {
+        #|            std.data.issue(mut c, "lock.row", msg, std.data.path_at(lock, "packages.[]", ordinal), None)
+        #|        }
+        #|        ordinal += 1
+        #|    }
+        #|}
+        #|
+        ,
+    )
+
+    // 6-entry map growth + IPv6 registry origin + uppercase scheme folding.
+    let rich_lock = b"pkg_v1.Lock(packages: [(\"std@1\", LockRow(kind: Toolchain, edges: [])), (\"local/a@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \".\"), edges: [\"std@1\", \"local/b@1\"])), (\"local/b@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \"b\"), edges: [])), (\"local/c@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \"c\"), edges: [])), (\"local/d@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \"d\"), edges: [])), (\"example.com/p@1\", LockRow(kind: Published(version: \"1.0.0\", root: \"sha256:aa\", source: Registry(\"HTTPS://[2001:db8::1]:8443/\"), tested: None), edges: [\"std@1\"]))])\n"
+    assert(run_hook(lock_v, rich_lock).verdict == Valid)
+
+    assert_rule_msg(
+        run_hook(
+            lock_v,
+            b"pkg_v1.Lock(packages: [(\"local/a@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \".\"), edges: [])), (\"local/a@+1\", LockRow(kind: Member(version: \"1.0.0\", dir: \".\"), edges: []))])\n",
+        ),
+        "duplicate lock entry",
+    )
+    assert_rule_msg(
+        run_hook(
+            lock_v,
+            b"pkg_v1.Lock(packages: [(\"local/a@1\", LockRow(kind: Member(version: \"1.0.0\", dir: \".\"), edges: [\"std@1\", \"std@+1\"]))])\n",
+        ),
+        "duplicate edge",
+    )
+    assert_rule_msg(
+        run_hook(
+            lock_v,
+            b"pkg_v1.Lock(packages: [(\"local/a@1\", LockRow(kind: Member(version: \"2.0.0\", dir: \".\"), edges: []))])\n",
+        ),
+        "invalid version or version does not match package major",
+    )
+    assert_rule_msg(
+        run_hook(
+            lock_v,
+            b"pkg_v1.Lock(packages: [(\"example.com/p@1\", LockRow(kind: Published(version: \"1.0.0\", root: \"sha256:aa\", source: Registry(\"https://[127.0.0.1]:443\"), tested: None), edges: []))])\n",
+        ),
+        "invalid lock source",
+    )
+    assert_rule_msg(
+        run_hook(
+            lock_v,
+            b"pkg_v1.Lock(packages: [(\"example.com/p@1\", LockRow(kind: Published(version: \"1.0.0\", root: \"sha256:aa\", source: Store, tested: Some([])), edges: []))])\n",
+        ),
+        "tested list must be omitted when empty",
+    )
+    Ok(())
+}
