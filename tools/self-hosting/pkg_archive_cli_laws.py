@@ -570,12 +570,186 @@ def check_vendor_and_assets() -> None:
         assert r_amm.returncode == 1 and not (cwd / "d_fail").exists(), r_amm
 
 
+def check_app_cli_slice2() -> None:
+    """Native App inspect, run, build, and --member laws (zero Rust, zero IR eval)."""
+    def run_cli(args, cwd):
+        r = _hirsel(args, cwd)
+        return r.returncode, r.stdout.decode("utf-8", errors="replace"), r.stderr.decode("utf-8", errors="replace")
+
+    with tempfile.TemporaryDirectory(prefix="hirsel-app-cli-laws-") as td:
+        root = Path(td)
+        (root / "hirsel.hcfg").write_text('pkg_v1.Workspace(\n    members: ["a", "b"],\n)\n')
+        (root / "a").mkdir()
+        (root / "a/hirsel.hcfg").write_text(
+            'pkg_v1.Package(\n'
+            '    name: "local/a",\n'
+            '    version: "0.1.0",\n'
+            '    min_hirsel: "0.6.0",\n'
+            '    charge: ChargeV1,\n'
+            '    sources: [("main.hirsel", "main")],\n'
+            '    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],\n'
+            '    program: Some(Program(grants: Some([Stdout, InstalledDir("assets/static")]))),\n'
+            ')\n'
+        )
+        (root / "a/main.hirsel").write_text(
+            'pub fn main(argv: Args, static: Dir, out: Stdout) -> Result[(), Exit] waits {\n'
+            '    let mut s = "A:"\n'
+            '    for i in 0u64 .. args.len(argv) {\n'
+            '        if let Some(a) = args.get(argv, i) {\n'
+            '            string.push(mut s, " ")\n'
+            '            string.push(mut s, a)\n'
+            '        }\n'
+            '    }\n'
+            '    let mut data: Bytes = list.new()\n'
+            '    if let Ok(_) = std.file.read(static, mut data, "hello.txt") {\n'
+            '        if let Ok(t) = string.from_utf8(take data) {\n'
+            '            string.push(mut s, " [")\n'
+            '            string.push(mut s, string.trim(t))\n'
+            '            string.push(mut s, "]")\n'
+            '        }\n'
+            '    }\n'
+            '    string.push(mut s, "\\n")\n'
+            '    let _ = stdout.write(out, s)\n'
+            '    Ok(())\n'
+            '}\n'
+        )
+        (root / "b").mkdir()
+        (root / "b/hirsel.hcfg").write_text(
+            'pkg_v1.Package(\n'
+            '    name: "local/b",\n'
+            '    version: "0.1.0",\n'
+            '    min_hirsel: "0.6.0",\n'
+            '    charge: ChargeV1,\n'
+            '    sources: [("main.hirsel", "main")],\n'
+            '    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],\n'
+            '    program: Some(Program(grants: Some([Stdout]))),\n'
+            ')\n'
+        )
+        (root / "b/main.hirsel").write_text(
+            'pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] waits {\n'
+            '    let mut s = "B:"\n'
+            '    for i in 0u64 .. args.len(argv) {\n'
+            '        if let Some(a) = args.get(argv, i) {\n'
+            '            string.push(mut s, " ")\n'
+            '            string.push(mut s, a)\n'
+            '        }\n'
+            '    }\n'
+            '    string.push(mut s, "\\n")\n'
+            '    let _ = stdout.write(out, s)\n'
+            '    Ok(())\n'
+            '}\n'
+        )
+        (root / "assets/static").mkdir(parents=True)
+        (root / "assets/static/hello.txt").write_text("hi-from-asset\n")
+        (root / "app.hirsel").write_text(
+            'pub fn compose() -> app.App {\n'
+            '    let a = app.program("a", "a")\n'
+            '    let b = app.program("b", "b")\n'
+            '    app.new("demo", [\n'
+            '        app.entry(a),\n'
+            '        app.entry(b),\n'
+            '        app.default(b),\n'
+            '        app.assets(a, "static", "assets/static"),\n'
+            '        app.program_root_limit(b, 134217728),\n'
+            '    ])\n'
+            '}\n'
+        )
+
+        rc, out, err = run_cli(["lock"], root)
+        assert rc == 0, (rc, out, err)
+
+        # 1. inspect (implicit, explicit, --json, --member).
+        rc, out, err = run_cli(["inspect"], root)
+        assert rc == 0 and err == "" and "app demo from app.hirsel" in out and "assets/static/hello.txt (Assets)" in out, (rc, out, err)
+        rc, out, err = run_cli(["inspect", "app.hirsel", "--json"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert doc["v"] == 2 and doc["command"] == "inspect" and doc["exit"] == 0, doc
+        assert doc["result"]["key"] == "demo" and doc["result"]["explicit"] is True, doc["result"]
+        assert doc["result"]["selected"] == ["a", "b"] and doc["result"]["root_limits"]["b"] == 134217728, doc["result"]
+
+        rc, out, err = run_cli(["inspect", "--member", "a", "--json"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert doc["exit"] == 0 and doc["result"]["selected"] == ["a"], doc
+        assert any(f["destination"] == "assets/static/hello.txt" for f in doc["result"]["ship"]["files"]), doc["result"]
+
+        # 2. run: root_limit ceiling refusal, allowed under --set build.root_limit, --rebind-dir refusal.
+        rc, out, err = run_cli(["run", "--", "caller1"], root)
+        assert rc == 1 and "APP-ROOT" in err and "134217728 bytes exceeds allowance 67108864" in err, (rc, out, err)
+        rc, out, err = run_cli(["run", "--set", "build.root_limit=268435456", "--", "caller1"], root)
+        assert rc == 0 and err == "" and out == "B: caller1\n", (rc, out, err)
+        rc, out, err = run_cli(["run", "--member", "b", "--set", "build.root_limit=134217728", "--", "arg2"], root)
+        assert rc == 0 and err == "" and out == "B: arg2\n", (rc, out, err)
+        rc, out, err = run_cli(["run", "--rebind-dir", "assets=."], root)
+        assert rc == 1 and "APP-RUN" in err and "cannot rebind directories" in err, (rc, out, err)
+
+        # 3. build: full App bundle + single --member bundle + executable verification.
+        rc, out, err = run_cli(["build", "-o", "out", "--json"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert doc["exit"] == 0 and doc["outcome"] == {"kind": "Built", "effect": "committed"}, doc
+        assert {m["key"] for m in doc["result"]} == {"a", "b"}, doc["result"]
+        assert (root / "out/a/bundle.json").is_file() and (root / "out/a/exec.hcfg").is_file()
+        assert (root / "out/a/assets/static/hello.txt").read_text() == "hi-from-asset\n"
+        ra = subprocess.run([str(root / "out/a/a"), "x"], cwd=root, capture_output=True, text=True, timeout=30)
+        assert ra.returncode == 0 and ra.stdout == "A: x [hi-from-asset]\n" and ra.stderr == "", ra
+        rb = subprocess.run([str(root / "out/b/b"), "y"], cwd=root, capture_output=True, text=True, timeout=30)
+        assert rb.returncode == 0 and rb.stdout == "B: y\n" and rb.stderr == "", rb
+
+        rc, out, err = run_cli(["build", "--member", "b", "-o", "out_b", "--json"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert doc["exit"] == 0 and [m["key"] for m in doc["result"]] == ["b"], doc
+        assert not (root / "out_b/a").exists() and (root / "out_b/b/b").is_file()
+
+        # 4. Negative controls: --emit module, missing required binding, bad compose, missing Dir param, non-App --member.
+        rc, out, err = run_cli(["build", "app.hirsel", "--emit", "module", "--json"], root)
+        assert rc == 2 and err == "" and "APP-SELECT" in json.loads(out)["error"]["message"], (rc, out, err)
+
+        (root / "bad_missing_bind.hirsel").write_text(
+            'pub fn compose() -> app.App {\n'
+            '    let a = app.program("a", "a")\n'
+            '    let b = app.program("b", "b")\n'
+            '    let ep = app.program_endpoint(a, "srv", app.Http)\n'
+            '    app.new("demo", [\n'
+            '        app.entry(a), app.entry(b), app.default(b), app.expose(ep),\n'
+            '        app.program_input(b, "SRV", ep, true),\n'
+            '    ])\n'
+            '}\n'
+        )
+        rc, out, err = run_cli(["run", "bad_missing_bind.hirsel"], root)
+        assert rc == 1 and "APP-RESOLVE" in err and "missing binding" in err, (rc, out, err)
+
+        (root / "bad_compose.hirsel").write_text('fn compose() -> app.App { app.new("x", []) }\n')
+        rc, out, err = run_cli(["inspect", "bad_compose.hirsel", "--json"], root)
+        assert rc == 1 and err == "" and "APP-ENTRY" in json.loads(out)["error"]["message"], (rc, out, err)
+
+        (root / "bad_dir.hirsel").write_text(
+            'pub fn compose() -> app.App {\n'
+            '    let b = app.program("b", "b")\n'
+            '    app.new("demo", [app.entry(b), app.assets(b, "missing_param", "assets/static")])\n'
+            '}\n'
+        )
+        rc, out, err = run_cli(["inspect", "bad_dir.hirsel"], root)
+        assert rc == 1 and "APP-INPUT" in err and "missing Dir parameter" in err, (rc, out, err)
+
+        (root / "app.hirsel").write_text('pub fn not_compose() -> u64 { 1 }\n')
+        rc, out, err = run_cli(["inspect", "--json"], root)
+        assert rc == 1 and err == "" and "APP-ENTRY" in json.loads(out)["error"]["message"], (rc, out, err)
+
+        (root / "app.hirsel").unlink()
+        rc, out, err = run_cli(["inspect", "--member", "a", "--json"], root)
+        assert rc == 2 and err == "" and "APP-SELECT" in json.loads(out)["error"]["message"], (rc, out, err)
+
+
 def main() -> None:
     global HIRSEL
     HIRSEL = dev_entry.ensure_staged()
     check_prepare_closure()
     check_vendor_and_assets()
-    print("pkg_archive_cli_laws: prepare-closure, vendor export|import, and assets export passed")
+    check_app_cli_slice2()
+    print("pkg_archive_cli_laws: prepare-closure, vendor export|import, assets export, and app inspect|run|build passed")
 
 
 if __name__ == "__main__":
