@@ -1,10 +1,11 @@
-"""Generate the launcher and compiler identity input from one pinned program."""
+"""Generate the launcher and compiler identity input from the pinned plans worker."""
 
 def _operator_wire_impl(ctx):
     out = ctx.actions.declare_output("wire", dir = True)
     ctx.actions.run(
-        cmd_args(ctx.attrs.producer[DefaultInfo].default_outputs[0], "--operator-wire",
-                 ctx.attrs.program, ctx.attrs.digest, out.as_output(), ctx.attrs.schemas),
+        cmd_args("/bin/sh", "-c", 'set -eu; plans="$1"; out="$2"; shift 2; mkdir -p "$out"; : > "$out/operator_wire.rs"; ' +
+                 'for f in "$@"; do name="${f##*/}"; { printf "%s\\n" "${name%.hirsel}"; cat "$f"; } | "$plans" operator-wire >> "$out/operator_wire.rs"; done',
+                 "sh", ctx.attrs.plans[DefaultInfo].default_outputs[0], out.as_output(), ctx.attrs.schemas),
         category = "operator_wire",
     )
     return [DefaultInfo(
@@ -15,9 +16,7 @@ def _operator_wire_impl(ctx):
 _operator_wire = rule(
     impl = _operator_wire_impl,
     attrs = {
-        "producer": attrs.transition_dep(cfg = "root//tools/buck2:eval_transition", default = "root//:eval-package-producer"),
-        "program": attrs.source(default = "root//:operator-wire-package"),
-        "digest": attrs.source(default = "root//:operator-wire-package[digest]"),
+        "plans": attrs.exec_dep(default = "root//:hirsel-plans"),
         "schemas": attrs.list(attrs.source()),
     },
 )

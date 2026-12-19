@@ -12,7 +12,7 @@ names the crate from any package directory, locally or on the pool, and so do
 CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 """
 
-load("@root//compiler/hirsel-operator-wire:operator_wire.bzl", "operator_wire")
+load(":operator_wire.bzl", "operator_wire")
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
 load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
