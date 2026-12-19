@@ -160,3 +160,134 @@ fn watch_dir_snapshot_and_plan_path_rules() {
     assert(option.is_none(watch_cli.parse_plan_lines(b"sources\n../bad.hirsel\n", "sources")))
     assert(option.is_none(watch_cli.parse_plan_lines(b"manifests\nmain.hirsel", "manifests")))
 }
+
+// Reference oracle: the pre-cursor layout walk, which recounts each token's
+// column from its line start. The single-pass cursor must agree byte for byte.
+fn reference_layout(raw: Bytes) -> Inline[u8, 32] {
+    let Ok(tokens) = source.lex.scan_source(raw, 67108864) else {
+        return std.sha256.hash(raw)
+    }
+    let mut out: Bytes = b"hirsel.dev-source-layout.v1"
+    let mut line = 1u64
+    let mut line_start = 0u64
+    let mut scanned = 0u64
+    let n = list.len(raw)
+    for tok in tokens {
+        if tok.kind == source.lex.COMMENT || tok.kind == source.lex.EOF {
+            continue
+        }
+        let start: u64 = int.widen(tok.span.start)
+        let len: u64 = int.widen(tok.span.len)
+        let stop = start + len
+        if start > n || stop > n || start < scanned {
+            return std.sha256.hash(raw)
+        }
+        let mut i = scanned
+        while i < start {
+            if raw[i] == b'\n' {
+                line += 1
+                line_start = i + 1
+            }
+            i += 1
+        }
+        scanned = start
+        let mut column = 1u64
+        let mut j = line_start
+        while j < start {
+            if (raw[j] & 0xC0u8) != 0x80u8 {
+                column += 1
+            }
+            j += 1
+        }
+        list.put_word_le(mut out, line)
+        list.put_word_le(mut out, column)
+        list.put_word_le(mut out, len)
+        list.append(mut out, list.slice(raw, start, stop))
+    }
+    std.sha256.hash(out)
+}
+
+@test
+fn watch_layout_cursor_matches_line_start_recount() {
+    let mut long_line: Bytes = b"pub fn f() -> u64 { let s = \"\xe2\x82\xac\xf0\x9f\x98\x80\""
+    for _ in 0u64 .. 400 {
+        list.append(mut long_line, b" + 1u64 /* \xc3\xa9 */")
+    }
+    list.append(mut long_line, b"\n    0u64 }\n")
+    let cases: List[Bytes] = [
+        b"",
+        b"fn a() -> u64 {\n    1u64\n}\n",
+        b"fn a() -> u64 {\r\n\t1u64 // note\r\n}\r\n",
+        b"// lead\n/* block\n   spans */ fn a() -> u64 { 1u64 }\n",
+        b"fn f() -> String { \"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\" }\nfn g() -> String { \"\xf0\x9f\x98\x80\" }\n",
+        b"fn f() -> u64 { /* \xe6\x97\xa5\xe6\x9c\xac */ 1u64 }\n",
+        b"fn f() -> u64 { 1u64 }\n\xff\xfe fn g() -> u64 { 2u64 }\n",
+        b"fn f() -> String { \"\xc3\" }\n",
+        b"fn f() -> String { \"\x80\x80\" } fn g() -> u64 { 1u64 }\n",
+        take long_line,
+    ]
+    for raw in cases {
+        assert(watch_cli.digests_equal(watch_cli.lexed_layout(raw), reference_layout(raw)))
+    }
+    // A token after one multibyte scalar sits one column right of the same
+    // token after an ASCII byte of different width: column counts scalars.
+    let one_scalar = b"fn f() -> String { \"\xe2\x82\xac\" }\n"
+    let one_ascii = b"fn f() -> String { \"e\" }\n"
+    let two_ascii = b"fn f() -> String { \"ee\" }\n"
+    assert(!watch_cli.digests_equal(watch_cli.lexed_layout(one_scalar), watch_cli.lexed_layout(one_ascii)))
+    assert(!watch_cli.digests_equal(watch_cli.lexed_layout(one_ascii), watch_cli.lexed_layout(two_ascii)))
+}
+
+@test
+fn watch_restamp_reuses_byte_equal_contents_without_lexing() {
+    let base = b"fn f() -> u64 {\n    1u64\n}\n"
+    let commented = b"fn f() -> u64 {\n    1u64 // note\n}\n"
+    let moved = b"fn f() -> u64 {\n     1u64\n}\n"
+
+    // A layout no lex of `base` can produce: only a poll that skips the lexer
+    // can still call the byte-equal contents unchanged.
+    let mut s = watch_cli.stamp(clone(base), true)
+    s.layout = watch_cli.zero_digest()
+    match watch_cli.restamp(mut s, base, true) {
+        watch_cli.Same() => (),
+        _ => fail("byte-equal poll must reuse the stamp without lexing"),
+    }
+
+    // A layout-preserving save keeps the new bytes, so polling those bytes
+    // again is byte-equal and skips the lexer too.
+    let mut t = watch_cli.stamp(clone(base), true)
+    match watch_cli.restamp(mut t, commented, true) {
+        watch_cli.Kept() => (),
+        _ => fail("comment-only save must keep the stamp"),
+    }
+    assert(t.raw == commented)
+    t.layout = watch_cli.zero_digest()
+    match watch_cli.restamp(mut t, commented, true) {
+        watch_cli.Same() => (),
+        _ => fail("repeat poll after a kept save must not relex"),
+    }
+
+    // Equal-length and column-moving edits are seen, and a moved poll leaves
+    // the stamp as it was so the change stays visible on the next poll.
+    let mut u = watch_cli.stamp(clone(base), true)
+    match watch_cli.restamp(mut u, b"fn f() -> u64 {\n    2u64\n}\n", true) {
+        watch_cli.Moved() => (),
+        _ => fail("equal-length token edit must move"),
+    }
+    match watch_cli.restamp(mut u, moved, true) {
+        watch_cli.Moved() => (),
+        _ => fail("column shift must move"),
+    }
+    assert(u.raw == base)
+
+    // Non-source inputs move on any byte change, comments included.
+    let mut m = watch_cli.stamp(b"name = 1\n", false)
+    match watch_cli.restamp(mut m, b"name = 1\n", false) {
+        watch_cli.Same() => (),
+        _ => fail("unchanged manifest must be same"),
+    }
+    match watch_cli.restamp(mut m, b"name = 1 \n", false) {
+        watch_cli.Moved() => (),
+        _ => fail("manifest byte change must move"),
+    }
+}

@@ -1,13 +1,14 @@
 // Native `hirsel check --watch` and `hirsel test --watch` loop.
 // Reuses a warm `check.Session` + `check.SourceReads` across check cycles,
-// skips saves that preserve `lexed_layout` token positions, cancels active
+// reuses byte-equal source stamps without relexing, skips saves that preserve
+// `lexed_layout` token positions, cancels active
 // test runs on newer edits, and exits 130 on SIGINT/SIGTERM/SIGHUP/SIGQUIT.
 
 type FileStamp {
     path: String,
     is_source: bool,
     present: bool,
-    digest: Inline[u8, 32],
+    stamp: watch_cli.Stamp,
 }
 
 type DirStamp {
@@ -32,11 +33,8 @@ fn emit_output(out: Stdout, err: Stderr, output: render.Output) waits {
 fn stamp_file(d: Dir, path: String, is_source: bool) -> FileStamp waits {
     let mut data: Bytes = list.new()
     match std.file.read(d, mut data, clone(path)) {
-        Ok(()) => {
-            let digest = if is_source { watch_cli.lexed_layout(data) } else { std.sha256.hash(data) }
-            FileStamp(path: clone(path), is_source, present: true, digest)
-        },
-        Error(_) => FileStamp(path: clone(path), is_source, present: false, digest: watch_cli.zero_digest()),
+        Ok(()) => FileStamp(path: clone(path), is_source, present: true, stamp: watch_cli.stamp(take data, is_source)),
+        Error(_) => FileStamp(path: clone(path), is_source, present: false, stamp: watch_cli.stamp([], false)),
     }
 }
 
@@ -277,11 +275,22 @@ fn build_snapshot(d: Dir, watched_files: List[String], watched_dirs: List[String
     Snapshot(files: take files, dirs: take dirs)
 }
 
-fn snapshot_changed(d: Dir, snap: Snapshot) -> bool waits {
-    for f in snap.files {
-        let cur = stamp_file(d, clone(f.path), f.is_source)
-        if cur.present != f.present || !watch_cli.digests_equal(cur.digest, f.digest) {
+fn snapshot_changed(d: Dir, mut snap: Snapshot) -> bool waits {
+    for i in 0u64 .. list.len(snap.files) {
+        let mut data: Bytes = list.new()
+        let present = match std.file.read(d, mut data, clone(snap.files[i].path)) {
+            Ok(()) => true,
+            Error(_) => false,
+        }
+        if present != snap.files[i].present {
             return true
+        }
+        if present {
+            let is_source = snap.files[i].is_source
+            match watch_cli.restamp(mut snap.files[i].stamp, data, is_source) {
+                watch_cli.Moved() => return true,
+                _ => (),
+            }
         }
     }
     for ds in snap.dirs {
@@ -676,7 +685,7 @@ pub fn serve(
         let mut watched_files: List[String] = list.new()
         let mut watched_dirs: List[String] = list.new()
         let mut cancelled = false
-        let snap: Snapshot = if cmd_name == "check" {
+        let mut snap: Snapshot = if cmd_name == "check" {
             let output = run_check_cycle(
                 d,
                 t,
@@ -695,7 +704,7 @@ pub fn serve(
             take s
         } else {
             discover_test_watch_paths(d, launcher, commands, inner, mut watched_files, mut watched_dirs)
-            let s = build_snapshot(d, watched_files, watched_dirs)
+            let mut s = build_snapshot(d, watched_files, watched_dirs)
             let mut fixtures: List[prepared_run.HeldFixture] = list.new()
             match driver.serve(d, t, launcher, commands, clone(inner), mut fixtures) {
                 driver.Shown(take output) => {
@@ -706,7 +715,7 @@ pub fn serve(
                 },
                 driver.Handed(take handoff) => {
                     let cancel = scoped fn() -> bool waits {
-                        prepared_run.watch_stopped() || snapshot_changed(d, s)
+                        prepared_run.watch_stopped() || snapshot_changed(d, mut s)
                     }
                     match run_handoff(take handoff, take fixtures, clone(operand), cancel) {
                         Some(take output) => {
@@ -745,7 +754,7 @@ pub fn serve(
             if prepared_run.watch_wait(40i64) {
                 return Error(Exit(status: 130))
             }
-            if snapshot_changed(d, snap) {
+            if snapshot_changed(d, mut snap) {
                 break
             }
         }
