@@ -1,7 +1,7 @@
 """Install the pinned Linux x86-64 development producer from an explicit input directory.
 
 Run python3 -B -m tools.compiler_cycle.development --inputs DIR. DIR contains
-seed, shell, binding.json and the frozen compiler/ sources from 5d11c2dc.
+seed, shell, binding.json and the frozen compiler/ sources from 0a01fef6.
 Use --shell PATH to select an independently built shell instead of DIR/shell.
 Consumers open a private snapshot with open_development(work). Supply the
 current checkout's sources separately to fresh_layout or ProducerSession.
@@ -21,11 +21,11 @@ from .errors import Refused
 from .seed import read_sources
 from tools.lib.hashutil import sha256_file
 
-PIN = "3ed812b6c419121225cdd205edfd2e2705079f772e7b6c4a292afc162303daab"
-SEED = "89ca25f4eb5a537c550689b03cf10d1ed02fdcd48ba10ded0b2cb047b813bf1a"
+PIN = "8dd655d2730a1b31c1338a713b7e4bcf80d20d1e7fcbf55c7f258c6585471689"
+SEED = "517d51bee3a648c07134052334186adcac92f8a39f6cd564e031f938e0bd159e"
 SHELL = "b9e4534834af7fd119f5dfe4dedee29393b5673d36acbbef1dc286bb44184c23"
 DESCRIPTOR = "8ba553ac3b409c6187f1b4411098a9ae86dbb9042cc56e3973498d5a6f5a163b"
-BASELINE = "7888411c62e4f98fcf7fca7ba0b070441dfd0bcdf6cbdea82ea0cbbc1f4c87db"
+BASELINE = "13f453cb5251b6f418b8c527fb41f27bdc2ddcaf5bf0048c342749a20f2c860b"
 
 
 def check_image(kit: tuple[bytes, str], path: Path, role: str) -> None:
