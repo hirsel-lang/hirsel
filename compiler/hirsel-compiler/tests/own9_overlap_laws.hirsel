@@ -269,3 +269,159 @@ fn own5_take_reports_at_take_keyword_span() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn line_col_of(source: Bytes, offset: u64) -> (u64, u64) {
+    let mut line = 1u64
+    let mut col = 1u64
+    for i in 0u64 .. offset {
+        if source[i] == b'\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+fn expect_rule_at(
+    src: String,
+    want_rule: String,
+    want_line: u64,
+    want_col: u64,
+    want_tok: Bytes,
+) -> Result[(), String] {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(src))
+    let Ok(take mut m) = check.read(take raw, 1048576) else {
+        return Error("unreadable")
+    }
+    let Error(r) = check.check(mut m) else {
+        return Error("expected \(want_rule) at \(want_line):\(want_col), got Ok")
+    }
+    let Some(f) = check.finding(r) else {
+        return Error("no finding (message: \(r.message))")
+    }
+    if f.rule != want_rule {
+        return Error("wrong rule: got \(f.rule), want \(want_rule) (\(r.message))")
+    }
+    let lo: u64 = int.widen(r.span.start)
+    let hi: u64 = lo + int.widen(r.span.len)
+    let (line, col) = line_col_of(m.source, lo)
+    if line != want_line || col != want_col {
+        return Error("wrong site for \(want_rule): got \(line):\(col), want \(want_line):\(want_col) (\(r.message))")
+    }
+    if list.slice(m.source, lo, hi) != want_tok {
+        return Error("wrong token for \(want_rule)")
+    }
+    Ok(())
+}
+
+@test
+fn store_visitor_refusal_rules_and_spans() -> Result[(), ()] {
+    let stub =
+        #|type Visit = Continue | Stop
+        #|type Err = Bad()
+        #|type Tx { v: List[u64] }
+        #|type Table[K, V] { id: u64 }
+        #|scoped type RowView[K, V] { raw: View[Bytes] }
+        #|fn row_bytes[K](row: RowView[K, Bytes]) -> Result[View[Bytes], Err] in row { Ok(row.raw) }
+        #|fn put(mut tx: Tx, t: Table[u64, u64], k: u64, v: u64) -> Result[(), Err] {
+        #|    list.push(mut tx.v, k + v + t.id)
+        #|    Ok(())
+        #|}
+        #|fn visit_range[K, V, E](
+        #|    tx: Tx,
+        #|    t: Table[K, V],
+        #|    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+        #|) -> Result[Result[(), E], Err] { Ok(Ok(())) }
+        #|fn visit_scan[K, V, E](
+        #|    t: Table[K, V],
+        #|    visit: scoped fn(RowView[K, V]) -> Result[Visit, E],
+        #|) -> Result[Result[(), E], Err] { Ok(Ok(())) }
+        #|
+    // 1. visitor-range-write: OWN-9 at the `scoped` keyword when a closure mut-captures
+    // an earlier borrowed argument (`tx`).
+    let range_write =
+        #|fn write(mut tx: Tx, t: Table[u64, u64]) -> bool {
+        #|    let _ = visit_range(
+        #|        tx,
+        #|        t,
+        #|        scoped fn(_row: RowView[u64, u64]) -> Result[Visit, Err] {
+        #|            put(mut tx, t, 1, 2)?
+        #|            Ok(Continue)
+        #|        },
+        #|    )
+        #|    true
+        #|}
+        #|
+    if let Error(why) = expect_rule_at("\(stub)\(range_write)", "OWN-9", 24, 9, b"scoped") {
+        fail("visitor-range-write: \(why)")
+    }
+    let range_ok = swap(range_write, "put(mut tx, t, 1, 2)?\n            ", "")
+    if let Error(why) = checked("\(stub)\(range_ok)") { fail("range_ok: \(why)") }
+
+    // 2. visitor-row-escape: OWN-21 at `saved` when escaping a RowView parameter into a capture.
+    let row_escape =
+        #|fn escape(t: Table[u64, u64]) -> bool {
+        #|    let mut saved: Option[RowView[u64, u64]] = None
+        #|    let _ = visit_scan(
+        #|        t,
+        #|        scoped fn(row: RowView[u64, u64]) -> Result[Visit, u64] {
+        #|            saved = Some(row)
+        #|            Ok(Continue)
+        #|        },
+        #|    )
+        #|    match saved { Some(_) => true, None => false }
+        #|}
+        #|
+    if let Error(why) = expect_rule_at("\(stub)\(row_escape)", "OWN-21", 25, 13, b"saved") {
+        fail("visitor-row-escape: \(why)")
+    }
+    let row_ok = swap(row_escape, "saved = Some(row)", "saved = None")
+    if let Error(why) = checked("\(stub)\(row_ok)") { fail("row_ok: \(why)") }
+
+    // 3. visitor-payload-escape: OWN-21 at `saved` when escaping a derived View[Bytes] payload.
+    let payload_escape =
+        #|fn escape(t: Table[u64, Bytes]) -> bool {
+        #|    let mut saved: Option[View[Bytes]] = None
+        #|    let _ = visit_scan(
+        #|        t,
+        #|        scoped fn(row: RowView[u64, Bytes]) -> Result[Visit, Err] {
+        #|            let payload = row_bytes(row)?
+        #|            saved = Some(payload)
+        #|            Ok(Continue)
+        #|        },
+        #|    )
+        #|    match saved { Some(_) => true, None => false }
+        #|}
+        #|
+    if let Error(why) = expect_rule_at("\(stub)\(payload_escape)", "OWN-21", 26, 13, b"saved") {
+        fail("visitor-payload-escape: \(why)")
+    }
+    let payload_ok = swap(payload_escape, "saved = Some(payload)", "let _ = list.len(payload)\n            saved = None")
+    if let Error(why) = checked("\(stub)\(payload_ok)") { fail("payload_ok: \(why)") }
+
+    // 4. visitor-row-result: OWN-20 at the unanchored `Result[Visit, RowView[u64, u64]]` return type.
+    let row_result =
+        #|fn escape(t: Table[u64, u64]) -> bool {
+        #|    let _ = visit_scan(
+        #|        t,
+        #|        scoped fn(row: RowView[u64, u64]) -> Result[Visit, RowView[u64, u64]] {
+        #|            Error(row)
+        #|        },
+        #|    )
+        #|    true
+        #|}
+        #|
+    if let Error(why) = expect_rule_at("\(stub)\(row_result)", "OWN-20", 23, 46, b"Result") {
+        fail("visitor-row-result: \(why)")
+    }
+    let result_ok = swap(
+        swap(row_result, "Result[Visit, RowView[u64, u64]]", "Result[Visit, u64]"),
+        "Error(row)",
+        "Ok(Continue)",
+    )
+    if let Error(why) = checked("\(stub)\(result_ok)") { fail("result_ok: \(why)") }
+    Ok(())
+}
