@@ -1,15 +1,98 @@
-use hirsel_cli_package::receipt::{RuntimeArchive, ToolchainRefusal as Refusal, no_supplier};
 use hirsel_core_driver::{
     NativeStop,
     installation::{self, Flavour, Installed, MissingInstalledLinkInput, Observation},
     native::Link,
 };
-use hirsel_core_ids::launch::TestSweep;
+use hirsel_core_ids::{encoding, launch::TestSweep};
 use hirsel_core_layout::Target;
+use hirsel_distribution::{Identity, Install};
 use hirsel_pkg::installed::PackageRefusal;
+use serde::Serialize;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Fixed encoding shared with `toolchain()` in `package_report.hirsel`.
+/// Paths here are display strings, including for non-UTF-8 host paths.
+#[derive(Serialize)]
+enum Refusal<'a> {
+    NoSupplier(String, Vec<String>, Option<String>),
+    NoRegistration(&'a str, Vec<String>, &'a str),
+    MissingInstalledInput(&'a str, String),
+    MissingLinkInput(String),
+    NoInstalledLink(&'a str, String),
+    NoLinkDriver(&'a str),
+    MissingLinkDriver(String),
+    NoRuntime {
+        archive: RuntimeArchive,
+        target: &'a str,
+        shipped: bool,
+        allow_override: bool,
+    },
+    MissingExplicitRuntime(RuntimeArchive, String),
+    MissingInstalledRuntime(RuntimeArchive, &'a str, String),
+    UnsupportedTarget(&'a str),
+    MissingArchive(String),
+    MissingTempDir(String, String),
+    MissingSweepProbes(&'a str, String),
+    WrongProfilingMode(bool, String),
+    MissingChargeProbe(String),
+}
+
+#[derive(Serialize)]
+struct RuntimeArchive {
+    sweep: &'static str,
+    prof: bool,
+    charge: bool,
+    record: bool,
+    embedded: bool,
+}
+
+impl Refusal<'_> {
+    fn render(self) -> String {
+        let input = match encoding::encode_fixed(&("toolchain", self)) {
+            Ok(bytes) => bytes,
+            Err(error) => return error.to_string(),
+        };
+        match crate::plan("package-report", input) {
+            Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|error| error.to_string()),
+            Err(error) => error,
+        }
+    }
+}
+
+fn observe_install(executable: &Path, installed: Option<&Installed>) -> io::Result<Install> {
+    let metadata = hirsel_host_tools::compiler_executable_metadata(executable)?;
+    Ok(Install::observe(
+        &Identity {
+            executable,
+            executable_metadata: &metadata,
+            registered_root: installed.map(|installed| installed.root.as_path()),
+            version: installation::version()?,
+            target: hirsel_code::TARGET.triple(),
+        },
+        false,
+    ))
+}
+
+fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
+    let compiler = hirsel_host_tools::compiler_executable().ok();
+    let executable = compiler.as_deref();
+    let installed = executable.and_then(|path| Installed::discover(path).ok().flatten());
+    let prefixes = match &installed {
+        Some(found) => vec![found.root.display().to_string()],
+        None => executable
+            .into_iter()
+            .flat_map(installation::registration_paths)
+            .filter_map(|path| path.parent().map(|prefix| prefix.display().to_string()))
+            .collect(),
+    };
+    let digest = executable
+        .and_then(|path| observe_install(path, installed.as_ref()).ok())
+        .and_then(|install| install.receipt)
+        .map(|(_, receipt)| receipt.archive_sha256.to_string());
+    Refusal::NoSupplier(package.to_string(), prefixes, digest).render()
+}
 
 fn no_registration(request: &str, executable: Option<&Path>, alternative: &str) -> String {
     let paths = executable
