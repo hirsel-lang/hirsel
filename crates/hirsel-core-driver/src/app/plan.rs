@@ -69,8 +69,12 @@ impl Evaluator {
                 .parent()
                 .ok_or_else(|| stale("invalid source".into()))?
         };
+        let sources = plan
+            .sources
+            .get::<hirsel_pkg_registry::package_sources::PackageSources>()
+            .ok_or_else(|| stale("plan was not discovered from package sources".into()))?;
         let super::Discovery::Composition(mut capture) =
-            super::discover_with_sources(&plan.workspace, selected, plan.sources.0.clone())
+            super::discover_with_sources(&plan.workspace, selected, sources.clone())
                 .map_err(|e| stale(e.to_string()))?
         else {
             return Err(stale("missing composition".into()));
@@ -144,7 +148,7 @@ impl Evaluator {
             effective_grants: BTreeMap::new(),
             root_limits: BTreeMap::new(),
             unresolved: Vec::new(),
-            sources: super::StoredSources(capture.resolution.store.clone()),
+            sources: super::StoredSources::new(capture.resolution.store.clone()),
         };
         for (slot, (row, _, _)) in result.sites.into_iter().zip(&result.rows) {
             if let Some((key, kind)) = slot {

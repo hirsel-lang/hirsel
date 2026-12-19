@@ -279,20 +279,24 @@ pub struct Release {
 }
 
 /// The package sources a plan was discovered with, which its revalidation reads again.
+/// Admission never reads them: the discovering driver stores its own handle and takes it back.
 #[derive(Clone)]
-pub struct StoredSources(pub hirsel_pkg_registry::package_sources::PackageSources);
+pub struct StoredSources(std::sync::Arc<dyn std::any::Any + Send + Sync>);
 
 impl StoredSources {
-    pub fn new(sources: hirsel_pkg_registry::package_sources::PackageSources) -> Self {
-        Self(sources)
+    pub fn new<T: std::any::Any + Send + Sync>(sources: T) -> Self {
+        Self(std::sync::Arc::new(sources))
+    }
+
+    /// The handle stored by `new`, if it has type `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
     }
 }
 
 impl std::fmt::Debug for StoredSources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("PackageSources")
-            .field(&self.0.cache.path())
-            .finish()
+        f.write_str("StoredSources(..)")
     }
 }
 
