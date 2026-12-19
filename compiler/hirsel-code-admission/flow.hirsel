@@ -1,14 +1,16 @@
-// Forward may analysis. Missing definitions, possible drops and possible
-// local origins all join by union. Block arguments are assigned in parallel.
-// The last place stands for the caller-provided destination, never a local.
+// Forward may analysis. Missing definitions and possible drops join by
+// union. Block arguments are assigned in parallel. The last place stands
+// for the caller-provided destination, never a local.
+// Loans hold one interned row handle per borrower. Only the state being
+// stepped carries the function's row table; stored inputs leave it empty.
 type Flow {
     access: Bytes,
-    loans: List[u64],
+    loans: List[u32],
+    rows: LoanRows,
     missing: Bytes,
     slots: Bytes,
     dropped: Bytes,
     consumed: Bytes,
-    origins: List[u64],
     anchors: List[u64],
     guards: Bytes,
     stale_reads: Bytes,
@@ -183,10 +185,14 @@ fn guard_drop_place(p: Places, dg: DropGuards, mut now: Flow, node: u64, strong:
     }
 }
 
+// Blocks settle one strongly connected component at a time, in
+// topological order. A settled block takes no further input, so its
+// incoming state is released and only the live frontier stays charged.
 type Worklist {
     incoming: List[Option[Flow]],
-    pending: List[u64],
     queued: Bytes,
+    settled: Bytes,
+    cost: u64,
 }
 
 fn filled(n: u64, x: u8) -> Bytes {
@@ -224,31 +230,154 @@ fn union_bits(mut a: Bytes, other: Bytes) -> bool {
     changed
 }
 
-fn send_flow(mut work: Worklist, target: u64, state: Flow) {
+// A copy of a state without the row table.
+fn copy_flow(state: Flow) -> Flow {
+    Flow(access: clone(state.access), loans: clone(state.loans), rows: no_rows(), missing: clone(state.missing), slots: clone(state.slots), dropped: clone(state.dropped), consumed: clone(state.consumed), anchors: clone(state.anchors), guards: clone(state.guards), stale_reads: clone(state.stale_reads))
+}
+
+// A copy that borrows the row table until it is handed back.
+fn fork(mut now: Flow) -> Flow {
+    let mut next = copy_flow(now)
+    next.rows = replace(mut now.rows, no_rows())
+    take next
+}
+
+fn send_flow(mut work: Worklist, target: u64, mut state: Flow, mut d: Debit) -> Result[(), AdmissionError] {
+    if work.settled[target] != 0 { return Error(noncanonical()) }
+    settle_rows(mut state.rows, mut d)?
     let mut changed = false
     let old = replace(mut work.incoming[target], None)
     if let Some(take before) = take old {
         let mut acc = take before
         let a = union_bits(mut acc.missing, state.missing)
         let b = union_bits(mut acc.slots, state.slots)
-        let c = union_words(mut acc.origins, state.origins)
         let d = union_words(mut acc.anchors, state.anchors)
         let e = union_bits(mut acc.dropped, state.dropped)
         let used = union_bits(mut acc.consumed, state.consumed)
-        let loans = union_words(mut acc.loans, state.loans)
+        let mut loans = false
+        for i in 0u64 .. list.len(acc.loans) {
+            let id = or_rows(mut state.rows, acc.loans[i], state.loans[i])
+            if id != acc.loans[i] {
+                acc.loans[i] = id
+                loans = true
+            }
+        }
         let access = union_bits(mut acc.access, state.access)
         let guards = union_bits(mut acc.guards, state.guards)
         let stale = union_bits(mut acc.stale_reads, state.stale_reads)
-        changed = a || b || c || d || e || used || loans || access || guards || stale
+        changed = a || b || d || e || used || loans || access || guards || stale
         work.incoming[target] = Some(take acc)
     } else {
+        charge(mut d, work.cost)?
+        settle_rows(mut state.rows, mut d)?
         changed = true
-        work.incoming[target] = Some(clone(state))
+        work.incoming[target] = Some(copy_flow(state))
     }
-    if changed && work.queued[target] == 0 {
-        work.queued[target] = 1
-        list.push(mut work.pending, target)
+    if changed { work.queued[target] = 1 }
+    Ok(())
+}
+
+// The flow successors of each block: every block a step or terminator
+// can send to. Components come out entry first with their members by
+// index, each marked when it can send to itself.
+type Components {
+    groups: List[List[u64]],
+    loops: Bytes,
+}
+
+fn push_target(mut out: List[u64], target: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    row(mut d, list.len(out), 8)?
+    list.push(mut out, target)
+    Ok(())
+}
+
+fn block_components(b: LocalBody, mut d: Debit) -> Result[Components, AdmissionError] {
+    let count = list.len(b.blocks)
+    let held = d.decoded
+    charge(mut d, int.saturating_mul(count+1, 41))?
+    let mut first: List[u64] = list.with_capacity(count+1)
+    let mut next: List[u64] = list.new()
+    for block in b.blocks {
+        list.push(mut first, list.len(next))
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let refs = if inst.opcode == 17 { view b.calls[int.widen(inst.operands.refs[0].id)].row.refs } else { view inst.operands.refs }
+            for r in refs {
+                if r.kind == BlockRef { push_target(mut next, int.widen(r.id), mut d)? }
+            }
+        }
+        for r in block.term.row.refs {
+            if r.kind == BlockRef { push_target(mut next, int.widen(r.id), mut d)? }
+            else if r.kind == EdgeRef { push_target(mut next, int.widen(b.edges[int.widen(r.id)].refs[0].id), mut d)? }
+        }
     }
+    list.push(mut first, list.len(next))
+    // Iterative Tarjan from the entry, walking successors last first so
+    // fail targets settle early. Unreached blocks never hold a state.
+    let unset = 0xffffffffffffffffu64
+    let mut index: List[u64] = list.with_capacity(count)
+    list.fill(mut index, count, unset)
+    let mut low = zeros(count)
+    let mut on = filled(count, 0)
+    let mut stack: List[u64] = list.with_capacity(count)
+    let mut at: List[u64] = list.with_capacity(count)
+    let mut cursor: List[u64] = list.with_capacity(count)
+    let mut found = Components(groups: list.new(), loops: list.new())
+    let mut members = 0u64
+    if count > 0 {
+        index[0] = 0
+        list.push(mut stack, 0u64)
+        list.push(mut at, 0u64)
+        list.push(mut cursor, first[1])
+        on[0] = 1
+    }
+    let mut counter = 1u64
+    while !list.is_empty(at) {
+        let top = list.len(at)-1
+        let u = at[top]
+        let e = cursor[top]
+        if e > first[u] {
+            cursor[top] = e-1
+            let v = next[e-1]
+            if index[v] == unset {
+                index[v] = counter
+                low[v] = counter
+                counter += 1
+                on[v] = 1
+                list.push(mut stack, v)
+                list.push(mut at, v)
+                list.push(mut cursor, first[v+1])
+            } else if on[v] != 0 && index[v] < low[u] {
+                low[u] = index[v]
+            }
+            continue
+        }
+        let _ = list.pop(mut at)
+        let _ = list.pop(mut cursor)
+        if low[u] == index[u] {
+            let mut group: List[u64] = list.new()
+            while let Some(w) = list.pop(mut stack) {
+                on[w] = 0
+                list.push(mut group, w)
+                if w == u { break }
+            }
+            let mut repeats = list.len(group) > 1
+            for k in first[u] .. first[u+1] { if next[k] == u { repeats = true } }
+            list.sort_ordered(mut group)
+            members += list.len(group)
+            list.push(mut found.groups, take group)
+            list.push(mut found.loops, if repeats { 1u8 } else { 0u8 })
+        }
+        if !list.is_empty(at) {
+            let parent = at[list.len(at)-1]
+            if low[u] < low[parent] { low[parent] = low[u] }
+        }
+    }
+    d.decoded = held
+    charge(mut d, int.saturating_add(int.saturating_mul(members, 8), int.saturating_mul(list.len(found.groups), 25)))?
+    list.reverse(mut found.groups)
+    list.reverse(mut found.loops)
+    Ok(take found)
 }
 
 fn local_id(b: LocalBody, r: Reference) -> u64 {
@@ -296,38 +425,92 @@ fn clear_slots(mut bits: List[u64], base: u64, width: u64) {
     else { list.fill_slice(mut bits, base/64, width/64, 0u64) }
 }
 
-fn copy_origins(mut now: Flow, to: u64, from: u64) {
-    let width = row_bits(list.len(now.slots))
+fn join_origins(mut o: List[u64], n: u64, to: u64, from: u64) -> bool {
+    let width = row_bits(n)
     if width == 8 {
-        let v = short_row(now.origins, from*width)
-        set_short_row(mut now.origins, to*width, v)
-    } else {
-        list.copy_within(mut now.origins, from*(width/64), to*(width/64), width/64)
+        let old = short_row(o, to*width)
+        let v = old | short_row(o, from*width)
+        set_short_row(mut o, to*width, v)
+        return v != old
     }
+    let mut changed = false
+    for j in 0u64 .. width/64 {
+        let at = to*(width/64)+j
+        let v = o[at] | o[from*(width/64)+j]
+        if v != o[at] {
+            o[at] = v
+            changed = true
+        }
+    }
+    changed
+}
+
+// Values and addresses are defined once, and an origin set only changes
+// at its definition, so the may-origins at every use are the union over
+// the reachable definitions: addresses of slots, pointers taken from
+// addresses and block arguments. One table serves every block state.
+fn local_origins(b: LocalBody, sig: TableRow, components: Components, n: u64, mut d: Debit) -> Result[List[u64], AdmissionError] {
+    let width = list.len(b.values)+list.len(b.addresses)
+    // One logical byte per value or address and slot fact.
+    charge(mut d, int.saturating_mul(width, n))?
+    let mut o = zeros(int.saturating_add(int.saturating_mul(width, row_bits(n)), 63)/64)
+    if option.is_some(sig.dest) {
+        let v = local_id(b, b.blocks[0].params.refs[0])
+        insert_slot(mut o, v*row_bits(n), n-1)
+    }
+    for g in 0u64 .. list.len(components.groups) {
+        let group = view components.groups[g]
+        let mut again = true
+        while again {
+            let mut changed = false
+            for bi in group {
+                let block = view b.blocks[bi]
+                for i in block.insts.start .. block.insts.end {
+                    let inst = view b.instructions[i]
+                    let refs = view inst.operands.refs
+                    if inst.opcode == 11 {
+                        let base = view b.addresses[int.widen(refs[0].id)].refs[0]
+                        let id = local_id(b, refs[0])
+                        if base.kind == SlotRef {
+                            let k: u64 = int.widen(base.id)
+                            if !contains_slot(o, id*row_bits(n), k) {
+                                insert_slot(mut o, id*row_bits(n), k)
+                                changed = true
+                            }
+                        } else if join_origins(mut o, n, id, local_id(b, base)) {
+                            changed = true
+                        }
+                    } else if inst.opcode == 18 {
+                        if join_origins(mut o, n, local_id(b, refs[0]), local_id(b, refs[1])) { changed = true }
+                    }
+                }
+                for r in block.term.row.refs {
+                    if r.kind != EdgeRef { continue }
+                    let e = view b.edges[int.widen(r.id)].refs
+                    let params = view b.blocks[int.widen(e[0].id)].params.refs
+                    for k in 0u64 .. list.len(params) {
+                        if join_origins(mut o, n, local_id(b, params[k]), local_id(b, e[k+1])) { changed = true }
+                    }
+                }
+            }
+            again = changed && components.loops[g] != 0
+        }
+    }
+    Ok(take o)
 }
 
 fn make_address(b: LocalBody, mut now: Flow, r: Reference, f: u64, bi: u64) -> Result[(), AdmissionError] {
     let row = view b.addresses[int.widen(r.id)]
     for link in row.refs { available(b, now, link, f, bi)? }
-    let base = view row.refs[0]
-    let id = local_id(b, r)
-    let n = list.len(now.slots)
-    now.missing[id] = 0
-    if base.kind == SlotRef {
-        let k: u64 = int.widen(base.id)
-        insert_slot(mut now.origins, id*row_bits(n), k)
-    } else {
-        let from = local_id(b, base)
-        copy_origins(mut now, id, from)
-    }
+    now.missing[local_id(b, r)] = 0
     Ok(())
 }
 
-fn check_place(p: Places, dg: DropGuards, b: LocalBody, now: Flow, r: Reference, f: u64, bi: u64, dropping: bool) -> Result[(), AdmissionError] {
+fn check_place(p: Places, dg: DropGuards, b: LocalBody, now: Flow, o: List[u64], r: Reference, f: u64, bi: u64, dropping: bool) -> Result[(), AdmissionError] {
     let n = list.len(now.slots)
     let pos = local_id(b, r)*row_bits(n)
     for s in 0u64 .. n-1 {
-        if !contains_slot(now.origins, pos, s) { continue }
+        if !contains_slot(o, pos, s) { continue }
         let status = now.slots[s]
         if (status & 2) != 0 { return Error(invalid_block(f, bi, "s\(s) is used after its storage ends")) }
         let place = view p.addresses[int.widen(r.id)]
@@ -356,13 +539,13 @@ fn end_place(mut now: Flow, slot: u64, mask: u8) {
     }
 }
 
-fn write_place(p: Places, dg: DropGuards, b: LocalBody, mut now: Flow, r: Reference, flag_val: Option[bool]) {
+fn write_place(p: Places, dg: DropGuards, b: LocalBody, mut now: Flow, o: List[u64], r: Reference, flag_val: Option[bool]) {
     let n = list.len(now.slots)
     let pos = local_id(b, r)*row_bits(n)
     let mut hits = 0u64
     let mut slot = 0u64
     for k in 0u64 .. n {
-        if contains_slot(now.origins, pos, k) {
+        if contains_slot(o, pos, k) {
             hits += 1
             slot = k
         }
@@ -382,19 +565,19 @@ fn write_place(p: Places, dg: DropGuards, b: LocalBody, mut now: Flow, r: Refere
         clear_slots(mut now.anchors, slot*row_bits(n), row_bits(n))
     } else {
         for k in 0u64 .. list.len(b.slots) {
-            if contains_slot(now.origins, pos, k) && dg.flag_slots[k] != 0 { guard_write_flag(dg, mut now, k, None) }
+            if contains_slot(o, pos, k) && dg.flag_slots[k] != 0 { guard_write_flag(dg, mut now, k, None) }
         }
     }
 }
 
-fn keep_from(b: LocalBody, mut now: Flow, dest: Reference, source: Reference) {
+fn keep_from(b: LocalBody, mut now: Flow, o: List[u64], dest: Reference, source: Reference) {
     let n = list.len(now.slots)
     let to = local_id(b, dest)*row_bits(n)
     let from = local_id(b, source)*row_bits(n)
     for k in 0u64 .. n {
-        if !contains_slot(now.origins, to, k) { continue }
+        if !contains_slot(o, to, k) { continue }
         for s in 0u64 .. n {
-            if !contains_slot(now.origins, from, s) { continue }
+            if !contains_slot(o, from, s) { continue }
             let width = row_bits(n)
             insert_slot(mut now.anchors, k*width, s)
             if width == 8 {
@@ -410,17 +593,17 @@ fn keep_from(b: LocalBody, mut now: Flow, dest: Reference, source: Reference) {
     }
 }
 
-fn call_effect(p: Places, dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, c: Call, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn call_effect(p: Places, dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, o: List[u64], c: Call, f: u64, bi: u64) -> Result[(), AdmissionError] {
     let sig = call_sig(m, c)
     let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
     let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
     let args = list.slice(c.row.refs, c.args, c.results.start)
     for i in dest .. list.len(args) {
-        if args[i].kind == AddressRef { check_place(p, dg, b, now, args[i], f, bi, false)? }
+        if args[i].kind == AddressRef { check_place(p, dg, b, now, o, args[i], f, bi, false)? }
     }
-    if dest != 0 { write_place(p, dg, b, mut now, args[0], None) }
+    if dest != 0 { write_place(p, dg, b, mut now, o, args[0], None) }
     for a in sig.anchors {
-        if a.held == 2 || a.source == 1 { continue }
+        if a.held == 2 || a.source != 0 { continue }
         let src: u64 = int.widen(a.param)
         let to: u64 = int.widen(a.target)
         if src >= list.len(sig.params) || (a.held != 0 && to >= list.len(sig.params)) || (a.held == 0 && dest == 0) {
@@ -428,12 +611,12 @@ fn call_effect(p: Places, dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, m
         }
         if src < skip || (a.held != 0 && to < skip) { continue }
         let out = if a.held == 0 { 0u64 } else { dest + to - skip }
-        keep_from(b, mut now, args[out], args[dest + src - skip])
+        keep_from(b, mut now, o, args[out], args[dest + src - skip])
     }
     Ok(())
 }
 
-fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, mut work: Worklist, f: u64, bi: u64, i: u64) -> Result[(), AdmissionError] {
+fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, o: List[u64], mut work: Worklist, f: u64, bi: u64, i: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let inst = view b.instructions[i]
     let t = inst.opcode
     let refs = view inst.operands.refs
@@ -446,11 +629,16 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
         let link = view operands[j]
         if link.kind == BlockRef && t != 31 {
             if t == 17 && p.carries {
-                let mut failed = clone(now)
-                carrier_call(p, m, b, refs[0].id, true, mut failed, f, bi)?
-                send_flow(mut work, int.widen(link.id), failed)
+                let mut failed = fork(mut now)
+                if let Error(take why) = carrier_call(p, m, b, refs[0].id, true, mut failed, f, bi) {
+                    now.rows = replace(mut failed.rows, no_rows())
+                    return Error(take why)
+                }
+                let sent = send_flow(mut work, int.widen(link.id), mut failed, mut d)
+                now.rows = replace(mut failed.rows, no_rows())
+                sent?
             } else {
-                send_flow(mut work, int.widen(link.id), now)
+                send_flow(mut work, int.widen(link.id), mut now, mut d)?
             }
         }
         if (j >= first && j < first+list.len(results)) || (t == 11 && j == 0) { continue }
@@ -465,7 +653,7 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
             }
         }
         if link.kind == AddressRef && t != 17 && !((t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55) && j == 0) {
-            check_place(p, dg, b, now, link, f, bi, t == 31)?
+            check_place(p, dg, b, now, o, link, f, bi, t == 31)?
             if t == 12 {
                 if let Some(node) = p.addresses[int.widen(link.id)].node {
                     if loan_expired(p, now, list.len(b.values)+node) {
@@ -480,7 +668,6 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
         let id: u64 = int.widen(v.id)
         now.missing[id] = 0
         now.consumed[id] = 0
-        clear_slots(mut now.origins, id*row_bits(n), row_bits(n))
     }
     access_effect(raw, m, b, p, inst, results, mut now)
     loan_effect(raw, b, p, inst, results, mut now)?
@@ -505,15 +692,13 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
         if dg.flag_slots[k] != 0 { guard_write_flag(dg, mut now, k, None) }
     } else if t == 17 {
         if p.carries { carrier_call(p, m, b, refs[0].id, false, mut now, f, bi)? }
-        call_effect(p, dg, raw, m, b, mut now, b.calls[int.widen(refs[0].id)], f, bi)?
-    } else if t == 18 {
-        copy_origins(mut now, local_id(b, refs[0]), local_id(b, refs[1]))
+        call_effect(p, dg, raw, m, b, mut now, o, b.calls[int.widen(refs[0].id)], f, bi)?
     } else if t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55 {
         let fv: Option[bool] = if t == 13 {
             let c = dg.bool_consts[int.widen(refs[1].id)]
             if c == 1 { Some(false) } else if c == 2 { Some(true) } else { None }
         } else { None }
-        write_place(p, dg, b, mut now, refs[0], fv)
+        write_place(p, dg, b, mut now, o, refs[0], fv)
     } else if t == 31 || (t == 12 && raw[refs[1].end] == 1) {
         let address = if t == 31 { view refs[0] } else { view refs[1] }
         let place = view p.addresses[int.widen(address.id)]
@@ -524,29 +709,29 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
         } else {
             let from = local_id(b, address)*row_bits(n)
             let mut hits = 0u64
-            for k in 0u64 .. n { if contains_slot(now.origins, from, k) { hits += 1 } }
+            for k in 0u64 .. n { if contains_slot(o, from, k) { hits += 1 } }
             for k in 0u64 .. n {
-                if contains_slot(now.origins, from, k) {
+                if contains_slot(o, from, k) {
                     end_place(mut now, k, 1)
                     if k < list.len(b.slots) { guard_drop_place(p, dg, mut now, k, hits == 1) }
                 }
             }
         }
         // A failing finalizer has consumed the place on the cleanup edge too.
-        if let Some(target) = fail_target(b, inst) { send_flow(mut work, target, now) }
+        if let Some(target) = fail_target(b, inst) { send_flow(mut work, target, mut now, mut d)? }
     }
     Ok(())
 }
 
-fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGuards, b: LocalBody, mut now: Flow, mut work: Worklist, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGuards, b: LocalBody, mut now: Flow, o: List[u64], mut work: Worklist, f: u64, bi: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let n = list.len(now.slots)
     let term = view b.blocks[bi].term
     for r in term.row.refs {
         available(b, now, r, f, bi)?
         if r.kind == AddressRef {
-            check_place(p, dg, b, now, r, f, bi, false)?
+            check_place(p, dg, b, now, o, r, f, bi, false)?
         } else if r.kind == BlockRef {
-            send_flow(mut work, int.widen(r.id), now)
+            send_flow(mut work, int.widen(r.id), mut now, mut d)?
         } else if r.kind == EdgeRef {
             let e = view b.edges[int.widen(r.id)].refs
             let target: u64 = int.widen(e[0].id)
@@ -554,20 +739,11 @@ fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGu
             // Empty edges have no parallel assignments. Only a branch can
             // refine drop guards or uniqueness on the way to its target.
             if list.is_empty(params) && term.opcode != 1 {
-                send_flow(mut work, target, now)
+                send_flow(mut work, target, mut now, mut d)?
                 continue
             }
-            let mut next = clone(now)
-            for i in 0u64 .. list.len(params) {
-                available(b, now, e[i+1], f, bi)?
-                let src = local_id(b, e[i+1])*row_bits(n)
-                let dst = local_id(b, params[i])*row_bits(n)
-                if n <= 8 {
-                    set_short_row(mut next.origins, dst, short_row(now.origins, src))
-                } else {
-                    list.copy_from_slice(mut next.origins, dst/64, list.slice(now.origins, src/64, src/64+row_bits(n)/64))
-                }
-            }
+            for i in 0u64 .. list.len(params) { available(b, now, e[i+1], f, bi)? }
+            let mut next = fork(mut now)
             if term.opcode == 1 {
                 if let Some(ri) = dg.read_idx[int.widen(term.row.refs[0].id)] {
                     if now.stale_reads[ri] == 0 {
@@ -579,14 +755,19 @@ fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGu
                     }
                 }
             }
-            owner_edge(modes, mut next, e, params, f, bi)?
+            if let Error(take why) = owner_edge(modes, mut next, e, params, f, bi) {
+                now.rows = replace(mut next.rows, no_rows())
+                return Error(take why)
+            }
             loan_edge(p, modes, now, mut next, e, params)
             access_edge(p, now, mut next, term, r, e, params)
-            send_flow(mut work, target, next)
+            let sent = send_flow(mut work, target, mut next, mut d)
+            now.rows = replace(mut next.rows, no_rows())
+            sent?
         } else if term.opcode == 3 {
             let pos = local_id(b, r)*row_bits(n)
             for k in 0u64 .. n-1 {
-                if contains_slot(now.origins, pos, k) {
+                if contains_slot(o, pos, k) {
                     return Error(invalid_block(f, bi, "v\(r.id): returns a pointer into local slot s\(k)"))
                 }
             }
@@ -614,36 +795,74 @@ fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, m
     let count = list.len(b.blocks)
     let width = list.len(b.values)+list.len(b.addresses)
     let n = list.len(b.slots)+1
-    // At most one incoming state per block, plus the active and edge copies.
     let access = initial_access(raw, m, b, sig, mut d)?
-    let loan_bytes = int.saturating_mul(p.loan_count, p.cols+1)
+    let handle_bytes = int.saturating_mul(p.loan_count, 4)
     let guard_bytes = list.len(dg.pair_flags) + list.len(dg.read_flag)
-    // Charge the original logical byte per fact even for packed sets.
-    let state_bytes = int.saturating_add(int.saturating_mul(width+n, n+1), int.saturating_add(loan_bytes, guard_bytes))
+    // Charge the original logical byte per fact even for packed sets:
+    // definedness per value and address, status and anchors per slot.
+    // Loan rows are charged per cell once, when the row table stores them.
+    let state_bytes = int.saturating_add(int.saturating_add(width, int.saturating_mul(n, n+1)), int.saturating_add(handle_bytes, guard_bytes))
     let fixed = 240+list.len(p.paths)+list.len(b.values)
-    let states = int.saturating_mul(count+2, int.saturating_add(state_bytes, fixed))
-    // initial_access has charged the first state's permission vector.
-    charge(mut d, int.saturating_add(states, int.saturating_mul(count+1, list.len(access))))?
-    let mut initial = Flow(access: take access, loans: zeros((loan_bytes+9)/10), consumed: filled(list.len(b.values), 0), missing: filled(width, 1), slots: filled(n, 0), dropped: filled(list.len(p.paths), 0), origins: zeros((width*row_bits(n)+63)/64), anchors: zeros((n*row_bits(n)+63)/64), guards: filled(list.len(dg.pair_flags), 3), stale_reads: filled(list.len(dg.read_flag), 0))
-    if p.carries { seed_region_inputs(p, b, mut initial) }
-    if option.is_some(sig.dest) {
-        let v = local_id(b, b.blocks[0].params.refs[0])
-        insert_slot(mut initial.origins, v*row_bits(n), n-1)
+    let cost = int.saturating_add(int.saturating_add(state_bytes, fixed), list.len(access))
+    // The entry state, the active state and an edge copy. Each further
+    // incoming state is charged when it is created and refunded once
+    // its component settles. initial_access charged one permission vector.
+    charge(mut d, int.saturating_mul(cost, 3)-list.len(access))?
+    let components = block_components(b, mut d)?
+    let o = local_origins(b, sig, components, n, mut d)?
+    let mut rows = if p.loan_count == 0 { no_rows() } else { new_rows(p.cols+1, mut d)? }
+    let mut handles: List[u32] = list.with_capacity(p.loan_count)
+    list.fill(mut handles, p.loan_count, 0u32)
+    let mut initial = Flow(access: take access, loans: take handles, rows: no_rows(), consumed: filled(list.len(b.values), 0), missing: filled(width, 1), slots: filled(n, 0), dropped: filled(list.len(p.paths), 0), anchors: zeros((n*row_bits(n)+63)/64), guards: filled(list.len(dg.pair_flags), 3), stale_reads: filled(list.len(dg.read_flag), 0))
+    if p.carries {
+        initial.rows = replace(mut rows, no_rows())
+        settle_rows(mut initial.rows, mut d)?
+        seed_region_inputs(p, b, mut initial)
+        settle_rows(mut initial.rows, mut d)?
+        rows = replace(mut initial.rows, no_rows())
     }
-    let mut work = Worklist(incoming: list.with_capacity(count), pending: list.with_capacity(count), queued: filled(count, 0))
+    let mut work = Worklist(incoming: list.with_capacity(count), queued: filled(count, 0), settled: filled(count, 0), cost: cost)
     for _ in 0u64 .. count { list.push(mut work.incoming, None) }
     work.incoming[0] = Some(take initial)
-    list.push(mut work.pending, 0u64)
-    while let Some(bi) = list.pop(mut work.pending) {
-        work.queued[bi] = 0
-        let Some(take start) = clone(work.incoming[bi]) else { return Error(noncanonical()) }
-        let mut now = take start
-        let block = view b.blocks[bi]
-        for p in block.params.refs { now.missing[int.widen(p.id)] = 0 }
-        for i in block.insts.start .. block.insts.end {
-            step_flow(modes, p, dg, raw, m, b, mut now, mut work, f, bi, i)?
+    work.queued[0] = 1
+    for g in 0u64 .. list.len(components.groups) {
+        let group = view components.groups[g]
+        let repeats = components.loops[g] != 0
+        let mut again = true
+        while again {
+            again = false
+            for bi in group {
+                if work.queued[bi] == 0 { continue }
+                work.queued[bi] = 0
+                again = repeats
+                // Only a block that can feed itself needs its input again.
+                let input = if repeats { clone(work.incoming[bi]) } else { replace(mut work.incoming[bi], None) }
+                let Some(take start) = take input else { return Error(noncanonical()) }
+                if !repeats { d.decoded -= cost }
+                let mut now = take start
+                now.rows = replace(mut rows, no_rows())
+                settle_rows(mut now.rows, mut d)?
+                let block = view b.blocks[bi]
+                for p in block.params.refs { now.missing[int.widen(p.id)] = 0 }
+                for i in block.insts.start .. block.insts.end {
+                    if let Error(take why) = step_flow(modes, p, dg, raw, m, b, mut now, o, mut work, f, bi, i, mut d) {
+                        return Error(rows_refusal(now.rows, d, take why))
+                    }
+                }
+                if let Error(take why) = terminate_flow(modes, sig, p, dg, b, mut now, o, mut work, f, bi, mut d) {
+                    return Error(rows_refusal(now.rows, d, take why))
+                }
+                settle_rows(mut now.rows, mut d)?
+                rows = replace(mut now.rows, no_rows())
+            }
         }
-        terminate_flow(modes, sig, p, dg, b, mut now, mut work, f, bi)?
+        for bi in group {
+            work.settled[bi] = 1
+            if option.is_some(work.incoming[bi]) {
+                work.incoming[bi] = None
+                d.decoded -= cost
+            }
+        }
     }
     d.decoded = held
     Ok(())

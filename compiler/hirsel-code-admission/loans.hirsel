@@ -72,27 +72,168 @@ fn index_loans(raw: Bytes, b: LocalBody, mut p: Places, mut d: Debit) -> Result[
     Ok(())
 }
 
-// Ten six-bit cells per word. The high three bits stage parallel
-// owner moves and are clear at every join.
-fn loan_at(words: List[u64], i: u64) -> u8 {
-    int.truncate((words[i/10] >> ((i%10)*6)) & 63)
+// A loan row holds ten six-bit cells per word. The high three bits stage
+// parallel owner moves and are clear at every join. Rows are interned
+// once per function: a block state keeps one handle per borrower, equal
+// handles mean equal rows, and only differing rows are merged at a join.
+// Row zero is the empty row. Each new row is charged one byte per cell
+// against the allowance fetched before the step, so no row is stored
+// before its debit is available.
+type LoanRows {
+    words: List[u64],
+    span: u64,
+    cells: u64,
+    count: u64,
+    table: List[u32],
+    scratch: List[u64],
+    left: u64,
+    spent: u64,
+    over: bool,
 }
 
-fn set_loan(mut words: List[u64], i: u64, bits: u8) {
-    let shift = (i%10)*6
-    let value: u64 = int.widen(bits)
-    words[i/10] = (words[i/10] & (0xffffffffffffffff ^ (63u64 << shift))) | (value << shift)
+fn no_rows() -> LoanRows {
+    LoanRows(words: list.new(), span: 0, cells: 0, count: 0, table: list.new(), scratch: list.new(), left: 0, spent: 0, over: false)
 }
 
-fn clear_loans(mut words: List[u64], start: u64, width: u64) {
-    let mut i = start
-    let end = start+width
-    while i < end && i%10 != 0 { set_loan(mut words, i, 0); i += 1 }
-    if end-i >= 10 {
-        list.fill_slice(mut words, i/10, (end-i)/10, 0u64)
-        i = end-end%10
+fn new_rows(cells: u64, mut d: Debit) -> Result[LoanRows, AdmissionError] {
+    let span = (cells+9)/10
+    charge(mut d, int.saturating_add(int.saturating_mul(cells, 2), 256))?
+    let mut r = LoanRows(words: zeros(span), span: span, cells: cells, count: 1, table: list.new(), scratch: zeros(span), left: 0, spent: 0, over: false)
+    list.fill(mut r.table, 64, 0u32)
+    let at = row_hash(r.scratch, 0, span) & 63
+    r.table[at] = 1
+    Ok(take r)
+}
+
+fn row_hash(words: List[u64], start: u64, span: u64) -> u64 {
+    let mut h = 0x9e3779b97f4a7c15u64
+    for i in 0u64 .. span {
+        h = int.wrapping_mul(h ^ words[start+i], 0x100000001b3u64)
+        h = h ^ (h >> 29)
     }
-    while i < end { set_loan(mut words, i, 0); i += 1 }
+    h
+}
+
+fn same_row(r: LoanRows, id: u64) -> bool {
+    let at = id*r.span
+    for i in 0u64 .. r.span {
+        if r.words[at+i] != r.scratch[i] { return false }
+    }
+    true
+}
+
+fn load_row(mut r: LoanRows, id: u32) {
+    let at: u64 = int.widen(id)*r.span
+    for i in 0u64 .. r.span { r.scratch[i] = r.words[at+i] }
+}
+
+// Returns the handle of the row in scratch, storing it when new.
+fn intern(mut r: LoanRows) -> u32 {
+    if r.over { return 0u32 }
+    let mask = list.len(r.table)-1
+    let mut at = row_hash(r.scratch, 0, r.span) & mask
+    while r.table[at] != 0 {
+        let id: u64 = int.widen(r.table[at])-1
+        if same_row(r, id) { return int.truncate(id) }
+        at = (at+1) & mask
+    }
+    let cost = r.cells+8
+    if cost > r.left-r.spent {
+        r.over = true
+        return 0u32
+    }
+    r.spent += cost
+    let id = r.count
+    for i in 0u64 .. r.span { list.push(mut r.words, r.scratch[i]) }
+    r.count += 1
+    r.table[at] = int.truncate(id+1)
+    if r.count*2 > list.len(r.table) {
+        let size = list.len(r.table)*2
+        if size*4 > r.left-r.spent {
+            r.over = true
+            return 0u32
+        }
+        r.spent += size*4
+        let mut table: List[u32] = list.with_capacity(size)
+        list.fill(mut table, size, 0u32)
+        for k in 0u64 .. r.count {
+            let mut slot = row_hash(r.words, k*r.span, r.span) & (size-1)
+            while table[slot] != 0 { slot = (slot+1) & (size-1) }
+            table[slot] = int.truncate(k+1)
+        }
+        r.table = take table
+    }
+    int.truncate(id)
+}
+
+fn row_cell(r: LoanRows, id: u32, col: u64) -> u8 {
+    let k: u64 = int.widen(id)
+    int.truncate((r.words[k*r.span+col/10] >> ((col%10)*6)) & 63)
+}
+
+// Charges the rows stored since the last settlement and fetches a new
+// allowance from what the debit has left.
+fn settle_rows(mut r: LoanRows, mut d: Debit) -> Result[(), AdmissionError] {
+    if r.over {
+        return Error(over(d, DecodeBytes, int.saturating_add(d.decoded, int.saturating_add(r.spent, r.cells+8)), d.limits.decoded_bytes))
+    }
+    charge(mut d, r.spent)?
+    r.spent = 0
+    r.left = d.limits.decoded_bytes-d.decoded
+    Ok(())
+}
+
+fn rows_refusal(r: LoanRows, d: Debit, take e: AdmissionError) -> AdmissionError {
+    if !r.over { return take e }
+    over(d, DecodeBytes, int.saturating_add(d.decoded, int.saturating_add(r.spent, r.cells+8)), d.limits.decoded_bytes)
+}
+
+fn or_rows(mut r: LoanRows, a: u32, s: u32) -> u32 {
+    if a == s || s == 0u32 { return a }
+    if a == 0u32 { return s }
+    load_row(mut r, a)
+    let from: u64 = int.widen(s)*r.span
+    let mut grew = false
+    for i in 0u64 .. r.span {
+        let bits = r.scratch[i] | r.words[from+i]
+        if bits != r.scratch[i] {
+            r.scratch[i] = bits
+            grew = true
+        }
+    }
+    if !grew { return a }
+    intern(mut r)
+}
+
+// Cell i is column i%(cols+1) of borrower row i/(cols+1).
+fn loan_at(p: Places, now: Flow, i: u64) -> u8 {
+    let width = p.cols+1
+    row_cell(now.rows, now.loans[i/width], i%width)
+}
+
+// Returns the handle of row id with one cell replaced.
+fn with_cell(mut r: LoanRows, id: u32, col: u64, bits: u8) -> u32 {
+    if row_cell(r, id, col) == bits { return id }
+    load_row(mut r, id)
+    let shift = (col%10)*6
+    let value: u64 = int.widen(bits)
+    r.scratch[col/10] = (r.scratch[col/10] & (0xffffffffffffffff ^ (63u64 << shift))) | (value << shift)
+    intern(mut r)
+}
+
+fn set_loan(p: Places, mut now: Flow, i: u64, bits: u8) {
+    let width = p.cols+1
+    now.loans[i/width] = with_cell(mut now.rows, now.loans[i/width], i%width, bits)
+}
+
+fn clear_row(p: Places, mut now: Flow, start: u64) {
+    now.loans[start/(p.cols+1)] = 0u32
+}
+
+fn join_row(p: Places, mut now: Flow, target: u64, source: u64) {
+    let width = p.cols+1
+    let id = or_rows(mut now.rows, now.loans[target/width], now.loans[source/width])
+    now.loans[target/width] = id
 }
 
 fn union_words(mut dest: List[u64], src: List[u64]) -> bool {
@@ -107,7 +248,7 @@ fn union_words(mut dest: List[u64], src: List[u64]) -> bool {
 
 fn loan_expired(p: Places, now: Flow, v: u64) -> bool {
     if p.cols == 0 || p.borrowers[v] == 0 { return false }
-    (loan_at(now.loans, (p.borrowers[v]-1)*(p.cols+1)) & 1) != 0
+    (loan_at(p, now, (p.borrowers[v]-1)*(p.cols+1)) & 1) != 0
 }
 
 fn end_loans(p: Places, mut now: Flow, value: u64, mask: u8) {
@@ -116,30 +257,21 @@ fn end_loans(p: Places, mut now: Flow, value: u64, mask: u8) {
     if id == 0 { return }
     for i in 0u64 .. p.loan_count {
         let start = i*(p.cols+1)
-        if (loan_at(now.loans, start+id) & mask) != 0 {
-            let bits = loan_at(now.loans, start) | 1
-            set_loan(mut now.loans, start, bits)
+        if (loan_at(p, now, start+id) & mask) != 0 {
+            let bits = loan_at(p, now, start) | 1
+            set_loan(p, mut now, start, bits)
         }
     }
 }
 
 fn inherit_loan(p: Places, mut now: Flow, dest: u64, source: u64, mask: u8) {
-    let width = p.cols+1
-    let at = (p.borrowers[dest]-1)*width
+    let at = (p.borrowers[dest]-1)*(p.cols+1)
     let from = p.borrowers[source]
-    if from != 0 {
-        let via = (from-1)*width
-        for j in 0u64 .. width {
-            let bits = loan_at(now.loans, via+j)
-            set_loan(mut now.loans, at+j, bits)
-        }
-    } else {
-        clear_loans(mut now.loans, at, width)
-    }
+    now.loans[p.borrowers[dest]-1] = if from != 0 { now.loans[from-1] } else { 0u32 }
     if mask != 0 {
         let i = at+p.lenders[source]
-        let bits = loan_at(now.loans, i) | mask
-        set_loan(mut now.loans, i, bits)
+        let bits = loan_at(p, now, i) | mask
+        set_loan(p, mut now, i, bits)
     }
 }
 
@@ -159,7 +291,7 @@ fn invalidate_places(p: Places, mut now: Flow, root: u64, keep: Option[u32], mas
         }
         if mask != 0 { end_loans(p, mut now, id, mask) }
         if clear && p.borrowers[id] != 0 {
-            clear_loans(mut now.loans, (p.borrowers[id]-1)*(p.cols+1), p.cols+1)
+            clear_row(p, mut now, (p.borrowers[id]-1)*(p.cols+1))
         }
     }
 }
@@ -172,7 +304,7 @@ fn loan_effect(raw: Bytes, b: LocalBody, p: Places, inst: Instruction, results: 
     let n = list.len(b.values)
     for result in results {
         let k = p.borrowers[int.widen(result.id)]
-        if k != 0 { clear_loans(mut now.loans, (k-1)*width, width) }
+        if k != 0 { clear_row(p, mut now, (k-1)*width) }
     }
     if p.carries { carrier_effect(raw, b, p, inst, mut now)? }
     if t == 14 || t == 15 {
@@ -198,7 +330,7 @@ fn loan_effect(raw: Bytes, b: LocalBody, p: Places, inst: Instruction, results: 
                 }
                 inherit_loan(p, mut now, n+node, src, mask)
             } else {
-                clear_loans(mut now.loans, (p.borrowers[n+node]-1)*width, width)
+                clear_row(p, mut now, (p.borrowers[n+node]-1)*width)
             }
         }
         return Ok(())
@@ -214,7 +346,7 @@ fn loan_effect(raw: Bytes, b: LocalBody, p: Places, inst: Instruction, results: 
         let mask = if place.indirect || place.data_word { 2u8 } else { 1u8 }
         if let Some(node) = place.node {
             if t == 18 || place.holder || place.data_word {
-                set_loan(mut now.loans, (p.borrowers[dest]-1)*width+p.lenders[n+node], mask)
+                set_loan(p, mut now, (p.borrowers[dest]-1)*width+p.lenders[n+node], mask)
             } else {
                 inherit_loan(p, mut now, dest, n+node, 0)
             }
@@ -248,14 +380,7 @@ fn loan_edge(p: Places, modes: List[PointerMode], now: Flow, mut next: Flow, e: 
         let dest = p.borrowers[int.widen(params[i].id)]
         if dest == 0 { continue }
         let src = p.borrowers[int.widen(e[i+1].id)]
-        if src == 0 {
-            clear_loans(mut next.loans, (dest-1)*width, width)
-            continue
-        }
-        let start = (src-1)*width
-        for j in 0u64 .. width {
-            set_loan(mut next.loans, (dest-1)*width+j, loan_at(now.loans, start+j))
-        }
+        next.loans[dest-1] = if src == 0 { 0u32 } else { now.loans[src-1] }
     }
     for i in 0u64 .. list.len(params) {
         let v: u64 = int.widen(params[i].id)
@@ -265,9 +390,9 @@ fn loan_edge(p: Places, modes: List[PointerMode], now: Flow, mut next: Flow, e: 
         for j in 0u64 .. p.loan_count {
             let at = j*width
             // Preserve the original low bits until all moves have read them.
-            let prior = if incoming == 0 { 0u8 } else { loan_at(next.loans, at+incoming) & 7 }
-            let bits = (loan_at(next.loans, at+dest) & 7) | (prior << 3)
-            set_loan(mut next.loans, at+dest, bits)
+            let prior = if incoming == 0 { 0u8 } else { loan_at(p, next, at+incoming) & 7 }
+            let bits = (loan_at(p, next, at+dest) & 7) | (prior << 3)
+            set_loan(p, mut next, at+dest, bits)
         }
     }
     for i in 0u64 .. list.len(params) {
@@ -275,8 +400,8 @@ fn loan_edge(p: Places, modes: List[PointerMode], now: Flow, mut next: Flow, e: 
         if modes[v] != Owner || p.lenders[v] == 0 { continue }
         for j in 0u64 .. p.loan_count {
             let k = j*width+p.lenders[v]
-            let bits = loan_at(next.loans, k) & 56
-            set_loan(mut next.loans, k, bits)
+            let bits = loan_at(p, next, k) & 56
+            set_loan(p, mut next, k, bits)
         }
     }
     for param in params {
@@ -284,8 +409,8 @@ fn loan_edge(p: Places, modes: List[PointerMode], now: Flow, mut next: Flow, e: 
         if modes[v] != Owner || p.lenders[v] == 0 { continue }
         for j in 0u64 .. p.loan_count {
             let k = j*width+p.lenders[v]
-            let bits = loan_at(next.loans, k) >> 3
-            set_loan(mut next.loans, k, bits)
+            let bits = loan_at(p, next, k) >> 3
+            set_loan(p, mut next, k, bits)
         }
     }
 }
