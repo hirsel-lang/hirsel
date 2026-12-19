@@ -1,7 +1,7 @@
-use super::tests::{
-    APP, Client, LIB_BAD, capture, cli, driver, entry, manifest, point, source_manifest, write,
+use super::{
+    APP, Client, LIB_BAD, capture, cli, driver, entry, file_uri, manifest, point, source_manifest,
+    write,
 };
-use super::text::file_uri;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -57,7 +57,7 @@ pub(super) fn p1_with_capabilities(
     let cache = root.join("cache");
     fs::create_dir(&cache).unwrap();
     let before = capture(&workspace);
-    let mut client = Client::start(&driver, &root, &cache);
+    let mut client = Client::start(&root, &cache);
     client.request(
         1,
         "initialize",

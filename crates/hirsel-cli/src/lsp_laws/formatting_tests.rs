@@ -1,9 +1,4 @@
-use super::super::snapshot::EditorSnapshot;
-use super::super::text::{Document, Text};
-use super::super::workspace::EditorInputs;
-use super::super::{Phase, Query, QueryKind, State};
 use super::{Client, cli, driver, file_uri, point, write};
-use hirsel_core_syntax::ParseMode;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -42,7 +37,7 @@ fn stdio_formatting_preserves_untouched_lines_and_uses_negotiated_positions() {
         let final_line = original.lines().count() - 1;
         let final_text = original.lines().last().unwrap();
         for encoding in ["utf-8", "utf-16"] {
-            let mut client = Client::start(&driver, &root, &root.join("cache"));
+            let mut client = Client::start(&root, &root.join("cache"));
             client.request(
                 1,
                 "initialize",
@@ -103,7 +98,7 @@ fn stdio_range_formatting_edits_only_the_enclosing_group() {
     assert!(second_canonical.contains("fn second"), "{canonical}");
     assert!(canonical != source, "{canonical}");
     for encoding in ["utf-8", "utf-16"] {
-        let mut client = Client::start(&driver, &root, &root.join("cache"));
+        let mut client = Client::start(&root, &root.join("cache"));
         client.request(
             1,
             "initialize",
@@ -186,7 +181,7 @@ fn stdio_range_formatting_uses_authored_indent_and_suffix() {
                 },
             })
         };
-        let mut client = Client::start(&driver, &root, &root.join("cache"));
+        let mut client = Client::start(&root, &root.join("cache"));
         client.request(1, "initialize", json!({}));
         assert_eq!(
             client.response(1)["result"]["capabilities"]["documentRangeFormattingProvider"],
@@ -201,112 +196,6 @@ fn stdio_range_formatting_uses_authored_indent_and_suffix() {
         client.request(3, "textDocument/rangeFormatting", request(&edited));
         assert_eq!(client.response(3)["result"], json!([]));
         client.shutdown(4);
-    }
-}
-
-#[test]
-fn document_symbols_preserve_declaration_boundaries_in_a_partial_file() {
-    let source = "type Choice = Left | Right(u64)\r\ntype Point { x: u64 }\r\nfn broken(";
-    let path = Path::new("/nonexistent/sample.hirsel");
-    let state = state(path, source, ParseMode::Source, true);
-    let response = state.answer(query(&state, path, QueryKind::Symbols));
-    let symbols = response["result"].as_array().unwrap();
-    assert_eq!(symbols.len(), 2, "{response}");
-    assert_eq!(symbols[0]["name"], "Choice");
-    assert_eq!(symbols[0]["kind"], 10);
-    let variants = &symbols[0]["children"];
-    assert_eq!(variants[0]["name"], "Left");
-    assert_eq!(variants[1]["name"], "Right");
-    assert_eq!(variants[1]["kind"], 22);
-    assert_eq!(
-        variants[1]["selectionRange"],
-        json!({"start":{"line":0,"character":21},"end":{"line":0,"character":26}})
-    );
-    assert_eq!(symbols[1]["kind"], 23);
-    let field = &symbols[1]["children"][0];
-    assert_eq!(field["name"], "x");
-    assert_eq!(field["kind"], 8);
-    assert_eq!(
-        field["selectionRange"],
-        json!({"start":{"line":1,"character":13},"end":{"line":1,"character":14}})
-    );
-    assert!(field.get("children").is_none());
-}
-
-#[test]
-fn formatting_refuses_stale_generations_and_immutable_paths() {
-    let range = || {
-        QueryKind::RangeFormat(
-            serde_json::from_value(json!({
-                "start": {"line": 0, "character": 0},
-                "end": {"line": 0, "character": 100},
-            }))
-            .unwrap(),
-        )
-    };
-    for (name, mode, source) in [
-        (
-            "sample.hirsel",
-            ParseMode::Source,
-            "fn f(  ) -> u64 { 1u64 }\n",
-        ),
-        ("sample.hcfg", ParseMode::Data, "user_v1.Config(  )\n"),
-    ] {
-        let path = Path::new("/nonexistent").join(name);
-        for immutable in [false, true] {
-            let state = state(&path, source, mode, immutable);
-            for kind in [QueryKind::Format, range()] {
-                let answer = state.answer(query(&state, &path, kind));
-                if immutable {
-                    assert_eq!(answer["result"], json!([]), "{name}: {answer}");
-                    assert!(answer.get("error").is_none(), "{name}: {answer}");
-                } else {
-                    assert!(
-                        !answer["result"].as_array().unwrap().is_empty(),
-                        "{name}: {answer}"
-                    );
-                }
-            }
-        }
-        let mut state = state(&path, source, mode, false);
-        let queries = [QueryKind::Format, range()].map(|kind| query(&state, &path, kind));
-        state.invalidate();
-        for query in queries {
-            let answer = state.answer(query);
-            assert_eq!(answer["error"]["code"], -32801, "{name}: {answer}");
-        }
-    }
-}
-
-fn state(path: &Path, source: &str, mode: ParseMode, immutable: bool) -> State {
-    let mut inputs = EditorInputs::default();
-    inputs.generation = 1;
-    inputs.overlay.insert(
-        path.to_owned(),
-        Document::open(file_uri(path), 1, source.to_owned()),
-    );
-    let mut snapshot = EditorSnapshot::open_documents(inputs.clone());
-    snapshot.origins.insert(
-        path.to_owned(),
-        Text::new(source.as_bytes().to_vec().into()),
-    );
-    snapshot.modes.insert(path.to_owned(), mode);
-    if immutable {
-        snapshot.immutable.insert(path.to_owned());
-    }
-    let mut state = State::default();
-    state.phase = Phase::Running;
-    state.inputs = inputs;
-    state.snapshot = Some(snapshot);
-    state
-}
-
-fn query(state: &State, path: &Path, kind: QueryKind) -> Query {
-    Query {
-        id: json!(7),
-        generation: state.snapshot.as_ref().unwrap().inputs.generation,
-        path: path.to_owned(),
-        kind,
     }
 }
 

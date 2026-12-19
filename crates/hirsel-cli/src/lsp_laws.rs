@@ -1,28 +1,22 @@
-#[path = "dx_tests.rs"]
 mod dx_tests;
-#[path = "editor_tests.rs"]
 mod editor_tests;
-#[path = "formatting_tests.rs"]
+mod file_uri;
 mod formatting_tests;
-#[path = "hcfg_tests.rs"]
 mod hcfg_tests;
-#[path = "image_navigation.rs"]
-mod image_navigation;
-#[path = "rename_tests.rs"]
 mod rename_tests;
-#[path = "shadow_tests.rs"]
 mod shadow_tests;
-#[path = "workspace_tests.rs"]
+mod stdio_client;
+mod stdio_fixture;
 mod workspace_tests;
 
-pub(super) use super::stdio_client::Client;
-use super::stdio_fixture::{P1_APP, at, compare_cli, p1, p1_with_capabilities};
-use super::text::file_uri;
+use file_uri::file_uri;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use stdio_client::Client;
+use stdio_fixture::{P1_APP, at, compare_cli, p1, p1_with_capabilities};
 
 pub(super) const APP: &str = concat!(
     "pub fn main() -> Result[(), Exit] { Ok(()) }\r\n",
@@ -82,7 +76,7 @@ fn stdio_editor_queries() {
     let base = capture(&workspace);
     fs::create_dir_all(&cache).unwrap();
     let cache_base = capture(&cache);
-    let mut client = Client::start(&driver, &root, &cache);
+    let mut client = Client::start(&root, &cache);
     client.request(
         1,
         "initialize",
@@ -161,8 +155,7 @@ fn stdio_editor_queries() {
     let archived_call = document.lines().nth(3).unwrap().find("value").unwrap();
     client.request(11, "textDocument/definition", query(&app, 3, archived_call));
     let definition = client.response(11);
-    let target =
-        super::text::file_path(definition["result"][0]["targetUri"].as_str().unwrap()).unwrap();
+    let target = file_path(definition["result"][0]["targetUri"].as_str().unwrap()).unwrap();
     assert_ne!(target, lib);
     assert!(!target.starts_with(&workspace));
     assert_eq!(target.file_name().unwrap(), "main.hirsel");
@@ -256,160 +249,6 @@ fn stdio_editor_queries() {
 }
 
 #[test]
-fn body_edits_reuse_workspace_resolution() {
-    use super::text::Document;
-    use super::workspace::{EditorInputs, EditorSession};
-    use hirsel_pkg_registry::package_resolve::Resolution;
-
-    let driver = driver();
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
-    let app = root.join("app/main.hirsel");
-    let base = "pub fn main() -> Result[(), Exit] { let _ = dep.value(); Ok(()) }";
-    let app_manifest = root.join("app/hirsel.hcfg");
-    let initial_manifest = manifest("local/app", "main").replace(
-        "dependencies: []",
-        r#"dependencies: [("dep", Path(package: "fixture.test/lib", major: 1, path: "../lib", authority: []))]"#,
-    );
-    write(
-        &root.join("hirsel.hcfg"),
-        r#"pkg_v1.Workspace(members: ["app", "lib"])"#,
-    );
-    write(&app_manifest, &initial_manifest);
-    write(
-        &root.join("lib/hirsel.hcfg"),
-        &source_manifest("fixture.test/lib", "main", "lib"),
-    );
-    write(&root.join("lib/main.hirsel"), LIB_GOOD);
-    write(&app, base);
-    cli(&driver, &root, &root, &["lock"], 0);
-
-    let mut session = EditorSession::new(hirsel_compiler_id::IDENTITY);
-    let mut resolutions = 0;
-    let mut opened_resolutions = 0;
-    for (generation, body) in [
-        (1, base.to_owned()),
-        (2, base.replace("dep.value()", "dep.value() + 1u64")),
-        (3, base.replace("dep.value()", "dep.value(true)")),
-    ] {
-        let inputs = EditorInputs {
-            generation,
-            overlay: BTreeMap::from([(
-                app.clone(),
-                Document::open(file_uri(&app), generation as i64, body),
-            )]),
-            ..EditorInputs::default()
-        };
-        let snapshot = session.check_with_resolver(
-            inputs,
-            || false,
-            |workspace, store, offline| {
-                resolutions += 1;
-                Resolution::resolve(workspace, store, offline)
-            },
-        );
-        assert_eq!(snapshot.diagnostics.is_empty(), generation != 3);
-        if generation == 1 {
-            assert!(
-                resolutions > 0,
-                "opening the workspace must resolve dependencies"
-            );
-            opened_resolutions = resolutions;
-        } else {
-            assert_eq!(
-                resolutions, opened_resolutions,
-                "resolve ran again for body edit {generation}"
-            );
-        }
-    }
-}
-
-#[test]
-fn revision_cache_rechecks_owners_and_rebinds_sites() {
-    use super::text::{Document, Encoding};
-    use super::workspace::{EditorInputs, EditorSession};
-
-    let driver = driver();
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
-    let path = root.join("main.hirsel");
-    let original = concat!(
-        "pub fn main() -> Result[(), Exit] { Ok(()) }\n",
-        "fn seed() -> u64 { 1u64 }\n",
-        "fn dependent() { let x = seed(); let _ = x; }\n",
-        "fn independent() -> bool { false }\n",
-    );
-    write(
-        &root.join("hirsel.hcfg"),
-        &manifest("local/app", "main").replace(
-            r#"("main.hirsel", "main")"#,
-            r#"("main.hirsel", "main"), ("tail.hirsel", "tail")"#,
-        ),
-    );
-    write(&root.join("tail.hirsel"), "fn tail() -> u64 { 7u64 }");
-    write(&path, original);
-    cli(&driver, &root, &root, &["lock"], 0);
-    let mut session = EditorSession::new(hirsel_compiler_id::IDENTITY);
-    let mut revision = 0;
-    let mut check = |text: &str| {
-        revision += 1;
-        let inputs = EditorInputs {
-            generation: revision,
-            folders: None,
-            overlay: BTreeMap::from([(
-                path.clone(),
-                Document::open(file_uri(&path), revision as i64, text.to_owned()),
-            )]),
-            ..EditorInputs::default()
-        };
-        session.check(inputs, || false)
-    };
-    let open = check(original);
-    assert!(
-        open.diagnostics.is_empty(),
-        "the pinned workspace must check"
-    );
-    assert!(open.stats.body_checks >= 4, "{:?}", open.stats);
-    assert_eq!(open.stats.parse_hits, 0);
-
-    let unchanged = check(original);
-    assert_eq!(unchanged.stats.parse_misses, 0, "{:?}", unchanged.stats);
-    assert_eq!(unchanged.stats.body_checks, 0, "{:?}", unchanged.stats);
-
-    let body = original.replace("1u64", "2u64");
-    let warm = check(&body);
-    assert_eq!(warm.stats.parse_misses, 1, "{:?}", warm.stats);
-    assert_eq!(warm.stats.body_checks, 1, "{:?}", warm.stats);
-
-    for revision in 0..100 {
-        let name = format!("fresh_{revision}");
-        let edited = body.replace("2u64", &format!("let {name} = 2u64; {name}"));
-        let warm = check(&edited);
-        assert!(warm.diagnostics.is_empty(), "fresh local must type check");
-        assert_eq!(warm.stats.parse_misses, 1, "{:?}", warm.stats);
-        assert_eq!(warm.stats.body_checks, 1, "{:?}", warm.stats);
-        assert!(warm.stats.retained_bytes <= 48 << 20, "{:?}", warm.stats);
-    }
-
-    let interface = body.replace("fn seed() -> u64 { 2u64 }", "fn seed() -> bool { true }");
-    let changed = check(&interface);
-    assert_eq!(changed.stats.body_checks, 2, "{:?}", changed.stats);
-    assert!(changed.diagnostics.is_empty(), "signature edit must check");
-
-    let moved = format!("// Inserted before the first item.\n\n{interface}");
-    let moved = check(&moved);
-    assert_eq!(moved.stats.body_checks, 0, "{:?}", moved.stats);
-    let position = serde_json::from_value(json!({"line": 4, "character": 25})).unwrap();
-    let target = moved
-        .query(&path, position, true, true, Encoding::Utf16)
-        .unwrap();
-    assert_eq!(
-        target[0]["targetSelectionRange"]["start"],
-        json!({"line": 3, "character": 3})
-    );
-}
-
-#[test]
 fn stdio_live_diagnostics_contract() {
     let driver = driver();
     let temp = tempfile::tempdir().unwrap();
@@ -452,7 +291,7 @@ fn stdio_live_diagnostics_contract() {
     let broken_base = capture(&broken);
 
     for encoding in ["utf-16", "utf-8"] {
-        let mut client = Client::start(&driver, &root, &cache);
+        let mut client = Client::start(&root, &cache);
         let folders = [folder(&workspace), folder(&broken)];
         let general = if encoding == "utf-16" {
             json!({})
@@ -620,6 +459,55 @@ pub(super) fn driver() -> PathBuf {
     path.canonicalize().expect("built hirsel binary")
 }
 
+pub(super) fn lsp() -> Command {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let directory = match std::env::var_os("HIRSEL_TEST_LSP_DIR") {
+        Some(path) => root.join(path),
+        None => staged_lsp(&root.canonicalize().unwrap()),
+    };
+    assert!(
+        directory.join("hirsel-lsp").is_file() && directory.join("hcfg_schemas@1").is_dir(),
+        "no native hirsel-lsp with hcfg_schemas@1 in {}: set HIRSEL_TEST_LSP_DIR or run `python3 -B tools/self-hosting/dev_entry.py stage`",
+        directory.display()
+    );
+    let mut command = hirsel_test_platform::offline::offline_editor(&directory.join("hirsel-lsp"));
+    command.arg(directory.join("std@1/src"));
+    command
+}
+
+fn staged_lsp(root: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let cache = absolute("HIRSEL_CACHE_DIR")
+        .or_else(|| absolute("XDG_CACHE_HOME").map(|path| path.join("hirsel")))
+        .or_else(|| absolute("HOME").map(|path| path.join(".cache/hirsel")))
+        .expect("an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME");
+    let digest = hirsel_core_ids::hex::encode(&Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    cache
+        .join("development-cli")
+        .join(&digest[..32])
+        .join("toolchain/lsp")
+}
+
+pub(super) fn file_path(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = uri.strip_prefix("file://")?.bytes();
+    let mut path = Vec::new();
+    while let Some(byte) = bytes.next() {
+        path.push(if byte == b'%' {
+            let hex = [bytes.next()?, bytes.next()?];
+            u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+        } else {
+            byte
+        });
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
 pub(super) fn manifest(name: &str, module: &str) -> String {
     source_manifest(name, module, module)
 }
@@ -634,6 +522,7 @@ fn package_archive(root: &Path, archive: &Path, source: &str) -> hirsel_pkg::pac
     use hirsel_pkg::package_content::{Library, PackageArchive};
     use hirsel_pkg::package_workspace::Workspace;
 
+    hirsel_core_eval::validate::install();
     let directory = root.join("archive-source");
     write(&directory.join("main.hirsel"), source);
     write(
@@ -791,11 +680,11 @@ pub(super) fn range_text(line: &str, text: &str, row: usize, encoding: &str) -> 
 }
 
 impl Client {
-    pub(super) fn start(driver: &Path, directory: &Path, cache: &Path) -> Self {
+    pub(super) fn start(directory: &Path, cache: &Path) -> Self {
         let spaced = directory.join("workspace with spaces");
         let tmp = if spaced.is_dir() { &spaced } else { directory };
         Self::spawn(
-            hirsel_test_platform::offline::offline_editor(driver)
+            lsp()
                 .current_dir(directory)
                 .env("XDG_CACHE_HOME", cache)
                 .env("TMPDIR", tmp),

@@ -11,6 +11,7 @@ fn named_package_archive(
     use hirsel_pkg::package_content::{Library, PackageArchive};
     use hirsel_pkg::package_workspace::Workspace;
 
+    hirsel_core_eval::validate::install();
     let directory = root.join(dir_name);
     write(&directory.join("main.hirsel"), source);
     write(
@@ -472,7 +473,7 @@ fn d6_stdio_lsp_editable_vs_pinned_read_only_packages() {
     let cache_base = capture(&cache);
 
     for encoding in ["utf-16", "utf-8"] {
-        let mut client = Client::start(&driver, &root, &cache);
+        let mut client = Client::start(&root, &cache);
         let general = if encoding == "utf-16" {
             json!({})
         } else {
@@ -543,9 +544,7 @@ fn d6_stdio_lsp_editable_vs_pinned_read_only_packages() {
 
         client.request(3, "textDocument/definition", query(4, "apply"));
         let pin_def = client.response(3);
-        let pinned_target =
-            crate::lsp::text::file_path(pin_def["result"][0]["targetUri"].as_str().unwrap())
-                .unwrap();
+        let pinned_target = file_path(pin_def["result"][0]["targetUri"].as_str().unwrap()).unwrap();
         assert!(!pinned_target.starts_with(&workspace));
         assert!(pinned_target.metadata().unwrap().permissions().readonly());
         assert_eq!(fs::read_to_string(&pinned_target).unwrap(), dep_source);

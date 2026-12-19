@@ -5,6 +5,21 @@ use hirsel_compiler_worker::workspace::{Bounds, run_request};
 use hirsel_core_driver::editor_cache::completion;
 use std::sync::atomic::AtomicBool;
 
+fn format(input: Vec<u8>) -> Option<Vec<u8>> {
+    type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
+    static PROGRAM: std::sync::LazyLock<Result<Box<Program>, String>> =
+        std::sync::LazyLock::new(|| {
+            hirsel_core_eval::validate::prepare_program(
+                "hirsel.lsp-format.v1",
+                include_bytes!(concat!("../../lsp-format.", "ir")),
+                include_bytes!(concat!("../../lsp-format.", "digest")),
+            )
+            .map(|program| Box::new(program) as Box<Program>)
+        });
+    let reply = PROGRAM.as_ref().ok()?(input).ok()?;
+    (reply.first() == Some(&0)).then(|| reply[1..].to_vec())
+}
+
 fn component(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend((bytes.len() as u64).to_le_bytes());
     out.extend(bytes);
@@ -83,6 +98,7 @@ fn status(answer: &[u8]) -> (Vec<u8>, u8) {
 
 #[test]
 fn incremental_inventory_matches_fresh_and_invalidates_absence() {
+    hirsel_core_eval::validate::install();
     let temp = tempfile::tempdir().unwrap();
     let caps = Bounds {
         raw: 1 << 20,
@@ -97,7 +113,7 @@ fn incremental_inventory_matches_fresh_and_invalidates_absence() {
             temp.path(),
             &caps,
             &frame,
-            &super::super::text::format,
+            &format,
             |dir| work.push(dir.to_owned()),
         )
         .unwrap();
@@ -204,7 +220,7 @@ fn incremental_inventory_matches_fresh_and_invalidates_absence() {
             temp.path(),
             caps,
             frame,
-            &super::super::text::format,
+            &format,
             |_| panic!("unexpected check"),
         )
     };
@@ -217,6 +233,7 @@ fn incremental_inventory_matches_fresh_and_invalidates_absence() {
 
 #[test]
 fn test_membership_and_authority_evidence_are_explicit() {
+    hirsel_core_eval::validate::install();
     let dir = tempfile::tempdir().unwrap();
     let caps = Bounds {
         raw: 1 << 20,
@@ -244,7 +261,7 @@ fn test_membership_and_authority_evidence_are_explicit() {
             dir.path(),
             &caps,
             &frame,
-            &super::super::text::format,
+            &format,
             |_| {},
         )
         .unwrap();
@@ -268,6 +285,7 @@ fn test_membership_and_authority_evidence_are_explicit() {
 
 #[test]
 fn inherited_workspace_edits_rebind_references_and_charge() {
+    hirsel_core_eval::validate::install();
     let temp = tempfile::tempdir().unwrap();
     let caps = Bounds {
         raw: 1 << 20,
@@ -281,7 +299,7 @@ fn inherited_workspace_edits_rebind_references_and_charge() {
             temp.path(),
             &caps,
             &input,
-            &super::super::text::format,
+            &format,
             |_| {},
         )
         .unwrap()
@@ -361,6 +379,7 @@ fn inherited_workspace_edits_rebind_references_and_charge() {
 
 #[test]
 fn workspace_requires_exact_pin_bytes_even_with_archive_locator() {
+    hirsel_core_eval::validate::install();
     use hirsel_pkg::package_content::PackageArchive;
     let temp = tempfile::tempdir().unwrap();
     let caps = Bounds {
@@ -403,7 +422,7 @@ fn workspace_requires_exact_pin_bytes_even_with_archive_locator() {
             temp.path(),
             &caps,
             &frame,
-            &super::super::text::format,
+            &format,
             |_| {},
         )
         .unwrap()
@@ -434,6 +453,7 @@ fn workspace_requires_exact_pin_bytes_even_with_archive_locator() {
 
 #[test]
 fn workspace_shared_pin_closure_rechecks_edits_and_consumer_authority() {
+    hirsel_core_eval::validate::install();
     use hirsel_pkg::package_content::{Binding, Content, Id, Root, Source};
     let temp = tempfile::tempdir().unwrap();
     let caps = Bounds {
@@ -519,7 +539,7 @@ fn workspace_shared_pin_closure_rechecks_edits_and_consumer_authority() {
             temp.path(),
             &caps,
             &input,
-            &super::super::text::format,
+            &format,
             |dir| checked.push(dir.to_owned()),
         )
         .unwrap();
@@ -657,7 +677,7 @@ fn complete_within(
                 temp.path(),
                 &caps,
                 &input,
-                &super::super::text::format,
+                &format,
                 |dir| work.push(dir.to_owned()),
             )
             .unwrap();
@@ -712,7 +732,7 @@ fn complete_within(
         })
         .collect();
     r.finish().unwrap();
-    let rows = completion::select(&candidates, &super::super::text::format)
+    let rows = completion::select(&candidates, &format)
         .unwrap()
         .into_iter()
         .map(|(index, _, _)| {
@@ -731,10 +751,8 @@ fn complete_within(
 }
 
 #[test]
-fn workspace_completion_matches_editor_at_same_offset() {
-    use super::super::text::{Document, Encoding, Position, Text};
-    use super::super::workspace::{EditorInputs, EditorSession};
-
+fn workspace_completion_matches_fresh_at_same_offset() {
+    hirsel_core_eval::validate::install();
     let driver = driver();
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap().join("ws");
@@ -765,7 +783,7 @@ fn workspace_completion_matches_editor_at_same_offset() {
             temp.path(),
             &caps,
             &frame,
-            &super::super::text::format,
+            &format,
             |_| {},
         )
         .unwrap()
@@ -781,11 +799,8 @@ fn workspace_completion_matches_editor_at_same_offset() {
             vec![("hirsel.hcfg", &lib), ("main.hirsel", library)],
         ),
     ]));
-    let mut session = EditorSession::new(hirsel_compiler_id::IDENTITY);
-    let app_path = root.join("app/main.hirsel");
-    let lib_path = root.join("lib/main.hirsel");
     let mut lib_text = library.to_owned();
-    for (generation, (source, cursor, library_edit, coverage, expected, absent)) in [
+    for (source, cursor, library_edit, coverage, expected, absent) in [
         (
             "fn read(n: u64) -> u64 { dep.val }",
             "dep.val",
@@ -794,8 +809,22 @@ fn workspace_completion_matches_editor_at_same_offset() {
             &["value"][..],
             &[][..],
         ),
-        ("fn read(n: u64) -> u64 { n }", "n", None, 0, &["n"][..], &[][..]),
-        ("fn read(n: u64) -> bool { n }", "n", None, 1, &["n"][..], &[][..]),
+        (
+            "fn read(n: u64) -> u64 { n }",
+            "n",
+            None,
+            0,
+            &["n"][..],
+            &[][..],
+        ),
+        (
+            "fn read(n: u64) -> bool { n }",
+            "n",
+            None,
+            1,
+            &["n"][..],
+            &[][..],
+        ),
         (
             "type Point { x: u64, y: u64 }\nfn read(point: Point) -> u64 { point. }",
             "point.",
@@ -820,7 +849,14 @@ fn workspace_completion_matches_editor_at_same_offset() {
             &["n", "m"][..],
             &[][..],
         ),
-        ("fn read(n: u64) -> u64 {\n    n\n}", "{\n", None, 0, &["n"][..], &[][..]),
+        (
+            "fn read(n: u64) -> u64 {\n    n\n}",
+            "{\n",
+            None,
+            0,
+            &["n"][..],
+            &[][..],
+        ),
         (
             "fn read(n: u64) -> u64 {\n    if n > 1u64 {\n        let inner = n\n    }\n\n    n\n}",
             "}\n",
@@ -829,9 +865,30 @@ fn workspace_completion_matches_editor_at_same_offset() {
             &["n"][..],
             &["inner"][..],
         ),
-        ("fn read(n: u64) -> u64 {\n    return n\n}", "return", None, 0, &[][..], &["n"][..]),
-        ("fn read(n: u64) -> u64 { 1u64 }", "{ ", None, 0, &[][..], &["n"][..]),
-        ("fn read[T](n: T, m: T) -> u64 { 1u64 }", "m: ", None, 0, &["T"][..], &["n"][..]),
+        (
+            "fn read(n: u64) -> u64 {\n    return n\n}",
+            "return",
+            None,
+            0,
+            &[][..],
+            &["n"][..],
+        ),
+        (
+            "fn read(n: u64) -> u64 { 1u64 }",
+            "{ ",
+            None,
+            0,
+            &[][..],
+            &["n"][..],
+        ),
+        (
+            "fn read[T](n: T, m: T) -> u64 { 1u64 }",
+            "m: ",
+            None,
+            0,
+            &["T"][..],
+            &["n"][..],
+        ),
         (
             "type Shape = Dot(u64) | Line(u64)\nfn read(n: Shape) -> u64 {\n    match n {\n        Dot(v) => v,\n        Line(w) => w,\n    }\n}",
             "v,\n        ",
@@ -848,10 +905,7 @@ fn workspace_completion_matches_editor_at_same_offset() {
             &["v", "n"][..],
             &["w"][..],
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let mut changes = vec![("ws/app", "main.hirsel", source)];
         if let Some(text) = library_edit {
             lib_text = text.to_owned();
@@ -888,51 +942,6 @@ fn workspace_completion_matches_editor_at_same_offset() {
             complete_at(&fresh, "ws/app/main.hirsel", offset as u64, &mut vec![]).1,
             rows
         );
-
-        let generation = generation as u64 + 1;
-        let snapshot = session.check(
-            EditorInputs {
-                generation,
-                overlay: BTreeMap::from([
-                    (
-                        app_path.clone(),
-                        Document::open(file_uri(&app_path), generation as i64, source.to_owned()),
-                    ),
-                    (
-                        lib_path.clone(),
-                        Document::open(file_uri(&lib_path), generation as i64, lib_text.clone()),
-                    ),
-                ]),
-                ..EditorInputs::default()
-            },
-            || false,
-        );
-        let text = Text::new(source.as_bytes().to_vec().into());
-        let position: Position =
-            serde_json::from_value(text.position(offset as u32, Encoding::Utf8).unwrap()).unwrap();
-        let editor = snapshot
-            .complete(&app_path, position, Encoding::Utf8)
-            .unwrap_or_else(|| json!([]));
-        let editor: Vec<Row> = editor
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| {
-                let range = &item["textEdit"]["range"];
-                let at = |p: &Value| {
-                    text.offset(serde_json::from_value(p.clone()).unwrap(), Encoding::Utf8)
-                        .unwrap() as u64
-                };
-                (
-                    item["label"].as_str().unwrap().to_owned(),
-                    item["detail"].as_str().map(str::to_owned),
-                    item["documentation"]["value"].as_str().map(str::to_owned),
-                    at(&range["start"]),
-                    at(&range["end"]),
-                )
-            })
-            .collect();
-        assert_eq!(rows, editor, "{source}");
     }
     let shadowed = "fn x() -> u64 { 1u64 }\nfn read(x: u64) -> u64 { x }";
     state = run(edit(&state, &[("ws/app", "main.hirsel", shadowed)]));

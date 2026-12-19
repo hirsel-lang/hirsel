@@ -60,7 +60,7 @@ fn stdio_semantic_tokens_use_the_latest_text_during_a_syntax_refusal() {
     let cache = root.join("cache");
     fs::create_dir(&cache).unwrap();
     let path = root.join("paint.hirsel");
-    let mut client = Client::start(&driver(), &root, &cache);
+    let mut client = Client::start(&root, &cache);
     client.request(
         1,
         "initialize",
@@ -92,27 +92,6 @@ fn stdio_semantic_tokens_use_the_latest_text_during_a_syntax_refusal() {
 
 #[test]
 fn stdio_signature_help_and_deferred_fixes_follow_the_current_document() {
-    {
-        let mut state = super::super::State::default();
-        state.inputs.generation = 1;
-        state.snapshot = Some(super::super::EditorSnapshot::open_documents(
-            state.inputs.clone(),
-        ));
-        let mut stale = super::super::fixes::Verdicts::new();
-        stale.insert(
-            super::super::fixes::OfferId(0, 0, 0),
-            (
-                hirsel_envelope::Verified {
-                    answered: true,
-                    introduced: vec![],
-                },
-                true,
-            ),
-        );
-        state.invalidate();
-        state.publish_verdicts(1, stale);
-        assert!(state.snapshot.unwrap().verdicts.is_empty());
-    }
     let app = format!(
         "{P1_APP}fn combine(first: u64, second: u64) -> u64 {{ first + second }}\nfn call() -> u64 {{ combine(width(4u64), 5u64) }}\nfn empty() {{}}\nfn call_empty() {{ empty() }}\n"
     );
@@ -512,73 +491,6 @@ fn stdio_watch_comments_render_inline_eval_hints_and_hirsel_eval_request() {
         assert_eq!(eval_reply["result"]["value"], "15", "{eval_reply}");
         assert_eq!(eval_reply["result"]["json"], json!(15), "{eval_reply}");
     });
-}
-
-#[test]
-fn projects_unrequested_call_to_the_requested_callback_once() {
-    use super::super::text::{Document, Encoding};
-    use super::super::workspace::{EditorInputs, EditorSession};
-    use super::{cli, driver, file_uri, manifest, write};
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let path = root.join("client.hirsel");
-    let caller = root.join("main.hirsel");
-    let source = "// 😀\r\npub fn consume(x: u32) {}\r\n";
-    write(
-        &root.join("hirsel.hcfg"),
-        &manifest("local/app", "main").replace(
-            r#"("main.hirsel", "main")"#,
-            r#"("main.hirsel", "main"), ("client.hirsel", "client")"#,
-        ),
-    );
-    write(
-        &caller,
-        "fn apply[T](work: fn(mut T) -> ()) {}\nfn entry() { apply(client.consume) }\n",
-    );
-    write(&path, source);
-    cli(&driver(), &root, &root, &["lock"], 0);
-    let mut session = EditorSession::new(hirsel_compiler_id::IDENTITY);
-    let mut check = |generation, text: &str| {
-        session.check(
-            EditorInputs {
-                generation,
-                folders: None,
-                overlay: std::collections::BTreeMap::from([(
-                    path.clone(),
-                    Document::open(file_uri(&path), generation as i64, text.to_owned()),
-                )]),
-                ..EditorInputs::default()
-            },
-            || false,
-        )
-    };
-    let first = check(1, source);
-    assert_eq!(first.diagnostics.len(), 1, "{:?}", first.diagnostic_status);
-    let d = &first.diagnostics[0];
-    assert_eq!(d.path(), path);
-    let row = d.lsp(&first, Encoding::Utf16).unwrap();
-    let comparison = &row["data"]["comparison"];
-    assert!(row["message"].as_str().unwrap().contains(&format!(
-        "(provided {}, expected {})",
-        comparison["provided"]["value"].as_str().unwrap(),
-        comparison["expected"]["value"].as_str().unwrap()
-    )));
-    assert_eq!(row["data"]["projected"], true, "{row}");
-    assert_eq!(row["data"]["comparison"]["kind"], "parameter_mode");
-    assert_eq!(row["data"]["primary"]["line"], 2);
-    assert_eq!(
-        row["range"]["start"],
-        serde_json::json!({"line":1, "character":18})
-    );
-    assert_eq!(
-        row["relatedInformation"][0]["location"]["uri"],
-        file_uri(&caller)
-    );
-    assert!(
-        check(2, &source.replace("(x:", "(mut x:"))
-            .diagnostics
-            .is_empty()
-    );
 }
 
 #[test]

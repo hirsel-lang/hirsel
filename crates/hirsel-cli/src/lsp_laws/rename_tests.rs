@@ -1,7 +1,6 @@
-use super::super::text::file_path;
 use super::{
-    Client, capture, cli, driver, file_uri, formatting_tests, manifest, point, range_text,
-    source_manifest, write,
+    Client, capture, cli, driver, file_path, file_uri, formatting_tests, manifest, point,
+    range_text, source_manifest, write,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,7 +180,7 @@ fn stdio_rename_applies_multifile_edits_preserves_text_and_resolution() {
     let cache = root.join("cache");
     fs::create_dir(&cache).unwrap();
     let disk_before = capture(&workspace);
-    let mut client = Client::start(&driver, &root, &cache);
+    let mut client = Client::start(&root, &cache);
     client.request(
         1,
         "initialize",
@@ -536,7 +535,7 @@ fn stdio_rename_refuses_generated_files_without_partial_edits() {
     let cache = root.join("cache");
     fs::create_dir(&cache).unwrap();
     let disk_before = capture(&workspace);
-    let mut client = Client::start(&driver, &root, &cache);
+    let mut client = Client::start(&root, &cache);
     client.request(
         1,
         "initialize",

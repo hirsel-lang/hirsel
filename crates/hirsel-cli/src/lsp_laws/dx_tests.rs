@@ -21,7 +21,7 @@ fn detached_buffers_use_the_toolchain_without_a_disk_file() {
     let body = "fn collect() -> u64 { let _ = std.string.starts_with(\"hirsel\", \"hir\"); let count = 1u64; count }";
     let bad = "fn broken() -> u64 { true }";
     let source = format!("{body}\n{bad}\n");
-    let mut client = Client::start(&driver, &root, &cache);
+    let mut client = Client::start(&root, &cache);
     client.request(
         1,
         "initialize",
@@ -54,7 +54,7 @@ fn detached_buffers_use_the_toolchain_without_a_disk_file() {
     );
     let definition = client.response(4);
     let target = definition["result"][0]["uri"].as_str().unwrap();
-    let target = super::super::text::file_path(target).unwrap();
+    let target = super::file_path(target).unwrap();
     assert!(
         fs::read_to_string(target)
             .unwrap()
@@ -75,7 +75,7 @@ fn detached_buffers_use_the_toolchain_without_a_disk_file() {
     );
     client.shutdown(6);
 
-    let mut client = Client::start(&driver, &root, &cache);
+    let mut client = Client::start(&root, &cache);
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     client.open(&path, &source);
@@ -97,7 +97,7 @@ fn unlocked_package_explains_how_to_restore_analysis_in_the_open_file() {
     write(&manifest_path, &manifest("local/app", "main"));
     write(&path, source);
     let before = capture(&root);
-    let mut client = Client::start(&driver, &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     client.open(&path, source);
@@ -124,7 +124,7 @@ fn watching_manifest_and_lock_republishes_open_buffer_diagnostics() {
     write(&manifest_path, &initial);
     write(&path, source);
     cli(&driver, &root, &workspace, &["lock"], 0);
-    let mut client = Client::start(&driver, &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(
         1,
         "initialize",
@@ -165,15 +165,15 @@ fn watching_manifest_and_lock_republishes_open_buffer_diagnostics() {
     client.shutdown(2);
 }
 
-fn detached_edits(driver: &Path, root: &Path, cache: &Path, steps: &[(&str, &str)]) -> Vec<Value> {
+fn detached_edits(root: &Path, cache: &Path, steps: &[(&str, &str)]) -> Vec<Value> {
     let path = root.join("scratch.hirsel");
     let call = "fn caller() -> u64 { pick(5u64) }";
     let (mut client, stderr) = Client::spawn(
-        hirsel_test_platform::offline::offline_editor(driver)
+        super::lsp()
+            .arg("--stats")
             .current_dir(root)
             .env("XDG_CACHE_HOME", cache)
             .env("TMPDIR", root)
-            .env("HIRSEL_LSP_STATS", "1")
             .stderr(Stdio::piped()),
     );
     let mut work = BufReader::new(stderr.unwrap()).lines();
@@ -225,7 +225,6 @@ fn detached_edits(driver: &Path, root: &Path, cache: &Path, steps: &[(&str, &str
 
 #[test]
 fn detached_parameter_rename_and_diagnostic_edits_match_fresh_sessions() {
-    let driver = driver();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     fs::create_dir(root.join("workspace")).unwrap();
@@ -242,7 +241,7 @@ fn detached_parameter_rename_and_diagnostic_edits_match_fresh_sessions() {
         .iter()
         .map(|(name, body, ..)| (*name, *body))
         .collect();
-    let warm = detached_edits(&driver, &root, &root.join("warm"), &texts);
+    let warm = detached_edits(&root, &root.join("warm"), &texts);
     let mut fresh = BTreeMap::new();
     for (version, (step, reply)) in (1..).zip(steps.iter().zip(&warm)) {
         let (name, body, rule, work) = *step;
@@ -265,7 +264,7 @@ fn detached_parameter_rename_and_diagnostic_edits_match_fresh_sessions() {
         );
         let fresh = fresh.entry((name, body)).or_insert_with(|| {
             let cache = root.join(format!("fresh-{version}"));
-            detached_edits(&driver, &root, &cache, &[(name, body)]).remove(0)
+            detached_edits(&root, &cache, &[(name, body)]).remove(0)
         });
         assert_eq!(
             [&reply["signature"], &reply["diagnostics"]],

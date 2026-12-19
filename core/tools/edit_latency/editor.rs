@@ -178,6 +178,7 @@ pkg_v1.Package(name: "fixture.test/lib", version: "1.0.0", min_hirsel: "0.4.4", 
 
     let (client, stderr) = Client::spawn(
         run.command(&root)
+            .arg("lsp")
             .env("HIRSEL_LSP_STATS", "1")
             .stderr(Stdio::piped()),
     );

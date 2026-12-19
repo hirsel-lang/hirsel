@@ -11,7 +11,6 @@ pub(super) struct Client {
 impl Client {
     pub(super) fn spawn(command: &mut Command) -> (Self, Option<ChildStderr>) {
         let mut child = command
-            .arg("lsp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

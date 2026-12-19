@@ -16,7 +16,7 @@ RUSTFMT = 'tools/buck2/toolchains/rust-files/bin/rustfmt'
 SHARED_RUST_MODULES = {
     'core/front/support/cases.rs', 'core/tools/store_crash_bridge.rs',
     'core/tools/edit_latency.rs', 'core/tools/foreign_kit.rs',
-    'crates/hirsel-cli/src/lsp/unit_tests.rs', 'crates/hirsel-core-rt/testdata/embed_abi_fixture.rs',
+    'crates/hirsel-core-rt/testdata/embed_abi_fixture.rs',
     'crates/hirsel-core-rt/testdata/embed_stop_fixture.rs', 'crates/hirsel-driver-tests/fixtures/panic_fixture.rs',
     'crates/hirsel-llvm/tests/core_runtime/lib.rs', 'tools/decoder-fuzz/host_target.rs',
     'tools/tests/test_tool_profile.rs',

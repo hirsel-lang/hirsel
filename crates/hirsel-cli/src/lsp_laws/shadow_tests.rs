@@ -88,7 +88,7 @@ fn session(options: Option<Value>) -> (String, [Published; 2]) {
     let workspace = root.join("workspace");
     fs::create_dir(&workspace).unwrap();
     let path = root.join("arms.hirsel");
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     let mut params = json!({"workspaceFolders": [folder(&workspace)]});
     if let Some(options) = options {
         params["initializationOptions"] = options;

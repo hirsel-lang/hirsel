@@ -10,7 +10,7 @@ fn hcfg_queries_use_the_schema_and_unsaved_data_formatter() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let path = root.join("hirsel.hcfg");
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     let source = manifest("local/😀", "main");
@@ -96,7 +96,7 @@ fn hcfg_manifest_overlay_controls_workspace_checks_and_exact_diagnostics() {
     fs::remove_file(&path).unwrap();
     let before = capture(&workspace);
 
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     client.open(&path, &valid);
@@ -174,7 +174,7 @@ fn an_authority_refusal_sits_on_the_ceiling_it_exceeds() {
     write(&app, "pub fn main() -> Result[(), Exit] { Ok(()) }");
     cli(&driver, &root, &root, &["lock"], 0);
 
-    let mut client = Client::start(&driver, &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     client.open(&app_manifest, &declared);
@@ -425,7 +425,7 @@ fn registered_root_cli_and_editor_agree() {
         ),
     ];
 
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     client.open(&doc, valid);
@@ -541,7 +541,7 @@ fn unresolved_and_unavailable_roots_cli_and_editor_agree() {
     let unavailable = broken.join("site.hcfg");
     write(&unavailable, valid);
 
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     for (doc, status, code) in [
@@ -567,7 +567,7 @@ fn built_in_root_cli_and_editor_agree() {
     let text = "user_v1.Config(routes: [], bogus: true)\n";
     write(&doc, text);
     let report = data_check(&root, &doc, &[], 1);
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     client.open(&doc, text);
@@ -592,7 +592,7 @@ fn built_in_root_cli_and_editor_agree() {
     client.request(3, "textDocument/definition", on_routes);
     let target = client.response(3);
     let location = &target["result"][0];
-    let path = super::super::text::file_path(location["uri"].as_str().unwrap()).unwrap();
+    let path = super::file_path(location["uri"].as_str().unwrap()).unwrap();
     let shipped = fs::read_to_string(&path).unwrap();
     let start = shipped.find("routes:").unwrap();
     let end = start + "routes".len();
@@ -620,7 +620,7 @@ fn registered_root_later_failure_is_never_replaced_by_earlier_success() {
     let valid = "orders_v1.Site(name: \"north\", retries: 3)\n";
     let invalid = "orders_v1.Site(name: \"north\", retries: 9)\n";
 
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     client.open(&doc, invalid);
@@ -649,7 +649,7 @@ fn nested_config_queries_distinguish_map_keys_fields_and_value_slots() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let path = root.join("hirsel.hcfg");
-    let mut client = Client::start(&driver(), &root, &root.join("cache"));
+    let mut client = Client::start(&root, &root.join("cache"));
     client.request(1, "initialize", json!({}));
     assert!(client.response(1)["result"].is_object());
     let source = r#"pkg_v1.Package(dependencies: [("😀", Path(major: 1, authority: [Clock]))])"#;
