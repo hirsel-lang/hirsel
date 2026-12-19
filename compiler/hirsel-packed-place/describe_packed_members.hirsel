@@ -1,0 +1,127 @@
+type Hash = Inline[u8, 32]
+type Fault = admission.publication.AdmissionError
+type Debit = admission.publication.Debit
+type Candidate = admission.publication.Candidate
+type Body = admission.publication.LocalBody
+type Ref = admission.publication.Reference
+
+type Member {
+    group: Hash,
+    binding: admission.publication.GroupMember,
+}
+
+type Unit {
+    raw: Bytes,
+    body: admission.publication.DecodedBody,
+    targets: List[Hash],
+}
+
+type Source {
+    members: Map[Hash, Member],
+    pairs: Map[Hash, u64],
+    loaded: Map[Hash, u64],
+    units: List[Unit],
+    active: Option[admission.publication.Pack],
+    ordinal: u64,
+    cost: u64,
+}
+
+fn name(domain: String, pin: Hash, ordinal: Option[u32]) -> Hash {
+    let mut frame: Bytes = []
+    list.put_word_le(mut frame, string.byte_len(domain))
+    list.append(mut frame, string.as_bytes(domain))
+    list.put_word_le(mut frame, if option.is_some(ordinal) { 36u64 } else { 32u64 })
+    for i in 0u64 .. 32 { list.push(mut frame, pin[i]) }
+    if let Some(id) = ordinal { list.put_word_le(mut frame, id) }
+    std.sha256.hash(frame)
+}
+
+fn address(group: Hash, ordinal: u32) -> Hash {
+    name("hirsel.code-address.v1", group, Some(ordinal))
+}
+
+fn source(r: admit_serving.Release, mut d: Debit) -> Result[Source, Fault] {
+    let recipe = view r.candidate.recipe
+    let mut s = Source(members: map.new(), pairs: map.new(), loaded: map.new(), units: [],
+        active: None, ordinal: 0, cost: 0)
+    for i in 0u64 .. list.len(recipe.bodies) {
+        map.insert(mut s.pairs, recipe.bodies[i].body.hash, i)
+    }
+    for i in r.projection.exports[r.projection.serve_row] {
+        if i < list.len(recipe.groups) {
+            let obj = view recipe.groups[i]
+            let data = admission.publication.member(r.candidate, 2, obj)?
+            let rows = admission.publication.decode_group(data, mut d)?
+            let mut j = 0u32
+            for take row in rows {
+                map.insert(mut s.members, address(obj.hash, j), Member(group: obj.hash, binding: take row))
+                j += 1
+            }
+        } else {
+            let (pin, row) = view recipe.inline_groups[i-list.len(recipe.groups)]
+            map.insert(mut s.members, address(pin, 0), Member(group: pin, binding: clone(row)))
+        }
+    }
+    Ok(take s)
+}
+
+fn load_body(c: Candidate, pair: admission.publication.BodyRef, mut s: Source, mut d: Debit) -> Result[Bytes, Fault] {
+    if pair.pack == 0 { return Ok(clone(admission.publication.member(c, 0, pair.body)?)) }
+    if pair.pack != s.ordinal {
+        s.active = None
+        d.decoded -= s.cost
+        let before = d.decoded
+        let obj = view c.recipe.packs[pair.pack-1]
+        let payload = admission.publication.member(c, 0, obj)?
+        let raw = admission.publication.inflate_pack(payload, obj.hash, mut d)?
+        s.active = Some(admission.publication.decode_pack(take raw, mut d)?)
+        s.cost = d.decoded-before
+        s.ordinal = pair.pack
+    }
+    let Some(pack) = view s.active else { return Error(admission.publication.Missing(pair.body.hash)) }
+    let at = admission.publication.pack_entry(pack, pair.body.hash)?
+    admission.publication.unpack_body(pack, at, pair.body, mut d)
+}
+
+fn lookup(s: Source, key: Hash) -> Result[u64, Fault] {
+    let Some(member) = map.get(s.members, key) else { return Error(admission.publication.Missing(key)) }
+    let hash = member.binding.body
+    let Some(pair) = map.get(s.pairs, hash) else { return Error(admission.publication.Missing(hash)) }
+    Ok(pair)
+}
+
+fn load(c: Candidate, key: Hash, mut s: Source, mut d: Debit) -> Result[u64, Fault] {
+    if let Some(i) = map.get(s.loaded, key) { return Ok(i) }
+    let pair = lookup(s, key)?
+    let raw = load_body(c, c.recipe.bodies[pair], mut s, mut d)?
+    let body = admission.publication.decode_body(raw, mut d)?
+    let Some(m) = map.get(s.members, key) else { return Error(admission.publication.Missing(key)) }
+    let mut targets: List[Hash] = []
+    for i in 0u64 .. list.len(body.external) {
+        let target = match m.binding.slots[i] {
+            admission.publication.Internal(j) => address(m.group, j),
+            admission.publication.External(pin) => pin,
+            _ => return Error(admission.publication.Binding("Describe expected a callable slot")),
+        }
+        list.push(mut targets, target)
+    }
+    let id = list.len(s.units)
+    list.push(mut s.units, Unit(raw: take raw, body: take body, targets: take targets))
+    map.insert(mut s.loaded, key, id)
+    Ok(id)
+}
+
+type Function: key {
+    member: Hash,
+    local: u32,
+}
+
+fn resolve(u: Unit, key: Hash, id: u32) -> Result[Function, Fault] {
+    if option.is_some(u.body.module.functions[int.widen(id)].body) {
+        return Ok(Function(member: key, local: id))
+    }
+    for i in 0u64 .. list.len(u.body.external) {
+        if u.body.external[i] == id { return Ok(Function(member: u.targets[i], local: 0)) }
+    }
+    Error(admission.publication.Binding("Describe reached an unbound member"))
+}

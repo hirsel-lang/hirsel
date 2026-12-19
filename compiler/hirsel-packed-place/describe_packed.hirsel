@@ -1,0 +1,137 @@
+pub type Evaluated: codec {
+    status: u8,
+    stdout: Bytes,
+    stderr: Bytes,
+}
+
+type Launch {
+    digest: Hash,
+    revision: Hash,
+    target: Bytes,
+    n_place: u64,
+}
+
+fn launch_word(l: Launch, field: u64, index: u64) -> u64 {
+    match field {
+        0 => l.n_place,
+        1 | 17 => 32,
+        2 if index < 32 => int.widen(l.digest[index]),
+        3 => list.len(l.target),
+        4 if index < list.len(l.target) => int.widen(l.target[index]),
+        5 | 16 => 1,
+        18 if index < 32 => int.widen(l.revision[index]),
+        _ => 0,
+    }
+}
+
+fn unsupported(take why: String) -> Fault {
+    admission.publication.Unsupported(take why)
+}
+
+fn runtime(mut vm: Machine, op: u8, args: List[u64]) -> Result[List[u64], Fault] {
+    match op {
+        20 => Ok([0u64]),
+        33 => Ok([launch_word(vm.launch, args[0], args[1])]),
+        34 => {
+            vm.cells[args[0]].bytes = Some(clone(vm.launch.target))
+            Ok([])
+        },
+        35 => {
+            let Some(data) = view vm.cells[args[0]].bytes else { return Error(unsupported("Describe missing byte carrier")) }
+            list.append(mut vm.output, data)
+            Ok([1u64])
+        },
+        83 => Ok([]),
+        97 | 98 => {
+            let data = descriptor_bytes(vm, args[0], op == 98)?
+            vm.cells[args[1]].bytes = Some(take data)
+            if op == 98 { Ok([1u64]) } else { Ok([]) }
+        },
+        _ => Error(unsupported("Describe runtime operation \(op)")),
+    }
+}
+
+fn evaluate(r: admit_serving.Release, digest: Hash, revision: Hash, limits: admission.publication.Limits) -> Result[Evaluated, Fault] {
+    let mut d = admission.publication.debit(limits, r.root)
+    let mut s = source(r, mut d)?
+    let c = view r.candidate
+    let entry = c.recipe.exports[r.projection.serve_row].target.address
+    let launch = view c.recipe.launch
+    if launch.unit || !launch.exit_status { return Error(admission.publication.Binding("Serve must return Result[(), Exit]")) }
+    let metadata = Launch(digest, revision, target: clone(string.as_bytes(launch.target)), n_place: launch.n_place)
+    let mut vm = Machine(launch: take metadata, cells: [], output: [], functions: [], descriptors: [])
+    let _ = cell(mut vm)
+    let dest = cell(mut vm)
+    let mut args: List[u64] = [dest]
+    for _ in r.plan.parameters { list.push(mut args, 0u64) }
+    let mut stack: List[Frame] = []
+    let first = load(c, entry, mut s, mut d)?
+    let mut f = frame(s.units[first], first, Function(member: entry, local: 0), args, mut vm)?
+    loop {
+        let action = run(s.units[f.unit], mut f, mut vm)?
+        match take action {
+            Invoke(take callee, take inputs) => {
+                let id = load(c, callee.member, mut s, mut d)?
+                list.push(mut stack, take f)
+                f = frame(s.units[id], id, take callee, inputs, mut vm)?
+            },
+            Return(take values) => {
+                let Some(take parent) = list.pop(mut stack) else { break }
+                f = take parent
+                receive(mut f, values)?
+            },
+        }
+    }
+    let mut status = 0u8
+    if vm.cells[dest].tag != 0 {
+        let error = field(mut vm, dest, 1, 0)
+        let at = field(mut vm, error, 0, 0)
+        let code = vm.cells[at].word
+        status = if code >= 1 && code <= 100 { int.truncate(code) } else { 1u8 }
+    }
+    Ok(Evaluated(status, stdout: replace(mut vm.output, []), stderr: []))
+}
+
+/// Run the zero-grant entry of a locally admitted release. The caller has
+/// checked the product digest against its installed assembly.
+pub fn evaluate_description(r: admit_serving.Release, digest: Hash, limits: admission.publication.Limits) -> Result[Evaluated, Fault] {
+    let e = view r.candidate.recipe.exports[r.projection.serve_row]
+    let factory = match e.role {
+        admission.publication.Place(links) => links[2].address,
+        admission.publication.Program => e.target.address,
+        _ => return Error(admission.publication.Binding("missing Serve export named main")),
+    }
+    let revision = name("hirsel.code-revision.v2", factory, None)
+    let result = bound bytes r.plan.root_limit { evaluate(r, digest, revision, limits) }
+    match take result {
+        Ok(take answer) => take answer,
+        Error(_) => Error(admission.publication.Refused("Describe exceeded the root allowance")),
+    }
+}
+
+pub fn describe_packed(r: admit_serving.Release, image: Bytes, digest: Hash, n_place: u64,
+                       limits: admission.publication.Limits) -> Result[Evaluated, Fault] {
+    if r.candidate.recipe.launch.n_place != n_place {
+        return Error(admission.publication.Binding("the inspection allowance differs from the admitted release"))
+    }
+    if r.plan.executor != admit_serving.Packed || option.is_none(r.projection.place) {
+        return Error(admission.publication.Binding("the release is no packed Place"))
+    }
+    let module = hirsel_mod.read(image) ?=> |why| admission.publication.Binding(take why)
+    if module.header.coreir != r.root || hirsel_mod.digest(image) != digest {
+        return Error(admission.publication.Binding("the packed assembly does not match the admitted release"))
+    }
+    Ok(launcher_result(evaluate_description(r, digest, limits)?))
+}
+
+fn launcher_result(take answer: Evaluated) -> Evaluated {
+    let mut result = take answer
+    if (result.status != 0 && result.status != 2) || list.is_empty(result.stdout) {
+        let status = result.status
+        list.clear(mut result.stdout)
+        let message = "hirsel pack host --describe-admitted: Serve exited with status \(status) before emitting Describe\n"
+        list.append(mut result.stderr, string.as_bytes(message))
+        if status == 0 || status == 2 { result.status = 70 }
+    }
+    take result
+}

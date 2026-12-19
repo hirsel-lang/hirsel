@@ -1,0 +1,282 @@
+type Cell {
+    word: u64,
+    tag: u64,
+    bytes: Option[Bytes],
+    fields: Map[(u64, u64), u64],
+}
+
+type Machine {
+    launch: Launch,
+    cells: List[Cell],
+    output: Bytes,
+    functions: List[Function],
+    descriptors: List[Descriptor],
+}
+
+type Frame {
+    unit: u64,
+    function: Function,
+    block: u64,
+    pc: u64,
+    values: List[u64],
+    slots: List[u64],
+    places: List[u64],
+    results: List[u64],
+}
+
+type Action = Invoke(Function, List[u64]) | Return(List[u64])
+
+fn cell(mut vm: Machine) -> u64 {
+    let n = list.len(vm.cells)
+    list.push(mut vm.cells, Cell(word: 0, tag: 0, bytes: None, fields: map.new()))
+    n
+}
+
+fn field(mut vm: Machine, base: u64, arm: u64, index: u64) -> u64 {
+    if let Some(at) = map.get(vm.cells[base].fields, (arm, index)) { return at }
+    let at = cell(mut vm)
+    map.insert(mut vm.cells[base].fields, (arm, index), at)
+    at
+}
+
+fn id(r: Ref) -> u64 { int.widen(r.id) }
+
+fn read_index(raw: Bytes, mut at: u64) -> u64 {
+    let mut result = 0u64
+    let mut shift = 0u64
+    loop {
+        let v: u64 = int.widen(raw[at])
+        at += 1
+        result |= (v & 127) << shift
+        if v < 128 { return result }
+        shift += 7
+    }
+}
+
+fn place(raw: Bytes, row: admission.publication.TableRow, f: Frame, mut vm: Machine) -> Result[u64, Fault] {
+    let base = view row.refs[0]
+    let mut ptr = match base.kind {
+        admission.publication.SlotRef => f.slots[id(base)],
+        admission.publication.ValueRef => f.values[id(base)],
+        admission.publication.AddressRef => f.places[id(base)],
+        _ => return Error(unsupported("Describe address base")),
+    }
+    let mut at = base.end
+    let count = read_index(raw, mut at)
+    for _ in 0u64 .. count {
+        if ptr == 0 || ptr >= list.len(vm.cells) { return Error(unsupported("Describe null address")) }
+        let step = raw[at]
+        at += 1
+        match step {
+            0 => { ptr = vm.cells[ptr].word },
+            1 | 2 => {
+                let arm = if step == 2 { read_index(raw, mut at) } else { 0u64 }
+                let index = read_index(raw, mut at)
+                if step != 1 || index != 0 || option.is_none(vm.cells[ptr].bytes) {
+                    ptr = field(mut vm, ptr, arm, index)
+                }
+            },
+            3 => { ptr = field(mut vm, ptr, 0, f.values[read_index(raw, mut at)]) },
+            6 => {
+                if raw[at] != 1 { return Error(unsupported("Describe non-length carrier projection")) }
+                at += 1
+                let n = match vm.cells[ptr].bytes {
+                    Some(data) => list.len(data),
+                    None => return Error(unsupported("Describe missing carrier length")),
+                }
+                ptr = field(mut vm, ptr, 0, 1)
+                vm.cells[ptr].word = n
+            },
+            _ => return Error(unsupported("Describe address step \(step)")),
+        }
+    }
+    if ptr == 0 || ptr >= list.len(vm.cells) { return Error(unsupported("Describe invalid address")) }
+    Ok(ptr)
+}
+
+fn receive(mut f: Frame, values: List[u64]) -> Result[(), Fault] {
+    if list.len(f.results) != list.len(values) { return Error(unsupported("Describe result arity")) }
+    for i in 0u64 .. list.len(values) { f.values[f.results[i]] = values[i] }
+    list.clear(mut f.results)
+    Ok(())
+}
+
+fn enter(b: Body, mut f: Frame, block: u64, args: List[u64]) -> Result[(), Fault] {
+    let params = view b.blocks[block].params.refs
+    if list.len(params) != list.len(args) { return Error(unsupported("Describe parameter arity")) }
+    for i in 0u64 .. list.len(args) { f.values[id(params[i])] = args[i] }
+    f.block = block
+    f.pc = b.blocks[block].insts.start
+    Ok(())
+}
+
+fn frame(u: Unit, unit: u64, take function: Function, args: List[u64], mut vm: Machine) -> Result[Frame, Fault] {
+    let Some(b) = view u.body.module.functions[int.widen(function.local)].body else {
+        return Error(unsupported("Describe missing body"))
+    }
+    let mut f = Frame(unit, function: take function, block: 0, pc: 0,
+        values: std.list.filled(list.len(b.values), 0u64), places: std.list.filled(list.len(b.addresses), 0u64),
+        slots: [], results: [])
+    for _ in b.slots { list.push(mut f.slots, cell(mut vm)) }
+    enter(b, mut f, 0, args)?
+    Ok(take f)
+}
+
+fn arguments(f: Frame, refs: List[Ref], first: u64, end: u64) -> List[u64] {
+    let mut args: List[u64] = []
+    for i in first .. end {
+        let r = view refs[i]
+        let word = if r.kind == admission.publication.AddressRef { f.places[id(r)] } else { f.values[id(r)] }
+        list.push(mut args, word)
+    }
+    take args
+}
+
+fn call(u: Unit, c: admission.publication.Call, mut f: Frame, mut vm: Machine) -> Result[Option[Action], Fault] {
+    let refs = view c.row.refs
+    let args = arguments(f, refs, c.args, c.results.start)
+    for i in c.results.start .. c.results.end { list.push(mut f.results, id(refs[i])) }
+    let tag = u.raw[c.row.start]
+    if tag == 2 {
+        let values = runtime(mut vm, u.raw[c.row.start+1], args)?
+        receive(mut f, values)?
+        return Ok(None)
+    }
+    if tag == 0 {
+        let callee = resolve(u, f.function.member, refs[0].id)?
+        return Ok(Some(Invoke(take callee, take args)))
+    }
+    if tag == 1 {
+        let target = f.values[id(refs[0])]
+        if target != 0 && target <= list.len(vm.functions) {
+            return Ok(Some(Invoke(clone(vm.functions[target-1]), take args)))
+        }
+    }
+    Error(unsupported("Describe callee \(tag)"))
+}
+
+fn comparison(op: u8, a: u64, b: u64) -> bool {
+    match op {
+        0 => a == b, 1 => a != b, 2 => a < b, 3 => a <= b, 4 => a > b, _ => a >= b,
+    }
+}
+
+fn binary(op: u8, a: u64, b: u64, width: u64) -> Result[u64, Fault] {
+    let result = match op {
+        0 => int.checked_add(a, b),
+        1 => int.checked_sub(a, b),
+        2 => int.checked_mul(a, b),
+        3 if b != 0 => Some(a/b),
+        4 if b != 0 => Some(a%b),
+        5 if b < width => Some(a << b),
+        6 if b < width => Some(a >> b),
+        7 => Some(a & b),
+        8 => Some(a | b),
+        9 => Some(a ^ b),
+        10 => Some(if a < b { a } else { b }),
+        11 => Some(if a > b { a } else { b }),
+        _ => None,
+    }
+    let Some(v) = result else { return Error(unsupported("Describe arithmetic failure or unsupported operator \(op)")) }
+    if width < 64 && v >= (1u64 << width) { return Error(unsupported("Describe arithmetic overflow")) }
+    Ok(v)
+}
+
+fn scalar(raw: Bytes, b: Body, t: u8, r: List[Ref], f: Frame) -> Result[u64, Fault] {
+    let at = r[0].end
+    if t == 0 { return Ok(list.word_le(raw, at)) }
+    let op = raw[at]
+    let lane = b.lanes[id(r[1])]
+    let a = f.values[id(r[1])]
+    if t == 4 && op == 1 { return Ok(if a == 0 { 1u64 } else { 0u64 }) }
+    let width = match lane {
+        0 | 6 => 8u64,
+        7 => 16u64,
+        1 | 8 => 32u64,
+        9 | 12 => 64u64,
+        _ => return Error(unsupported("Describe scalar lane \(lane)")),
+    }
+    if t == 4 {
+        if op == 2 { return Ok((~a) & (0xffffffffffffffffu64 >> (64-width))) }
+        return Error(unsupported("Describe unary operation \(op)"))
+    }
+    let right = f.values[id(r[2])]
+    if t == 6 { return Ok(if comparison(op, a, right) { 1u64 } else { 0u64 }) }
+    binary(op, a, right, width)
+}
+
+fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
+    let Some(b) = view u.body.module.functions[int.widen(f.function.local)].body else {
+        return Error(unsupported("Describe absent body"))
+    }
+    let raw = view u.raw
+    loop {
+        let block = view b.blocks[f.block]
+        while f.pc < block.insts.end {
+            let ins = view b.instructions[f.pc]
+            f.pc += 1
+            let t = ins.opcode
+            let r = view ins.operands.refs
+            match t {
+                0 | 4 | 5 | 6 => {
+                    let v = scalar(raw, b, t, r, f)?
+                    f.values[id(r[0])] = v
+                },
+                2 => {
+                    let target = resolve(u, f.function.member, r[1].id)?
+                    f.values[id(r[0])] = function_word(mut vm, target)
+                },
+                3 => {
+                    f.values[id(r[0])] = descriptor(u, f.function.member, r, mut vm)?
+                },
+                11 => {
+                    let a = id(r[0])
+                    let ptr = place(raw, b.addresses[a], f, mut vm)?
+                    f.places[a] = ptr
+                },
+                12 => {
+                    let ptr = f.places[id(r[1])]
+                    let mode = raw[r[1].end]
+                    if mode == 0 || mode == 1 {
+                        f.values[id(r[0])] = vm.cells[ptr].word
+                        if mode == 1 { vm.cells[ptr].word = 0 }
+                    } else { return Error(unsupported("Describe read mode \(mode)")) }
+                },
+                13 => { vm.cells[f.places[id(r[0])]].word = f.values[id(r[1])] },
+                14 => { vm.cells[f.slots[id(r[0])]] = Cell(word: 0, tag: 0, bytes: None, fields: map.new()) },
+                15 | 37 | 43 | 49 | 50 => (),
+                17 => {
+                    if let Some(take action) = call(u, b.calls[id(r[0])], mut f, mut vm)? { return Ok(take action) }
+                },
+                18 => { f.values[id(r[0])] = f.places[id(r[1])] },
+                22 | 44 => {
+                    if raw[r[1].end] != 0 { return Error(unsupported("Describe partial copy")) }
+                    transfer(mut vm, f.places[id(r[0])], f.places[id(r[1])])
+                },
+                55 => carrier(u, f, r, mut vm)?,
+                24 => { f.values[id(r[0])] = vm.cells[f.places[id(r[1])]].tag },
+                25 => {
+                    let mut at = r[0].end
+                    vm.cells[f.places[id(r[0])]].tag = read_index(raw, mut at)
+                },
+                _ => return Error(unsupported("Describe instruction \(t)")),
+            }
+        }
+        let term = view block.term
+        let refs = view term.row.refs
+        let which = match term.opcode {
+            0 => 0u64,
+            1 => if f.values[id(refs[0])] != 0 { 1u64 } else { 2u64 },
+            2 => {
+                let mut n = 0u64
+                while n < list.len(term.arms) && term.arms[n] != f.values[id(refs[0])] { n += 1 }
+                n+1
+            },
+            3 => return Ok(Return(arguments(f, refs, 0, list.len(refs)))),
+            _ => return Error(unsupported("Describe terminator \(term.opcode)")),
+        }
+        let edge = view b.edges[id(refs[which])].refs
+        let args = arguments(f, edge, 1, list.len(edge))
+        enter(b, mut f, id(edge[0]), args)?
+    }
+}
