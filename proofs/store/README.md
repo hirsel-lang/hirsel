@@ -115,14 +115,14 @@ witnesses still hold, but their state counts predate it.
 
 | Check | Outcome |
 |---|---|
-| `StoreRetention` v2164 (retention bounds) † | no error; 467,410 distinct states, depth 20, about 8 min |
+| `StoreRetention` v2164 (retention bounds) | no error; 424,196 distinct states, depth 21, about 26 min on 2 workers |
 | `StoreRetention` v2164, fork row on, one key, no crash (`--deep`, `retention_fork`) † | no error; 1,634,153 distinct states, depth 26, about 25 min |
 | `StoreRetention` v2164, fork row on, one key, one crash, three stamps, three packs (run once by hand, not in the runner) † | no error; 3,662,469 distinct states, depth 26, about 60 min |
 | `StoreRetention` v2164, fork row on, one key, one crash, two stamps, two packs (`retention_fork_crash`) | no error; 23,175 distinct states, depth 16, about 45 s on 2 workers. Witness `NoForkCrashDelete` reached at depth 5: a published fork, main's divergence, a crash and reopen with the child durable, then the child's deletion |
 | `StoreRetention` v2164, export lease on (`--deep`) | not rerun since the v2.164 fold (1,403,440 distinct states under the v2161 model) |
-| `StoreRetention` v2164, build pin on (`retention_build`) † | no error; 302,662 distinct states, depth 23, about 5 min |
-| `StoreRetention` v2164, tail base on (`retention_tail`) † | no error; 304,456 distinct states, depth 23, about 3 min |
-| `StoreRetention` count3157 (3157's rejected rule) † | no error; 633,996 distinct states, depth 23, about 11 min |
+| `StoreRetention` v2164, build pin on (`retention_build`) | no error; 310,203 distinct states, depth 21, about 16 min on 2 workers |
+| `StoreRetention` v2164, tail base on (`retention_tail`) | no error; 270,388 distinct states, depth 22, about 6 min on 2 workers |
+| `StoreRetention` count3157 (3157's rejected rule) | no error; 610,802 distinct states, depth 22, about 34 min on 2 workers |
 | `StoreForkJournal` (`fork_journal`: two names, ids up to 3, two crashes) | no error; 2,012 distinct states, depth 30, about 1 s on 2 workers |
 | `StoreRetention` v2157 | `RetainReachable` violated: the 3160 hole (`traces/tiered-idle-v2157.txt`) |
 | `StoreRetention` v2157_restart | `Progress` violated (`traces/tiered-idle-v2157-restart.txt`) |
