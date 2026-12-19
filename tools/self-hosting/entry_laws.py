@@ -1,4 +1,11 @@
-"""Direct entry checks on the two registered Linux shells."""
+"""Paired Linux x86-64 + Linux AArch64 (qemu-aarch64) registered-shell parity helpers.
+
+Imported by `tools/self-hosting/registered_shell.py` (Buck `direct-source-shell` gate) to run
+compiled ELF binaries on both native x86-64 and `qemu-aarch64` against the reference driver
+oracle (exit codes, stderr assertion formatting, Stdout drop order, and live Tasks shells).
+Single-arch x86-64 Direct cleanup/growth/isolate laws and AArch64 entry capability gating now
+also run in parallel native `@test` in `compiler/hirsel-compiler/tests/direct_entry_laws.hirsel`.
+"""
 from pathlib import Path
 import subprocess
 
@@ -83,12 +90,6 @@ fn main() -> i64 {
         assertions = work / ("assertions-" + arch)
         assertions.mkdir()
         check_integer_assertions(compiler, kit, assertions, runner)
-
-    shell, pin = arm
-    source = b"fn main(c: Clock) -> Result[(), Exit] { Ok(()) }\n"
-    refused = subprocess.run([compiler, "standalone", "--shell", str(len(shell)), "--descriptor", pin,
-                              "--grant", "Clock", f"main:{len(source)}"], input=shell + source, capture_output=True)
-    expect(refused, 70, b"", b"unsupported AArch64 entry capability\n")
 
 
 def check_cleanup(paired):

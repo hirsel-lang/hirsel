@@ -1,0 +1,390 @@
+// Native Hirsel @test laws covering Direct entry cleanup, MEM-24 list growth,
+// borrowed byte literals, generic resource drop, isolate stack/capacity causes,
+// and AArch64 entry capability gating — migrated from `tools/self-hosting/entry_laws.py`
+// and `tools/self-hosting/empty_lists.hirsel`.
+
+type EmptyPair {
+    left: Bytes,
+    right: Bytes,
+}
+
+fn empty_pair() -> EmptyPair noalloc {
+    EmptyPair(left: list.new(), right: list.new())
+}
+
+// MEM-24 grows to max(needed, 4, 2 * capacity) before rounding the charge.
+fn byte_growth_law(n: u64, capacity: u64, price: u64) -> bool {
+    let mut xs: Bytes = list.new()
+    let Ok(Error(c)) = (
+        bound bytes (price - 1) {
+            list.try_reserve(mut xs, n)
+        }
+    ) else {
+        return false
+    }
+    if c.requested != price || c.available != price - 1 || list.capacity(xs) != 0 {
+        return false
+    }
+    let Ok(Ok(())) = (
+        bound bytes price {
+            list.try_reserve(mut xs, n)
+        }
+    ) else {
+        return false
+    }
+    list.capacity(xs) == capacity && list.len(xs) == 0
+}
+
+fn growth_chain_law() -> bool {
+    let mut xs: Bytes = list.new()
+    for i in 0u64 .. 17 {
+        list.push(mut xs, int.narrow(i))
+        let want: u64 = if i < 4 {
+            4
+        } else if i < 8 {
+            8
+        } else if i < 16 {
+            16
+        } else {
+            32
+        }
+        if list.capacity(xs) != want || xs[i] != int.narrow(i) {
+            return false
+        }
+    }
+    list.reserve(mut xs, 15)
+    list.capacity(xs) == 32 && xs[0] == 0 && xs[16] == 16
+}
+
+fn exact_capacity_law(n: u64) -> bool {
+    let r = bound bytes (8 * n) {
+        let mut xs: List[u64] = list.with_capacity(n)
+        list.reserve(mut xs, n)
+        list.capacity(xs) == n && list.is_empty(xs)
+    }
+    match r {
+        Ok(ok) => ok,
+        Error(_) => false,
+    }
+}
+
+fn fifth_address_law() -> bool {
+    let mut xs: List[Ip] = list.new()
+    for i in 0u64 .. 4 {
+        result.unwrap(list.try_reserve(mut xs, 1))
+        list.push(mut xs, V4(127, 0, 0, int.narrow(i)))
+    }
+    let Ok(Error(c)) = (
+        bound bytes 0 {
+            list.try_reserve(mut xs, 1)
+        }
+    ) else {
+        return false
+    }
+    // Ip is an 8-byte tag plus max(4, 8 * 2) bytes of payload.
+    c.requested == 192 && c.available == 0 && list.capacity(xs) == 4 && xs[3] == V4(127, 0, 0, 3)
+}
+
+@test
+fn direct_entry_empty_lists_zero_alloc_and_growth_prices() -> Result[(), ()] {
+    assert(byte_growth_law(1, 4, 8))
+    assert(byte_growth_law(7, 7, 8))
+    assert(byte_growth_law(8, 8, 8))
+    assert(byte_growth_law(9, 9, 16))
+    assert(growth_chain_law())
+    assert(exact_capacity_law(0))
+    assert(exact_capacity_law(1))
+    assert(exact_capacity_law(9))
+    assert(fifth_address_law())
+
+    let Ok(take pair) = (
+        bound bytes 0 {
+            empty_pair()
+        }
+    ) else {
+        fail("empty_pair alloc")
+    }
+    let mut p = take pair
+    let Ok(Error(c)) = (
+        bound bytes 15 {
+            list.try_reserve(mut p.left, 16)
+        }
+    ) else {
+        fail("expected 15-byte refusal")
+    }
+    assert(c.requested == 16 && c.available == 15)
+    assert(list.capacity(p.left) == 0)
+    let Ok(Ok(())) = (
+        bound bytes 16 {
+            list.try_reserve(mut p.left, 16)
+        }
+    ) else {
+        fail("expected 16-byte reserve")
+    }
+    list.push(mut p.left, 42)
+    assert(p.left[0] == 42 && list.capacity(p.right) == 0 && list.is_empty(p.right))
+    Ok(())
+}
+
+fn inspect_lent_bytes(data: Bytes) -> u64 noalloc {
+    list.capacity(data) * 1000 + list.len(data) * 100 + int.widen(data[2])
+}
+
+fn generic_lent_bytes[T: integer](data: Bytes, n: T) -> u64 noalloc {
+    let _ = n
+    inspect_lent_bytes(data)
+}
+
+fn change_taken_bytes(take data: Bytes) -> u64 {
+    let Error(refused) = (
+        bound bytes 1 {
+            ()
+        }
+    ) else {
+        fail("missing literal charge")
+    }
+    assert(refused.requested == 1 && refused.available == 0)
+    data[2] = b'Z'
+    int.widen(data[2])
+}
+
+@test
+fn direct_entry_lent_bytes_literals_and_take_charge() -> Result[(), ()] {
+    let read: fn(Bytes) -> u64 = inspect_lent_bytes
+    let Ok(a) = (
+        bound bytes 0 {
+            inspect_lent_bytes(br#"a"z"#)
+        }
+    ) else {
+        fail("raw literal")
+    }
+    let Ok(b) = (
+        bound bytes 0 {
+            generic_lent_bytes(b"x\x00z", 1u8)
+        }
+    ) else {
+        fail("generic literal")
+    }
+    let Ok(c) = (
+        bound bytes 0 {
+            read((b"xyz" : Bytes))
+        }
+    ) else {
+        fail("fn value literal")
+    }
+    assert(a == 3422 && b == 3422 && c == 3422)
+    let Ok(changed) = (
+        bound bytes 8 {
+            change_taken_bytes(b"xyz")
+        }
+    ) else {
+        fail("take literal")
+    }
+    assert(changed == 90 && inspect_lent_bytes(b"xyz") == 3422)
+    Ok(())
+}
+
+resource type HeldItem[T] {
+    item: T,
+    check_item: fn(T) noalloc,
+} drop(h) noalloc {
+    (h.check_item)(h.item)
+}
+
+fn check_held_number(n: u64) noalloc {
+    assert(n == 52)
+}
+
+fn check_held_pair(p: (u64, u64)) noalloc {
+    assert(p == (41, 77))
+}
+
+@test
+fn direct_entry_generic_resource_cleanup_under_zero_bytes() -> Result[(), ()] {
+    let Ok(take a) = HeldItem(item: 52u64, check_item: check_held_number) else {
+        fail("number")
+    }
+    let Ok(take b) = HeldItem(item: (41u64, 77u64), check_item: check_held_pair) else {
+        fail("pair")
+    }
+    let Ok(()) = (
+        bound bytes 0 {
+            drop(take b)
+        }
+    ) else {
+        fail("drop pair")
+    }
+    drop(take a)
+    Ok(())
+}
+
+fn wake_held(take pin: HeldItem[u64], token: u64) {
+    assert(token == 77)
+    drop(take pin)
+}
+
+fn post_held(ready: scoped fn(take HeldItem[u64], u64)) {
+    let Ok(take pin) = HeldItem(item: 52u64, check_item: check_held_number) else {
+        fail("pin")
+    }
+    ready(take pin, 77)
+    let Ok(take extra) = HeldItem(item: 52u64, check_item: check_held_number) else {
+        fail("extra")
+    }
+    let _ = take extra
+}
+
+fn early_held(ready: scoped fn(take HeldItem[u64], u64), stop: bool) {
+    let Ok(take pin) = HeldItem(item: 52u64, check_item: check_held_number) else {
+        fail("early pin")
+    }
+    ready(
+        take pin,
+        if stop {
+            return
+        } else {
+            77
+        },
+    )
+}
+
+@test
+fn direct_entry_callback_cleanup_scoped_take_and_early_return() -> Result[(), ()] {
+    post_held(wake_held)
+    post_held(
+        scoped fn(take pin: HeldItem[u64], token: u64) {
+            assert(token == 77)
+            drop(take pin)
+        },
+    )
+    let Ok(take d) = HeldItem(item: 52u64, check_item: check_held_number) else {
+        fail("direct")
+    }
+    wake_held(take d, 77)
+    early_held(wake_held, true)
+    Ok(())
+}
+
+@test
+fn direct_entry_isolate_catches_assert_and_capacity_exhaustion() -> Result[(), ()] {
+    // PROG-3 caught integer assertion inside isolate.
+    let Ok(Error(_)) = isolate(
+        fn() -> i64 {
+            assert(7u8 == 8)
+            0
+        },
+    ) else {
+        fail("expected caught assert inside isolate")
+    }
+
+    // Zero-byte bound refuses to allocate an isolate frame itself.
+    let Ok(true) = (
+        bound bytes 0 {
+            let r = isolate(
+                fn() -> u64 {
+                    1
+                },
+            )
+            match take r {
+                Error(_) => true,
+                _ => false,
+            }
+        }
+    ) else {
+        fail("expected bound bytes 0 to refuse isolate frame")
+    }
+
+    // Capacity exhaustion inside isolate produces a Capacity cause.
+    let r = isolate(
+        fn() -> Result[Bytes, Capacity] {
+            bound bytes 256 {
+                let mut b: Bytes = list.new()
+                list.fill(mut b, 4096u64, 1u8)
+                take b
+            }
+        },
+    )
+    let mut cap_seen = false
+    if let Ok(Error(causes)) = take r {
+        for cause in causes {
+            if let Capacity(_) = cause.kind {
+                cap_seen = true
+            }
+        }
+    }
+    assert(cap_seen)
+    Ok(())
+}
+
+@test
+fn direct_entry_aarch64_capability_policy_gates_unsupported_grants() -> Result[(), ()] {
+    // Env and Process are refused on AArch64 Linux; Clock is accepted.
+    let env_src = "pub fn main(e: Env) -> Result[(), Exit] { let _ = e\nOk(()) }\n"
+    let Ok(take env_parsed) = check.read(clone(string.as_bytes(env_src)), 65536) else {
+        fail("env parse")
+    }
+    let mut env_m = take env_parsed
+    let Ok(take env_c) = check.check(mut env_m) else {
+        fail("env check")
+    }
+    let mut s_env = native.session()
+    let Error(
+        env_why,
+    ) = native.shell_target(
+        mut s_env,
+        env_m,
+        env_c,
+        [option.unwrap(native.grant("Env=HOME"))],
+        member.Aarch64Linux,
+        true,
+    ) else {
+        fail("AArch64Linux must refuse Env entry capability")
+    }
+    assert(env_why == "unsupported AArch64 entry capability")
+
+    let proc_src = "pub fn main(p: Process) -> Result[(), Exit] { let _ = p\nOk(()) }\n"
+    let Ok(take proc_parsed) = check.read(clone(string.as_bytes(proc_src)), 65536) else {
+        fail("proc parse")
+    }
+    let mut proc_m = take proc_parsed
+    let Ok(take proc_c) = check.check(mut proc_m) else {
+        fail("proc check")
+    }
+    let mut s_proc = native.session()
+    let Error(
+        proc_why,
+    ) = native.shell_target(
+        mut s_proc,
+        proc_m,
+        proc_c,
+        [option.unwrap(native.grant("Process"))],
+        member.Aarch64Linux,
+        true,
+    ) else {
+        fail("AArch64Linux must refuse Process entry capability")
+    }
+    assert(proc_why == "unsupported AArch64 entry capability")
+
+    let clk_src = "pub fn main(c: Clock) -> Result[(), Exit] { let _ = host.mono_ns(c)\nOk(()) }\n"
+    let Ok(take clk_parsed) = check.read(clone(string.as_bytes(clk_src)), 65536) else {
+        fail("clk parse")
+    }
+    let mut clk_m = take clk_parsed
+    let Ok(take clk_c) = check.check(mut clk_m) else {
+        fail("clk check")
+    }
+    let mut s_clk = native.session()
+    let Ok(
+        _,
+    ) = native.shell_target(
+        mut s_clk,
+        clk_m,
+        clk_c,
+        [option.unwrap(native.grant("Clock"))],
+        member.Aarch64Linux,
+        true,
+    ) else {
+        fail("AArch64Linux must accept Clock entry capability")
+    }
+    Ok(())
+}
