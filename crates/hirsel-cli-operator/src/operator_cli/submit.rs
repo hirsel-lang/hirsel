@@ -319,7 +319,6 @@ pub fn deploy(compiler: hirsel_core_ids::CompilerIdentity, req: Request<O>) -> i
 }
 #[cfg(test)]
 pub(super) fn submit_for_test(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
-    hirsel_core_eval::validate::install();
     submit(crate::TEST_COMPILER, req, env)
 }
 

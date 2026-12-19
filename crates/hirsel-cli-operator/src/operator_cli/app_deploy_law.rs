@@ -306,3 +306,26 @@ fn missing_native_helper_refuses_before_review() {
     assert!(why.contains("hirsel-native"), "{why}");
     assert!(!p.path().join("hirsel.lock").exists());
 }
+
+#[test]
+fn lower_refuses_an_unbound_reviewed_asset() {
+    let dir = project();
+    let mut review = open(dir.path(), true, &[], &[]).unwrap();
+    let file = review
+        .plan
+        .ship
+        .files
+        .iter_mut()
+        .find(|f| f.owner == "api")
+        .expect("reviewed site");
+    file.destination = "assets/elsewhere/index".into();
+    let why = review
+        .declaration(&[])
+        .err()
+        .expect("unbound reviewed asset accepted");
+    assert!(
+        why.to_string()
+            .contains("unbound reviewed asset assets/elsewhere/index"),
+        "{why}"
+    );
+}

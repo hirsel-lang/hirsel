@@ -11,7 +11,7 @@ use hirsel_code_admission::app::{
     native::{Capture, Manifests, Native, ReleaseInputs},
 };
 use hirsel_pkg::package_store::PackageStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
@@ -211,6 +211,7 @@ impl Declaration {
         assignments: &[String],
     ) -> Result<Self, Error> {
         let manifest = |selector: &str| captured_manifest(capture, selector);
+        let mut claimed = BTreeSet::new();
         let selector = |key: &str, kinds: &[Kind]| {
             plan.provenance
                 .iter()
@@ -248,9 +249,49 @@ impl Declaration {
                 manifest_digest,
             };
             for fact in plan.release.configuration.iter().filter(|f| &f.key == key) {
+                if matches!(fact.kind, Kind::Class | Kind::Assets | Kind::PlaceAssets)
+                    && !claimed.insert((key.as_str(), fact.kind, fact.slot.as_str()))
+                {
+                    return Err(format!("duplicate reviewed slot {key}.{}", fact.slot).into());
+                }
+                if fact.kind == Kind::Class {
+                    let path = Path::new(&fact.selector).join("hirsel.hcfg");
+                    let dir = hirsel_pkg::package_files::open_directory(&capture.root)?;
+                    let live = hirsel_pkg::package_files::walk(&dir, &path)
+                        .and_then(|file| file.read(4 << 20))
+                        .map_err(|why| why.explain("workspace", "a template manifest"))?;
+                    if live.bytes.as_ref() != capture.manifest(&fact.selector)?.as_ref() {
+                        return Err(format!(
+                            "APP-STALE: class ceiling changed for {}",
+                            fact.selector
+                        )
+                        .into());
+                    }
+                }
                 lower(&mut root, fact, plan, &manifest)?;
             }
             roots.push(root);
+        }
+        for (fact, _) in &plan.provenance {
+            if matches!(fact.kind, Kind::Class | Kind::Assets | Kind::PlaceAssets)
+                && roots.iter().any(|root| root.name == fact.key)
+                && !claimed.contains(&(fact.key.as_str(), fact.kind, fact.slot.as_str()))
+            {
+                return Err(format!("unbound reviewed slot {}.{}", fact.key, fact.slot).into());
+            }
+        }
+        for file in &plan.ship.files {
+            if matches!(file.reason, Kind::Assets | Kind::PlaceAssets)
+                && !file
+                    .destination
+                    .strip_prefix("assets/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(slot, _)| {
+                        claimed.contains(&(file.owner.as_str(), file.reason, slot))
+                    })
+            {
+                return Err(format!("unbound reviewed asset {}", file.destination).into());
+            }
         }
         let digest = hirsel_core_ids::hex::decode_lower_32(&plan.desired_state_digest)
             .ok_or("invalid desired state digest")?;
