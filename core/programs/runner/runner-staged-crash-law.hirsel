@@ -1,8 +1,9 @@
 /// Where a crash fixture reports: its process's stdout, or a simulated run's
-/// marks, with the gate that unmounts the run's disk and the run's kill switch.
+/// marks, with the gate that unmounts the run's disk, the run's kill switch and
+/// the disk's write-parking permits.
 pub type CrashOut: send =
     Real(Stdout)
-    | Sim(Sender[String], Sender[std.sim.fs.ServeGate], Sender[bool])
+    | Sim(Sender[String], Sender[std.sim.fs.ServeGate], Sender[bool], Sender[Sender[Sender[()]]])
 
 fn crash_out_copy(out: CrashOut) -> CrashOut {
     match out {
@@ -11,7 +12,13 @@ fn crash_out_copy(out: CrashOut) -> CrashOut {
             marks,
             gates,
             kill,
-        ) => Sim(channel.sender(marks), channel.sender(gates), channel.sender(kill)),
+            permits,
+        ) => Sim(
+            channel.sender(marks),
+            channel.sender(gates),
+            channel.sender(kill),
+            channel.sender(permits),
+        ),
     }
 }
 
@@ -21,9 +28,37 @@ fn crash_say(out: CrashOut, take text: String) -> Result[(), ()] waits {
             Ok(()) => Ok(()),
             Error(_) => Error(()),
         },
-        Sim(marks, _, _) => {
+        Sim(marks, _, _, _) => {
             let _ = channel.send(marks, take text)
             Ok(())
+        },
+    }
+}
+
+// Holds the next journal write: the host fixture freezes it on the mark, and a
+// simulated disk parks it and hands back its release.
+fn crash_freeze(out: CrashOut) -> Receiver[Sender[()]] waits {
+    let (release, parked): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1u64)
+    match out {
+        Real(o) => {
+            drop(take release)
+            result.unwrap(stdout.write(o, "FREEZE WRITE"))
+        },
+        Sim(_, _, _, permits) => result.unwrap(channel.send(permits, take release)),
+    }
+    take parked
+}
+
+// Whether the held write is parked; a simulated run keeps its release.
+fn crash_frozen(out: CrashOut, parked: Receiver[Sender[()]]) -> Result[Option[Sender[()]], ()] waits {
+    match out {
+        Real(o) => match stdout.write(o, "FROZEN?") {
+            Ok(()) => Ok(None),
+            Error(_) => Error(()),
+        },
+        Sim(..) => match channel.try_receive(parked) {
+            Ok(take write) => Ok(Some(take write)),
+            Error(_) => Error(()),
         },
     }
 }
@@ -32,7 +67,7 @@ fn crash_say(out: CrashOut, take text: String) -> Result[(), ()] waits {
 fn crash_cut(out: CrashOut, take text: String) waits {
     match out {
         Real(o) => result.unwrap(stdout.write(o, text)),
-        Sim(marks, gates, kill) => {
+        Sim(marks, gates, kill, _) => {
             let _ = channel.send(gates, Unmount)
             let _ = channel.send(marks, take text)
             let _ = channel.send(kill, true)
@@ -257,8 +292,10 @@ pub fn staged_crash_run(
         result.unwrap(store.close(take db))
         return Ok(())
     }
-    if staged {
-        result.unwrap(crash_say(out, "FREEZE WRITE"))
+    let parked = if staged {
+        Some(crash_freeze(out))
+    } else {
+        None
     }
     let Committed(
         store.Done(ticket: ticket, ..),
@@ -303,9 +340,14 @@ pub fn staged_crash_run(
         fail("L61: Staged does not name the effect")
     }
     result.unwrap(send_input(to, Staged(take next)))
-    if staged {
+    if let Some(parked) = parked {
         let watchdog = host.mono_ns(c) + 5000000000u64
-        while let Error(_) = crash_say(out, "FROZEN?") {
+        let mut _held: Option[Sender[()]] = None
+        loop {
+            if let Ok(take write) = crash_frozen(out, parked) {
+                _held = take write
+                break
+            }
             let now = host.mono_ns(c)
             if now >= watchdog {
                 fail("L61: journal write did not park at the durability gate")

@@ -1532,12 +1532,23 @@ fn deadline_disk_bytes(config: runner.PlaceConfig[(), Hd, (), ()]) -> u64 waits 
     result.unwrap(runner.operate_task_bytes(config)) + 1048576u64
 }
 
+// How the deadline run holds its journal write and is stopped: the host fixture
+// freezes the write and sends SIGTERM on its stdout marks; a sim law parks the
+// write on its mount and the run triggers the stop once the write is parked.
+type Freeze: send = Marks(Stdout) | Parked(Parking)
+
+type Parking: send {
+    marks: Sender[String],
+    permits: Sender[Sender[Sender[()]]],
+    stop: StopTrigger
+}
+
 fn freeze_until_stop(
     d: Dir,
     c: Clock,
     r: Random,
     tasks: Tasks,
-    out: Stdout,
+    take freeze: Freeze,
     n: Net,
     take stopping: Receiver[()],
     twice: bool,
@@ -1621,8 +1632,18 @@ fn freeze_until_stop(
         Some(runner_fixtures.ingress.presented_token(credential)),
         client_config,
     ))
-    remember(Out(out), credential)
-    result.unwrap(stdout.write(out, "FREEZE WRITE"))
+    let (out, parking): (Say, Option[Parking]) = match take freeze {
+        Marks(o) => (Out(o), None),
+        Parked(take p) => (Log(channel.sender(p.marks)), Some(take p)),
+    }
+    remember(out, credential)
+    let (release, parked): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1u64)
+    if let Some(p) = parking {
+        result.unwrap(channel.send(p.permits, take release))
+    } else {
+        drop(take release)
+        tell(out, "FREEZE WRITE")
+    }
     runner.wire_client.send_call(
         connection,
         store.StreamId(t: host.wall_ms(c), n: 0u64),
@@ -1632,18 +1653,39 @@ fn freeze_until_stop(
         u64_bytes(9u64),
     )
     let watchdog = host.mono_ns(c) + 5000000000u64
-    while let Error(_) = stdout.write(out, "FROZEN?") {
+    let mut held: Option[Sender[()]] = None
+    loop {
+        let frozen = match out {
+            Out(o) => match stdout.write(o, "FROZEN?") {
+                Ok(()) => true,
+                Error(_) => false,
+            },
+            Log(_) => if let Ok(take write) = channel.try_receive(parked) {
+                held = Some(take write)
+                true
+            } else {
+                false
+            },
+        }
+        if frozen {
+            break
+        }
         let now = host.mono_ns(c)
         if now >= watchdog {
             fail("runner-deadline: no journal write to freeze")
         }
         host.sleep_until(c, now + 1000000u64)
     }
+    if let Some(take p) = take parking {
+        let Parking(stop: take stop, ..) = take p
+        let mut stop = take stop
+        process.trigger(mut stop)
+    }
     if let Ok(Draining) = channel.receive(phases) {} else {
         fail("runner-deadline: no Draining after SIGTERM")
     }
     if twice {
-        result.unwrap(stdout.write(out, "SECOND"))
+        tell(out, "SECOND")
     }
     let ended: runner.Ended = match task.join(take running) {
         Ok(Ok(Forced(abandoned_count))) if abandoned_count == 1u64 => Forced(abandoned_count),
@@ -1664,16 +1706,16 @@ fn freeze_until_stop(
     }
     want(abandoned <= 1u64, "runner-deadline: duplicate Abandoned")
     let _ = runner.wire_client.close(take connection)
-    result.unwrap(stdout.write(out, "DONE"))
+    drop(take held)
+    tell(out, "DONE")
     ended
 }
 
-fn deadline_reopen(d: Dir, c: Clock, r: Random, tasks: Tasks, argv: Args) -> () waits {
+fn deadline_reopen(d: Dir, c: Clock, r: Random, tasks: Tasks, named: Bytes) -> () waits {
     let mut existing = options()
     existing.settings.create = Some(false)
     let mut db = result.unwrap(store.open(tasks, d, c, r, existing))
     let data = result.unwrap(open_data(db))
-    let named = option.unwrap(decode_fixture_token(option.unwrap(args.get(argv, 4u64))))
     let given = result.unwrap(runner_fixtures.ingress.named_caller(named))
     let stream = store.StreamKey(
         caller: clone(given.caller),

@@ -672,3 +672,143 @@ fn runner_stop_early(
         Error(_) => Error("a stop before serving did not end the place cleanly"),
     }
 }
+
+type ParkMount: send {
+    image: std.sim.fs.Fs,
+    clock: Clock,
+    tasks: Tasks,
+    ready: Sender[Dir],
+    permits: Receiver[Sender[Sender[()]]],
+    gates: Receiver[std.sim.fs.ServeGate]
+}
+
+fn park_serve(take m: ParkMount) -> std.sim.fs.Fs waits {
+    let ParkMount(
+        image: take saved,
+        clock,
+        tasks,
+        ready: take ready,
+        permits: take permits,
+        gates: take gates,
+    ) = take m
+    let (d, port) = provide.dir(bytes CUT_PORT_BYTES)
+    let _ = channel.try_send(ready, d)
+    drop(take ready)
+    let mut image = take saved
+    let mut plan = std.sim.world.plan(0)
+    std.sim.fs.serve_with_parked_writes(
+        mut image,
+        mut plan,
+        clock,
+        tasks,
+        d,
+        take port,
+        take permits,
+        None,
+        Some(take gates),
+        None,
+    )
+    take image
+}
+
+type Parked {
+    d: Dir,
+    permits: Sender[Sender[Sender[()]]],
+    gates: Sender[std.sim.fs.ServeGate],
+    mount: Task[std.sim.fs.Fs]
+}
+
+fn park_mount(rig: Rig, take image: std.sim.fs.Fs) -> Result[Parked, String] waits {
+    let (permits, waiting): (Sender[Sender[Sender[()]]], Receiver[Sender[Sender[()]]]) = channel
+        .new(1u64)
+    let (
+        gates,
+        commands,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1u64)
+    let (ready, wait_ready): (Sender[Dir], Receiver[Dir]) = channel.new(1u64)
+    let mount = task.spawn(
+        rig.tasks,
+        bytes CUT_MOUNT_BYTES + CUT_PORT_BYTES,
+        ParkMount(
+            image: take image,
+            clock: rig.clock,
+            tasks: rig.tasks,
+            ready: take ready,
+            permits: take waiting,
+            gates: take commands,
+        ),
+        park_serve,
+    )
+    let d = channel.receive(wait_ready) ?=> |_| "runner-deadline: the mount did not start"
+    Ok(Parked(d, permits: take permits, gates: take gates, mount: take mount))
+}
+
+fn park_unmount(take m: Parked) -> Result[std.sim.fs.Fs, String] waits {
+    let Parked(d, gates: take gates, mount: take mount, ..) = take m
+    let _ = channel.send(gates, Unmount)
+    let _ = host.stat(d, "__wake_unmount__")
+    Ok(task.join(take mount) ?=> |_| "runner-deadline: the mount failed")
+}
+
+// A SIGTERM while a journal write is parked ends the place at its grace
+// deadline (exit 1, one send abandoned, well inside the 10 s lag), and a reopen
+// finds the frozen effect absent and its stream position still admissible.
+@test
+fn runner_deadline(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let rig = rig(clock, random, tasks, net, trace_sink)
+    let init = park_mount(rig, std.sim.fs.new())?
+    deadline_init(init.d, clock, random, tasks)
+    let image = park_unmount(take init)?
+    let write = park_mount(rig, take image)?
+    let (marks_tx, marks): (Sender[String], Receiver[String]) = channel.new(64u64)
+    let (place, stop) = provide.process()
+    let (errors, _) = provide.stderr(bytes 4096, None)
+    let started = host.mono_ns(clock)
+    let ended = deadline_write(
+        write.d,
+        clock,
+        random,
+        tasks,
+        Parked(Parking(marks: take marks_tx, permits: channel.sender(write.permits), stop: take stop)),
+        net,
+        place,
+        errors,
+        false,
+        trace_sink,
+    )
+    let elapsed = host.mono_ns(clock) - started
+    let image = park_unmount(take write)?
+    match ended {
+        Error(exit) if exit.status == 1u8 => (),
+        _ => return Error("runner-deadline: the forced stop did not exit 1"),
+    }
+    if elapsed >= 8000000000u64 {
+        return Error("runner-deadline: teardown took \(elapsed / 1000000u64) ms")
+    }
+    let mut token: Option[Bytes] = None
+    let mut done = false
+    while let Ok(line) = channel.try_receive(marks) {
+        if string.starts_with(line, "TOKEN ") {
+            token = Some(
+                std.hex.decode_string(string.slice(line, 6u64, string.byte_len(line)))
+                    ?=> |_| "runner-deadline: invalid saved credential",
+            )
+        } else if line == "DONE" {
+            done = true
+        }
+    }
+    if !done {
+        return Error("runner-deadline: the write phase did not finish")
+    }
+    let named = option.unwrap(take token)
+    let read = park_mount(rig, take image)?
+    deadline_reopen(read.d, clock, random, tasks, take named)
+    let _ = park_unmount(take read)?
+    Ok(())
+}
