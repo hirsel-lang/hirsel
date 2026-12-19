@@ -75,6 +75,9 @@ def cli_args_units(data):
             "sdk_plan.hirsel",
             "secret_crypto.hirsel",
             "secret_cli.hirsel",
+            "cache_cli_core.hirsel",
+            "discovery_cli_core.hirsel",
+            "registry_admin_core.hirsel",
         )
     )
     return units
