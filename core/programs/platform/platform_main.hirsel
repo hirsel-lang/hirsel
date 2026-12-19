@@ -240,6 +240,8 @@ fn joining(i: platform.Input) -> bool {
 const READER_BYTES: u64 = 17825792u64
 
 type Conn {
+    wire_key: Option[Bytes],
+    disclosure: Option[Bytes],
     reading: Option[Task[()]],
     frames: Option[Sender[Bytes]],
     writing: Task[()],
@@ -265,7 +267,7 @@ fn send_request(mut output: WriteHalf, r: launcher.Request) -> bool waits {
     launcher.send_frame(mut output, body, Never)
 }
 
-fn send_pending(mut c: Conn) {
+fn send_pending(mut h: platform.Host, mut c: Conn, clock: Clock) waits {
     if c.busy {
         return
     }
@@ -274,6 +276,19 @@ fn send_pending(mut c: Conn) {
         list.reverse(mut c.ready)
     }
     if let Some(take frame) = list.pop(mut c.ready) {
+        if let Some(revision) = view c.disclosure {
+            let allowed = match view c.wire_key {
+                Some(key) => platform.delegate_can_emit(mut h, key, revision, host.wall_ms(clock)),
+                None => false,
+            }
+            if !allowed {
+                c.frames = None
+                c.closing = true
+                list.clear(mut c.ready)
+                list.clear(mut c.incoming)
+                return
+            }
+        }
         if let Some(writer) = c.frames {
             if let Ok(()) = channel.try_send(writer, take frame) {
                 c.busy = true
@@ -305,22 +320,24 @@ fn queue_answer(mut c: Conn, reply: operator.Answer, reply_bytes: u64) -> bool {
         list.push(mut c.incoming, take frame)
     }
     c.queued_bytes += wire_bytes
-    send_pending(mut c)
     true
 }
 
 fn answer(
     mut h: platform.Host,
     mut conns: Map[u64, Conn],
-    mono_ns: u64,
+    clock: Clock,
     reply_bytes: u64,
 ) -> List[launcher.Request] waits {
     let mut out: List[launcher.Request] = list.new()
-    for sent in platform.outgoing(mut h, mono_ns) {
+    for sent in platform.outgoing(mut h, host.mono_ns(clock)) {
         let Some(take c) = map.remove(mut conns, sent.conn) else {
             continue
         }
         let mut live = take c
+        if let DelegateStatusAnswer(status) = view sent.answer {
+            live.disclosure = Some(clone(status.revision))
+        }
         if !queue_answer(mut live, sent.answer, reply_bytes) {
             stop_reading(mut live)
             let Conn(writing: take writer, ..) = take live
@@ -330,6 +347,7 @@ fn answer(
             }
             continue
         }
+        send_pending(mut h, mut live, clock)
         if sent.close {
             live.closing = true
             stop_reading(mut live)
@@ -729,6 +747,10 @@ pub fn main(
                 }
                 let conn = next_conn
                 next_conn += 1u64
+                let wire_key = match view peer {
+                    Authenticated(Key(key)) => Some(clone(key)),
+                    _ => None,
+                }
                 let (frames, queue): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
                 let Ok(
                     take reader,
@@ -765,6 +787,8 @@ pub fn main(
                     mut conns,
                     conn,
                     Conn(
+                        wire_key: take wire_key,
+                        disclosure: None,
                         reading: Some(take reader),
                         frames: Some(take frames),
                         writing: take writer,
@@ -782,14 +806,12 @@ pub fn main(
         }
         match next {
             HungUp(conn) => {
-                let _ = map.update(
-                    mut conns,
-                    conn,
-                    scoped fn(mut open: Conn) {
-                        open.closing = true
-                        send_pending(mut open)
-                    },
-                )
+                if let Some(take live) = map.remove(mut conns, conn) {
+                    let mut open = take live
+                    open.closing = true
+                    send_pending(mut h, mut open, c)
+                    map.insert(mut conns, conn, take open)
+                }
             },
             Flushed(conn) => if let Some(take gone) = map.remove(mut conns, conn) {
                 let mut ending = take gone
@@ -798,15 +820,13 @@ pub fn main(
                 let _ = task.join(take done)
             },
             Wrote(conn, written) => {
-                let _ = map.update(
-                    mut conns,
-                    conn,
-                    scoped fn(mut open: Conn) {
-                        open.queued_bytes -= written
-                        open.busy = false
-                        send_pending(mut open)
-                    },
-                )
+                if let Some(take live) = map.remove(mut conns, conn) {
+                    let mut open = take live
+                    open.queued_bytes -= written
+                    open.busy = false
+                    send_pending(mut h, mut open, c)
+                    map.insert(mut conns, conn, take open)
+                }
             },
             _ => (),
         }
@@ -890,7 +910,7 @@ pub fn main(
                 ))
             }
         }
-        for req in answer(mut h, mut conns, host.mono_ns(c), platform.reply_limit_of(policy)) {
+        for req in answer(mut h, mut conns, c, platform.reply_limit_of(policy)) {
             sent = sent && send_request(mut w, req)
         }
         if let Some(take line) = platform.bucket_log_line(mut h, host.mono_ns(c)) {

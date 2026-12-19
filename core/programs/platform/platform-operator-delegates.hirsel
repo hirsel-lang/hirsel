@@ -1,0 +1,425 @@
+type DelegateGrant: codec + send {
+    issuer: OperatorIdentity,
+    epoch: u64,
+    catalog: operator.CatalogStore,
+    target: operator.DelegateTarget,
+    revision: Bytes,
+    ownership: Option[(Bytes, Bytes)],
+    saved_ms: u64,
+    observed_ms: u64,
+    until_ms: u64,
+    revoked: bool,
+}
+
+fn delegate_denied() -> DeploymentError {
+    DeploymentStore(Denied("operator delegation is unavailable"))
+}
+
+fn issuer_epoch(h: Host, issuer: OperatorIdentity) -> Result[u64, DeploymentError] waits {
+    match issuer {
+        Uid(_) => Ok(0),
+        Key(key) => {
+            if deployment_get(h, h.t.operator_keys, key)? != Some(true) {
+                return Error(delegate_denied())
+            }
+            Ok(option.unwrap_or(deployment_get(h, h.t.operator_epochs, key)?, 0))
+        },
+    }
+}
+
+fn delegate_line(
+    h: Host,
+    issuer: OperatorIdentity,
+    target: operator.DelegateTarget,
+    digest: Bytes,
+) -> Result[(DeploymentRevision, Option[(Bytes, Bytes)]), DeploymentError] waits {
+    if list.len(digest) != 32 {
+        return Error(delegate_denied())
+    }
+    let revision = deployment_current(h, digest)?
+    let ownership: Option[(Bytes, Bytes)] = match (view target, view revision.installation) {
+        (SourceLine(name), None) if name == revision.name => None,
+        (InstallationLine(tenant, alias), Some(state)) => {
+            if state.owner != plan_bytes(issuer)
+                || state.plan.tenant != tenant
+                || state.plan.alias != alias
+                || deployment_get(h, h.t.installations, install_key(tenant, alias))?
+                    != Some(clone(digest)) {
+                return Error(delegate_denied())
+            }
+            Some((clone(state.plan.install_id), clone(state.epoch)))
+        },
+        _ => return Error(delegate_denied()),
+    }
+    for id in revision.requests {
+        let member = deployment_member(h, id)?
+        if member.app_key != revision.name {
+            return Error(delegate_denied())
+        }
+        let current = deployment_get(h, h.t.groups, member.name)?
+        if let Some(g) = view current {
+            if option.is_some(g.retiring) || option.is_some(g.class) {
+                return Error(delegate_denied())
+            }
+            let birth = match view member.predecessor {
+                Some(prior) => prior.incarnation,
+                None => {
+                    let row = deployment_request(h, id)? ?=> |_| delegate_denied()
+                    if row.begin != member.begin || row.group.name != member.name {
+                        return Error(delegate_denied())
+                    }
+                    row.group.incarnation
+                },
+            }
+            if g.incarnation != birth {
+                return Error(delegate_denied())
+            }
+        } else {
+            let Some(RegisterAsk(_, _, _, _, _, condition, _)) = decode_deploy(member.begin) else {
+                return Error(delegate_denied())
+            }
+            if !matches_subject(h, condition) || option.is_some(deployment_request(h, id)?) {
+                return Error(delegate_denied())
+            }
+        }
+    }
+    Ok((take revision, take ownership))
+}
+
+fn issue_delegate(
+    mut h: Host,
+    principal: OperatorIdentity,
+    offer: operator.DelegateOffer,
+) -> Result[operator.Answer, DeploymentError] waits {
+    if h.observed_ms == 0 || offer.until_ms <= h.observed_ms || ed25519.weak_point(offer.key) {
+        return Error(DeploymentInvalid("invalid delegation key or interval"))
+    }
+    let epoch = issuer_epoch(h, principal)?
+    let (_, take ownership) = delegate_line(h, principal, offer.target, offer.revision)?
+    let catalog = store.identity(h.db)
+    let grant = DelegateGrant(
+        issuer: clone(principal),
+        epoch,
+        catalog: operator.CatalogStore(hi: catalog.hi, lo: catalog.lo),
+        target: clone(offer.target),
+        revision: clone(offer.revision),
+        ownership: take ownership,
+        saved_ms: h.observed_ms,
+        observed_ms: h.observed_ms,
+        until_ms: offer.until_ms,
+        revoked: false,
+    )
+    let changed = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t.operator_keys),
+            store.copy_env(h.t.operator_delegates),
+            store.copy_env(offer.key),
+            store.copy_env(grant),
+        ),
+        fn(mut tx, e) -> Result[(), Refused] {
+            if option.is_some(st(store.fetch(tx, e.0, e.2))?)
+                || option.is_some(st(store.fetch(tx, e.1, e.2))?) {
+                return Error(Denied("delegation requires a fresh key"))
+            }
+            st(store.put(mut tx, e.1, e.2, clone(e.3)))
+        },
+    )
+    decided_route_neutral(mut h, take changed) ?=> |e| DeploymentStore(take e)
+    synced(mut h) ?=> |e| DeploymentStore(take e)
+    Ok(DelegateAnswer(clone(offer.key), true))
+}
+
+fn write_delegate(
+    mut h: Host,
+    key: Bytes,
+    grant: DelegateGrant,
+) -> Result[(), DeploymentError] waits {
+    let changed = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t.operator_delegates), store.copy_env(key), store.copy_env(grant)),
+        fn(mut tx, e) -> Result[(), Refused] {
+            st(store.put(mut tx, e.0, e.1, clone(e.2)))
+        },
+    )
+    decided_route_neutral(mut h, take changed) ?=> |e| DeploymentStore(take e)
+    synced(mut h) ?=> |e| DeploymentStore(take e)
+    Ok(())
+}
+
+fn delegate_lookup(mut h: Host, key: Bytes) -> Result[DelegateGrant, DeploymentError] waits {
+    if let Some(mut reads) = h.delegate_reads {
+        list.push(mut reads, clone(key))
+    }
+    let grant = deployment_get(h, h.t.operator_delegates, key)? ?=> |_| delegate_denied()
+    Ok(take grant)
+}
+
+fn revoke_delegate(mut h: Host, key: Bytes) -> Result[operator.Answer, DeploymentError] waits {
+    let mut grant = delegate_lookup(mut h, key)?
+    if !grant.revoked {
+        grant.revoked = true
+        write_delegate(mut h, key, grant)?
+    }
+    Ok(DelegateAnswer(clone(key), false))
+}
+
+fn live_delegate(
+    mut h: Host,
+    key: Bytes,
+    now: u64,
+) -> Result[DelegateGrant, DeploymentError] waits {
+    let mut grant = delegate_lookup(mut h, key)?
+    if grant.revoked {
+        return Error(delegate_denied())
+    }
+    let catalog = store.identity(h.db)
+    if now == 0
+        || now < grant.saved_ms
+        || now < grant.observed_ms
+        || now >= grant.until_ms
+        || grant.catalog.hi != catalog.hi
+        || grant.catalog.lo != catalog.lo {
+        grant.revoked = true
+        write_delegate(mut h, key, grant)?
+        return Error(delegate_denied())
+    }
+    if issuer_epoch(h, grant.issuer)? != grant.epoch {
+        return Error(delegate_denied())
+    }
+    Ok(take grant)
+}
+
+fn delegate_access(
+    mut h: Host,
+    key: Bytes,
+    take active: DelegateGrant,
+    digest: Bytes,
+    now: u64,
+) -> Result[DeploymentRevision, DeploymentError] waits {
+    let mut grant = take active
+    if digest != grant.revision {
+        return Error(delegate_denied())
+    }
+    let line = match delegate_line(h, grant.issuer, grant.target, grant.revision) {
+        Ok((take current, ownership)) if ownership == grant.ownership => take current,
+        Error(DeploymentStore(Store(take e))) => return Error(DeploymentStore(Store(take e))),
+        _ => {
+            grant.revoked = true
+            write_delegate(mut h, key, grant)?
+            return Error(delegate_denied())
+        },
+    }
+    if now > grant.observed_ms {
+        grant.observed_ms = now
+        write_delegate(mut h, key, grant)?
+    }
+    Ok(take line)
+}
+
+pub fn delegate_can_emit(mut h: Host, key: Bytes, revision: Bytes, now: u64) -> bool waits {
+    if h.failed {
+        return false
+    }
+    match live_delegate(mut h, key, now) {
+        Ok(take grant) => match delegate_access(mut h, key, take grant, revision, now) {
+            Ok(_) => true,
+            Error(_) => false,
+        },
+        Error(_) => false,
+    }
+}
+
+fn delegate_member(row: operator.DeploymentReceipt, job: bool) -> operator.DelegateBlock {
+    if let Some(failure) = view row.dispatch_failure {
+        return Failed(clone(failure.class))
+    }
+    if list.len(row.blocked) > 0 {
+        return WaitingForDependency
+    }
+    if job {
+        if let Some(proof) = view row.job {
+            if !proof.succeeded {
+                return Failed(RedClass)
+            }
+        } else if let Some(InstalledPhase(..)) = view row.phase {
+            return NeedsJob
+        }
+    }
+    match view row.phase {
+        Some(AwaitInput(..)) | Some(AwaitConfirm(..)) => NeedsInput,
+        Some(AwaitDecision(..)) => NeedsReview,
+        Some(FailedPhase(kind, ..)) => Failed(clone(kind)),
+        Some(InstalledPhase(..)) => Complete,
+        None => match (view row.candidate, view row.selected) {
+            (
+                Some(candidate),
+                Some(selected),
+            ) if deployment_same_release(candidate, selected) => Complete,
+            _ => NotDispatched,
+        },
+        _ => InProgress,
+    }
+}
+
+fn delegate_status(
+    h: Host,
+    digest: Bytes,
+    line: DeploymentRevision,
+    index: u64,
+) -> Result[operator.Answer, DeploymentError] waits {
+    let DeploymentStatusAnswer(_, true, rows) = deployment_status(h, digest)? else {
+        return Error(delegate_denied())
+    }
+    if index != 0 && index >= list.len(rows) {
+        return Error(delegate_denied())
+    }
+    let mut status = operator.DelegateStatus(
+        revision: clone(digest),
+        settled: install_settled(h, line)?,
+        count: list.len(rows),
+        index,
+        member: None,
+        moved: 0,
+        pending: 0,
+        failed: 0,
+    )
+    for i in 0 .. list.len(rows) {
+        let row = view rows[i]
+        let member = deployment_member(h, row.request)?
+        if i == index {
+            status
+                .member = Some(operator.DelegateMember(
+                readiness: clone(row.readiness),
+                state: delegate_member(row, member.job),
+            ))
+        }
+        for rollout in class_rollouts(h, store.snapshot(h.db), member.name)
+            ?=> |e| DeploymentStore(take e) {
+            status.moved += int.widen(rollout.moved)
+            status.pending += int.widen(rollout.pending)
+            status.failed += int.widen(rollout.failed)
+        }
+    }
+    Ok(DelegateStatusAnswer(take status))
+}
+
+fn delegated(
+    mut h: Host,
+    key: Bytes,
+    take grant: DelegateGrant,
+    ask: operator.Ask,
+) -> Result[operator.Answer, DeploymentError] waits {
+    match ask {
+        DelegateStatusAsk(digest, index) => {
+            let now = h.observed_ms
+            let line = delegate_access(mut h, key, take grant, digest, now)?
+            delegate_status(h, digest, line, index)
+        },
+        DelegateAsk(..)
+            | RevokeDelegateAsk(..)
+            | BeginAsk(..)
+            | DataAsk(..)
+            | EndAsk(..)
+            | ConfirmAsk(..)
+            | StatusAsk(..)
+            | ResolveAsk(..)
+            | LookupAsk(..)
+            | RegisterAsk(..)
+            | DecideAsk(..)
+            | BackupAsk(..)
+            | IdentifyAsk
+            | PinnedAsk(..)
+            | ObserveGroupAsk(..)
+            | PlanAsk(..)
+            | WorkloadsAsk(..)
+            | WorkloadAsk(..)
+            | EventsAsk(..)
+            | HistoricalAsk(..)
+            | RetireAsk(..)
+            | NodeAsk
+            | EnrollAsk(..)
+            | AssignAsk(..)
+            | SnapshotAsk(..)
+            | MoveAsk(..)
+            | DeskAsk(..)
+            | TapeCaptureAsk(..)
+            | DeploymentSaveAsk(..)
+            | DeploymentStatusAsk(..)
+            | DeploymentDecideAsk(..)
+            | DeploymentJobResultAsk(..)
+            | LauncherIncidentAsk
+            | RegistrationAsk(..)
+            | PlacementAsk(..)
+            | SetOperatorKeyAsk(..)
+            | FenceGenesisAsk(..)
+            | CatalogAttestationAsk
+            | BoundsAsk
+            | RestorePlanAsk(..)
+            | RestoreGetAsk(..)
+            | RestoreDecideAsk(..)
+            | RemoveAsk(..)
+            | DeploymentRollbackAsk(..)
+            | OperatorKeysAsk
+            | StreamNeedAsk(..)
+            | StreamGrantAsk(..)
+            | StreamNonUseAsk(..)
+            | TapeNextAsk(..)
+            | PlaceNeedAsk(..)
+            | PlaceRefusedAsk(..)
+            | RegistrationDueAsk(..)
+            | RegistrationDoneAsk(..)
+            | HorizonTimeNeedAsk
+            | HorizonTimeDeliverAsk(..)
+            | HorizonPoliciesAsk(..)
+            | HorizonReleaseNeedAsk
+            | HorizonReleaseReplyAsk(..)
+            | QuotaGetAsk(..)
+            | QuotaSetAsk(..)
+            | QuotaClearAsk(..)
+            | ForkSourceNeedAsk(..)
+            | ForkSourceObservedAsk(..)
+            | ForkSeatNeedAsk(..)
+            | ForkReserveReplyAsk(..)
+            | ForkAbortReplyAsk(..)
+            | ForkFinishReplyAsk(..)
+            | TelemetryTailAsk(..)
+            | CutPinNeedAsk(..)
+            | CutPinReplyAsk(..)
+            | ForkInspectionReplyAsk(..)
+            | SetReadersAsk(..)
+            | ReaderPlanAsk(..)
+            | ReadersAsk
+            | ExecutionNeedAsk
+            | ExecutionDeliverAsk(..)
+            | ExecutionApprovalAsk(..)
+            | ExecutionApprovalNeedAsk
+            | InstallationAsk(..)
+            | DeploymentChildAsk(..)
+            | InstallationIntentAsk(..)
+            | AppPermissionsAsk(..)
+            | AppSessionAsk(..)
+            | AppConsentEditAsk(..)
+            | AppConsentAsk(..)
+            | AppDispatchAsk(..)
+            | AppIssueAsk(..)
+            | AppEndAsk(..)
+            | AppPairAsk(..)
+            | AppUnpairAsk(..)
+            | AppPairedSessionAsk(..)
+            | RouteOrderAsk(..)
+            | AppHostedSessionAsk(..)
+            | SiteRevokeAsk(..)
+            | AppSchemaAsk(..)
+            | HubTargetAsk(..)
+            | HubInstallAsk(..)
+            | AppHandoffAsk(..)
+            | AppSiteAsk(..)
+            | OriginBeginAsk(..)
+            | OriginRegisterAsk(..)
+            | OriginReceiptAsk(..)
+            | ReviewPlacementAsk(..) => Error(delegate_denied()),
+    }
+}

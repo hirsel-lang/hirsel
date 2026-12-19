@@ -329,3 +329,142 @@ fn operator_client_pinned_wire(
     }
     Ok(())
 }
+
+type IsolatedWorker: send {
+    network: Net,
+    random: Random,
+    clock: Clock,
+    address: Addr,
+    catalog: CatalogStore,
+    revision: Bytes,
+    deadline: u64,
+}
+
+fn isolated_read(take worker: IsolatedWorker) -> bool waits {
+    let n = worker.network
+    let until: Until = At(worker.clock, worker.deadline)
+    let Error(Denied) = host.connect_unix(n, "state", "operator.sock", until) else {
+        fail("isolated worker has Unix authority")
+    }
+    let signer = law_signer(
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "sign(ed25519)",
+    )
+    let Error(
+        Exchange(Unavailable),
+    ) = wire_client(
+        n,
+        worker.random,
+        std.net.localhost(0),
+        peer_key(),
+        user_key(),
+        signer,
+        worker.catalog,
+        1024,
+    ) else {
+        fail("missing Wire endpoint")
+    }
+    let client = result
+        .unwrap(wire_client(
+        n,
+        worker.random,
+        worker.address,
+        peer_key(),
+        user_key(),
+        signer,
+        worker.catalog,
+        1024,
+    ))
+    match delegated_status(client, worker.revision, until) {
+        Ok(
+            status,
+        ) => status.revision == worker.revision
+            && status.count == 1
+            && option.is_some(status.member)
+            && !status.settled,
+        Error(_) => false,
+    }
+}
+
+pub fn isolated_wire_law[S](
+    mut state: S,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    catalog: CatalogStore,
+    revision: Bytes,
+    dispatch: scoped fn(mut S, Bytes, Bytes) -> Answer waits,
+) waits {
+    let (
+        take sock,
+        address,
+    ) = result.unwrap(host.udp_bind(network, std.net.localhost(0), net.udp_defaults()))
+    let mut socket = take sock
+    let mut limits = client_transport()
+    limits.max_streams_bidi = 1
+    let profile = quic.ListenerProfile(identity: None, transport: take limits)
+    let mut ep = result
+        .unwrap(quic.endpoint(random, result.unwrap(client_config(random)), [take profile]))
+    let server_key = law_signer(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "tls_serve",
+    )
+    result.unwrap(quic.listen_raw(mut ep, "hirsel-operator/1", peer_key(), server_key))
+    let deadline = host.mono_ns(clock) + 5000000000
+    let rules: List[
+        Rule,
+    ] = [
+        Rule(
+            dir: UdpSend,
+            prefix: address.ip,
+            bits: 32,
+            ports: (address.port, address.port),
+            reach: Any,
+        ),
+    ]
+    let worker = IsolatedWorker(
+        network: result.unwrap(net.narrow(network, rules)),
+        random,
+        clock,
+        address,
+        catalog,
+        revision: clone(revision),
+        deadline,
+    )
+    let active = task.spawn(tasks, bytes 16777216, take worker, isolated_read)
+    let mut incoming: Bytes = list.with_capacity(1024)
+    let mut sent = false
+    while !sent && host.mono_ns(clock) < deadline {
+        let mut events: List[quic.Event] = list.new()
+        result.unwrap(quic.drive(mut ep, clock, mut socket, mut events, deadline))
+        for event in events {
+            if let Readable(c: c, s: s, early_data: false) = event {
+                let key = option.unwrap(quic.peer_raw_key(ep, c))
+                let _ = result.unwrap(quic.read(mut ep, c, s, mut incoming))
+                if list.len(incoming) >= 4 {
+                    let mut cursor = std.cursor.new(incoming)
+                    let size = result.unwrap(std.cursor.take_len(mut cursor, U32Le, 1020))
+                    if list.len(incoming) == 4 + size {
+                        let answer = dispatch(mut state, key, list.slice(incoming, 4, 4 + size))
+                        let reply = client_packet(client_frame(take answer))
+                        assert(
+                            result.unwrap(quic.write(mut ep, c, s, reply, true)) == list.len(reply),
+                        )
+                        let mut flushed: List[quic.Event] = list.new()
+                        result
+                            .unwrap(quic.drive(
+                            mut ep,
+                            clock,
+                            mut socket,
+                            mut flushed,
+                            host.mono_ns(clock),
+                        ))
+                        sent = true
+                    }
+                }
+            }
+        }
+    }
+    assert(result.unwrap(task.join(take active)) && sent)
+}

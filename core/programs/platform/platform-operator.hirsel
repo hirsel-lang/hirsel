@@ -427,14 +427,24 @@ pub fn asked(
     if option.is_some(map.get(h.sampling, conn)) {
         return out
     }
+    let mut restricted: Option[(Bytes, DelegateGrant)] = None
     if let Key(key) = principal {
-        let Ok(reader) = store.reader(h.db) else {
-            refuse(mut h, conn, StoreClass, "the catalog could not be read")
-            return out
-        }
-        match store.get(reader, store.snapshot(h.db), h.t.operator_keys, key) {
+        match deployment_get(h, h.t.operator_keys, key) {
             Ok(Some(true)) => (),
-            Ok(_) => {
+            Ok(None) => match live_delegate(mut h, key, now.wall_ms) {
+                Ok(take entry) => {
+                    restricted = Some((clone(key), take entry))
+                },
+                Error(DeploymentStore(Store(_))) => {
+                    refuse(mut h, conn, StoreClass, "the catalog could not be read")
+                    return out
+                },
+                Error(_) => {
+                    refuse(mut h, conn, DeniedClass, "operator key is not enrolled")
+                    return out
+                },
+            },
+            Ok(Some(false)) => {
                 refuse(mut h, conn, DeniedClass, "operator key is not enrolled")
                 return out
             },
@@ -467,6 +477,15 @@ pub fn asked(
         },
         _ => take frame,
     }
+    if let Some((key, take grant)) = take restricted {
+        if !pinned {
+            refuse(mut h, conn, DeniedClass, "delegated operation requires a pinned Catalog")
+        } else {
+            let result = delegated(mut h, key, take grant, ask)
+            deployment_answer(mut h, conn, take result)
+        }
+        return out
+    }
     if !pinned {
         match origin_pin_required(h, ask) {
             Ok(false) => (),
@@ -481,6 +500,18 @@ pub fn asked(
         }
     }
     match ask {
+        DelegateAsk(..) | RevokeDelegateAsk(..) if !pinned => {
+            refuse(mut h, conn, DeniedClass, "delegation requires a pinned Catalog")
+        },
+        DelegateAsk(offer) => {
+            let issued = issue_delegate(mut h, principal, offer)
+            deployment_answer(mut h, conn, take issued)
+        },
+        RevokeDelegateAsk(key) => {
+            let revoked = revoke_delegate(mut h, key)
+            deployment_answer(mut h, conn, take revoked)
+        },
+        DelegateStatusAsk(..) => refuse(mut h, conn, DeniedClass, "delegation key required"),
         SetReadersAsk(group, policy) => {
             let observed = set_readers(mut h, group, policy)
             answer_observation(mut h, conn, take observed)
@@ -1747,13 +1778,25 @@ pub fn set_operator_key(mut h: Host, key: Bytes, enabled: bool) -> operator.Answ
         store.run(
             mut h.db,
             None,
-            (store.copy_env(keys), store.copy_env(key), enabled),
+            (
+                store.copy_env(keys),
+                store.copy_env(key),
+                enabled,
+                store.copy_env(h.t.operator_delegates),
+                store.copy_env(h.t.operator_epochs),
+            ),
             fn(mut tx, env) -> Result[(), Refused] {
+                if option.is_some(st(store.fetch(tx, env.3, env.1))?) {
+                    return Error(Denied("operator key has a delegation history"))
+                }
                 if env.2 {
                     st(store.put(mut tx, env.0, env.1, true))
                 } else {
-                    let _ = st(store.delete(mut tx, env.0, env.1))?
-                    Ok(())
+                    let epoch = option.unwrap_or(st(store.fetch(tx, env.4, env.1))?, 0u64)
+                    let next = int.checked_add(epoch, 1u64)
+                        ?=> |_| Invalid("operator epoch exhausted")
+                    st(store.put(mut tx, env.4, env.1, next))?
+                    st(store.put(mut tx, env.0, env.1, false))
                 }
             },
         )
