@@ -553,7 +553,9 @@ def main() -> None:
     check_standalone_boot_and_libexec()
     import pkg_archive_cli_laws
     pkg_archive_cli_laws.main()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, prepare-closure, vendor export|import, and assets export passed")
+    import secret_runner_cli_laws
+    secret_runner_cli_laws.main()
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, prepare-closure, vendor export|import, assets export, secret, and host test-runner passed")
 
 
 if __name__ == "__main__":

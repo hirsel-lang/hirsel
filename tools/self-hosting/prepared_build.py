@@ -20,6 +20,7 @@ import diag_catalogue
 import lock_witness
 import package_capture
 import place_starter
+import secret_tool
 import settings_data
 from source_tools import _read_regular_nofollow
 import toolchain_programs
@@ -69,7 +70,7 @@ def constant(name, digest):
 def owner_units(
     compiler, pin, standard, schemas, cli,
     lsp_digest, lsp_std_digest, lsp_hcfg_schemas_digest,
-    dev_control_digest, place_starter_digest,
+    dev_control_digest, place_starter_digest, secret_tool_digest,
     tasks_shell_digest="",
 ):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
@@ -78,7 +79,8 @@ def owner_units(
             + constant("lsp_pin", lsp_digest) + constant("lsp_std_pin", lsp_std_digest)
             + constant("lsp_hcfg_schemas_pin", lsp_hcfg_schemas_digest)
             + constant("dev_control_pin", dev_control_digest)
-            + constant("place_starter_pin", place_starter_digest))
+            + constant("place_starter_pin", place_starter_digest)
+            + constant("secret_tool_pin", secret_tool_digest))
     config_pins = constant("standard_pin", standard) + constant("schemas_pin", schemas)
     startup_std = [("std." + name, (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
                    for name in ("hex", "map", "order")]
@@ -125,6 +127,8 @@ def owner_units(
         ("config_export_cli", config_pins),
         *zstd_std,
         *pkg_archive_units,
+        ("secret_x25519", (HERE / "secret_x25519.hirsel").read_bytes()),
+        ("secret_runner", (HERE / "prepared_secret_runner.hirsel").read_bytes()),
         ("driver", (ROOT / "compiler/hirsel-cli-args/driver.hirsel").read_bytes()),
         *startup_std,
         ("generation", (HERE / "cli_generation.hirsel").read_bytes()),
@@ -318,14 +322,16 @@ def launcher(cache, work):
     lsp_std_digest, lsp_hcfg_schemas_digest = _stage_lsp_assembly(tools, lsp_built.data, work / "export/binding.json")
     dev_ctrl = dev_control.build(ROOT, cache=cache, driver=driver, driver_digest=built.digest)
     starter = place_starter.build(cache, work / "place-build", driver=driver)
+    sec_tool = secret_tool.build(cache, work / "secret-build", driver=driver)
     libexec_dir = tools / "libexec/hirsel"
     libexec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     atomic_write_bytes(libexec_dir / "dev-control", dev_ctrl.data, mode=0o500)
     atomic_write_bytes(libexec_dir / "place-starter", starter.data, mode=0o500)
+    atomic_write_bytes(libexec_dir / "secret-tool", sec_tool.data, mode=0o500)
     owner = owner_units(
         compiler[1], built.digest, standard, schemas, cli,
         lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
-        dev_ctrl.digest, starter.digest, tasks_shell_digest,
+        dev_ctrl.digest, starter.digest, sec_tool.digest, tasks_shell_digest,
     )
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
@@ -368,7 +374,7 @@ def launcher(cache, work):
     if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(
             compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"]),
             lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
-            dev_ctrl.digest, starter.digest, tasks_shell_digest):
+            dev_ctrl.digest, starter.digest, sec_tool.digest, tasks_shell_digest):
         raise Refused("launcher sources changed during build or reuse")
     atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
     return result, owner
