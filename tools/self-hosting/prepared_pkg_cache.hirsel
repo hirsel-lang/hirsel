@@ -1,0 +1,975 @@
+// Native `hirsel cache *` dispatch:
+// `cache info`, `cache stats`, `cache gc`, `cache clean`, `cache export`,
+// `cache verdict get`, and `cache verdict put`.
+// Performs full CLI flag/value/domain/tier/outcome validation and workspace checks
+// under Dir=., then fails closed on ungranted $XDG_CACHE_HOME / $XDG_CONFIG_HOME / Net.
+
+fn cache_u64_parse(s: String, allow_plus: bool) -> Option[u64] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 {
+        return None
+    }
+    let mut i = 0u64
+    if allow_plus && b[0] == b'+' {
+        i = 1
+        if i >= n {
+            return None
+        }
+    }
+    let max_div10 = 1844674407370955161u64
+    let max_mod10 = 5u64
+    let mut acc = 0u64
+    while i < n {
+        let c = b[i]
+        if c < b'0' || c > b'9' {
+            return None
+        }
+        let d: u64 = int.widen(c - b'0')
+        if acc > max_div10 || (acc == max_div10 && d > max_mod10) {
+            return None
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    Some(acc)
+}
+
+fn cache_parse_older_than(age: String) -> Result[u64, String] {
+    let b = string.as_bytes(age)
+    let n = list.len(b)
+    if n == 0 {
+        return Error("invalid --older-than duration")
+    }
+    if b[n - 1] == b'd' {
+        let Some(days) = cache_u64_parse(clone(string.slice(age, 0, n - 1)), true) else {
+            return Error("invalid --older-than duration")
+        }
+        if days > 18446744073709551615u64 / 86400u64 {
+            return Error("age too large")
+        }
+        return Ok(days * 86400u64)
+    }
+    let mut scale = 0u64
+    let mut end = 0u64
+    if n >= 2 && b[n - 2] == b'm' && b[n - 1] == b's' {
+        scale = 1
+        end = n - 2
+    } else if b[n - 1] == b's' {
+        scale = 1000
+        end = n - 1
+    } else if b[n - 1] == b'm' {
+        scale = 60000
+        end = n - 1
+    } else if b[n - 1] == b'h' {
+        scale = 3600000
+        end = n - 1
+    } else {
+        return Error("invalid --older-than duration")
+    }
+    let Some(val) = cache_u64_parse(clone(string.slice(age, 0, end)), false) else {
+        return Error("invalid --older-than duration")
+    }
+    if val > 18446744073709551615u64 / scale {
+        return Error("invalid --older-than duration")
+    }
+    Ok(val * scale)
+}
+
+fn cache_valid_target(spelling: String) -> Option[String] {
+    if spelling == "wasm32" || spelling == "wasm32-unknown-unknown" {
+        return Some("wasm32-unknown-unknown")
+    }
+    if spelling == "x86_64-unknown-linux-gnu"
+        || spelling == "aarch64-unknown-linux-gnu"
+        || spelling == "aarch64-apple-darwin"
+        || spelling == "aarch64-apple-ios"
+        || spelling == "aarch64-apple-ios-sim" {
+        return Some(clone(spelling))
+    }
+    None
+}
+
+fn cache_validate_launch_setting(raw: String) -> Result[(), String] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    let mut eq = n
+    for i in 0u64 .. n {
+        if b[i] == b'=' {
+            eq = i
+            break
+        }
+    }
+    if eq == n || eq == 0 {
+        return Error("setting must be KEY=VALUE")
+    }
+    let key = string.slice(raw, 0, eq)
+    let val = string.slice(raw, eq + 1, n)
+    if key == "launch.build.root"
+        || key == "launch.stack_reserve"
+        || key == "launch.place_bytes"
+        || key == "launch.native_instance_limit" {
+        if option.is_none(cache_u64_parse(clone(val), false)) {
+            return Error("invalid numeric setting value for \(key)")
+        }
+        return Ok(())
+    }
+    if key == "launch.recording" {
+        if val != "off" && val != "on" && val != "true" && val != "false" {
+            return Error("invalid launch.recording value `\(val)`")
+        }
+        return Ok(())
+    }
+    Error("unknown setting `\(key)`")
+}
+
+fn cache_error_output(
+    command: String,
+    contract: String,
+    json: bool,
+    exit_code: u8,
+    exit_class: String,
+    code: String,
+    message: String,
+) -> render.Output {
+    if !json {
+        return render.Output(status: exit_code, out: "", err: "hirsel: \(message)\n")
+    }
+    let outcome_kind = if exit_class == "invalid" {
+        "Invalid"
+    } else if exit_class == "blocked" {
+        "Blocked"
+    } else {
+        "Refused"
+    }
+    let diag_kind = if exit_class == "invalid" {
+        "input"
+    } else if exit_class == "blocked" {
+        "environment"
+    } else {
+        "contract"
+    }
+    let retry_kind = if exit_class == "blocked" {
+        "read"
+    } else {
+        "none"
+    }
+    let q_cmd = json_quoted_local(command)
+    let q_msg = json_quoted_local(message)
+    let out = "{\"v\":2,\"command\":\(q_cmd),\"contract\":\"\(contract)\",\"exit\":\(exit_code),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(q_msg)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(q_msg),\"retry\":{\"kind\":\"\(retry_kind)\"}},\"next\":[]}\n"
+    render.Output(status: exit_code, out: take out, err: "")
+}
+
+fn verdict_word_ok(text: String) -> bool {
+    let b = string.as_bytes(text)
+    if list.is_empty(b) {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'.'
+            || c == b'_'
+            || c == b'-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn verdict_is_hex64(text: String) -> bool {
+    let b = string.as_bytes(text)
+    if list.len(b) != 64 {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn verdict_validate_domain(text: String) -> Result[(), String] {
+    let bad = "`\(text)` is no verify domain: host:<triple>:<compiler> or tool:<name>-v<N>"
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    if n > 5 && string.slice(text, 0, 5) == "tool:" {
+        let rest = string.slice(text, 5, n)
+        let rb = string.as_bytes(rest)
+        let rn = list.len(rb)
+        let mut cut = rn
+        let mut i = rn
+        while i >= 2 {
+            i -= 1
+            if rb[i - 1] == b'-' && rb[i] == b'v' {
+                cut = i - 1
+                break
+            }
+        }
+        if cut == rn || cut == 0 || cut + 2 >= rn {
+            return Error(bad)
+        }
+        let name = string.slice(rest, 0, cut)
+        let ver = string.slice(rest, cut + 2, rn)
+        let vb = string.as_bytes(ver)
+        if list.len(vb) > 1 && vb[0] == b'0' {
+            return Error(bad)
+        }
+        let Some(vnum) = cache_u64_parse(clone(ver), false) else {
+            return Error(bad)
+        }
+        if vnum > 4294967295u64 || !verdict_word_ok(clone(name)) {
+            return Error(bad)
+        }
+        return Ok(())
+    }
+    if n > 5 && string.slice(text, 0, 5) == "host:" {
+        let rest = string.slice(text, 5, n)
+        let rb = string.as_bytes(rest)
+        let rn = list.len(rb)
+        let mut cut = rn
+        let mut i = rn
+        while i > 0 {
+            i -= 1
+            if rb[i] == b':' {
+                cut = i
+                break
+            }
+        }
+        if cut == rn || cut == 0 || cut + 1 >= rn {
+            return Error(bad)
+        }
+        let triple = string.slice(rest, 0, cut)
+        let comp = string.slice(rest, cut + 1, rn)
+        if !verdict_word_ok(clone(triple)) || !verdict_is_hex64(clone(comp)) {
+            return Error(bad)
+        }
+        return Ok(())
+    }
+    Error(bad)
+}
+
+fn verdict_validate_tier(text: String) -> Result[(), String] {
+    if text == "local" || text == "ephemeral" || text == "sentinel" || text == "release" {
+        return Ok(())
+    }
+    Error("`\(text)` is no trust tier: local, ephemeral, sentinel or release")
+}
+
+fn verdict_validate_outcome_json(raw: String) -> Result[(), String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return Error("invalid positive --outcome JSON: syntax error")
+        }
+        if let Some(tag) = std.json.as_text(doc) {
+            if tag == "Passed" {
+                return Ok(())
+            }
+            return Error("invalid positive --outcome JSON: unknown variant `\(tag)`")
+        }
+        let Obj(top) = doc else {
+            return Error("invalid positive --outcome JSON: expected \"Passed\" or tagged object")
+        }
+        let mut top_count = 0u64
+        for _ in top {
+            top_count += 1
+        }
+        if top_count != 1 {
+            return Error("invalid positive --outcome JSON: expected exactly one variant key")
+        }
+        for top_m in top {
+            let variant = text.as_string(top_m.key)
+            let Obj(fields) = top_m.value else {
+                return Error(
+                    "invalid positive --outcome JSON: variant `\(variant)` requires an object",
+                )
+            }
+            if variant == "Exhaustive" {
+                let mut has_states = false
+                let mut has_edges = false
+                let mut has_depth = false
+                let mut has_witnesses = false
+                for m in fields {
+                    let k = text.as_string(m.key)
+                    if k == "states" {
+                        if option.is_none(std.json.as_u64(m.value)) {
+                            return Error(
+                                "invalid positive --outcome JSON: states must be an unsigned integer",
+                            )
+                        }
+                        has_states = true
+                    } else if k == "edges" {
+                        if option.is_none(std.json.as_u64(m.value)) {
+                            return Error(
+                                "invalid positive --outcome JSON: edges must be an unsigned integer",
+                            )
+                        }
+                        has_edges = true
+                    } else if k == "depth" {
+                        let Some(n) = std.json.as_u64(m.value) else {
+                            return Error("invalid positive --outcome JSON: depth must be a u32")
+                        }
+                        if n > 4294967295u64 {
+                            return Error("invalid positive --outcome JSON: depth out of u32 range")
+                        }
+                        has_depth = true
+                    } else if k == "witnesses" {
+                        let Obj(wmap) = m.value else {
+                            return Error(
+                                "invalid positive --outcome JSON: witnesses must be an object",
+                            )
+                        }
+                        for wm in wmap {
+                            if option.is_none(std.json.as_u64(wm.value)) {
+                                return Error(
+                                    "invalid positive --outcome JSON: witness count must be an unsigned integer",
+                                )
+                            }
+                        }
+                        has_witnesses = true
+                    } else {
+                        return Error("invalid positive --outcome JSON: unknown field `\(k)`")
+                    }
+                }
+                if !has_states || !has_edges || !has_depth || !has_witnesses {
+                    return Error(
+                        "invalid positive --outcome JSON: Exhaustive requires states, edges, depth, witnesses",
+                    )
+                }
+                return Ok(())
+            }
+            if variant == "Proved" {
+                let mut has_axioms = false
+                for m in fields {
+                    let k = text.as_string(m.key)
+                    if k == "axioms" {
+                        let Arr(items) = m.value else {
+                            return Error("invalid positive --outcome JSON: axioms must be an array")
+                        }
+                        for item in items {
+                            if option.is_none(std.json.as_text(item)) {
+                                return Error(
+                                    "invalid positive --outcome JSON: axiom must be a string",
+                                )
+                            }
+                        }
+                        has_axioms = true
+                    } else {
+                        return Error("invalid positive --outcome JSON: unknown field `\(k)`")
+                    }
+                }
+                if !has_axioms {
+                    return Error("invalid positive --outcome JSON: Proved requires axioms")
+                }
+                return Ok(())
+            }
+            if variant == "RefutedExpected" {
+                let mut has_label = false
+                let mut label_empty = false
+                for m in fields {
+                    let k = text.as_string(m.key)
+                    if k == "label" {
+                        let Some(s) = std.json.as_text(m.value) else {
+                            return Error("invalid positive --outcome JSON: label must be a string")
+                        }
+                        has_label = true
+                        label_empty = string.is_empty(s)
+                    } else if k == "depth" {
+                        match m.value {
+                            Null => {},
+                            _ => {
+                                let Some(n) = std.json.as_u64(m.value) else {
+                                    return Error(
+                                        "invalid positive --outcome JSON: depth must be u32 or null",
+                                    )
+                                }
+                                if n > 4294967295u64 {
+                                    return Error(
+                                        "invalid positive --outcome JSON: depth out of u32 range",
+                                    )
+                                }
+                            },
+                        }
+                    } else {
+                        return Error("invalid positive --outcome JSON: unknown field `\(k)`")
+                    }
+                }
+                if !has_label {
+                    return Error("invalid positive --outcome JSON: RefutedExpected requires label")
+                }
+                if label_empty {
+                    return Error("invalid verdict --outcome: violates positive outcome constraints")
+                }
+                return Ok(())
+            }
+            if variant == "Sampled" {
+                let mut has_lo = false
+                let mut has_hi = false
+                let mut has_law = false
+                let mut lo = 0u64
+                let mut hi = 0u64
+                for m in fields {
+                    let k = text.as_string(m.key)
+                    if k == "seeds_lo" {
+                        let Some(n) = std.json.as_u64(m.value) else {
+                            return Error(
+                                "invalid positive --outcome JSON: seeds_lo must be an unsigned integer",
+                            )
+                        }
+                        lo = n
+                        has_lo = true
+                    } else if k == "seeds_hi" {
+                        let Some(n) = std.json.as_u64(m.value) else {
+                            return Error(
+                                "invalid positive --outcome JSON: seeds_hi must be an unsigned integer",
+                            )
+                        }
+                        hi = n
+                        has_hi = true
+                    } else if k == "law" {
+                        let Some(hex) = std.json.as_text(m.value) else {
+                            return Error(
+                                "invalid positive --outcome JSON: law must be a 64-hex digest",
+                            )
+                        }
+                        if !verdict_is_hex64(clone(hex)) {
+                            return Error(
+                                "invalid positive --outcome JSON: law must be 64 hex digits",
+                            )
+                        }
+                        has_law = true
+                    } else {
+                        return Error("invalid positive --outcome JSON: unknown field `\(k)`")
+                    }
+                }
+                if !has_lo || !has_hi || !has_law {
+                    return Error(
+                        "invalid positive --outcome JSON: Sampled requires seeds_lo, seeds_hi, law",
+                    )
+                }
+                if lo > hi {
+                    return Error("invalid verdict --outcome: violates positive outcome constraints")
+                }
+                return Ok(())
+            }
+            return Error("invalid positive --outcome JSON: unknown variant `\(variant)`")
+        }
+        Error("invalid positive --outcome JSON: expected exactly one variant key")
+    }
+}
+
+fn serve_cache_verdict(cmd: table.Command, request: parse.Request) -> render.Output {
+    let cmd_name = clone(cmd.name)
+    let contract = if cmd_name == "cache verdict put" {
+        "execute"
+    } else {
+        "read"
+    }
+    let mut domain_arg: Option[String] = None
+    let mut key_arg: Option[String] = None
+    let mut config_arg: Option[String] = None
+    let mut outcome_arg: Option[String] = None
+    let mut wall_ms_arg: Option[String] = None
+    let mut tier_arg: Option[String] = None
+    let mut test_cache: Option[String] = None
+    let mut offline = false
+    let mut json = false
+
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if opt_has_name(names, "--domain") {
+            domain_arg = clone(opt.value)
+        } else if opt_has_name(names, "--key") {
+            key_arg = clone(opt.value)
+        } else if opt_has_name(names, "--config") {
+            config_arg = clone(opt.value)
+        } else if opt_has_name(names, "--outcome") {
+            outcome_arg = clone(opt.value)
+        } else if opt_has_name(names, "--wall-ms") {
+            wall_ms_arg = clone(opt.value)
+        } else if opt_has_name(names, "--tier") {
+            tier_arg = clone(opt.value)
+        } else if opt_has_name(names, "--test-cache") {
+            test_cache = clone(opt.value)
+        } else if opt_has_name(names, "--offline") {
+            offline = true
+        } else if opt_has_name(names, "--json") {
+            json = true
+        }
+    }
+
+    if let Some(wall_raw) = wall_ms_arg {
+        if option.is_none(cache_u64_parse(clone(wall_raw), false)) {
+            return cache_error_output(
+                cmd_name,
+                contract,
+                json,
+                2,
+                "invalid",
+                "invalid_input", "invalid --wall-ms `\(wall_raw)`",
+            )
+        }
+    }
+    let Some(domain_raw) = domain_arg else {
+        return cache_error_output(
+            cmd_name,
+            contract,
+            json,
+            2,
+            "invalid",
+            "invalid_input",
+            "cache verdict requires --domain",
+        )
+    }
+    if let Error(msg) = verdict_validate_domain(clone(domain_raw)) {
+        return cache_error_output(cmd_name, contract, json, 2, "invalid", "invalid_input", msg)
+    }
+    let Some(key_raw) = key_arg else {
+        return cache_error_output(
+            cmd_name,
+            contract,
+            json,
+            2,
+            "invalid",
+            "invalid_input",
+            "cache verdict requires --key",
+        )
+    }
+    if !verdict_is_hex64(clone(key_raw)) {
+        return cache_error_output(
+            cmd_name,
+            contract,
+            json,
+            2,
+            "invalid",
+            "invalid_input", "--key `\(key_raw)` is not 64 hex digits",
+        )
+    }
+    if let Some(cfg_raw) = config_arg {
+        if !verdict_is_hex64(clone(cfg_raw)) {
+            return cache_error_output(
+                cmd_name,
+                contract,
+                json,
+                2,
+                "invalid",
+                "invalid_input", "--config `\(cfg_raw)` is not 64 hex digits",
+            )
+        }
+    }
+    if let Some(tier_raw) = clone(tier_arg) {
+        if let Error(msg) = verdict_validate_tier(clone(tier_raw)) {
+            return cache_error_output(cmd_name, contract, json, 2, "invalid", "invalid_input", msg)
+        }
+    }
+    if cmd_name == "cache verdict put" {
+        let Some(outcome_raw) = outcome_arg else {
+            return cache_error_output(
+                cmd_name,
+                contract,
+                json,
+                2,
+                "invalid",
+                "invalid_input",
+                "cache verdict put requires --outcome",
+            )
+        }
+        if let Error(msg) = verdict_validate_outcome_json(clone(outcome_raw)) {
+            return cache_error_output(cmd_name, contract, json, 2, "invalid", "invalid_input", msg)
+        }
+        if let Some(tier_raw) = clone(tier_arg) {
+            if tier_raw != "local" {
+                return cache_error_output(
+                    cmd_name,
+                    contract,
+                    json,
+                    1,
+                    "negative",
+                    "unavailable", "tier \(tier_raw) requires a configured signing tester remote (standalone hirsel is not granted $XDG_CONFIG_HOME or Net access)",
+                )
+            }
+        }
+    }
+
+    let extra = if option.is_some(test_cache) {
+        " and private owner-verified test-cache store access"
+    } else {
+        ""
+    }
+    let net_note = if offline {
+        ""
+    } else {
+        " and remote verdict Net transport"
+    }
+    cache_error_output(
+        cmd_name,
+        contract,
+        json,
+        75,
+        "blocked",
+        "unavailable", "\(cmd_name) requires $XDG_CACHE_HOME compiler/verdict store, $XDG_CONFIG_HOME cache config\(net_note)\(extra), which are not granted to standalone hirsel",
+    )
+}
+
+pub fn serve_cache(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let cmd_name = clone(cmd.name)
+    if cmd_name == "cache verdict get" || cmd_name == "cache verdict put" {
+        return serve_cache_verdict(cmd, request)
+    }
+
+    let json = parse.has_option(commands, request, "--json")
+
+    if cmd_name == "cache info" {
+        let mut dir_opt: Option[String] = None
+        let mut targets: List[String] = list.new()
+        let mut release = false
+        let mut goal: Option[String] = None
+        let mut backend: Option[String] = None
+        for opt in request.options {
+            let names = view cmd.options[opt.option].names
+            if opt_has_name(names, "-C") || opt_has_name(names, "--dir") {
+                dir_opt = clone(opt.value)
+            } else if opt_has_name(names, "--target") {
+                let Some(raw_t) = clone(opt.value) else {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input",
+                        "missing --target value",
+                    )
+                }
+                let Some(norm_t) = cache_valid_target(clone(raw_t)) else {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input", "unknown target \(raw_t)",
+                    )
+                }
+                list.push(mut targets, clone(norm_t))
+            } else if opt_has_name(names, "--release") {
+                release = true
+            } else if opt_has_name(names, "--opt-goal") {
+                let Some(raw_g) = clone(opt.value) else {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input",
+                        "missing --opt-goal value",
+                    )
+                }
+                if raw_g != "dev" && raw_g != "speed" && raw_g != "size" {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input", "unknown opt-goal `\(raw_g)`: expected dev, speed or size",
+                    )
+                }
+                goal = Some(clone(raw_g))
+            } else if opt_has_name(names, "--backend") {
+                let Some(raw_b) = clone(opt.value) else {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input",
+                        "missing --backend value",
+                    )
+                }
+                if raw_b != "cranelift" && raw_b != "llvm" {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input", "unknown backend `\(raw_b)`: expected cranelift or llvm",
+                    )
+                }
+                backend = Some(clone(raw_b))
+            } else if opt_has_name(names, "--set") {
+                let Some(raw_s) = clone(opt.value) else {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input",
+                        "missing --set value",
+                    )
+                }
+                if let Error(msg) = cache_validate_launch_setting(clone(raw_s)) {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input",
+                        msg,
+                    )
+                }
+            }
+        }
+        for t in targets {
+            if t == "wasm32-unknown-unknown" {
+                if release {
+                    return cache_error_output(
+                        cmd_name,
+                        "read",
+                        json,
+                        2,
+                        "invalid",
+                        "invalid_input",
+                        "--release is unavailable for compute: omit for the default speed goal or use --opt-goal size",
+                    )
+                }
+                if let Some(b) = clone(backend) {
+                    if b == "cranelift" {
+                        return cache_error_output(
+                            cmd_name,
+                            "read",
+                            json,
+                            2,
+                            "invalid",
+                            "invalid_input",
+                            "compute requires LLVM",
+                        )
+                    }
+                }
+            }
+        }
+        if let Some(dir_raw) = dir_opt {
+            if option.is_some(norm_dir_rel(clone(dir_raw))) {
+                let _ = load_workspace_at(d, clone(dir_raw))
+            }
+        }
+        let _ = goal
+        return cache_error_output(
+            cmd_name,
+            "read",
+            json,
+            75,
+            "blocked",
+            "unavailable",
+            "cache info requires $XDG_CONFIG_HOME cache config and $XDG_CACHE_HOME compiler store access, which are not granted to standalone hirsel",
+        )
+    }
+
+    if cmd_name == "cache stats" {
+        return cache_error_output(
+            cmd_name,
+            "read",
+            json,
+            75,
+            "blocked",
+            "unavailable",
+            "cache stats requires $XDG_CACHE_HOME cache directory access (store, packages, guest-archives), which is not granted to standalone hirsel",
+        )
+    }
+
+    if cmd_name == "cache gc" {
+        let mut test_reports = false
+        let mut test_cache: Option[String] = None
+        let mut max_raw: Option[String] = None
+        let mut cap_raw: Option[String] = None
+        for opt in request.options {
+            let names = view cmd.options[opt.option].names
+            if opt_has_name(names, "--test-reports") {
+                test_reports = true
+            } else if opt_has_name(names, "--test-cache") {
+                test_cache = clone(opt.value)
+            } else if opt_has_name(names, "--max-bytes") {
+                max_raw = clone(opt.value)
+            } else if opt_has_name(names, "--capacity") {
+                cap_raw = clone(opt.value)
+            }
+        }
+        if test_reports {
+            if option.is_some(max_raw) || option.is_some(cap_raw) {
+                return cache_error_output(
+                    cmd_name,
+                    "execute",
+                    false,
+                    2,
+                    "invalid",
+                    "invalid_input",
+                    "--test-reports cannot be combined with --max-bytes or --capacity",
+                )
+            }
+            let target_note = match test_cache {
+                Some(
+                    tc,
+                ) => "test cache directory `\(tc)` (requires owner/mtime lock protection outside Dir=.)",
+                None => "$XDG_CACHE_HOME compiler store",
+            }
+            return cache_error_output(
+                cmd_name,
+                "execute",
+                false,
+                75,
+                "blocked",
+                "unavailable", "cache gc --test-reports requires \(target_note), which is not granted to standalone hirsel",
+            )
+        }
+        if option.is_some(test_cache) {
+            return cache_error_output(
+                cmd_name,
+                "execute",
+                false,
+                2,
+                "invalid",
+                "invalid_input",
+                "cache gc --test-cache requires --test-reports",
+            )
+        }
+        if let Some(m) = max_raw {
+            if option.is_none(cache_u64_parse(clone(m), true)) {
+                return cache_error_output(
+                    cmd_name,
+                    "execute",
+                    false,
+                    2,
+                    "invalid",
+                    "invalid_input",
+                    "invalid --max-bytes",
+                )
+            }
+        }
+        if let Some(c) = cap_raw {
+            if option.is_none(cache_u64_parse(clone(c), true)) {
+                return cache_error_output(
+                    cmd_name,
+                    "execute",
+                    false,
+                    2,
+                    "invalid",
+                    "invalid_input",
+                    "invalid --capacity",
+                )
+            }
+        }
+        if option.is_some(max_raw) && option.is_some(cap_raw) {
+            return cache_error_output(
+                cmd_name,
+                "execute",
+                false,
+                2,
+                "invalid",
+                "invalid_input",
+                "--capacity cannot be combined with --max-bytes",
+            )
+        }
+        return cache_error_output(
+            cmd_name,
+            "execute",
+            false,
+            75,
+            "blocked",
+            "unavailable",
+            "cache gc requires $XDG_CACHE_HOME compiler store and guest-archives access, which are not granted to standalone hirsel",
+        )
+    }
+
+    if cmd_name == "cache clean" {
+        return cache_error_output(
+            cmd_name,
+            "execute",
+            false,
+            75,
+            "blocked",
+            "unavailable",
+            "cache clean requires $XDG_CACHE_HOME compiler store access, which is not granted to standalone hirsel",
+        )
+    }
+
+    if cmd_name == "cache export" {
+        let mut max_raw: Option[String] = None
+        let mut older_raw: Option[String] = None
+        for opt in request.options {
+            let names = view cmd.options[opt.option].names
+            if opt_has_name(names, "--max-bytes") {
+                max_raw = clone(opt.value)
+            } else if opt_has_name(names, "--older-than") {
+                older_raw = clone(opt.value)
+            }
+        }
+        if let Some(m) = max_raw {
+            if option.is_none(cache_u64_parse(clone(m), true)) {
+                return cache_error_output(
+                    cmd_name,
+                    "execute",
+                    false,
+                    2,
+                    "invalid",
+                    "invalid_input",
+                    "invalid --max-bytes",
+                )
+            }
+        }
+        if option.is_none(request.positional) {
+            return cache_error_output(
+                cmd_name,
+                "execute",
+                false,
+                2,
+                "invalid",
+                "invalid_input",
+                "cache export requires DIR",
+            )
+        }
+        if let Some(raw_age) = older_raw {
+            if let Error(msg) = cache_parse_older_than(clone(raw_age)) {
+                return cache_error_output(
+                    cmd_name,
+                    "execute",
+                    false,
+                    2,
+                    "invalid",
+                    "invalid_input",
+                    msg,
+                )
+            }
+        }
+        return cache_error_output(
+            cmd_name,
+            "execute",
+            false,
+            75,
+            "blocked",
+            "unavailable",
+            "cache export requires $XDG_CONFIG_HOME cache depot config and $XDG_CACHE_HOME compiler store access, which are not granted to standalone hirsel",
+        )
+    }
+
+    cache_error_output(
+        cmd_name,
+        "execute",
+        json,
+        2,
+        "invalid",
+        "invalid_input", "unknown cache command `\(cmd_name)`",
+    )
+}
