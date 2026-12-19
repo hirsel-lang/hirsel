@@ -30,7 +30,8 @@ pub type State {
     standard: Result[Bytes, String],
     std_sources: Result[String, String],
     schemas: config.SchemaStore,
-    trace: bool
+    trace: bool,
+    cancelled: List[String]
 }
 
 pub fn initial() -> State {
@@ -55,6 +56,7 @@ pub fn initial() -> State {
         std_sources: Error("the toolchain passed no std@1 source directory"),
         schemas: config.empty_store(),
         trace: false,
+        cancelled: list.new(),
     )
 }
 
@@ -711,10 +713,19 @@ fn ensure_uri_entry(mut by_uri: Map[String, List[String]], uri: String) {
 
 fn publish_all(
     out: Stdout,
+    input: Stdin,
+    mut r: protocol.StreamReader,
     mut st: State,
     take next_projects: List[Project],
     next_configs: List[config.CachedConfig],
 ) -> Result[bool, WriteError] waits {
+    let _ = protocol.poll(input, mut r)
+    answer_cancelled(out, r, mut st)?
+    if change_pending(r) {
+        st.projects = take next_projects
+        st.configs = clone(next_configs)
+        return Ok(false)
+    }
     let mut by_uri: Map[String, List[String]] = map.new()
     let mut cfg_has_diags: Map[String, bool] = map.new()
     for doc in st.docs {
@@ -825,6 +836,8 @@ fn publish_all(
 fn sync(
     root: Dir,
     out: Stdout,
+    input: Stdin,
+    mut r: protocol.StreamReader,
     mut st: State,
     changed: String,
     take changed_bytes: Bytes,
@@ -925,7 +938,7 @@ fn sync(
         st.configs = take next_configs
         return Ok(false)
     }
-    publish_all(out, mut st, take next, next_configs)
+    publish_all(out, input, mut r, mut st, take next, next_configs)
 }
 
 fn config_position_offset(params: std.json.Json, doc: text.Document, enc: u8) -> Option[u64] {
@@ -1429,6 +1442,40 @@ fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
     false
 }
 
+fn answer_cancelled(out: Stdout, r: protocol.StreamReader, mut st: State) -> Result[(), WriteError] waits {
+    for take body in protocol.buffered(r) {
+        let Ok(text) = string.from_utf8(take body) else {
+            continue
+        }
+        region reg {
+            let Ok(msg) = std.json.parse(reg, text) else {
+                continue
+            }
+            let (Some(_), Some(iv)) = (jfield(msg, "method"), jfield(msg, "id")) else {
+                continue
+            }
+            let Some(id_raw) = jraw_id(iv) else {
+                continue
+            }
+            if !has_string(st.cancelled, id_raw) && cancel_pending(r, id_raw) {
+                protocol.write_frame(out, protocol.json_error(clone(id_raw), -32800, "Request cancelled"))?
+                list.push(mut st.cancelled, take id_raw)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn take_string(mut items: List[String], target: String) -> bool {
+    for i in 0u64 .. list.len(items) {
+        if items[i] == target {
+            let _ = list.remove(mut items, i)
+            return true
+        }
+    }
+    false
+}
+
 pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools: Dir, schemas_dir: Dir) -> Result[u8, String] waits {
     let usage = "hirsel-lsp takes the std@1 source directory and an optional --stats"
     if args.len(argv) > 2 {
@@ -1515,6 +1562,9 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                 },
             }
             if let Some(id_raw) = id_opt {
+                if take_string(mut st.cancelled, id_raw) {
+                    continue
+                }
                 if st.phase == PHASE_BEFORE_INIT {
                     if method == "initialize" {
                         let ok = match jfield(msg, "params") {
@@ -1572,7 +1622,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                     }
                 } else if method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles" {
                     st.generation += 1
-                    let _ = sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
+                    let _ = sync(root, out, input, mut r, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
                 } else if method == "workspace/didChangeWorkspaceFolders" {
                     st.generation += 1
                     if let Some(pv) = jfield(msg, "params") {
@@ -1636,7 +1686,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                 }
                             }
                             st.folders = Some(take folders)
-                            let _ = sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
+                            let _ = sync(root, out, input, mut r, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
                         }
                     }
                 } else if method == "textDocument/didOpen" {
@@ -1659,7 +1709,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                             }
                                         }
                                         trace_work(err, st, "checking", "")
-                                        let published = sync(root, out, mut st, path, take raw, false, false) ?=> |_| "stdout write failed"
+                                        let published = sync(root, out, input, mut r, mut st, path, take raw, false, false) ?=> |_| "stdout write failed"
                                         trace_work(err, st, if published { "published" } else { "discarded" }, path)
                                     }
                                 }
@@ -1680,7 +1730,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 st.docs[idx].lines = take updated_lines
                                                 let pending = change_pending(r)
                                                 trace_work(err, st, "checking", "")
-                                                let published = sync(root, out, mut st, path, take updated_bytes, false, pending) ?=> |_| "stdout write failed"
+                                                let published = sync(root, out, input, mut r, mut st, path, take updated_bytes, false, pending) ?=> |_| "stdout write failed"
                                                 trace_work(err, st, if published { "published" } else { "discarded" }, path)
                                             }
                                         }
@@ -1730,7 +1780,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 st.projects[i].published = take kept_uris
                                             }
                                         }
-                                        let _ = sync(root, out, mut st, "", list.new(), false, false) ?=> |_| "stdout write failed"
+                                        let _ = sync(root, out, input, mut r, mut st, "", list.new(), false, false) ?=> |_| "stdout write failed"
                                     }
                                 }
                             }
