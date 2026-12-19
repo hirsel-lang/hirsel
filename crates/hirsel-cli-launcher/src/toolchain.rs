@@ -1,3 +1,4 @@
+use hirsel_code_admission::installation::registration_paths;
 use hirsel_core_driver::{
     NativeStop,
     installation::{self, Installed, MissingInstalledLinkInput},
@@ -6,12 +7,15 @@ use hirsel_core_driver::{
 use hirsel_core_ids::{encoding, launch::TestSweep};
 use hirsel_core_layout::Target;
 use hirsel_distribution::{Identity, Install};
-use hirsel_pkg::installed::PackageRefusal;
-use hirsel_pkg::installed::registration::{Flavour, Observation};
+use hirsel_pkg::installed::registration::{Flavour, Observation, check_runtime_slot};
+use hirsel_pkg::installed::{PackageRefusal, version as installed_version};
 use serde::Serialize;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
+
+#[path = "packed_place.rs"]
+pub mod packed_place;
 
 /// Fixed encoding shared with `toolchain()` in `package_report.hirsel`.
 /// Paths here are display strings, including for non-UTF-8 host paths.
@@ -69,7 +73,7 @@ fn observe_install(executable: &Path, installed: Option<&Installed>) -> io::Resu
             executable,
             executable_metadata: &metadata,
             registered_root: installed.map(|installed| installed.root.as_path()),
-            version: installation::version()?,
+            version: installed_version()?,
             target: hirsel_code::TARGET.triple(),
         },
         false,
@@ -84,7 +88,7 @@ fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
         Some(found) => vec![found.root.display().to_string()],
         None => executable
             .into_iter()
-            .flat_map(installation::registration_paths)
+            .flat_map(registration_paths)
             .filter_map(|path| path.parent().map(|prefix| prefix.display().to_string()))
             .collect(),
     };
@@ -98,7 +102,7 @@ fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
 fn no_registration(request: &str, executable: Option<&Path>, alternative: &str) -> String {
     let paths = executable
         .into_iter()
-        .flat_map(installation::registration_paths)
+        .flat_map(registration_paths)
         .map(|path| path.display().to_string())
         .collect();
     Refusal::NoRegistration(request, paths, alternative).render()
@@ -181,6 +185,23 @@ pub fn require_installation(
 ) -> io::Result<Installed> {
     Installed::discover(executable)?
         .ok_or_else(|| io::Error::other(no_registration(request, Some(executable), alternative)))
+}
+
+pub(crate) fn require_target_installation(
+    request: &str,
+    target: &str,
+    flavour: Flavour,
+) -> Result<Installed, String> {
+    let text = |e: io::Error| e.to_string();
+    let executable = hirsel_host_tools::compiler_executable().map_err(text)?;
+    native_target(target)?;
+    let installed = require_installation(&executable, request, "").map_err(text)?;
+    installed_runtime(&installed, target, flavour).map_err(text)?;
+    installed_link(&installed, target).map_err(text)?;
+    installed
+        .check_registered_runtime(target, flavour)
+        .map_err(text)?;
+    Ok(installed)
 }
 
 pub fn assembly_options(
@@ -269,7 +290,7 @@ impl TemplatePreflight {
 }
 
 fn template_pack7(
-    identity: hirsel_core_ids::CompilerIdentity,
+    _identity: hirsel_core_ids::CompilerIdentity,
     session: &mut crate::packed_writer::Session,
     store: &hirsel_code_admission::code_store::CodeStore,
     recipe: hirsel_core_ids::ContentHash,
@@ -279,22 +300,11 @@ fn template_pack7(
     if launch.target != hirsel_code::TARGET.triple() {
         return Ok(false);
     }
-    let Ok((installed, _)) = assembly_options(
-        identity,
-        "template audit",
-        &launch.target,
-        launch.backend,
-        false,
-        PathBuf::new(),
-    ) else {
+    let Ok(installed) =
+        require_target_installation("template audit", &launch.target, Flavour::PLAIN)
+    else {
         return Ok(false);
     };
-    if installed
-        .check_registered_runtime(&launch.target, Flavour::PLAIN)
-        .is_err()
-    {
-        return Ok(false);
-    }
     match crate::packed_writer::preflight(session, &installed, store, recipe, limits) {
         Err(stop @ NativeStop::Pack7 { .. }) => Err(stop.to_string()),
         Err(_) | Ok(None) => Ok(false),
@@ -470,7 +480,7 @@ pub fn runtime(
                 archive: archive(),
                 target,
                 shipped: !(observe && charge_observation)
-                    && installation::check_runtime_slot(target, flavour).is_ok(),
+                    && check_runtime_slot(target, flavour).is_ok(),
                 allow_override,
             }
             .render(),
