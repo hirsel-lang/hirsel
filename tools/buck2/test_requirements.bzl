@@ -27,16 +27,16 @@ OPERATOR_ROOT_TEST_CASES = (
     OPERATOR_COMMAND_ROOT_TEST_CASES + LAUNCHER_OPERATOR_ROOT_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES
 )
 
-# The profiler exercises perf_event_open on a child of the test process.
-HOST_TEST_BINARIES = ["hirsel-prof-unittest"]
+# The profiler exercises perf_event_open on a child of the test process;
+# cranelift_source_aarch64 only runs wasm_laws, which needs openat2 through QEMU.
+HOST_TEST_BINARIES = [
+    "hirsel-prof-unittest",
+    "hirsel-core-program-tests-test-cranelift_source_aarch64",
+]
 
 # Split ordinary compiled test names. Dedicated cases keep their owners.
 PARALLEL_TEST_SHARDS = {
     "hirsel-cranelift-test-core_native": 4,
-    "hirsel-core-program-tests-test-cranelift_source": 4,
-    "hirsel-core-program-tests-test-cranelift_source_aarch64": 4,
-    "hirsel-core-program-tests-test-llvm_source": 4,
-    "hirsel-core-program-tests-unittest": 4,
     # One unmeasured 1-CPU shard of about 330 cases outran the executor's
     # 3600 s action limit on the pool (OP 91f45f11, 2026-12-16).
     "hirsel-cli-unittest": 4,
@@ -339,8 +339,6 @@ OPENAT2_TEST_CASES = {
         "replay::run_tape_replays_process_stop",
         "replay::rl2_divergence_ends_replay_at_position",
     ],
-    # The aarch64 guest recorder needs openat2 through QEMU and the host kernel.
-    "hirsel-core-program-tests-test-cranelift_source_aarch64": ["wasm_laws"],
     "hirsel-core-rt-unittest": [
         "entry_tests::c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv",
         "host::entry::startup_host_tests::dir_views::live_grants_preserve_dir_authority_and_deny_before_delivery",

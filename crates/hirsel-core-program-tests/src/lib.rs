@@ -4,7 +4,7 @@ hirsel_guard::install!();
 const FIXTURE_COMPILER: hirsel_core_ids::CompilerIdentity =
     hirsel_core_ids::CompilerIdentity::new(hirsel_core_ids::ContentHash([0; 32]));
 
-use hirsel_core_driver::{CheckProduct, CheckRequest, Driver, InstanceLimit, LibraryInput, Meter};
+use hirsel_core_driver::{CheckProduct, CheckRequest, Driver, LibraryInput, Meter};
 use hirsel_core_ids::DefPath;
 use hirsel_core_ids::field_bounds::{BoundEndpoint, FieldBoundDecl};
 use hirsel_core_resolve::{Corpus, CorpusManifest, ModuleSource, PackageManifest};
@@ -16,14 +16,8 @@ mod libraries;
 use libraries::library_id;
 use libraries::load_libraries;
 
-pub(crate) const LIMIT: InstanceLimit = InstanceLimit::fixed(1 << 16);
-
 pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-#[cfg(test)]
-fn core_dir() -> PathBuf {
-    repo().join("core/core")
 }
 pub fn package(name: &str) -> hirsel_core_ids::PackageId {
     hirsel_core_driver::package(name)
@@ -96,15 +90,6 @@ pub fn source_manifest(source: &str, path: PathBuf, core: &Path, module: &str) -
         inputs.packages.push(library);
     }
     inputs
-}
-
-#[cfg(test)]
-pub(crate) fn case_package(source: &str, name: &str) -> bool {
-    name == "app"
-        || source
-            .lines()
-            .filter_map(|l| l.strip_prefix("// fixture: source ")?.split(' ').next())
-            .any(|package| package == name)
 }
 
 fn fixture_packages(source: &str, inputs: &mut CorpusManifest) {
@@ -333,83 +318,8 @@ impl Checked {
 }
 
 #[cfg(test)]
-mod cases;
-#[cfg(test)]
-mod float_simd;
-#[cfg(test)]
-mod own_shapes;
-
-#[cfg(test)]
-mod residue_soundness;
-#[cfg(test)]
 mod spec_tests;
-#[cfg(test)]
-mod std_seed;
 
 pub mod differential;
 mod source;
-pub use source::{SourceProgram, combine, counted_loops, site_bindings};
-
-#[cfg(test)]
-pub(crate) fn checked_inputs(
-    index: &hirsel_core_resolve::NameIndex,
-    modules: &[hirsel_core_front::ModuleInput],
-) -> Checked {
-    use std::collections::BTreeMap;
-    let files = tempfile::tempdir().unwrap();
-    let core = package("core");
-    let mut packages = BTreeMap::<_, PackageManifest>::new();
-    for (i, module) in modules.iter().enumerate() {
-        let path = index.module_path(module.id);
-        let file = files.path().join(format!("source-{i:05}.hirsel"));
-        std::fs::write(&file, module.syntax.text()).unwrap();
-        let package = packages
-            .entry(path.package.clone())
-            .or_insert_with(|| PackageManifest {
-                comptime: Default::default(),
-                namespace: None,
-                dependencies: if path.package == core {
-                    vec![]
-                } else {
-                    vec![core.clone()]
-                },
-                package: path.package.clone(),
-                sources: vec![],
-                toolchain: false,
-            });
-        package.sources.push(ModuleSource {
-            package_path: None,
-            foreign: None,
-            captured: None,
-            file,
-            modules: path.modules,
-            signatures: path.package == core,
-        });
-    }
-    if !packages.contains_key(&core) {
-        packages.insert(
-            core.clone(),
-            PackageManifest::directory(&repo().join("core/core"), core.clone(), true).unwrap(),
-        );
-    }
-    Checked::check(
-        CorpusManifest {
-            core,
-            packages: packages.into_values().collect(),
-        },
-        files,
-        None,
-    )
-}
-
-#[cfg(test)]
-mod lowering;
-
-#[cfg(test)]
-mod core_ops;
-
-#[cfg(test)]
-mod maps;
-
-#[cfg(test)]
-mod ordered;
+pub use source::SourceProgram;

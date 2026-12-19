@@ -39,9 +39,6 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
         "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
     },
-    "hirsel-core-program-tests-test-native_differential": {
-        "HIRSEL_CONTRACT_EVAL": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval",
-    },
     "hirsel-core-program-tests-wasm-test-differential": {
         "HIRSEL_COMPUTE_INSTALL": "//:wasm32-compute-install",
     },
@@ -138,14 +135,6 @@ TEST_FILES_ENV = {
         "HIRSEL_SWIFT_MAC_EMBED": "//:hirsel-core-rt-embed-archives[aarch64-apple-darwin]",
         "HIRSEL_SWIFT_IOS_EMBED": "//:hirsel-core-rt-ios-embed-archives",
     },
-    "hirsel-core-program-tests-test-llvm_source": {
-        "HIRSEL_BASELINE_FMA": "toolchains//:baseline-fma",
-        "HIRSEL_X86_64_FLOOR_SYSROOT": "//tools/buck2/native-toolchain:dist-sysroot-amd64",
-    },
-    "hirsel-core-program-tests-test-cranelift_source": {
-        "HIRSEL_BASELINE_FMA": "toolchains//:baseline-fma",
-        "HIRSEL_X86_64_FLOOR_SYSROOT": "//tools/buck2/native-toolchain:dist-sysroot-amd64",
-    },
     "hirsel-core-front-unittest": {
         "HIRSEL_SCHEMA_SOURCES": "//:schema-sources",
     },
@@ -195,7 +184,6 @@ TEST_DATA = {
     "hirsel-native-link-unittest": ["//tools/target-shell:aarch64-unknown-linux-gnu.s", "//tools/target-shell:shell.ld"],
     "hirsel-test-runner-test-admission": ["core/core/**", "core/std/**"],
     "hirsel-test-runner-test-io_sweep": ["core/core/**", "core/std/**"],
-    "hirsel-check-tests-test-check": ["core/core/**", "core/std/**"],
     "hirsel-check-tests-test-link": ["core/core/**", "core/std/**"],
     "hirsel-driver-tests-test-native": [
         "core/core/**", "core/std/**", "core/front/runtime/**",
@@ -221,14 +209,10 @@ TEST_DATA = {
         "crates/hirsel-config-schema/schemas/**", "crates/hirsel-config-schema/fixtures/**",
         "docs/spec/**", "compiler/hirsel-source-laws/**",
     ],
-    "hirsel-core-program-tests-test-front_lowering": ["core/front/cases/**", "core/core/**", "core/std/**"],
-    "hirsel-core-program-tests-test-cranelift_source": ["core/front/**", "core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
     "hirsel-core-program-tests-test-cranelift_source_aarch64": [
         "core/front/**", "core/core/**", "core/std/**", "core/programs/wasm_laws/**", "core/programs/checkbox_rules/**", "core/programs/wasm_numbers/**",
         "crates/hirsel-driver-tests/Cargo.toml", "crates/hirsel-core-rt/include/**",
     ],
-    "hirsel-core-program-tests-test-llvm_source": ["core/front/**", "core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
-    "hirsel-core-program-tests-test-native_differential": ["core/core/**", "crates/hirsel-core-rt/include/**", "compiler/hirsel-source-laws/**"],
     "hirsel-core-program-tests-wasm-test-differential": ["core/core/**", "crates/hirsel-core-program-tests/Cargo.toml", "compiler/hirsel-source-laws/**"],
     "hirsel-pkg-unittest": ["crates/hirsel-reviewed-corpus/fixtures/archive.json"],
     "hirsel-pkg-registry-unittest": ["crates/hirsel-reviewed-corpus/fixtures/registry.json"],

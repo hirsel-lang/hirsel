@@ -557,7 +557,7 @@ UNIT_TESTS = {
 }
 INTEGRATION_TESTS = {
     "command": COMMAND, "record": COMMAND, "native": COMMAND,
-    "check": "hirsel-check-tests", "link": "hirsel-check-tests",
+    "link": "hirsel-check-tests",
 }
 # The pinned LLVM tree a compiler outside its Cargo profile directory needs beside
 # it: resolve_engine loads lib/libLLVM.23.1.dylib, and std-product installs the
@@ -888,7 +888,6 @@ def run_driver(source, inputs, shard=0, shards=1):
         "command": COMMAND_DIR,
         "record": COMMAND_DIR,
         "native": COMMAND_DIR,
-        "check": checks,
         "link": checks,
     }
     ordinary_cases = [

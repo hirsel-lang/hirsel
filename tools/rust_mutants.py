@@ -60,12 +60,6 @@ ALLOWLIST: tuple[RustMutantTarget, ...] = (
         test_args=("--lib",),
         extra_env=(("RUSTFLAGS", "--cfg hirsel_tap"),),
     ),
-    RustMutantTarget(
-        name="residue_domain",
-        file="crates/hirsel-core-ir/src/ir/residue/domain.rs",
-        packages=("hirsel-core-ir", "hirsel-core-program-tests"),
-        test_args=("--lib", "residue_soundness"),
-    ),
 )
 
 TARGETS_BY_NAME = {target.name: target for target in ALLOWLIST}

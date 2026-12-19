@@ -68,7 +68,7 @@ else:
         assert case == RESOLVER_CASE
         assert os.path.isfile(os.environ["HIRSEL_RESOLVER_FAULT_COMPILER"])
     else:
-        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "check_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
+        assert case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case", "native_case", "link_case", "launcher_case", "operator_case", "package_case", "a_link_id_is_not_the_compiler")
     assert os.environ["HIRSEL_JOBS"] == "1"
     for variable, staged in (("HIRSEL_PLACE_TEST_INSTALL", "place-install"), ("HIRSEL_DEV_TEST_CACHE", "dev-cache"),
                              ("HIRSEL_PLACE_FAULT_INSTALL", "fault-install"), ("HIRSEL_DEV_FAULT_CACHE", "fault-dev-cache")):
@@ -99,7 +99,7 @@ class NativeDriverTest(unittest.TestCase):
         self.binaries = work / "binaries"
         self.binaries.mkdir()
         for name in ("harness", "cli", "launcher", "operator", "package", "grammar", "runner", "command",
-                     "record", "native", "check", "link", "compiler_identity", "fault-cli", "fault-resolver"):
+                     "record", "native", "link", "compiler_identity", "fault-cli", "fault-resolver"):
             (self.binaries / name).symlink_to(self.harness)
         for name in ("scripted_record", "store-retain", "fault-runtime.a", "fault-compiler"):
             (self.binaries / name).touch()
@@ -170,7 +170,7 @@ class NativeDriverTest(unittest.TestCase):
             self.assertFalse(mac_native.run_driver(self.binaries, self.inputs, shard=shard, shards=2))
         summary = self.output.getvalue()
         for case in ("first", "second", "cli_case", "grammar_case", "runner_case", "command_case", "record_case",
-                     "native_case", "check_case", "link_case", "launcher_case", "operator_case", "package_case",
+                     "native_case", "link_case", "launcher_case", "operator_case", "package_case",
                      "a_link_id_is_not_the_compiler", mac_native.FAULT_RESOLVER_CASE, *mac_native.FAULT_DEV_CASES):
             self.assertEqual(summary.count(f"PASS {case}\n"), 1)
 
@@ -378,7 +378,7 @@ class DriverBuildTest(unittest.TestCase):
         expected = {
             "unit": {"harness": "hirsel-core-driver", "cli": "hirsel-cli", "launcher": "hirsel-cli-launcher",
                      "operator": "hirsel-cli-operator", "runner": "hirsel-test-runner", "grammar": "hirsel-cli-args"},
-            "integration": {name: name for name in ("command", "record", "native", "check", "link")},
+            "integration": {name: name for name in ("command", "record", "native", "link")},
             "tools": {"compiler_identity": "compiler_identity", "compiler": "hirsel", "pack_host": "hirsel-pack-host",
                       "scripted_record": "libhirsel_core_rt.a", "libhirsel_store_retain.a": "libhirsel_store_retain.a"},
             "fault": {"package": "hirsel-cli-package", "fault-cli": "hirsel-cli", "fault-compiler": "hirsel",

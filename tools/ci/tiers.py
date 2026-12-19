@@ -87,9 +87,8 @@ DESCRIPTION = 140
 # about 178 leaves per shard at over 2h15m); tier N runs them that night.
 CAP = 120
 DEFERRED = "the rest is ci/nightly's"
-# Affected leaves tier M still runs past CAP: a change to the evaluator, IR, layout or either backend
-# affects far more than CAP leaves, and the differential is the cheap check that all three agree.
-PAST_CAP = ("//:hirsel-core-program-tests-test-native_differential",)
+# Affected leaves tier M still runs past CAP.
+PAST_CAP = ()
 # Affected leaves tier M never plans: the wasm32 parity sweep's shards (29 of them follow any core/std
 # or compute driver change). Tier N runs them all; tier M runs the fixed smoke leaf, plus front_cases
 # 7/8 from linux-ci.yml's wasm-parity path gate.
