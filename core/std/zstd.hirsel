@@ -18,7 +18,7 @@ pkg const BLOCK_LIMIT: u64 = 131072
 type Fse: send {
     log: u64,
     present: bool,
-    entries: Inline[u32, 512]
+    entries: Inline[u64, 512]
 }
 
 type Huffman: send {
@@ -212,13 +212,22 @@ fn dstream_to_reverse(data: Bytes, ptr: u64, bc: u64) -> Reverse noalloc {
     }
 }
 
-// The low ten bits hold a weight, offset code or a length (five-bit index
-// and extra width). Long lengths index from the first code with extra bits.
+// Packed Fse entry layout (64 bits):
+//   0..17  (18b): base length (LL_BASE / ML_BASE) or offset code / weight
+//  18..22  ( 5b): extra bit width (LL_BITS / ML_BITS, 0..16)
+//  23..26  ( 4b): FSE transition bit width (0..9)
+//  27..35  ( 9b): FSE transition bit mask ((1 << fse_bits) - 1)
+//  36..51  (16b): extra bit mask ((1 << extra_bits) - 1)
+//  55..63  ( 9b): FSE aligned state base (0..511)
 fn fse_value(which: u64, sym: u64) -> u64 noalloc {
-    if which == 0 && sym >= 16 {
-        (sym - 16) | (LL_BITS[sym] << 5)
-    } else if which == 2 && sym >= 32 {
-        (sym - 32) | (ML_BITS[sym] << 5)
+    if which == 0 {
+        let bits = LL_BITS[sym]
+        let mask = (1u64 << bits) - 1
+        LL_BASE[sym] | (bits << 18) | (mask << 36)
+    } else if which == 2 {
+        let bits = ML_BITS[sym]
+        let mask = (1u64 << bits) - 1
+        ML_BASE[sym] | (bits << 18) | (mask << 36)
     } else {
         sym
     }
@@ -226,18 +235,18 @@ fn fse_value(which: u64, sym: u64) -> u64 noalloc {
 
 // Normalized counts plus one (0 = -1, 1 = absent). A single positive count
 // filling the table is valid. Finish checking before replacing a live table.
-// Above the value are the transition width (10..13), input mask (14..22)
-// and aligned base (23..31). The base has zeros under the mask.
 fn build_fse_kind(
-    values: Weights,
+    values: View[Weights],
     accuracy: u64,
     which: u64,
     mut table: Fse,
 ) -> Result[(), ZstdError] noalloc {
     let size = 1u64 << accuracy
+    let mask_pos = size - 1
     let mut symbols: Inline[u8, 512] = [0; 512]
     let mut high = size
     let mut next: Inline[u16, 256] = [0; 256]
+    let mut sym_vals: Inline[u64, 256] = [0; 256]
     let mut symbol: u64 = 0
     let mut total: u64 = 0
     while symbol < values.len {
@@ -247,14 +256,16 @@ fn build_fse_kind(
                 return Error(Corrupt())
             }
             high -= 1
-            symbols[high] = int.narrow(symbol)
+            symbols[high] = int.truncate(symbol)
             next[symbol] = 1
+            sym_vals[symbol] = fse_value(which, symbol)
             total += 1
         } else if v > 1 {
             if v - 1 > size {
                 return Error(Corrupt())
             }
-            next[symbol] = int.narrow(v - 1)
+            next[symbol] = int.truncate(v - 1)
+            sym_vals[symbol] = fse_value(which, symbol)
             total += v - 1
         }
         symbol += 1
@@ -262,18 +273,20 @@ fn build_fse_kind(
     if total != size {
         return Error(Corrupt())
     }
-    let step = size / 2 + size / 8 + 3
+    let step = (size >> 1) + (size >> 3) + 3
     let mut position: u64 = 0
     symbol = 0
     while symbol < values.len {
         let v = values.values[symbol]
         if v > 1 {
+            let sym_u8: u8 = int.truncate(symbol)
             let mut i: u64 = 0
-            while i < v - 1 {
-                symbols[position] = int.narrow(symbol)
-                position = (position + step) & (size - 1)
+            let cnt = v - 1
+            while i < cnt {
+                symbols[position] = sym_u8
+                position = (position + step) & mask_pos
                 while position >= high {
-                    position = (position + step) & (size - 1)
+                    position = (position + step) & mask_pos
                 }
                 i += 1
             }
@@ -288,11 +301,11 @@ fn build_fse_kind(
         let sym: u64 = int.widen(symbols[i])
         let state: u64 = int.widen(next[sym])
         next[sym] += 1
-        let bits = accuracy - log2(state)
-        let value = fse_value(which, sym)
+        let bits = accuracy - (63 - int.widen(int.leading_zeros(state)))
+        let fse_mask = (1u64 << bits) - 1
+        let value = sym_vals[sym]
         let base = (state << bits) - size
-        let mask = (1u64 << bits) - 1
-        table.entries[i] = int.narrow(value | (bits << 10) | (mask << 14) | (base << 23))
+        table.entries[i] = value | (bits << 23) | (fse_mask << 27) | (base << 55)
         i += 1
     }
     table.log = accuracy
@@ -361,7 +374,7 @@ fn read_fse(
         }
     }
     c.pos += (b.pos + 7) / 8
-    build_fse_kind(values, accuracy, which, mut table)
+    build_fse_kind(view values, accuracy, which, mut table)
 }
 
 // Zig HuffmanTree.assignWeights: two interleaved FSE states. A state update
@@ -376,21 +389,21 @@ fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
     let mut other = backward(stream, mut b, decoding_table.log)?
     let mut weights = empty_weights()
     while weights.len < 255 {
-        let entry: u64 = int.widen(decoding_table.entries[state])
+        let entry = decoding_table.entries[state]
         if entry & 255 > 11 {
             return Error(Corrupt())
         }
         weight_push(mut weights, entry & 255)
-        let bits = entry >> 10 & 15
+        let bits = (entry >> 23) & 15
         if bits > b.left {
-            let last: u64 = int.widen(decoding_table.entries[other] & 255)
+            let last = decoding_table.entries[other] & 255
             if last > 11 || weights.len >= 255 {
                 return Error(Corrupt())
             }
             weight_push(mut weights, last)
             return Ok(weights)
         }
-        let next = (entry >> 23) | backward(stream, mut b, bits)?
+        let next = (entry >> 55) | backward(stream, mut b, bits)?
         state = other
         other = next
     }
@@ -489,7 +502,11 @@ fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), Zst
     build_huffman(weights, mut tree)
 }
 
-fn huffman_symbol(data: Bytes, tree: Huffman, mut b: Reverse) -> Result[u8, ZstdError] noalloc {
+fn huffman_symbol(
+    data: Bytes,
+    tree: View[Huffman],
+    mut b: Reverse,
+) -> Result[u8, ZstdError] noalloc {
     if b.valid < tree.log {
         refill(data, mut b)
     }
@@ -507,7 +524,7 @@ fn huffman_symbol(data: Bytes, tree: Huffman, mut b: Reverse) -> Result[u8, Zstd
 // Decode out[lo..hi] in place; the caller sized out.
 fn huffman_stream(
     data: Bytes,
-    tree: Huffman,
+    tree: View[Huffman],
     lo: u64,
     hi: u64,
     mut out: Bytes,
@@ -574,7 +591,7 @@ fn huffman_four(
     s2: Bytes,
     s3: Bytes,
     s4: Bytes,
-    tree: Huffman,
+    tree: View[Huffman],
     quarter: u64,
     size: u64,
     mut out: Bytes,
@@ -805,7 +822,7 @@ fn read_literals_inner(
         assert(list.fill_within(mut out, size, 0))
         if format == 0 {
             let stream = list.slice(chunk, at.pos, list.len(chunk))
-            huffman_stream(stream, tables.huffman, 0, size, mut out)?
+            huffman_stream(stream, view tables.huffman, 0, size, mut out)?
         } else {
             if size < 6 {
                 return Error(Corrupt())
@@ -821,7 +838,7 @@ fn read_literals_inner(
             let start_s3 = section(chunk, mut at, n3)?
             let s3 = list.slice(chunk, start_s3, at.pos)
             let s4 = list.slice(chunk, at.pos, list.len(chunk))
-            huffman_four(s1, s2, s3, s4, tables.huffman, quarter, size, mut out)?
+            huffman_four(s1, s2, s3, s4, view tables.huffman, quarter, size, mut out)?
         }
     }
     Ok((false, 0u64, size))
@@ -857,7 +874,7 @@ fn sequence_table(
         let value = fse_value(which, symbol)
         decoding_table.log = 0
         decoding_table.present = true
-        decoding_table.entries[0] = int.narrow(value)
+        decoding_table.entries[0] = value
     } else if mode == 2 {
         read_fse(
             data,
@@ -996,17 +1013,27 @@ fn buffered_stripe(mut state: Xxh64) -> () noalloc {
 }
 
 fn write_bytes_blocks(mut state: Xxh64, data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut v0 = state.lanes[0]
+    let mut v1 = state.lanes[1]
+    let mut v2 = state.lanes[2]
+    let mut v3 = state.lanes[3]
     let mut at = start
     while end - at >= 32 {
-        stripe(
-            mut state.lanes,
-            list.word_le(data, at),
-            list.word_le(data, at + 8),
-            list.word_le(data, at + 16),
-            list.word_le(data, at + 24),
-        )
+        let a: u64 = list.word_le(data, at)
+        let b: u64 = list.word_le(data, at + 8)
+        let c: u64 = list.word_le(data, at + 16)
+        let d: u64 = list.word_le(data, at + 24)
+        let x0 = int.wrapping_add(v0, int.wrapping_mul(a, PRIME2))
+        v0 = int.wrapping_mul((x0 << 31) | (x0 >> 33), PRIME1)
+        let x1 = int.wrapping_add(v1, int.wrapping_mul(b, PRIME2))
+        v1 = int.wrapping_mul((x1 << 31) | (x1 >> 33), PRIME1)
+        let x2 = int.wrapping_add(v2, int.wrapping_mul(c, PRIME2))
+        v2 = int.wrapping_mul((x2 << 31) | (x2 >> 33), PRIME1)
+        let x3 = int.wrapping_add(v3, int.wrapping_mul(d, PRIME2))
+        v3 = int.wrapping_mul((x3 << 31) | (x3 >> 33), PRIME1)
         at += 32
     }
+    state.lanes = [v0, v1, v2, v3]
     at
 }
 
@@ -1718,40 +1745,6 @@ pub fn decode_step(
     Ok(flate.Step(consumed: at, produced: list.len(out) - start, stop: stop))
 }
 
-fn frame_into(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), ZstdError] noalloc {
-    let n = list.len(data)
-    if n > d.state.max_input {
-        return Error(TooLarge())
-    }
-    let mut c = Cursor(pos: 0)
-    if word(data, mut c, 4)? != 0xfd2fb528 {
-        return Error(BadMagic())
-    }
-    // Output also stops at out's spare capacity, refused at the header when the
-    // frame declares more.
-    let bound = d.state.max_output
-    d.state.max_output = smaller(bound, list.capacity(out) - list.len(out))
-    let mut at: u64 = 0
-    let ran = {
-        let dict: Option[View[DictionaryState]] = match d.dict {
-            Some(saved) => Some(view saved),
-            None() => None(),
-        }
-        run(mut d.state, data, mut at, true, mut out, dict)
-    }
-    d.state.max_output = bound
-    match ran? {
-        Stopped(Done()) => if at == n {
-            Ok(())
-        } else {
-            Error(TrailingData(at))
-        },
-        Stopped(NeedInput()) => Error(Truncated()),
-        Stopped(NeedOutput()) => Error(TooLarge()),
-        Reserve(_, _) => fail("zstd: a streaming decoder never reserves on a header"),
-    }
-}
-
 /// Decode data as exactly one Zstandard frame, appending its content to out's spare
 /// capacity. A skippable frame is BadMagic and bytes after the frame are
 /// TrailingData(offset). Data longer than the decoder's max_input, or content past
@@ -1761,9 +1754,10 @@ fn frame_into(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), ZstdErr
 pub fn decode_frame(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), Error] noalloc {
     restart(mut d.state)
     let entry = list.len(out)
-    match frame_into(mut d, mut out, data) {
+    match decode_frame_direct(mut d, mut out, data) {
         Ok(()) => Ok(()),
         Error(error) => {
+            d.state.fault = Some(error)
             list.truncate(mut out, entry)
             Error(data_error(error))
         },
@@ -1873,11 +1867,31 @@ pkg fn put_all(mut out: Bytes, src: Bytes) noalloc {
 }
 
 pkg fn same_byte(data: Bytes, at: u64, n: u64) -> bool noalloc {
+    if n <= 1 {
+        return true
+    }
     let first = data[at]
-    for i in (at + 1) .. (at + n) {
+    if data[at + 1] != first {
+        return false
+    }
+    let end = at + n
+    let mut i = at + 2
+    if end - i >= 8 {
+        let b: u64 = int.widen(first)
+        let pat = b * 0x0101010101010101u64
+        while end - i >= 8 {
+            let w: u64 = list.word_le(data, i)
+            if w != pat {
+                return false
+            }
+            i += 8
+        }
+    }
+    while i < end {
         if data[i] != first {
             return false
         }
+        i += 1
     }
     true
 }
