@@ -70,6 +70,7 @@ class Plan:
     output: str = '-'
     dump_header: object = None
     fail: object = None
+    trailers: list = dataclasses.field(default_factory=list)
 
 
 class Refused(Exception):
@@ -592,9 +593,16 @@ def classify(test, parts):
         if word and word not in SERVERCMDS:
             return ('blocked', f'servercmd {word} is not emulated')
     code = parts['errorcode']
-    for value in (code.text.replace(',', ' ').split() if code else []):
-        if int(value) not in SAFE_ERRORS:
+    expected_codes = [int(value) for value in (code.text.replace(',', ' ').split() if code else [])]
+    for value in expected_codes:
+        if value not in SAFE_ERRORS:
             return ('blocked', f'curl exit code {value} has no std.http_client mapping')
+    if not expected_codes or 0 in expected_codes:
+        url = urls[0]
+        if '://' in url:
+            host = urllib.parse.urlsplit(url).hostname or ''
+            if host and host != HOST and not re.fullmatch(r'\d+(?:\.\d+){3}', host) and ':' not in host:
+                return ('blocked', 'needs a Hirsel launcher with a Net=Resolve grant (NET-11)')
     return None
 
 
@@ -633,11 +641,36 @@ def encoded_form(value, workdir, stdin):
     return (name.encode('latin-1') + b'=' if name else b'') + encoded
 
 
+def declared_trailers(parts):
+    """Trailer field names declared in <reply><data>'s response head, in order."""
+    data = parts.get('data')
+    if data is None:
+        return []
+    seen, names = set(), []
+    for line in data.lines:
+        stripped = line.rstrip('\r\n')
+        if not stripped:
+            break
+        if ':' not in stripped:
+            continue
+        name, value = stripped.split(':', 1)
+        if name.strip().lower() != 'trailer':
+            continue
+        for member in value.split(','):
+            token = member.strip().lower()
+            if token and token not in seen:
+                seen.add(token)
+                names.append(token.encode('latin-1'))
+    return names
+
+
 def plan(parts, workdir, stdin):
     """Map a runnable case's curl command onto one std.http_client fetch."""
     options, urls = parse_command(tokens(parts['command'].text))
     command_opts = parts['command'].attrs.get('option', '')
-    p = Plan(url=urls[0] if '://' in urls[0] else 'http://' + urls[0])
+    raw_url = urls[0]
+    url = raw_url if ('://' in raw_url or re.match(r'^https?:', raw_url, re.I)) else 'http://' + raw_url
+    p = Plan(url=url)
     data, json_data, url_query, custom, outputs = [], [], [], [], []
     method, upload, head, get, referer, ua, rng = None, None, False, False, None, None, None
     if 'no-output' not in command_opts and (parts['stdout'] is None or
@@ -753,6 +786,8 @@ def plan(parts, workdir, stdin):
             raise Refused('unsupported', f'-H {name}: std.http_client writes Host, '
                           'Content-Length, Transfer-Encoding, Expect, Trailer and Upgrade itself')
     p.headers = merge_headers(defaults, custom)
+    if p.redirects == 'return' and not p.decode and p.url.startswith(f'http://{HOST}:'):
+        p.trailers = declared_trailers(parts)
     return p
 
 

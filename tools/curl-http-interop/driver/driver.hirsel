@@ -2,10 +2,12 @@
 //
 // Each standard input line is one case with space-separated fields: DEADLINE_MS,
 // REDIRECTS (`return` or the follow count), DECODE (0 or 1), BODY_MAX, FAIL (1 stops after a
-// head with status 400 or above, unread), then METHOD, URL, BODY and each header NAME and VALUE
-// in lower-case hex. Its result is one record per output line with hex fields: `url`,
-// `head VERSION STATUS REASON`, `field NAME VALUE`, `body DATA`, then `end`, or `error KIND`
-// once the fetch or a body read fails.
+// head with status 400 or above, unread), TRAILERS (`-` for pooled fetch, or comma-separated
+// lower-case hex trailer names for connection-level watch_trailers/take_trailers), then METHOD,
+// URL, BODY and each header NAME and VALUE in lower-case hex. Its result is one record per
+// output line with hex fields: `url`, `head VERSION STATUS REASON`, `field NAME VALUE`,
+// `body DATA`, optional `trailer NAME VALUE`, then `end`, or `error KIND` once the fetch or a
+// body read fails.
 const LINE_MAX: u64 = 67108864
 
 /// The input's space-separated fields.
@@ -91,7 +93,7 @@ fn fetch_kind(e: std.http_client.FetchError) -> String {
         Url(_) => "Url",
         Scheme => "Scheme",
         UserInfo => "UserInfo",
-        Resolve(_) => "Resolve",
+        Resolve(n) => "Resolve.\(net_kind(n))",
         NoAddress => "NoAddress",
         Location => "Location",
         TooManyRedirects => "TooManyRedirects",
@@ -123,6 +125,169 @@ fn record_head(mut out: String, h: std.http_client.ResponseHead) {
     }
 }
 
+fn parse_trailers(raw: Bytes) -> Option[List[Bytes]] {
+    if list.len(raw) == 1 && raw[0] == 45 {
+        return Some(list.new())
+    }
+    let mut out: List[Bytes] = list.new()
+    let mut start: u64 = 0
+    for i in 0 .. list.len(raw) {
+        if raw[i] == 44 {
+            let Ok(text) = string.from_utf8(clone(list.slice(raw, start, i))) else {
+                return None
+            }
+            let Ok(take item) = std.hex.decode_string(text) else {
+                return None
+            }
+            list.push(mut out, take item)
+            start = i + 1
+        }
+    }
+    let Ok(text) = string.from_utf8(clone(list.slice(raw, start, list.len(raw)))) else {
+        return None
+    }
+    let Ok(take item) = std.hex.decode_string(text) else {
+        return None
+    }
+    list.push(mut out, take item)
+    Some(take out)
+}
+
+fn parse_local_http_url(url: String) -> Option[(u16, String, String)] {
+    let raw = string.as_bytes(url)
+    let prefix = b"http://127.0.0.1:"
+    let plen = list.len(prefix)
+    if list.len(raw) <= plen {
+        return None
+    }
+    for i in 0 .. plen {
+        if raw[i] != prefix[i] {
+            return None
+        }
+    }
+    let mut at = plen
+    while at < list.len(raw) && raw[at] != 47 && raw[at] != 63 {
+        at += 1
+    }
+    let Ok(port_text) = string.from_utf8(clone(list.slice(raw, plen, at))) else {
+        return None
+    }
+    let Ok(port): Result[u16, ParseError] = int.parse(port_text) else {
+        return None
+    }
+    let Ok(authority) = string.from_utf8(clone(list.slice(raw, 7, at))) else {
+        return None
+    }
+    let target = if at == list.len(raw) {
+        "/"
+    } else if raw[at] == 63 {
+        let Ok(rest) = string.from_utf8(clone(list.slice(raw, at, list.len(raw)))) else {
+            return None
+        }
+        "/\(rest)"
+    } else {
+        let Ok(rest) = string.from_utf8(clone(list.slice(raw, at, list.len(raw)))) else {
+            return None
+        }
+        take rest
+    }
+    Some((port, take authority, take target))
+}
+
+fn run_connection_trailers(
+    n: Net,
+    c: Clock,
+    deadline_ms: u64,
+    body_max: u64,
+    fail: bool,
+    take method: String,
+    take url: String,
+    take headers: List[std.http_client.Header],
+    take segments: List[std.http_client.Segment],
+    take trailer_names: List[Bytes],
+) -> Option[String] waits {
+    let (port, take authority, take target) = parse_local_http_url(url)?
+    let mut out = string.new()
+    let deadline = host.mono_ns(c) + deadline_ms * 1000000
+    let mut conn = match std.http_client.open(
+        n,
+        Addr(ip: std.net.LOCALHOST_V4, port),
+        string.from(authority),
+        c,
+        deadline,
+    ) {
+        Ok(take conn) => take conn,
+        Error(e) => {
+            record(mut out, "error Http.\(http_kind(e))")
+            return Some(take out)
+        },
+    }
+    if let Error(e) = std.http_client.start_fetch(
+        mut conn,
+        authority,
+        method,
+        target,
+        headers,
+        segments,
+        deadline,
+    ) {
+        record(mut out, "error Http.\(http_kind(e))")
+        return Some(take out)
+    }
+    if let Error(e) = std.http_client.finish_request(mut conn, body_max) {
+        record(mut out, "error Http.\(http_kind(e))")
+        return Some(take out)
+    }
+    record(mut out, "url \(std.hex.encode(string.as_bytes(url)))")
+    record_head(mut out, std.http_client.head(conn))
+    if fail && std.http_client.status(std.http_client.head(conn)) >= 400 {
+        record(mut out, "end")
+        return Some(take out)
+    }
+    let Ok(take capture) = std.http.capture_trailers(
+        take trailer_names,
+        std.http.TrailerLimits(bytes: 4096, fields: 16),
+    ) else {
+        record(mut out, "error Trailer")
+        return Some(take out)
+    }
+    if let Error(_) = std.http_client.watch_trailers(mut conn, take capture) {
+        record(mut out, "error Trailer")
+        return Some(take out)
+    }
+    let mut data: Bytes = list.with_capacity(65536)
+    loop {
+        if list.capacity(data) - list.len(data) < 4096 {
+            list.reserve(mut data, list.capacity(data))
+        }
+        match std.http_client.read(mut conn, mut data) {
+            Ok(0) => break,
+            Ok(_) => (),
+            Error(e) => {
+                record(mut out, "body \(std.hex.encode(data))")
+                record(mut out, "error Http.\(http_kind(e))")
+                return Some(take out)
+            },
+        }
+    }
+    record(mut out, "body \(std.hex.encode(data))")
+    match std.http_client.take_trailers(mut conn) {
+        Ok(take trailers) => {
+            let mut ti: u64 = 0
+            while let Some((name, value)) = std.http.trailer_at(trailers, ti) {
+                record(mut out, "trailer \(std.hex.encode(name)) \(std.hex.encode(value))")
+                ti += 1
+            }
+        },
+        Error(_) => {
+            record(mut out, "error Trailer")
+            return Some(take out)
+        },
+    }
+    record(mut out, "end")
+    Some(take out)
+}
+
 /// Runs one case and returns its result records, or None for a malformed case.
 fn run_case(n: Net, c: Clock, tasks: Tasks, case: Bytes) -> Option[String] waits {
     let rows = fields(case)
@@ -148,11 +313,15 @@ fn run_case(n: Net, c: Clock, tasks: Tasks, case: Bytes) -> Option[String] waits
     cfg.redirects = redirects
     cfg.decode = line_text(rows, 2)? == "1"
     let fail = line_text(rows, 4)? == "1"
-    let method = unhex_text(rows, 5)?
-    let url = unhex_text(rows, 6)?
-    let body = unhex(rows, 7)?
+    if 5 >= list.len(rows) {
+        return None
+    }
+    let trailer_names = parse_trailers(rows[5])?
+    let method = unhex_text(rows, 6)?
+    let url = unhex_text(rows, 7)?
+    let body = unhex(rows, 8)?
     let mut headers: List[std.http_client.Header] = list.new()
-    let mut i: u64 = 8
+    let mut i: u64 = 9
     while i + 1 < list.len(rows) {
         let name = unhex_text(rows, i)?
         let value = unhex(rows, i + 1)?
@@ -165,6 +334,20 @@ fn run_case(n: Net, c: Clock, tasks: Tasks, case: Bytes) -> Option[String] waits
     let mut segments: List[std.http_client.Segment] = list.new()
     if list.len(body) > 0 {
         list.push(mut segments, Plain(take body))
+    }
+    if list.len(trailer_names) > 0 {
+        return run_connection_trailers(
+            n,
+            c,
+            deadline_ms,
+            body_max,
+            fail,
+            take method,
+            take url,
+            take headers,
+            take segments,
+            take trailer_names,
+        )
     }
     let mut out = string.new()
     let Ok(p) = std.http_client.pool(n, c, tasks, System, PublicWeb1, cfg) else {

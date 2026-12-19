@@ -42,10 +42,14 @@ reported.
 ## How a case runs
 
 `driver/` is a Hirsel program that reads one case per line and runs it with
-`std.http_client.fetch` over a pool with the `PublicWeb1` trust. Each case gets a new driver
-process, the way each curl test runs a new curl. The fixture is a Python reimplementation of
-curl's `tests/server/sws.c` on an ephemeral 127.0.0.1 port. It selects reply parts from the
-request target, honours `servercmd`, writes in 20-byte pieces and closes as sws does.
+`std.http_client.fetch` over a pool with the `PublicWeb1` trust (or, for single-hop
+local cases whose reply head declares `Trailer:` fields, with `std.http_client.dial`,
+`finish_request`, `watch_trailers` before the first `read`, and `take_trailers` after
+EOF, keeping captured trailers separate from body bytes per `core/std/api/http_client.md`).
+Each case gets a new driver process, the way each curl test runs a new curl. The fixture is a
+Python reimplementation of curl's `tests/server/sws.c` on an ephemeral 127.0.0.1 port. It
+selects reply parts from the request target, honours `servercmd`, writes in 20-byte pieces
+and closes as sws does.
 
 `curl_cases.py` preprocesses each test as `runtests.pl` does and maps the curl command line
 onto a fetch: URL, method, headers in curl's order with curl's defaults, body (`-d`,
@@ -62,7 +66,9 @@ Classification takes the first match in this order:
    client feature are unsupported.
 3. Servers, options, features and debug-build hooks that need missing infrastructure are
    blocked. So are several transfers in one command, unexpanded `%include` parts, precheck
-   programs, unknown `servercmd` lines and curl exit codes without a mapping.
+   programs, unknown `servercmd` lines, curl exit codes without a mapping, and non-IP
+   hostnames expecting exit 0 (raw executables cannot carry a `Net=Resolve` grant under
+   NET-11).
 
 ## What is compared
 
@@ -106,4 +112,6 @@ curl's stderr and trace files are presentation and are not compared.
 After a full run, every passed case whose compared reply is a single response with a head,
 Content-Length framing and a body is run three more times. Each time the fixture alters the
 response: one body byte, the status code, or the value of a field that does not frame the
-message. Every altered run must fail. If one passes, the run exits 1.
+message. Passed single-response chunked cases with captured trailers are also run four more
+times: one chunk payload byte, the status code, a non-framing header value, or a captured
+trailer value. Every altered run must fail. If one passes, the run exits 1.

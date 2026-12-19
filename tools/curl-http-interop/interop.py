@@ -26,6 +26,7 @@ CURL_REPO = 'https://github.com/curl/curl.git'
 STREAM = b'a string to stream 01234567890\n'
 FRAMING = {'content-length', 'transfer-encoding', 'connection', 'content-encoding', 'location'}
 MUTATIONS = ('body', 'status', 'header')
+TRAILER_MUTATIONS = ('body', 'status', 'header', 'trailer')
 
 
 def curl_tests(path):
@@ -87,12 +88,17 @@ def reply_bytes(lines, name):
 
 
 def mutate(data, kind):
-    """Alter a response deliberately: one body byte, the status code or a header value."""
+    """Alter a response deliberately: one body byte, status code, header value or trailer value."""
     end = re.search(rb'\r?\n\r?\n', data)
     if end is None:
         return data
     head, body = data[:end.end()], data[end.end():]
     if kind == 'body' and body:
+        if b'transfer-encoding: chunked' in head.lower():
+            m = re.match(rb'([0-9a-fA-F]+[^\r\n]*\r?\n)(.)', body, re.S)
+            if m and int(re.match(rb'[0-9a-fA-F]+', m.group(1)).group(0), 16) > 0:
+                pos = len(m.group(1))
+                return head + body[:pos] + bytes([body[pos] ^ 1]) + body[pos + 1:]
         return head + body[:-1] + bytes([body[-1] ^ 1])
     if kind == 'status':
         return re.sub(rb'^(HTTP/\S+ )(\d{3})', lambda m: m.group(1) + str(
@@ -104,6 +110,15 @@ def mutate(data, kind):
             if b':' in line and name not in FRAMING:
                 lines[i] = line.rstrip(b'\r') + b'-altered' + line[len(line.rstrip(b'\r')):]
                 return b'\n'.join(lines) + body
+    if kind == 'trailer' and body:
+        zero = re.search(rb'(?:^|\r?\n)0(?:;[^\r\n]*)?\r?\n', body)
+        if zero is not None:
+            prefix, tail = body[:zero.end()], body[zero.end():]
+            lines = tail.split(b'\n')
+            for i, line in enumerate(lines):
+                if b':' in line:
+                    lines[i] = line.rstrip(b'\r') + b'-altered' + line[len(line.rstrip(b'\r')):]
+                    return head + prefix + b'\n'.join(lines)
     return data
 
 
@@ -291,8 +306,9 @@ class Fixture:
 
 def run_driver(driver, plan, timeout):
     hx = lambda b: binascii.hexlify(b).decode()
+    trailers = ','.join(hx(t) for t in plan.trailers) if plan.trailers else '-'
     fields = [str(plan.deadline_ms), str(plan.redirects), '1' if plan.decode else '0',
-              str(plan.body_max), '1' if plan.fail == 'fail' else '0',
+              str(plan.body_max), '1' if plan.fail == 'fail' else '0', trailers,
               hx(plan.method.encode('latin-1')),
               hx(plan.url.encode('latin-1')), hx(plan.body)]
     for name, value in plan.headers:
@@ -302,7 +318,7 @@ def run_driver(driver, plan, timeout):
                               capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, 'the driver did not finish within %ds' % timeout
-    result = {'head': None, 'fields': [], 'body': b'', 'error': None, 'done': False}
+    result = {'head': None, 'fields': [], 'body': b'', 'trailers': [], 'error': None, 'done': False}
     for line in proc.stdout.decode('latin-1').splitlines():
         word = line.split(' ')
         if word[0] == 'head':
@@ -311,6 +327,8 @@ def run_driver(driver, plan, timeout):
             result['fields'].append((binascii.unhexlify(word[1]), binascii.unhexlify(word[2])))
         elif word[0] == 'body':
             result['body'] += binascii.unhexlify(word[1])
+        elif word[0] == 'trailer':
+            result['trailers'].append((binascii.unhexlify(word[1]), binascii.unhexlify(word[2])))
         elif word[0] == 'end':
             result['done'] = True
         elif word[0] == 'error':
@@ -327,6 +345,10 @@ def head_bytes(result):
     for name, value in result['fields']:
         out += name + b': ' + value + b'\r\n'
     return out + b'\r\n'
+
+
+def trailer_bytes(result):
+    return b''.join(name + b': ' + value + b'\r\n' for name, value in result['trailers'])
 
 
 def split_head(data):
@@ -652,16 +674,23 @@ class Runner:
         files, stdout = {}, b''
         if result['head'] is not None:
             failing = plan.fail == 'fail' and result['head'][1] >= 400
+            trailers = b'' if failing else trailer_bytes(result)
+            if plan.trailers and result['trailers']:
+                body_lower = result['body'].lower()
+                for tname, _ in result['trailers']:
+                    if (tname.lower() + b':') in body_lower:
+                        failures.append(f'trailer {tname.decode("latin-1")} leaked into body')
             response = (head_bytes(result) if plan.include else b'') + (
-                b'' if failing else result['body'])
+                b'' if failing else result['body']) + trailers
+            dump = head_bytes(result) + trailers
             if plan.output == '-':
                 stdout += response
             else:
                 files[os.path.normpath(os.path.join(workdir, plan.output))] = response
             if plan.dump_header == '-':
-                stdout = head_bytes(result) + stdout
+                stdout = dump + stdout
             elif plan.dump_header:
-                files[os.path.normpath(os.path.join(workdir, plan.dump_header))] = head_bytes(result)
+                files[os.path.normpath(os.path.join(workdir, plan.dump_header))] = dump
         files[checks['stdout']] = stdout
         code = parts['errorcode']
         codes = [int(c) for c in re.split(r' *, *', code.text.strip())] if code and \
@@ -792,6 +821,17 @@ def control_candidate(facts):
             and bool(names - FRAMING))
 
 
+def trailer_control_candidate(facts):
+    """A passed chunked case with captured trailers and a body."""
+    result = facts.get('result')
+    if not result or facts.get('requests') != 1 or facts.get('heads') != 1:
+        return False
+    if result['error'] or result['head'][1] != 200 or not result['body'] or not result['trailers']:
+        return False
+    names = {n.lower().decode('latin-1') for n, _ in result['fields']}
+    return 'transfer-encoding' in names and bool(names - FRAMING)
+
+
 def main():
     cache = os.environ.get('HIRSEL_CACHE_DIR') or os.path.expanduser('~/.cache/hirsel')
     parser = argparse.ArgumentParser(description=__doc__)
@@ -838,6 +878,13 @@ def main():
                 status, detail, _ = runner.run(number, mutation)
                 controls.append({'id': number, 'mutation': mutation, 'status': status,
                                  'detected': status == 'failed', 'failures': detail})
+        trailer_candidates = [c['id'] for c in cases if c['status'] == 'passed'
+                              and trailer_control_candidate(facts.get(c['id'], {}))]
+        for number in trailer_candidates:
+            for mutation in TRAILER_MUTATIONS:
+                status, detail, _ = runner.run(number, mutation)
+                controls.append({'id': number, 'mutation': mutation, 'status': status,
+                                 'detected': status == 'failed', 'failures': detail})
     summary = summarize(cases, controls, len(ids), not args.only)
     with open(os.path.join(out, 'cases.json'), 'w') as f:
         json.dump(cases, f, indent=1, sort_keys=True)
@@ -850,7 +897,8 @@ def main():
                                               'supported_coverage')}, sort_keys=True))
     if controls:
         print('negative controls: %d of %d mutated responses on %d passed cases failed' % (
-            sum(c['detected'] for c in controls), len(controls), len(controls) // len(MUTATIONS)))
+            sum(c['detected'] for c in controls), len(controls),
+            len({c['id'] for c in controls})))
     problems = summary['problems']
     for problem in problems:
         print('error: ' + problem, file=sys.stderr)
