@@ -381,7 +381,3 @@ pub(crate) fn compile(
     }
     Ok(result)
 }
-
-#[cfg(test)]
-#[path = "offload_tests.rs"]
-mod tests;

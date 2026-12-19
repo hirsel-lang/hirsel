@@ -836,45 +836,4 @@ pub mod launch_config {
         object.define_data(word, &data).map_err(error)?;
         Ok(word)
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn sealed_launch_config_evaluates_word_and_front_reload_policy() {
-            let eval = run::<SealedEval>(&EvalReq {
-                place: true,
-                place_allowance: Some(64),
-                ..Default::default()
-            })
-            .unwrap();
-            assert!(eval.output_streams_only && !eval.designates_compiler && !eval.emit_services);
-            assert_eq!(eval.launch_word, 65);
-            assert!(
-                run::<SealedEval>(&EvalReq {
-                    place: true,
-                    place_allowance: Some(u64::MAX),
-                    ..Default::default()
-                })
-                .is_err()
-            );
-            let reload = run::<bool>(&(
-                1u8,
-                "hirsel.ai/front@1/main/main",
-                true,
-                true,
-                false,
-                true,
-                vec![
-                    (kind_tag(GrantKind::Stdin), "reload_wake", true),
-                    (kind_tag(GrantKind::Process), "p", true),
-                    (kind_tag(GrantKind::Net), "n", true),
-                ],
-                vec![("control", "reload.sock")],
-            ))
-            .unwrap();
-            assert!(reload);
-        }
-    }
 }

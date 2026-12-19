@@ -411,15 +411,6 @@ pub(crate) fn module_toolchain(target: &str) -> (Toolchain, LinkRecipe) {
     )
 }
 
-#[cfg(test)]
-fn driver_toolchain(
-    cc: &Path,
-    target: &str,
-    runtime: &Path,
-) -> io::Result<(Toolchain, LinkRecipe)> {
-    driver_toolchain_checked(cc, target, runtime, None)
-}
-
 fn driver_toolchain_checked(
     cc: &Path,
     target: &str,
@@ -762,13 +753,6 @@ fn observe(path: &Path, previous: Option<&RecipeFile>) -> io::Result<RecipeFile>
     let content = ContentHash::of_stream("hirsel.text.v1", stat.len, |digest| {
         io::copy(&mut file, digest).map(drop)
     })?;
-    #[cfg(test)]
-    {
-        READS.set(READS.get() + 1);
-        if let Some(mut after_read) = AFTER_READ.take() {
-            after_read();
-        }
-    }
     let same = previous.filter(|record| record.stat == stat && record.content == content);
     let trust = match (same.map(|record| &record.trust), &before) {
         (Some(Trust::Settled), _) => Trust::Settled,
@@ -804,42 +788,14 @@ struct Reading {
     latest: u64,
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static CLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    pub(crate) static TIMES: std::cell::Cell<Option<(i64, i64)>> =
-        const { std::cell::Cell::new(None) };
-    pub(crate) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
-    pub(crate) static SOURCE: std::cell::Cell<Option<(Option<&'static str>, Option<&'static str>)>> =
-        const { std::cell::Cell::new(None) };
-    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// The host's boot clock (`host::boot_clock`): never stepped, counts
 /// suspend, restarts at boot. `None` when it cannot be read, and then no
 /// record is ever promoted.
 fn clock() -> Option<Reading> {
     static COUNT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    #[cfg(test)]
-    let count = match SOURCE.get() {
-        Some((boot, namespace)) => hirsel_host_tools::clock_identity(boot, namespace),
-        None => COUNT
-            .get_or_init(hirsel_host_tools::boot_clock_identity)
-            .clone(),
-    }?;
-    #[cfg(not(test))]
     let count = COUNT
         .get_or_init(hirsel_host_tools::boot_clock_identity)
         .clone()?;
-    #[cfg(test)]
-    if let Some(now) = CLOCK.get() {
-        return Some(Reading {
-            clock: count,
-            earliest: now,
-            latest: now,
-        });
-    }
     let (earliest, latest) = hirsel_host_tools::boot_clock()?;
     Some(Reading {
         clock: count,
@@ -853,8 +809,7 @@ fn recipe_stat(path: &Path) -> io::Result<RecipeStat> {
 }
 
 fn stat_of(metadata: &std::fs::Metadata) -> RecipeStat {
-    #[allow(unused_mut)]
-    let mut stat = RecipeStat {
+    RecipeStat {
         dev: metadata.dev(),
         ino: metadata.ino(),
         len: metadata.len(),
@@ -863,13 +818,7 @@ fn stat_of(metadata: &std::fs::Metadata) -> RecipeStat {
         mtime_nsec: metadata.mtime_nsec(),
         ctime: metadata.ctime(),
         ctime_nsec: metadata.ctime_nsec(),
-    };
-    #[cfg(test)]
-    if let Some((seconds, nanoseconds)) = TIMES.get() {
-        (stat.mtime, stat.mtime_nsec, stat.ctime, stat.ctime_nsec) =
-            (seconds, nanoseconds, seconds, nanoseconds);
     }
-    stat
 }
 
 fn driver_file_key(path: &Path) -> io::Result<String> {

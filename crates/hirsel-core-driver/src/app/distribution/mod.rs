@@ -17,11 +17,7 @@ pub use publication::{Publication, PublicationCeiling, PublicationInput};
 mod wire;
 pub use archive::{Reopened, Signing, is_archive};
 pub use capture::Portable;
-#[cfg(test)]
-mod round_trip;
 use wire::{Input, Output};
-#[cfg(test)]
-mod tests;
 
 type Hash = [u8; 32];
 type Result<T> = std::result::Result<T, String>;

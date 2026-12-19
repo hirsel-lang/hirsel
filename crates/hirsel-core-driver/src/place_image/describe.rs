@@ -813,7 +813,3 @@ fn evaluate_description(
         outcome_record: None,
     })
 }
-
-#[cfg(test)]
-#[path = "describe_laws.rs"]
-mod tests;

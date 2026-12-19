@@ -164,15 +164,6 @@ fn has_headroom(limit: Option<u64>, used: Option<u64>) -> bool {
     matches!((limit, used), (Some(cap), Some(bytes)) if bytes <= cap - cap.div_ceil(4))
 }
 
-#[test]
-fn warm_link_needs_measured_data_headroom_to_defer_collection() {
-    let cap = Some(2 << 30);
-    assert!(has_headroom(cap, Some(1536 << 20)));
-    assert!(!has_headroom(cap, Some((1536 << 20) + 1)));
-    assert!(!has_headroom(cap, None));
-    assert!(!has_headroom(None, Some(0)));
-}
-
 /// The entry ABIs, descriptors and activation registration a Place link's
 /// roots read from the factory, private Serves, server adapter and binder
 /// bodies: a function of those bodies, their identities, the entry

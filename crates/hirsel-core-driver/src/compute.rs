@@ -11,8 +11,6 @@ use std::io;
 
 mod calls;
 mod native;
-#[cfg(test)]
-mod target_tests;
 use crate::codec_schema as schema;
 pub use native::{NativeCompute, link_compute_host, native_compute};
 mod walk;
@@ -914,42 +912,4 @@ fn compute_export(
         result,
         codecs,
     })
-}
-
-#[test]
-fn compute_signature_keeps_state_out_of_open_errors() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = dir.path().join("app");
-    std::fs::create_dir(&app).unwrap();
-    std::fs::write(
-        app.join("main.hirsel"),
-        r#"
-pub type Machine { n: u64 }
-pub type Fault { machines: List[Machine] }
-pub fn start(n: u64) -> Result[Machine, u64] { Ok(Machine(n: n)) }
-pub fn leak(n: u64) -> Result[Machine, Fault] { Ok(Machine(n: n)) }
-"#,
-    )
-    .unwrap();
-    let libraries = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
-    let mut request = CheckRequest::program(&app, &libraries, &dir.path().join("store")).unwrap();
-    request.entry = None;
-    let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
-    let path = |name| DefPath::from_full(&format!("local/app@1/main/{name}")).unwrap();
-    let mut check = |name| {
-        driver.check_compute(
-            request.clone(),
-            &crate::package("local/app"),
-            &[path(name)],
-            Some(&path("Machine")),
-            &[],
-            None,
-            &mut Meter::new(false),
-        )
-    };
-    assert_eq!(check("start").unwrap().exports[0].role, Role::Open);
-    assert_eq!(
-        check("leak").unwrap_err().to_string(),
-        "local/app@1/main/leak: state type outside the state position"
-    );
 }

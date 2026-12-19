@@ -90,8 +90,6 @@ pub(in super::super) fn project(
         if !serves && !BOOTSTRAPS.contains(&name) {
             continue;
         }
-        #[cfg(test)]
-        crate::meter::trace::count("startup target package lookups", 1);
         if !crate::placement::runner_member(path, name, toolchain(&path.0.package)) {
             continue;
         }

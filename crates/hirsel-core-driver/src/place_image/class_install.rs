@@ -191,8 +191,6 @@ pub(super) fn roles(
             "prepare_projection" => &mut prepare,
             _ => continue,
         };
-        #[cfg(test)]
-        crate::meter::trace::count("class role package lookups", 1);
         if crate::placement::runner_member(
             path,
             name,
@@ -727,12 +725,4 @@ fn serve_waits(header: &[u8]) -> Result<bool, AdmissionError> {
         }
     }
     Err(bad_header)
-}
-
-#[test]
-fn serve_waits_reads_the_outer_callable_flags() {
-    assert!(serve_waits(b"(core@1/places/Hub[String,(String,String)])waits->()").unwrap());
-    assert!(!serve_waits(b"(StaticFn[fn(())waits->()])noalloc->()").unwrap());
-    assert!(serve_waits(b"((u8,u8)waits->()").is_err());
-    assert!(serve_waits(b"(())unknown->()").is_err());
 }

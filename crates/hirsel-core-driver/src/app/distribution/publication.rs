@@ -354,27 +354,3 @@ pub(super) fn collect(
     rows.sort_by_cached_key(Publication::record);
     Ok(rows)
 }
-
-#[test]
-fn publication_tree_matches_host_input() {
-    for (contents, expected) in [
-        (
-            b"a",
-            "8b8ab16632427952626cdbf0efcb51ccd4d30a2a6b56cfab8c54a7f10750c28d",
-        ),
-        (
-            b"b",
-            "cb62473a81aa7b421c3d972fa54a053e4d3c51b1716d76c3c7f7219746b7aec6",
-        ),
-    ] {
-        let body = tree_body(
-            ".",
-            &[],
-            &BTreeMap::from([("main.hirsel".into(), contents.as_slice())]),
-        );
-        assert_eq!(
-            hirsel_core_ids::hex::encode(&hash("hirsel.app-publication.v1", &body)),
-            expected
-        );
-    }
-}

@@ -11,10 +11,6 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod contained;
 #[cfg(test)]
-mod imports {
-    mod tests;
-}
-#[cfg(test)]
 mod macho;
 
 /// FFI-3: a linked module's archive for `target`, of its `archives`.
@@ -477,118 +473,5 @@ pub mod late_load {
     #[cfg(test)]
     pub(crate) fn reviewed_pins(target: &str) -> Vec<String> {
         eval(&(4u8, target))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use hirsel_core_ids::DefPath;
-        use hirsel_core_ir::release_recipe::{
-            Backend, ForeignCode, ForeignLeaf, ForeignTarget, Launch, ObjectRef,
-        };
-
-        #[test]
-        fn sealed_late_load_admits_reviewed_pin_and_refuses_unqualified() {
-            let x86 = "x86_64-unknown-linux-gnu";
-            let pins = reviewed_pins(x86);
-            assert_eq!(pins.len(), 2);
-            assert!(reviewed_pins("aarch64-apple-darwin").is_empty());
-
-            let pin1 = ContentHash(decode_lower_32(&pins[0]).unwrap());
-            let pin2 = ContentHash(decode_lower_32(&pins[1]).unwrap());
-            let audit = ArchiveAudit::admitted(x86, pin1);
-            let value = serde_json::to_value(&audit).unwrap();
-            assert_eq!(value["review"]["archive"], pins[0]);
-            assert_eq!(value["review"]["target"], x86);
-
-            let closure = ContentHash([7u8; 32]);
-            let compiler = CompilerIdentity::new(ContentHash([1u8; 32])).reviewing(Some(closure));
-            audit.require_p3(compiler, closure).unwrap();
-            let err = audit
-                .require_p3(compiler, ContentHash([8u8; 32]))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("the selected link closure is unqualified"));
-
-            let unknown = ArchiveAudit::admitted(x86, ContentHash([0u8; 32]));
-            let err = unknown
-                .require_p3(compiler, closure)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("no qualified late-load closure audit"));
-
-            let leaf = |hash: ContentHash, system: Vec<String>| ForeignLeaf {
-                module: DefPath::from_full("test@1/native").unwrap(),
-                symbols: "t_".into(),
-                code: ForeignCode::Native {
-                    thread: hirsel_core_ids::ForeignThread::Any,
-                    targets: vec![ForeignTarget {
-                        target: x86.into(),
-                        archive: ObjectRef { hash, len: 16 },
-                        system,
-                    }],
-                },
-                functions: vec![],
-            };
-            let recipe_with = |target: &str, leaves: Vec<ForeignLeaf>| Recipe {
-                exports: vec![],
-                groups: vec![],
-                inline_groups: vec![],
-                packs: vec![],
-                bodies: vec![],
-                sources: vec![],
-                values: vec![],
-                foreign_modules: leaves,
-                foreign_archives: vec![],
-                root_reaches_native: false,
-                opaque_spawns: vec![],
-                toolchain: vec![],
-                prepared: vec![],
-                launch: Launch {
-                    backend: Backend::Cranelift,
-                    target: target.into(),
-                    root_limit: 0,
-                    n_place: 0,
-                    unit: false,
-                    exit_status: false,
-                    accepts_place_links: false,
-                    sizing: None,
-                    grants: vec![],
-                },
-            };
-
-            let picked = selected(&recipe_with(x86, vec![leaf(pin1, vec![])]))
-                .unwrap()
-                .unwrap();
-            assert_eq!(picked.archive, pin1);
-            require_stored_p3(
-                compiler,
-                &recipe_with(x86, vec![leaf(pin1, vec![])]),
-                closure,
-            )
-            .unwrap();
-
-            assert!(
-                selected(&recipe_with(
-                    "aarch64-apple-darwin",
-                    vec![leaf(pin1, vec!["CoreFoundation".into()])]
-                ))
-                .unwrap()
-                .is_none()
-            );
-
-            let sys_err = selected(&recipe_with(x86, vec![leaf(pin1, vec!["vulkan".into()])]))
-                .unwrap_err()
-                .to_string();
-            assert!(sys_err.contains("declares system library vulkan"));
-
-            let comb_err = selected(&recipe_with(
-                x86,
-                vec![leaf(pin1, vec![]), leaf(pin2, vec![])],
-            ))
-            .unwrap_err()
-            .to_string();
-            assert!(comb_err.contains("the combined archive set is unqualified"));
-        }
     }
 }

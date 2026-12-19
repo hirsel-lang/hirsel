@@ -51,13 +51,7 @@ pub use environment::{CachePaths, Environment, ProductEnvironment, environment};
 mod exec_helper;
 mod platform;
 pub(crate) mod prepared;
-#[cfg(test)]
-mod prepared_laws;
-#[cfg(test)]
-mod prepared_parity_laws;
 pub(crate) mod profiles;
-#[cfg(test)]
-mod supply_laws;
 pub use platform::PlatformPack;
 pub(crate) use prepared::{Bound, PreparedLibrary, PreparedObjects, prepared_suppliers};
 
@@ -810,97 +804,4 @@ pub(crate) fn install_file(bytes: &[u8], path: &Path, mode: u32) -> io::Result<(
         .ok_or_else(|| io::Error::other(format!("{} has no directory", path.display())))?;
     std::fs::create_dir_all(parent)?;
     crate::executable::write(path, bytes, mode)
-}
-
-#[cfg(test)]
-#[test]
-fn ios_installation_has_only_embed_runtime_slots() {
-    let prefix = tempfile::tempdir().unwrap();
-    let archive = |target: &str| {
-        hirsel_pkg::installed::registration::runtime_path(target, ContentHash::of_bytes(b"embed"))
-    };
-    let mut registration = Registration::default();
-    for target in ["aarch64-apple-ios", "aarch64-apple-ios-sim"] {
-        registration
-            .runtimes
-            .insert((Flavour::EMBEDDED, target.to_string()), archive(target));
-    }
-    registration.write(prefix.path()).unwrap();
-
-    let installed = Installed::at(prefix.path()).unwrap().unwrap();
-    for target in ["aarch64-apple-ios", "aarch64-apple-ios-sim"] {
-        let archive = archive(target);
-        assert_eq!(
-            installed.runtime(target, Flavour::EMBEDDED),
-            Some(prefix.path().join(&archive))
-        );
-        assert!(installed.runtime(target, Flavour::PLAIN).is_none());
-        let error = read_runtime(&archive, target, Flavour::PLAIN).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "iOS targets have only an embed runtime slot"
-        );
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn install_executable_uses_explicit_consumer_compiler() {
-    // Minimal 64-bit little-endian AArch64 ELF (EM_AARCH64 = 183) with a
-    // .dynstr section holding a placeholder DT_RPATH and a .dynamic section
-    // pointing at it. Proves cross-arch installation never executes the binary.
-    let mut elf = vec![0u8; 0x300];
-    elf[0..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 2; // ELFCLASS64
-    elf[5] = 1; // ELFDATA2LSB
-    elf[6] = 1; // EV_CURRENT
-    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-    elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
-    elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    elf[40..48].copy_from_slice(&0x100u64.to_le_bytes()); // e_shoff
-    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    elf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
-    elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
-
-    let rpath_off = 0x201usize;
-    let placeholder = b"/placeholder/rpath/for/cross/install";
-    elf[rpath_off..rpath_off + placeholder.len()].copy_from_slice(placeholder);
-
-    elf[0x280..0x288].copy_from_slice(&15u64.to_le_bytes()); // DT_RPATH
-    elf[0x288..0x290].copy_from_slice(&1u64.to_le_bytes());
-
-    let s1 = 0x140usize;
-    elf[s1 + 4..s1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
-    elf[s1 + 24..s1 + 32].copy_from_slice(&0x200u64.to_le_bytes());
-    elf[s1 + 32..s1 + 40].copy_from_slice(&0x80u64.to_le_bytes());
-
-    let s2 = 0x180usize;
-    elf[s2 + 4..s2 + 8].copy_from_slice(&6u32.to_le_bytes()); // SHT_DYNAMIC
-    elf[s2 + 24..s2 + 32].copy_from_slice(&0x280u64.to_le_bytes());
-    elf[s2 + 32..s2 + 40].copy_from_slice(&0x20u64.to_le_bytes());
-    elf[s2 + 40..s2 + 44].copy_from_slice(&1u32.to_le_bytes());
-    elf[s2 + 56..s2 + 64].copy_from_slice(&16u64.to_le_bytes());
-
-    let dir = tempfile::tempdir().unwrap();
-    let foreign = dir.path().join("hirsel-aarch64");
-    let prefix = dir.path().join("prefix");
-    std::fs::write(&foreign, &elf).unwrap();
-    std::fs::create_dir_all(&prefix).unwrap();
-
-    install_executable(&prefix, Some(&foreign)).unwrap();
-    let installed = std::fs::read(prefix.join(EXECUTABLE)).unwrap();
-    assert_eq!(u16::from_le_bytes([installed[18], installed[19]]), 183);
-    match crate::host::HOST_TARGET.os() {
-        hirsel_core_layout::Os::Linux => {
-            let expected = b"$ORIGIN/lib:$ORIGIN/../lib";
-            assert_eq!(&installed[rpath_off..rpath_off + expected.len()], expected);
-            assert!(
-                installed[rpath_off + expected.len()..rpath_off + placeholder.len()]
-                    .iter()
-                    .all(|&b| b == 0)
-            );
-        }
-        hirsel_core_layout::Os::Macos | hirsel_core_layout::Os::Ios => {}
-    }
 }

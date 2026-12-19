@@ -991,7 +991,3 @@ pub(super) fn valid_entries(pack: &Pack) -> bool {
         }
     })
 }
-
-#[cfg(test)]
-#[path = "remote_depot_tests.rs"]
-mod remote_depot_tests;

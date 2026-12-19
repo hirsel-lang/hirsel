@@ -124,31 +124,4 @@ impl DevFrames {
         self.compiler = Some(compiler);
         verified
     }
-
-    #[cfg(test)]
-    pub(crate) fn admit_installed(
-        &mut self,
-        compiler: CompilerIdentity,
-        installed: &crate::installation::Installed,
-        store: &CodeStore,
-        root: ContentHash,
-        limits: &super::AdmissionLimits,
-    ) -> Result<VerifiedRelease, AdmissionError> {
-        self.checked_by(compiler);
-        let verified = super::prepared::admit_local_with_verifier_cached::<true>(
-            store,
-            root,
-            limits,
-            &NativeSemantics,
-            HostInstallation::Selected(installed, compiler),
-            VerifyCore::Dev {
-                frames: &mut self.frames,
-                reread: !store.is_cache(),
-                hold: false,
-            },
-            Some(&mut self.prepared),
-        );
-        self.compiler = Some(compiler);
-        verified
-    }
 }

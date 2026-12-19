@@ -129,10 +129,6 @@ pub fn packed_module(
     }
 }
 
-#[cfg(test)]
-#[path = "place_image/executor_laws.rs"]
-mod executor_laws;
-
 impl VerifiedRelease {
     pub fn prepare_recipe(&self) -> Result<Option<hirsel_mod::PrepareRecipe>, AdmissionError> {
         Ok(self.serving_recipe()?.map(|recipe| recipe.prepare_recipe()))

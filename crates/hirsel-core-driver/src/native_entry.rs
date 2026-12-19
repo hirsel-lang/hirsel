@@ -34,15 +34,9 @@ pub(crate) mod sites;
 pub(crate) mod testing {
     pub use super::sites::{RuntimeUses, check_linked_sites};
 }
-#[cfg(test)]
-mod child_call_class_law;
-#[cfg(test)]
-mod engine_law;
 pub(crate) use foreign::reached_engine;
 pub use hirsel_pkg::installed::registration::Engine;
 mod grant_plan;
-#[cfg(test)]
-mod recording_slots_law;
 pub(crate) mod slab_host;
 mod start;
 use code::{Code, I8, I32, I64};
@@ -880,7 +874,3 @@ fn signature(
     signature.returns.extend(result.map(ir::AbiParam::new));
     signature
 }
-
-#[cfg(test)]
-#[path = "native_entry/omit_digest_tests.rs"]
-mod omit_digest_tests;

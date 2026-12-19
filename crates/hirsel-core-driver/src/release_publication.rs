@@ -165,8 +165,6 @@ impl Unit {
 
 #[path = "cursor_publication.rs"]
 mod cursor_publication;
-#[cfg(test)]
-pub(super) use cursor_publication::clone_recipe;
 
 pub struct Publication {
     // Never serialized. Admission of external CoreIR does not establish
@@ -353,30 +351,6 @@ impl BodyOwners {
         }
         matched
     }
-}
-
-#[test]
-fn prepared_body_requires_agreement_from_every_package_owner() {
-    use hirsel_core_ids::PackageId;
-    let a = PackageId::v1("a");
-    let b = PackageId::v1("b");
-    let shared = ContentHash([1; 32]);
-    let local = ContentHash([2; 32]);
-    let mut owners = BodyOwners::default();
-    owners.record(shared, &a);
-    owners.record(local, &a);
-    owners.record(shared, &b);
-    owners.record(shared, &a);
-    let calls = std::cell::Cell::new(0);
-    let matched = owners.matching(|package| {
-        calls.set(calls.get() + 1);
-        package == &a
-    });
-    assert_eq!(calls.get(), 2);
-    assert!(matched[&local]);
-    assert!(!matched[&shared]);
-    assert!(!owners.matching(|package| package == &b)[&shared]);
-    assert!(owners.matching(|_| true)[&shared]);
 }
 
 impl ReleasePublicationSteps for CheckProduct {

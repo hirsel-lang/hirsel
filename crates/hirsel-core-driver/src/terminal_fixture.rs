@@ -71,7 +71,7 @@ pub(crate) fn product_in_package(
     entry: &crate::DefPath,
 ) -> Arc<CheckProduct> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/core");
-    let mut request = crate::tests::request(source, dir);
+    let mut request = hirsel_core_check::test_requests::request(source, dir);
     request.inputs.packages[0].package = entry.0.package.clone();
     request.entry = Some(entry.clone());
     request.inputs.packages[0]

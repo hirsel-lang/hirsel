@@ -443,7 +443,3 @@ impl ProductWriter {
         })))
     }
 }
-
-#[cfg(test)]
-#[path = "writer_laws.rs"]
-mod laws;

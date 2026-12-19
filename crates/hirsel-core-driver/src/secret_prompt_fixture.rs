@@ -448,7 +448,7 @@ pub fn main(d: Dir, i: Stdin, e: Stderr) -> Result[(), Exit] waits {
     let dir = tempfile::tempdir().unwrap();
     let libraries = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
     let mut request = CheckRequest::libraries(&libraries, &dir.path().join("store")).unwrap();
-    let mut app = crate::tests::request(SOURCE, dir.path())
+    let mut app = hirsel_core_check::test_requests::request(SOURCE, dir.path())
         .inputs
         .packages
         .remove(0);

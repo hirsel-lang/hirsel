@@ -229,7 +229,3 @@ impl Remote {
         Ok(signer)
     }
 }
-
-#[cfg(test)]
-#[path = "remote_partitions_tests.rs"]
-mod tests;

@@ -4,8 +4,6 @@ mod bundle;
 mod dev_frames;
 pub use dev_frames::DevFrames;
 pub(crate) use hirsel_code_admission::engine;
-#[cfg(test)]
-pub(crate) mod code_store;
 pub(crate) mod packed;
 mod prepared;
 use crate::installation::PreparedObjects;
@@ -13,13 +11,9 @@ use hirsel_code_admission::{
     BodySummary, VerifyCore, bind_module_constants, prepared::PreparedEvidence,
 };
 use prepared::HostInstallation;
-#[cfg(test)]
-use prepared::admit_local_with_verifier;
 pub use prepared::{admit_local, admit_local_installed, admit_local_serving};
 pub mod incident;
 pub use hirsel_code_admission::limits;
-#[cfg(test)]
-mod operation_tags;
 mod reservation;
 mod types;
 pub(crate) use hirsel_code_admission::SlotContract;
@@ -35,8 +29,6 @@ pub(crate) use verdict::{
     AdmittedAnnex, AdmittedModule, AssemblyUnit, ExportClosure, ProjectionRows,
 };
 pub use verdict::{RuntimeRelease, Verdicts};
-#[cfg(test)]
-mod wf_laws;
 
 pub use bundle::{
     admit_bundle, export_bundle, frame_limit as publication_bundle_limit, send_candidate,
@@ -45,11 +37,7 @@ pub use hirsel_code_admission::code_store::ObjectKind;
 use hirsel_code_admission::code_store::{CodeStore, Object};
 pub use reservation::AdmissionStore;
 
-#[cfg(test)]
-use hirsel_code_admission::exchange::send_release;
 use hirsel_code_admission::exchange::{ControlConnection, Exchange};
-#[cfg(test)]
-use hirsel_code_admission::listing::ListedObject;
 use hirsel_code_admission::listing::{Listing, listed_objects};
 pub(crate) use hirsel_code_admission::stored::read_stored_object;
 use hirsel_code_admission::stored::{
@@ -61,8 +49,6 @@ use hirsel_core_ir::address::Group;
 use hirsel_core_ir::decode::Debit;
 use hirsel_core_ir::normal::{Annex, DecodedBody};
 use hirsel_core_ir::release_recipe::{Backend, ObjectRef, Recipe};
-#[cfg(test)]
-use hirsel_core_ir::{FuncId, normal};
 use limits::{budget, deadline};
 use reservation::Reservation;
 use std::fs::OpenOptions;

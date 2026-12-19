@@ -89,7 +89,7 @@ pub fn read_revision_note(file: &object::File<'_>) -> Option<[u8; 32]> {
     data.get(header..header + 32)?.try_into().ok()
 }
 
-#[cfg(any(test, feature = "native-test-fixtures"))]
+#[cfg(feature = "native-test-fixtures")]
 pub fn assert_stripped_release_elf(executable: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
     use object::Object as _;
     let image = object::File::parse(bytes).unwrap();
@@ -317,18 +317,6 @@ pub(crate) mod slots {
     const RECORD: &str = "record";
     const IMAGE: &str = "image";
     const DEBUG: &str = "debug";
-    #[cfg(test)]
-    thread_local! {
-        pub(in crate::native_debug) static STEP: std::cell::Cell<Option<fn(&str, &Path)>> =
-            const { std::cell::Cell::new(None) };
-    }
-
-    #[cfg(test)]
-    fn step(name: &str, staged: &Path) {
-        if let Some(run) = STEP.get() {
-            run(name, staged);
-        }
-    }
 
     pub fn root(cas: &Path) -> PathBuf {
         cas.join(crate::store::collect::LINKS)
@@ -430,8 +418,6 @@ pub(crate) mod slots {
         ] {
             let mut file = File::create(replacement.join(name))?;
             crate::store::write_bounded(&mut file, &[bytes])?;
-            #[cfg(test)]
-            step(name, staged.path());
         }
         let blobs = [
             File::open(replacement.join(IMAGE))?,
@@ -443,16 +429,12 @@ pub(crate) mod slots {
         directory.lock()?;
         let target = links.join(key.to_string());
         retire(&target, &staged.path().join("old"))?;
-        #[cfg(test)]
-        step("retired", staged.path());
         evict(&links, staged.path())?;
         #[expect(
             clippy::disallowed_methods,
             reason = "link slot: the reader checks the recorded checksums, so a torn slot is a miss"
         )]
         fs::rename(&replacement, &target)?;
-        #[cfg(test)]
-        step("published", staged.path());
         touch(&target);
         image.blobs = Some(blobs);
         Ok(())
@@ -472,8 +454,6 @@ pub(crate) mod slots {
         kept.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, entry) in kept.drain(CAPACITY - 1..) {
             retire(&entry.path(), &staged.join(entry.file_name()))?;
-            #[cfg(test)]
-            step("evicted", staged);
         }
         Ok(())
     }

@@ -132,7 +132,3 @@ pub(super) fn installed_std_identity(
         .ok()?
         .map(|image| image.identity)
 }
-
-#[cfg(test)]
-#[path = "build_identity_laws.rs"]
-mod laws;

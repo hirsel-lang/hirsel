@@ -412,6 +412,3 @@ impl Mapping {
         protected::verify_set(target, image, &bindings.into_values().collect::<Vec<_>>())
     }
 }
-
-#[cfg(test)]
-mod tests;

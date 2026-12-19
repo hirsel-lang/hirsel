@@ -137,30 +137,3 @@ pub(super) fn refuse_factory(module: &mut Module, row: usize, helper: Helper) {
     });
     module.functions[row].body = Some(body);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::super::Helper;
-
-    #[test]
-    fn refused_factory_body_is_well_formed() {
-        let source = "core v1
-type t0 = own \"Result\" send | Ok { 0: t1 } | Error { 0: t2 }
-type t1 = own \"()\" nothing send { }
-type t2 = own \"Exit\" send { status: u8 }
-sig g0 = (u64, u64) -> () dest t0
-pointee p0 = place t0
-inst n0 = local/app@1/main/$prepare$serve [] []
-fn f0 = n0 g0 {
-b0(v0: ptr p0, v1: u64, v2: u64):
-  return
-}
-";
-        for helper in [Helper::Install, Helper::Prepare] {
-            let mut module = hirsel_core_ir::text::parse(source).unwrap();
-            super::refuse_factory(&mut module, 0, helper);
-            hirsel_core_ir::wf::module(&module)
-                .unwrap_or_else(|e| panic!("{e}\n{}", hirsel_core_ir::text::print(&module)));
-        }
-    }
-}

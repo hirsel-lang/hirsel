@@ -4,8 +4,6 @@
 #[macro_use(eprint, eprintln, println)]
 extern crate hirsel_guard;
 pub mod app;
-#[cfg(test)]
-mod carried_law;
 pub mod code_admission;
 pub mod foreign_archive;
 #[cfg(test)]
@@ -37,16 +35,10 @@ pub mod testing;
 mod tool_inputs;
 #[cfg(test)]
 hirsel_guard::install!();
-#[cfg(test)]
-mod closure_laws;
 pub mod compute;
 mod dev_retained;
 pub mod driver_inventory;
-#[cfg(test)]
-mod edit_history_laws;
 pub mod link_batch;
-#[cfg(test)]
-mod tests;
 
 use checked::AuthorityReport;
 use foreign_binding::ForeignModules;

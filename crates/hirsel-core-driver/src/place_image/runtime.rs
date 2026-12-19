@@ -3,13 +3,6 @@
 use super::*;
 use crate::code_admission::{AdmittedModule, AssemblyUnit, BodySource, ExportClosure};
 
-#[cfg(test)]
-#[path = "runtime_laws.rs"]
-mod laws;
-#[cfg(test)]
-#[path = "packed_launch_laws.rs"]
-mod packed_launch_laws;
-
 pub(super) enum Output {
     Product(Box<BuildProduct>),
     Proved,
@@ -523,8 +516,6 @@ fn retained_launch_plan(
     annex: &Annex,
     compiler: hirsel_core_ids::CompilerIdentity,
 ) -> Result<hirsel_core_net::LaunchPlan, String> {
-    #[cfg(test)]
-    packed_launch_laws::PLANS.set(packed_launch_laws::PLANS.get() + 1);
     let options = NativeOptions::development(
         compiler,
         recipe.launch.target.clone(),
@@ -552,8 +543,6 @@ fn find_member(
             recipe.inline_groups[prefix..]
                 .iter()
                 .position(|group| {
-                    #[cfg(test)]
-                    packed_launch_laws::HASHES.set(packed_launch_laws::HASHES.get() + 1);
                     let current = Group::member_address(group.hash, 0);
                     if inline_addresses.len() < inline_addresses.capacity() {
                         inline_addresses.push(current);

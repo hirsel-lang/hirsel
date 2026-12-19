@@ -906,31 +906,3 @@ pub mod adjacency_laws;
 
 #[cfg(feature = "native-test-fixtures")]
 pub(crate) use stored::without_lent;
-
-#[cfg(test)]
-mod select_tests {
-    use super::*;
-
-    #[test]
-    fn sealed_std_side_select_program_and_module_modes() {
-        let plain = |dependencies: Vec<u64>| SealedUnitFact {
-            is_library: true,
-            dependencies,
-            ..Default::default()
-        };
-        let facts = vec![
-            SealedUnitFact {
-                helper_calls: vec![1],
-                ..Default::default()
-            },
-            plain(vec![2]),
-            plain(Vec::new()),
-            plain(vec![2]),
-        ];
-        assert_eq!(run_std_side_select(false, &facts), (vec![3], vec![2, 3]));
-        assert_eq!(
-            run_std_side_select(true, &facts),
-            (vec![1, 2, 3], vec![1, 2, 3])
-        );
-    }
-}
