@@ -1,0 +1,108 @@
+pub type Jitter: key = None | Full | Equal | Decorrelated
+
+pub type Policy {
+    max_attempts: u64,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+    multiplier_num: u64,
+    multiplier_den: u64,
+    jitter: Jitter,
+}
+
+pub type Error: key = InvalidMultiplier(u64, u64)
+
+pub opaque type State {
+    policy: Policy,
+    remaining: u64,
+    delay: u64,
+    previous: u64,
+}
+
+/// Counts the initial attempt in max_attempts. Fails: InvalidMultiplier for
+/// a zero denominator or a factor below one. Alloc: nothing.
+pub fn new(policy: Policy) -> Result[State, Error] noalloc {
+    if policy.multiplier_den == 0 || policy.multiplier_num < policy.multiplier_den {
+        return Error(InvalidMultiplier(policy.multiplier_num, policy.multiplier_den))
+    }
+    let base = order.min(policy.base_delay_ms, policy.max_delay_ms)
+    let remaining = int.saturating_sub(policy.max_attempts, 1)
+    Ok(State(policy, remaining, delay: base, previous: base))
+}
+
+/// Returns min(cap, base * 2^exponent) in the caller's time unit. Cost: O(1).
+pub fn doubling(base: u64, cap: u64, exponent: u64) -> u64 noalloc {
+    if base == 0 {
+        return 0
+    }
+    if exponent >= 64 || base > (cap >> exponent) {
+        return cap
+    }
+    base << exponent
+}
+
+fn scale(delay: u64, p: Policy) -> u64 noalloc {
+    if p.multiplier_num == 2 && p.multiplier_den == 1 {
+        return doubling(delay, p.max_delay_ms, 1)
+    }
+    let (hi, lo) = int.mul_wide(delay, p.multiplier_num)
+    match int.div_wide(hi, lo, p.multiplier_den) {
+        Some((q, _)) => order.min(q, p.max_delay_ms),
+        None => p.max_delay_ms,
+    }
+}
+
+fn uniform(mut rng: rand.Pcg, low: u64, high: u64) -> u64 noalloc {
+    let width = high - low
+    if width == 0xffffffffffffffff {
+        return rand.next(mut rng)
+    }
+    low + rand.below(mut rng, width + 1)
+}
+
+/// Returns the next wait after a failed attempt. Retry-After floors the
+/// jittered wait within the cap. Exhaustion leaves both inputs untouched.
+/// Alloc: nothing. Cost: one bounded draw with jitter, none without.
+pub fn next_delay_ms(
+    mut state: State,
+    mut rng: rand.Pcg,
+    retry_after_ms: Option[u64],
+) -> Option[u64] noalloc {
+    if state.remaining == 0 {
+        return None
+    }
+    let p = state.policy
+    let d = state.delay
+    let wait = match p.jitter {
+        None => d,
+        Full => uniform(mut rng, 0, d),
+        Equal => uniform(mut rng, d / 2, d),
+        Decorrelated => uniform(
+            mut rng,
+            order.min(p.base_delay_ms, p.max_delay_ms),
+            int.saturating_mul(state.previous, 3),
+        ),
+    }
+    let floor = match retry_after_ms {
+        Some(ms) => ms,
+        None => 0,
+    }
+    state.previous = order.min(p.max_delay_ms, order.max(floor, wait))
+    state.remaining -= 1
+    if state.remaining != 0 && p.jitter != Decorrelated {
+        state.delay = scale(d, p)
+    }
+    Some(state.previous)
+}
+
+/// Simulates up to count further retries without server hints or changes
+/// to the caller's state or stream. Alloc: one u64 per returned wait.
+pub fn schedule(state: State, rng: rand.Pcg, count: u64) -> List[u64] {
+    let mut s = state
+    let mut g = rng
+    let n = order.min(count, s.remaining)
+    let mut out: List[u64] = list.with_capacity(n)
+    for _ in 0 .. n {
+        list.push(mut out, option.unwrap(next_delay_ms(mut s, mut g, None)))
+    }
+    take out
+}
