@@ -1,11 +1,10 @@
-"""The checkout's development entry for the verified private launcher.
+"""The checkout's development staging entry for the verified standalone native `hirsel` binary.
 
-`python3 -B tools/self-hosting/dev_entry.py stage` builds the launcher once through
-the authenticated component cache and records which cache entry and launcher input
-closure it belongs to. `tools/hirsel ARGS` then serves the command line from any project
-directory: it refuses a missing, stale or changed staging, reads the launcher bytes
-back from the authenticated cache and executes them with the staged toolchain on
-descriptor 3, which the launcher verifies against its own pins.
+`python3 -B tools/self-hosting/dev_entry.py stage` builds and stages the standalone
+native launcher and its sibling `toolchain/` directory once through the authenticated
+component cache and records which cache entry and launcher input closure it belongs to.
+Callers materialize `<staged>/hirsel` via `dev_entry.ensure_staged()` (or
+`dev_entry.stage()`) and invoke `<staged>/hirsel` directly with no Python runtime wrapper.
 """
 
 from hashlib import sha256
@@ -211,32 +210,6 @@ def verified_executable(dest: Path, image: bytes, name: str = "hirsel") -> int:
     except Exception:
         os.close(fd)
         raise
-
-
-def serve(args: list[str], dest: Path | None = None) -> None:
-    if args and args[0] == "verify":
-        import verify_cli
-        sys.exit(verify_cli.main(args[1:]))
-    if len(args) >= 2 and args[0] == "--json" and args[1] == "verify":
-        import verify_cli
-        sys.exit(verify_cli.main(args[2:], json_default=True))
-    dest = staged_dir() if dest is None else dest
-    try:
-        image = launcher_image(dest)
-        toolchain = os.open(dest / "toolchain", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        if toolchain != 3:
-            os.dup2(toolchain, 3)
-            os.close(toolchain)
-        os.set_inheritable(3, True)
-        executable = verified_executable(dest, image)
-    except (Refused, OSError, ValueError, KeyError) as error:
-        sys.stderr.write(f"hirsel: {error}\n")
-        sys.exit(UNAVAILABLE)
-    child_env = {}
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        child_env["XDG_RUNTIME_DIR"] = xdg
-    os.execve(executable, ["hirsel", *args], child_env)
 
 
 if __name__ == "__main__":

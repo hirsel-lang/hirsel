@@ -31,7 +31,7 @@ cd proofs/checked-ir && lake --no-cache --wfail build
 Verify the compiled `compiler/hirsel-compiler` `liveness.bitmap` claim end to end:
 
 ```bash
-tools/hirsel verify compiler/hirsel-compiler --only liveness.bitmap --explain
+python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain
 ```
 
 See [docs/checked-ir-verification.md](../../docs/checked-ir-verification.md) for the full

@@ -6,7 +6,7 @@ Covers:
 2. Cold vs warm determinism in one resident session.
 3. Success -> placement refusal -> repair with zero evidence on refusal.
 4. Native compiled boundary execution of actual liveness.words_for and liveness.tail_mask.
-5. `tools/hirsel verify compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache`.
+5. `python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache`.
 6. Real compiler mutation witnesses at 65 (words_for) and 64 (tail_mask).
 7. Negative controls: timeout -> inconclusive, unknown --only, tampered verify.json,
    tampered contract file, static validator/decoder negative tests.
@@ -308,8 +308,8 @@ def _check_replay_negative_controls(
 def _check_negative_controls(work: Path) -> None:
     # 1. Timeout -> inconclusive (exit 3), never reusing prior success.
     proc = _run_cmd([
-        str(ROOT / "tools/hirsel"), "verify", "compiler/hirsel-compiler",
-        "--only", "liveness.bitmap", "--timeout", "0.01", "--json",
+        sys.executable, "-B", str(ROOT / "tools/self-hosting/verify_cli.py"),
+        "compiler/hirsel-compiler", "--only", "liveness.bitmap", "--timeout", "0.01", "--json",
     ])
     assert proc.returncode == 3, f"timeout expected exit 3, got {proc.returncode}: {proc.stdout}\n{proc.stderr}"
     rep = json.loads(proc.stdout)
@@ -317,7 +317,10 @@ def _check_negative_controls(work: Path) -> None:
     print("PASS timeout -> inconclusive (exit 3)", flush=True)
 
     # 2. Unknown --only selector -> refused (exit 2).
-    proc = _run_cmd([str(ROOT / "tools/hirsel"), "verify", "compiler/hirsel-compiler", "--only", "does.not.exist"])
+    proc = _run_cmd([
+        sys.executable, "-B", str(ROOT / "tools/self-hosting/verify_cli.py"),
+        "compiler/hirsel-compiler", "--only", "does.not.exist",
+    ])
     assert proc.returncode == 2, f"unknown --only expected exit 2, got {proc.returncode}"
 
     # 3. Tampered verify.json (dropped obligation) -> refused (exit 2).
@@ -326,7 +329,10 @@ def _check_negative_controls(work: Path) -> None:
     vdoc = json.loads(vpath.read_text(encoding="utf-8"))
     vdoc["claims"][0]["obligations"] = ["provenance", "words_for_spec"]
     vpath.write_text(json.dumps(vdoc, indent=2), encoding="utf-8")
-    proc = _run_cmd([str(ROOT / "tools/hirsel"), "verify", str(tamper_pkg), "--only", "liveness.bitmap"])
+    proc = _run_cmd([
+        sys.executable, "-B", str(ROOT / "tools/self-hosting/verify_cli.py"),
+        str(tamper_pkg), "--only", "liveness.bitmap",
+    ])
     assert proc.returncode == 2, f"dropped obligation expected exit 2, got {proc.returncode}"
     assert "disagrees with pinned contract" in proc.stderr, proc.stderr
 
@@ -481,14 +487,14 @@ def main() -> int:
 
         # Full uncached CLI verification.
         proc = _run_cmd([
-            str(ROOT / "tools/hirsel"), "verify", "compiler/hirsel-compiler",
-            "--only", "liveness.bitmap", "--explain", "--no-cache",
+            sys.executable, "-B", str(ROOT / "tools/self-hosting/verify_cli.py"),
+            "compiler/hirsel-compiler", "--only", "liveness.bitmap", "--explain", "--no-cache",
         ])
         assert proc.returncode == 0, f"verify --no-cache failed:\n{proc.stdout}\n{proc.stderr}"
         assert "PROVED liveness.bitmap (hirsel.claim.liveness.bitmap.v1)" in proc.stdout, proc.stdout
         assert f"image_sha256:    {c3_sha}" in proc.stdout, proc.stdout
         assert "C2==C3=True, resident==C3=True" in proc.stdout, proc.stdout
-        print("PASS tools/hirsel verify compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache", flush=True)
+        print("PASS verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache", flush=True)
 
         w_words = _check_mutation(
             "words-for-65",

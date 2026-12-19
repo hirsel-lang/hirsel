@@ -1,4 +1,4 @@
-"""Opt-in checked-IR verification entry (`tools/hirsel verify`).
+"""Opt-in checked-IR verification entry (`python3 -B tools/self-hosting/verify_cli.py`).
 
 Exports canonical `hirsel.evidence.v1` from the same successful resident standalone
 request after final image placement, checks provenance and image identity against
@@ -49,7 +49,7 @@ AXIOM_AUDIT_RE = re.compile(r"axiom audit:\s*(\d+)\s+theorems depend on axioms:\
 
 def usage() -> str:
     return (
-        "usage: tools/hirsel verify <package-dir> [--only <claim>] [--explain] "
+        "usage: python3 -B tools/self-hosting/verify_cli.py <package-dir> [--only <claim>] [--explain] "
         "[--json] [--no-cache] [--timeout <seconds>]\n"
     )
 

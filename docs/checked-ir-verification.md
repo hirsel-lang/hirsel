@@ -11,7 +11,7 @@ Verify the compiler's `liveness.bitmap` claim (`liveness.words_for` and
 `liveness.tail_mask` composed over all `u64`):
 
 ```bash
-tools/hirsel verify compiler/hirsel-compiler --only liveness.bitmap --explain
+python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain
 ```
 
 Useful options:
@@ -19,7 +19,7 @@ Useful options:
 - `--only <name>` — run one named claim from `<package-dir>/verify.json`.
 - `--explain` — print full provenance digests, subjects, obligations, assumptions,
   permitted/observed axioms, and any disproof witness.
-- `--json` (or `tools/hirsel --json verify ...`) — machine-readable report
+- `--json` — machine-readable report
   (`hirsel.verify.report.v1`).
 - `--no-cache` — force a fresh one-shot `C1 -> C2 -> C3` fixed point before the
   resident standalone export (Lean verification is always uncached).
