@@ -9,20 +9,23 @@ and the current Direct compiler driver (`tools.compiler_cycle.producer.cached_dr
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from . import darwin_link, empty_shell, producer
+from . import empty_shell, producer
 from .build_cache import BuildResult, ComponentSpec, NativeBuildCache
+from .cache import cache_root, ensure_staged_hirsel
 from .errors import Refused
 from .session import isolated_command
 from tools.lib.hashutil import sha256_bytes, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", darwin_link.TRIPLE)
+DARWIN_TRIPLE = "aarch64-apple-darwin"
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", DARWIN_TRIPLE)
 IMAGE_LIMIT = 4 << 20
 
 DEV_CONTROL_UNITS = (
@@ -77,13 +80,202 @@ def verify_elf(image: bytes, target: str, *, label: str = "dev-control", limit: 
                 raise Refused(f"{label} contains unexpected hirsel_core_* symbol: {line.strip()}")
 
 
+def _staged_hirsel(hirsel: Path | None = None, *, root: Path = ROOT) -> Path:
+    if hirsel is not None:
+        return Path(hirsel)
+    override = os.environ.get("HIRSEL_STAGED_BIN")
+    if override:
+        return Path(override)
+    return ensure_staged_hirsel(root=root)
+
+
+def _darwin_assets() -> dict[str, dict]:
+    llvm_lock = empty_shell._load_module("_hirsel_llvm_lock", empty_shell.LLVM_LOCK_PY)
+    records = llvm_lock.parse_lock(empty_shell.LLVM_LOCK.read_text(encoding="utf-8"))
+    pool = records["asset_pool"][0]
+    digest, size, name = records["static_lld"]
+    lld_asset = {"name": name, "url": f"{pool}/{name}", "sha256": digest, "size": int(size)}
+    tbd_row = json.loads(empty_shell.NATIVE_LOCK.read_text(encoding="utf-8"))["link_kit"]["libSystem-tbd"]
+    tbd_asset = {
+        "name": tbd_row["url"].rsplit("/", 1)[-1],
+        "url": tbd_row["url"],
+        "sha256": tbd_row["sha256"],
+        "size": int(tbd_row["size"]),
+    }
+    return {"static_lld": lld_asset, "libSystem_tbd": tbd_asset}
+
+
+def _read_verified_lld(path: Path, expected_sha256: str, expected_size: int) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise Refused(f"pinned static_lld unavailable at {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if path.is_symlink() or (st.st_mode & 0o170000) != 0o100000:
+            raise Refused(f"pinned static_lld at {path} is not a regular file")
+        if st.st_size != expected_size:
+            raise Refused(
+                f"pinned static_lld size mismatch at {path}: expected {expected_size}, found {st.st_size}"
+            )
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    actual = sha256_bytes(data)
+    if actual != expected_sha256:
+        raise Refused(
+            f"pinned static_lld digest mismatch at {path}: expected {expected_sha256}, found {actual}"
+        )
+    return data
+
+
+def ensure_darwin_kit(
+    downloads_dir: Path | None = None,
+    *,
+    root: Path = ROOT,
+    hirsel: Path | None = None,
+) -> dict:
+    """Return pinned `ld.lld` path and verified curated macOS 26 `libSystem.tbd` via native `hirsel`."""
+    empty_shell._check_host()
+    assets = _darwin_assets()
+    downloads_cache = cache_root() / "native-kit" / "downloads"
+    lld_raw = empty_shell._ensure_asset(assets["static_lld"], downloads_cache, downloads_dir)
+    zig_tbd = empty_shell._ensure_asset(assets["libSystem_tbd"], downloads_cache, downloads_dir)
+
+    cli = _staged_hirsel(hirsel, root=root)
+    proc = subprocess.run(
+        [
+            str(cli),
+            "self-host",
+            "darwin-tbd",
+            "--zig-tbd",
+            str(zig_tbd),
+            "--repo",
+            str(root),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise Refused(proc.stderr.strip() or f"hirsel self-host darwin-tbd failed ({proc.returncode})")
+    info = json.loads(proc.stdout)
+    tbd_bytes = info["tbd"].encode("utf-8")
+    lld_sha = info["lld_sha256"]
+    lld_size = int(info["lld_size"])
+
+    lld_exec = cache_root() / "native-kit" / "lld" / lld_sha / "ld.lld"
+    if lld_exec.exists() or lld_exec.is_symlink():
+        _read_verified_lld(lld_exec, lld_sha, lld_size)
+    else:
+        lld_bytes = _read_verified_lld(lld_raw, lld_sha, lld_size)
+        lld_exec.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".ld.lld.", dir=lld_exec.parent)
+        os.close(fd)
+        tmp_path = Path(tmp)
+        try:
+            tmp_path.write_bytes(lld_bytes)
+            if sha256_file(tmp_path) != lld_sha:
+                raise Refused("static_lld changed during materialization")
+            tmp_path.chmod(0o555)
+            os.replace(tmp_path, lld_exec)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    return {
+        "lld": lld_exec,
+        "lld_sha256": lld_sha,
+        "tbd_bytes": tbd_bytes,
+        "tbd_sha256": info["tbd_sha256"],
+        "symbols_sha256": info["symbols_sha256"],
+    }
+
+
+def darwin_link_macho(
+    obj_bytes: bytes,
+    tbd_bytes: bytes,
+    lld: Path,
+    *,
+    lld_sha256: str | None = None,
+    root: Path = ROOT,
+    hirsel: Path | None = None,
+) -> bytes:
+    """Link one checked arm64 MH_OBJECT against curated `libSystem.tbd` via native `hirsel`."""
+    cli = _staged_hirsel(hirsel, root=root)
+    with tempfile.TemporaryDirectory(prefix="hirsel-darwin-link-") as tmp:
+        work = Path(tmp)
+        os.chmod(work, 0o700)
+        obj_path = work / "direct.o"
+        tbd_path = work / "libSystem.tbd"
+        out_path = work / "dev-control"
+        obj_path.write_bytes(obj_bytes)
+        tbd_path.write_bytes(tbd_bytes)
+        cmd = [
+            str(cli),
+            "self-host",
+            "darwin-link",
+            "--obj",
+            str(obj_path),
+            "--tbd",
+            str(tbd_path),
+            "--lld",
+            str(lld),
+            "--out",
+            str(out_path),
+            "--repo",
+            str(root),
+        ]
+        if lld_sha256 is not None:
+            cmd.extend(["--lld-sha256", lld_sha256])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise Refused(proc.stderr.strip() or f"hirsel self-host darwin-link failed ({proc.returncode})")
+        return out_path.read_bytes()
+
+
+def darwin_verify_macho(
+    image: bytes,
+    *,
+    image_limit: int = IMAGE_LIMIT,
+    root: Path = ROOT,
+    hirsel: Path | None = None,
+) -> dict:
+    """Verify a linked macOS 26 arm64 Mach-O executable via native `hirsel`."""
+    cli = _staged_hirsel(hirsel, root=root)
+    with tempfile.TemporaryDirectory(prefix="hirsel-darwin-verify-") as tmp:
+        img_path = Path(tmp) / "dev-control"
+        img_path.write_bytes(image)
+        cmd = [
+            str(cli),
+            "self-host",
+            "darwin-verify",
+            "--image",
+            str(img_path),
+            "--image-limit",
+            str(image_limit),
+            "--repo",
+            str(root),
+            "--json",
+        ]
+        home = os.environ.get("HOME", "")
+        if home:
+            cmd.extend(["--home", home])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise Refused(proc.stderr.strip() or f"hirsel self-host darwin-verify failed ({proc.returncode})")
+        return json.loads(proc.stdout)
+
+
 def _build_darwin(
     root: Path,
     flags: tuple[str, ...],
     materialize: Path | None,
     cache: NativeBuildCache | None,
 ) -> BuildResult:
-    kit = darwin_link.ensure_darwin_kit()
+    kit = ensure_darwin_kit(root=root)
     tbd_bytes: bytes = kit["tbd_bytes"]
     tbd_sha256: str = kit["tbd_sha256"]
     lld_path: Path = kit["lld"]
@@ -103,7 +295,7 @@ def _build_darwin(
                     ("darwin-libsystem-tbd", tbd_sha256),
                     ("darwin-lld", lld_sha256),
                 ),
-                target=darwin_link.TRIPLE,
+                target=DARWIN_TRIPLE,
             )
 
             def layout(_seed: dict, resolved: list[tuple[str, bytes]], _work: Path) -> bytes:
@@ -128,12 +320,12 @@ def _build_darwin(
                 if proc.returncode != 0 or proc.stderr or not proc.stdout:
                     err = proc.stderr.decode("utf-8", errors="replace").strip()
                     raise Refused(f"Darwin dev-control object layout failed ({proc.returncode}): {err}")
-                linked = darwin_link.link_macho(proc.stdout, tbd_bytes, lld_path, lld_sha256=lld_sha256)
-                darwin_link.verify_macho(linked, image_limit=IMAGE_LIMIT)
+                linked = darwin_link_macho(proc.stdout, tbd_bytes, lld_path, lld_sha256=lld_sha256, root=root)
+                darwin_verify_macho(linked, image_limit=IMAGE_LIMIT, root=root)
                 return linked
 
             result = active_cache.build_component(spec, materialize=materialize, mode=0o555, builder=layout)
-            darwin_link.verify_macho(result.data, image_limit=IMAGE_LIMIT)
+            darwin_verify_macho(result.data, image_limit=IMAGE_LIMIT, root=root)
             return result
 
     if cache is not None:
@@ -153,7 +345,7 @@ def build(
 ) -> BuildResult:
     """Build and cache the Direct `dev-control` executable for `target`."""
     flags = grant_flags(target)
-    if target == darwin_link.TRIPLE:
+    if target == DARWIN_TRIPLE:
         return _build_darwin(root, flags, materialize, cache)
     shell_info = empty_shell.ensure_empty_shell(target=target)
     shell_path: Path = shell_info["shell"]
@@ -234,7 +426,7 @@ def main() -> None:
         print(f"{args.target} {result.digest} {len(result.data)} hit={int(result.hit)} key={result.key}")
         if args.check:
             assert dest is not None
-            if args.target == darwin_link.TRIPLE:
+            if args.target == DARWIN_TRIPLE:
                 raise Refused(
                     "--check executes natively on x86_64-unknown-linux-gnu; "
                     "run tools/tests/dev_control_fd.py on an Apple Silicon macOS 26 host"

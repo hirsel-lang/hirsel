@@ -537,7 +537,7 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
     repo = str(Path(root).resolve())
     if repo not in sys.path:
         sys.path.insert(0, repo)
-    from tools.compiler_cycle import darwin_link, dev_control
+    from tools.compiler_cycle import dev_control
 
     if target not in dev_control.TARGETS:
         raise ValueError(f'unsupported direct helper target for {name}: {target}')
@@ -573,9 +573,9 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
         stdout = _dev_control_layout(root_path, driver, driver_sha256, shell_bytes, descriptor, flags)
     if is_darwin:
         _read_pinned_file(lld, lld_sha256, 'Darwin linker (pre-link)', executable=True)
-        image = darwin_link.link_macho(stdout, shell_bytes, lld, lld_sha256=lld_sha256)
+        image = dev_control.darwin_link_macho(stdout, shell_bytes, lld, lld_sha256=lld_sha256)
         _read_pinned_file(lld, lld_sha256, 'Darwin linker (post-link)', executable=True)
-        darwin_link.verify_macho(image, image_limit=dev_control.IMAGE_LIMIT)
+        dev_control.darwin_verify_macho(image, image_limit=dev_control.IMAGE_LIMIT)
     else:
         image = stdout
         if name == 'hirsel-lsp':

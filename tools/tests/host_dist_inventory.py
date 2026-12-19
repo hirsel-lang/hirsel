@@ -503,8 +503,8 @@ class HostProduct(unittest.TestCase):
                 with patch.dict(os.environ, {'HIRSEL_CACHE_DIR': '/nonexistent-s5-no-cache'}), \
                      patch('subprocess.run', side_effect=fake_run), \
                      patch('tools.compiler_cycle.dev_control.verify_elf') as mock_elf, \
-                     patch('tools.compiler_cycle.darwin_link.link_macho', return_value=fake_image) as mock_link, \
-                     patch('tools.compiler_cycle.darwin_link.verify_macho') as mock_macho:
+                     patch('tools.compiler_cycle.dev_control.darwin_link_macho', return_value=fake_image) as mock_link, \
+                     patch('tools.compiler_cycle.dev_control.darwin_verify_macho') as mock_macho:
                     record = toolchain_programs.stage_direct_helper(
                         'dev-control', target, repo_root, target_out, **kwargs,
                     )
