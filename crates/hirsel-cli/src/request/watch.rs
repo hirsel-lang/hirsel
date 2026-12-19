@@ -22,16 +22,6 @@ use std::time::Duration;
 const WORKER: &str = "--internal-watch-request";
 const JOURNAL: &str = "HIRSEL_INTERNAL_WATCH_JOURNAL";
 const TEMP_ROOT: &str = "HIRSEL_INTERNAL_WATCH_TEMP_ROOT";
-
-/// A resident compiler can outlive the watch session that first starts it.
-pub(crate) fn resident_scratch(command: &mut Command) {
-    if let Some(root) = std::env::var_os(TEMP_ROOT) {
-        command
-            .env("TMPDIR", root)
-            .env_remove(TEMP_ROOT)
-            .env_remove(JOURNAL);
-    }
-}
 const WAIT: Duration = Duration::from_millis(40);
 
 pub(super) fn entry(args: &mut Vec<String>) {

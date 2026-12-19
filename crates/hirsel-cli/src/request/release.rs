@@ -450,47 +450,6 @@ pub(crate) fn run_manifest(input: Vec<u8>) -> Result<Vec<u8>, String> {
     )
 }
 
-pub(super) fn run_lock_inspect(
-    request: hirsel_cli_args::Request<hirsel_cli_args::LockInspectOption>,
-) -> Result<i32, ManifestError> {
-    use hirsel_cli_args::LockInspectOption;
-    use hirsel_config_schema::{Config, pkg_v1};
-    use std::io::{self, Write};
-
-    let stdin = request.options.contains(&LockInspectOption::LockStdin);
-    let json = request.options.contains(&LockInspectOption::Json);
-    let (raw, io_error) = if stdin {
-        match hirsel_config_schema::read_bounded(io::stdin().lock()) {
-            Ok(bytes) => (bytes, None),
-            Err(error) => (Vec::new(), Some(error.to_string())),
-        }
-    } else {
-        (Vec::new(), None)
-    };
-    let witness = pkg_v1::Lock::schema()
-        .validation_witness()
-        .ok_or("missing lock validation witness")?;
-    let reply = manifest_program((
-        7u8,
-        stdin,
-        json,
-        witness,
-        raw.as_slice(),
-        io_error.as_deref(),
-    ))?;
-    let (status, out, err): (u8, String, String) = hirsel_core_ids::encoding::read_fixed(&reply)?;
-    if !matches!(status, 0..=3) {
-        return Err(format!("unknown lock inspection status {status}").into());
-    }
-    if !out.is_empty() {
-        hirsel_guard::output::stdout().write_all(out.as_bytes())?;
-    }
-    if !err.is_empty() {
-        hirsel_guard::output::stderr().write_all(err.as_bytes())?;
-    }
-    Ok(i32::from(status))
-}
-
 fn manifest_suffix(
     grants: &[GrantBinding],
     limit: u64,
@@ -515,14 +474,6 @@ fn hash(value: &[u8]) -> Result<&[u8], ManifestError> {
         return Err("manifest hash must be 32 bytes".into());
     }
     Ok(value)
-}
-
-fn revision(value: &[u8]) -> Result<&[u8], ManifestError> {
-    if value.is_empty() {
-        Ok(value)
-    } else {
-        hash(value)
-    }
 }
 
 fn preview_payload(response: &[u8]) -> Result<&[u8], ManifestError> {
@@ -582,85 +533,6 @@ pub(super) fn write_manifest(
     Ok(())
 }
 
-pub(super) fn show_manifest(path: &Path) -> Result<(), ManifestError> {
-    print!("{}", render_manifest(&std::fs::read(path)?)?);
-    Ok(())
-}
-
-/// The object format whose magic `bytes` begin with, if any. An executable
-/// carries no manifest, and its magic read as a manifest's first length
-/// would only say "truncated".
-fn executable_format(bytes: &[u8]) -> Option<&'static str> {
-    match bytes.get(..4)? {
-        b"\x7fELF" => Some("ELF"),
-        [0xcf | 0xce, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] => Some("Mach-O"),
-        _ => None,
-    }
-}
-
-fn render_manifest(bytes: &[u8]) -> Result<String, ManifestError> {
-    if let Some(format) = executable_format(bytes) {
-        return Err(String::from_utf8(manifest_program((2u8, format))?)?.into());
-    }
-    let mut wire = Reader::new(bytes);
-    let description = Describe::read_from(&mut wire)?;
-    let release = wire.bytes()?;
-    hash(&release)?;
-    let mut grants = Vec::new();
-    for _ in 0..wire.count()? {
-        grants.push(wire.name()?);
-    }
-    if !grants.windows(2).all(|p| p[0] <= p[1]) {
-        return Err("manifest grants are out of order".into());
-    }
-    let limit = wire.word()?;
-    let recipe = wire.bytes()?;
-    hash(&recipe)?;
-    wire.done()?;
-
-    let digest = revision(&description.digest)?;
-    let mut entries = Vec::new();
-    for entry in &description.exported {
-        let identity = entry
-            .identity
-            .strip_prefix(&[hirsel_core_ids::CODE_IDENTITY_VERSION])
-            .ok_or("manifest entry identity version")?;
-        entries.push((
-            entry.kind(),
-            std::str::from_utf8(identity)?,
-            entry.args_fp(),
-            entry.result_fp(),
-            revision(&entry.revision)?,
-        ));
-    }
-    let mut hooks = Vec::new();
-    for hook in &description.hooks {
-        let identity = hook
-            .identity
-            .strip_prefix(&[hirsel_core_ids::CODE_IDENTITY_VERSION])
-            .ok_or("manifest hook identity version")?;
-        hooks.push((
-            hook.role,
-            std::str::from_utf8(identity)?,
-            revision(&hook.revision)?,
-            hook.byte_limit,
-            hook.step_limit,
-        ));
-    }
-    Ok(String::from_utf8(manifest_program((
-        1u8,
-        recipe,
-        release,
-        digest,
-        description.target,
-        description.n_place,
-        limit,
-        grants,
-        entries,
-        hooks,
-    ))?)?)
-}
-
 #[cfg(test)]
 mod manifest_tests {
     #[test]
@@ -673,24 +545,6 @@ mod manifest_tests {
             super::preview_payload(refusal).unwrap_err().to_string(),
             "release preview refused: catalog mismatch"
         );
-    }
-
-    #[test]
-    fn executable_is_named_not_truncated() {
-        for (magic, format) in [
-            (&b"\x7fELF"[..], "ELF"),
-            (&[0xcf, 0xfa, 0xed, 0xfe], "Mach-O"),
-            (&[0xca, 0xfe, 0xba, 0xbe], "Mach-O"),
-        ] {
-            let mut binary = magic.to_vec();
-            binary.resize(4096, 0);
-            let error = super::render_manifest(&binary).unwrap_err().to_string();
-            assert!(
-                error.contains(&format!("{format} executable"))
-                    && error.contains("build --manifest"),
-                "{error}"
-            );
-        }
     }
 
     #[test]

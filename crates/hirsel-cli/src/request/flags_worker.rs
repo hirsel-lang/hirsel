@@ -795,7 +795,10 @@ fn root_budget_edit(
         .ok()??;
     let site = hirsel_core_driver::new_source_site(
         path.display().to_string(),
-        crate::data_check::syntax_span(edit.span),
+        hirsel_core_syntax::Span {
+            start: edit.span.start,
+            end: edit.span.end,
+        },
         Some(&bytes),
     );
     let fix = Fix {

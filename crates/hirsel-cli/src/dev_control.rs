@@ -542,85 +542,6 @@ fn serve(mut peer: UnixStream, state: &State) -> io::Result<()> {
     Ok(())
 }
 
-fn run_control_helper(
-    req: &hirsel_cli_args::Request<hirsel_cli_args::DevControlOption>,
-    env: &mut Envelope,
-    machine: bool,
-) -> Result<i32, Failure> {
-    use hirsel_cli_output::RefusalCode;
-    use std::os::{
-        fd::AsRawFd,
-        unix::{
-            fs::OpenOptionsExt,
-            process::{CommandExt, ExitStatusExt},
-        },
-    };
-    let (arg, dir) = match req.command.name {
-        "dev link hold" | "dev checkpoint" | "dev restore" => (
-            req.positional.as_deref(),
-            req.arguments.first().map(String::as_str),
-        ),
-        _ => (None, req.positional.as_deref()),
-    };
-    let target =
-        fs::canonicalize(dir.unwrap_or(".")).map_err(|e| Failure::input("directory", e))?;
-    if !target.is_dir() {
-        return Err(Failure::input("directory", "not a directory"));
-    }
-    env.set_target(json!({"kind":"dev","directory":target}));
-    let compiler = hirsel_host_tools::compiler_executable().map_err(Failure::io)?;
-    let installed = crate::toolchain::require_installation(&compiler, req.command.name, "")
-        .map_err(|e| Failure::blocked(RefusalCode::Unavailable, &e.to_string()))?;
-    let helper =
-        crate::installed_helper(&installed, "dev-control", "dev control").map_err(Failure::io)?;
-    let runtime = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(hirsel_host_tools::runtime_directory("hirsel").map_err(Failure::io)?)
-        .and_then(|d| crate::launcher::above_launch_slots(d.as_raw_fd()))
-        .map_err(Failure::io)?;
-    let wait = Wait::start(None)?;
-    let mut cmd = helper.command();
-    cmd.current_dir(&target)
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .args(machine.then_some("--json"))
-        .arg(req.command.name)
-        .args(arg);
-    // SAFETY: only async-signal-safe dup2 runs between fork and exec; closure owns `runtime`.
-    unsafe {
-        cmd.pre_exec(move || {
-            let slot = hirsel_core_ids::launch::FIRST_INHERITED_FD;
-            (libc::dup2(runtime.as_raw_fd(), slot) >= 0)
-                .then_some(())
-                .ok_or_else(io::Error::last_os_error)
-        });
-    }
-    let mut child = cmd.spawn().map_err(Failure::io)?;
-    drop(helper);
-    let mut pause = std::time::Duration::from_millis(1);
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(Failure::io)? {
-            break status;
-        }
-        wait.remaining().inspect_err(|_| {
-            let _ = child.kill();
-            let _ = child.wait();
-        })?;
-        thread::sleep(pause);
-        pause = (pause * 2).min(CONTROL_POLL);
-    };
-    match status.code() {
-        Some(code @ (0 | 1 | 2 | 74 | 75)) => Ok(code),
-        _ if wait.remaining().is_err() || status.signal() == Some(libc::SIGINT) => Err(
-            Failure::blocked(RefusalCode::Interrupted, "observer detached"),
-        ),
-        _ => Err(Failure::io(io::Error::other(format!(
-            "dev control helper exited abnormally ({status})"
-        )))),
-    }
-}
-
 pub(crate) fn run(req: hirsel_cli_args::Request<hirsel_cli_args::DevControlOption>) -> i32 {
     use hirsel_cli_output::{ContractMode, RefusalCode};
     let mut env = Envelope::read(req.command.name);
@@ -676,12 +597,7 @@ pub(crate) fn run(req: hirsel_cli_args::Request<hirsel_cli_args::DevControlOptio
             }
         };
     }
-    if req.command.name != "dev wait" {
-        return run_control_helper(&req, &mut env, machine).unwrap_or_else(|failure| {
-            env.fail(failure);
-            env.render(machine)
-        });
-    }
+    debug_assert_eq!(req.command.name, "dev wait");
     let action = || -> Result<(), Failure> {
         let socket = project(req.positional.as_deref(), &mut env)?;
         let wait = Wait::start(None)?;

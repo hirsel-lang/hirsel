@@ -942,7 +942,7 @@ fn build_command(
     })?;
     // A nested build routed back to the resident would wait behind its parent.
     command
-        .env(crate::resident::NO_RESIDENT_VARIABLE, "1")
+        .env(crate::NO_RESIDENT_VARIABLE, "1")
         .env(IMAGE_CHILD, "1")
         .stdout(std::io::stderr())
         .args(args.into_iter().map(std::ffi::OsString::from_vec));

@@ -22,11 +22,19 @@ FIXTURE_ASSET = 'hirsel-fixtures-{tag}-{target}.tar.gz'
 WORKER_ASSET = 'hirsel-install-{target}'
 LAUNCHER_ASSET = 'hirsel-launcher-{target}'
 HOST_INVENTORY = 'hirsel-host.json'
-DIRECT_HOST_PAYLOAD = ('libexec/hirsel/dev-control', 'libexec/hirsel/hirsel-lsp')
+DIRECT_HOST_PAYLOAD = (
+    'libexec/hirsel/dev-control',
+    'libexec/hirsel/hirsel-lsp',
+    'libexec/hirsel/place-starter',
+    'libexec/hirsel/secret-tool',
+    'libexec/hirsel/hirsel-native',
+)
 DARWIN_VERIFIED_DIRECT_HOST_PAYLOAD = frozenset({'libexec/hirsel/dev-control'})
+X86_64_LINUX_ONLY_DIRECT_HOST_PAYLOAD = frozenset({'libexec/hirsel/hirsel-native'})
 DIRECT_HOST_INSTALLED_DIRS = {
     'libexec/hirsel/hirsel-lsp': ('std@1', 'hcfg_schemas@1'),
 }
+DIRECT_NATIVE_TOOLCHAIN_PREFIX = 'libexec/hirsel/toolchain/'
 DOCS_PREFIX = 'share/hirsel/docs'
 DOCS_MANIFEST = f'{DOCS_PREFIX}/manifest.v1'
 DOCS_MAX_ENTRY_BYTES = 16 * 1024 * 1024
@@ -97,17 +105,38 @@ def llvm_engine(host):
     return Path(host.get('llvm_engine_dir', library.parent)) / library.name
 
 
-def direct_installed_paths(dirs):
+def direct_installed_paths(dirs, prefix='libexec/hirsel'):
     """Non-executable companion files staged beside a Direct helper's InstalledDir grants."""
     import toolchain_programs
     libraries = hcfg.ROOT / 'core'
     paths = []
     for directory in dirs:
-        paths.append(f'libexec/hirsel/{directory}/{directory}.capture')
-        paths.append(f'libexec/hirsel/{directory}/{directory}.sha256')
+        paths.append(f'{prefix}/{directory}/{directory}.capture')
+        paths.append(f'{prefix}/{directory}/{directory}.sha256')
         for rel in toolchain_programs._installed_src_paths(directory, libraries):
-            paths.append(f'libexec/hirsel/{directory}/src/{rel}')
+            paths.append(f'{prefix}/{directory}/src/{rel}')
     return sorted(paths)
+
+
+def direct_native_toolchain_paths():
+    """Executable and data companion files staged under libexec/hirsel/toolchain/ for hirsel-native."""
+    executables = sorted((
+        'libexec/hirsel/toolchain/lsp/hirsel-lsp',
+        'libexec/hirsel/toolchain/libexec/hirsel/dev-control',
+        'libexec/hirsel/toolchain/libexec/hirsel/place-starter',
+        'libexec/hirsel/toolchain/libexec/hirsel/secret-tool',
+    ))
+    data = sorted((
+        'libexec/hirsel/toolchain/launcher-shell',
+        'libexec/hirsel/toolchain/shell',
+        'libexec/hirsel/toolchain/descriptor',
+        'libexec/hirsel/toolchain/std@1.capture',
+        'libexec/hirsel/toolchain/std@1.sha256',
+        'libexec/hirsel/toolchain/builtin-schemas.capture',
+        'libexec/hirsel/toolchain/builtin-schemas.sha256',
+        *direct_installed_paths(('std@1', 'hcfg_schemas@1'), prefix='libexec/hirsel/toolchain/lsp'),
+    ))
+    return executables, data
 
 
 def host_inventory(product, target, files, registration, recipe):
@@ -125,8 +154,12 @@ def host_inventory(product, target, files, registration, recipe):
         companion_dirs = DIRECT_HOST_INSTALLED_DIRS.get(path, ())
         companion_prefixes = tuple(f'libexec/hirsel/{d}/' for d in companion_dirs)
         present_companions = [f for f in files if f.startswith(companion_prefixes)] if companion_prefixes else []
+        is_native = path == 'libexec/hirsel/hirsel-native'
+        present_toolchain = [f for f in files if f.startswith(DIRECT_NATIVE_TOOLCHAIN_PREFIX)] if is_native else []
         if path in files:
             if 'linux_floor' not in host and path not in DARWIN_VERIFIED_DIRECT_HOST_PAYLOAD:
+                raise ValueError(f'{target}: direct helper {path} is not supported on this host')
+            if path in X86_64_LINUX_ONLY_DIRECT_HOST_PAYLOAD and target != 'x86_64-unknown-linux-gnu':
                 raise ValueError(f'{target}: direct helper {path} is not supported on this host')
             roles['assembly'].add(path)
             if companion_dirs:
@@ -140,8 +173,23 @@ def host_inventory(product, target, files, registration, recipe):
                 for companion in sorted(expected_companions):
                     if files[companion] & 0o111:
                         raise ValueError(f'{target}: {companion} must not be executable')
+            if is_native:
+                expected_execs, expected_data = direct_native_toolchain_paths()
+                expected_all = set(expected_execs) | set(expected_data)
+                missing = sorted(expected_all - files.keys())
+                if missing:
+                    raise ValueError(f'{target}: {path} is missing companion toolchain file {missing[0]}')
+                extra = sorted(set(present_toolchain) - expected_all)
+                if extra:
+                    raise ValueError(f'{target}: unexpected file under {path} companion toolchain: {extra[0]}')
+                roles['assembly'].update(expected_execs)
+                for companion in expected_data:
+                    if files[companion] & 0o111:
+                        raise ValueError(f'{target}: {companion} must not be executable')
         elif present_companions:
             raise ValueError(f'{target}: installed directories present without direct helper {path}')
+        elif present_toolchain:
+            raise ValueError(f'{target}: companion toolchain files present without direct helper {path}')
     pack, = roles['serving-pack']
     rows = [row for row in registration['runtimes'] if row['target'] == target]
     runtimes = {row_flavour(row): row['path'] for row in rows}

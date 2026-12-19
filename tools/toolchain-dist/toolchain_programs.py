@@ -20,8 +20,12 @@ import hcfg
 DIRECT_HELPER_MODE = 0o555
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _DARWIN_TARGET = 'aarch64-apple-darwin'
-_DIRECT_HELPERS = ('dev-control', 'hirsel-lsp')
+_DIRECT_HELPERS = ('dev-control', 'hirsel-lsp', 'place-starter', 'secret-tool', 'hirsel-native')
+_CONFINED_HELPER_IMAGE_LIMIT = 16 << 20
 _LSP_IMAGE_LIMIT = 32 << 20
+_NATIVE_IMAGE_LIMIT = 48 << 20
+_X86_64_LINUX_TARGET = 'x86_64-unknown-linux-gnu'
+_X86_64_ONLY_DIRECT_HELPERS = frozenset({'hirsel-native'})
 _STD_KIT_CORE = ('verify_hash', 'verify_field', 'verify_ecdsa', 'p256', 'p384',
                  'verify_ed', 'ed25519', 'verify_rsa', 'rsa')
 _VERIFIED_DARWIN_DIRECT_HELPERS = frozenset({'dev-control'})
@@ -620,6 +624,8 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
         raise ValueError(f'unknown direct helper: {name}')
     if target == _DARWIN_TARGET and name not in _VERIFIED_DARWIN_DIRECT_HELPERS:
         raise ValueError(f'direct helper {name} refuses {target}: not verified on Darwin')
+    if name in _X86_64_ONLY_DIRECT_HELPERS and target != _X86_64_LINUX_TARGET:
+        raise ValueError(f'direct helper {name} refuses {target}: only supported on {_X86_64_LINUX_TARGET}')
     repo = str(Path(root).resolve())
     if repo not in sys.path:
         sys.path.insert(0, repo)
@@ -649,9 +655,22 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
     shell_bytes = _read_pinned_file(shell, shell_sha256, shell_label)
 
     root_path = Path(root)
+    companion_paths = []
     if name == 'hirsel-lsp':
         flags = []
         stdout = _hirsel_lsp_layout(root_path, driver, shell_bytes, descriptor)
+        _read_pinned_file(driver, driver_sha256, 'Direct driver (post-layout)', executable=True)
+    elif name == 'place-starter':
+        flags = ['--dir', '.', '--grant', 'Random']
+        stdout = _place_starter_layout(root_path, driver, driver_sha256, shell_bytes, descriptor, flags)
+    elif name == 'secret-tool':
+        flags = ['--grant', 'Random']
+        stdout = _secret_tool_layout(root_path, driver, driver_sha256, shell_bytes, descriptor, flags)
+    elif name == 'hirsel-native':
+        flags = []
+        stdout, companion_paths = _hirsel_native_layout(
+            root_path, driver, driver_sha256, shell_bytes, shell_sha256, descriptor, target, output.parent / 'toolchain',
+        )
         _read_pinned_file(driver, driver_sha256, 'Direct driver (post-layout)', executable=True)
     else:
         flags = _dev_control_grant_flags(target)
@@ -665,6 +684,10 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
         image = stdout
         if name == 'hirsel-lsp':
             _verify_elf(image, target, label=name, limit=_LSP_IMAGE_LIMIT)
+        elif name == 'hirsel-native':
+            _verify_elf(image, target, label=name, limit=_NATIVE_IMAGE_LIMIT)
+        elif name in ('place-starter', 'secret-tool'):
+            _verify_elf(image, target, label=name, limit=_CONFINED_HELPER_IMAGE_LIMIT)
         else:
             _verify_elf(image, target)
     digest = hashlib.sha256(image).hexdigest()
@@ -691,6 +714,13 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
                         'executable': 0,
                         'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                     }, generation)
+        for path, is_exec in companion_paths:
+            _record_inventory_member(inventory, {
+                'path': f'libexec/hirsel/{path.relative_to(output.parent).as_posix()}',
+                'kind': 'file',
+                'executable': (DIRECT_HELPER_MODE & 0o111) if is_exec else 0,
+                'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+            }, generation)
     record = {
         'name': name,
         'target': target,
@@ -743,6 +773,131 @@ def _dev_control_layout(root_path, driver, driver_sha256, shell_bytes, descripto
         detail = proc.stderr.decode('utf-8', errors='replace').strip()
         raise ValueError(f'direct helper dev-control layout failed ({proc.returncode}): {detail}')
     return proc.stdout
+
+
+def _standalone_units_layout(label, driver, driver_sha256, shell_bytes, descriptor, flags, resolved):
+    from tools.compiler_cycle import session
+
+    args = [
+        'standalone',
+        '--shell', str(len(shell_bytes)),
+        '--descriptor', descriptor,
+        *flags,
+        *(f'{module}:{len(data)}' for module, data in resolved),
+    ]
+    proc = subprocess.run(
+        [*session.isolated_command(driver), *args],
+        input=shell_bytes + b''.join(data for _, data in resolved),
+        capture_output=True,
+    )
+    _read_pinned_file(driver, driver_sha256, 'Direct driver (post-layout)', executable=True)
+    if proc.returncode != 0 or proc.stderr or not proc.stdout:
+        detail = proc.stderr.decode('utf-8', errors='replace').strip()
+        raise ValueError(f'direct helper {label} layout failed ({proc.returncode}): {detail[:500]}')
+    return proc.stdout
+
+
+_PLACE_STARTER_CORE_UNITS = (
+    ('core.sha3', 'core/core/sha3.hirsel'),
+    ('core.verify_hash', 'core/core/verify_hash.hirsel'),
+    ('core.verify_field', 'core/core/verify_field.hirsel'),
+    ('core.verify_ed', 'core/core/verify_ed.hirsel'),
+    ('core.ed25519', 'core/core/ed25519.hirsel'),
+)
+_PLACE_STARTER_STD_STEMS = (
+    'string-find', 'string-unicode', 'string', 'char', 'list', 'int',
+    'float', 'float-ieee', 'float-math', 'cursor', 'path_pattern', 'path',
+    'file', 'dir', 'io', 'sha256',
+)
+_PLACE_STARTER_TEMPLATES = (
+    ('hirsel_hcfg', 'crates/hirsel-cli/src/place_starter/hirsel.hcfg'),
+    ('app_hirsel', 'crates/hirsel-cli/src/place_starter/app.hirsel'),
+    ('auth_hirsel', 'crates/hirsel-cli/src/place_starter/auth.hirsel'),
+    ('main_hirsel', 'crates/hirsel-cli/src/place_starter/main.hirsel'),
+    ('tests_hirsel', 'crates/hirsel-cli/src/place_starter/tests.hirsel'),
+    ('web_index_html', 'crates/hirsel-cli/src/place_starter/web/index.html'),
+    ('web_session_js', 'crates/hirsel-cli/src/place_starter/web/session.js'),
+    ('web_app_js', 'crates/hirsel-cli/src/place_starter/web/app.js'),
+)
+_SECRET_TOOL_STD_STEMS = (
+    'string-find', 'string-unicode', 'string', 'char', 'list', 'int',
+    'float', 'float-ieee', 'float-math', 'cursor', 'sha1', 'sha256',
+    'sha384', 'sha512', 'hmac', 'tls_aead',
+)
+
+
+def _place_templates_source(root_path):
+    lines = ['// Generated from crates/hirsel-cli/src/place_starter/.\n']
+    for fn_name, rel in _PLACE_STARTER_TEMPLATES:
+        data = (root_path / rel).read_bytes()
+        escaped = ''.join(f'\\x{b:02x}' for b in data)
+        lines.append(f'pub fn {fn_name}() -> Bytes {{ b"{escaped}" }}\n')
+    return ''.join(lines).encode('utf-8')
+
+
+def _place_starter_layout(root_path, driver, driver_sha256, shell_bytes, descriptor, flags):
+    resolved = [(mod, (root_path / rel).read_bytes()) for mod, rel in _PLACE_STARTER_CORE_UNITS]
+    for stem in _PLACE_STARTER_STD_STEMS:
+        resolved.append((f'std.{stem.split("-")[0]}', (root_path / f'core/std/{stem}.hirsel').read_bytes()))
+    fmt_dir = root_path / 'compiler/hirsel-format'
+    for rel, mod in hcfg.package(fmt_dir)['sources'].items():
+        resolved.append((f'format.{mod}', (fmt_dir / rel).read_bytes()))
+    resolved.append(('new_common', (root_path / 'compiler/hirsel-cli-args/new_common.hirsel').read_bytes()))
+    resolved.append(('mldsa65_keygen', (root_path / 'tools/self-hosting/mldsa65_keygen.hirsel').read_bytes()))
+    resolved.append(('place_templates', _place_templates_source(root_path)))
+    resolved.append(('main', (root_path / 'tools/self-hosting/place_starter.hirsel').read_bytes()))
+    return _standalone_units_layout('place-starter', driver, driver_sha256, shell_bytes, descriptor, flags, resolved)
+
+
+def _secret_tool_layout(root_path, driver, driver_sha256, shell_bytes, descriptor, flags):
+    resolved = [
+        (f'std.{stem.split("-")[0]}', (root_path / f'core/std/{stem}.hirsel').read_bytes())
+        for stem in _SECRET_TOOL_STD_STEMS
+    ]
+    resolved.append(('secret_x25519', (root_path / 'tools/self-hosting/secret_x25519.hirsel').read_bytes()))
+    resolved.append(('main', (root_path / 'tools/self-hosting/secret_tool.hirsel').read_bytes()))
+    return _standalone_units_layout('secret-tool', driver, driver_sha256, shell_bytes, descriptor, flags, resolved)
+
+
+def _hirsel_native_layout(root_path, driver, driver_sha256, shell_bytes, shell_sha256, descriptor, target, toolchain_dir):
+    """Build standalone native `hirsel` and its companion `toolchain/` tree via
+    `hirsel self-host stage` using an isolated scratch cache, with zero dev NativeBuildCache access."""
+    if toolchain_dir.is_symlink():
+        raise ValueError(f'direct helper toolchain path must not be a symlink: {toolchain_dir}')
+    cli = _staged_hirsel_bin(root_path)
+    target_dir = root_path / 'target'
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target_dir, prefix='.hirsel-native-stage-') as tmp_name:
+        work = Path(tmp_name)
+        rel_out = (work / 'out').relative_to(root_path).as_posix()
+        rel_cache = (work / 'cache').relative_to(root_path).as_posix()
+        proc = subprocess.run(
+            [str(cli), 'self-host', 'stage', '--out', rel_out, '--cache', rel_cache, '--no-refresh-units'],
+            cwd=root_path,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise ValueError(f'direct helper hirsel-native layout failed ({proc.returncode}): {detail[:500]}')
+        image = (work / 'out/hirsel').read_bytes()
+        staged_tc = work / 'out/toolchain'
+        if toolchain_dir.exists():
+            shutil.rmtree(toolchain_dir)
+        shutil.copytree(staged_tc, toolchain_dir)
+
+    exec_rel = {
+        'lsp/hirsel-lsp',
+        'libexec/hirsel/dev-control',
+        'libexec/hirsel/place-starter',
+        'libexec/hirsel/secret-tool',
+    }
+    companions = []
+    for path in sorted(toolchain_dir.rglob('*')):
+        if path.is_file():
+            rel = path.relative_to(toolchain_dir).as_posix()
+            companions.append((path, rel in exec_rel))
+    return image, companions
 
 
 def _std_kit(root):

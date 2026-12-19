@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 pub mod admin;
 pub mod contract;
 mod enrollment;
-pub mod keygen;
 mod plan;
 mod preflight;
 mod receipt;

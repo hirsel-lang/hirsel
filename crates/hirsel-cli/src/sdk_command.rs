@@ -171,28 +171,6 @@ pub fn run(options: Options) -> Result<i32, Error> {
     run_with(options, describe_with_exec)
 }
 
-pub(crate) fn write_protocol(request: Request<Opt>) -> Result<(), Error> {
-    let name = request.command.name;
-    let format = if request.options.contains(&Opt::BrowserOnly) {
-        TsOutput::BrowserOnly
-    } else {
-        TsOutput::Packaged
-    };
-    let out = request
-        .options
-        .into_iter()
-        .find_map(|option| match option {
-            Opt::Output(path) => Some(path),
-            _ => None,
-        })
-        .ok_or_else(|| format!("{name} requires --output DIR"))?;
-    if name == "sdk rust-protocol" {
-        hirsel_sdk::write_rust_protocol(FRAME_SCHEMA, Path::new(&out))
-    } else {
-        hirsel_sdk::write_ts_protocol_as(FRAME_SCHEMA, Path::new(&out), format)
-    }
-}
-
 pub(crate) fn run_hirsel(options: Options) -> Result<i32, Error> {
     launch_and_generate(options, describe_with_exec, |description, out| {
         let out = out.ok_or("sdk hirsel requires --output DIR")?;

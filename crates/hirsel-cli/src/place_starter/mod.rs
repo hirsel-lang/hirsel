@@ -1,15 +1,9 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use hirsel_cli_args::{DevTokenOption, Request};
-use hirsel_core_syntax::{ParseMode, format_generated};
-use hirsel_pkg::package_manifest::name::Version;
-use ring::{
-    rand::{SecureRandom, SystemRandom},
-    signature::{Ed25519KeyPair, KeyPair},
-};
+use ring::signature::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -19,18 +13,7 @@ const TOKEN_LIFETIME: u64 = 600;
 const TOKEN_SUBJECT: &str = "local";
 const WEB_INDEX: &str = "web/dist/index.html";
 pub(crate) const SDK_OUTPUT: &str = "web/dist/sdk/main";
-pub(super) const ISSUER_KEY: &str = ".dev-issuer.jwk";
-pub(super) const GITIGNORE: &str =
-    "program\n.hirsel-debug/\n.hirsel-dev/\nweb/dist/sdk/\n.dev-issuer.jwk\n";
-
-pub(super) struct Starter {
-    key: IssuerKey,
-    auth: String,
-    manifest: String,
-    app: String,
-    main: String,
-    tests: String,
-}
+const ISSUER_KEY: &str = ".dev-issuer.jwk";
 
 #[derive(Deserialize, Serialize)]
 struct IssuerKey {
@@ -38,125 +21,6 @@ struct IssuerKey {
     crv: String,
     x: String,
     d: String,
-}
-
-impl Starter {
-    pub(super) fn new(name: &str, version: &Version) -> io::Result<Self> {
-        let mut seed = [0; 32];
-        SystemRandom::new()
-            .fill(&mut seed)
-            .map_err(|_| io::Error::other("could not generate the local issuer key"))?;
-        let pair = Ed25519KeyPair::from_seed_unchecked(&seed)
-            .map_err(|_| io::Error::other("could not read the generated issuer key"))?;
-        let public_key = URL_SAFE_NO_PAD.encode(pair.public_key().as_ref());
-        let auth = include_str!("auth.hirsel").replace("LOCAL_PUBLIC_KEY", &public_key);
-        // The checked-in starter declares the minimum base; a new project declares
-        // the running toolchain's minimum (MIN-1).
-        let minimum = crate::cli_tools::new_package_minimum()?;
-        let base = hirsel_core_ids::hirsel_version::Core::minimum_base();
-        let manifest = include_str!("hirsel.hcfg")
-            .replacen("name: \"local/app\",", &format!("name: \"{name}\","), 1)
-            .replacen(
-                "version: \"1.0.0\",",
-                &format!("version: \"{version}\","),
-                1,
-            )
-            .replacen(
-                &format!("min_hirsel: \"{base}\""),
-                &format!("min_hirsel: \"{minimum}\""),
-                1,
-            );
-        let key = IssuerKey {
-            kty: "OKP".into(),
-            crv: "Ed25519".into(),
-            x: public_key,
-            d: URL_SAFE_NO_PAD.encode(seed),
-        };
-        Ok(Self {
-            key,
-            auth: format_generated("auth.hirsel", &auth, ParseMode::Source)?,
-            manifest: format_generated("hirsel.hcfg", &manifest, ParseMode::Data)?,
-            app: format_generated(
-                "app.hirsel",
-                &include_str!("app.hirsel").replace("APP_KEY", app_key(name)),
-                ParseMode::Source,
-            )?,
-            main: format_generated(
-                "main.hirsel",
-                include_str!("main.hirsel"),
-                ParseMode::Source,
-            )?,
-            tests: format_generated(
-                "tests.hirsel",
-                include_str!("tests.hirsel"),
-                ParseMode::Source,
-            )?,
-        })
-    }
-
-    pub(super) fn files(&self) -> Vec<(&'static str, &str)> {
-        vec![
-            ("hirsel.hcfg", self.manifest.as_str()),
-            ("app.hirsel", self.app.as_str()),
-            ("main.hirsel", self.main.as_str()),
-            ("auth.hirsel", self.auth.as_str()),
-            ("tests.hirsel", self.tests.as_str()),
-            (WEB_INDEX, include_str!("web/index.html")),
-            ("web/dist/session.js", include_str!("web/session.js")),
-            ("web/dist/app.js", include_str!("web/app.js")),
-        ]
-    }
-
-    pub(super) fn write_key(&self, directory: &Path) -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join(ISSUER_KEY))?;
-        serde_json::to_writer(&mut file, &self.key)?;
-        file.write_all(b"\n")
-    }
-}
-
-/// The App key of a new starter: the last segment of its package name.
-fn app_key(name: &str) -> &str {
-    name.rsplit('/').next().unwrap_or(name)
-}
-
-pub(crate) fn print_token(request: Request<DevTokenOption>) -> io::Result<()> {
-    let mut lifetime = TOKEN_LIFETIME;
-    let mut subject = TOKEN_SUBJECT;
-    for option in &request.options {
-        match option {
-            DevTokenOption::TokenLifetime(seconds) => {
-                lifetime = seconds
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|seconds| (1..=3600).contains(seconds))
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "--lifetime must be a whole number from 1 to 3600 seconds",
-                        )
-                    })?;
-            }
-            DevTokenOption::TokenSubject(id) => {
-                if !(1..=64).contains(&id.len()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--subject must be between 1 and 64 UTF-8 bytes",
-                    ));
-                }
-                subject = id;
-            }
-        }
-    }
-    let directory = Path::new(request.positional.as_deref().unwrap_or("."));
-    writeln!(
-        hirsel_guard::output::stdout().lock(),
-        "{}",
-        mint_token(directory, subject, lifetime)?
-    )
 }
 
 pub(crate) fn is_local(directory: &Path) -> bool {

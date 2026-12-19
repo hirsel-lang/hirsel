@@ -4,7 +4,7 @@ mod publish_check;
 mod publish_minimum;
 use super::output::admit_target;
 use super::*;
-use hirsel_cli_args::{ExplainOption, FmtOption, Invocation, NewOption};
+use hirsel_cli_args::Invocation;
 use publish_minimum::prove_registry_minimum;
 #[path = "compute.rs"]
 mod compute;
@@ -16,10 +16,9 @@ mod internal;
 mod replay;
 #[path = "watch.rs"]
 pub(super) mod watch;
-pub(crate) use watch::resident_scratch as watch_resident_scratch;
 #[path = "workspace.rs"]
 pub(in crate::request) mod workspace;
-use envelope::{error_to_envelope, structured_execution};
+use envelope::error_to_envelope;
 pub use internal::is_compiler_worker;
 use launch::dev::compiler;
 
@@ -30,6 +29,7 @@ pub(super) fn run(
     mut args: Vec<String>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     launch::running(None);
+    let raw_args = args.clone();
     let action = internal::route(&args);
     if let Some(worker) = action.compiler_worker(compiler) {
         return conclude(Outcome::Exit(worker));
@@ -128,16 +128,8 @@ pub(super) fn run(
             "invoke the public hirsel launcher to manage toolchains".into(),
             json,
         ))),
-        Invocation::SettingsDescribe(request) => {
-            match request.positional.as_deref() {
-                None => {
-                    print!("{}", include_str!("../../../../docs/operator-settings.md"));
-                    print!("\n{}", crate::launch_settings::reference());
-                }
-                Some("launch") => print!("{}", crate::launch_settings::reference()),
-                Some(other) => return Err(format!("unknown settings owner: {other}").into()),
-            }
-            conclude(Outcome::Exit(0))
+        Invocation::SettingsDescribe(_) => {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
         Invocation::OpInspect(request) => conclude(Outcome::Exit(operator_cli::inspect(request))),
         Invocation::OpGet(request) => conclude(Outcome::Exit(operator_cli::finite::get(request))),
@@ -165,9 +157,9 @@ pub(super) fn run(
             "lean extraction has been removed".into(),
             json,
         ))),
-        Invocation::RegistryKeygen(request) => conclude(Outcome::Exit(
-            hirsel_cli_package::registry_publish::keygen::run(request),
-        )),
+        Invocation::RegistryKeygen(_) => {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
+        }
         Invocation::RegistryAdmin(request) => {
             let command_name = request.command.name;
             let dry_run = request
@@ -251,15 +243,7 @@ pub(super) fn run(
             conclude(Outcome::Exit(0))
         }
         Invocation::Launcher(request) => match crate::launcher::run(compiler, request)? {},
-        Invocation::Serve(request) => {
-            if hirsel_core_driver::working_sets::serving() {
-                return Err(
-                    "a resident compiler serves check, build, run and test requests only".into(),
-                );
-            }
-            let serve = crate::resident::Serve::read(request)?;
-            conclude(Outcome::Exit(crate::resident::run(compiler, serve)?))
-        }
+        Invocation::Serve(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
         Invocation::Adopt(request) => {
             conclude(Outcome::Exit(operator_cli::adopt::run(compiler, request)))
         }
@@ -289,6 +273,14 @@ pub(super) fn run(
         Invocation::Front(request) => {
             conclude(Outcome::Exit(crate::front_cli::run(compiler, request)?))
         }
+        Invocation::Secret(request)
+            if matches!(
+                request.command.name,
+                "secret recovery-public" | "secret encrypt"
+            ) =>
+        {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
+        }
         Invocation::Secret(request) => conclude(Outcome::Exit(crate::secret_cli::run(
             compiler,
             request,
@@ -310,13 +302,18 @@ pub(super) fn run(
         Invocation::Call(request) => conclude(Outcome::Exit(crate::call::command(request)?)),
         Invocation::Mcp(request) => conclude(Outcome::Exit(crate::call::mcp::run(request)?)),
         Invocation::Dev(request) => conclude(Outcome::Exit(launch::dev::run(compiler, request)?)),
+        Invocation::DevControl(request)
+            if !matches!(
+                request.command.name,
+                "dev calls" | "dev replay" | "dev trace" | "dev wait"
+            ) =>
+        {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
+        }
         Invocation::DevControl(request) => {
             conclude(Outcome::Exit(launch::dev::control::run(request)))
         }
-        Invocation::DevToken(request) => {
-            crate::cli_tools::place_starter::print_token(request)?;
-            conclude(Outcome::Exit(0))
-        }
+        Invocation::DevToken(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
         Invocation::Store(request) => launch::store_tool(request),
         Invocation::Sdk(mut request) => {
             use hirsel_cli_args::SdkOption;
@@ -324,8 +321,7 @@ pub(super) fn run(
                 request.command.name,
                 "sdk ts-protocol" | "sdk rust-protocol"
             ) {
-                crate::sdk_command::write_protocol(request)?;
-                return conclude(Outcome::Exit(0));
+                return conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?));
             }
             if request.command.name == "sdk ts"
                 && request
@@ -418,160 +414,26 @@ pub(super) fn run(
             )?))
         }
         Invocation::Simple(request) if request.command.name == "manifest show" => {
-            release::show_manifest(Path::new(
-                request
-                    .positional
-                    .as_deref()
-                    .ok_or("manifest show requires a path")?,
-            ))?;
-            conclude(Outcome::Exit(0))
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
         Invocation::Simple(request) => conclude(Outcome::Exit(hirsel_cli_output::schema_help(
             Some(request.command),
             json,
         ))),
-        Invocation::New(request) => {
-            let target = request
-                .positional
-                .as_deref()
-                .ok_or("new requires a directory or scoped package name")?;
-            let template = match request.options.as_slice() {
-                [] => crate::cli_tools::Scaffold::Application,
-                [NewOption::Lib] => crate::cli_tools::Scaffold::Library,
-                [NewOption::Place] => crate::cli_tools::Scaffold::Place,
-                _ => return Err("--lib and --place are mutually exclusive".into()),
-            };
-            crate::cli_tools::new_package(target, template)?;
-            conclude(Outcome::Exit(0))
-        }
-        Invocation::Fmt(request) => {
-            use hirsel_core_syntax::{FormatAction, ParseMode};
-            let action = if request.options.contains(&FmtOption::FmtCheck) {
-                FormatAction::Check
-            } else {
-                FormatAction::Write
-            };
-            let explicit_data = request.options.contains(&FmtOption::FmtData);
-            let signatures = request.options.contains(&FmtOption::Signatures);
-            if explicit_data && signatures {
-                return Err("data and signature modes are mutually exclusive".into());
-            }
-            let source_mode = if explicit_data {
-                ParseMode::Data
-            } else if signatures {
-                ParseMode::Signatures
-            } else {
-                ParseMode::Source
-            };
-            let stdin = request.options.contains(&FmtOption::FmtStdin);
-            let mut paths = vec![];
-            for path in request.positional.iter().chain(&request.arguments) {
-                let path = PathBuf::from(path);
-                let mode = if path.extension().is_some_and(|ext| ext == "hcfg") {
-                    if signatures {
-                        return Err("data and signature modes are mutually exclusive".into());
-                    }
-                    ParseMode::Data
-                } else {
-                    source_mode
-                };
-                if mode == ParseMode::Data && path.is_dir() {
-                    return Err("data formatting requires files or --stdin".into());
-                }
-                paths.push((path, mode));
-            }
-            let status = match (stdin, paths.is_empty()) {
-                (true, true) => crate::cli_tools::format_stdin(action, source_mode)?,
-                (false, true) => {
-                    crate::cli_tools::format(&[(PathBuf::from("."), source_mode)], action)?
-                }
-                (false, false) => crate::cli_tools::format(&paths, action)?,
-                (true, false) => return Err("fmt --stdin takes no paths".into()),
-            };
-            conclude(Outcome::Exit(status))
-        }
-        Invocation::Explain(request) => {
-            let shape = request.options.iter().find_map(|option| match option {
-                ExplainOption::ExplainShape(shape) => Some(shape.as_str()),
-                _ => None,
-            });
-            let status = crate::cli_tools::run_explain(
-                request.positional.as_deref(),
-                shape,
-                request.options.contains(&ExplainOption::ListRules),
-                request.options.contains(&ExplainOption::Json),
-            )?;
-            conclude(Outcome::Exit(status))
+        Invocation::New(_) | Invocation::Fmt(_) | Invocation::Explain(_) => {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
         Invocation::Search(request) => conclude(Outcome::Exit(crate::search::run(request))),
         Invocation::Info(request) => conclude(Outcome::Exit(crate::info::run(compiler, request))),
         Invocation::Docs(request) => conclude(Outcome::Exit(crate::docs::cli::run(request))),
-        Invocation::ConfigExport(request) => {
-            let path = request.positional.ok_or("config export requires FILE")?;
-            if request.options.is_empty() {
-                return Err("config export requires --json".into());
-            }
-            let mut bytes = Vec::new();
-            hirsel_config_schema::export(
-                Path::new(&path),
-                &hirsel_config_schema::catalog(),
-                &mut bytes,
-            )?;
-            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-            let mut env = hirsel_cli_output::Envelope::read("config export");
-            env.set_result(value);
-            conclude(Outcome::Exit(env.render(true)))
-        }
-        Invocation::DataCheck(request) => {
-            use hirsel_cli_args::DataCheckOption;
-            let path = request.positional.ok_or("data check requires FILE")?;
-            let (mut schema, mut package, mut json) = (None, None, false);
-            for option in request.options {
-                match option {
-                    DataCheckOption::DataSchema(value) => schema = Some(value),
-                    DataCheckOption::DataPackage(value) => package = Some(value),
-                    DataCheckOption::Json => json = true,
-                }
-            }
-            let checked = crate::data_check::run(
-                compiler,
-                Path::new(&path),
-                schema.as_deref(),
-                package.as_deref(),
-            )?;
-            let exit = if json {
-                envelope::emit_data_check(&checked)
-            } else {
-                print!("{}", checked.text());
-                checked.verdict.exit()
-            };
-            conclude(Outcome::Exit(exit))
-        }
-        Invocation::LockInspect(request) => {
-            conclude(Outcome::Exit(release::run_lock_inspect(request)?))
-        }
-        Invocation::ConfigVectorPackage(request) => {
-            let (Some(package), [vector, directory]) =
-                (request.positional.as_deref(), request.arguments.as_slice())
-            else {
-                return Err(
-                    "config vector-package requires PACKAGE.hcfg VECTOR.hcfg ABSOLUTE_FIXTURE_DIR"
-                        .into(),
-                );
-            };
-            let composed = hirsel_config_schema::vector_package(
-                Path::new(package),
-                Path::new(vector),
-                Path::new(directory),
-            )?;
-            std::io::Write::write_all(
-                &mut hirsel_guard::output::stdout().lock(),
-                composed.as_bytes(),
-            )?;
-            conclude(Outcome::Exit(0))
+        Invocation::ConfigExport(_)
+        | Invocation::DataCheck(_)
+        | Invocation::LockInspect(_)
+        | Invocation::ConfigVectorPackage(_) => {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
         Invocation::Lsp(_) => conclude(Outcome::Exit(crate::language_server::run()?)),
-        Invocation::Eval(request) => conclude(Outcome::Exit(crate::eval::run(compiler, request)?)),
+        Invocation::Eval(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
         Invocation::Compiler(request) if remote_build_worker::requested(&request) => {
             crate::app_cli::refuse_remote(&request, &std::env::current_dir()?)?;
             run_compiler(compiler, request, None, sdk_describe)
@@ -634,7 +496,11 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
         std::process::exit(status);
     }
     if args.first().is_some_and(|arg| arg == "builtin-rules") {
-        std::process::exit(super::builtin_rules::run(compiler, &args[1..]));
+        let status = match crate::native_cli::run(&args) {
+            Ok(code) => code,
+            Err(error) => report_request_error(&error),
+        };
+        std::process::exit(status);
     }
     if args.first().is_some_and(|arg| {
         arg == module::STORE_RETAIN_WORKER || arg == module::CLOSED_COMPONENT_WORKER
@@ -683,20 +549,6 @@ pub fn main(compiler: hirsel_core_ids::CompilerIdentity, mut args: Vec<String>) 
     } else {
         None
     };
-    let bypass_resident = structured_execution(&args)
-        || args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| arg == "--show-settings")
-        || super::rebind_worker::requested(&args);
-    #[cfg(hirsel_fault_laws)]
-    let bypass_resident = bypass_resident || hirsel_test_platform::fault::test_fixture_armed();
-    if report.is_none()
-        && !bypass_resident
-        && let Some(code) = crate::resident::submit(&args)
-    {
-        std::process::exit(code);
-    }
     let _timing = hirsel_meter::law_report::enter(report);
     let error = launch::retry_damaged_body::<()>(|| match run(compiler, args.clone()) {
         Ok(outcome) => match conclude(outcome) {

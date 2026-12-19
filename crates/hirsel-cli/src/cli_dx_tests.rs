@@ -1,79 +1,10 @@
-use crate::cli_tools::{Scaffold, new_package};
 use crate::inspect::Inspection;
 use hirsel_cli_args::{Action, parse};
 use hirsel_core_driver::diagnostics::interface::doc_comment;
 use hirsel_core_syntax::{ParseMode, Symbols, parse as parse_syntax};
 
 #[test]
-fn scaffold_in_existing_git_directory_preserves_existing_files_and_refuses_clobber() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::create_dir(root.join(".git")).unwrap();
-    std::fs::write(root.join("README.md"), "# Existing Repo\n").unwrap();
-
-    new_package(root.to_str().unwrap(), Scaffold::Application).unwrap();
-
-    assert!(root.join("hirsel.hcfg").is_file());
-    assert!(root.join("main.hirsel").is_file());
-    assert!(root.join("tests.hirsel").is_file());
-    assert_eq!(
-        std::fs::read_to_string(root.join("README.md")).unwrap(),
-        "# Existing Repo\n"
-    );
-    let gitignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
-    assert!(gitignore.contains("program\n"));
-    assert!(!gitignore.contains(".hirsel-core"));
-    assert!(gitignore.contains(".hirsel-debug/\n"));
-    let agents = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
-    assert!(agents.contains("For unfamiliar syntax, run `hirsel explain primer`"));
-    assert!(agents.contains("hirsel check --json"));
-    assert!(agents.contains("hirsel explain <RULE>"));
-    assert!(agents.contains("If you do not know a library name or signature, look it up"));
-    assert!(agents.contains("hirsel inspect --std --module <name> --interface"));
-    assert!(agents.contains("hirsel inspect --core --interface"));
-    assert!(agents.contains("Start with `hirsel explain index`"));
-    assert!(agents.contains("`f::[T](x)`"));
-    assert!(!agents.contains("never shadow names"));
-
-    let err = new_package(root.to_str().unwrap(), Scaffold::Application).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-    assert!(err.to_string().contains("hirsel.hcfg"), "{err}");
-}
-
-#[test]
-fn scaffold_keeps_existing_gitignore_and_agents_md_and_refuses_existing_main_without_partial_writes()
- {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(root.join(".gitignore"), "custom-ignore\n").unwrap();
-    std::fs::write(root.join("AGENTS.md"), "# Custom Agents\n").unwrap();
-
-    new_package(root.to_str().unwrap(), Scaffold::Application).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(root.join(".gitignore")).unwrap(),
-        "custom-ignore\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("AGENTS.md")).unwrap(),
-        "# Custom Agents\n"
-    );
-
-    let dir2 = tempfile::tempdir().unwrap();
-    std::fs::write(dir2.path().join("main.hirsel"), "// keep me\n").unwrap();
-    let err = new_package(dir2.path().to_str().unwrap(), Scaffold::Application).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-    assert!(err.to_string().contains("main.hirsel"), "{err}");
-    assert!(!dir2.path().join("hirsel.hcfg").exists());
-    assert!(!dir2.path().join(".gitignore").exists());
-    assert!(!dir2.path().join("AGENTS.md").exists());
-    assert_eq!(
-        std::fs::read_to_string(dir2.path().join("main.hirsel")).unwrap(),
-        "// keep me\n"
-    );
-}
-
-#[test]
-fn formatting_preserves_extracted_declaration_and_schema_field_docs() {
+fn formatting_preserves_extracted_declaration_docs() {
     let source = "\
 // Module header comment
 pub type Plain = u64
@@ -95,24 +26,6 @@ pub type DetachedAttribute { value: u64 }
 /// Attached to attributed type.
 @compact(u32)
 pub type Attributed { value: u64 }
-
-/// Earlier run.
-
-/// Blocked by an ordinary comment.
-// Barrier
-pub type Schema {
-    /// Detached field.
-
-    detached: u64
-    /// Blocked field.
-    // Barrier
-    blocked: u64
-    /// Earlier field run.
-
-    /// Attached field.
-    /// Second line.
-    attached: u64
-}
 ";
     let expected_declarations = [
         None,
@@ -120,7 +33,6 @@ pub type Schema {
         None,
         None,
         Some("Attached to attributed type."),
-        None,
     ];
     for source in [source.to_owned(), source.replace('\n', "\r\n")] {
         let mut symbols = Symbols::default();
@@ -139,18 +51,6 @@ pub type Schema {
                 docs.iter().map(Option::as_deref).collect::<Vec<_>>(),
                 expected_declarations
             );
-            let mut sites = crate::data_check::Sites::default();
-            sites.add("schema.hirsel".into(), text, &["example".to_owned()]);
-            for (field, expected) in [
-                ("detached", None),
-                ("blocked", None),
-                ("attached", Some("Attached field.\nSecond line.")),
-            ] {
-                let site = sites
-                    .member("example", "Schema", None, Some(field))
-                    .unwrap();
-                assert_eq!(site.doc.as_deref(), expected, "{field}");
-            }
         }
     }
 }
@@ -550,28 +450,6 @@ fn command_schemas_keep_documented_flag_ownership_and_defaults() {
         ],
     ] {
         assert!(parse(&args).err().unwrap().contains("--max-memory"));
-    }
-    for (field, value) in [
-        ("idle_exit", "0"),
-        ("collect_after", "0"),
-        ("budget", "18446744073709551615"),
-        ("pressure", "18446744073709551615"),
-        ("remembered_links", "18446744073709551615"),
-    ] {
-        let key = format!("host.compiler.resident.{field}");
-        let assignment = format!("{key}={value}");
-        let Action::Invoke(Invocation::Serve(request)) =
-            parse(&["serve", "--set", &assignment]).unwrap()
-        else {
-            panic!("expected serve");
-        };
-        assert!(
-            crate::resident::Serve::read(request)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains(&key)
-        );
     }
 
     for (args, expected) in [

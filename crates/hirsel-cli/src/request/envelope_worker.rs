@@ -1,6 +1,6 @@
 use crate::request::{Outcome, conclude, launch};
 use hirsel_cli_output::{
-    ContractMode, Diagnostic, Envelope, ExitClass, Failure, Refusal, RefusalCode, RetryPolicy,
+    ContractMode, Envelope, ExitClass, Failure, Refusal, RefusalCode, RetryPolicy,
 };
 use hirsel_core_ids::encoding::encode_fixed;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ fn plan<T: serde::de::DeserializeOwned>(facts: impl Serialize) -> T {
         .expect("sealed envelope plan")
 }
 
+#[cfg(test)]
 pub(super) fn structured_execution(args: &[String]) -> bool {
     plan(("structured", args))
 }
@@ -95,87 +96,6 @@ pub(crate) fn error_to_envelope(command: String, args: &[String], error: Error) 
     };
     env.fail(failure);
     env
-}
-
-fn data_envelope(checked: &crate::data_check::Checked) -> Envelope {
-    use crate::data_check::{Verdict, message, role, status, syntax_span};
-    use hirsel_core_driver::diagnostics::new_source_site;
-    use hirsel_data::Outcome;
-    use hirsel_envelope::Edit;
-
-    let file = checked.path.display().to_string();
-    let site = |span| new_source_site(file.clone(), span, Some(&checked.text));
-    let location = |span| serde_json::to_string(&site(span)).unwrap();
-    type Report = (RefusalCode, ExitClass, String, Vec<Diagnostic>);
-    let report: Option<Report> = match &checked.verdict {
-        Verdict::Valid => plan(("data", "valid")),
-        Verdict::Report(r) => {
-            let issues: Vec<_> = r
-                .issues
-                .iter()
-                .map(|i| {
-                    let edit = i.fix.as_ref().map(|fix| {
-                        let s = site(syntax_span(fix.span));
-                        let old = &checked.text[fix.span.start as usize..fix.span.end as usize];
-                        serde_json::to_string(&Edit {
-                            module: s.module,
-                            span: s.span,
-                            line: s.line,
-                            column: s.column,
-                            end_line: s.end_line,
-                            end_column: s.end_column,
-                            old: String::from_utf8_lossy(old).into_owned(),
-                            text: fix.replacement.clone(),
-                        })
-                        .unwrap()
-                    });
-                    let related = i.related.map(|s| {
-                        (
-                            format!("{:?}", s.role),
-                            role(s.role),
-                            location(syntax_span(s.span)),
-                        )
-                    });
-                    (
-                        message(i),
-                        &i.code,
-                        location(syntax_span(i.primary.span)),
-                        edit,
-                        related,
-                    )
-                })
-                .collect();
-            plan((
-                "data",
-                "report",
-                r.outcome == Outcome::Invalid,
-                matches!(r.outcome, Outcome::ValidatorFault(_)),
-                status(r),
-                issues,
-            ))
-        }
-        Verdict::Unresolved(e) => plan((
-            "data",
-            "unresolved",
-            e.to_string(),
-            e.code(),
-            checked.root.as_ref().map(|r| location(r.span)),
-        )),
-        Verdict::Unavailable(why) => plan(("data", "unavailable", why)),
-    };
-    let mut env = Envelope::read("data check");
-    env.set_result(checked.json());
-    if let Some((code, exit, summary, rows)) = report {
-        env.fail(Failure::with_diagnostics(
-            Refusal::new(code, exit, summary, RetryPolicy::None, None),
-            rows,
-        ));
-    }
-    env
-}
-
-pub(super) fn emit_data_check(checked: &crate::data_check::Checked) -> i32 {
-    data_envelope(checked).render(true)
 }
 
 #[derive(Deserialize)]

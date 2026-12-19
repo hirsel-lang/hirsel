@@ -251,7 +251,6 @@ fn conclude_observed(
             if let Some(warning) = remote.and_then(|remote| remote.unavailable_warning()) {
                 eprintln!("hirsel: {warning}");
             }
-            crate::resident::answer(&outcome);
         }
         return Ok(outcome);
     }
@@ -725,17 +724,6 @@ pub(super) fn finish(
         return Ok(outcome);
     }
     conclude_observed(outcome, remote, commit)
-}
-
-pub(crate) fn serve(compiler: hirsel_core_ids::CompilerIdentity, args: Vec<String>) -> Outcome {
-    match retry_damaged_body(|| super::dispatch::run(compiler, args.clone())) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            let outcome = Outcome::Exit(admit(report_request_error(e.as_ref())));
-            crate::resident::answer(&outcome);
-            outcome
-        }
-    }
 }
 
 thread_local! {

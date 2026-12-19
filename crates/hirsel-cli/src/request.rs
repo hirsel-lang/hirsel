@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use {flags::CompilerFlags, hirsel_cli_args::CompilerOption as Opt, hirsel_cli_args::Request};
 use {hirsel_code_admission::code_store::CodeStore, hirsel_core_layout::OutputKind};
 use {hirsel_pkg::package_lock::Mode, hirsel_pkg_registry::package_lock::Lock};
-mod builtin_rules;
 mod check_against;
 mod debug_bundle;
 mod dev_executable;
@@ -19,7 +18,7 @@ mod environment_worker;
 #[path = "request/flags_worker.rs"]
 pub(crate) mod flags;
 pub use dispatch::{is_compiler_worker, main};
-pub(crate) use {dispatch::watch_resident_scratch, release::run_manifest};
+pub(crate) use release::run_manifest;
 mod module;
 mod objects;
 #[path = "request/output_worker.rs"]
@@ -1016,8 +1015,8 @@ fn run_compiler_request(
 }
 #[path = "request_launch.rs"]
 pub(crate) mod launch;
+pub(crate) use launch::report_request_error;
 pub use launch::{Launch, Outcome};
 use launch::{conclude, finish};
-pub(crate) use launch::{report_request_error, serve};
 #[cfg(test)]
 mod net_grant_tests;

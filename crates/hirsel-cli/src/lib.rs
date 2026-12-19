@@ -10,9 +10,7 @@ pub mod app_dev;
 #[path = "cache_worker.rs"]
 mod cache_cli;
 pub mod call;
-pub mod cli_tools;
 mod coverage;
-mod data_check;
 mod definition_path;
 mod discovery_http;
 pub mod docs;
@@ -38,10 +36,14 @@ mod language_server;
 mod link_only;
 #[cfg(test)]
 mod lsp_laws;
+mod native_cli;
+#[path = "place_starter/mod.rs"]
+pub(crate) mod place_starter;
 mod prof_command;
 pub mod request;
-mod resident;
 pub mod sdk_command;
+
+pub(crate) const NO_RESIDENT_VARIABLE: &str = "HIRSEL_NO_RESIDENT";
 mod test_reporter;
 use test_reporter as test_output;
 mod verdict_cli;

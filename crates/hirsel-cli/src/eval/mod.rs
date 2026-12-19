@@ -12,7 +12,6 @@ use desk_host::{
     DESK_EXCHANGE_DEF, DESK_HISTORY_DEF, DESK_WRITE_DEF, DeskHost, DeskState, DeskTransport,
     DevDeskTransport, plan_eval_desk_package,
 };
-use hirsel_cli_args::{EvalOption as Opt, Request};
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::validation::EvaluateRefused;
 use hirsel_core_driver::{
@@ -25,7 +24,6 @@ use hirsel_core_resolve::{CapturedSource, CorpusManifest, ModuleSource, PackageM
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -128,16 +126,6 @@ impl Default for EvalWireRequest {
     }
 }
 
-fn parse_u64_flag(name: &str, text: &str) -> Result<u64, Box<dyn std::error::Error>> {
-    let val = text
-        .parse::<u64>()
-        .map_err(|_| format!("{name} expects a positive integer, got `{text}`"))?;
-    if val == 0 {
-        return Err(format!("{name} must be at least 1").into());
-    }
-    Ok(val)
-}
-
 fn parse_dev_target(selector: Option<&str>) -> Result<DeskTarget, String> {
     let Some(text) = selector else {
         return Ok(DeskTarget::Latest);
@@ -176,98 +164,6 @@ fn parse_dev_target(selector: Option<&str>) -> Result<DeskTarget, String> {
     ))
 }
 
-pub(crate) fn run(
-    compiler: CompilerIdentity,
-    request: Request<Opt>,
-) -> Result<i32, Box<dyn std::error::Error>> {
-    let Some(input) = request.positional else {
-        return Err("hirsel eval requires an expression, FILE.hirsel, or -".into());
-    };
-    let mut wire = EvalWireRequest::default();
-    let mut use_dev = false;
-    let mut store_source: Option<String> = None;
-    let mut json_output = false;
-
-    for opt in request.options {
-        match opt {
-            Opt::EvalDev => use_dev = true,
-            Opt::InPackage(dir) => wire.in_package = Some(dir),
-            Opt::EvalStore(src) => store_source = Some(src),
-            Opt::DeskAt(sel) => wire.at_selector = Some(sel),
-            Opt::StepLimit(n) => wire.step_limit = parse_u64_flag("--step-limit", &n)?,
-            Opt::ByteLimit(n) => wire.byte_limit = parse_u64_flag("--byte-limit", &n)?,
-            Opt::RowLimit(n) => wire.row_limit = parse_u64_flag("--row-limit", &n)?,
-            Opt::ReadLimit(n) => wire.read_limit = parse_u64_flag("--read-limit", &n)?,
-            Opt::EvalTrace => wire.trace = true,
-            Opt::EvalWhatIf => wire.what_if = true,
-            Opt::Libraries(root) => wire.libraries = Some(root),
-            Opt::Json => json_output = true,
-        }
-    }
-
-    if input == "-" {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        wire.source = buf;
-        wire.is_module = true;
-    } else if input.ends_with(".hirsel") && Path::new(&input).is_file() {
-        wire.source = std::fs::read_to_string(&input)?;
-        wire.is_module = true;
-    } else {
-        wire.source = input;
-        wire.is_module = false;
-    }
-
-    if let Some(src) = &store_source {
-        if src == "dev" {
-            use_dev = true;
-            wire.dev_dir = Some(wire.in_package.clone().unwrap_or_else(|| ".".into()));
-        } else if let Some(dir) = src.strip_prefix("dev:") {
-            use_dev = true;
-            let chosen = if dir.is_empty() { "." } else { dir };
-            wire.dev_dir = Some(chosen.to_owned());
-        } else {
-            return Err(format!("eval --store currently supports dev[:DIR]; got `{src}`").into());
-        }
-    } else if use_dev {
-        wire.dev_dir = Some(wire.in_package.clone().unwrap_or_else(|| ".".into()));
-    }
-
-    if wire.what_if && !use_dev {
-        return Err("--what-if requires --dev or --store".into());
-    }
-
-    if let Some(dir) = &wire.in_package {
-        wire.in_package = Some(
-            std::fs::canonicalize(dir)
-                .map_err(|e| format!("invalid --in-package `{dir}`: {e}"))?
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    if let Some(dir) = &wire.dev_dir {
-        let canon = std::fs::canonicalize(dir)
-            .map_err(|e| format!("invalid dev directory `{dir}`: {e}"))?;
-        wire.dev_dir = Some(canon.to_string_lossy().into_owned());
-        if wire.in_package.is_none() {
-            wire.in_package = wire.dev_dir.clone();
-        }
-    }
-
-    let reply = if use_dev {
-        let dev_dir = wire.dev_dir.as_deref().unwrap_or(".");
-        crate::request::launch::dev::control::eval_on_dev(Path::new(dev_dir), &wire)
-            .map_err(|why| format!("eval --dev: {why}"))?
-    } else {
-        execute_standalone(compiler, &wire)
-    };
-
-    let (stdout, stderr) = reply.terminal(json_output)?;
-    print!("{stdout}");
-    eprint!("{stderr}");
-    Ok(reply.exit_code)
-}
-
 /// Execute inside `--dev-build-worker`, reusing `session`'s cached `CoreImage`,
 /// `PackageCache`, and `WorkspaceCache` WITHOUT touching `session.place_link`,
 /// `bodies`, `signatures`, `rows`, `headers`, or `declared`.
@@ -300,35 +196,6 @@ pub(crate) fn execute_warm(
     let (std_image, warm) = match image {
         Ok((img, w)) => (Some(img), w),
         Err(_) => (None, true),
-    };
-    let mut driver = Driver::new(compiler);
-    let mut dev_transport = req.dev_dir.as_ref().map(|dir| DevDeskTransport {
-        directory: dir.clone(),
-    });
-    let transport: Option<&mut dyn DeskTransport> =
-        dev_transport.as_mut().map(|t| t as &mut dyn DeskTransport);
-    execute_with_driver(
-        &mut driver,
-        std_image,
-        warm,
-        req,
-        &BTreeMap::new(),
-        transport,
-        None,
-    )
-}
-
-pub(crate) fn execute_standalone(
-    compiler: CompilerIdentity,
-    req: &EvalWireRequest,
-) -> EvalWireReply {
-    let (std_image, warm) = if req.libraries.is_none() {
-        match cached_std_image(compiler) {
-            Ok((img, w)) => (Some(img), w),
-            Err(e) => return EvalWireReply::error_reply(1, e, "EVAL"),
-        }
-    } else {
-        (None, false)
     };
     let mut driver = Driver::new(compiler);
     let mut dev_transport = req.dev_dir.as_ref().map(|dir| DevDeskTransport {

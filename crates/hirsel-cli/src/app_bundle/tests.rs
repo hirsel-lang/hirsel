@@ -566,7 +566,7 @@ fn app_bundle_nested_build_bypasses_the_resident_compiler() {
     // A nested build routed back to the resident serving this request would wait behind it.
     assert!(command.get_envs().any(|e| e
         == (
-            OsStr::new(crate::resident::NO_RESIDENT_VARIABLE),
+            OsStr::new(crate::NO_RESIDENT_VARIABLE),
             Some(OsStr::new("1"))
         )));
     assert_eq!(command.get_current_dir(), Some(Path::new("/staged")));

@@ -429,7 +429,7 @@ impl<'a> Supervisor<'a> {
             let origin = format!("http://{}", self.public);
             println!("Open {origin}/");
             if self.sdk.complete() {
-                crate::cli_tools::place_starter::announce_sign_in(
+                crate::place_starter::announce_sign_in(
                     &self.options.server,
                     &origin,
                     &self.options.arguments,

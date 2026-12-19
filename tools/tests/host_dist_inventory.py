@@ -636,6 +636,169 @@ class HostProduct(unittest.TestCase):
                                   else 'libexec/hirsel/hcfg_schemas@1/*')
                 self.assertEqual(notices.classify(companion, sources), expected_class)
 
+    def test_direct_native_cli_and_confined_helpers_inventory_and_notices(self):
+        import notices
+        from product import (
+            direct_native_toolchain_paths, host_inventory, load, runtime_flavour, runtime_slots,
+        )
+        import stat
+        import toolchain_programs
+
+        repo_root = Path(__file__).resolve().parents[2]
+        product = load()
+        exec_companions, data_companions = direct_native_toolchain_paths()
+        self.assertIn('libexec/hirsel/toolchain/libexec/hirsel/place-starter', exec_companions)
+        self.assertIn('libexec/hirsel/toolchain/libexec/hirsel/secret-tool', exec_companions)
+        self.assertIn('libexec/hirsel/toolchain/lsp/hirsel-lsp', exec_companions)
+        self.assertIn('libexec/hirsel/toolchain/shell', data_companions)
+        self.assertIn('libexec/hirsel/toolchain/std@1.capture', data_companions)
+        self.assertIn('libexec/hirsel/toolchain/builtin-schemas.capture', data_companions)
+
+        with tempfile.TemporaryDirectory() as work:
+            tmp = Path(work)
+            shell = tmp / 'hirsel-target-shell'
+            shell_bytes = b'fake-empty-shell'
+            shell.write_bytes(shell_bytes)
+            shell.chmod(0o444)
+            shell_sha = hashlib.sha256(shell_bytes).hexdigest()
+
+            driver = tmp / 'direct-driver'
+            driver_bytes = b'fake-direct-driver'
+            driver.write_bytes(driver_bytes)
+            driver.chmod(0o555)
+            driver_sha = hashlib.sha256(driver_bytes).hexdigest()
+
+            lld = tmp / 'ld.lld'
+            lld_bytes = b'fake-static-lld'
+            lld.write_bytes(lld_bytes)
+            lld.chmod(0o555)
+            lld_sha = hashlib.sha256(lld_bytes).hexdigest()
+
+            descriptor = '11' * 32
+            for helper_name, expected_flags in (
+                ('place-starter', ['--dir', '.', '--grant', 'Random']),
+                ('secret-tool', ['--grant', 'Random']),
+            ):
+                # Refused on Darwin until verified.
+                with self.assertRaisesRegex(ValueError, 'not verified on Darwin'):
+                    toolchain_programs.stage_direct_helper(
+                        helper_name, 'aarch64-apple-darwin', repo_root, tmp / f'mac-{helper_name}',
+                        driver=driver, driver_sha256=driver_sha,
+                        shell=shell, shell_sha256=shell_sha, descriptor=shell_sha,
+                        lld=lld, lld_sha256=lld_sha,
+                    )
+                fake_elf = b'\x7fELF\x02\x01' + bytes(12) + b'\x3e\x00' + bytes(64)
+                fake_sha = hashlib.sha256(fake_elf).hexdigest()
+                out = tmp / f'linux-{helper_name}/libexec/hirsel/{helper_name}'
+                inv_path = tmp / f'linux-{helper_name}/inv.json'
+                seen = {}
+
+                def fake_run(cmd, *, input, capture_output, payload=fake_elf):
+                    seen['cmd'] = cmd
+                    seen['stdin'] = input
+                    class Res:
+                        returncode = 0
+                        stdout = payload
+                        stderr = b''
+                    return Res()
+
+                with patch.dict(os.environ, {'HIRSEL_CACHE_DIR': '/nonexistent-no-cache'}), \
+                     patch('subprocess.run', side_effect=fake_run), \
+                     patch.object(toolchain_programs, '_verify_elf') as mock_elf:
+                    rec = toolchain_programs.stage_direct_helper(
+                        helper_name, 'x86_64-unknown-linux-gnu', repo_root, out,
+                        driver=driver, driver_sha256=driver_sha,
+                        shell=shell, shell_sha256=shell_sha, descriptor=descriptor,
+                        inventory=inv_path,
+                    )
+                mock_elf.assert_called_once_with(fake_elf, 'x86_64-unknown-linux-gnu', label=helper_name, limit=16 << 20)
+                self.assertEqual(rec['sha256'], fake_sha)
+                self.assertEqual(rec['grants'], expected_flags)
+                self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o555)
+                for flag in expected_flags:
+                    self.assertIn(flag, seen['cmd'])
+                rows = json.loads(inv_path.read_bytes())
+                self.assertEqual(rows, [{'path': f'libexec/hirsel/{helper_name}', 'kind': 'file', 'executable': 0o111, 'sha256': fake_sha}])
+
+            # hirsel-native refuses aarch64-unknown-linux-gnu and aarch64-apple-darwin.
+            for bad_target in ('aarch64-unknown-linux-gnu', 'aarch64-apple-darwin'):
+                kwargs = dict(driver=driver, driver_sha256=driver_sha, shell=shell, shell_sha256=shell_sha,
+                              descriptor=shell_sha if bad_target == 'aarch64-apple-darwin' else descriptor)
+                if bad_target == 'aarch64-apple-darwin':
+                    kwargs.update(lld=lld, lld_sha256=lld_sha)
+                with self.assertRaisesRegex(ValueError, 'only supported on x86_64-unknown-linux-gnu|not verified on Darwin'):
+                    toolchain_programs.stage_direct_helper('hirsel-native', bad_target, repo_root, tmp / 'bad-native', **kwargs)
+
+        # host_inventory and notices for place-starter, secret-tool, and hirsel-native.
+        for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin'):
+            link = f'link/{target}.json'
+            helper = f'runtime/{target}/fixture/hirsel-exec-helper'
+            rt_rows = [dict(target=target, observation=obs, record=rec, embedded=emb,
+                            path=f'runtime/{target}/{slot}.a')
+                       for slot, cfg in runtime_slots(product, target).items()
+                       for obs, rec, emb in (runtime_flavour(cfg),)]
+            reg = dict(links={target: link}, exec_helpers={target: helper}, runtimes=rt_rows)
+            base_files = {p: 0o755 for paths in product['host_payload'].values() for p in paths}
+            base_files.update({r['path']: 0o644 for r in rt_rows})
+            kit_file = f'link/kit/{target}/crt1.o'
+            base_files.update({link: 0o644, helper: 0o755, kit_file: 0o644,
+                               product['hosts'][target]['llvm_library']: 0o644})
+            recipe = dict(target=target, args=[kit_file], native_foreign=None, system={})
+
+            # place-starter and secret-tool: Linux ok, Darwin refused.
+            confined_files = dict(base_files, **{
+                'libexec/hirsel/place-starter': 0o555,
+                'libexec/hirsel/secret-tool': 0o555,
+            })
+            if target == 'aarch64-apple-darwin':
+                with self.assertRaisesRegex(ValueError, 'not supported'):
+                    host_inventory(product, target, confined_files, reg, recipe)
+            else:
+                manifest = host_inventory(product, target, confined_files, reg, recipe)
+                self.assertIn('libexec/hirsel/place-starter', manifest['roles']['assembly'])
+                self.assertIn('libexec/hirsel/secret-tool', manifest['roles']['assembly'])
+                sources, _ = notices.notice_sources(target)
+                self.assertEqual(notices.classify('libexec/hirsel/place-starter', sources), 'libexec/hirsel/place-starter')
+                self.assertEqual(notices.classify('libexec/hirsel/secret-tool', sources), 'libexec/hirsel/secret-tool')
+
+            # hirsel-native: x86_64-unknown-linux-gnu only, with complete companion toolchain/.
+            native_files = dict(base_files)
+            native_files['libexec/hirsel/hirsel-native'] = 0o555
+            for p in exec_companions:
+                native_files[p] = 0o555
+            for p in data_companions:
+                native_files[p] = 0o444
+            if target != 'x86_64-unknown-linux-gnu':
+                with self.assertRaisesRegex(ValueError, 'not supported'):
+                    host_inventory(product, target, native_files, reg, recipe)
+                continue
+
+            manifest = host_inventory(product, target, native_files, reg, recipe)
+            self.assertIn('libexec/hirsel/hirsel-native', manifest['roles']['assembly'])
+            for p in exec_companions:
+                self.assertIn(p, manifest['roles']['assembly'])
+            self.assertNotIn('libexec/hirsel/toolchain/shell', manifest['roles']['assembly'])
+
+            with self.assertRaisesRegex(ValueError, 'not executable'):
+                host_inventory(product, target, dict(native_files, **{'libexec/hirsel/hirsel-native': 0o644}), reg, recipe)
+            with self.assertRaisesRegex(ValueError, 'not executable'):
+                host_inventory(product, target, dict(native_files, **{'libexec/hirsel/toolchain/libexec/hirsel/secret-tool': 0o644}), reg, recipe)
+            with self.assertRaisesRegex(ValueError, 'must not be executable'):
+                host_inventory(product, target, dict(native_files, **{'libexec/hirsel/toolchain/shell': 0o555}), reg, recipe)
+            missing_tc = dict(native_files)
+            del missing_tc['libexec/hirsel/toolchain/builtin-schemas.capture']
+            with self.assertRaisesRegex(ValueError, 'missing companion toolchain file'):
+                host_inventory(product, target, missing_tc, reg, recipe)
+            with self.assertRaisesRegex(ValueError, 'unexpected file under libexec/hirsel/hirsel-native'):
+                host_inventory(product, target, dict(native_files, **{'libexec/hirsel/toolchain/stray': 0o444}), reg, recipe)
+            with self.assertRaisesRegex(ValueError, 'companion toolchain files present without direct helper'):
+                host_inventory(product, target, dict(base_files, **{'libexec/hirsel/toolchain/shell': 0o444}), reg, recipe)
+
+            sources, _ = notices.notice_sources(target)
+            self.assertEqual(notices.classify('libexec/hirsel/hirsel-native', sources), 'libexec/hirsel/hirsel-native')
+            for p in (*exec_companions, *data_companions):
+                self.assertEqual(notices.classify(p, sources), 'libexec/hirsel/toolchain/*')
+
 
 if __name__ == '__main__':
     unittest.main()

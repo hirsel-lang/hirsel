@@ -2,7 +2,7 @@ use super::{
     Error, LOOPBACK, Options, STOP, channel::DevChannel, control, directory, proxy, serve_place,
     session,
 };
-use crate::cli_tools::place_starter;
+use crate::place_starter;
 use hirsel_cli_args::{DevOption as Opt, Request};
 use hirsel_core_driver::app::{
     Binding, Capture, CheckedPlan, Command, Discovery, Kind, Protocol, discover,

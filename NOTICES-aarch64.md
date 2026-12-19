@@ -56,6 +56,10 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | `libexec/hirsel/prof-image` | the Hirsel profile reader `hirsel prof export` runs, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/dev-control` | the Hirsel Direct dev control client | Hirsel |
 | `libexec/hirsel/hirsel-lsp` | the Hirsel Direct language server `hirsel lsp` runs | Hirsel |
+| `libexec/hirsel/place-starter` | the Hirsel Direct confined starter generator `hirsel new --place` runs | Hirsel |
+| `libexec/hirsel/secret-tool` | the Hirsel Direct confined secret cryptography helper `hirsel secret` runs | Hirsel |
+| `libexec/hirsel/hirsel-native` | the standalone native Hirsel CLI and compiler | Hirsel |
+| `libexec/hirsel/toolchain/*` | the pinned companion shell, standard library, schemas and confined helpers for standalone native hirsel | Hirsel |
 | `libexec/hirsel/std@1/*` | the pinned Hirsel standard library capture and read-only sources for installed helpers | Hirsel |
 | `libexec/hirsel/hcfg_schemas@1/*` | the pinned Hirsel configuration schema capture and read-only sources for installed helpers | Hirsel |
 | `libexec/hirsel/explain` | the Hirsel rule, guide and library explainer `hirsel explain` runs, linked with the shipped runtime archive | Hirsel |
@@ -95,7 +99,7 @@ Every registry package in Cargo.lock that the shipped files' workspace packages 
 | block-buffer-0.10.4 | MIT OR Apache-2.0 | `hirsel`, `runtime/*/*/libhirsel_core_rt.a` | `3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71` |
 | block-buffer-0.12.1 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa` |
 | bumpalo-3.20.3 | MIT OR Apache-2.0 | `hirsel`, `runtime/*/*/libhirsel_core_rt.a` | `72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649` |
-| bytes-1.12.2 | MIT | `hirsel`, `hirsel-worker` | `776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c` |
+| bytes-1.12.2 | MIT | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c` |
 | cc-1.7.0 | MIT OR Apache-2.0 | none | `50a649af8a827553c29fb0cb4bd4a6f1a0dd695bd3232b9bc98bd9c8a3ffbb8b` |
 | cexpr-0.6.0 | Apache-2.0/MIT | none | `6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766` |
 | cfg-if-1.0.5 | MIT OR Apache-2.0 | `hirsel`, `hirsel-worker`, `libexec/hirsel/prof`, `runtime/*/*/hirsel-exec-helper`, `runtime/*/*/libhirsel_core_rt.a` | `4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600` |
@@ -704,7 +708,10 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
    "license": "MIT",
    "linked": [
     "hirsel",
-    "hirsel-worker"
+    "hirsel-worker",
+    "libexec/hirsel/prof",
+    "runtime/*/*/hirsel-exec-helper",
+    "runtime/*/*/libhirsel_core_rt.a"
    ]
   },
   {
@@ -3205,6 +3212,22 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   {
    "contents": "the Hirsel Direct language server `hirsel lsp` runs",
    "path": "libexec/hirsel/hirsel-lsp"
+  },
+  {
+   "contents": "the Hirsel Direct confined starter generator `hirsel new --place` runs",
+   "path": "libexec/hirsel/place-starter"
+  },
+  {
+   "contents": "the Hirsel Direct confined secret cryptography helper `hirsel secret` runs",
+   "path": "libexec/hirsel/secret-tool"
+  },
+  {
+   "contents": "the standalone native Hirsel CLI and compiler",
+   "path": "libexec/hirsel/hirsel-native"
+  },
+  {
+   "contents": "the pinned companion shell, standard library, schemas and confined helpers for standalone native hirsel",
+   "path": "libexec/hirsel/toolchain/*"
   },
   {
    "contents": "the pinned Hirsel standard library capture and read-only sources for installed helpers",
