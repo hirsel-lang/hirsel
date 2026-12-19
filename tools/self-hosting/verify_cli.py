@@ -1,0 +1,638 @@
+"""Opt-in checked-IR verification entry (`tools/hirsel verify`).
+
+Exports canonical `hirsel.evidence.v1` from the same successful resident standalone
+request after final image placement, checks provenance and image identity against
+the verified C2==C3 fixed point, and runs the configured proof consumer uncached.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.compiler_cycle import development, producer
+from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.errors import Refused
+from tools.compiler_cycle.seed import read_sources
+from tools.lib.hashutil import sha256_bytes, sha256_file
+
+CONTRACTS_REL = Path("proofs/checked-ir/contracts.json")
+DEFAULT_TIMEOUT_S = 180
+
+EXIT_PROVED = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_INCONCLUSIVE = 3
+
+FORBIDDEN_LEAN_PATTERNS = (
+    (re.compile(r"\b(sorry|admit|native_decide|implemented_by)\b"), "forbidden proof token"),
+    (re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?(?:axiom|unsafe|partial)\b"), "forbidden Lean declaration"),
+    (re.compile(r"@\[[^\]]*\bextern\b"), "forbidden extern attribute"),
+)
+
+AXIOM_AUDIT_RE = re.compile(r"axiom audit:\s*(\d+)\s+theorems depend on axioms:\s*\[([^\]]*)\]")
+
+
+def usage() -> str:
+    return (
+        "usage: tools/hirsel verify <package-dir> [--only <claim>] [--explain] "
+        "[--json] [--no-cache] [--timeout <seconds>]\n"
+    )
+
+
+def compute_unit_sources_sha256(units: list[tuple[str, bytes]]) -> str:
+    h = hashlib.sha256()
+    for name, text in units:
+        nb = name.encode("utf-8")
+        h.update(struct.pack("<I", len(nb)))
+        h.update(nb)
+        h.update(struct.pack("<I", len(text)))
+        h.update(text)
+    return h.hexdigest()
+
+
+def _find_lake() -> str:
+    found = shutil.which("lake")
+    if found:
+        return found
+    elan_lake = Path.home() / ".elan" / "bin" / "lake"
+    if elan_lake.is_file() and os.access(elan_lake, os.X_OK):
+        return str(elan_lake)
+    raise Refused("`lake` not found on PATH or in ~/.elan/bin; install Lean 4.35 via elan to run checked-IR verification")
+
+
+def _strip_lean_comments_and_strings(text: str) -> str:
+    # Remove line comments, block comments, and double-quoted string literals so static
+    # forbidden-token checks do not false-positive on diagnostic messages or docstrings.
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    in_string = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "-":
+                block_depth += 1
+                i += 2
+            elif ch == "-" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+            elif ch == '"':
+                in_string = False
+                i += 1
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "-":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def scan_lean_sources(project_dir: Path) -> None:
+    for path in sorted(project_dir.rglob("*.lean")):
+        if ".lake" in path.parts:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        cleaned = _strip_lean_comments_and_strings(raw)
+        for pattern, label in FORBIDDEN_LEAN_PATTERNS:
+            match = pattern.search(cleaned)
+            if match is not None:
+                raise Refused(f"{label} `{match.group(0).strip()}` in {path.relative_to(project_dir)}")
+
+
+def load_contracts(root: Path = ROOT) -> dict:
+    path = root / CONTRACTS_REL
+    if not path.is_file() or path.is_symlink():
+        raise Refused(f"missing pinned contract registry: {path}")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if doc.get("format") != "hirsel.verify.contracts.v1" or not isinstance(doc.get("claims"), dict):
+        raise Refused(f"invalid contract registry format in {path}")
+    return doc
+
+
+def load_package_manifest(pkg_dir: Path) -> dict:
+    path = pkg_dir / "verify.json"
+    if not path.is_file() or path.is_symlink():
+        raise Refused(f"missing package verification manifest: {path}")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if doc.get("format") != "hirsel.verify.package.v1" or not isinstance(doc.get("claims"), list):
+        raise Refused(f"invalid package verification manifest: {path}")
+    return doc
+
+
+def validate_claim_against_pin(pkg_doc: dict, claim: dict, contracts: dict, root: Path = ROOT) -> tuple[dict, dict, str]:
+    claim_id = claim.get("claim_id")
+    if not isinstance(claim_id, str) or claim_id not in contracts["claims"]:
+        raise Refused(f"unpinned or unknown claim_id `{claim_id}`")
+    pinned = contracts["claims"][claim_id]
+    if pkg_doc.get("package") != pinned["package"]:
+        raise Refused(f"package `{pkg_doc.get('package')}` does not match pinned `{pinned['package']}` for {claim_id}")
+    for key in ("name", "evidence_format", "subjects", "obligations"):
+        if claim.get(key) != pinned[key]:
+            raise Refused(f"claim `{claim_id}` field `{key}` disagrees with pinned contract")
+    consumer_name = claim.get("consumer")
+    consumers = pinned.get("consumers", {})
+    if not isinstance(consumer_name, str) or consumer_name not in consumers:
+        raise Refused(f"unsupported proof consumer `{consumer_name}` for {claim_id}")
+    consumer_cfg = consumers[consumer_name]
+    contract_file = root / consumer_cfg["project_dir"] / consumer_cfg["contract_file"]
+    if not contract_file.is_file() or contract_file.is_symlink():
+        raise Refused(f"missing pinned contract file: {contract_file}")
+    actual_sha = sha256_file(contract_file)
+    if actual_sha != consumer_cfg["contract_sha256"]:
+        raise Refused(
+            f"pinned contract file {consumer_cfg['contract_file']} digest {actual_sha} "
+            f"differs from pinned {consumer_cfg['contract_sha256']}"
+        )
+    return pinned, consumer_cfg, actual_sha
+
+
+def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bool, work: Path) -> dict:
+    dev_dir = work / "dev"
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    dev = development.open_development(dev_dir)
+    compiler_root = pkg_dir.parent
+    manifest, units = read_sources(compiler_root)
+    expected_sources_sha = compute_unit_sources_sha256(units)
+    expected_shell_sha = dev["record"]["shell_sha256"]
+    expected_desc_sha = dev["kit"][1]
+
+    fp_dir = work / "fp"
+    fp_dir.mkdir(parents=True, exist_ok=True)
+    c3_path = fp_dir / "c3"
+    cache_hit = False
+    stages: dict | None = None
+
+    if not no_cache and pkg_dir.resolve() == (ROOT / "compiler/hirsel-compiler").resolve():
+        with NativeBuildCache.open() as cache:
+            built = producer.cached_driver(cache, compiler_root, c3_path)
+        c3_sha = built.digest
+        c3_bytes = built.data
+        cache_hit = built.hit
+        c2_eq_c3 = True
+    else:
+        c3_built, c3_sha, stages = producer._fixed_point(
+            fp_dir, dev["path"], dev["record"]["producer_sha256"], dev["kit"], units
+        )
+        c3_path = c3_built
+        c3_bytes = c3_path.read_bytes()
+        c2_eq_c3 = stages["c2"]["sha256"] == stages["c3"]["sha256"]
+
+    if read_sources(compiler_root) != (manifest, units):
+        raise Refused("package sources changed during verification")
+
+    ev_flags: list[str] = []
+    for sel in selectors:
+        ev_flags.extend(["--evidence-def", sel])
+
+    session = producer.ProducerSession(c3_path, dev["kit"], c3_sha)
+    try:
+        res = session.lay_out(units, work / "resident_out", flags=tuple(ev_flags))
+    finally:
+        session.close()
+
+    if res["rc"] != 0:
+        if "evidence" in res:
+            raise Refused("compiler emitted evidence on a failed standalone request")
+        raise Refused(f"resident standalone build failed (rc {res['rc']}): {res['stderr'][-1500:]}")
+
+    resident_bytes = (work / "resident_out").read_bytes()
+    resident_sha = res["candidate_sha256"]
+    if resident_sha != c3_sha or resident_bytes != c3_bytes:
+        raise Refused(f"resident standalone image {resident_sha} differs from C3 fixed point {c3_sha}")
+
+    evidence = res.get("evidence")
+    if not isinstance(evidence, dict):
+        raise Refused("resident standalone succeeded without returning canonical evidence")
+
+    build_meta = evidence.get("build", {})
+    if evidence.get("format") != "hirsel.evidence.v1":
+        raise Refused(f"unexpected evidence format: {evidence.get('format')!r}")
+    if evidence.get("backend") != "direct":
+        raise Refused(f"unexpected evidence backend: {evidence.get('backend')!r}")
+    if build_meta.get("mode") != "standalone":
+        raise Refused(f"unexpected evidence build mode: {build_meta.get('mode')!r}")
+    if build_meta.get("image_sha256") != c3_sha:
+        raise Refused(f"evidence image_sha256 {build_meta.get('image_sha256')} != selected image {c3_sha}")
+    if build_meta.get("shell_sha256") != expected_shell_sha:
+        raise Refused(f"evidence shell_sha256 {build_meta.get('shell_sha256')} != {expected_shell_sha}")
+    if build_meta.get("shell_descriptor_sha256") != expected_desc_sha:
+        raise Refused("evidence shell_descriptor_sha256 mismatch")
+    if build_meta.get("sources_sha256") != expected_sources_sha:
+        raise Refused(f"evidence sources_sha256 {build_meta.get('sources_sha256')} != {expected_sources_sha}")
+
+    defs_by_sel = {d.get("selector"): d for d in evidence.get("definitions", []) if isinstance(d, dict)}
+    for sel in selectors:
+        if sel not in defs_by_sel:
+            raise Refused(f"evidence bundle missing requested subject `{sel}`")
+
+    return {
+        "evidence": evidence,
+        "c3_sha256": c3_sha,
+        "c3_bytes": len(c3_bytes),
+        "c2_eq_c3": c2_eq_c3,
+        "resident_eq_c3": True,
+        "driver_cache_hit": cache_hit,
+        "stages": stages,
+        "shell_sha256": expected_shell_sha,
+        "sources_sha256": expected_sources_sha,
+        "layout_ms": res["layout_ms"],
+        "work": res["work"],
+        "subjects": [
+            {
+                "selector": sel,
+                "body_sha256": defs_by_sel[sel]["body_sha256"],
+                "code_sha256": defs_by_sel[sel]["member"]["code_sha256"],
+                "code_bytes": defs_by_sel[sel]["member"]["code_bytes"],
+                "reused": defs_by_sel[sel]["reused"],
+            }
+            for sel in selectors
+        ],
+    }
+
+
+def _parse_witness(stdout: str) -> dict | None:
+    for line in stdout.splitlines():
+        if "witness:" not in line:
+            continue
+        payload = line.split("witness:", 1)[1].strip()
+        if payload == "none":
+            return None
+        parts = payload.split(None, 2)
+        kind = parts[0] if parts else "unknown"
+        selector = parts[1] if len(parts) > 1 else ""
+        detail = ""
+        if "detail=" in payload:
+            detail = payload.split("detail=", 1)[1].strip()
+        return {"kind": kind, "selector": selector, "detail": detail or payload, "raw": payload}
+    return None
+
+
+def run_lean_consumer(
+    evidence: dict,
+    consumer_cfg: dict,
+    *,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    root: Path = ROOT,
+) -> dict:
+    lake_bin = _find_lake()
+    src_dir = root / consumer_cfg["project_dir"]
+    if not src_dir.is_dir():
+        raise Refused(f"missing Lean consumer directory: {src_dir}")
+
+    toolchain = consumer_cfg["toolchain"]
+    contract_module = consumer_cfg["contract_module"]
+    witness_module = consumer_cfg["witness_module"]
+    allowed_axioms = set(consumer_cfg["allowed_axioms"])
+
+    build = evidence["build"]
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="hirsel-verify-lean-") as td:
+        dst = Path(td) / "checked-ir"
+        shutil.copytree(
+            src_dir,
+            dst,
+            ignore=shutil.ignore_patterns(".lake", "EvidenceData.lean", "evidence.json"),
+        )
+        scan_lean_sources(dst)
+
+        ev_text = json.dumps(evidence, separators=(",", ":"), ensure_ascii=True)
+        (dst / "CheckedIR" / "evidence.json").write_text(ev_text, encoding="utf-8")
+        (dst / "CheckedIR" / "EvidenceData.lean").write_text(
+            "import CheckedIR.ImportEvidence\n\n"
+            "namespace CheckedIR\n"
+            "namespace EvidenceData\n\n"
+            f'load_checked_evidence "evidence.json" "{build["image_sha256"]}" '
+            f'"{build["sources_sha256"]}" "{build["shell_sha256"]}"\n\n'
+            "end EvidenceData\n"
+            "end CheckedIR\n",
+            encoding="utf-8",
+        )
+
+        cmd = [lake_bin, f"+{toolchain}", "--no-cache", "--wfail", "build", contract_module]
+        try:
+            proc = subprocess.run(cmd, cwd=dst, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return {
+                "result": "inconclusive",
+                "reason": f"proof consumer timed out after {timeout_s:g}s",
+                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
+                "theorems": 0,
+                "observed_axioms": [],
+                "witness": None,
+            }
+
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if proc.returncode == 0:
+            match = AXIOM_AUDIT_RE.search(proc.stdout)
+            if match is None:
+                return {
+                    "result": "failed",
+                    "reason": "axiom audit output missing from contract build",
+                    "elapsed_ms": elapsed_ms,
+                    "theorems": 0,
+                    "observed_axioms": [],
+                    "witness": None,
+                    "stderr": proc.stderr[-1500:],
+                }
+            theorem_count = int(match.group(1))
+            raw_axioms = match.group(2).strip()
+            observed = [a.strip() for a in raw_axioms.split(",") if a.strip()] if raw_axioms else []
+            extra = sorted(set(observed) - allowed_axioms)
+            if theorem_count <= 0 or extra:
+                return {
+                    "result": "failed",
+                    "reason": f"axiom audit rejected: theorems={theorem_count}, extra_axioms={extra}",
+                    "elapsed_ms": elapsed_ms,
+                    "theorems": theorem_count,
+                    "observed_axioms": sorted(observed),
+                    "witness": None,
+                }
+            return {
+                "result": "proved",
+                "reason": "all contract obligations proved and axiom audit passed",
+                "elapsed_ms": elapsed_ms,
+                "theorems": theorem_count,
+                "observed_axioms": sorted(observed),
+                "witness": None,
+            }
+
+        # Proof failed: run WitnessCheck to classify disproved vs unsupported vs failed.
+        witness_cmd = [lake_bin, f"+{toolchain}", "--no-cache", "--wfail", "build", witness_module]
+        witness = None
+        try:
+            wproc = subprocess.run(witness_cmd, cwd=dst, capture_output=True, text=True, timeout=max(30.0, timeout_s))
+            if wproc.returncode == 0:
+                witness = _parse_witness(wproc.stdout)
+        except subprocess.TimeoutExpired:
+            pass
+
+        if witness and witness["kind"] == "disproved":
+            return {
+                "result": "disproved",
+                "reason": witness["detail"],
+                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
+                "theorems": 0,
+                "observed_axioms": [],
+                "witness": witness,
+            }
+        if witness and witness["kind"] == "unsupported":
+            return {
+                "result": "unsupported",
+                "reason": witness["detail"],
+                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
+                "theorems": 0,
+                "observed_axioms": [],
+                "witness": witness,
+            }
+        excerpt = (proc.stdout + "\n" + proc.stderr).strip()[-1500:]
+        return {
+            "result": "failed",
+            "reason": "proof consumer rejected candidate",
+            "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
+            "theorems": 0,
+            "observed_axioms": [],
+            "witness": witness,
+            "diagnostics": excerpt,
+        }
+
+
+def verify_package(
+    pkg_dir: Path,
+    *,
+    only: str | None = None,
+    no_cache: bool = False,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    root: Path = ROOT,
+) -> dict:
+    contracts = load_contracts(root)
+    pkg_doc = load_package_manifest(pkg_dir)
+    claims = pkg_doc["claims"]
+    if only is not None:
+        claims = [c for c in claims if c.get("name") == only]
+        if not claims:
+            raise Refused(f"no verification claim named `{only}` in {pkg_dir / 'verify.json'}")
+    if not claims:
+        raise Refused(f"no verification claims declared in {pkg_dir / 'verify.json'}")
+
+    reports = []
+    with tempfile.TemporaryDirectory(prefix="hirsel-verify-") as td:
+        work_root = Path(td)
+        for idx, claim in enumerate(claims):
+            pinned, consumer_cfg, contract_sha = validate_claim_against_pin(pkg_doc, claim, contracts, root)
+            selectors = tuple(sub["selector"] for sub in pinned["subjects"])
+            export = _build_and_export(pkg_dir, selectors, no_cache=no_cache, work=work_root / f"claim-{idx}")
+            proof = run_lean_consumer(export["evidence"], consumer_cfg, timeout_s=timeout_s, root=root)
+            reports.append({
+                "name": claim["name"],
+                "claim_id": claim["claim_id"],
+                "package": pkg_doc["package"],
+                "evidence_format": claim["evidence_format"],
+                "consumer": claim["consumer"],
+                "toolchain": consumer_cfg["toolchain"],
+                "contract_module": consumer_cfg["contract_module"],
+                "contract_sha256": contract_sha,
+                "obligations": pinned["obligations"],
+                "assumptions": claim.get("assumptions", []),
+                "allowed_axioms": sorted(consumer_cfg["allowed_axioms"]),
+                "build": {
+                    "c2_eq_c3": export["c2_eq_c3"],
+                    "resident_eq_c3": export["resident_eq_c3"],
+                    "driver_cache_hit": export["driver_cache_hit"],
+                    "image_sha256": export["c3_sha256"],
+                    "image_bytes": export["c3_bytes"],
+                    "shell_sha256": export["shell_sha256"],
+                    "sources_sha256": export["sources_sha256"],
+                    "layout_ms": export["layout_ms"],
+                    "relink": export["evidence"]["build"]["relink"],
+                    "unit_count": export["evidence"]["build"]["unit_count"],
+                },
+                "subjects": export["subjects"],
+                "result": proof["result"],
+                "reason": proof["reason"],
+                "theorems": proof["theorems"],
+                "observed_axioms": proof["observed_axioms"],
+                "proof_ms": proof["elapsed_ms"],
+                "witness": proof["witness"],
+                **({"diagnostics": proof["diagnostics"]} if "diagnostics" in proof else {}),
+            })
+
+    results = {r["result"] for r in reports}
+    if results == {"proved"}:
+        overall = "proved"
+        exit_code = EXIT_PROVED
+    elif "inconclusive" in results and not (results & {"disproved", "unsupported", "failed"}):
+        overall = "inconclusive"
+        exit_code = EXIT_INCONCLUSIVE
+    else:
+        overall = "disproved" if "disproved" in results else ("unsupported" if "unsupported" in results else "failed")
+        exit_code = EXIT_FAILED
+    return {"format": "hirsel.verify.report.v1", "result": overall, "exit_code": exit_code, "claims": reports}
+
+
+def format_report(report: dict, *, explain: bool) -> str:
+    lines: list[str] = []
+    for c in report["claims"]:
+        lines.append(f"{c['result'].upper()} {c['name']} ({c['claim_id']})")
+        if explain or c["result"] != "proved":
+            b = c["build"]
+            lines.append(f"  package:         {c['package']}")
+            lines.append(f"  evidence_format: {c['evidence_format']}")
+            lines.append(f"  consumer:        {c['consumer']} ({c['toolchain']}, {c['contract_module']})")
+            lines.append(f"  contract_sha256: {c['contract_sha256']}")
+            lines.append(f"  image_sha256:    {b['image_sha256']} ({b['image_bytes']} bytes, C2==C3={b['c2_eq_c3']}, resident==C3={b['resident_eq_c3']})")
+            lines.append(f"  shell_sha256:    {b['shell_sha256']}")
+            lines.append(f"  sources_sha256:  {b['sources_sha256']} ({b['unit_count']} units, relink={b['relink']})")
+            lines.append(f"  obligations:     {', '.join(c['obligations'])}")
+            lines.append("  subjects:")
+            for s in c["subjects"]:
+                lines.append(
+                    f"    - {s['selector']} body_sha256={s['body_sha256'][:16]} "
+                    f"code_sha256={s['code_sha256'][:16]} ({s['code_bytes']} bytes)"
+                )
+            lines.append(f"  permitted_axioms:{' ' + ', '.join(c['allowed_axioms'])}")
+            if c["observed_axioms"]:
+                lines.append(f"  observed_axioms: {', '.join(c['observed_axioms'])} ({c['theorems']} theorems, {c['proof_ms']:.0f}ms)")
+            if c["assumptions"]:
+                lines.append("  assumptions:")
+                for a in c["assumptions"]:
+                    lines.append(f"    - {a}")
+            lines.append(f"  reason:          {c['reason']}")
+            if c["witness"]:
+                lines.append(f"  witness:         {c['witness']['detail']}")
+            if c.get("diagnostics"):
+                lines.append("  diagnostics:")
+                for dline in c["diagnostics"].splitlines()[-12:]:
+                    lines.append(f"    {dline}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_args(args: list[str], *, json_default: bool = False) -> dict:
+    pkg_arg: str | None = None
+    only: str | None = None
+    explain = False
+    as_json = json_default
+    no_cache = False
+    timeout_s = float(DEFAULT_TIMEOUT_S)
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-h", "--help"):
+            return {"help": True}
+        if arg == "--only":
+            if i + 1 >= len(args) or only is not None:
+                raise Refused("`--only` requires one claim name")
+            only = args[i + 1]
+            i += 2
+            continue
+        if arg == "--explain":
+            explain = True
+            i += 1
+            continue
+        if arg == "--json":
+            as_json = True
+            i += 1
+            continue
+        if arg == "--no-cache":
+            no_cache = True
+            i += 1
+            continue
+        if arg == "--timeout":
+            if i + 1 >= len(args):
+                raise Refused("`--timeout` requires a positive number of seconds")
+            try:
+                timeout_s = float(args[i + 1])
+            except ValueError:
+                raise Refused(f"invalid `--timeout` value: {args[i + 1]!r}") from None
+            if timeout_s <= 0:
+                raise Refused("`--timeout` must be positive")
+            i += 2
+            continue
+        if arg.startswith("-"):
+            raise Refused(f"unknown option `{arg}`")
+        if pkg_arg is not None:
+            raise Refused(f"unexpected positional argument `{arg}`")
+        pkg_arg = arg
+        i += 1
+    if pkg_arg is None:
+        raise Refused("missing <package-dir>")
+    return {
+        "help": False,
+        "pkg_dir": Path(pkg_arg).resolve(),
+        "only": only,
+        "explain": explain,
+        "as_json": as_json,
+        "no_cache": no_cache,
+        "timeout_s": timeout_s,
+    }
+
+
+def main(args: list[str], *, json_default: bool = False) -> int:
+    try:
+        opts = parse_args(args, json_default=json_default)
+    except Refused as exc:
+        sys.stderr.write(f"hirsel verify: {exc}\n{usage()}")
+        return EXIT_USAGE
+    if opts["help"]:
+        sys.stdout.write(usage())
+        return EXIT_PROVED
+    try:
+        report = verify_package(
+            opts["pkg_dir"],
+            only=opts["only"],
+            no_cache=opts["no_cache"],
+            timeout_s=opts["timeout_s"],
+        )
+    except Refused as exc:
+        if opts["as_json"]:
+            sys.stdout.write(json.dumps({"format": "hirsel.verify.report.v1", "result": "refused", "error": str(exc)}) + "\n")
+        else:
+            sys.stderr.write(f"hirsel verify: {exc}\n")
+        return EXIT_USAGE
+    if opts["as_json"]:
+        sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(format_report(report, explain=opts["explain"]))
+    return int(report["exit_code"])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

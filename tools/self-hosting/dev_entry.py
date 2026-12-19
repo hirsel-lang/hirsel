@@ -179,6 +179,12 @@ def verified_executable(dest: Path, image: bytes, name: str = "hirsel") -> int:
 
 
 def serve(args: list[str], dest: Path | None = None) -> None:
+    if args and args[0] == "verify":
+        import verify_cli
+        sys.exit(verify_cli.main(args[1:]))
+    if len(args) >= 2 and args[0] == "--json" and args[1] == "verify":
+        import verify_cli
+        sys.exit(verify_cli.main(args[2:], json_default=True))
     dest = staged_dir() if dest is None else dest
     if place_starter.select_place_starter(args):
         try:

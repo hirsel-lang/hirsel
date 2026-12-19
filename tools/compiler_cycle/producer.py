@@ -119,10 +119,11 @@ class ProducerSession:
         self._client = SessionV1Client(cmd, cwd=os.getcwd(), env=dict(os.environ), timeout_s=SESSION_LIMIT_S)
         self.pid = self._client.pid
 
-    def lay_out(self, units: list[tuple[str, bytes]], dest: Path) -> dict:
+    def lay_out(self, units: list[tuple[str, bytes]], dest: Path, *,
+                flags: tuple[str, ...] = ()) -> dict:
         """Lay `units` out on the registered shell; publish `dest` read-only on success."""
         _verified_compiler(self.compiler, self.sha256)
-        args, payload = _standalone_args(self.kit, units)
+        args, payload = _standalone_args(self.kit, units, flags)
         started = time.monotonic_ns()
         try:
             reply = self._client.request("standalone", payload, tuple(args))
@@ -146,6 +147,8 @@ class ProducerSession:
             "candidate_bytes": None,
             "work": {key: meta.get(key) for key in ("checked", "reused", "relink", "compile", "layout", "retained")},
         }
+        if "evidence" in meta:
+            result["evidence"] = meta["evidence"]
         if reply["status"] == 0:
             _verified_compiler(self.compiler, self.sha256)
             result.update(_publish(reply["body"], dest))

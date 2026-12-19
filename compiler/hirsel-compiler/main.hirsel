@@ -245,7 +245,34 @@ type SourceRequest {
     units: List[source.syntax.Unit],
     grants: List[native.Grant],
     shell: Option[ShellInput],
+    evidence_defs: List[String],
+    sources_digest: Bytes,
     report: SourceOutput
+}
+
+fn unit_sources_digest(names: List[String], ends: List[u64], source: Bytes) -> Bytes {
+    let mut buf: Bytes = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(names) {
+        let name_bytes = string.as_bytes(names[i])
+        list.put_word_le(mut buf, int.narrow::[u64, u32](list.len(name_bytes)))
+        list.append(mut buf, name_bytes)
+        let end = ends[i]
+        list.put_word_le(mut buf, int.narrow::[u64, u32](end - start))
+        list.append(mut buf, list.slice(source, start, end))
+        start = end
+    }
+    standalone.sha256_bytes(buf)
+}
+
+fn package_sources_digest(member: String, std_bytes: Bytes, capture: Bytes) -> Bytes {
+    let mut buf: Bytes = list.new()
+    let mbytes = string.as_bytes(member)
+    list.put_word_le(mut buf, int.narrow::[u64, u32](list.len(mbytes)))
+    list.append(mut buf, mbytes)
+    list.append(mut buf, standalone.sha256_bytes(std_bytes))
+    list.append(mut buf, standalone.sha256_bytes(capture))
+    standalone.sha256_bytes(buf)
 }
 
 // Parse the arguments of `mode` and read the module from `raw`. A standalone request's
@@ -264,7 +291,7 @@ fn source_request(
         return Error((64, "test mode requires --package"))
     }
     if mode == "standalone" {
-        let (n, descriptor, grants, first) = match standalone_args(extra) {
+        let (n, descriptor, grants, evidence_defs, first) = match standalone_args_with_evidence(extra) {
             Ok(take x) => x,
             Error(why) => return Error((64, why)),
         }
@@ -275,6 +302,11 @@ fn source_request(
         let source = clone(list.slice(raw, n, list.len(raw)))
         let Some((names, ends, units)) = split_units(extra, list.len(source), first) else {
             return Error((64, "units must be `name:bytes` covering the input"))
+        }
+        let sources_digest: Bytes = if list.is_empty(evidence_defs) {
+            list.new()
+        } else {
+            unit_sources_digest(names, ends, source)
         }
         let text = clone(source)
         let mut m = match read_source(prior, mut next, take source, text, names, ends, units, true) {
@@ -291,6 +323,8 @@ fn source_request(
             units: take units,
             grants: take grants,
             shell: Some(ShellInput(bytes: take shell, descriptor: take descriptor)),
+            evidence_defs: take evidence_defs,
+            sources_digest: take sources_digest,
             report: Emit,
         ))
     }
@@ -310,6 +344,8 @@ fn source_request(
         units: take units,
         grants: take grants,
         shell: None,
+        evidence_defs: list.new(),
+        sources_digest: list.new(),
         report: Emit,
     ))
 }
@@ -344,18 +380,20 @@ fn package_request(
     let flags_at = if supplied { 6u64 } else { 3u64 }
     let mut start = 0u64
     let mut shell: Option[ShellInput] = None
+    let mut evidence_defs: List[String] = list.new()
     let mut list_only = false
     let mut filters: List[String] = list.new()
     let mut exact: List[String] = list.new()
     let mut fixtures: List[String] = list.new()
     if mode == "standalone" {
         let flags = list.slice(extra, flags_at, list.len(extra))
-        let (n, descriptor, grants, first) = standalone_args(flags) ?=> |why| (64u8, clone(why))
+        let (n, descriptor, grants, ev_defs, first) = standalone_args_with_evidence(flags) ?=> |why| (64u8, clone(why))
         if n > list.len(raw) || !list.is_empty(grants) || first != list.len(flags) {
             return Error((64, "expected only a registered shell for package build"))
         }
         start = n
         shell = Some(ShellInput(bytes: clone(list.slice(raw, 0, n)), descriptor: take descriptor))
+        evidence_defs = take ev_defs
     } else if mode == "test" {
         let mut shell_flags: List[String] = list.new()
         let mut k = flags_at
@@ -456,9 +494,15 @@ fn package_request(
             list.push(mut pkg_grants, native.Grant(kind: types.DIR, value: clone(d.path), read_only: d.read_only, installed: d.installed))
         }
     }
+    let sources_digest: Bytes = if list.is_empty(evidence_defs) {
+        list.new()
+    } else {
+        package_sources_digest(extra[1], std_bytes, capture)
+    }
     Ok(SourceRequest(
         selected: Some(entry), module: take m, text: take text, units: take units,
-        grants: take pkg_grants, shell: take shell, report: take report,
+        grants: take pkg_grants, shell: take shell, evidence_defs: take evidence_defs,
+        sources_digest: take sources_digest, report: take report,
     ))
 }
 
@@ -783,6 +827,27 @@ fn source_ok_meta(
         if let Some(r) = view code.inputs.reach { reach_json(mut out, m, r) }
     }
     string.push(mut out, "}")
+    take out
+}
+
+fn source_ok_meta_with_evidence(
+    mode: String,
+    req_id: u64,
+    diag: check.RevisionDiagnosis,
+    code: native.Session,
+    with_reach: bool,
+    m: source.syntax.Module,
+    exported: Option[String],
+) -> String {
+    let mut out = source_ok_meta(mode, req_id, diag, code, with_reach, m)
+    if let Some(ev) = view exported {
+        let n = string.byte_len(out)
+        let mut combined = string.from(string.slice(out, 0, n - 1))
+        string.push(mut combined, ",\"evidence\":")
+        string.push(mut combined, ev)
+        string.push(mut combined, "}")
+        return take combined
+    }
     take out
 }
 
@@ -1286,8 +1351,44 @@ fn handle_source(
             )
         }
     }
+    let mut exported: Option[String] = None
+    if !list.is_empty(req.evidence_defs) {
+        let Some(shell) = view req.shell else {
+            let why = "missing shell for evidence export"
+            return Reply(
+                status: 70,
+                meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
+                body: string.into_bytes("\(why)\n"),
+            )
+        }
+        match evidence.export(
+            req_id,
+            req.module,
+            c,
+            rs.code,
+            shell.bytes,
+            shell.descriptor,
+            req.sources_digest,
+            list.len(req.units),
+            body,
+            req.evidence_defs,
+        ) {
+            Ok(take ev) => { exported = Some(take ev) }
+            Error(why) => {
+                return Reply(
+                    status: 70,
+                    meta: source_err_meta(mode, req_id, why, check.retained(rs.sem)),
+                    body: string.into_bytes("\(why)\n"),
+                )
+            }
+        }
+    }
     check.commit_reads(mut rs.sources, take next)
-    Reply(status: 0, meta: source_ok_meta(mode, req_id, diag, rs.code, false, req.module), body: take body)
+    Reply(
+        status: 0,
+        meta: source_ok_meta_with_evidence(mode, req_id, diag, rs.code, false, req.module, take exported),
+        body: take body,
+    )
 }
 
 /// Handle one framed resident request against `rs`, preserving session state on refusal.
@@ -1563,6 +1664,10 @@ fn source_mode(take raw: Bytes, argv: Args, out: Stdout, err: Stderr) -> Result[
             return Error(Exit(status: status))
         }
     }
+    if !list.is_empty(req.evidence_defs) {
+        let _ = stderr.write(err, "--evidence-def requires a resident standalone session\n")
+        return Error(Exit(status: 64))
+    }
     let c = match check.check_entry(mut req.module, req.selected) {
         Ok(take c) => c,
         Error(r) => {
@@ -1686,10 +1791,13 @@ fn hex_digest(text: String) -> Option[Bytes] {
     Some(take out)
 }
 
-fn standalone_args(extra: List[String]) -> Result[(u64, Bytes, List[native.Grant], u64), String] {
+fn standalone_args_with_evidence(
+    extra: List[String],
+) -> Result[(u64, Bytes, List[native.Grant], List[String], u64), String] {
     let mut shell: Option[u64] = None
     let mut descriptor: Option[Bytes] = None
     let mut grants: List[native.Grant] = list.new()
+    let mut evidence_defs: List[String] = list.new()
     let mut first = 0u64
     while first + 1 < list.len(extra) {
         let flag = view extra[first]
@@ -1720,6 +1828,19 @@ fn standalone_args(extra: List[String]) -> Result[(u64, Bytes, List[native.Grant
                 return Error("invalid entry grant")
             }
             list.push(mut grants, take g)
+        } else if flag == "--evidence-def" {
+            if string.is_empty(value) {
+                return Error("empty --evidence-def selector")
+            }
+            if list.len(evidence_defs) >= evidence.MAX_SELECTORS {
+                return Error("too many --evidence-def selectors")
+            }
+            for prev in evidence_defs {
+                if prev == value {
+                    return Error("duplicate --evidence-def `\(value)`")
+                }
+            }
+            list.push(mut evidence_defs, clone(value))
         } else {
             break
         }
@@ -1730,6 +1851,14 @@ fn standalone_args(extra: List[String]) -> Result[(u64, Bytes, List[native.Grant
     }
     let Some(take d) = descriptor else {
         return Error("missing --descriptor")
+    }
+    Ok((n, take d, take grants, take evidence_defs, first))
+}
+
+fn standalone_args(extra: List[String]) -> Result[(u64, Bytes, List[native.Grant], u64), String] {
+    let (n, d, grants, evidence_defs, first) = standalone_args_with_evidence(extra)?
+    if !list.is_empty(evidence_defs) {
+        return Error("--evidence-def is only supported on resident standalone requests")
     }
     Ok((n, take d, take grants, first))
 }

@@ -142,11 +142,45 @@ def fleet_veil(name='FleetMoveVeil', obligations=()):
           dependencies=[VEIL, *(file_hash(project / name) for name in (*PROJECT, 'lakefile.lean'))])
 
 
+def checked_ir():
+    project = ROOT / 'checked-ir'
+    contracts = json.loads((project / 'contracts.json').read_text(encoding='utf-8'))
+    if contracts.get('format') != 'hirsel.verify.contracts.v1':
+        raise SystemExit('invalid proofs/checked-ir/contracts.json format')
+    for claim_id, claim in contracts.get('claims', {}).items():
+        lean_cfg = claim.get('consumers', {}).get('lean4')
+        if not lean_cfg:
+            continue
+        cpath = project / lean_cfg['contract_file']
+        if not cpath.is_file() or file_hash(cpath) != lean_cfg['contract_sha256']:
+            raise SystemExit(f'pinned contract digest mismatch for {claim_id}: {cpath}')
+    files = [Path(name) for name in ('lean-toolchain', 'lakefile.toml', 'contracts.json')]
+    for path in sorted((project / 'CheckedIR').rglob('*.lean')):
+        if path.name in ('EvidenceData.lean',):
+            continue
+        files.append(path.relative_to(project))
+    env = {var: os.environ[var] for var in ('HOME', 'PATH', 'ELAN_HOME', 'TMPDIR', 'LEAN_NUM_THREADS')
+           if var in os.environ}
+    toolchain = '+' + (project / 'lean-toolchain').read_text().strip()
+    lake = ['lake', toolchain, '--no-cache', '--wfail']
+    # Always build uncached in a fresh directory so every semantics and validator
+    # theorem is checked from scratch without reusing .oleans.
+    with tempfile.TemporaryDirectory(prefix='hirsel-checked-ir-') as work:
+        for path in files:
+            dest = Path(work) / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(project / path, dest)
+        subprocess.run([*lake, 'build'], cwd=work, env=env, check=True)
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] != 'core-ir':
-        raise SystemExit('usage: proofs/lean_check.py core-ir')
+    if len(sys.argv) != 2 or sys.argv[1] not in ('core-ir', 'checked-ir'):
+        raise SystemExit('usage: proofs/lean_check.py <core-ir|checked-ir>')
     try:
-        core_ir()
+        if sys.argv[1] == 'core-ir':
+            core_ir()
+        else:
+            checked_ir()
     except subprocess.CalledProcessError as error:
         return error.returncode
     return 0
