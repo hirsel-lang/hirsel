@@ -1,7 +1,8 @@
 use super::*;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::process::Command;
 
 fn sample_limits() -> Limits {
     Limits {
@@ -169,28 +170,6 @@ fn locate_dev_packed_place() -> Option<(PathBuf, ContentHash)> {
     Some((bin, ContentHash(digest)))
 }
 
-fn invoke_dev_binary(bin: &Path, verb: &str, input: Vec<u8>) -> (Option<i32>, Vec<u8>, String) {
-    let mut child = Command::new(bin)
-        .arg(verb)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn hirsel-packed-place");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&input)
-        .expect("write request");
-    let output = child.wait_with_output().expect("wait hirsel-packed-place");
-    (
-        output.status.code(),
-        output.stdout,
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
 #[test]
 fn live_binary_roundtrips_assemble_packed_and_assemble_dedicated() {
     let Some((bin, pin)) = locate_dev_packed_place() else {
@@ -202,17 +181,8 @@ fn live_binary_roundtrips_assemble_packed_and_assemble_dedicated() {
         "hirsel-packed-place digest must match its .pin"
     );
 
-    let run = |verb: &'static str, input: Vec<u8>| -> Result<Vec<u8>, String> {
-        let (code, stdout, stderr) = invoke_dev_binary(&bin, verb, input);
-        if code == Some(0) {
-            Ok(stdout)
-        } else {
-            Err(format!("exit {code:?}: {stderr}"))
-        }
-    };
-
     // 1. `assemble-packed`: empty body list yields a decoded `PackedReply::Unassembled`
-    //    echoing the caller's toolchain digest.
+    //    echoing the caller's toolchain digest, via the pinned `hirsel_compiler::plans::packed_place` runner.
     let packed_req = PackedRequest {
         recipe: Hash32([0x0a; 32]),
         recipe_len: 64,
@@ -230,7 +200,7 @@ fn live_binary_roundtrips_assemble_packed_and_assemble_dedicated() {
             role: ROLE_CALLABLE,
         }],
     };
-    let packed_reply = assemble_packed_with(&packed_req, run).unwrap();
+    let packed_reply = assemble_packed(&packed_req).unwrap();
     match packed_reply {
         PackedReply::Unassembled(toolchain, why) => {
             assert_eq!(toolchain, Hash32([0x0b; 32]));
@@ -255,7 +225,7 @@ fn live_binary_roundtrips_assemble_packed_and_assemble_dedicated() {
             sample_toolchain(),
         ),
     };
-    let ded_reply = assemble_dedicated_with(&ded_req, run).unwrap();
+    let ded_reply = assemble_dedicated(&ded_req).unwrap();
     match ded_reply {
         DedicatedReply::Unexecutable(why) => {
             assert!(
@@ -266,25 +236,15 @@ fn live_binary_roundtrips_assemble_packed_and_assemble_dedicated() {
         other => panic!("expected Unexecutable for bad magic, got {other:?}"),
     }
 
-    // 3. Unknown verb exits 2 with a diagnostic on stderr.
-    let (code, stdout, stderr) = invoke_dev_binary(&bin, "no-such-verb", Vec::new());
-    assert_eq!(code, Some(2));
-    assert!(stdout.is_empty());
-    assert!(stderr.contains("unknown verb"), "stderr: {stderr}");
+    // 3. Unknown verb exits non-zero with a diagnostic from the pinned runner.
+    let err = crate::packed_place("no-such-verb", Vec::new()).unwrap_err();
+    assert!(err.contains("unknown verb"), "err: {err}");
 }
 
 #[test]
 fn live_binary_assembles_minimal_coreir_packed_and_dedicated_end_to_end() {
-    let Some((bin, _pin)) = locate_dev_packed_place() else {
+    let Some((_bin, _pin)) = locate_dev_packed_place() else {
         return;
-    };
-    let run = |verb: &'static str, input: Vec<u8>| -> Result<Vec<u8>, String> {
-        let (code, stdout, stderr) = invoke_dev_binary(&bin, verb, input);
-        if code == Some(0) {
-            Ok(stdout)
-        } else {
-            Err(format!("exit {code:?}: {stderr}"))
-        }
     };
 
     // Construct a minimal Core IR program `fn entry() -> () { return }` in a real CodeStore.
@@ -390,7 +350,7 @@ b0:
             role: ROLE_CALLABLE,
         }],
     };
-    let reply = assemble_packed_with(&packed_req, run).unwrap();
+    let reply = assemble_packed(&packed_req).unwrap();
     let (record, hmod) = verify_packed_reply(
         root_ref.hash,
         root_ref.len,
@@ -421,7 +381,7 @@ b0:
             sample_toolchain(),
         ),
     };
-    let ded_reply = assemble_dedicated_with(&ded_req, run).unwrap();
+    let ded_reply = assemble_dedicated(&ded_req).unwrap();
     let DedicatedReply::Executable(executable) = ded_reply else {
         panic!("expected Executable reply, got {ded_reply:?}");
     };

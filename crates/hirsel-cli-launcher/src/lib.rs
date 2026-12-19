@@ -31,19 +31,26 @@ pub mod toolchain;
 use hirsel_core_ids::{DefPath, encoding};
 use std::io;
 
+#[cfg(any(test, feature = "host-test-fixtures"))]
+fn dev_test_driver() -> Option<std::path::PathBuf> {
+    let driver = std::env::var_os("HIRSEL_DEV_TEST_DRIVER")?;
+    Some(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("CARGO_MANIFEST_DIR names crates/<crate>")
+            .join(driver)
+            .canonicalize()
+            .expect("HIRSEL_DEV_TEST_DRIVER"),
+    )
+}
+
 pub fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
     #[cfg(any(test, feature = "host-test-fixtures"))]
     {
         static FIXTURE: std::sync::Once = std::sync::Once::new();
         FIXTURE.call_once(|| {
-            if let Some(driver) = std::env::var_os("HIRSEL_DEV_TEST_DRIVER") {
-                let compiler = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .ancestors()
-                    .nth(2)
-                    .expect("CARGO_MANIFEST_DIR names crates/<crate>")
-                    .join(driver)
-                    .canonicalize()
-                    .expect("HIRSEL_DEV_TEST_DRIVER");
+            if let Some(compiler) = dev_test_driver() {
                 hirsel_compiler::plans::install(
                     hirsel_compiler::plans::Plans::installed(&compiler)
                         .expect("plans beside HIRSEL_DEV_TEST_DRIVER"),
@@ -52,6 +59,22 @@ pub fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
         });
     }
     hirsel_compiler::plans::run(name, input)
+}
+
+pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    #[cfg(any(test, feature = "host-test-fixtures"))]
+    {
+        static FIXTURE: std::sync::Once = std::sync::Once::new();
+        FIXTURE.call_once(|| {
+            if let Some(compiler) = dev_test_driver() {
+                hirsel_compiler::plans::install_packed_place(
+                    hirsel_compiler::plans::Plans::packed_place(&compiler)
+                        .expect("hirsel-packed-place beside HIRSEL_DEV_TEST_DRIVER"),
+                );
+            }
+        });
+    }
+    hirsel_compiler::plans::packed_place(verb, input)
 }
 
 pub fn run_saved_plan(input: Vec<u8>) -> Result<Vec<u8>, String> {

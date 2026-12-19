@@ -314,6 +314,14 @@ hirsel_client::wire! {
     }
 }
 
+pub fn assemble_packed(request: &PackedRequest) -> Result<PackedReply, String> {
+    assemble_packed_with(request, crate::packed_place)
+}
+
+pub fn assemble_dedicated(request: &DedicatedRequest) -> Result<DedicatedReply, String> {
+    assemble_dedicated_with(request, crate::packed_place)
+}
+
 pub fn assemble_packed_with(
     request: &PackedRequest,
     run: impl FnOnce(&'static str, Vec<u8>) -> Result<Vec<u8>, String>,
