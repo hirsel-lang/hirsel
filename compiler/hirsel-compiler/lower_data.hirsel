@@ -1,15 +1,5 @@
 // `std.data` operations the compiler performs rather than calls.
 
-/// Whether function `index` is the `std.data` operation `name`.
-fn data_operation(m: source.syntax.Module, index: u64, name: String) -> bool {
-    if index >= list.len(m.functions) {
-        return false
-    }
-    let f = view m.functions[index]
-    let unit = view m.units[int.widen(f.unit)]
-    unit.package == check.STD_PACKAGE && unit.module == ["data"] && check.spelled(m, f.name, name)
-}
-
 /// `std.data.witness[T](alias)`: the sealed envelope of `T`'s decode plan under
 /// the schema module `alias`, built here, so the alias must be a literal.
 fn data_witness(
@@ -58,4 +48,125 @@ fn data_witness(
         return refuse(m, e, "a data witness outside the native subset")
     }
     Ok(Some([literal_list(mut l, data_schema.envelope(v))]))
+}
+
+/// `std.data.decode[T](w, input, limits)`: the decoder glue opens the witness
+/// and decodes into blocks already laid out in the native ABI, parents before
+/// children, each naming the parent slot that points at it. This call site
+/// gives each block its heap home, links it into its parent and reads the
+/// `Result[T, Report]` off block 0.
+fn data_decode(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    target: u32,
+    ty: u32,
+) -> Result[Values, String] {
+    let Some(glue) = check.data_decoder(m) else {
+        return refuse(m, e, "std.data.decode requires the data decoder")
+    }
+    let mut values: List[List[ir.ValueId]] = list.new()
+    let mut places: List[Place] = list.new()
+    let mut indirect: List[bool] = list.new()
+    if !argument_values(
+        m,
+        c,
+        mut l,
+        args,
+        Some(int.widen(target)),
+        mut values,
+        mut places,
+        mut indirect,
+    )?
+        || l.cur == None {
+        return Ok(None)
+    }
+    let seed = static_addr(mut l, native.MAP_SEED - check.STATIC)
+    for k in 0u32 .. 2 {
+        list.push(mut values, [read_word(mut l, seed, k)])
+        list.push(mut places, Place(local: 0, at: None, offset: 0, byte: false))
+        list.push(mut indirect, false)
+    }
+    header_argument(mut l, glue, mut values, mut indirect)
+    let g: u32 = int.narrow(glue)
+    let base = direct_base(mut l, g, 1)
+    let mut passed: List[ir.Arg] = []
+    marshal(mut l, values, places, indirect, base, mut passed)?
+    let pieces = one(direct_result(mut l, g, 1, base, take passed))
+    // Piece { bytes, charge, parent, offset, base }, five words each.
+    let rows = read_word(mut l, pieces, 0)
+    let count = read_word(mut l, pieces, 1)
+    let zero = constant(mut l, 0)
+    let eight = constant(mut l, 8)
+    let span = binary_op(mut l, ir.Mul, types.U64, count, eight)
+    let homes = one(runtime(mut l, "map_alloc", [span, zero], 1, true))
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, count)
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    let stride = constant(mut l, 40)
+    let at = binary_op(mut l, ir.Mul, types.U64, i, stride)
+    let piece = wrap(mut l, ir.Add, rows, at)
+    let data = read_word(mut l, piece, 0)
+    let charge = read_word(mut l, piece, 1)
+    let parent = read_word(mut l, piece, 2)
+    let offset = read_word(mut l, piece, 3)
+    let interior = read_word(mut l, piece, 4)
+    let len = read_word(mut l, data, 1)
+    // An empty block is the null data pointer of an empty list.
+    let empty = compare(mut l, ir.Eq, types.U64, len, zero)
+    let none = block(mut l, 0)
+    let fill = block(mut l, 0)
+    let placed = block(mut l, 1)
+    branch(mut l, empty, none, fill)
+    l.cur = Some(none)
+    jump(mut l, placed, [zero])
+    l.cur = Some(fill)
+    let home = one(runtime(mut l, "map_alloc", [len, charge], 1, true))
+    let src = read_word(mut l, data, 0)
+    let _ = runtime(mut l, "move_bytes", [home, src, len], 0, false)
+    let rebased = compare(mut l, ir.Ne, types.U64, interior, zero)
+    let rebase = block(mut l, 0)
+    let kept = block(mut l, 0)
+    branch(mut l, rebased, rebase, kept)
+    l.cur = Some(rebase)
+    let first = wrap(mut l, ir.Add, home, interior)
+    store_word(mut l, home, 0, first)
+    jump(mut l, kept, [])
+    l.cur = Some(kept)
+    jump(mut l, placed, [home])
+    l.cur = Some(placed)
+    let addr = params_of(l, placed)[0]
+    let slot = binary_op(mut l, ir.Mul, types.U64, i, eight)
+    let own = wrap(mut l, ir.Add, homes, slot)
+    store_word(mut l, own, 0, addr)
+    let child = compare(mut l, ir.Ne, types.U64, i, zero)
+    let link = block(mut l, 0)
+    let next = block(mut l, 0)
+    branch(mut l, child, link, next)
+    l.cur = Some(link)
+    let up = binary_op(mut l, ir.Mul, types.U64, parent, eight)
+    let up_slot = wrap(mut l, ir.Add, homes, up)
+    let up_home = read_word(mut l, up_slot, 0)
+    let pointer = wrap(mut l, ir.Add, up_home, offset)
+    store_word(mut l, pointer, 0, addr)
+    jump(mut l, next, [])
+    l.cur = Some(next)
+    let one_more = constant(mut l, 1)
+    let after = wrap(mut l, ir.Add, i, one_more)
+    jump(mut l, head, [after])
+    l.cur = Some(done)
+    let root = read_word(mut l, homes, 0)
+    let out = read_words(mut l, root, 0, words(m, c, ty))
+    let _ = runtime(mut l, "free", [root], 0, false)
+    let _ = runtime(mut l, "free", [homes], 0, false)
+    drop_value(m, c, mut l, c.signatures[glue].result, [pieces])
+    Ok(Some(take out))
 }

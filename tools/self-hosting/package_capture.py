@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -19,6 +20,31 @@ from tools.compiler_cycle.errors import Refused
 def capture(files):
     return b"".join(struct.pack("<I", len(field)) + field
                     for path, data in files.items() for field in (path.encode(), data))
+
+
+STD_KIT_CORE = ('verify_hash', 'verify_field', 'verify_ecdsa', 'p256', 'p384',
+                'verify_ed', 'ed25519', 'verify_rsa', 'rsa')
+
+
+def std_kit(root):
+    """std@1 as the Direct driver takes it: the std package in manifest order,
+    the core verifiers its bound driver checks and the std.data decoder."""
+    std = root / "core/std"
+    manifest = (std / "hirsel.hcfg").read_bytes()
+    listed = re.search(rb"\n    sources: \[\n(.*?)\n    \],\n", manifest, re.S)
+    if listed is None:
+        raise Refused("core/std/hirsel.hcfg has no sources list")
+    files = {"hirsel.hcfg": manifest}
+    for path in re.findall(rb'^        \("([^"]+)", "[^"]+"\),$', listed.group(1), re.M):
+        files[path.decode()] = (std / path.decode()).read_bytes()
+    files.update((f"core@1/{module}.hirsel", (root / "core/core" / f"{module}.hirsel").read_bytes())
+                 for module in STD_KIT_CORE)
+    decoder = {"source": "hirsel-source", "guest_eval": "hirsel-guest-eval"}
+    glue = (root / "compiler/hirsel-guest-eval/data_image.hirsel").read_text()
+    for line in re.findall(r"^// capture: (\S+)$", glue, re.M):
+        package, _, file = line.split("/")
+        files[f"data@1/{line}"] = (root / "compiler" / decoder[package] / file).read_bytes()
+    return capture(files)
 
 
 def compiler_member(command, workspace, member, generated):

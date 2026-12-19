@@ -25,7 +25,7 @@ def _source_tool_impl(ctx):
     if ctx.attrs.program == "hirsel-os-worker":
         bundled_core = ctx.actions.copied_dir(
             "bundled_core",
-            {k: v for k, v in files.items() if k.startswith("core/")},
+            {k: v for k, v in files.items() if k.startswith(("core/", "compiler/hirsel-guest-eval/", "compiler/hirsel-source/"))},
         )
         bundled_std = ctx.actions.declare_output("bundled_std.hirsel")
         ctx.actions.run(
@@ -47,11 +47,12 @@ def _source_tool_impl(ctx):
                 "hd = hashlib.sha256(b'hirsel.bundled-core-std.v2' + hp.digest() + hc.digest() + hs.digest()).hexdigest(); " +
                 "cap_hcfg = re.sub(r'\\s*\\(\\s*\"wire\\.hirsel\"\\s*,\\s*\"wire\"\\s*\\),?', '', hcfg); " +
                 "cv = ['verify_hash.hirsel','verify_field.hirsel','verify_ecdsa.hirsel','p256.hirsel','p384.hirsel','verify_ed.hirsel','ed25519.hirsel','verify_rsa.hirsel','rsa.hirsel']; " +
-                "ent = [('hirsel.hcfg', cap_hcfg.encode())] + [(f, s) for f, _, s in si if f != 'wire.hirsel'] + [(f'core@1/{n}', (core_dir / n).read_bytes()) for n in cv]; " +
+                "ent = [('hirsel.hcfg', cap_hcfg.encode())] + [(f, s) for f, _, s in si if f != 'wire.hirsel'] + [(f'core@1/{n}', (core_dir / n).read_bytes()) for n in cv] + " +
+                "[(f'data@1/{l}', (root / 'compiler' / {'source': 'hirsel-source', 'guest_eval': 'hirsel-guest-eval'}[l.split('/')[0]] / l.split('/')[2]).read_bytes()) for l in re.findall(r'^// capture: (\\S+)$', (root / 'compiler/hirsel-guest-eval/data_image.hirsel').read_text(), re.M)]; " +
                 "buf = b''.join(struct.pack('<I', len(p.encode())) + p.encode() + struct.pack('<I', len(d)) + d for p, d in ent); " +
                 "co = zlib.compressobj(9, zlib.DEFLATED, -15); b64 = base64.b64encode(co.compress(buf) + co.flush()).decode('ascii'); " +
                 "ch = [b64[i:i+32768] for i in range(0, len(b64), 32768)]; " +
-                "lines = ['// Generated from core/core and core/std.', 'pub fn bundled_std_digest_hex() -> String {', f'    \"{hd}\"', '}', '', 'pub fn bundled_std_digest() -> Bytes {', '    let mut out: Bytes = list.new()', '    let _ = std.hex.decode(mut out, string.as_bytes(bundled_std_digest_hex()))', '    take out', '}', ''] + " +
+                "lines = ['// Generated from core/core, core/std and the data decoder.', 'pub fn bundled_std_digest_hex() -> String {', f'    \"{hd}\"', '}', '', 'pub fn bundled_std_digest() -> Bytes {', '    let mut out: Bytes = list.new()', '    let _ = std.hex.decode(mut out, string.as_bytes(bundled_std_digest_hex()))', '    take out', '}', ''] + " +
                 "[s for i, c in enumerate(ch) for s in (f'fn app_std_chunk_{i}() -> String {{', f'    \"{c}\"', '}', '')] + " +
                 "['pub fn app_std_capture() -> Bytes {', '    let mut b64: Bytes = list.new()'] + " +
                 "[f'    list.append(mut b64, string.as_bytes(app_std_chunk_{i}()))' for i in range(len(ch))] + " +
