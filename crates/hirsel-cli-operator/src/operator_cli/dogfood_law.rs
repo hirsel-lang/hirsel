@@ -3,10 +3,7 @@ use crate::operator_cli::{
     submit,
 };
 
-fn offline_fixture(
-    root: &std::path::Path,
-    store: &hirsel_code_admission::code_store::CodeStore,
-) -> String {
+fn offline_recipe(store: &hirsel_code_admission::code_store::CodeStore, root_limit: u64) -> String {
     use hirsel_code_admission::ObjectKind;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
@@ -36,7 +33,7 @@ fn offline_fixture(
         launch: Launch {
             backend: Backend::Cranelift,
             target: hirsel_code::TARGET.triple().into(),
-            root_limit: 1,
+            root_limit,
             n_place: 1,
             unit: false,
             exit_status: false,
@@ -50,7 +47,7 @@ fn offline_fixture(
         .unwrap()
         .hash
         .to_string();
-    write_offline_app(root);
+    store.commit().unwrap();
     recipe
 }
 
@@ -152,7 +149,8 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
     let compiler = hirsel_config_schema::user_config::compiler_store().unwrap();
     let release = root.join("release");
     std::fs::create_dir_all(&release).unwrap();
-    let loose = offline_fixture(&release, &CodeStore::new(compiler.join("code-store")));
+    write_offline_app(&release);
+    let loose = offline_recipe(&CodeStore::new(compiler.join("code-store")), 1);
     let path = release.to_str().unwrap();
     let env = offline_deploy(&[path, "--recipe", &loose]).unwrap();
     assert_eq!(
@@ -166,7 +164,8 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
     assert_eq!(env.outcome.phase, None);
 
     let cache = CodeStore::cache(&compiler).unwrap();
-    let recipe = offline_fixture(&release, &cache);
+    let recipe = offline_recipe(&cache, 2);
+    assert_ne!(recipe, loose);
     let env = offline_deploy(&[path, "--recipe", &recipe]).unwrap();
     assert_eq!(
         env.result_ref()["roots"][0]["recipe_resolved"],
