@@ -189,6 +189,21 @@ subprocess.run([harness, '--exact', 'installed', '--ignored'], check=True)
             buck.write('hirsel_script_test(script="//tools/fuzz:test_cases.py", data=[])\n')
         self.assertEqual(runners.problems(self.root), [])
 
+    def test_the_local_development_suite_registers_exactly_its_entries(self):
+        self.write('tools/tests/dev_a.py', 'def test_a(): pass\n')
+        self.write('tools/tests/dev_b.py', 'def test_b(): pass\n')
+        suite = self.write('tools/tests/development_suite.py',
+                           'SUITE = (\n    "tools/tests/dev_a.py",\n    "tools/tests/dev_b.py",\n)\n')
+        self.assertEqual(runners.problems(self.root), [])
+        suite.write_text(suite.read_text().replace('    "tools/tests/dev_b.py",\n', ''))
+        self.assertEqual(runners.problems(self.root), ['tools/tests/dev_b.py (Python tests without a runner)'])
+        suite.write_text(suite.read_text().replace('dev_a', 'dev_gone'))
+        self.assertEqual(runners.problems(self.root), [
+            'tools/tests/dev_a.py (Python tests without a runner)',
+            'tools/tests/dev_b.py (Python tests without a runner)',
+            'tools/tests/development_suite.py: SUITE names missing tools/tests/dev_gone.py',
+        ])
+
     def test_buck_free_checkout_checks_cargo_python_and_hirsel_tests(self):
         (self.root / 'BUCK').unlink()
         self.write('Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n')

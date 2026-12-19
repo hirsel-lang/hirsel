@@ -300,6 +300,20 @@ def python_runners(root, rules):
     return runners
 
 
+DEVELOPMENT_SUITE = 'tools/tests/development_suite.py'
+
+
+def development_suite(root):
+    """SUITE in the local-only development runner, which hosted CI and Buck cannot run yet."""
+    suite = root / DEVELOPMENT_SUITE
+    if not suite.is_file():
+        return ()
+    for node in ast.parse(suite.read_text()).body:
+        if isinstance(node, ast.Assign) and [getattr(t, 'id', None) for t in node.targets] == ['SUITE']:
+            return tuple(ast.literal_eval(node.value))
+    raise ValueError(f'{DEVELOPMENT_SUITE}: no SUITE tuple')
+
+
 def python_tests(path):
     text = path.read_text(errors='replace')
     if not PYTHON_TEST.search(text):
@@ -647,9 +661,12 @@ def problems(root, registrations=None):
         for path in sorted(files):
             if path.name == 'BUCK' and path != root / 'BUCK':
                 rules.extend(buck_rules(path))
-        runners = python_runners(root, rules)
+        suite = development_suite(root)
+        runners = python_runners(root, rules) | {(root / name).resolve() for name in suite}
         findings = [f'{path.relative_to(root)} (Python tests without a runner)'
                     for path in sorted(files - runners) if path.suffix == '.py' and python_tests(path)]
+        findings += [f'{DEVELOPMENT_SUITE}: SUITE names missing {name}'
+                     for name in suite if root / name not in files]
         findings.extend(rust_problems(root, files, rules, registrations))
         findings.extend(hirsel_problems(root, files))
     return sorted(findings)
