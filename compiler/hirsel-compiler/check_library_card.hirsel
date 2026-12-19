@@ -1,0 +1,788 @@
+// A library package's authority card (CAP-10): what each public function carries in its
+// signature and reaches through the operations its calls can make, and the refusal of a
+// dependency that reaches more than its manifest row grants. A reach the checker cannot
+// follow is unresolved, never empty.
+
+/// A library card. Every text field is a canonical JSON fragment.
+pub type LibraryCard: key {
+    interface: String,
+    unresolved: bool,
+    kinds: String,
+    exports: List[ExportCard]
+}
+
+/// One public function's card, its fields canonical JSON fragments, in name order.
+pub type ExportCard: key {
+    name: String,
+    takes: String,
+    returns: String,
+    contained: String,
+    kinds: String,
+    operations: String,
+    provided: String,
+    unresolved: String
+}
+
+type CardNode {
+    kinds: u32,
+    // By grant ordinal, the least operation of that kind, or empty.
+    ops: List[String],
+    resolver: List[String],
+    provided: u32,
+    unresolved: Option[String],
+    children: List[u32]
+}
+
+type CardReach {
+    kinds: u32,
+    operations: List[String],
+    provided: u32,
+    unresolved: Option[String],
+    witnesses: List[String]
+}
+
+type CardGraph {
+    nodes: List[CardNode],
+    rows: List[u32],
+    slot: List[u32]
+}
+
+const CARD_GRANTS: u64 = 25
+const CARD_SERVING: u32 = 33554432
+const CARD_FUNCTION: u32 = 2147483648
+const CARD_LAST_KIND: u8 = 166
+
+/// The card of library `package`, or the refusal of a dependency row in `ceilings`
+/// that its reach exceeds.
+pub fn library_card(
+    m: source.syntax.Module, checked: Checked, package: u32, ceilings: List[DependencyCeiling],
+) -> Result[LibraryCard, Refusal] {
+    let interface = library_interface(m, package)?
+    let table = card_table()
+    let mut roots: List[u32] = card_exports(m, package)
+    for edge in ceilings {
+        for r in card_exports(m, edge.target) { list.push(mut roots, r) }
+    }
+    let graph = card_graph(m, checked, table, roots)
+    card_refusal(m, graph, ceilings)?
+    let mut exports: List[ExportCard] = list.new()
+    let mut unresolved = false
+    let mut kinds = 0u32
+    let mut own = card_exports(m, package)
+    list.sort_stable(mut own, scoped fn(a: u32, b: u32) -> Order {
+        order.compare(card_export_name(m, int.widen(a)), card_export_name(m, int.widen(b)))
+    })
+    for fi in own {
+        let reach = card_reach(m, graph, [fi])
+        let sig = view checked.signatures[int.widen(fi)]
+        let mut takes = 0u32
+        for p in sig.params {
+            let mut seen: List[u32] = list.new()
+            takes = takes | card_held(m, checked, p, mut seen)
+        }
+        let mut seen: List[u32] = list.new()
+        let returns = card_held(m, checked, sig.result, mut seen)
+        kinds = kinds | reach.kinds
+        let mut name = string.new()
+        library_json(mut name, card_export_name(m, int.widen(fi)))
+        let mut operations = string.from("[")
+        for i in 0u64 .. list.len(reach.operations) {
+            if i > 0 { string.push(mut operations, ",") }
+            library_json(mut operations, reach.operations[i])
+        }
+        string.push(mut operations, "]")
+        let cause = match view reach.unresolved {
+            Some(why) => {
+                unresolved = true
+                let mut text = string.new()
+                library_json(mut text, why)
+                text
+            }
+            None => string.from("null"),
+        }
+        list.push(mut exports, ExportCard(
+            name: take name,
+            takes: card_names(takes),
+            returns: card_names(returns),
+            contained: string.from("[]"),
+            kinds: card_names(reach.kinds),
+            operations: take operations,
+            provided: card_names(reach.provided),
+            unresolved: take cause,
+        ))
+    }
+    Ok(LibraryCard(interface: take interface, unresolved: unresolved, kinds: card_names(kinds), exports: take exports))
+}
+
+fn card_grants() -> List[String] {
+    [
+        "Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin", "Env", "Process", "Tasks", "Args",
+        "Secret", "Foreign", "Exec", "Cred", "Compiler", "Loader", "Places", "Seed", "Telemetry",
+        "TelemetrySource", "Hub", "ChildCall", "Cores", "Handover",
+    ]
+}
+
+// The names of `mask` as a JSON array: grant kinds in ordinal order, then the carried
+// `ServingEntry` and `function`.
+fn card_names(mask: u32) -> String {
+    let grants = card_grants()
+    let mut out = string.from("[")
+    let mut first = true
+    for i in 0u64 .. CARD_GRANTS + 2 {
+        let name = if i < CARD_GRANTS {
+            let k: u32 = int.narrow(i)
+            if (mask >> k) & 1 == 0 { continue }
+            clone(grants[i])
+        } else if i == CARD_GRANTS {
+            if mask & CARD_SERVING == 0 { continue }
+            string.from("ServingEntry")
+        } else {
+            if mask & CARD_FUNCTION == 0 { continue }
+            string.from("function")
+        }
+        if !first { string.push(mut out, ",") }
+        first = false
+        library_json(mut out, name)
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+// The public functions `package` declares in source, by row, in path order.
+fn card_exports(m: source.syntax.Module, package: u32) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    let mut seen: Map[u32, bool] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if m.units[int.widen(f.unit)].package != package || f.visibility != source.syntax.PUBLIC || f.test {
+            continue
+        }
+        if !library_after(m, f.name, "fn") || option.is_some(map.get(seen, f.name)) { continue }
+        map.insert(mut seen, f.name, true)
+        list.push(mut out, int.narrow(i))
+    }
+    list.sort_stable(mut out, scoped fn(a: u32, b: u32) -> Order {
+        order.compare(def_path(m, int.widen(a)), def_path(m, int.widen(b)))
+    })
+    out
+}
+
+// A function's card name: its module path and name joined by `/`.
+fn card_export_name(m: source.syntax.Module, i: u64) -> String {
+    let f = view m.functions[i]
+    let mut out = string.new()
+    for part in m.units[int.widen(f.unit)].module {
+        string.push(mut out, part)
+        string.push(mut out, "/")
+    }
+    string.push(mut out, token_text(m, f.name))
+    take out
+}
+
+// The grant kinds a value of `t` holds, with `ServingEntry` and `function`.
+fn card_held(m: source.syntax.Module, c: Checked, t: u32, mut seen: List[u32]) -> u32 {
+    for s in seen { if s == t { return 0 } }
+    list.push(mut seen, t)
+    if int.widen(t) < types.FIRST_COMPOSITE { return card_fixed(t) }
+    match c.tys[int.widen(t)] {
+        types.StaticFnOf(_) | types.CallableOf(..) => CARD_FUNCTION,
+        types.SecretOf(x) => 2048u32 | card_held(m, c, x, mut seen),
+        types.TaskOf(x) => 512u32 | card_held(m, c, x, mut seen),
+        types.TupleOf(..) => {
+            let mut mask = 0u32
+            for x in types.items(c.tys, t) { mask = mask | card_held(m, c, x, mut seen) }
+            mask
+        }
+        types.RecordOf(r) => {
+            let mut mask = 0u32
+            let fs = m.records[int.widen(r)].fields
+            for i in low(fs) .. high(fs) { mask = mask | card_held(m, c, c.field_ty[i], mut seen) }
+            mask
+        }
+        types.MapOf(k: a, v: b) | types.ResultOf(ok: a, err: b) => {
+            card_held(m, c, a, mut seen) | card_held(m, c, b, mut seen)
+        }
+        types.InlineOf(element: x, ..) | types.OptionViewOf(payload: x, ..) => card_held(m, c, x, mut seen),
+        types.ServedOf(x) | types.CallOf(x) | types.ViewParamOf(x) | types.SenderOf(x) | types.ReceiverOf(x)
+        | types.SharedOf(x) | types.CellOf(x) | types.BoxOf(x) | types.ArcOf(x) | types.ClientOf(x)
+        | types.InboxOf(x) | types.LatestOf(x) | types.PublisherOf(x) | types.ReaderOf(x) | types.ListOf(x)
+        | types.DequeOf(x) | types.ColumnsOf(x) | types.OptionOf(x) => card_held(m, c, x, mut seen),
+        types.SumOf(_) => {
+            let mut mask = 0u32
+            for k in 0u32 .. types.tags(m, c.tys, t) {
+                for p in types.payload(m, c.tys, c.field_ty, t, k) { mask = mask | card_held(m, c, p, mut seen) }
+            }
+            mask
+        }
+        _ => 0,
+    }
+}
+
+// The grant kinds a fixed capability or handle type holds.
+fn card_fixed(t: u32) -> u32 {
+    if t == types.DIR || t == types.HOST_FILE || t == types.HOST_ENTRIES { return 1 }
+    if t == types.NET || t >= types.DIR + 19 && t <= types.DIR + 26 { return 2 }
+    if t == types.CLOCK || t == types.CLOCK_HAND { return 4 }
+    if t == types.RANDOM { return 8 }
+    if t == types.STDOUT { return 16 }
+    if t == types.STDERR { return 32 }
+    if t == types.STDIN { return 64 }
+    if t == types.ENV { return 128 }
+    if t == types.PROCESS || t == types.STOP_TRIGGER { return 256 }
+    if t == types.TASKS { return 512 }
+    if t == types.ARGS { return 1024 }
+    if t == types.EXEC || t == types.PROC { return 8192 }
+    if t == types.CRED { return 16384 }
+    if t == types.COMPILER { return 32768 }
+    if t == types.PLACES { return 131072 }
+    if t == types.SEED { return 262144 }
+    if t == types.TELEMETRY { return 524288 }
+    if t == types.TELEMETRY_SOURCE { return 1048576 }
+    if t == types.CORES { return 8388608 }
+    if t == types.HANDOVER { return 16777216 }
+    if t == types.SERVING_ENTRY { return CARD_SERVING }
+    0
+}
+
+// The operation table: `module.name` to `Op:MASK`, with `r` for a resolver operation and
+// `p` for a provider, or `:?` for an operation whose authority depends on its contract.
+fn card_table() -> Map[String, String] {
+    let mut out: Map[String, String] = map.new()
+    for line in library_ops() {
+        let b = string.as_bytes(line)
+        let n = string.byte_len(line)
+        let mut start = 0u64
+        let mut eq = 0u64
+        for i in 0u64 .. n + 1 {
+            if i < n && b[i] == b'=' { eq = i }
+            if i == n || b[i] == b' ' {
+                if i > start {
+                    map.insert(mut out, clone(string.slice(line, start, eq)), clone(string.slice(line, eq + 1, i)))
+                }
+                start = i + 1
+            }
+        }
+    }
+    out
+}
+
+fn card_empty() -> CardNode {
+    let mut ops: List[String] = list.new()
+    for _ in 0u64 .. CARD_GRANTS { list.push(mut ops, string.new()) }
+    CardNode(kinds: 0, ops: take ops, resolver: list.new(), provided: 0, unresolved: None, children: list.new())
+}
+
+fn card_unresolved(mut node: CardNode, take why: String) {
+    if !option.is_some(node.unresolved) { node.unresolved = Some(take why) }
+}
+
+// Record operation `op` of the kinds in `mask`, keeping each kind's least operation.
+fn card_operation(mut node: CardNode, mask: u32, op: String) {
+    for i in 0u64 .. CARD_GRANTS {
+        let k: u32 = int.narrow(i)
+        if (mask >> k) & 1 == 0 { continue }
+        node.kinds = node.kinds | (1u32 << k)
+        if string.is_empty(node.ops[i]) || op < node.ops[i] { node.ops[i] = clone(op) }
+    }
+}
+
+// Apply the table row for `key`, or leave the node unresolved without one.
+fn card_apply(mut node: CardNode, table: Map[String, String], key: String) {
+    let Some(row) = map.get(table, key) else {
+        card_unresolved(mut node, "`\(key)` has no authority")
+        return
+    }
+    let b = string.as_bytes(row)
+    let n = string.byte_len(row)
+    let mut i = 0u64
+    while i < n && b[i] != b':' { i += 1 }
+    let op = clone(string.slice(row, 0, i))
+    i += 1
+    if i < n && b[i] == b'?' {
+        card_unresolved(mut node, "`\(key)` has authority only its contract decides")
+        return
+    }
+    let mut mask = 0u32
+    while i < n && b[i] >= b'0' && b[i] <= b'9' {
+        let d: u32 = int.widen(b[i] - b'0')
+        mask = mask * 10 + d
+        i += 1
+    }
+    card_operation(mut node, mask, op)
+    while i < n {
+        if b[i] == b'r' { list.push(mut node.resolver, clone(key)) }
+        if b[i] == b'p' { node.provided = node.provided | mask }
+        i += 1
+    }
+}
+
+// The `module.name` a core call or value `e` spells, through an optional `core.` prefix.
+fn card_member(m: source.syntax.Module, e: u32) -> Option[String] {
+    let mut f = source.syntax.ExprId(index: e)
+    if let source.syntax.Call(callee: g, ..) = source.syntax.expr(m, f) { f = g }
+    if let source.syntax.Explicit(callee: g, ..) = source.syntax.expr(m, f) { f = g }
+    let source.syntax.Field(base: b, name: n) = source.syntax.expr(m, f) else { return None }
+    let q = match source.syntax.expr(m, b) {
+        source.syntax.Name(token: t) => t,
+        source.syntax.Field(base: root, name: t) => match source.syntax.expr(m, root) {
+            source.syntax.Name(token: r) if spelled(m, r, "core") => t,
+            _ => return None,
+        },
+        _ => return None,
+    }
+    Some("\(token_text(m, q)).\(token_text(m, n))")
+}
+
+// Whether `e` is a call of `clone`, which copies a counted handle.
+fn card_clone(m: source.syntax.Module, e: u32) -> bool {
+    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else { return false }
+    let source.syntax.Name(token: t) = source.syntax.expr(m, f) else { return false }
+    spelled(m, t, "clone")
+}
+
+// Generated from the core operation bindings and the host operation authority table.
+fn library_ops() -> List[String] {
+    [
+        " arc.new=:0 arc.share=:0 arc.try_unwrap=:0 arc.with_unique=:0 argon2.pooled_id=:0 ",
+        " args.get=ArgsGet:1024 args.len=ArgsLen:1024 box.new=:0 box.unbox=:0 bytebuf.append_inline=:0 ",
+        " bytebuf.as_bytes=:0 bytebuf.copy_tail=:0 bytebuf.file_buffer=:0 bytebuf.file_partner=:0 ",
+        " bytebuf.freeze=:0 bytebuf.from_tail=:0 bytebuf.try_reserve_hint=:0 bytebuf.view_inline=:0 ",
+        " bytebuf.with_tail=:0 cell.get=:0 cell.into_inner=:0 cell.new=:0 cell.replace=:0 cell.with=:0 ",
+        " channel.depth=:0 channel.new=:0 channel.receive=:0 channel.receive_until=:0 channel.send=:0 ",
+        " channel.sender=:0 channel.try_receive=:0 channel.try_send=:0 char.from_u32=:0 char.to_u32=:0 ",
+        " charge.block=:0 charge.boxed=:0 charge.channel=:0 charge.counted=:0 charge.latest=:0 ",
+        " charge.map=:0 charge.port=:0 charge.posted=:0 charge.round=:0 charge.seq=:0 charge.shared=:0 ",
+        " charge.task=:0 check.xxh3_blocks=:0 check.xxh3_short=:0 check.xxh3_short_inline=:0 ",
+        " check.xxh3_stripe=:0 check.xxh3_stripes=:0 clock.advance_to=ClockAdvance:0 ",
+        " clock.advance_to_with_boot=ClockAdvanceBoot:0 clock.idle=ClockIdle:0 ",
+        " clock.idle_armed=ClockIdleArmed:0 clock.set_wall=ClockSetWall:0 code.callable=:0 ",
+        " code.describe=:0 code.identity=:0 code.isolate_in=:0 code.reserve_drop=:0 code.reserve_new=:0 ",
+        " code.reserve_refill=:0 code.revision=:0 code.type_text=:0 columns.capacity=:0 columns.clear=:0 ",
+        " columns.fill=:0 columns.get=:0 columns.lanes=:0 columns.len=:0 columns.new=:0 columns.pop=:0 ",
+        " columns.push=:0 columns.reserve=:0 columns.set=:0 columns.set_lanes=:0 columns.swap_remove=:0 ",
+        " columns.truncate=:0 columns.try_reserve=:0 columns.with_capacity=:0 ",
+        " compiler.admit=AdmitModule:98304 compiler.check=CheckLibrary:32768 ",
+        " compiler.check_input=CompilerCheckLibraryInput:32768 compiler.compile=CompileModule:32768 ",
+        " compiler.open_library_input=CompilerLibraryPipe:32768 ",
+        " compiler.read_archive=CompilerReadSource:32768 compiler.run_guest=CompilerEvaluate:32768 ",
+        " compiler.work_steps=:0 conn.client=:0 conn.new=:0 conn.receive=:0 conn.receive_until=:0 ",
+        " conn.send=:0 conn.try_receive=:0 conn.try_send=:0 core.assert=:0 core.build_in=:0 ",
+        " core.build_stream_in=:0 core.clone=:0 core.clone_in=:0 core.emit=:0 core.fail=:0 ",
+        " core.fail_causes=:0 core.finish=:0 core.finish_trim=:0 core.isolate=:0 core.replace=:0 ",
+        " core.site_word=:0 core.unknown_site=:0 cores.available=CoresAvailable:8388608 ",
+        " cores.split=CoresSplit:8388608 crc32.native_update=:0 crc32.work_steps=:0 ",
+        " crc32c.native_update=:0 crc32c.work_steps=:0 crc64nvme.native_update=:0 crc64nvme.work_steps=:0 ",
+        " cred.fetch=CredFetch:16384r cred_intake.begin=CredBegin:16384 ",
+        " cred_intake.commit=CredCommit:16384 cred_intake.reference=CredReference:16384 ",
+        " cred_intake.use_checked=CredUseChecked:16384 ct.opaque_word=:0 ct.private_buffer=:0 ",
+        " ct.require_shape=:0 deque.work_steps=:0 dest.put=:0 env.get=EnvGet:128 env.len=EnvLen:128 ",
+        " env.name=EnvName:128 env.narrow=EnvNarrow:128 exec.narrow=ExecNarrow:8192 ",
+        " exec.resize_raw=ExecResize:8192 exec.signal_raw=ExecSignal:8192 exec.spawn_raw=ExecSpawn:8192 ",
+        " exec.wait_raw=ExecWait:8192 float.abs=:0 float.ceil=:0 float.eq=:0 float.floor=:0 ",
+        " float.from_bits32=:0 float.from_bits64=:0 float.from_int=:0 float.ge=:0 float.gt=:0 float.le=:0 ",
+        " float.lt=:0 float.mul_add=:0 float.narrow=:0 float.round=:0 float.round_even=:0 float.sqrt=:0 ",
+        " float.to_bits32=:0 float.to_bits64=:0 float.to_int=:0 float.total_order=:0 float.trunc=:0 ",
+        " float.widen=:0 flow.advance=:0 flow.end=:0 flow.finish=:0 flow.new=:0 flow.next=:0 flow.port=:0 ",
+        " flow.push=:0 flow.sink=:0 flow.stage=:0 foreign.guest_read=:0 foreign.guest_read_into=:0 ",
+        " foreign.guest_size=:0 foreign.guest_write=:0 foreign.instance_drop=:0 foreign.load_u32=:0 ",
+        " foreign.load_u64=:0 foreign.store_u32=:0 foreign.store_u64=:0 ",
+        " handover.adopt_listener=HandoverAdopt:16777218 handover.adopt_stream=HandoverAdopt:16777218 ",
+        " handover.exchange=HandoverExchange:16777216 handover.inspect_listener=HandoverInspect:16777216 ",
+        " handover.inspect_stream=HandoverInspect:16777216 handover.metadata=HandoverMeta:16777216 ",
+        " handover.open_claim=HandoverClaim:16777218 host.accept=Accept:2 ",
+        " host.accept_unix_raw=UnixAccept:2 host.bind_datagram_raw=DatagramBind:2 host.boot_ns=BootNs:4 ",
+        " host.classify_executable=ClassifyExecutable:1 host.close=Close:1 host.connect=Connect:2 ",
+        " host.connect_datagram_raw=DatagramConnect:2 host.connect_unix_raw=UnixConnect:2 ",
+        " host.connect_with=ConnectWith:2 host.create_executable_bytes=CreateExecutable:1 ",
+        " host.create_link_bytes=CreateLink:1 host.dir_restrict=DirRestrict:1 ",
+        " host.dir_windows_backed=DirWindowsBacked:1 host.entries=Entries:1 host.listen=Listen:2 ",
+        " host.listen_unix_raw=UnixListen:2 host.listen_with=ListenWith:2 host.mkdir=Mkdir:1 ",
+        " host.mkdtemp=Mkdtemp:1 host.mkstemp=Mkstemp:1 host.mono_ns=MonoNs:4 ",
+        " host.next_entries=NextEntries:1 host.open=Open:1 host.open_bytes=Open:1 ",
+        " host.open_datagram_raw=DatagramOpen:2 host.open_dir=OpenDir:1 host.open_dir_bytes=OpenDir:1 ",
+        " host.open_regular_bytes=OpenRegular:1 host.random=Random:8 host.read=Read:1 ",
+        " host.read_at=ReadAt:1 host.read_link_bytes=ReadLink:1 host.read_only=:0 ",
+        " host.recv_bounded=RecvBounded:2 host.recv_datagram_raw=DatagramRecv:2 ",
+        " host.recv_ready=RecvReady:2 host.recv_stamped=RecvStamped:2 host.remove=Remove:1 ",
+        " host.remove_bytes=Remove:1 host.remove_tree=RemoveTree:1 host.rename=Rename:1 ",
+        " host.rename_bytes=Rename:1 host.rename_dir=RenameDir:1 host.rename_dir_bytes=RenameDir:1 ",
+        " host.resolve=Resolve:2r host.send_datagram_raw=DatagramSend:2 host.send_pair=SendPair:2 ",
+        " host.send_to_raw=DatagramSendTo:2 host.shared_abort_writer=SharedAbortWriter:2 ",
+        " host.shared_add=SharedAdd:2 host.shared_add_credit=SharedAddCredit:2 ",
+        " host.shared_add_writer=SharedAddWriter:2 host.shared_commit=SharedCommit:2 ",
+        " host.shared_credit=SharedCredit:2 host.shared_detach_reader=SharedDetachReader:2 ",
+        " host.shared_detach_writer=SharedDetachWriter:2 host.shared_forget=SharedForget:2 ",
+        " host.shared_hints=SharedHints:2 host.shared_info=SharedInfo:2 ",
+        " host.shared_receive=SharedReceive:2 host.shared_remove=SharedRemove:2 ",
+        " host.shared_remove_writer=SharedRemoveWriter:2 host.shared_reserve=SharedReserve:2 ",
+        " host.shared_send=SharedSend:2 host.shared_send_stamped=SharedSendStamped:2 ",
+        " host.shared_take=SharedTake:2 host.shared_take_selected=SharedTakeSelected:2 ",
+        " host.shared_take_stamped=SharedTakeStamped:2 host.shared_tx_stamp=SharedTxStamp:2 ",
+        " host.shared_tx_stamps_dropped=SharedTxStampsDropped:2 host.shared_watch=SharedWatch:2 ",
+        " host.shared_writable=SharedWritable:2 host.sleep_until=SleepUntil:4 ",
+        " host.sleep_until_wall=SleepUntilWall:4 host.stat=Stat:1 host.stat_bytes=Stat:1 ",
+        " host.stat_file=StatFile:1 host.stopped=Stopped:256 host.sync=Sync:1 host.sync_dir=SyncDir:1 ",
+        " host.tcp_quick_ack=TcpQuickAck:2 host.tcp_set_option=TcpSetOption:2 host.try_lock=TryLock:1 ",
+        " host.try_lock_shared=TryLockShared:1 host.udp_bind=UdpBind:2 host.udp_bind_group=UdpBindGroup:2 ",
+        " host.udp_local_addr=UdpLocalAddr:2 host.udp_open=UdpOpen:2 host.udp_recv=UdpRecv:2 ",
+        " host.udp_send=UdpSend:2 host.udp_try_recv=UdpTryRecv:2 host.unlock=Unlock:1 ",
+        " host.wait_until=WaitUntil:4 host.wall_ms=WallMs:4 host.write=Write:1 host.write_at=WriteAt:1 ",
+        " host.zero_at=ZeroAt:1 host.zero_extension=ZeroExtension:1 ",
+        " hse1.open_chunk_into=Hse1OpenChunk:2048 hse1.open_object=Hse1Open:2048 ",
+        " hse1.recipient=Hse1Recipient:2048 hse1.seal_chunk_into=Hse1SealChunk:0 ",
+        " hse1.seal_object=Hse1Seal:8 indexed.get=:0 inline.as_list=:0 inline.copy_from_slice=:0 ",
+        " inline.copy_within=:0 inline.from_bytes=:0 inline.lanes=:0 inline.prefetch=:0 ",
+        " inline.set_lanes=:0 inline.set_word_be=:0 inline.set_word_le=:0 inline.swap=:0 ",
+        " inline.word_be=:0 inline.word_le=:0 int.abs=:0 int.checked_add=:0 int.checked_div=:0 ",
+        " int.checked_mul=:0 int.checked_sub=:0 int.count_ones=:0 int.ilog2=:0 int.leading_zeros=:0 ",
+        " int.mul_wide=:0 int.narrow=:0 int.rotate_left=:0 int.rotate_right=:0 int.saturating_add=:0 ",
+        " int.saturating_mul=:0 int.saturating_sub=:0 int.swap_bytes=:0 int.trailing_zeros=:0 ",
+        " int.truncate=:0 int.try_narrow=:0 int.widen=:0 int.work_steps=:0 int.wrapping_add=:0 ",
+        " int.wrapping_mul=:0 int.wrapping_neg=:0 int.wrapping_shl=:0 int.wrapping_sub=:0 ",
+        " latest.handle=:0 latest.new=:0 latest.publish=:0 latest.read=:0 list.append=:0 list.capacity=:0 ",
+        " list.clear=:0 list.compare_bytes=:0 list.copy_from_slice=:0 list.copy_within=:0 list.fill=:0 ",
+        " list.fill_slice=:0 list.fill_within=:0 list.get=:0 list.lanes=:0 list.len=:0 list.new=:0 ",
+        " list.pop=:0 list.prefetch=:0 list.push=:0 list.put_lanes=:0 list.put_word_be=:0 ",
+        " list.put_word_le=:0 list.reserve=:0 list.set=:0 list.set_lanes=:0 list.set_word_be=:0 ",
+        " list.set_word_le=:0 list.slice=:0 list.slots_list_copy=:0 list.slots_list_shift=:0 ",
+        " list.slots_list_view=:0 list.slots_new=:0 list.swap=:0 list.truncate=:0 list.try_reserve=:0 ",
+        " list.with_capacity=:0 list.with_capacity_aligned=:0 list.word_be=:0 list.word_le=:0 ",
+        " list.work_steps=:0 log.work_steps=:0 map.advance=:0 map.bucket_entry=:0 map.candidate_equal=:0 ",
+        " map.capacity=:0 map.clear_index=:0 map.compact=:0 map.erase=:0 map.fast_class=:0 ",
+        " map.group_empty=:0 map.group_mask=:0 map.group_match=:0 map.group_vacant=:0 map.hash=:0 ",
+        " map.install=:0 map.kill=:0 map.len=:0 map.mode=:0 map.new=:0 map.place=:0 map.push_entry=:0 ",
+        " map.regrow=:0 map.set_meta=:0 map.set_strong=:0 map.set_strong_empty=:0 map.slot_key=:0 ",
+        " map.slot_meta=:0 map.slot_value=:0 map.slots=:0 map.strong=:0 map.strong_empty=:0 ",
+        " map.swap_value=:0 map.take_entry=:0 map.try_regrow=:0 map.with_value=:0 mldsa65.verify=:0 ",
+        " net.denials=NetDenials:2 net.info=TcpInfo:2 net.join=NetJoin:2 net.listener_addr=LocalAddr:2 ",
+        " net.local_addr=LocalAddr:2 net.narrow=NetNarrow:2 net.peer_addr=PeerAddr:2 ",
+        " net.permits_connect=NetPermitsConnect:2 net.read_info=ReadInfo:2 net.split=NetSplit:2 ",
+        " net.tcp_options=TcpOptions:2 net.write_info=WriteInfo:2 option.unwrap=:0 order.compare=:0 ",
+        " packet.mask=PacketMask:0 packet.open=PacketOpen:0 packet.open_into=PacketOpenInto:0 ",
+        " packet.seal=PacketSeal:0 packet.seal_into=PacketSealInto:0 places.call=PlacesCall:131072 ",
+        " places.child_exchange=ChildCall:4194304 places.decode_answer=:0 places.encode_argument=:0 ",
+        " places.hosted_call=PlaceHosted:0 places.hub_exchange=HubCall:2097152 ",
+        " places.link_accept=PlaceLinkAccept:0 places.link_close=PlaceLinkClose:0 ",
+        " places.link_open=PlaceLinkOpen:131074 places.link_recv=PlaceLinkRecv:0 ",
+        " places.link_send=PlaceLinkSend:0 places.narrow=PlacesNarrow:131072 ",
+        " places.scope=PlacesScope:131072 places.seed_read=SeedRead:262144 posted.new=:0 ",
+        " posted.publish=:0 posted.read=:0 posted.read_if_newer=:0 posted.reader=:0 ",
+        " process.trigger=ProcessTrigger:256 prof.count=:0 prof.enabled=:0 prof.link=:0 prof.mark=:0 ",
+        " prof.unit_state=:0 prof.value=:0 prof.word=:0 protected.combine2=:? protected.combine3=:? ",
+        " protected.combine4=:? protected.combine=:? protected.disclose2=:? protected.disclose3=:? ",
+        " protected.disclose4=:? protected.disclose=:? protected.draw=:? protected.reveal2=:? ",
+        " protected.reveal3=:? protected.reveal4=:? protected.reveal=:? protected.seal2=:? ",
+        " protected.seal3=:? protected.seal4=:? protected.seal=:? protected.seal_private=:? ",
+        " protected.update2=:? protected.update3=:? protected.update4=:? protected.update=:? ",
+        " provide.clock=ProvideClock:4p provide.commit=PortReply:0 provide.dir=ProvideDir:1p ",
+        " provide.exec=ProvideExec:8192p provide.fill=PortFill:0 provide.fill_packets=UdpFillPackets:0 ",
+        " provide.net=ProvideNet:2p provide.next=PortNext:0 provide.payload=CallPayload:0 ",
+        " provide.payload_prefix=CallPayloadPrefix:0 provide.process=ProvideProcess:256p ",
+        " provide.random=ProvideRandom:8p provide.random_tape=ProvideRandomTape:8p ",
+        " provide.secret=CallSecret:0 provide.stderr=ProvideStderr:32p ",
+        " provide.stderr_port=ProvideStderr:32p provide.stdout=ProvideStdout:16p ",
+        " provide.stdout_port=ProvideStdout:16p provide.word=CallWord:0 rc.new=:0 rc.share=:0 ",
+        " rc.try_unwrap=:0 rc.with_unique=:0 result.unwrap=:0 runtime.remaining_steps=:0 ",
+        " runtime.root_limit=:0 schedule.application=ScheduleApplication:0 ",
+        " schedule.dtls12=ScheduleDtls12:2048 schedule.finished=ScheduleFinished:0 ",
+        " schedule.header_mask=ScheduleHeaderMask:0 schedule.import_sframe=ScheduleImportSframe:2048 ",
+        " schedule.import_srtp=ScheduleImportSrtp:2048 schedule.import_traffic=ScheduleImportTraffic:2048 ",
+        " schedule.key_update=ScheduleKeyUpdate:0 schedule.next_opener=ScheduleNextOpener:0 ",
+        " schedule.opener=ScheduleOpener:0 schedule.quic_initial=ScheduleQuicInitial:0 ",
+        " schedule.retire=ScheduleRetire:0 schedule.sealer=ScheduleSealer:0 ",
+        " schedule.sealer_pair=ScheduleSealerPair:0 schedule.sframe_opener=ScheduleSframeOpener:0 ",
+        " schedule.sframe_ratchet=ScheduleSframeRatchet:0 schedule.sframe_sealer=ScheduleSframeSealer:0 ",
+        " schedule.sframe_send_overlaps=ScheduleSframeSendOverlaps:0 ",
+        " schedule.space_info_raw=ScheduleSpaceInfo:0 schedule.srtp=ScheduleSrtp:0 ",
+        " schedule.tls13=ScheduleTls13:2048 schedule.tls13_pq=ScheduleTls13Pq:2048 ",
+        " schedule.verify_finished=ScheduleVerifyFinished:0 secret.aead_open=SecretAeadOpen:2048 ",
+        " secret.aead_seal=SecretAeadSeal:2048 secret.agree=SecretAgree:2048 ",
+        " secret.agree_with=SecretAgreeWith:2048 secret.agreement_key=SecretAgreementKey:8 ",
+        " secret.answer_server=SecretAnswerServer:8 secret.derive_argon2id=SecretDeriveArgon2id:2048 ",
+        " secret.derive_base64=SecretDeriveBase64:2048 secret.derive_digest=SecretDeriveDigest:2048 ",
+        " secret.derive_hmac_sha256=SecretDeriveHmac:2048 secret.finish_client=SecretFinishClient:2048 ",
+        " secret.hmac_sha1=SecretHmacSha1:2048 secret.hmac_sha256=SecretHmac:2048 ",
+        " secret.hmac_sha384=SecretHmacSha384:2048 secret.hmac_sha512=SecretHmacSha512:2048 ",
+        " secret.jws_hmac_sign=SecretJwsHmacSign:2048 secret.jws_hmac_verify=SecretJwsHmacVerify:2048 ",
+        " secret.key_share=SecretKeyShare:8 secret.narrow=SecretNarrow:2048 ",
+        " secret.offer_client=SecretOfferClient:8 secret.public_key=SecretPublicKey:2048 ",
+        " secret.redact=SecretRedact:2048 secret.redact_finish=SecretRedactFinish:2048 ",
+        " secret.redactor=SecretRedactor:2048 secret.redactor_add=SecretRedactorAdd:2048 secret.render=:0 ",
+        " secret.scram_final_len=ScramFinalLen:2 secret.scram_sha256=ScramSha256:2050 ",
+        " secret.scram_verify=ScramVerify:2048 secret.seal=SecretSeal:2048 secret.share=SecretShare:2048 ",
+        " secret.sign=SecretSign:2056 secret.sign_key=SecretSignKey:8 ",
+        " secret.sign_key_from_seed=SecretSignKeyFromSeed:2048 ",
+        " secret.sign_tls_server_verify=SecretSignTlsServerVerify:2056 ",
+        " secret.ticket_key=SecretTicketKey:8 secret.ticket_open=SecretTicketOpen:2048 ",
+        " secret.ticket_seal=SecretTicketSeal:2048 secret.unwrap=SecretUnwrap:2048 ",
+        " secret.verify_hmac_sha1=SecretVerifyHmacSha1:2048 ",
+        " secret.verify_hmac_sha256=SecretVerifyHmac:2048 ",
+        " secret.verify_hmac_sha384=SecretVerifyHmacSha384:2048 ",
+        " secret.verify_hmac_sha512=SecretVerifyHmacSha512:2048 secret.wrap=SecretWrap:2048 seq.get=:0 ",
+        " seq.index_in=:0 seq.len=:0 seq.nth=:0 sha1.block=:0 sha1.blocks=:0 sha1.compress=:0 ",
+        " sha256.block=:0 sha256.blocks=:0 sha512.block=:0 sha512.blocks=:0 shared.new=:0 shared.share=:0 ",
+        " simd.abs=:0 simd.add=:0 simd.any=:0 simd.bitmask=:0 simd.cast=:0 simd.div=:0 simd.dot=:0 ",
+        " simd.eq=:0 simd.extract=:0 simd.from=:0 simd.from_bits=:0 simd.from_int=:0 simd.ge=:0 ",
+        " simd.gt=:0 simd.is_finite=:0 simd.is_nan=:0 simd.le=:0 simd.lt=:0 simd.madd_i16=:0 simd.max=:0 ",
+        " simd.min=:0 simd.mul=:0 simd.mul_add=:0 simd.mulhi_i16=:0 simd.narrow=:0 simd.narrow_pair=:0 ",
+        " simd.native_aes=:0 simd.native_clmul=:0 simd.ne=:0 simd.neg=:0 simd.pack_saturating=:0 ",
+        " simd.reduce_max=:0 simd.reduce_min=:0 simd.saturating_add=:0 simd.saturating_sub=:0 ",
+        " simd.select=:0 simd.shuffle=:0 simd.splat=:0 simd.sqrt=:0 simd.sub=:0 simd.sum=:0 ",
+        " simd.swizzle=:0 simd.to_bits=:0 simd.to_int=:0 simd.widen=:0 simd.widen_high=:0 ",
+        " simd.widen_low=:0 simd.wrapping_add=:0 simd.wrapping_mul=:0 simd.wrapping_sub=:0 ",
+        " span.builder=:0 span.finish=:0 span.get=:0 span.len=:0 span.push=:0 span.with_capacity=:0 ",
+        " stderr.is_terminal=StderrTerminal:32 stderr.size_word=StderrSize:32 stderr.write=Stderr:32 ",
+        " stderr.write_bytes=Stderr:32 stdin.is_terminal=StdinTerminal:64 stdin.read=StdinRead:64 ",
+        " stdin.read_secret=StdinSecret:64 stdout.is_terminal=StdoutTerminal:16 ",
+        " stdout.size_word=StdoutSize:16 stdout.write=Stdout:16 stdout.write_bytes=Stdout:16 ",
+        " string.as_bytes=:0 string.base64_tail_lanes=:0 string.base64_tail_publish=:0 ",
+        " string.base64_tail_quad=:0 string.byte_len=:0 string.fill_within=:0 string.new=:0 ",
+        " string.of_bytes=:0 string.push=:0 string.push_within=:0 string.reserve=:0 string.shorten=:0 ",
+        " string.to_bytes=:0 string.view_string=:0 string.work_steps=:0 target.unsupported=:0 ",
+        " task.cancel=Cancel:512 task.check_cancel=:0 task.give_back=:0 task.join=Join:512 ",
+        " task.spawn=Spawn:512 task.spawn_unit=SpawnUnit:512 task.spawn_unit_on=SpawnUnitOn:8389120 ",
+        " task.try_join=TryJoin:512 task.try_spawn=TrySpawn:512 task.widen=Widen:512 telemetry.add=:0 ",
+        " telemetry.cell=:0 telemetry.close=:0 telemetry.dim=:0 telemetry.dims=:0 telemetry.drain=:0 ",
+        " telemetry.emit=:0 telemetry.open=:0 text.as_string=:0 text.copy_in=:0 text.len=:0 ",
+        " tls.accept_raw=TlsAccept:2050 tls.accept_verified_raw=TlsAcceptVerified:2050 ",
+        " tls.accept_with_tickets=TlsAcceptWithTickets:2050 tls.alpn_offers=TlsAlpnOffers:2 ",
+        " tls.connect_presenting_raw=TlsConnectPresenting:2050 tls.connect_raw=TlsConnect:2 ",
+        " tls.derive_raw=TlsDerive:2048 tls.handshake_psk_raw=TlsHandshakePsk:2048 tls.hello=TlsHello:2 ",
+        " tls.resumption_master_raw=TlsResumptionMaster:2048 tls.send_secret_tracked=SendSecret:2050 ",
+        " tls.server_name=TlsServerName:2 tls.verified_name=TlsVerifiedName:2 unique.new=:0 ",
+        " writer.append=:0 writer.close=:0 writer.completed=:0 writer.last_completed=:0 writer.push=:0 ",
+        " writer.scalar=:0 ",
+    ]
+}
+
+// The operations function row `fi` makes and the rows it calls, in path order. A generic
+// function is checked only through its instances; a row without a body is a bound core
+// operation.
+fn card_node(
+    m: source.syntax.Module, c: Checked, table: Map[String, String], fi: u64, mut nodes: BodyNodes,
+) -> CardNode {
+    let mut node = card_empty()
+    let f = view m.functions[fi]
+    if signature_only(f) {
+        let mut key = string.new()
+        for part in m.units[int.widen(f.unit)].module {
+            string.push(mut key, part)
+            string.push(mut key, ".")
+        }
+        string.push(mut key, token_text(m, f.name))
+        card_apply(mut node, table, key)
+        return node
+    }
+    if f.generics.len > 0 && !f.codec_value {
+        for j in 0u64 .. list.len(m.functions) {
+            if j != fi && m.functions[j].name == f.name && m.functions[j].generics.len == 0 {
+                list.push(mut node.children, int.narrow(j))
+            }
+        }
+        if list.is_empty(node.children) {
+            card_unresolved(mut node, "a generic function without an instance has no checked body")
+        }
+        return node
+    }
+    list.clear(mut nodes.exprs)
+    list.clear(mut nodes.stmts)
+    list.clear(mut nodes.pats)
+    list.clear(mut nodes.pat_fields)
+    list.clear(mut nodes.args)
+    list.clear(mut nodes.formats)
+    walk_expr_nodes(m, mut nodes, f.body)
+    for ei in nodes.exprs {
+        let i: u64 = int.widen(ei)
+        if i >= list.len(c.kind) { continue }
+        let k = c.kind[i]
+        if k == FUNCTION || k == FUNCTION_VALUE {
+            if int.widen(c.target[i]) < list.len(m.functions) {
+                list.push(mut node.children, c.target[i])
+            } else {
+                card_unresolved(mut node, "a call has no checked target")
+            }
+        } else if k == WRITE_BYTES {
+            if (c.target[i] & 1) == 1 { card_operation(mut node, 16, "Stdout") } else { card_operation(mut node, 32, "Stderr") }
+        } else if k == STDIN_READ || k == STDIN_TRY_READ {
+            card_operation(mut node, 64, "StdinRead")
+        } else if k == ARGS_LEN || k == ARGS_GET {
+            card_operation(mut node, 1024, if k == ARGS_LEN { "ArgsLen" } else { "ArgsGet" })
+        } else if k == TELEMETRY {
+            let op = c.target[i]
+            if op == 5 || op == 6 {
+                card_operation(mut node, 1048576, if op == 5 { "TelemetryDrain" } else { "TelemetryCell" })
+            } else if op != 2 {
+                let names: List[String] = ["TelemetryEmit", "TelemetryAdd", "", "TelemetryOpen", "TelemetryClose"]
+                card_operation(mut node, 524288, names[int.widen(op)])
+            }
+        } else if k == LIBRARY_CALL || k == HANDLE_CALL || k == HANDLE_TAKE || k == HOST_CALL || k == ENV_CALL
+            || k == STREAM_PROVIDER || k == INTRINSIC_VALUE || k == WALL_MS || k == SET_WALL || k == CT_CALL {
+            match card_member(m, ei) {
+                Some(key) => card_apply(mut node, table, key),
+                None => if !(k == HANDLE_CALL && card_clone(m, ei)) {
+                    card_unresolved(mut node, "a core operation is not named by its module")
+                },
+            }
+        } else if k > CARD_LAST_KIND {
+            card_unresolved(mut node, "an operation the authority walk does not know")
+        }
+    }
+    list.sort_stable(mut node.children, scoped fn(a: u32, b: u32) -> Order {
+        order.compare(def_path(m, int.widen(a)), def_path(m, int.widen(b)))
+    })
+    let mut kept: List[u32] = list.new()
+    for ch in node.children {
+        if list.is_empty(kept) || kept[list.len(kept) - 1] != ch { list.push(mut kept, ch) }
+    }
+    node.children = take kept
+    node
+}
+
+// Every row `roots` reach, each with its operations.
+fn card_graph(m: source.syntax.Module, c: Checked, table: Map[String, String], roots: List[u32]) -> CardGraph {
+    let mut g = CardGraph(nodes: list.new(), rows: list.new(), slot: list.new())
+    list.fill(mut g.slot, list.len(m.functions), NONE)
+    let mut nodes = BodyNodes(
+        arguments: list.new(), structure: [0u32; 8], first_token: 0,
+        formats: list.new(), exprs: list.new(), stmts: list.new(),
+        pats: list.new(), pat_fields: list.new(), args: list.new(),
+    )
+    let mut queue = clone(roots)
+    let mut at = 0u64
+    while at < list.len(queue) {
+        let fi = queue[at]
+        at += 1
+        if g.slot[int.widen(fi)] != NONE { continue }
+        g.slot[int.widen(fi)] = int.narrow(list.len(g.nodes))
+        let node = card_node(m, c, table, int.widen(fi), mut nodes)
+        for ch in node.children { list.push(mut queue, ch) }
+        list.push(mut g.rows, fi)
+        list.push(mut g.nodes, node)
+    }
+    g
+}
+
+// What `roots` reach, breadth first in path order: each kind with its least witness path
+// from a root to an operation, and the first row the walk cannot follow.
+fn card_reach(m: source.syntax.Module, g: CardGraph, roots: List[u32]) -> CardReach {
+    let mut r = CardReach(kinds: 0, operations: list.new(), provided: 0, unresolved: None, witnesses: list.new())
+    for _ in 0u64 .. CARD_GRANTS { list.push(mut r.witnesses, string.new()) }
+    let mut parent: List[u32] = list.new()
+    let mut seen: List[bool] = list.new()
+    list.fill(mut parent, list.len(g.nodes), NONE)
+    list.fill(mut seen, list.len(g.nodes), false)
+    let mut queue: List[u32] = list.new()
+    for root in roots {
+        let s = g.slot[int.widen(root)]
+        if !seen[int.widen(s)] {
+            seen[int.widen(s)] = true
+            list.push(mut queue, s)
+        }
+    }
+    let mut at = 0u64
+    while at < list.len(queue) {
+        let s: u64 = int.widen(queue[at])
+        at += 1
+        let node = view g.nodes[s]
+        if !option.is_some(r.unresolved) {
+            if let Some(why) = view node.unresolved {
+                r.unresolved = Some("what \(def_path(m, int.widen(g.rows[s]))) reaches cannot be resolved: \(why)")
+            }
+        }
+        r.kinds = r.kinds | node.kinds
+        r.provided = r.provided | node.provided
+        for op in node.resolver { list.push(mut r.operations, clone(op)) }
+        for k in 0u64 .. CARD_GRANTS {
+            if string.is_empty(node.ops[k]) || !string.is_empty(r.witnesses[k]) { continue }
+            let mut hops: List[u32] = list.new()
+            let mut up = queue[at - 1]
+            while up != NONE {
+                list.push(mut hops, up)
+                up = parent[int.widen(up)]
+            }
+            let mut path = string.new()
+            let mut h = list.len(hops)
+            while h > 0 {
+                h -= 1
+                string.push(mut path, def_path(m, int.widen(g.rows[int.widen(hops[h])])))
+                string.push(mut path, " -> ")
+            }
+            string.push(mut path, node.ops[k])
+            r.witnesses[k] = take path
+        }
+        for ch in node.children {
+            let cs = g.slot[int.widen(ch)]
+            if !seen[int.widen(cs)] {
+                seen[int.widen(cs)] = true
+                parent[int.widen(cs)] = queue[at - 1]
+                list.push(mut queue, cs)
+            }
+        }
+    }
+    list.sort_stable(mut r.operations, scoped fn(a: String, b: String) -> Order { order.compare(a, b) })
+    let mut kept: List[String] = list.new()
+    for op in r.operations {
+        if list.is_empty(kept) || kept[list.len(kept) - 1] != op { list.push(mut kept, clone(op)) }
+    }
+    r.operations = take kept
+    r
+}
+
+// The grant kinds a manifest authority row allows, from its stream and capability bits.
+fn card_allowed(allowed: u32) -> u32 {
+    let from: List[u32] = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    let to: List[u32] = [64, 16, 32, 1024, 1, 512, 32768, 4, 4]
+    let mut mask = 0u32
+    for i in 0u64 .. list.len(from) {
+        if allowed & from[i] != 0 { mask = mask | to[i] }
+    }
+    mask
+}
+
+// Each dependency row whose package's exports reach a kind the row does not grant, or
+// whose reach is unresolved, refuses the check (CAP-10).
+fn card_refusal(m: source.syntax.Module, g: CardGraph, ceilings: List[DependencyCeiling]) -> Result[(), Refusal] {
+    let grants = card_grants()
+    let mut message = string.new()
+    let mut first: Option[DependencyCeiling] = None
+    for edge in ceilings {
+        let reach = card_reach(m, g, card_exports(m, edge.target))
+        let allowed = card_allowed(edge.allowed)
+        let row = "\(edge.manifest): dependencies.\(edge.alias): \(m.packages[int.widen(edge.target)].id)"
+        let mut text = string.new()
+        if let Some(why) = view reach.unresolved {
+            text = "\(row): \(why)"
+        } else if reach.kinds & ~allowed != 0 {
+            let mut denied = string.new()
+            let mut granted = string.new()
+            let mut witnesses = string.new()
+            for i in 0u64 .. CARD_GRANTS {
+                let k: u32 = int.narrow(i)
+                if (allowed >> k) & 1 == 1 {
+                    if !string.is_empty(granted) { string.push(mut granted, ", ") }
+                    string.push(mut granted, "\"\(grants[i])\"")
+                } else if (reach.kinds >> k) & 1 == 1 {
+                    if !string.is_empty(denied) { string.push(mut denied, ", ") }
+                    string.push(mut denied, grants[i])
+                    string.push(mut witnesses, "\n  \(grants[i]): \(reach.witnesses[i])")
+                }
+            }
+            text = "\(row) reaches \(denied), which authority = [\(granted)] does not grant\(witnesses)"
+        } else {
+            continue
+        }
+        if string.is_empty(message) { first = Some(clone(edge)) } else { string.push(mut message, "\nhirsel: ") }
+        string.push(mut message, text)
+    }
+    let Some(edge) = first else { return Ok(()) }
+    let mut r = refuse(m, 0, clone(message))
+    r.detail = detail(Finding(
+        rule: "CAP-10",
+        at: edge.span,
+        message: take message,
+        declared: Some(clone(edge.manifest)),
+        required: None,
+        related: [],
+    ))
+    Error(take r)
+}
