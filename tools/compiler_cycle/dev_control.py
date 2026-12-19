@@ -46,20 +46,20 @@ def grant_flags(target: str) -> tuple[str, ...]:
     )
 
 
-def verify_elf(image: bytes, target: str) -> None:
+def verify_elf(image: bytes, target: str, *, label: str = "dev-control", limit: int = IMAGE_LIMIT) -> None:
     expected_machine = {
         "x86_64-unknown-linux-gnu": b"\x3e\x00",
         "aarch64-unknown-linux-gnu": b"\xb7\x00",
     }[target]
     if len(image) < 64 or image[:6] != b"\x7fELF\x02\x01" or image[18:20] != expected_machine:
-        raise Refused(f"dev-control output is not a valid {target} ELF64 image")
-    if len(image) > IMAGE_LIMIT:
-        raise Refused(f"dev-control output of {len(image)} bytes exceeds its {IMAGE_LIMIT}-byte budget")
+        raise Refused(f"{label} output is not a valid {target} ELF64 image")
+    if len(image) > limit:
+        raise Refused(f"{label} output of {len(image)} bytes exceeds its {limit}-byte budget")
     home = os.environ.get("HOME", "")
     if home and home != "/" and home.encode("utf-8") in image:
-        raise Refused("dev-control image leaks user HOME path")
-    with tempfile.TemporaryDirectory(prefix="hirsel-dev-control-elf-") as tmp:
-        path = Path(tmp) / "dev-control"
+        raise Refused(f"{label} image leaks user HOME path")
+    with tempfile.TemporaryDirectory(prefix="hirsel-direct-elf-") as tmp:
+        path = Path(tmp) / label
         path.write_bytes(image)
         dyn = subprocess.check_output(["readelf", "-dW", str(path)], text=True)
         needed = []
@@ -70,11 +70,11 @@ def verify_elf(image: bytes, target: str) -> None:
                 if start >= 0 and end > start:
                     needed.append(line[start + 1 : end])
         if needed != ["libc.so.6"]:
-            raise Refused(f"dev-control DT_NEEDED must be ['libc.so.6'], found {needed}")
+            raise Refused(f"{label} DT_NEEDED must be ['libc.so.6'], found {needed}")
         syms = subprocess.check_output(["readelf", "-sW", str(path)], text=True)
         for line in syms.splitlines():
             if "hirsel_core_" in line:
-                raise Refused(f"dev-control contains unexpected hirsel_core_* symbol: {line.strip()}")
+                raise Refused(f"{label} contains unexpected hirsel_core_* symbol: {line.strip()}")
 
 
 def _build_darwin(

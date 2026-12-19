@@ -583,7 +583,7 @@ pub(super) fn run(
             )?;
             conclude(Outcome::Exit(0))
         }
-        Invocation::Lsp(_) => conclude(Outcome::Exit(crate::lsp::run(compiler)?)),
+        Invocation::Lsp(_) => conclude(Outcome::Exit(crate::language_server::run()?)),
         Invocation::Eval(request) => conclude(Outcome::Exit(crate::eval::run(compiler, request)?)),
         Invocation::Compiler(request) if remote_build_worker::requested(&request) => {
             crate::app_cli::refuse_remote(&request, &std::env::current_dir()?)?;

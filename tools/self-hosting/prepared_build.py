@@ -235,42 +235,6 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
     return (work / "cli").read_bytes()
 
 
-def _capture_compiler_member(driver, member, generated):
-    c_root = ROOT / "compiler"
-
-    def read_member_file(rel):
-        if rel in generated:
-            return generated[rel]
-        return _read_regular_nofollow(c_root / rel)
-
-    def plan(files):
-        raw = package_capture.capture(files)
-        proc = subprocess.run(
-            [*session.isolated_command(driver), "capture-paths", "--package", member, sha256(raw).hexdigest()],
-            input=raw,
-            capture_output=True,
-        )
-        if proc.returncode or proc.stderr:
-            raise Refused(f"{member} capture-paths refused ({proc.returncode}): {proc.stderr[:300]!r}")
-        lines = proc.stdout.decode("utf-8").splitlines()
-        if not lines:
-            raise Refused(f"{member} capture-paths returned empty output")
-        return lines[0], lines[1:]
-
-    files = {"hirsel.hcfg": read_member_file("hirsel.hcfg")}
-    head, listed = plan(files)
-    if head != "manifests":
-        raise Refused(f"{member} capture-paths returned unexpected manifests header: {head!r}")
-    for rel in listed:
-        files[rel] = read_member_file(rel)
-    head, listed = plan(files)
-    if head not in ("sources", "sources std@1"):
-        raise Refused(f"{member} capture-paths returned unexpected sources header: {head!r}")
-    for rel in listed:
-        files[rel] = read_member_file(rel)
-    return files
-
-
 def _build_lsp(cache, driver, driver_digest, kit, std_kit, diag_data):
     generated = {
         "hirsel-cli-args/diag_data.hirsel": diag_data,
@@ -278,7 +242,7 @@ def _build_lsp(cache, driver, driver_digest, kit, std_kit, diag_data):
         "hirsel-cli-args/lock_witness_data.hirsel": lock_witness.unit_bytes(ROOT),
         "hirsel-cli-args/settings_data.hirsel": settings_data.unit_bytes(ROOT),
     }
-    files = _capture_compiler_member(driver, "hirsel-lsp", generated)
+    files = package_capture.compiler_member(session.isolated_command(driver), ROOT / "compiler", "hirsel-lsp", generated)
     std_kit_sha = sha256(std_kit).hexdigest()
     shell, descriptor = kit
     spec = ComponentSpec(

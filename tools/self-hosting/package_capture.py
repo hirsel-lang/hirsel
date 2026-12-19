@@ -1,5 +1,6 @@
 """Direct capture framing and the frozen toolchain inventory."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,39 @@ import config_export
 def capture(files):
     return b"".join(struct.pack("<I", len(field)) + field
                     for path, data in files.items() for field in (path.encode(), data))
+
+
+def compiler_member(command, workspace, member, generated):
+    """Capture compiler workspace `member` as the Direct driver `command` plans it,
+    taking each path in `generated` from there instead of the workspace."""
+
+    def read(rel):
+        if rel in generated:
+            return generated[rel]
+        path = workspace / rel
+        if path.is_symlink() or not path.is_file():
+            raise bootstrap.Refused(f"expected a regular workspace file: {path}")
+        return path.read_bytes()
+
+    def plan(files):
+        raw = capture(files)
+        proc = subprocess.run([*command, "capture-paths", "--package", member, hashlib.sha256(raw).hexdigest()],
+                              input=raw, capture_output=True)
+        if proc.returncode or proc.stderr:
+            raise bootstrap.Refused(f"{member} capture-paths refused ({proc.returncode}): {proc.stderr[:300]!r}")
+        lines = proc.stdout.decode("utf-8").splitlines()
+        if not lines:
+            raise bootstrap.Refused(f"{member} capture-paths returned empty output")
+        return lines[0], lines[1:]
+
+    files = {"hirsel.hcfg": read("hirsel.hcfg")}
+    for expected in (("manifests",), ("sources", "sources std@1")):
+        head, listed = plan(files)
+        if head not in expected:
+            raise bootstrap.Refused(f"{member} capture-paths returned unexpected header: {head!r}")
+        for rel in listed:
+            files[rel] = read(rel)
+    return files
 
 
 def standard_library(root, binding, digest):
