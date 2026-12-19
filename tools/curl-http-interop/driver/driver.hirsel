@@ -1,0 +1,231 @@
+// Runs exchanges through std.http_client for tools/curl-http-interop/interop.py.
+//
+// Each standard input line is one case with space-separated fields: DEADLINE_MS,
+// REDIRECTS (`return` or the follow count), DECODE (0 or 1), BODY_MAX, FAIL (1 stops after a
+// head with status 400 or above, unread), then METHOD, URL, BODY and each header NAME and VALUE
+// in lower-case hex. Its result is one record per output line with hex fields: `url`,
+// `head VERSION STATUS REASON`, `field NAME VALUE`, `body DATA`, then `end`, or `error KIND`
+// once the fetch or a body read fails.
+const LINE_MAX: u64 = 67108864
+
+/// The input's space-separated fields.
+fn fields(input: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    let mut start: u64 = 0
+    for i in 0 .. list.len(input) {
+        if input[i] == 32 {
+            list.push(mut out, clone(list.slice(input, start, i)))
+            start = i + 1
+        }
+    }
+    list.push(mut out, clone(list.slice(input, start, list.len(input))))
+    take out
+}
+
+fn line_text(rows: List[Bytes], i: u64) -> Option[String] {
+    if i >= list.len(rows) {
+        return None
+    }
+    match string.from_utf8(clone(rows[i])) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn unhex(rows: List[Bytes], i: u64) -> Option[Bytes] {
+    match std.hex.decode_string(line_text(rows, i)?) {
+        Ok(take raw) => Some(take raw),
+        Error(_) => None,
+    }
+}
+
+fn unhex_text(rows: List[Bytes], i: u64) -> Option[String] {
+    match string.from_utf8(unhex(rows, i)?) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn net_kind(e: NetError) -> String {
+    match e {
+        Denied => "Denied",
+        Refused => "Refused",
+        Unreachable => "Unreachable",
+        InUse => "InUse",
+        Reset => "Reset",
+        TimedOut => "TimedOut",
+        Aborted => "Aborted",
+        Other(_) => "Other",
+        Tls(_) => "Tls",
+        BoundNotListening(_) => "BoundNotListening",
+        Oversize(..) => "Oversize",
+        Exhausted => "Exhausted",
+        NoSpace => "NoSpace",
+    }
+}
+
+fn http_kind(e: std.http_client.Error) -> String {
+    match e {
+        InvalidRequest => "InvalidRequest",
+        State => "State",
+        NoSpace => "NoSpace",
+        Connect(n) => "Connect.\(net_kind(n))",
+        Write(n) => "Write.\(net_kind(n))",
+        Receive(n) => "Receive.\(net_kind(n))",
+        MalformedHead => "MalformedHead",
+        UnsupportedSwitch => "UnsupportedSwitch",
+        BodyFraming => "BodyFraming",
+        TooLarge => "TooLarge",
+        TargetTooLarge => "TargetTooLarge",
+        FieldsTooLarge => "FieldsTooLarge",
+        Deadline => "Deadline",
+        Cancelled => "Cancelled",
+        PrematureEof => "PrematureEof",
+    }
+}
+
+fn fetch_kind(e: std.http_client.FetchError) -> String {
+    match e {
+        Http(h) => "Http.\(http_kind(h))",
+        Uncertain(h) => "Uncertain.\(http_kind(h))",
+        Url(_) => "Url",
+        Scheme => "Scheme",
+        UserInfo => "UserInfo",
+        Resolve(_) => "Resolve",
+        NoAddress => "NoAddress",
+        Location => "Location",
+        TooManyRedirects => "TooManyRedirects",
+        CrossOriginSecret => "CrossOriginSecret",
+        CrossOrigin => "CrossOrigin",
+        Coding(_) => "Coding",
+        Busy => "Busy",
+        Gone => "Gone",
+        Proxy(_) => "Proxy",
+        RedirectDenied => "RedirectDenied",
+    }
+}
+
+fn record(mut out: String, line: String) {
+    string.push(mut out, line)
+    string.push(mut out, "\n")
+}
+
+fn record_head(mut out: String, h: std.http_client.ResponseHead) {
+    let reason = std.hex.encode(std.http_client.reason(h))
+    record(
+        mut out,
+        "head \(std.http_client.version(h)) \(std.http_client.status(h)) \(reason)",
+    )
+    for i in 0 .. std.http_client.field_count(h) {
+        if let Some((name, value)) = std.http_client.field_at(h, i) {
+            record(mut out, "field \(std.hex.encode(name)) \(std.hex.encode(value))")
+        }
+    }
+}
+
+/// Runs one case and returns its result records, or None for a malformed case.
+fn run_case(n: Net, c: Clock, tasks: Tasks, case: Bytes) -> Option[String] waits {
+    let rows = fields(case)
+    let parsed_ms: Result[u64, ParseError] = int.parse(line_text(rows, 0)?)
+    let Ok(deadline_ms) = parsed_ms else {
+        return None
+    }
+    let policy = line_text(rows, 1)?
+    let redirects: std.http_client.Redirects = if policy == "return" {
+        Return
+    } else {
+        let parsed_count: Result[u8, ParseError] = int.parse(policy)
+        let Ok(count) = parsed_count else {
+            return None
+        }
+        Follow(count)
+    }
+    let parsed_max: Result[u64, ParseError] = int.parse(line_text(rows, 3)?)
+    let Ok(body_max) = parsed_max else {
+        return None
+    }
+    let mut cfg = std.http_client.limits(body_max)
+    cfg.redirects = redirects
+    cfg.decode = line_text(rows, 2)? == "1"
+    let fail = line_text(rows, 4)? == "1"
+    let method = unhex_text(rows, 5)?
+    let url = unhex_text(rows, 6)?
+    let body = unhex(rows, 7)?
+    let mut headers: List[std.http_client.Header] = list.new()
+    let mut i: u64 = 8
+    while i + 1 < list.len(rows) {
+        let name = unhex_text(rows, i)?
+        let value = unhex(rows, i + 1)?
+        list.push(mut headers, std.http_client.Header(name: take name, value: Public(take value)))
+        i += 2
+    }
+    if i != list.len(rows) {
+        return None
+    }
+    let mut segments: List[std.http_client.Segment] = list.new()
+    if list.len(body) > 0 {
+        list.push(mut segments, Plain(take body))
+    }
+    let mut out = string.new()
+    let Ok(p) = std.http_client.pool(n, c, tasks, System, PublicWeb1, cfg) else {
+        record(mut out, "error Pool")
+        return Some(take out)
+    }
+    let cl = std.http_client.handle(p)
+    let deadline = host.mono_ns(c) + deadline_ms * 1000000
+    let req = std.http_client.Fetch(
+        method: take method,
+        url: take url,
+        headers: take headers,
+        body: take segments,
+    )
+    let mut r = match std.http_client.fetch(cl, req, deadline) {
+        Ok(take response) => take response,
+        Error(e) => {
+            record(mut out, "error \(fetch_kind(e))")
+            return Some(take out)
+        },
+    }
+    record(mut out, "url \(std.hex.encode(string.as_bytes(std.http_client.fetch_url(r))))")
+    record_head(mut out, std.http_client.fetch_head(r))
+    if fail && std.http_client.status(std.http_client.fetch_head(r)) >= 400 {
+        record(mut out, "end")
+        return Some(take out)
+    }
+    let mut data: Bytes = list.with_capacity(65536)
+    loop {
+        if list.capacity(data) - list.len(data) < 4096 {
+            list.reserve(mut data, list.capacity(data))
+        }
+        match std.http_client.fetch_read(mut r, mut data) {
+            Ok(0) => break,
+            Ok(_) => (),
+            Error(e) => {
+                record(mut out, "body \(std.hex.encode(data))")
+                record(mut out, "error \(fetch_kind(e))")
+                return Some(take out)
+            },
+        }
+    }
+    record(mut out, "body \(std.hex.encode(data))")
+    record(mut out, "end")
+    Some(take out)
+}
+
+pub fn main(n: Net, c: Clock, tasks: Tasks, input: Stdin, out: Stdout) -> Result[(), String] waits {
+    let mut cases = std.io.lines(Stdin(input), LINE_MAX)
+    let mut line = string.new()
+    loop {
+        match std.io.read_line(mut cases, mut line) {
+            Ok(false) => return Ok(()),
+            Ok(true) => (),
+            Error(_) => return Error("standard input"),
+        }
+        let Some(result) = run_case(n, c, tasks, clone(string.as_bytes(line))) else {
+            return Error("malformed case")
+        }
+        if let Error(_) = stdout.write(out, result) {
+            return Error("standard output")
+        }
+    }
+}
