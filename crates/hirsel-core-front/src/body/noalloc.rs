@@ -212,7 +212,3 @@ impl Cx<'_, '_, '_> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "noalloc_tests.rs"]
-mod tests;

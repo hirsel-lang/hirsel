@@ -624,6 +624,3 @@ pub fn transition(to: ContentHash) -> Option<Arc<Transition>> {
     let transition = slot.as_ref()?.transition.as_ref()?;
     (transition.to == to).then(|| Arc::clone(transition))
 }
-
-#[cfg(test)]
-mod tests;

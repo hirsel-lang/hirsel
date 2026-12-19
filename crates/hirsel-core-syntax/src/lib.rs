@@ -1,5 +1,5 @@
 mod derive;
-#[cfg(any(feature = "formatter", test))]
+#[cfg(feature = "formatter")]
 mod format;
 mod grammar;
 mod lexer;
@@ -19,8 +19,6 @@ pub use format::{
     FormatAnchor, Formatted, format, format_anchored, format_generated, format_group_anchored,
     format_verified, syntax_digest, verify_format,
 };
-#[cfg(all(test, not(feature = "formatter")))]
-use format::{format, format_anchored, format_generated, format_verified};
 pub use lexer::{LexOutput, lex};
 pub use literals::{
     FormatSpec, byte_value, character_value, cooked_into, quoted_bytes, quoted_into,
@@ -37,15 +35,6 @@ pub use parser::{
 use std::ops::Range;
 pub use symbols::{Symbol, Symbols, keyword_symbol, sym};
 pub use token::*;
-
-#[cfg(test)]
-hirsel_guard::install!();
-#[cfg(test)]
-mod source_tests;
-#[cfg(test)]
-mod telemetry_records;
-#[cfg(test)]
-mod tests;
 
 macro_rules! ids { ($($name:ident),*) => {$(
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]

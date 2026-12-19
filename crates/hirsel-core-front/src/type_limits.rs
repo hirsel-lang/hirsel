@@ -379,6 +379,3 @@ fn mentions(
         _ => false,
     }
 }
-
-#[cfg(test)]
-mod tests;

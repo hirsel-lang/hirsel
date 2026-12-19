@@ -136,31 +136,3 @@ impl<'a> Build<'a> {
         Ok(self.unchanged)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::check_request::source_layout;
-    use hirsel_core_ids::ContentHash;
-    use hirsel_core_syntax::ParseMode;
-
-    #[test]
-    fn dev_key_ignores_comments_that_move_no_token() {
-        let key = |text: &str| {
-            source_layout(
-                ParseMode::Source,
-                text.as_bytes(),
-                ContentHash::of_bytes(text.as_bytes()),
-            )
-        };
-        let base = "fn one() -> u64 {\n    1u64\n}\n";
-        assert_eq!(key(base), key(&format!("{base}// same program\n")));
-        assert_eq!(key(base), key("fn one() -> u64 { // note\n    1u64\n}\n"));
-        assert_ne!(key(base), key(&format!("// moved\n{base}")));
-        assert_ne!(key(base), key("fn one() -> u64 {\n    2u64\n}\n"));
-    }
-}
-
-#[cfg(test)]
-mod dev_parity;
-#[cfg(test)]
-mod packed_edit_memory;

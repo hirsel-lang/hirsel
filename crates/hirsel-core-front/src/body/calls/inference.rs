@@ -350,10 +350,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         if self.discovery.active.is_some() && self.capture_frame.is_none() {
             return self.probe_in_place(check);
         }
-        #[cfg(test)]
-        {
-            self.out.probe_clones += 1;
-        }
         let mut emitter = Emitter::new();
         let mut probe = Cx::new(self.p, self.definition, &mut emitter);
         std::mem::swap(&mut self.t, &mut probe.t);
@@ -397,10 +393,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
             && probe.out.resource_refusal.is_none();
         probe.out.counts.bytes = 0;
         self.out.counts += probe.out.counts;
-        #[cfg(test)]
-        {
-            self.out.probe_clones += probe.out.probe_clones;
-        }
         std::mem::swap(&mut self.synth, &mut probe.synth);
         std::mem::swap(&mut self.discovery.open, &mut probe.discovery.open);
         std::mem::swap(&mut self.t, &mut probe.t);

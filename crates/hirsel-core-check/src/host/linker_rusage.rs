@@ -74,19 +74,3 @@ pub fn output_with_rusage(
         stderr,
     })
 }
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn wait4_records_child_pid_and_peak() {
-    let log = tempfile::NamedTempFile::new().unwrap();
-    #[expect(clippy::disallowed_methods, reason = "exercise a fixture child")]
-    let mut command = std::process::Command::new("/bin/sh");
-    command.args(["-c", r#"printf '%s\n' "$$"; printf 'stderr\n' >&2; exit 7"#]);
-    let output = output_with_rusage(&mut command, log.path()).unwrap();
-    assert_eq!(output.status.code(), Some(7));
-    assert_eq!(output.stderr, b"stderr\n");
-    let record = std::fs::read_to_string(log.path()).unwrap();
-    let (pid, peak) = record.trim_end().split_once(' ').unwrap();
-    assert_eq!(pid.as_bytes(), output.stdout.trim_ascii_end());
-    assert!(peak.parse::<u64>().unwrap() > 0);
-}

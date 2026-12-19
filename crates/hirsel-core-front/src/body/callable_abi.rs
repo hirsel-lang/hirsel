@@ -45,10 +45,6 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         result: TyId,
         buffer: &mut Vec<Param>,
     ) -> Result<SigId, &'static str> {
-        #[cfg(test)]
-        {
-            self.e.callable_signature_builds += 1;
-        }
         let _ = buffer;
         for &(_, ty) in params {
             self.rep(ty)?;

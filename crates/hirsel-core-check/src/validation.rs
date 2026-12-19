@@ -715,5 +715,3 @@ fn refused_operation(op: RtOp, allow_scopes: bool) -> Option<&'static str> {
 }
 
 pub mod builtin;
-#[cfg(test)]
-mod tests;

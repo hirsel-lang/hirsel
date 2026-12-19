@@ -2707,6 +2707,3 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         fact
     }
 }
-
-#[cfg(test)]
-mod cache_tests;

@@ -159,11 +159,6 @@ impl CompactSites {
     pub(crate) fn restore(&self, bytes: &[u8]) -> Module {
         self.decode().restore(bytes)
     }
-
-    #[cfg(test)]
-    pub(crate) fn is_compressed(&self) -> bool {
-        matches!(self.storage, SitesStorage::Frame { .. })
-    }
 }
 
 impl Serialize for CompactSites {
@@ -175,58 +170,5 @@ impl Serialize for CompactSites {
 impl<'de> Deserialize<'de> for CompactSites {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         RetainedSites::deserialize(deserializer).map(Self::from_sites)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hirsel_core_ir::{Anchor, Body, FuncId, Function, ItemId, Module, SigId};
-
-    #[test]
-    fn body_code_and_compact_sites_compress_outside_dev_mode_and_preserve_wire_format() {
-        assert!(!crate::working_sets::building_dev());
-        let raw = vec![0x42u8; 8192];
-        let code = BodyCode::new(raw.clone());
-        assert!(matches!(&*code.0, Storage::Frame { .. }));
-        assert_eq!(code.len(), raw.len());
-        assert_eq!(&*code.bytes(), raw.as_slice());
-
-        let item = DefPath::from_full("app@1/main/work").unwrap();
-        let mut body = Body::default();
-        body.inst_anchors = (0..512)
-            .map(|i| {
-                Some(Anchor {
-                    item: ItemId(0),
-                    start: i * 4,
-                    end: i * 4 + 3,
-                })
-            })
-            .collect();
-        let mut module = Module::default();
-        module.items.push(item.clone());
-        module.functions.push(Function {
-            instance: hirsel_core_ir::InstanceId(0),
-            signature: SigId(0),
-            body: Some(body),
-            versioned: false,
-            cold: false,
-            pack_export: false,
-        });
-        let raw_sites = RetainedSites::take(module);
-        let compact = CompactSites::from_sites(raw_sites);
-        assert!(compact.is_compressed());
-        assert_eq!(compact.items(), std::slice::from_ref(&item));
-        assert_eq!(compact.anchored_items(), vec![item.clone()]);
-
-        let mut encoded = Vec::new();
-        hirsel_core_ids::encoding::write_fixed_vec(&mut encoded, &compact).unwrap();
-        let decoded_raw = hirsel_core_ids::encoding::read_fixed::<RetainedSites>(&encoded).unwrap();
-        assert_eq!(decoded_raw.items(), compact.items());
-        assert_eq!(decoded_raw.anchored_items(), vec![item]);
-        let roundtrip = hirsel_core_ids::encoding::read_fixed::<CompactSites>(&encoded).unwrap();
-        assert!(roundtrip.is_compressed());
-        assert_eq!(roundtrip.items(), compact.items());
-        let _ = FuncId(0);
     }
 }

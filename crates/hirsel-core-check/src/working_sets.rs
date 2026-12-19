@@ -877,7 +877,3 @@ fn release_tier(tier: ShedTier, drop: &dyn Fn(SetId, u64) -> bool) {
 fn release(drop: &dyn Fn(SetId, u64) -> bool) {
     release_joined(None, drop);
 }
-
-#[cfg(test)]
-#[path = "working_sets/tests.rs"]
-mod tests;

@@ -885,6 +885,3 @@ impl<'a> Origins<'a> {
         loc
     }
 }
-
-#[cfg(test)]
-mod tests;

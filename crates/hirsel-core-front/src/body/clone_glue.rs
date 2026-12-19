@@ -888,6 +888,3 @@ impl<'c, 'a> Cx<'c, 'a, '_> {
         value
     }
 }
-
-#[cfg(test)]
-mod kernel_clone_tests;

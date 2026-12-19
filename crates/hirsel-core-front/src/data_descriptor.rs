@@ -438,7 +438,3 @@ fn shape_nodes(shape: &Shape) -> usize {
         _ => 0,
     }
 }
-
-#[cfg(test)]
-#[path = "data_descriptor_tests.rs"]
-mod tests;

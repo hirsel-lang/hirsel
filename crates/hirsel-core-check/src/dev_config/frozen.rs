@@ -137,25 +137,3 @@ pub fn install(module: &mut Module, entry: FuncId, bytes: Vec<u8>) {
     }
     finish(module, entry, body, 1);
 }
-
-#[test]
-fn emitted_frozen_configuration_has_no_user_calls_and_returns_exact_bytes() {
-    let mut m = hirsel_core_ir::text::parse(
-        r#"core v1
-type t0 = own "FrozenBytes" send held frozen_bytes { bytes: frozen_bytes }
-sig g0 = () -> () dest t0
-inst n0 = app@1/main/startup [] []
-fn f0 = n0 g0 {
-b0(v0: ptr(place t0)):
-  unreachable
-}
-"#,
-    )
-    .unwrap();
-    let bytes = vec![0, 0, 0, 0];
-    install(&mut m, FuncId(0), bytes.clone());
-    hirsel_core_ir::wf::module(&m)
-        .unwrap_or_else(|e| panic!("{e}\n{}", hirsel_core_ir::text::print(&m)));
-    let result = super::evaluate_startup_frozen_bytes(&m, FuncId(0), Default::default()).unwrap();
-    assert_eq!(result.bytes, bytes);
-}

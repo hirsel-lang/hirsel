@@ -12,10 +12,8 @@ use std::{io, path::Path, sync::Arc};
 mod boundary;
 mod capture;
 mod purity;
-use purity::{Condition, Failure, Proof};
-#[cfg(test)]
-mod tests;
 pub(super) use boundary::proven as boundaries;
+use purity::{Condition, Failure, Proof};
 pub(super) type PinProofs = BTreeMap<PackageId, Proof>;
 
 /// The same product that may now be published or tested, with the evidence from its

@@ -148,10 +148,6 @@ impl Emitter {
         self.editor_types = None;
         self.funcs.clear();
         self.callable_adapters.clear();
-        #[cfg(test)]
-        {
-            self.callable_signature_builds = 0;
-        }
         self.source_signatures.clear();
         self.code_param_sigs.clear();
         self.pointees.clear();

@@ -129,10 +129,6 @@ impl std::ops::IndexMut<usize> for Blocks {
     }
 }
 
-#[cfg(test)]
-#[path = "block_table_tests.rs"]
-mod block_table_tests;
-
 impl<'m, H: super::Host<'m>> super::Machine<'m, H> {
     pub(super) fn block_with_bytes(
         &mut self,

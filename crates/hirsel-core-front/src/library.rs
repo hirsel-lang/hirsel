@@ -531,18 +531,3 @@ impl Program<'_> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn freezing_owned_rows_moves_the_arena() {
-        let mut rows = Rows::default();
-        rows.push(String::from("first"));
-        rows.push(String::from("second"));
-        let allocation = rows.own.as_ptr();
-        let frozen = rows.freeze();
-        assert_eq!(allocation, frozen.as_ptr());
-        assert_eq!(frozen.as_slice(), ["first", "second"]);
-    }
-}

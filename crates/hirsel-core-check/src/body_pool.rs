@@ -194,16 +194,10 @@ pub(crate) fn check(
         threads: workers(),
         stack: hirsel_guard::JOB_STACK,
     };
-    #[cfg(test)]
-    let rendezvous = laws::RENDEZVOUS.with_borrow(Clone::clone);
     use hirsel_core_ids::ice::{self, Phase};
     let parent = ice::Parent::capture();
     hirsel_guard::in_order_on(pool, bodies, |body: BodyCheck| {
         let _request = parent.enter();
-        #[cfg(test)]
-        if let Some(rendezvous) = &rendezvous {
-            rendezvous.arrive(body.f);
-        }
         thread_local! {
             static EMITTER: std::cell::RefCell<Emitter> = std::cell::RefCell::new(Emitter::new());
         }
@@ -288,11 +282,7 @@ pub(crate) fn capture_anchors(
     captured
 }
 
-#[cfg(test)]
-#[path = "body_pool_laws.rs"]
-mod laws;
-
-#[cfg(any(test, feature = "test-fixtures"))]
+#[cfg(feature = "test-fixtures")]
 std::thread_local! {
     /// The body workers in place of [`hirsel_guard::jobs`]: a law checks
     /// one request at two widths in one process.
@@ -302,7 +292,7 @@ std::thread_local! {
 /// The threads a request checks its bodies on: `HIRSEL_JOBS`, or the calling
 /// thread alone while an instruction profile counts it.
 pub(super) fn workers() -> usize {
-    #[cfg(any(test, feature = "test-fixtures"))]
+    #[cfg(feature = "test-fixtures")]
     if let Some(workers) = WORKERS.get() {
         return workers;
     }

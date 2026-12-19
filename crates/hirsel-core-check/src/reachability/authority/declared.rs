@@ -269,9 +269,6 @@ fn solve(
     graph
 }
 
-#[cfg(test)]
-pub(crate) static SUMMARY_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 #[derive(Serialize, Deserialize)]
 struct StoredSummary {
     key: ContentHash,
@@ -522,8 +519,6 @@ pub(super) fn collect(
     }
     if let Ok((summary, false, updated)) = reuse {
         crate::meter::trace::mark("authority/summary unchanged");
-        #[cfg(test)]
-        SUMMARY_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if updated {
             store.put_keyed_value(key, &summary.to_stored())?;
         }

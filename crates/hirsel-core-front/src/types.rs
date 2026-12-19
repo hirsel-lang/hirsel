@@ -911,9 +911,3 @@ pub(crate) fn mentions_error(t: &impl TyRead, ty: TyId) -> bool {
 pub(crate) fn has_region(t: &impl TyRead, ty: TyId) -> bool {
     t.flags(ty).0 & TypeFlags::REGION != 0
 }
-
-#[cfg(test)]
-mod interner_tests;
-
-#[cfg(test)]
-mod callable_roots_tests;

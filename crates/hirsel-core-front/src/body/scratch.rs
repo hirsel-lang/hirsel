@@ -321,8 +321,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
             map_entries: s.map_entries,
             key_functions: s.key_functions,
             key_args: s.key_args,
-            #[cfg(test)]
-            key_metadata_builds: 0,
             patterns: patterns::Patterns::default(),
             call_scratch: s.call_scratch,
             diagnostic_callee: None,

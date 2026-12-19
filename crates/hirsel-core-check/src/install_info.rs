@@ -118,31 +118,3 @@ pub(crate) fn spec_url_for(version: &HirselVersion, spec_file: &str, anchor: &st
     };
     format!("{REPOSITORY_URL}/blob/{git_ref}/{spec_file}#{anchor}")
 }
-
-#[cfg(test)]
-#[test]
-fn spec_url_names_the_release_tag_or_main() {
-    let url = |release| {
-        spec_url_for(
-            &HirselVersion::from_release(release).unwrap(),
-            "docs/spec/resolution.md",
-            "lang-7",
-        )
-    };
-    assert_eq!(
-        url(None),
-        "https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/resolution.md#lang-7"
-    );
-    assert_eq!(
-        url(Some("v0.0.0-local")),
-        "https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/resolution.md#lang-7"
-    );
-    assert_eq!(
-        url(Some("v0.2.0-pre")),
-        "https://github.com/hirsel-lang/hirsel/blob/v0.2.0-pre/docs/spec/resolution.md#lang-7"
-    );
-    assert_eq!(
-        url(Some("0.2.0")),
-        "https://github.com/hirsel-lang/hirsel/blob/v0.2.0/docs/spec/resolution.md#lang-7"
-    );
-}

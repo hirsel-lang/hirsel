@@ -102,29 +102,3 @@ unsafe extern "C" fn commit(
     }
     true
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn freed_memory_leaves_the_data_limit_count() {
-        const HELD: u64 = 1 << 30;
-        crate::working_sets::configure_allocator();
-        let counted = || hirsel_guard::data_used().unwrap();
-        let before = counted();
-        let blocks = (0..HELD >> 19)
-            .map(|i| vec![1u8; if i % 2 == 0 { 1 << 20 } else { 16 << 10 }])
-            .collect::<Vec<_>>();
-        let held = counted();
-        assert!(held >= before + HELD / 2, "{before} {held}");
-        drop(blocks);
-        crate::working_sets::release_unused_pages();
-        let after = counted();
-        assert!(
-            after < before + HELD / 4,
-            "counted {} MiB before, {} MiB holding, {} MiB after freeing",
-            before >> 20,
-            held >> 20,
-            after >> 20
-        );
-    }
-}

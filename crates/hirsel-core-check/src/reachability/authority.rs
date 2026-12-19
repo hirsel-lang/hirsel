@@ -8,8 +8,6 @@ mod declared;
 pub use card::{
     Card, Cards, Verdict, carried, carried_names, held_capabilities, holds_function, names,
 };
-#[cfg(test)]
-pub(crate) use declared::{SUMMARY_HITS, persisted};
 use std::collections::VecDeque;
 
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -635,19 +633,4 @@ fn test_sources(
             .map(|f| f.file),
     );
     Ok(test_sources)
-}
-
-#[cfg(test)]
-pub(crate) fn collect_with(
-    product: &CheckProduct,
-    inputs: &CorpusManifest,
-    links: &dyn Fn(
-        &DefPath,
-        &DefinitionProduct,
-    ) -> io::Result<
-        std::sync::Arc<hirsel_core_front::authority_dependencies::Dependencies>,
-    >,
-) -> io::Result<Facts> {
-    let test_sources = test_sources(product, std::iter::empty())?;
-    declared::collect(product, inputs, None, &test_sources, None, links)
 }

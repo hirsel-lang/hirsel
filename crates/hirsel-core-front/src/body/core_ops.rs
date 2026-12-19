@@ -10,8 +10,6 @@ mod charge;
 mod code;
 mod conn;
 mod cred;
-#[cfg(test)]
-mod declarations;
 mod flow;
 mod handover;
 mod held;
@@ -43,13 +41,9 @@ mod tls_result;
 mod udp_runtime;
 mod until;
 mod with_unique;
-#[cfg(test)]
-use binding::OPERATIONS;
 pub(crate) use binding::binding;
 pub(crate) use binding::protected_form;
 pub(super) use binding::simd_call;
-#[cfg(test)]
-pub(crate) use declarations::{assert_declarations, assert_no_ambient_input};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Kernel {
@@ -146,10 +140,6 @@ struct Entry {
     module: &'static str,
     name: &'static str,
     lane: Lane,
-    #[cfg(test)]
-    class: &'static str,
-    #[cfg(test)]
-    private: bool,
 }
 impl<'c, 'a> Cx<'c, 'a, '_> {
     fn runtime_kernel(

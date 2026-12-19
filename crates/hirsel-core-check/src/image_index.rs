@@ -994,6 +994,3 @@ impl Source for DiskIndex {
         self.probe_slots(pages, table, section, slots, key, hash)
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -2,7 +2,7 @@ use super::*;
 
 macro_rules! operations {
     ($(($module:literal, $name:literal, $lane:expr, $class:literal, $owner:literal, $private:literal)),* $(,)?) => {
-        pub(super) const OPERATIONS: &[Entry] = &[$(Entry { module: $module, name: $name, lane: $lane, #[cfg(test)] class: $class, #[cfg(test)] private: $private }),*];
+        pub(super) const OPERATIONS: &[Entry] = &[$(Entry { module: $module, name: $name, lane: $lane }),*];
     };
 }
 

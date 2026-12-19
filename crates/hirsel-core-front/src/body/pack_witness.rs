@@ -4,10 +4,6 @@ use crate::identity::closed_type_text;
 use hirsel_core_ids::ContentHash;
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-#[path = "pack_witness_tests.rs"]
-mod tests;
-
 fn count(bytes: &mut Vec<u8>, n: usize) -> Option<()> {
     bytes.extend_from_slice(&u32::try_from(n).ok()?.to_le_bytes());
     Some(())

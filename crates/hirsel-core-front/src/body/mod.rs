@@ -121,8 +121,6 @@ pub struct Emitter {
     editor_types: Option<(Vec<EditorType>, Vec<ShadowedArm>)>,
     funcs: hashbrown::HashTable<(u64, FuncId)>,
     callable_adapters: HashMap<(FuncId, SigId), (FuncId, Option<GenericTemplate>)>,
-    #[cfg(test)]
-    pub(crate) callable_signature_builds: usize,
     source_signatures: SourceSignatures,
     code_param_sigs: std::collections::BTreeMap<SigId, crate::layout::ParamSigKind>,
     pointees: crate::layout::PointeeMap,
@@ -991,8 +989,6 @@ struct Cx<'c, 'a, 'e> {
     map_entries: HashMap<(TyId, TyId), maps::MapEntry>,
     key_functions: HashMap<(TyId, key_glue::KeyOp), (TypeId, FuncId, Rep)>,
     key_args: Vec<Arg>,
-    #[cfg(test)]
-    key_metadata_builds: usize,
     patterns: patterns::Patterns,
     call_scratch: Vec<calls::CallScratch>,
     diagnostic_callee: Option<calls::DiagnosticCallee>,
@@ -2179,9 +2175,6 @@ impl<'c, 'a, 'e> Cx<'c, 'a, 'e> {
         (ERROR, None)
     }
 }
-
-#[cfg(test)]
-mod row_cache_tests;
 
 mod instances;
 use instances::hub_codec_body;

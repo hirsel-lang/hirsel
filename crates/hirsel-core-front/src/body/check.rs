@@ -32,8 +32,6 @@ pub struct CoreCheck {
     pub columns: crate::ColumnsChecks,
     pub constructor_types: std::collections::BTreeSet<DefPath>,
     pub computed: std::collections::BTreeSet<hirsel_core_ir::Deferred>,
-    #[cfg(test)]
-    pub probe_clones: usize,
 }
 
 impl CoreCheck {

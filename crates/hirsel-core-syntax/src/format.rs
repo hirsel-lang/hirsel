@@ -6,8 +6,6 @@ mod verify;
 
 use crate::*;
 use std::io;
-#[cfg(test)]
-pub(crate) use verify::same_ast;
 pub use verify::{syntax_digest, verify_format};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

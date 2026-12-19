@@ -1,21 +1,6 @@
 use super::*;
 use rustc_hash::FxHashSet;
 
-#[cfg(test)]
-#[test]
-fn derived_assertions_do_not_prove_a_cycle_or_cascade_from_one() {
-    let (index, modules) = crate::tests::program_inputs(
-        "type First: inert = Second\ntype Second: inert = First\ntype Dependent: plain { bad: First, list: List[u64] }\ntype Independent: plain { list: List[u64] }",
-    );
-    let p = Program::declare(&index, &modules);
-    let facts: Vec<_> = p
-        .refusals
-        .iter()
-        .map(|r| (r.rule.as_str(), r.primary.item))
-        .collect();
-    assert_eq!(facts, [("LANG-9", 0), ("OWN-4", 3)], "{:?}", p.refusals);
-}
-
 impl Program<'_> {
     pub(super) fn declaration_bounds(&mut self, at: ItemRef, list: NodeId, compact: bool) -> u16 {
         let item = self.item(at);

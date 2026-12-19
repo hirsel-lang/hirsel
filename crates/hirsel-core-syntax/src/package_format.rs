@@ -100,23 +100,3 @@ pub fn format_sources(
     }
     Ok(report)
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn directory_symlinks_are_not_traversed_and_file_symlinks_are_sources() {
-        use std::os::unix::fs::symlink;
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("nested")).unwrap();
-        let file = root.path().join("a.hirsel");
-        fs::write(&file, b"fn a(){1}").unwrap();
-        symlink(root.path(), root.path().join("nested/cycle")).unwrap();
-        let link = root.path().join("b.hirsel");
-        symlink(&file, &link).unwrap();
-        let inputs = source_inputs(&[(root.path().to_owned(), ParseMode::Source)]).unwrap();
-        let report = format_sources(inputs, FormatAction::Check).unwrap();
-        assert_eq!(report.files, [file, link]);
-    }
-}

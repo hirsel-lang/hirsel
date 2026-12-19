@@ -701,7 +701,3 @@ pub use hirsel_core_ids::encoding::encode_fixed as encode;
 pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     encoding::read_fixed(bytes).ok()
 }
-
-#[cfg(test)]
-#[path = "body_repair_tests.rs"]
-mod body_repair_tests;

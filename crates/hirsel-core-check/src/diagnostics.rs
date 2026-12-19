@@ -926,6 +926,3 @@ pub fn line_column(text: &[u8], offset: usize) -> (usize, usize) {
 }
 
 pub mod interface;
-
-#[cfg(test)]
-mod tests;

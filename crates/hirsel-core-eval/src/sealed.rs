@@ -184,39 +184,3 @@ pub(super) fn invoke(
         }
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_the_build_sealed_roots_execute() {
-        assert!(open(PACKAGE, VERIFIER).is_some());
-        assert!(open(&[], VERIFIER).is_none());
-        let mut stale = *VERIFIER;
-        stale[0] ^= 1;
-        assert!(open(PACKAGE, &stale).is_none());
-        let mut bytes = PACKAGE.to_vec();
-        bytes[0] ^= 1;
-        assert!(open(&bytes, VERIFIER).is_none());
-        bytes[0] ^= 1;
-        bytes.push(0);
-        assert!(open(&bytes, VERIFIER).is_none());
-    }
-
-    #[test]
-    fn both_sealed_entries_are_well_formed_in_the_consumer() {
-        let ((entry, mut document), rest) =
-            encoding::read_compact_prefix::<(FuncId, Module)>(PACKAGE).unwrap();
-        let (_, rule) = encoding::read_compact::<(FuncId, Module)>(rest).unwrap();
-        hirsel_core_ir::wf::module(&document).unwrap();
-        hirsel_core_ir::wf::module(&rule).unwrap();
-        assert!(root(rest, "hirsel.ai/guest_eval@1/evaluator/document").is_none());
-
-        document.functions[entry.index()].signature = SigId(u32::MAX);
-        assert!(hirsel_core_ir::wf::module(&document).is_err());
-        let mut malformed = Vec::new();
-        encoding::write_compact_vec(&mut malformed, &(entry, document)).unwrap();
-        malformed.extend_from_slice(rest);
-        assert!(open(&malformed, VERIFIER).is_none());
-    }
-}

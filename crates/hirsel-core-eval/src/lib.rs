@@ -96,17 +96,10 @@ pub use map::run_map_observed;
 mod net;
 mod tcp_options;
 pub use net::{Network, run_network_into};
-#[cfg(test)]
-mod net_tests;
-#[cfg(test)]
-mod tests;
 pub use pure::{
     EnclosingRefusal, Engine, PureInput, PureModule, PureOperation, PureRun, PureScope, PureStop,
     PureWorkspace, WorkspaceCapacity, frame_charges, run_pure, run_pure_scoped,
 };
-
-#[cfg(test)]
-hirsel_guard::install!();
 
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::dir_port::{DirOp, reply};

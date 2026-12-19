@@ -1,6 +1,3 @@
-#[cfg(test)]
-hirsel_guard::install!();
-
 mod body;
 mod callable;
 pub mod codec_decls;
@@ -837,22 +834,5 @@ fn def_path<'r>(decls: &'r Rows<TypeDecl>, fns: &'r Rows<FnDecl>, def: Def) -> &
         Def::Fn(f) => &fns[f as usize].path,
     }
 }
-
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod tests_field_bounds;
-#[cfg(test)]
-mod tests_keyword_names;
-#[cfg(test)]
-mod tests_match_switch;
-#[cfg(test)]
-mod tests_pattern_loans;
-#[cfg(test)]
-mod tests_qualified_variants;
-#[cfg(test)]
-mod tests_remade_join;
-#[cfg(test)]
-mod tests_step_scopes;
 
 pub use hirsel_core_ids::cost_scope;

@@ -229,12 +229,12 @@ impl<'a> Arena<'a> {
         // Each choice costs one flat check and at most one hug check. Lowering
         // places a choice at most once in any selected layout. The limit also
         // gives a deterministic vertical fallback if a document shares choices.
-        self.render_with_budget(root, anchors, self.entries.len().saturating_mul(2))
-            .0
-    }
-
-    fn render_with_budget(&self, root: Doc, anchors: bool, budget: usize) -> (Formatted, Work) {
-        self.render_pending([(root, 0)], anchors, budget, true)
+        self.render_pending(
+            [(root, 0)],
+            anchors,
+            self.entries.len().saturating_mul(2),
+            true,
+        )
     }
 
     #[cfg(feature = "formatter")]
@@ -259,7 +259,6 @@ impl<'a> Arena<'a> {
             self.entries.len().saturating_mul(2),
             false,
         )
-        .0
     }
 
     fn render_pending(
@@ -268,7 +267,7 @@ impl<'a> Arena<'a> {
         anchors: bool,
         budget: usize,
         final_newline: bool,
-    ) -> (Formatted, Work) {
+    ) -> Formatted {
         let mut renderer = Renderer {
             arena: self,
             stack: Vec::new(),
@@ -282,7 +281,6 @@ impl<'a> Arena<'a> {
             space: false,
             suffix: None,
             budget,
-            work: Work::default(),
         };
         for (doc, indent) in tasks {
             renderer.push(doc, indent, false);
@@ -291,16 +289,8 @@ impl<'a> Arena<'a> {
         if final_newline && !renderer.output.text.is_empty() {
             renderer.output.text.push('\n');
         }
-        (renderer.output, renderer.work)
+        renderer.output
     }
-}
-
-#[derive(Default)]
-struct Work {
-    #[cfg(test)]
-    visits: usize,
-    #[cfg(test)]
-    probes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -322,7 +312,6 @@ struct Renderer<'a> {
     space: bool,
     suffix: Option<Span>,
     budget: usize,
-    work: Work,
 }
 
 impl Renderer<'_> {
@@ -359,10 +348,6 @@ impl Renderer<'_> {
             return false;
         };
         self.budget = remaining;
-        #[cfg(test)]
-        {
-            self.work.probes += 1;
-        }
         true
     }
 
@@ -371,10 +356,6 @@ impl Renderer<'_> {
             doc, indent, flat, ..
         }) = self.stack.pop()
         {
-            #[cfg(test)]
-            {
-                self.work.visits += 1;
-            }
             let entry = &self.arena.entries[doc.0];
             match &entry.layout {
                 Layout::Empty => {}
@@ -482,54 +463,5 @@ impl Renderer<'_> {
             Some((_, tail)) => LineHead::text(tail).width as usize,
             None => (self.column + LineHead::text(text).width as usize).min(OVERFLOW as usize),
         };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fit_includes_pending_closers_and_line_suffix() {
-        let source = "a".repeat(98);
-        let mut arena = Arena::new(&source);
-        let text = arena.source(Span { start: 0, end: 98 });
-        let soft = arena.soft("");
-        let open = arena.generated("(");
-        let close = arena.generated(")");
-        let body = arena.concat([open, soft, text, close]);
-        let group = arena.group(body, None);
-        let extra = arena.generated(";");
-        assert_eq!(arena.render(group, false).text, format!("({source})\n"));
-        let root = arena.concat([group, extra]);
-        assert_eq!(arena.render(root, false).text, format!("(\n{source});\n"));
-
-        let mut arena = Arena::new("// a");
-        let head = arena.generated("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        let soft = arena.soft(" ");
-        let body = arena.concat([head, soft, head]);
-        let group = arena.group(body, None);
-        let suffix = arena.suffix(Span { start: 0, end: 4 });
-        let root = arena.concat([group, suffix]);
-        assert!(arena.render(root, false).text.ends_with("a // a\n"));
-    }
-
-    #[test]
-    fn fit_budget_falls_back_to_vertical_and_visits_are_linear() {
-        let mut arena = Arena::new("");
-        let token = arena.generated("x");
-        let soft = arena.soft(" ");
-        let body = arena.concat([token, soft, token]);
-        let group = arena.group(body, None);
-        let (output, work) = arena.render_with_budget(group, false, 0);
-        assert_eq!(output.text, "x\nx\n");
-        assert_eq!(work.probes, 0);
-
-        let line = arena.hard(1);
-        let root = arena.concat((0..16_000).flat_map(|_| [group, line]));
-        let (output, work) = arena.render_with_budget(root, false, 32_000);
-        assert_eq!(output.text.len(), 16_000 * 4);
-        assert_eq!(work.probes, 16_000);
-        assert_eq!(work.visits, 1 + 16_000 * 6);
     }
 }

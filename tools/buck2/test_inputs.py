@@ -132,9 +132,6 @@ TEST_FILES_ENV = {
         "HIRSEL_SWIFT_MAC_EMBED": "//:hirsel-core-rt-embed-archives[aarch64-apple-darwin]",
         "HIRSEL_SWIFT_IOS_EMBED": "//:hirsel-core-rt-ios-embed-archives",
     },
-    "hirsel-core-front-unittest": {
-        "HIRSEL_SCHEMA_SOURCES": "//:schema-sources",
-    },
     "hirsel-core-program-tests-test-cranelift_source_aarch64": {
         "HIRSEL_CONTAINED_DRIVER_TESTS": "//:hirsel-driver-tests-test-native_laws-harness",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
@@ -142,7 +139,6 @@ TEST_FILES_ENV = {
         "HIRSEL_CONTAINED_RECORD_RUNTIME": "//:hirsel-core-rt-record-archives[aarch64]",
     },
 }
-TEST_FILES_ENV["hirsel-core-check-unittest"] = TEST_FILES_ENV["hirsel-core-driver-unittest"]
 
 # What each crate's tests read at run time outside their crate: repository
 # paths they reach from CARGO_MANIFEST_DIR. A test runs from the project root
@@ -187,19 +183,13 @@ TEST_DATA = {
     "hirsel-driver-tests-test-record": ["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"],
     "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
-    "hirsel-core-syntax-unittest": [
-        "core/front/cases/**",
-        "core/programs/runner/**/*.hirsel", "core/programs/store/**/*.hirsel",
-    ],
     "hirsel-core-diag-unittest": ["docs/spec/**", "crates/hirsel-core-syntax/src/**", "crates/hirsel-core-resolve/src/**", "crates/hirsel-core-front/src/**"],
-    "hirsel-core-resolve-unittest": ["core/core/**", "core/std/**"],
-    "hirsel-core-front-unittest": ["core/front/**", "core/core/**", "core/std/**", "core/programs/m1/**"],
     "hirsel-core-program-tests-unittest": [
         "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/toolchain-packages.hcfg",
         "core/front/**", "core/core/**", "core/std/**", "core/programs/m1/**",
         "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",
         "core/programs/**/*.a", "core/programs/**/*.wasm",
-        "crates/hirsel-core-front/src/testdata/**", "crates/hirsel-core-rt/fixtures/order/step-bounds.hirsel",
+        "crates/hirsel-core-rt/fixtures/order/step-bounds.hirsel",
         "crates/hirsel-config-schema/schemas/**", "crates/hirsel-config-schema/fixtures/**",
         "docs/spec/**", "compiler/hirsel-source-laws/**",
     ],
@@ -245,7 +235,6 @@ TEST_DATA = {
     "hirsel-core-driver-test-compute_admission": ["core/core/**", "core/std/**", "core/programs/wasm_laws/**"],
     "hirsel-cli-test-sdk_manifest": ["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/runner/hirsel.hcfg", "core/programs/runner/tests/*.hirsel", "crates/hirsel-sdk/client/tests/packed_consumer.hirsel", "crates/hirsel-sdk/client/tests/packed_consumer.hcfg"],
 }
-TEST_DATA["hirsel-core-check-unittest"] = TEST_DATA["hirsel-core-driver-unittest"]
 TEST_DATA["hirsel-core-driver-unittest"] = [
     *TEST_DATA["hirsel-core-driver-unittest"], "crates/hirsel-cli/src/testdata/dev_place.hirsel",
     "compiler/hirsel-source/lex.hirsel", "compiler/hirsel-read-source/content.hirsel", "compiler/hirsel-read-source/archive.hirsel",

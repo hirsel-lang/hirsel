@@ -14,10 +14,6 @@ mod checked;
 mod launch;
 mod link;
 mod program;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod two_client_fixtures;
 
 pub use checked::{CheckedDriver, CheckedDriverError, CheckedHeader, build_inventory};
 pub use hirsel_core_layout::driver_abi::inventory::{

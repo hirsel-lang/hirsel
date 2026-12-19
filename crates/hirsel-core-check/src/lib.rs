@@ -1,6 +1,5 @@
 //! Check explicit source and signature snapshots into checked products, with no code generation engine.
-#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
-#![cfg_attr(test, allow(clippy::disallowed_methods))]
+#![deny(clippy::disallowed_methods)]
 #[macro_use(eprintln)]
 extern crate hirsel_guard;
 pub mod analysis;
@@ -9,15 +8,13 @@ pub use checked::Driver;
 pub use hirsel_core_ids::module_build::ExportSelection;
 pub mod code_store;
 use checked::{AuthorityReport, CheckReuse, Checked};
+pub mod codec_schema;
 pub mod diagnostics;
+pub mod entry_binding;
 pub mod entry_show;
 pub mod foreign_header;
 pub mod image;
 pub mod image_index;
-#[cfg(test)]
-use hirsel_test_platform::loopback;
-pub mod codec_schema;
-pub mod entry_binding;
 pub mod pass_facts;
 pub mod product;
 pub mod store_retain;
@@ -83,9 +80,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io, path::Path, path::PathBuf, sync::Arc};
 pub use store::Store;
-#[cfg(test)]
-hirsel_guard::install!();
-#[cfg(any(test, feature = "test-fixtures"))]
+#[cfg(feature = "test-fixtures")]
 pub mod test_requests;
 pub fn package(name: &str) -> PackageId {
     PackageId::v1(name)
@@ -992,8 +987,6 @@ impl Driver {
         Ok(Checked::Product(result, record.map(|(_, key)| key)))
     }
 }
-#[cfg(test)]
-use hirsel_test_platform::openat2_required;
 pub mod dev_build;
 pub mod editor_cache;
 pub mod working_sets;

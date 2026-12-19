@@ -789,7 +789,3 @@ pub(super) fn calls(body: &mut Body) {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "remap_tests.rs"]
-mod tests;

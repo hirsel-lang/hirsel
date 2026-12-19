@@ -7,11 +7,3 @@ pub use corpus::*;
 pub use discovery::*;
 pub use index::*;
 pub use resolve::*;
-#[cfg(test)]
-hirsel_guard::install!();
-#[cfg(test)]
-mod discovery_tests;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod visible_tests;

@@ -323,7 +323,3 @@ pub fn project_card(card: &Card) -> CardProjection<'_> {
         verdict: card.verdict(),
     }
 }
-
-#[cfg(test)]
-#[path = "card_tests.rs"]
-mod tests;

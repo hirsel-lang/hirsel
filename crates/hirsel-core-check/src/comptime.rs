@@ -265,15 +265,6 @@ impl CheckProduct {
 }
 
 fn run(units: &Units, root: &Identity, policy: ComptimeEnvelope) -> Run {
-    #[cfg(test)]
-    if tests::fail_host_once(&root.definition) {
-        return Err(Failure::Implementation(Arc::new(
-            InstanceStop::EvaluatorResource {
-                next: root.clone(),
-                resource: "available host memory",
-            },
-        )));
-    }
     let tool = |message| {
         Failure::Implementation(Arc::new(InstanceStop::Input {
             definition: root.definition.clone(),
@@ -640,6 +631,3 @@ pub(crate) fn own_with_values(
     parts.extend(values.iter().map(|(_, v)| v.hash.0.as_slice()));
     ContentHash::of_parts("hirsel.core-own-values.v1", parts)
 }
-
-#[cfg(test)]
-mod tests;

@@ -959,6 +959,3 @@ fn fill(
     s.module.functions[target.index()].body = Some(body);
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

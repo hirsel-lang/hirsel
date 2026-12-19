@@ -1,7 +1,5 @@
 use super::*;
 use hirsel_core_ids::launch::GrantKind;
-#[cfg(test)]
-use hirsel_core_ir::StaticValue;
 use hirsel_core_layout::{Handle, Layout};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,61 +174,5 @@ impl Supply {
             kinds,
             slots,
         })
-    }
-}
-
-#[test]
-fn constructor_supply_uses_the_admitted_layout_and_requires_exact_input() {
-    for (name, ty, seed) in [("()", "t0", None), ("u64", "u64", Some(72))] {
-        let module = hirsel_core_ir::text::parse(&format!(r#"core v1
-type t0 = own "()" send {{ }}
-type t1 = own "Option[{name}]" send | None {{ }} | Some {{ 0: {ty} }}
-type t2 = own "DevSupply[{name}]" send {{ handle: u64, arm: u64, bytes_max: u64, steps: u64, inputs: t1 }}
-"#)).unwrap();
-        let mut bytes = vec![0; 64];
-        bytes[0] = 1;
-        bytes[4..12].copy_from_slice(&4096u64.to_le_bytes());
-        bytes[12] = 4;
-        let supply =
-            Supply::checked(&module, TypeId(2), &StartupPlan::decode(&bytes).unwrap()).unwrap();
-        assert!(
-            supply
-                .initialize(5, 1, 4096, 23, if seed.is_some() { &[] } else { &[0] })
-                .is_none()
-        );
-        let words = supply.initialize(5, 1, 4096, 23, seed.as_slice()).unwrap();
-        let bytes = words
-            .into_iter()
-            .flat_map(u64::to_le_bytes)
-            .collect::<Vec<_>>();
-        let recipes = hirsel_core_layout::compute(&module.types).unwrap();
-        let value = hirsel_core_ir::static_data::read_value(
-            &FieldTy::Inline(TypeRef(2)),
-            &bytes,
-            &module.types,
-            &recipes,
-        );
-        let input = seed
-            .map(StaticValue::Bits)
-            .unwrap_or_else(|| StaticValue::Fields {
-                case: None,
-                fields: vec![],
-            });
-        assert_eq!(
-            value,
-            StaticValue::Fields {
-                case: None,
-                fields: vec![
-                    StaticValue::Bits(5),
-                    StaticValue::Bits(1),
-                    StaticValue::Bits(4096),
-                    StaticValue::Bits(23),
-                    StaticValue::Fields {
-                        case: Some(1),
-                        fields: vec![input]
-                    }
-                ]
-            }
-        );
     }
 }

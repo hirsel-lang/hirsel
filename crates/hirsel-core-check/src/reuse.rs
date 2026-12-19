@@ -912,6 +912,3 @@ fn header_end(item: Item<'_>) -> usize {
         })
         .unwrap_or(item.source_text().len())
 }
-
-#[cfg(test)]
-mod tests;

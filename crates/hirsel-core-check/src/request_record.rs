@@ -91,16 +91,6 @@ impl Request {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn check_in(cas: PathBuf) -> Self {
-        Self {
-            tuple: encode(&("check", (false, false, false), None::<Vec<u8>>)).unwrap(),
-            native: None,
-            workers: None,
-            cas,
-            remote: None,
-        }
-    }
     /// The content store the record lives in.
     pub fn cas(&self) -> &Path {
         &self.cas
@@ -736,6 +726,3 @@ fn resource_budget(fact: &RepairFact) -> Option<crate::RefusalBudget> {
         setting: knob.clone(),
     })
 }
-
-#[cfg(test)]
-mod tests;

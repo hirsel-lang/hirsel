@@ -94,7 +94,7 @@ impl PureRun {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Engine {
     Flat,
-    #[cfg(any(test, feature = "map-observation"))]
+    #[cfg(feature = "map-observation")]
     Tree,
 }
 
@@ -379,7 +379,7 @@ fn pure_root<'m>(
         let arguments: Vec<u64> = destination.into_iter().chain(installed).collect();
         match input.engine {
             Engine::Flat => mach.execute(&mut t, f, &arguments),
-            #[cfg(any(test, feature = "map-observation"))]
+            #[cfg(feature = "map-observation")]
             Engine::Tree => mach.call(&mut t, f, &arguments),
         }
     })();

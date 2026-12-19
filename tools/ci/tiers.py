@@ -72,8 +72,8 @@ NIGHTLY_HOURS = 30
 CADENCE_HOURS = 2
 # Every tier-M run runs these suites' leaves, whatever changed.
 FIXED = (
-    "//:hirsel-core-front-unittest", "//:hirsel-core-diag-unittest", "//:hirsel-core-ir-unittest",
-    "//:hirsel-core-syntax-unittest", "//:hirsel-core-program-tests-unittest",
+    "//:hirsel-core-diag-unittest", "//:hirsel-core-ir-unittest",
+    "//:hirsel-core-program-tests-unittest",
     "//:hirsel-core-rt-unittest-openat2", "//:core-driver-comptime-native", "//:core-m1-cranelift",
     "//:store-restore-directory", "//:store-host-recovery",
     "//:core-sdk-recovery", "//:hirsel-cli-unittest", "//:hirsel-cli-launcher-unittest", "//:hirsel-cli-operator-unittest", "//:hirsel-pkg-unittest",

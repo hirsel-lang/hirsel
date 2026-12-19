@@ -49,11 +49,6 @@ use std::{
 };
 
 #[cfg(any(test, feature = "native-test-fixtures"))]
-mod pack_laws;
-#[cfg(any(test, feature = "native-test-fixtures"))]
-mod report_laws;
-
-#[cfg(any(test, feature = "native-test-fixtures"))]
 pub const RUNS_DARWIN_IMAGES: bool = false;
 
 /// Process `pid`'s open descriptors, each as `<n> <what it names>`, sorted.

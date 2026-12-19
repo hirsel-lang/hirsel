@@ -1063,5 +1063,3 @@ pub(crate) fn recipes(p: &mut Program) {
         Err(error) => diagnostics::report_recipe_error(p, &shapes, &of, &roots, error),
     }
 }
-#[cfg(test)]
-mod tests;
