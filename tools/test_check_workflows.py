@@ -208,16 +208,12 @@ class CiReachCensusTests(unittest.TestCase):
         self.assertEqual(check_ci_reach.release_cut_problems(workflows), [])
         linux_ci = (check_ci_reach.ROOT / '.github/workflows/linux-ci.yml').read_text()
 
-        # Dropping the release_cut guard on shards, plan, evaluator-probe or proofs-tla must fail.
+        # Dropping the release_cut guard on shards, plan or proofs-tla must fail.
         for label, old, new, expected in (
             ('shards', '  shards:\n    name: Laws shard ${{ matrix.shard }}/6\n    needs: plan\n    if: ${{ !inputs.release_cut }}',
              '  shards:\n    name: Laws shard ${{ matrix.shard }}/6\n    needs: plan', 'job `shards`'),
             ('plan', '  plan:\n    name: Plan the tested window and target set\n    if: ${{ !inputs.release_cut }}',
              '  plan:\n    name: Plan the tested window and target set', 'job `plan`'),
-            ('evaluator-probe',
-             "if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.release_cut && github.event_name == 'workflow_dispatch' }}",
-             "if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event_name == 'workflow_dispatch' }}",
-             'Recheck provisional native-only laws on the evaluator'),
             ('proofs-tla',
              '    if: ${{ !cancelled() && !inputs.release_cut }}\n    uses: ./.github/workflows/formal-proofs.yml',
              '    if: ${{ !cancelled() }}\n    uses: ./.github/workflows/formal-proofs.yml',

@@ -16,18 +16,18 @@ function and the functions of its file it calls, up to the prelude bindings. It 
 excluded operations, types with no Lean type, and calls with no Lean binding. Extraction's
 report lists them the same way. A probe with no refusals extracts.
 
-Pass the built `hirsel` and `hirsel-core-contract-eval` binaries to the opt-in suite.
+Pass the built `hirsel` and runtime archive (`//:core-driver-runtime-pic`) to the opt-in suite.
 
 ```sh
-python3 -I -B tools/lean/check.py --hirsel PATH --evaluator PATH
+python3 -I -B tools/lean/check.py --hirsel PATH --runtime PATH
 ```
 
 The suite uses the Lean and Lake version in `lean-toolchain`, the same as `proofs/core-ir`, and
 `lakefile.toml` turns every warning into an error. `Statements.lean` restates the full type of each
-headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build. `.github/workflows/lean-extract.yml` runs it on the built `hirsel` and evaluator: in Linux CI when an extracted source, the extractor, the evaluator or these proofs change since TESTED, and in Linux full every night regardless. It generates the Lean
+headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build. `.github/workflows/lean-extract.yml` runs it on the built `hirsel` and runtime archive: in Linux CI when an extracted source, the extractor or these proofs change since TESTED, and in Linux full every night regardless. It generates the Lean
 definitions in scratch space under `~/.cache/hirsel/lean` by default. Use `--scratch`
 to choose another directory outside the checkout. The suite requires Lean, Lake,
-and evaluator output for all three comparisons.
+and native build output for all three comparisons.
 
 The extraction proofs apply to the generated definitions. The comparisons test the
 extractor and its prelude against Hirsel:
@@ -38,7 +38,7 @@ extractor and its prelude against Hirsel:
   the transaction and codec assumptions. The logical `TriggerKey` contains the resolved
   store and branch. Rows carry decoded fields, definitions and revision bytes. The
   prelude models catalog interning and lookup, row encoding and decoding, and the
-  maximum index scan over each table. The evaluator runs those operations on the
+  maximum index scan over each table. The native build runs those operations on the
   real store and resolves every scanned key and row from the committed snapshot.
   Missing references and invalid encodings fail the comparison.
   `request_cancel` is `read_with_key`, the client queue's `withdraw` and the extracted
@@ -54,7 +54,7 @@ extractor and its prelude against Hirsel:
   readback length and representable base length plus optional frame, the extracted
   `store@1/history/history_claim_same` accepts exactly the candidate with the saved
   bytes spliced into [8,16), [48,56) and [80,112), followed by the optional 65-byte
-  origin. The evaluator checks exact, truncated and single-byte edits at every
+  origin. The native build checks exact, truncated and single-byte edits at every
   position with and without the frame for base lengths 112, 120 and 257. The proof
   rejects both omitting the frame length and skipping its first byte. Object
   transport and retries stay outside the proof.
