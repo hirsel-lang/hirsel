@@ -14,6 +14,7 @@ The laws in [laws.hirsel](laws.hirsel) use a complete in-memory workspace.
    proposal. A source error produces diagnostics and blocks planning.
 3. `check` returns the report, coverage and identity. `plan` takes a member,
    operation, target, profile, engine, explicit grant names and nonzero limits.
+   Supply `impact.All` or `impact.Affected(revision)` in every test selection.
    Selection uses the compiler's exact and filter semantics. A bad selector
    is an error. A valid empty suite stops with `ZeroSelected`.
 4. The source identity binds the proposal, base and canonical file tree,
@@ -28,6 +29,23 @@ The laws in [laws.hirsel](laws.hirsel) use a complete in-memory workspace.
    sample verified evidence. Neither a peer assertion nor a successful
    transport reply is a verified result.
 
+## Comparing checked tests
+
+Call `baseline(snapshot, request)` while a revision is available. The result
+owns package identities, effective bindings, input digests and checked test
+names. Its revision identifies the source tree and launch inputs. Keep it
+across `edit` without retaining the previous compiler sessions.
+
+Use `plan_against` for one package and `compare_workspace` for selection
+across members. Validate selectors first. An affected selection intersects
+them with the consumers reached in the old or new graph. Only the declaring
+member's own test bindings participate. When the comparison lacks evidence,
+`complete` is false and the uncertain tests stay selected. Supplying the
+wrong baseline is an error. Read `comparison(plan)` for the requested names,
+selected names, removed tests, resolved dependency paths and untested consumers.
+`All` with a baseline reports the same impact while retaining every requested
+test. A changed package conservatively includes all its selected tests.
+
 ## Native cutover
 
 Keep argument parsing and rendering at the launcher boundary. Wire
@@ -40,9 +58,9 @@ walkers, subprocess planning and reporting adapters in the same change.
 Compare selected definitions, exit codes, diagnostics and artifacts between
 direct calls and the installed commands.
 
-Move `prepared_eval_engine.eval_pure` into the grant-free library for CLI and
-LSP watch evaluation. Preserve `--at` on the pure path and check `--trace`,
-`--libraries`, `--row-limit` and `--read-limit`. Use the same combined-edit
+The launcher and editor now prepare expressions with `pure_eval.prepare`
+and share the bounded guest evaluator and value decoder. Pure evaluation
+refuses Store options before reading the operand. Use the same combined-edit
 planner and recheck for `fix` and `source.fixAll` with unsaved overlays,
 manifest and minimum-version checks. Exercise installed docs lookup and
 startup fallback separately. Produce typed test reports, diagnostics,
