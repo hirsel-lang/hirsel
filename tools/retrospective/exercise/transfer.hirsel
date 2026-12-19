@@ -45,22 +45,31 @@ fn put(mut tx: store.Tx, h: Hd, key: u64, v: u64) -> Result[(), u32] {
     }
 }
 
-// The Runner transfer workload: move `amount(k)` between two accounts, count the
-// application under `OPS + k`, and answer the commit version as the effect identity.
-fn apply(mut tx: store.Tx, h: Hd, k: u64) -> Result[u64, u32] {
-    let from = debit_account(k)
-    let to = credit_account(k)
-    let moved = amount(k)
+// Move `value` between two accounts, count the application under `counter`, and answer
+// the commit version as the effect identity.
+fn funds(
+    mut tx: store.Tx,
+    h: Hd,
+    from: u64,
+    to: u64,
+    value: u64,
+    counter: u64,
+) -> Result[u64, u32] {
     let from_balance = read_or(tx, h, from, SEED)?
-    if from_balance < moved {
+    if from_balance < value {
         return Error(2u32)
     }
     let to_balance = read_or(tx, h, to, SEED)?
-    let applied = read_or(tx, h, OPS + k, 0u64)?
-    put(mut tx, h, from, from_balance - moved)?
-    put(mut tx, h, to, to_balance + moved)?
-    put(mut tx, h, OPS + k, applied + 1u64)?
+    let applied = read_or(tx, h, counter, 0u64)?
+    put(mut tx, h, from, from_balance - value)?
+    put(mut tx, h, to, to_balance + value)?
+    put(mut tx, h, counter, applied + 1u64)?
     Ok(store.info(mut tx).id.version)
+}
+
+// The Runner transfer workload: move `amount(k)` between the accounts derived from `k`.
+fn apply(mut tx: store.Tx, h: Hd, k: u64) -> Result[u64, u32] {
+    funds(mut tx, h, debit_account(k), credit_account(k), amount(k), OPS + k)
 }
 
 pub fn xfer(mut tx: store.Tx, h: Hd, author: runner.Caller, take k: u64) -> Result[u64, u32] {
@@ -95,10 +104,191 @@ pub fn xfer_probe(
     read_or(tx, h, key, absent)
 }
 
+/// A payment request that carries its own business identity: the intent, its
+/// generation and the terms, independent of the stream that delivers it.
+pub type Request: codec + key + send {
+    intent: u64,
+    generation: u64,
+    from: u64,
+    to: u64,
+    amount: u64
+}
+
+/// Candidate rules for a request that arrives on a fresh delivery. A repeated delivery
+/// on the same stream is answered by Runner from its recorded reply under every rule.
+pub type Policy: key = Delivery | Payload | KeyOnly | KeyAndTerms | Scoped | Rejecting
+
+pub type Outcome: key = Apply | ReturnPrior | Refuse
+
+pub fn same_terms(a: Request, b: Request) -> bool noalloc {
+    a.from == b.from && a.to == b.to && a.amount == b.amount
+}
+
+pub fn governs(p: Policy, prior: Request, r: Request) -> bool noalloc {
+    match p {
+        Delivery => false,
+        Payload => same_terms(prior, r),
+        KeyOnly | KeyAndTerms | Rejecting => prior.intent == r.intent,
+        Scoped => prior.intent == r.intent && prior.generation == r.generation,
+    }
+}
+
+/// The applied request that decides `r` under `p`, if any.
+pub fn governing(p: Policy, applied: List[Request], r: Request) -> Option[u64] {
+    for i in 0 .. list.len(applied) {
+        if governs(p, applied[i], r) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn decide(p: Policy, applied: List[Request], r: Request) -> Outcome {
+    let Some(i) = governing(p, applied, r) else {
+        return Apply
+    }
+    match p {
+        Delivery => Apply,
+        Payload | KeyOnly => ReturnPrior,
+        Rejecting => Refuse,
+        KeyAndTerms | Scoped => if same_terms(applied[i], r) {
+            ReturnPrior
+        } else {
+            Refuse
+        },
+    }
+}
+
+pub const LOG: u64 = 3000000000u64
+
+pub const PAID: u64 = 4000000000u64
+
+pub const RECEIPT: u64 = 5000000000u64
+
+pub const FIELD_MAX: u64 = 256u64
+
+pub const INVALID_REQUEST: u32 = 4u32
+
+pub fn slot(r: Request) -> u64 noalloc {
+    r.intent * FIELD_MAX + r.generation
+}
+
+fn packed(r: Request) -> u64 noalloc {
+    (((slot(r) * FIELD_MAX + r.from) * FIELD_MAX + r.to) << 32u64) | r.amount
+}
+
+fn unpacked(v: u64) -> Request noalloc {
+    let high = v >> 32u64
+    Request(
+        intent: high / (FIELD_MAX * FIELD_MAX * FIELD_MAX),
+        generation: (high / (FIELD_MAX * FIELD_MAX)) % FIELD_MAX,
+        from: (high / FIELD_MAX) % FIELD_MAX,
+        to: high % FIELD_MAX,
+        amount: v & 4294967295u64,
+    )
+}
+
+fn valid(r: Request) -> bool noalloc {
+    r.intent < FIELD_MAX
+        && r.generation < FIELD_MAX
+        && r.from >= 1u64
+        && r.from <= ACCOUNTS
+        && r.to >= 1u64
+        && r.to <= ACCOUNTS
+        && r.from != r.to
+        && r.amount <= 4294967295u64
+}
+
+fn pay(mut tx: store.Tx, h: Hd, p: Policy, r: Request) -> Result[u64, u32] {
+    if !valid(r) {
+        return Error(INVALID_REQUEST)
+    }
+    let n = read_or(tx, h, LOG, 0u64)?
+    let mut applied: List[Request] = list.with_capacity(n)
+    for j in 0 .. n {
+        list.push(mut applied, unpacked(read_or(tx, h, LOG + 1u64 + j, 0u64)?))
+    }
+    match decide(p, applied, r) {
+        Refuse => Error(REFUSED_REPEAT),
+        ReturnPrior => {
+            let Some(i) = governing(p, applied, r) else {
+                return Error(1u32)
+            }
+            read_or(tx, h, RECEIPT + slot(applied[i]), 0u64)
+        },
+        Apply => {
+            let receipt = funds(mut tx, h, r.from, r.to, r.amount, PAID + slot(r))?
+            put(mut tx, h, RECEIPT + slot(r), receipt)?
+            put(mut tx, h, LOG + 1u64 + n, packed(r))?
+            put(mut tx, h, LOG, n + 1u64)?
+            Ok(receipt)
+        },
+    }
+}
+
+pub fn pay_scoped(
+    mut tx: store.Tx,
+    h: Hd,
+    author: runner.Caller,
+    take r: Request,
+) -> Result[u64, u32] {
+    pay(mut tx, h, Scoped, r)
+}
+
+pub fn pay_by_delivery(
+    mut tx: store.Tx,
+    h: Hd,
+    author: runner.Caller,
+    take r: Request,
+) -> Result[u64, u32] {
+    pay(mut tx, h, Delivery, r)
+}
+
+pub fn pay_by_content(
+    mut tx: store.Tx,
+    h: Hd,
+    author: runner.Caller,
+    take r: Request,
+) -> Result[u64, u32] {
+    pay(mut tx, h, Payload, r)
+}
+
+pub fn pay_rejecting(
+    mut tx: store.Tx,
+    h: Hd,
+    author: runner.Caller,
+    take r: Request,
+) -> Result[u64, u32] {
+    pay(mut tx, h, Rejecting, r)
+}
+
+// Answers like a successful payment without moving funds or recording anything.
+pub fn pay_unbacked(
+    mut tx: store.Tx,
+    h: Hd,
+    author: runner.Caller,
+    take r: Request,
+) -> Result[u64, u32] {
+    if !valid(r) {
+        return Error(INVALID_REQUEST)
+    }
+    Ok(store.info(mut tx).id.version)
+}
+
 pub fn place(mut r: Calls) -> Result[(), runner.RegisterError] {
     runner.transact_recovered(mut r, code.describe(xfer), 65536u64, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(xfer_guarded), 65536u64, runner.DEFAULT_STEPS)?
-    runner.transact_recovered(mut r, code.describe(xfer_probe), 65536u64, runner.DEFAULT_STEPS)
+    runner.transact_recovered(mut r, code.describe(xfer_probe), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(pay_scoped), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(
+        mut r,
+        code.describe(pay_by_delivery),
+        65536u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.transact_recovered(mut r, code.describe(pay_by_content), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(pay_rejecting), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(pay_unbacked), 65536u64, runner.DEFAULT_STEPS)
 }
 
 fn schema(mut d: store.Declare) -> Result[Hd, store.Error] {

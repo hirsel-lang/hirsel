@@ -61,3 +61,58 @@ The observer's control laws run with any `evidence` directory:
 ```sh
 hirsel test . --offline --rerun --fixture evidence=/tmp/retro-out/settled
 ```
+
+## Payment rules
+
+`exercise` also compares rules for repeated payment requests. A request carries an
+intent, a generation, the parties and an amount. Each rule decides whether to apply a
+request, return the prior receipt or refuse it.
+
+`choice` is pure and finite:
+
+- `choose` picks the situation whose worst answer rules out the most distinct candidate
+  rules. Ties go to fewer actions, then fewer altered facts, then the first situation.
+  Duplicate candidates do not change the choice.
+- `narrow` keeps the candidates that match an answer.
+- `feasible` checks whether one action per visible situation can satisfy every row that
+  shares it. On a conflict it returns a reduced witness, which `replays` re-checks.
+
+```sh
+cd tools/retrospective/exercise
+hirsel test . --offline --rerun --filter /policy/
+```
+
+The policy tests check:
+
+- all 31 candidate subsets and all 4,096 three-row tables against brute-force oracles;
+- pairs of rules with `std.model`: the shortest action sequence on which they first
+  disagree, and the exact depth and state bounds at which that sequence is found;
+- that `std.prop` reduces a disagreement to its one essential change and replays it.
+  A smaller substitution that only fails for some other reason is not accepted.
+
+The Runner run reuses the crash and reopen lifetime from Record, with each rule as a
+transaction:
+
+```sh
+mkdir -p /tmp/retro-pay
+hirsel test . --offline --rerun --json \
+  --exact local/retrospective_exercise@1/record/payment_rules_through_crash_reopen_and_a_fresh_stream \
+  --rebind-dir out=/tmp/retro-pay
+```
+
+The run makes three payments:
+
+1. Payment 1 is clean.
+2. Payment 2's reply is cut, and the place reopens to settle it.
+3. Payment 3 is sent while the place crashes, so it must not succeed.
+
+A fresh stream then resends payment 2, which keeps its intent on a new stream. It then
+resends payment 3, which has a new intent but the same amount and parties.
+
+| rule | finding |
+|---|---|
+| intent and generation, same terms (`pay_scoped`) | holds |
+| delivery only | payment 2 applied twice |
+| content only | payment 2 swallowed: it returns payment 1's receipt |
+| refuse every repeat | payment 2's settled retry is reported as a refusal |
+| success without effect | payment 1 replies ok with no durable effect |

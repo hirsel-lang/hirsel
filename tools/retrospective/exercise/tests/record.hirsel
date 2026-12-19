@@ -86,11 +86,16 @@ fn stored(ro: store.ReadOnly, t: store.Table[u64, u64], key: u64, absent: u64) -
 }
 
 // The explicit local extraction step: the only Store open here is read-only.
-fn extract(dir: Dir, clock: Clock) -> Facts waits {
+fn opened(dir: Dir, clock: Clock) -> (store.ReadOnly, store.Table[u64, u64]) waits {
     let opening = result.unwrap(store.read_only_opening(dir))
     let ro = result.unwrap(store.open_read_only(dir, clock, opening))
     let value: std.codec.Codec[u64] = std.codec.of()
     let t = result.unwrap(store.read_only_table(ro, "data", std.codec.key_u64(), value))
+    (take ro, t)
+}
+
+fn extract(dir: Dir, clock: Clock) -> Facts waits {
+    let (ro, t) = opened(dir, clock)
     let snap = store.read_only_snapshot(ro)
     Facts(
         store: store.snapshot_identity(snap),
@@ -272,4 +277,254 @@ fn record_transfer_history(
     ) = lifetime(out, say, "guarded", guard, true, clock, random, tasks, net, trace_sink)
     written(out, "guarded", guarded)
     Ok(())
+}
+
+const PAYMENT: u64 = 5u64
+
+const INTENTS: u64 = 3u64
+
+fn payment(intent: u64) -> transfer.Request {
+    transfer.Request(intent: intent, generation: 1u64, from: 1u64, to: 2u64, amount: PAYMENT)
+}
+
+type Paid {
+    counts: List[u64],
+    receipts: List[u64],
+    debit: u64,
+    credit: u64
+}
+
+fn paid_facts(dir: Dir, clock: Clock) -> Paid waits {
+    let (ro, t) = opened(dir, clock)
+    let mut counts: List[u64] = list.new()
+    let mut receipts: List[u64] = list.new()
+    for i in 1u64 .. INTENTS + 1u64 {
+        list.push(mut counts, stored(ro, t, transfer.PAID + transfer.slot(payment(i)), 0u64))
+        list.push(mut receipts, stored(ro, t, transfer.RECEIPT + transfer.slot(payment(i)), 0u64))
+    }
+    Paid(
+        counts: take counts,
+        receipts: take receipts,
+        debit: stored(ro, t, 1u64, transfer.SEED),
+        credit: stored(ro, t, 2u64, transfer.SEED),
+    )
+}
+
+/// Why a run of three distinct payment intents fails, judged from the durable count, the
+/// recorded receipt and the balances, never from a returned success alone.
+type Finding: key =
+    Holds
+    | Doubled(u64)
+    | Swallowed(u64)
+    | Misreported(u64)
+    | Unbacked(u64)
+    | Lost(u64)
+    | Inconsistent
+
+fn judged(replies: List[List[Result[u64, u32]]], p: Paid) -> Finding {
+    let mut total = 0u64
+    for i in 0u64 .. INTENTS {
+        let intent = i + 1u64
+        let count = p.counts[i]
+        total += count
+        if count > 1u64 {
+            return Doubled(intent)
+        }
+        for reply in replies[i] {
+            match reply {
+                Ok(v) => {
+                    if count == 0u64 {
+                        for j in 0u64 .. INTENTS {
+                            if j != i && p.counts[j] >= 1u64 && p.receipts[j] == v {
+                                return Swallowed(intent)
+                            }
+                        }
+                        return Unbacked(intent)
+                    }
+                    if v != p.receipts[i] {
+                        return Misreported(intent)
+                    }
+                },
+                Error(_) => return if count == 1u64 {
+                    Misreported(intent)
+                } else {
+                    Lost(intent)
+                },
+            }
+        }
+        if count == 0u64 {
+            return Lost(intent)
+        }
+    }
+    let moved = total * PAYMENT
+    if p.debit != transfer.SEED - moved || p.credit != transfer.SEED + moved {
+        return Inconsistent
+    }
+    Holds
+}
+
+fn answered(
+    r: Result[runner.client.Replied[Result[u64, u32]], runner.client.CallError],
+) -> Result[u64, u32] {
+    match r {
+        Ok(runner.client.Replied(answer: Returned(value), ..)) => clone(value),
+        _ => fail("record: the payment did not answer"),
+    }
+}
+
+// One disposable Store lifetime per rule: a clean payment; a second intent with the same
+// amount and parties whose reply is cut after commit; a third sent to a stopped place,
+// before any commit; then, after a reopen, settlement of the second, the second again on
+// a fresh stream, and the third resent.
+fn paid_lifetime(
+    out: Dir,
+    say: Stdout,
+    label: String,
+    entry: runner.client.Callee[transfer.Request, Result[u64, u32]],
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Finding waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(out, mut name))
+    let supplied = credential(random)
+    let mut replies: List[List[Result[u64, u32]]] = [list.new(), list.new(), list.new()]
+
+    let (take first, address) = started(dir, clock, random, tasks, net, trace_sink)
+    let mut a = connect(tasks, address, clock, random, net, credential(random))
+    list.push(mut replies[0], answered(runner.client.call(mut a, entry, payment(1u64), 5000u32)))
+    runner.client.close(take a)
+    let near = result.unwrap(runner.fixture.relay(tasks, net, address, clock, random))
+    let mut b = connect(
+        tasks,
+        runner.fixture.relay_address(near),
+        clock,
+        random,
+        net,
+        clone(supplied),
+    )
+    let original = runner.client.resume_at(b).stream
+    runner.fixture.relay_cut(near)
+    let Error(
+        Unsettled(take pending),
+    ) = runner.client.call(mut b, entry, payment(2u64), 5000u32) else {
+        fail("record: the cut payment did not keep its pending position")
+    }
+    runner.client.close(take b)
+    runner.fixture.relay_end(take near)
+    let mut c = connect(tasks, address, clock, random, net, credential(random))
+    ended(take first)
+    if let Ok(_) = runner.client.call(mut c, entry, payment(3u64), 1000u32) {
+        fail("record: a stopped place answered")
+    }
+    runner.client.close(take c)
+
+    let (take second, reopened) = started(dir, clock, random, tasks, net, trace_sink)
+    let mut d = connect(tasks, reopened, clock, random, net, take supplied)
+    list.push(mut replies[1], answered(runner.client.settle(mut d, entry, take pending, 5000u32)))
+    runner.client.close(take d)
+    let mut e = connect(tasks, reopened, clock, random, net, credential(random))
+    if runner.client.resume_at(e).stream == original {
+        fail("record: the retry reused the original stream")
+    }
+    list.push(mut replies[1], answered(runner.client.call(mut e, entry, payment(2u64), 5000u32)))
+    list.push(mut replies[2], answered(runner.client.call(mut e, entry, payment(3u64), 5000u32)))
+    runner.client.close(take e)
+    ended(take second)
+    let p = paid_facts(dir, clock)
+    result.unwrap(std.dir.remove_all(out, name))
+    let finding = judged(replies, p)
+    let mut line = string.from(label)
+    string.push(
+        mut line, " counts=\(p.counts[0]),\(p.counts[1]),\(p.counts[2]) debit=\(p.debit) credit=\(p.credit) replies=",
+    )
+    for i in 0u64 .. INTENTS {
+        for r in replies[i] {
+            match r {
+                Ok(v) => string.push(mut line, "\(i + 1u64):ok@\(v) "),
+                Error(code) => string.push(mut line, "\(i + 1u64):refused(\(code)) "),
+            }
+        }
+    }
+    string.push(mut line, "\n")
+    result.unwrap(stdout.write(say, line))
+    finding
+}
+
+@test
+fn payment_rules_through_crash_reopen_and_a_fresh_stream(
+    out: Dir,
+    say: Stdout,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let intended = paid_lifetime(
+        out,
+        say,
+        "scoped",
+        runner.client.transact_entry(code.describe(transfer.pay_scoped)),
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    let by_delivery = paid_lifetime(
+        out,
+        say,
+        "by_delivery",
+        runner.client.transact_entry(code.describe(transfer.pay_by_delivery)),
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    let by_content = paid_lifetime(
+        out,
+        say,
+        "by_content",
+        runner.client.transact_entry(code.describe(transfer.pay_by_content)),
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    let rejecting = paid_lifetime(
+        out,
+        say,
+        "rejecting",
+        runner.client.transact_entry(code.describe(transfer.pay_rejecting)),
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    let unbacked = paid_lifetime(
+        out,
+        say,
+        "unbacked",
+        runner.client.transact_entry(code.describe(transfer.pay_unbacked)),
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+    )
+    if intended == Holds
+        && by_delivery == Doubled(2u64)
+        && by_content == Swallowed(2u64)
+        && rejecting == Misreported(2u64)
+        && unbacked == Unbacked(1u64) {
+        Ok(())
+    } else {
+        Error(())
+    }
 }
