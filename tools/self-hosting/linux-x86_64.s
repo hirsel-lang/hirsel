@@ -3800,3 +3800,182 @@
     syscall
     pop rbx
     finish
+
+.ifndef PREPARED_RUN
+# Bounded fork-worker primitives for parallel Direct codegen (compiler-internal).
+.section .text.parallel_cpus,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 128
+    xor edi, edi
+    mov esi, 128
+    mov rdx, rsp
+    mov eax, 204
+    syscall
+    cmp rax, 1
+    jl .Lcpus_one
+    mov r8, rax
+    mov rsi, rsp
+    xor eax, eax
+.Lcpus_byte:
+    test r8, r8
+    jz .Lcpus_done
+    movzx ecx, BYTE PTR [rsi]
+.Lcpus_bit:
+    test rcx, rcx
+    jz .Lcpus_next
+    mov rdx, rcx
+    sub rdx, 1
+    and rcx, rdx
+    add rax, 1
+    jmp .Lcpus_bit
+.Lcpus_next:
+    add rsi, 1
+    sub r8, 1
+    jmp .Lcpus_byte
+.Lcpus_done:
+    test rax, rax
+    jnz .Lcpus_ret
+.Lcpus_one:
+    mov eax, 1
+.Lcpus_ret:
+    leave
+    finish
+
+.section .text.parallel_memfd,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 16
+    mov QWORD PTR [rbp-16], 119
+    mov rdi, rsp
+    mov esi, 1
+    mov eax, 319
+    syscall
+    leave
+    finish
+
+.section .text.parallel_fork,"ax"
+    mov eax, 57
+    syscall
+    finish
+
+.section .text.parallel_exit,"ax"
+    mov edi, edi
+    mov eax, 231
+    syscall
+    xor eax, eax
+    finish
+
+.section .text.parallel_wait,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 16
+    mov r8, rdi
+    mov QWORD PTR [rbp-8], 0
+.Lpar_wait:
+    mov rdi, r8
+    mov rsi, rsp
+    add rsi, 8
+    xor edx, edx
+    xor r10d, r10d
+    mov eax, 61
+    syscall
+    cmp rax, -4
+    je .Lpar_wait
+    test rax, rax
+    js .Lpar_wait_done
+    mov rsi, rsp
+    add rsi, 8
+    mov rax, [rsi]
+.Lpar_wait_done:
+    leave
+    finish
+
+.section .text.parallel_write,"ax"
+    mov r8, rdi
+    mov rdi, rsi
+    mov edi, edi
+    mov rdx, r8
+    add rdx, 8
+    mov rdx, [rdx]
+    mov rsi, [r8]
+.Lpar_write_more:
+    xor eax, eax
+    test rdx, rdx
+    jz .Lpar_write_done
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Lpar_write_more
+    test rax, rax
+    js .Lpar_write_done
+    jz .Lpar_write_err
+    add rsi, rax
+    sub rdx, rax
+    jmp .Lpar_write_more
+.Lpar_write_err:
+    mov rax, -5
+.Lpar_write_done:
+    finish
+
+.section .text.parallel_size,"ax"
+    mov r9, rdi
+    mov edi, edi
+    xor esi, esi
+    mov edx, 2
+    mov eax, 8
+    syscall
+    test rax, rax
+    js .Lpar_size_done
+    mov r8, rax
+    mov rdi, r9
+    mov edi, edi
+    xor esi, esi
+    xor edx, edx
+    mov eax, 8
+    syscall
+    test rax, rax
+    js .Lpar_size_done
+    mov rax, r8
+.Lpar_size_done:
+    finish
+
+.section .text.parallel_read,"ax"
+    mov r8, [rdi]
+    mov rdi, rsi
+    mov edi, edi
+    mov rsi, [r8]
+    add r8, 8
+    mov r9, [r8]
+    add rsi, r9
+    mov r10, r8
+    add r10, 8
+    mov r10, [r10]
+    sub r10, r9
+.Lpar_read_more:
+    test r10, r10
+    jz .Lpar_read_ok
+    mov rdx, r10
+    xor eax, eax
+    syscall
+    cmp rax, -4
+    je .Lpar_read_more
+    test rax, rax
+    js .Lpar_read_done
+    jz .Lpar_read_ok
+    add r9, rax
+    add rsi, rax
+    sub r10, rax
+    jmp .Lpar_read_more
+.Lpar_read_ok:
+    mov [r8], r9
+    mov rax, r9
+.Lpar_read_done:
+    finish
+
+.section .text.parallel_close,"ax"
+    mov edi, edi
+    mov eax, 3
+    syscall
+    finish
+.endif

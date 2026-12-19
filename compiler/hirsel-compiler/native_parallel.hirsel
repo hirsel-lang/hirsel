@@ -1,0 +1,824 @@
+// Bounded multi-process parallel Direct codegen for empty-shell Linux x86-64.
+// The private hooks below are valid pure-Hirsel serial fallbacks so any earlier
+// seed compiler or non-Linux-x86-64 target compiles and executes them serially
+// with identical output. When compiled for Linux x86-64 without tasks, the
+// backend substitutes the verified assembly routines from `native_linux.hirsel`
+// for these exact private hooks in unit `native`.
+
+const PAR_ERR: u64 = 0x8000000000000000u64
+
+fn parallel_cpus() -> u64 {
+    1
+}
+
+fn parallel_memfd() -> u64 {
+    PAR_ERR
+}
+
+fn parallel_fork() -> u64 {
+    PAR_ERR
+}
+
+fn parallel_exit(code: u64) -> u64 {
+    code
+}
+
+fn parallel_wait(pid: u64) -> u64 {
+    let _ = pid;
+    PAR_ERR
+}
+
+fn parallel_write(data: Bytes, fd: u64) -> u64 {
+    let _ = list.len(data);
+    let _ = fd;
+    PAR_ERR
+}
+
+fn parallel_size(fd: u64) -> u64 {
+    let _ = fd;
+    PAR_ERR
+}
+
+fn parallel_read(mut out: Bytes, fd: u64) -> u64 {
+    let _ = list.len(out);
+    let _ = fd;
+    PAR_ERR
+}
+
+fn parallel_close(fd: u64) -> u64 {
+    let _ = fd;
+    PAR_ERR
+}
+
+const PARALLEL_MAX_WORKERS: u64 = 12
+
+const PARALLEL_MIN_JOBS: u64 = 16
+
+fn has_compiler_units(m: source.syntax.Module) -> bool {
+    let mut mask = 0u8
+    for u in m.units {
+        if u.name == "native" {
+            mask = mask | 1
+        } else if u.name == "direct" {
+            mask = mask | 2
+        } else if u.name == "x86_64" {
+            mask = mask | 4
+        }
+    }
+    mask == 7
+}
+
+fn parallel_hook_name(m: source.syntax.Module, c: check.Checked, i: u64) -> Option[String] {
+    if i >= list.len(m.functions) {
+        return None
+    }
+    let f = view m.functions[i]
+    if f.visibility == source.syntax.PUBLIC || m.units[int.widen(f.unit)].name != "native" {
+        return None
+    }
+    let sig = view c.signatures[i]
+    if sig.result != types.U64 {
+        return None
+    }
+    let name = check.token_text(m, f.name)
+    let np = list.len(sig.params)
+    if (np == 0 && (name == "parallel_cpus" || name == "parallel_memfd" || name == "parallel_fork"))
+        || (
+            np == 1
+                && (
+                    name == "parallel_exit"
+                        || name == "parallel_wait"
+                        || name == "parallel_size"
+                        || name == "parallel_close"
+                )
+        )
+        || (np == 2 && (name == "parallel_write" || name == "parallel_read")) {
+        return Some(take name)
+    }
+    None
+}
+
+fn parallel_hook_member(id: u32, name: String) -> Result[member.Member, String] {
+    let members = linux_members()
+    let mut j = 0u64
+    while j < list.len(members) && members[j].0 != name {
+        j += 1
+    }
+    if j == list.len(members) {
+        return Error("missing parallel runtime operation \(name)")
+    }
+    let mut slot = routine(id, clone(members[j].1), None)?
+    slot.header.origin = member.Function(id)
+    slot.defs[0].symbol = member.Function(id)
+    Ok(take slot)
+}
+
+fn wr32(mut out: Bytes, v: u64) {
+    list.put_word_le(mut out, int.narrow::[u64, u32](v))
+}
+
+fn rd8(buf: Bytes, mut pos: u64, mut ok: bool) -> u8 {
+    if !ok || pos >= list.len(buf) {
+        ok = false;
+        return 0u8
+    }
+    let v = buf[pos]
+    pos += 1
+    v
+}
+
+fn rd32(buf: Bytes, mut pos: u64, mut ok: bool) -> u64 {
+    if !ok || pos + 4 > list.len(buf) {
+        ok = false;
+        return 0u64
+    }
+    let v: u32 = list.word_le(buf, pos)
+    pos += 4
+    int.widen(v)
+}
+
+fn rd64(buf: Bytes, mut pos: u64, mut ok: bool) -> u64 {
+    if !ok || pos + 8 > list.len(buf) {
+        ok = false;
+        return 0u64
+    }
+    let v: u64 = list.word_le(buf, pos)
+    pos += 8
+    v
+}
+
+fn encode_member(mut out: Bytes, m: member.Member) {
+    list.put_word_le(mut out, m.header.limit)
+    wr32(mut out, list.len(m.bytes))
+    list.append(mut out, m.bytes)
+    let has_data = list.len(m.sections) > 1
+    let has_pool = list.len(m.defs) > 1
+    list.push(
+        mut out,
+        (
+            if has_data {
+                1u8
+            } else {
+                0u8
+            }
+        )
+            | (
+                if has_pool {
+                    2u8
+                } else {
+                    0u8
+                }
+            ),
+    )
+    wr32(mut out, m.sections[0].len)
+    if has_data {
+        wr32(mut out, m.sections[1].align)
+        wr32(mut out, m.sections[1].start)
+    }
+    if has_pool {
+        let member.Pool(pid) = m.defs[1].symbol else {
+            fail("expected pool def")
+        }
+        list.put_word_le(mut out, pid)
+    }
+    wr32(mut out, list.len(m.refs))
+    for r in m.refs {
+        let kb = match r.kind {
+            member.CallRel32 => 0u8,
+            member.JumpRel32 => 1u8,
+            member.Call26 => 2u8,
+            member.Jump26 => 3u8,
+            member.Page21 => 4u8,
+            member.Low12Add => 5u8,
+            member.Low12Load => 6u8,
+        }
+        let pb = if r.pc == member.FieldStart {
+            0u8
+        } else {
+            16u8
+        }
+        let nb = if r.addend < 0 {
+            32u8
+        } else {
+            0u8
+        }
+        let (sb, sid) = match r.target {
+            member.Function(id) => (0u8, id),
+            member.Pool(id) => (64u8, id),
+            member.Runtime(id) => (128u8, id),
+        }
+        list.push(mut out, kb | pb | nb | sb)
+        wr32(mut out, r.section)
+        wr32(mut out, r.insn)
+        wr32(mut out, r.field)
+        wr32(mut out, r.width)
+        list.put_word_le(mut out, int.unsigned_abs(r.addend))
+        list.put_word_le(mut out, sid)
+    }
+    let e = view m.exec
+    list.put_word_le(mut out, e.frame)
+    list.put_word_le(mut out, e.status)
+    wr32(mut out, list.len(e.insns))
+    let mut prev = 0u64
+    for v in e.insns {
+        if v >= prev && v - prev < 255 {
+            list.push(mut out, int.narrow(v - prev))
+        } else {
+            list.push(mut out, 255u8)
+            wr32(mut out, v)
+        }
+        prev = v
+    }
+    wr32(mut out, list.len(e.calls))
+    for v in e.calls {
+        wr32(mut out, v)
+    }
+    wr32(mut out, list.len(e.returns))
+    for v in e.returns {
+        wr32(mut out, v)
+    }
+    wr32(mut out, list.len(e.fails))
+    for f in e.fails {
+        wr32(mut out, f.insn)
+        wr32(mut out, f.site)
+    }
+}
+
+fn decode_member(
+    buf: Bytes,
+    mut pos: u64,
+    id: u32,
+    target: member.Target,
+    mut ok: bool,
+) -> member.Member {
+    let limit = rd64(buf, mut pos, mut ok)
+    let blen = rd32(buf, mut pos, mut ok)
+    let mut code_bytes: Bytes = list.new()
+    if ok && pos + blen <= list.len(buf) {
+        code_bytes = list.with_capacity(blen)
+        list.append(mut code_bytes, list.slice(buf, pos, pos + blen))
+        pos += blen
+    } else {
+        ok = false
+    }
+    let flags = rd8(buf, mut pos, mut ok)
+    let code_len = rd32(buf, mut pos, mut ok)
+    let sym = member.Function(id)
+    let mut sections: List[
+        member.Section,
+    ] = [member.Section(role: member.Code, align: 16, start: 0, len: code_len, zero: 0)]
+    let mut defs: List[
+        member.Def,
+    ] = [
+        member.Def(
+            symbol: sym,
+            revision: 0,
+            visibility: member.Exported,
+            section: 0,
+            offset: 0,
+            extent: code_len,
+            role: member.Code,
+        ),
+    ]
+    if (flags & 1u8) != 0 {
+        let dalign = rd32(buf, mut pos, mut ok)
+        let dstart = rd32(buf, mut pos, mut ok)
+        let dlen = if blen >= dstart {
+            blen - dstart
+        } else {
+            ok = false;
+            0u64
+        }
+        list.push(
+            mut sections,
+            member.Section(role: member.Data, align: dalign, start: dstart, len: dlen, zero: 0),
+        )
+        if (flags & 2u8) != 0 {
+            let pid: u32 = int.narrow(rd32(buf, mut pos, mut ok))
+            list.push(
+                mut defs,
+                member.Def(
+                    symbol: member.Pool(pid),
+                    revision: 0,
+                    visibility: member.Local,
+                    section: 1,
+                    offset: 0,
+                    extent: dlen,
+                    role: member.Data,
+                ),
+            )
+        }
+    }
+    let rlen = rd32(buf, mut pos, mut ok)
+    let mut refs: List[member.Reference] = list.new()
+    for _ in 0u64 .. rlen {
+        let b = rd8(buf, mut pos, mut ok)
+        let kb = b & 15u8
+        let kind = if kb == 0 {
+            member.CallRel32
+        } else if kb == 1 {
+            member.JumpRel32
+        } else if kb == 2 {
+            member.Call26
+        } else if kb == 3 {
+            member.Jump26
+        } else if kb == 4 {
+            member.Page21
+        } else if kb == 5 {
+            member.Low12Add
+        } else if kb == 6 {
+            member.Low12Load
+        } else {
+            ok = false;
+            member.CallRel32
+        }
+        let pc = if (b & 16u8) == 0 {
+            member.FieldStart
+        } else {
+            member.InstructionStart
+        }
+        let neg = (b & 32u8) != 0
+        let sb = b >> 6
+        let section = rd32(buf, mut pos, mut ok)
+        let insn = rd32(buf, mut pos, mut ok)
+        let field = rd32(buf, mut pos, mut ok)
+        let width = rd32(buf, mut pos, mut ok)
+        let mag = rd64(buf, mut pos, mut ok)
+        let opt: Option[i64] = int.try_narrow(mag)
+        let addend: i64 = if !neg {
+            match opt {
+                Some(v) => v,
+                None => {
+                    ok = false;
+                    0i64
+                }
+            }
+        } else if mag == 9223372036854775808u64 {
+            -9223372036854775807i64 - 1i64
+        } else {
+            match opt {
+                Some(v) => 0i64 - v,
+                None => {
+                    ok = false;
+                    0i64
+                }
+            }
+        }
+        let sid: u32 = int.narrow(rd32(buf, mut pos, mut ok))
+        let rt = if sb == 0 {
+            member.Function(sid)
+        } else if sb == 1 {
+            member.Pool(sid)
+        } else if sb == 2 {
+            member.Runtime(sid)
+        } else {
+            ok = false;
+            member.Function(0)
+        }
+        list.push(
+            mut refs,
+            member.Reference(
+                kind: kind,
+                section: section,
+                insn: insn,
+                field: field,
+                width: width,
+                addend: addend,
+                pc: pc,
+                target: rt,
+            ),
+        )
+    }
+    let frame = rd64(buf, mut pos, mut ok)
+    let status = rd64(buf, mut pos, mut ok)
+    let ilen = rd32(buf, mut pos, mut ok)
+    let mut insns: List[u64] = list.with_capacity(ilen)
+    let mut prev = 0u64
+    for _ in 0u64 .. ilen {
+        let d = rd8(buf, mut pos, mut ok)
+        let v = if d < 255 {
+            prev + int.widen(d)
+        } else {
+            rd32(buf, mut pos, mut ok)
+        }
+        list.push(mut insns, v)
+        prev = v
+    }
+    let clen = rd32(buf, mut pos, mut ok)
+    let mut calls: List[u64] = list.new()
+    for _ in 0u64 .. clen {
+        list.push(mut calls, rd32(buf, mut pos, mut ok))
+    }
+    let retlen = rd32(buf, mut pos, mut ok)
+    let mut returns: List[u64] = list.new()
+    for _ in 0u64 .. retlen {
+        list.push(mut returns, rd32(buf, mut pos, mut ok))
+    }
+    let flen = rd32(buf, mut pos, mut ok)
+    let mut fails: List[member.FailSite] = list.new()
+    for _ in 0u64 .. flen {
+        let insn = rd32(buf, mut pos, mut ok)
+        let site = rd32(buf, mut pos, mut ok)
+        list.push(mut fails, member.FailSite(insn: insn, site: site))
+    }
+    member.Member(
+        header: member.Header(
+            schema: member.SCHEMA,
+            target: target,
+            backend: member.DIRECT,
+            origin: sym,
+            revision: 0,
+            sections: list.len(sections),
+            limit: limit,
+        ),
+        bytes: take code_bytes,
+        sections: take sections,
+        defs: take defs,
+        refs: take refs,
+        exec: member.Exec(
+            entry: 0,
+            frame: frame,
+            status: status,
+            insns: take insns,
+            calls: take calls,
+            returns: take returns,
+            fails: take fails,
+        ),
+    )
+}
+
+fn worker_count(jobs: u64) -> u64 {
+    if jobs < PARALLEL_MIN_JOBS {
+        return 1
+    }
+    let cpus = parallel_cpus()
+    if cpus <= 1 {
+        return 1
+    }
+    let mut w = if cpus > PARALLEL_MAX_WORKERS {
+        PARALLEL_MAX_WORKERS
+    } else {
+        cpus
+    }
+    let cap = jobs / 4
+    if cap < w {
+        w = cap
+    }
+    if w < 2 {
+        1
+    } else {
+        w
+    }
+}
+
+fn assign_owners(job_bodies: List[ir.Body], is_hook: List[bool], workers: u64) -> List[u64] {
+    let n = list.len(job_bodies)
+    let mut load: List[u64] = list.new()
+    list.fill(mut load, workers, 0u64)
+    let mut owner: List[u64] = list.new()
+    list.fill(mut owner, n, workers)
+    for tier in 0u64 .. 4 {
+        let min_c = if tier == 0 {
+            512u64
+        } else if tier == 1 {
+            128u64
+        } else if tier == 2 {
+            32u64
+        } else {
+            0u64
+        }
+        for q in 0u64 .. n {
+            if is_hook[q] || owner[q] < workers {
+                continue
+            }
+            let cost = list.len(job_bodies[q].insts) + 1
+            if cost < min_c {
+                continue
+            }
+            let mut best = 0u64
+            for w in 1u64 .. workers {
+                if load[w] < load[best] {
+                    best = w
+                }
+            }
+            owner[q] = best
+            load[best] += cost
+        }
+    }
+    take owner
+}
+
+fn close_fds(fds: List[u64], from: u64) {
+    for i in from .. list.len(fds) {
+        let _ = parallel_close(fds[i])
+    }
+}
+
+fn compile_body_job(
+    m: source.syntax.Module,
+    c: check.Checked,
+    body: ir.Body,
+    id: u32,
+    target: member.Target,
+    launcher: bool,
+) -> Result[member.Member, String] {
+    match compile_target(body, id, target) {
+        Ok(take item) => Ok(take item),
+        Error(why) => Error(
+            if launcher {
+                why
+            } else {
+                "@\(position_of(m, c, int.widen(id))): \(why)"
+            },
+        ),
+    }
+}
+
+fn compile_batch_parallel(
+    m: source.syntax.Module,
+    c: check.Checked,
+    job_ids: List[u32],
+    job_bodies: List[ir.Body],
+    is_hook: List[bool],
+    hook_items: List[member.Member],
+    body_count: u64,
+    target: member.Target,
+    launcher: bool,
+    lower_err: Option[String],
+    mut members: List[member.Member],
+) -> Result[bool, String] {
+    let workers = worker_count(body_count)
+    if workers <= 1 {
+        return Ok(false)
+    }
+    let count = list.len(job_ids)
+    let owner = assign_owners(job_bodies, is_hook, workers)
+    let mut fds: List[u64] = list.new()
+    for _ in 0u64 .. workers {
+        let fd = parallel_memfd()
+        if fd >= PAR_ERR {
+            close_fds(fds, 0);
+            return Ok(false)
+        }
+        list.push(mut fds, fd)
+    }
+    let mut pids: List[u64] = list.new()
+    for w in 0u64 .. workers {
+        let pid = parallel_fork()
+        if pid == 0 {
+            for j in 0u64 .. workers {
+                if j != w {
+                    let _ = parallel_close(fds[j])
+                }
+            }
+            let mut buf: Bytes = list.with_capacity(262144)
+            list.push(mut buf, 0u8)
+            for q in 0u64 .. count {
+                if owner[q] != w {
+                    continue
+                }
+                match compile_body_job(m, c, job_bodies[q], job_ids[q], target, launcher) {
+                    Ok(take item) => encode_member(mut buf, item),
+                    Error(why) => {
+                        buf = [1u8]
+                        wr32(mut buf, q)
+                        let raw = string.as_bytes(why)
+                        wr32(mut buf, list.len(raw))
+                        list.append(mut buf, raw)
+                        break
+                    }
+                }
+            }
+            let wrote = parallel_write(buf, fds[w])
+            let _ = parallel_close(fds[w])
+            let _ = parallel_exit(
+                if wrote == 0 {
+                    0u64
+                } else {
+                    1u64
+                },
+            )
+            return Ok(false)
+        }
+        if pid >= PAR_ERR {
+            for i in 0u64 .. list.len(pids) {
+                let _ = parallel_wait(pids[i])
+            }
+            close_fds(fds, 0)
+            return Ok(false)
+        }
+        list.push(mut pids, pid)
+    }
+    let mut waited = true
+    for i in 0u64 .. list.len(pids) {
+        if parallel_wait(pids[i]) != 0 {
+            waited = false
+        }
+    }
+    if !waited {
+        close_fds(fds, 0);
+        return Ok(false)
+    }
+    let mut bufs: List[Bytes] = list.new()
+    let mut cursors: List[u64] = list.new()
+    let mut err_q = count
+    let mut err_msg = ""
+    for w in 0u64 .. workers {
+        let size = parallel_size(fds[w])
+        if size >= PAR_ERR {
+            close_fds(fds, w);
+            return Ok(false)
+        }
+        let mut buf: Bytes = list.with_capacity(size)
+        let got = parallel_read(mut buf, fds[w])
+        let _ = parallel_close(fds[w])
+        if got != size || list.is_empty(buf) {
+            close_fds(fds, w + 1);
+            return Ok(false)
+        }
+        let tag = buf[0]
+        if tag == 1 {
+            let mut pos = 1u64
+            let mut ok = true
+            let q = rd32(buf, mut pos, mut ok)
+            let elen = rd32(buf, mut pos, mut ok)
+            if !ok || pos + elen > list.len(buf) {
+                close_fds(fds, w + 1);
+                return Ok(false)
+            }
+            let Ok(take why) = string.from_utf8(clone(list.slice(buf, pos, pos + elen))) else {
+                close_fds(fds, w + 1)
+                return Ok(false)
+            }
+            if q < err_q {
+                err_q = q;
+                err_msg = take why
+            }
+        } else if tag != 0 {
+            close_fds(fds, w + 1)
+            return Ok(false)
+        }
+        list.push(mut bufs, take buf)
+        list.push(mut cursors, 1u64)
+    }
+    if err_q < count {
+        return Error(take err_msg)
+    }
+    if let Some(why) = view lower_err {
+        return Error(clone(why))
+    }
+    let base_len = list.len(members)
+    let mut hi = 0u64
+    let mut ok = true
+    for q in 0u64 .. count {
+        if is_hook[q] {
+            list.push(mut members, clone(hook_items[hi]))
+            hi += 1
+        } else {
+            let w = owner[q]
+            let mut pos = cursors[w]
+            let item = decode_member(bufs[w], mut pos, job_ids[q], target, mut ok)
+            cursors[w] = pos
+            if !ok {
+                while list.len(members) > base_len {
+                    let _ = list.pop(mut members)
+                }
+                return Ok(false)
+            }
+            list.push(mut members, take item)
+        }
+    }
+    Ok(true)
+}
+
+fn compile_waves(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut seen: List[bool],
+    mut pending: List[u32],
+    target: member.Target,
+    allow_hooks: bool,
+    launcher: bool,
+    mut members: List[member.Member],
+    mut batch: Batch,
+    track_batch: bool,
+) -> Result[(), String] {
+    let n = list.len(c.signatures)
+    let mut job_ids: List[u32] = list.new()
+    let mut job_bodies: List[ir.Body] = list.new()
+    let mut is_hook: List[bool] = list.new()
+    let mut hook_items: List[member.Member] = list.new()
+    let mut body_count = 0u64
+    let mut lower_err: Option[String] = None
+    let mut next = 0u64
+    while next < list.len(pending) {
+        let id = pending[next]
+        let i: u64 = int.widen(id)
+        next += 1
+        if launcher && i < list.len(m.functions) && check.signature_only(m.functions[i]) {
+            lower_err = Some("unbound launcher import")
+            break
+        }
+        if allow_hooks {
+            if let Some(take hook) = parallel_hook_name(m, c, i) {
+                let item = parallel_hook_member(id, take hook)?
+                if track_batch {
+                    map.insert(mut batch.next.index, id, list.len(batch.next.rows))
+                    list.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+                }
+                list.push(mut job_ids, id)
+                list.push(mut job_bodies, ir.empty())
+                list.push(mut is_hook, true)
+                list.push(mut hook_items, take item)
+                continue
+            }
+        }
+        let body = if i < n {
+            match lower.function(m, c, i, mut p) {
+                Ok(take b) => b,
+                Error(why) => {
+                    lower_err = Some(
+                        if launcher {
+                            "@\(position_of(m, c, i)): \(why)"
+                        } else {
+                            why
+                        },
+                    )
+                    break
+                }
+            }
+        } else {
+            match lower.native_helper(m, c, i - n, mut p) {
+                Ok(take b) => b,
+                Error(why) => {
+                    lower_err = Some(why)
+                    break
+                }
+            }
+        }
+        while list.len(seen) < n + list.len(p.helpers) {
+            list.push(mut seen, false)
+        }
+        if track_batch {
+            batch.next.lowered += 1
+            map.insert(mut batch.next.index, id, list.len(batch.next.rows))
+            list.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+        }
+        for t in 0u64 .. list.len(body.blocks) {
+            let range = body.blocks[t].insts
+            for k in int.widen(range.start) .. ir.end(range) {
+                if let ir.Call(call: call) = body.insts[k] {
+                    match body.calls[int.widen(call.id)].callee {
+                        ir.Direct(f) | ir.TaskEntry(f) => {
+                            if let Error(why) = enqueue(mut seen, mut pending, f) {
+                                lower_err = Some(take why)
+                                break
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if lower_err != None {
+                break
+            }
+        }
+        list.push(mut job_ids, id)
+        list.push(mut job_bodies, take body)
+        list.push(mut is_hook, false)
+        body_count += 1
+        if lower_err != None {
+            break
+        }
+    }
+    if compile_batch_parallel(
+        m,
+        c,
+        job_ids,
+        job_bodies,
+        is_hook,
+        hook_items,
+        body_count,
+        target,
+        launcher,
+        lower_err,
+        mut members,
+    )? {
+        return Ok(())
+    }
+    let mut hi = 0u64
+    for q in 0u64 .. list.len(job_ids) {
+        if is_hook[q] {
+            list.push(mut members, clone(hook_items[hi]))
+            hi += 1
+        } else {
+            let item = compile_body_job(m, c, job_bodies[q], job_ids[q], target, launcher)?
+            list.push(mut members, take item)
+        }
+    }
+    if let Some(take why) = take lower_err {
+        return Error(take why)
+    }
+    Ok(())
+}
