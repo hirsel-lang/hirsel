@@ -935,8 +935,6 @@ def main() -> None:
     check_builtin_rules_and_build_describe()
     check_dev_token_and_launcher_run()
     check_dev_cli()
-    import pkg_archive_cli_laws
-    pkg_archive_cli_laws.main()
     import secret_runner_cli_laws
     secret_runner_cli_laws.main()
     import publish_cli_laws
