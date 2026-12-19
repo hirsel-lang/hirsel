@@ -78,6 +78,7 @@ def cli_args_units(data):
             "cache_cli_core.hirsel",
             "discovery_cli_core.hirsel",
             "registry_admin_core.hirsel",
+            "dir_view_parse.hirsel",
         )
     )
     return units
