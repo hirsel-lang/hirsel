@@ -25,6 +25,50 @@ fn is_sha256_hex(text: String) -> bool {
 }
 ```
 
+## Decimal tokens
+
+`int.scan_decimal_u64(b, at, end)` and `int.scan_decimal_i64(b, at, end)` read the decimal
+token that starts at `b[at]`: the longest run of ASCII digits in `b[at .. end]`, with an
+optional leading `-` for i64. They return the value and the index just past the token, so
+a reader of CSV, logs or a text wire format continues at the separator without first
+finding the token's end. `parse_decimal_span` is the form for a span whose end is already
+known.
+
+- **Grammar.** Digits only for u64; one optional `-` for i64, never `+`, so `-0` reads as 0
+  and `-9223372036854775808` as i64 MIN. Leading zeros are allowed.
+- **Errors.** `Error(Empty)` when `at == end`; `Error(Invalid(at))` when `b[at]` is not a
+  digit or `at > end`; for i64, a `-` with no digit after it is `Error(Invalid(at + 1))`, as
+  in `parse_int`; `Error(OutOfRange)` when the run exceeds the type. A run that reaches
+  the end of `b` before `end` fails with `Bounds`; a run that stops inside `b` never reads
+  past its separator.
+- **Cost.** O(run length). The run is found eight bytes at a time and parsed with
+  `parse_decimal_span`'s word-at-a-time digits. Neither scan allocates.
+
+Writing needs no `int` helper: core's interpolation formats an integer straight into
+`Bytes` with the same word-at-a-time digits. `bytebuf.write(mut out, "\(v),")` appends to a
+growing buffer, and `bytebuf.put(tail, "\(v)")` writes into a fixed buffer and returns
+`false` when the token does not fit.
+
+```hirsel
+fn sum_tokens(row: Bytes) -> Result[i64, ParseError] {
+    let n = list.len(row)
+    let mut at: u64 = 0
+    let mut total: i64 = 0
+    while at < n {
+        let (v, next) = int.scan_decimal_i64(row, at, n)?
+        total += v
+        at = next + 1
+    }
+    Ok(total)
+}
+
+fn write_tokens(mut out: Bytes, values: List[i64]) {
+    for v in values {
+        bytebuf.write(mut out, "\(v) ")
+    }
+}
+```
+
 Core's `int.add_carry` and `int.sub_borrow` return a wrapping word and a
 boolean carry or borrow. `int.div_wide` divides a high and low word by a
 single word and returns the quotient and remainder if the quotient fits.

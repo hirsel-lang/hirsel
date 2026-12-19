@@ -175,3 +175,248 @@ fn text_out_of_time(tasks: Tasks) -> bool waits {
         Error(_) => false,
     }
 }
+
+// Ordered fan-out (each_ordered, map_ordered). Item i spins longer the earlier it comes, so
+// units finish roughly last-first and only a join in item order gives the item order back.
+fn slow_square(take i: u64) -> u64 {
+    let mut acc: u64 = i
+    for k in 0u64 .. (16 - i % 16) * 20000 {
+        acc = int.wrapping_mul(acc ^ k, 0x9E3779B97F4A7C15)
+    }
+    // Keeps the spin observable; no item's hash lands on 1 (any would show as a wrong square).
+    if acc == 1 {
+        return 0
+    }
+    i * i
+}
+
+fn squares(n: u64) -> List[task.Work[u64]] {
+    let mut work: List[task.Work[u64]] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut work, task.Work(budget: 65536, input: i))
+    }
+    work
+}
+
+// Every width from 1 past the item count gives the items' squares in item order.
+// expect: run map_ordered_keeps_order(tasks) = true
+fn map_ordered_keeps_order(tasks: Tasks) -> bool waits {
+    let want: List[u64] = [0, 1, 4, 9, 16, 25, 36, 49, 64, 81, 100, 121, 144]
+    let widths: List[u64] = [1, 2, 3, 13, 40]
+    for width in widths {
+        let got = result.unwrap(task.map_ordered(tasks, width, squares(13), slow_square))
+        if got != want {
+            return false
+        }
+    }
+    true
+}
+
+// No work: no unit, an empty result, and next asked once.
+// expect: run fan_out_empty(tasks) = true
+fn fan_out_empty(tasks: Tasks) -> bool waits {
+    let got = result.unwrap(task.map_ordered(tasks, 4, list.new(), slow_square))
+    let mut asked: u64 = 0
+    let ran: Result[
+        u64,
+        task.FanError[()],
+    ] = task.each_ordered(
+        tasks,
+        4,
+        fn() -> Option[task.Work[u64]] waits {
+            asked += 1
+            None
+        },
+        slow_square,
+        fn(take _r: u64) -> Result[(), ()] waits {
+            Ok(())
+        },
+    )
+    let none = match ran {
+        Ok(0) => true,
+        _ => false,
+    }
+    list.len(got) == 0 && none && asked == 1
+}
+
+fn fail_at_three(take i: u64) -> u64 {
+    if i == 3 {
+        fail("three")
+    }
+    i
+}
+
+// Item 3 fails with width 3: the error names item 3 and its cause, the sink took items 0, 1
+// and 2 in order, and next was asked for items 0 to 5 only (three ahead of the failure).
+// expect: run each_ordered_failed_unit(tasks) = true
+fn each_ordered_failed_unit(tasks: Tasks) -> bool waits {
+    let mut pulled: u64 = 0
+    let mut sunk: List[u64] = list.new()
+    let ran: Result[
+        u64,
+        task.FanError[()],
+    ] = task.each_ordered(
+        tasks,
+        3,
+        fn() -> Option[task.Work[u64]] waits {
+            if pulled == 10 {
+                return None
+            }
+            pulled += 1
+            Some(task.Work(budget: 65536, input: pulled - 1))
+        },
+        fail_at_three,
+        fn(take r: u64) -> Result[(), ()] waits {
+            list.push(mut sunk, r)
+            Ok(())
+        },
+    )
+    let named = match ran {
+        Error(Join(3, Failed(cs))) => task.causes_text(cs) == "Fail: three",
+        _ => false,
+    }
+    named && sunk == [0u64, 1, 2] && pulled == 6
+}
+
+// The sink refuses item 2: the error carries its index and value, and with width 2 next was
+// asked for items 0 to 3 only.
+// expect: run each_ordered_sink_error(tasks) = true
+fn each_ordered_sink_error(tasks: Tasks) -> bool waits {
+    let mut pulled: u64 = 0
+    let mut sunk: u64 = 0
+    let ran = task.each_ordered(
+        tasks,
+        2,
+        fn() -> Option[task.Work[u64]] waits {
+            pulled += 1
+            Some(task.Work(budget: 65536, input: pulled - 1))
+        },
+        slow_square,
+        fn(take r: u64) -> Result[(), u64] waits {
+            if r == 4 {
+                return Error(r + 1000)
+            }
+            sunk += 1
+            Ok(())
+        },
+    )
+    let stopped = match ran {
+        Error(Sink(2, 1004)) => true,
+        _ => false,
+    }
+    stopped && sunk == 2 && pulled == 4
+}
+
+fn blocked_unless_zero(take i: u64) -> u64 waits {
+    if i == 0 {
+        fail("zero")
+    }
+    let (tx, rx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
+    let got = match conn.receive(rx) {
+        Ok(n) => n,
+        Error(_) => 0,
+    }
+    let _ = conn.send(tx, got)
+    i
+}
+
+// Items 1 and 2 wait on a connection nobody sends on; item 0 fails. The fan-out cancels the
+// waiting units and returns item 0's failure instead of waiting forever.
+// expect: run each_ordered_cancels_running(tasks) = true
+fn each_ordered_cancels_running(tasks: Tasks) -> bool waits {
+    let work: List[
+        task.Work[u64],
+    ] = [
+        task.Work(budget: 65536, input: 0),
+        task.Work(budget: 65536, input: 1),
+        task.Work(budget: 65536, input: 2),
+    ]
+    match task.map_ordered(tasks, 3, take work, blocked_unless_zero) {
+        Error(Join(0, Failed(cs))) => task.causes_text(cs) == "Fail: zero",
+        _ => false,
+    }
+}
+
+fn spawn_refused_at(r: Result[List[u64], task.FanError[Never]]) -> u64 {
+    match r {
+        Ok(xs) => 1000 + list.len(xs),
+        Error(Spawn(i, c)) => if c.requested > c.available {
+            i
+        } else {
+            2000
+        },
+        Error(_) => 3000,
+    }
+}
+
+// Each unit reserves its 1 MiB budget from the caller's limit while it runs. Under 2.5 MiB,
+// width 2 runs all six items, two at a time; width 3 is refused spawning item 2.
+// expect: run width_bounds_reservations(tasks) = 10060002
+fn width_bounds_reservations(tasks: Tasks) -> u64 waits {
+    let mut work2: List[task.Work[u64]] = list.new()
+    let mut work3: List[task.Work[u64]] = list.new()
+    for i in 0u64 .. 6 {
+        list.push(mut work2, task.Work(budget: 1048576, input: i))
+        list.push(mut work3, task.Work(budget: 1048576, input: i))
+    }
+    let two = result.unwrap(
+        bound bytes 2621440 {
+            task.map_ordered(tasks, 2, take work2, slow_square)
+        },
+    )
+    let three = result.unwrap(
+        bound bytes 2621440 {
+            task.map_ordered(tasks, 3, take work3, slow_square)
+        },
+    )
+    spawn_refused_at(two) * 10000 + spawn_refused_at(three)
+}
+
+// expect: run fan_out_width_zero(tasks) = fail Fail
+fn fan_out_width_zero(tasks: Tasks) -> u64 waits {
+    let got = result.unwrap(task.map_ordered(tasks, 0, squares(2), slow_square))
+    list.len(got)
+}
+
+// part_range: 10 in 3 is 4, 3, 3; 2 in 3 leaves the last part empty; u64 MAX in 2 meets at
+// 2^63 without overflowing.
+// expect: run part_range_cases() = true
+fn part_range_cases() -> bool {
+    task.part_range(10, 3, 0) == (0, 4)
+        && task.part_range(10, 3, 1) == (4, 7)
+        && task.part_range(10, 3, 2) == (7, 10)
+        && task.part_range(2, 3, 1) == (1, 2)
+        && task.part_range(2, 3, 2) == (2, 2)
+        && task.part_range(0, 1, 0) == (0, 0)
+        && task.part_range(18446744073709551615, 2, 0) == (0, 9223372036854775808)
+        && task.part_range(18446744073709551615, 2, 1)
+            == (9223372036854775808, 18446744073709551615)
+}
+
+// Consecutive parts tile 0 .. n exactly for every n below 40 and parts from 1 to 9.
+// expect: run part_range_tiles() = true
+fn part_range_tiles() -> bool {
+    for n in 0u64 .. 40 {
+        for parts in 1u64 .. 10 {
+            let mut at: u64 = 0
+            for i in 0 .. parts {
+                let (start, end) = task.part_range(n, parts, i)
+                let size = end - start
+                if start != at || size < n / parts || size > n / parts + 1 {
+                    return false
+                }
+                at = end
+            }
+            if at != n {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// expect: run part_range_index_past() = fail Fail
+fn part_range_index_past() -> u64 {
+    let (s, _) = task.part_range(10, 3, 3)
+    s
+}

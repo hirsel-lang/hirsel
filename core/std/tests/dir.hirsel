@@ -465,3 +465,168 @@ fn host_rename_dir_laws(d: Dir) -> bool waits {
     result.unwrap(host.close(take f))
     n == 2 && buf == b"ok"
 }
+
+// copy_tree. The source is a, a/b, a/b/y (9000 bytes), a/x ("hello"), e (empty) and t (empty
+// file): six entries, 9005 bytes.
+fn copy_source(d: Dir) -> Dir waits {
+    let src = result.unwrap(dir.create_dir_all(d, "src"))
+    result.unwrap(dir.create_dir_all(src, "a/b"))
+    let mut big: Bytes = list.new()
+    for i in 0u64 .. 9000 {
+        list.push(mut big, int.truncate(i * 7 % 251))
+    }
+    result.unwrap(file.write(src, "a/b/y", big))
+    result.unwrap(file.write(src, "a/x", string.as_bytes("hello")))
+    result.unwrap(dir.create_dir(src, "e"))
+    result.unwrap(file.write(src, "t", b""))
+    src
+}
+
+// Every entry below d in walk order: `path/;` for a directory, `path=size;` for a file,
+// `path@;` for a link, sizes from stat.
+fn shape(d: Dir) -> String waits {
+    let mut out = string.new()
+    let mut w = dir.walk(d, None)
+    while let Some(e) = result.unwrap(dir.next(mut w)) {
+        let s = result.unwrap(dir.stat(d, e.name))
+        match s.kind {
+            Directory => string.push(mut out, "\(e.name)/;"),
+            File => string.push(mut out, "\(e.name)=\(s.size);"),
+            Symlink => string.push(mut out, "\(e.name)@;"),
+            Other => string.push(mut out, "\(e.name)?;"),
+        }
+    }
+    out
+}
+
+fn limits(entries: u64, size: u64) -> dir.CopyLimits {
+    dir.CopyLimits(entries: entries, bytes: size)
+}
+
+// The copy has the source's shape and bytes, created through a 4096-byte scratch, so the
+// 9000-byte file takes three reads.
+// expect: run copy_tree_nested(dir) = true
+fn copy_tree_nested(d: Dir) -> bool waits {
+    let src = copy_source(d)
+    let dst = result.unwrap(dir.create_dir_all(d, "dst"))
+    let mut scratch: Bytes = list.with_capacity(4096)
+    let copied = result.unwrap(dir.copy_tree(src, dst, limits(6, 9005), mut scratch))
+    let mut a: Bytes = list.new()
+    let mut b: Bytes = list.new()
+    result.unwrap(file.read(src, mut a, "a/b/y"))
+    result.unwrap(file.read(dst, mut b, "a/b/y"))
+    let mut x = string.new()
+    result.unwrap(file.read_string(dst, mut x, "a/x"))
+    copied.entries == 6
+        && copied.bytes == 9005
+        && shape(dst) == "a/;a/b/;a/b/y=9000;a/x=5;e/;t=0;"
+        && a == b
+        && x == "hello"
+}
+
+// An empty source copies nothing, even with zero limits.
+// expect: run copy_tree_empty(dir) = true
+fn copy_tree_empty(d: Dir) -> bool waits {
+    let src = result.unwrap(dir.create_dir_all(d, "src"))
+    let dst = result.unwrap(dir.create_dir_all(d, "dst"))
+    let mut scratch: Bytes = list.new()
+    let copied = result.unwrap(dir.copy_tree(src, dst, limits(0, 0), mut scratch))
+    copied.entries == 0 && copied.bytes == 0 && shape(dst) == ""
+}
+
+fn copy_refusal(r: Result[dir.Copied, dir.CopyTreeError]) -> String {
+    match r {
+        Ok(c) => string.from("copied \(c.entries) \(c.bytes)"),
+        Error(TooManyEntries(n)) => string.from("entries \(n)"),
+        Error(TooManyBytes(n)) => string.from("bytes \(n)"),
+        Error(Link(p)) => string.from("link \(p)"),
+        Error(Special(p)) => string.from("special \(p)"),
+        Error(Target(p, Exists)) => string.from("exists \(p)"),
+        Error(Target(p, Denied)) => string.from("denied \(p)"),
+        Error(Target(p, _)) => string.from("target \(p)"),
+        Error(Source(p, _)) => string.from("source \(p)"),
+        Error(Copy(p, _)) => string.from("copy \(p)"),
+        Error(Walk(w)) => string.from("walk \(w.path)"),
+    }
+}
+
+// The limits are inclusive: six entries and 9005 bytes copy, one less of either is refused
+// in the first pass and creates nothing.
+// expect: run copy_tree_limits(dir) = true
+fn copy_tree_limits(d: Dir) -> bool waits {
+    let src = copy_source(d)
+    let mut scratch: Bytes = list.new()
+    let few = result.unwrap(dir.create_dir_all(d, "few"))
+    let small = result.unwrap(dir.create_dir_all(d, "small"))
+    let exact = result.unwrap(dir.create_dir_all(d, "exact"))
+    copy_refusal(dir.copy_tree(src, few, limits(5, 9005), mut scratch)) == "entries 5"
+        && shape(few) == ""
+        && copy_refusal(dir.copy_tree(src, small, limits(6, 9004), mut scratch)) == "bytes 9004"
+        && shape(small) == ""
+        && copy_refusal(dir.copy_tree(src, exact, limits(6, 9005), mut scratch)) == "copied 6 9005"
+}
+
+// copy_tree follows no link. A link in the source is refused in the first pass, before
+// anything is created. A link at a target path is Exists, and nothing is written through it.
+// The host makes `link` -> `a`; the runner's directory cannot create links itself.
+// host: symlink link a
+// expect: run copy_tree_refuses_links(dir) = true
+fn copy_tree_refuses_links(d: Dir) -> bool waits {
+    result.unwrap(dir.create_dir(d, "a"))
+    result.unwrap(file.write(d, "a/x", b"hello"))
+    let dst = result.unwrap(dir.create_dir_all(d, "dst"))
+    let mut scratch: Bytes = list.new()
+    let from_link = copy_refusal(dir.copy_tree(d, dst, limits(100, 100000), mut scratch))
+    let empty = shape(dst)
+    let src = result.unwrap(dir.create_dir_all(d, "src"))
+    result.unwrap(dir.create_dir(src, "link"))
+    result.unwrap(file.write(src, "link/x", b"new"))
+    let into_link = copy_refusal(dir.copy_tree(src, d, limits(100, 100000), mut scratch))
+    let mut kept = string.new()
+    result.unwrap(file.read_string(d, mut kept, "a/x"))
+    let still_link = match dir.stat(d, "link") {
+        Ok(s) => match s.kind {
+            Symlink => true,
+            _ => false,
+        },
+        Error(_) => false,
+    }
+    from_link == "link link"
+        && empty == ""
+        && into_link == "exists link"
+        && kept == "hello"
+        && still_link
+}
+
+// copy_tree overwrites nothing: an existing entry at a target path is Exists. The entries
+// before it in walk order stay copied.
+// expect: run copy_tree_no_overwrite(dir) = true
+fn copy_tree_no_overwrite(d: Dir) -> bool waits {
+    let src = copy_source(d)
+    let mut scratch: Bytes = list.new()
+    let one = result.unwrap(dir.create_dir_all(d, "one"))
+    result.unwrap(dir.create_dir(one, "e"))
+    let three = result.unwrap(dir.create_dir_all(d, "three"))
+    result.unwrap(dir.create_dir(three, "a"))
+    result.unwrap(dir.create_dir(three, "a/b"))
+    result.unwrap(file.write(three, "a/b/y", b"old"))
+    let mut old = string.new()
+    let first = copy_refusal(dir.copy_tree(src, one, limits(100, 100000), mut scratch))
+    let third = copy_refusal(dir.copy_tree(src, three, limits(100, 100000), mut scratch))
+    result.unwrap(file.read_string(three, mut old, "a/b/y"))
+    first == "exists e"
+        && shape(one) == "a/;a/b/;a/b/y=9000;a/x=5;e/;"
+        && third == "exists a"
+        && old == "old"
+}
+
+// A read-only target is Denied at the first entry and nothing is created through it.
+// expect: run copy_tree_read_only_target(dir) = true
+fn copy_tree_read_only_target(d: Dir) -> bool waits {
+    let src = copy_source(d)
+    let dst = result.unwrap(dir.create_dir_all(d, "dst"))
+    let mut scratch: Bytes = list.new()
+    copy_refusal(dir.copy_tree(src, host.read_only(dst), limits(100, 100000), mut scratch))
+        == "denied a"
+        && shape(dst) == ""
+}

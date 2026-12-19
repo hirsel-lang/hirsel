@@ -405,3 +405,152 @@ pub fn glob(d: Dir, mut out: List[String], pattern: String) -> Result[(), GlobEr
         first = false
     }
 }
+
+/// Upper bounds for copy_tree: `entries` counts every directory and file below the source,
+/// `bytes` the sum of their file sizes.
+pub type CopyLimits {
+    entries: u64,
+    bytes: u64
+}
+
+/// What copy_tree created below the target: directories and files, and file bytes written.
+pub type Copied {
+    entries: u64,
+    bytes: u64
+}
+
+/// Why copy_tree stopped. Paths are relative to the source and target roots.
+/// `Walk`: a source directory could not be listed. `Link` and `Special`: a symbolic link, or
+/// a device, FIFO or socket, at that path; copy_tree never follows or recreates either.
+/// `TooManyEntries` and `TooManyBytes`: the tree is over that limit. `Source`: that source
+/// path could not be read. `Target`: that target path could not be created, including
+/// `Exists`, since copy_tree overwrites nothing. `Copy`: copying that file's bytes failed.
+pub type CopyTreeError =
+    Walk(WalkError)
+    | Link(String)
+    | Special(String)
+    | TooManyEntries(u64)
+    | TooManyBytes(u64)
+    | Source(String, IoError)
+    | Target(String, IoError)
+    | Copy(String, io.CopyError)
+
+type Planned {
+    path: String,
+    directory: bool
+}
+
+/// Copies every directory and regular file below from to the same relative paths below to,
+/// in walk order, and returns the counts. Two passes: the first walks from (as walk does)
+/// and stats each file, refusing a symbolic link, a special file, more than limits.entries
+/// entries or more than limits.bytes file bytes before anything is created; the second
+/// creates each directory and each file (CreateNew) and copies its bytes through scratch
+/// with io.copy_n. A file that grew since the first pass may not take the total past
+/// limits.bytes: the copy stops at the limit with TooManyBytes.
+/// Fails: as CopyTreeError. Authority: from (read) and to (create) alone; paths come from
+/// from's own listings and resolve below to, which they cannot leave.
+/// Prefix: a first-pass error creates nothing; a later error leaves what was created
+/// before it, the file it names possibly partial. Not atomic; `remove_all` undoes it.
+/// Alloc: the walk's, one path per entry (at most limits.entries), and scratch as in
+/// io.copy_all. Cost: O(entries + bytes) host work.
+/// Ex: `let copied = std.dir.copy_tree(snapshot, replica, CopyLimits(entries: 4096, bytes: 1 << 30), mut buf)?`
+pub fn copy_tree(
+    from: Dir,
+    to: Dir,
+    limits: CopyLimits,
+    mut scratch: Bytes,
+) -> Result[Copied, CopyTreeError] waits {
+    let mut plan: List[Planned] = list.new()
+    let mut planned_bytes: u64 = 0
+    let mut w = walk(from, None)
+    loop {
+        let found = match next(mut w) {
+            Ok(Some(take e)) => take e,
+            Ok(None) => break,
+            Error(take e) => return Error(Walk(take e)),
+        }
+        let Entry(name: take p, kind: kind) = take found
+        let directory = match kind {
+            Directory => true,
+            File => false,
+            Symlink => return Error(Link(take p)),
+            Other => return Error(Special(take p)),
+        }
+        if list.len(plan) == limits.entries {
+            return Error(TooManyEntries(limits.entries))
+        }
+        if !directory {
+            let s = match stat(from, p) {
+                Ok(s) => s,
+                Error(e) => return Error(Source(take p, e)),
+            }
+            match s.kind {
+                File => {},
+                Symlink => return Error(Link(take p)),
+                _ => return Error(Special(take p)),
+            }
+            if s.size > limits.bytes - planned_bytes {
+                return Error(TooManyBytes(limits.bytes))
+            }
+            planned_bytes += s.size
+        }
+        list.push(mut plan, Planned(path: take p, directory: directory))
+    }
+    let mut copied = Copied(entries: 0, bytes: 0)
+    for item in plan {
+        if item.directory {
+            if let Error(e) = create_dir(to, item.path) {
+                return Error(Target(string.from(item.path), e))
+            }
+        } else {
+            let room = limits.bytes - copied.bytes
+            copied.bytes += copy_file(from, to, item.path, room, limits.bytes, mut scratch)?
+        }
+        copied.entries += 1
+    }
+    Ok(copied)
+}
+
+// Copies at most room bytes of one file; a byte past room is TooManyBytes(limit).
+fn copy_file(
+    from: Dir,
+    to: Dir,
+    p: String,
+    room: u64,
+    limit: u64,
+    mut scratch: Bytes,
+) -> Result[u64, CopyTreeError] waits {
+    let source = match file.open(from, p, Read) {
+        Ok(take f) => take f,
+        Error(e) => return Error(Source(string.from(p), e)),
+    }
+    let target = match file.open(to, p, CreateNew) {
+        Ok(take f) => take f,
+        Error(e) => return Error(Target(string.from(p), e)),
+    }
+    let mut src: io.Input = File(take source)
+    let mut dst: io.Output = OutFile(take target)
+    let n = match io.copy_n(mut src, mut dst, room, mut scratch) {
+        Ok(n) => n,
+        Error(take e) => return Error(Copy(string.from(p), take e)),
+    }
+    if n == room {
+        list.clear(mut scratch)
+        if list.capacity(scratch) == 0 {
+            list.reserve(mut scratch, 1)
+        }
+        if let File(mut f) = src {
+            match file.read_into(mut f, mut scratch) {
+                Ok(0) => {},
+                Ok(_) => return Error(TooManyBytes(limit)),
+                Error(e) => return Error(Source(string.from(p), e)),
+            }
+        }
+    }
+    if let OutFile(take f) = take dst {
+        if let Error(e) = file.close(take f) {
+            return Error(Target(string.from(p), e))
+        }
+    }
+    Ok(n)
+}

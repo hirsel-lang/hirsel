@@ -31,3 +31,136 @@ pub fn causes_text(cs: Causes) -> String {
     }
     string.from("")
 }
+
+/// One item of an ordered fan-out: the child unit's byte limit (`spawn_unit`'s `bytes n`)
+/// and the payload moved into it.
+pub type Work[X] {
+    budget: u64,
+    input: X
+}
+
+/// Why an ordered fan-out stopped, with the index of the item it stopped at. `Spawn`: that
+/// item's unit was refused (its payload is dropped). `Join`: that item's unit ended `Failed`
+/// or `Cancelled`. `Sink`: the sink refused that item's result. Every unit still running is
+/// cancelled and joined before the error returns.
+pub type FanError[E] = Spawn(u64, Capacity) | Join(u64, JoinError) | Sink(u64, E)
+
+/// Runs f on each item next yields, each in its own unit (`task.spawn_unit` with the item's
+/// budget), with at most width units running at once, and hands each result to sink in the
+/// order next yielded the items. Returns how many results sink took. next is called only while
+/// fewer than width units run, so at most width payloads and results are live; sink runs in
+/// the caller while later items run. On the first refused spawn, failed unit or sink error,
+/// every running unit is cancelled and joined and next is not called again.
+/// Fails: Fail when width is 0. Alloc: a deque of at most width handles.
+/// Ex: `task.each_ordered(tasks, 4, next_block, render, write_block)?`
+pub fn each_ordered[X: cross, R: cross, E](
+    tasks: Tasks,
+    width: u64,
+    next: scoped fn() -> Option[Work[X]] waits,
+    f: fn(take X) -> R waits,
+    sink: scoped fn(take R) -> Result[(), E] waits,
+) -> Result[u64, FanError[E]] waits {
+    assert(width >= 1)
+    let mut running: Deque[Task[R]] = deque.with_capacity(width)
+    let mut spawned: u64 = 0
+    let mut done: u64 = 0
+    let mut more = true
+    loop {
+        while more && deque.len(running) < width {
+            let Some(take w) = next() else {
+                more = false
+                break
+            }
+            let Work(budget: n, input: take x) = take w
+            match task.spawn_unit(tasks, bytes n, take x, f) {
+                Ok(take h) => deque.push_back(mut running, take h),
+                Error((c, _)) => {
+                    stop(mut running)
+                    return Error(Spawn(spawned, c))
+                },
+            }
+            spawned += 1
+        }
+        let Some(take h) = deque.pop_front(mut running) else {
+            return Ok(done)
+        }
+        match task.join(take h) {
+            Ok(take r) => {
+                if let Error(take e) = sink(take r) {
+                    stop(mut running)
+                    return Error(Sink(done, take e))
+                }
+            },
+            Error(take j) => {
+                stop(mut running)
+                return Error(Join(done, take j))
+            },
+        }
+        done += 1
+    }
+}
+
+/// Runs f on each item of work as each_ordered does, at most width units at once, and returns
+/// the results in work's order. Errors are each_ordered's; there is no sink, so never `Sink`.
+/// Fails: Fail when width is 0. Alloc: the result list, plus each_ordered's.
+/// Ex: `let sums = task.map_ordered(tasks, 8, take jobs, count_trees)?`
+pub fn map_ordered[X: cross, R: cross](
+    tasks: Tasks,
+    width: u64,
+    take work: List[Work[X]],
+    f: fn(take X) -> R waits,
+) -> Result[List[R], FanError[Never]] waits {
+    let mut pending = take work
+    list.reverse(mut pending)
+    let mut out: List[R] = list.with_capacity(list.len(pending))
+    each_ordered(
+        tasks,
+        width,
+        fn() -> Option[Work[X]] waits {
+            list.pop(mut pending)
+        },
+        f,
+        fn(take r: R) -> Result[(), Never] waits {
+            list.push(mut out, take r)
+            Ok(())
+        },
+    )?
+    Ok(take out)
+}
+
+/// The i-th of parts contiguous ranges that cover 0 .. n, as (start, end): each holds n / parts
+/// items and the first n % parts hold one more, so sizes differ by at most one. Never
+/// overflows. Fails: Fail when parts is 0 or i >= parts.
+/// Ex: `let (start, end) = task.part_range(rows, workers, w)`
+pub fn part_range(n: u64, parts: u64, i: u64) -> (u64, u64) noalloc {
+    assert(parts >= 1)
+    assert(i < parts)
+    let size = n / parts
+    let extra = n % parts
+    let start = if i < extra {
+        i * (size + 1)
+    } else {
+        i * size + extra
+    }
+    let end = if i < extra {
+        start + size + 1
+    } else {
+        start + size
+    }
+    (start, end)
+}
+
+// Cancels every running unit, then joins each, so they wind down together.
+fn stop[R: send](mut running: Deque[Task[R]]) waits {
+    for _ in 0 .. deque.len(running) {
+        let Some(take h) = deque.pop_front(mut running) else {
+            return
+        }
+        let mut c = take h
+        task.cancel(mut c)
+        deque.push_back(mut running, take c)
+    }
+    while let Some(take h) = deque.pop_front(mut running) {
+        let _ = task.join(take h)
+    }
+}

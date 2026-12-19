@@ -283,6 +283,53 @@ directory itself is not returned.
 - **Replay.** Each listing's host calls pass their replay points. A replay supplies the
   recorded records, and the sort gives the same order.
 
+## Copying a tree
+
+```
+pub type CopyLimits { entries: u64, bytes: u64 }
+pub type Copied { entries: u64, bytes: u64 }
+pub type CopyTreeError = Walk(WalkError) | Link(String) | Special(String) | TooManyEntries(u64) | TooManyBytes(u64) | Source(String, IoError) | Target(String, IoError) | Copy(String, io.CopyError)
+pub fn dir.copy_tree(from: Dir, to: Dir, limits: CopyLimits, mut scratch: Bytes) -> Result[Copied, CopyTreeError] waits
+```
+
+```hirsel
+fn replicate(snapshot: Dir, replica: Dir) -> Result[std.dir.Copied, std.dir.CopyTreeError] waits {
+    let mut scratch: Bytes = list.with_capacity(1048576)
+    let limits = std.dir.CopyLimits(entries: 100000, bytes: 1 << 34)
+    std.dir.copy_tree(snapshot, replica, limits, mut scratch)
+}
+```
+
+`copy_tree` copies every directory and regular file below `from` to the same relative
+paths below `to`, in walk order, and returns how many entries it created and how many
+file bytes it wrote. It works in two passes.
+
+- **Plan.** The first pass walks `from` (Walk, above) and stats each file. It refuses a
+  symbolic link (`Link(path)`), a device, FIFO or socket (`Special(path)`), more than
+  `limits.entries` entries (`TooManyEntries`) and more than `limits.bytes` file bytes
+  (`TooManyBytes`), and a listing error is `Walk`. Every first-pass refusal comes before
+  anything is created below `to`. The limits are inclusive: a tree of exactly
+  `limits.entries` entries and `limits.bytes` bytes copies.
+- **Copy.** The second pass creates each directory with `create_dir` and each file with
+  `file.open(.., CreateNew)`, and copies its bytes through `scratch` with `io.copy_n`
+  (`io.copy_all`'s scratch rules: one 8192-byte block when `scratch` has no capacity).
+  A file that grew since the plan cannot take the total past `limits.bytes`: the copy stops
+  at the limit with `TooManyBytes`.
+- **No overwrite, no links.** An existing directory, file or link at a target path is
+  `Target(path, Exists)`, so a copy never merges into or replaces what `to` holds, and a
+  link in `to` is never followed. Links in `from` are refused, never followed or
+  recreated, so the copy cannot loop or read outside `from`.
+- **Errors.** `Source(path, e)` when a source file cannot be opened or read, `Target(path,
+  e)` when a target path cannot be created or closed (`Denied` for a read-only `to`), and
+  `Copy(path, e)` when copying its bytes fails, with `io.CopyError`'s committed prefix.
+- **Prefix.** A first-pass error creates nothing. A later error leaves what was created
+  before it, the file it names possibly partial. The copy is not atomic; `remove_all`
+  undoes it.
+- **Authority.** `from` for reading and `to` for creating, nothing else. Paths come from
+  `from`'s own listings, so each is a run of valid components, and each resolves below
+  `to` with `to`'s confinement. **Charging.** The walk's storage, one path per entry (at
+  most `limits.entries`), and `scratch`. **Cost.** O(entries + bytes) host work.
+
 ## Glob
 
 ```
