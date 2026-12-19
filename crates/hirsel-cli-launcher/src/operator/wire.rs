@@ -79,19 +79,8 @@ impl Wire for Vec<String> {
 
 impl Wire for Vec<EdgePolicy> {
     fn put(&self, w: &mut Writer) {
-        type Encoder = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
-        static ENCODE: std::sync::LazyLock<Box<Encoder>> = std::sync::LazyLock::new(|| {
-            Box::new(
-                hirsel_core_eval::validate::prepare_program(
-                    "hirsel.edge-policy.v1",
-                    include_bytes!(concat!("../../edge-policy.", "ir")),
-                    include_bytes!(concat!("../../edge-policy.", "digest")),
-                )
-                .expect("sealed edge policy encoder"),
-            )
-        });
         let input = hirsel_core_ids::encoding::encode_fixed(self).expect("edge policy fields");
-        let bytes = ENCODE(input).expect("operator edge policy");
+        let bytes = crate::plan("edge-policy", input).expect("operator edge policy");
         w.0.extend_from_slice(&bytes);
     }
 

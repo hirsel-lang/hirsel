@@ -146,7 +146,7 @@ _eval_package = rule(
     },
 )
 
-_PLANS = ["compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["aws_endpoint", "fleet_settings", "net_allowances", "saved_plan", "sizing_evidence", "source_tree", "suggestions", "operator_preview", "tape_report", "tape_verdict", "fleet_cli", "dns_providers", "mcp_schema", "place_url"]]
+_PLANS = ["compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["aws_endpoint", "fleet_settings", "net_allowances", "saved_plan", "sizing_evidence", "source_tree", "suggestions", "operator_preview", "tape_report", "tape_verdict", "fleet_cli", "dns_providers", "mcp_schema", "place_url", "dns_grant", "edge_policy"]]
 
 def evaluator_packages(scratch_sh):
     workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "compute_operations", "compute_signature", "compute_parity_plan", "compiler_flags_plan", "cache_cli", "ci_oidc", "git_source", "dev_classes", "dev_history_desk", "dev_history_image", "dev_session_plan", "graph_delta", "package_add_options", "package_consent", "diagnostic", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "lean_bindings", "lean_audit", "lean_syntax", "lean_stmt_emit", "lean_expr_emit", "lean_extract", "foreign_header", "foreign_imports", "foreign_late_load", "interface_view", "request_envelope", "request_fix", "request_output_plan", "rebind_plan", "recipe_grants", "remote_build_plan", "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan", "environment_plan", "internal_route", "lsp_format", "resident_route", "show_settings", "sim_boundary", "sim_flags", "test_report", "test_selection", "test_session_row", "package_report", "release_manifest", "elf_strip", "release_partition", "std_partition", "std_record_select", "std_side_select", "launch_config"]}
@@ -167,22 +167,10 @@ def evaluator_packages(scratch_sh):
         sources = native.glob(common + std + ["compiler/hirsel-operator-wire/wire.hirsel"], exclude = tests),
     )
     _eval_package(
-        name = "edge-policy-package",
-        program = "edge_policy",
-        scratch_sh = scratch_sh,
-        sources = native.glob(common + std + ["core/programs/runner/edge-policy-schema.hirsel", "core/programs/runner/edge-policy-wire.hirsel"], exclude = tests),
-    )
-    _eval_package(
         name = "dev-front-package",
         program = "dev_front",
         scratch_sh = scratch_sh,
         sources = native.glob(common + std + ["core/programs/runner/dev-front.hirsel"], exclude = tests),
-    )
-    _eval_package(
-        name = "dns-grant-package",
-        program = "dns_grant",
-        scratch_sh = scratch_sh,
-        sources = native.glob(common + std + ["core/programs/runner/dns-grant-schema.hirsel", "core/programs/runner/dns-grant-wire.hirsel"], exclude = tests),
     )
     _eval_package(
         name = "post-release-package",

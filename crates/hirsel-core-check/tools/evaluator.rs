@@ -149,23 +149,10 @@ fn main() -> io::Result<()> {
             &["hirsel.ai/operator_wire@1/wire/worker"],
         )
     } else if let Some((files, domain, root)) = match program.to_str() {
-        Some("edge_policy") => Some((
-            &[
-                ("edge-policy-schema", "runner"),
-                ("edge-policy-wire", "runner"),
-            ][..],
-            "hirsel.edge-policy.v1",
-            &["runner@1/runner/encode_edge_policies"][..],
-        )),
         Some("dev_front") => Some((
             &[("dev-front", "runner")][..],
             "hirsel.dev-front.v1",
             &["runner@1/runner/dev_front"][..],
-        )),
-        Some("dns_grant") => Some((
-            &[("dns-grant-schema", "runner"), ("dns-grant-wire", "runner")][..],
-            "hirsel.dns-grant.v1",
-            &["runner@1/runner/encode_dns_wire"][..],
         )),
         _ => None,
     } {

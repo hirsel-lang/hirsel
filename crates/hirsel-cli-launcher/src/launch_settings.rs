@@ -460,20 +460,9 @@ fn dns_provider_wire(
 }
 
 fn dns_wire_call(kind: u8, payload: &impl hirsel_client::codec::Wire) -> std::io::Result<Vec<u8>> {
-    type Encoder = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
-    static ENCODE: std::sync::LazyLock<Box<Encoder>> = std::sync::LazyLock::new(|| {
-        Box::new(
-            hirsel_core_eval::validate::prepare_program(
-                "hirsel.dns-grant.v1",
-                include_bytes!(concat!("../dns-grant.", "ir")),
-                include_bytes!(concat!("../dns-grant.", "digest")),
-            )
-            .expect("sealed dns grant encoder"),
-        )
-    });
     let mut writer = hirsel_client::codec::Writer::into(vec![kind], false);
     payload.write(&mut writer).map_err(std::io::Error::other)?;
-    match ENCODE(writer.finish())
+    match crate::plan("dns-grant", writer.finish())
         .map_err(std::io::Error::other)?
         .split_first()
     {
