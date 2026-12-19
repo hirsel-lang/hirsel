@@ -206,8 +206,70 @@ fn capture_archive(d: Dir, request: String, mut contents: Map[String, Bytes]) ->
     Ok(())
 }
 
+// The installed archive file of toolchain package `id` (`name@major`), or None
+// when `id` cannot name one.
+fn toolchain_archive_file(id: String) -> Option[String] {
+    let b = string.as_bytes(id)
+    let mut at = 0u64
+    while at < list.len(b) && b[at] != b'@' { at += 1 }
+    if at == 0 || at + 1 >= list.len(b) || !(b[0] >= b'a' && b[0] <= b'z') { return None }
+    for i in 0u64 .. list.len(b) {
+        let ch = b[i]
+        let ok = if i < at {
+            (ch >= b'a' && ch <= b'z') || (ch >= b'0' && ch <= b'9') || ch == b'_'
+        } else if i == at {
+            true
+        } else {
+            ch >= b'0' && ch <= b'9'
+        }
+        if !ok { return None }
+    }
+    Some("\(string.slice(id, 0, at))-\(string.slice(id, at + 1, list.len(b))).hpkg")
+}
+
+// A toolchain request names an installed toolchain package. Its archive among
+// the installation's toolchain packages is verified as an `@archive/` locator
+// is; its head enters the capture under its store key, where the check binds it
+// by identity, and its other entries may satisfy the plan's store keys.
+pub fn capture_toolchain(
+    packages: Result[Dir, String],
+    id: String,
+    mut capture: Bytes,
+    mut contents: Map[String, Bytes],
+) -> Result[(), render.Output] waits {
+    let not_installed = render.Output(status: 1, out: "", err: "hirsel: toolchain package \(id) is not installed\n")
+    let Some(file) = toolchain_archive_file(id) else { return Error(not_installed) }
+    let dir = match view packages {
+        Ok(dir) => dir,
+        Error(why) => return Error(render.Output(status: 1, out: "", err: "hirsel: toolchain package \(id) is not installed: \(why)\n")),
+    }
+    let limit = pkg_archive_core.ARCHIVE_LIMIT
+    let mut raw: Bytes = []
+    match std.file.read_bounded(dir, mut raw, clone(file), limit) {
+        Ok(()) => (),
+        Error(ReadError(Io(NotFound))) => return Error(not_installed),
+        Error(_) => return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read toolchain package \(id) within \(limit) bytes\n")),
+    }
+    let mut archive = pkg_archive_core.verify_installed_archive(raw, limit, pkg_archive_core.PACKAGE_LIMIT)
+        ?=> |why| render.Output(status: 1, out: "", err: "hirsel: toolchain package \(id): \(why)\n")
+    let head = "@store/\(hex(archive.head))"
+    while let Some((root, take content)) = list.pop(mut archive.entries) {
+        let pkg_archive_core.DecodedContent(id: held, raw: take data, ..) = take content
+        if pkg_archive_core.digest_eq(root, archive.head) && held != id {
+            return Error(render.Output(status: 1, out: "", err: "hirsel: toolchain package \(id): \(file) holds \(held)\n"))
+        }
+        map.insert(mut contents, "@store/\(hex(root))", take data)
+    }
+    let Some(take data) = map.remove(mut contents, head) else {
+        return Error(render.Output(status: 1, out: "", err: "hirsel: toolchain package \(id): archive has no head entry\n"))
+    }
+    record(mut capture, head, data)
+    Ok(())
+}
+
 fn round(
     d: Dir,
+    e: driver_call.Backend,
     member: String,
     tests: bool,
     execute: bool,
@@ -246,9 +308,17 @@ fn round(
                 capture_archive(d, request, mut contents)?
             }
         }
+        let mut packages: Option[Result[Dir, String]] = None
+        for path in wanted {
+            if let Some(id) = string.strip_prefix(path, "@toolchain/") {
+                if option.is_none(packages) { packages = Some(driver_call.open_toolchain_packages(e)) }
+                let Some(opened) = view packages else { continue }
+                capture_toolchain(clone(opened), clone(id), mut capture, mut contents)?
+            }
+        }
     }
     for path in wanted {
-        if (check_mode || tests) && string.starts_with(path, "@archive/") { continue }
+        if (check_mode || tests) && (string.starts_with(path, "@archive/") || string.starts_with(path, "@toolchain/")) { continue }
         let mut data: Bytes = list.new()
         if (check_mode || tests) && is_store_key(path) {
             if let Some(take entry) = map.remove(mut contents, path) {
@@ -278,6 +348,7 @@ fn round(
 
 fn plan(
     d: Dir,
+    e: driver_call.Backend,
     member: String,
     tests: bool,
     execute: bool,
@@ -291,9 +362,9 @@ fn plan(
     }
     let mut capture: Bytes = list.new()
     record(mut capture, "hirsel.hcfg", root)
-    let manifests = round(d, member, tests, execute, check_mode, pkg_store, mut capture, "manifests", mut diagnostic)?
+    let manifests = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "manifests", mut diagnostic)?
     if manifests != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
-    let sources = round(d, member, tests, execute, check_mode, pkg_store, mut capture, "sources", mut diagnostic)?
+    let sources = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "sources", mut diagnostic)?
     if sources == "sources" { return Ok(Planned(capture: take capture, standard: false)) }
     if sources == "sources std@1" { return Ok(Planned(capture: take capture, standard: true)) }
     Error(failed("the development driver planned an unreadable capture"))
@@ -982,7 +1053,7 @@ fn compile(
         _ => false,
     }
     let mut diagnostic: Option[driver_call.Diagnostic] = None
-    let planned = match plan(d, name, tests, execute, check_mode, pkg_store, mut diagnostic) {
+    let planned = match plan(d, e, name, tests, execute, check_mode, pkg_store, mut diagnostic) {
         Ok(take p) => take p,
         Error(take o) => {
             if test_json { return Shown(json_plan_error("test", test_contract, take diagnostic, take o)) }

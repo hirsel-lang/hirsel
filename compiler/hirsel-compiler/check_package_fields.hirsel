@@ -584,7 +584,7 @@ fn manifest_labels(scope: String) -> List[String] {
 }
 
 fn unsupported_setting(scope: String, label: String, selected: bool, check_only: bool) -> bool {
-    if scope == "Workspace" { return label != "members" && label != "root_package" }
+    if scope == "Workspace" { return label != "members" && label != "root_package" && label != "dependencies" }
     if scope == "Build" { return label != "root_limit" }
     if selected && scope == "Program" {
         return label != "module" && label != "function" && label != "grants" && !(check_only && label == "exports")
@@ -694,4 +694,108 @@ fn check_net_rule(doc: source.hcfg.Document, rule: source.hcfg.NodeId) -> Result
         _ => return Error("unsupported Net rule"),
     }
     Ok(())
+}
+
+// The bindings `pairs` of `field` declares. Sibling manifests outside the selected closure
+// may record Published or non-std Toolchain bindings and wider §11 authority lists
+// (validated syntactically and against the frozen lock); the selected closure
+// enforces supported PathAuthority kinds. A package's `Inherit` takes the binding
+// of the same alias in `inherited`, the workspace's `dependencies` (§4), whose paths
+// are relative to the workspace root; the workspace's own bindings (`package`
+// false) neither inherit nor declare `Open`.
+fn member_edges(
+    doc: source.hcfg.Document, pairs: List[(String, source.hcfg.NodeId)], dir: String, selected: bool,
+    field: String, inherited: List[MemberEdge], package: bool,
+) -> Result[(List[MemberEdge], bool), String] {
+    let mut edges: List[MemberEdge] = list.new()
+    let mut restricted = false
+    for (alias, v) in pairs {
+        if !local_word(alias) || alias == "core" {
+            return Error("expected Path or Toolchain binding")
+        }
+        if cfg_is(doc, v, source.hcfg.NAME, "Inherit") {
+            if !package { return Error("\(field).\(alias): workspace dependencies cannot inherit") }
+            let mut found: Option[MemberEdge] = None
+            for e in inherited {
+                if e.alias == alias { found = Some(clone(e)) }
+            }
+            let Some(take edge) = found else {
+                return Error("\(field).\(alias): the workspace declares no \(alias)")
+            }
+            if selected && edge.unsupported_auth { return Error("unsupported member capability") }
+            if edge.kind == EDGE_PATH && (edge.auth != 0 || edge.unsupported_auth) { restricted = true }
+            list.push(mut edges, take edge)
+            continue
+        }
+        if cfg_is(doc, v, source.hcfg.NAME, "Open") && !package {
+            return Error("\(field).\(alias): Open is a driver's client and is declared only in a package's dependencies")
+        }
+        let is_tc = cfg_is(doc, v, source.hcfg.CALL, "Toolchain")
+        let is_path = cfg_is(doc, v, source.hcfg.CALL, "Path")
+        let is_pub = cfg_is(doc, v, source.hcfg.CALL, "Published")
+        let is_open = !selected && cfg_is(doc, v, source.hcfg.NAME, "Open")
+        if is_open {
+            list.push(mut edges, MemberEdge(
+                alias: clone(alias), id: string.new(), name: string.new(), path: string.new(),
+                base: clone(dir), root: string.new(), kind: EDGE_OPEN, auth: 0, unsupported_auth: false,
+                auth_span: source.hcfg.node(doc, v).span,
+            ))
+            continue
+        }
+        if !is_tc && !is_path && !is_pub {
+            return Error("expected Path or Toolchain binding")
+        }
+        let mut kind = EDGE_PATH
+        let mut path = string.new()
+        let mut root = string.new()
+        if is_tc {
+            kind = EDGE_TOOLCHAIN
+        } else if is_path {
+            path = cfg_text(doc, cfg_get(doc, v, "path")?)?
+            if string.is_empty(path) { return Error("empty Path binding") }
+        } else {
+            kind = EDGE_PUBLISHED
+            root = cfg_text(doc, cfg_get(doc, v, "root")?)?
+            if !valid_sha256_root(root) { return Error("invalid published root") }
+            let loc = cfg_get(doc, v, "locator")?
+            if !cfg_is(doc, loc, source.hcfg.NAME, "Store") {
+                if (cfg_is(doc, loc, source.hcfg.CALL, "Registry") || cfg_is(doc, loc, source.hcfg.CALL, "Url"))
+                    && source.hcfg.node(doc, loc).count == 1 {
+                    let url = cfg_text(doc, source.hcfg.child(doc, loc, 0))?
+                    if !plain_lock_str(url) { return Error("invalid published locator") }
+                } else if cfg_is(doc, loc, source.hcfg.CALL, "Archive") && source.hcfg.node(doc, loc).count == 1 {
+                    let raw_arc = cfg_text(doc, source.hcfg.child(doc, loc, 0))?
+                    let Some(take norm) = archive_path(dir, raw_arc) else {
+                        return Error("archive is not inside the workspace root")
+                    }
+                    path = take norm
+                } else {
+                    return Error("unsupported published locator")
+                }
+            }
+        }
+        let auth_node = cfg_get(doc, v, "authority")?
+        let auth_span = source.hcfg.node(doc, auth_node).span
+        let (auth, unsupported_auth) = dependency_authority(doc, auth_node)?
+        if selected && unsupported_auth { return Error("unsupported member capability") }
+        let package = cfg_text(doc, cfg_get(doc, v, "package")?)?
+        let major = cfg_uint(doc, cfg_get(doc, v, "major")?, source.number.U32)?
+        if is_tc {
+            if !local_word(package) { return Error("invalid toolchain package name") }
+            if package != alias { return Error("\(field).\(alias): toolchain package \(package) is bound only as \(package)") }
+            if auth != 0 || unsupported_auth {
+                return Error("\(field).\(alias).authority: a toolchain binding takes no authority")
+            }
+        } else {
+            let _ = member_root(package)?
+        }
+        if is_path && (auth != 0 || unsupported_auth) { restricted = true }
+        let id = "\(package)@\(major)"
+        list.push(mut edges, MemberEdge(
+            alias: clone(alias), id: take id, name: take package, path: take path,
+            base: clone(dir), root: take root, kind: kind, auth: auth, unsupported_auth: unsupported_auth,
+            auth_span: auth_span,
+        ))
+    }
+    Ok((take edges, restricted))
 }

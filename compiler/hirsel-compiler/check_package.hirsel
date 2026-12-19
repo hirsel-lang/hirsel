@@ -14,6 +14,9 @@ type MemberEdge {
     id: String,
     name: String,
     path: String,
+    // The directory `path` is relative to: the declaring member's, or `.` for
+    // a binding inherited from the workspace's `dependencies`.
+    base: String,
     root: String,
     kind: u8,
     auth: u32,
@@ -524,15 +527,16 @@ fn validate_fixture_names(fixtures: List[String]) -> Result[(), String] {
     Ok(())
 }
 
-fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool, check_only: bool, mut issue: Option[ManifestIssue]) -> Result[LocalMember, String] {
+fn local_member(dir: String, take data: Bytes, selected: bool, test_mode: bool, check_only: bool, inherited: List[MemberEdge], mut issue: Option[ManifestIssue]) -> Result[LocalMember, String] {
     let doc = cfg_document(take data, "Package", [])?
     validate_manifest(doc, member_file(dir, "hirsel.hcfg"), "Package", selected && !test_mode, check_only, mut issue)?
-    package_member(dir, doc, source.hcfg.root(), selected, test_mode, check_only)
+    package_member(dir, doc, source.hcfg.root(), selected, test_mode, check_only, inherited)
 }
 
 // The member at `dir` that the `Package` node `root` of `doc` declares.
 fn package_member(
     dir: String, doc: source.hcfg.Document, root: source.hcfg.NodeId, selected: bool, test_mode: bool, check_only: bool,
+    inherited: List[MemberEdge],
 ) -> Result[LocalMember, String] {
     let unsupported = package_scope(doc, root)?
     if !cfg_is(doc, cfg_get(doc, root, "charge")?, source.hcfg.NAME, "ChargeV1") {
@@ -574,7 +578,7 @@ fn package_member(
         if !cfg_is(doc, tests, source.hcfg.CALL, "Tests") { return Error("expected Tests") }
         if test_mode {
             if let Some(deps) = cfg_option(doc, tests, "dependencies")? {
-                let (edges, restricted) = member_edges(doc, cfg_pairs_of(doc, deps, "tests.dependencies")?, dir, selected)?
+                let (edges, restricted) = member_edges(doc, cfg_pairs_of(doc, deps, "tests.dependencies")?, dir, selected, "tests.dependencies", inherited, true)?
                 test_edges = edges
                 test_restricted = restricted
             }
@@ -631,7 +635,7 @@ fn package_member(
     }
     if list.is_empty(sources) { return Error("missing sources") }
     let deps = cfg_pairs_of(doc, cfg_get(doc, root, "dependencies")?, "dependencies")?
-    let (edges, production_restricted) = member_edges(doc, deps, dir, selected)?
+    let (edges, production_restricted) = member_edges(doc, deps, dir, selected, "dependencies", inherited, true)?
     for te in test_edges {
         for pe in edges {
             if te.alias == pe.alias { return Error("duplicate test dependency alias") }
@@ -658,93 +662,14 @@ fn package_member(
     ))
 }
 
-// The bindings `pairs` declares. Sibling manifests outside the selected closure
-// may record Published or non-std Toolchain bindings and wider §11 authority lists
-// (validated syntactically and against the frozen lock); the selected closure
-// enforces Path + std@1 and supported PathAuthority kinds.
-fn member_edges(doc: source.hcfg.Document, pairs: List[(String, source.hcfg.NodeId)], dir: String, selected: bool)
-    -> Result[(List[MemberEdge], bool), String] {
-    let mut edges: List[MemberEdge] = list.new()
-    let mut restricted = false
-    for (alias, v) in pairs {
-        if !local_word(alias) || alias == "core" {
-            return Error("expected Path or Toolchain binding")
-        }
-        let is_tc = cfg_is(doc, v, source.hcfg.CALL, "Toolchain")
-        let is_path = cfg_is(doc, v, source.hcfg.CALL, "Path")
-        let is_pub = cfg_is(doc, v, source.hcfg.CALL, "Published")
-        let is_open = !selected && cfg_is(doc, v, source.hcfg.NAME, "Open")
-        if is_open {
-            list.push(mut edges, MemberEdge(
-                alias: clone(alias), id: string.new(), name: string.new(), path: string.new(),
-                root: string.new(), kind: EDGE_OPEN, auth: 0, unsupported_auth: false,
-                auth_span: source.hcfg.node(doc, v).span,
-            ))
-            continue
-        }
-        if !is_tc && !is_path && !is_pub {
-            return Error("expected Path or Toolchain binding")
-        }
-        let mut kind = EDGE_PATH
-        let mut path = string.new()
-        let mut root = string.new()
-        if is_tc {
-            kind = EDGE_TOOLCHAIN
-        } else if is_path {
-            path = cfg_text(doc, cfg_get(doc, v, "path")?)?
-            if string.is_empty(path) { return Error("empty Path binding") }
-        } else {
-            kind = EDGE_PUBLISHED
-            root = cfg_text(doc, cfg_get(doc, v, "root")?)?
-            if !valid_sha256_root(root) { return Error("invalid published root") }
-            let loc = cfg_get(doc, v, "locator")?
-            if !cfg_is(doc, loc, source.hcfg.NAME, "Store") {
-                if (cfg_is(doc, loc, source.hcfg.CALL, "Registry") || cfg_is(doc, loc, source.hcfg.CALL, "Url"))
-                    && source.hcfg.node(doc, loc).count == 1 {
-                    let url = cfg_text(doc, source.hcfg.child(doc, loc, 0))?
-                    if !plain_lock_str(url) { return Error("invalid published locator") }
-                } else if cfg_is(doc, loc, source.hcfg.CALL, "Archive") && source.hcfg.node(doc, loc).count == 1 {
-                    let raw_arc = cfg_text(doc, source.hcfg.child(doc, loc, 0))?
-                    let Some(take norm) = archive_path(dir, raw_arc) else {
-                        return Error("archive is not inside the workspace root")
-                    }
-                    path = take norm
-                } else {
-                    return Error("unsupported published locator")
-                }
-            }
-        }
-        let auth_node = cfg_get(doc, v, "authority")?
-        let auth_span = source.hcfg.node(doc, auth_node).span
-        let (auth, unsupported_auth) = dependency_authority(doc, auth_node)?
-        if selected && unsupported_auth { return Error("unsupported member capability") }
-        let package = cfg_text(doc, cfg_get(doc, v, "package")?)?
-        let major = cfg_uint(doc, cfg_get(doc, v, "major")?, source.number.U32)?
-        if is_tc {
-            if !local_word(package) { return Error("invalid toolchain package name") }
-            if package == "std" && major == 1 && (auth != 0 || unsupported_auth) {
-                return Error("unsupported toolchain binding")
-            }
-        } else {
-            let _ = member_root(package)?
-        }
-        if is_path && (auth != 0 || unsupported_auth) { restricted = true }
-        let id = "\(package)@\(major)"
-        list.push(mut edges, MemberEdge(
-            alias: clone(alias), id: take id, name: take package, path: take path,
-            root: take root, kind: kind, auth: auth, unsupported_auth: unsupported_auth,
-            auth_span: auth_span,
-        ))
-    }
-    Ok((take edges, restricted))
-}
-
 // A workspace: its member directories and the document whose `root_package`, when
 // written, declares the member at `.`.
 type Workspace {
     dirs: List[String],
     doc: source.hcfg.Document,
-    root_package: Option[source.hcfg.NodeId]
+    root_package: Option[source.hcfg.NodeId],
+    // The `dependencies` members `Inherit`, relative to the workspace root.
+    inherited: List[MemberEdge]
 }
 
 fn workspace_dirs(take data: Bytes, mut issue: Option[ManifestIssue]) -> Result[Workspace, String] {
@@ -766,7 +691,13 @@ fn workspace_dirs(take data: Bytes, mut issue: Option[ManifestIssue]) -> Result[
         map.insert(mut seen, clone(dir), true)
         list.push(mut names, take dir)
     }
-    Ok(Workspace(dirs: take names, doc: take doc, root_package: root_package))
+    let mut inherited: List[MemberEdge] = list.new()
+    if let Some(deps) = cfg_option(doc, source.hcfg.root(), "dependencies")? {
+        let pairs = cfg_pairs_of(doc, deps, "dependencies")?
+        let (edges, _) = member_edges(doc, pairs, ".", false, "workspace.dependencies", [], false)?
+        inherited = take edges
+    }
+    Ok(Workspace(dirs: take names, doc: take doc, root_package: root_package, inherited: take inherited))
 }
 
 fn workspace_members(ws: Workspace, mut files: Map[String, Bytes], selected: String, test_mode: bool, check_only: bool, mut issue: Option[ManifestIssue]) -> Result[List[LocalMember], String] {
@@ -776,13 +707,13 @@ fn workspace_members(ws: Workspace, mut files: Map[String, Bytes], selected: Str
         if selected == "." && !test_mode {
             validate_manifest(ws.doc, "hirsel.hcfg", "Workspace", true, check_only, mut issue)?
         }
-        let row = package_member(".", ws.doc, at, selected == ".", test_mode, check_only) ?=> |why| "hirsel.hcfg:1: \(why)"
+        let row = package_member(".", ws.doc, at, selected == ".", test_mode, check_only, ws.inherited) ?=> |why| "hirsel.hcfg:1: \(why)"
         map.insert(mut by_name, clone(row.name), true)
         list.push(mut rows, take row)
     }
     for dir in ws.dirs {
         let path = "\(dir)/hirsel.hcfg"
-        let row = local_member(dir, captured_file(mut files, path)?, dir == selected, test_mode, check_only, mut issue) ?=> |why| "\(path):1: \(why)"
+        let row = local_member(dir, captured_file(mut files, path)?, dir == selected, test_mode, check_only, ws.inherited, mut issue) ?=> |why| "\(path):1: \(why)"
         if option.is_some(map.get(by_name, row.name)) { return Error("\(path):1: duplicate package name") }
         map.insert(mut by_name, clone(row.name), true)
         list.push(mut rows, take row)
@@ -810,7 +741,7 @@ fn frozen_members(rows: List[LocalMember], by_id: Map[String, u64], head: u64, t
         let mut aliases: List[source.syntax.Binding] = list.new()
         for e in rows[i].edges {
             if e.kind == EDGE_PATH {
-                let (_, p) = edge_target(rows, by_id, rows[i].dir, e.id, e.path)?
+                let (_, p) = edge_target(rows, by_id, e.base, e.id, e.path)?
                 list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: p))
             } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
                 list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: STD_PACKAGE))
@@ -819,7 +750,7 @@ fn frozen_members(rows: List[LocalMember], by_id: Map[String, u64], head: u64, t
         if test && i == head {
             for e in rows[i].test_edges {
                 if e.kind == EDGE_PATH {
-                    let (_, p) = edge_target(rows, by_id, rows[i].dir, e.id, e.path)?
+                    let (_, p) = edge_target(rows, by_id, e.base, e.id, e.path)?
                     list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: p))
                 } else if e.kind == EDGE_TOOLCHAIN && e.id == "std@1" {
                     list.push(mut aliases, source.syntax.Binding(alias: clone(e.alias), package: STD_PACKAGE))
@@ -1025,7 +956,7 @@ fn member_plan_located(take root: RootManifest, mut files: Map[String, Bytes], d
     let rows = match take root {
         WorkspaceRoot(take ws) => workspace_members(ws, mut files, dir, test_mode, check_only, mut issue)?,
         PackageRoot(take data) => [
-            local_member(".", take data, dir == ".", test_mode, check_only, mut issue) ?=> |why| "hirsel.hcfg:1: \(why)",
+            local_member(".", take data, dir == ".", test_mode, check_only, [], mut issue) ?=> |why| "hirsel.hcfg:1: \(why)",
         ],
     }
     let mut by_id: Map[String, u64] = map.new()
@@ -1094,7 +1025,12 @@ fn member_plan_located(take root: RootManifest, mut files: Map[String, Bytes], d
                     if !allow_published {
                         return Error("\(cfg):1: unsupported toolchain binding")
                     }
-                    if edge.unsupported_auth { return Error("\(cfg):1: unsupported member capability") }
+                    if !is_toolchain_member_name(edge.name) {
+                        return Error("\(cfg):1: dependencies.\(edge.alias): \(edge.name) is not a toolchain package")
+                    }
+                    if edge.id != "\(edge.name)@1" {
+                        return Error("\(cfg):1: dependencies.\(edge.alias): the toolchain has \(edge.name)@1, not \(edge.id)")
+                    }
                     record_published(edge, mut published, mut pub_idx, mut pub_auth) ?=> |why| "\(cfg):1: \(why)"
                     list.push(mut pub_ceilings, PublishedCeiling(
                         manifest: clone(cfg),
@@ -1147,12 +1083,12 @@ pub fn capture_located(raw: Bytes, dir: String, test_mode: bool, allow_published
                     if dir == "." && !test_mode {
                         validate_manifest(ws.doc, "hirsel.hcfg", "Workspace", true, true, mut issue)?
                     }
-                    let _ = package_member(".", ws.doc, at, dir == ".", test_mode, true) ?=> |why| "hirsel.hcfg:1: \(why)"
+                    let _ = package_member(".", ws.doc, at, dir == ".", test_mode, true, ws.inherited) ?=> |why| "hirsel.hcfg:1: \(why)"
                 }
                 for name in ws.dirs { list.push(mut paths, "\(name)/hirsel.hcfg") }
             }
             PackageRoot(take data) => {
-                let row = local_member(".", take data, true, test_mode, true, mut issue) ?=> |why| "hirsel.hcfg:1: \(why)"
+                let row = local_member(".", take data, true, test_mode, true, [], mut issue) ?=> |why| "hirsel.hcfg:1: \(why)"
                 if list.is_empty(row.edges) { out = "manifests\n" }
             }
         }
@@ -1176,7 +1112,10 @@ pub fn capture_located(raw: Bytes, dir: String, test_mode: bool, allow_published
         if emit_store_keys {
             for a in plan.published {
                 if string.is_empty(a.root) {
-                    return Error("\(member_file(plan.rows[plan.head].dir, "hirsel.hcfg")):1: unsupported toolchain binding")
+                    // An installed toolchain package: the launcher supplies its
+                    // verified archive head, which the check matches by identity.
+                    list.push(mut paths, "@toolchain/\(a.id)")
+                    continue
                 }
                 if !string.is_empty(a.path) {
                     // The launcher verifies this closure before it supplies any
@@ -1514,6 +1453,8 @@ pub fn read_member(input: MemberInput, max_bytes: u64, prior: SourceReads, mut n
 }
 
 pub type MemberEntry: key {
+    // The package row of the selected member, which owns its entry's authority.
+    package: u32,
     runs: List[TestOverride],
     bounds: List[(u32, source.hcfg.FieldBound)],
     suite: List[u32],
@@ -1606,6 +1547,7 @@ pub fn prepare_test_list_with_fixtures(
     validate_fixture_names(fixtures) ?=> |why| (65u8, clone(why))
     let scope = test_scope(input, m)?
     Ok((MemberEntry(
+        package: input.selected,
         runs: clone(input.runs),
         suite: [], row: NONE, library: false, streams: input.streams, dir_count: int.narrow(list.len(input.dirs)),
         fixtures: clone(fixtures), root_limit: input.root_limit, bounds: clone(input.bounds), comptime: clone(input.comptime), stated_loops: clone(input.stated_loops), authority: clone(input.authority), ceilings: clone(input.ceilings),
@@ -1661,6 +1603,7 @@ fn test_selection_entry(
         for (_, row) in picked { list.push(mut suite, row) }
     }
     Ok(MemberEntry(
+        package: input.selected,
         runs: [],
         suite: take suite, row: picked[0].1, library: false, streams: streams, dir_count: int.narrow(list.len(input.dirs)),
         fixtures: clone(fixtures), root_limit: limit, bounds: clone(input.bounds), comptime: clone(input.comptime), stated_loops: clone(input.stated_loops), authority: clone(input.authority), ceilings: clone(input.ceilings),
@@ -1743,6 +1686,7 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
                     break
                 }
                 return Ok(MemberEntry(
+                    package: input.selected,
                     runs: [],
                     suite: [], row: int.narrow(i), library: false, streams: 0, dir_count: 0,
                     fixtures: list.new(), root_limit: input.root_limit, bounds: clone(input.bounds), comptime: clone(input.comptime), stated_loops: clone(input.stated_loops),
@@ -1752,6 +1696,7 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
         }
         if !check_only { return Error("missing member program") }
         return Ok(MemberEntry(
+            package: input.selected,
             runs: [],
             suite: [], row: NONE, library: true, streams: 0, dir_count: 0, fixtures: list.new(),
             root_limit: None, bounds: clone(input.bounds), comptime: clone(input.comptime), stated_loops: clone(input.stated_loops), authority: clone(input.authority), ceilings: clone(input.ceilings),
@@ -1765,6 +1710,7 @@ pub fn member_entry(input: MemberInput, m: source.syntax.Module, check_only: boo
                 return Error("expected a public nongeneric program entry")
             }
             return Ok(MemberEntry(
+                package: input.selected,
                 runs: [],
                 suite: [], row: int.narrow(i), library: false, streams: input.streams, dir_count: int.narrow(list.len(input.dirs)),
                 fixtures: list.new(), root_limit: input.root_limit, bounds: clone(input.bounds), comptime: clone(input.comptime), stated_loops: clone(input.stated_loops), authority: clone(input.authority), ceilings: clone(input.ceilings),
