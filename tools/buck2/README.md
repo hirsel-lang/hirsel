@@ -55,8 +55,7 @@ The Rust client reads only the verified bytes. It checks the [consumer
 pin](toolchains/baseline-fma.sha256) before staging them in ignored checkout
 state. The `toolchains//:baseline-fma` rule checks the copied bytes again for
 the driver, Cranelift and LLVM. A staged copy cannot replace a missing native
-input. Run `python3 -B tools/tests/baseline_fma.py --inputs DIR` to exercise
-cold production, fresh-process reuse, edits and refusals without Buck or Cargo.
+input.
 
 ## Setup per checkout or worktree
 
