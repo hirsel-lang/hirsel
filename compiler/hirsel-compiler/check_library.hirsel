@@ -1,0 +1,572 @@
+// A library package's public interface, as `hirsel inspect --interface --json` prints
+// it, written as canonical JSON (RFC 8785). Declarations keep their source spelling, so
+// each unit is scanned again with its comments: they hold the documentation.
+
+// One declaration of a unit's token table, from its first attribute to its last token.
+type LibraryItem: plain {
+    first: u64,
+    last: u64
+}
+
+// A public declaration: its name token in the module's token table, and its kind.
+type LibraryDecl: plain {
+    name: u32,
+    kind: u8,
+    opaque: bool
+}
+
+const LIBRARY_FUNCTION: u8 = 0
+const LIBRARY_CONSTANT: u8 = 1
+const LIBRARY_TYPE: u8 = 2
+
+/// The canonical InterfaceV1 JSON of package row `package` of `m`, by module path, each
+/// module's units in name order. Module documentation the reference parser refuses is
+/// refused here under LANG-1.
+pub fn library_interface(m: source.syntax.Module, package: u32) -> Result[String, Refusal] {
+    let id = view m.packages[int.widen(package)].id
+    let Some(at) = library_major_at(id) else {
+        return Error(refuse(m, 0, "package `\(id)` has no major version"))
+    }
+    let mut units: List[u64] = list.new()
+    for i in 0u64 .. list.len(m.units) {
+        if m.units[i].package == package { list.push(mut units, i) }
+    }
+    list.sort_stable(mut units, scoped fn(a: u64, b: u64) -> Order {
+        let by = library_path_order(m.units[a].module, m.units[b].module)
+        if by != Equal { by } else { order.compare(m.units[a].name, m.units[b].name) }
+    })
+    let std = string.slice(id, 0, at) == "std"
+    let mut out = string.from("{\"modules\":[")
+    let mut i = 0u64
+    while i < list.len(units) {
+        let first = units[i]
+        if i > 0 { string.push(mut out, ",") }
+        string.push(mut out, "{\"doc\":")
+        let mut doc_written = false
+        let mut items = string.new()
+        while i < list.len(units) && m.units[units[i]].module == m.units[first].module {
+            let doc = library_unit_items(m, units[i], mut items)?
+            if !doc_written {
+                match doc {
+                    Some(text) => library_json(mut out, text),
+                    None => string.push(mut out, "null"),
+                }
+                doc_written = true
+            }
+            i += 1
+        }
+        let core = std && library_core_module(m, m.units[first].module)
+        string.push(mut out, if core { ",\"extends_core\":true,\"items\":[" } else { ",\"extends_core\":false,\"items\":[" })
+        string.push(mut out, items)
+        string.push(mut out, "],\"path\":[")
+        let path = view m.units[first].module
+        for k in 0u64 .. list.len(path) {
+            if k > 0 { string.push(mut out, ",") }
+            library_json(mut out, path[k])
+        }
+        string.push(mut out, "]}")
+    }
+    string.push(mut out, "],\"package\":{\"name\":")
+    library_json(mut out, string.slice(id, 0, at))
+    string.push(mut out, ",\"version\":")
+    library_json(mut out, string.slice(id, at + 1, string.byte_len(id)))
+    string.push(mut out, "},\"version\":1}")
+    Ok(take out)
+}
+
+// The offset of the `@` before the major version of a package id `name@major`.
+fn library_major_at(id: String) -> Option[u64] {
+    let b = string.as_bytes(id)
+    let mut i = string.byte_len(id)
+    while i > 0 {
+        i -= 1
+        if b[i] == b'@' { return if i > 0 { Some(i) } else { None } }
+    }
+    None
+}
+
+// Module paths in element order, a prefix first.
+fn library_path_order(a: List[String], b: List[String]) -> Order {
+    for i in 0u64 .. list.len(a) {
+        if i >= list.len(b) { return Greater }
+        let by = order.compare(a[i], b[i])
+        if by != Equal { return by }
+    }
+    order.compare(list.len(a), list.len(b))
+}
+
+// Whether core declares a module at `path`, which std then extends.
+fn library_core_module(m: source.syntax.Module, path: List[String]) -> bool {
+    for u in m.units {
+        if u.package == CORE_PACKAGE && u.module == path { return true }
+    }
+    false
+}
+
+// Append the items of unit `u` to `out` and return its module documentation.
+fn library_unit_items(m: source.syntax.Module, u: u64, mut out: String) -> Result[Option[String], Refusal] {
+    let base = m.units[u].start
+    let src = list.slice(m.source, base, base + m.units[u].len)
+    let toks = match source.lex.scan_source(src, list.len(src)) {
+        Ok(take t) => t,
+        Error(_) => return Error(refuse(m, 0, "unit `\(m.units[u].name)` no longer scans")),
+    }
+    let doc = match library_module_doc(src, toks) {
+        Ok(take d) => d,
+        Error((at, message)) => {
+            let span = source.lex.Span(start: int.narrow(base + int.widen(at.start)), len: at.len)
+            return Error(Refusal(span: span, message: clone(message), detail: detail(Finding(
+                rule: "LANG-1", at: span, message: take message, declared: None, required: None, related: [],
+            ))))
+        }
+    }
+    let items = library_items(src, toks)
+    let mut t = 0u64
+    let mut k = 0u64
+    for d in library_declared(m, u) {
+        let at: u64 = int.widen(m.tokens[int.widen(d.name)].span.start) - base
+        while t < list.len(toks) && int.widen(toks[t].span.start) < at { t += 1 }
+        while k < list.len(items) && items[k].last < t { k += 1 }
+        if t >= list.len(toks) || k >= list.len(items) || items[k].first > t {
+            return Error(refuse(m, d.name, "declaration outside its unit's items"))
+        }
+        if string.byte_len(out) > 0 { string.push(mut out, ",") }
+        string.push(mut out, "{\"definition\":")
+        let name = token_text(m, d.name)
+        let mut path = clone(m.packages[int.widen(m.units[u].package)].id)
+        for part in m.units[u].module {
+            string.push(mut path, "/")
+            string.push(mut path, part)
+        }
+        string.push(mut path, "/")
+        string.push(mut path, name)
+        library_json(mut out, path)
+        if let Some(text) = library_doc(src, toks, items[k].first) {
+            string.push(mut out, ",\"doc\":")
+            library_json(mut out, text)
+        }
+        string.push(mut out, ",\"kind\":")
+        string.push(mut out, if d.kind == LIBRARY_FUNCTION { "\"function\"" } else if d.kind == LIBRARY_CONSTANT { "\"constant\"" } else { "\"type\"" })
+        string.push(mut out, ",\"name\":")
+        library_json(mut out, name)
+        string.push(mut out, ",\"signature\":")
+        library_json(mut out, library_signature(src, toks, items[k], t, d))
+        string.push(mut out, "}")
+    }
+    Ok(take doc)
+}
+
+// The public declarations of unit `u` in source order. A row names the first unit of its
+// module, so the unit is the one holding its name. Checking appends instances and derived
+// functions; a declaration is the row whose name follows its own keyword.
+fn library_declared(m: source.syntax.Module, u: u64) -> List[LibraryDecl] {
+    let mut out: List[LibraryDecl] = list.new()
+    for f in m.functions {
+        if library_within(m, u, f.name) && f.visibility == source.syntax.PUBLIC && library_after(m, f.name, "fn") {
+            list.push(mut out, LibraryDecl(name: f.name, kind: LIBRARY_FUNCTION, opaque: false))
+        }
+    }
+    for c in m.constants {
+        if library_within(m, u, c.name) && c.visibility == source.syntax.PUBLIC && library_after(m, c.name, "const") {
+            list.push(mut out, LibraryDecl(name: c.name, kind: LIBRARY_CONSTANT, opaque: false))
+        }
+    }
+    for r in m.records {
+        if library_within(m, u, r.name) && r.visibility == source.syntax.PUBLIC && library_after(m, r.name, "type") {
+            list.push(mut out, LibraryDecl(name: r.name, kind: LIBRARY_TYPE, opaque: r.sealed))
+        }
+    }
+    for s in m.sums {
+        if library_within(m, u, s.name) && s.visibility == source.syntax.PUBLIC && library_after(m, s.name, "type") {
+            list.push(mut out, LibraryDecl(name: s.name, kind: LIBRARY_TYPE, opaque: s.sealed))
+        }
+    }
+    for a in m.aliases {
+        if library_within(m, u, a.name) && a.visibility == source.syntax.PUBLIC && library_after(m, a.name, "type") {
+            list.push(mut out, LibraryDecl(name: a.name, kind: LIBRARY_TYPE, opaque: false))
+        }
+    }
+    list.sort_stable(mut out, fn(a: LibraryDecl, b: LibraryDecl) -> Order { order.compare(a.name, b.name) })
+    let mut kept: List[LibraryDecl] = list.new()
+    for d in out {
+        if list.is_empty(kept) || kept[list.len(kept) - 1].name != d.name { list.push(mut kept, d) }
+    }
+    take kept
+}
+
+fn library_within(m: source.syntax.Module, u: u64, name: u32) -> bool {
+    let at: u64 = int.widen(m.tokens[int.widen(name)].span.start)
+    at >= m.units[u].start && at < m.units[u].start + m.units[u].len
+}
+
+fn library_after(m: source.syntax.Module, name: u32, word: String) -> bool {
+    name > 0 && spelled(m, name - 1, word)
+}
+
+// Whether a token opening a line at depth zero starts a declaration.
+fn library_starts(src: Bytes, t: source.lex.Token) -> bool {
+    let s = t.span
+    if t.kind == source.lex.OPERATOR { return source.lex.spelled(src, s, "@") }
+    if t.kind == source.lex.KEYWORD {
+        return source.lex.spelled(src, s, "pub") || source.lex.spelled(src, s, "fn")
+            || source.lex.spelled(src, s, "const") || source.lex.spelled(src, s, "type")
+            || source.lex.spelled(src, s, "opaque") || source.lex.spelled(src, s, "resource")
+            || source.lex.spelled(src, s, "scoped")
+    }
+    t.kind == source.lex.IDENT && (source.lex.spelled(src, s, "pkg") || source.lex.spelled(src, s, "use") || source.lex.spelled(src, s, "secret")
+        || source.lex.spelled(src, s, "cold") || source.lex.spelled(src, s, "bound")
+        || source.lex.spelled(src, s, "clone"))
+}
+
+// Whether `src` holds a line feed in [a, b).
+fn library_breaks(src: Bytes, a: u64, b: u64, count: u64) -> bool {
+    let mut seen = 0u64
+    for i in a .. b {
+        if src[i] == b'\n' {
+            seen += 1
+            if seen == count { return true }
+        }
+    }
+    false
+}
+
+fn library_code(t: source.lex.Token) -> bool {
+    t.kind != source.lex.COMMENT && t.kind != source.lex.DOC && t.kind != source.lex.EOF
+}
+
+fn library_depth(t: source.lex.Token, depth: u64) -> u64 {
+    if t.kind == source.lex.LPAREN || t.kind == source.lex.LBRACKET || t.kind == source.lex.LBRACE {
+        depth + 1
+    } else if (t.kind == source.lex.RPAREN || t.kind == source.lex.RBRACKET || t.kind == source.lex.RBRACE) && depth > 0 {
+        depth - 1
+    } else {
+        depth
+    }
+}
+
+// The declarations of a unit. Each opens a line at depth zero with a declaration word;
+// attribute lines join the declaration below them.
+fn library_items(src: Bytes, toks: List[source.lex.Token]) -> List[LibraryItem] {
+    let mut items: List[LibraryItem] = list.new()
+    let mut depth = 0u64
+    let mut previous = 0u64
+    let mut attributes = false
+    for i in 0u64 .. list.len(toks) {
+        let t = toks[i]
+        let fresh = i == 0 || library_breaks(src, previous, int.widen(t.span.start), 1)
+        previous = source.lex.end(t.span)
+        if !library_code(t) { continue }
+        if depth == 0 && fresh && library_starts(src, t) {
+            let attribute = source.lex.spelled(src, t.span, "@")
+            if !attributes || list.is_empty(items) {
+                list.push(mut items, LibraryItem(first: i, last: i))
+            }
+            attributes = attribute
+        }
+        if !list.is_empty(items) {
+            let n = list.len(items)
+            items[n - 1].last = i
+        }
+        depth = library_depth(t, depth)
+    }
+    take items
+}
+
+// The next code token after `i`, or the table's end.
+fn library_next(toks: List[source.lex.Token], i: u64) -> u64 {
+    let mut j = i + 1
+    while j < list.len(toks) && !library_code(toks[j]) && toks[j].kind != source.lex.EOF { j += 1 }
+    j
+}
+
+// The token closing the group `open` opens.
+fn library_close(toks: List[source.lex.Token], open: u64) -> u64 {
+    let mut depth = 0u64
+    let mut j = open
+    while j < list.len(toks) {
+        if library_code(toks[j]) {
+            depth = library_depth(toks[j], depth)
+            if depth == 0 { return j }
+        }
+        j += 1
+    }
+    open
+}
+
+// A declaration's interface text. An opaque type shows its name, generics and bounds; a
+// constant its declared type; anything else its text before a body or a finalizer.
+fn library_signature(src: Bytes, toks: List[source.lex.Token], item: LibraryItem, name: u64, d: LibraryDecl) -> String {
+    let mut start: u64 = int.widen(toks[item.first].span.start)
+    let mut end = source.lex.end(toks[item.last].span)
+    if d.opaque {
+        for j in item.first .. name {
+            let s = toks[j].span
+            if source.lex.spelled(src, s, "pub") || source.lex.spelled(src, s, "pkg") {
+                start = int.widen(s.start)
+                break
+            }
+        }
+        let mut last = name
+        let mut j = library_next(toks, name)
+        if j < list.len(toks) && toks[j].kind == source.lex.LBRACKET {
+            last = library_close(toks, j)
+            j = library_next(toks, last)
+        }
+        if j < list.len(toks) && toks[j].kind == source.lex.COLON {
+            loop {
+                j = library_next(toks, j)
+                if j >= list.len(toks) || toks[j].kind != source.lex.IDENT { break }
+                last = j
+                j = library_next(toks, j)
+                while j < list.len(toks) && toks[j].kind == source.lex.DOT {
+                    last = library_next(toks, j)
+                    j = library_next(toks, last)
+                }
+                if j < list.len(toks) && toks[j].kind == source.lex.LBRACKET {
+                    last = library_close(toks, j)
+                    j = library_next(toks, last)
+                }
+                if j >= list.len(toks) || !source.lex.spelled(src, toks[j].span, "+") { break }
+            }
+        }
+        end = source.lex.end(toks[last].span)
+    } else {
+        let mut depth = 0u64
+        let mut before = name
+        for j in name .. item.last + 1 {
+            let t = toks[j]
+            if !library_code(t) { continue }
+            if depth == 0 {
+                let opens = if d.kind == LIBRARY_FUNCTION {
+                    t.kind == source.lex.LBRACE
+                } else if d.kind == LIBRARY_CONSTANT {
+                    t.kind == source.lex.OPERATOR && source.lex.spelled(src, t.span, "=")
+                } else {
+                    toks[before].kind == source.lex.RBRACE && t.kind == source.lex.IDENT
+                        && source.lex.spelled(src, t.span, "drop")
+                }
+                if opens {
+                    end = if d.kind == LIBRARY_CONSTANT { source.lex.end(toks[before].span) } else { int.widen(t.span.start) }
+                    break
+                }
+            }
+            depth = library_depth(t, depth)
+            before = j
+        }
+    }
+    while end > start && (src[end - 1] == b' ' || src[end - 1] == b'\t' || src[end - 1] == b'\n' || src[end - 1] == b'\r') {
+        end -= 1
+    }
+    library_text(src, start, end)
+}
+
+fn library_text(src: Bytes, a: u64, b: u64) -> String {
+    match string.from_utf8(clone(list.slice(src, a, b))) {
+        Ok(take s) => s,
+        Error(_) => fail("a checked unit holds invalid UTF-8"),
+    }
+}
+
+// The `///` lines directly above the declaration that starts at token `first`, each
+// without its marker and one following space. A blank line or another comment detaches them.
+fn library_doc(src: Bytes, toks: List[source.lex.Token], first: u64) -> Option[String] {
+    let mut lines: List[String] = list.new()
+    let mut next: u64 = int.widen(toks[first].span.start)
+    let mut j = first
+    while j > 0 {
+        j -= 1
+        let s = toks[j].span
+        if toks[j].kind != source.lex.DOC || library_breaks(src, source.lex.end(s), next, 2) { break }
+        let mut at: u64 = int.widen(s.start) + 3
+        if at < source.lex.end(s) && src[at] == b' ' { at += 1 }
+        list.push(mut lines, library_text(src, at, source.lex.end(s)))
+        next = int.widen(s.start)
+    }
+    if list.is_empty(lines) { return None }
+    let mut out = string.new()
+    let mut k = list.len(lines)
+    while k > 0 {
+        k -= 1
+        string.push(mut out, lines[k])
+        if k > 0 { string.push(mut out, "\n") }
+    }
+    Some(take out)
+}
+
+// The `//!` lines that open a unit, joined by line feeds, refused where the reference
+// parser refuses them: past 4096 bytes, with raw HTML, or with a malformed Hirsel example.
+fn library_module_doc(src: Bytes, toks: List[source.lex.Token]) -> Result[Option[String], (source.lex.Span, String)] {
+    let mut lines: List[(String, source.lex.Span)] = list.new()
+    if list.is_empty(toks) { return Ok(None) }
+    let mut end: u64 = int.widen(toks[0].span.start)
+    let mut size = 0u64
+    for t in toks {
+        let s = t.span
+        if t.kind != source.lex.COMMENT || library_breaks(src, end, int.widen(s.start), 2) { break }
+        let at: u64 = int.widen(s.start)
+        if source.lex.end(s) < at + 3 || src[at + 2] != b'!' { break }
+        let mut from = at + 3
+        if from < source.lex.end(s) && src[from] == b' ' { from += 1 }
+        let mut to = source.lex.end(s)
+        while to > from && src[to - 1] == b'\r' { to -= 1 }
+        size += to - from + if list.is_empty(lines) { 0u64 } else { 1u64 }
+        if size > 4096 { return Error((s, "module documentation exceeds 4096 size")) }
+        list.push(mut lines, (library_text(src, from, to), s))
+        end = source.lex.end(s)
+    }
+    if list.is_empty(lines) { return Ok(None) }
+    // An open fence: its marker byte, its width, its line and whether it opens Hirsel.
+    let mut fence: Option[(u8, u64, source.lex.Span, bool)] = None
+    let mut example = false
+    let mut code = 0u64
+    for row in lines {
+        let line = view row.0
+        let marker = library_fence(line)
+        if let Some((kind, width, _, hirsel)) = fence {
+            let closes = match marker {
+                Some((mark, size, info)) => mark == kind && size >= width && string.is_empty(info),
+                None => false,
+            }
+            if closes {
+                if hirsel { example = true }
+                fence = None
+            } else if hirsel {
+                if code == 30 { return Error((row.1, "a module documentation example exceeds 30 lines")) }
+                code += 1
+            }
+        } else if let Some((kind, width, info)) = marker {
+            let hirsel = kind == b'`' && info == "hirsel"
+            if hirsel && example { return Error((row.1, "a module can document only one Hirsel example")) }
+            fence = Some((kind, width, row.1, hirsel))
+        } else if library_html(line) {
+            return Error((row.1, "raw HTML is forbidden in module documentation"))
+        }
+    }
+    if let Some((_, _, at, true)) = fence {
+        return Error((at, "unclosed Hirsel fence in module documentation"))
+    }
+    let mut out = string.new()
+    for k in 0u64 .. list.len(lines) {
+        if k > 0 { string.push(mut out, "\n") }
+        string.push(mut out, lines[k].0)
+    }
+    Ok(Some(take out))
+}
+
+// A fence line: at most three spaces, then three or more backticks or tildes, and an info
+// string, which after backticks holds no backtick.
+fn library_fence(line: String) -> Option[(u8, u64, String)] {
+    let b = string.as_bytes(line)
+    let n = string.byte_len(line)
+    let mut i = 0u64
+    while i < n && b[i] == b' ' { i += 1 }
+    if i >= n || i > 3 || (b[i] != b'`' && b[i] != b'~') { return None }
+    let kind = b[i]
+    let mut j = i
+    while j < n && b[j] == kind { j += 1 }
+    let mut from = j
+    let mut to = n
+    while from < to && (b[from] == b' ' || b[from] == b'\t') { from += 1 }
+    while to > from && (b[to - 1] == b' ' || b[to - 1] == b'\t') { to -= 1 }
+    let info = clone(string.slice(line, from, to))
+    if j - i < 3 { return None }
+    if kind == b'`' && string.contains(info, "`") { return None }
+    Some((kind, j - i, take info))
+}
+
+// Whether a documentation line holds a raw HTML tag, comment or declaration outside code
+// spans and escapes.
+fn library_html(line: String) -> bool {
+    let b = string.as_bytes(line)
+    let n = string.byte_len(line)
+    let mut i = 0u64
+    while i < n {
+        let x = b[i]
+        if x == b'\\' {
+            i += 1
+            if i < n { i += library_scalar_len(b[i]) }
+        } else if x == b'`' {
+            let mut width = 0u64
+            while i < n && b[i] == b'`' {
+                width += 1
+                i += 1
+            }
+            let after = i
+            let mut closed = false
+            while i < n && !closed {
+                if b[i] == b'`' {
+                    let mut count = 0u64
+                    while i < n && b[i] == b'`' {
+                        count += 1
+                        i += 1
+                    }
+                    closed = count == width
+                } else {
+                    i += 1
+                }
+            }
+            if !closed { i = after }
+        } else if x == b'<' {
+            i += 1
+            if i < n && (b[i] == b'!' || b[i] == b'?') { return true }
+            let tag = if i < n && b[i] == b'/' { i + 1 } else { i }
+            if tag < n && library_alpha(b[tag]) {
+                let mut k = tag
+                while k < n && (library_alpha(b[k]) || (b[k] >= b'0' && b[k] <= b'9') || b[k] == b'-') { k += 1 }
+                if k == n || b[k] == b' ' || b[k] == b'\t' || b[k] == b'\n' || b[k] == 12 || b[k] == b'\r'
+                    || b[k] == b'/' || b[k] == b'>' {
+                    return true
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+fn library_alpha(x: u8) -> bool {
+    (x >= b'a' && x <= b'z') || (x >= b'A' && x <= b'Z')
+}
+
+fn library_scalar_len(x: u8) -> u64 {
+    if x < 128 { 1 } else if x >= 240 { 4 } else if x >= 224 { 3 } else { 2 }
+}
+
+// Append `s` as a JSON string: quote, reverse solidus and control characters escaped,
+// the short forms where JSON has them, and every other scalar as it is.
+fn library_json(mut out: String, s: String) {
+    let b = string.as_bytes(s)
+    let n = string.byte_len(s)
+    string.push(mut out, "\"")
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        let x = b[i]
+        if x == 34 || x == 92 || x < 32 {
+            string.push(mut out, string.slice(s, start, i))
+            if x == 34 {
+                string.push(mut out, "\\\"")
+            } else if x == 92 {
+                string.push(mut out, "\\\\")
+            } else if x == 8 {
+                string.push(mut out, "\\b")
+            } else if x == 9 {
+                string.push(mut out, "\\t")
+            } else if x == 10 {
+                string.push(mut out, "\\n")
+            } else if x == 12 {
+                string.push(mut out, "\\f")
+            } else if x == 13 {
+                string.push(mut out, "\\r")
+            } else {
+                let digits = "0123456789abcdef"
+                string.push(mut out, "\\u00")
+                string.push(mut out, string.slice(digits, int.widen(x >> 4), int.widen(x >> 4) + 1))
+                string.push(mut out, string.slice(digits, int.widen(x & 15), int.widen(x & 15) + 1))
+            }
+            start = i + 1
+        }
+    }
+    string.push(mut out, string.slice(s, start, n))
+    string.push(mut out, "\"")
+}
