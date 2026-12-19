@@ -1,0 +1,256 @@
+// Contained code calling SysV C imports through loader-bound slots. Registers follow the
+// SysV AMD64 psABI: integer arguments in rdi, rsi, rdx, rcx, r8, r9, a hidden result
+// buffer address first, two-word results in rax and rdx. The slot call is `call qword
+// [rip + disp32]`, FF /2 with ModRM 0x15, and the loader's x86-64 Rel32Data fixup
+// patches the four bytes that end it. Expected values are worked from those rules.
+
+// f0 calls import row 7 with the module context, then f2 on its first result, and adds
+// the second. The slot reference precedes the call to f2.
+fn importer() -> String {
+    #|graph v1
+    #|values 6
+    #|b0(v0, v1):
+    #|  v2, v3 = call import.ctx.7 (v0, v1)
+    #|  v4 = call f2 (v2) fail b1
+    #|  v5 = add v4, v3 fail b1
+    #|  return v5
+    #|b1:
+    #|  propagate
+    #|
+}
+
+// Import row 5 returns through the buffer at a0; the context follows the buffer.
+fn buffered() -> String {
+    #|graph v1
+    #|values 2
+    #|addr a0 = s0
+    #|b0(v0):
+    #|  address a0
+    #|  call import.ctx.sret.5 (&a0, v0)
+    #|  v1 = read a0
+    #|  return v1
+    #|
+}
+
+// Eleven values live together, more than either pool holds.
+fn crowded() -> String {
+    #|graph v1
+    #|values 20
+    #|b0(v0):
+    #|  v1 = add v0, v0 fail b1
+    #|  v2 = add v1, v0 fail b1
+    #|  v3 = add v2, v0 fail b1
+    #|  v4 = add v3, v0 fail b1
+    #|  v5 = add v4, v0 fail b1
+    #|  v6 = add v5, v0 fail b1
+    #|  v7 = add v6, v0 fail b1
+    #|  v8 = add v7, v0 fail b1
+    #|  v9 = add v8, v0 fail b1
+    #|  v10 = add v9, v0 fail b1
+    #|  v11 = add v10, v9 fail b1
+    #|  v12 = add v11, v8 fail b1
+    #|  v13 = add v12, v7 fail b1
+    #|  v14 = add v13, v6 fail b1
+    #|  v15 = add v14, v5 fail b1
+    #|  v16 = add v15, v4 fail b1
+    #|  v17 = add v16, v3 fail b1
+    #|  v18 = add v17, v2 fail b1
+    #|  v19 = add v18, v1 fail b1
+    #|  return v19
+    #|b1:
+    #|  propagate
+    #|
+}
+
+fn contained_plan_of(b: ir.Body) -> machine.Plan {
+    match direct.select_contained(b) {
+        Ok(take p) => p,
+        Error(_) => fail("contained selection refused"),
+    }
+}
+
+// A body selected and checked as contained code and encoded as function `id`.
+fn contained(text: String, id: u32) -> member.Member {
+    let b = load(text)
+    let p = contained_plan_of(b)
+    if direct_check.contained_plan(b, p) != Ok(()) {
+        fail("contained plan check refused f\(id)")
+    }
+    encoded(p, id, 0)
+}
+
+// The block and operation of the plan's call through slot `row`.
+fn slot_call(p: machine.Plan, row: u32) -> (u64, u64) {
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if let machine.Call(member.Slot(r)) = p.blocks[i].ops[j] {
+                if r == row {
+                    return (i, j)
+                }
+            }
+        }
+    }
+    fail("no call through slot \(row)")
+}
+
+fn swapped(r: u8, x: u8, y: u8) -> u8 {
+    if r == x { y } else if r == y { x } else { r }
+}
+
+// The plan with registers `x` and `y` exchanged as destinations of the moves and as the
+// expected homes between operation `from` and the slot call at `to` of block `blk`.
+fn exchanged(p: machine.Plan, blk: u64, from: u64, to: u64, x: u8, y: u8) -> machine.Plan {
+    let mut q = clone(p)
+    for j in from .. to {
+        match q.blocks[blk].ops[j] {
+            machine.Move(dst: machine.Reg(d), src: s) => {
+                q.blocks[blk].ops[j] = machine.Move(dst: machine.Reg(swapped(d, x, y)), src: s)
+            }
+            machine.Expect(loc: machine.Reg(d), name: n) => {
+                q.blocks[blk].ops[j] = machine.Expect(loc: machine.Reg(swapped(d, x, y)), name: n)
+            }
+            _ => {}
+        }
+    }
+    q
+}
+
+// The operation opening instruction `k` in block `blk`.
+fn origin_at(p: machine.Plan, blk: u64, k: u64) -> u64 {
+    for j in 0u64 .. list.len(p.blocks[blk].ops) {
+        if let machine.Origin(inst: i) = p.blocks[blk].ops[j] {
+            if i == k {
+                return j
+            }
+        }
+    }
+    fail("no origin of i\(k)")
+}
+
+// The reference of `m` reaching `target`.
+fn reaching(m: member.Member, target: member.Symbol) -> u64 {
+    for r in 0u64 .. list.len(m.refs) {
+        if m.refs[r].target == target {
+            return r
+        }
+    }
+    fail("no reference reaches the target")
+}
+
+// Whether call `r` of member 0 lands, under x86-64 rel32 semantics, on member `p`.
+fn lands(l: layout.Link, r: u64, p: u64) -> bool {
+    let x = l.members[0].refs[r]
+    let next: i64 = int.narrow(l.starts[0] + x.insn + 5)
+    next + i32_at(l.image, l.starts[0] + x.field) == int.narrow(l.starts[p])
+}
+
+fn writes_reg(p: machine.Plan, r: u8) -> bool {
+    for blk in p.blocks {
+        for o in blk.ops {
+            match o {
+                machine.Move(dst: machine.Reg(d), ..) => if d == r { return true },
+                machine.Define(loc: machine.Reg(d), ..) => if d == r { return true },
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+@test
+fn import_arguments_follow_the_result_buffer_then_the_context() -> Result[(), ()] {
+    let b = load(buffered())
+    // Ordinary code keeps no context in r15, so it may not call an import.
+    let Error(direct.Unsupported(inst: 1)) = direct.select(b) else { fail("plain selection took an import") }
+    let p = contained_plan_of(b)
+    assert(direct_check.contained_plan(b, p) == Ok(()))
+    // The ordinary check has no context to pass.
+    assert(direct_check.plan(b, p) == Error(direct_check.Operands(inst: 1)))
+    let (blk, at) = slot_call(p, 5)
+    let from = origin_at(p, blk, 1)
+    // The buffer address belongs in rdi and the context in rsi, not the other way.
+    let flipped = exchanged(p, blk, from, at, machine.RDI, machine.RSI)
+    assert(direct_check.contained_plan(b, flipped) == Error(direct_check.Operands(inst: 1)))
+    // The value argument follows the context, in rdx.
+    let late = exchanged(p, blk, from, at, machine.RSI, machine.RDX)
+    assert(direct_check.contained_plan(b, late) == Error(direct_check.Operands(inst: 1)))
+    Ok(())
+}
+
+@test
+fn import_results_return_in_rax_and_rdx() -> Result[(), ()] {
+    let b = load(importer())
+    let p = contained_plan_of(b)
+    assert(direct_check.contained_plan(b, p) == Ok(()))
+    let (blk, at) = slot_call(p, 7)
+    // The second result read from r11, where a Direct callee leaves it, reads a dead
+    // register after a C call.
+    let mut q = clone(p)
+    let mut moved = false
+    for j in at + 1 .. list.len(q.blocks[blk].ops) {
+        if let machine.Move(dst: d, src: machine.Reg(r)) = q.blocks[blk].ops[j] {
+            if r == machine.RDX && !moved {
+                q.blocks[blk].ops[j] = machine.Move(dst: d, src: machine.Reg(machine.R11))
+                moved = true
+            }
+        }
+    }
+    assert(moved)
+    let Error(direct_check.Result(..)) = direct_check.contained_plan(b, q) else { fail("r11 result accepted") }
+    Ok(())
+}
+
+@test
+fn import_callers_never_write_the_context_register() -> Result[(), ()] {
+    let b = load(crowded())
+    // The ordinary pool reaches r15 on this body.
+    let Ok(plain) = direct.select(b) else { fail("plain selection refused") }
+    assert(writes_reg(plain, machine.R15))
+    let p = contained_plan_of(b)
+    assert(!writes_reg(p, machine.R15))
+    assert(direct_check.contained_plan(b, p) == Ok(()))
+    assert(direct_check.contained_plan(b, plain) != Ok(()))
+    Ok(())
+}
+
+@test
+fn import_slot_calls_link_unpatched_for_the_loader_and_survive_repair() -> Result[(), ()] {
+    let f0 = contained(importer(), 0)
+    let f1 = compiled(callee(), 1, 0)
+    let f2 = compiled(callee(), 2, 0)
+    let r = reaching(f0, member.Slot(7))
+    let call = reaching(f0, member.Function(2))
+    let x = f0.refs[r]
+    assert(x.kind == member.SlotRel32)
+    let code = member.section_bytes(f0, x.section)
+    assert(code[x.insn] == 0xFF && code[x.insn + 1] == 0x15)
+    assert(x.field == x.insn + 2 && list.word_le::[u32](code, x.field) == 0)
+    // The loader's bias: the field ends the instruction.
+    let mut k = 0u64
+    while f0.exec.insns[k] != x.insn {
+        k += 1
+    }
+    assert(f0.exec.insns[k + 1] == x.field + 4)
+    // A slot names no definition, and only a slot call reaches one.
+    let mut wrong = clone(f0)
+    wrong.refs[r].kind = member.CallRel32
+    assert(member.validate(wrong) == Error(member.RefTarget(reference: r)))
+    let mut forged = clone(f0)
+    forged.refs[call].target = member.Slot(7)
+    assert(member.validate(forged) == Error(member.RefTarget(reference: call)))
+    let first: List[member.Member] = [clone(f0), clone(f1), clone(f2)]
+    let l = clean(take first)
+    let at = l.starts[0] + f0.sections[x.section].start + x.field
+    assert(layout.slot_sites(l) == [layout.SlotSite(field: at, row: 7)])
+    assert(list.word_le::[u32](l.image, at) == 0)
+    assert(lands(l, call, 2))
+    // f1 grows and moves f2, so f0's call to f2 is rewritten beside its slot call.
+    let members: List[member.Member] = [clone(f0), compiled(callee_grown(), 1, 1), clone(f2)]
+    let fresh = clean(clone(members))
+    let Ok((repaired, _)) = layout.repair(take l, layout.Plan(cell: CELL, fill: 0xCC), take members) else {
+        fail("repair refused")
+    }
+    assert(repaired.image == fresh.image && lands(repaired, call, 2))
+    assert(list.word_le::[u32](repaired.image, repaired.starts[0] + f0.sections[x.section].start + x.field) == 0)
+    Ok(())
+}

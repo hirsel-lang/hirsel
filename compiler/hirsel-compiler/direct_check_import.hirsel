@@ -1,0 +1,124 @@
+// Calls in a checked plan, and the C imports of contained code. Contained code holds the
+// module context in r15 from entry to every exit and never writes it. It calls only
+// functions checked contained, and imports, which keep r15 as SysV callees must, so no
+// call there changes r15.
+
+const CONTEXT: u64 = 18446744073709551610
+
+// Check the machine plan of a body of contained code.
+pub fn contained_plan(b: ir.Body, p: machine.Plan) -> Result[(), CheckFault] {
+    check_plan(b, p, true)
+}
+
+fn imported(c: ir.Callee) -> bool {
+    match c {
+        ir.Import(..) => true,
+        _ => false,
+    }
+}
+
+// The call row of the open group's instruction when it calls an import.
+fn group_import(b: ir.Body, g: Group) -> Option[ir.CallRow] {
+    if !g.open || g.term {
+        return None
+    }
+    let ir.Call(call: id) = b.insts[g.inst] else { return None }
+    let row = b.calls[int.widen(id.id)]
+    if imported(row.callee) { Some(row) } else { None }
+}
+
+// Whether `s` holds a SysV call of import `row` through slot `slot`: a result buffer's
+// address first for an indirect result, then the module context when passed, then the
+// other arguments in order, one register each.
+fn import_arguments(b: ir.Body, row: ir.CallRow, slot: u32, s: List[u64]) -> bool {
+    let ir.Import(row: r, context: context, indirect: indirect) = row.callee else { return false }
+    if r != slot || row.fail != None || row.results.len > 2 {
+        return false
+    }
+    let mut want: List[u64] = list.new()
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        match b.args[i] {
+            ir.ByValue(v) => list.push(mut want, ir.value_name(v)),
+            ir.ByAddress(a) => list.push(mut want, ir.address_name(b, a)),
+        }
+    }
+    if indirect {
+        if row.args.len == 0 || row.results.len != 0 {
+            return false
+        }
+        let ir.ByAddress(_) = b.args[int.widen(row.args.start)] else { return false }
+    }
+    if context {
+        list.insert(mut want, if indirect { 1 } else { 0 }, CONTEXT)
+    }
+    if list.len(want) > machine.ARGS {
+        return false
+    }
+    for i in 0u64 .. list.len(want) {
+        if s[int.widen(machine.arg_reg(i))] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+// What call `o` leaves: every register a call may change unknown, then a Direct callee's
+// results in rax and r11 with its status in rdx, or an import's results in rax and rdx.
+fn call_effects(
+    b: ir.Body,
+    c: Ctx,
+    mut sc: Scratch,
+    o: machine.Op,
+    i: u64,
+    j: u64,
+) -> Result[(), CheckFault] {
+    let import = group_import(b, sc.group)
+    let slot = match o {
+        machine.Call(member.Slot(s)) => Some(s),
+        _ => None,
+    }
+    match (import, slot) {
+        (Some(row), Some(s)) => {
+            if !c.contained || !import_arguments(b, row, s, sc.state) {
+                return Error(Operands(inst: sc.group.inst))
+            }
+        }
+        (None, None) => {}
+        _ => return Error(Operands(inst: sc.group.inst)),
+    }
+    if c.contained {
+        match o {
+            machine.Call(member.Function(_)) | machine.Call(member.Slot(_)) => {}
+            _ => return Error(Shape(block: i, op: j)),
+        }
+    }
+    if let machine.Call(member.Runtime(id)) = o {
+        if id == direct.SECRET_DROP {
+            if !sc.group.open || sc.group.released != None { return Error(Operands(inst: sc.group.inst)) }
+            sc.group.released = Some(sc.state[int.widen(machine.arg_reg(0))])
+        }
+    }
+    if let machine.TaskEntry(f) = o {
+        if !sc.group.open || sc.group.term { return Error(Shape(block: i, op: j)) }
+        let k = sc.group.inst
+        let ir.Call(call: call) = b.insts[k] else { return Error(Operands(inst: k)) }
+        let row = b.calls[int.widen(call.id)]
+        if row.callee != ir.TaskEntry(f) || row.args.len != 0 || row.results.len != 1
+            || row.fail != None { return Error(Operands(inst: k)) }
+    }
+    for r in 0u64 .. REGS {
+        if machine.clobbered(int.narrow(r)) && !(c.contained && r == int.widen(machine.R15)) {
+            sc.state[r] = UNKNOWN
+            sc.live[0] = sc.live[0] & ~(1u64 << int.narrow(r))
+        }
+    }
+    let second = if slot == None { machine.R11 } else { machine.RDX }
+    sc.state[int.widen(machine.RAX)] = RESULT
+    sc.state[int.widen(second)] = RESULT
+    sc.live[0] = sc.live[0] | (1u64 << int.narrow(machine.RAX)) | (1u64 << int.narrow(second))
+    if slot == None {
+        sc.state[int.widen(machine.RDX)] = STATUS
+        sc.live[0] = sc.live[0] | (1u64 << int.narrow(machine.RDX))
+    }
+    Ok(())
+}

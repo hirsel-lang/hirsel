@@ -272,6 +272,20 @@ fn pool() -> List[u8] {
     ]
 }
 
+// The pool of contained code, where r15 holds the module context for the whole call.
+fn contained_pool() -> List[u8] {
+    [
+        machine.RBX,
+        machine.R12,
+        machine.R13,
+        machine.RSI,
+        machine.RDI,
+        machine.R8,
+        machine.R9,
+        machine.RCX,
+    ]
+}
+
 pub type Homes {
     locs: List[machine.Loc],
     // Frame offset of each body slot.
@@ -1004,21 +1018,42 @@ pub fn transfer(mut ops: List[machine.Op], dst: machine.Loc, src: machine.Loc) {
 }
 
 // Whether instruction `k` leaves through a failure stub: a checked add, sub or mul with a
-// failure block, a step, a call, and a drop with a failure block.
+// failure block, a step, a call other than an import, and a drop with a failure block.
 pub fn has_stub(b: ir.Body, k: u64) -> bool {
     match b.insts[k] {
         ir.Binary(fail: Some(_), ..) => true,
         ir.Tick(..) => true,
-        ir.Call(..) => true,
+        ir.Call(call: c) => !is_import(b.calls[int.widen(c.id)].callee),
         ir.Drop(fail: Some(_), ..) => true,
         _ => false,
     }
 }
 
+// Whether `c` is a C import, which reports no status.
+pub fn is_import(c: ir.Callee) -> bool {
+    match c {
+        ir.Import(..) => true,
+        _ => false,
+    }
+}
+
+// The argument register of argument `i` of an import call: the module context takes
+// the register after the result buffer of an indirect call, or the first one.
+pub fn import_reg(i: u64, context: bool, indirect: bool) -> u8 {
+    let at: u64 = if indirect { 1 } else { 0 }
+    machine.arg_reg(if context && i >= at { i + 1 } else { i })
+}
+
+// The register an import call takes the module context in.
+pub fn context_reg(indirect: bool) -> u8 {
+    machine.arg_reg(if indirect { 1 } else { 0 })
+}
+
 type Builder {
     edge_mb: List[u64],
     fail_mb: List[u64],
-    exit: u64
+    exit: u64,
+    contained: bool
 }
 
 fn edge_target(b: ir.Body, bl: Builder, e: ir.EdgeId) -> u64 {
@@ -1235,6 +1270,9 @@ fn inst_ops(
         }
         ir.Call(call: c) => {
             let row = b.calls[int.widen(c.id)]
+            if let ir.Import(row: slot, context: context, indirect: indirect) = row.callee {
+                return import_ops(b, h, bl, k, row, slot, context, indirect, mut ops)
+            }
             let target = match row.callee {
                 ir.Direct(f) => member.Function(f),
                 ir.TaskEntry(f) => {
@@ -1288,6 +1326,63 @@ fn inst_ops(
                 list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
             }
         }
+    }
+    Ok(())
+}
+
+// The SysV call through import slot `slot`: each argument in its register, the module
+// context from r15, then results in rax and rdx and no status to test.
+fn import_ops(
+    b: ir.Body,
+    h: Homes,
+    bl: Builder,
+    k: u64,
+    row: ir.CallRow,
+    slot: u32,
+    context: bool,
+    indirect: bool,
+    mut ops: List[machine.Op],
+) -> Result[(), SelectError] {
+    let n: u64 = int.widen(row.args.len)
+    let hidden: u64 = if context { 1 } else { 0 }
+    if !bl.contained || row.fail != None || n + hidden > machine.ARGS || row.results.len > 2 {
+        return Error(Unsupported(inst: k))
+    }
+    if indirect {
+        let buffer = if n == 0 { None } else { Some(b.args[int.widen(row.args.start)]) }
+        let Some(ir.ByAddress(_)) = buffer else { return Error(Unsupported(inst: k)) }
+        if row.results.len != 0 {
+            return Error(Unsupported(inst: k))
+        }
+    }
+    let mut dst: List[machine.Loc] = list.new()
+    let mut src: List[machine.Loc] = list.new()
+    let mut want: List[u64] = list.new()
+    for i in 0u64 .. n {
+        let name = match b.args[int.widen(row.args.start) + i] {
+            ir.ByValue(v) => ir.value_name(v),
+            ir.ByAddress(a) => ir.address_name(b, a),
+        }
+        list.push(mut dst, machine.Reg(import_reg(i, context, indirect)))
+        list.push(mut src, h.locs[name])
+        list.push(mut want, name)
+    }
+    parallel(mut ops, take dst, take src)
+    if context {
+        list.push(mut ops, machine.Move(dst: machine.Reg(context_reg(indirect)), src: machine.Reg(machine.R15)))
+    }
+    for i in 0u64 .. n {
+        list.push(mut ops, machine.Expect(loc: machine.Reg(import_reg(i, context, indirect)), name: want[i]))
+    }
+    list.push(mut ops, machine.Call(member.Slot(slot)))
+    if row.results.len >= 1 {
+        let r = ir.value_name(b.pool[int.widen(row.results.start)])
+        result_to(mut ops, h.locs[r], r)
+    }
+    if row.results.len == 2 {
+        let r = ir.value_name(b.pool[int.widen(row.results.start) + 1])
+        transfer(mut ops, h.locs[r], machine.Reg(machine.RDX))
+        list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
     }
     Ok(())
 }
@@ -1539,16 +1634,22 @@ fn term_ops(
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
     let (h, _) = allocation(b, pool())?
-    plan(b, h)
+    plan(b, h, false)
+}
+
+// The machine plan of a body of contained code, which may call imports.
+pub fn select_contained(b: ir.Body) -> Result[machine.Plan, SelectError] {
+    let (h, _) = allocation(b, contained_pool())?
+    plan(b, h, true)
 }
 
 pub fn selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
     let (take homes, take live) = allocation(b, pool())?
-    let p = plan(b, homes)?
+    let p = plan(b, homes, false)?
     Ok((take p, take homes, take live))
 }
 
-fn plan(b: ir.Body, h: Homes) -> Result[machine.Plan, SelectError] {
+fn plan(b: ir.Body, h: Homes, contained: bool) -> Result[machine.Plan, SelectError] {
     let n = list.len(b.blocks)
     let mut next = 1 + n
     let mut edge_mb: List[u64] = list.new()
@@ -1569,7 +1670,7 @@ fn plan(b: ir.Body, h: Homes) -> Result[machine.Plan, SelectError] {
             list.push(mut fail_mb, 0)
         }
     }
-    let bl = Builder(edge_mb: take edge_mb, fail_mb: take fail_mb, exit: next)
+    let bl = Builder(edge_mb: take edge_mb, fail_mb: take fail_mb, exit: next, contained: contained)
     let mut blocks: List[machine.MBlock] = list.new()
     let mut params: List[ir.Range] = list.new()
     let mut param_homes: List[machine.Loc] = list.new()
