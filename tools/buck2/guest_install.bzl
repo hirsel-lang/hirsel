@@ -51,7 +51,8 @@ def _worker(ctx, sources, compiler, target, runtime):
             "pin": pin, "verified": verified}
 
 def _guest_impl(ctx):
-    files = {f.short_path: f for f in ctx.attrs.srcs}
+    files = {((f.owner.package + "/" if f.owner != None and f.owner.package else "") + f.short_path): f
+             for f in ctx.attrs.srcs}
     sources = ctx.actions.copied_dir("guest-inputs", files)
     compiler = ctx.attrs.hirsel[DefaultInfo].default_outputs[0]
     outputs = {}
@@ -93,7 +94,7 @@ def hirsel_guest_check(name, hirsel, base_runtime, **kwargs):
         ]) + [
             "compiler/hirsel.hcfg", "compiler/hirsel.test.lock", "core/std/hirsel.hcfg",
             "tools/compiler_cycle/__init__.py", "tools/compiler_cycle/errors.py", "tools/compiler_cycle/seed.py",
-            "tools/lib/__init__.py", "tools/lib/hashutil.py",
+            "//tools/lib:__init__.py", "//tools/lib:hashutil.py",
             "tools/self-hosting/guest_worker.py", "tools/self-hosting/guest_install.py",
         ],
         **kwargs
