@@ -18,11 +18,25 @@ type Goal =
     | Build(String, bool)
     | Workspace(bool, Option[String])
     | Listing(List[String], List[Fixture], bool)
-    | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64])
+    | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64], TestOptions)
     | InvalidTest(String, bool, bool)
     | Main(List[String])
 
+pub type TestOptions {
+    cache: Option[String],
+    write: bool,
+    rerun: bool,
+    seed: Option[u64],
+    rounds: u64,
+    location: String,
+    link_only: bool,
+    explain: bool,
+    failed: bool,
+    package_store: Option[String],
+}
+
 pub type TestSpec {
+    options: TestOptions,
     filters: List[String],
     exact: List[String],
     fixtures: List[String],
@@ -164,6 +178,7 @@ fn round(
     e: driver_call.Backend,
     member: String,
     tests: bool,
+    execute: bool,
     check_mode: bool,
     pkg_store: Option[String],
     mut capture: Bytes,
@@ -174,15 +189,15 @@ fn round(
     list.push(mut words, "--package")
     list.push(mut words, clone(member))
     list.push(mut words, hex(std.sha256.hash(capture)))
-    if tests { list.push(mut words, "--test") }
+    if tests { list.push(mut words, if execute { "--test-run" } else { "--test" }) }
     if check_mode { list.push(mut words, "--check") }
     let answer = driver_call.call(e, words, capture)?
     if answer.status != 0 { return Error(refused(take answer)) }
-    let (got, wanted) = paths(take answer, head, check_mode)?
+    let (got, wanted) = paths(take answer, head, check_mode || tests)?
     let mut store_dir: Option[Dir] = None
     for path in wanted {
         let mut data: Bytes = list.new()
-        if check_mode && is_store_key(path) {
+        if (check_mode || tests) && is_store_key(path) {
             let sdir = match store_dir {
                 Some(sd) => sd,
                 None => {
@@ -209,6 +224,7 @@ fn plan(
     e: driver_call.Backend,
     member: String,
     tests: bool,
+    execute: bool,
     check_mode: bool,
     pkg_store: Option[String],
 ) -> Result[Planned, render.Output] waits {
@@ -218,9 +234,9 @@ fn plan(
     }
     let mut capture: Bytes = list.new()
     record(mut capture, "hirsel.hcfg", root)
-    let manifests = round(d, e, member, tests, check_mode, pkg_store, mut capture, "manifests")?
+    let manifests = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "manifests")?
     if manifests != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
-    let sources = round(d, e, member, tests, check_mode, pkg_store, mut capture, "sources")?
+    let sources = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "sources")?
     if sources == "sources" { return Ok(Planned(capture: take capture, standard: false)) }
     if sources == "sources std@1" { return Ok(Planned(capture: take capture, standard: true)) }
     Error(failed("the development driver planned an unreadable capture"))
@@ -378,6 +394,18 @@ fn has_fixture_name(fixtures: List[Fixture], name: String) -> bool {
     false
 }
 
+fn test_number(text: String) -> Option[u64] {
+    if string.is_empty(text) { return None }
+    let mut n = 0u64
+    for ch in string.as_bytes(text) {
+        if ch < b'0' || ch > b'9' { return None }
+        let digit: u64 = int.widen(ch - b'0')
+        if n > (18446744073709551615u64 - digit) / 10 { return None }
+        n = n * 10 + digit
+    }
+    Some(n)
+}
+
 fn parse_positive_u64(text: String) -> Option[u64] {
     let b = string.as_bytes(text)
     if list.is_empty(b) || list.len(b) > 18 { return None }
@@ -392,6 +420,13 @@ fn parse_positive_u64(text: String) -> Option[u64] {
 }
 
 fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
+    let mut options = TestOptions(
+        cache: None, write: true, rerun: false, seed: None, rounds: 1, location: "",
+        link_only: false, explain: false, failed: false, package_store: None,
+    )
+    let mut sim = false
+    let mut base: Option[u64] = None
+    let mut seeds: Option[u64] = None
     let mut listed = false
     let mut json = false
     let mut words: List[String] = list.new()
@@ -404,6 +439,22 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
     let mut invalid: Option[String] = None
     for option in request.options {
         let flag = view commands[request.command].options[option.option].names[0]
+        if flag == "--test-cache" { options.cache = clone(option.value); continue }
+        if flag == "--no-cache-write" { options.write = false; continue }
+        if flag == "--sim" { sim = true; continue }
+        if flag == "--seed" || flag == "--seed-base" || flag == "--seeds" {
+            let Some(value) = option.value else { return None }
+            if let Some(n) = test_number(value) {
+                if flag == "--seed" { options.seed = Some(n) }
+                if flag == "--seed-base" { base = Some(n) }
+                if flag == "--seeds" { seeds = Some(n) }
+            } else { invalid = Some("\(flag) requires an unsigned integer") }
+            continue
+        }
+        if flag == "--package-store" { options.package_store = clone(option.value); continue }
+        if flag == "--link-only" { options.link_only = true; continue }
+        if flag == "--explain" { options.explain = true; continue }
+        if flag == "--failed" { options.failed = true; continue }
         if flag == "--list" {
             listed = true
             continue
@@ -413,6 +464,7 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
             continue
         }
         if flag == "--rerun" {
+            options.rerun = true
             list.push(mut repro, "--rerun")
             continue
         }
@@ -481,10 +533,23 @@ fn listing(commands: List[table.Command], request: parse.Request) -> Option[Goal
             list.push(mut exact, clone(value))
         }
     }
+    if options.failed && (sim || options.seed != None || seeds != None || base != None) {
+        invalid = Some("--failed cannot be combined with simulation")
+    }
+    if options.seed != None && (base != None || seeds != None) || base != None && seeds == None
+        || seeds != None && !sim {
+        invalid = Some("expected --sim --seeds N [--seed-base K] or --seed S")
+    }
+    if sim && options.seed == None { options.seed = Some(option.unwrap_or(base, 0u64)) }
+    options.rounds = option.unwrap_or(seeds, 1u64)
+    if options.rounds == 0 || options.rounds - 1 > 18446744073709551615u64 - option.unwrap_or(options.seed, 0u64) {
+        invalid = Some("invalid seed range")
+    }
+    if listed && (options.failed || options.seed != None) { return None }
     if let Some(msg) = view invalid {
         return Some(InvalidTest(clone(msg), listed, json))
     }
-    if !listed { return Some(Tested(take filters, take exact, take fixtures, take repro, json, jobs, timeout_secs)) }
+    if !listed { return Some(Tested(take filters, take exact, take fixtures, take repro, json, jobs, timeout_secs, take options)) }
     Some(Listing(take words, take fixtures, json))
 }
 
@@ -795,11 +860,11 @@ fn compile(
     mut held: List[driver_call.HeldFixture],
 ) -> Served waits {
     let tests = match goal {
-        Listing(_, _, _) | Tested(_, _, _, _, _, _, _) => true,
+        Listing(_, _, _) | Tested(_, _, _, _, _, _, _, _) => true,
         _ => false,
     }
     let test_json = match goal {
-        Listing(_, _, json) | Tested(_, _, _, _, json, _, _) => json,
+        Listing(_, _, json) | Tested(_, _, _, _, json, _, _, _) => json,
         _ => false,
     }
     let pkg_json = match goal {
@@ -812,6 +877,7 @@ fn compile(
     }
     let pkg_store = match view goal {
         Check(_, store) => clone(store),
+        Tested(_, _, _, _, _, _, _, opts) => clone(opts.package_store),
         _ => None,
     }
     let pkg_cmd = match goal {
@@ -827,7 +893,7 @@ fn compile(
         _ => "execute",
     }
     match view goal {
-        Listing(_, fixtures, json) | Tested(_, _, fixtures, _, json, _, _) => {
+        Listing(_, fixtures, json) | Tested(_, _, fixtures, _, json, _, _, _) => {
             for fx in fixtures {
                 match driver_call.open_fixture(fx.name, fx.path) {
                     Ok(take opened) => list.push(mut held, take opened),
@@ -853,7 +919,11 @@ fn compile(
         },
         _ => (),
     }
-    let planned = match plan(d, e, name, tests, check_mode, pkg_store) {
+    let execute = match view goal {
+        Tested(_, _, _, _, _, _, _, opts) => !opts.link_only && !opts.explain,
+        _ => false,
+    }
+    let planned = match plan(d, e, name, tests, execute, check_mode, pkg_store) {
         Ok(take p) => take p,
         Error(take o) => return Shown(if test_json {
             json_test_from_output(take o, test_contract)
@@ -876,13 +946,21 @@ fn compile(
             take o
         }),
     }
-    if let Tested(filters, exact, fixtures, repro, json, jobs, timeout_secs) = view goal {
+    if let Tested(filters, exact, fixtures, repro, json, jobs, timeout_secs, opts) = view goal {
         let mut fixture_names: List[String] = list.new()
         for fx in fixtures { list.push(mut fixture_names, clone(fx.name)) }
+        let mut options = clone(opts)
+        if options.cache != None {
+            let Ok((device, inode)) = driver_call.stat_dir(d, clone(name)) else {
+                return Shown(failed("cannot identify tested member"))
+            }
+            options.location = "\(device):\(inode)"
+        }
         return Handed(Handoff(
             member: clone(name),
             capture: clone(planned.capture),
             launched: Selected(TestSpec(
+                options: take options,
                 filters: clone(filters),
                 exact: clone(exact),
                 fixtures: take fixture_names,
@@ -1036,7 +1114,7 @@ fn format_goal_output(chosen: Goal, take o: render.Output) -> render.Output {
         Check(true, _) | Workspace(true, _) => json_from_output("check", "read", take o),
         Build(_, true) => json_from_output("build", "execute", take o),
         Listing(_, _, true) => json_test_from_output(take o, "read"),
-        Tested(_, _, _, _, true, _, _) => json_test_from_output(take o, "execute"),
+        Tested(_, _, _, _, true, _, _, _) => json_test_from_output(take o, "execute"),
         _ => take o,
     }
 }
@@ -1143,7 +1221,7 @@ pub fn serve(
                 Check(true, _) | Workspace(true, _) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Build(_, true) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Listing(_, _, true) => return Shown(json_test_refusal(1, "read", "negative", "Refused", "invalid_input", "input", "null", message)),
-                Tested(_, _, _, _, true, _, _) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
+                Tested(_, _, _, _, true, _, _, _) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
                 _ => return Shown(render.Output(status: 1, out: "", err: "hirsel: \(message)\n")),
             }
         }

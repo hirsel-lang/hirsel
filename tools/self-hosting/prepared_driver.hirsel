@@ -7,13 +7,22 @@ fn trusted_input(tools: Dir, name: String, pin: Bytes) -> Result[Bytes, PrepareE
     Ok(take data)
 }
 
-fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result[(u32, List[String], Bytes), PrepareError] waits {
+type CasePlan {
+    parent: check.MemberInput,
+    inputs: List[(String, Bytes)],
+    standard: Bytes,
+    shell: Bytes,
+}
+
+fn emit_run(
+    tools: Dir, request: Request, fixtures: List[HeldFixture], store: Option[TestStore],
+) -> Result[(u32, List[String], Bytes, Option[CasePlan]), PrepareError] waits {
     let tests = match request.invocation {
-        Tests(_, _) | TestsSelect(_, _, _) => true,
+        Tests(_, _) | TestsSelect(_, _, _, _) => true,
         Member(_) => false,
     }
     let select_mode = match request.invocation {
-        TestsSelect(_, _, _) => true,
+        TestsSelect(_, _, _, _) => true,
         _ => false,
     }
     let uses_std = match check.requested_std(request.capture, request.member, tests) {
@@ -25,13 +34,29 @@ fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result
     } else {
         b""
     }
-    let input = if tests {
+    let inspect = match view request.invocation {
+        TestsSelect(_, _, _, opts) => opts.link_only || opts.explain,
+        _ => false,
+    }
+    let input = if inspect {
+        check.member_test_list_input(request.capture, request.member, standard) ?=> |why| CheckFailed(clone(why))
+    } else if tests {
         match check.member_test_input(request.capture, request.member, standard) {
             Ok(take x) => take x,
             Error(why) => return Error(if select_mode { CheckFailed(clone(why)) } else { Refused }),
         }
     } else {
         check.member_input(request.capture, request.member, standard) ?=> |_| Refused
+    }
+    let shell = trusted_input(tools, "shell", shell_pin())?
+    // With no history and no selectors, the ordinary set is known to be empty.
+    // Check the production parent without preparing an unused test executable.
+    if let TestsSelect(filters, exact, _, opts) = view request.invocation {
+        if opts.failed && !option.is_some(store) && list.is_empty(filters) && list.is_empty(exact)
+            && list.is_empty(fixtures) && !list.is_empty(input.refusals) {
+            let cases = prepare_cases(request, input, standard, shell)?
+            return Ok((0, [], [], take cases))
+        }
     }
     let mut next = check.source_reads(false)
     let mut m = match check.read_member(input, 67108864, check.source_reads(false), mut next) {
@@ -42,7 +67,6 @@ fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result
             Refused
         }),
     }
-    let shell = trusted_input(tools, "shell", shell_pin())?
     if let Error(_) = standalone.bind_target(mut m, shell) {
         return Error(if select_mode { CheckFailed("invalid core.target declarations") } else { Refused })
     }
@@ -56,28 +80,50 @@ fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result
             let e = check.member_test_suite_with_fixtures(input, m, names, fx_names) ?=> |_| Refused
             (clone(names), take e)
         },
-        TestsSelect(filters, exact, fx_names) => {
-            match check.select_test_suite_with_fixtures(input, m, filters, exact, fx_names) {
-                Ok((take names, take e)) => (take names, take e),
+        TestsSelect(filters, exact, fx_names, opts) => {
+            let names = match check.selected_test_names(input, m, filters, exact) {
+                Ok(take picked) => take picked,
                 Error((code, take why)) => {
-                    if code == 2 {
-                        let (list_entry, _) = check.prepare_test_list_with_fixtures(input, m, fx_names)
-                            ?=> |e| CheckFailed(clone(e.1))
-                        let _ = check.check_entry(mut m, Some(list_entry))
-                            ?=> |r| CheckFailed(driver_call.format_refusal(m, r))
-                        if string.is_empty(why) {
-                            return Error(NoTests("\(request.member) has no tests", true))
-                        }
-                        return Error(NoTests(take why, false))
-                    }
-                    return Error(CheckFailed(take why))
+                    if code != 2 { return Error(CheckFailed(take why)) }
+                    let (list_entry, _) = check.prepare_test_list_with_fixtures(input, m, fx_names)
+                        ?=> |e| CheckFailed(clone(e.1))
+                    let _ = check.check_entry(mut m, Some(list_entry))
+                        ?=> |r| CheckFailed(driver_call.format_refusal(m, r))
+                    return Error(NoTests(take why, false))
                 },
+            }
+            let mut selected: List[String] = []
+            if opts.failed {
+                if let Some(cache) = view store {
+                    for name in names {
+                        if failed_before(cache, name)? { list.push(mut selected, clone(name)) }
+                    }
+                }
+            } else {
+                selected = take names
+            }
+            if list.is_empty(selected) {
+                let (take listed, _) = check.prepare_test_list_with_fixtures(input, m, fx_names)
+                    ?=> |why| CheckFailed(clone(why.1))
+                ([], take listed)
+            } else {
+                if opts.seed != None && (input.streams != 0 || !list.is_empty(fixtures)) {
+                    return Error(CheckFailed("simulation of live test grants is unsupported"))
+                }
+                let e = check.member_test_suite_with_fixtures(input, m, selected, fx_names)
+                    ?=> |why| CheckFailed(clone(why.1))
+                (take selected, take e)
             }
         },
     }
     let mut checked = match check.check_entry(mut m, Some(entry)) {
         Ok(take c) => take c,
         Error(r) => return Error(if select_mode { CheckFailed(driver_call.format_refusal(m, r)) } else { Refused }),
+    }
+    let cases = prepare_cases(request, input, standard, shell)?
+    if tests && list.is_empty(resolved_names) {
+        if !option.is_some(cases) && !inspect { return Error(NoTests("\(request.member) has no tests", true)) }
+        return Ok((input.streams, take resolved_names, [], take cases))
     }
     if list.len(fixtures) == 1 {
         let fx = view fixtures[0]
@@ -120,5 +166,53 @@ fn emit_run(tools: Dir, request: Request, fixtures: List[HeldFixture]) -> Result
         },
         Error(_) => return Error(Refused),
     }
-    Ok((input.streams, take resolved_names, take image))
+    Ok((input.streams, take resolved_names, take image, take cases))
+}
+
+fn check_case(
+    parent: check.MemberInput, path: String, data: Bytes, standard: Bytes, shell: Bytes,
+) -> Result[List[String], String] {
+    let expectations = check.refusal_directives(data)?
+    let input = check.refusal_app(parent, path, data, standard)?
+    let mut reads = check.source_reads(false)
+    let mut m = check.read_member(input, 67108864, check.source_reads(false), mut reads)
+        ?=> |fault| driver_call.format_fault(input.text, input.units, clone(fault))
+    standalone.bind_target(mut m, shell) ?=> |_| "invalid core.target declarations"
+    let findings = check.case_findings(mut m, check.eval_library_entry(input))?
+    let mut actual: List[evaluator.test_report.Finding] = list.new()
+    for f in findings {
+        let Some(primary) = driver_call.site_of(m.source, m.units, f.at) else { return Error("missing diagnostic site") }
+        if primary.module != path || f.rule == "CAP-10" {
+            return Error("diagnostic outside refusal case: \(f.message)")
+        }
+        let mut causes: List[String] = list.new()
+        for (_, at) in f.related {
+            let Some(site) = driver_call.site_of(m.source, m.units, at) else { return Error("missing diagnostic cause") }
+            list.push(mut causes, if site.module == path { "\(site.line):\(site.column)" } else { clone(site.module) })
+        }
+        list.push(mut actual, evaluator.test_report.Finding(
+            rule: clone(f.rule), site: "\(primary.line):\(primary.column)", message: clone(f.message),
+            causes: take causes, declared: clone(f.declared), required: clone(f.required), shape: None,
+        ))
+    }
+    Ok(evaluator.test_report.case_failures(actual, expectations))
+}
+
+fn prepare_cases(
+    request: Request, input: check.MemberInput, standard: Bytes, shell: Bytes,
+) -> Result[Option[CasePlan], PrepareError] {
+    let mut cases: Option[CasePlan] = None
+    if !list.is_empty(input.refusals) {
+        let parent = check.refusal_parent(request.capture, request.member, standard) ?=> |why| CheckFailed(clone(why))
+        let mut reads = check.source_reads(false)
+        let mut lib = check.read_member(parent, 67108864, check.source_reads(false), mut reads)
+            ?=> |fault| CheckFailed(driver_call.format_fault(parent.text, parent.units, clone(fault)))
+        standalone.bind_target(mut lib, shell) ?=> |_| CheckFailed("invalid core.target declarations")
+        let selection = check.member_entry(parent, lib, true) ?=> |why| CheckFailed(clone(why))
+        let _ = check.check_entry(mut lib, Some(take selection)) ?=> |r| CheckFailed(driver_call.format_refusal(lib, r))
+        cases = Some(CasePlan(
+            parent: take parent, inputs: clone(input.refusals), standard: clone(standard), shell: clone(shell),
+        ))
+    }
+    Ok(take cases)
 }

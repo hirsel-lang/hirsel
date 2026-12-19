@@ -1,6 +1,9 @@
 pub type Outcome = Program(u8) | Suite(List[TestResult])
 
 pub type TestResult {
+    refusal: Option[List[String]],
+    cached: bool,
+    seed: Option[u64],
     name: String,
     status: Termination,
     stdout: Bytes,
@@ -10,6 +13,14 @@ pub type TestResult {
     cause: Option[String],
     site: Option[String],
     detail: Option[String],
+}
+
+fn checked_case(path: String, take failures: List[String]) -> TestResult {
+    TestResult(
+        cached: false, seed: None, name: clone(path), status: Exited(if list.is_empty(failures) { 0u8 } else { 1u8 }),
+        stdout: [], stderr: [], elapsed_ns: 0, timed_out: false,
+        cause: None, site: None, detail: None, refusal: Some(take failures),
+    )
 }
 
 fn captured(take file: HostFile) -> Result[Bytes, ExecError] waits {
@@ -105,10 +116,10 @@ resource type ActiveTest {
 fn spawn_test(p: Prepared, index: u64, name: String, argv: List[Bytes]) -> Result[(Proc, ActiveTest), ExecError] waits {
     let start_ns = sample_time()
     let (take proc, take out, take err) = if list.is_empty(p.fixtures) {
-        issue_test(p.image, p.device, p.inode, p.workspace, argv)?
+        issue_test(p.images[0], p.device, p.inode, p.workspace, argv)?
     } else {
         let fx = view p.fixtures[0]
-        issue_test_fixture(p.image, p.workspace, argv, fx.fd, [p.device, p.inode, fx.device, fx.inode])?
+        issue_test_fixture(p.images[0], p.workspace, argv, fx.fd, [p.device, p.inode, fx.device, fx.inode])?
     }
     match ActiveTest(index: index, name: clone(name), start_ns: start_ns, out: take out, err: take err) {
         Ok(take active) => Ok((take proc, take active)),
@@ -125,6 +136,7 @@ fn finish_active(
 ) -> Result[TestResult, ExecError] waits {
     let ActiveTest(index: _, name: take name, start_ns: _, out: take out, err: take err) = take slot
     let mut row = TestResult(
+        refusal: None, cached: false, seed: None,
         name: take name,
         status: status,
         stdout: captured(take out)?,
@@ -162,7 +174,7 @@ pub fn watch_stopped() -> bool waits {
     watch_wait(0i64)
 }
 
-fn run_suite_inner(
+fn dispatch_suite(
     p: Prepared,
     names: List[String],
     jobs: Option[u64],
@@ -171,11 +183,13 @@ fn run_suite_inner(
     cancel: scoped fn() -> bool waits,
 ) -> Result[Option[List[TestResult]], ExecError] waits {
     let total = list.len(names)
+    let mut rows: List[TestResult] = list.new()
     if total == 0 {
-        return Ok(Some(list.new()))
+        return Ok(Some(take rows))
     }
     if !watching && total == 1 && timeout_secs == None {
-        return Ok(Some([one_test(p, names[0], p.argv)?]))
+        list.push(mut rows, one_test(p, names[0], p.argv)?)
+        return Ok(Some(take rows))
     }
     if watching && cancel() {
         return Ok(None)
@@ -310,7 +324,6 @@ fn run_suite_inner(
             next += 1
         }
     }
-    let mut rows: List[TestResult] = list.with_capacity(total)
     for i in 0u64 .. total {
         let Some(take row) = list.set(mut slots, i, None) else { return Error(Other(5)) }
         list.push(mut rows, take row)
@@ -352,4 +365,104 @@ pub fn run_tests_watching(
 
 pub fn run(take p: Prepared, stdio: Stdio) -> Result[Outcome, ExecError] waits {
     run_tests(take p, stdio, None, None)
+}
+
+type TestStore {
+    cache: self_host.BuildCache,
+    scope: Bytes,
+    image: String,
+    write: bool,
+    rerun: bool,
+    eligible: bool,
+}
+
+fn store_key(store: TestStore, name: String, kind: String) -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("\(hex_lower(store.scope))/\(kind)/\(name)"))
+}
+
+fn failed_before(store: TestStore, name: String) -> Result[bool, PrepareError] waits {
+    let key = store_key(store, name, "history")
+    let prior = self_host.cache_lookup(store.cache, store.scope, key) ?=> |why| CheckFailed(clone(why))
+    let Some((flag, _)) = prior else { return Ok(false) }
+    if flag == b"failed" { return Ok(true) }
+    if flag == b"passed" { return Ok(false) }
+    Error(CheckFailed("invalid test history"))
+}
+
+fn cached_passes(store: TestStore, names: List[String]) -> Result[Option[List[TestResult]], ExecError] waits {
+    if !store.eligible || store.rerun { return Ok(None) }
+    let mut results: List[TestResult] = []
+    for name in names {
+        let key = store_key(store, name, store.image)
+        let prior = self_host.cache_lookup(store.cache, store.scope, key) ?=> |_| Other(5)
+        let Some((body, _)) = prior else { return Ok(None) }
+        if body == b"failed" { return Ok(None) }
+        if list.len(body) != 8 { return Error(Other(5)) }
+        list.push(mut results, TestResult(
+            name: clone(name), status: Exited(0), elapsed_ns: list.word_le::[u64](body, 0),
+            stdout: [], stderr: [], timed_out: false, cause: None, site: None, detail: None,
+            refusal: None, cached: true, seed: None,
+        ))
+    }
+    Ok(Some(take results))
+}
+
+fn remember_results(store: TestStore, results: List[TestResult]) -> Result[(), ExecError] waits {
+    if !store.write { return Ok(()) }
+    for row in results {
+        let passed = !row.timed_out && match row.status { Exited(code) => code == 0, Signalled(_) => false }
+        if store.eligible && !row.cached {
+            let mut body: Bytes = []
+            if passed && list.is_empty(row.stdout) && list.is_empty(row.stderr) {
+                list.put_word_le(mut body, row.elapsed_ns)
+            } else {
+                body = b"failed"
+            }
+            let key = store_key(store, row.name, store.image)
+            let _ = self_host.cache_store(store.cache, store.scope, key, body) ?=> |_| Other(5)
+        }
+        let history = store_key(store, row.name, "history")
+        let state = if passed { b"passed" } else { b"failed" }
+        let _ = self_host.cache_store(store.cache, store.scope, history, state) ?=> |_| Other(5)
+    }
+    Ok(())
+}
+
+fn run_suite_inner(
+    p: Prepared, names: List[String], jobs: Option[u64], timeout_secs: Option[u64],
+    watching: bool, cancel: scoped fn() -> bool waits,
+) -> Result[Option[List[TestResult]], ExecError] waits {
+    let mut rows: List[TestResult] = []
+    for round in 0u64 .. p.rounds {
+        let seed = match p.seed { Some(first) => Some(first + round), None => None }
+        if let Some(plan) = view p.cases {
+            for (path, data) in plan.inputs {
+                if watching && cancel() { return Ok(None) }
+                let failures = match check_case(plan.parent, path, data, plan.standard, plan.shell) {
+                    Ok(take issues) => take issues,
+                    Error(take why) => [take why],
+                }
+                let mut row = checked_case(path, take failures)
+                row.seed = seed
+                list.push(mut rows, take row)
+            }
+        }
+        if watching && cancel() { return Ok(None) }
+        let cached = match view p.store {
+            Some(store) => cached_passes(store, names)?,
+            None => None,
+        }
+        let mut results = if let Some(take hits) = take cached {
+            take hits
+        } else {
+            let Some(take ran) = dispatch_suite(p, names, jobs, timeout_secs, watching, cancel)? else { return Ok(None) }
+            take ran
+        }
+        if let Some(store) = view p.store {
+            if seed == None { remember_results(store, results)? }
+        }
+        for i in 0u64 .. list.len(results) { results[i].seed = seed }
+        for result in results { list.push(mut rows, clone(result)) }
+    }
+    Ok(Some(take rows))
 }
