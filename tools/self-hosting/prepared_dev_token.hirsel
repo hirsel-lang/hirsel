@@ -1,0 +1,329 @@
+// Native `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` implementation.
+// Runs directly in main `hirsel` with ZERO new grants, ZERO subprocesses, and
+// works for both relative and absolute `[DIR]` paths:
+// - Validates `--lifetime` (1..=3600) and `--subject` (1..=64 UTF-8 bytes)
+// - Opens `[DIR]/.dev-issuer.jwk` via `generation_platform.open` (O_NOFOLLOW + regular file)
+// - Verifies `effective_owner` and `(mode & 0o077) == 0` on the open descriptor
+// - Reads wall-clock UNIX epoch seconds from `/proc/self/stat` mtime (read-only)
+// - Signs the EdDSA JWT using deterministic pure-Hirsel RFC 8032 Ed25519 (`prepared_ed25519.hirsel`)
+
+const DEV_TOKEN_DEFAULT_LIFETIME: u64 = 600u64
+
+const DEV_TOKEN_DEFAULT_SUBJECT: String = "local"
+
+const DEV_ISSUER_KEY_FILE: String = ".dev-issuer.jwk"
+
+const MAX_JWK_BYTES: u64 = 4096u64
+
+fn dev_opt_has_name(cmd: table.Command, opt: parse.Given, want: String) -> bool {
+    for alias in cmd.options[opt.option].names {
+        if alias == want {
+            return true
+        }
+    }
+    false
+}
+
+fn dev_token_parse_u64(s: String) -> Option[u64] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    if n == 0u64 {
+        return None
+    }
+    let mut acc = 0u64
+    for i in 0u64 .. n {
+        let b = raw[i]
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        let d: u64 = int.widen(b - b'0')
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            return None
+        }
+        acc = acc * 10u64 + d
+    }
+    Some(acc)
+}
+
+fn dev_token_err(msg: String) -> render.Output {
+    render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+}
+
+fn dev_token_zero(mut buf: Bytes) {
+    let n = list.len(buf)
+    for i in 0u64 .. n {
+        buf[i] = 0u8
+    }
+}
+
+fn join_display_jwk(dir_arg: String) -> String {
+    if dir_arg == "." || dir_arg == "./" || string.is_empty(dir_arg) {
+        return "./\(DEV_ISSUER_KEY_FILE)"
+    }
+    let b = string.as_bytes(dir_arg)
+    let mut end = list.len(b)
+    while end > 1u64 && b[end - 1u64] == b'/' {
+        end -= 1u64
+    }
+    let trimmed = string.slice(dir_arg, 0u64, end)
+    if trimmed == "/" {
+        "/\(DEV_ISSUER_KEY_FILE)"
+    } else {
+        "\(trimmed)/\(DEV_ISSUER_KEY_FILE)"
+    }
+}
+
+fn read_open_file_bounded(mut f: HostFile, limit: u64) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.new()
+    loop {
+        let at = list.len(data)
+        if at > limit {
+            return Error("file exceeds maximum size")
+        }
+        let step = if limit - at + 1u64 < 4096u64 {
+            limit - at + 1u64
+        } else {
+            4096u64
+        }
+        list.reserve(mut data, step)
+        let n = match host.read_at(mut f, at, mut data) {
+            Ok(read_n) => read_n,
+            Error(_) => return Error("cannot read file"),
+        }
+        if n == 0u64 {
+            break
+        }
+        if list.len(data) > limit {
+            return Error("file exceeds maximum size")
+        }
+    }
+    Ok(take data)
+}
+
+type JwkPair {
+    public_key: Bytes,
+    seed: Bytes,
+}
+
+fn parse_jwk_pair(raw: Bytes) -> Option[JwkPair] {
+    let Some(text) = string.view_utf8(raw) else {
+        return None
+    }
+    let mut x_str = ""
+    let mut d_str = ""
+    let mut ok = false
+    region r {
+        if let Ok(doc) = std.json.parse(r, text) {
+            if let Obj(fields) = doc {
+                if let Some(kty_node) = std.json.find(fields, "kty") {
+                    if let Some(crv_node) = std.json.find(fields, "crv") {
+                        if let Some(x_node) = std.json.find(fields, "x") {
+                            if let Some(d_node) = std.json.find(fields, "d") {
+                                if let Some(kty) = std.json.as_text(kty_node) {
+                                    if let Some(crv) = std.json.as_text(crv_node) {
+                                        if let Some(xv) = std.json.as_text(x_node) {
+                                            if let Some(dv) = std.json.as_text(d_node) {
+                                                if kty == "OKP" && crv == "Ed25519" {
+                                                    x_str = clone(xv)
+                                                    d_str = clone(dv)
+                                                    ok = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ok {
+        return None
+    }
+    let Some(take x_raw) = decode_base64url_nopad(x_str) else {
+        return None
+    }
+    let Some(take d_raw) = decode_base64url_nopad(d_str) else {
+        return None
+    }
+    if list.len(x_raw) != 32u64 || list.len(d_raw) != 32u64 {
+        return None
+    }
+    Some(JwkPair(public_key: take x_raw, seed: take d_raw))
+}
+
+fn current_wall_secs() -> Result[u64, String] waits {
+    let Ok((proc_self, _, _)) = prepared_run.readonly_dir("/proc/self") else {
+        return Error("cannot read host wall clock (/proc/self unavailable)")
+    }
+    let Ok(st) = host.stat(proc_self, "stat") else {
+        return Error("cannot read host wall clock (/proc/self/stat unavailable)")
+    }
+    if st.modified_ns <= 0i64 {
+        return Error("system clock is before the Unix epoch")
+    }
+    let ns: u64 = int.truncate(st.modified_ns)
+    Ok(ns / 1000000000u64)
+}
+
+pub fn mint_jwt_for_jwk(
+    public_key: Bytes,
+    seed: Bytes,
+    subject: String,
+    now_secs: u64,
+    lifetime: u64,
+) -> Result[String, String] {
+    let derived = ed25519_public_key(seed)
+    if derived != public_key {
+        return Error("public key does not match private seed")
+    }
+    let expiry = now_secs + lifetime
+    let header_json = "{\"alg\":\"EdDSA\",\"kid\":\"local\"}"
+    let mut q_sub = string.new()
+    std.json.push_quoted(mut q_sub, subject)
+    let claims_json = "{\"iss\":\"https://place.local.invalid\",\"aud\":\"place-starter\",\"sub\":\(q_sub),\"exp\":\(expiry)}"
+
+    let mut msg_bytes: Bytes = list.with_capacity(256u64)
+    append_base64url_nopad(mut msg_bytes, string.as_bytes(header_json))
+    list.push(mut msg_bytes, b'.')
+    append_base64url_nopad(mut msg_bytes, string.as_bytes(claims_json))
+
+    let sig = ed25519_sign(seed, public_key, msg_bytes)
+    let mut token: Bytes = list.with_capacity(list.len(msg_bytes) + 96u64)
+    list.append(mut token, msg_bytes)
+    list.push(mut token, b'.')
+    append_base64url_nopad(mut token, sig)
+    list.push(mut token, b'\n')
+    match string.from_utf8(take token) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error("invalid UTF-8 token output"),
+    }
+}
+
+pub fn serve_dev_token(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = commands[request.command]
+    let mut lifetime = DEV_TOKEN_DEFAULT_LIFETIME
+    let mut subject = DEV_TOKEN_DEFAULT_SUBJECT
+    for opt in request.options {
+        if dev_opt_has_name(cmd, opt, "--lifetime") {
+            let Some(val) = opt.value else {
+                return dev_token_err("--lifetime must be a whole number from 1 to 3600 seconds")
+            }
+            let Some(secs) = dev_token_parse_u64(clone(val)) else {
+                return dev_token_err("--lifetime must be a whole number from 1 to 3600 seconds")
+            }
+            if secs < 1u64 || secs > 3600u64 {
+                return dev_token_err("--lifetime must be a whole number from 1 to 3600 seconds")
+            }
+            lifetime = secs
+        } else if dev_opt_has_name(cmd, opt, "--subject") {
+            let Some(val) = opt.value else {
+                return dev_token_err("--subject must be between 1 and 64 UTF-8 bytes")
+            }
+            let n = string.byte_len(val)
+            if n < 1u64 || n > 64u64 {
+                return dev_token_err("--subject must be between 1 and 64 UTF-8 bytes")
+            }
+            subject = clone(val)
+        }
+    }
+
+    let dir_arg = match request.positional {
+        Some(given) => clone(given),
+        None => ".",
+    }
+    let display_path = join_display_jwk(clone(dir_arg))
+
+    let target_dir = if dir_arg == "." || dir_arg == "./" {
+        host.read_only(d)
+    } else {
+        match prepared_run.readonly_dir(clone(dir_arg)) {
+            Ok((opened, _, _)) => opened,
+            Error(NotFound) => {
+                return dev_token_err("\(display_path): No such file or directory")
+            },
+            Error(Other(20)) => {
+                return dev_token_err("\(display_path): Not a directory")
+            },
+            Error(Denied) => {
+                return dev_token_err("\(display_path): Permission denied")
+            },
+            Error(_) => {
+                return dev_token_err("\(display_path): cannot open directory")
+            },
+        }
+    }
+
+    let mut key_file = match generation_platform.open(target_dir, DEV_ISSUER_KEY_FILE) {
+        Ok(take f) => take f,
+        Error(NotFound) => {
+            return dev_token_err("\(display_path): No such file or directory")
+        },
+        Error(Other(40)) => {
+            return dev_token_err("\(display_path): Too many levels of symbolic links")
+        },
+        Error(_) => {
+            match host.stat(target_dir, DEV_ISSUER_KEY_FILE) {
+                Ok(st) => match st.kind {
+                    Symlink => return dev_token_err(
+                        "\(display_path): Too many levels of symbolic links",
+                    ),
+                    File => return dev_token_err("\(display_path): Permission denied"),
+                    _ => return dev_token_err("expected a local dev issuer file"),
+                },
+                Error(
+                    NotFound,
+                ) => return dev_token_err("\(display_path): No such file or directory"),
+                Error(_) => return dev_token_err("\(display_path): cannot open local issuer key"),
+            }
+        },
+    }
+
+    let meta_res = generation_platform.file(mut key_file)
+    let Ok(meta) = meta_res else {
+        let _ = host.close(take key_file)
+        return dev_token_err("\(display_path): cannot inspect local issuer key metadata")
+    }
+    if (meta.mode & 0xf000u32) != 0x8000u32 {
+        let _ = host.close(take key_file)
+        return dev_token_err("expected a local dev issuer file")
+    }
+    if !meta.effective_owner || (meta.mode & 0x3fu32) != 0u32 {
+        let _ = host.close(take key_file)
+        return dev_token_err(
+            "\(display_path) must be owned by the effective user with no group or other permissions. Set owner-only permissions with chmod 600.",
+        )
+    }
+
+    let read_res = read_open_file_bounded(mut key_file, MAX_JWK_BYTES)
+    let _ = host.close(take key_file)
+    let mut raw = match take read_res {
+        Ok(take data) => take data,
+        Error(_) => return dev_token_err("\(display_path) is not a valid Ed25519 private JWK"),
+    }
+    let parsed = parse_jwk_pair(raw)
+    dev_token_zero(mut raw)
+    let Some(JwkPair(public_key: take pub_key, seed: take seed_in)) = take parsed else {
+        return dev_token_err("\(display_path) is not a valid Ed25519 private JWK")
+    }
+    let mut seed = take seed_in
+    let now_secs = match current_wall_secs() {
+        Ok(secs) => secs,
+        Error(msg) => {
+            dev_token_zero(mut seed)
+            return dev_token_err(msg)
+        },
+    }
+    let signed = mint_jwt_for_jwk(pub_key, seed, subject, now_secs, lifetime)
+    dev_token_zero(mut seed)
+    match take signed {
+        Ok(take token_line) => render.Output(status: 0u8, out: take token_line, err: ""),
+        Error(_) => dev_token_err("\(display_path) is not a valid Ed25519 private JWK"),
+    }
+}

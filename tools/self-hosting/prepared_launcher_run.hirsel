@@ -1,0 +1,539 @@
+// Native `hirsel launcher run IMAGE [-- arguments...]` implementation.
+// Validates `--hirsel-registry-host-settings=PATH` against `host_v1.Host`, inspects
+// the ELF64 `.hirsel_launch` / `.hirsel_host_names` sections in pure Hirsel, runs
+// plain built Hirsel executables directly through `prepared_run.run_built_image`
+// (zero new grants), and fails closed naming the exact ungranted host-launcher
+// service when an image requires resolver, places, compiler, sealed, handover,
+// exec, cores, or Place serving.
+
+const REGISTRY_HOST_SETTINGS_PREFIX: String = "--hirsel-registry-host-settings="
+
+const MAX_LAUNCH_IMAGE_BYTES: u64 = 67108864u64
+
+const MAX_MONOTONIC_MS: u64 = 18446744073709u64
+
+fn launcher_err(msg: String) -> render.Output {
+    render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+}
+
+fn read_u16_le(b: Bytes, at: u64) -> u64 {
+    let b0: u64 = int.widen(b[at])
+    let b1: u64 = int.widen(b[at + 1u64])
+    b0 | (b1 << 8u64)
+}
+
+fn read_u64_le(b: Bytes, at: u64) -> u64 {
+    list.word_le(b, at)
+}
+
+fn unwrap_json_opt(node: std.json.Json) -> Option[View[std.json.Json]] in node {
+    let Obj(fields) = node else {
+        return None
+    }
+    let Some(case_node) = std.json.find(fields, "case") else {
+        return None
+    }
+    let Some(tag) = std.json.as_text(case_node) else {
+        return None
+    }
+    if tag != "Some" {
+        return None
+    }
+    let Some(arr_node) = std.json.find(fields, "fields") else {
+        return None
+    }
+    let Arr(items) = arr_node else {
+        return None
+    }
+    if seq.len(items) != 1u64 {
+        return None
+    }
+    indexed.get(items, 0u64)
+}
+
+fn json_opt_u64(fields: IndexedSpan[std.json.Member], key: String) -> Option[u64] {
+    let Some(opt_node) = std.json.find(fields, key) else {
+        return None
+    }
+    let Some(inner) = unwrap_json_opt(opt_node) else {
+        return None
+    }
+    if let Some(n) = std.json.as_u64(inner) {
+        return Some(n)
+    }
+    let Some(s) = std.json.as_text(inner) else {
+        return None
+    }
+    dev_token_parse_u64(clone(s))
+}
+
+fn json_opt_bool(fields: IndexedSpan[std.json.Member], key: String) -> Option[bool] {
+    let Some(opt_node) = std.json.find(fields, key) else {
+        return None
+    }
+    let Some(inner) = unwrap_json_opt(opt_node) else {
+        return None
+    }
+    match inner {
+        True => Some(true),
+        False => Some(false),
+        _ => None,
+    }
+}
+
+fn rewrite_registry_readiness_args(
+    d: Dir,
+    t: Dir,
+    arguments: List[String],
+) -> Result[List[String], String] waits {
+    let mut found_idx: Option[u64] = None
+    let mut found_path = ""
+    let prefix_len = string.byte_len(REGISTRY_HOST_SETTINGS_PREFIX)
+    for i in 0u64 .. list.len(arguments) {
+        let arg = arguments[i]
+        if string.starts_with(arg, REGISTRY_HOST_SETTINGS_PREFIX) {
+            if found_idx != None {
+                return Error("registry host settings assigned twice")
+            }
+            found_idx = Some(i)
+            found_path = clone(string.slice(arg, prefix_len, string.byte_len(arg)))
+        }
+    }
+    let Some(idx) = found_idx else {
+        return Ok(clone(arguments))
+    }
+    let host_json = config_export_cli.read_validated_json(d, t, found_path, "host_v1", "Host")?
+    let mut replacement: Option[String] = None
+    region r {
+        let Ok(doc) = std.json.parse(r, host_json) else {
+            return Error("invalid Host settings projection")
+        }
+        if let Obj(root_fields) = doc {
+            if let Some(rr_opt) = std.json.find(root_fields, "registry_readiness") {
+                if let Some(rr_node) = unwrap_json_opt(rr_opt) {
+                    if let Obj(rr_fields) = rr_node {
+                        let threshold = match json_opt_u64(rr_fields, "threshold_ms") {
+                            Some(v) => v,
+                            None => 1000u64,
+                        }
+                        let memory = match json_opt_u64(rr_fields, "memory_bytes") {
+                            Some(v) => v,
+                            None => 65536u64,
+                        }
+                        let interval = match json_opt_u64(rr_fields, "interval_ms") {
+                            Some(v) => v,
+                            None => 60000u64,
+                        }
+                        if threshold == 0u64 || threshold > MAX_MONOTONIC_MS {
+                            return Error(
+                                "registry_readiness.threshold_ms must fit positive monotonic nanoseconds",
+                            )
+                        }
+                        if memory < 8192u64 {
+                            return Error("registry_readiness.memory_bytes must be at least 8192")
+                        }
+                        if interval < 60000u64 || interval > MAX_MONOTONIC_MS {
+                            return Error(
+                                "registry_readiness.interval_ms must be at least 60000 and fit monotonic nanoseconds",
+                            )
+                        }
+                        if json_opt_bool(rr_fields, "enabled") == Some(true) {
+                            replacement = Some(
+                                "--registry-readiness-flight=\(threshold),\(memory),\(interval)",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out: List[String] = list.with_capacity(list.len(arguments))
+    for i in 0u64 .. list.len(arguments) {
+        if i == idx {
+            if let Some(rep) = replacement {
+                list.push(mut out, clone(rep))
+            }
+        } else {
+            list.push(mut out, clone(arguments[i]))
+        }
+    }
+    Ok(take out)
+}
+
+fn split_parent_leaf(path: String) -> Option[(String, String)] {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n == 0u64 || b[n - 1u64] == b'/' {
+        return None
+    }
+    let mut slash = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            slash = i
+        }
+    }
+    if slash == n {
+        return Some((".", clone(path)))
+    }
+    let leaf = clone(string.slice(path, slash + 1u64, n))
+    if slash == 0u64 {
+        return Some(("/", take leaf))
+    }
+    let parent = clone(string.slice(path, 0u64, slash))
+    Some((take parent, take leaf))
+}
+
+fn read_image_bytes(d: Dir, image_arg: String) -> Result[Bytes, String] waits {
+    let Some((parent_path, leaf)) = split_parent_leaf(clone(image_arg)) else {
+        return Error("\(image_arg): invalid image path")
+    }
+    if leaf == "." || leaf == ".." {
+        return Error("\(image_arg): Is a directory")
+    }
+    let parent_dir = if parent_path == "." {
+        host.read_only(d)
+    } else {
+        match prepared_run.readonly_dir(clone(parent_path)) {
+            Ok((opened, _, _)) => opened,
+            Error(NotFound) => return Error("\(image_arg): No such file or directory"),
+            Error(Other(20)) => return Error("\(image_arg): Not a directory"),
+            Error(Denied) => return Error("\(image_arg): Permission denied"),
+            Error(_) => return Error("\(image_arg): cannot open image directory"),
+        }
+    }
+    let mut f = match generation_platform.open(parent_dir, clone(leaf)) {
+        Ok(take handle) => take handle,
+        Error(NotFound) => return Error("\(image_arg): No such file or directory"),
+        Error(Denied) => return Error("\(image_arg): cannot open regular executable file"),
+        Error(_) => return Error("\(image_arg): cannot open image"),
+    }
+    let mut data: Bytes = list.new()
+    loop {
+        let at = list.len(data)
+        if at > MAX_LAUNCH_IMAGE_BYTES {
+            let _ = host.close(take f)
+            return Error("\(image_arg): executable image exceeds 64 MiB limit")
+        }
+        let step = if MAX_LAUNCH_IMAGE_BYTES - at + 1u64 < 65536u64 {
+            MAX_LAUNCH_IMAGE_BYTES - at + 1u64
+        } else {
+            65536u64
+        }
+        list.reserve(mut data, step)
+        let n = match host.read_at(mut f, at, mut data) {
+            Ok(read_n) => read_n,
+            Error(_) => {
+                let _ = host.close(take f)
+                return Error("\(image_arg): cannot read executable image")
+            },
+        }
+        if n == 0u64 {
+            break
+        }
+        if list.len(data) > MAX_LAUNCH_IMAGE_BYTES {
+            let _ = host.close(take f)
+            return Error("\(image_arg): executable image exceeds 64 MiB limit")
+        }
+    }
+    let _ = host.close(take f)
+    Ok(take data)
+}
+
+type ElfLaunchInfo {
+    valid_elf: bool,
+    has_launch_section: bool,
+    has_host_names: bool,
+    launch_data: Bytes,
+}
+
+fn cstr_equals(buf: Bytes, start: u64, end: u64, want: String) -> bool {
+    let wb = string.as_bytes(want)
+    let wlen = list.len(wb)
+    if start + wlen >= end {
+        return false
+    }
+    for i in 0u64 .. wlen {
+        if buf[start + i] != wb[i] {
+            return false
+        }
+    }
+    buf[start + wlen] == 0u8
+}
+
+fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
+    let n = list.len(image)
+    let empty = ElfLaunchInfo(
+        valid_elf: false,
+        has_launch_section: false,
+        has_host_names: false,
+        launch_data: list.new(),
+    )
+    if n < 64u64 {
+        return empty
+    }
+    if image[0u64] != 0x7fu8 || image[1u64] != b'E' || image[2u64] != b'L' || image[3u64] != b'F' {
+        return empty
+    }
+    // Require ELF64 little-endian.
+    if image[4u64] != 2u8 || image[5u64] != 1u8 {
+        return empty
+    }
+    let shoff = read_u64_le(image, 40u64)
+    let shentsize = read_u16_le(image, 58u64)
+    let shnum = read_u16_le(image, 60u64)
+    let shstrndx = read_u16_le(image, 62u64)
+    if shoff == 0u64 || shentsize < 64u64 || shnum == 0u64 || shstrndx >= shnum {
+        return ElfLaunchInfo(
+            valid_elf: true,
+            has_launch_section: false,
+            has_host_names: false,
+            launch_data: list.new(),
+        )
+    }
+    let sh_total = shnum * shentsize
+    if shoff > n || sh_total > n - shoff {
+        return empty
+    }
+    let str_hdr = shoff + shstrndx * shentsize
+    let str_off = read_u64_le(image, str_hdr + 24u64)
+    let str_size = read_u64_le(image, str_hdr + 32u64)
+    if str_off > n || str_size > n - str_off {
+        return empty
+    }
+    let str_end = str_off + str_size
+
+    let mut has_launch = false
+    let mut has_host_names = false
+    let mut launch_data: Bytes = list.new()
+    for i in 0u64 .. shnum {
+        let hdr = shoff + i * shentsize
+        let name_off: u64 = int.widen(list.word_le::[u32](image, hdr))
+        if name_off >= str_size {
+            continue
+        }
+        let sec_off = read_u64_le(image, hdr + 24u64)
+        let sec_size = read_u64_le(image, hdr + 32u64)
+        if cstr_equals(image, str_off + name_off, str_end, ".hirsel_launch") {
+            if sec_off <= n && sec_size <= n - sec_off {
+                has_launch = true
+                launch_data = clone(list.slice(image, sec_off, sec_off + sec_size))
+            }
+        } else if cstr_equals(image, str_off + name_off, str_end, ".hirsel_host_names") {
+            if sec_off <= n && sec_size <= n - sec_off {
+                has_host_names = true
+            }
+        }
+    }
+    ElfLaunchInfo(
+        valid_elf: true,
+        has_launch_section: has_launch,
+        has_host_names: has_host_names,
+        launch_data: take launch_data,
+    )
+}
+
+fn json_is_non_empty_array(fields: IndexedSpan[std.json.Member], key: String) -> bool {
+    let Some(node) = std.json.find(fields, key) else {
+        return false
+    }
+    let Arr(items) = node else {
+        return false
+    }
+    seq.len(items) > 0u64
+}
+
+fn json_is_non_null(fields: IndexedSpan[std.json.Member], key: String) -> bool {
+    let Some(node) = std.json.find(fields, key) else {
+        return false
+    }
+    match node {
+        Null => false,
+        _ => true,
+    }
+}
+
+fn json_is_true(fields: IndexedSpan[std.json.Member], key: String) -> bool {
+    let Some(node) = std.json.find(fields, key) else {
+        return false
+    }
+    match node {
+        True => true,
+        _ => false,
+    }
+}
+
+fn resolver_needs_host(node: std.json.Json) -> bool {
+    match node {
+        Null => false,
+        False => false,
+        True => true,
+        Arr(items) => seq.len(items) > 0u64,
+        Obj(fields) => {
+            if seq.len(fields) == 0u64 {
+                return false
+            }
+            for i in 0u64 .. seq.len(fields) {
+                let Some(member) = indexed.get(fields, i) else {
+                    continue
+                }
+                match member.value {
+                    Null => {},
+                    False => {},
+                    Arr(xs) if seq.len(xs) == 0u64 => {},
+                    _ => return true,
+                }
+            }
+            false
+        },
+        _ => true,
+    }
+}
+
+fn check_launch_services(launch_data: Bytes) -> Result[(), String] {
+    if list.len(launch_data) < 8u64 {
+        return Error("launcher run requires a built Hirsel executable")
+    }
+    let place_word = read_u64_le(launch_data, 0u64)
+    let mut required: List[String] = list.new()
+    if place_word != 0u64 {
+        list.push(mut required, "Place runtime (place_word != 0)")
+    }
+    if list.len(launch_data) > 8u64 {
+        let Some(
+            svc_text,
+        ) = string.view_utf8(list.slice(launch_data, 8u64, list.len(launch_data))) else {
+            return Error("invalid UTF-8 in .hirsel_launch services")
+        }
+        region r {
+            let Ok(doc) = std.json.parse(r, svc_text) else {
+                return Error("malformed JSON in .hirsel_launch services")
+            }
+            let Obj(fields) = doc else {
+                return Error("malformed .hirsel_launch services object")
+            }
+            if let Some(places_node) = std.json.find(fields, "places") {
+                if let Obj(pfields) = places_node {
+                    if json_is_non_empty_array(pfields, "called") {
+                        return Error("a called Places slot requires a serving class assignment")
+                    }
+                    if json_is_non_empty_array(pfields, "params") || json_is_true(pfields, "seed") {
+                        list.push(mut required, "Places harness")
+                    }
+                }
+            }
+            if json_is_non_empty_array(fields, "sealed") {
+                list.push(mut required, "host sealed secrets")
+            }
+            if json_is_non_null(fields, "handover") {
+                list.push(mut required, "Handover supervisor")
+            }
+            if let Some(res_node) = std.json.find(fields, "resolver") {
+                if resolver_needs_host(res_node) {
+                    list.push(mut required, "launcher DNS resolver (Net)")
+                }
+            }
+            if json_is_non_null(fields, "cores") {
+                list.push(mut required, "Cores process service")
+            }
+            if json_is_true(fields, "compiler") {
+                list.push(mut required, "Compiler worker service")
+            }
+            if json_is_true(fields, "exec") {
+                list.push(mut required, "Exec process service")
+            }
+        }
+    }
+    if !list.is_empty(required) {
+        let mut names = string.new()
+        for i in 0u64 .. list.len(required) {
+            if i > 0u64 {
+                string.push(mut names, ", ")
+            }
+            string.push(mut names, required[i])
+        }
+        return Error(
+            "standalone hirsel launcher run cannot supply ungranted host launcher services (\(names)); run under the host launcher",
+        )
+    }
+    Ok(())
+}
+
+fn launch_outcome_text(status: Termination) -> String {
+    match status {
+        Exited(code) => {
+            if code >= 1u8 && code <= 100u8 {
+                return "returned an error, exit status \(code)"
+            }
+            if code == 101u8 {
+                return "failed, exit status 101"
+            }
+            if code == 102u8 {
+                return "stopped, exit status 102"
+            }
+            if code == 103u8 {
+                return "did not start, exit status 103"
+            }
+            "ended with exit status \(code)"
+        },
+        Signalled(sig) => "was terminated by signal: \(sig)",
+    }
+}
+
+pub fn serve_launcher_run(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    request: parse.Request,
+) -> render.Output waits {
+    let Some(image_arg) = request.positional else {
+        return launcher_err("launcher run requires IMAGE")
+    }
+    let final_args = match rewrite_registry_readiness_args(d, t, request.arguments) {
+        Ok(take args) => take args,
+        Error(msg) => return launcher_err(msg),
+    }
+    let image_bytes = match read_image_bytes(d, clone(image_arg)) {
+        Ok(take data) => take data,
+        Error(msg) => return launcher_err(msg),
+    }
+    let info = inspect_elf_sections(image_bytes)
+    if !info.valid_elf || (!info.has_launch_section && !info.has_host_names) {
+        return launcher_err("launcher run requires a built Hirsel executable")
+    }
+    if info.has_launch_section {
+        if let Error(msg) = check_launch_services(info.launch_data) {
+            return launcher_err(msg)
+        }
+    }
+    match prepared_run.run_built_image(
+        launcher,
+        take image_bytes,
+        clone(image_arg),
+        take final_args,
+    ) {
+        Ok(Exited(0u8)) => render.Output(status: 0u8, out: "", err: ""),
+        Ok(
+            Exited(code),
+        ) => render.Output(
+            status: code,
+            out: "",
+            err: "hirsel: main \(launch_outcome_text(Exited(code)))\n",
+        ),
+        Ok(
+            Signalled(sig),
+        ) => render.Output(
+            status: 128u8 + sig,
+            out: "",
+            err: "hirsel: main \(launch_outcome_text(Signalled(sig)))\n",
+        ),
+        Error(
+            Refused,
+        ) => launcher_err(
+            "run execution \(image_arg): standalone hirsel launcher run requires an x86-64 ELF PIE executable",
+        ),
+        Error(Compile(take reason)) => render.Output(status: 70u8, out: "", err: "\(reason)\n"),
+        Error(
+            _,
+        ) => render.Output(status: 70u8, out: "", err: "hirsel: cannot execute \(image_arg)\n"),
+    }
+}

@@ -639,6 +639,188 @@ def check_builtin_rules_and_build_describe() -> None:
             assert bad.returncode == 2, (bad_args, bad)
 
 
+def check_dev_token_and_launcher_run() -> None:
+    import base64
+    import struct
+    import time
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    def b64url_decode(s: str) -> bytes:
+        return base64.urlsafe_b64decode(s + "=" * ((4 - len(s) % 4) % 4))
+
+    def build_elf64_with_launch(launch_payload: bytes) -> bytes:
+        shstrtab = b"\x00.shstrtab\x00.hirsel_launch\x00"
+        sec_off = 64
+        str_off = sec_off + len(launch_payload)
+        shoff = (str_off + len(shstrtab) + 7) & ~7
+        pad = b"\x00" * (shoff - (str_off + len(shstrtab)))
+        ehdr = struct.pack(
+            "<16sHHIQQQIHHHHHH",
+            b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+            3, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 3, 1,
+        )
+        sh_null = b"\x00" * 64
+        sh_str = struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, str_off, len(shstrtab), 0, 0, 1, 0)
+        sh_launch = struct.pack("<IIQQQQIIQQ", 11, 1, 0, 0, sec_off, len(launch_payload), 0, 0, 8, 0)
+        return ehdr + launch_payload + shstrtab + pad + sh_null + sh_str + sh_launch
+
+    with tempfile.TemporaryDirectory(prefix="hirsel-cut1-devtok-") as td:
+        tmp = Path(td)
+        # 1. `dev token` happy paths (relative, cwd default, absolute) + Ed25519 verification.
+        mk = subprocess.run([str(HIRSEL), "new", "placeapp", "--place"], cwd=tmp, capture_output=True, text=True)
+        assert mk.returncode == 0, mk
+        app_dir = tmp / "placeapp"
+        jwk_path = app_dir / ".dev-issuer.jwk"
+        jwk = json.loads(jwk_path.read_text())
+        pub = Ed25519PublicKey.from_public_bytes(b64url_decode(jwk["x"]))
+
+        now0 = int(time.time())
+        t1 = subprocess.run(
+            [str(HIRSEL), "dev", "token", "placeapp", "--subject", "alice", "--lifetime", "120"],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert t1.returncode == 0 and t1.stderr == "", t1
+        parts = t1.stdout.strip().split(".")
+        assert len(parts) == 3, t1.stdout
+        assert json.loads(b64url_decode(parts[0])) == {"alg": "EdDSA", "kid": "local"}
+        claims = json.loads(b64url_decode(parts[1]))
+        assert claims["iss"] == "https://place.local.invalid"
+        assert claims["aud"] == "place-starter"
+        assert claims["sub"] == "alice"
+        assert abs(claims["exp"] - (now0 + 120)) <= 5, (claims, now0)
+        pub.verify(b64url_decode(parts[2]), f"{parts[0]}.{parts[1]}".encode("ascii"))
+
+        t2 = subprocess.run([str(HIRSEL), "dev", "token"], cwd=app_dir, capture_output=True, text=True)
+        assert t2.returncode == 0 and t2.stderr == "", t2
+        p2 = t2.stdout.strip().split(".")
+        c2 = json.loads(b64url_decode(p2[1]))
+        assert c2["sub"] == "local" and abs(c2["exp"] - (now0 + 600)) <= 10
+        pub.verify(b64url_decode(p2[2]), f"{p2[0]}.{p2[1]}".encode("ascii"))
+
+        t3 = subprocess.run([str(HIRSEL), "dev", "token", str(app_dir)], cwd=tmp, capture_output=True, text=True)
+        assert t3.returncode == 0 and t3.stderr == "", t3
+        p3 = t3.stdout.strip().split(".")
+        pub.verify(b64url_decode(p3[2]), f"{p3[0]}.{p3[1]}".encode("ascii"))
+
+        # `dev token` validation & security refusals.
+        for bad_args, needle in (
+            (["placeapp", "--lifetime", "0"], "1 to 3600"),
+            (["placeapp", "--lifetime", "3601"], "1 to 3600"),
+            (["placeapp", "--subject", ""], "1 and 64"),
+            (["missing_dir"], "No such file or directory"),
+        ):
+            r = subprocess.run([str(HIRSEL), "dev", "token", *bad_args], cwd=tmp, capture_output=True, text=True)
+            assert r.returncode == 1 and needle in r.stderr, (bad_args, r)
+
+        jwk_path.chmod(0o644)
+        bad_mode = subprocess.run([str(HIRSEL), "dev", "token", "placeapp"], cwd=tmp, capture_output=True, text=True)
+        assert bad_mode.returncode == 1 and "chmod 600" in bad_mode.stderr, bad_mode
+        jwk_path.chmod(0o600)
+
+        sym_dir = tmp / "symplace"
+        sym_dir.mkdir()
+        (sym_dir / ".dev-issuer.jwk").symlink_to(jwk_path)
+        bad_sym = subprocess.run([str(HIRSEL), "dev", "token", "symplace"], cwd=tmp, capture_output=True, text=True)
+        assert bad_sym.returncode == 1 and "symbolic links" in bad_sym.stderr, bad_sym
+
+        bad_jwk_dir = tmp / "badjwk"
+        bad_jwk_dir.mkdir()
+        bad_jwk_file = bad_jwk_dir / ".dev-issuer.jwk"
+        mismatched = dict(jwk)
+        mismatched["x"] = base64.urlsafe_b64encode(bytes(32)).decode("ascii").rstrip("=")
+        bad_jwk_file.write_text(json.dumps(mismatched))
+        bad_jwk_file.chmod(0o600)
+        bad_pair = subprocess.run([str(HIRSEL), "dev", "token", "badjwk"], cwd=tmp, capture_output=True, text=True)
+        assert bad_pair.returncode == 1 and "valid Ed25519 private JWK" in bad_pair.stderr, bad_pair
+
+        bad_jwk_file.write_text("{not json")
+        bad_json = subprocess.run([str(HIRSEL), "dev", "token", "badjwk"], cwd=tmp, capture_output=True, text=True)
+        assert bad_json.returncode == 1 and "valid Ed25519 private JWK" in bad_json.stderr, bad_json
+
+        # 2. `launcher run` direct execution + non-zero exit + ELF/.hirsel_launch/host-settings guards.
+        subprocess.run([str(HIRSEL), "new", "demo"], cwd=tmp, check=True, capture_output=True, text=True)
+        demo_dir = tmp / "demo"
+        subprocess.run([str(HIRSEL), "build", "-o", "demo-bin"], cwd=demo_dir, check=True, capture_output=True, text=True)
+        lr_ok = subprocess.run(
+            [str(HIRSEL), "launcher", "run", "./demo-bin", "--", "arg1"],
+            cwd=demo_dir, capture_output=True, text=True,
+        )
+        assert lr_ok.returncode == 0 and lr_ok.stdout == "Hello, Hirsel!\n" and lr_ok.stderr == "", lr_ok
+        lr_abs = subprocess.run(
+            [str(HIRSEL), "launcher", "run", str(demo_dir / "demo-bin")],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert lr_abs.returncode == 0 and lr_abs.stdout == "Hello, Hirsel!\n", lr_abs
+
+        fail_dir = tmp / "failapp"
+        subprocess.run([str(HIRSEL), "new", "failapp"], cwd=tmp, check=True, capture_output=True, text=True)
+        (fail_dir / "main.hirsel").write_text(
+            "pub fn main(_out: Stdout) -> Result[(), String] waits {\n    Error(\"boom\")\n}\n"
+        )
+        subprocess.run([str(HIRSEL), "build", "-o", "fail-bin"], cwd=fail_dir, check=True, capture_output=True, text=True)
+        lr_fail = subprocess.run(
+            [str(HIRSEL), "launcher", "run", "./fail-bin"],
+            cwd=fail_dir, capture_output=True, text=True,
+        )
+        assert lr_fail.returncode == 1 and "returned an error, exit status 1" in lr_fail.stderr, lr_fail
+
+        lr_missing = subprocess.run([str(HIRSEL), "launcher", "run"], cwd=tmp, capture_output=True, text=True)
+        assert lr_missing.returncode == 1 and "launcher run requires IMAGE" in lr_missing.stderr, lr_missing
+
+        plain = tmp / "not_hirsel"
+        plain.write_bytes(b"not an elf binary")
+        lr_plain = subprocess.run([str(HIRSEL), "launcher", "run", "./not_hirsel"], cwd=tmp, capture_output=True, text=True)
+        assert lr_plain.returncode == 1 and "launcher run requires a built Hirsel executable" in lr_plain.stderr, lr_plain
+
+        called_elf = tmp / "called_places.elf"
+        called_elf.write_bytes(
+            build_elf64_with_launch(
+                struct.pack("<Q", 0) + json.dumps({"places": {"called": ["shop"]}}).encode("utf-8")
+            )
+        )
+        lr_called = subprocess.run([str(HIRSEL), "launcher", "run", "./called_places.elf"], cwd=tmp, capture_output=True, text=True)
+        assert lr_called.returncode == 1 and "a called Places slot requires a serving class assignment" in lr_called.stderr, lr_called
+
+        svc_elf = tmp / "svc_place.elf"
+        svc_elf.write_bytes(
+            build_elf64_with_launch(
+                struct.pack("<Q", 1) + json.dumps({"resolver": True}).encode("utf-8")
+            )
+        )
+        lr_svc = subprocess.run([str(HIRSEL), "launcher", "run", "./svc_place.elf"], cwd=tmp, capture_output=True, text=True)
+        assert lr_svc.returncode == 1 and "Place runtime" in lr_svc.stderr and "launcher DNS resolver (Net)" in lr_svc.stderr, lr_svc
+
+        lr_dup = subprocess.run(
+            [
+                str(HIRSEL), "launcher", "run", "./demo-bin", "--",
+                "--hirsel-registry-host-settings=a.hcfg",
+                "--hirsel-registry-host-settings=b.hcfg",
+            ],
+            cwd=demo_dir, capture_output=True, text=True,
+        )
+        assert lr_dup.returncode == 1 and "registry host settings assigned twice" in lr_dup.stderr, lr_dup
+
+        bad_host = demo_dir / "bad_host.hcfg"
+        bad_host.write_text(
+            "host_v1.Host(registry_readiness: Some(RegistryReadiness(enabled: Some(true), threshold_ms: Some(0))))\n"
+        )
+        lr_bad_host = subprocess.run(
+            [str(HIRSEL), "launcher", "run", "./demo-bin", "--", "--hirsel-registry-host-settings=bad_host.hcfg"],
+            cwd=demo_dir, capture_output=True, text=True,
+        )
+        assert lr_bad_host.returncode == 1 and "threshold_ms" in lr_bad_host.stderr, lr_bad_host
+
+        good_host = demo_dir / "good_host.hcfg"
+        good_host.write_text(
+            "host_v1.Host(registry_readiness: Some(RegistryReadiness(enabled: Some(true), threshold_ms: Some(250), memory_bytes: Some(8192), interval_ms: Some(90000))))\n"
+        )
+        lr_good_host = subprocess.run(
+            [str(HIRSEL), "launcher", "run", "./demo-bin", "--", "--hirsel-registry-host-settings=good_host.hcfg"],
+            cwd=demo_dir, capture_output=True, text=True,
+        )
+        assert lr_good_host.returncode == 0 and lr_good_host.stdout == "Hello, Hirsel!\n", lr_good_host
+
+
 def main() -> None:
     global HIRSEL
     HIRSEL = dev_entry.ensure_staged()
@@ -651,6 +833,7 @@ def main() -> None:
     check_vendor_info_and_docs()
     check_standalone_boot_and_libexec()
     check_builtin_rules_and_build_describe()
+    check_dev_token_and_launcher_run()
     import pkg_archive_cli_laws
     pkg_archive_cli_laws.main()
     import secret_runner_cli_laws
@@ -661,7 +844,7 @@ def main() -> None:
     cache_discovery_registry_laws.main()
     import sdk_keygen_cli_laws
     sdk_keygen_cli_laws.main()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, builtin-rules, build-describe, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, builtin-rules, build-describe, dev token, launcher run, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
 
 
 if __name__ == "__main__":

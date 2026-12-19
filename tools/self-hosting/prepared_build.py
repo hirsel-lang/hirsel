@@ -192,6 +192,9 @@ def owner_units(
         ("builtin_rules_cli", (HERE / "prepared_builtin_rules.hirsel").read_bytes()),
         ("builtin_rules_cli", config_pins),
         ("build_describe_cli", (HERE / "prepared_build_describe.hirsel").read_bytes()),
+        ("dev_cli", (HERE / "prepared_ed25519.hirsel").read_bytes()),
+        ("dev_cli", (HERE / "prepared_dev_token.hirsel").read_bytes()),
+        ("dev_cli", (HERE / "prepared_launcher_run.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 
