@@ -25,7 +25,7 @@ UNITS = [
 
 def direct_units(repo):
     """The offline worker closure. Keep the sole staged signature first."""
-    import bootstrap
+    from tools.compiler_cycle.seed import package_units
 
     sources = repo / "tools/self-hosting"
 
@@ -47,7 +47,7 @@ def direct_units(repo):
         "key_sink", "list", "map", "order", "path", "path_pattern", "result", "set",
         "sha256", "string", "utf8",
     }
-    files = bootstrap.package_units(repo / "core/std")
+    files = package_units(repo / "core/std")
     assert std <= {module for _, module in files}
     return [
         ("worker", read("minimum_contract")),
@@ -107,12 +107,12 @@ def fixture(work, cache=None):
 
 
 def build_child(cache, image, record):
-    import bootstrap
     from cli_dev_loop import component
     from package_shell_laws import archive_units
+    from tools.compiler_cycle.seed import package_units
 
     repo = install.ROOT
-    reader = [("source." + name, path) for path, name in bootstrap.package_units(repo / "compiler/hirsel-source")]
+    reader = [("source." + name, path) for path, name in package_units(repo / "compiler/hirsel-source")]
     child = (install.SOURCES / "cli_publish_child.hirsel").read_bytes()
     marker = b"record:" + b"ab" * 32
     assert child.count(marker) == 1

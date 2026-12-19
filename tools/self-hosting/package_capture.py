@@ -7,9 +7,13 @@ from pathlib import Path
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 
-import bootstrap
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools.compiler_cycle.errors import Refused
 
 
 def capture(files):
@@ -26,7 +30,7 @@ def compiler_member(command, workspace, member, generated):
             return generated[rel]
         path = workspace / rel
         if path.is_symlink() or not path.is_file():
-            raise bootstrap.Refused(f"expected a regular workspace file: {path}")
+            raise Refused(f"expected a regular workspace file: {path}")
         return path.read_bytes()
 
     def plan(files):
@@ -34,17 +38,17 @@ def compiler_member(command, workspace, member, generated):
         proc = subprocess.run([*command, "capture-paths", "--package", member, hashlib.sha256(raw).hexdigest()],
                               input=raw, capture_output=True)
         if proc.returncode or proc.stderr:
-            raise bootstrap.Refused(f"{member} capture-paths refused ({proc.returncode}): {proc.stderr[:300]!r}")
+            raise Refused(f"{member} capture-paths refused ({proc.returncode}): {proc.stderr[:300]!r}")
         lines = proc.stdout.decode("utf-8").splitlines()
         if not lines:
-            raise bootstrap.Refused(f"{member} capture-paths returned empty output")
+            raise Refused(f"{member} capture-paths returned empty output")
         return lines[0], lines[1:]
 
     files = {"hirsel.hcfg": read("hirsel.hcfg")}
     for expected in (("manifests",), ("sources", "sources std@1")):
         head, listed = plan(files)
         if head not in expected:
-            raise bootstrap.Refused(f"{member} capture-paths returned unexpected header: {head!r}")
+            raise Refused(f"{member} capture-paths returned unexpected header: {head!r}")
         for rel in listed:
             files[rel] = read(rel)
     return files
@@ -57,42 +61,39 @@ def standard_library(root, exporter, digest=None):
 
     def component(name):
         if not name or name in (".", "..") or "/" in name or "\x00" in name:
-            raise bootstrap.Refused(f"expected a direct workspace component: {name!r}")
+            raise Refused(f"expected a direct workspace component: {name!r}")
         return name
 
     def read(directory, path, name):
         nonlocal remaining
         if path in files:
-            raise bootstrap.Refused(f"repeated workspace input: {path}")
+            raise Refused(f"repeated workspace input: {path}")
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(component(name), flags, dir_fd=directory), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise bootstrap.Refused(f"expected a regular file: {path}")
+                raise Refused(f"expected a regular file: {path}")
             remaining -= 8 + len(path.encode())
             if remaining < 0 or os.fstat(stream.fileno()).st_size > remaining:
-                raise bootstrap.Refused("workspace exceeds Direct request limit")
+                raise Refused("workspace exceeds Direct request limit")
             files[path] = stream.read(remaining + 1)
             remaining -= len(files[path])
             if remaining < 0:
-                raise bootstrap.Refused("workspace exceeds Direct request limit")
+                raise Refused("workspace exceeds Direct request limit")
         return files[path]
 
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     base = os.open(root, directory_flags)
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            if digest is None:
-                from tools.compiler_cycle.session import isolated_command
-                reader = isolated_command(Path(exporter))
-            else:
-                reader = bootstrap.projection_command(Path(tmp), Path(exporter), digest)
+        with tempfile.TemporaryDirectory():
+            from tools.compiler_cycle.session import isolated_command
+            reader = isolated_command(Path(exporter))
             manifest = read(base, "hirsel.hcfg", "hirsel.hcfg")
             result = subprocess.run([*reader, "pkg_v1.Package", "/dev/stdin"], input=manifest, capture_output=True)
             if result.returncode or result.stderr:
-                raise bootstrap.Refused(f"std projection refused: {result.stderr[:300]!r}")
+                raise Refused(f"std projection refused: {result.stderr[:300]!r}")
             row = json.loads(result.stdout)
             if row["root"] != "pkg_v1.Package" or row["version"] != 1:
-                raise bootstrap.Refused("unexpected std projection")
+                raise Refused("unexpected std projection")
         for path, _ in row["value"]["sources"]:
             *parents, leaf = path.split("/")
             directory = os.dup(base)

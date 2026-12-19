@@ -1,25 +1,255 @@
-"""Capture the compiler package in the canonical standalone input order."""
+"""Capture the compiler package in canonical standalone input order and check ELF ABI profiles."""
 
 from __future__ import annotations
 
-import importlib.util
+from dataclasses import dataclass
+import hashlib
 from pathlib import Path
+import re
+import struct
+import sys
 
 from tools.lib.hashutil import sha256_bytes, sha256_file, sha256_json
 
 from .errors import Refused
 
 ROOT = Path(__file__).resolve().parents[2]
+PACKAGE = ROOT / "compiler/hirsel-compiler"
+BWRAP = "/usr/bin/bwrap"
+TRIPLE = "x86_64-unknown-linux-gnu"
+LOADER = "/lib64/ld-linux-x86-64.so.2"
+EMPTY_LIBRARIES = ("libc.so.6",)
+LIBRARIES = ("libc.so.6", "libpthread.so.0", "libdl.so.2")
+PROFILES = {
+    "static": ([], []),
+    "empty": ([LOADER.encode() + b"\0"], list(EMPTY_LIBRARIES)),
+    "full": ([LOADER.encode() + b"\0"], sorted((*LIBRARIES, Path(LOADER).name))),
+}
 
 
-def load_bootstrap():
-    path = ROOT / "tools/self-hosting/bootstrap.py"
-    spec = importlib.util.spec_from_file_location("_hirsel_self_hosting_bootstrap", path)
-    if spec is None or spec.loader is None:
-        raise Refused(f"cannot load canonical bootstrap harness at {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def hcfg_list(text: str, key: str) -> str | None:
+    """Return the body of the top-level `key: [...]` field of an hcfg text, or None."""
+    m = re.search(rf"^    {key}:\s*\[", text, re.M)
+    if not m:
+        return None
+    depth, quoted = 1, False
+    for at in range(m.end(), len(text)):
+        c = text[at]
+        if quoted:
+            quoted = c != '"' or text[at - 1] == "\\"
+        elif c == '"':
+            quoted = True
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return text[m.end():at]
+    raise Refused(f"unterminated `{key}` list")
+
+
+def _package_inventory(package: Path, *, select=None) -> tuple[str, list[tuple[Path, str]]]:
+    config = package / "hirsel.hcfg"
+    if not config.is_file():
+        raise Refused(f"missing input: {config}")
+    text = config.read_text().split("\n    tests:", 1)[0]
+    units: list[tuple[Path, str]] = []
+    deps = hcfg_list(text, "dependencies") or ""
+    for alias, kind, body in re.findall(r'\(\s*"([^"]+)",\s*(\w+)\((.*?)\)\s*,?\s*\)', deps, re.S):
+        path = re.search(r'path:\s*"([^"]+)"', body)
+        if kind != "Path" or not path:
+            raise Refused(f"{config}: dependency `{alias}` is not a path dependency")
+        dep = (package / path.group(1)).resolve()
+        dep_config = dep / "hirsel.hcfg"
+        if not dep_config.is_file():
+            raise Refused(f"missing input: {dep_config}")
+        dep_text = dep_config.read_text().split("\n    tests:", 1)[0]
+        if (hcfg_list(dep_text, "dependencies") or "").strip():
+            raise Refused(f"{dep_config}: a path dependency with dependencies of its own")
+        units += [
+            (dep / f, f"{alias}.{u}")
+            for f, u in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', hcfg_list(dep_text, "sources") or "")
+        ]
+    for file, unit in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', hcfg_list(text, "sources") or ""):
+        if select is None or select(file, unit):
+            units.append((package / file, unit))
+    if not units:
+        raise Refused(f"{config}: no sources")
+    missing = [str(path) for path, _ in units if not path.is_file()]
+    if missing:
+        raise Refused("missing input: " + ", ".join(missing))
+    return text, units
+
+
+def package_units(package: Path | str) -> list[tuple[Path, str]]:
+    """`(path, unit)` for every source of `package`, path dependencies first, as `hirsel.hcfg` orders them."""
+    return _package_inventory(Path(package))[1]
+
+
+@dataclass(frozen=True)
+class GuestProducer:
+    """One frozen input for the Direct worker and its private Path reference."""
+
+    manifest: str
+    sources: tuple[tuple[Path, str, bytes], ...]
+
+    @property
+    def units(self) -> tuple[tuple[str, bytes], ...]:
+        return tuple((unit, data) for _, unit, data in self.sources)
+
+    @property
+    def identity(self) -> bytes:
+        digest = hashlib.sha256(b"hirsel.guest-producer.v1\0")
+        digest.update(hashlib.sha256(self.manifest.encode()).digest())
+        for path, unit, data in self.sources:
+            for field in (path.as_posix().encode(), unit.encode(), data):
+                digest.update(len(field).to_bytes(8, "little"))
+                digest.update(field)
+        return digest.digest()
+
+    def write_package(self, directory: Path | str) -> None:
+        """Stage beside the reference worker's existing hirsel-source dependency."""
+        directory = Path(directory).resolve()
+        directory.mkdir()
+        for path, unit, data in self.sources:
+            if not unit.startswith("source."):
+                dest = directory / path.relative_to("hirsel-compiler")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+        (directory / "hirsel.hcfg").write_text(self.manifest)
+        staged = tuple(
+            (path.relative_to(directory.parent), unit, path.read_bytes())
+            for path, unit in package_units(directory)
+        )
+        if staged != self.sources:
+            raise Refused("reference guest producer differs from Direct input")
+
+
+def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:
+    """Select the closed checker from the compiler inventory, preserving source order."""
+    package = Path(package).resolve()
+    modules = {"ir", "types", "check", "patterns", "intrinsic", "pack_export", "driver", "closed", "test_selection"}
+
+    def selected(file: str, unit: str) -> bool:
+        return unit in modules or (unit == "standalone" and Path(file).name == "standalone_sha256.hirsel")
+
+    text, inventory = _package_inventory(package, select=selected)
+    sources = []
+    for path, unit in inventory:
+        if unit.startswith("source."):
+            if path.parent != package.parent / "hirsel-source":
+                raise Refused(f"unexpected guest source dependency: {path}")
+        elif path.parent != package:
+            raise Refused(f"unexpected guest producer path: {path}")
+        sources.append((path.relative_to(package.parent), unit, path.read_bytes()))
+    rows = "".join(
+        f'        ("{path.relative_to(package.name)}", "{unit}"),\n'
+        for path, unit, _ in sources
+        if not unit.startswith("source.")
+    )
+    manifest = text.replace(hcfg_list(text, "sources") or "", "\n" + rows + "    ", 1) + "\n)\n"
+    return GuestProducer(manifest, tuple(sources))
+
+
+def elf_dependencies(data: bytes) -> tuple[list[bytes], list[str]]:
+    """Read x86-64 ELF program headers for PT_INTERP and DT_NEEDED."""
+    if data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\x3e\0":
+        raise ValueError("expected an x86-64 ELF")
+    (phoff,) = struct.unpack_from("<Q", data, 32)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    if stride != 56 or not count or phoff + count * stride > len(data):
+        raise ValueError("invalid program headers")
+    loads, interpreters, needed = [], [], []
+    strings = None
+    for at in range(phoff, phoff + count * stride, stride):
+        kind, _, offset, address, _, size = struct.unpack_from("<IIQQQQ", data, at)
+        if offset + size > len(data):
+            raise ValueError("truncated segment")
+        if kind == 1:
+            loads.append((address, offset, size))
+        elif kind == 3:
+            interpreters.append(data[offset : offset + size])
+        elif kind == 2:
+            for tag, value in struct.iter_unpack("<QQ", data[offset : offset + size]):
+                if tag == 0:
+                    break
+                if tag == 1:
+                    needed.append(value)
+                if tag == 5:
+                    strings = value
+                if tag in (15, 29):
+                    raise ValueError("unexpected runtime search path")
+    names = []
+    if needed:
+        if strings is None:
+            raise ValueError("missing dynamic string table")
+        (base,) = [offset + strings - addr for addr, offset, size in loads if addr <= strings < addr + size]
+        for index in needed:
+            names.append(data[base + index : data.index(b"\0", base + index)].decode("ascii"))
+    return interpreters, sorted(names)
+
+
+def check_abi(data: bytes, profile: str, role: str) -> None:
+    expected = PROFILES.get(profile)
+    if expected is None:
+        raise ValueError(f"{role} ABI: unknown ABI profile {profile!r}")
+    try:
+        if elf_dependencies(data) != expected:
+            raise ValueError(f"runtime dependencies differ from kit (expected {profile} profile)")
+    except (ValueError, struct.error) as error:
+        raise ValueError(f"{role} ABI: {error}") from error
+
+
+def _elf_section(data: bytes, target_name: bytes) -> bytes | None:
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\x3e\0":
+        raise ValueError("expected an x86-64 ELF")
+    (shoff,) = struct.unpack_from("<Q", data, 40)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 58)
+    if shentsize < 64 or not shnum or shstrndx >= shnum or shoff + shnum * shentsize > len(data):
+        raise ValueError("invalid section headers")
+    _, _, _, _, str_off, str_sz, *_ = struct.unpack_from("<IIQQQQIIQQ", data, shoff + shstrndx * shentsize)
+    if str_off + str_sz > len(data):
+        raise ValueError("truncated section string table")
+    shstr = data[str_off : str_off + str_sz]
+    found = None
+    for i in range(shnum):
+        name_off, kind, _, _, off, sz, *_ = struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize)
+        end = shstr.find(b"\0", name_off)
+        if end < 0:
+            raise ValueError("unterminated section name")
+        if shstr[name_off:end] == target_name:
+            if found is not None:
+                raise ValueError(f"duplicate section {target_name.decode()}")
+            if kind != 8 and off + sz > len(data):
+                raise ValueError(f"truncated section {target_name.decode()}")
+            found = b"" if kind == 8 else data[off : off + sz]
+    return found
+
+
+def shell_abi(shell: bytes, descriptor: str) -> str:
+    """Derive the exact ABI profile ('empty' or 'full') from an approved shell and descriptor."""
+    if not isinstance(descriptor, str) or not re.fullmatch("[0-9a-f]{64}", descriptor):
+        raise ValueError("invalid shell descriptor")
+    self_hosting = str(ROOT / "tools/self-hosting")
+    if self_hosting not in sys.path:
+        sys.path.insert(0, self_hosting)
+    import empty_shell_laws
+
+    names = _elf_section(shell, b".hirsel_host_names")
+    task_abi = _elf_section(shell, b".hirsel_task_abi")
+    if names is None:
+        raise ValueError("target shell ABI: missing .hirsel_host_names section")
+    if len(names) == 0 or task_abi == empty_shell_laws.EMPTY_ABI_TEXT:
+        try:
+            info = empty_shell_laws.read_empty_shell(TRIPLE, shell)
+        except empty_shell_laws.ShellRefusal as error:
+            raise ValueError(f"target shell ABI: {error}") from error
+        if info["descriptor_digest"] != descriptor:
+            raise ValueError("registered shell descriptor differs from pin")
+        check_abi(shell, "empty", "target shell")
+        return "empty"
+    check_abi(shell, "full", "target shell")
+    return "full"
 
 
 def read_sources(compiler_root: Path) -> tuple[dict, list[tuple[str, bytes]]]:
@@ -29,9 +259,8 @@ def read_sources(compiler_root: Path) -> tuple[dict, list[tuple[str, bytes]]]:
     if not package_dir.is_dir():
         raise Refused(f"missing compiler package directory: {package_dir}")
 
-    bootstrap = load_bootstrap()
     try:
-        units = bootstrap.package_units(package_dir)
+        units = package_units(package_dir)
     except Exception as exc:
         raise Refused(f"source closure failed: {exc}") from None
 

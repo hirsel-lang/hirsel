@@ -567,9 +567,9 @@ def archive_units(repo):
 
 
 def publication_units(repo):
-    import bootstrap
+    from tools.compiler_cycle.seed import guest_producer
 
-    return [*bootstrap.guest_producer().units, *archive_units(repo),
+    return [*guest_producer().units, *archive_units(repo),
             ("publish_driver", repo / "tools/self-hosting/cli_publish_driver.hirsel"),
             ("check", repo / "tools/self-hosting/cli_publish_plan.hirsel")]
 
@@ -773,8 +773,8 @@ def proof_fixture(cache, work, name, units, build):
     anchor = work / "scratch"
     anchor.mkdir(mode=0o700)
     names = "XDG_CONFIG_HOME,HIRSEL_NO_RESIDENT,HIRSEL_TOOLCHAIN,HIRSEL_COMPILER_SELECTED_BY"
-    import bootstrap
-    reader = [("source." + unit, path) for path, unit in bootstrap.package_units(repo / "compiler/hirsel-source")]
+    from tools.compiler_cycle.seed import package_units
+    reader = [("source." + unit, path) for path, unit in package_units(repo / "compiler/hirsel-source")]
     reader.extend(archive_units(repo))
     child = component(cache, "minimum-child", [*reader, ("main", sources / "cli_publish_child.hirsel")],
                       ("--dir", ".", "--grant", f"Env={names}"), 8 << 20, work / "checker")
@@ -797,15 +797,15 @@ def proof_fixture(cache, work, name, units, build):
 
 
 def publication_sources(repo, units):
-    import bootstrap
     from tools.compiler_cycle.cache import _read_regular_nofollow
     from tools.compiler_cycle.errors import Refused
+    from tools.compiler_cycle.seed import package_units
 
     owner = [(name, _read_regular_nofollow(src) if isinstance(src, Path) else src) for name, src in units]
     library = [unit for unit in owner if unit[0] == "std.json"]
     if not library:
         return owner
-    expected = [_read_regular_nofollow(path) for path, module in bootstrap.package_units(repo / "core/std")
+    expected = [_read_regular_nofollow(path) for path, module in package_units(repo / "core/std")
                 if module == "json"]
     if [src for _, src in library] != expected:
         raise Refused("publication std.json differs from its manifest inventory")
@@ -813,15 +813,15 @@ def publication_sources(repo, units):
 
 
 def publication_library_law(repo, cache, work, owner):
-    import bootstrap
     from cli_dev_loop import component
     from tools.compiler_cycle import development
     from tools.compiler_cycle.errors import Refused
+    from tools.compiler_cycle.seed import guest_producer, package_units
 
     sys.path.insert(0, str(repo / "tools/tests"))
     import minimum_profile
 
-    library = [("std.json", path.read_bytes()) for path, module in bootstrap.package_units(repo / "core/std")
+    library = [("std.json", path.read_bytes()) for path, module in package_units(repo / "core/std")
                if module == "json"]
     program = publication_sources(repo, owner)
     assert publication_sources(repo, owner[:1] + library + owner[1:]) == program + library, "std.json before main"
@@ -852,7 +852,7 @@ def publication_library_law(repo, cache, work, owner):
     kit = development.open_development(work)["kit"]
     raw, entry = publication_builder(graph, kit)
     law = Path(__file__).with_name("cli_publish_staging_laws.hirsel").read_bytes()
-    units = [*bootstrap.guest_producer().units, ("main", entry + law)]
+    units = [*guest_producer().units, ("main", entry + law)]
     checker = component(cache, "publication-staging", units, (), 16 << 20, work / "staging")
     result = subprocess.run(isolated_command(checker), env={}, input=raw, capture_output=True)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"std.json library checked\n", b""), result

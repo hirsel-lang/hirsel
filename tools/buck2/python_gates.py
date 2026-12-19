@@ -386,17 +386,6 @@ def python_gates(out, reads, root):
     for target, script, inputs in python_units:
         files_env = perf_test_git if target in ("test-perf-nightly", "test-perf-nightly-verdicts") else exporter if product[0] in inputs else {}
         out.append("\n" + call("hirsel_script_test", name=target, script=script, data=inputs, files_env=files_env))
-    out.append("\n" + call("hirsel_script_test", name="test-compiler-bootstrap",
-                           script="tools/tests/test_compiler_bootstrap.py",
-                           host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
-                           data=[f"tools/self-hosting/bootstrap{suffix}.py" for suffix in (
-                               "", "_driver", "_evidence", "_kit", "_observe", "_release", "_seed")]
-                                + ["tools/self-hosting/empty_shell_laws.py",
-                                   "//tools/lib:deb_unpack.py",
-                                   "//tools/lib:__init__.py", "//tools/lib:hcfg.py",
-                                   "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg",
-                                   "//tools/toolchain-dist:release_record.py", "//tools/toolchain-dist:product.py",
-                                   "//tools/toolchain-dist:hcfg.py"]))
     out.append("\n" + call("filegroup", name="checker-right-include", copy=True,
                             srcs={"receive_right.inc": "crates/hirsel-core-layout/src/stack/receive_right.inc"}))
     for target, sources, flags in (
@@ -415,7 +404,7 @@ def python_gates(out, reads, root):
                 + flags + " -Wl,-z,noexecstack $SRCS -o $OUT",
         ))
     # The private AF_UNIX handoff runs inside its own bubblewrap namespace.
-    compiler_cycle_data = (["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py",
+    compiler_cycle_data = (["tools/self-hosting/registered_shell.py",
                             "tools/tests/checker_custody.py", "tools/tests/generation_platform.py"]
                            + [f"tools/compiler_cycle/{name}" for name in (
                                "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",

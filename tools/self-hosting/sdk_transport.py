@@ -10,13 +10,13 @@ import json
 from pathlib import Path
 import subprocess
 
-import bootstrap
 from guest_worker import GUEST_MODULES, package_inputs
 from registered_shell import WORKER_LIMIT
 from tools.compiler_cycle import development
 from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import ProducerSession
+from tools.compiler_cycle.seed import guest_producer
 from tools.compiler_cycle.session import isolated_command
 from tools.lib.hashutil import sha256_file
 
@@ -86,7 +86,7 @@ class Transport:
     def __init__(self, root, work):
         self.producer = development.open_development(work)
         self.work = work
-        checker = bootstrap.guest_producer(root / 'compiler/hirsel-compiler')
+        checker = guest_producer(root / 'compiler/hirsel-compiler')
         self.units = (*checker.units, ('closed', (SOURCE / 'target.hirsel').read_bytes()))
         self.identity = checker.identity
         self.files = tuple(transport_sources(root))

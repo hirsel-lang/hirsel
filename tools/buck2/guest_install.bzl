@@ -92,7 +92,8 @@ def hirsel_guest_check(name, hirsel, base_runtime, **kwargs):
             "core/core/**/*.hirsel", "core/std/**/*.hirsel",
         ]) + [
             "compiler/hirsel.hcfg", "compiler/hirsel.test.lock", "core/std/hirsel.hcfg",
-            "tools/self-hosting/bootstrap.py",
+            "tools/compiler_cycle/__init__.py", "tools/compiler_cycle/errors.py", "tools/compiler_cycle/seed.py",
+            "tools/lib/__init__.py", "tools/lib/hashutil.py",
             "tools/self-hosting/guest_worker.py", "tools/self-hosting/guest_install.py",
         ],
         **kwargs

@@ -18,7 +18,7 @@ import tempfile
 from .cache import cache_root
 from .declared import establish_declared, open_declared
 from .errors import Refused
-from .seed import read_sources
+from .seed import check_abi, read_sources, shell_abi
 from tools.lib.hashutil import sha256_file
 
 PIN = "8dd655d2730a1b31c1338a713b7e4bcf80d20d1e7fcbf55c7f258c6585471689"
@@ -29,18 +29,13 @@ BASELINE = "13f453cb5251b6f418b8c527fb41f27bdc2ddcaf5bf0048c342749a20f2c860b"
 
 
 def check_image(kit: tuple[bytes, str], path: Path, role: str) -> None:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "self-hosting"))
     try:
-        import bootstrap_kit
-
-        profile = bootstrap_kit.shell_abi(*kit)
+        profile = shell_abi(*kit)
         if profile != "empty":
             raise Refused("development producer requires the empty shell")
-        bootstrap_kit.check_abi(path.read_bytes(), profile, role)
+        check_abi(path.read_bytes(), profile, role)
     except ValueError as error:
         raise Refused(str(error)) from error
-    finally:
-        sys.path.pop(0)
 
 
 def state_path() -> Path:

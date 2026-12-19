@@ -9,8 +9,11 @@ import subprocess
 import sys
 import tempfile
 
-import bootstrap
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from registered_shell import standalone
+from tools.compiler_cycle.seed import package_units
 
 
 HERE = Path(__file__).resolve().parent
@@ -29,7 +32,7 @@ def build(compiler, kit, work):
     # helpers and the law in that same unit with the standalone module.
     units = []
     module = []
-    for path, name in bootstrap.package_units(src):
+    for path, name in package_units(src):
         if path == src / "main.hirsel":
             continue
         if name == "standalone":

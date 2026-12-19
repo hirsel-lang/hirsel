@@ -307,7 +307,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"crates/hirsel-rt-kernel/src/size_class/small_classes.bin", '
                                      '"tools/self-hosting/format_laws.hirsel", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
-                                     '"tools/self-hosting/bootstrap.py", "tools/self-hosting/bootstrap_kit.py", "tools/self-hosting/source_shell_producer.py", "tools/self-hosting/registered_shell.py", '
+                                     '"tools/self-hosting/source_shell_producer.py", "tools/self-hosting/registered_shell.py", '
                                      '"crates/hirsel-config-schema/rules/pkg_v1.Lock.witness", '
                                      '"tools/self-hosting/discovery_frames.py", "tools/self-hosting/cli_args_differential.py", "tools/self-hosting/codec_derivation.py", "//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))

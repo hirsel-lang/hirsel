@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json, os, re, shutil, subprocess, tempfile, threading
 from pathlib import Path, PurePosixPath
-from bootstrap import BWRAP, package_units
+from tools.compiler_cycle.seed import BWRAP, package_units
 import place_starter_laws
 from registered_shell import standalone
 from tools.compiler_cycle.cache import ensure_staged_hirsel, gen_units

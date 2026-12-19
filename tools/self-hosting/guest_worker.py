@@ -6,8 +6,13 @@ import hashlib
 import re
 import shutil
 import subprocess
+import sys
 
-import bootstrap
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools.compiler_cycle.errors import Refused
+from tools.compiler_cycle.seed import PACKAGE, guest_producer, hcfg_list
 
 
 WORKER_TARGETS = {
@@ -25,15 +30,15 @@ GUEST_MODULES = frozenset({
 })
 
 
-def worker_sources(compiler=bootstrap.PACKAGE):
+def worker_sources(compiler=PACKAGE):
     """The reader program itself requires Args and standard streams."""
     reader = compiler.parent / "hirsel-read-source"
-    declared = bootstrap._list((reader / "hirsel.hcfg").read_text(), "sources")
+    declared = hcfg_list((reader / "hirsel.hcfg").read_text(), "sources")
     modules = [("content.hirsel", "content"), ("archive.hirsel", "package_archive")]
     selected = [(name, unit) for name, unit in re.findall(r'\("([^"]+)", "([^"]+)"\)', declared)
                 if unit in {"content", "package_archive"}]
     if selected != modules:
-        raise bootstrap.Refused("guest archive input differs from the reader inventory")
+        raise Refused("guest archive input differs from the reader inventory")
     paths = [(reader / name, unit) for name, unit in selected]
     for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel", "guest_resolve.hirsel",
                  "guest_library.hirsel", "sizing.hirsel"):
@@ -50,18 +55,18 @@ def package_inputs(directory, *, workspace_root=False):
         # A workspace root's production lists are inside root_package.
         _, marker, text = text.partition("\n    root_package: Some(Package(")
         if not marker:
-            raise bootstrap.Refused(f"missing root package in {config}")
+            raise Refused(f"missing root package in {config}")
         text = "\n".join(line.removeprefix("    ") for line in text.splitlines())
     text = text.split("\n    tests:", 1)[0]
-    declared = bootstrap._list(text, "sources") or ""
+    declared = hcfg_list(text, "sources") or ""
     pattern = re.compile(r'\s*\("([^"]+)",\s*"([^"]+)"\),\s*')
     if not declared or pattern.sub("", declared):
-        raise bootstrap.Refused(f"unsupported source inventory in {config}")
+        raise Refused(f"unsupported source inventory in {config}")
     rows = [(Path("hirsel.hcfg"), "manifest", text.encode())]
     for path, module in pattern.findall(declared):
         name = Path(path)
         if name.is_absolute() or ".." in name.parts or name.as_posix() != path:
-            raise bootstrap.Refused(f"invalid source path in {config}: {path}")
+            raise Refused(f"invalid source path in {config}: {path}")
         rows.append((name, module, (directory / name).read_bytes()))
     return tuple(rows)
 
@@ -85,7 +90,7 @@ def worker_identity(producer, sources, workspace, standard, core):
         for path, unit, data in rows:
             logical = (prefix / path).as_posix()
             if logical in seen:
-                raise bootstrap.Refused(f"duplicate worker input: {logical}")
+                raise Refused(f"duplicate worker input: {logical}")
             seen.add(logical)
             if prefix == "core/std" and unit in GUEST_MODULES:
                 unit = f"guest:{unit}"
@@ -95,13 +100,13 @@ def worker_identity(producer, sources, workspace, standard, core):
     return digest.digest()
 
 
-def stage_reference(root, compiler=bootstrap.PACKAGE, *, target):
+def stage_reference(root, compiler=PACKAGE, *, target):
     """Use the compiler's existing test dependencies without granting the reader program."""
     if target not in WORKER_TARGETS:
-        raise bootstrap.Refused(f"unsupported guest worker target: {target}")
+        raise Refused(f"unsupported guest worker target: {target}")
     os_name, arch = WORKER_TARGETS[target]
     sources = worker_sources(compiler)
-    producer = bootstrap.guest_producer(compiler)
+    producer = guest_producer(compiler)
     workspace = workspace_inputs(compiler.parent)
     std = compiler.parents[1] / "core/std"
     standard = package_inputs(std)
@@ -109,18 +114,18 @@ def stage_reference(root, compiler=bootstrap.PACKAGE, *, target):
     providers = tuple((path.relative_to(core), "core", path.read_bytes())
                       for path in sorted(core.rglob("*.hirsel")))
     if not providers:
-        raise bootstrap.Refused("missing core provider sources")
+        raise Refused("missing core provider sources")
     # Project the existing evaluation dependency and the compiler's stream
     # grants together. The test lock already resolves these exact edges.
     text = (compiler / "hirsel.hcfg").read_text()
     program = text[text.index("    program: Some("):]
-    deps = bootstrap._list(text, "dependencies")
+    deps = hcfg_list(text, "dependencies")
     extra = text.split("        dependencies: Some([", 1)[1].split("        ]),", 1)[0]
     rows = "".join(f'        ("{path.name}", "{unit}"),\n' for path, unit, _ in sources)
     rows += '        ("installation.hirsel", "supply"),\n'
     header = producer.manifest.rstrip().removesuffix(")").rstrip()
     header = header.replace(deps, deps.rstrip() + extra + "\n    ", 1)
-    original = bootstrap._list(header, "sources")
+    original = hcfg_list(header, "sources")
     header = header.replace(original, original.rstrip() + "\n" + rows + "    ", 1)
     # Only the supervisor's memory cap refuses memory: status 102,
     # `run stop: HostMemory`, which it answers as Limit::Memory.
@@ -130,7 +135,7 @@ def stage_reference(root, compiler=bootstrap.PACKAGE, *, target):
     identity = worker_identity(producer, (*sources, manifest), workspace, standard, providers)
     shutil.copytree(compiler.parent, root, ignore=shutil.ignore_patterns(compiler.name))
     if workspace_inputs(root) != workspace:
-        raise bootstrap.Refused("staged guest workspace differs from captured inputs")
+        raise Refused("staged guest workspace differs from captured inputs")
     lock = (root / "hirsel.test.lock").read_bytes()
     (root / "hirsel.lock").write_bytes(lock.replace(b"// hirsel.test.lock:", b"// hirsel.lock:", 1))
     package = root / compiler.name
@@ -157,7 +162,7 @@ def stage_reference(root, compiler=bootstrap.PACKAGE, *, target):
                       f'checked: {str(checked).lower()}, extends_core: {str(module in core_modules).lower()}, '
                       f'digest: [{digest}], text: b"{literal}"),')
     if found != GUEST_MODULES:
-        raise bootstrap.Refused(f"missing std inputs for guest laws: {sorted(GUEST_MODULES - found)}")
+        raise Refused(f"missing std inputs for guest laws: {sorted(GUEST_MODULES - found)}")
     # This private projection has no host calls, extra authorities or
     # installed package registrations. Use the full common implementation
     # for policy, layout and charging until narrower closures are proved.

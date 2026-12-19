@@ -11,8 +11,12 @@ import signal
 import stat
 import struct
 import subprocess
+import sys
 
-import bootstrap
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tools.compiler_cycle.seed import package_units
 
 WORKER_LIMIT = 8 << 20
 
@@ -791,7 +795,7 @@ def check_process(compiler, kit, work):
 def linked_move_bytes(compiler, kit, work):
     # Use the linked member so the law can pass overlapping ranges that source loans forbid.
     # Only move_bytes_member/direct_check/layout is reachable from main, keeping the probe tiny.
-    units = [(unit, path.read_bytes()) for path, unit in bootstrap.package_units(
+    units = [(unit, path.read_bytes()) for path, unit in package_units(
         Path("compiler/hirsel-compiler")) if unit != "main"]
     units.append(("native", Path("compiler/hirsel-compiler/tests/move_bytes_native_fixture.hirsel").read_bytes()))
     units.append(("main", Path("compiler/hirsel-compiler/tests/move_bytes_fixture.hirsel").read_bytes()))
@@ -852,13 +856,7 @@ def check_heap_lifetime(compiler, kit, work):
 
 def check_self_compiled(compiler, kit, work):
     """Lay the compiler out with itself, then require the fixpoint and its behaviour."""
-    inputs = bootstrap.freeze_input(Path("compiler/hirsel-compiler"), work)
-    stream = Path(inputs["stream"]).read_bytes()
-    units = []
-    for spec in inputs["units"]:
-        name, size = spec.rsplit(":", 1)
-        start = sum(len(text) for _, text in units)
-        units.append((name, stream[start:start + int(size)]))
+    units = [(unit, path.read_bytes()) for path, unit in package_units(Path("compiler/hirsel-compiler"))]
     c2 = standalone(compiler, kit, units, [], work / "compiler-c2", 20 << 20)
     c3 = standalone(c2, kit, units, [], work / "compiler-c3", 20 << 20)
     c2_bytes = c2.read_bytes()

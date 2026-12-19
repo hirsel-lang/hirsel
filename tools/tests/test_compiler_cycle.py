@@ -448,7 +448,6 @@ class SeedAndManifestTest(unittest.TestCase):
                 self.assertFalse((root / "stale").exists())
 
     def test_guest_producer_needs_only_its_declared_sources(self):
-        bootstrap = seed.load_bootstrap()
         with tempfile.TemporaryDirectory() as tmp:
             root = make_fake_compiler_root(Path(tmp))
             package = root / "hirsel-compiler"
@@ -468,7 +467,7 @@ class SeedAndManifestTest(unittest.TestCase):
             (package / "compact.hirsel").write_bytes(b"fn compact() { body() }")
             (package / "standalone_sha256.hirsel").write_bytes(b"fn digest() {}")
             (package / "main.hirsel").unlink()
-            selected = bootstrap.guest_producer(package)
+            selected = seed.guest_producer(package)
             self.assertEqual(selected.units, (
                 ("source.lex", (root / "hirsel-source/lex.hirsel").read_bytes()),
                 ("driver", b"pkg fn instances() {}"),
@@ -477,19 +476,19 @@ class SeedAndManifestTest(unittest.TestCase):
                 ("closed", b"fn compact() { body() }"),
                 ("standalone", b"fn digest() {}"),
             ))
-            with self.assertRaisesRegex(bootstrap.Refused, "missing input: .*main.hirsel"):
-                bootstrap.package_units(package)
+            with self.assertRaisesRegex(Refused, "missing input: .*main.hirsel"):
+                seed.package_units(package)
             for name in ("driver", "test_selection", "compact"):
                 path = package / f"{name}.hirsel"
                 content = path.read_bytes()
                 path.unlink()
-                with self.assertRaisesRegex(bootstrap.Refused, f"missing input: .*{name}.hirsel"):
-                    bootstrap.guest_producer(package)
+                with self.assertRaisesRegex(Refused, f"missing input: .*{name}.hirsel"):
+                    seed.guest_producer(package)
                 path.write_bytes(content)
             staged = root / "staged"
             shutil.copytree(root / "hirsel-source", staged / "hirsel-source")
             selected.write_package(staged / package.name)
-            self.assertEqual(bootstrap.guest_producer(staged / package.name).units, selected.units)
+            self.assertEqual(seed.guest_producer(staged / package.name).units, selected.units)
 
     def test_source_manifest_excludes_checkout_path_and_detects_body_edit(self):
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:

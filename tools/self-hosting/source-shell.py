@@ -13,9 +13,9 @@ import sys
 import tempfile
 import zlib
 
-sys.path.insert(0, str(Path(__file__).absolute().parent))
-import bootstrap
+sys.path[:0] = [str(Path(__file__).absolute().parent), str(Path(__file__).resolve().parents[2])]
 import cli_args_differential
+from tools.compiler_cycle.seed import hcfg_list
 from codec_derivation import check_codec_derivation
 from discovery_frames import (
     exercise_discovery, fields as _fields, opt_field as _opt_field, str_list as _str_list, words as _words,
@@ -136,7 +136,7 @@ def worker_units(work, root):
     arms = arm.findall(shell)
     package = root / "compiler/hirsel-guest-eval"
     manifest = (package / "hirsel.hcfg").read_text()
-    sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', bootstrap._list(manifest, "sources"))
+    sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', hcfg_list(manifest, "sources"))
     declared = {module for file, module in sources
                 if re.search(r"^pub fn worker\(", (package / f"{file}.hirsel").read_text(), re.M)}
     declared.update(COMPILER_WORKERS)

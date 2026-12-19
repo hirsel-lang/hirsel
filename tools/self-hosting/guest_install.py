@@ -5,9 +5,14 @@ import argparse
 import hashlib
 import re
 import subprocess
+import sys
 
-import bootstrap
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import guest_worker
+from tools.compiler_cycle.errors import Refused
+from tools.lib.hashutil import sha256_file
 
 
 def inventory(rows):
@@ -32,10 +37,10 @@ def stage(target, root, manifest, providers):
 def verify(target, reader, worker, manifest, providers, captured, output):
     paths = (worker, manifest, providers)
     if any(not path.is_file() or not path.stat().st_size for path in paths):
-        raise bootstrap.Refused("empty guest input")
-    hashes = [bootstrap.sha256(path) for path in paths]
+        raise Refused("empty guest input")
+    hashes = [sha256_file(path) for path in paths]
     if captured.read_text().splitlines() != [target, *hashes]:
-        raise bootstrap.Refused("guest inputs differ from the build")
+        raise Refused("guest inputs differ from the build")
     header = subprocess.check_output([reader, "--file-headers", worker], text=True)
     system, arch = guest_worker.WORKER_TARGETS[target]
     if system == "Linux":
@@ -47,7 +52,7 @@ def verify(target, reader, worker, manifest, providers, captured, output):
     else:
         match = "Format: Mach-O arm64" in header and "FileType: Executable " in header
     if not match or not worker.stat().st_mode & 0o111:
-        raise bootstrap.Refused("guest executable differs from its target")
+        raise Refused("guest executable differs from its target")
     output.write_text("\n".join([target, *hashes]) + "\n")
 
 

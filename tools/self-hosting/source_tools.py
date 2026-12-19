@@ -153,13 +153,13 @@ def validate_binary(
     if len(data) > TOOL_LIMIT:
         raise Refused(f"{role} exceeds {TOOL_LIMIT}-byte budget ({len(data)})")
     try:
-        import bootstrap_kit
+        from tools.compiler_cycle.seed import check_abi
     except ImportError as exc:
         if require_abi:
             raise Refused(f"cannot verify {role} ABI: {exc}") from exc
     else:
         try:
-            bootstrap_kit.check_abi(data, "empty", role)
+            check_abi(data, "empty", role)
         except ValueError as exc:
             raise Refused(str(exc)) from exc
     digest = _sha256_bytes(data)
