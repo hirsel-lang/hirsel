@@ -47,7 +47,10 @@ pub fn idempotency_key(mut headers: List[Header], key: Bytes) -> Result[(), Erro
         return Error(InvalidRequest)
     }
     for header in headers {
-        if http1.equal_ascii(string.as_bytes(header.name), b"idempotency-key") {
+        if http1.equal_ascii_lower(
+            string.as_bytes(header.name),
+            string.as_bytes("idempotency-key"),
+        ) {
             return Error(InvalidRequest)
         }
     }
@@ -201,12 +204,26 @@ pub fn encode_chunk_prefix(mut out: Bytes, size: u64) -> Result[(), Error] {
     if size == 0 {
         return Error(InvalidRequest)
     }
-    let bits = 64 - int.leading_zeros(size)
-    let digits: u64 = int.widen((bits + 3) / 4)
-    if digits + 2 > order.min(HEAD_BYTES, list.capacity(out)) {
+    let mut buf: Inline[u8, 20] = [0; 20]
+    buf[18] = 13
+    buf[19] = 10
+    let mut start = 18u64
+    let mut v = size
+    while v != 0 {
+        start -= 1
+        let nib: u8 = int.truncate(v & 15)
+        buf[start] = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + (nib - 10)
+        }
+        v >>= 4
+    }
+    let need = 20 - start
+    if need > order.min(HEAD_BYTES, list.capacity(out)) {
         return Error(TooLarge)
     }
-    bytebuf.write(mut out, "\(size:x)\r\n")
+    let _ = bytebuf.append_inline(mut out, buf, start, 20)
     Ok(())
 }
 
@@ -310,7 +327,11 @@ pub fn reader_take_trailers(mut r: Reader) -> Result[http.Trailers, http.Trailer
 
 fn compact(mut r: Reader) {
     if r.at != 0 {
-        list.drop_prefix(mut r.input, r.at)
+        if r.at == list.len(r.input) {
+            list.clear(mut r.input)
+        } else {
+            list.drop_prefix(mut r.input, r.at)
+        }
         r.at = 0
     }
 }
@@ -340,24 +361,6 @@ fn framing_error(e: http.BodyError) -> Error noalloc {
     } else {
         BodyFraming
     }
-}
-
-fn persistent(wire: Bytes, h: View[http1.Head]) -> bool noalloc {
-    let mut keep = h.version == 1
-    for i in 0 .. h.count {
-        let f = h.fields[i]
-        if http1.equal_ascii(
-            list.slice(wire, f.name.start, f.name.end),
-            string.as_bytes("connection"),
-        ) {
-            let value = list.slice(wire, f.value.start, f.value.end)
-            if http1.contains(value, string.as_bytes("close")) {
-                return false
-            }
-            keep = keep || http1.contains(value, string.as_bytes("keep-alive"))
-        }
-    }
-    keep
 }
 
 /// Parses past interim heads. True prepares a body read and exposes a final head.
@@ -390,18 +393,19 @@ fn next_head(
             TooLarge => return Error(TooLarge),
             Complete => {},
         }
-        let h = r.pending
-        if h.status < 100 || h.status > 599 {
+        let status = r.pending.status
+        if status < 100 || status > 599 {
             return Error(MalformedHead)
         }
-        if h.status == 101 {
+        if status == 101 {
             return Error(UnsupportedSwitch)
         }
-        if h.status < 200 {
-            r.at += h.end
-            r.pending = http1.head()
+        let head_end = r.pending.end
+        if status < 200 {
+            r.at += head_end
+            http1.reset_head(mut r.pending)
             r.cursor = http1.response_cursor()
-            if at_continue && h.status == 100 {
+            if at_continue && status == 100 {
                 return Ok(GotContinue)
             }
             continue
@@ -409,43 +413,53 @@ fn next_head(
         let (
             frame,
             length,
-        ) = match http_connection_fields.response_metadata(wire, view h, head_request, body_max) {
+            keep,
+        ) = match http_connection_fields.response_metadata(
+            wire,
+            view r.pending,
+            head_request,
+            body_max,
+        ) {
             Ok(value) => value,
             Error(e) => return Error(framing_error(e)),
         }
         r.head.advertised_length = length
-        r.head.persistent = frame != CloseDelimited && persistent(wire, view h)
+        r.head.persistent = frame != CloseDelimited && keep
         list.clear(mut r.head.raw)
-        let _ = list.append(mut r.head.raw, list.slice(wire, 0, h.end))
-        r.at += h.end
-        r.body = Some(http.decoder(frame, h, body_max, http1.HEAD_MAX))
+        let _ = list.append(mut r.head.raw, list.slice(wire, 0, head_end))
+        r.at += head_end
+        r.body = Some(http.decoder(frame, r.pending, body_max, http1.HEAD_MAX))
         r.truncated = false
         r.trailers = if frame == Chunked {
             Pending
         } else {
             NoTrailers
         }
-        r.head.parsed = h
-        r.pending = http1.head()
+        http1.copy_head(mut r.head.parsed, r.pending)
+        http1.reset_head(mut r.pending)
         r.cursor = http1.response_cursor()
         return Ok(GotFinal)
     }
 }
 
 fn read_staged(
-    mut r: Reader,
+    input_buf: Bytes,
+    mut at: u64,
+    eof: bool,
+    mut truncated: bool,
     mut decoder: http.Decoder,
     mut into: Bytes,
     room: u64,
 ) -> Result[BodyRead, Error] {
-    if r.truncated {
+    if truncated {
         return Error(PrematureEof)
     }
+    let total = list.len(input_buf)
     loop {
-        let stop = r.at + order.min(room, list.len(r.input) - r.at)
-        let input = list.slice(r.input, r.at, stop)
+        let stop = at + order.min(room, total - at)
+        let input = list.slice(input_buf, at, stop)
         let progress = http.decode(mut decoder, input)
-        r.at += decoder.used
+        at += decoder.used
         match progress {
             Data(span) => {
                 let _ = list.append(mut into, list.slice(input, span.start, span.end))
@@ -454,14 +468,14 @@ fn read_staged(
             Done => return Ok(End),
             Failed(e) => return Error(framing_error(e)),
             More => {
-                if r.at != list.len(r.input) {
+                if at != total {
                     continue
                 }
-                if r.eof {
+                if eof {
                     return match http.body_eof(mut decoder) {
                         Ok(()) => Ok(End),
                         Error(_) => {
-                            r.truncated = true
+                            truncated = true
                             Error(PrematureEof)
                         },
                     }
@@ -478,29 +492,38 @@ pub fn read_buffered(mut r: Reader, mut into: Bytes) -> Result[BodyRead, Error] 
     if room == 0 {
         return Error(NoSpace)
     }
-    let current = replace(mut r.body, None)
-    let Some(take d) = take current else {
-        return if r.head.parsed.end == 0 {
+    let mut finished = false
+    let progress = match r.body {
+        Some(mut decoder) => {
+            let p = read_staged(
+                r.input,
+                mut r.at,
+                r.eof,
+                mut r.truncated,
+                mut decoder,
+                mut into,
+                room,
+            )
+            match p {
+                Ok(End) => {
+                    r.trailers = http.complete_trailers(mut decoder)
+                    finished = true
+                },
+                Error(_) => if decoder.chunked {
+                    r.trailers = Refused(decoder.error)
+                },
+                _ => {},
+            }
+            p
+        },
+        None => return if r.head.parsed.end == 0 {
             Error(State)
         } else {
             Ok(End)
-        }
+        },
     }
-    let mut decoder = take d
-    let progress = read_staged(mut r, mut decoder, mut into, room)
-    match progress {
-        Ok(End) => {
-            r.trailers = http.complete_trailers(mut decoder)
-        },
-        Error(_) => {
-            if decoder.chunked {
-                r.trailers = Refused(decoder.error)
-            }
-            r.body = Some(take decoder)
-        },
-        _ => {
-            r.body = Some(take decoder)
-        },
+    if finished {
+        r.body = None
     }
     progress
 }
@@ -1101,13 +1124,20 @@ fn write_fragment(
             if list.len(data) > left {
                 return Error(InvalidRequest)
             }
-            send_progress(mut output, b"", data, c, deadline, progress_ms)?
+            send_progress(mut output, string.as_bytes(""), data, c, deadline, progress_ms)?
             mode = Remaining(left - list.len(data))
         },
         Chunks => {
             encode_chunk_prefix(mut prefix, list.len(data))?
             send_progress(mut output, prefix, data, c, deadline, progress_ms)?
-            send_progress(mut output, b"\r\n", b"", c, deadline, progress_ms)?
+            send_progress(
+                mut output,
+                string.as_bytes("\r\n"),
+                string.as_bytes(""),
+                c,
+                deadline,
+                progress_ms,
+            )?
         },
     }
     Ok(())
@@ -1240,7 +1270,7 @@ fn receive_wire(
 
 /// Finishes the upload without terminal fields and reads the final response head.
 pub fn finish_request(mut c: Connection, body_max: u64) -> Result[(), Error] waits {
-    finish_upload(mut c, b"", body_max)
+    finish_upload(mut c, string.as_bytes(""), body_max)
 }
 
 /// Validates the entire declared terminal block before writing the final chunk.
@@ -1373,7 +1403,15 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
         if let Error(e) = check_deadline(mut c) {
             return Error(response_read_failure(mut c, decoder, e))
         }
-        match read_staged(mut c.wire, mut decoder, mut into, room) {
+        match read_staged(
+            c.wire.input,
+            mut c.wire.at,
+            c.wire.eof,
+            mut c.wire.truncated,
+            mut decoder,
+            mut into,
+            room,
+        ) {
             Ok(Data(n)) => {
                 c.wire.body = Some(take decoder)
                 c.phase = Download
@@ -1621,8 +1659,8 @@ pub fn relay_fields(c: Connection, mut out: List[(Bytes, Bytes)]) {
         let field = h.parsed.fields[i]
         let name = list.slice(h.raw, field.name.start, field.name.end)
         if http_connection_fields.is_hop_by_hop(name)
-            || http1.equal_ascii(name, b"content-length")
-            || http1.equal_ascii(name, b"date")
+            || http1.equal_ascii_lower(name, string.as_bytes("content-length"))
+            || http1.equal_ascii_lower(name, string.as_bytes("date"))
             || http_connection_fields.connection_names(h.raw, parsed, connections, name) {
             continue
         }

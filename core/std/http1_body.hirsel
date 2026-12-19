@@ -57,11 +57,11 @@ fn chunk_line(c: u8, mut d: http.Decoder) noalloc {
         Size => {
             match int.ascii_digit(c, 16) {
                 Some(nibble) => {
-                    let digit: u64 = int.widen(nibble)
-                    if d.digits == 16 || d.size > (18446744073709551615u64 - digit) / 16 {
+                    if d.digits == 16 {
                         decoder_fail(mut d, 400)
                     } else {
-                        d.size = d.size * 16 + digit
+                        let digit: u64 = int.widen(nibble)
+                        d.size = (d.size << 4) | digit
                         d.digits += 1
                     }
                 },
@@ -176,6 +176,7 @@ fn in_trailers(d: http.Decoder) -> bool noalloc {
 pub fn decode_body(mut d: http.Decoder, b: Bytes) -> http.BodyProgress noalloc {
     d.used = 0
     d.started = true
+    let len = list.len(b)
     loop {
         if d.state == Finished {
             return Done
@@ -183,7 +184,7 @@ pub fn decode_body(mut d: http.Decoder, b: Bytes) -> http.BodyProgress noalloc {
         if d.state == Broken {
             return Failed(d.error)
         }
-        if d.used == list.len(b) {
+        if d.used == len {
             if in_trailers(d) && d.trailer_bytes >= d.head_max {
                 decoder_fail(mut d, 431)
                 continue
@@ -196,7 +197,7 @@ pub fn decode_body(mut d: http.Decoder, b: Bytes) -> http.BodyProgress noalloc {
         }
         if let Some(window) = http.body_payload(d) {
             let start = d.used
-            let n = order.min(window, list.len(b) - start)
+            let n = order.min(window, len - start)
             if n == 0 {
                 decoder_fail(mut d, 413)
                 continue
@@ -205,6 +206,111 @@ pub fn decode_body(mut d: http.Decoder, b: Bytes) -> http.BodyProgress noalloc {
             http.advance_body_payload(mut d, n)
             return Data(Span(start, end: d.used))
         }
+        // Fast path for standard chunk framing: optional trailing CRLF then `<hex>\r\n`.
+        if d.state == DataCr
+            && d.used + 2 <= len
+            && d.chunk_work.credit >= 2
+            && b[d.used] == 13
+            && b[d.used + 1] == 10 {
+            d.used += 2
+            d.chunk_work.credit -= 2
+            d.state = Size
+            if d.used == len {
+                return More
+            }
+        }
+        if d.state == Size {
+            let mut at = d.used
+            let mut credit = d.chunk_work.credit
+            let mut size = d.size
+            let mut digits = d.digits
+            let mut line_bytes = d.line_bytes
+            while at < len && credit > 0 && line_bytes < 1024 {
+                let c = b[at]
+                let d_num = int.wrapping_sub(c, b'0')
+                if d_num < 10 && digits < 16 {
+                    size = (size << 4) | int.widen(d_num)
+                    digits += 1
+                    line_bytes += 1
+                    credit -= 1
+                    at += 1
+                    continue
+                }
+                let d_hex = int.wrapping_sub(c | 0x20, b'a')
+                if d_hex < 6 && digits < 16 {
+                    size = (size << 4) | (int.widen(d_hex) + 10)
+                    digits += 1
+                    line_bytes += 1
+                    credit -= 1
+                    at += 1
+                    continue
+                }
+                if c == 13
+                    && digits > 0
+                    && at + 1 < len
+                    && b[at + 1] == 10
+                    && credit >= 2
+                    && line_bytes + 2 <= 1024 {
+                    at += 2
+                    credit -= 2
+                    d.used = at
+                    d.chunk_work.credit = credit
+                    if size > d.body_max - d.decoded {
+                        d.size = size
+                        d.digits = digits
+                        d.line_bytes = line_bytes + 2
+                        decoder_fail(mut d, 413)
+                        return Failed(d.error)
+                    }
+                    d.size = 0
+                    d.digits = 0
+                    d.line_bytes = 0
+                    if size == 0 {
+                        d.remaining = 0
+                        d.state = TrailerStart
+                        d.terminal_started = true
+                        break
+                    }
+                    if at < len {
+                        let take_n = order.min(size, len - at)
+                        d.used = at + take_n
+                        d.decoded += take_n
+                        d
+                            .chunk_work
+                            .credit = int.saturating_add(
+                            credit,
+                            int.saturating_mul(take_n, d.chunk_work.per_payload_byte),
+                        )
+                        d.remaining = size - take_n
+                        d.state = if take_n == size {
+                            DataCr
+                        } else {
+                            ChunkData
+                        }
+                        return Data(Span(start: at, end: d.used))
+                    }
+                    d.remaining = size
+                    d.state = ChunkData
+                    return More
+                }
+                break
+            }
+            if d.state != Size {
+                continue
+            }
+            d.used = at
+            d.chunk_work.credit = credit
+            d.size = size
+            d.digits = digits
+            d.line_bytes = line_bytes
+            if d.used == len {
+                if d.line_bytes == 1024 {
+                    decoder_fail(mut d, 400)
+                    continue
+                }
+                return More
+            }
+        }
         if d.chunk_work.credit == 0 {
             decoder_fail(mut d, 413)
             continue
@@ -212,17 +318,7 @@ pub fn decode_body(mut d: http.Decoder, b: Bytes) -> http.BodyProgress noalloc {
         d.chunk_work.credit -= 1
         let c = b[d.used]
         d.used += 1
-        if in_trailers(d) {
-            if d.trailer_bytes >= d.head_max {
-                decoder_fail(mut d, 431)
-            } else {
-                d.trailer_bytes += 1
-                let status = http.scan_trailer(mut d, c)
-                if status != 0 {
-                    decoder_fail(mut d, status)
-                }
-            }
-        } else if d.state == DataCr {
+        if d.state == DataCr {
             if c == 13 {
                 d.state = DataLf
             } else {
@@ -233,6 +329,16 @@ pub fn decode_body(mut d: http.Decoder, b: Bytes) -> http.BodyProgress noalloc {
                 d.state = Size
             } else {
                 decoder_fail(mut d, 400)
+            }
+        } else if in_trailers(d) {
+            if d.trailer_bytes >= d.head_max {
+                decoder_fail(mut d, 431)
+            } else {
+                d.trailer_bytes += 1
+                let status = http.scan_trailer(mut d, c)
+                if status != 0 {
+                    decoder_fail(mut d, status)
+                }
             }
         } else {
             if d.line_bytes == 1024 {

@@ -81,9 +81,7 @@ responder can produce (`codings(identity, gzip, zstd, brotli)`), following
 - `None` means nothing available is acceptable. A static origin answers
   406; a front passes identity through.
 
-`coding_name` gives the Content-Encoding token. `wants_gzip` is the older
-gzip-or-identity choice: gzip, or the wildcard when gzip is absent, has
-positive weight at least identity's.
+`coding_name` gives the Content-Encoding token.
 
 `dynamic_coding` decides whether a front may encode a dynamic response, and
 denies by default. The front collects `dynamic_request_field` over the

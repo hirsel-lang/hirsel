@@ -792,7 +792,7 @@ body with any `Sealed` segment, return `CrossOriginSecret` before forwarding. Th
 
 **Coding.** When [`host.http_client.decode`](../operator-settings.md#host-http-client-decode)
 is true, the caller supplies neither Range nor Accept-Encoding,
-and the method is not HEAD, offer `gzip, deflate, zstd` at each hop. Decode the final
+and the method is not HEAD, offer `gzip, zstd` at each hop. Decode the final
 response as follows (RFC 9110 §8.4).
 
 | Content-Encoding | Result |

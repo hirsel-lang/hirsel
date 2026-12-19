@@ -19,23 +19,50 @@ pub fn text(mut out: Bytes, data: String) -> Result[(), http_client.Error] noall
 
 pub fn reserved(name: Bytes) -> bool noalloc {
     match list.len(name) {
-        4 => http1.equal_ascii(name, string.as_bytes("host")),
-        6 => http1.equal_ascii(name, string.as_bytes("expect")),
-        7 => http1.equal_ascii(name, string.as_bytes("trailer"))
-            || http1.equal_ascii(name, string.as_bytes("upgrade")),
-        14 => http1.equal_ascii(name, string.as_bytes("content-length")),
-        17 => http1.equal_ascii(name, string.as_bytes("transfer-encoding")),
+        4 => http1.equal_ascii_lower(name, string.as_bytes("host")),
+        6 => http1.equal_ascii_lower(name, string.as_bytes("expect")),
+        7 => http1.equal_ascii_lower(name, string.as_bytes("trailer"))
+            || http1.equal_ascii_lower(name, string.as_bytes("upgrade")),
+        14 => http1.equal_ascii_lower(name, string.as_bytes("content-length")),
+        17 => http1.equal_ascii_lower(name, string.as_bytes("transfer-encoding")),
         _ => false,
     }
+}
+
+fn head_room(out: Bytes) -> u64 noalloc {
+    int.saturating_sub(order.min(http_client.HEAD_BYTES, list.capacity(out)), list.len(out))
 }
 
 pub fn field_prefix(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), http_client.Error] {
     if !http1.valid_field(name, value) {
         return Error(InvalidRequest)
     }
-    fields_fit(append(mut out, name))?
-    fields_fit(text(mut out, ": "))?
-    fields_fit(append(mut out, value))
+    let need = list.len(name) + 2 + list.len(value)
+    if need > head_room(out) {
+        return Error(FieldsTooLarge)
+    }
+    list.append(mut out, name)
+    list.push(mut out, b':')
+    list.push(mut out, b' ')
+    list.append(mut out, value)
+    Ok(())
+}
+
+fn field_line(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), http_client.Error] {
+    if !http1.valid_field(name, value) {
+        return Error(InvalidRequest)
+    }
+    let need = list.len(name) + 4 + list.len(value)
+    if need > head_room(out) {
+        return Error(FieldsTooLarge)
+    }
+    list.append(mut out, name)
+    list.push(mut out, b':')
+    list.push(mut out, b' ')
+    list.append(mut out, value)
+    list.push(mut out, 13)
+    list.push(mut out, 10)
+    Ok(())
 }
 
 // A head that outgrows its storage in its field section, generated fields included.
@@ -50,33 +77,40 @@ fn field_text(mut out: Bytes, data: String) -> Result[(), http_client.Error] noa
     fields_fit(text(mut out, data))
 }
 
-fn request_line(
-    mut out: Bytes,
-    method: String,
-    target: String,
-) -> Result[(), http_client.Error] noalloc {
-    text(mut out, method)?
-    text(mut out, " ")?
-    text(mut out, target)?
-    text(mut out, " HTTP/1.1\r\n")
+fn request_line(mut out: Bytes, method: String, target: String) -> Result[(), http_client.Error] {
+    let mb = string.as_bytes(method)
+    let tb = string.as_bytes(target)
+    if list.len(mb) + list.len(tb) + 12 > head_room(out) {
+        return Error(TooLarge)
+    }
+    list.append(mut out, mb)
+    list.push(mut out, b' ')
+    list.append(mut out, tb)
+    list.append(mut out, string.as_bytes(" HTTP/1.1\r\n"))
+    Ok(())
 }
 
-fn content_length(mut out: Bytes, n: u64) -> Result[(), http_client.Error] noalloc {
-    let room = int.saturating_sub(
-        order.min(http_client.HEAD_BYTES, list.capacity(out)),
-        list.len(out),
-    )
-    match bytebuf.within(
-        mut out,
-        room,
-        scoped fn(mut tail: bytebuf.Tail) -> Result[(), ()] noalloc {
-            let _ = bytebuf.put(tail, "Content-Length: \(n)\r\n")
-            Ok(())
-        },
-    ) {
-        Ok(()) => Ok(()),
-        Error(_) => Error(FieldsTooLarge),
+fn content_length(mut out: Bytes, n: u64) -> Result[(), http_client.Error] {
+    let mut buf: Inline[u8, 24] = [0; 24]
+    buf[22] = 13
+    buf[23] = 10
+    let mut start = 22u64
+    let mut v = n
+    loop {
+        start -= 1
+        buf[start] = b'0' + int.truncate(v % 10)
+        v /= 10
+        if v == 0 {
+            break
+        }
     }
+    let digit_len = 24 - start
+    if 16 + digit_len > head_room(out) {
+        return Error(FieldsTooLarge)
+    }
+    list.append(mut out, string.as_bytes("Content-Length: "))
+    let _ = bytebuf.append_inline(mut out, buf, start, 24)
+    Ok(())
 }
 
 pub type EncodedHead {
@@ -189,16 +223,21 @@ pub fn encode_head(
             return Error(InvalidRequest)
         }
     }
-    if !http.valid_authority(string.as_bytes(authority)) {
+    let auth = string.as_bytes(authority)
+    if !http.valid_authority(auth) {
         return Error(InvalidRequest)
     }
     if let Error(_) = request_line(mut out, method, target) {
         list.clear(mut out)
         return Error(TargetTooLarge)
     }
-    field_text(mut out, "Host: ")?
-    field_text(mut out, authority)?
-    field_text(mut out, "\r\n")?
+    if 8 + list.len(auth) > head_room(out) {
+        return Error(FieldsTooLarge)
+    }
+    list.append(mut out, string.as_bytes("Host: "))
+    list.append(mut out, auth)
+    list.push(mut out, 13)
+    list.push(mut out, 10)
     // Host and framing are reserved, as are every generated extension field.
     let mut fields = 2u64
     if expect {
@@ -220,8 +259,10 @@ pub fn encode_head(
         if reserved(name) {
             return Error(InvalidRequest)
         }
-        let connection = http1.equal_ascii(name, string.as_bytes("connection"))
-        if accepts_trailers && (connection || http1.equal_ascii(name, b"te")) {
+        let nlen = list.len(name)
+        let connection = nlen == 10 && http1.equal_ascii_lower(name, string.as_bytes("connection"))
+        if accepts_trailers
+            && (connection || (nlen == 2 && http1.equal_ascii_lower(name, string.as_bytes("te")))) {
             return Error(InvalidRequest)
         }
         if let Some(plan) = trailers {
@@ -240,9 +281,11 @@ pub fn encode_head(
         }
         match f.value {
             Public(value) => {
-                field_prefix(mut out, name, value)?
+                field_line(mut out, name, value)?
                 if connection {
-                    encoded.close = encoded.close || http1.contains(value, string.as_bytes("close"))
+                    encoded
+                        .close = encoded.close
+                        || http1.contains_lower(value, string.as_bytes("close"))
                 }
             },
             Protected(prefix, _) => {
@@ -250,9 +293,9 @@ pub fn encode_head(
                 field_prefix(mut out, name, prefix)?
                 mark(mut marks, list.len(out), 0, encoded.secrets, 0)
                 encoded.secrets += 1
+                field_text(mut out, "\r\n")?
             },
         }
-        field_text(mut out, "\r\n")?
     }
     if expect {
         // RFC 9110 §10.1.1: only a request with content to hold back may carry it.
@@ -314,7 +357,11 @@ pub fn encode_head(
             encoded.plain_body = true
         },
     }
-    field_text(mut out, "\r\n")?
+    if 2 > head_room(out) {
+        return Error(FieldsTooLarge)
+    }
+    list.push(mut out, 13)
+    list.push(mut out, 10)
     if let Some(plan) = trailers {
         if !http.terminal_fits(plan, list.len(out), fields) {
             return Error(FieldsTooLarge)

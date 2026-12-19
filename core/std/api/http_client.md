@@ -186,7 +186,7 @@ pub type Limits: send {
     conns_max: u16,           // connections dialing, leased or idle, over all origins
     waiters_max: u16,         // fetches that may wait for a connection
     idle_ns: u64,             // how long an idle connection may be reused
-    decode: bool,             // offer and remove gzip, deflate and zstd
+    decode: bool,             // offer gzip and zstd; decode gzip, deflate and zstd
     continue_ns: u64,         // how long upload_continue waits for 100 (Continue)
     connect_ns: Option[u64],  // optional connect/slot-wait timeout alongside the absolute deadline
     silence_ns: Option[u64]   // optional per-read silence timeout alongside the absolute deadline
@@ -489,9 +489,9 @@ let p = result.unwrap(result.unwrap(take opened))
   in common use sends one. Raising the allowance is reversible.
 - **`x-gzip` and raw deflate.** `x-gzip` is accepted as `gzip` (RFC 9110 §8.4.1.3), and
   `deflate` must be zlib-wrapped (RFC 9110 §8.4.1.2), so raw deflate is refused as
-  `Coding`. Some old servers send raw deflate, and browsers fall back to it. Never
-  offering `deflate` in `Accept-Encoding` would avoid the issue, and that change is
-  reversible.
+  `Coding`. Some old servers send raw deflate when `deflate` is advertised, so automatic
+  `Accept-Encoding` offers `gzip, zstd` only while still decoding unasked zlib-wrapped
+  `Content-Encoding: deflate` replies.
 
 ### Operator pool settings
 

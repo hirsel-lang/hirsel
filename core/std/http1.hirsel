@@ -420,8 +420,24 @@ fn status_line(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noall
     step
 }
 
+cold fn invalid_field_line(
+    b: Bytes,
+    limit: u64,
+    capped: bool,
+    bad_at: u64,
+    mut cur: Cursor,
+) -> Step noalloc {
+    if !capped {
+        if let None = list.find_byte(b, bad_at, limit, 10) {
+            return Short
+        }
+    }
+    cur.line = bad_at + 1
+    Invalid
+}
+
 // Field lines until the blank line. Each completed field line commits.
-fn field_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noalloc {
+fn field_lines(b: Bytes, limit: u64, capped: bool, mut h: Head, mut cur: Cursor) -> Step noalloc {
     let v_sp32: Simd[u8, 32] = simd.splat(32)
     let v_del32: Simd[u8, 32] = simd.splat(127)
     let v_sp16: Simd[u8, 16] = simd.splat(32)
@@ -436,13 +452,21 @@ fn field_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noall
             return Short
         }
         let first = b[at]
-        if first == 13 || first == 10 {
-            let step = line_end(b, limit, at, mut cur)
-            if step == Next {
-                h.end = cur.line
+        if first == 13 {
+            if at + 1 == limit {
+                return Short
+            }
+            if b[at + 1] == 10 {
+                cur.line = at + 2
+                h.end = at + 2
                 return End
             }
-            return step
+            return invalid_field_line(b, limit, capped, at + 1, mut cur)
+        }
+        if first == 10 {
+            cur.line = at + 1
+            h.end = at + 1
+            return End
         }
         if h.count == 64 {
             cur.line = at + 1
@@ -467,8 +491,7 @@ fn field_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noall
                     break
                 }
                 if TOKEN_MAP[c] == 0 {
-                    cur.line = next + 1
-                    return Invalid
+                    return invalid_field_line(b, limit, capped, next, mut cur)
                 }
                 next += 1
             } else {
@@ -478,8 +501,7 @@ fn field_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noall
         if !name_done {
             if next == name_start {
                 if TOKEN_MAP[first] == 0 {
-                    cur.line = at + 1
-                    return Invalid
+                    return invalid_field_line(b, limit, capped, at, mut cur)
                 }
                 next += 1
             }
@@ -488,8 +510,7 @@ fn field_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noall
                 return Short
             }
             if scanned == Bad {
-                cur.line = stop
-                return Invalid
+                return invalid_field_line(b, limit, capped, stop - 1, mut cur)
             }
             at = stop
         }
@@ -562,15 +583,13 @@ fn field_lines(b: Bytes, limit: u64, mut h: Head, mut cur: Cursor) -> Step noall
                 return Short
             }
             if b[at + 1] != 10 {
-                cur.line = at + 2
-                return Invalid
+                return invalid_field_line(b, limit, capped, at + 1, mut cur)
             }
             at + 2
         } else if term == 10 {
             at + 1
         } else {
-            cur.line = at + 1
-            return Invalid
+            return invalid_field_line(b, limit, capped, at, mut cur)
         }
         let mut end = at
         while end > start && (b[end - 1] == b' ' || b[end - 1] == 9) {
@@ -593,39 +612,62 @@ pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
         return cur.result
     }
     let limit = order.min(HEAD_MAX, list.len(b))
-    // Every LF ends a line, so each line that starts before the last LF in
-    // view is whole: parse only up to it. [line, probed) holds no LF, so the
-    // probe walks back over new bytes only. At the cap, parse all of it.
-    let mut end = limit
-    if limit < HEAD_MAX {
+    let capped = limit == HEAD_MAX
+    let ends_with_lf = limit > cur.line && b[limit - 1] == 10
+    let trusted_lf = capped || ends_with_lf
+    // [cur.line, floor) holds no LF; skip rescanning when no LF arrived.
+    if !trusted_lf {
         let floor = order.max(cur.line, cur.probed)
-        while end > floor && b[end - 1] != 10 {
-            end -= 1
-        }
-        if end == floor && (cur.phase != FieldLines || h.count < 64 || cur.line == limit) {
-            cur.probed = limit
-            return Partial
-        }
-        if end == floor {
-            end = limit
+        if limit <= floor + 1 {
+            if cur.phase != FieldLines
+                || h.count < 64
+                || cur.line == limit
+                || cur.probed > cur.line {
+                cur.probed = limit
+                return Partial
+            }
+        } else if cur.probed > cur.line {
+            if let None = list.find_byte(b, cur.probed, limit, 10) {
+                cur.probed = limit
+                return Partial
+            }
         }
     }
     let mut step = Short
     if cur.phase == FieldLines {
-        step = field_lines(b, end, mut h, mut cur)
-    } else {
+        step = field_lines(b, limit, trusted_lf, mut h, mut cur)
+    } else if trusted_lf {
         step = if cur.phase == RequestLine {
-            request_line(b, end, mut h, mut cur)
+            request_line(b, limit, mut h, mut cur)
         } else {
-            status_line(b, end, mut h, mut cur)
+            status_line(b, limit, mut h, mut cur)
         }
         if step == Next {
-            step = field_lines(b, end, mut h, mut cur)
+            step = field_lines(b, limit, true, mut h, mut cur)
         }
-    }
-    // The 65th field is due at its first byte, before its LF.
-    if step == Short && h.count == 64 && end < limit {
-        step = field_lines(b, limit, mut h, mut cur)
+    } else {
+        loop {
+            let floor = order.max(cur.line, cur.probed)
+            let line_limit = match list.find_byte(b, floor, limit, 10) {
+                Some(lf) => lf + 1,
+                None => {
+                    cur.probed = limit
+                    return Partial
+                },
+            }
+            step = if cur.phase == RequestLine {
+                request_line(b, line_limit, mut h, mut cur)
+            } else {
+                status_line(b, line_limit, mut h, mut cur)
+            }
+            if step == Short && line_limit < limit {
+                continue
+            }
+            break
+        }
+        if step == Next {
+            step = field_lines(b, limit, false, mut h, mut cur)
+        }
     }
     let result = match step {
         End => Complete,
@@ -635,7 +677,7 @@ pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
             if limit > cur.line {
                 cur.probed = limit
             }
-            if limit < HEAD_MAX {
+            if !capped {
                 return Partial
             }
             TooLarge
@@ -710,7 +752,7 @@ pub fn head() -> Head noalloc {
     )
 }
 
-fn reset_head(mut h: Head) noalloc {
+pkg fn reset_head(mut h: Head) noalloc {
     let z = Span(start: 0, end: 0)
     h.method = z
     h.target = z
@@ -726,6 +768,28 @@ fn reset_head(mut h: Head) noalloc {
     }
     h.count = 0
     h.end = 0
+}
+
+pkg fn copy_head(mut dst: Head, src: Head) noalloc {
+    dst.method = src.method
+    dst.target = src.target
+    dst.version = src.version
+    dst.status = src.status
+    dst.reason = src.reason
+    let n = order.min(src.count, 64)
+    for i in 0u64 .. n {
+        dst.fields[i] = src.fields[i]
+    }
+    let prev = order.min(dst.count, 64)
+    if prev > n {
+        let z = Span(start: 0, end: 0)
+        let empty = Header(name: z, value: z)
+        for i in n .. prev {
+            dst.fields[i] = empty
+        }
+    }
+    dst.count = src.count
+    dst.end = src.end
 }
 
 /// Checks an Upgrade token with an optional protocol version.
@@ -753,18 +817,83 @@ pub fn token(c: u8) -> bool noalloc {
 
 /// Checks a nonempty field name and an opaque HTTP field value.
 pub fn valid_field(name: Bytes, value: Bytes) -> bool noalloc {
-    if list.len(name) == 0 {
+    let nn = list.len(name)
+    if nn == 0 {
         return false
     }
-    for c in name {
-        if !token(c) {
-            return false
+    let mut i = 0u64
+    if nn >= 16 {
+        let a_vec: Simd[u8, 16] = simd.splat(b'a')
+        let alpha_span: Simd[u8, 16] = simd.splat(26)
+        let lower_bit: Simd[u8, 16] = simd.splat(0x20)
+        let hyphen: Simd[u8, 16] = simd.splat(b'-')
+        while nn - i >= 16 {
+            let chunk: Simd[u8, 16] = list.lanes(name, i)
+            let lower = chunk | lower_bit
+            let is_fast = simd.lt(simd.wrapping_sub(lower, a_vec), alpha_span)
+                | simd.eq(chunk, hyphen)
+            let mask = simd.bitmask(is_fast) ^ 0xffffu64
+            if mask != 0 {
+                let offset: u64 = int.widen(int.trailing_zeros(mask))
+                if TOKEN_MAP[name[i + offset]] == 0 {
+                    return false
+                }
+                i += offset + 1
+            } else {
+                i += 16
+            }
         }
     }
-    for c in value {
+    while i < nn {
+        if TOKEN_MAP[name[i]] == 0 {
+            return false
+        }
+        i += 1
+    }
+    let vn = list.len(value)
+    let mut j = 0u64
+    if vn >= 32 {
+        let v_sp32: Simd[u8, 32] = simd.splat(32)
+        let v_del32: Simd[u8, 32] = simd.splat(127)
+        while vn - j >= 32 {
+            let chunk: Simd[u8, 32] = list.lanes(value, j)
+            let bad = simd.lt(chunk, v_sp32) | simd.eq(chunk, v_del32)
+            let mask = simd.bitmask(bad)
+            if mask != 0 {
+                let offset: u64 = int.widen(int.trailing_zeros(mask))
+                if value[j + offset] != 9 {
+                    return false
+                }
+                j += offset + 1
+            } else {
+                j += 32
+            }
+        }
+    }
+    if vn - j >= 16 {
+        let v_sp16: Simd[u8, 16] = simd.splat(32)
+        let v_del16: Simd[u8, 16] = simd.splat(127)
+        while vn - j >= 16 {
+            let chunk: Simd[u8, 16] = list.lanes(value, j)
+            let bad = simd.lt(chunk, v_sp16) | simd.eq(chunk, v_del16)
+            let mask = simd.bitmask(bad)
+            if mask != 0 {
+                let offset: u64 = int.widen(int.trailing_zeros(mask))
+                if value[j + offset] != 9 {
+                    return false
+                }
+                j += offset + 1
+            } else {
+                j += 16
+            }
+        }
+    }
+    while j < vn {
+        let c = value[j]
         if c < 32 && c != 9 || c == 127 {
             return false
         }
+        j += 1
     }
     true
 }
@@ -796,6 +925,46 @@ fn fold_ascii_word(word: u64) -> u64 noalloc {
     word | (upper >> 2)
 }
 
+fn fold_ascii_word32(word: u32) -> u32 noalloc {
+    let low = word & 0x7f7f7f7fu32
+    let at_least_a = int.wrapping_add(low, 0x3f3f3f3fu32)
+    let past_z = int.wrapping_add(low, 0x25252525u32)
+    let upper = (at_least_a & ~past_z & ~word) & 0x80808080u32
+    word | (upper >> 2)
+}
+
+/// Compares ASCII bytes against a known lowercase ASCII literal.
+pkg fn equal_ascii_lower(a: Bytes, lower: Bytes) -> bool noalloc {
+    let n = list.len(a)
+    if n != list.len(lower) {
+        return false
+    }
+    if n >= 8 {
+        let last = n - 8
+        let mut i: u64 = 0
+        while i < last {
+            if fold_ascii_word(list.word_le(a, i)) != list.word_le(lower, i) {
+                return false
+            }
+            i += 8
+        }
+        return fold_ascii_word(list.word_le(a, last)) == list.word_le(lower, last)
+    }
+    if n >= 4 {
+        let last = n - 4
+        return fold_ascii_word32(list.word_le(a, 0)) == list.word_le(lower, 0)
+            && fold_ascii_word32(list.word_le(a, last)) == list.word_le(lower, last)
+    }
+    let mut i: u64 = 0
+    while i < n {
+        if int.to_ascii_lower(a[i]) != lower[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 /// Compares ASCII bytes without changing their spelling. O(n), no allocation.
 /// Ex: `http1.equal_ascii(value, string.as_bytes("websocket"))`.
 pub fn equal_ascii(a: Bytes, b: Bytes) -> bool noalloc {
@@ -803,9 +972,9 @@ pub fn equal_ascii(a: Bytes, b: Bytes) -> bool noalloc {
     if n != list.len(b) {
         return false
     }
-    let mut i: u64 = 0
     if n >= 8 {
         let last = n - 8
+        let mut i: u64 = 0
         while i < last {
             if fold_ascii_word(list.word_le(a, i)) != fold_ascii_word(list.word_le(b, i)) {
                 return false
@@ -814,6 +983,12 @@ pub fn equal_ascii(a: Bytes, b: Bytes) -> bool noalloc {
         }
         return fold_ascii_word(list.word_le(a, last)) == fold_ascii_word(list.word_le(b, last))
     }
+    if n >= 4 {
+        let last = n - 4
+        return fold_ascii_word32(list.word_le(a, 0)) == fold_ascii_word32(list.word_le(b, 0))
+            && fold_ascii_word32(list.word_le(a, last)) == fold_ascii_word32(list.word_le(b, last))
+    }
+    let mut i: u64 = 0
     while i < n {
         if int.to_ascii_lower(a[i]) != int.to_ascii_lower(b[i]) {
             return false
@@ -826,17 +1001,69 @@ pub fn equal_ascii(a: Bytes, b: Bytes) -> bool noalloc {
 /// Comma/space/tab-separated ASCII token membership. O(n), no allocation.
 /// Ex: `http1.contains(value, string.as_bytes("upgrade"))`.
 pub fn contains(b: Bytes, wanted: Bytes) -> bool noalloc {
-    let mut at: u64 = 0
     let n = list.len(b)
+    let wn = list.len(wanted)
+    let mut at: u64 = 0
     while at < n {
         while at < n && (b[at] == 44 || b[at] == 32 || b[at] == 9) {
             at += 1
         }
         let start = at
+        if n - at >= 16 {
+            let v_comma: Simd[u8, 16] = simd.splat(44)
+            let v_sp: Simd[u8, 16] = simd.splat(32)
+            let v_tab: Simd[u8, 16] = simd.splat(9)
+            while n - at >= 16 {
+                let chunk: Simd[u8, 16] = list.lanes(b, at)
+                let mask = simd.bitmask(
+                    simd.eq(chunk, v_comma) | simd.eq(chunk, v_sp) | simd.eq(chunk, v_tab),
+                )
+                if mask != 0 {
+                    at += int.widen(int.trailing_zeros(mask))
+                    break
+                }
+                at += 16
+            }
+        }
         while at < n && b[at] != 44 && b[at] != 32 && b[at] != 9 {
             at += 1
         }
-        if equal_ascii(list.slice(b, start, at), wanted) {
+        if at - start == wn && equal_ascii(list.slice(b, start, at), wanted) {
+            return true
+        }
+    }
+    false
+}
+
+pkg fn contains_lower(b: Bytes, lower: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    let wn = list.len(lower)
+    let mut at: u64 = 0
+    while at < n {
+        while at < n && (b[at] == 44 || b[at] == 32 || b[at] == 9) {
+            at += 1
+        }
+        let start = at
+        if n - at >= 16 {
+            let v_comma: Simd[u8, 16] = simd.splat(44)
+            let v_sp: Simd[u8, 16] = simd.splat(32)
+            let v_tab: Simd[u8, 16] = simd.splat(9)
+            while n - at >= 16 {
+                let chunk: Simd[u8, 16] = list.lanes(b, at)
+                let mask = simd.bitmask(
+                    simd.eq(chunk, v_comma) | simd.eq(chunk, v_sp) | simd.eq(chunk, v_tab),
+                )
+                if mask != 0 {
+                    at += int.widen(int.trailing_zeros(mask))
+                    break
+                }
+                at += 16
+            }
+        }
+        while at < n && b[at] != 44 && b[at] != 32 && b[at] != 9 {
+            at += 1
+        }
+        if at - start == wn && equal_ascii_lower(list.slice(b, start, at), lower) {
             return true
         }
     }
@@ -942,15 +1169,27 @@ fn weight(parameter: Bytes) -> Option[u16] noalloc {
     if p[3] != b'.' {
         return None
     }
-    let mut factor: u16 = 100
-    for i in 4 .. n {
-        let digit = p[i]
-        if !int.is_ascii_digit(digit) || whole && digit != b'0' {
+    if n == 4 {
+        return Some(value)
+    }
+    let d0 = int.wrapping_sub(p[4], b'0')
+    if d0 >= 10 || whole && d0 != 0 {
+        return None
+    }
+    value += int.widen(d0) * 100u16
+    if n >= 6 {
+        let d1 = int.wrapping_sub(p[5], b'0')
+        if d1 >= 10 || whole && d1 != 0 {
             return None
         }
-        let d: u16 = int.widen(digit - b'0')
-        value += factor * d
-        factor /= 10
+        value += int.widen(d1) * 10u16
+    }
+    if n == 7 {
+        let d2 = int.wrapping_sub(p[6], b'0')
+        if d2 >= 10 || whole && d2 != 0 {
+            return None
+        }
+        value += int.widen(d2)
     }
     Some(value)
 }
@@ -962,37 +1201,75 @@ pub fn accepts_event_stream(raw: Bytes) -> bool noalloc {
     accepts_weighted_token(raw, string.as_bytes("text/event-stream"))
 }
 
+// Advances past a quoted item tail to the next unquoted comma (or `n`).
+cold fn scan_quoted_member(
+    raw: Bytes,
+    start: u64,
+    n: u64,
+    sep: u8,
+    initial_sep: Option[u64],
+) -> (u64, Option[u64]) noalloc {
+    let mut first_sep = initial_sep
+    let mut end = start
+    let mut quoted = true
+    while end < n {
+        let c = raw[end]
+        if quoted && c == b'\\' {
+            end += 1u64
+            if end == n {
+                break
+            }
+        } else if c == b'"' {
+            quoted = !quoted
+        } else if !quoted {
+            if c == b',' {
+                break
+            }
+            if c == sep && option.is_none(first_sep) {
+                first_sep = Some(end)
+            }
+        }
+        end += 1u64
+    }
+    (end, first_sep)
+}
+
 // An explicit list member with no parameters other than a positive q weight.
 pkg fn accepts_weighted_token(raw: Bytes, wanted: Bytes) -> bool noalloc {
     let n = list.len(raw)
+    let wn = list.len(wanted)
     let mut from = 0u64
     while from < n {
-        let mut end = from
+        let mut end = n
         let mut semicolon: Option[u64] = None
-        let mut quoted = false
-        while end < n {
-            let c = raw[end]
-            if quoted && c == b'\\' {
-                // A quoted-pair shields the next byte, if present.
-                end += 1u64
-                if end == n {
-                    break
-                }
-            } else if c == b'"' {
-                quoted = !quoted
-            } else if !quoted {
+        match list.find_byte3(raw, from, n, b',', b';', b'"') {
+            None => {},
+            Some(pos) => {
+                let c = raw[pos]
                 if c == b',' {
-                    break
+                    end = pos
+                } else if c == b';' {
+                    semicolon = Some(pos)
+                    match list.find_byte2(raw, pos + 1u64, n, b',', b'"') {
+                        None => {},
+                        Some(pos2) => if raw[pos2] == b',' {
+                            end = pos2
+                        } else {
+                            let (e, s) = scan_quoted_member(raw, pos2 + 1u64, n, b';', semicolon)
+                            end = e
+                            semicolon = s
+                        },
+                    }
+                } else {
+                    let (e, s) = scan_quoted_member(raw, pos + 1u64, n, b';', None)
+                    end = e
+                    semicolon = s
                 }
-                if c == b';' && option.is_none(semicolon) {
-                    semicolon = Some(end)
-                }
-            }
-            end += 1u64
+            },
         }
         let name_end = option.unwrap_or(semicolon, end)
         let name = trim_ows(list.slice(raw, from, name_end))
-        if equal_ascii(name, wanted) {
+        if list.len(name) == wn && equal_ascii(name, wanted) {
             if name_end == end {
                 return true
             }
@@ -1013,23 +1290,6 @@ fn higher(current: Option[u16], proposed: u16) -> Option[u16] noalloc {
     }
 }
 
-/// Whether a server that can send gzip or identity should send gzip: gzip (or,
-/// when gzip is absent, the wildcard) has positive weight at least identity's.
-pub fn wants_gzip(q: EncodingWeights) -> bool noalloc {
-    let gzip = match q.gzip {
-        Some(amount) => amount,
-        None => match q.wildcard {
-            Some(amount) => amount,
-            None => 0u16,
-        },
-    }
-    gzip > 0u16
-        && match q.identity {
-            Some(amount) => gzip >= amount,
-            None => true,
-        }
-}
-
 /// Accumulate one Accept-Encoding field. Codings ignore ASCII case and
 /// `x-gzip` counts as gzip. Members with an invalid weight or an unsupported
 /// coding are ignored, and repeated codings keep their greatest weight.
@@ -1037,37 +1297,56 @@ pub fn accept_encoding(mut q: EncodingWeights, raw: Bytes) noalloc {
     let n = list.len(raw)
     let mut from: u64 = 0
     while from < n {
-        let mut end = from
-        while end < n && raw[end] != b',' {
-            end += 1
+        let mut at = from
+        let mut semicolon = n
+        while at < n {
+            let c = raw[at]
+            if c == b',' {
+                break
+            }
+            if c == b';' && semicolon == n {
+                semicolon = at
+            }
+            at += 1
         }
-        let mut semicolon = from
-        while semicolon < end && raw[semicolon] != b';' {
-            semicolon += 1
+        let end = at
+        if semicolon == n {
+            semicolon = end
         }
-        let coding = trim_ows(list.slice(raw, from, semicolon))
+        let mut lo = from
+        let mut hi = semicolon
+        while lo < hi && ows(raw[lo]) {
+            lo += 1
+        }
+        while lo < hi && ows(raw[hi - 1]) {
+            hi -= 1
+        }
         let item = if semicolon == end {
             Some(1000u16)
         } else {
             weight(list.slice(raw, semicolon + 1, end))
         }
         if let Some(amount) = item {
-            match list.len(coding) {
-                1 => if coding[0] == b'*' {
+            match hi - lo {
+                1 => if raw[lo] == b'*' {
                     q.wildcard = higher(q.wildcard, amount)
                 },
-                2 => if equal_ascii(coding, string.as_bytes("br")) {
+                2 => if int.to_ascii_lower(raw[lo]) == b'b'
+                    && int.to_ascii_lower(raw[lo + 1]) == b'r' {
                     q.brotli = higher(q.brotli, amount)
                 },
-                4 => if equal_ascii(coding, string.as_bytes("gzip")) {
-                    q.gzip = higher(q.gzip, amount)
-                } else if equal_ascii(coding, string.as_bytes("zstd")) {
-                    q.zstd = higher(q.zstd, amount)
+                4 => {
+                    let w = fold_ascii_word32(list.word_le(raw, lo))
+                    if w == 0x70697a67u32 {
+                        q.gzip = higher(q.gzip, amount)
+                    } else if w == 0x6474737au32 {
+                        q.zstd = higher(q.zstd, amount)
+                    }
                 },
-                6 => if equal_ascii(coding, string.as_bytes("x-gzip")) {
+                6 => if equal_ascii_lower(list.slice(raw, lo, hi), string.as_bytes("x-gzip")) {
                     q.gzip = higher(q.gzip, amount)
                 },
-                8 => if equal_ascii(coding, string.as_bytes("identity")) {
+                8 => if fold_ascii_word(list.word_le(raw, lo)) == 0x797469746e656469u64 {
                     q.identity = higher(q.identity, amount)
                 },
                 _ => {}
@@ -1081,7 +1360,12 @@ pub fn accept_encoding(mut q: EncodingWeights, raw: Bytes) noalloc {
 // identity fallback ranks 1. A positive weight w ranks 2 + 4w + preference,
 // so a higher weight always wins and equal weights prefer Brotli, Zstd, Gzip,
 // then Identity.
-fn coding_rank(explicit: Option[u16], wildcard: Option[u16], preference: u32, fallback: bool) -> u32 noalloc {
+fn coding_rank(
+    explicit: Option[u16],
+    wildcard: Option[u16],
+    preference: u32,
+    fallback: bool,
+) -> u32 noalloc {
     let weight = match explicit {
         Some(w) => w,
         None => match wildcard {
@@ -1147,11 +1431,15 @@ pub fn dynamic_request() -> DynamicRequest noalloc {
 /// Accumulate one request field. Fields other than Accept-Encoding and
 /// Cache-Control, including Cookie, Authorization and Sec-Fetch-*, are ignored.
 pub fn dynamic_request_field(mut r: DynamicRequest, name: Bytes, value: Bytes) noalloc {
-    if equal_ascii(name, string.as_bytes("accept-encoding")) {
-        accept_encoding(mut r.weights, value)
-    } else if equal_ascii(name, string.as_bytes("cache-control"))
-        && (cache_directives(value) & NO_TRANSFORM) != 0u8 {
-        r.no_transform = true
+    match list.len(name) {
+        15 => if equal_ascii_lower(name, string.as_bytes("accept-encoding")) {
+            accept_encoding(mut r.weights, value)
+        },
+        13 => if equal_ascii_lower(name, string.as_bytes("cache-control"))
+            && (cache_directives(value) & NO_TRANSFORM) != 0u8 {
+            r.no_transform = true
+        },
+        _ => {}
     }
 }
 
@@ -1185,33 +1473,74 @@ pub fn dynamic_response(status: u16) -> DynamicResponse noalloc {
     )
 }
 
+fn scan_vary(mut r: DynamicResponse, value: Bytes) noalloc {
+    let n = list.len(value)
+    let mut at = 0u64
+    while at < n {
+        while at < n && (value[at] == 44 || value[at] == 32 || value[at] == 9) {
+            at += 1
+        }
+        let start = at
+        while at < n && value[at] != 44 && value[at] != 32 && value[at] != 9 {
+            at += 1
+        }
+        match at - start {
+            1 => if value[start] == b'*' {
+                r.vary_credentials = true
+            },
+            6 => if equal_ascii_lower(list.slice(value, start, at), string.as_bytes("cookie")) {
+                r.vary_credentials = true
+            },
+            13 => if equal_ascii_lower(
+                list.slice(value, start, at),
+                string.as_bytes("authorization"),
+            ) {
+                r.vary_credentials = true
+            },
+            15 => if equal_ascii_lower(
+                list.slice(value, start, at),
+                string.as_bytes("accept-encoding"),
+            ) {
+                r.vary_encoding = true
+            },
+            _ => {}
+        }
+    }
+}
+
 /// Accumulate one origin response field, ignoring ASCII case in names and
 /// directive tokens.
 pub fn dynamic_response_field(mut r: DynamicResponse, name: Bytes, value: Bytes) noalloc {
-    if equal_ascii(name, string.as_bytes("cache-control")) {
-        let found = cache_directives(value)
-        r.no_transform = r.no_transform || (found & NO_TRANSFORM) != 0u8
-        r.private = r.private || (found & PRIVATE) != 0u8
-    } else if equal_ascii(name, string.as_bytes("vary")) {
-        r.vary_credentials = r.vary_credentials
-            || contains(value, string.as_bytes("*"))
-            || contains(value, string.as_bytes("cookie"))
-            || contains(value, string.as_bytes("authorization"))
-        r.vary_encoding = r.vary_encoding || contains(value, string.as_bytes("accept-encoding"))
-    } else if equal_ascii(name, string.as_bytes("set-cookie")) {
-        r.set_cookie = true
-    } else if equal_ascii(name, string.as_bytes("content-encoding"))
-        || equal_ascii(name, string.as_bytes("content-range"))
-        || equal_ascii(name, string.as_bytes("trailer"))
-        || (
-            equal_ascii(name, string.as_bytes("accept-ranges"))
-                && contains(value, string.as_bytes("bytes"))
-        ) {
-        r.passthrough = true
+    match list.len(name) {
+        4 => if fold_ascii_word32(list.word_le(name, 0)) == 0x79726176u32 {
+            scan_vary(mut r, value)
+        },
+        7 => if equal_ascii_lower(name, string.as_bytes("trailer")) {
+            r.passthrough = true
+        },
+        10 => if equal_ascii_lower(name, string.as_bytes("set-cookie")) {
+            r.set_cookie = true
+        },
+        13 => if equal_ascii_lower(name, string.as_bytes("cache-control")) {
+            let found = cache_directives(value)
+            r.no_transform = r.no_transform || (found & NO_TRANSFORM) != 0u8
+            r.private = r.private || (found & PRIVATE) != 0u8
+        } else if equal_ascii_lower(name, string.as_bytes("content-range"))
+            || (
+                equal_ascii_lower(name, string.as_bytes("accept-ranges"))
+                    && contains_lower(value, string.as_bytes("bytes"))
+            ) {
+            r.passthrough = true
+        },
+        16 => if equal_ascii_lower(name, string.as_bytes("content-encoding")) {
+            r.passthrough = true
+        },
+        _ => {}
     }
 }
 
 const NO_TRANSFORM: u8 = 1
+
 const PRIVATE: u8 = 2
 
 // Cache-Control directive names (RFC 9111 §5.2), ignoring case and any
@@ -1223,33 +1552,40 @@ fn cache_directives(value: Bytes) -> u8 noalloc {
     while from < n {
         let mut end = from
         let mut name_end: Option[u64] = None
-        let mut quoted = false
         while end < n {
             let c = value[end]
-            if quoted {
-                if c == b'\\' {
-                    end += 1u64
-                    if end == n {
-                        break
-                    }
-                } else if c == b'"' {
-                    quoted = false
-                }
-            } else if c == b',' {
+            if c == b',' {
                 break
-            } else if c == b'"' {
-                quoted = true
-            } else if c == b'=' && option.is_none(name_end) {
+            }
+            if c == b'=' && option.is_none(name_end) {
                 name_end = Some(end)
+            } else if c == b'"' {
+                let (e, ne) = scan_quoted_member(value, end + 1u64, n, b'=', name_end)
+                end = e
+                name_end = ne
+                break
             }
             end += 1u64
         }
-        let directive = trim_ows(list.slice(value, from, option.unwrap_or(name_end, end)))
-        if equal_ascii(directive, string.as_bytes("no-transform")) {
-            found |= NO_TRANSFORM
-        } else if equal_ascii(directive, string.as_bytes("private"))
-            || equal_ascii(directive, string.as_bytes("no-store")) {
-            found |= PRIVATE
+        let mut lo = from
+        let mut hi = option.unwrap_or(name_end, end)
+        while lo < hi && ows(value[lo]) {
+            lo += 1
+        }
+        while lo < hi && ows(value[hi - 1]) {
+            hi -= 1
+        }
+        match hi - lo {
+            7 => if equal_ascii_lower(list.slice(value, lo, hi), string.as_bytes("private")) {
+                found |= PRIVATE
+            },
+            8 => if fold_ascii_word(list.word_le(value, lo)) == 0x65726f74732d6f6eu64 {
+                found |= PRIVATE
+            },
+            12 => if equal_ascii_lower(list.slice(value, lo, hi), string.as_bytes("no-transform")) {
+                found |= NO_TRANSFORM
+            },
+            _ => {}
         }
         from = end + 1u64
     }
@@ -1280,7 +1616,12 @@ pub fn dynamic_coding(
     available: Codings,
 ) -> DynamicCoding noalloc {
     let status = resp.status
-    if status < 200u16 || status == 204u16 || status == 205u16 || status == 206u16 || resp.passthrough || !eligible {
+    if status < 200u16
+        || status == 204u16
+        || status == 205u16
+        || status == 206u16
+        || resp.passthrough
+        || !eligible {
         return Pass
     }
     if secrecy != SecretFree
@@ -1326,16 +1667,20 @@ pub fn dynamic_field(d: DynamicCoding, name: Bytes, value: Bytes) -> FieldRewrit
     if !encode && d != Revalidate {
         return Keep
     }
-    if equal_ascii(name, string.as_bytes("etag")) {
-        let n = list.len(value)
-        if n >= 2u64 && value[0] == b'"' && value[n - 1u64] == b'"' {
-            return Weaken
-        }
-        return Keep
-    }
-    if equal_ascii(name, string.as_bytes("content-length"))
-        || (encode && equal_ascii(name, string.as_bytes("transfer-encoding"))) {
-        return Drop
+    match list.len(name) {
+        4 => if fold_ascii_word32(list.word_le(name, 0)) == 0x67617465u32 {
+            let n = list.len(value)
+            if n >= 2u64 && value[0] == b'"' && value[n - 1u64] == b'"' {
+                return Weaken
+            }
+        },
+        14 => if equal_ascii_lower(name, string.as_bytes("content-length")) {
+            return Drop
+        },
+        17 => if encode && equal_ascii_lower(name, string.as_bytes("transfer-encoding")) {
+            return Drop
+        },
+        _ => {}
     }
     Keep
 }
