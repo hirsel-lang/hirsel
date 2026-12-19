@@ -1,0 +1,652 @@
+// Pure core logic for `hirsel publish` shared between the self-hosted CLI
+// (`tools/self-hosting/prepared_pkg_publish.hirsel`) and native `@test` laws
+// (`compiler/hirsel-cli-args/publish_laws.hirsel`).
+
+pub const APP_ARCHIVE_KIND: u8 = 12u8
+
+pub type PublishOptions {
+    given: String,
+    workspace: bool,
+    output_opt: Option[String],
+    key_opt: Option[String],
+    agent_key_opt: Option[String],
+    source_commit_opt: Option[String],
+    package_store_opt: Option[String],
+    libraries_opt: Option[String],
+    json: bool,
+    dry_run: bool,
+    yes: bool,
+}
+
+pub type PublishTopoMember {
+    id: String,
+    path_dep_indices: List[u64],
+}
+
+pub type PublishDepSpec {
+    alias: String,
+    package_name: String,
+    major: u32,
+    tag: u8,
+    root: Option[Inline[u8, 32]],
+    minor: u32,
+    patch: u32,
+}
+
+pub type PublishSourceSpec {
+    rel_path: String,
+    mod_parts: List[String],
+    data: Bytes,
+}
+
+pub type PublishAssetSpec {
+    rel_path: String,
+    data: Bytes,
+}
+
+pub type PublishBudget {
+    steps: u64,
+    bytes: u64,
+    activations: u32,
+    package_steps: u64,
+}
+
+pub type PlannedMember {
+    id: String,
+    version_str: String,
+    root_str: String,
+}
+
+pub fn default_publish_budget() -> PublishBudget {
+    PublishBudget(
+        steps: 16777216u64,
+        bytes: 67108864u64,
+        activations: 4096u32,
+        package_steps: 33554432u64,
+    )
+}
+
+fn opt_has_name(names: List[String], target: String) -> bool {
+    for name in names {
+        if name == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_publish_options(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> PublishOptions {
+    let cmd = view commands[request.command]
+    let mut workspace = false
+    let mut output_opt: Option[String] = None
+    let mut key_opt: Option[String] = None
+    let mut agent_key_opt: Option[String] = None
+    let mut source_commit_opt: Option[String] = None
+    let mut package_store_opt: Option[String] = None
+    let mut libraries_opt: Option[String] = None
+    let mut json = false
+    let mut dry_run = false
+    let mut yes = false
+
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if opt_has_name(names, "--workspace") {
+            workspace = true
+        } else if opt_has_name(names, "--output") {
+            output_opt = clone(opt.value)
+        } else if opt_has_name(names, "--key") {
+            key_opt = clone(opt.value)
+        } else if opt_has_name(names, "--agent-key") {
+            agent_key_opt = clone(opt.value)
+        } else if opt_has_name(names, "--source-commit") {
+            source_commit_opt = clone(opt.value)
+        } else if opt_has_name(names, "--package-store") {
+            package_store_opt = clone(opt.value)
+        } else if opt_has_name(names, "--libraries") {
+            libraries_opt = clone(opt.value)
+        } else if opt_has_name(names, "--json") {
+            json = true
+        } else if opt_has_name(names, "--dry-run") {
+            dry_run = true
+        } else if opt_has_name(names, "--yes") {
+            yes = true
+        }
+    }
+
+    let given = match request.positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    PublishOptions(
+        given: take given,
+        workspace: workspace,
+        output_opt: take output_opt,
+        key_opt: take key_opt,
+        agent_key_opt: take agent_key_opt,
+        source_commit_opt: take source_commit_opt,
+        package_store_opt: take package_store_opt,
+        libraries_opt: take libraries_opt,
+        json: json,
+        dry_run: dry_run,
+        yes: yes,
+    )
+}
+
+pub fn pub_is_lower_hex(text: String) -> bool {
+    let raw = string.as_bytes(text)
+    for b in raw {
+        let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pub_valid_label(text: String, max_len: u64) -> bool {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    if n == 0 || n > max_len {
+        return false
+    }
+    if raw[0] == b'-' || raw[n - 1] == b'-' {
+        return false
+    }
+    for b in raw {
+        let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pub_all_digits(text: String) -> bool {
+    let raw = string.as_bytes(text)
+    if list.is_empty(raw) {
+        return false
+    }
+    for b in raw {
+        if b < b'0' || b > b'9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pub_valid_host(host: String) -> bool {
+    let raw = string.as_bytes(host)
+    let n = list.len(raw)
+    if n == 0 || n > 253 {
+        return false
+    }
+    let mut start = 0u64
+    let mut count = 0u64
+    let mut last_label = string.new()
+    for i in 0u64 .. n + 1 {
+        if i == n || raw[i] == b'.' {
+            let lbl = clone(string.slice(host, start, i))
+            if !pub_valid_label(clone(lbl), 63) {
+                return false
+            }
+            last_label = take lbl
+            count += 1
+            start = i + 1
+        }
+    }
+    if count < 2 || count > 127 {
+        return false
+    }
+    !pub_all_digits(last_label)
+}
+
+pub fn pub_valid_registry_scope(scope: String) -> bool {
+    let raw = string.as_bytes(scope)
+    let n = list.len(raw)
+    for i in 0u64 .. n {
+        if raw[i] == b'/' {
+            let h = clone(string.slice(scope, 0, i))
+            let t = clone(string.slice(scope, i + 1, n))
+            return pub_valid_host(h) && pub_valid_label(t, 64)
+        }
+    }
+    pub_valid_host(scope)
+}
+
+pub fn pub_is_scoped_name(name: String) -> bool {
+    let raw = string.as_bytes(name)
+    let n = list.len(raw)
+    if n == 0 || n > 255 {
+        return false
+    }
+    let mut last_slash = n
+    for i in 0u64 .. n {
+        if raw[i] == b'/' {
+            last_slash = i
+        }
+    }
+    if last_slash == n || last_slash == 0 || last_slash + 1 >= n {
+        return false
+    }
+    let scope = clone(string.slice(name, 0, last_slash))
+    let leaf = clone(string.slice(name, last_slash + 1, n))
+    pub_valid_registry_scope(scope) && pkg_archive_core.is_ident_segment(leaf)
+}
+
+pub fn pub_render_refusal(
+    dry_run: bool,
+    json: bool,
+    exit_code: u8,
+    exit_class: String,
+    outcome_kind: String,
+    diag_kind: String,
+    code: String,
+    message: String,
+    result_json: String,
+    extra_lines: List[String],
+) -> render.Output {
+    if !json {
+        let mut err = "\(code): \(message)\n"
+        for line in extra_lines {
+            string.push(mut err, line)
+            string.push_char(mut err, '\n')
+        }
+        return render.Output(status: exit_code, out: "", err: take err)
+    }
+    let contract = if dry_run {
+        "plan"
+    } else {
+        "submit"
+    }
+    let q_msg = watch_cli.json_quoted(message)
+    let out = "{\"v\":2,\"command\":\"publish\",\"contract\":\"\(contract)\",\"exit\":\(exit_code),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(q_msg)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(q_msg),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n"
+    render.Output(status: exit_code, out: take out, err: "")
+}
+
+pub fn pub_usage(dry_run: bool, json: bool, message: String) -> render.Output {
+    pub_render_refusal(
+        dry_run,
+        json,
+        2,
+        "invalid",
+        "Invalid",
+        "input",
+        "invalid_input",
+        message,
+        "null",
+        list.new(),
+    )
+}
+
+pub fn pub_check_failed(dry_run: bool, json: bool, message: String) -> render.Output {
+    pub_render_refusal(
+        dry_run,
+        json,
+        1,
+        "refused",
+        "Refused",
+        "authority",
+        "registry_check_failed",
+        message,
+        "null",
+        list.new(),
+    )
+}
+
+pub fn pub_is_app_archive_prefix(prefix: Bytes) -> bool {
+    if list.len(prefix) < 10 {
+        return false
+    }
+    let magic = b"HIRSCLOS"
+    for i in 0u64 .. 8 {
+        if prefix[i] != magic[i] {
+            return false
+        }
+    }
+    prefix[8] == pkg_archive_core.HPKG_VERSION && prefix[9] == APP_ARCHIVE_KIND
+}
+
+pub fn pub_verify_app_archive_header(raw: Bytes) -> Result[(String, u64), String] {
+    if list.len(raw) < 43 {
+        return Error("signed App archive is truncated")
+    }
+    let mut at = 10u64
+    let app_root = pkg_archive_core.read_digest(raw, mut at)?
+    let payload_count = pkg_archive_core.read_uleb(raw, mut at, 65536)?
+    if payload_count == 0 {
+        return Error("signed App archive contains no payloads")
+    }
+    Ok((pkg_archive_core.root_display(app_root), payload_count))
+}
+
+pub fn pub_validate_app_options(
+    workspace: bool,
+    source_commit: Option[String],
+    libraries: Option[String],
+    yes: bool,
+    key: Option[String],
+    agent_key: Option[String],
+    dry_run: bool,
+    json: bool,
+) -> Option[render.Output] {
+    if workspace || source_commit != None || libraries != None || yes {
+        let msg = "App publication uses the signed file and takes no library publication options"
+        if json {
+            return Some(pub_usage(dry_run, true, msg))
+        }
+        return Some(render.Output(status: 1, out: "", err: "hirsel: \(msg)\n"))
+    }
+    if key != None && agent_key != None {
+        let msg = "choose one of --key and --agent-key"
+        if json {
+            return Some(pub_usage(dry_run, true, msg))
+        }
+        return Some(render.Output(status: 1, out: "", err: "hirsel: \(msg)\n"))
+    }
+    None
+}
+
+pub fn pub_render_app_boundary(
+    given: String,
+    app_root: String,
+    payload_count: u64,
+    dry_run: bool,
+    json: bool,
+) -> render.Output {
+    let mode = if dry_run {
+        "dry-run plan"
+    } else {
+        "submission"
+    }
+    let msg = "standalone hirsel verified signed App archive \(given) (\(app_root), \(payload_count) payload(s)), but cannot complete registry \(mode): requires ungranted network transport (Net) for registry log/upload, host registry trust/enrollment store ($XDG_CONFIG_HOME), and external signing key/SSH agent"
+    let res_json = "{\"app_archive\":\(watch_cli.json_quoted(given)),\"app_root\":\(watch_cli.json_quoted(app_root)),\"payload_count\":\(payload_count)}"
+    pub_render_refusal(
+        dry_run,
+        json,
+        1,
+        "refused",
+        "Refused",
+        "authority",
+        "registry_authority",
+        msg,
+        res_json,
+        list.new(),
+    )
+}
+
+pub fn pub_validate_library_options(
+    output_opt: Option[String],
+    source_commit_opt: Option[String],
+    key_opt: Option[String],
+    agent_key_opt: Option[String],
+    dry_run: bool,
+    json: bool,
+) -> Option[render.Output] {
+    if output_opt != None {
+        return Some(pub_usage(dry_run, json, "-o requires a signed App archive"))
+    }
+    if let Some(commit) = view source_commit_opt {
+        let len = string.byte_len(commit)
+        if (len != 40 && len != 64) || !pub_is_lower_hex(clone(commit)) {
+            return Some(pub_usage(
+                dry_run,
+                json,
+                "--source-commit requires a lowercase 40- or 64-digit Git object name",
+            ))
+        }
+    }
+    if key_opt != None && agent_key_opt != None {
+        return Some(pub_usage(dry_run, json, "choose one of --key and --agent-key"))
+    }
+    None
+}
+
+pub fn pub_topological_order_graph(
+    members: List[PublishTopoMember],
+    selected_idx: Option[u64],
+    all: bool,
+) -> Result[List[u64], String] {
+    let n = list.len(members)
+    if n == 0 {
+        return Error("the workspace has no packages to publish")
+    }
+    let mut reached: List[bool] = list.with_capacity(n)
+    let mut indeg: List[u64] = list.with_capacity(n)
+    let mut dependents: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut reached, false)
+        list.push(mut indeg, 0u64)
+        list.push(mut dependents, list.new())
+    }
+    let mut pending: List[u64] = list.new()
+    if all {
+        for i in 0u64 .. n {
+            list.push(mut pending, i)
+        }
+    } else {
+        let Some(sel) = selected_idx else {
+            return Error("workspace has multiple members; pass a member directory or --workspace")
+        }
+        list.push(mut pending, sel)
+    }
+    let mut reached_count = 0u64
+    while !list.is_empty(pending) {
+        let cur = pending[list.len(pending) - 1]
+        let _ = list.pop(mut pending)
+        if reached[cur] {
+            continue
+        }
+        reached[cur] = true
+        reached_count += 1
+        let m = view members[cur]
+        let mut seen_dep: Map[u64, bool] = map.new()
+        for dep_idx in m.path_dep_indices {
+            if dep_idx >= n {
+                continue
+            }
+            if option.is_some(map.get(seen_dep, dep_idx)) {
+                continue
+            }
+            map.insert(mut seen_dep, dep_idx, true)
+            indeg[cur] += 1
+            list.push(mut dependents[dep_idx], cur)
+            if !reached[dep_idx] {
+                list.push(mut pending, dep_idx)
+            }
+        }
+    }
+    let mut emitted: List[bool] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut emitted, false)
+    }
+    let mut order: List[u64] = list.with_capacity(reached_count)
+    loop {
+        let mut best: Option[u64] = None
+        for i in 0u64 .. n {
+            if !reached[i] || emitted[i] || indeg[i] != 0 {
+                continue
+            }
+            match best {
+                None => {
+                    best = Some(i)
+                },
+                Some(prev) => {
+                    if pkg_archive_core.str_lt(members[i].id, members[prev].id) {
+                        best = Some(i)
+                    }
+                },
+            }
+        }
+        let Some(pick) = best else {
+            break
+        }
+        emitted[pick] = true
+        list.push(mut order, pick)
+        for next in clone(dependents[pick]) {
+            if indeg[next] > 0 {
+                indeg[next] -= 1
+            }
+        }
+    }
+    if list.len(order) != reached_count {
+        return Error("workspace path bindings form a cycle")
+    }
+    Ok(take order)
+}
+
+pub fn pub_encode_v7_content_pure(
+    id: String,
+    name: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: String,
+    min_hirsel: (u32, u32, u32),
+    budget: PublishBudget,
+    deps_in: List[PublishDepSpec],
+    sources_in: List[PublishSourceSpec],
+    assets_in: List[PublishAssetSpec],
+) -> Result[(Bytes, Inline[u8, 32]), String] {
+    let mut out: Bytes = list.new()
+    pkg_archive_core.write_uleb(mut out, 7u64)
+    pkg_archive_core.write_uleb(mut out, int.widen(min_hirsel.0))
+    pkg_archive_core.write_uleb(mut out, int.widen(min_hirsel.1))
+    pkg_archive_core.write_uleb(mut out, int.widen(min_hirsel.2))
+    pkg_archive_core.write_text(mut out, name)
+    pkg_archive_core.write_uleb(mut out, int.widen(major))
+    pkg_archive_core.write_uleb(mut out, int.widen(minor))
+    pkg_archive_core.write_uleb(mut out, int.widen(patch))
+    pkg_archive_core.write_text(mut out, pre)
+    pkg_archive_core.write_text(mut out, "charge-v1")
+    pkg_archive_core.write_uleb(mut out, budget.steps)
+    pkg_archive_core.write_uleb(mut out, budget.bytes)
+    pkg_archive_core.write_uleb(mut out, int.widen(budget.activations))
+    pkg_archive_core.write_uleb(mut out, budget.package_steps)
+
+    // Sort dependencies strictly by alias.
+    let mut deps = clone(deps_in)
+    let dn = list.len(deps)
+    for i in 1u64 .. dn {
+        let mut j = i
+        while j > 0 && pkg_archive_core.str_lt(deps[j].alias, deps[j - 1].alias) {
+            let a = clone(deps[j - 1])
+            let b = clone(deps[j])
+            deps[j - 1] = take b
+            deps[j] = take a
+            j -= 1
+        }
+    }
+    pkg_archive_core.write_uleb(mut out, dn)
+    for dep in deps {
+        pkg_archive_core.write_text(mut out, dep.alias)
+        pkg_archive_core.write_text(mut out, dep.package_name)
+        pkg_archive_core.write_uleb(mut out, int.widen(dep.major))
+        list.push(mut out, dep.tag)
+        if dep.tag != 0u8 {
+            let Some(r) = dep.root else {
+                return Error("\(id): dependency \(dep.alias) requires a root digest")
+            }
+            pkg_archive_core.write_digest(mut out, r)
+        }
+        if dep.tag == 2u8 {
+            pkg_archive_core.write_uleb(mut out, int.widen(dep.minor))
+            pkg_archive_core.write_uleb(mut out, int.widen(dep.patch))
+        }
+    }
+
+    // Sort source files strictly by relative path.
+    let mut srcs = clone(sources_in)
+    let sn = list.len(srcs)
+    for i in 1u64 .. sn {
+        let mut j = i
+        while j > 0 && pkg_archive_core.str_lt(srcs[j].rel_path, srcs[j - 1].rel_path) {
+            let a = clone(srcs[j - 1])
+            let b = clone(srcs[j])
+            srcs[j - 1] = take b
+            srcs[j] = take a
+            j -= 1
+        }
+    }
+    pkg_archive_core.write_uleb(mut out, sn)
+    for entry in srcs {
+        pkg_archive_core.write_text(mut out, entry.rel_path)
+        pkg_archive_core.write_module(mut out, entry.mod_parts)
+        pkg_archive_core.write_frame(mut out, entry.data)
+        if list.len(out) > pkg_archive_core.CONTENT_LIMIT {
+            return Error("\(id): package exceeds \(pkg_archive_core.CONTENT_LIMIT) bytes")
+        }
+    }
+    // Foreign modules (0)
+    pkg_archive_core.write_uleb(mut out, 0u64)
+
+    // Assets sorted strictly by relative path.
+    let mut assets = clone(assets_in)
+    let an = list.len(assets)
+    for i in 1u64 .. an {
+        let mut j = i
+        while j > 0 && pkg_archive_core.str_lt(assets[j].rel_path, assets[j - 1].rel_path) {
+            let a = clone(assets[j - 1])
+            let b = clone(assets[j])
+            assets[j - 1] = take b
+            assets[j] = take a
+            j -= 1
+        }
+    }
+    pkg_archive_core.write_uleb(mut out, an)
+    for asset in assets {
+        pkg_archive_core.write_text(mut out, asset.rel_path)
+        pkg_archive_core.write_frame(mut out, asset.data)
+    }
+    if list.len(out) > pkg_archive_core.CONTENT_LIMIT {
+        return Error("\(id): package exceeds \(pkg_archive_core.CONTENT_LIMIT) bytes")
+    }
+    let root = pkg_archive_core.library_root_digest(out)
+    let _ = pkg_archive_core.decode_content(clone(out), root)?
+    let _ = pkg_archive_core.zstd_raw_frame(out)
+    Ok((take out, root))
+}
+
+pub fn pub_render_library_boundary(
+    planned: List[PlannedMember],
+    dry_run: bool,
+    json: bool,
+) -> render.Output {
+    let mut planned_json = "["
+    let mut planned_lines: List[String] = list.new()
+    let mut first = true
+    for item in planned {
+        if !first {
+            string.push_char(mut planned_json, ',')
+        }
+        first = false
+        string.push(
+            mut planned_json,
+            "{\"id\":\(watch_cli.json_quoted(item.id)),\"version\":\(watch_cli.json_quoted(item.version_str)),\"root\":\(watch_cli.json_quoted(item.root_str))}",
+        )
+        list.push(mut planned_lines, "verified: \(item.id) \(item.version_str) \(item.root_str)")
+    }
+    string.push_char(mut planned_json, ']')
+    let count = list.len(planned)
+    let mode = if dry_run {
+        "dry-run plan"
+    } else {
+        "submission"
+    }
+    let msg = "standalone hirsel verified \(count) publishable package(s) locally (compiler check + canonical v7 content root), but cannot complete registry \(mode): requires ungranted network transport (Net) for registry log/upload, host registry trust/enrollment store ($XDG_CONFIG_HOME), and external signing key/SSH agent"
+    let result_json = "{\"planned_members\":\(planned_json)}"
+    pub_render_refusal(
+        dry_run,
+        json,
+        1,
+        "refused",
+        "Refused",
+        "authority",
+        "registry_authority",
+        msg,
+        result_json,
+        planned_lines,
+    )
+}

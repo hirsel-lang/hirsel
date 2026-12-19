@@ -937,8 +937,6 @@ def main() -> None:
     check_dev_cli()
     import secret_runner_cli_laws
     secret_runner_cli_laws.main()
-    import publish_cli_laws
-    publish_cli_laws.main()
     import cache_discovery_registry_laws
     cache_discovery_registry_laws.main()
     import sdk_keygen_cli_laws

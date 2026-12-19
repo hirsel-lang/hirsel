@@ -71,6 +71,7 @@ def cli_args_units(data):
             "eval_options_cli.hirsel",
             "pkg_archive_core.hirsel",
             "pkg_archive_lock.hirsel",
+            "publish_core.hirsel",
         )
     )
     return units
