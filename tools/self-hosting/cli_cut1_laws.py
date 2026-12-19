@@ -555,7 +555,9 @@ def main() -> None:
     pkg_archive_cli_laws.main()
     import secret_runner_cli_laws
     secret_runner_cli_laws.main()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, prepare-closure, vendor export|import, assets export, secret, and host test-runner passed")
+    import publish_cli_laws
+    publish_cli_laws.main()
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, prepare-closure, vendor export|import, assets export, publish, secret, and host test-runner passed")
 
 
 if __name__ == "__main__":

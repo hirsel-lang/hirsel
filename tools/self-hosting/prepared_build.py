@@ -94,7 +94,7 @@ def owner_units(
           for name in ("zstd_encode", "zstd_encode-literals", "zstd_encode-parse")],
     ]
     pkg_archive_units = [("pkg_archive", (HERE / f"prepared_pkg_{name}.hirsel").read_bytes())
-                         for name in ("codec", "archive", "lock", "vendor", "assets")]
+                         for name in ("codec", "archive", "lock", "vendor", "assets", "publish")]
     data_schema_units = [
         ("data_schema.schema", (ROOT / "compiler/hirsel-data-schema" / f"{name}.hirsel").read_bytes())
         for name in ("schema", "sites", "builtin", "hooks")
