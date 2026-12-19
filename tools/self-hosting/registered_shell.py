@@ -59,8 +59,8 @@ def standalone(compiler, kit, units, grants, dest, limit=WORKER_LIMIT):
 
 
 def unit_file(name, file):
-    if name == "core.sha3":
-        return Path("core/core/sha3.hirsel")
+    if name.startswith("core."):
+        return Path(f"core/core/{file}.hirsel")
     if name.startswith("std."):
         return Path(f"core/std/{file}.hirsel")
     return Path(f"compiler/hirsel-{file}.hirsel")

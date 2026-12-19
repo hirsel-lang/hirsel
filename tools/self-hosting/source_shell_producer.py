@@ -189,6 +189,25 @@ WORKER_GROUPS = {
 }
 
 
+def std_closure(root, seeds):
+    """Every std unit the seed modules reach through qualified uses, as `std.<module> <file>` rows."""
+    std = root / "core/std"
+    modules = {}
+    for file, module in re.findall(r'\("([^"]+)\.hirsel", "([\w.]+)"\)', hcfg_list((std / "hirsel.hcfg").read_text(), "sources")):
+        modules.setdefault(module, []).append(file)
+    use = re.compile(r"(?<![\w.])(?:std\.)?([a-z_]\w*(?:\.[a-z_]\w*)?)\.[A-Za-z_]")
+    reached, todo = set(), [seed for seed in seeds if seed in modules]
+    while todo:
+        module = todo.pop()
+        if module in reached:
+            continue
+        reached.add(module)
+        for file in modules[module]:
+            for name in use.findall((std / f"{file}.hirsel").read_text()):
+                todo.extend(n for n in (name, name.split(".")[0]) if n in modules and n not in reached)
+    return [f"std.{module} {file}" for module in sorted(reached) for file in modules[module]]
+
+
 def worker_units(work, root, check_inventory):
     shell = (root / "tools/self-hosting/worker-shell/main.hirsel").read_text()
     arm = re.compile(r'^        "(\w+)" => eval\.\1\.worker\(frame\),$', re.M)
@@ -241,10 +260,9 @@ def worker_units(work, root, check_inventory):
                           "std.codec_mismatch codec_mismatch", "std.codec_sink codec_sink",
                           "std.codec_storage codec_storage"])
         if group == "front":
-            units.extend([*strings, "std.http1 http1", "std.http1 http1_body", "std.http http-body",
-                          "std.http_connection_fields http_connection_fields",
-                          "std.http_connection_fields http_connection_fields_reserved",
-                          "std.http_connection_fields http_connection_fields_tail", "std.edge_claim edge_claim"])
+            # std.http's body decoder reaches the whole server, whose ingress reads core.target.
+            front = (package / "dev_front.hirsel").read_text()
+            units.extend(["core.target target", *std_closure(root, re.findall(r"\bstd\.(\w+)\.", front))])
         if "docs_library" in members:
             units.extend(unit for unit in floats if unit not in units)
         units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
