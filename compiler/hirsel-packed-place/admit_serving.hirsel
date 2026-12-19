@@ -1,0 +1,273 @@
+type Fault = admission.publication.AdmissionError
+type Candidate = admission.publication.Candidate
+type Debit = admission.publication.Debit
+type Hash = Inline[u8, 32]
+
+pub type Parameter: codec {
+    index: u64,
+    name: String,
+    kind: launch_grant.GrantKind,
+    granted: bool,
+    values: List[String],
+}
+
+pub type Executor: codec + key = Packed | Dedicated(String)
+
+pub type LaunchPlan: codec {
+    parameters: List[Parameter],
+    net_rules: List[String],
+    unix_roots: List[(String, String)],
+    env_patterns: Option[String],
+    root_limit: u64,
+    place_allowance: Option[u64],
+    accepts_place_links: bool,
+    target: String,
+    executor: Executor,
+}
+
+pub type Release {
+    root: Hash,
+    candidate: Candidate,
+    projection: admission.publication.ServingProjection,
+    plan: LaunchPlan,
+}
+
+fn entry_annex(c: Candidate, hash: Hash, mut d: Debit) -> Result[admission.publication.Annex, Fault] {
+    for pair in c.recipe.bodies {
+        if pair.body.hash != hash { continue }
+        if pair.pack == 0 {
+            let raw = admission.publication.member(c, 0, pair.body)?
+            let ann = admission.publication.member(c, 1, pair.annex)?
+            let body = admission.publication.decode_body(raw, mut d)?
+            return admission.publication.decode_annex(ann, body.module, mut d)
+        }
+        let obj = view c.recipe.packs[pair.pack - 1]
+        let payload = admission.publication.member(c, 0, obj)?
+        let raw = admission.publication.inflate_pack(payload, obj.hash, mut d)?
+        let pack = admission.publication.decode_pack(take raw, mut d)?
+        let at = admission.publication.pack_entry(pack, hash)?
+        let ann = admission.publication.packed_annex(pack, at, pair.annex)?
+        let unpacked = admission.publication.unpack_body(pack, at, pair.body, mut d)?
+        let body = admission.publication.decode_body(unpacked, mut d)?
+        return admission.publication.decode_annex(ann, body.module, mut d)
+    }
+    Error(admission.publication.Missing(hash))
+}
+
+fn kind(tag: u8) -> launch_grant.GrantKind {
+    match tag {
+        0 => Dir, 1 => Net, 2 => Clock, 3 => Random, 4 => Stdout, 5 => Stderr,
+        6 => Stdin, 7 => Env, 8 => Process, 9 => Tasks, 10 => Args, 11 => Secret,
+        12 => Foreign, 13 => Exec, 14 => Cred, 15 => Compiler, 16 => Loader, 17 => Places,
+        18 => Seed, 19 => Telemetry, 20 => TelemetrySource, 21 => Hub, 22 => ChildCall,
+        23 => Cores, 24 => Handover, _ => fail("unknown grant kind"),
+    }
+}
+
+fn invalid(i: u64) -> Fault {
+    admission.publication.Binding("invalid recipe binding for parameter \(i)")
+}
+
+fn patterns(text: String) -> bool {
+    let mut at = 0u64
+    while let Some((s, next)) = std.string.next_split(text, at, ",") {
+        let b = string.as_bytes(s)
+        if list.is_empty(b) { return false }
+        for i in 0u64 .. list.len(b) {
+            if b[i] == 0 || b[i] == b'=' || (b[i] == b'*' && i+1 != list.len(b)) { return false }
+        }
+        at = next
+    }
+    true
+}
+
+fn root_order(a: (String, String), b: (String, String)) -> Order {
+    order.compare(a.0, b.0)
+}
+
+fn network(mut plan: LaunchPlan, rows: List[String]) -> Result[Option[String], Fault] {
+    let mut socket: Option[String] = None
+    for row in rows {
+        let mut words: List[String] = list.new()
+        let mut at = 0u64
+        let b = string.as_bytes(row)
+        while at < list.len(b) {
+            let start = at
+            while at < list.len(b) && b[at] != 32 && (b[at] < 9 || b[at] > 13) { at += 1 }
+            if at > start { list.push(mut words, string.from(string.slice(row, start, at))) }
+            at += 1
+        }
+        if list.is_empty(words) { return Error(admission.publication.Binding("empty Net rule")) }
+        let verb = view words[0]
+        if verb == "UnixRoot" {
+            if list.len(words) != 3 { return Error(admission.publication.Binding("invalid UnixRoot")) }
+            list.push(mut plan.unix_roots, (clone(words[1]), clone(words[2])))
+        } else {
+            if !option.is_some(socket) && (std.string.starts_with(verb, "Unix") || std.string.starts_with(verb, "Udp")) {
+                socket = Some(string.from(verb))
+            }
+            list.push(mut plan.net_rules, string.from(row))
+        }
+    }
+    list.sort_stable(mut plan.unix_roots, root_order)
+    if !option.is_some(socket) && !list.is_empty(plan.unix_roots) { return Ok(Some("UnixRoot")) }
+    Ok(take socket)
+}
+
+fn mask_kind(tag: u8) -> bool {
+    (tag >= 1 && tag <= 9) || tag == 15 || tag == 19 || tag == 24
+}
+
+/// The host validates structured policy text with its Net, Secret, Cred
+/// and Exec parsers. No provider is opened while building the plan.
+pub fn launch_plan(
+    launch: admission.publication.Launch,
+    params: List[admission.publication.Parameter],
+    place: bool,
+    validate: scoped fn(launch_grant.GrantKind, String, List[String]) -> Result[(), String],
+) -> Result[LaunchPlan, Fault] {
+    let names: List[String] = [
+        "Dir", "Net", "Clock", "Random", "Stdout", "Stderr", "Stdin", "Env", "Process",
+        "Tasks", "Args", "Secret", "Foreign", "Exec", "Cred", "Compiler", "Loader", "Places",
+        "Seed", "Telemetry", "TelemetrySource", "Hub", "ChildCall", "Cores", "Handover",
+    ]
+    if list.len(params) != list.len(launch.grants) {
+        return Error(admission.publication.Binding("grant bindings do not match main parameters"))
+    }
+    let mut plan = LaunchPlan(parameters: list.new(), net_rules: list.new(), unix_roots: list.new(),
+        env_patterns: None, root_limit: launch.root_limit, place_allowance: None,
+        accepts_place_links: launch.accepts_place_links, target: clone(launch.target), executor: Packed)
+    let mut counts: Inline[u64, 25] = [0; 25]
+    let mut bound: Inline[u64, 25] = [0; 25]
+    let mut cores: Option[u32] = None
+    let mut socket: Option[String] = None
+    for i in 0u64 .. list.len(params) {
+        let g = view launch.grants[i]
+        let p = view params[i]
+        let tag: u64 = int.widen(g.kind)
+        if int.widen(g.ordinal) != i || tag >= 25 { return Error(invalid(i)) }
+        let k = kind(g.kind)
+        let index = counts[tag]
+        counts[tag] += 1
+        let v = view g.values
+        let n = list.len(v)
+        let mut values: List[String] = list.new()
+        match k {
+            Foreign => return Error(admission.publication.Unsupported("foreign input in a serving pack")),
+            Dir => {
+                if n > 1 || (n == 1 && bound[tag] != index) { return Error(invalid(i)) }
+                if n == 1 && std.string.starts_with(v[0], "\x00view:") {
+                    return Error(admission.publication.Binding("this launch transport cannot carry a DirView"))
+                }
+                values = clone(v)
+            },
+            Exec => {
+                if n > 0 && (n < 2 || !option.is_some(g.policy) || bound[tag] != index) { return Error(invalid(i)) }
+            },
+            Net => {
+                if n > 0 && index != 0 { return Error(invalid(i)) }
+            },
+            Env => {
+                if n != 0 {
+                    if n != 1 || index != 0 || !patterns(v[0]) { return Error(invalid(i)) }
+                    plan.env_patterns = Some(clone(v[0]))
+                }
+            },
+            Cores => {
+                if n > 1 { return Error(invalid(i)) }
+                if n == 1 {
+                    let Ok(count) = (int.parse(v[0]) : Result[u32, ParseError]) else { return Error(invalid(i)) }
+                    cores = Some(count)
+                }
+            },
+            Secret | Cred | Places | ChildCall | Hub | Loader => {
+                if n > 0 {
+                    let expected = if g.kind == 11 || g.kind == 14 || g.kind == 22 { 2u64 } else { 1u64 }
+                    if n != expected || v[0] == "" { return Error(invalid(i)) }
+                    if (g.kind == 21 || g.kind == 22) && !option.is_some(p.hub) { return Error(invalid(i)) }
+                    if g.kind != 16 {
+                        for j in 0u64 .. list.len(params) {
+                            if i != j && launch.grants[j].kind == g.kind && params[j].name == p.name {
+                                return Error(invalid(i))
+                            }
+                        }
+                    }
+                    values = clone(v)
+                } else if g.kind == 16 || g.kind == 22 { return Error(invalid(i)) }
+            },
+            _ => {
+                if n > 0 && (n != 1 || v[0] != names[tag] || (index != 0 && g.kind != 10)) {
+                    return Error(invalid(i))
+                }
+            },
+        }
+        if n > 0 {
+            if g.kind == 1 || g.kind == 11 || g.kind == 13 || g.kind == 14 {
+                validate(k, p.name, v) ?=> |why| admission.publication.Binding(take why)
+            }
+            if g.kind == 1 { socket = network(mut plan, v)? }
+            bound[tag] += 1
+        }
+        let granted = if mask_kind(g.kind) { bound[tag] != 0 }
+            else { n > 0 || g.kind == 10 || g.kind == 13 || g.kind == 17 || g.kind == 18 || g.kind == 20 }
+        list.push(mut plan.parameters, Parameter(index, name: clone(p.name), kind: k, granted, values: take values))
+    }
+    let dedicated = match cores { Some(n) => n, None => 0u32 }
+    if !place { plan.executor = Dedicated("Program") }
+    for i in 0u64 .. list.len(params) {
+        let tag = launch.grants[i].kind
+        if tag == 23 {
+            plan.parameters[i].granted = option.is_some(cores)
+            if let Some(n) = cores { plan.parameters[i].values = ["\(n)"] }
+        }
+        if let Packed = view plan.executor {
+            let process = match kind(tag) {
+                Stdin | Env | Foreign | Exec | Compiler | Loader | Handover => true,
+                Cores => dedicated > 0,
+                Dir | Net | Clock | Random | Stdout | Stderr | Process | Tasks | Args | Secret | Cred
+                    | Places | Seed | Telemetry | TelemetrySource | Hub | ChildCall => false,
+            }
+            if process {
+                plan.executor = Dedicated(clone(names[int.widen(tag)]))
+            }
+        }
+    }
+    if let Packed = view plan.executor {
+        if let Some(take why) = take socket { plan.executor = Dedicated(take why) }
+        else if launch.target != "x86_64-unknown-linux-gnu" && launch.target != "aarch64-unknown-linux-gnu"
+            && launch.target != "aarch64-apple-darwin" { plan.executor = Dedicated("target without module support") }
+    }
+    Ok(take plan)
+}
+
+pub fn admit_local_serving(
+    take frame: Bytes,
+    root: Hash,
+    limits: admission.publication.Limits,
+    installed: scoped fn(String, String, u64, u64) -> Result[Bytes, compiler.PreparedIndexError] waits,
+    validate: scoped fn(launch_grant.GrantKind, String, List[String]) -> Result[(), String],
+) -> Result[Release, Fault] waits {
+    let mut d = admission.publication.debit(limits, root)
+    let c = admission.publication.decode_recipe_bundle(take frame, mut d)?
+    let checked = admission.publication.reached_serving(c, installed, mut d)?
+    let annex = entry_annex(c, checked.main_body, mut d)?
+    let Some(params) = view annex.parameters else {
+        return Error(admission.publication.Binding("Serve lacks startup parameters"))
+    }
+    let plan = launch_plan(c.recipe.launch, params, option.is_some(checked.place), validate)?
+    Ok(Release(root, candidate: take c, projection: take checked, plan: take plan))
+}
+
+pub fn admit_packed(
+    take frame: Bytes,
+    root: Hash,
+    limits: admission.publication.Limits,
+    installed: scoped fn(String, String, u64, u64) -> Result[Bytes, compiler.PreparedIndexError] waits,
+    validate: scoped fn(launch_grant.GrantKind, String, List[String]) -> Result[(), String],
+) -> Result[Release, Fault] waits {
+    let release = admit_local_serving(take frame, root, limits, installed, validate)?
+    let Packed = view release.plan.executor else {
+        return Error(admission.publication.Binding("the release serves in a dedicated process"))
+    }
+    Ok(take release)
+}
