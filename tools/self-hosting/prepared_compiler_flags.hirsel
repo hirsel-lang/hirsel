@@ -1,0 +1,1325 @@
+// Standalone native `Compiler` arm flag validation, `--recipe` / `--emit recipe`
+// Direct code-store round-trip, `--member` non-App refusal, and fail-closed `--remote`
+// handling (`build --remote` and `test --remote`).
+//
+// Uses `evaluator.remote_build_plan` and `evaluator.remote_test_client_plan` directly
+// in pure Hirsel (zero IR evaluator, zero new Rust, zero new grants).
+
+const RECIPE_MAGIC: String = "HIRSEL-DIRECT-RECIPE-V1\n"
+const MAX_RUNTIME_BYTES: u64 = 33554432u64
+const MAX_RECIPE_BYTES: u64 = 67108864u64
+
+fn quote_json(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+fn hex_of_digest(digest: Inline[u8, 32]) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(64u64)
+    for i in 0u64 .. 32u64 {
+        let hi: u64 = int.widen(digest[i] >> 4u8)
+        let lo: u64 = int.widen(digest[i] & 15u8)
+        string.push(mut out, string.slice(digits, hi, hi + 1u64))
+        string.push(mut out, string.slice(digits, lo, lo + 1u64))
+    }
+    take out
+}
+
+fn hex_of_bytes(data: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(list.len(data) * 2u64)
+    for b in data {
+        let hi: u64 = int.widen(b >> 4u8)
+        let lo: u64 = int.widen(b & 15u8)
+        string.push(mut out, string.slice(digits, hi, hi + 1u64))
+        string.push(mut out, string.slice(digits, lo, lo + 1u64))
+    }
+    take out
+}
+
+fn is_lower_hex_64(s: String) -> bool {
+    let raw = string.as_bytes(s)
+    if list.len(raw) != 64u64 {
+        return false
+    }
+    for b in raw {
+        if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+fn has_nul(s: String) -> bool {
+    for b in string.as_bytes(s) {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_str(xs: List[String], needle: String) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn contract_of(command: String, listed: bool) -> String {
+    if command == "build" || command == "run" {
+        return "execute"
+    }
+    if command == "test" {
+        return if listed { "read" } else { "execute" }
+    }
+    "read"
+}
+
+fn invalid_output(
+    command: String,
+    contract: String,
+    json: bool,
+    field: Option[String],
+    message: String,
+) -> render.Output {
+    if !json {
+        return render.Output(status: 2u8, out: "", err: "hirsel: \(message)\n")
+    }
+    let q_cmd = quote_json(command)
+    let q_contract = quote_json(contract)
+    let q_msg = quote_json(message)
+    let field_part = match view field {
+        Some(f) => ",\"field\":\(quote_json(f))",
+        None => "",
+    }
+    render.Output(
+        status: 2u8,
+        out: "{\"v\":2,\"command\":\(q_cmd),\"contract\":\(q_contract),\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Invalid\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"invalid_input\",\"message\":\(q_msg)\(field_part)}],\"error\":{\"code\":\"invalid_input\",\"exit_class\":\"invalid\",\"message\":\(q_msg),\"retry\":{\"kind\":\"none\"}\(field_part)},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn blocked_remote_output(command: String, json: bool, message: String) -> render.Output {
+    if !json {
+        return render.Output(status: 69u8, out: "", err: "hirsel: \(message)\n")
+    }
+    let q_cmd = quote_json(command)
+    let q_msg = quote_json(message)
+    render.Output(
+        status: 69u8,
+        out: "{\"v\":2,\"command\":\(q_cmd),\"contract\":\"execute\",\"exit\":69,\"exit_class\":\"blocked\",\"outcome\":{\"kind\":\"Blocked\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"transport\",\"code\":\"unavailable\",\"message\":\(q_msg)}],\"error\":{\"code\":\"unavailable\",\"exit_class\":\"blocked\",\"message\":\(q_msg),\"retry\":{\"kind\":\"read\"}},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn put_bool(mut out: Bytes, v: bool) {
+    list.push(mut out, if v { 1u8 } else { 0u8 })
+}
+
+fn put_str(mut out: Bytes, s: String) {
+    list.put_word_le(mut out, string.byte_len(s))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn put_str_list(mut out: Bytes, xs: List[String]) {
+    list.put_word_le(mut out, list.len(xs))
+    for x in xs {
+        put_str(mut out, x)
+    }
+}
+
+fn decode_result_err(raw: Bytes) -> Option[String] {
+    if list.len(raw) < 4u64 {
+        return Some("internal policy worker returned a truncated reply")
+    }
+    let tag: u32 = list.word_le(raw, 0u64)
+    if tag == 0u32 {
+        return None
+    }
+    if list.len(raw) < 12u64 {
+        return Some("internal policy worker returned a truncated error")
+    }
+    let len: u64 = list.word_le(raw, 4u64)
+    if 12u64 + len > list.len(raw) {
+        return Some("internal policy worker returned an invalid error")
+    }
+    match string.view_utf8(list.slice(raw, 12u64, 12u64 + len)) {
+        Some(s) => Some(clone(s)),
+        None => Some("internal policy worker returned invalid UTF-8"),
+    }
+}
+
+fn target_page_size(target: String) -> Option[u64] {
+    if target == "x86_64-unknown-linux-gnu" || target == "aarch64-unknown-linux-gnu" {
+        return Some(4096u64)
+    }
+    if target == "aarch64-apple-darwin"
+        || target == "aarch64-apple-ios"
+        || target == "aarch64-apple-ios-sim" {
+        return Some(16384u64)
+    }
+    None
+}
+
+fn admit_target(target: String, kind: String) -> Result[u64, String] {
+    let Some(page) = target_page_size(clone(target)) else {
+        return Error("unsupported native target: \(target)")
+    }
+    if target == "aarch64-apple-ios" || target == "aarch64-apple-ios-sim" {
+        if kind == "Module" {
+            return Error("\(target): iOS requires prelinked images (docs/spec/packing.md PACK-5)")
+        }
+        if kind == "Executable" {
+            return Error("\(target): iOS executables require an Xcode-signed app bundle (docs/spec/embed.md)")
+        }
+    }
+    Ok(page)
+}
+
+fn parse_test_engines(raw: String) -> Result[List[String], String] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    if n == 0u64 {
+        return Error("expected eval, cranelift or llvm")
+    }
+    let mut out: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1u64 {
+        if i == n || b[i] == b',' {
+            let part = string.slice(raw, start, i)
+            if part != "eval" && part != "cranelift" && part != "llvm" {
+                return Error("expected eval, cranelift or llvm")
+            }
+            if contains_str(out, clone(part)) {
+                return Error("duplicate test backend \(part)")
+            }
+            list.push(mut out, clone(part))
+            start = i + 1u64
+        }
+    }
+    Ok(take out)
+}
+
+fn has_comma(s: String) -> bool {
+    for b in string.as_bytes(s) {
+        if b == b',' {
+            return true
+        }
+    }
+    false
+}
+
+fn is_relative_inside_workspace(path: String) -> bool {
+    let b = string.as_bytes(path)
+    if list.is_empty(b) || b[0u64] == b'/' {
+        return false
+    }
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1u64 {
+        if i == list.len(b) || b[i] == b'/' {
+            let part = string.slice(path, start, i)
+            if part == ".." {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
+fn normalize_rel(path: String) -> Option[String] {
+    if !is_relative_inside_workspace(clone(path)) {
+        return None
+    }
+    let b = string.as_bytes(path)
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1u64 {
+        if i == list.len(b) || b[i] == b'/' {
+            let part = string.slice(path, start, i)
+            if !string.is_empty(part) && part != "." {
+                list.push(mut parts, clone(part))
+            }
+            start = i + 1u64
+        }
+    }
+    if list.is_empty(parts) {
+        return Some(".")
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0u64 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+fn split_parent_leaf(path: String) -> Option[(String, String)] {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n == 0u64 || has_nul(clone(path)) {
+        return None
+    }
+    let mut last_slash = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            last_slash = i
+        }
+    }
+    if last_slash == n {
+        return Some((".", clone(path)))
+    }
+    if last_slash + 1u64 >= n {
+        return None
+    }
+    let parent = if last_slash == 0u64 {
+        "/"
+    } else {
+        clone(string.slice(path, 0u64, last_slash))
+    }
+    let leaf = clone(string.slice(path, last_slash + 1u64, n))
+    Some((take parent, take leaf))
+}
+
+fn read_any_file(d: Dir, path: String, limit: u64) -> Result[Bytes, String] waits {
+    let Some((parent_path, leaf)) = split_parent_leaf(clone(path)) else {
+        return Error("cannot read \(path)")
+    }
+    let mut data: Bytes = list.new()
+    if parent_path == "." {
+        if let Ok(()) = std.file.read_bounded(d, mut data, clone(leaf), limit) {
+            return Ok(take data)
+        }
+        return Error("cannot read \(path)")
+    }
+    let Ok((dir, _, _)) = driver_call.open_readonly_dir(clone(parent_path)) else {
+        return Error("cannot read \(path)")
+    }
+    if let Ok(()) = std.file.read_bounded(dir, mut data, clone(leaf), limit) {
+        return Ok(take data)
+    }
+    Error("cannot read \(path)")
+}
+
+fn app_file_present(d: Dir, positional: Option[String]) -> bool waits {
+    let target = match view positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    if string.ends_with(target, ".hirsel") {
+        let Ok(_) = read_any_file(d, clone(target), 65536u64) else {
+            return false
+        }
+        return true
+    }
+    let probe = if target == "." || target == "./" {
+        "app.hirsel"
+    } else {
+        "\(target)/app.hirsel"
+    }
+    let Ok(_) = read_any_file(d, probe, 65536u64) else {
+        return false
+    }
+    true
+}
+
+fn app_applies_options(commands: List[table.Command], request: parse.Request) -> bool {
+    let cmd = view commands[request.command].name
+    if cmd != "inspect" && cmd != "run" && cmd != "build" {
+        return false
+    }
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag == "--workspace"
+            || flag == "--recipe"
+            || flag == "--std"
+            || flag == "--core"
+            || flag == "--interface"
+            || flag == "--module"
+            || flag == "--filter"
+            || flag == "--foreign-header"
+            || flag == "--foreign-abi"
+            || flag == "--dependents"
+            || flag == "--unused"
+            || flag == "--library" {
+            return false
+        }
+    }
+    true
+}
+
+fn serve_remote_build(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    json: bool,
+) -> render.Output waits {
+    if app_applies_options(commands, request) && app_file_present(d, clone(request.positional)) {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("arguments"),
+            "APP-SELECT: build --remote compiles one package; an App build takes no --remote",
+        )
+    }
+    let mut input: Bytes = [1u8]
+    put_str(mut input, "build")
+    put_bool(mut input, true)
+    list.put_word_le(mut input, list.len(request.options))
+    for opt in request.options {
+        let flag = clone(commands[request.command].options[opt.option].names[0])
+        let val = match view opt.value {
+            Some(v) => clone(v),
+            None => "",
+        }
+        let tag: u8 = if flag == "--remote" {
+            1u8
+        } else if flag == "--release" {
+            2u8
+        } else if flag == "--json"
+            || flag == "-o"
+            || flag == "--entry"
+            || flag == "--locked"
+            || flag == "--package-store"
+            || flag == "--store"
+            || flag == "--dir"
+            || flag == "--metrics"
+            || flag == "--no-debug-bundle" {
+            3u8
+        } else if flag == "--grant" {
+            4u8
+        } else if flag == "--set" {
+            5u8
+        } else {
+            0u8
+        }
+        list.push(mut input, tag)
+        put_str(mut input, val)
+        put_str(mut input, flag)
+    }
+    let reply = evaluator.remote_build_plan.worker(take input)
+    if let Some(err_msg) = decode_result_err(reply) {
+        return invalid_output("build", "execute", json, Some("request"), err_msg)
+    }
+    blocked_remote_output(
+        "build",
+        json,
+        "remote builder unavailable: standalone native hirsel has no network grant for build --remote",
+    )
+}
+
+fn is_remote_test_forwarded(flag: String, value: String) -> bool {
+    if flag == "--set" {
+        return string.starts_with(value, "tests.root_limit=")
+    }
+    if flag == "--backend" {
+        return !has_comma(value)
+    }
+    flag == "--filter"
+        || flag == "--exact"
+        || flag == "-j"
+        || flag == "--test-timeout"
+        || flag == "--locked"
+        || flag == "--rerun"
+        || flag == "--fail-fast"
+        || flag == "--sim"
+        || flag == "--seed"
+        || flag == "--seeds"
+        || flag == "--sim-skew"
+        || flag == "--sim-strategy"
+        || flag == "--sim-fail-on-starvation"
+        || flag == "--sim-minimize"
+        || flag == "--no-sim-minimize"
+        || flag == "--sim-replay"
+        || flag == "--allow-build-drift"
+        || flag == "--allow-host-grants"
+        || flag == "--seed-base"
+        || flag == "--release"
+        || flag == "--debug-lines"
+        || flag == "--debug"
+        || flag == "--laws"
+        || flag == "--target"
+}
+
+fn serve_remote_test(
+    commands: List[table.Command],
+    request: parse.Request,
+    json: bool,
+) -> render.Output {
+    let mut input: Bytes = [0u8]
+    put_bool(mut input, !list.is_empty(request.arguments))
+    list.put_word_le(mut input, list.len(request.options))
+    for opt in request.options {
+        let flag = clone(commands[request.command].options[opt.option].names[0])
+        let val = match view opt.value {
+            Some(v) => clone(v),
+            None => "",
+        }
+        let mut words: List[String] = [clone(flag)]
+        if let Some(v) = view opt.value {
+            list.push(mut words, clone(v))
+        }
+        let tag: u8 = if flag == "--remote" || flag == "--debug-report-bytes" || flag == "--opt-goal" {
+            0u8
+        } else if flag == "--json" {
+            1u8
+        } else if flag == "--test-cache" {
+            2u8
+        } else if flag == "--store" {
+            3u8
+        } else if flag == "--failed" {
+            4u8
+        } else if flag == "--fixture" {
+            5u8
+        } else if flag == "--grant" {
+            6u8
+        } else if is_remote_test_forwarded(clone(flag), clone(val)) {
+            7u8
+        } else {
+            8u8
+        }
+        list.push(mut input, tag)
+        put_str(mut input, val)
+        put_str_list(mut input, take words)
+    }
+    let reply = evaluator.remote_test_client_plan.worker(take input)
+    if let Some(err_msg) = decode_result_err(reply) {
+        return invalid_output("test", "execute", json, Some("arguments"), err_msg)
+    }
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag == "--target" {
+            if let Some(v) = view opt.value {
+                if let Error(msg) = admit_target(clone(v), "Executable") {
+                    return invalid_output("test", "execute", json, Some("arguments"), msg)
+                }
+            }
+        } else if flag == "--backend" {
+            if let Some(v) = view opt.value {
+                if let Error(msg) = parse_test_engines(clone(v)) {
+                    return invalid_output("test", "execute", json, Some("arguments"), msg)
+                }
+            }
+        } else if flag == "--opt-goal" {
+            match view opt.value {
+                Some(v) if v == "speed" || v == "size" => (),
+                _ => return invalid_output(
+                    "test",
+                    "execute",
+                    json,
+                    Some("arguments"),
+                    "--opt-goal expects speed or size",
+                ),
+            }
+        }
+    }
+    blocked_remote_output(
+        "test",
+        json,
+        "remote test runner unavailable: standalone native hirsel has no network grant for test --remote",
+    )
+}
+
+fn encode_direct_recipe(
+    target: String,
+    backend: String,
+    release: bool,
+    image: Bytes,
+) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(RECIPE_MAGIC))
+    let pin = driver_call.compiler_pin_bytes()
+    list.append(mut out, pin)
+    put_str(mut out, target)
+    put_str(mut out, backend)
+    put_bool(mut out, release)
+    list.put_word_le(mut out, list.len(image))
+    list.append(mut out, image)
+    take out
+}
+
+fn decode_direct_recipe(raw: Bytes, expected_root: String) -> Result[(String, Bytes), String] {
+    let actual_root = hex_of_digest(std.sha256.hash(raw))
+    if actual_root != expected_root {
+        return Error("recipe \(expected_root) digest mismatch in code store")
+    }
+    let magic = string.as_bytes(RECIPE_MAGIC)
+    let mlen = list.len(magic)
+    if list.len(raw) < mlen + 32u64 + 8u64 {
+        return Error("recipe \(expected_root) is not a compatible Direct recipe")
+    }
+    for i in 0u64 .. mlen {
+        if raw[i] != magic[i] {
+            return Error("recipe \(expected_root) is not a compatible Direct recipe")
+        }
+    }
+    let mut at = mlen
+    let pin = driver_call.compiler_pin_bytes()
+    if list.len(pin) != 32u64 {
+        return Error("invalid compiler pin")
+    }
+    for i in 0u64 .. 32u64 {
+        if raw[at + i] != pin[i] {
+            return Error("recipe \(expected_root) was built by a different compiler generation")
+        }
+    }
+    at += 32u64
+    if at + 8u64 > list.len(raw) {
+        return Error("truncated Direct recipe")
+    }
+    let target_len: u64 = list.word_le(raw, at)
+    at += 8u64
+    if target_len > list.len(raw) - at {
+        return Error("truncated Direct recipe target")
+    }
+    let Some(target_v) = string.view_utf8(list.slice(raw, at, at + target_len)) else {
+        return Error("invalid Direct recipe target")
+    }
+    let target = clone(target_v)
+    at += target_len
+    if at + 8u64 > list.len(raw) {
+        return Error("truncated Direct recipe backend")
+    }
+    let backend_len: u64 = list.word_le(raw, at)
+    at += 8u64
+    if backend_len > list.len(raw) - at {
+        return Error("truncated Direct recipe backend")
+    }
+    at += backend_len
+    if at + 9u64 > list.len(raw) {
+        return Error("truncated Direct recipe image header")
+    }
+    at += 1u64
+    let img_len: u64 = list.word_le(raw, at)
+    at += 8u64
+    if img_len == 0u64 || at + img_len != list.len(raw) {
+        return Error("truncated Direct recipe executable")
+    }
+    let image = clone(list.slice(raw, at, at + img_len))
+    if list.len(image) < 4u64
+        || image[0u64] != 127u8
+        || image[1u64] != b'E'
+        || image[2u64] != b'L'
+        || image[3u64] != b'F' {
+        return Error("recipe \(expected_root) does not contain a valid ELF executable")
+    }
+    Ok((take target, take image))
+}
+
+fn serve_assemble_recipe(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    host_target: String,
+    recipe_root: String,
+    code_store: Option[String],
+    output_path: String,
+    json: bool,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
+    if !is_lower_hex_64(clone(recipe_root)) {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "recipe root must be 64 lowercase hex digits",
+        )
+    }
+    let mut lock_flag: Option[String] = None
+    let mut conflicts = option.is_some(request.positional)
+    let mut no_debug_bundle = false
+    let mut has_opt_goal = false
+    let mut runtime_path: Option[String] = None
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag == "--frozen" {
+            lock_flag = Some("--frozen")
+        } else if flag == "--locked" && option.is_none(lock_flag) {
+            lock_flag = Some("--locked")
+        } else if flag == "--offline" && option.is_none(lock_flag) {
+            lock_flag = Some("--offline")
+        } else if flag == "--no-debug-bundle" {
+            no_debug_bundle = true
+        } else if flag == "--opt-goal" {
+            has_opt_goal = true
+        } else if flag == "--backend" {
+            match view opt.value {
+                Some(v) if v == "cranelift" || v == "llvm" => (),
+                _ => return invalid_output(
+                    "build",
+                    "execute",
+                    json,
+                    Some("request"),
+                    "expected cranelift or llvm",
+                ),
+            }
+        } else if flag == "--runtime" {
+            runtime_path = clone(opt.value)
+        } else if flag == "--inputs"
+            || flag == "--entry"
+            || flag == "--libraries"
+            || flag == "--source-core"
+            || flag == "--source-std"
+            || flag == "--image"
+            || flag == "--core-product"
+            || flag == "--target"
+            || flag == "--dir"
+            || flag == "--grant" {
+            conflicts = true
+        } else if flag == "--set" {
+            if let Some(v) = view opt.value {
+                if string.starts_with(v, "build.root_limit=")
+                    || string.starts_with(v, "place.n_place=")
+                    || string.starts_with(v, "build.stack.reserve_bytes=")
+                    || string.starts_with(v, "host.data.") {
+                    conflicts = true
+                }
+            }
+        }
+    }
+    if let Some(lf) = lock_flag {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "\(lf) needs a workspace lock; --recipe has none",
+        )
+    }
+    if no_debug_bundle {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "--no-debug-bundle requires a source executable build",
+        )
+    }
+    if has_opt_goal {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "--opt-goal requires an ordinary source native executable",
+        )
+    }
+    if conflicts {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "--recipe supplies source, target, limits and grants",
+        )
+    }
+    let Some(store_dir) = code_store else {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "--recipe requires --code-store DIR",
+        )
+    }
+    if let Some(rt) = runtime_path {
+        if let Error(msg) = check_runtime_path(d, rt) {
+            return invalid_output("build", "execute", json, Some("request"), msg)
+        }
+    }
+    let recipe_path = "\(store_dir)/recipes/\(recipe_root)"
+    let raw = match read_any_file(d, clone(recipe_path), MAX_RECIPE_BYTES) {
+        Ok(take b) => take b,
+        Error(_) => return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "recipe \(recipe_root) not found in code store \(store_dir)",
+        ),
+    }
+    let (target, take image) = match decode_direct_recipe(raw, clone(recipe_root)) {
+        Ok(take pair) => take pair,
+        Error(msg) => return invalid_output("build", "execute", json, Some("request"), msg),
+    }
+    if let Error(msg) = admit_target(clone(target), "Executable") {
+        return invalid_output("build", "execute", json, Some("request"), msg)
+    }
+    if target != host_target {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "no staged target shell for \(target); standalone native hirsel supports \(host_target)",
+        )
+    }
+    if let Error(msg) = save_exe(clone(output_path), clone(image)) {
+        if json {
+            return driver.json_build_write_refused(output_path)
+        }
+        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+    }
+    if json {
+        let identity = hex_of_digest(std.sha256.hash(image))
+        let native = "{\"executable\":\(quote_json(output_path)),\"identity\":\(quote_json(identity)),\"linked\":true,\"observation_mode\":false,\"debug_lines\":false}"
+        let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":{\"accepted\":true,\"native\":\(native)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        return render.Output(status: 0u8, out: take out, err: "")
+    }
+    render.Output(status: 0u8, out: "built \(output_path)\n", err: "")
+}
+
+fn strip_recipe_emit_options(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> parse.Request {
+    let mut kept: List[parse.Given] = list.new()
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag != "--emit" && flag != "--code-store" && flag != "--json" {
+            list.push(mut kept, clone(opt))
+        }
+    }
+    parse.Request(
+        command: request.command,
+        options: take kept,
+        positional: clone(request.positional),
+        arguments: clone(request.arguments),
+    )
+}
+
+fn serve_emit_recipe(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    code_store: String,
+    target: String,
+    backend: String,
+    release: bool,
+    json: bool,
+) -> render.Output waits {
+    let Some(rel_store) = normalize_rel(clone(code_store)) else {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "--code-store \(code_store) escapes the workspace; standalone native hirsel writes only inside the workspace",
+        )
+    }
+    let build_req = strip_recipe_emit_options(commands, request)
+    let mut held: List[prepared_run.HeldFixture] = list.new()
+    let image = match driver.serve(d, t, launcher, commands, build_req, mut held) {
+        driver.Emitted(take emission) => {
+            let driver.Emission(image: take img, ..) = take emission
+            take img
+        },
+        driver.Shown(take out) => {
+            if !json {
+                return take out
+            }
+            let detail = string.trim(out.err)
+            let msg = if string.starts_with(detail, "hirsel: ") {
+                clone(string.slice(detail, 8u64, string.byte_len(detail)))
+            } else if string.is_empty(detail) {
+                "build failed"
+            } else {
+                clone(detail)
+            }
+            let q_msg = quote_json(msg)
+            return render.Output(
+                status: if out.status == 0u8 { 1u8 } else { out.status },
+                out: "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":1,\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"refusal\",\"code\":\"build_refused\",\"message\":\(q_msg)}],\"error\":{\"code\":\"build_refused\",\"exit_class\":\"negative\",\"message\":\(q_msg),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
+                err: "",
+            )
+        },
+        driver.Handed(_) => return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "build --emit recipe handed off a launch unexpectedly",
+        ),
+    }
+    let recipe_bytes = encode_direct_recipe(target, backend, release, image)
+    let root_hex = hex_of_digest(std.sha256.hash(recipe_bytes))
+    let recipes_dir_rel = if rel_store == "." {
+        "recipes"
+    } else {
+        "\(rel_store)/recipes"
+    }
+    let Ok(recipes_dir) = std.dir.create_dir_all(d, clone(recipes_dir_rel)) else {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "cannot create code store directory \(recipes_dir_rel)",
+        )
+    }
+    if let Error(_) = std.file.replace(recipes_dir, clone(root_hex), take recipe_bytes) {
+        return invalid_output(
+            "build",
+            "execute",
+            json,
+            Some("request"),
+            "cannot write recipe \(root_hex) to code store \(code_store)",
+        )
+    }
+    if json {
+        let out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Published\",\"effect\":\"committed\"},\"result\":{\"recipe\":\(quote_json(root_hex))},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        return render.Output(status: 0u8, out: take out, err: "")
+    }
+    render.Output(status: 0u8, out: "\(root_hex)\n", err: "")
+}
+
+fn check_runtime_path(d: Dir, runtime_path: String) -> Result[(), String] waits {
+    if string.is_empty(runtime_path) || has_nul(clone(runtime_path)) {
+        return Error("--runtime requires a nonempty path without NUL")
+    }
+    let raw = match read_any_file(d, clone(runtime_path), MAX_RUNTIME_BYTES) {
+        Ok(take data) => take data,
+        Error(_) => return Error("cannot read --runtime \(runtime_path)"),
+    }
+    if !driver_call.verify_runtime_shell(raw) {
+        return Error("--runtime \(runtime_path) does not match the pinned native Direct target shell")
+    }
+    Ok(())
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    host_target: String,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> Option[render.Output] waits {
+    let command = clone(commands[request.command].name)
+    let json = parse.has_option(commands, request, "--json")
+
+    // 1. Fail-closed `--remote` on `build` and `test` with full policy admission.
+    if parse.has_option(commands, request, "--remote") {
+        if command == "build" {
+            return Some(serve_remote_build(d, commands, request, json))
+        }
+        if command == "test" {
+            return Some(serve_remote_test(commands, request, json))
+        }
+    }
+
+    // 2. Non-App `--member` refusal (upgraded to full `app.hirsel` support in Slice 2).
+    if parse.has_option(commands, request, "--member")
+        && (command == "build" || command == "run" || command == "inspect") {
+        if app_applies_options(commands, request) {
+            let contract = contract_of(clone(command), false)
+            if !app_file_present(d, clone(request.positional)) {
+                return Some(invalid_output(
+                    command,
+                    contract,
+                    json,
+                    Some("arguments"),
+                    "APP-SELECT: --member selects an App member, and no app.hirsel applies here",
+                ))
+            }
+            if command == "build" && parse.has_option(commands, request, "--emit") {
+                return Some(invalid_output(
+                    command,
+                    contract,
+                    json,
+                    Some("arguments"),
+                    "APP-SELECT: --emit selects a package artifact and cannot select an App file or member",
+                ))
+            }
+        }
+    }
+
+    if command != "build" && command != "run" && command != "test" {
+        return None
+    }
+
+    // 3. Collect and validate Slice 1 flags for `build`, `run`, `test`.
+    let mut listed = false
+    let mut release = false
+    let mut product: Option[String] = None
+    let mut emit: Option[String] = None
+    let mut opt_goal: Option[String] = None
+    let mut target = clone(host_target)
+    let mut explicit_target = false
+    let mut backend: Option[String] = None
+    let mut engines: List[String] = list.new()
+    let mut runtime_path: Option[String] = None
+    let mut recipe_root: Option[String] = None
+    let mut code_store: Option[String] = None
+    let mut output_path: Option[String] = None
+    let mut no_debug_bundle = false
+    let mut release_manifest = false
+    let mut logical_charge_report = false
+    let mut coverage_on = false
+    let mut test_replay = false
+    let mut test_laws = false
+    let mut test_debug = false
+    let mut test_sim = false
+    let mut test_explain = false
+    let mut has_corpus = false
+    let mut has_emulator = false
+    let mut has_seeds = false
+    let mut has_seed = false
+
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag == "--list" {
+            listed = true
+        } else if flag == "--release" {
+            release = true
+        } else if flag == "--product" {
+            product = clone(opt.value)
+        } else if flag == "--emit" {
+            emit = clone(opt.value)
+        } else if flag == "--opt-goal" {
+            opt_goal = clone(opt.value)
+        } else if flag == "--target" {
+            if let Some(v) = opt.value {
+                target = clone(v)
+                explicit_target = true
+            }
+        } else if flag == "--backend" {
+            let Some(v) = opt.value else {
+                let expected = if command == "test" {
+                    "expected eval, cranelift or llvm"
+                } else {
+                    "expected cranelift or llvm"
+                }
+                return Some(invalid_output(
+                    command,
+                    contract_of(clone(command), listed),
+                    json,
+                    Some("request"),
+                    expected,
+                ))
+            }
+            if command == "test" {
+                match parse_test_engines(clone(v)) {
+                    Ok(take xs) => { engines = take xs },
+                    Error(msg) => return Some(invalid_output(
+                        command,
+                        contract_of(clone(command), listed),
+                        json,
+                        Some("request"),
+                        msg,
+                    )),
+                }
+            } else {
+                if v != "cranelift" && v != "llvm" {
+                    return Some(invalid_output(
+                        command,
+                        contract_of(clone(command), listed),
+                        json,
+                        Some("request"),
+                        "expected cranelift or llvm",
+                    ))
+                }
+                backend = Some(clone(v))
+            }
+        } else if flag == "--runtime" {
+            runtime_path = clone(opt.value)
+        } else if flag == "--recipe" {
+            recipe_root = clone(opt.value)
+        } else if flag == "--code-store" {
+            code_store = clone(opt.value)
+        } else if flag == "-o" {
+            output_path = clone(opt.value)
+        } else if flag == "--no-debug-bundle" {
+            no_debug_bundle = true
+        } else if flag == "--manifest" {
+            release_manifest = true
+        } else if flag == "--logical-charge-report" {
+            logical_charge_report = true
+        } else if flag == "--coverage"
+            || flag == "--coverage-out"
+            || flag == "--coverage-base"
+            || flag == "--coverage-targets"
+            || flag == "--coverage-runs" {
+            coverage_on = true
+        } else if flag == "--replay" {
+            test_replay = true
+        } else if flag == "--laws" {
+            test_laws = true
+        } else if flag == "--debug" {
+            test_debug = true
+        } else if flag == "--sim" {
+            test_sim = true
+        } else if flag == "--explain" {
+            test_explain = true
+        } else if flag == "--property-corpus" {
+            has_corpus = true
+        } else if flag == "--emulator" {
+            has_emulator = true
+        } else if flag == "--seeds" {
+            has_seeds = true
+        } else if flag == "--seed" {
+            has_seed = true
+        }
+    }
+
+    let contract = contract_of(clone(command), listed)
+
+    // 4. Validate `--product` / wasm compute on `build`.
+    if command == "build" {
+        let wasm_flag = (explicit_target
+            && (target == "wasm32" || target == "wasm32-unknown-unknown"))
+            || emit == Some("wasm")
+        let is_compute = match view product {
+            Some(p) => {
+                if p == "place" {
+                    if wasm_flag {
+                        return Some(invalid_output(
+                            command,
+                            contract,
+                            json,
+                            Some("request"),
+                            "--product place builds native code; a wasm32 target or --emit wasm builds --product compute",
+                        ))
+                    }
+                    false
+                } else if p == "compute" {
+                    true
+                } else {
+                    return Some(invalid_output(
+                        command,
+                        contract,
+                        json,
+                        Some("request"),
+                        "--product expects place or compute, not \(p)",
+                    ))
+                }
+            },
+            None => wasm_flag,
+        }
+        if is_compute {
+            return Some(invalid_output(
+                command,
+                contract,
+                json,
+                Some("request"),
+                "standalone native hirsel does not include the freestanding wasm32 compute backend",
+            ))
+        }
+    }
+
+    // 5. Validate `--emit` and `--opt-goal`.
+    let mut emit_recipe = false
+    let mut kind = "Executable"
+    if let Some(ev) = view emit {
+        if ev == "recipe" {
+            if option.is_some(opt_goal) {
+                return Some(invalid_output(
+                    command,
+                    contract,
+                    json,
+                    Some("request"),
+                    "--opt-goal is unavailable for --emit recipe",
+                ))
+            }
+            if command != "build"
+                || option.is_none(code_store)
+                || option.is_some(recipe_root)
+                || option.is_some(output_path)
+                || no_debug_bundle
+                || release_manifest
+                || logical_charge_report {
+                return Some(invalid_output(
+                    command,
+                    contract,
+                    json,
+                    Some("request"),
+                    "--emit recipe requires build --code-store DIR and refuses executable output options",
+                ))
+            }
+            emit_recipe = true
+        } else if ev == "exe" {
+            kind = "Executable"
+        } else if ev == "staticlib" {
+            if command != "build" {
+                return Some(invalid_output(
+                    command,
+                    contract,
+                    json,
+                    Some("request"),
+                    "\(command): --emit staticlib is only supported by build",
+                ))
+            }
+            kind = "StaticLibrary"
+        } else if ev == "module" {
+            if command != "build" {
+                return Some(invalid_output(
+                    command,
+                    contract,
+                    json,
+                    Some("request"),
+                    "\(command): --emit module is only supported by build",
+                ))
+            }
+            if release {
+                return Some(invalid_output(
+                    command,
+                    contract,
+                    json,
+                    Some("request"),
+                    "build: --emit module cannot be combined with --release",
+                ))
+            }
+            kind = "Module"
+        } else {
+            return Some(invalid_output(
+                command,
+                contract,
+                json,
+                Some("request"),
+                "--emit expects exe, staticlib or module",
+            ))
+        }
+    }
+
+    // 6. Handle `build --recipe HASH` before source-target checks (`--recipe` forbids `--target`).
+    if command == "build" {
+        if let Some(root) = recipe_root {
+            let out = match output_path {
+                Some(p) => clone(p),
+                None => "program",
+            }
+            return Some(serve_assemble_recipe(
+                d,
+                commands,
+                request,
+                host_target,
+                root,
+                code_store,
+                out,
+                json,
+                save_exe,
+            ))
+        }
+    }
+
+    // 7. Validate `--target` admission and host-Direct availability.
+    if let Error(msg) = admit_target(clone(target), clone(kind)) {
+        return Some(invalid_output(command, contract, json, Some("request"), msg))
+    }
+    if kind != "Executable" {
+        let kind_name = if kind == "StaticLibrary" { "staticlib" } else { "module" }
+        return Some(invalid_output(
+            command,
+            contract,
+            json,
+            Some("request"),
+            "standalone native hirsel currently emits executables only; --emit \(kind_name) is unavailable",
+        ))
+    }
+    if target != host_target {
+        let msg = if command == "build" {
+            "no staged target shell for \(target); standalone native hirsel supports \(host_target)"
+        } else {
+            "target \(target) cannot be executed on host \(host_target) without a cross runner"
+        }
+        return Some(invalid_output(command, contract, json, Some("request"), msg))
+    }
+
+    // 8. Validate `test --backend` conflicts & eval engine availability.
+    if command == "test" && !list.is_empty(engines) {
+        let engine_has_eval = contains_str(engines, "eval")
+        let engine_several = list.len(engines) > 1u64
+        if engine_several || engine_has_eval {
+            let conflict: Option[String] = if test_replay {
+                Some("--replay")
+            } else if test_debug {
+                Some("--debug")
+            } else if test_laws {
+                Some("--laws")
+            } else if coverage_on {
+                Some("--coverage")
+            } else if has_corpus {
+                Some("--property-corpus")
+            } else if test_explain {
+                Some("--explain")
+            } else if has_emulator {
+                Some("--emulator")
+            } else if engine_has_eval && test_sim {
+                Some("--sim")
+            } else if engine_has_eval && has_seeds {
+                Some("--seeds")
+            } else if engine_has_eval && has_seed {
+                Some("--seed")
+            } else {
+                None
+            }
+            if let Some(cflag) = conflict {
+                let msg = if engine_has_eval {
+                    "test: --backend eval cannot take \(cflag)"
+                } else {
+                    "test: several engines cannot take \(cflag)"
+                }
+                return Some(invalid_output(command, contract, json, Some("request"), msg))
+            }
+        }
+        if !listed && engine_has_eval {
+            return Some(invalid_output(
+                command,
+                contract,
+                json,
+                Some("request"),
+                "test: --backend eval is unavailable in standalone native hirsel; use cranelift or llvm",
+            ))
+        }
+    }
+
+    // 9. Validate `--runtime ARCHIVE` against the pinned Direct target shell.
+    if let Some(rt) = runtime_path {
+        if let Error(msg) = check_runtime_path(d, rt) {
+            return Some(invalid_output(command, contract, json, Some("request"), msg))
+        }
+    }
+
+    // 10. Handle `build --emit recipe --code-store DIR`.
+    if emit_recipe {
+        let Some(store_dir) = code_store else {
+            return Some(invalid_output(
+                command,
+                contract,
+                json,
+                Some("request"),
+                "--emit recipe requires build --code-store DIR and refuses executable output options",
+            ))
+        }
+        let eff_backend = match backend {
+            Some(b) => clone(b),
+            None => if release { "llvm" } else { "cranelift" },
+        }
+        return Some(serve_emit_recipe(
+            d,
+            t,
+            launcher,
+            commands,
+            request,
+            store_dir,
+            target,
+            eff_backend,
+            release,
+            json,
+        ))
+    }
+
+    None
+}

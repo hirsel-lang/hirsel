@@ -606,7 +606,7 @@ def verify_test_rerun(*, require_repo_wasm_laws: bool = False) -> None:
     assert no_tests["error"]["code"] == "no_tests", no_tests
 
     rc, out, err = _run(["test", "hirsel-core-diag", "--rerun", "--backend", "eval"], compiler)
-    assert rc == 70 and "test is not served" in err, (rc, out, err)
+    assert rc == 2 and "--backend eval is unavailable" in err, (rc, out, err)
 
     with tempfile.TemporaryDirectory(prefix="rerun-fail-") as tmp:
         ws = Path(tmp)
@@ -794,6 +794,133 @@ def verify_test_parallel() -> None:
             assert rc_t == 2 and err_t != "", (bad_flags, rc_t, out_t, err_t)
 
 
+def verify_compiler_arm_flags() -> None:
+    shell_path = _hirsel_path().parent / "toolchain" / "shell"
+    with tempfile.TemporaryDirectory(prefix="compiler-arm-flags-") as tmp:
+        d = Path(tmp)
+        (d / "hirsel.hcfg").write_text(
+            'pkg_v1.Package(\n'
+            '    name: "local/flags",\n'
+            '    version: "1.0.0",\n'
+            '    min_hirsel: "0.6.0",\n'
+            '    charge: ChargeV1,\n'
+            '    sources: [("main.hirsel", "main")],\n'
+            '    dependencies: [],\n'
+            '    program: Some(Program(module: Some("main"), grants: Some([]))),\n'
+            '    tests: Some(Tests(sources: [("tests.hirsel", "tests")])),\n'
+            ')\n'
+        )
+        (d / "hirsel.lock").write_text(
+            '// hirsel.lock: written by hirsel; do not edit.\n'
+            'pkg_v1.Lock(\n'
+            '    packages: [\n'
+            '        ("local/flags@1", LockRow(\n'
+            '            kind: Member(\n'
+            '                version: "1.0.0",\n'
+            '                dir: ".",\n'
+            '            ),\n'
+            '            edges: [],\n'
+            '        )),\n'
+            '    ],\n'
+            ')\n'
+        )
+        (d / "main.hirsel").write_text("pub fn main() -> Result[(), Exit] { Ok(()) }\n")
+        (d / "tests.hirsel").write_text("@test\nfn ok_law() -> Result[(), ()] { Ok(()) }\n")
+
+        # 1. Positive host Direct invocations for --release, --target, --backend, --runtime.
+        for args in (
+            ["build", ".", "--release", "-o", "b_rel", "--json"],
+            ["build", ".", "--target", "x86_64-unknown-linux-gnu", "--backend", "llvm", "-o", "b_llvm"],
+            ["build", ".", "--backend", "cranelift", "--runtime", str(shell_path), "-o", "b_rt"],
+            ["run", ".", "--release", "--backend", "llvm", "--target", "x86_64-unknown-linux-gnu", "--runtime", str(shell_path)],
+            ["test", ".", "--release", "--backend", "cranelift,llvm", "--target", "x86_64-unknown-linux-gnu", "--runtime", str(shell_path), "--json"],
+            ["test", ".", "--list", "--backend", "eval", "--json"],
+        ):
+            rc, out, err = _run(args, d)
+            assert rc == 0, (args, rc, out, err)
+        assert subprocess.run([str(d / "b_rel")], cwd=d, env={}).returncode == 0
+        assert subprocess.run([str(d / "b_llvm")], cwd=d, env={}).returncode == 0
+        assert subprocess.run([str(d / "b_rt")], cwd=d, env={}).returncode == 0
+
+        # 2. --emit recipe + --recipe code-store round-trip and tamper refusal.
+        rc, out, err = _run(["build", ".", "--emit", "recipe", "--code-store", "cs"], d)
+        assert rc == 0 and err == "" and len(out.strip()) == 64, (rc, out, err)
+        root_hash = out.strip()
+        rc, out, err = _run(["build", ".", "--emit", "recipe", "--code-store", "cs", "--json"], d)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="build", contract="execute", exit_code=0)
+        assert doc["outcome"] == {"kind": "Published", "effect": "committed"}, doc
+        assert doc["result"] == {"recipe": root_hash}, doc
+
+        rc, out, err = _run(["build", "--recipe", root_hash, "--code-store", "cs", "-o", "from_recipe"], d)
+        assert rc == 0 and err == "" and out == "built from_recipe\n", (rc, out, err)
+        assert subprocess.run([str(d / "from_recipe")], cwd=d, env={}).returncode == 0
+
+        rc, out, err = _run(["build", "--recipe", root_hash, "--code-store", "cs", "-o", "from_recipe_j", "--json"], d)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="build", contract="execute", exit_code=0)
+        assert doc["outcome"] == {"kind": "Built", "effect": "committed"}, doc
+        assert doc["result"]["native"]["executable"] == "from_recipe_j", doc
+        assert subprocess.run([str(d / "from_recipe_j")], cwd=d, env={}).returncode == 0
+
+        recipe_file = d / "cs" / "recipes" / root_hash
+        raw = recipe_file.read_bytes()
+        recipe_file.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        rc, out, err = _run(["build", "--recipe", root_hash, "--code-store", "cs", "-o", "tampered"], d)
+        assert rc == 2 and "digest mismatch" in err and not (d / "tampered").exists(), (rc, out, err)
+
+        # 3. Validation refusals (target, backend, runtime, recipe, non-App --member, --remote policy).
+        for args, cmd, contract, needle in (
+            (["build", ".", "--target", "bogus-triple", "--json"], "build", "execute", "unsupported native target"),
+            (["build", ".", "--target", "aarch64-apple-ios", "--json"], "build", "execute", "Xcode-signed app bundle"),
+            (["build", ".", "--target", "aarch64-unknown-linux-gnu", "--json"], "build", "execute", "no staged target shell"),
+            (["run", ".", "--target", "aarch64-unknown-linux-gnu", "--json"], "run", "execute", "cannot be executed on host"),
+            (["build", ".", "--backend", "bogus", "--json"], "build", "execute", "expected cranelift or llvm"),
+            (["test", ".", "--backend", "eval", "--json"], "test", "execute", "--backend eval is unavailable"),
+            (["test", ".", "--backend", "cranelift,cranelift", "--json"], "test", "execute", "duplicate test backend"),
+            (["build", ".", "--runtime", "main.hirsel", "--json"], "build", "execute", "does not match the pinned native Direct target shell"),
+            (["build", ".", "--runtime", "missing.shell", "--json"], "build", "execute", "cannot read --runtime"),
+            (["build", "--recipe", "nothex", "--code-store", "cs", "--json"], "build", "execute", "64 lowercase hex"),
+            (["build", "--recipe", root_hash, "--json"], "build", "execute", "--recipe requires --code-store DIR"),
+            (["build", ".", "--recipe", root_hash, "--code-store", "cs", "--json"], "build", "execute", "--recipe supplies source, target, limits and grants"),
+            (["build", ".", "--member", "web", "--json"], "build", "execute", "APP-SELECT: --member selects an App member"),
+            (["run", ".", "--member", "web", "--json"], "run", "execute", "APP-SELECT: --member selects an App member"),
+            (["build", ".", "--remote", "https://builder.example", "--json"], "build", "execute", "build --remote requires --release"),
+            (["build", ".", "--release", "--remote", "https://builder.example", "--target", "x86_64-unknown-linux-gnu", "--json"], "build", "execute", "is unavailable with build --remote"),
+            (["test", ".", "--remote", "https://runner.example", "--workspace", "--json"], "test", "execute", "is unavailable with test --remote"),
+        ):
+            rc, out, err = _run(args, d)
+            assert rc == 2 and err == "", (args, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command=cmd, contract=contract, exit_code=2)
+            assert doc["error"]["code"] == "invalid_input" and needle in doc["error"]["message"], (args, doc)
+
+        # 4. Fail-closed ungranted --remote on build and test (exit 69 blocked/unavailable).
+        for args, cmd, needle in (
+            (["build", ".", "--release", "--remote", "https://builder.example", "--json"], "build", "remote builder unavailable"),
+            (["test", ".", "--remote", "https://runner.example", "--json"], "test", "remote test runner unavailable"),
+        ):
+            rc, out, err = _run(args, d)
+            assert rc == 69 and err == "", (args, rc, out, err)
+            doc = json.loads(out)
+            assert doc["v"] == 2 and doc["command"] == cmd and doc["contract"] == "execute", doc
+            assert doc["exit"] == 69 and doc["exit_class"] == "blocked", doc
+            assert doc["outcome"] == {"kind": "Blocked", "effect": "none"}, doc
+            assert doc["error"]["code"] == "unavailable" and doc["error"]["retry"] == {"kind": "read"}, doc
+            assert needle in doc["error"]["message"], doc
+            assert doc["diagnostics"][0]["kind"] == "transport" and doc["diagnostics"][0]["code"] == "unavailable", doc
+
+        # 5. build --remote refuses when app.hirsel applies.
+        (d / "app.hirsel").write_text("// stub app\n")
+        rc, out, err = _run(["build", ".", "--release", "--remote", "https://builder.example", "--json"], d)
+        assert rc == 2 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="build", contract="execute", exit_code=2)
+        assert "an App build takes no --remote" in doc["error"]["message"], doc
+
+
 def verify_all(
     workspace_member: str = "hirsel-source",
     *,
@@ -807,6 +934,7 @@ def verify_all(
     try:
         verify_compiler_workspace(workspace_member)
         verify_acceptance_cases()
+        verify_compiler_arm_flags()
         verify_test_fixtures(require_repo_wasm_laws=require_repo_wasm_laws)
         verify_test_rerun(require_repo_wasm_laws=require_repo_wasm_laws)
         verify_test_parallel()
