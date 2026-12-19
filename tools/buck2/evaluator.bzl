@@ -205,9 +205,3 @@ def evaluator_packages(scratch_sh):
             scratch_sh = scratch_sh,
             sources = native.glob(inputs, exclude = tests),
         )
-    _eval_package(
-        name = "registry-package",
-        program = "registry",
-        scratch_sh = scratch_sh,
-        sources = native.glob(common + std + ["compiler/hirsel-registry-check/*.hirsel"], exclude = tests + ["compiler/**/*_law.hirsel"]),
-    )

@@ -75,7 +75,6 @@ class CargoFixturesTest(unittest.TestCase):
             ("crates/hirsel-cli/submission.ir", "root//:submission-package"),
             ("crates/hirsel-cli/submission.digest", "root//:submission-package[digest]"),
             ("crates/hirsel-worker/submission.ir", "root//:submission-package"),
-            ("crates/hirsel-worker/registry.ir", "root//:registry-package"),
         ):
             self.assertEqual(discovered[rel_path], target)
         self.assertNotIn("tools/toolchain-dist/release-trust/keys.json", discovered)

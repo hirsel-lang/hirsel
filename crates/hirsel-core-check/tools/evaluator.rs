@@ -117,26 +117,7 @@ fn main() -> io::Result<()> {
         PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
     ];
     let (worker, entry);
-    let (domain, roots): (Option<&str>, &[&str]) = if program == "registry" {
-        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
-        packages.insert(
-            0,
-            modules(
-                &sources.join("compiler/hirsel-registry-check"),
-                "hirsel.ai/registry_check",
-                &[
-                    ("manifest", "manifest"),
-                    ("closure", "manifest"),
-                    ("reply", "manifest"),
-                ],
-                &["core", "std", "hirsel.ai/source"],
-            ),
-        );
-        (
-            Some("hirsel.registry-check.v3"),
-            &["hirsel.ai/registry_check@1/manifest/worker"],
-        )
-    } else if program == "post_release" {
+    let (domain, roots): (Option<&str>, &[&str]) = if program == "post_release" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
             0,

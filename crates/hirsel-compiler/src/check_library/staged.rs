@@ -3,6 +3,7 @@ use super::wire::{PackageInput, write_wire_history, write_wire_packages};
 use super::{CheckLibraryCaps, CheckedLibrary, HistoryRow, run_wire, validate_input_limits};
 use crate::{Refusal, Service, supervise::InputControl, unavailable};
 use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::hirsel_version::HirselVersion;
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -24,6 +25,7 @@ pub(crate) struct Manifest {
 
 pub(crate) fn run(
     service: &Service,
+    running: &HirselVersion,
     caps: CheckLibraryCaps,
     manifest: Manifest,
     socket: UnixStream,
@@ -38,6 +40,7 @@ pub(crate) fn run(
     socket.set_nonblocking(true).map_err(unavailable)?;
     run_wire(
         service,
+        running,
         manifest.head.root,
         caps,
         cancelled,

@@ -245,6 +245,6 @@ fn the_read_source_binding_serves_that_argv_alone() {
         served(read_source::WORKER_ARG),
         std::fs::canonicalize(&pinned).unwrap()
     );
-    assert_eq!(served(crate::check_library::WORKER_ARG), engine_free);
+    assert_eq!(served(crate::grant::workspace::WORKER_ARG), engine_free);
     assert_eq!(served(hirsel_core_ids::module_build::WORKER), hirsel);
 }

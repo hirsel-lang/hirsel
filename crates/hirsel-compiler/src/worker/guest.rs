@@ -4,6 +4,7 @@ use super::{EVALUATE_WORKER, Reply, run_with};
 use crate::{EvaluateLimits, Limit, Refusal, Service, supervise::Capture, unavailable};
 use hirsel_config_schema::install_layout::{GUEST_WORKER, LIBEXEC, compiler_installation};
 use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::hirsel_version::HirselVersion;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -19,6 +20,7 @@ const INVENTORY_BYTES: u64 = 1 << 20;
 pub(crate) struct Producer {
     service: Service,
     executable: crate::pinned::Pinned,
+    running: HirselVersion,
     store: TempDir,
     limit: u64,
     held: Mutex<u64>,
@@ -33,6 +35,7 @@ impl Producer {
         manifest: &[u8],
         providers: &[u8],
         approved: ContentHash,
+        running: HirselVersion,
         limit: u64,
         host: &Service,
     ) -> io::Result<Self> {
@@ -86,6 +89,7 @@ impl Producer {
                     digest: executable,
                 },
             ),
+            running,
             store,
             limit,
             held: Mutex::new(0),
@@ -101,7 +105,7 @@ impl Producer {
         limit: u64,
         host: &Service,
     ) -> io::Result<Self> {
-        let (installed, _) = compiler_installation(compiler)?;
+        let (installed, running) = compiler_installation(compiler)?;
         let root = installed
             .or_else(|| compiler.parent())
             .ok_or_else(|| io::Error::other("hirsel has no directory"))?
@@ -123,6 +127,7 @@ impl Producer {
             &inventory("manifest")?,
             &inventory("providers")?,
             approved,
+            running,
             limit,
             host,
         )
@@ -174,8 +179,19 @@ impl Producer {
             &mut output,
             false,
             input.len() as u64,
-            false,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn jobs(&self) -> &Path {
+        &self.service.scratch
+    }
+
+    /// The producer's service, once its executable still matches the pin,
+    /// and the release it checks minimums against, for one `__check-library` run.
+    pub(crate) fn library(&self) -> Result<(&Service, &HirselVersion), Refusal> {
+        self.executable.verify()?;
+        Ok((&self.service, &self.running))
     }
 
     fn accepted(&self, key: ContentHash, limit: u64) -> Option<(File, u64)> {
@@ -427,7 +443,17 @@ else:
         1,
         caps.input_bytes,
     );
-    let bind = |m: &[u8], p: &[u8]| Producer::open(&path, m, p, pin, 64, &host);
+    let bind = |m: &[u8], p: &[u8]| {
+        Producer::open(
+            &path,
+            m,
+            p,
+            pin,
+            HirselVersion::from_release(None).unwrap(),
+            64,
+            &host,
+        )
+    };
     assert!(bind(b"edited", b"providers").is_err());
     assert!(bind(b"sources", b"changed").is_err());
     let owner = bind(b"sources", b"providers").unwrap();

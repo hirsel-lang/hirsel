@@ -36,7 +36,7 @@ def worker_sources(compiler=bootstrap.PACKAGE):
         raise bootstrap.Refused("guest archive input differs from the reader inventory")
     paths = [(reader / name, unit) for name, unit in selected]
     for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel", "guest_resolve.hirsel",
-                 "sizing.hirsel"):
+                 "guest_library.hirsel", "sizing.hirsel"):
         paths.append((compiler / name, "guest_worker"))
     paths.append((compiler / "guest_entry.hirsel", "main"))
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)
@@ -69,7 +69,7 @@ def package_inputs(directory, *, workspace_root=False):
 def workspace_inputs(workspace):
     rows = [(Path(name), "workspace", (workspace / name).read_bytes())
             for name in ("hirsel.hcfg", "hirsel.test.lock")]
-    for package in ("hirsel-source", "hirsel-guest-eval"):
+    for package in ("hirsel-source", "hirsel-guest-eval", "hirsel-registry-check"):
         rows.extend((package / path, unit, data)
                     for path, unit, data in package_inputs(workspace / package))
     return tuple(rows)
@@ -122,7 +122,10 @@ def stage_reference(root, compiler=bootstrap.PACKAGE, *, target):
     header = header.replace(deps, deps.rstrip() + extra + "\n    ", 1)
     original = bootstrap._list(header, "sources")
     header = header.replace(original, original.rstrip() + "\n" + rows + "    ", 1)
-    production = header + "\n" + program
+    # Only the supervisor's memory cap refuses memory: status 102,
+    # `run stop: HostMemory`, which it answers as Limit::Memory.
+    build = "    build: Some(Build(root_limit: Some(9223372036854775807))),\n"
+    production = header + "\n" + build + program
     manifest = (Path(compiler.name) / "hirsel.hcfg", "manifest", production.encode())
     identity = worker_identity(producer, (*sources, manifest), workspace, standard, providers)
     shutil.copytree(compiler.parent, root, ignore=shutil.ignore_patterns(compiler.name))
@@ -181,7 +184,7 @@ def stage_reference(root, compiler=bootstrap.PACKAGE, *, target):
 """)
     laws = ("    tests: Some(Tests(\n        sources: [\n" + "\n".join(tests)
             + "\n        ],\n        grants: [],\n        runs: [],\n    )),\n")
-    (package / "hirsel.hcfg").write_text(header + "\n" + laws + program)
+    (package / "hirsel.hcfg").write_text(header + "\n" + build + laws + program)
     return identity
 
 

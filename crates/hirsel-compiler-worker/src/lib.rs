@@ -5,17 +5,11 @@ use hirsel_pkg::installed::PackageRefusal;
 use std::io;
 use std::path::PathBuf;
 
-mod library;
-pub mod workspace;
-pub use library::Registry;
 pub mod module;
+pub mod workspace;
 
 /// Dispatch the engine-free worker with the programs pinned by its executable.
-pub fn serve(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    registry: Registry,
-    format: module::Program,
-) -> i32 {
+pub fn serve(compiler: hirsel_core_ids::CompilerIdentity, format: module::Program) -> i32 {
     hirsel_core_ids::ice::install();
     hirsel_core_check::working_sets::configure_allocator();
     hirsel_core_eval::validate::install();
@@ -24,7 +18,6 @@ pub fn serve(
         [arg] if arg == hirsel_compiler::grant::workspace::WORKER_ARG => {
             workspace::serve(compiler, format)
         }
-        [arg] if arg == hirsel_compiler::check_library::WORKER_ARG => registry.serve(compiler),
         _ => {
             let _ = io::Write::write_all(
                 &mut hirsel_guard::output::stderr().lock(),

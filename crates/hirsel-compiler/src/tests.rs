@@ -4,6 +4,7 @@
 use super::*;
 use c_v7_fixtures::{TestBinding, encode_c_v7, encode_c_v7_exact_size};
 use hirsel_mod::{Header, Image};
+use library_service::{CheckLibrary, guest_producer};
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
@@ -285,10 +286,17 @@ fn assert_scratch_empty(scratch: &Path) {
 #[test]
 fn g22_check_library_boundary() {
     let dir = tempfile::tempdir().unwrap();
-    let scratch = dir.path().join("scratch");
-    let worker = real_worker_path();
-    let real_service = Service::new(worker, scratch.clone(), Caps::HOST, 1, 0, u64::MAX)
-        .with_engine_free(engine_free_worker_path());
+    let host = Service::new(
+        real_worker_path(),
+        dir.path().join("host"),
+        Caps::HOST,
+        1,
+        0,
+        u64::MAX,
+    );
+    std::fs::create_dir_all(&host.scratch).unwrap();
+    let real_service = guest_producer(&host);
+    let scratch = real_service.jobs().to_path_buf();
 
     fn req<'a>(
         root: ContentHash,
@@ -701,8 +709,7 @@ fn g22_check_library_boundary() {
         |fdir: &tempfile::TempDir, shebang: &str, body: &str, caps: CheckLibraryCaps| -> Refusal {
             let fscratch = fdir.path().join("scratch");
             let worker = make_worker(fdir.path(), shebang, body);
-            let svc = Service::new(worker.clone(), fscratch.clone(), Caps::HOST, 1, 0, u64::MAX)
-                .with_engine_free(worker);
+            let svc = Service::new(worker, fscratch.clone(), Caps::HOST, 1, 0, u64::MAX);
             let result = svc
                 .check_library_with_caps(&req(leaf_root, &leaf_bytes, &[], &[]), caps)
                 .unwrap_err();
@@ -747,7 +754,7 @@ sys.stderr.write('confinement-denied-secret\\n'); sys.exit(1)",
     let parent_home = std::env::var("HOME").unwrap_or_default();
     let env_py = "\
 import os, sys
-allowed = {'HIRSEL_MEMORY_LIMIT','HIRSEL_JOBS','HIRSEL_WORKER_SEAL','HOME','TMPDIR','XDG_CACHE_HOME','XDG_DATA_HOME','XDG_RUNTIME_DIR','HIRSEL_CHECK_STORE','HIRSEL_CHECK_STAGING'}
+allowed = {'HIRSEL_MEMORY_LIMIT','HIRSEL_JOBS','HIRSEL_WORKER_SEAL','HOME','TMPDIR','XDG_CACHE_HOME','XDG_DATA_HOME','XDG_RUNTIME_DIR'}
 extra = sorted(k for k in os.environ if k not in allowed and not (k == 'LC_CTYPE' and os.environ[k] == 'C.UTF-8'))
 if extra:
     sys.stderr.write(f'ENV_LEAK:{extra}\\n'); sys.exit(1)
@@ -764,7 +771,7 @@ def within(path, root):
         return False
 bad = []
 job_roots = []
-for name in ['HOME', 'HIRSEL_CHECK_STORE', 'HIRSEL_CHECK_STAGING'] + sorted(k for k in os.environ if k.startswith('XDG_')):
+for name in ['HOME'] + sorted(k for k in os.environ if k.startswith('XDG_')):
     value = os.environ.get(name, '')
     real = os.path.realpath(value)
     if not value or not os.path.isabs(value) or real == scratch or not within(real, scratch):
@@ -937,14 +944,13 @@ sys.stderr.write('MEMORY_CAP_BYPASSED\\n'); sys.exit(1)";
         "import sys, time\ntime.sleep(0.5)\nsys.exit(1)",
     );
     let busy_service = Service::new(
-        busy_worker.clone(),
+        busy_worker,
         busy_scratch.clone(),
         Caps::HOST,
         1,
         0,
         u64::MAX,
-    )
-    .with_engine_free(busy_worker);
+    );
     let leaf_req = req(leaf_root, &leaf_bytes, &[], &[]);
     std::thread::scope(|scope| {
         let first = scope.spawn(|| busy_service.check_library_with_caps(&leaf_req, base_caps));
@@ -956,16 +962,19 @@ sys.stderr.write('MEMORY_CAP_BYPASSED\\n'); sys.exit(1)";
         assert_eq!(first.join().unwrap(), Err(Refusal::Rejected(String::new())));
     });
     assert_scratch_empty(&busy_scratch);
-    let checked_64 = exact_64_result.expect("64 MiB raw C must reach decoding and check");
-    assert_eq!(checked_64.root, exact_64_root.to_string());
-    assert_eq!(checked_64.header.identity, "github.com/acme/exact64@1");
-    assert_eq!(checked_64.header.version, "1.0.0");
-    assert_eq!(checked_64.header.charge, "charge-v1");
+    assert_eq!(
+        exact_64_result,
+        Err(Refusal::Unsupported(
+            "github.com/acme/exact64@1 has members outside the checked source subset".into()
+        )),
+        "64 MiB raw C must reach decoding and the checker"
+    );
 }
 
 mod c_v7_fixtures;
 mod check_library_reply;
 mod dependencies;
+mod library_service;
 mod worker_result_tests;
 
 mod pinned_worker;

@@ -14,15 +14,15 @@ fn check_library_worker_reply_matches_strict_reader() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let service = Service::new(
+    let host = Service::new(
         real_worker_path(),
-        dir.path().join("scratch"),
+        dir.path().into(),
         Caps::HOST,
         1,
         0,
         u64::MAX,
-    )
-    .with_engine_free(engine_free_worker_path());
+    );
+    let service = guest_producer(&host);
     let leaf = |name| {
         encode_c_v7(
             name,
@@ -35,7 +35,11 @@ fn check_library_worker_reply_matches_strict_reader() {
     let exact_name = "github.com/acme/wire_exact";
     let floor_name = "github.com/acme/wire_leaf";
     let (exact_root, exact_content) = leaf(exact_name);
-    crate::check_library::wire::tests::refused_history(&service, exact_root, &exact_content);
+    crate::check_library::wire::tests::refused_history(
+        service.library().unwrap(),
+        exact_root,
+        &exact_content,
+    );
     let (floor_root, floor_content) = leaf(floor_name);
     let (root, content) = encode_c_v7(
         "github.com/acme/wire",
@@ -199,56 +203,6 @@ impl<'de> Deserializer<'de> for ReaderFields<'_> {
 }
 
 #[test]
-fn check_library_worker_without_a_named_store_refuses_before_writing() {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
-    let mut command = Command::new(engine_free_worker_path());
-    if !host::without_new_privs(&mut command) {
-        return;
-    }
-    let (root, content) = encode_c_v7(
-        "github.com/acme/no_store",
-        (1, 0, 0),
-        "",
-        &[],
-        &[("leaf.hirsel", &["leaf"], b"pub fn one() -> u64 { 1 }\n")],
-    );
-    let mut request = Vec::new();
-    check_library::wire::write_wire_request(
-        &mut request,
-        &CheckLibraryRequest {
-            root,
-            content: &content,
-            closure: &[],
-            history: &[],
-        },
-        CheckLibraryCaps::REGISTRY,
-    )
-    .unwrap();
-    let cwd = tempfile::tempdir().unwrap();
-    let mut worker = command
-        .arg(check_library::WORKER_ARG)
-        .env_clear()
-        .current_dir(cwd.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    worker.stdin.take().unwrap().write_all(&request).unwrap();
-    let reply = worker.wait_with_output().unwrap();
-    let stderr = String::from_utf8(reply.stderr).unwrap();
-    assert_eq!(reply.status.code(), Some(2), "{stderr}");
-    assert!(reply.stdout.is_empty());
-    assert_eq!(
-        stderr.lines().last(),
-        Some("check_library: unavailable: HIRSEL_CHECK_STORE must name an absolute directory")
-    );
-    assert_scratch_empty(cwd.path());
-}
-
-#[test]
 fn a_new_revision_needs_its_own_root_and_authority_card() {
     if let Some(reason) = host::missing_confinement() {
         assert!(
@@ -258,15 +212,15 @@ fn a_new_revision_needs_its_own_root_and_authority_card() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let service = Service::new(
+    let host = Service::new(
         real_worker_path(),
-        dir.path().join("scratch"),
+        dir.path().into(),
         Caps::HOST,
         1,
         0,
         u64::MAX,
-    )
-    .with_engine_free(engine_free_worker_path());
+    );
+    let service = guest_producer(&host);
     let revision = |body: &[u8]| {
         encode_c_v7(
             "fixture.test/revision",
@@ -312,5 +266,5 @@ fn a_new_revision_needs_its_own_root_and_authority_card() {
     );
     assert_eq!(check(b, &new, exact).unwrap(), checked);
     assert_eq!(check(a, &old, limit).unwrap(), original);
-    assert_scratch_empty(&service.scratch);
+    assert_scratch_empty(service.jobs());
 }

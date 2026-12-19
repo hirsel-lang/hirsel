@@ -3,7 +3,7 @@ use super::{CheckLibraryCaps, CheckLibraryRequest, HistoryRow};
 use hirsel_core_ids::{ContentHash, jcs};
 use serde_json::Value;
 use std::fmt;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 
 #[cfg(test)]
 #[path = "../tests/library_wire.rs"]
@@ -17,120 +17,11 @@ pub const LIMIT_OUTPUT_PREFIX: &str = "check_library: limit: output: ";
 pub const MINIMUM_PREFIX: &str = "check_library: min-hirsel: ";
 
 pub const ID_PREFIX: &str = "check_library: compiler_id: ";
-/// An accepted worker's last diagnostic line: the source files it checked.
-pub const CHECKED_PREFIX: &str = "check_library: checked source files: ";
-/// The directory of package images the supervisor accepted, by image key.
-pub const IMAGES_ENV: &str = "HIRSEL_CHECK_IMAGES";
-/// The directory this worker produces its missing package images in.
-pub const STAGING_ENV: &str = "HIRSEL_CHECK_STAGING";
 /// The worker's private store directory.
 pub const STORE_ENV: &str = "HIRSEL_CHECK_STORE";
 /// The installed toolchain prefix the worker runs from, set only for an
 /// installed worker.
 pub const TOOLCHAIN_ENV: &str = "HIRSEL_CHECK_TOOLCHAIN";
-
-pub enum Failure {
-    Rejected(String),
-    Unsupported(String),
-    Minimum { required: String, running: String },
-    InputLimit(String),
-    OutputLimit(String),
-    Unavailable(String),
-}
-
-// The sealed registry program selects the next reads and checks every
-// budget before requesting storage. Its continuation stays off the wire.
-#[derive(serde::Deserialize)]
-enum ReadPlan {
-    Fields(u64, Vec<(String, usize)>),
-    Package(u64, String, usize, [u8; 32]),
-    Text(u64, String, usize),
-    History(u64),
-    End(usize),
-}
-
-pub fn read_wire_request<R: From<[u8; 32]> + Copy>(
-    mut reader: impl Read,
-    plan: impl Fn(Vec<u8>) -> Result<Vec<u8>, Failure>,
-    mut consume: impl FnMut(R, Vec<u8>) -> Result<(), Failure>,
-) -> Result<(R, Vec<HistoryRow>, usize), Failure> {
-    let invalid = || Failure::Unavailable("invalid registry read plan".into());
-    let mut read = |what: &str, len: usize| -> Result<Vec<u8>, Failure> {
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| {
-            Failure::Unavailable("out of memory while reserving input buffer".into())
-        })?;
-        buf.resize(len, 0);
-        reader.read_exact(&mut buf).map_err(|e| {
-            Failure::Rejected(format!("truncated request while reading {what}: {e}"))
-        })?;
-        Ok(buf)
-    };
-    let mut head = None;
-    let mut history = Vec::new();
-    let mut text = Vec::new();
-    let mut input = 2u64.to_le_bytes().to_vec();
-    input.extend(read("request magic", 4)?);
-    let reply_limit = loop {
-        let output = plan(input)?;
-        let (step, state) =
-            hirsel_core_ids::encoding::read_fixed_prefix(&output).map_err(|_| invalid())?;
-        let resume = |phase: u64| {
-            let mut input = phase.to_le_bytes().to_vec();
-            input.extend_from_slice(state);
-            input
-        };
-        input =
-            match step {
-                ReadPlan::Fields(next, fields) => {
-                    let mut input = resume(next);
-                    for (name, n) in fields {
-                        input.extend(read(&name, n)?);
-                    }
-                    input
-                }
-                ReadPlan::Package(next, name, n, root) => {
-                    let root = R::from(root);
-                    consume(root, read(&name, n)?)?;
-                    head.get_or_insert(root);
-                    resume(next)
-                }
-                ReadPlan::Text(next, name, n) => {
-                    text.push(String::from_utf8(read(&name, n)?).map_err(|_| {
-                        Failure::Rejected(format!("invalid UTF-8 in history {name}"))
-                    })?);
-                    resume(next)
-                }
-                ReadPlan::History(next) => {
-                    let [origin, identity, version]: [String; 3] = std::mem::take(&mut text)
-                        .try_into()
-                        .map_err(|_| invalid())?;
-                    let root = ContentHash(
-                        read("history root", 32)?
-                            .try_into()
-                            .map_err(|_| invalid())?,
-                    );
-                    history.push(HistoryRow {
-                        origin,
-                        identity,
-                        version,
-                        root,
-                    });
-                    resume(next)
-                }
-                ReadPlan::End(limit) => break limit,
-            };
-    };
-    match reader.read(&mut [0]) {
-        Ok(0) => Ok((head.ok_or_else(invalid)?, history, reply_limit)),
-        Ok(_) => Err(Failure::Rejected(
-            "trailing bytes in check_library request".into(),
-        )),
-        Err(error) => Err(Failure::Rejected(format!(
-            "failed reading end of request: {error}"
-        ))),
-    }
-}
 
 pub fn write_wire_request(
     writer: &mut impl Write,
@@ -282,41 +173,6 @@ pub fn canonical_json(value: &Value) -> Result<String, CanonicalError> {
     Ok(out)
 }
 
-/// Encode one compiler projection for the closed registry program.
-pub fn canonical_fragment(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, Failure> {
-    let value = serde_json::to_value(value).map_err(|e| Failure::Unavailable(e.to_string()))?;
-    bounded_canonical_json(&value, limit)
-}
-
-/// Size the canonical result before reserving the worker reply.
-pub fn bounded_canonical_json(value: &Value, limit: usize) -> Result<Vec<u8>, Failure> {
-    struct Size {
-        bytes: usize,
-        limit: usize,
-    }
-    impl fmt::Write for Size {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.bytes = self
-                .bytes
-                .checked_add(s.len())
-                .filter(|n| *n <= self.limit)
-                .ok_or(fmt::Error)?;
-            Ok(())
-        }
-    }
-    let refuse = |error: CanonicalError| match error {
-        CanonicalError::Sink => {
-            Failure::OutputLimit(format!("canonical reply exceeds {limit} bytes"))
-        }
-        number => Failure::Unsupported(number.to_string()),
-    };
-    let mut size = Size { bytes: 0, limit };
-    write_canonical_json(value, &mut size).map_err(refuse)?;
-    let mut out = String::with_capacity(size.bytes);
-    write_canonical_json(value, &mut out).map_err(refuse)?;
-    Ok(out.into_bytes())
-}
-
 /// Write `value` as RFC 8785 canonical JSON: the one canonical-JSON writer
 /// over [`serde_json::Value`].
 pub fn write_canonical_json(
@@ -396,12 +252,6 @@ mod jcs_laws {
         let expected = "{\"1\":1e-7,\"a\":333333333.33333325,\"b\":[5e-324,1e+23,4.5],\
                         \"\u{1f600}\":0,\"\u{fb33}\":1e+21}";
         assert_eq!(canonical_json(&value).as_deref(), Ok(expected));
-        assert_eq!(
-            bounded_canonical_json(&value, expected.len())
-                .ok()
-                .as_deref(),
-            Some(expected.as_bytes())
-        );
     }
 
     /// RFC 8785 §3.2.2.3 spells every number as the IEEE 754 double it is.
@@ -429,10 +279,5 @@ mod jcs_laws {
                 "{text}"
             );
         }
-        let value: Value = serde_json::from_str("[18446744073709551615]").unwrap();
-        assert!(matches!(
-            bounded_canonical_json(&value, 1 << 10),
-            Err(Failure::Unsupported(_))
-        ));
     }
 }

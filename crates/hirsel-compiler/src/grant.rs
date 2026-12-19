@@ -6,6 +6,7 @@ use crate::{
     parse_digest, read_source,
 };
 use hirsel_core_ids::ContentHash;
+use hirsel_core_ids::hirsel_version::HirselVersion;
 
 use crate::check_library::staged;
 use std::fs::Permissions;
@@ -96,13 +97,6 @@ impl Designation {
             self.workers,
             self.queue,
             u64::MAX,
-        )
-        .with_images(
-            self.images
-                .directory
-                .clone()
-                .unwrap_or_else(|| scratch.path().join("images")),
-            self.images.byte_limit,
         );
         let compiler = crate::host::canonicalize(&self.worker)?;
         let service = service.with_engine_free(compiler.with_file_name(crate::ENGINE_FREE_WORKER));
@@ -202,7 +196,8 @@ impl Designation {
             .service()
             .map_err(crate::unavailable)
             .and_then(|bound| {
-                staged::run(&bound.service, self.bounds, manifest, socket, cancelled)
+                let (service, running) = self.guest(&bound)?.library()?;
+                staged::run(service, running, self.bounds, manifest, socket, cancelled)
             });
         check_reply(checked, self.bounds)
     }
@@ -263,10 +258,15 @@ impl Designation {
         if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
             return workspace::run(self, frame, input, cancelled);
         }
-        match self.service() {
-            Ok(bound) => check(&bound.service, self.bounds, input, cancelled),
-            Err(error) => (9, error.to_string().into_bytes()),
-        }
+        let checked = self
+            .service()
+            .map_err(crate::unavailable)
+            .and_then(|bound| {
+                let (service, running) = self.guest(&bound)?.library()?;
+                run(service, running, self.bounds, Input(input), cancelled)
+                    .unwrap_or_else(|| Err(invalid_library_request()))
+            });
+        check_reply(checked, self.bounds)
     }
 
     /// Read one source member through the same confined worker service.
@@ -443,6 +443,7 @@ fn admit_root(input: &mut Input<'_>, staged: bool) -> Result<(), Refusal> {
 
 fn run(
     service: &Service,
+    running: &HirselVersion,
     caps: CheckLibraryCaps,
     mut input: Input<'_>,
     cancelled: &AtomicBool,
@@ -463,6 +464,7 @@ fn run(
     }
     Some(crate::check_library::run_cancellable(
         service,
+        running,
         &CheckLibraryRequest {
             root: head.root,
             content: head.content,
@@ -476,17 +478,6 @@ fn run(
 
 /// The tag is the private row's result. Text refusals carry UTF-8 in the
 /// reply, and success carries the length-delimited fields of CheckedLibrary.
-fn check(
-    service: &Service,
-    caps: CheckLibraryCaps,
-    input: &[u8],
-    cancelled: &AtomicBool,
-) -> (u64, Vec<u8>) {
-    let checked = run(service, caps, Input(input), cancelled)
-        .unwrap_or_else(|| Err(invalid_library_request()));
-    check_reply(checked, caps)
-}
-
 fn check_reply(checked: Result<CheckedLibrary, Refusal>, caps: CheckLibraryCaps) -> (u64, Vec<u8>) {
     match checked {
         Ok(checked) => {

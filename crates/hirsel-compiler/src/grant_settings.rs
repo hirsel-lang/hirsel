@@ -1,8 +1,15 @@
 //! The operator binds one compiler designation before admitting its first call.
-use crate::{CheckLibraryCaps, EvaluateLimits, ImageCache};
+use crate::{CheckLibraryCaps, EvaluateLimits};
 use hirsel_config_schema::{launch, registry};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Where a designation keeps package images, and the most bytes they hold.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageCache {
+    pub directory: Option<PathBuf>,
+    pub byte_limit: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct GrantSettings {

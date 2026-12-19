@@ -20,10 +20,8 @@ use admission::{Grant, Seat};
 pub mod check_library;
 pub mod grant;
 mod grant_settings;
-pub use grant_settings::GrantSettings;
+pub use grant_settings::{GrantSettings, ImageCache};
 mod host;
-mod images;
-pub use images::ImageCache;
 mod module_settings;
 mod pinned;
 pub use pinned::{PinnedWorker, WORKER_DIGEST_DOMAIN, worker_digest};
@@ -177,7 +175,6 @@ pub struct Service {
     pub(crate) scratch: PathBuf,
     caps: Caps,
     grant: Grant,
-    pub(crate) images: Option<(PathBuf, u64)>,
     pub(crate) jobs: AtomicU64,
 }
 
@@ -252,16 +249,8 @@ impl Service {
             scratch,
             caps,
             grant: Grant::new(workers, queue, input_allowance),
-            images: None,
             jobs: AtomicU64::new(0),
         }
-    }
-
-    /// Keep the package images this service's `check_library` workers check
-    /// in `directory`, within `byte_limit` bytes.
-    pub(crate) fn with_images(mut self, directory: PathBuf, byte_limit: u64) -> Self {
-        self.images = Some((directory, byte_limit));
-        self
     }
 
     /// Run the workers that generate no code with the engine-free worker at `path`.
@@ -300,37 +289,17 @@ impl Service {
                 Ok((pinned, _)) => pinned.verify(),
                 Err(why) => Err(unavailable(why)),
             },
-            check_library::WORKER_ARG | grant::workspace::WORKER_ARG => {
-                self.engine_free.clone().ok_or_else(|| {
-                    unavailable(format!(
-                        "{ENGINE_FREE_WORKER} is not installed beside hirsel"
-                    ))
-                })
-            }
+            grant::workspace::WORKER_ARG => self.engine_free.clone().ok_or_else(|| {
+                unavailable(format!(
+                    "{ENGINE_FREE_WORKER} is not installed beside hirsel"
+                ))
+            }),
             _ => Ok(self.worker.clone()),
         }
     }
 
     pub(crate) fn seat(&self, input_bytes: u64) -> Result<Seat, Refusal> {
         self.grant.take(input_bytes)
-    }
-
-    /// Run one isolated, target-independent registry library check (`registry.md` §2)
-    /// using the normative [`CheckLibraryCaps::REGISTRY`] caps.
-    pub fn check_library(
-        &self,
-        request: &CheckLibraryRequest<'_>,
-    ) -> Result<CheckedLibrary, Refusal> {
-        self.check_library_with_caps(request, CheckLibraryCaps::REGISTRY)
-    }
-
-    /// Run one isolated, target-independent registry library check with explicit caps.
-    pub fn check_library_with_caps(
-        &self,
-        request: &CheckLibraryRequest<'_>,
-        caps: CheckLibraryCaps,
-    ) -> Result<CheckedLibrary, Refusal> {
-        check_library::run(self, request, caps)
     }
 
     pub fn compile(&self, request: &Request<'_>) -> Result<Built, Refusal> {

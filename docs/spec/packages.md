@@ -1472,11 +1472,6 @@ so the only shipped images a compiler can open are the ones its own toolchain
 build checked. An installation without them loses nothing; each library is
 checked once into the request's own store.
 
-**A platform host's cache.** A `Compiler` designation keeps the images its
-`CheckLibrary` workers produce in a cache of its own
-([registry, compiler admission](registry.md#2-compiler-admission)). It holds
-only images that designation's workers checked on that host.
-
 **Determinism.** For one key, the image bytes are equal on every supported
 host and in every checkout. An image holds only what its root names: the
 producer's own check records stay out of it, and its pages are named under
@@ -2116,7 +2111,6 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | L52 | §7 | A damaged, over-bound, unpinned or foreign-lock closure archive installs nothing |
 | L53 | §7 | A workspace with no lock reports a cache skip |
 | L54 | §7, GIT-12 | Warm and cold stores agree after a rev change |
-| L55 | §10, [PACK-3](packing.md) | [A library check reads its dependencies' images and checks the head alone; an edited dependency is checked again][package_image_native] |
 | L56 | §10 | [A changed toolchain opens no image an earlier toolchain wrote][package_image_native] |
 | L57 | §5 | A vendored copy that does not hash to its pin is refused, naming the root |
 | L58 | §5 | A manifest naming std@1, which binds a published package, is refused |

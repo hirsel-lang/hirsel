@@ -1,4 +1,5 @@
 use super::*;
+use hirsel_core_ids::hirsel_version::HirselVersion;
 use std::io::BufReader;
 
 #[test]
@@ -81,7 +82,11 @@ fn hcl2_sources_frame_exact_package_lengths_and_history() {
     }
 }
 
-pub(crate) fn refused_history(service: &crate::Service, root: ContentHash, content: &[u8]) {
+pub(crate) fn refused_history(
+    (service, running): (&crate::Service, &HirselVersion),
+    root: ContentHash,
+    content: &[u8],
+) {
     use crate::Refusal;
     use std::sync::atomic::AtomicBool;
 
@@ -108,10 +113,14 @@ pub(crate) fn refused_history(service: &crate::Service, root: ContentHash, conte
     ] {
         let mut bytes = input[..input.len() - 4].to_vec();
         bytes.extend_from_slice(tail);
-        let result =
-            super::super::run_wire(service, root, caps, &AtomicBool::new(false), move |out| {
-                out.write_all(&bytes)
-            });
+        let result = super::super::run_wire(
+            service,
+            running,
+            root,
+            caps,
+            &AtomicBool::new(false),
+            move |out| out.write_all(&bytes),
+        );
         assert!(matches!(result, Err(Refusal::Rejected(why)) if why.starts_with(reason)));
     }
 }

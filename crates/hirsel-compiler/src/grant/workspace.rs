@@ -78,7 +78,6 @@ fn build(
         },
         caps.diagnostics_bytes,
         cancelled,
-        false,
         |out| {
             for word in [
                 caps.max_raw_content_bytes,

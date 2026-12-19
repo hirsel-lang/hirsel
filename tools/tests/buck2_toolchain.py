@@ -99,8 +99,7 @@ class ToolchainActions(unittest.TestCase):
                     buck, 'cquery', '--target-platforms', f'//tools/buck2:{profile}', f'deps({worker})',
                 ], cwd=sync.ROOT, text=True)
                 labels = {row.split()[0] for row in graph.splitlines()}
-                self.assertTrue({'root//:compiler-identity', 'root//:submission-package',
-                                 'root//:registry-package'} <= labels)
+                self.assertTrue({'root//:compiler-identity', 'root//:submission-package'} <= labels)
                 forbidden = ('root//:hirsel-cli-bin-', 'root//:hirsel-core-driver',
                              'root//:compiler-x86-closure', 'root//:foreign-x86-closure',
                              'root//:hirsel-data-decode-component')

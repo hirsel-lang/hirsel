@@ -1,7 +1,19 @@
-fn workspace_host() -> CheckLibraryHost {
-    let host = CheckLibraryHost::new();
-    std::fs::copy(&host.worker, host.compiler.with_file_name("hirsel-worker")).unwrap();
-    host
+struct WorkspaceHost {
+    law: PackageLaw,
+    compiler: std::path::PathBuf,
+}
+
+/// An installed compiler with the engine-free worker beside it.
+fn workspace_host() -> WorkspaceHost {
+    let law = PackageLaw::new();
+    let compiler = installed_compiler(&law);
+    let worker = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(std::env::var_os("HIRSEL_ENGINE_FREE_WORKER").expect("the engine-free worker"))
+        .canonicalize()
+        .unwrap();
+    std::fs::copy(&worker, compiler.with_file_name("hirsel-worker")).unwrap();
+    WorkspaceHost { law, compiler }
 }
 
 #[test]

@@ -503,30 +503,10 @@ SemVer, a label, or a valid proof from another scope's registry cannot establish
 Exact pins require the matching child's C; toolchain bindings come from the installed
 toolchain. No native linking, foreign initialization, package tests or publisher code run.
 
-The worker front-end checks the head from its own bytes. When the closure selects `std`,
-every package below the head (an installed toolchain library or a closure entry) is read
-from its package image ([PKG §10](packages.md#package-images)): first from the images the
-installed toolchain shipped, then from the designation's image cache. A package with no
-valid image in either is checked from its `C`, children first, and its image is written.
-A missing, damaged or mismatched image is a miss. It is never a refusal and never a hit.
-The head gets no image at its own publish; the first later request that binds it checks
-it once. The worker opens no remote, so every image it reads was checked by this host or
-shipped by its toolchain.
-
-The designation's image cache is the directory
-[`host.registry.check.images`](../operator-settings.md#host-registry-check-images). Unset, the cache
-lives in the designation's private scratch and ends with the service process. The supervisor
-is its only writer. A worker reads the accepted images and writes one staging directory of
-its own job, which is removed when the job ends. After a worker that accepted or rejected
-its head exits, the supervisor moves each staged image under its key with one rename; any
-other end discards the staging directory. An accepted image is never replaced or removed
-while another worker is seated. The summed file length of the accepted images never exceeds
-[`host.registry.check.image_bytes`](../operator-settings.md#host-registry-check-image-bytes): the
-supervisor evicts whole images, oldest first, while no other worker is seated, and
-otherwise drops the staged image. A dropped or evicted image costs one later check and
-nothing else. Images the toolchain shipped are outside the cache and its limit. A toolchain
-upgrade changes every key, so no earlier image is opened again; earlier images leave by the
-limit.
+The worker is the toolchain's pinned guest producer, the same executable that evaluates
+compile-time code. It checks the head over the closure from the request's bytes and the
+installed standard sources alone: it reads no package image, writes none and opens no
+remote.
 
 Return bindings in C order. `InterfaceV1` is the unfiltered interface projection of
 `hirsel inspect --interface --json` for the head package (version, package, modules with
@@ -603,8 +583,7 @@ one summary per interval across all its Places. Recorded launches omit these
 diagnostics.
 
 The OS confines the worker before processing input. Expose only the toolchain, request bytes,
-a private scratch directory and, to a `check_library` worker, the accepted images read-only
-and its own staging directory. Clear inherited environment and file descriptors except the
+and a private scratch directory. Clear inherited environment and file descriptors except the
 bounded request/reply channels. Deny socket creation and access to the host network,
 credential stores, other jobs, host home, agent sockets and service secrets. On Linux a
 read-only mount allowlist, OS network/socket denial and a memory cgroup can enforce this.

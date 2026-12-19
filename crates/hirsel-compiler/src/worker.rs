@@ -20,7 +20,6 @@ pub(crate) fn run(
     caps: Caps,
     diagnostics_limit: usize,
     cancelled: &AtomicBool,
-    images: bool,
     write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
 ) -> Result<Reply, Refusal> {
     run_with(
@@ -33,7 +32,6 @@ pub(crate) fn run(
         &mut supervise::Bounded(caps.output_bytes as usize),
         true,
         0,
-        images,
     )
 }
 
@@ -57,7 +55,6 @@ pub(crate) fn run_module(
         &mut supervise::Bounded(caps.output_bytes as usize),
         false,
         input_bytes,
-        false,
     )
 }
 
@@ -73,7 +70,6 @@ fn run_with(
     capture: &mut dyn supervise::Capture,
     confine_registry: bool,
     input_bytes: u64,
-    images: bool,
 ) -> Result<Reply, Refusal> {
     if cancelled.load(Ordering::Acquire) {
         return Err(unavailable("cancelled"));
@@ -100,18 +96,10 @@ fn run_with(
     };
     setup().map_err(unavailable)?;
     let guest = arg == EVALUATE_WORKER;
-    let staging = if images {
-        service.stage(&name).map_err(unavailable)?
-    } else {
-        None
-    };
 
     let spec = host::ConfinementSpec {
         worker: &executable,
         scratch: &job.0,
-        images: staging
-            .as_ref()
-            .map(|staging| (staging.accepted.as_path(), staging.staged.as_path())),
         cpu_seconds: caps.cpu_seconds,
         memory_bytes: caps.memory_bytes,
         file_bytes: caps.output_bytes.saturating_add(1),
@@ -143,24 +131,13 @@ fn run_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    if images {
-        use crate::check_library::wire::{IMAGES_ENV, STAGING_ENV};
-        match &staging {
-            Some(staging) => command
-                .env(IMAGES_ENV, &staging.accepted)
-                .env(STAGING_ENV, &staging.staged),
-            None => command.env(STAGING_ENV, job.0.join("images")),
-        };
-    }
-    if images
-        || matches!(
-            arg,
-            MODULE_WORKER
-                | crate::grant::dependencies::WORKER_ARG
-                | crate::grant::workspace::WORKER_ARG
-                | crate::grant::app::WORKER_ARG
-        )
-    {
+    if matches!(
+        arg,
+        MODULE_WORKER
+            | crate::grant::dependencies::WORKER_ARG
+            | crate::grant::workspace::WORKER_ARG
+            | crate::grant::app::WORKER_ARG
+    ) {
         use crate::check_library::wire::{STORE_ENV, TOOLCHAIN_ENV};
         command.env(STORE_ENV, job.0.join("store"));
         let worker = host::canonicalize(&service.worker).map_err(unavailable)?;
@@ -204,10 +181,13 @@ fn run_with(
     match (status.code(), status.signal()) {
         (Some(0), _) => {}
         (Some(MEMORY_STATUS), _) => return Err(usage.limited(Limit::Memory)),
-        // The Hirsel source worker's root limit is above any memory cap, so
-        // its only memory refusal is the host's: a FAIL-15 run stop.
+        // A Hirsel worker's root limit is above any memory cap, so its only
+        // memory refusal is the host's: a FAIL-15 run stop.
         (Some(RUN_STOP_STATUS), _)
-            if arg == crate::read_source::WORKER_ARG && reply.diagnostics == HOST_MEMORY_STOP =>
+            if matches!(
+                arg,
+                crate::read_source::WORKER_ARG | crate::check_library::WORKER_ARG
+            ) && reply.diagnostics.ends_with(HOST_MEMORY_STOP) =>
         {
             return Err(usage.limited(Limit::Memory));
         }
@@ -225,14 +205,5 @@ fn run_with(
         return Err(unavailable("cancelled"));
     }
     capture.complete(&reply)?;
-    // A rejected library head can still have checked dependencies.
-    if matches!(status.code(), Some(0 | 1))
-        && let Some(staging) = &staging
-    {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(unavailable("cancelled"));
-        }
-        service.promote(staging);
-    }
     Ok(reply)
 }

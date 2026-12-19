@@ -125,16 +125,16 @@ fn staged_receiver_checks_real_worker_facts_and_terminal_framing() {
         &[("lib.hirsel", &["lib"], b"pub fn value() -> u64 { 4 }\n")],
     );
     let dir = tempfile::tempdir().unwrap();
-    let scratch = dir.path().join("scratch");
-    let service = Service::new(
+    let host = Service::new(
         real_worker_path(),
-        scratch.clone(),
+        dir.path().into(),
         Caps::HOST,
         1,
         0,
         u64::MAX,
-    )
-    .with_engine_free(engine_free_worker_path());
+    );
+    let service = guest_producer(&host);
+    let scratch = service.jobs().to_path_buf();
     let expected = service
         .check_library(&CheckLibraryRequest {
             root,
@@ -172,8 +172,10 @@ fn staged_receiver_checks_real_worker_facts_and_terminal_framing() {
                 }
                 Ok(())
             });
+            let (library, running) = service.library().unwrap();
             let result = staged::run(
-                &service,
+                library,
+                running,
                 CheckLibraryCaps::REGISTRY,
                 Manifest {
                     head: Extent {
@@ -208,15 +210,15 @@ fn cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_s
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let service = Service::new(
+    let host = Service::new(
         real_worker_path(),
-        dir.path().join("scratch"),
+        dir.path().into(),
         Caps::HOST,
         1,
         0,
         u64::MAX,
-    )
-    .with_engine_free(engine_free_worker_path());
+    );
+    let service = guest_producer(&host);
     let (root, content) = encode_c_v7(
         "fixture.test/cancel",
         (1, 0, 0),
@@ -230,8 +232,10 @@ fn cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_s
     let cancelled = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let job = scope.spawn(|| {
+            let (library, running) = service.library().unwrap();
             staged::run(
-                &service,
+                library,
+                running,
                 CheckLibraryCaps::REGISTRY,
                 Manifest {
                     head: Extent {
@@ -248,7 +252,7 @@ fn cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_s
         let mut byte = [0];
         peer.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [1]);
-        assert!(matches!(service.seat(0), Err(Refusal::Busy)));
+        assert!(matches!(host.seat(0), Err(Refusal::Busy)));
         cancelled.store(true, Ordering::Release);
         assert_eq!(
             job.join().unwrap(),
@@ -256,7 +260,7 @@ fn cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_s
         );
         assert_eq!(peer.read(&mut byte).unwrap(), 0);
     });
-    assert_scratch_empty(&service.scratch);
+    assert_scratch_empty(service.jobs());
     let accepted = service
         .check_library(&CheckLibraryRequest {
             root,
@@ -266,5 +270,5 @@ fn cancelling_a_seated_library_check_disconnects_the_producer_and_releases_the_s
         })
         .unwrap();
     assert_eq!(accepted.root, root.to_string());
-    assert_scratch_empty(&service.scratch);
+    assert_scratch_empty(service.jobs());
 }

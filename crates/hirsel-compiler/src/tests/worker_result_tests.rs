@@ -507,16 +507,13 @@ fn guest_evaluate_worker_seals_before_reading_a_request() {
     if super::host::seccomp_filters(std::process::id()).is_none() {
         return;
     }
+    worker_seals_before_reading_a_request(&engine_free_worker_path(), grant::workspace::WORKER_ARG);
     for arg in [
-        grant::workspace::WORKER_ARG,
+        grant::module::EVALUATE_WORKER,
         crate::check_library::WORKER_ARG,
     ] {
-        worker_seals_before_reading_a_request(&engine_free_worker_path(), arg);
+        worker_seals_before_reading_a_request(&super::test_executable("HIRSEL_GUEST_WORKER"), arg);
     }
-    worker_seals_before_reading_a_request(
-        &super::test_executable("HIRSEL_GUEST_WORKER"),
-        grant::module::EVALUATE_WORKER,
-    );
     worker_seals_before_reading_a_request(&read_source_worker_path(), read_source::WORKER_ARG);
 }
 

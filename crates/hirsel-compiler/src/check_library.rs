@@ -6,6 +6,7 @@
 
 use crate::{Caps, Limit, Refusal, Service, host, supervise, worker};
 pub use hirsel_core_ids::authority::AuthorityVerdict;
+use hirsel_core_ids::hirsel_version::HirselVersion;
 use hirsel_core_ids::{ContentHash, PackageId};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
@@ -387,16 +388,19 @@ fn validate_input_limits(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn run(
     service: &Service,
+    running: &HirselVersion,
     request: &CheckLibraryRequest<'_>,
     caps: CheckLibraryCaps,
 ) -> Result<CheckedLibrary, Refusal> {
-    run_cancellable(service, request, caps, &AtomicBool::new(false))
+    run_cancellable(service, running, request, caps, &AtomicBool::new(false))
 }
 
 pub(super) fn run_cancellable(
     service: &Service,
+    running: &HirselVersion,
     request: &CheckLibraryRequest<'_>,
     caps: CheckLibraryCaps,
     cancelled: &AtomicBool,
@@ -410,13 +414,30 @@ pub(super) fn run_cancellable(
         request.history,
         caps,
     )?;
-    run_wire(service, request.root, caps, cancelled, |writer| {
+    run_wire(service, running, request.root, caps, cancelled, |writer| {
         write_wire_request(writer, request, caps)
     })
 }
 
+/// The worker checks minimums against the release the supervisor runs:
+/// its core numbers, then its spelling.
+fn write_running(writer: &mut impl std::io::Write, running: &HirselVersion) -> std::io::Result<()> {
+    let core = running.core();
+    let spelled = running.as_str().as_bytes();
+    for word in [
+        core.major.into(),
+        core.minor.into(),
+        core.patch.into(),
+        spelled.len() as u64,
+    ] {
+        writer.write_all(&u64::to_le_bytes(word))?;
+    }
+    writer.write_all(spelled)
+}
+
 fn run_wire(
     service: &Service,
+    running: &HirselVersion,
     root: ContentHash,
     caps: CheckLibraryCaps,
     cancelled: &AtomicBool,
@@ -450,8 +471,10 @@ fn run_wire(
         },
         caps.diagnostics_bytes.saturating_add(id_line_len + tag_len),
         cancelled,
-        true,
-        write,
+        |writer| {
+            write_running(writer, running)?;
+            write(writer)
+        },
     )?;
 
     let compiler_id = stderr_bytes
