@@ -354,6 +354,7 @@ pub enum FleetOption {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FleetPlaceOption {
     GroupName(String),
+    FleetRegistration(String),
     FleetPlace(String),
     FleetNode(String),
     RequestId(String),

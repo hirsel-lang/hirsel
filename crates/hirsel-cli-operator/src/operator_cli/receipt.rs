@@ -1,7 +1,8 @@
 use crate::launcher::session::Wire;
 use crate::operator::Precondition;
 pub(super) use hirsel_cli_launcher::operator_cli::receipt::digest;
-use hirsel_cli_launcher::operator_cli::receipt::{operations_dir, persist};
+use hirsel_cli_launcher::operator_cli::receipt::operations_dir;
+pub(super) use hirsel_cli_launcher::operator_cli::receipt::persist;
 use hirsel_cli_output::Failure;
 use hirsel_core_ids::hex;
 use serde::{Deserialize, Serialize};
@@ -144,7 +145,7 @@ impl Receipt {
     }
 }
 
-fn private_file(path: &std::path::Path) -> Result<Option<fs::File>, Failure> {
+pub(super) fn private_file(path: &std::path::Path) -> Result<Option<fs::File>, Failure> {
     let mut opts = fs::OpenOptions::new();
     let file = match opts
         .read(true)

@@ -1,20 +1,32 @@
 use super::{
     context::Target,
-    finite::{Effect, Envelope, Failure, next_command},
+    finite::{Effect, Envelope, Failure, next_command, next_op_decide},
+    receipt,
 };
 use crate::{
-    launcher::session::{ResolvedRoom, Wire},
-    operator::{Answer, Ask, Class, Placement, PlacementResult},
+    launcher::session::Wire,
+    operator::{
+        Answer, Ask, CatalogStore, ChildKey, Class, DecisionStage, InlineBytes, Placement,
+        PlacementResult, PlacementReview, Review, ReviewChild, ReviewGate, ReviewScope, ReviewSeat,
+        ReviewTarget,
+    },
 };
 use hirsel_cli_args::{FleetPlaceOption as O, Request};
 use hirsel_core_ids::hex;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 pub fn run(req: Request<O>) -> i32 {
     let json = req.options.contains(&O::Json);
     let mut env = Envelope::read(req.command.name);
     env.contract = hirsel_cli_args::default_contract(req.command.name);
-    if let Err(failure) = exchange(req, &mut env) {
+    let done = if req.command.name == "fleet review" {
+        review(req, &mut env)
+    } else {
+        place(req, &mut env)
+    };
+    if let Err(failure) = done {
         env.fail(failure);
     }
     env.render(json)
@@ -24,20 +36,86 @@ fn number(field: &'static str, text: &str) -> Result<u64, Failure> {
     if !text.is_empty()
         && text.bytes().all(|byte| byte.is_ascii_digit())
         && let Ok(n) = text.parse::<u64>()
+        && n != 0
     {
         return Ok(n);
     }
-    Err(Failure::input(field, "expected a decimal u64"))
+    Err(Failure::input(field, "expected a nonzero decimal u64"))
 }
 
-fn exchange(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
-    let (mut group, mut place, mut request, mut context) = (None, None, None, None);
-    let mut nodes = Vec::new();
+/// The reviewed seat `fleet review` recorded for one placement request ID: the Review the
+/// catalog accepted and the stamped Placement, both as operator codec bytes. `fleet place`
+/// sends exactly these, so a retry cannot name another map or command.
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Seat {
+    id: String,
+    review: String,
+    command: String,
+}
+
+struct SeatFile {
+    id: String,
+    path: std::path::PathBuf,
+}
+
+impl SeatFile {
+    fn new(authority: u128, request: &[u8]) -> Result<Self, Failure> {
+        let at = receipt::Location::new(authority, request)?;
+        Ok(Self {
+            path: at.path.with_extension("seat.json"),
+            id: at.id,
+        })
+    }
+
+    fn read(&self) -> Result<Option<(Review, Placement)>, Failure> {
+        let Some(file) = receipt::private_file(&self.path)? else {
+            return Ok(None);
+        };
+        let seat: Seat = serde_json::from_reader(file)
+            .map_err(|e| Failure::input("request-id", format!("unreadable reviewed seat: {e}")))?;
+        let review = hex::decode(&seat.review).and_then(|b| Review::decode(&b).ok());
+        let command = hex::decode(&seat.command).and_then(|b| Placement::decode(&b).ok());
+        match (seat.id == self.id, review, command) {
+            (true, Some(review), Some(command)) => Ok(Some((review, command))),
+            _ => Err(Failure::input(
+                "request-id",
+                "the reviewed seat record is damaged",
+            )),
+        }
+    }
+
+    fn save(&self, review: &Review, command: &Placement) -> Result<(), Failure> {
+        let seat = Seat {
+            id: self.id.clone(),
+            review: hex::encode(&review.encode()),
+            command: hex::encode(&command.encode()),
+        };
+        match receipt::persist(&self.path, &seat) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Failure::input(
+                "request-id",
+                "the request ID already names a reviewed seat",
+            )),
+            result => result.map_err(Failure::io),
+        }
+    }
+}
+
+fn review_digest(review: &Review) -> [u8; 32] {
+    Sha256::digest(review.encode()).into()
+}
+
+/// Records the reviewed map for one held registration: a single First child (the exact
+/// begin the catalog holds) and the seat that places it, at the release the catalog's
+/// checked Describe names and the command the catalog stamps.
+fn review(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
+    let (mut group, mut registration, mut place, mut node) = (None, None, None, None);
+    let (mut request, mut context) = (None, None);
     for opt in req.options {
         match opt {
             O::GroupName(name) => group = Some(name),
+            O::FleetRegistration(text) => registration = Some(text),
             O::FleetPlace(text) => place = Some(number("place", &text)?),
-            O::FleetNode(text) => nodes.push(number("node", &text)?),
+            O::FleetNode(text) => node = Some(number("node", &text)?),
             O::RequestId(text) => request = Some(text),
             O::Context(name) => context = Some(name),
             O::Json => {}
@@ -46,50 +124,234 @@ fn exchange(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
     let group = group
         .filter(|name| !name.is_empty() && !name.contains('@'))
         .ok_or_else(|| Failure::input("group", "select a root group by NAME"))?;
+    let registration_text = registration.unwrap_or_default();
+    let registration = registration_text
+        .rsplit('/')
+        .next()
+        .and_then(hex::decode)
+        .filter(|d| d.len() == 16)
+        .ok_or_else(|| {
+            Failure::input(
+                "registration",
+                "name the held registration by its operation ID or its 32 hex digits",
+            )
+        })?;
     let place = place.ok_or_else(|| Failure::input("place", "supply --place P"))?;
-    nodes.sort_unstable();
-    nodes.dedup();
+    let node = node.ok_or_else(|| Failure::input("node", "supply --node N"))?;
     let id = super::request_id(request).map_err(|e| Failure::input("request-id", e))?;
     let id_hex = hex::encode(&id);
     let target = Target::resolve(context.as_deref())?;
     let authority = target.authority()?;
     env.set_target(json!(target));
     env.set_operation(json!({ "request_id": id_hex }));
+    let operation = receipt::Location::new(authority, &registration)?.id;
+    if registration_text.contains('/') && registration_text != operation {
+        return Err(Failure::input(
+            "registration",
+            "the operation belongs to another catalog",
+        ));
+    }
+    let seat = SeatFile::new(authority, &id)?;
+    let review = match seat.read()? {
+        Some((review, _)) => {
+            let named = &review.seats[0];
+            if named.place != place
+                || named.target.node != node
+                || named.target.group.name != group
+                || named.admission.request != registration
+            {
+                return Err(Failure::input(
+                    "request-id",
+                    "the request ID already names another reviewed seat",
+                ));
+            }
+            review
+        }
+        None => {
+            let (review, command) =
+                build(&target, authority, &group, &registration, place, node, &id)?;
+            seat.save(&review, &command)?;
+            review
+        }
+    };
+    let expected = review_digest(&review);
+    let mut resend = vec![
+        "hirsel".into(),
+        "fleet".into(),
+        "review".into(),
+        "--group".into(),
+        group.clone(),
+        "--registration".into(),
+        hex::encode(&registration),
+        "--place".into(),
+        place.to_string(),
+        "--node".into(),
+        node.to_string(),
+        "--request-id".into(),
+        id_hex.clone(),
+    ];
+    let mut place_argv = vec![
+        "hirsel fleet place --request-id".to_string(),
+        id_hex.clone(),
+    ];
+    if let Some(name) = &context {
+        resend.extend(["--context".into(), name.clone()]);
+        place_argv.extend(["--context".into(), name.clone()]);
+    }
+    env.outcome.effect = Effect::Possible;
+    let ask = Ask::ReviewPlacement(review.clone());
+    match target.query(authority, &ask, None) {
+        Ok(Answer::ReviewPlacement(digest)) if digest.0 == expected => {}
+        Ok(Answer::Error(class, detail)) => {
+            env.outcome.effect = Effect::None;
+            return Err(Failure::authority(class, detail));
+        }
+        Ok(_) => {
+            return Err(Failure::damaged("expected the digest of this review")
+                .with_next(vec![next_command(&resend.join(" "))]));
+        }
+        Err(failure) => return Err(failure.with_next(vec![next_command(&resend.join(" "))])),
+    }
+    let target_seat = &review.seats[0].target;
+    env.set_result(json!({
+        "request_id": id_hex,
+        "registration": hex::encode(&registration),
+        "group": group,
+        "incarnation": target_seat.group.incarnation.to_string(),
+        "place": place.to_string(),
+        "node": node.to_string(),
+        "parent": hex::encode(&review.parent),
+        "review_digest": hex::encode(&expected),
+        "release": [hex::encode(&target_seat.release.0), hex::encode(&target_seat.release.1)],
+    }));
+    env.set_outcome("PlacementReviewed", Effect::Committed);
+    env.next = vec![
+        next_op_decide(operation, None),
+        next_command(&place_argv.join(" ")),
+    ];
+    Ok(())
+}
+
+fn build(
+    target: &Target,
+    authority: u128,
+    group: &str,
+    registration: &[u8],
+    place: u64,
+    node: u64,
+    id: &[u8],
+) -> Result<(Review, Placement), Failure> {
+    let (plan, _) = super::conversation::current(target, authority, registration, None)?;
+    let DecisionStage::Registration(held) = plan.facts.stage else {
+        return Err(Failure::input(
+            "registration",
+            "the operation is not a registration held for its placement review",
+        ));
+    };
+    if held.group.name != group {
+        return Err(Failure::input(
+            "group",
+            "the registration names another group",
+        ));
+    }
+    let Answer::Node(facts) = target.query(authority, &Ask::Node, None)? else {
+        return Err(Failure::damaged("expected the catalog's node facts"));
+    };
+    let fleet = facts
+        .seed
+        .map(|seed| seed.fleet_key)
+        .filter(|key| key.len() == 32)
+        .ok_or_else(|| Failure::input("context", "the catalog is not a Fleet member"))?;
+    let mut command = Placement::decode(&held.command)
+        .map_err(|_| Failure::damaged("the held registration has no stamped placement"))?;
+    command.request = id.to_vec();
+    command.place = place;
+    command.allowed = Some(vec![node]);
+    command.review = None;
+    let catalog = CatalogStore {
+        hi: (authority >> 64) as u64,
+        lo: authority as u64,
+    };
+    let key = ChildKey {
+        issuer: catalog.clone(),
+        request: registration.to_vec(),
+    };
+    let review = Review {
+        fleet,
+        control: catalog.clone(),
+        parent: id.to_vec(),
+        children: vec![ReviewChild {
+            key: key.clone(),
+            node,
+            begin: held.begin,
+            gate: ReviewGate::FirstGate,
+        }],
+        seats: vec![ReviewSeat {
+            placement_request: id.to_vec(),
+            place,
+            scope: ReviewScope {
+                owner: catalog.clone(),
+                raw: command.scope.clone(),
+            },
+            target: ReviewTarget {
+                node,
+                catalog,
+                group: held.group,
+                release: held.release,
+            },
+            admission: key,
+            command_digest: InlineBytes(Sha256::digest(command.encode()).into()),
+            existing: None,
+        }],
+        origins: Vec::new(),
+    };
+    Ok((review, command))
+}
+
+/// Sends the reviewed seat `fleet review` recorded under this request ID.
+fn place(req: Request<O>, env: &mut Envelope) -> Result<(), Failure> {
+    let (mut request, mut context) = (None, None);
+    for opt in req.options {
+        match opt {
+            O::RequestId(text) => request = Some(text),
+            O::Context(name) => context = Some(name),
+            _ => {}
+        }
+    }
+    let text = request
+        .ok_or_else(|| Failure::input("request-id", "name the request ID fleet review recorded"))?;
+    let id = super::request_id(Some(text)).map_err(|e| Failure::input("request-id", e))?;
+    let id_hex = hex::encode(&id);
+    let target = Target::resolve(context.as_deref())?;
+    let authority = target.authority()?;
+    env.set_target(json!(target));
+    env.set_operation(json!({ "request_id": id_hex }));
+    let Some((review, mut command)) = SeatFile::new(authority, &id)?.read()? else {
+        return Err(Failure::input(
+            "request-id",
+            "no reviewed seat has this request ID; run fleet review first",
+        ));
+    };
+    let (group, place) = (command.group.clone(), command.place);
+    command.review = Some(PlacementReview {
+        control: review.control.clone(),
+        parent: review.parent.clone(),
+        digest: InlineBytes(review_digest(&review)),
+    });
     let mut resend = vec![
         "hirsel".into(),
         "fleet".into(),
         "place".into(),
-        "--group".into(),
-        group.clone(),
-        "--place".into(),
-        place.to_string(),
+        "--request-id".into(),
+        id_hex.clone(),
     ];
-    for node in &nodes {
-        resend.extend(["--node".into(), node.to_string()]);
-    }
-    resend.extend(["--request-id".into(), id_hex.clone()]);
     if let Some(name) = &context {
         resend.extend(["--context".into(), name.clone()]);
     }
-    // The catalog replaces the room, affinity, scope and allowances with the group's own.
-    // This names no reviewed seat, so the controlling catalog refuses a new placement.
-    let ask = Ask::Placement(Placement {
-        request: id.clone(),
-        group: group.clone(),
-        place,
-        allowed: (!nodes.is_empty()).then_some(nodes),
-        move_existing: false,
-        room: ResolvedRoom::Process,
-        affinity: None,
-        scope: Vec::new(),
-        net_allowances: None,
-        core_allowances: None,
-        review: None,
-    });
+    let resend_next = || next_command(&resend.join(" "));
     let mut conn = target.open(authority, None)?;
     env.outcome.effect = Effect::Possible;
-    let resend_next = || next_command(&resend.join(" "));
-    if let Err(failure) = target.send(&mut conn, authority, &ask) {
+    if let Err(failure) = target.send(&mut conn, authority, &Ask::Placement(command)) {
         return Err(failure.with_next(vec![resend_next()]));
     }
     let answer = match conn.recv() {
@@ -149,7 +411,6 @@ mod tests {
     };
 
     const AUTHORITY: u128 = 0x123456789abcdef0123456789abcdef0;
-    const RESENT: &str = "00112233445566778899aabbccddeeff";
 
     fn frame(socket: &mut UnixStream) -> Option<Ask> {
         let mut size = [0; 4];
@@ -202,25 +463,58 @@ mod tests {
             panic!("expected fleet place");
         };
         let mut env = Envelope::read("fleet place");
-        if let Err(failure) = exchange(req, &mut env) {
+        if let Err(failure) = super::place(req, &mut env) {
             env.fail(failure);
         }
         serde_json::to_value(&env.inner).unwrap()
     }
 
     // The catalog ingress owns idempotency by request ID: every verdict, and every retry the
-    // CLI offers after an answer with no verdict, must carry the ID the first send used.
+    // CLI offers after an answer with no verdict, must carry the ID the first send used. Each
+    // send is the recorded stamped command naming the recorded review by (control, parent,
+    // SHA-256 of the review codec bytes).
     #[test]
-    fn placement_resends_the_same_request_id_and_reports_only_its_own_verdict() {
+    fn placement_resends_the_recorded_seat_and_reports_only_its_own_verdict() {
         let temp = crate::operator_cli::test_root::operator_test_root();
         let state = temp.path().join("authority");
         let listener = catalog(&state);
         let pin_path = temp.path().join("contexts.json");
         pin(&pin_path, &state);
-        let resent = hex::decode(RESENT).unwrap();
+        let id = super::super::request_id(None).unwrap();
+        let id_hex = hex::encode(&id);
+        let (hi, lo) = ((AUTHORITY >> 64) as u64, AUTHORITY as u64);
+        let review = Review {
+            fleet: vec![4; 32],
+            control: CatalogStore { hi, lo },
+            parent: id.clone(),
+            children: Vec::new(),
+            seats: Vec::new(),
+            origins: Vec::new(),
+        };
+        let command = Placement {
+            request: id.clone(),
+            group: "control".into(),
+            place: 1,
+            allowed: Some(vec![3]),
+            move_existing: false,
+            room: crate::launcher::session::ResolvedRoom::Process,
+            affinity: None,
+            scope: vec![9; 5],
+            net_allowances: None,
+            core_allowances: None,
+            review: None,
+        };
+        SeatFile::new(AUTHORITY, &id)
+            .unwrap()
+            .save(&review, &command)
+            .unwrap();
+        let mut sent = command.clone();
+        sent.review = Some(PlacementReview {
+            control: CatalogStore { hi, lo },
+            parent: id.clone(),
+            digest: InlineBytes(Sha256::digest(review.encode()).into()),
+        });
         let peer = std::thread::spawn(move || {
-            let (hi, lo) = ((AUTHORITY >> 64) as u64, AUTHORITY as u64);
-            let mut fresh = None;
             for step in 0..4 {
                 let (mut socket, _) = listener.accept().unwrap();
                 assert_eq!(frame(&mut socket), Some(Ask::Identify));
@@ -229,35 +523,19 @@ mod tests {
                     panic!("step {step}: expected a pinned ask");
                 };
                 assert_eq!((got_hi, got_lo), (hi, lo));
-                let Ask::Placement(p) = Ask::decode(&inner).unwrap() else {
-                    panic!("step {step}: expected a Placement");
-                };
-                assert_eq!(
-                    (p.group.as_str(), p.place, p.move_existing),
-                    ("control", 1, false)
-                );
-                assert_eq!(p.request.len(), 16);
+                assert_eq!(Ask::decode(&inner).unwrap(), Ask::Placement(sent.clone()));
                 let reply = match step {
-                    0 => {
-                        assert_eq!(p.allowed, None);
-                        fresh = Some(p.request.clone());
-                        Answer::Error(
-                            Class::Busy,
-                            "Fleet controller unavailable; retry the same placement request ID"
-                                .into(),
-                        )
-                    }
-                    1 => {
-                        assert_eq!(p.allowed, Some(vec![1, 3]));
-                        assert_eq!(p.request, resent);
-                        Answer::Placement(p.request, PlacementResult::PlacementAccepted(3, 9))
-                    }
-                    2 => {
-                        assert_ne!(Some(&p.request), fresh.as_ref());
-                        Answer::Placement(vec![0; 16], PlacementResult::PlacementAccepted(1, 1))
-                    }
+                    0 => Answer::Error(
+                        Class::Busy,
+                        "Fleet controller unavailable; retry the same placement request ID".into(),
+                    ),
+                    1 => Answer::Placement(
+                        sent.request.clone(),
+                        PlacementResult::PlacementAccepted(3, 9),
+                    ),
+                    2 => Answer::Placement(vec![0; 16], PlacementResult::PlacementAccepted(1, 1)),
                     _ => Answer::Placement(
-                        p.request,
+                        sent.request.clone(),
                         PlacementResult::PlacementDenied(Class::Full, "TargetFull".into()),
                     ),
                 };
@@ -265,39 +543,24 @@ mod tests {
             }
         });
         let context = pin_path.to_str().unwrap();
+        let argv = ["--request-id", id_hex.as_str(), "--context", context];
 
-        let busy = place(&["--group", "control", "--place", "1", "--context", context]);
+        let busy = place(&argv);
         assert_eq!(busy["outcome"]["effect"], "possible", "{busy}");
-        let sent = busy["operation"]["request_id"].as_str().unwrap().to_owned();
-        let argv: Vec<&str> = busy["next"][0]["argv"]
+        let retry: Vec<&str> = busy["next"][0]["argv"]
             .as_array()
             .unwrap()
             .iter()
             .map(|a| a.as_str().unwrap())
             .collect();
-        let at = argv.iter().position(|a| *a == "--request-id").unwrap();
+        let at = retry.iter().position(|a| *a == "--request-id").unwrap();
         assert_eq!(
-            argv[at + 1],
-            sent,
+            retry[at + 1],
+            id_hex,
             "the retry offered a different request ID"
         );
 
-        let accepted = place(&[
-            "--group",
-            "control",
-            "--place",
-            "1",
-            "--node",
-            "3",
-            "--node",
-            "1",
-            "--node",
-            "3",
-            "--request-id",
-            RESENT,
-            "--context",
-            context,
-        ]);
+        let accepted = place(&argv);
         assert_eq!(
             accepted["outcome"]["kind"], "PlacementAccepted",
             "{accepted}"
@@ -311,11 +574,11 @@ mod tests {
             (&json!("3"), &json!("9"))
         );
 
-        let foreign = place(&["--group", "control", "--place", "1", "--context", context]);
+        let foreign = place(&argv);
         assert_ne!(foreign["outcome"]["kind"], "PlacementAccepted", "{foreign}");
         assert_eq!(foreign["outcome"]["effect"], "possible");
 
-        let denied = place(&["--group", "control", "--place", "1", "--context", context]);
+        let denied = place(&argv);
         assert_eq!(denied["outcome"]["effect"], "none", "{denied}");
         assert_eq!(denied["error"]["message"], "TargetFull");
         peer.join().unwrap();

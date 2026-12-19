@@ -876,7 +876,7 @@ can request local founder placement, which also verifies its Catalog attestation
   and a host process share no state directory, no operator command runs beside the host,
   and a deploy starts a registered group that had idled out.
 - **Operator placement.** The controlling host accepts `PlacementAsk` on its
-  operator ingress, which `hirsel fleet place` sends. A root group the catalog
+  operator ingress. A root group the catalog
   admitted reports `awaiting_store` until an operator Placement assigns its Place. The separate Fleet link listener denies this request. The host
   forwards it to `placement.sock` below its private state directory.
   A new assignment is forwarded only as a reviewed seat. First the operator sends a pinned
@@ -892,6 +892,18 @@ can request local founder placement, which also verifies its Catalog attestation
   incarnation as its seat. Otherwise the transaction aborts. When the admitted group first
   opens its Store, the catalog checks the Describe, release, group and assembly against the
   admission. A mismatch aborts the open.
+  A fresh root on a Fleet Bucket host that no review covers is held after assembly. The
+  catalog launches a Describe helper, checks the result and holds the request at the
+  `registration` stage. That stage exposes the begin bytes, the group and incarnation,
+  the release pair (the identity digest of the checked Describe, and the deployment digest
+  of its digest and the request's assets) and the command the catalog would stamp for the
+  root. The catalog refuses to approve the stage until a review covers the request. Once a
+  review covers it, the next decide runs the Store wait and records the admission.
+  `hirsel fleet review --group G --registration OP --place P --node N` reads that hold,
+  builds the one-child, one-seat review whose parent is a fresh request ID, saves the seat
+  next to the operation receipt and sends the pinned `ReviewPlacementAsk`. The operator
+  then approves the registration with `hirsel op decide` and sends the saved seat with
+  `hirsel fleet place --request-id ID`.
   The new `PlacementAsk` must be pinned and come from the approving principal. It carries
   `review = Some(control, parent, P0)`, exactly the catalog's stamps and `allowed = [node]`.
   The SHA-256 of its canonical encoding, taken with `review = None`, must equal the seat's

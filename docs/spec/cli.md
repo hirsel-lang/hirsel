@@ -1919,17 +1919,25 @@ answering or DURATION passed.
 envelope with the last removal record it received under `result`. With `--wait`,
 it writes the envelope when the wait ends. A wait that times out exits 75.
 
-`hirsel fleet place --group NAME --place P [--node N]... [--request-id HEX] [--context NAME|/FILE] [--json]`
-sends an [operator Placement](fleet.md#flt-4-scoped-takeover-barrier-membership-routing-and-drain) for root
-group NAME to the controlling catalog of the selected context. The catalog stamps the
-group's room, affinity, horizon scope and allowances. `--node` restricts the eligible nodes;
-without it the controller chooses. Each run uses a fresh request ID unless `--request-id`
-names one. `PlacementAccepted` exits 0 with the node and incarnation under `result`, and
-`next` names `hirsel status --group NAME --ready`. A refusal exits nonzero with the
-controller's reason; it is the committed verdict for that ID, so a retry after it uses a
-new ID. A `busy` answer, a lost connection or an unrecognised reply carries no verdict and
-leaves the effect `possible`: `next` is the same command with `--request-id`, and only that
-resend is safe.
+`hirsel fleet review --group NAME --registration HEX --place P --node N [--request-id HEX] [--context NAME|/FILE] [--json]`
+records the reviewed seat for root group NAME with the controlling catalog of the selected
+context. HEX is the deploy operation ID that the catalog holds at the `registration` stage,
+either bare or as `host/<catalog>/<id>`. The command reads that hold and builds a
+one-child, one-seat review. The review admits the held registration and seats it at Place P
+on node N with the command the catalog stamps. Its parent is a fresh request ID unless
+`--request-id` names one. The command saves the seat beside the operation receipt, sends
+the pinned `ReviewPlacementAsk` and checks that the answer is the SHA-256 of the review.
+Rerunning it with the same `--request-id` and arguments resends the same review. `next`
+names `hirsel op decide` for the registration and then `hirsel fleet place`.
+
+`hirsel fleet place --request-id HEX [--context NAME|/FILE] [--json]` sends the
+[operator Placement](fleet.md#flt-4-scoped-takeover-barrier-membership-routing-and-drain)
+that `fleet review` saved under HEX, carrying its review digest, to the controlling catalog.
+`PlacementAccepted` exits 0 with the node and incarnation under `result`, and `next`
+names `hirsel status --group NAME --ready`. A refusal exits nonzero with the controller's
+reason, and it is the committed verdict for that seat. A `busy` answer, a lost connection
+or an unrecognised reply carries no verdict and leaves the effect `possible`: `next` is
+the same command, and resending it is safe.
 
 Execution approval uses the operator's private controller directory and its
 `fleet.sock`. Keep the enrollment and admission record outside the restore set.

@@ -123,6 +123,66 @@ def class_history_law(hirsel, env, state, context, birth, backing):
     assert decide(3, 1)["result"]["revision"] == "3"
 
 
+def unreviewed_placement(state, catalog, group, place):
+    """Send a pinned new PlacementAsk that names no reviewed seat (review None = 0)."""
+    from fleet_deploy_delivery import exchange, field
+
+    request_id = os.urandom(16)
+    body = (struct.pack("<I", 32) + field(request_id) + field(group.encode())
+            + struct.pack("<QIIQ?II", place, 1, 1, 1, False, 1, 0) + field(b"")
+            + struct.pack("<III", 0, 0, 0))
+    return exchange(state / "operator.sock", struct.pack("<I", 11) + catalog + field(body))
+
+
+def place_reviewed(hirsel, env, state, catalog, operation, group, admit, place, *, unreviewed_control):
+    """Approve admission, review the held registration, approve it, then send its seat."""
+    doc = f'host_v1.Decision(plan_digest: "{admit["result"]["plan_digest"]}", verdict: Approve, entries: [])'
+    run_json(hirsel, env, "op", "decide", operation, "--decision", "-", "--json", stdin=doc)
+
+    def held():
+        cur = run_json(hirsel, env, "op", "get", operation, "--json")
+        if cur["outcome"]["kind"] == "AwaitDecision":
+            return cur
+        if cur["outcome"]["kind"] not in ("Accepted", "Observed") or cur["result"].get("phase") in ("failed", "installed"):
+            raise AssertionError(f"the registration was not held for its review: {cur}")
+        return None
+
+    registration = until("the registration is not held for its review", held, limit=600.0, interval=0.1)
+    assert registration["result"]["facts"]["stage"] == "registration", registration
+    if unreviewed_control:
+        refused = unreviewed_placement(state, catalog, group, place)
+        assert b"a new placement needs a reviewed seat" in refused, refused.hex()
+    early = run_json(hirsel, env, "op", "decide", operation, "--decision", "-", "--json", expected_code=1,
+                     stdin=f'host_v1.Decision(plan_digest: "{registration["result"]["plan_digest"]}", verdict: Approve, entries: [])')
+    assert "review the registration's placement first" in early["error"]["message"], early
+    reviewed = run_json(hirsel, env, "fleet", "review", "--group", group, "--registration", operation,
+                        "--place", str(place), "--node", "1", "--json")
+    assert reviewed["outcome"]["kind"] == "PlacementReviewed", reviewed
+    request_id = reviewed["result"]["request_id"]
+    again = run_json(hirsel, env, "fleet", "review", "--group", group, "--registration", operation,
+                     "--place", str(place), "--node", "1", "--request-id", request_id, "--json")
+    assert again["result"] == reviewed["result"], again
+    doc = f'host_v1.Decision(plan_digest: "{registration["result"]["plan_digest"]}", verdict: Approve, entries: [])'
+    out = run_json(hirsel, env, "op", "decide", operation, "--decision", "-", "--json", stdin=doc)
+
+    def awaiting_store():
+        cur = run_json(hirsel, env, "op", "get", operation, "--json")
+        if cur["outcome"].get("effect") == "awaiting_store":
+            return True
+        if cur["outcome"]["kind"] not in ("Accepted", "Observed") or cur["result"].get("phase") in ("failed", "installed"):
+            raise AssertionError(f"admission did not await its Store: {cur}")
+        return False
+
+    if out["outcome"].get("effect") != "awaiting_store":
+        until("admission still not awaiting its Store", awaiting_store, limit=600.0, interval=0.1)
+    placed = run_json(hirsel, env, "fleet", "place", "--request-id", request_id, "--json")
+    assert placed["outcome"]["kind"] == "PlacementAccepted", placed
+    assert (placed["result"]["group"], placed["result"]["place"], placed["result"]["node"]) == (
+        group, str(place), "1"), placed
+    resent = run_json(hirsel, env, "fleet", "place", "--request-id", request_id, "--json")
+    assert resent["result"] == placed["result"], resent
+
+
 def place_fork_law(hirsel, work, backing, *, recorded=False):
     """Call ensure_from in the served Hub and observe two independent writable Stores."""
     is_bucket = backing in ("local_bucket", "fleet_bucket")
@@ -206,7 +266,6 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                 "--set", f"deploy.listen.hub={addr}", "--set", f"deploy.listen.sidecar={free_address()}",
                 "--set", 'deploy.arguments.sidecar=["--tag","sidecar-app"]', expected_code=75)
         if is_bucket:
-            from fleet_deploy_delivery import place_host
             from operator_fixture import pin_host
 
             until("founder not enrolled", lambda: run_json(hirsel, env, "host", "show", "--json")["result"]["node"] == "1")
@@ -220,20 +279,8 @@ def place_fork_law(hirsel, work, backing, *, recorded=False):
                 assert admit["operation"]["id"] == operation, admit
                 assert admit["outcome"]["kind"] == "AwaitDecision", admit
                 assert admit["result"]["facts"]["stage"] == "admission", admit
-                doc = f'host_v1.Decision(plan_digest: "{admit["result"]["plan_digest"]}", verdict: Approve, entries: [])'
-                out = run_json(hirsel, env, "op", "decide", operation, "--decision", "-", "--json", stdin=doc)
-
-                def awaiting_store():
-                    cur = run_json(hirsel, env, "op", "get", operation, "--json")
-                    if cur["outcome"].get("effect") == "awaiting_store":
-                        return True
-                    if cur["outcome"]["kind"] not in ("Accepted", "Observed") or cur["result"].get("phase") in ("failed", "installed"):
-                        raise AssertionError(f"admission did not await its Store: {cur}")
-                    return False
-
-                if out["outcome"].get("effect") != "awaiting_store":
-                    until("admission still not awaiting its Store", awaiting_store, limit=600.0, interval=0.1)
-                place_host(state, catalog, root["group"], idx, target=1)
+                place_reviewed(hirsel, env, state, catalog, operation, root["group"], admit, idx,
+                               unreviewed_control=idx == 1)
         else:
             for root in submitted["result"]["roots"]:
                 approve_creation(hirsel, env, root)

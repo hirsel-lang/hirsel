@@ -575,8 +575,10 @@ commands! {
     "fleet remove", "fleet remove --place P --state DIR [--wait[=DURATION|erased]] [--json]", "Close placement for P and return its durable removal state. With --wait, read the same removal until it is retained or removed; with --wait=erased, until it is removed.";
         [FleetSubmit] Fleet(FleetOption), None: HELP, FleetState as Once, FleetPlace as Once, WaitErased as Once, Json as Once;
         exits Finite [] forwards;
-    "fleet place", "fleet place --group NAME --place P [--node N]... [--request-id HEX] [--context NAME|/FILE] [--json]", "Ask the controlling catalog to assign root group NAME to Place P on an eligible node, or on one of the named nodes. Resending the same request ID returns its committed verdict.";
-        [FleetSubmit] FleetPlace(FleetPlaceOption), None: HELP, GroupName as Once, FleetPlace as Once, FleetNode as Repeatable, RequestId as Once, Context as Once, Json as Once;
+    "fleet review", "fleet review --group NAME --registration HEX --place P --node N [--request-id HEX] [--context NAME|/FILE] [--json]", "Record the reviewed placement map for root group NAME, held after assembly as registration HEX, that seats it at Place P on node N. Approve the registration with op decide, then send the seat with fleet place under the same request ID.";
+        [FleetSubmit] FleetPlace(FleetPlaceOption), None: HELP, GroupName as Once, FleetRegistration as Once, FleetPlace as Once, FleetNode as Once, RequestId as Once, Context as Once, Json as Once;
+    "fleet place", "fleet place --request-id HEX [--context NAME|/FILE] [--json]", "Send the reviewed seat that fleet review recorded under request ID HEX to the controlling catalog. Resending the same request ID returns its committed verdict.";
+        [FleetSubmit] FleetPlace(FleetPlaceOption), None: HELP, RequestId as Once, Context as Once, Json as Once;
 
     "fleet execution-fence", "fleet execution-fence --state DIR --node N --group NAME [--json]", "Arm or poll one execution slot. Each poll replaces its one-use token. Compare the candidate and request against independent evidence before proceeding.";
         [FleetSubmit] Fleet(FleetOption), None: HELP, FleetState as Once, ExecutionNode as Once, GroupName as Once, Json as Once;
