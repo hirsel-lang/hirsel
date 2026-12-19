@@ -1,0 +1,215 @@
+// LANG-22. Resolve names in the declaring package, without consulting the
+// consumer's import aliases. The ordinal is the declaration order, independent
+// of the order in which the caller supplies arguments.
+fn endpoint(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[source.hcfg.FieldEndpoint, String] {
+    if cfg_is(doc, id, source.hcfg.CALL, "Literal") && source.hcfg.node(doc, id).count == 1 {
+        return Ok(source.hcfg.UnsignedLiteral(cfg_uint(doc, source.hcfg.child(doc, id, 0), source.number.U64)?))
+    }
+    if !cfg_is(doc, id, source.hcfg.CALL, "Constant") { return Error("expected Literal or Constant") }
+    cfg_fields(doc, id, ["module", "name"])?
+    Ok(source.hcfg.OwnConstant(cfg_text(doc, cfg_get(doc, id, "module")?)?, cfg_text(doc, cfg_get(doc, id, "name")?)?))
+}
+
+fn bound_order(a: source.hcfg.FieldBound, b: source.hcfg.FieldBound) -> Order {
+    if a.module != b.module { return order.compare(a.module, b.module) }
+    if a.record != b.record { return order.compare(a.record, b.record) }
+    order.compare(a.field, b.field)
+}
+
+pub fn header_bounds(doc: source.hcfg.Document, root: source.hcfg.NodeId) -> Result[List[source.hcfg.FieldBound], String] {
+    let Some(rows) = cfg_option(doc, root, "bounds")? else { return Ok([]) }
+    let n = source.hcfg.node(doc, rows)
+    if n.kind != source.hcfg.LIST { return Error("expected a list of field bounds") }
+    let mut out: List[source.hcfg.FieldBound] = []
+    for i in 0u32 .. n.count {
+        let id = source.hcfg.child(doc, rows, i)
+        if !cfg_is(doc, id, source.hcfg.CALL, "Unsigned") { return Error("expected Unsigned field bound") }
+        cfg_fields(doc, id, ["module", "record", "field", "min", "max"])?
+        list.push(mut out, source.hcfg.FieldBound(
+            module: cfg_text(doc, cfg_get(doc, id, "module")?)?,
+            record: cfg_text(doc, cfg_get(doc, id, "record")?)?,
+            field: cfg_text(doc, cfg_get(doc, id, "field")?)?,
+            minimum: endpoint(doc, cfg_get(doc, id, "min")?)?,
+            maximum: endpoint(doc, cfg_get(doc, id, "max")?)?,
+        ))
+    }
+    list.sort(mut out, bound_order)
+    for i in 1u64 .. list.len(out) {
+        if bound_order(out[i - 1], out[i]) == Equal { return Error("duplicate field bound") }
+    }
+    Ok(take out)
+}
+
+type Limit: plain = FixedValue(u64) | ConstantRow(u64)
+
+type FieldRange: plain {
+    lo: Limit,
+    hi: Limit,
+}
+
+fn resolve_limit(
+    m: source.syntax.Module, mut c: Ctx, pkg: u32, at: u32, ty: u32, end: source.hcfg.FieldEndpoint,
+) -> Result[Limit, Refusal] {
+    match view end {
+        UnsignedLiteral(bits) => {
+            if bits > unsigned_max(ty) { return Error(refuse_rule(m, at, "LANG-22", "field bound does not fit its type")) }
+            Ok(FixedValue(bits))
+        },
+        OwnConstant(module, name) => {
+            for i in 0u64 .. list.len(m.constants) {
+                let def = m.constants[i]
+                let u = view m.units[int.widen(def.unit)]
+                if u.package != pkg || u.module != components(module) || !spelled(m, def.name, name) { continue }
+                constant_item(m, mut c, int.narrow(i))?
+                if c.const_ty[i] != ty || def.value.index == source.syntax.NO_BODY {
+                    return Error(refuse_rule(m, def.name, "LANG-22", "bound constant must have the field type"))
+                }
+                return Ok(ConstantRow(i))
+            }
+            Error(refuse_rule(m, at, "LANG-22", "unknown bound constant"))
+        },
+    }
+}
+
+fn resolve_field_bounds(m: source.syntax.Module, mut c: Ctx, entry: MemberEntry) -> Result[(), Refusal] {
+    for (pkg, bound) in entry.bounds {
+        let mut matched = false
+        for r in m.records {
+            let unit = view m.units[int.widen(r.unit)]
+            if unit.package != pkg || !spelled(m, r.name, bound.record) || unit.module != components(bound.module) { continue }
+            for k in low(r.fields) .. high(r.fields) {
+                let n = m.fields[k].name
+                if !spelled(m, n, bound.field) { continue }
+                let ty = c.field_ty[k]
+                if !types.is_integer(ty) || types.is_signed(ty) {
+                    return Error(refuse_rule(m, n, "LANG-22", "field bounds require an unsigned integer"))
+                }
+                let lo = resolve_limit(m, mut c, pkg, n, ty, bound.minimum)?
+                let hi = resolve_limit(m, mut c, pkg, n, ty, bound.maximum)?
+                if option.is_some(map.get(c.ranges, k)) { return Error(refuse_rule(m, n, "LANG-22", "duplicate field bound")) }
+                map.insert(mut c.ranges, k, FieldRange(lo: lo, hi: hi))
+                matched = true
+            }
+        }
+        if !matched { return Error(refuse_rule(m, 0, "LANG-22", "unknown bounded field \(bound.module).\(bound.record).\(bound.field)")) }
+    }
+    Ok(())
+}
+
+fn limit_value(c: Ctx, end: Limit) -> u64 {
+    match end {
+        FixedValue(bits) => bits,
+        ConstantRow(i) => if list.is_empty(c.const_words[i]) { c.const_bits[i] } else { c.const_words[i][0] },
+    }
+}
+
+fn limit_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut data: Bytes, end: Limit) {
+    match end {
+        FixedValue(bits) => { put_u8(mut data, 0); put_u64(mut data, bits) },
+        ConstantRow(i) => {
+            put_u8(mut data, 1)
+            put_digest(mut data, const_dep_hash(m, c, mut idx, int.narrow(i)))
+        },
+    }
+}
+
+fn operand_start(m: source.syntax.Module, e: source.syntax.ExprId) -> u32 {
+    let mut x = e
+    loop {
+        match source.syntax.expr(m, x) {
+            Binary(left: left, ..) => { x = left },
+            Field(base: base, ..) => { x = base },
+            Call(callee: callee, ..) => { x = callee },
+            _ => return token_of(m, x),
+        }
+    }
+}
+
+fn check_constructions(m: source.syntax.Module, mut c: Ctx, local_base: List[u32]) -> Result[(), Refusal] {
+    if map.len(c.ranges) == 0 { return Ok(()) }
+    for (k, range) in c.ranges {
+        if limit_value(c, range.lo) > limit_value(c, range.hi) {
+            return Error(refuse_rule(m, m.fields[k].name, "LANG-22", "field bound is reversed"))
+        }
+    }
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] != RECORD { continue }
+        let e = source.syntax.ExprId(index: int.narrow(i))
+        let Call(args: args, ..) = source.syntax.expr(m, e) else { continue }
+        let def = m.records[int.widen(c.target[i])]
+        for j in low(args) .. high(args) {
+            let k = low(def.fields) + int.widen(c.arg_field[j])
+            let Some(range) = map.get(c.ranges, k) else { continue }
+            let x = m.args[j].value
+            let bits = if is_constant(c, x) { bits_of(c, x) } else {
+                if c.kind[int.widen(x.index)] == LOCAL { continue }
+                let mut ev = evaluator(default_comptime())
+                let answer = ct_run(m, c, local_base, mut ev, x)
+                if let Some(take why) = ct_stop(ev, answer, "field operand") {
+                    return Error(refuse(m, operand_start(m, x), take why))
+                }
+                let CtOk(CtBits(v)) = answer else { continue }
+                if ev.unknown_text { continue }
+                v
+            }
+            let lo = limit_value(c, range.lo)
+            let hi = limit_value(c, range.hi)
+            if bits < lo || bits > hi {
+                let at = source.syntax.token(m, operand_start(m, x)).span
+                let message = "field value \(bits) outside \(lo)..=\(hi)"
+                let finding = Finding(
+                    rule: "LANG-22", at: at, message: clone(message),
+                    declared: Some("\(bits)"), required: Some("\(lo)..=\(hi)"),
+                    related: [(DefinitionSite, source.syntax.token(m, m.fields[k].name).span)],
+                )
+                let r = Refusal(span: at, message: take message, detail: detail(take finding))
+                if !c.inspection.enabled { return Error(take r) }
+                list.push(mut c.inspection.refusals, (ConstructionItem(i), take r))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_limit(data: Bytes, mut at: u64) -> Result[source.hcfg.FieldEndpoint, String] {
+    if store_uleb(data, mut at, 1)? == 0 {
+        return Ok(source.hcfg.UnsignedLiteral(store_uleb(data, mut at, 18446744073709551615)?))
+    }
+    let module = pkg_store_text(data, mut at)?
+    let name = pkg_store_text(data, mut at)?
+    if string.is_empty(module) || string.is_empty(name) { return Error("missing bound constant") }
+    Ok(source.hcfg.OwnConstant(take module, take name))
+}
+
+/// Direct consumes closed libraries only. Unsupported header declarations
+/// and open bindings cannot silently disappear at a verified import.
+pub fn read_bound_extension(data: Bytes, mut at: u64) -> Result[List[source.hcfg.FieldBound], String] {
+    if !string.is_empty(pkg_store_text(data, mut at)?) { return Error("unsupported Open alias") }
+    let raw = store_frame(data, mut at)?
+    let mut pos = 0u64
+    let count = store_uleb(raw, mut pos, list.len(raw))?
+    if count == 0 { return Error("expected encoding 8 field bounds") }
+    let mut rows: List[source.hcfg.FieldBound] = []
+    for i in 0u64 .. count {
+        let _ = store_uleb(raw, mut pos, 0)?
+        let module = pkg_store_text(raw, mut pos)?
+        let record = pkg_store_text(raw, mut pos)?
+        let field = pkg_store_text(raw, mut pos)?
+        if string.is_empty(module) || string.is_empty(record) || string.is_empty(field) {
+            return Error("missing field bound name")
+        }
+        let lo = read_limit(raw, mut pos)?
+        let hi = read_limit(raw, mut pos)?
+        if let (UnsignedLiteral(a), UnsignedLiteral(b)) = (view lo, view hi) {
+            if a > b { return Error("reversed field bound") }
+        }
+        let row = source.hcfg.FieldBound(
+            module: take module, record: take record, field: take field, minimum: take lo, maximum: take hi,
+        )
+        if i != 0 && bound_order(rows[i - 1], row) != Less { return Error("field bounds out of order") }
+        list.push(mut rows, take row)
+    }
+    for _ in 0u64 .. 3 { let _ = store_uleb(raw, mut pos, 0)? }
+    if pos != list.len(raw) || at != list.len(data) { return Error("unexpected header data") }
+    Ok(take rows)
+}
