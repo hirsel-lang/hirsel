@@ -82,6 +82,9 @@ def owner_units(
         ("generation", (HERE / "cli_generation.hirsel").read_bytes()),
         ("generation_platform", (HERE / "generation_platform.hirsel").read_bytes()),
         ("evaluator.test_report", (ROOT / "compiler/hirsel-guest-eval/test_report.hirsel").read_bytes()),
+        ("evaluator.show_settings", (ROOT / "compiler/hirsel-guest-eval/show_settings.hirsel").read_bytes()),
+        ("show_settings_cli", (HERE / "prepared_show_settings.hirsel").read_bytes()),
+        ("serve_cli", (HERE / "prepared_serve.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 
