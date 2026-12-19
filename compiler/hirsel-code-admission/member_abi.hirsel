@@ -25,9 +25,39 @@ type AbiCursor {
     offset: u64,
 }
 
+// A layout hash depends only on the current module and root. Reuse it
+// only when the same walk is known to fit in the remaining budget.
+// Otherwise rerun the walk to preserve the first failing debit exactly.
+type LayoutMemo {
+    ids: Inline[u64, 16],
+    max_start: Inline[u64, 16],
+    hashes: Inline[Inline[u8, 32], 16],
+}
+
+fn layout_memo() -> LayoutMemo {
+    LayoutMemo(ids: [0; 16], max_start: [0; 16], hashes: [[0; 32]; 16])
+}
+
+fn layout_hash(raw: Bytes, m: Module, id: u32, mut memo: LayoutMemo, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
+    let root: u64 = int.widen(id)
+    let i = root%16
+    if memo.ids[i] == root+1 && memo.max_start[i] >= d.decoded { return Ok(memo.hashes[i]) }
+    let held = d.decoded
+    let h = closure_digest(raw, m, id, 0, mut d)?
+    // The walk only releases replaced capacities. Each replacement is
+    // at least as large as its predecessor, so even during growth at most
+    // twice the retained bytes were simultaneously charged.
+    let retained = d.decoded-held
+    d.decoded = held
+    memo.ids[i] = root+1
+    memo.max_start[i] = if retained <= (d.limits.decoded_bytes-held)/2 { d.limits.decoded_bytes-retained*2 } else { held }
+    memo.hashes[i] = h
+    Ok(h)
+}
+
 // The ABI substitutes nested signatures and pointees for their local
 // indices. Expand iteratively under the debit even on a highly shared DAG.
-fn expanded_signature(raw: Bytes, m: Module, id: u32, factory: bool, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
+fn expanded_signature(raw: Bytes, m: Module, id: u32, factory: bool, mut memo: LayoutMemo, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
     let held = d.decoded
     let mut stack: List[AbiCursor] = list.new()
     let mut g = growth()
@@ -60,8 +90,8 @@ fn expanded_signature(raw: Bytes, m: Module, id: u32, factory: bool, mut d: Debi
         reserve_rows(mut d, mut g, 1, 32)?
         list.push(mut stack, AbiCursor(signature: cursor.signature, id: cursor.id, next: cursor.next+1, offset: link.end))
         if link.kind == LayoutRef {
-            let hash = closure_hash(raw, m, link.id, 0, mut d)?
-            wide_data(mut out, pin_bytes(hash), mut d)?
+            let hash = layout_hash(raw, m, link.id, mut memo, mut d)?
+            wide_data(mut out, inline.as_list(hash), mut d)?
         } else if link.kind == PointeeRef || link.kind == SignatureRef {
             reserve_rows(mut d, mut g, 1, 32)?
             list.push(mut stack, AbiCursor(signature: link.kind == SignatureRef, id: int.widen(link.id), next: 0, offset: 0))
@@ -74,10 +104,10 @@ fn expanded_signature(raw: Bytes, m: Module, id: u32, factory: bool, mut d: Debi
     Ok(h)
 }
 
-fn contract(raw: Bytes, m: Module, id: u64, mut d: Debit) -> Result[Contract, AdmissionError] {
+fn contract(raw: Bytes, m: Module, id: u64, mut memo: LayoutMemo, mut d: Debit) -> Result[Contract, AdmissionError] {
     let f = view m.functions[id]
     let Some(key) = view m.tables.instances[int.widen(f.instance)].identity else { return Error(noncanonical()) }
-    let h = expanded_signature(raw, m, f.signature, false, mut d)?
+    let h = expanded_signature(raw, m, f.signature, false, mut memo, mut d)?
     Ok(Contract(identity: clone(key), signature: h))
 }
 
@@ -90,7 +120,8 @@ fn summarize(r: Recipe, raw: Bytes, annex: Bytes, body: DecodedBody, mut late: D
             if !option.is_some(late.wf) { late.wf = Some(string.from(why)) }
         }
     }
-    let root = contract(raw, m, 0, mut d)?
+    let mut memo = layout_memo()
+    let root = contract(raw, m, 0, mut memo, mut d)?
     let f = view m.functions[0]
     let Some(local) = view f.body else { return Error(noncanonical()) }
     let mut called = filled(list.len(m.functions), 0)
@@ -101,7 +132,7 @@ fn summarize(r: Recipe, raw: Bytes, annex: Bytes, body: DecodedBody, mut late: D
     let mut used: Bytes = list.new()
     for id in body.external {
         let index: u64 = int.widen(id)
-        let slot = contract(raw, m, index, mut d)?
+        let slot = contract(raw, m, index, mut memo, mut d)?
         list.push(mut slots, PreparedSlot(identity: clone(slot.identity), signature: Some(slot.signature), function: Some(id)))
         list.push(mut used, called[index])
     }
