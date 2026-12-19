@@ -45,6 +45,8 @@ type Flow {
     next: u64,
     heads: List[Head],
     held: List[Held],
+    call_holds: List[CallHold],
+    scalar_calls: List[u32],
     // One past the last slot that reads a place.
     seen: u64
 }
@@ -174,6 +176,8 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         next: 0,
         heads: list.new(),
         held: list.new(),
+        call_holds: list.new(),
+        scalar_calls: list.new(),
         seen: 0,
     )
     list.fill(mut w.owning, n, false)
@@ -659,6 +663,10 @@ fn walk(
     let alive = match source.syntax.expr(m, e) {
         Name(token: n) => {
             if c.kind[at] == LOCAL {
+                let k = int.widen(c.target[at]) - w.base
+                if !moving || !w.owning[k] {
+                    call_check_read(m, c, w, e, true)?
+                }
                 used(m, c, mut w, e, c.target[at], n, moving)?
             }
             true
@@ -666,15 +674,7 @@ fn walk(
         // A qualified nullary variant constructs a fresh value, even when
         // another alternative of its sum owns a resource.
         Field(..) if c.kind[at] == VARIANT || c.kind[at] == FUNCTION_VALUE || c.kind[at] == INTRINSIC_VALUE => true,
-        Field(base: b, ..) => {
-            moved_place(m, c, e, moving)?
-            if through_holder(c, w, e, b) { w.callback_use = b.index }
-            walk(m, mut c, mut w, b, false)?
-        }
-        Index(base: b, index: x, ..) => {
-            moved_place(m, c, e, moving)?
-            walk(m, mut c, mut w, b, false)? && walk(m, mut c, mut w, x, false)?
-        }
+        Field(..) | Index(..) => walk_place_read(m, mut c, mut w, e, moving)?,
         Unary(operand: x, ..) => walk(m, mut c, mut w, x, false)?,
         Binary(op: op, left: a, right: b, ..) => {
             if !walk(m, mut c, mut w, a, false)? {
@@ -900,21 +900,17 @@ fn walk(
             true
         }
         Repeat(value: x, ..) => walk(m, mut c, mut w, x, true)?,
-        Format(fields: r, ..) => {
-            for i in low(r) .. high(r) {
-                if !walk(m, mut c, mut w, m.args[i].value, false)? {
-                    return Ok(false)
-                }
-            }
-            true
-        }
+        Format(fields: r, ..) => walk_format_fields(m, mut c, mut w, e.index, r)?,
         Ascribe(value: x, ..) => walk(m, mut c, mut w, x, moving)?,
-        Moved(mode: md, operand: x, ..) => {
+        Moved(mode: md, operand: x, token: t) => {
             if moving && md == source.syntax.VIEW && owning_type(m, c, c.types[at]) {
                 return Error(refuse(m, token_of(m, e), "cannot move out of a view"))
             }
             let transfer = md == source.syntax.TAKE && c.kind[at] != VIEW_BINDING
                 && !(is_view_option(c, c.types[at]) && projected_view(m, c, x))
+            if md == source.syntax.TAKE && c.kind[int.widen(x.index)] == LOCAL {
+                available(m, w, c.target[int.widen(x.index)], t)?
+            }
             let alive = walk(m, mut c, mut w, x, transfer)?
             explicit_mode(m, c, mut w, x, md)?
             alive
@@ -1114,6 +1110,21 @@ fn moving_call(
     f: source.syntax.ExprId,
     r: source.syntax.Range,
 ) -> Result[bool, Refusal] {
+    let mark = list.len(w.call_holds)
+    let res = moving_call_args(m, mut c, mut w, e, f, r, mark)
+    list.truncate(mut w.call_holds, mark)
+    res
+}
+
+fn moving_call_args(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut w: Flow,
+    e: source.syntax.ExprId,
+    f: source.syntax.ExprId,
+    r: source.syntax.Range,
+    mark: u64,
+) -> Result[bool, Refusal] {
     let at: u64 = int.widen(e.index)
     let kind = c.kind[at]
     if writer_call(c, at) { writer_tail(m, w, e)? }
@@ -1127,11 +1138,11 @@ fn moving_call(
     if kind == CALL_VALUE && !walk(m, mut c, mut w, f, false)? {
         return Ok(false)
     }
+    if kind == CALL_VALUE && !types.plain(m, c.tys, c.field_ty, c.types[int.widen(f.index)]) {
+        call_push_view(m, c, mut w, e.index, f)
+    }
     for i in 0u64 .. int.widen(r.len) {
         let a = arg(m, r, i)
-        if a.mode == source.syntax.MUT {
-            step_write(m, c, w, a.value)?
-        }
         if a.mode == source.syntax.MUT
             && (
                 reader_borrow(m, c, a.value)
@@ -1141,6 +1152,22 @@ fn moving_call(
         }
         if c.kind[int.widen(a.value.index)] == INLINE_VIEW && !inline_view_ok(m, c, at, kind, a, i)? {
             return Error(refuse(m, token_of(m, a.value), "an inline byte view requires an immediate borrowing call"))
+        }
+        if a.mode == source.syntax.MUT {
+            let actual = c.types[int.widen(a.value.index)]
+            if kind == FUNCTION || kind == CALL_VALUE || kind == HANDLE_CALL || kind == ISOLATE {
+                w.callback_use = a.value.index
+            }
+            if writer_type(c, actual) && (kind == STREAM_WRITE && i == 0
+                || kind == FUNCTION && writer_type(c, c.signatures[int.widen(c.target[at])].params[i])) {
+                w.writer_use = a.value.index
+            }
+            if !walk_place_base(m, mut c, mut w, a.value)? {
+                return Ok(false)
+            }
+            step_write(m, c, w, a.value)?
+            call_push_mut(m, c, mut w, e.index, a.value)
+            continue
         }
         if kind == VARIANT && a.mode == source.syntax.VIEW && types.reader_result(m, c.tys, c.types[at]) {
             return Error(refuse(m, token_of(m, a.value), "unexpected view payload"))
@@ -1173,6 +1200,7 @@ fn moving_call(
             if !walk_payload(m, mut c, mut w, a.value)? {
                 return Ok(false)
             }
+            call_push_view(m, c, mut w, e.index, a.value)
             continue
         }
         if kind == VARIANT && sum_view(m, c, at, r, i) {
@@ -1184,6 +1212,7 @@ fn moving_call(
                 return Error(refuse(m, token_of(m, a.value), "expected a view payload"))
             }
             if !walk(m, mut c, mut w, a.value, false)? { return Ok(false) }
+            call_push_view(m, c, mut w, e.index, a.value)
             continue
         }
         let nested = kind == RECORD && scoped_reader(m, c, c.types[at])
@@ -1234,11 +1263,27 @@ fn moving_call(
             || kind == FUNCTION && writer_type(c, c.signatures[int.widen(c.target[at])].params[i])) {
             w.writer_use = a.value.index
         }
-        if !walk(m, mut c, mut w, a.value, moving)? {
+        if a.mode == source.syntax.TAKE && value_kind == LOCAL {
+            let tok = token_of(m, a.value)
+            let site = if tok > 0 && spelled(m, tok - 1, "take") { tok - 1 } else { tok }
+            available(m, w, c.target[int.widen(a.value.index)], site)?
+        }
+        let anchored_param = call_param_anchored(m, c, kind, c.target[at], i)
+        let scalar = a.mode == source.syntax.PLAIN && !anchored_param
+            && is_scalar_arg_type(c, actual)
+        if !walk_call_arg(m, mut c, mut w, e.index, scalar, a.value, moving)? {
             return Ok(false)
         }
         explicit_mode(m, c, mut w, a.value, a.mode)?
+        if a.mode == source.syntax.VIEW || !moving
+            && (anchored_param || !types.plain(m, c.tys, c.field_ty, actual)
+                || is_view_option(c, actual) || scoped_reader(m, c, actual)
+                || types.scoped_callable(c.tys, actual)) {
+            call_push_view(m, c, mut w, e.index, a.value)
+        }
     }
+    call_kept_views(m, c, w, mark, e)?
+    list.truncate(mut w.call_holds, mark)
     // Argument evaluation may have consumed a captured local.
     if activates(m, c, w, r) {
         activate_callbacks(m, c, w, f, r, kind)?
@@ -1275,6 +1320,7 @@ fn explicit_mode(
         if borrowed_parameter(m, w, k) {
             return Error(refuse(m, n, "cannot move out of a view"))
         }
+        call_check_write(m, c, w, e)?
         if w.names[k] == source.syntax.NO_TOKEN {
             w.owning[k] = owning_type(m, c, c.types[at])
             w.names[k] = n
@@ -1430,7 +1476,9 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
         Eval(x) => walk(m, mut c, mut w, x, false),
         Assign(op: op, target: x, value: v, ..) => {
             if c.kind[int.widen(x.index)] == VIEW_FIELD {
-                return Ok(walk(m, mut c, mut w, v, false)? && walk(m, mut c, mut w, x, false)?)
+                if !walk(m, mut c, mut w, v, false)? { return Ok(false) }
+                call_check_write(m, c, w, x)?
+                return walk(m, mut c, mut w, x, false)
             }
             let target = c.types[int.widen(x.index)]
             if scoped_reader(m, c, target) && !replaceable_scoped(m, c, x) || types.scoped_callable(c.tys, target) {
@@ -1792,63 +1840,6 @@ pub fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
         types.TupleOf(head: h, rest: r) => scoped_reader(m, c, h) || scoped_reader(m, c, r),
         types.ResultOf(ok: o, err: e) => scoped_reader(m, c, o) || scoped_reader(m, c, e),
         types.OptionOf(x) => types.scoped_callable(c.tys, x) || scoped_reader(m, c, x),
-        _ => false,
-    }
-}
-
-// Even an owned part may not be moved separately out of its holder.
-fn scoped_part(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
-    match source.syntax.expr(m, e) {
-        Field(base: b, ..) | Index(base: b, ..) => {
-            scoped_reader(m, c, c.types[int.widen(b.index)]) || scoped_part(m, c, b)
-        }
-        _ => false,
-    }
-}
-
-// Field types erase View, so consult the declaration, including on an
-// instantiated record. An owned list may be mutated through a mutable
-// holder. A view or callback may never be replaced that way.
-fn borrowed_field(m: source.syntax.Module, c: Ctx, t: u32, i: u64) -> bool {
-    let types.RecordOf(r) = c.tys[int.widen(t)] else {
-        return false
-    }
-    let def = m.records[int.widen(r)]
-    let j = low(def.fields) + i
-    (def.is_scoped || carrier_instance(m, c, r)) && (mentions_view(m, m.fields[j].ty)
-        || scoped_reader(m, c, c.field_ty[j])
-        || types.scoped_callable(c.tys, c.field_ty[j]))
-}
-
-// Whether every value `e` can yield is built in place by a call or variant, so binding it
-// moves nothing out of a scoped reader.
-fn built_scoped(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
-    let at: u64 = int.widen(e.index)
-    if c.types[at] == types.NEVER { return true }
-    match source.syntax.expr(m, e) {
-        Call(..) => true,
-        Name(..) | Field(..) => c.kind[at] == VARIANT,
-        If(yes: y, no: Some(n), ..) => built_scoped(m, c, y) && built_scoped(m, c, n),
-        Block(tail: Some(x), ..) => built_scoped(m, c, x),
-        Match(arms: r, ..) => {
-            for i in low(r) .. high(r) {
-                if !built_scoped(m, c, m.arms[i].body) { return false }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-fn reader_borrow(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
-    match source.syntax.expr(m, e) {
-        Index(base: b, ..) => projected_view(m, c, b),
-        Field(base: b, ..) => {
-            let at: u64 = int.widen(e.index)
-            c.kind[at] == VIEW_FIELD || projected_view(m, c, b)
-                || c.kind[at] == FIELD && !scoped_reader(m, c, c.types[at])
-                && borrowed_field(m, c, c.types[int.widen(b.index)], int.widen(c.target[at]))
-        }
         _ => false,
     }
 }
