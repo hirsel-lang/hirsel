@@ -38,6 +38,17 @@ import tiers
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SHARD_SPEC = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
+TEST_DEF = re.compile(r"^@test\s*\n(?:pub\s+)?fn\s+([a-z_][a-z0-9_]*)\s*\(", re.M)
+MAX_U64 = (1 << 64) - 1
+STORE_CRASH_SIM_DEF = "store@1/store/test_store_crash_sim"
+RUNNER_GENERATION_FILES = (
+    "runner_generation_laws.hirsel",
+    "runner_generation_http_laws.hirsel",
+)
+RUNNER_APP_HTTP_FILTER = "runner@1/runner/app_http_"
+RUNNER_FRONT_WATCH_DEF = "runner@1/runner/front_watch_verdict_freezes_delivered_frames"
+RUNNER_APP_HTTP_SSE_DEF = "runner@1/runner/app_http_refuses_sse_handoff_over_budget"
+RUNNER_OPERATE_BUDGETS_DEF = "runner@1/runner/operate_derived_budgets"
 RUST_PRODUCER_MARKERS = (
     b"rustc version",
     b"hirsel_core_rt",
@@ -84,8 +95,14 @@ class SuiteSpec:
     backend: str
     shard: tuple[int, int] | None = None
     exact: tuple[str, ...] = ()
+    filters: tuple[str, ...] = ()
     require_places_harness: bool = False
     jobs: int | None = None
+    seed: int | None = None
+    laws: bool = False
+    repeat: int = 1
+    check_crash_sim_trace: bool = False
+    force_rerun: bool = False
 
 
 def sha256_file(path: Path) -> str:
@@ -197,21 +214,74 @@ def inspect_producer(
     }
 
 
+def _runner_file_laws(root: Path, files: tuple[str, ...]) -> tuple[str, ...]:
+    names: list[str] = []
+    for filename in files:
+        source = (root / "core/programs/runner" / filename).read_text(encoding="utf-8")
+        found = [f"runner@1/runner/{name}" for name in TEST_DEF.findall(source)]
+        if not found:
+            raise Refused(f"core/programs/runner/{filename} declares no @test")
+        names.extend(found)
+    return tuple(names)
+
+
+def _extract_crash_sim_trace(row: dict) -> tuple[str, str]:
+    witnessed = [
+        label
+        for law in row.get("laws") or ()
+        if isinstance(law, dict) and law.get("callee") == "sometimes"
+        for label, count in (law.get("witnessed") or {}).items()
+        if count == 1
+    ]
+    traces = [label for label in witnessed if label.startswith("crash sim trace world=")]
+    faults = [
+        label.removeprefix("crash sim reached fault ")
+        for label in witnessed
+        if label.startswith("crash sim reached fault ")
+    ]
+    if len(traces) != 1 or len(faults) != 1:
+        raise ValueError(
+            f"expected one crash sim trace and one reached fault, got {len(traces)} trace(s) and {len(faults)} fault(s)"
+        )
+    return traces[0], faults[0]
+
+
 def resolve_suite(root: Path, name: str) -> SuiteSpec:
     """Resolve one declarative CI suite name into package, backend and selection."""
-    if name == "store-s1-llvm-release-smoke":
+    direct = {
+        "store-s1-llvm-release-smoke": SuiteSpec(
+            name, "core/programs/store", "llvm-release", exact=tuple(store_tests.RELEASE_SMOKE),
+        ),
+        "store-crash-cranelift": SuiteSpec(
+            name, "core/programs/store-crash", "cranelift", require_places_harness=True,
+        ),
+        "store-crash-sim": SuiteSpec(
+            name, "core/programs/store", "cranelift", exact=(STORE_CRASH_SIM_DEF,),
+            seed=0, laws=True, repeat=2, check_crash_sim_trace=True, force_rerun=True,
+        ),
+        "runner-cranelift": SuiteSpec(
+            name, "core/programs/runner", "cranelift", require_places_harness=True, jobs=2,
+        ),
+        "runner-app-http-cranelift": SuiteSpec(
+            name, "core/programs/runner", "cranelift", filters=(RUNNER_APP_HTTP_FILTER,),
+            require_places_harness=True, jobs=2,
+        ),
+        "runner-front-watch-cranelift": SuiteSpec(
+            name, "core/programs/runner", "cranelift", exact=(RUNNER_FRONT_WATCH_DEF,), require_places_harness=True,
+        ),
+        "runner-app-http-sse-llvm-release": SuiteSpec(
+            name, "core/programs/runner", "llvm-release", exact=(RUNNER_APP_HTTP_SSE_DEF,), require_places_harness=True,
+        ),
+        "runner-operate-budgets-llvm-release": SuiteSpec(
+            name, "core/programs/runner", "llvm-release", exact=(RUNNER_OPERATE_BUDGETS_DEF,), require_places_harness=True,
+        ),
+    }
+    if name in direct:
+        return direct[name]
+    if name == "runner-generation-cranelift":
         return SuiteSpec(
-            name=name,
-            package="core/programs/store",
-            backend="llvm-release",
-            exact=tuple(store_tests.RELEASE_SMOKE),
-        )
-    if name == "store-crash-cranelift":
-        return SuiteSpec(
-            name=name,
-            package="core/programs/store-crash",
-            backend="cranelift",
-            require_places_harness=True,
+            name, "core/programs/runner", "cranelift",
+            exact=_runner_file_laws(root, RUNNER_GENERATION_FILES), require_places_harness=True, jobs=2,
         )
     for backend in STORE_S1_BACKENDS:
         prefix = f"store-s1-{backend}-"
@@ -261,12 +331,19 @@ def resolve_suite_group(name: str) -> tuple[str, ...]:
         "store-s1-llvm": store_llvm,
         "store-s1-llvm-release": store_release,
         "store-s1-all": (*store_cranelift, *store_llvm, *store_release, "store-s1-llvm-release-smoke"),
+        "store-crash-all": ("store-crash-cranelift", "store-crash-sim"),
         "store-runner-nightly": (
             *store_cranelift,
             *store_llvm,
             *store_release,
             "store-s1-llvm-release-smoke",
+            "store-crash-cranelift",
+            "store-crash-sim",
             *RUNNER_FRONT_ALL_LEAVES,
+            "runner-generation-cranelift",
+            "runner-app-http-cranelift",
+            "runner-app-http-sse-llvm-release",
+            "runner-operate-budgets-llvm-release",
         ),
     }
     if name not in groups:
@@ -404,6 +481,7 @@ def run_selection(
     locked: bool = True,
     source_libs: bool = True,
     runtime: Path | None = None,
+    record_runtime: Path | None = None,
     package_store: Path | None = None,
     cache_dir: Path | None = None,
     store_dir: Path | None = None,
@@ -411,11 +489,19 @@ def run_selection(
     core_product: Path | None = None,
     test_timeout: int = 300,
     jobs: int | None = None,
+    seed: int | None = None,
+    laws: bool = False,
+    repeat: int = 1,
+    check_crash_sim_trace: bool = False,
     known_reds_path: Path | None = None,
     allow_known_reds: bool = False,
     list_only: bool = False,
     suite_name: str | None = None,
 ) -> tuple[int, dict]:
+    if repeat < 1:
+        raise Refused(f"invalid repeat count {repeat!r}: expected >= 1")
+    if seed is not None and not (0 <= seed <= MAX_U64):
+        raise Refused(f"invalid seed {seed!r}: expected 0 <= seed <= {MAX_U64}")
     package_dir = Path(package)
     if not package_dir.is_absolute():
         package_dir = (root / package_dir).resolve()
@@ -430,12 +516,13 @@ def run_selection(
     if cache_dir is not None:
         env["HIRSEL_CACHE_DIR"] = str(cache_dir.resolve())
 
+    effective_runtime = record_runtime if (laws and record_runtime is not None) else runtime
     base_cmd = _base_command(
         hirsel,
         root,
         package_dir,
         backend=backend,
-        runtime=runtime.resolve() if runtime else None,
+        runtime=effective_runtime.resolve() if effective_runtime else None,
         locked=locked,
         source_libs=source_libs,
         package_store=package_store.resolve() if package_store else None,
@@ -468,102 +555,170 @@ def run_selection(
         run_cmd += ["-j", str(jobs)]
     if rerun:
         run_cmd.append("--rerun")
+    if seed is not None:
+        run_cmd += ["--seed", str(seed)]
+    if laws:
+        run_cmd.append("--laws")
     if selection_mode != "package":
         for definition in selected:
             run_cmd += ["--exact", definition]
 
     pkg_prefix = _package_prefix(selected, package_rel)
-    with law_board.package_environment(suite_name or Path(package_rel).name) as pkg_env, \
-            tempfile.TemporaryDirectory(prefix="hirsel-ci-report-") as report_dir:
-        run_env = pkg_env | env
-        report_file = Path(report_dir) / "report.jsonl"
-        stderr_file = Path(report_dir) / "stderr.log"
-        report_file.write_bytes(b"")
-        run_env["HIRSEL_LAW_REPORT"] = str(report_file)
-        started = time.monotonic_ns()
-        with stderr_file.open("w", encoding="utf-8") as log:
-            proc = subprocess.run(run_cmd, cwd=root, env=run_env, stdout=log, stderr=log, check=False)
-        wall_ns = time.monotonic_ns() - started
-        stderr_tail = stderr_file.read_text(encoding="utf-8", errors="replace")[-4000:]
-
-        parse_error = None
-        evidence = None
-        try:
-            evidence = read_test_report(report_file)
-        except ValueError as error:
-            parse_error = str(error)
-
-    if evidence is not None:
-        render_timing(evidence, wall_ns)
-
     problems: list[str] = []
-    if parse_error:
-        problems.append(f"invalid test report: {parse_error}")
-    elif evidence is None or not evidence.report:
-        problems.append("test report incomplete (missing final v2 envelope)")
-
-    tests = evidence.tests if evidence and evidence.report else []
-    refusals = [row for row in tests if row.row.get("refusal") is True]
-    bodies = [row for row in tests if row.row.get("refusal") is not True]
-
-    if not problems and not bodies:
-        problems.append("zero-selection refused: 0 test bodies reported")
-
-    body_defs = [row.definition for row in bodies]
-    if not problems and len(body_defs) != len(set(body_defs)):
-        problems.append("duplicate test body definitions reported")
-    if not problems and sorted(set(body_defs)) != sorted(selected):
-        missing = sorted(set(selected) - set(body_defs))
-        extra = sorted(set(body_defs) - set(selected))
-        problems.append(f"selection mismatch (missing={missing[:5]}, extra={extra[:5]})")
-
-    if not problems and rerun:
-        cached_bodies = sorted(row.definition for row in bodies if not row.ran_body and row.terminal is Terminal.CACHED)
-        if cached_bodies:
-            problems.append(f"--rerun returned cached verdict(s): {cached_bodies[:5]}")
-
-    failed_labels: list[str] = []
+    failed_labels_set: set[str] = set()
     failure_details: dict[str, str] = {}
-    for row in bodies:
-        if row.terminal is Terminal.PASSED:
-            continue
-        if row.terminal is Terminal.CACHED and not rerun:
-            continue
-        label = row.definition if row.definition.startswith(f"{pkg_prefix}/") else f"{pkg_prefix}/{row.definition}"
-        key = f"law:{label}"
-        failed_labels.append(key)
-        failure_details[key] = row.describe()
-    for row in refusals:
-        if row.terminal is not Terminal.PASSED:
+    executed_defs_set: set[str] = set()
+    cached_defs_set: set[str] = set()
+    refusal_defs_set: set[str] = set()
+    total_wall_ns = 0
+    total_reported_bodies = 0
+    total_executed = 0
+    total_cached = 0
+    total_passed_bodies = 0
+    total_failed_bodies = 0
+    total_refusal_passed = 0
+    total_refusal_failed = 0
+    cli_exit = 0
+    stderr_tail = ""
+    first_trace: str | None = None
+    first_fault: str | None = None
+
+    for iteration in range(1, repeat + 1):
+        prefix = f"run {iteration}/{repeat}: " if repeat > 1 else ""
+        with law_board.package_environment(suite_name or Path(package_rel).name) as pkg_env, \
+                tempfile.TemporaryDirectory(prefix="hirsel-ci-report-") as report_dir:
+            run_env = pkg_env | env
+            report_file = Path(report_dir) / "report.jsonl"
+            stderr_file = Path(report_dir) / "stderr.log"
+            report_file.write_bytes(b"")
+            run_env["HIRSEL_LAW_REPORT"] = str(report_file)
+            started = time.monotonic_ns()
+            with stderr_file.open("w", encoding="utf-8") as log:
+                proc = subprocess.run(run_cmd, cwd=root, env=run_env, stdout=log, stderr=log, check=False)
+            wall_ns = time.monotonic_ns() - started
+            total_wall_ns += wall_ns
+            iter_stderr_tail = stderr_file.read_text(encoding="utf-8", errors="replace")[-4000:]
+            if proc.returncode != 0 and cli_exit == 0:
+                cli_exit = proc.returncode
+                stderr_tail = iter_stderr_tail
+            elif not stderr_tail and iter_stderr_tail:
+                stderr_tail = iter_stderr_tail
+
+            parse_error = None
+            evidence = None
+            try:
+                evidence = read_test_report(report_file)
+            except ValueError as error:
+                parse_error = str(error)
+
+        if evidence is not None:
+            render_timing(evidence, wall_ns)
+
+        iter_problems: list[str] = []
+        if parse_error:
+            iter_problems.append(f"{prefix}invalid test report: {parse_error}")
+        elif evidence is None or not evidence.report:
+            iter_problems.append(f"{prefix}test report incomplete (missing final v2 envelope)")
+
+        tests = evidence.tests if evidence and evidence.report else []
+        refusals = [row for row in tests if row.row.get("refusal") is True]
+        bodies = [row for row in tests if row.row.get("refusal") is not True]
+
+        if not iter_problems and not bodies:
+            iter_problems.append(f"{prefix}zero-selection refused: 0 test bodies reported")
+
+        body_defs = [row.definition for row in bodies]
+        if not iter_problems and len(body_defs) != len(set(body_defs)):
+            iter_problems.append(f"{prefix}duplicate test body definitions reported")
+        if not iter_problems and sorted(set(body_defs)) != sorted(selected):
+            missing = sorted(set(selected) - set(body_defs))
+            extra = sorted(set(body_defs) - set(selected))
+            iter_problems.append(f"{prefix}selection mismatch (missing={missing[:5]}, extra={extra[:5]})")
+
+        if not iter_problems and rerun:
+            cached_bodies = sorted(row.definition for row in bodies if not row.ran_body and row.terminal is Terminal.CACHED)
+            if cached_bodies:
+                iter_problems.append(f"{prefix}--rerun returned cached verdict(s): {cached_bodies[:5]}")
+
+        if not iter_problems and seed is not None:
+            wrong_seed = [
+                f"{row.definition}={row.row.get('seed')!r}"
+                for row in bodies
+                if row.row.get("seed") != seed
+            ]
+            if wrong_seed:
+                iter_problems.append(f"{prefix}seed mismatch (expected {seed}): {wrong_seed[:5]}")
+
+        iter_failed = False
+        for row in bodies:
+            if row.terminal is Terminal.PASSED:
+                continue
+            if row.terminal is Terminal.CACHED and not rerun:
+                continue
+            iter_failed = True
             label = row.definition if row.definition.startswith(f"{pkg_prefix}/") else f"{pkg_prefix}/{row.definition}"
             key = f"law:{label}"
-            failed_labels.append(key)
+            failed_labels_set.add(key)
             failure_details[key] = row.describe()
+        for row in refusals:
+            if row.terminal is not Terminal.PASSED:
+                iter_failed = True
+                label = row.definition if row.definition.startswith(f"{pkg_prefix}/") else f"{pkg_prefix}/{row.definition}"
+                key = f"law:{label}"
+                failed_labels_set.add(key)
+                failure_details[key] = row.describe()
 
-    failed_labels = sorted(set(failed_labels))
-    if (problems or proc.returncode != 0) and not failed_labels:
+        if check_crash_sim_trace and not iter_problems and not iter_failed and proc.returncode == 0:
+            if len(bodies) != 1:
+                iter_problems.append(f"{prefix}expected 1 crash sim body, got {len(bodies)}")
+            else:
+                try:
+                    trace, fault = _extract_crash_sim_trace(bodies[0].row)
+                except ValueError as error:
+                    iter_problems.append(f"{prefix}{error}")
+                else:
+                    if first_trace is None:
+                        first_trace, first_fault = trace, fault
+                    elif (trace, fault) != (first_trace, first_fault):
+                        iter_problems.append(
+                            f"{prefix}nondeterministic crash sim trace: "
+                            f"run 1=({first_trace!r}, {first_fault!r}) vs run {iteration}=({trace!r}, {fault!r})"
+                        )
+
+        problems.extend(iter_problems)
+        iter_executed = [row.definition for row in bodies if row.ran_body]
+        iter_cached = [row.definition for row in bodies if row.source is Source.CACHED]
+        iter_passed = sum(
+            row.terminal is Terminal.PASSED or (row.terminal is Terminal.CACHED and not rerun)
+            for row in bodies
+        )
+        iter_refusal_passed = sum(row.terminal is Terminal.PASSED for row in refusals)
+
+        executed_defs_set.update(iter_executed)
+        cached_defs_set.update(iter_cached)
+        refusal_defs_set.update(row.definition for row in refusals)
+        total_reported_bodies += len(bodies)
+        total_executed += len(iter_executed)
+        total_cached += len(iter_cached)
+        total_passed_bodies += iter_passed
+        total_failed_bodies += len(bodies) - iter_passed
+        total_refusal_passed += iter_refusal_passed
+        total_refusal_failed += len(refusals) - iter_refusal_passed
+
+    failed_labels = sorted(failed_labels_set)
+    if (problems or cli_exit != 0) and not failed_labels:
         failed_labels.append(f"law:{pkg_prefix}:infra")
 
     known_reds = _load_known_reds(known_reds_path)
     known_red_labels = sorted(label for label in failed_labels if label in known_reds)
     new_red_labels = sorted(label for label in failed_labels if label not in known_reds)
 
-    executed_defs = sorted(row.definition for row in bodies if row.ran_body)
-    cached_defs = sorted(row.definition for row in bodies if row.source is Source.CACHED)
-    passed_bodies = sum(
-        row.terminal is Terminal.PASSED or (row.terminal is Terminal.CACHED and not rerun)
-        for row in bodies
-    )
-    failed_bodies = len(bodies) - passed_bodies
-    refusal_passed = sum(row.terminal is Terminal.PASSED for row in refusals)
-    refusal_failed = len(refusals) - refusal_passed
-
     if problems:
         exit_code = 1
     elif failed_labels:
         exit_code = 0 if (allow_known_reds and not new_red_labels) else 1
-    elif proc.returncode != 0:
-        exit_code = proc.returncode
+    elif cli_exit != 0:
+        exit_code = cli_exit
     else:
         exit_code = 0
 
@@ -576,28 +731,37 @@ def run_selection(
         "release": backend == "llvm-release",
         "selection_mode": selection_mode,
         "rerun": rerun,
-        "cli_exit": proc.returncode,
+        "cli_exit": cli_exit,
         "exit_code": exit_code,
-        "wall_ms": round(wall_ns / 1_000_000.0, 2),
+        "wall_ms": round(total_wall_ns / 1_000_000.0, 2),
         "counts": {
-            "selected": len(selected),
-            "reported_bodies": len(bodies),
-            "executed": len(executed_defs),
-            "cached": len(cached_defs),
-            "passed": passed_bodies,
-            "failed": failed_bodies,
-            "refusal_passed": refusal_passed,
-            "refusal_failed": refusal_failed,
+            "selected": len(selected) * repeat,
+            "reported_bodies": total_reported_bodies,
+            "executed": total_executed,
+            "cached": total_cached,
+            "passed": total_passed_bodies,
+            "failed": total_failed_bodies,
+            "refusal_passed": total_refusal_passed,
+            "refusal_failed": total_refusal_failed,
         },
         "selected_definitions": selected,
-        "executed_definitions": executed_defs,
-        "refusal_definitions": sorted(row.definition for row in refusals),
+        "executed_definitions": sorted(executed_defs_set),
+        "refusal_definitions": sorted(refusal_defs_set),
         "failed_labels": failed_labels,
         "failure_details": failure_details,
         "known_red_labels": known_red_labels,
         "new_red_labels": new_red_labels,
         "problems": problems,
     }
+    if seed is not None:
+        receipt["seed"] = seed
+    if laws:
+        receipt["laws"] = True
+    if repeat > 1:
+        receipt["repeat"] = repeat
+    if first_trace is not None:
+        receipt["crash_sim_trace"] = first_trace
+        receipt["crash_sim_reached_fault"] = first_fault
     if exit_code != 0 and stderr_tail:
         receipt["stderr_tail"] = stderr_tail
     return exit_code, receipt
@@ -643,6 +807,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expect-producer", choices=("rust-built", "rust-free"))
     parser.add_argument("--require-places-harness", action="store_true")
     parser.add_argument("--runtime", type=Path, default=None)
+    parser.add_argument("--record-runtime", type=Path, default=os.environ.get("HIRSEL_CORE_RT_RECORD_ARCHIVE") or None)
 
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--package", help="Package directory (e.g. core/programs/store)")
@@ -655,6 +820,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exact", action="append", default=[])
     parser.add_argument("--exact-file", type=Path)
     parser.add_argument("--filter", action="append", default=[])
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--laws", action="store_true")
     parser.add_argument("--rerun", action="store_true")
     parser.add_argument("--no-locked", action="store_true")
     parser.add_argument("--no-source-libs", action="store_true")
@@ -744,11 +911,12 @@ def main(argv: list[str] | None = None) -> int:
                 backend=spec.backend,
                 shard=spec.shard,
                 exact=spec.exact,
-                filters=tuple(args.filter),
-                rerun=args.rerun,
+                filters=tuple(args.filter) if args.filter else spec.filters,
+                rerun=args.rerun or spec.force_rerun,
                 locked=not args.no_locked,
                 source_libs=not args.no_source_libs,
                 runtime=args.runtime,
+                record_runtime=Path(args.record_runtime) if args.record_runtime else None,
                 package_store=args.package_store,
                 cache_dir=args.cache_dir,
                 store_dir=args.store,
@@ -756,6 +924,10 @@ def main(argv: list[str] | None = None) -> int:
                 core_product=args.core_product,
                 test_timeout=args.test_timeout,
                 jobs=args.jobs if args.jobs is not None else spec.jobs,
+                seed=args.seed if args.seed is not None else spec.seed,
+                laws=args.laws or spec.laws,
+                repeat=spec.repeat,
+                check_crash_sim_trace=spec.check_crash_sim_trace,
                 known_reds_path=known_reds,
                 allow_known_reds=args.allow_known_reds,
                 list_only=args.list_only,

@@ -101,8 +101,6 @@ class RunnerPartitionTest(unittest.TestCase):
                     "l4_peak_retained",
                     "l20_cover_only_retention",
                     "l20_tail_retention",
-                    "l1_crash_cross",
-                    "l1_crash_order",
                 )
             ),
         ]
@@ -310,6 +308,22 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertNotIn('name = "core-observe-', text)
         self.assertNotIn('name = "core-runner-r0"', text)
         self.assertNotIn('name = "core-runner-r1"', text)
+
+    def test_pure_store_and_runner_hirsel_test_buck_targets_are_retired(self):
+        core_text = (ROOT / "tools/buck2/core_gates.py").read_text()
+        self.assertNotIn('name="core-store-crash-sim"', core_text)
+        dist_text = (ROOT / "tools/buck2/distribution_gates.py").read_text()
+        self.assertNotIn('name="core-runner-generation-laws"', dist_text)
+        for retired_suffix in (
+            '"cranelift-sse"',
+            '"cranelift-app-http"',
+            '"cranelift-front-watch"',
+            '"llvm-release-sse"',
+            '"llvm-release-budget"',
+        ):
+            self.assertNotIn(retired_suffix, dist_text)
+        self.assertIn('"check-runner"', dist_text)
+        self.assertIn('"check-platform"', dist_text)
 
     def test_store_s1_requires_the_declared_config_exporter(self):
         command = [sys.executable, str(ROOT / "core/tools/store_tests.py"), "--checker-only"]

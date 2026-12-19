@@ -192,12 +192,8 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                 bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                                 files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"},
                                 data=Raw('glob(["core/core/**", "core/std/**", "compiler/**/*.hirsel", "compiler/**/*.hcfg", "compiler/*.lock"])')))
-    # Two seeded executions of the Store crash law with observed transitions.
-    out.append("\n" + call("hirsel_script_test", name="core-store-crash-sim", script="tools/tests/store_crash_sim_gate.py",
-                            args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-store-crash-sim/hirsel"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-                            files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-record-pic"},
-                            data=Raw('glob(["core/core/**", "core/std/**", "core/programs/hirsel.hcfg", "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel", "core/programs/ffi_laws/**", "core/programs/wasm_laws/**"])')))
+    # Two seeded executions of the Store crash law with observed transitions now run directly via
+    # tools/ci/hirsel_test.py (`store-crash-sim` in store-runner-nightly) and linux-ci.yml (`crash-sim`).
     out.append("\n" + call("hirsel_script_test", name="core-fleet-handoff-seed-9272",
                             script="tools/tests/fleet_handoff.py", host=True,
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",

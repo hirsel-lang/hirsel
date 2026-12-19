@@ -7,8 +7,8 @@ import math
 
 
 TIMING_ORDER = (
-    "pass_cache", "codegen", "link", "emit", "pre_emit", "settle", "test_staging", "assemble",
-    "compile_check", "refusal_cases", "images", "discovery",
+    "pass_cache", "codegen", "link", "emit", "pre_emit", "unit_objects", "std_side", "settle",
+    "test_staging", "assemble", "compile_check", "refusal_cases", "images", "discovery",
     "test_planning", "request_setup", "test_preparation", "body", "worker_startup",
     "worker_preparation", "worker_cleanup", "worker_process", "reporting", "scheduler",
 )

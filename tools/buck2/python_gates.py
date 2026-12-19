@@ -382,6 +382,7 @@ def python_gates(out, reads, root):
           "core/tools/aarch64.py", "core/tools/front_native.py", "core/tools/m1.py",
           "core/tools/store_crash_tests.py", "core/tools/fault_fixture.py",
           "//tools/buck2:runner_gates.py", "//tools/buck2:starlark_emit.py",
+          "//tools/buck2:core_gates.py", "//tools/buck2:distribution_gates.py",
           "//tools/buck2:host_test_timing.py",
           "//tools/buck2:action_sizes_from_log.py", "//tools/buck2:cargo_units.py",
           "//tools/buck2:test_inputs.py", "//tools/buck2:rust_environment.py"] + std_inputs

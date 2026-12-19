@@ -137,6 +137,55 @@ class SuiteResolutionTest(unittest.TestCase):
         self.assertEqual(crash.package, "core/programs/store-crash")
         self.assertTrue(crash.require_places_harness)
 
+        sim = hirsel_test.resolve_suite(ROOT, "store-crash-sim")
+        self.assertEqual(sim.package, "core/programs/store")
+        self.assertEqual(sim.backend, "cranelift")
+        self.assertEqual(sim.exact, (hirsel_test.STORE_CRASH_SIM_DEF,))
+        self.assertEqual(sim.seed, 0)
+        self.assertTrue(sim.laws)
+        self.assertEqual(sim.repeat, 2)
+        self.assertTrue(sim.check_crash_sim_trace)
+        self.assertTrue(sim.force_rerun)
+
+    def test_runner_direct_suites_cover_generation_app_http_watch_budgets_and_package(self):
+        gen = hirsel_test.resolve_suite(ROOT, "runner-generation-cranelift")
+        self.assertEqual(gen.package, "core/programs/runner")
+        self.assertEqual(gen.backend, "cranelift")
+        self.assertTrue(gen.require_places_harness)
+        self.assertEqual(len(gen.exact), 22)
+        self.assertIn("runner@1/runner/resident_head_switches_generation", gen.exact)
+        self.assertIn("runner@1/runner/switched_http_route_answers_from_successor", gen.exact)
+
+        app_http = hirsel_test.resolve_suite(ROOT, "runner-app-http-cranelift")
+        self.assertEqual(app_http.package, "core/programs/runner")
+        self.assertEqual(app_http.backend, "cranelift")
+        self.assertEqual(app_http.filters, (hirsel_test.RUNNER_APP_HTTP_FILTER,))
+        self.assertTrue(app_http.require_places_harness)
+
+        watch = hirsel_test.resolve_suite(ROOT, "runner-front-watch-cranelift")
+        self.assertEqual(watch.exact, (hirsel_test.RUNNER_FRONT_WATCH_DEF,))
+        self.assertTrue(watch.require_places_harness)
+        # Front row Cranelift already covers front_watch in both PR and nightly groups.
+        front_row = hirsel_test.resolve_suite(ROOT, "runner-front-row-cranelift")
+        self.assertIn(hirsel_test.RUNNER_FRONT_WATCH_DEF, front_row.exact)
+
+        sse_rel = hirsel_test.resolve_suite(ROOT, "runner-app-http-sse-llvm-release")
+        self.assertEqual(sse_rel.backend, "llvm-release")
+        self.assertEqual(sse_rel.exact, (hirsel_test.RUNNER_APP_HTTP_SSE_DEF,))
+        self.assertTrue(sse_rel.require_places_harness)
+
+        budget_rel = hirsel_test.resolve_suite(ROOT, "runner-operate-budgets-llvm-release")
+        self.assertEqual(budget_rel.backend, "llvm-release")
+        self.assertEqual(budget_rel.exact, (hirsel_test.RUNNER_OPERATE_BUDGETS_DEF,))
+        self.assertTrue(budget_rel.require_places_harness)
+
+        full_runner = hirsel_test.resolve_suite(ROOT, "runner-cranelift")
+        self.assertEqual(full_runner.package, "core/programs/runner")
+        self.assertEqual(full_runner.backend, "cranelift")
+        self.assertEqual(full_runner.exact, ())
+        self.assertEqual(full_runner.filters, ())
+        self.assertTrue(full_runner.require_places_harness)
+
     def test_runner_front_suites_partition_every_front_law_once_per_engine(self):
         all_names = hirsel_test.resolve_suite_group("runner-front-all")
         self.assertEqual(len(all_names), 20)
@@ -166,10 +215,19 @@ class SuiteResolutionTest(unittest.TestCase):
         }
         self.assertEqual(set(covered), expected)
 
-    def test_nightly_group_partitions_all_69_store_and_runner_suites(self):
+    def test_nightly_group_partitions_all_75_store_and_runner_suites(self):
         nightly = hirsel_test.resolve_suite_group("store-runner-nightly")
-        self.assertEqual(len(nightly), 69)
-        self.assertEqual(len(set(nightly)), 69)
+        self.assertEqual(len(nightly), 75)
+        self.assertEqual(len(set(nightly)), 75)
+        for required in (
+            "store-crash-cranelift",
+            "store-crash-sim",
+            "runner-generation-cranelift",
+            "runner-app-http-cranelift",
+            "runner-app-http-sse-llvm-release",
+            "runner-operate-budgets-llvm-release",
+        ):
+            self.assertIn(required, nightly)
         partitioned = [
             name
             for part in range(1, 17)
@@ -177,7 +235,7 @@ class SuiteResolutionTest(unittest.TestCase):
         ]
         self.assertCountEqual(partitioned, nightly)
         with self.assertRaisesRegex(hirsel_test.Refused, "zero-selection refused"):
-            hirsel_test.slice_part(nightly, (70, 70))
+            hirsel_test.slice_part(nightly, (76, 76))
 
 
 class SelectionAndVerdictTest(unittest.TestCase):
@@ -310,6 +368,97 @@ class SelectionAndVerdictTest(unittest.TestCase):
                 )
             self.assertEqual(rc_mis, 1)
             self.assertTrue(any("selection mismatch" in p for p in receipt_mis["problems"]))
+
+    def test_store_crash_sim_repeats_checks_traces_and_uses_record_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hirsel, producer = self._setup_pkg(root)
+            contained = root / "libcontained.a"
+            record = root / "librecord.a"
+            contained.write_bytes(b"")
+            record.write_bytes(b"")
+
+            def make_report(trace: str, fault: str, *, seed: int = 0) -> str:
+                return _report_envelope([
+                    {
+                        "definition": hirsel_test.STORE_CRASH_SIM_DEF,
+                        "passed": True,
+                        "source": "executed",
+                        "wall_ms": 12.5,
+                        "seed": seed,
+                        "laws": [{
+                            "callee": "sometimes",
+                            "witnessed": {trace: 1, f"crash sim reached fault {fault}": 1},
+                        }],
+                    },
+                    {"definition": "refusals/bad.hirsel", "passed": True, "refusal": True, "source": "checked"},
+                ])
+
+            seen_cmds: list[list[str]] = []
+            responses = [
+                make_report("crash sim trace world=a", "sync-cut-1"),
+                make_report("crash sim trace world=a", "sync-cut-1"),
+            ]
+
+            def fake_run(cmd, cwd=None, env=None, stdout=None, stderr=None, check=False):
+                seen_cmds.append(list(cmd))
+                Path(env["HIRSEL_LAW_REPORT"]).write_text(responses.pop(0))
+                return unittest.mock.Mock(returncode=0)
+
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run):
+                rc, receipt = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=(hirsel_test.STORE_CRASH_SIM_DEF,),
+                    rerun=True, runtime=contained, record_runtime=record,
+                    seed=0, laws=True, repeat=2, check_crash_sim_trace=True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_cmds), 2)
+            for cmd in seen_cmds:
+                self.assertIn(str(record.resolve()), cmd)
+                self.assertNotIn(str(contained.resolve()), cmd)
+                self.assertIn("--laws", cmd)
+                self.assertIn("--seed", cmd)
+                self.assertIn("--rerun", cmd)
+            self.assertEqual(receipt["counts"]["selected"], 2)
+            self.assertEqual(receipt["counts"]["executed"], 2)
+            self.assertEqual(receipt["counts"]["passed"], 2)
+            self.assertEqual(receipt["counts"]["refusal_passed"], 2)
+            self.assertEqual(receipt["crash_sim_trace"], "crash sim trace world=a")
+            self.assertEqual(receipt["crash_sim_reached_fault"], "sync-cut-1")
+
+            # Nondeterministic trace between run 1 and run 2 fails closed.
+            responses = [
+                make_report("crash sim trace world=a", "sync-cut-1"),
+                make_report("crash sim trace world=b", "sync-cut-1"),
+            ]
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run):
+                rc_diff, receipt_diff = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=(hirsel_test.STORE_CRASH_SIM_DEF,),
+                    rerun=True, runtime=contained, record_runtime=record,
+                    seed=0, laws=True, repeat=2, check_crash_sim_trace=True,
+                )
+            self.assertEqual(rc_diff, 1)
+            self.assertTrue(any("nondeterministic crash sim trace" in p for p in receipt_diff["problems"]))
+
+            # Seed mismatch fails closed.
+            responses = [
+                make_report("crash sim trace world=a", "sync-cut-1", seed=99),
+                make_report("crash sim trace world=a", "sync-cut-1", seed=99),
+            ]
+            with patch.object(hirsel_test.subprocess, "run", side_effect=fake_run):
+                rc_seed, receipt_seed = hirsel_test.run_selection(
+                    root=root, hirsel=hirsel, producer=producer,
+                    package="core/programs/store", backend="cranelift",
+                    exact=(hirsel_test.STORE_CRASH_SIM_DEF,),
+                    rerun=True, runtime=contained, record_runtime=record,
+                    seed=0, laws=True, repeat=2, check_crash_sim_trace=True,
+                )
+            self.assertEqual(rc_seed, 1)
+            self.assertTrue(any("seed mismatch" in p for p in receipt_seed["problems"]))
 
 
 if __name__ == "__main__":

@@ -403,6 +403,32 @@ class LawReceiptTest(unittest.TestCase):
             self.assertIn("Capacity: requested: 8, available: 0", status["first_error"])
             self.assertTrue(status["evidence"].endswith("/laws/store/tests.jsonl"))
 
+    def test_law_report_accepts_llvm_release_assembly_phases(self):
+        from law_report import phase_wall, read_test_report
+
+        rows = [
+            dict(first=1, scheduled=[dict(definition="runner@1/runner/example", engine="llvm")]),
+            dict(pid=1, start_ns=10, begin="test_preparation", task=1, span=20),
+            dict(pid=1, start_ns=12, begin="std_side", task=1, span=21),
+            dict(pid=1, start_ns=12, end_ns=20, phase="std_side", task=1, span=21),
+            dict(pid=1, start_ns=20, begin="unit_objects", task=1, span=22),
+            dict(pid=1, start_ns=20, end_ns=45, phase="unit_objects", task=1, span=22),
+            dict(pid=1, start_ns=10, end_ns=50, phase="test_preparation", task=1, span=20),
+            dict(v=2, result=dict(tests=[
+                dict(definition="runner@1/runner/example", source="executed", passed=True, wall_ms=1),
+            ])),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            evidence = read_test_report(path)
+        self.assertEqual(evidence.open_phases, [])
+        self.assertEqual(len(evidence.tests), 1)
+        wall = phase_wall(evidence.phases)
+        self.assertEqual(wall["std_side"], 8)
+        self.assertEqual(wall["unit_objects"], 25)
+        self.assertEqual(wall["test_preparation"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()

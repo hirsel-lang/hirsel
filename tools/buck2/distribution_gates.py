@@ -464,28 +464,18 @@ def distribution_gates(out, call, Raw, reads, slots):
     out.append("\n" + call("hirsel_script_test", name="store-compiler-recipe", host=True,
                             script="tools/tests/store_compiler_recipe.py", files_env=land_env, needs_llvm=False,
                             data=Raw(f'glob({recipe_sources!r})')))
+    # Pure Runner `hirsel test` leaves (`app_http_*`, SSE, front-watch, operate budgets, and
+    # generation-switch laws) run directly via tools/ci/hirsel_test.py; only the lockless
+    # combined-tree `hirsel check` leaves remain on Buck.
     land_leaves = {
         "check-runner": ["check", "runner"],
         "check-platform": ["check", "platform"],
-        "cranelift-sse": ["witness", "cranelift", "runner@1/runner/app_http_refuses_sse_handoff_over_budget"],
-        # Every app HTTP Runner law, SSE included, so a new app_http_* law joins without an edit.
-        "cranelift-app-http": ["laws", "cranelift", "runner@1/runner/app_http_"],
-        "cranelift-front-watch": ["witness", "cranelift", "runner@1/runner/front_watch_verdict_freezes_delivered_frames"],
-        "llvm-release-sse": ["witness", "llvm", "runner@1/runner/app_http_refuses_sse_handoff_over_budget", "--release"],
-        "llvm-release-budget": ["witness", "llvm", "runner@1/runner/operate_derived_budgets", "--release"],
     }
     for suffix, args in land_leaves.items():
         out.append("\n" + call("hirsel_script_test", name=f"land-combined-tree-{suffix}", script=land_driver,
                                 args=args, data=[], files_env=land_env, needs_llvm=False))
     out.append("\n" + call("suite", name="land-combined-tree",
                             tests=[f":land-combined-tree-{suffix}" for suffix in land_leaves]))
-    # The generation-switch laws, and the app HTTP front's switch laws beside them.
-    # Their Dir grants need the host.
-    out.append("\n" + call("hirsel_script_test", name="core-runner-generation-laws", script=land_driver, host=True,
-                            args=["exact", "cranelift", "--laws-of", "runner_generation_laws.hirsel",
-                                  "--laws-of", "runner_generation_http_laws.hirsel"],
-                            data=[], files_env=land_env, needs_llvm=False,
-                            expected_wall_time=(187, "sr-handoff-5340/REPORT.md")))
     out.append("\n" + call("hirsel_script_test", name="operator-ingress", script="tools/tests/operator_ingress.py",
                             host=True, data=[], files_env={"HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]"}))
     # The ledger fixture's two releases and the compiler store they assemble from
