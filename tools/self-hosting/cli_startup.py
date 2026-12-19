@@ -19,7 +19,7 @@ PACKAGE = ROOT / "compiler/hirsel-cli-args"
 FLAGS = ("--dir", ".")
 STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "dir", "io",
-       "sha256")
+       "sha256", "hex", "map", "order")
 LOCK_GUEST_UNITS = (
     ("release_manifest", ("release_manifest", "lock_inspect")),
     ("hook_ops", ("crypto", "digests", "hook_ops", "signatures", "storage", "machine", "guest_image",
@@ -92,12 +92,12 @@ def cli_args_units(data):
 
 def startup_spec(startup):
     units = [("std." + stem.partition("-")[0], ROOT / "core/std" / (stem + ".hirsel"))
-             for stem in (*STD, "hex", "map", "order")]
+             for stem in STD]
     units.extend(("evaluator." + name, ROOT / "compiler/hirsel-guest-eval" / (name + ".hirsel"))
                  for name in ("docs_library", "environment_plan"))
     table = ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands")
     units.extend(("table" if name in table else name, ROOT / "compiler/hirsel-cli-args" / (name + ".hirsel"))
-                 for name in (*table, "parse", "render", "startup_cmds"))
+                 for name in (*table, "parse", "render", "startup_cmds", "startup_version_core"))
     units.append(("generation", HERE / "cli_generation.hirsel"))
     units.append(("main", startup))
     units.extend(("main", HERE / f"cli_{name}.hirsel")

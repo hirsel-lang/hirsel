@@ -183,77 +183,28 @@ def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
         finally:
             os.close(anon)
 
-        # Installed prefix (bin/ and libexec/hirsel/), scrambled runtime ordering, stamps,
-        # registration-before-stamp error order, and zero discovery on non-ShowVersion invocations.
+        # Installed prefix (bin/ and libexec/hirsel/) OS discovery smoke; pure stamp,
+        # registration schema, ordering, error-priority, and non-ShowVersion laws live in
+        # compiler/hirsel-cli-args/startup_version_laws.hirsel.
         prefix = root / "prefix"
-        scrambled = [
-            dict(target=TARGET, observation="observed", record=False, embedded=False,
-                 path=f"runtime/{TARGET}/{'05' * 32}/libhirsel_core_rt.a"),
-            dict(target=TARGET, observation="none", record=True, embedded=False,
-                 path=f"runtime/{TARGET}/{'03' * 32}/libhirsel_core_rt.a"),
-            dict(target=TARGET, observation="none", record=False, embedded=False,
-                 path=f"runtime/{TARGET}/{'01' * 32}/libhirsel_core_rt.a"),
-            dict(target=TARGET, observation="prof", record=True, embedded=False,
-                 path=f"runtime/{TARGET}/{'04' * 32}/libhirsel_core_rt.a"),
-            dict(target="aarch64-apple-ios", observation="none", record=False, embedded=True,
-                 path=f"runtime/aarch64-apple-ios/{'02' * 32}/libhirsel_core_rt.a"),
-            dict(target="aarch64-unknown-linux-gnu", observation="none", record=False, embedded=False,
-                 path=f"runtime/aarch64-unknown-linux-gnu/{'00' * 32}/libhirsel_core_rt.a"),
-        ]
-        expected_rows = (
-            f"runtime aarch64-unknown-linux-gnu {'00' * 32}\n"
-            f"runtime {TARGET} {'01' * 32}\n"
-            f"embed runtime aarch64-apple-ios {'02' * 32}\n"
-            f"recording runtime {TARGET} {'03' * 32}\n"
-            f"profiling recording runtime {TARGET} {'04' * 32}\n"
-            f"charge observation runtime {TARGET} {'05' * 32}\n"
-        )
+        one_rt = [dict(target=TARGET, observation="none", record=False, embedded=False,
+                       path=f"runtime/{TARGET}/{'01' * 32}/libhirsel_core_rt.a")]
+        one_row = f"runtime {TARGET} {'01' * 32}\n"
         prefix.mkdir()
-        reg_path = prefix / "hirsel-core-toolchain.json"
-        rec_path = prefix / "hirsel-build.json"
-        reg_path.write_text(json.dumps(registration_doc(scrambled)))
+        (prefix / "hirsel-core-toolchain.json").write_text(json.dumps(registration_doc(one_rt)))
         bin_exe = write_stamped(prefix / "bin/hirsel", raw)
         libexec_exe = write_stamped(prefix / "libexec/hirsel/hirsel", raw)
         for exe in (bin_exe, libexec_exe):
             assert run_elf(exe, toolchain, ["--version"], root) == (
-                0, f"hirsel 0.0.0-dev\n{compiler_line}{expected_rows}".encode(), b"")
-        write_stamped(bin_exe, raw, "1.2.3")
-        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
-            2, b"", f"hirsel: {rec_path}: No such file or directory (os error 2)\n".encode())
-        rec_path.write_text('{"version":"1.0.0"}')
-        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
-            2, b"", f"hirsel: embedded Hirsel version 1.2.3 differs from {rec_path} version 1.0.0\n".encode())
+                0, f"hirsel 0.0.0-dev\n{compiler_line}{one_row}".encode(), b"")
+        (prefix / "hirsel-build.json").write_text('{"version":"1.0.0"}')
         write_stamped(bin_exe, raw, "1.0.0")
         assert run_elf(bin_exe, toolchain, ["--version"], root) == (
-            0, f"hirsel 1.0.0\n{compiler_line}{expected_rows}".encode(), b"")
-        write_stamped(bin_exe, raw)
-        rec_path.write_text('{"version":"v1.0.0"}')
-        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
-            2, b"", f"hirsel: {rec_path} does not stamp a version MAJOR.MINOR.PATCH[-PRE][+BUILD]\n".encode())
-
-        # Registration error before stamp error, and zero discovery on non-ShowVersion invocations.
+            0, f"hirsel 1.0.0\n{compiler_line}{one_row}".encode(), b"")
         local_reg = bin_exe.parent / "hirsel-core-toolchain.json"
-        local_reg.write_text('{"version":11}')
-        write_stamped(bin_exe, raw, "bad")
-        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
-            2, b"",
-            f"hirsel: unsupported core toolchain registration version 11 in {local_reg}; "
-            f"reinstall the toolchain in a fresh prefix\n".encode())
-        local_reg.write_text(json.dumps(registration_doc(scrambled) | dict(source_targets=[])))
-        assert run_elf(bin_exe, toolchain, ["--version"], root) == (
-            2, b"", b"hirsel: installed source target table differs from the compiler\n")
-        for args, want_rc, needle in (
-            (["--version", "x"], 2, b"--version takes no arguments"),
-            (["--json", "--version"], 2, b'"message":"--version takes no arguments"'),
-            (["--version", "--json"], 2, b'"message":"--version takes no arguments"'),
-            (["--help"], 0, b"Usage:"),
-            (["help"], 0, b"Usage:"),
-            (["version"], 1, b"installed source target table differs from the compiler"),
-            (["version", "--json"], 1, b'"code":"integrity_failure"'),
-            (["explain", "index"], 0, b"#"),
-        ):
-            st, o, e = run_elf(bin_exe, toolchain, args, root)
-            assert st == want_rc and needle in (o + e), (args, st, o[:160], e[:160])
+        local_reg.write_text(json.dumps(registration_doc(one_rt) | dict(source_targets=[])))
+        st, o, e = run_elf(bin_exe, toolchain, ["version", "--json"], root)
+        assert st == 1 and b'"code":"integrity_failure"' in (o + e), (st, o[:160], e[:160])
 
         # Managed generation admission, lease held through dispatch & inherited by child,
         # busy refusal, and stale/foreign/unowned refusals before dispatch.
@@ -266,7 +217,7 @@ def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
         install_id = "12" * 16
         gen_dir = home / "toolchains" / tag / TARGET / archive
         gen_exe = write_stamped(gen_dir / "hirsel", raw, "1.2.3")
-        (gen_dir / "hirsel-core-toolchain.json").write_text(json.dumps(registration_doc([scrambled[2]])))
+        (gen_dir / "hirsel-core-toolchain.json").write_text(json.dumps(registration_doc(one_rt)))
         (gen_dir / "hirsel-build.json").write_text('{"version":"1.2.3"}')
         owner_path = state / "owner.json"
         hist_path = state / f"generation-{hashlib.sha256(tag.encode()).hexdigest()}.json"
@@ -282,7 +233,6 @@ def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
             p.write_text(json.dumps(doc))
             p.chmod(0o600)
         lease_path.touch(mode=0o400)
-        one_row = f"runtime {TARGET} {'01' * 32}\n"
         assert run_elf(gen_exe, toolchain, ["--version"], root) == (
             0, f"hirsel 1.2.3\n{compiler_line}{one_row}".encode(), b"")
 
@@ -342,17 +292,8 @@ def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
                 assert run_elf(gen_exe, toolchain, args, root) == (
                     75, b"", b"hirsel: busy: generation is being collected\n")
 
-        # Stale/foreign/invalid generation refusals before dispatch.
-        wrong_arch = write_stamped(home / "toolchains" / tag / TARGET / ("cd" * 32) / "hirsel", raw, "1.2.3")
-        assert run_elf(wrong_arch, toolchain, ["--version"], root) == (
-            1, b"", b"hirsel: integrity_failure: physical compiler differs from generation history\n")
-        bad_tag = write_stamped(home / "toolchains/v1.2.3-01" / TARGET / archive / "hirsel", raw, "1.2.3")
-        assert run_elf(bad_tag, toolchain, ["--version"], root) == (
-            2, b"", b"hirsel: invalid_input: invalid generation tag\n")
-        receipt_path.write_text(json.dumps(receipt_doc | dict(install_id="78" * 16)))
-        assert run_elf(gen_exe, toolchain, ["--version"], root) == (
-            1, b"", b"hirsel: integrity_failure: installer receipt does not bind this installation, generation and host\n")
-        receipt_path.write_text(json.dumps(receipt_doc))
+        # Stale/unowned generation OS refusal smoke; full tag/history/receipt schema laws live in
+        # compiler/hirsel-cli-args/startup_version_laws.hirsel.
         state.chmod(0o720)
         try:
             assert run_elf(gen_exe, toolchain, ["--version"], root) == (
@@ -503,33 +444,15 @@ def main():
         shell.chmod(0o400)
         assert invoke("run", "app") == (41, b"", b"")
 
-        # Ordinary source, directory, stdin, foreign manifest and atomic refusal via standalone hirsel fmt.
+        # Filesystem, directory walk, symlink escape, chmod, foreign-manifest and atomic refusal
+        # laws via standalone hirsel fmt (pure stdin/signatures/data/UTF-8/nesting laws live in
+        # compiler/hirsel-cli-args/cli_contract_laws.hirsel).
         fmt_root = Path(tmp) / "fmt-project"
         fmt_root.mkdir()
         fmt = entry(fmt_root)
-        sig_in = b"pub fn f(x:u64)->u64\r\n"
-        sig_canon = b"pub fn f(x: u64) -> u64\n"
-        assert fmt("fmt", "--stdin", "--signatures", data=sig_in) == (0, sig_canon, b"")
-        assert fmt("fmt", "--stdin", "--check", "--signatures", data=sig_in) == (1, b"", b"")
-        assert fmt("fmt", "--stdin", "--check", "--signatures", data=sig_canon) == (0, b"", b"")
-        assert fmt("fmt", "--stdin", data=b"// ok\r\n\xff") == (
-            1, b"", b"<stdin>:2:1-2: LANG-1: source is not UTF-8\n")
         bad_source = "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()
-        bad_stdin = fmt("fmt", "--stdin", data=bad_source)
-        assert bad_stdin[:2] == (1, b"") and b"<stdin>:2:22-23: LANG-1: " in bad_stdin[2], bad_stdin
-        assert fmt("fmt", "--data", "--stdin", data=b"p.P(a:1)") == (0, b"p.P(\n    a: 1,\n)\n", b"")
-        assert fmt("fmt", "--data", "--stdin", "--check", data=b"p.P(a:1)") == (1, b"", b"")
-        assert fmt("fmt", "--data", "--stdin", "--check", data=b"p.P(\n    a: 1,\n)\n") == (0, b"", b"")
-        for check_flag in ((), ("--check",)):
-            assert fmt("fmt", "--data", *check_flag) == (
-                2, b"", b"hirsel: data formatting requires files or --stdin\n")
-            assert fmt("fmt", "--data", "--stdin", *check_flag, data=b"p.P(") == (
-                1, b"", b"<stdin>:1:5: LANG-5: expected `)` to close `(`\n")
-            deep_data = b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"
-            assert fmt("fmt", "--data", "--stdin", *check_flag, data=deep_data) == (
-                2, b"", b"<stdin>:1:72-73: resource: parser nesting limit of 128 active productions reached at bytes 71..72\n")
-        assert fmt("fmt", "--data", "--stdin", data="// header\r\np.P(a: \"  é→😀  \" # )\r\n".encode()) == (
-            1, b"", b"<stdin>:2:18-19: LANG-1: invalid source character\n")
+        assert fmt("fmt", "--stdin", "--signatures", data=b"pub fn f(x:u64)->u64\r\n") == (
+            0, b"pub fn f(x: u64) -> u64\n", b"")
 
         hcfg_a = fmt_root / "a.hcfg"
         hcfg_bad = fmt_root / "bad.hcfg"
@@ -538,9 +461,7 @@ def main():
         hcfg_a.write_bytes(hcfg_a_raw)
         hcfg_bad.write_bytes(hcfg_bad_raw)
         hcfg_b.write_bytes(hcfg_b_raw)
-        for check_flag in ((), ("--check",)):
-            assert fmt("fmt", "--data", *check_flag) == (
-                2, b"", b"hirsel: data formatting requires files or --stdin\n")
+        assert fmt("fmt", "--data") == (2, b"", b"hirsel: data formatting requires files or --stdin\n")
         assert fmt("fmt", "--data", "a.hcfg/x") == (
             2, b"", b"hirsel: a.hcfg/x: Not a directory (os error 20)\n")
         assert fmt("fmt", "--stdin", "--data", "a.hcfg/x") == (
@@ -792,7 +713,7 @@ def main():
     # Native Hirsel @test laws for hirsel-cli-args (help, explain, fmt, lock inspect, new --place,
     # --show-settings, serve settings, dispatch) and hirsel-data-schema (built-in schema & @validate hooks),
     # plus a live CLI smoke check of `config export` on real checkout manifests.
-    for member, minimum in (("hirsel-cli-args", 14), ("hirsel-data-schema", 19)):
+    for member, minimum in (("hirsel-cli-args", 65), ("hirsel-data-schema", 22)):
         st, out, err = checkout("test", member, "--json")
         assert st == 0 and err == b"", (member, st, out[:200], err[:200])
         doc = json.loads(out)
