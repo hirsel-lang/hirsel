@@ -62,7 +62,7 @@ INPUTS = (
     "docs/spec/**/*.md", "docs/index.md", "docs/PRIMER.md", "docs/FIRST-DAY.md", "docs/COOKBOOK.md",
     "docs/operator-settings.md", "docs/launch-settings.md",
     "tools/self-hosting/*", "tools/compiler_cycle/**/*.py", "tools/lib/*.py",
-    "crates/hirsel-config-schema/rules/pkg_v1.Lock.witness",
+    "crates/hirsel-config-schema/rules/pkg_v1.Lock.witness", "proofs/checked-ir/contracts.json",
     "crates/hirsel-cli/src/place_starter/*.hirsel",
     "crates/hirsel-cli/src/place_starter/hirsel.hcfg",
     "crates/hirsel-cli/src/place_starter/web/*",

@@ -11,6 +11,8 @@ Covers:
 7. Negative controls: timeout -> inconclusive, unknown --only, tampered verify.json,
    tampered contract file, static validator/decoder negative tests.
 8. Zero proof-tool dependency for ordinary standalone builds (empty PATH).
+9. Native `hirsel verify --recheck` refuses a tampered ELF, tampered evidence, a missing
+   dependency, a wrong theorem statement and a bad proof value.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 from tools.compiler_cycle import development, producer
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources
+import dev_entry
 import verify_cli
 
 BOUNDARY_POINTS = [0, 1, 2, 63, 64, 65, 127, 128, 129, (1 << 64) - 1]
@@ -192,7 +195,8 @@ def _check_mutation(label: str, old: str, new: str, want_selector: str, want_inp
     assert evidence["build"]["image_sha256"] == res["candidate_sha256"]
     contracts = verify_cli.load_contracts(ROOT)
     consumer_cfg = contracts["claims"]["hirsel.claim.liveness.bitmap.v2"]["consumers"]["lean4"]
-    proof = verify_cli.run_lean_consumer(evidence, consumer_cfg, root=ROOT)
+    proof = verify_cli.run_lean_consumer(evidence, consumer_cfg, claim_name="liveness.bitmap",
+                                         image=work / f"mut-{label}-out", root=ROOT)
     assert proof["result"] == "disproved", f"mutation {label} expected disproved, got {proof}"
     witness = proof["witness"]
     assert isinstance(witness, dict), witness
@@ -352,6 +356,60 @@ def _check_negative_controls(work: Path) -> None:
     proc = _run_cmd([sys.executable, str(ROOT / "proofs/lean_check.py"), "checked-ir"])
     assert proc.returncode == 0, f"proofs/lean_check.py checked-ir failed:\n{proc.stdout}\n{proc.stderr}"
     print("PASS negative controls (timeout, unknown --only, tampered manifest/contract, validator tests)", flush=True)
+
+
+def _check_recheck_negative_controls(work: Path) -> None:
+    contracts = verify_cli.load_contracts(ROOT)
+    cfg = contracts["claims"]["hirsel.claim.liveness.bitmap.v2"]["consumers"]["lean4"]
+    export = verify_cli._build_and_export(ROOT / "compiler/hirsel-compiler", ("liveness.words_for", "liveness.tail_mask"),
+                                          no_cache=False, work=work / "recheck-build")
+    keep = work / "recheck"
+    proof = verify_cli.run_lean_consumer(export["evidence"], cfg, claim_name="liveness.bitmap",
+                                         image=export["image"], root=ROOT, keep=keep)
+    assert proof["result"] == "proved", proof
+    suffix = subprocess.run(["zstd", "-q", "-d", "-c", str(keep / "proof/proof.zst")],
+                            capture_output=True, check=True).stdout.splitlines(keepends=True)
+    # The suffix closes with fileProof; its first theorem is a lemma fileProof depends on.
+    first = next(i for i, line in enumerate(suffix) if line.startswith(b'{"thm"'))
+    lemma = json.loads(suffix[first])
+
+    def proof_case(name: str, lines: list[bytes]) -> str:
+        case = keep / name
+        case.mkdir()
+        shutil.copyfile(keep / "proof/evidence.json", case / "evidence.json")
+        (case / "proof.zst").write_bytes(verify_cli._zstd(b"".join(lines)))
+        return name
+
+    def retarget(field: str) -> list[bytes]:
+        changed = json.loads(suffix[-1])
+        changed["thm"][field] = lemma["thm"][field]
+        return [*suffix[:-1], json.dumps(changed, separators=(",", ":")).encode() + b"\n"]
+
+    image = bytearray((keep / "image").read_bytes())
+    image[-1] ^= 1
+    (keep / "tampered.image").write_bytes(image)
+    (keep / "evidence").mkdir()
+    shutil.copyfile(keep / "proof/proof.zst", keep / "evidence/proof.zst")
+    text = (keep / "proof/evidence.json").read_text(encoding="utf-8")
+    at = text.index('"frame":') + len('"frame":')
+    digits = len(text[at:]) - len(text[at:].lstrip("0123456789"))
+    (keep / "evidence/evidence.json").write_text(text[:at] + str(int(text[at:at + digits]) + 8) + text[at + digits:],
+                                                 encoding="utf-8")
+    cases = (
+        ("tampered ELF", "proof", "tampered.image", "the image is not the one the evidence names"),
+        ("tampered evidence", "evidence", "image", "the evidence is not the bundle the proof is about"),
+        ("missing dependency", proof_case("missing", suffix[:first] + suffix[first + 1:]), "image", "con-leche --verified rejected"),
+        ("wrong theorem", proof_case("wrong", retarget("type")), "image", "does not state"),
+        ("bad proof", proof_case("bad", retarget("value")), "image", "con-leche --verified rejected"),
+    )
+    hirsel = str(dev_entry.staged_binary())
+    for label, proof_dir, image_name, reason in cases:
+        proc = subprocess.run([hirsel, "verify", "--recheck", proof_dir, "--only", "liveness.bitmap",
+                               "--image", image_name, "--json"], cwd=keep, capture_output=True, text=True, timeout=300)
+        verdict = json.loads(proc.stdout)
+        assert proc.returncode == 1 and verdict["verdict"] == "rejected" and reason in verdict["reason"], \
+            f"{label}: exit {proc.returncode} {verdict} {proc.stderr[-500:]}"
+        print(f"PASS recheck refuses {label}: {verdict['reason']}", flush=True)
 
 
 def _check_layout_limit_refusals(c3_path: Path, c3_sha: str, kit: tuple[bytes, str],
@@ -528,6 +586,7 @@ def main() -> int:
         )
         _check_replay_negative_controls(w_words, units, c3_path, c3_sha, dev["kit"], work)
         _check_negative_controls(work)
+        _check_recheck_negative_controls(work)
     print("ALL CHECKED-IR BITMAP CHECKS PASSED", flush=True)
     return 0
 

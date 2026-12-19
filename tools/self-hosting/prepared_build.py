@@ -2,8 +2,10 @@
 
 from hashlib import sha256
 from itertools import accumulate
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import struct
@@ -65,6 +67,33 @@ def _load_live_tasks_shell():
 def constant(name, digest):
     literal = "".join(f"\\x{byte:02x}" for byte in bytes.fromhex(digest))
     return f'fn {name}() -> Bytes {{ b"{literal}" }}\n'.encode()
+
+
+def recheck_pins():
+    """The single rechecked claim's pins for `hirsel verify --recheck`, from the claim contract registry."""
+    contracts = json.loads((ROOT / "proofs/checked-ir/contracts.json").read_text(encoding="utf-8"))
+    rows = [(claim_id, claim, claim["consumers"]["lean4"]) for claim_id, claim in contracts["claims"].items()
+            if "checker" in claim.get("consumers", {}).get("lean4", {})]
+    if len(rows) != 1:
+        raise Refused("contracts.json must pin exactly one rechecked claim")
+    claim_id, claim, lean = rows[0]
+    predicate, bundle = lean["statement"].split(" ")
+    names = [claim_id, claim["name"], lean["theorem"], predicate, bundle, *lean["allowed_axioms"],
+             *(subject["selector"] for subject in claim["subjects"])]
+    if not all(re.fullmatch(r"[A-Za-z0-9_.]+", name) for name in names):
+        raise Refused("contracts.json names a rechecked claim outside [A-Za-z0-9_.]")
+
+    def strings(items):
+        return "[" + ", ".join(f'"{item}"' for item in items) + "]"
+    base = lean["base"]
+    return (f'fn recheck_claim_id() -> String {{ "{claim_id}" }}\n'
+            f'fn recheck_claim_name() -> String {{ "{claim["name"]}" }}\n'
+            f'fn recheck_claim() -> Claim {{\n    Claim(\n'
+            f'        subjects: {strings(subject["selector"] for subject in claim["subjects"])},\n'
+            f'        theorem: "{lean["theorem"]}",\n        predicate: "{predicate}",\n        bundle: "{bundle}",\n'
+            f'        axioms: {strings(lean["allowed_axioms"])},\n        base_bytes: {int(base["bytes"])},\n'
+            f'        base_sha256: checked_base_pin(),\n    )\n}}\n').encode() + constant(
+                "checked_base_pin", base["sha256"]) + constant("checker_pin", lean["checker"]["sha256"])
 
 
 def owner_units(
@@ -132,6 +161,9 @@ def owner_units(
         *pkg_archive_units,
         ("secret_x25519", (HERE / "secret_x25519.hirsel").read_bytes()),
         ("secret_runner", (HERE / "prepared_secret_runner.hirsel").read_bytes()),
+        ("recheck", (HERE / "prepared_recheck.hirsel").read_bytes()),
+        ("recheck", (HERE / "prepared_recheck_cli.hirsel").read_bytes()),
+        ("recheck", recheck_pins()),
         ("driver", (ROOT / "compiler/hirsel-cli-args/driver.hirsel").read_bytes()),
         *startup_std,
         ("generation", (HERE / "cli_generation.hirsel").read_bytes()),

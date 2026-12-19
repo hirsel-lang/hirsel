@@ -165,7 +165,8 @@ prepared_boot_toolchain:
 #                   [32]=exe_dev, [40]=exe_ino, [48]=exe_size, [56]=flags.
 #   specs: List[Bytes] = [rel, target_dir, argv0, argv1, ...] (NUL-terminated).
 #   flags: 0 = plain confined helper (e.g. place-starter),
-#          1 = dev-control (optional target_dir chdir + verified runtime dir on fd 8).
+#          1 = dev-control (optional target_dir chdir + verified runtime dir on fd 8),
+#          2 = plain helper whose stdout is captured and discarded (e.g. con-leche).
 # rsi = sret (Result[Proc, ExecError]).
 .globl prepared_issue_libexec
 .hidden prepared_issue_libexec
@@ -188,7 +189,7 @@ prepared_issue_libexec:
     cmp r14, 3
     jb .Lil_done
     mov rax, [r12 + 56]                  # flags
-    cmp rax, 1
+    cmp rax, 2
     ja .Lil_cleanup
     # 1. Validate specs: len >= 3, specs[0] == "libexec/hirsel/<[a-z0-9_-]+>\0".
     mov rax, [r12 + 24]                  # specs: *List[Bytes]
@@ -508,6 +509,10 @@ prepared_issue_libexec:
     mov [rsp + 24], rax                  # &empty_env
     mov rax, [rsp + 176]
     mov [rsp + 56], rax                  # runtime_fd -> fd 8 (or 0 for none)
+    cmp qword ptr [r12 + 56], 2
+    jne .Lil_stdout_set
+    mov qword ptr [rsp + 40], 1          # stdout mode: private memfd
+.Lil_stdout_set:
     mov rdi, rsp
     lea rsi, [rsp + 96]
     call .text.exec_spawn
@@ -516,6 +521,11 @@ prepared_issue_libexec:
     mov qword ptr [r13], 0
     mov rax, [rsp + 112]
     mov [r13 + 8], rax
+    cmp qword ptr [rsp + 136], 1         # delivered stdout memfd: discard it
+    jne .Lil_cleanup
+    mov edi, [rsp + 144]
+    mov eax, 3
+    syscall
     jmp .Lil_cleanup
 .Lil_spawn_err:
     mov rax, [rsp + 104]

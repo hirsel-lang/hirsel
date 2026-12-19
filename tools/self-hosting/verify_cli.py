@@ -7,6 +7,7 @@ the verified C2==C3 fixed point, and runs the configured proof consumer uncached
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -44,7 +45,8 @@ FORBIDDEN_LEAN_PATTERNS = (
     (re.compile(r"@\[[^\]]*\bextern\b"), "forbidden extern attribute"),
 )
 
-AXIOM_AUDIT_RE = re.compile(r"axiom audit:\s*(\d+)\s+theorems depend on axioms:\s*\[([^\]]*)\]")
+RECHECK_BASE_REL = Path("verify/checked-ir/base.zst")
+RECHECK_CHECKER_REL = Path("libexec/hirsel/con-leche")
 
 
 def usage() -> str:
@@ -276,6 +278,7 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
         "sources_sha256": expected_sources_sha,
         "layout_ms": res["layout_ms"],
         "work": res["work"],
+        "image": work / "resident_out",
         "subjects": [
             {
                 "selector": sel,
@@ -528,12 +531,93 @@ def replay_disproof_native(
     }
 
 
+def _zstd(data: bytes) -> bytes:
+    return subprocess.run(["zstd", "-q", "-3", "--single-thread", "-c"], input=data,
+                          capture_output=True, check=True).stdout
+
+
+def _install_atomically(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_bytes(data)
+    tmp.chmod(mode)
+    os.replace(tmp, path)
+
+
+def install_recheck(base: bytes, checker: bytes) -> Path:
+    """Install the shared proof base and the pinned checker beside the staged launcher.
+
+    Both come from the reviewed Lean toolchain; `hirsel verify --recheck` checks both pins."""
+    import dev_entry
+    hirsel = dev_entry.staged_binary()
+    if not hirsel.is_file():
+        raise Refused(f"no staged development launcher; run {dev_entry.STAGE}")
+    toolchain = dev_entry.staged_dir() / "toolchain"
+    _install_atomically(toolchain / RECHECK_BASE_REL, _zstd(base), 0o400)
+    _install_atomically(toolchain / RECHECK_CHECKER_REL, checker, 0o500)
+    return hirsel
+
+
+def recheck_native(
+    project: Path,
+    lake: list[str],
+    consumer_cfg: dict,
+    claim_name: str,
+    evidence: dict,
+    image: Path,
+    *,
+    timeout_s: float,
+    keep: Path | None = None,
+) -> dict:
+    """Export the proved theorem and accept it only when native `hirsel verify --recheck` does."""
+    base = consumer_cfg["base"]
+    roots = [*base["roots"], consumer_cfg["theorem"]]
+    exported = subprocess.run([*lake, "env", "leanexport", consumer_cfg["contract_module"], "--", *roots],
+                              cwd=project, capture_output=True, timeout=timeout_s)
+    if exported.returncode != 0:
+        return {"result": "failed", "reason": f"cannot export {consumer_cfg['theorem']}: {exported.stderr.decode(errors='replace')[-500:]}"}
+    prefix = exported.stdout[:base["bytes"]]
+    if sha256_bytes(prefix) != base["sha256"]:
+        return {"result": "failed", "reason": f"the export of {consumer_cfg['theorem']} does not extend the pinned shared base"}
+    sysroot = subprocess.run([*lake, "env", "printenv", "LEAN_SYSROOT"], cwd=project,
+                             capture_output=True, text=True, check=True).stdout.strip()
+    checker = (Path(sysroot) / "bin" / consumer_cfg["checker"]["name"]).read_bytes()
+    if sha256_bytes(checker) != consumer_cfg["checker"]["sha256"]:
+        raise Refused(f"{consumer_cfg['checker']['name']} in {sysroot} does not match its pin")
+    hirsel = install_recheck(prefix, checker)
+    with contextlib.nullcontext(keep) if keep else tempfile.TemporaryDirectory(prefix="hirsel-recheck-") as td:
+        work = Path(td)
+        (work / "proof").mkdir(parents=True)
+        (work / "proof/evidence.json").write_bytes(
+            json.dumps(evidence, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        (work / "proof/proof.zst").write_bytes(_zstd(exported.stdout[base["bytes"]:]))
+        shutil.copyfile(image, work / "image")
+        cmd = [str(hirsel), "verify", "--recheck", "proof", "--only", claim_name, "--image", "image", "--json"]
+        try:
+            proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return {"result": "inconclusive", "reason": f"native recheck timed out after {timeout_s:g}s"}
+    try:
+        verdict = json.loads(proc.stdout)
+        reason = verdict["reason"]
+    except (ValueError, KeyError, TypeError):
+        return {"result": "failed", "reason": f"native recheck exited {proc.returncode} without a verdict: {proc.stderr[-500:]}"}
+    if proc.returncode == 0 and verdict.get("verdict") == "proved":
+        return {"result": "proved", "reason": f"native recheck: {reason}"}
+    if proc.returncode == 3:
+        return {"result": "inconclusive", "reason": f"native recheck refused: {reason}"}
+    return {"result": "failed", "reason": f"native recheck {verdict.get('verdict')}: {reason}"}
+
+
 def run_lean_consumer(
     evidence: dict,
     consumer_cfg: dict,
     *,
+    claim_name: str,
+    image: Path,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     root: Path = ROOT,
+    keep: Path | None = None,
 ) -> dict:
     lake_bin = _find_lake()
     src_dir = root / consumer_cfg["project_dir"]
@@ -543,7 +627,6 @@ def run_lean_consumer(
     toolchain = consumer_cfg["toolchain"]
     contract_module = consumer_cfg["contract_module"]
     witness_module = consumer_cfg["witness_module"]
-    allowed_axioms = set(consumer_cfg["allowed_axioms"])
 
     build = evidence["build"]
     started = time.monotonic()
@@ -577,45 +660,13 @@ def run_lean_consumer(
                 "result": "inconclusive",
                 "reason": f"proof consumer timed out after {timeout_s:g}s",
                 "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
-                "theorems": 0,
-                "observed_axioms": [],
                 "witness": None,
             }
 
-        elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
         if proc.returncode == 0:
-            match = AXIOM_AUDIT_RE.search(proc.stdout)
-            if match is None:
-                return {
-                    "result": "failed",
-                    "reason": "axiom audit output missing from contract build",
-                    "elapsed_ms": elapsed_ms,
-                    "theorems": 0,
-                    "observed_axioms": [],
-                    "witness": None,
-                    "stderr": proc.stderr[-1500:],
-                }
-            theorem_count = int(match.group(1))
-            raw_axioms = match.group(2).strip()
-            observed = [a.strip() for a in raw_axioms.split(",") if a.strip()] if raw_axioms else []
-            extra = sorted(set(observed) - allowed_axioms)
-            if theorem_count <= 0 or extra:
-                return {
-                    "result": "failed",
-                    "reason": f"axiom audit rejected: theorems={theorem_count}, extra_axioms={extra}",
-                    "elapsed_ms": elapsed_ms,
-                    "theorems": theorem_count,
-                    "observed_axioms": sorted(observed),
-                    "witness": None,
-                }
-            return {
-                "result": "proved",
-                "reason": "all contract obligations proved and axiom audit passed",
-                "elapsed_ms": elapsed_ms,
-                "theorems": theorem_count,
-                "observed_axioms": sorted(observed),
-                "witness": None,
-            }
+            recheck = recheck_native(dst, [lake_bin, f"+{toolchain}"], consumer_cfg, claim_name, evidence, image,
+                                     timeout_s=max(1.0, timeout_s - (time.monotonic() - started)), keep=keep)
+            return {**recheck, "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1), "witness": None}
 
         # Proof failed: run WitnessCheck to classify disproved vs unsupported vs failed.
         witness_cmd = [lake_bin, f"+{toolchain}", "--no-cache", "--wfail", "build", witness_module]
@@ -632,8 +683,6 @@ def run_lean_consumer(
                 "result": "disproved",
                 "reason": witness["detail"],
                 "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
-                "theorems": 0,
-                "observed_axioms": [],
                 "witness": witness,
             }
         if witness and witness["kind"] == "unsupported":
@@ -641,8 +690,6 @@ def run_lean_consumer(
                 "result": "unsupported",
                 "reason": witness["detail"],
                 "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
-                "theorems": 0,
-                "observed_axioms": [],
                 "witness": witness,
             }
         excerpt = (proc.stdout + "\n" + proc.stderr).strip()[-1500:]
@@ -650,8 +697,6 @@ def run_lean_consumer(
             "result": "failed",
             "reason": "proof consumer rejected candidate",
             "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1),
-            "theorems": 0,
-            "observed_axioms": [],
             "witness": witness,
             "diagnostics": excerpt,
         }
@@ -682,7 +727,8 @@ def verify_package(
             pinned, consumer_cfg, contract_sha = validate_claim_against_pin(pkg_doc, claim, contracts, root)
             selectors = tuple(sub["selector"] for sub in pinned["subjects"])
             export = _build_and_export(pkg_dir, selectors, no_cache=no_cache, work=work_root / f"claim-{idx}")
-            proof = run_lean_consumer(export["evidence"], consumer_cfg, timeout_s=timeout_s, root=root)
+            proof = run_lean_consumer(export["evidence"], consumer_cfg, claim_name=claim["name"],
+                                      image=export["image"], timeout_s=timeout_s, root=root)
             reports.append({
                 "name": claim["name"],
                 "claim_id": claim["claim_id"],
@@ -710,8 +756,6 @@ def verify_package(
                 "subjects": export["subjects"],
                 "result": proof["result"],
                 "reason": proof["reason"],
-                "theorems": proof["theorems"],
-                "observed_axioms": proof["observed_axioms"],
                 "proof_ms": proof["elapsed_ms"],
                 "witness": proof["witness"],
                 **({"diagnostics": proof["diagnostics"]} if "diagnostics" in proof else {}),
@@ -751,8 +795,6 @@ def format_report(report: dict, *, explain: bool) -> str:
                     f"code_sha256={s['code_sha256'][:16]} ({s['code_bytes']} bytes)"
                 )
             lines.append(f"  permitted_axioms:{' ' + ', '.join(c['allowed_axioms'])}")
-            if c["observed_axioms"]:
-                lines.append(f"  observed_axioms: {', '.join(c['observed_axioms'])} ({c['theorems']} theorems, {c['proof_ms']:.0f}ms)")
             if c["assumptions"]:
                 lines.append("  assumptions:")
                 for a in c["assumptions"]:

@@ -35,5 +35,8 @@ Verify the compiled `compiler/hirsel-compiler` `liveness.bitmap` claim end to en
 python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain
 ```
 
+It accepts the claim only when the staged launcher's `hirsel verify --recheck`
+proves the exported `fileProof` offline with the pinned `con-leche --verified`.
+
 See [docs/checked-ir-verification.md](../../docs/checked-ir-verification.md) for the full
 evidence schema, trusted base, and how the next `Sequence` consumer fits this boundary.

@@ -1,0 +1,1760 @@
+// Offline recheck of a checked-IR claim (`hirsel verify --recheck`).
+// Inputs are data: canonical evidence, the placed image, the installed shared base and
+// one Zstandard suffix frame. The engine rebuilds the Lean export, parses every record
+// strictly, reads the bundle back into evidence bytes, checks image placement and leaves
+// the proof itself to the pinned con-leche checker.
+
+pub const MAX_EVIDENCE_BYTES: u64 = 4194304
+pub const MAX_IMAGE_BYTES: u64 = 16777216
+pub const MAX_FRAME_BYTES: u64 = 8388608
+pub const MAX_SUFFIX_BYTES: u64 = 33554432
+const WINDOW_LOG: u8 = 23
+const MAX_LINE_BYTES: u64 = 1048576
+const MAX_SPINE: u64 = 16
+const MAX_LIST: u64 = 1048576
+
+const E_BVAR: u8 = 1
+const E_SORT: u8 = 2
+const E_CONST: u8 = 3
+const E_APP: u8 = 4
+const E_LAM: u8 = 5
+const E_PI: u8 = 6
+const E_LET: u8 = 7
+const E_NAT: u8 = 8
+const E_STR: u8 = 9
+const E_PROJ: u8 = 10
+
+const D_DEF: u8 = 1
+const D_THM: u8 = 2
+const D_OTHER: u8 = 3
+
+pub type Failure { status: u8, reason: String }
+
+pub type Claim {
+    subjects: List[String],
+    theorem: String,
+    predicate: String,
+    bundle: String,
+    axioms: List[String],
+    base_bytes: u64,
+    base_sha256: Bytes,
+}
+
+type Export {
+    name_pre: List[u64],
+    name_kind: List[u8],
+    name_text: List[String],
+    name_index: Map[String, u64],
+    levels: u64,
+    ex_kind: List[u8],
+    ex_a: List[u64],
+    ex_b: List[u64],
+    ex_c: List[u64],
+    texts: List[String],
+    us: List[u64],
+    declared: Map[u64, u64],
+    d_kind: List[u8],
+    d_name: List[u64],
+    d_type: List[u64],
+    d_value: List[u64],
+    d_abbrev: List[bool],
+    d_params: List[u64],
+    d_base: List[bool],
+    axioms: List[u64],
+}
+
+type Section { start: u64, len: u64 }
+
+type Placed {
+    selector: String,
+    link_offset: u64,
+    code_bytes: u64,
+    code_sha256: String,
+    sections: List[Section],
+}
+
+type Facts {
+    format: String,
+    backend: String,
+    mode: String,
+    image_bytes: u64,
+    image_sha256: String,
+    text_offset: u64,
+    text_bytes: u64,
+    prefix_bytes: u64,
+    defs: List[Placed],
+}
+
+type Node { head: String, us: List[u64], args: List[u64] }
+
+pub fn failed(take reason: String) -> Failure {
+    Failure(status: 1, reason: take reason)
+}
+
+fn malformed(at: u64) -> String {
+    "malformed export record at byte \(at)"
+}
+
+pub fn hex(digest: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(list.len(digest) * 2)
+    for x in digest {
+        let hi: u64 = int.widen(x >> 4u8)
+        let lo: u64 = int.widen(x & 15u8)
+        string.push(mut out, string.slice(digits, hi, hi + 1))
+        string.push(mut out, string.slice(digits, lo, lo + 1))
+    }
+    take out
+}
+
+// ---- Strict canonical export records ----
+
+fn has(b: Bytes, at: u64, end: u64, s: String) -> bool {
+    let t = string.as_bytes(s)
+    let n = list.len(t)
+    end - at >= n && list.slice(b, at, at + n) == t
+}
+
+fn eat(b: Bytes, mut at: u64, end: u64, s: String) -> bool {
+    if !has(b, at, end, s) {
+        return false
+    }
+    at += string.byte_len(s)
+    true
+}
+
+fn lit(b: Bytes, mut at: u64, end: u64, s: String) -> Result[(), String] {
+    if !has(b, at, end, s) {
+        return Error(malformed(at))
+    }
+    at += string.byte_len(s)
+    Ok(())
+}
+
+fn nat(b: Bytes, mut at: u64, end: u64) -> Result[u64, String] {
+    let start = at
+    let mut v = 0u64
+    while at < end && b[at] >= 48u8 && b[at] <= 57u8 {
+        let d: u64 = int.widen(b[at] - 48u8)
+        if v > (18446744073709551615u64 - d) / 10 {
+            return Error(malformed(start))
+        }
+        v = v * 10 + d
+        at += 1
+    }
+    if at == start || (at - start > 1 && b[start] == 48u8) {
+        return Error(malformed(start))
+    }
+    Ok(v)
+}
+
+fn below(b: Bytes, mut at: u64, end: u64, bound: u64) -> Result[u64, String] {
+    let start = at
+    let v = nat(b, mut at, end)?
+    if v >= bound {
+        return Error("export record at byte \(start) references a later or missing entry")
+    }
+    Ok(v)
+}
+
+fn flag(b: Bytes, mut at: u64, end: u64) -> Result[bool, String] {
+    if eat(b, mut at, end, "true") {
+        return Ok(true)
+    }
+    lit(b, mut at, end, "false")?
+    Ok(false)
+}
+
+fn hex4(b: Bytes, mut at: u64, end: u64) -> Result[u64, String] {
+    if end - at < 4 {
+        return Error(malformed(at))
+    }
+    let mut v = 0u64
+    for i in 0u64 .. 4 {
+        let x = b[at + i]
+        let d: u64 = if x >= 48u8 && x <= 57u8 {
+            int.widen(x - 48u8)
+        } else if x >= 97u8 && x <= 102u8 {
+            int.widen(x - 87u8)
+        } else if x >= 65u8 && x <= 70u8 {
+            int.widen(x - 55u8)
+        } else {
+            return Error(malformed(at))
+        }
+        v = v * 16 + d
+    }
+    at += 4
+    Ok(v)
+}
+
+fn push_utf8(mut out: Bytes, cp: u64) {
+    if cp < 128 {
+        list.push(mut out, int.truncate(cp))
+    } else if cp < 2048 {
+        list.push(mut out, int.truncate(192 | (cp >> 6)))
+        list.push(mut out, int.truncate(128 | (cp & 63)))
+    } else if cp < 65536 {
+        list.push(mut out, int.truncate(224 | (cp >> 12)))
+        list.push(mut out, int.truncate(128 | ((cp >> 6) & 63)))
+        list.push(mut out, int.truncate(128 | (cp & 63)))
+    } else {
+        list.push(mut out, int.truncate(240 | (cp >> 18)))
+        list.push(mut out, int.truncate(128 | ((cp >> 12) & 63)))
+        list.push(mut out, int.truncate(128 | ((cp >> 6) & 63)))
+        list.push(mut out, int.truncate(128 | (cp & 63)))
+    }
+}
+
+// A JSON string with every standard escape; lone surrogates, raw controls and
+// invalid UTF-8 are refused.
+fn text(b: Bytes, mut at: u64, end: u64) -> Result[String, String] {
+    let start = at
+    lit(b, mut at, end, "\"")?
+    let mut buf: Bytes = list.new()
+    loop {
+        if at >= end {
+            return Error(malformed(start))
+        }
+        let x = b[at]
+        if x == 34u8 {
+            at += 1
+            break
+        }
+        if x < 32u8 {
+            return Error(malformed(at))
+        }
+        if x != 92u8 {
+            list.push(mut buf, x)
+            at += 1
+            continue
+        }
+        if end - at < 2 {
+            return Error(malformed(at))
+        }
+        let e = b[at + 1]
+        at += 2
+        if e == 34u8 || e == 92u8 || e == 47u8 {
+            list.push(mut buf, e)
+        } else if e == 110u8 {
+            list.push(mut buf, 10u8)
+        } else if e == 116u8 {
+            list.push(mut buf, 9u8)
+        } else if e == 114u8 {
+            list.push(mut buf, 13u8)
+        } else if e == 98u8 {
+            list.push(mut buf, 8u8)
+        } else if e == 102u8 {
+            list.push(mut buf, 12u8)
+        } else if e == 117u8 {
+            let hi = hex4(b, mut at, end)?
+            let mut cp = hi
+            if hi >= 55296 && hi < 56320 {
+                lit(b, mut at, end, "\\u")?
+                let lo = hex4(b, mut at, end)?
+                if lo < 56320 || lo >= 57344 {
+                    return Error(malformed(at))
+                }
+                cp = 65536 + ((hi - 55296) << 10) + (lo - 56320)
+            } else if hi >= 56320 && hi < 57344 {
+                return Error(malformed(at))
+            }
+            push_utf8(mut buf, cp)
+        } else {
+            return Error(malformed(at))
+        }
+    }
+    match string.from_utf8(take buf) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(malformed(start)),
+    }
+}
+
+fn names_of(b: Bytes, mut at: u64, end: u64, x: Export) -> Result[List[u64], String] {
+    lit(b, mut at, end, "[")?
+    let mut out: List[u64] = list.new()
+    if eat(b, mut at, end, "]") {
+        return Ok(take out)
+    }
+    loop {
+        list.push(mut out, below(b, mut at, end, list.len(x.name_pre))?)
+        if eat(b, mut at, end, "]") {
+            return Ok(take out)
+        }
+        lit(b, mut at, end, ",")?
+    }
+}
+
+fn levels_of(b: Bytes, mut at: u64, end: u64, x: Export) -> Result[List[u64], String] {
+    lit(b, mut at, end, "[")?
+    let mut out: List[u64] = list.new()
+    if eat(b, mut at, end, "]") {
+        return Ok(take out)
+    }
+    loop {
+        list.push(mut out, below(b, mut at, end, x.levels)?)
+        if eat(b, mut at, end, "]") {
+            return Ok(take out)
+        }
+        lit(b, mut at, end, ",")?
+    }
+}
+
+fn name_line(b: Bytes, mut at: u64, end: u64, mut x: Export) -> Result[(), String] {
+    lit(b, mut at, end, "{\"in\":")?
+    let id = nat(b, mut at, end)?
+    if id != list.len(x.name_pre) {
+        return Error("export name \(id) is out of order")
+    }
+    if eat(b, mut at, end, ",\"str\":{\"pre\":") {
+        let pre = below(b, mut at, end, id)?
+        lit(b, mut at, end, ",\"str\":")?
+        let s = text(b, mut at, end)?
+        lit(b, mut at, end, "}}")?
+        let key = "\(pre)/\(s)"
+        if option.is_some(map.get(x.name_index, key)) {
+            return Error("export name \(id) is declared twice")
+        }
+        map.insert(mut x.name_index, take key, id)
+        list.push(mut x.name_pre, pre)
+        list.push(mut x.name_kind, 1u8)
+        list.push(mut x.name_text, take s)
+    } else {
+        lit(b, mut at, end, ",\"num\":{\"i\":")?
+        let i = nat(b, mut at, end)?
+        lit(b, mut at, end, ",\"pre\":")?
+        let pre = below(b, mut at, end, id)?
+        lit(b, mut at, end, "}}")?
+        let key = "\(pre)#\(i)"
+        if option.is_some(map.get(x.name_index, key)) {
+            return Error("export name \(id) is declared twice")
+        }
+        map.insert(mut x.name_index, take key, id)
+        list.push(mut x.name_pre, pre)
+        list.push(mut x.name_kind, 2u8)
+        list.push(mut x.name_text, "\(i)")
+    }
+    Ok(())
+}
+
+fn level_line(b: Bytes, mut at: u64, end: u64, mut x: Export) -> Result[(), String] {
+    lit(b, mut at, end, "{\"il\":")?
+    let id = nat(b, mut at, end)?
+    if id != x.levels {
+        return Error("export level \(id) is out of order")
+    }
+    if eat(b, mut at, end, ",\"succ\":") {
+        let _ = below(b, mut at, end, id)?
+    } else if eat(b, mut at, end, ",\"max\":[") || eat(b, mut at, end, ",\"imax\":[") {
+        let _ = below(b, mut at, end, id)?
+        lit(b, mut at, end, ",")?
+        let _ = below(b, mut at, end, id)?
+        lit(b, mut at, end, "]")?
+    } else {
+        lit(b, mut at, end, ",\"param\":")?
+        let _ = below(b, mut at, end, list.len(x.name_pre))?
+    }
+    lit(b, mut at, end, "}")?
+    x.levels += 1
+    Ok(())
+}
+
+fn push_expr(mut x: Export, kind: u8, a: u64, bb: u64, c: u64) {
+    list.push(mut x.ex_kind, kind)
+    list.push(mut x.ex_a, a)
+    list.push(mut x.ex_b, bb)
+    list.push(mut x.ex_c, c)
+}
+
+fn binder(b: Bytes, mut at: u64, end: u64) -> Result[(), String] {
+    lit(b, mut at, end, "{\"binderInfo\":")?
+    let info = text(b, mut at, end)?
+    if info != "default" && info != "implicit" && info != "instImplicit" && info != "strictImplicit" {
+        return Error(malformed(at))
+    }
+    Ok(())
+}
+
+fn expr_tail(b: Bytes, mut at: u64, end: u64, id: u64) -> Result[(), String] {
+    lit(b, mut at, end, ",\"ie\":")?
+    if nat(b, mut at, end)? != id {
+        return Error("export expression \(id) is out of order")
+    }
+    lit(b, mut at, end, "}")
+}
+
+fn expr_line(b: Bytes, mut at: u64, end: u64, mut x: Export) -> Result[(), String] {
+    let id = list.len(x.ex_kind)
+    let names = list.len(x.name_pre)
+    if eat(b, mut at, end, "{\"app\":{\"arg\":") {
+        let arg = below(b, mut at, end, id)?
+        lit(b, mut at, end, ",\"fn\":")?
+        let f = below(b, mut at, end, id)?
+        lit(b, mut at, end, "}")?
+        expr_tail(b, mut at, end, id)?
+        push_expr(mut x, E_APP, f, arg, 0)
+    } else if eat(b, mut at, end, "{\"bvar\":") {
+        let k = nat(b, mut at, end)?
+        expr_tail(b, mut at, end, id)?
+        push_expr(mut x, E_BVAR, k, 0, 0)
+    } else if eat(b, mut at, end, "{\"const\":{\"name\":") {
+        let n = below(b, mut at, end, names)?
+        lit(b, mut at, end, ",\"us\":")?
+        let us = levels_of(b, mut at, end, x)?
+        lit(b, mut at, end, "}")?
+        expr_tail(b, mut at, end, id)?
+        let start = list.len(x.us)
+        for u in us {
+            list.push(mut x.us, u)
+        }
+        push_expr(mut x, E_CONST, n, start, list.len(us))
+    } else if eat(b, mut at, end, "{\"forallE\":") {
+        binder(b, mut at, end)?
+        lit(b, mut at, end, ",\"body\":")?
+        let body = below(b, mut at, end, id)?
+        lit(b, mut at, end, ",\"name\":")?
+        let n = below(b, mut at, end, names)?
+        lit(b, mut at, end, ",\"type\":")?
+        let t = below(b, mut at, end, id)?
+        lit(b, mut at, end, "}")?
+        expr_tail(b, mut at, end, id)?
+        push_expr(mut x, E_PI, t, body, n)
+    } else {
+        lit(b, mut at, end, "{\"ie\":")?
+        if nat(b, mut at, end)? != id {
+            return Error("export expression \(id) is out of order")
+        }
+        if eat(b, mut at, end, ",\"lam\":") {
+            binder(b, mut at, end)?
+            lit(b, mut at, end, ",\"body\":")?
+            let body = below(b, mut at, end, id)?
+            lit(b, mut at, end, ",\"name\":")?
+            let n = below(b, mut at, end, names)?
+            lit(b, mut at, end, ",\"type\":")?
+            let t = below(b, mut at, end, id)?
+            lit(b, mut at, end, "}")?
+            push_expr(mut x, E_LAM, t, body, n)
+        } else if eat(b, mut at, end, ",\"letE\":{\"body\":") {
+            let body = below(b, mut at, end, id)?
+            lit(b, mut at, end, ",\"name\":")?
+            let _ = below(b, mut at, end, names)?
+            lit(b, mut at, end, ",\"nondep\":")?
+            let _ = flag(b, mut at, end)?
+            lit(b, mut at, end, ",\"type\":")?
+            let t = below(b, mut at, end, id)?
+            lit(b, mut at, end, ",\"value\":")?
+            let v = below(b, mut at, end, id)?
+            lit(b, mut at, end, "}")?
+            push_expr(mut x, E_LET, t, v, body)
+        } else if eat(b, mut at, end, ",\"natVal\":\"") {
+            let start = at
+            let _ = digits(b, mut at, end)?
+            let Some(v) = string.view_utf8(list.slice(b, start, at)) else {
+                return Error(malformed(start))
+            }
+            let s = string.from(v)
+            lit(b, mut at, end, "\"")?
+            push_expr(mut x, E_NAT, list.len(x.texts), 0, 0)
+            list.push(mut x.texts, take s)
+        } else if eat(b, mut at, end, ",\"proj\":{\"idx\":") {
+            let _ = nat(b, mut at, end)?
+            lit(b, mut at, end, ",\"struct\":")?
+            let s = below(b, mut at, end, id)?
+            lit(b, mut at, end, ",\"typeName\":")?
+            let n = below(b, mut at, end, names)?
+            lit(b, mut at, end, "}")?
+            push_expr(mut x, E_PROJ, s, n, 0)
+        } else if eat(b, mut at, end, ",\"sort\":") {
+            let l = below(b, mut at, end, x.levels)?
+            push_expr(mut x, E_SORT, l, 0, 0)
+        } else {
+            lit(b, mut at, end, ",\"strVal\":")?
+            let s = text(b, mut at, end)?
+            push_expr(mut x, E_STR, list.len(x.texts), 0, 0)
+            list.push(mut x.texts, take s)
+        }
+        lit(b, mut at, end, "}")?
+    }
+    Ok(())
+}
+
+// Decimal digits of a natural literal of any size, without a leading zero.
+fn digits(b: Bytes, mut at: u64, end: u64) -> Result[u64, String] {
+    let start = at
+    while at < end && b[at] >= 48u8 && b[at] <= 57u8 {
+        at += 1
+    }
+    if at == start || (at - start > 1 && b[start] == 48u8) {
+        return Error(malformed(start))
+    }
+    Ok(at - start)
+}
+
+fn declare(mut x: Export, name: u64, kind: u8, t: u64, v: u64, abbrev: bool, params: u64, base: bool) -> Result[(), String] {
+    if option.is_some(map.get(x.declared, name)) {
+        return Error("export declares name \(name) twice")
+    }
+    map.insert(mut x.declared, name, list.len(x.d_name))
+    list.push(mut x.d_kind, kind)
+    list.push(mut x.d_name, name)
+    list.push(mut x.d_type, t)
+    list.push(mut x.d_value, v)
+    list.push(mut x.d_abbrev, abbrev)
+    list.push(mut x.d_params, params)
+    list.push(mut x.d_base, base)
+    Ok(())
+}
+
+fn exprs_ref(b: Bytes, mut at: u64, end: u64, x: Export, key: String) -> Result[u64, String] {
+    lit(b, mut at, end, key)?
+    below(b, mut at, end, list.len(x.ex_kind))
+}
+
+fn names_ref(b: Bytes, mut at: u64, end: u64, x: Export, key: String) -> Result[u64, String] {
+    lit(b, mut at, end, key)?
+    below(b, mut at, end, list.len(x.name_pre))
+}
+
+fn count_field(b: Bytes, mut at: u64, end: u64, key: String) -> Result[u64, String] {
+    lit(b, mut at, end, key)?
+    nat(b, mut at, end)
+}
+
+fn decl_line(b: Bytes, mut at: u64, end: u64, mut x: Export, base: bool) -> Result[(), String] {
+    let start = at
+    if eat(b, mut at, end, "{\"def\":{\"all\":") {
+        let _ = names_of(b, mut at, end, x)?
+        lit(b, mut at, end, ",\"hints\":")?
+        let abbrev = eat(b, mut at, end, "\"abbrev\"")
+        if !abbrev && !eat(b, mut at, end, "\"opaque\"") {
+            lit(b, mut at, end, "{\"regular\":")?
+            let _ = nat(b, mut at, end)?
+            lit(b, mut at, end, "}")?
+        }
+        lit(b, mut at, end, ",\"levelParams\":")?
+        let params = list.len(names_of(b, mut at, end, x)?)
+        let name = names_ref(b, mut at, end, x, ",\"name\":")?
+        lit(b, mut at, end, ",\"safety\":\"safe\"")?
+        let t = exprs_ref(b, mut at, end, x, ",\"type\":")?
+        let v = exprs_ref(b, mut at, end, x, ",\"value\":")?
+        lit(b, mut at, end, "}}")?
+        return declare(mut x, name, D_DEF, t, v, abbrev, params, base)
+    }
+    if eat(b, mut at, end, "{\"thm\":{\"all\":") {
+        let _ = names_of(b, mut at, end, x)?
+        lit(b, mut at, end, ",\"levelParams\":")?
+        let params = list.len(names_of(b, mut at, end, x)?)
+        let name = names_ref(b, mut at, end, x, ",\"name\":")?
+        let t = exprs_ref(b, mut at, end, x, ",\"type\":")?
+        let v = exprs_ref(b, mut at, end, x, ",\"value\":")?
+        lit(b, mut at, end, "}}")?
+        return declare(mut x, name, D_THM, t, v, false, params, base)
+    }
+    if eat(b, mut at, end, "{\"inductive\":{\"ctors\":[") {
+        return inductive_line(b, mut at, end, mut x, base)
+    }
+    if !base {
+        return Error("the proof suffix may not declare axioms, opaque constants or quotients (byte \(start))")
+    }
+    if eat(b, mut at, end, "{\"axiom\":{\"isUnsafe\":false,\"levelParams\":") {
+        let _ = names_of(b, mut at, end, x)?
+        let name = names_ref(b, mut at, end, x, ",\"name\":")?
+        let _ = exprs_ref(b, mut at, end, x, ",\"type\":")?
+        lit(b, mut at, end, "}}")?
+        list.push(mut x.axioms, name)
+        return declare(mut x, name, D_OTHER, 0, 0, false, 0, base)
+    }
+    if eat(b, mut at, end, "{\"opaque\":{\"all\":") {
+        let _ = names_of(b, mut at, end, x)?
+        lit(b, mut at, end, ",\"isUnsafe\":false,\"levelParams\":")?
+        let _ = names_of(b, mut at, end, x)?
+        let name = names_ref(b, mut at, end, x, ",\"name\":")?
+        let _ = exprs_ref(b, mut at, end, x, ",\"type\":")?
+        let _ = exprs_ref(b, mut at, end, x, ",\"value\":")?
+        lit(b, mut at, end, "}}")?
+        return declare(mut x, name, D_OTHER, 0, 0, false, 0, base)
+    }
+    lit(b, mut at, end, "{\"quot\":{\"kind\":")?
+    let kind = text(b, mut at, end)?
+    if kind != "type" && kind != "ctor" && kind != "lift" && kind != "ind" {
+        return Error(malformed(start))
+    }
+    lit(b, mut at, end, ",\"levelParams\":")?
+    let _ = names_of(b, mut at, end, x)?
+    let name = names_ref(b, mut at, end, x, ",\"name\":")?
+    let _ = exprs_ref(b, mut at, end, x, ",\"type\":")?
+    lit(b, mut at, end, "}}")?
+    declare(mut x, name, D_OTHER, 0, 0, false, 0, base)
+}
+
+fn inductive_line(b: Bytes, mut at: u64, end: u64, mut x: Export, base: bool) -> Result[(), String] {
+    let mut first = true
+    while !has(b, at, end, "]") {
+        if !first {
+            lit(b, mut at, end, ",")?
+        }
+        first = false
+        let _ = count_field(b, mut at, end, "{\"cidx\":")?
+        let _ = names_ref(b, mut at, end, x, ",\"induct\":")?
+        lit(b, mut at, end, ",\"isUnsafe\":false,\"levelParams\":")?
+        let _ = names_of(b, mut at, end, x)?
+        let name = names_ref(b, mut at, end, x, ",\"name\":")?
+        let _ = count_field(b, mut at, end, ",\"numFields\":")?
+        let _ = count_field(b, mut at, end, ",\"numParams\":")?
+        let _ = exprs_ref(b, mut at, end, x, ",\"type\":")?
+        lit(b, mut at, end, "}")?
+        declare(mut x, name, D_OTHER, 0, 0, false, 0, base)?
+    }
+    lit(b, mut at, end, "],\"recs\":[")?
+    first = true
+    while !has(b, at, end, "]") {
+        if !first {
+            lit(b, mut at, end, ",")?
+        }
+        first = false
+        lit(b, mut at, end, "{\"all\":")?
+        let _ = names_of(b, mut at, end, x)?
+        lit(b, mut at, end, ",\"isUnsafe\":false,\"k\":")?
+        let _ = flag(b, mut at, end)?
+        lit(b, mut at, end, ",\"levelParams\":")?
+        let _ = names_of(b, mut at, end, x)?
+        let name = names_ref(b, mut at, end, x, ",\"name\":")?
+        let _ = count_field(b, mut at, end, ",\"numIndices\":")?
+        let _ = count_field(b, mut at, end, ",\"numMinors\":")?
+        let _ = count_field(b, mut at, end, ",\"numMotives\":")?
+        let _ = count_field(b, mut at, end, ",\"numParams\":")?
+        lit(b, mut at, end, ",\"rules\":[")?
+        let mut rule = true
+        while !has(b, at, end, "]") {
+            if !rule {
+                lit(b, mut at, end, ",")?
+            }
+            rule = false
+            let _ = names_ref(b, mut at, end, x, "{\"ctor\":")?
+            let _ = count_field(b, mut at, end, ",\"nfields\":")?
+            let _ = exprs_ref(b, mut at, end, x, ",\"rhs\":")?
+            lit(b, mut at, end, "}")?
+        }
+        lit(b, mut at, end, "]")?
+        let _ = exprs_ref(b, mut at, end, x, ",\"type\":")?
+        lit(b, mut at, end, "}")?
+        declare(mut x, name, D_OTHER, 0, 0, false, 0, base)?
+    }
+    lit(b, mut at, end, "],\"types\":[")?
+    first = true
+    while !has(b, at, end, "]") {
+        if !first {
+            lit(b, mut at, end, ",")?
+        }
+        first = false
+        lit(b, mut at, end, "{\"all\":")?
+        let _ = names_of(b, mut at, end, x)?
+        lit(b, mut at, end, ",\"ctors\":")?
+        let _ = names_of(b, mut at, end, x)?
+        lit(b, mut at, end, ",\"isRec\":")?
+        let _ = flag(b, mut at, end)?
+        lit(b, mut at, end, ",\"isReflexive\":")?
+        let _ = flag(b, mut at, end)?
+        lit(b, mut at, end, ",\"isUnsafe\":false,\"levelParams\":")?
+        let _ = names_of(b, mut at, end, x)?
+        let name = names_ref(b, mut at, end, x, ",\"name\":")?
+        let _ = count_field(b, mut at, end, ",\"numIndices\":")?
+        let _ = count_field(b, mut at, end, ",\"numNested\":")?
+        let _ = count_field(b, mut at, end, ",\"numParams\":")?
+        let _ = exprs_ref(b, mut at, end, x, ",\"type\":")?
+        lit(b, mut at, end, "}")?
+        declare(mut x, name, D_OTHER, 0, 0, false, 0, base)?
+    }
+    lit(b, mut at, end, "]}}")
+}
+
+fn new_export() -> Export {
+    let mut x = Export(
+        name_pre: list.new(),
+        name_kind: list.new(),
+        name_text: list.new(),
+        name_index: map.new(),
+        levels: 1,
+        ex_kind: list.new(),
+        ex_a: list.new(),
+        ex_b: list.new(),
+        ex_c: list.new(),
+        texts: list.new(),
+        us: list.new(),
+        declared: map.new(),
+        d_kind: list.new(),
+        d_name: list.new(),
+        d_type: list.new(),
+        d_value: list.new(),
+        d_abbrev: list.new(),
+        d_params: list.new(),
+        d_base: list.new(),
+        axioms: list.new(),
+    )
+    list.push(mut x.name_pre, 0)
+    list.push(mut x.name_kind, 0u8)
+    list.push(mut x.name_text, "")
+    take x
+}
+
+// Parses every record of base ++ suffix. The base supplies the first record, a meta line.
+fn parse_export(b: Bytes, base_len: u64) -> Result[Export, String] {
+    let mut x = new_export()
+    let total = list.len(b)
+    let mut at = 0u64
+    let mut line = 0u64
+    while at < total {
+        let mut end = at
+        while end < total && b[end] != 10u8 {
+            end += 1
+        }
+        if end == total {
+            return Error("the export does not end with a newline")
+        }
+        if end == at || end - at > MAX_LINE_BYTES {
+            return Error("export record at byte \(at) is empty or too long")
+        }
+        let base = at < base_len
+        if base && end >= base_len {
+            return Error("the shared base does not end on a record boundary")
+        }
+        let mut c = at
+        if line == 0 {
+            if !has(b, c, end, "{\"meta\":") || !base {
+                return Error("the export does not start with the base meta record")
+            }
+        } else if has(b, c, end, "{\"in\":") {
+            name_line(b, mut c, end, mut x)?
+        } else if has(b, c, end, "{\"il\":") {
+            level_line(b, mut c, end, mut x)?
+        } else if has(b, c, end, "{\"app\":") || has(b, c, end, "{\"bvar\":") || has(b, c, end, "{\"const\":")
+            || has(b, c, end, "{\"forallE\":") || has(b, c, end, "{\"ie\":") {
+            expr_line(b, mut c, end, mut x)?
+        } else {
+            decl_line(b, mut c, end, mut x, base)?
+        }
+        if line > 0 && c != end {
+            return Error(malformed(c))
+        }
+        line += 1
+        at = end + 1
+    }
+    Ok(take x)
+}
+
+// ---- Typed readback of the evidence bundle ----
+
+fn dotted(x: Export, name: u64) -> Result[String, String] {
+    let mut parts: List[u64] = list.new()
+    let mut n = name
+    while n != 0 {
+        if x.name_kind[n] != 1u8 || list.len(parts) > 8 {
+            return Error("the bundle uses an unexpected constant")
+        }
+        list.push(mut parts, n)
+        n = x.name_pre[n]
+    }
+    let mut out = string.new()
+    let mut i = list.len(parts)
+    while i > 0 {
+        i -= 1
+        string.push(mut out, x.name_text[parts[i]])
+        if i > 0 {
+            string.push(mut out, ".")
+        }
+    }
+    Ok(take out)
+}
+
+fn resolve(x: Export, name: String) -> Option[u64] {
+    let b = string.as_bytes(name)
+    let n = string.byte_len(name)
+    let mut id = 0u64
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i < n && b[i] != 46u8 {
+            continue
+        }
+        let key = "\(id)/\(string.slice(name, start, i))"
+        let Some(next) = option.copied(map.get(x.name_index, key)) else {
+            return None
+        }
+        id = next
+        start = i + 1
+    }
+    Some(id)
+}
+
+fn node(x: Export, e: u64) -> Result[Node, String] {
+    let mut spine: List[u64] = list.new()
+    let mut h = e
+    while x.ex_kind[h] == E_APP {
+        if list.len(spine) == MAX_SPINE {
+            return Error("the bundle has an application spine that is too long")
+        }
+        list.push(mut spine, x.ex_b[h])
+        h = x.ex_a[h]
+    }
+    let mut args: List[u64] = list.with_capacity(list.len(spine))
+    let mut i = list.len(spine)
+    while i > 0 {
+        i -= 1
+        list.push(mut args, spine[i])
+    }
+    if x.ex_kind[h] != E_CONST {
+        return Error("the bundle is not a closed constructor term")
+    }
+    let head = dotted(x, x.ex_a[h])?
+    let mut us: List[u64] = list.new()
+    for i in 0u64 .. x.ex_c[h] {
+        list.push(mut us, x.us[x.ex_b[h] + i])
+    }
+    Ok(Node(head: take head, us: take us, args: take args))
+}
+
+// The constructor `head` applied to exactly n arguments at universe zero or none.
+fn want(x: Export, e: u64, head: String, n: u64, zero: bool) -> Result[List[u64], String] {
+    let got = node(x, e)?
+    let us_ok = if zero { list.len(got.us) == 1 && got.us[0] == 0 } else { list.is_empty(got.us) }
+    if got.head != head || list.len(got.args) != n || !us_ok {
+        return Error("the bundle has `\(got.head)` where `\(head)` belongs")
+    }
+    Ok(clone(got.args))
+}
+
+fn ctor(x: Export, e: u64, family: String) -> Result[(String, List[u64]), String] {
+    let got = node(x, e)?
+    let prefix = "CheckedIR.\(family)."
+    let pl = string.byte_len(prefix)
+    if string.byte_len(got.head) <= pl || string.slice(got.head, 0, pl) != prefix || !list.is_empty(got.us) {
+        return Error("the bundle has `\(got.head)` where a `\(family)` belongs")
+    }
+    Ok((string.from(string.slice(got.head, pl, string.byte_len(got.head))), clone(got.args)))
+}
+
+fn is_const(x: Export, e: u64, name: String) -> Result[(), String] {
+    let _ = want(x, e, name, 0, false)?
+    Ok(())
+}
+
+fn literal(x: Export, e: u64) -> Result[u64, String] {
+    if x.ex_kind[e] != E_NAT {
+        return Error("the bundle has a non-literal number")
+    }
+    let s = string.as_bytes(x.texts[x.ex_a[e]])
+    let mut v = 0u64
+    for d in s {
+        let k: u64 = int.widen(d - 48u8)
+        if v > (18446744073709551615u64 - k) / 10 {
+            return Error("the bundle has a number above u64")
+        }
+        v = v * 10 + k
+    }
+    Ok(v)
+}
+
+fn number(x: Export, e: u64, ty: String, inst: String) -> Result[u64, String] {
+    let a = want(x, e, "OfNat.ofNat", 3, true)?
+    is_const(x, a[0], ty)?
+    let v = literal(x, a[1])?
+    let i = want(x, a[2], inst, 1, false)?
+    if literal(x, i[0])? != v {
+        return Error("the bundle has a mismatched numeral instance")
+    }
+    Ok(v)
+}
+
+fn nat_of(x: Export, e: u64) -> Result[u64, String] {
+    number(x, e, "Nat", "instOfNatNat")
+}
+
+fn u64_of(x: Export, e: u64) -> Result[u64, String] {
+    number(x, e, "UInt64", "UInt64.instOfNat")
+}
+
+fn str_of(x: Export, e: u64) -> Result[String, String] {
+    if x.ex_kind[e] != E_STR {
+        return Error("the bundle has a non-literal string")
+    }
+    Ok(clone(x.texts[x.ex_a[e]]))
+}
+
+fn bool_of(x: Export, e: u64) -> Result[bool, String] {
+    let got = node(x, e)?
+    if !list.is_empty(got.us) || !list.is_empty(got.args) {
+        return Error("the bundle has a malformed Bool")
+    }
+    if got.head == "Bool.true" {
+        return Ok(true)
+    }
+    if got.head == "Bool.false" {
+        return Ok(false)
+    }
+    Error("the bundle has `\(got.head)` where a Bool belongs")
+}
+
+fn opt_nat(x: Export, e: u64) -> Result[Option[u64], String] {
+    let got = node(x, e)?
+    if got.head == "Option.none" {
+        let a = want(x, e, "Option.none", 1, true)?
+        is_const(x, a[0], "Nat")?
+        return Ok(None)
+    }
+    let a = want(x, e, "Option.some", 2, true)?
+    is_const(x, a[0], "Nat")?
+    Ok(Some(nat_of(x, a[1])?))
+}
+
+fn items(x: Export, e: u64, elem: String) -> Result[List[u64], String] {
+    let mut out: List[u64] = list.new()
+    let mut cur = e
+    loop {
+        let got = node(x, cur)?
+        if got.head == "List.nil" {
+            let a = want(x, cur, "List.nil", 1, true)?
+            is_const(x, a[0], elem)?
+            return Ok(take out)
+        }
+        let a = want(x, cur, "List.cons", 3, true)?
+        is_const(x, a[0], elem)?
+        if list.len(out) == MAX_LIST {
+            return Error("the bundle has a list that is too long")
+        }
+        list.push(mut out, a[1])
+        cur = a[2]
+    }
+}
+
+// ---- Canonical evidence writer (the producer's byte form) ----
+
+fn push_u64(mut out: String, v: u64) {
+    string.push(mut out, "\(v)")
+}
+
+fn json_quoted(mut out: String, s: String) {
+    let digits = "0123456789abcdef"
+    let b = string.as_bytes(s)
+    let n = string.byte_len(s)
+    string.push(mut out, "\"")
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        let c = b[i]
+        if c == 34u8 || c == 92u8 || c < 32u8 {
+            string.push(mut out, string.slice(s, start, i))
+            if c == 34u8 {
+                string.push(mut out, "\\\"")
+            } else if c == 92u8 {
+                string.push(mut out, "\\\\")
+            } else {
+                let hi: u64 = int.widen(c >> 4u8)
+                let lo: u64 = int.widen(c & 15u8)
+                string.push(mut out, "\\u00")
+                string.push(mut out, string.slice(digits, hi, hi + 1))
+                string.push(mut out, string.slice(digits, lo, lo + 1))
+            }
+            start = i + 1
+        }
+    }
+    string.push(mut out, string.slice(s, start, n))
+    string.push(mut out, "\"")
+}
+
+fn guard(out: String) -> Result[(), String] {
+    if string.byte_len(out) > MAX_EVIDENCE_BYTES {
+        return Error("the bundle reads back to more than the evidence byte limit")
+    }
+    Ok(())
+}
+
+fn kv_nat(mut out: String, key: String, x: Export, e: u64) -> Result[u64, String] {
+    string.push(mut out, key)
+    let v = nat_of(x, e)?
+    push_u64(mut out, v)
+    Ok(v)
+}
+
+fn kv_u64(mut out: String, key: String, x: Export, e: u64) -> Result[(), String] {
+    string.push(mut out, key)
+    push_u64(mut out, u64_of(x, e)?)
+    Ok(())
+}
+
+fn kv_str(mut out: String, key: String, x: Export, e: u64) -> Result[String, String] {
+    string.push(mut out, key)
+    let s = str_of(x, e)?
+    json_quoted(mut out, s)
+    Ok(take s)
+}
+
+fn kv_bool(mut out: String, key: String, x: Export, e: u64) -> Result[(), String] {
+    string.push(mut out, key)
+    string.push(mut out, if bool_of(x, e)? { "true" } else { "false" })
+    Ok(())
+}
+
+fn kv_opt(mut out: String, key: String, x: Export, e: u64) -> Result[(), String] {
+    string.push(mut out, key)
+    match opt_nat(x, e)? {
+        Some(v) => push_u64(mut out, v),
+        None => string.push(mut out, "null"),
+    }
+    Ok(())
+}
+
+fn kv_range(mut out: String, key: String, x: Export, e: u64) -> Result[(), String] {
+    let a = want(x, e, "CheckedIR.Range.mk", 2, false)?
+    string.push(mut out, key)
+    let _ = kv_nat(mut out, "{\"start\":", x, a[0])?
+    let _ = kv_nat(mut out, ",\"len\":", x, a[1])?
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn nat_list(mut out: String, x: Export, e: u64) -> Result[List[u64], String] {
+    let xs = items(x, e, "Nat")?
+    let mut vals: List[u64] = list.new()
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let v = nat_of(x, xs[i])?
+        push_u64(mut out, v)
+        list.push(mut vals, v)
+        guard(out)?
+    }
+    string.push(mut out, "]")
+    Ok(take vals)
+}
+
+fn str_list(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let xs = items(x, e, "String")?
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        json_quoted(mut out, str_of(x, xs[i])?)
+        guard(out)?
+    }
+    string.push(mut out, "]")
+    Ok(())
+}
+
+fn enum_name(x: Export, e: u64, family: String) -> Result[String, String] {
+    let (name, args) = ctor(x, e, family)?
+    if !list.is_empty(args) {
+        return Error("the bundle has a malformed `\(family)`")
+    }
+    Ok(take name)
+}
+
+fn int_ty(x: Export, e: u64) -> Result[String, String] {
+    let n = enum_name(x, e, "IntTy")?
+    if n == "u64" || n == "u32" || n == "u16" || n == "u8" || n == "i64" || n == "i32" || n == "i16" || n == "i8" {
+        return Ok(take n)
+    }
+    Error("the bundle has an unknown IntTy")
+}
+
+fn binary_op(x: Export, e: u64) -> Result[String, String] {
+    let n = enum_name(x, e, "BinaryOp")?
+    if n == "bitAnd" {
+        return Ok("bit_and")
+    }
+    if n == "bitOr" {
+        return Ok("bit_or")
+    }
+    if n == "bitXor" {
+        return Ok("bit_xor")
+    }
+    if n == "add" || n == "sub" || n == "mul" || n == "div" || n == "rem" || n == "shl" || n == "shr" || n == "min" || n == "max" {
+        return Ok(take n)
+    }
+    Error("the bundle has an unknown BinaryOp")
+}
+
+fn compare_op(x: Export, e: u64) -> Result[String, String] {
+    let n = enum_name(x, e, "CompareOp")?
+    if n == "eq" || n == "ne" || n == "lt" || n == "le" || n == "gt" || n == "ge" {
+        return Ok(take n)
+    }
+    Error("the bundle has an unknown CompareOp")
+}
+
+fn arity(args: List[u64], n: u64, what: String) -> Result[(), String] {
+    if list.len(args) != n {
+        return Error("the bundle has a malformed `\(what)`")
+    }
+    Ok(())
+}
+
+fn kind_id(mut out: String, kind: String, key: String, x: Export, args: List[u64]) -> Result[(), String] {
+    arity(args, 1, kind)?
+    string.push(mut out, "{\"kind\":\"\(kind)\"")
+    let _ = kv_nat(mut out, key, x, args[0])?
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn step(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let (k, a) = ctor(x, e, "Step")?
+    if k == "deref" {
+        arity(a, 0, "Step.deref")?
+        string.push(mut out, "{\"kind\":\"deref\"}")
+        return Ok(())
+    }
+    if k != "field" && k != "index" && k != "element" && k != "byte" {
+        return Error("the bundle has an unknown Step")
+    }
+    kind_id(mut out, k, ",\"value\":", x, a)
+}
+
+fn cause(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let (k, a) = ctor(x, e, "Cause")?
+    if k == "bounds" {
+        arity(a, 0, "Cause.bounds")?
+        string.push(mut out, "{\"kind\":\"bounds\"}")
+    } else if k == "unwrap" {
+        arity(a, 1, "Cause.unwrap")?
+        string.push(mut out, "{\"kind\":\"unwrap\"")
+        kv_opt(mut out, ",\"address\":", x, a[0])?
+        string.push(mut out, "}")
+    } else if k == "fail" {
+        kind_id(mut out, "fail", ",\"address\":", x, a)?
+    } else if k == "assert" {
+        arity(a, 4, "Cause.assert")?
+        string.push(mut out, "{\"kind\":\"assert\",\"op\":")
+        json_quoted(mut out, compare_op(x, a[0])?)
+        let _ = kv_nat(mut out, ",\"text\":", x, a[1])?
+        let _ = kv_nat(mut out, ",\"left\":", x, a[2])?
+        let _ = kv_nat(mut out, ",\"right\":", x, a[3])?
+        string.push(mut out, "}")
+    } else if k == "capacity" {
+        arity(a, 2, "Cause.capacity")?
+        let _ = kv_nat(mut out, "{\"kind\":\"capacity\",\"requested\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"available\":", x, a[1])?
+        string.push(mut out, "}")
+    } else {
+        return Error("the bundle has an unknown Cause")
+    }
+    Ok(())
+}
+
+fn term(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let (k, a) = ctor(x, e, "Terminator")?
+    if k == "jump" {
+        kind_id(mut out, "jump", ",\"edge\":", x, a)?
+    } else if k == "branch" {
+        arity(a, 3, "Terminator.branch")?
+        let _ = kv_nat(mut out, "{\"kind\":\"branch\",\"condition\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"yes\":", x, a[1])?
+        let _ = kv_nat(mut out, ",\"no\":", x, a[2])?
+        string.push(mut out, "}")
+    } else if k == "switch" {
+        arity(a, 3, "Terminator.switch")?
+        let _ = kv_nat(mut out, "{\"kind\":\"switch\",\"value\":", x, a[0])?
+        kv_range(mut out, ",\"arms\":", x, a[1])?
+        let _ = kv_nat(mut out, ",\"otherwise\":", x, a[2])?
+        string.push(mut out, "}")
+    } else if k == "raise" {
+        arity(a, 2, "Terminator.raise")?
+        string.push(mut out, "{\"kind\":\"raise\",\"cause\":")
+        cause(mut out, x, a[0])?
+        kv_opt(mut out, ",\"cleanup\":", x, a[1])?
+        string.push(mut out, "}")
+    } else if k == "ret" {
+        arity(a, 1, "Terminator.ret")?
+        kv_range(mut out, "{\"kind\":\"return\",\"values\":", x, a[0])?
+        string.push(mut out, "}")
+    } else if k == "propagate" || k == "unreachable" {
+        arity(a, 0, "Terminator")?
+        string.push(mut out, "{\"kind\":\"\(k)\"}")
+    } else {
+        return Error("the bundle has an unknown Terminator")
+    }
+    Ok(())
+}
+
+fn inst(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let (k, a) = ctor(x, e, "Inst")?
+    if k == "const" {
+        arity(a, 2, "Inst.const")?
+        let _ = kv_nat(mut out, "{\"kind\":\"const\",\"result\":", x, a[0])?
+        kv_u64(mut out, ",\"bits\":", x, a[1])?
+    } else if k == "binary" {
+        arity(a, 6, "Inst.binary")?
+        string.push(mut out, "{\"kind\":\"binary\",\"op\":")
+        json_quoted(mut out, binary_op(x, a[0])?)
+        string.push(mut out, ",\"ty\":")
+        json_quoted(mut out, int_ty(x, a[1])?)
+        let _ = kv_nat(mut out, ",\"result\":", x, a[2])?
+        let _ = kv_nat(mut out, ",\"left\":", x, a[3])?
+        let _ = kv_nat(mut out, ",\"right\":", x, a[4])?
+        kv_opt(mut out, ",\"fail\":", x, a[5])?
+    } else if k == "compare" {
+        arity(a, 5, "Inst.compare")?
+        string.push(mut out, "{\"kind\":\"compare\",\"op\":")
+        json_quoted(mut out, compare_op(x, a[0])?)
+        string.push(mut out, ",\"ty\":")
+        json_quoted(mut out, int_ty(x, a[1])?)
+        let _ = kv_nat(mut out, ",\"result\":", x, a[2])?
+        let _ = kv_nat(mut out, ",\"left\":", x, a[3])?
+        let _ = kv_nat(mut out, ",\"right\":", x, a[4])?
+    } else if k == "place" || k == "drop" {
+        arity(a, 2, "Inst")?
+        let _ = kv_nat(mut out, "{\"kind\":\"\(k)\",\"address\":", x, a[0])?
+        kv_opt(mut out, ",\"fail\":", x, a[1])?
+    } else if k == "read" || k == "locate" {
+        arity(a, 2, "Inst")?
+        let _ = kv_nat(mut out, "{\"kind\":\"\(k)\",\"result\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"address\":", x, a[1])?
+    } else if k == "store" {
+        arity(a, 2, "Inst.store")?
+        let _ = kv_nat(mut out, "{\"kind\":\"store\",\"address\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"value\":", x, a[1])?
+    } else if k == "tick" {
+        arity(a, 1, "Inst.tick")?
+        string.push(mut out, "{\"kind\":\"tick\"")
+        kv_opt(mut out, ",\"fail\":", x, a[0])?
+    } else if k == "call" {
+        arity(a, 1, "Inst.call")?
+        let _ = kv_nat(mut out, "{\"kind\":\"call\",\"call\":", x, a[0])?
+    } else {
+        return Error("the bundle has an unknown Inst")
+    }
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn callee(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let (k, a) = ctor(x, e, "Callee")?
+    if k == "direct" {
+        kind_id(mut out, "direct", ",\"id\":", x, a)
+    } else if k == "taskEntry" {
+        kind_id(mut out, "task_entry", ",\"id\":", x, a)
+    } else if k == "indirect" {
+        kind_id(mut out, "indirect", ",\"value\":", x, a)
+    } else if k == "closure" {
+        kind_id(mut out, "closure", ",\"address\":", x, a)
+    } else if k == "runtime" {
+        arity(a, 2, "Callee.runtime")?
+        kv_range(mut out, "{\"kind\":\"runtime\",\"range\":", x, a[0])?
+        let _ = kv_str(mut out, ",\"name\":", x, a[1])?
+        string.push(mut out, "}")
+        Ok(())
+    } else {
+        Error("the bundle has an unknown Callee")
+    }
+}
+
+// Each element of a list of `family` values, written by `each` between brackets.
+fn each(mut out: String, x: Export, e: u64, family: String, which: u8) -> Result[(), String] {
+    let xs = items(x, e, "CheckedIR.\(family)")?
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        element(mut out, x, xs[i], which)?
+        guard(out)?
+    }
+    string.push(mut out, "]")
+    Ok(())
+}
+
+const W_ORIGIN: u8 = 1
+const W_ADDRESS: u8 = 2
+const W_STEP: u8 = 3
+const W_BLOCK: u8 = 4
+const W_INST: u8 = 5
+const W_CALL: u8 = 6
+const W_EDGE: u8 = 7
+const W_ARM: u8 = 8
+const W_ARG: u8 = 9
+const W_PARAM: u8 = 10
+const W_KNOWN: u8 = 11
+const W_SECTION: u8 = 12
+const W_FAIL: u8 = 13
+
+fn element(mut out: String, x: Export, e: u64, which: u8) -> Result[(), String] {
+    if which == W_ORIGIN {
+        let a = want(x, e, "CheckedIR.Origin.mk", 2, false)?
+        let _ = kv_nat(mut out, "{\"site\":", x, a[0])?
+        kv_bool(mut out, ",\"cleaning\":", x, a[1])?
+        string.push(mut out, "}")
+    } else if which == W_ADDRESS {
+        let a = want(x, e, "CheckedIR.AddressRow.mk", 2, false)?
+        let (k, b) = ctor(x, a[0], "AddressBase")?
+        if k != "slot" && k != "value" && k != "address" {
+            return Error("the bundle has an unknown AddressBase")
+        }
+        string.push(mut out, "{\"base\":")
+        kind_id(mut out, k, ",\"id\":", x, b)?
+        kv_range(mut out, ",\"steps\":", x, a[1])?
+        string.push(mut out, "}")
+    } else if which == W_STEP {
+        step(mut out, x, e)?
+    } else if which == W_BLOCK {
+        let a = want(x, e, "CheckedIR.Block.mk", 3, false)?
+        kv_range(mut out, "{\"params\":", x, a[0])?
+        kv_range(mut out, ",\"insts\":", x, a[1])?
+        string.push(mut out, ",\"term\":")
+        term(mut out, x, a[2])?
+        string.push(mut out, "}")
+    } else if which == W_INST {
+        inst(mut out, x, e)?
+    } else if which == W_CALL {
+        let a = want(x, e, "CheckedIR.CallRow.mk", 4, false)?
+        string.push(mut out, "{\"callee\":")
+        callee(mut out, x, a[0])?
+        kv_range(mut out, ",\"args\":", x, a[1])?
+        kv_range(mut out, ",\"results\":", x, a[2])?
+        kv_opt(mut out, ",\"fail\":", x, a[3])?
+        string.push(mut out, "}")
+    } else if which == W_EDGE {
+        let a = want(x, e, "CheckedIR.Edge.mk", 2, false)?
+        let _ = kv_nat(mut out, "{\"target\":", x, a[0])?
+        kv_range(mut out, ",\"args\":", x, a[1])?
+        string.push(mut out, "}")
+    } else if which == W_ARM {
+        let a = want(x, e, "CheckedIR.Arm.mk", 2, false)?
+        kv_u64(mut out, "{\"key\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"edge\":", x, a[1])?
+        string.push(mut out, "}")
+    } else if which == W_ARG {
+        let (k, a) = ctor(x, e, "CallArg")?
+        if k == "byValue" {
+            kind_id(mut out, "value", ",\"id\":", x, a)?
+        } else if k == "byAddress" {
+            kind_id(mut out, "address", ",\"id\":", x, a)?
+        } else {
+            return Error("the bundle has an unknown CallArg")
+        }
+    } else if which == W_PARAM {
+        let a = want(x, e, "CheckedIR.ParamSig.mk", 5, false)?
+        let _ = kv_str(mut out, "{\"name\":", x, a[0])?
+        string.push(mut out, ",\"type\":")
+        type_desc(mut out, x, a[1])?
+        let _ = kv_str(mut out, ",\"mode\":", x, a[2])?
+        let _ = kv_nat(mut out, ",\"words\":", x, a[3])?
+        kv_bool(mut out, ",\"by_address\":", x, a[4])?
+        string.push(mut out, "}")
+    } else if which == W_KNOWN {
+        let a = want(x, e, "CheckedIR.KnownConst.mk", 2, false)?
+        let _ = kv_nat(mut out, "{\"word\":", x, a[0])?
+        kv_u64(mut out, ",\"bits\":", x, a[1])?
+        string.push(mut out, "}")
+    } else if which == W_SECTION {
+        let a = want(x, e, "CheckedIR.MemberSection.mk", 5, false)?
+        let _ = kv_str(mut out, "{\"role\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"align\":", x, a[1])?
+        let _ = kv_nat(mut out, ",\"start\":", x, a[2])?
+        let _ = kv_nat(mut out, ",\"len\":", x, a[3])?
+        let _ = kv_nat(mut out, ",\"zero\":", x, a[4])?
+        string.push(mut out, "}")
+    } else {
+        let a = want(x, e, "CheckedIR.FailRecord.mk", 2, false)?
+        let _ = kv_nat(mut out, "{\"insn\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"site\":", x, a[1])?
+        string.push(mut out, "}")
+    }
+    Ok(())
+}
+
+fn type_desc(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let (k, a) = ctor(x, e, "TypeDesc")?
+    if k == "int" {
+        arity(a, 4, "TypeDesc.int")?
+        let _ = kv_str(mut out, "{\"kind\":\"int\",\"name\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"width\":", x, a[1])?
+        kv_bool(mut out, ",\"signed\":", x, a[2])?
+        let _ = kv_nat(mut out, ",\"words\":", x, a[3])?
+    } else if k == "bool" {
+        arity(a, 1, "TypeDesc.bool")?
+        let _ = kv_nat(mut out, "{\"kind\":\"bool\",\"name\":\"bool\",\"width\":1,\"signed\":false,\"words\":", x, a[0])?
+    } else if k == "unit" {
+        arity(a, 1, "TypeDesc.unit")?
+        let _ = kv_nat(mut out, "{\"kind\":\"unit\",\"name\":\"()\",\"words\":", x, a[0])?
+    } else if k == "other" {
+        arity(a, 2, "TypeDesc.other")?
+        let _ = kv_str(mut out, "{\"kind\":\"other\",\"name\":", x, a[0])?
+        let _ = kv_nat(mut out, ",\"words\":", x, a[1])?
+    } else {
+        return Error("the bundle has an unknown TypeDesc")
+    }
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn signature(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let a = want(x, e, "CheckedIR.Signature.mk", 5, false)?
+    string.push(mut out, "{\"params\":")
+    each(mut out, x, a[0], "ParamSig", W_PARAM)?
+    let r = want(x, a[1], "CheckedIR.ResultSig.mk", 3, false)?
+    string.push(mut out, ",\"result\":{\"type\":")
+    type_desc(mut out, x, r[0])?
+    let _ = kv_nat(mut out, ",\"words\":", x, r[1])?
+    string.push(mut out, ",\"known_constants\":")
+    each(mut out, x, r[2], "KnownConst", W_KNOWN)?
+    string.push(mut out, "}")
+    kv_bool(mut out, ",\"waits\":", x, a[2])?
+    kv_bool(mut out, ",\"noalloc\":", x, a[3])?
+    let _ = kv_nat(mut out, ",\"entry_params\":", x, a[4])?
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn dependencies(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let a = want(x, e, "CheckedIR.Dependencies.mk", 2, false)?
+    if !list.is_empty(items(x, a[0], "CheckedIR.DirectCallee")?) {
+        return Error("the bundle has direct call dependencies, which are not modeled")
+    }
+    string.push(mut out, "{\"direct_callees\":[],\"runtime_callees\":")
+    str_list(mut out, x, a[1])?
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn body(mut out: String, x: Export, e: u64) -> Result[(), String] {
+    let a = want(x, e, "CheckedIR.Body.mk", 15, false)?
+    kv_u64(mut out, "{\"task_base\":", x, a[0])?
+    let _ = kv_nat(mut out, ",\"values\":", x, a[1])?
+    string.push(mut out, ",\"sites\":")
+    str_list(mut out, x, a[2])?
+    string.push(mut out, ",\"origins\":")
+    each(mut out, x, a[3], "Origin", W_ORIGIN)?
+    string.push(mut out, ",\"raises\":")
+    let _ = nat_list(mut out, x, a[4])?
+    string.push(mut out, ",\"addresses\":")
+    each(mut out, x, a[5], "AddressRow", W_ADDRESS)?
+    string.push(mut out, ",\"steps\":")
+    each(mut out, x, a[6], "Step", W_STEP)?
+    string.push(mut out, ",\"blocks\":")
+    each(mut out, x, a[7], "Block", W_BLOCK)?
+    string.push(mut out, ",\"insts\":")
+    each(mut out, x, a[8], "Inst", W_INST)?
+    string.push(mut out, ",\"calls\":")
+    each(mut out, x, a[9], "CallRow", W_CALL)?
+    string.push(mut out, ",\"edges\":")
+    each(mut out, x, a[10], "Edge", W_EDGE)?
+    string.push(mut out, ",\"arms\":")
+    each(mut out, x, a[11], "Arm", W_ARM)?
+    string.push(mut out, ",\"pool\":")
+    let _ = nat_list(mut out, x, a[12])?
+    string.push(mut out, ",\"args\":")
+    each(mut out, x, a[13], "CallArg", W_ARG)?
+    let _ = kv_str(mut out, ",\"spelling\":", x, a[14])?
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn member(mut out: String, x: Export, e: u64, selector: String) -> Result[Placed, String] {
+    let a = want(x, e, "CheckedIR.Member.mk", 13, false)?
+    let _ = kv_nat(mut out, "{\"origin\":", x, a[0])?
+    let _ = kv_nat(mut out, ",\"revision\":", x, a[1])?
+    let code_bytes = kv_nat(mut out, ",\"code_bytes\":", x, a[2])?
+    let code_sha256 = kv_str(mut out, ",\"code_sha256\":", x, a[3])?
+    let link_offset = kv_nat(mut out, ",\"link_offset\":", x, a[4])?
+    let mut sections: List[Section] = list.new()
+    for s in items(x, a[5], "CheckedIR.MemberSection")? {
+        let f = want(x, s, "CheckedIR.MemberSection.mk", 5, false)?
+        list.push(mut sections, Section(start: nat_of(x, f[2])?, len: nat_of(x, f[3])?))
+    }
+    string.push(mut out, ",\"sections\":")
+    each(mut out, x, a[5], "MemberSection", W_SECTION)?
+    if !list.is_empty(items(x, a[6], "CheckedIR.MemberRef")?) {
+        return Error("the bundle has member references, which are not modeled")
+    }
+    string.push(mut out, ",\"refs\":[]")
+    let _ = kv_nat(mut out, ",\"entry\":", x, a[7])?
+    let _ = kv_nat(mut out, ",\"frame\":", x, a[8])?
+    let _ = kv_nat(mut out, ",\"status\":", x, a[9])?
+    string.push(mut out, ",\"returns\":")
+    let _ = nat_list(mut out, x, a[10])?
+    string.push(mut out, ",\"calls\":")
+    let _ = nat_list(mut out, x, a[11])?
+    string.push(mut out, ",\"fails\":")
+    each(mut out, x, a[12], "FailRecord", W_FAIL)?
+    string.push(mut out, "}")
+    Ok(Placed(
+        selector: clone(selector),
+        link_offset: link_offset,
+        code_bytes: code_bytes,
+        code_sha256: take code_sha256,
+        sections: take sections,
+    ))
+}
+
+fn definition(mut out: String, x: Export, e: u64) -> Result[Placed, String] {
+    let a = want(x, e, "CheckedIR.DefinitionEvidence.mk", 14, false)?
+    let selector = kv_str(mut out, "{\"selector\":", x, a[0])?
+    let _ = kv_nat(mut out, ",\"function_id\":", x, a[1])?
+    let _ = kv_nat(mut out, ",\"slot\":", x, a[2])?
+    let _ = kv_str(mut out, ",\"definition\":{\"unit\":", x, a[3])?
+    let _ = kv_str(mut out, ",\"name\":", x, a[4])?
+    let _ = kv_str(mut out, "},\"package\":", x, a[5])?
+    string.push(mut out, ",\"module\":")
+    str_list(mut out, x, a[6])?
+    kv_bool(mut out, ",\"specialized\":", x, a[7])?
+    kv_bool(mut out, ",\"reused\":", x, a[8])?
+    let body_sha256 = kv_str(mut out, ",\"body_sha256\":", x, a[9])?
+    string.push(mut out, ",\"member\":")
+    let placed = member(mut out, x, a[10], selector)?
+    let mut canonical = string.new()
+    string.push(mut canonical, "{\"signature\":")
+    signature(mut canonical, x, a[12])?
+    string.push(mut canonical, ",\"dependencies\":")
+    dependencies(mut canonical, x, a[11])?
+    string.push(mut canonical, ",\"body\":")
+    body(mut canonical, x, a[13])?
+    string.push(mut canonical, "}")
+    guard(canonical)?
+    if hex(standalone.sha256_bytes(string.as_bytes(canonical))) != body_sha256 {
+        return Error("body_sha256 of `\(selector)` does not match its signature, dependencies and body")
+    }
+    string.push(mut out, ",")
+    string.push(mut out, string.slice(canonical, 1, string.byte_len(canonical) - 1))
+    string.push(mut out, "}")
+    Ok(take placed)
+}
+
+fn bundle(x: Export, e: u64) -> Result[(String, Facts), String] {
+    let a = want(x, e, "CheckedIR.EvidenceBundle.mk", 7, false)?
+    let mut out = string.new()
+    let format = kv_str(mut out, "{\"format\":", x, a[0])?
+    let _ = kv_nat(mut out, ",\"request\":", x, a[1])?
+    let _ = kv_str(mut out, ",\"target\":", x, a[2])?
+    let backend = kv_str(mut out, ",\"backend\":", x, a[3])?
+    let _ = kv_nat(mut out, ",\"member_schema\":", x, a[4])?
+    let m = want(x, a[5], "CheckedIR.BuildMeta.mk", 14, false)?
+    let mode = kv_str(mut out, ",\"build\":{\"mode\":", x, m[0])?
+    let _ = kv_str(mut out, ",\"relink\":", x, m[1])?
+    let _ = kv_nat(mut out, ",\"compiled\":", x, m[2])?
+    let _ = kv_nat(mut out, ",\"reused\":", x, m[3])?
+    let _ = kv_nat(mut out, ",\"unit_count\":", x, m[4])?
+    let _ = kv_str(mut out, ",\"sources_sha256\":", x, m[5])?
+    let _ = kv_nat(mut out, ",\"shell_bytes\":", x, m[6])?
+    let _ = kv_str(mut out, ",\"shell_sha256\":", x, m[7])?
+    let _ = kv_str(mut out, ",\"shell_descriptor_sha256\":", x, m[8])?
+    let image_bytes = kv_nat(mut out, ",\"image_bytes\":", x, m[9])?
+    let image_sha256 = kv_str(mut out, ",\"image_sha256\":", x, m[10])?
+    let text_offset = kv_nat(mut out, ",\"text_offset\":", x, m[11])?
+    let text_bytes = kv_nat(mut out, ",\"text_bytes\":", x, m[12])?
+    let prefix_bytes = kv_nat(mut out, ",\"prefix_bytes\":", x, m[13])?
+    string.push(mut out, "},\"definitions\":[")
+    let mut defs: List[Placed] = list.new()
+    let rows = items(x, a[6], "CheckedIR.DefinitionEvidence")?
+    for i in 0u64 .. list.len(rows) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        list.push(mut defs, definition(mut out, x, rows[i])?)
+        guard(out)?
+    }
+    string.push(mut out, "]}")
+    guard(out)?
+    let facts = Facts(
+        format: take format,
+        backend: take backend,
+        mode: take mode,
+        image_bytes: image_bytes,
+        image_sha256: take image_sha256,
+        text_offset: text_offset,
+        text_bytes: text_bytes,
+        prefix_bytes: prefix_bytes,
+        defs: take defs,
+    )
+    Ok((take out, take facts))
+}
+
+// ---- Image placement ----
+
+fn le_word(b: Bytes, at: u64, n: u64) -> u64 {
+    let mut v = 0u64
+    for i in 0u64 .. n {
+        v = v | (int.widen(b[at + i]) << (i * 8))
+    }
+    v
+}
+
+// The single `.text.hirsel` section, which must lie inside one executable PT_LOAD.
+fn placed_text(image: Bytes) -> Result[(u64, u64), String] {
+    let total = list.len(image)
+    if total < 64 || image[0] != 127u8 || image[1] != 69u8 || image[2] != 76u8 || image[3] != 70u8
+        || image[4] != 2u8 || image[5] != 1u8 || le_word(image, 58, 2) != 64 {
+        return Error("the image is not a little-endian ELF64 file")
+    }
+    let shoff = le_word(image, 40, 8)
+    let shnum = le_word(image, 60, 2)
+    let shstrndx = le_word(image, 62, 2)
+    if shstrndx >= shnum || shoff > total || shnum * 64 > total - shoff {
+        return Error("the image section table is out of range")
+    }
+    let names_at = le_word(image, shoff + shstrndx * 64 + 24, 8)
+    let names_len = le_word(image, shoff + shstrndx * 64 + 32, 8)
+    if names_at > total || names_len > total - names_at {
+        return Error("the image section names are out of range")
+    }
+    let want_name = string.as_bytes(".text.hirsel")
+    let wl = list.len(want_name)
+    let mut found: Option[(u64, u64)] = None
+    for i in 0u64 .. shnum {
+        let h = shoff + i * 64
+        let name = le_word(image, h, 4)
+        if name >= names_len || names_len - name <= wl {
+            continue
+        }
+        let at = names_at + name
+        if list.slice(image, at, at + wl) != want_name || image[at + wl] != 0u8 {
+            continue
+        }
+        let off = le_word(image, h + 24, 8)
+        let size = le_word(image, h + 32, 8)
+        if option.is_some(found) || off > total || size > total - off {
+            return Error("the image has no single in-range .text.hirsel section")
+        }
+        found = Some((off, size))
+    }
+    let Some((off, size)) = found else {
+        return Error("the image has no .text.hirsel section")
+    }
+    let phoff = le_word(image, 32, 8)
+    let phentsize = le_word(image, 54, 2)
+    let phnum = le_word(image, 56, 2)
+    if phentsize != 56 || phoff > total || phnum * 56 > total - phoff {
+        return Error("the image program headers are out of range")
+    }
+    for i in 0u64 .. phnum {
+        let p = phoff + i * 56
+        let p_off = le_word(image, p + 8, 8)
+        let p_filesz = le_word(image, p + 32, 8)
+        if le_word(image, p, 4) == 1 && le_word(image, p + 4, 4) & 1 == 1
+            && p_off <= off && p_filesz <= total && off + size <= p_off + p_filesz {
+            return Ok((off, size))
+        }
+    }
+    Error("the image .text.hirsel section is not inside an executable segment")
+}
+
+fn check_image(facts: Facts, image: Bytes) -> Result[(), String] {
+    let total = list.len(image)
+    if facts.image_bytes != total || hex(standalone.sha256_bytes(image)) != facts.image_sha256 {
+        return Error("the image is not the one the evidence names")
+    }
+    let (off, size) = placed_text(image)?
+    if off != facts.text_offset || size != facts.text_bytes || facts.prefix_bytes > size {
+        return Error("the evidence text placement does not match the image")
+    }
+    let base = off + facts.prefix_bytes
+    let room = size - facts.prefix_bytes
+    for d in facts.defs {
+        if d.link_offset > room || d.code_bytes > room - d.link_offset {
+            return Error("member `\(d.selector)` lies outside the placed text")
+        }
+        let start = base + d.link_offset
+        if hex(standalone.sha256_bytes(list.slice(image, start, start + d.code_bytes))) != d.code_sha256 {
+            return Error("the placed code of `\(d.selector)` does not match its code_sha256")
+        }
+        for s in d.sections {
+            if s.start > d.code_bytes || s.len > d.code_bytes - s.start {
+                return Error("a section of `\(d.selector)` lies outside its member")
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- The suffix frame and the whole check ----
+
+// The installed base frame and the supplied suffix frame, each exactly one Zstandard frame.
+pub fn assemble(base_frame: Bytes, suffix_frame: Bytes, claim: Claim) -> Result[Bytes, Failure] {
+    if list.len(base_frame) > MAX_FRAME_BYTES || list.len(suffix_frame) > MAX_FRAME_BYTES {
+        return Error(failed("a proof frame exceeds the compressed byte limit"))
+    }
+    let max_output = if claim.base_bytes > MAX_SUFFIX_BYTES { claim.base_bytes } else { MAX_SUFFIX_BYTES }
+    let mut d = match std.zstd.try_decoder(WINDOW_LOG, max_output, MAX_FRAME_BYTES) {
+        Ok(take made) => take made,
+        Error(_) => return Error(Failure(status: 3, reason: "cannot reserve the proof decoder")),
+    }
+    let mut out: Bytes = list.with_capacity(claim.base_bytes + MAX_SUFFIX_BYTES)
+    std.zstd.reset_decoder(mut d, claim.base_bytes)
+    if let Error(_) = std.zstd.decode_frame(mut d, mut out, base_frame) {
+        return Error(Failure(status: 3, reason: "the installed shared base is not one valid Zstandard frame"))
+    }
+    if list.len(out) != claim.base_bytes || standalone.sha256_bytes(out) != claim.base_sha256 {
+        return Error(Failure(status: 3, reason: "the installed shared base does not match its pin"))
+    }
+    std.zstd.reset_decoder(mut d, MAX_SUFFIX_BYTES)
+    if let Error(_) = std.zstd.decode_frame(mut d, mut out, suffix_frame) {
+        return Error(failed("the proof suffix is not one valid Zstandard frame within its limits"))
+    }
+    if list.len(out) == claim.base_bytes {
+        return Error(failed("the proof suffix is empty"))
+    }
+    Ok(take out)
+}
+
+fn decl_of(x: Export, name: String, kind: u8) -> Result[u64, String] {
+    let Some(id) = resolve(x, name) else {
+        return Error("the proof does not declare `\(name)`")
+    }
+    let Some(slot) = option.copied(map.get(x.declared, id)) else {
+        return Error("the proof does not declare `\(name)`")
+    }
+    if x.d_kind[slot] != kind || x.d_base[slot] || x.d_params[slot] != 0 {
+        return Error("the proof declares `\(name)` with the wrong kind")
+    }
+    Ok(slot)
+}
+
+fn const_named(x: Export, e: u64, name: String) -> bool {
+    match resolve(x, name) {
+        Some(id) => x.ex_kind[e] == E_CONST && x.ex_a[e] == id && x.ex_c[e] == 0,
+        None => false,
+    }
+}
+
+// Checks everything but the proof term itself: the export structure, the pinned theorem
+// statement, bundle readback byte equality with evidence, and the image placement.
+pub fn check(export: Bytes, claim: Claim, evidence: Bytes, image: Bytes) -> Result[(), Failure] {
+    let x = parse_export(export, claim.base_bytes) ?=> |e| failed(take e)
+    for a in x.axioms {
+        let mut allowed = false
+        for name in claim.axioms {
+            if let Some(id) = resolve(x, name) {
+                if id == a {
+                    allowed = true
+                }
+            }
+        }
+        if !allowed {
+            return Error(failed("the shared base declares an axiom outside the claim"))
+        }
+    }
+    let thm = decl_of(x, claim.theorem, D_THM) ?=> |e| failed(take e)
+    let t = x.d_type[thm]
+    if x.ex_kind[t] != E_APP || !const_named(x, x.ex_a[t], claim.predicate) || !const_named(x, x.ex_b[t], claim.bundle) {
+        return Error(failed("`\(claim.theorem)` does not state `\(claim.predicate) \(claim.bundle)`"))
+    }
+    let def = decl_of(x, claim.bundle, D_DEF) ?=> |e| failed(take e)
+    if !x.d_abbrev[def] || !const_named(x, x.d_type[def], "CheckedIR.EvidenceBundle") {
+        return Error(failed("`\(claim.bundle)` is not an abbreviation of type CheckedIR.EvidenceBundle"))
+    }
+    let (emitted, facts) = bundle(x, x.d_value[def]) ?=> |e| failed(take e)
+    if string.as_bytes(emitted) != evidence {
+        return Error(failed("the evidence is not the bundle the proof is about"))
+    }
+    if facts.format != "hirsel.evidence.v2" || facts.backend != "direct" || facts.mode != "standalone" {
+        return Error(failed("the evidence is not standalone direct hirsel.evidence.v2"))
+    }
+    if list.len(facts.defs) != list.len(claim.subjects) {
+        return Error(failed("the evidence definitions are not the claim subjects"))
+    }
+    for i in 0u64 .. list.len(facts.defs) {
+        if facts.defs[i].selector != claim.subjects[i] {
+            return Error(failed("the evidence definitions are not the claim subjects"))
+        }
+    }
+    check_image(facts, image) ?=> |e| failed(take e)
+    Ok(())
+}

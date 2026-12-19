@@ -18,7 +18,7 @@ Useful options:
 
 - `--only <name>` — run one named claim from `<package-dir>/verify.json`.
 - `--explain` — print full provenance digests, subjects, obligations, assumptions,
-  permitted/observed axioms, and any disproof witness.
+  permitted axioms, and any disproof witness.
 - `--json` — machine-readable report
   (`hirsel.verify.report.v1`).
 - `--no-cache` — force a fresh one-shot `C1 -> C2 -> C3` fixed point before the
@@ -81,6 +81,39 @@ succeed:
   (about 450 KB for `liveness.bitmap`) plus the installed base, and
   `con-leche --verified` replays the whole reconstructed export.
 
+## Offline Recheck (`hirsel verify --recheck`)
+
+```bash
+hirsel verify --recheck DIR --only liveness.bitmap --image FILE [--json]
+```
+
+`DIR` holds `evidence.json` and `proof.zst`; `FILE` is the placed executable,
+read as data and never run. The launcher's built-in verifier, with no Lean
+installation:
+
+1. decompresses the installed base (`verify/checked-ir/base.zst`) and the proof
+   suffix with `std.zstd` within fixed limits (4 MiB evidence, 16 MiB image,
+   8 MiB per frame, 32 MiB suffix) and requires the base's pinned length and
+   SHA-256;
+2. reads the reconstructed export, refusing axioms, opaques and quotients in the
+   suffix, axioms outside the pinned set, and a theorem whose type is not the
+   pinned statement;
+3. reads the `CheckedIR.EvidenceData.bundle` literal back through the pinned
+   constructors, re-emits canonical `hirsel.evidence.v2` and requires it to equal
+   `evidence.json` byte for byte;
+4. checks that the image has the evidence's length and digest, that
+   `.text.hirsel` is the recorded single section inside an executable load
+   segment, and that each subject's placed bytes there hash to its
+   `code_sha256`;
+5. runs the pinned `libexec/hirsel/con-leche --verified` on the whole export
+   through the confined libexec helper, so the launcher itself gains no grant.
+
+Exit codes: `0` proved, `1` rejected, `2` invalid usage or unreadable input,
+`3` refused (missing or mismatched installed base or checker). `verify_cli.py`
+accepts a claim only when this recheck proves it, and installs the base (cut
+from the pinned export prefix) and the pinned checker beside the staged
+development launcher first. Release toolchains do not ship them yet.
+
 ## Lean 4.35 Consumer (`proofs/checked-ir`)
 
 - **One reusable acyclic scalar IR semantics** (`CheckedIR/Validate.lean` and
@@ -101,7 +134,7 @@ succeed:
   `evalValid`, `minimumWords`, and `exactTailMask`, and audits every theorem in
   the environment to allow only `{propext, Classical.choice, Quot.sound}` (no
   `sorry`, `admit`, `native_decide`, `unsafe`, `partial`, `extern`, or custom
-  axioms).
+  axioms). Acceptance is the native recheck above, not the audit's output.
 - **Witness checker and compiled disproof replay**
   (`CheckedIR/WitnessCheck.lean`, `verify_cli.replay_disproof_native`): when a
   proof fails on a broken candidate, evaluates boundary points through
