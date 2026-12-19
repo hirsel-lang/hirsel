@@ -8,8 +8,7 @@ I/O, explicit Capacity conversion and resource traces live in `programs/m1/suppo
 `programs/m1/manifest.json` maps packages, modules and exact dependencies for the
 real parser/resolver; core's package is not listed there but derived from `core/core`,
 as the bundle is. Each package uses `charge-v1`. Per-workload `DERIVATION.md`
-contains the hand-check output and named-site charge calculation. `M1-NATIVE.md`
-records their native builds and runs.
+contains the hand-check output and named-site charge calculation.
 
 Each `corpus/m1/<workload>/SPEC.md` defines its algorithm, inputs, sizes, failure sites,
 observable output and small hand check. `inputs/` and `EXPECTED/` are committed fixtures;

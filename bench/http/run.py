@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run B1, the service sweep, and the two-hour HTTP soaks."""
+"""Build and run B1, the service sweep, and the HTTP soaks (two hours by default)."""
 
 import argparse
 from contextlib import nullcontext
@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--stage", choices=("all", "b1", "services"), default="all")
     parser.add_argument("--check", action="store_true", help="build and probe the service routes")
     parser.add_argument("--knee-only", action="store_true", help="sweep service knees without the soaks")
+    parser.add_argument("--soak-seconds", type=int,
+                        help="length of each soak in whole minutes, at most two hours (default 7200)")
     parser.add_argument("--shared-timing-locks", action="store_true", help="shield the timed service sweep")
     parser.add_argument("--plan", action="store_true", help="list the service knees")
     parser.add_argument("--replay", type=Path, help="replay the offered tail rates from reference knees")
@@ -38,8 +40,12 @@ def main():
         parser.error("B1 and the services build the frozen Rust peers from --rust-control")
     if args.check and args.stage == "b1":
         parser.error("--check probes the service routes")
-    if (args.knee_only or args.shared_timing_locks) and (args.stage != "services" or args.check):
-        parser.error("service sweep options require --stage services")
+    if args.knee_only and (args.stage != "services" or args.check):
+        parser.error("--knee-only requires --stage services")
+    if args.shared_timing_locks and (args.stage == "b1" or args.check):
+        parser.error("--shared-timing-locks shields the timed service sweep")
+    if args.soak_seconds is not None and (args.stage == "b1" or args.check or args.knee_only or args.bulk):
+        parser.error("--soak-seconds sets the service soaks")
     if args.bulk and (args.stage != "services" or not (args.check or args.knee_only)):
         parser.error("--bulk requires --stage services with --check or --knee-only")
     if args.replay and not args.knee_only:
@@ -79,7 +85,9 @@ def main():
             measure("compare_b1.py", "--source", source, *commands)
         if args.stage in ("all", "services"):
             build_services(artifacts, not (args.knee_only or args.bulk), args.rust_control.resolve())
-            options = ["--check"] if args.check else ["--soak-seconds", "0"] if args.knee_only else []
+            options = (["--check"] if args.check else ["--soak-seconds", "0"] if args.knee_only
+                       else ["--soak-seconds", str(args.soak_seconds)] if args.soak_seconds is not None
+                       else [])
             if args.replay:
                 options += ["--replay", args.replay.resolve()]
             if args.bulk:

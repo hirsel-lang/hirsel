@@ -1,6 +1,6 @@
 # Core & stdlib vs SOTA baselines
 
-45 cases compare Hirsel's `core`/`std` against the strongest pure-Rust or C-backed
+66 cases compare Hirsel's `core`/`std` against the strongest pure-Rust or C-backed
 crate already in the root `Cargo.lock`. Each case runs as a child process per arm, with the
 same corpus and the same fold over the outputs:
 
@@ -14,6 +14,10 @@ same corpus and the same fold over the outputs:
   and parity oracle.
 - `corpora.py`: writes the corpus files into the kit. `fixtures/crypto.json` holds the signature
   and key fixtures.
+- Regime rows (`case` and `fixture` keys) rerun an existing checksum case from their own
+  `regimes/<name>` directory: gzip inflate at 1 KiB, 1 MB and incompressible 64 KiB, and HTTP/1
+  heads with one or 48 fields. The gzip and zstd decode rows report the compressed size as
+  `RESULT extra`.
 
 Every case prints `READY`, waits on a gate byte, runs `iters` iterations, prints `DONE <ns>`, and
 ends with `RESULT <iters> <bytes> <checksum> <extra>`.

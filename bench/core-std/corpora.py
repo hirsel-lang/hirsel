@@ -44,15 +44,15 @@ def mix64(seed):
     return x ^ (x >> 31)
 
 
-def text():
+def text(size=SIZE):
     r = Mix(1)
     out = bytearray()
-    while len(out) < SIZE:
+    while len(out) < size:
         if len(out) % 8191 < 8:
             out += NEEDLE
         out += WORDS[r.below(len(WORDS))].encode()
         out += b"\n" if r.below(13) == 0 else b" "
-    return bytes(out[:SIZE])
+    return bytes(out[:size])
 
 
 def random_bytes():
@@ -209,13 +209,55 @@ def floats():
     return ("\n".join(rows) + "\n").encode()
 
 
+def gz(body):
+    return gzip.compress(body, 6, mtime=0)
+
+
+def head(start, fields):
+    return (start + "".join(f"{k}: {v}\r\n" for k, v in fields) + "\r\n").encode()
+
+
+def many_fields(seed, n):
+    r = Mix(seed)
+    return [(f"X-{WORDS[r.below(len(WORDS))].capitalize()}-{i}",
+             " ".join(WORDS[r.below(len(WORDS))] for _ in range(1 + r.below(12)))) for i in range(n)]
+
+
+# Regime fixtures: each directory holds the one file its case reads, under the case's own name,
+# so a cases.json row with `case` and `fixture` runs that case unchanged on another size,
+# entropy or shape. Both arms must agree on the checksum, so only checksum-parity cases qualify.
+REGIMES = {
+    "regimes/gzip-1k": {"text.gz": lambda: gz(text(1024))},
+    "regimes/gzip-1m": {"text.gz": lambda: gz(text(1_000_000))},
+    "regimes/gzip-random-64k": {"text.gz": lambda: gz(random_bytes())},
+    "regimes/http1-min": {"request.http": lambda: head("GET / HTTP/1.1\r\n", [("Host", "a")]),
+                          "response.http": lambda: head("HTTP/1.1 204 No Content\r\n", [])},
+    "regimes/http1-48": {"request.http": lambda: head("POST /api/v2/items?limit=100&cursor=abc HTTP/1.1\r\n",
+                                                      [("Host", "api.example.com")] + many_fields(11, 47)),
+                         "response.http": lambda: head("HTTP/1.1 200 OK\r\n",
+                                                       [("Content-Length", "0")] + many_fields(12, 47))},
+}
+
+
+def write_regimes(kit, fill):
+    """Write every regime directory with its gate fill; return the relative paths written."""
+    written = []
+    for d, files in REGIMES.items():
+        (kit / d).mkdir(parents=True, exist_ok=True)
+        (kit / d / fill).write_bytes(bytes(4096))
+        for name, make in files.items():
+            (kit / d / name).write_bytes(make())
+            written.append(f"{d}/{name}")
+    return written
+
+
 def write(kit):
-    """Write every corpus file except text.zst into kit."""
+    """Write every corpus file except text.zst into kit, and the regime directories."""
     kit.mkdir(parents=True, exist_ok=True)
     body = text()
     files = {
         "text.bin": body, "random.bin": random_bytes(), "mixed.txt": mixed(),
-        "text.gz": gzip.compress(body, 6, mtime=0), "doc.json": doc(),
+        "text.gz": gz(body), "doc.json": doc(),
         "request.http": REQUEST.encode(), "response.http": RESPONSE.encode(),
         "headers.txt": headers(), "uris.txt": uris(), "nfc.txt": nfc(), "fold.txt": fold(),
         "ints.txt": ints(), "floats.txt": floats(), "x25519.peer": bytes.fromhex(X25519_PEER),
@@ -228,4 +270,4 @@ def write(kit):
             files[f"{prefix}.{'key' if field == 'public' else field}"] = bytes.fromhex(value)
     for name, data in files.items():
         (kit / name).write_bytes(data)
-    return sorted(files)
+    return sorted(files) + write_regimes(kit, "fill")

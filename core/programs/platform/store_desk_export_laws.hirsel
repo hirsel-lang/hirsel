@@ -985,6 +985,95 @@ fn export_apply_csv_since(base: Map[String, String], delta_text: String) -> Map[
     take state
 }
 
+// One `items` delta row as a typed reader sees it: every value column of an
+// incremental export is nullable, because delete rows carry no value.
+type ExportIncDeltaValue: codec + key {
+    label: Option[String],
+    val: Option[u64],
+    note: Option[String]
+}
+
+type ExportIncDelta: codec + key {
+    op: String,
+    key: u64,
+    value: ExportIncDeltaValue
+}
+
+type ExportEventDelta: codec + key {
+    op: String,
+    key: u64,
+    value: Option[String]
+}
+
+fn export_optional_text(x: std.json.Json, key: String) -> Option[String] {
+    match std.json.text_field(x, key) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+// The rows of an `items` JSONL delta, as the typed Parquet reader should see them.
+fn export_inc_delta_jsonl(text: String) -> List[ExportIncDelta] {
+    let mut out: List[ExportIncDelta] = list.new()
+    for line in export_split_lines(text) {
+        if string.byte_len(line) == 0 {
+            continue
+        }
+        region r {
+            let Ok(doc) = std.json.parse(r, line) else {
+                fail("L-D11: bad delta JSONL line \(line)")
+            }
+            let Ok(op) = std.json.text_field(doc, "op") else {
+                fail("L-D11: delta JSONL line without op: \(line)")
+            }
+            let Ok(key_text) = std.json.text_field(doc, "key") else {
+                fail("L-D11: delta JSONL line without a u64 key: \(line)")
+            }
+            let key = export_parse_u64(key_text, "delta key")
+            let value = match std.json.field(doc, "value") {
+                Some(
+                    v,
+                ) => ExportIncDeltaValue(
+                    label: export_optional_text(v, "label"),
+                    val: match std.json.text_field(v, "val") {
+                        Ok(n) => Some(export_parse_u64(n, "delta value.val")),
+                        Error(_) => None,
+                    },
+                    note: export_optional_text(v, "note"),
+                ),
+                None => ExportIncDeltaValue(label: None, val: None, note: None),
+            }
+            list.push(mut out, ExportIncDelta(op: take op, key, value: take value))
+        }
+    }
+    take out
+}
+
+// The rows of an `events` JSONL delta, as the typed Parquet reader should see them.
+fn export_event_delta_jsonl(text: String) -> List[ExportEventDelta] {
+    let mut out: List[ExportEventDelta] = list.new()
+    for line in export_split_lines(text) {
+        if string.byte_len(line) == 0 {
+            continue
+        }
+        region r {
+            let Ok(doc) = std.json.parse(r, line) else {
+                fail("L-D11: bad delta JSONL line \(line)")
+            }
+            let Ok(op) = std.json.text_field(doc, "op") else {
+                fail("L-D11: delta JSONL line without op: \(line)")
+            }
+            let Ok(key_text) = std.json.text_field(doc, "key") else {
+                fail("L-D11: delta JSONL line without a u64 key: \(line)")
+            }
+            let key = export_parse_u64(key_text, "delta key")
+            let value = export_optional_text(doc, "value")
+            list.push(mut out, ExportEventDelta(op: take op, key, value: take value))
+        }
+    }
+    take out
+}
+
 @test
 fn place_export_incremental_since(
     _d: Dir,
@@ -1327,6 +1416,35 @@ fn place_export_incremental_since(
             "{\"name\":\"value.note\",\"hirsel_type\":\"String\",\"encoding\":\"utf8\",\"nullable\":true}",
         ) {
         fail("L-D11: Parquet --since manifest missing op or nullable value.note: \(pman)")
+    }
+    // The b->c delta, written at c: key 3 deleted (no value, so every value
+    // column null) and key 6 put under schema 1. The JSONL delta of the same
+    // window already reproduces full c from full b, so the Parquet rows must
+    // equal it row for row.
+    let it_rows: List[ExportIncDelta] = export_parquet_rows(fp, "part-0002.parquet")
+    if it_rows != export_inc_delta_jsonl(export_file_text(fbc, "part-0002.jsonl")) {
+        fail("L-D11: Parquet b->c items delta differs from the JSONL delta")
+    }
+    let deleted = ExportIncDelta(
+        op: "delete",
+        key: 3u64,
+        value: ExportIncDeltaValue(label: None, val: None, note: None),
+    )
+    let put = ExportIncDelta(
+        op: "upsert",
+        key: 6u64,
+        value: ExportIncDeltaValue(label: Some("six"), val: Some(60u64), note: Some("base2")),
+    )
+    if !list.contains(it_rows, deleted) || !list.contains(it_rows, put) {
+        fail("L-D11: Parquet b->c items delta lacks the delete of 3 or the put of 6")
+    }
+    let ev_rows: List[ExportEventDelta] = export_parquet_rows(fp, "part-0001.parquet")
+    if ev_rows != export_event_delta_jsonl(export_file_text(fbc, "part-0001.jsonl")) {
+        fail("L-D11: Parquet b->c events delta differs from the JSONL delta")
+    }
+    let added = ExportEventDelta(op: "upsert", key: 7u64, value: Some("e7"))
+    if !list.contains(ev_rows, added) {
+        fail("L-D11: Parquet b->c events delta lacks the append of e7")
     }
 
     let foreign_since = ExportSince(

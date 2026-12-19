@@ -35,13 +35,16 @@ def commands(out, peers, go, scratch, *, rust_control):
     aa_options = ("--pairs", "7", "--rows", ",".join(AA_ROWS), "--artifacts", tools,
                   "--cpu", "16", "--lock", BOARD, "--upstream", peers / "awfy",
                   "--awfy-build", out / "awfy")
+    http_cpus = ("--server-cpu", str(HTTP_CPUS["server"][0]), "--client-cpu", str(HTTP_CPUS["load"][0]))
     return {
         "objstore": python("objstore/run.py", "time", "--rust", objstore / "objstore-ceiling",
                            "--hirsel", objstore / "client/hirsel", "--cert", objstore / "cert",
                            "--output", objstore / "time.jsonl"),
-        "http": python("http/run.py", "--stage", "services", "--knee-only", "--shared-timing-locks",
-                       "--server-cpu", str(HTTP_CPUS["server"][0]),
-                       "--client-cpu", str(HTTP_CPUS["load"][0]), "--output", out / "http"),
+        # B1 instructions, the service knees and 15-minute soaks, which fail on a Hirsel RSS leak.
+        "http": python("http/run.py", "--stage", "all", "--soak-seconds", "900", "--shared-timing-locks",
+                       *http_cpus, "--output", out / "http"),
+        "http-bulk": python("http/run.py", "--stage", "services", "--knee-only", "--bulk",
+                            "--shared-timing-locks", *http_cpus, "--output", out / "http-bulk"),
         "aa-first": python("awfy/receipt.py", "sample", out / "aa-first", *aa_options),
         "aa-second": python("awfy/receipt.py", "sample", out / "aa-second", *aa_options),
         "aa-compare": python("awfy/receipt.py", "compare", out / "aa-first/pairs.json",
@@ -117,8 +120,10 @@ def metrics(out, steps):
                 if field in row:
                     samples[f"{point}/{field}"].append(row[field])
         result.update({key: median(values) for key, values in samples.items()})
-    if steps.get("http") == 0:
-        for key, row in receipt.read(out / "http/knees.json").items():
+    for step, knees in (("http", "http/knees.json"), ("http-bulk", "http-bulk/bulk-knees.json")):
+        if steps.get(step) != 0:
+            continue
+        for key, row in receipt.read(out / knees).items():
             result[f"HTTP/{key}/knee_rps"] = row["knee"]["Rate"]
             for level, tail in row["tails"].items():
                 if not tail.get("Censored"):

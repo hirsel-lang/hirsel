@@ -23,7 +23,8 @@ sweeps and continuous soaks. Use `--stage b1` for attribution or
 server to CPU 0 and the load generator to CPU 1. Choose distinct physical cores
 on the same machine with `--server-cpu` and `--client-cpu`. Each server uses
 one runtime worker. Each measured invocation runs under the 2 GiB cap.
-The six sequential soaks take twelve hours.
+The six sequential soaks take twelve hours; `--soak-seconds` shortens each one
+to a whole number of minutes.
 
 B1 reuses the serial keep-alive workload in `bench/micro/http`. Hardware
 instruction counts cover the server during the measured requests, with
@@ -48,7 +49,9 @@ the same filesystem. The store route includes a short-lived local connection
 in every implementation.
 
 The client schedules arrivals at fixed intervals across 64 HTTP/1.1
-connections and starts each timer at the scheduled send. A full queue drops
+connections and starts each timer at the scheduled send. Each sweep and tail
+trial first runs one second of arrivals at the same rate and discards their
+latencies; a failed warmup request still disqualifies the point. A full queue drops
 the arrival and disqualifies the point. Each sweep doubles the offered rate
 and then narrows the first failing bracket to within 10%. The knee is the
 highest tested rate in the bracket with every response valid, at least 99%
@@ -64,7 +67,7 @@ successful calls to `malloc`, `calloc`, `realloc`, `aligned_alloc` and
 such as SQLite. Go adds the runtime's heap allocation count. The soak uses
 separately linked measurement executables. The report includes per-minute
 ratios and flags when median RSS in the last third exceeds the first third
-by more than 5%.
+by more than 5%. The run exits nonzero when Hirsel's does.
 
 Run `python3 bench/http/check_allocations.py` to check successful and failed
 allocator calls from C, Rust and cgo. Run `go test ./server -run TestPublishAllocations`

@@ -223,7 +223,6 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True, help='new evidence directory outside the repo')
-    parser.add_argument('--table', type=Path, default=ROOT/'BASELINE.tsv')
     parser.add_argument('--rust-src', type=Path, required=True, help='frozen core directory with twins and JSON inputs')
     workloads = sorted(p.name for p in (ROOT / 'corpus/m1').iterdir() if p.is_dir())
     parser.add_argument('--only', nargs='+', choices=workloads)
@@ -285,13 +284,12 @@ def measure(args, parser, workspace, control_identity, workloads):
                         row['instructions_per_line'] = f'{row["instructions"]/line_count:.3f}' if row['instructions'] and operation != 'run' else ''
                         rows.append(row)
                         print(f'{tag}: {row["status"]}, {row["instructions"]} instructions, {row["seconds"]} s', flush=True)
-                        with args.table.open('w') as stream:
+                        with (out/'baseline.tsv').open('w') as stream:
                             writer = csv.DictWriter(stream, fieldnames=[k for k in rows[0] if k != 'wrapper_seconds']+['wrapper_seconds'], delimiter='\t', lineterminator='\n')
                             writer.writeheader()
                             writer.writerows(rows)
                 for artifact in out.glob(f'{name}-{layout}-{profile}-*.artifact'):
                     artifact.unlink()
-    (ROOT/'BASELINE-ENVIRONMENT.json').write_text(json.dumps(metadata, indent=2)+'\n')
     print(f'{len(rows)} configurations, {sum(r["status"] == "ok" for r in rows)} complete')
     return int(any(r['status'] != 'ok' for r in rows))
 

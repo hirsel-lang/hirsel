@@ -65,6 +65,7 @@ type sample struct {
 	sentLate       time.Duration
 	completed      bool
 	beforeStop     bool
+	warm           bool
 	requestFailure string
 }
 
@@ -106,7 +107,8 @@ func (t target) exchange(conn net.Conn, reader *bufio.Reader, buffer []byte, at,
 	return sample{latency: now.Sub(at), sentLate: late, completed: true, beforeStop: now.Before(stop)}, nil
 }
 
-func worker(t target, initial net.Conn, jobs <-chan time.Time, out chan<- sample, stop time.Time) {
+// worker marks every arrival scheduled before measured as warmup, which collect discards.
+func worker(t target, initial net.Conn, jobs <-chan time.Time, out chan<- sample, measured, stop time.Time) {
 	conn := initial
 	reader := bufio.NewReader(conn)
 	buffer := make([]byte, t.expect.limit)
@@ -117,15 +119,16 @@ func worker(t target, initial net.Conn, jobs <-chan time.Time, out chan<- sample
 	}()
 	for scheduled := range jobs {
 		left := scheduled.Add(requestTimeout).Sub(time.Now())
+		warm := scheduled.Before(measured)
 		if left <= 0 {
-			out <- sample{requestFailure: "arrival expired in client queue"}
+			out <- sample{requestFailure: "arrival expired in client queue", warm: warm}
 			continue
 		}
 		if conn == nil {
 			var err error
 			conn, err = net.DialTimeout("tcp4", t.address, left)
 			if err != nil {
-				out <- sample{requestFailure: err.Error()}
+				out <- sample{requestFailure: err.Error(), warm: warm}
 				continue
 			}
 			reader.Reset(conn)
@@ -136,6 +139,7 @@ func worker(t target, initial net.Conn, jobs <-chan time.Time, out chan<- sample
 			conn = nil
 			observation.requestFailure = err.Error()
 		}
+		observation.warm = warm
 		out <- observation
 	}
 	out <- sample{requestFailure: ""}
@@ -164,6 +168,8 @@ func collect(samples <-chan sample, workers int, done chan<- result) {
 	for workers > 0 {
 		s := <-samples
 		switch {
+		// Warmup completions carry no latency or count; a warmup failure still fails the run.
+		case s.completed && s.warm:
 		case s.completed:
 			r.Completed++
 			if s.beforeStop {
@@ -199,7 +205,7 @@ func cpuTime() time.Duration {
 	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
 }
 
-func run(t target, rate, seconds, workers int) (result, error) {
+func run(t target, rate, seconds, warmup, workers int) (result, error) {
 	connections := make([]net.Conn, 0, workers)
 	for range workers {
 		conn, err := net.DialTimeout("tcp4", t.address, requestTimeout)
@@ -215,31 +221,39 @@ func run(t target, rate, seconds, workers int) (result, error) {
 	samples := make(chan sample, workers)
 	done := make(chan result, 1)
 	start := time.Now().Add(250 * time.Millisecond)
-	stop := start.Add(time.Duration(seconds) * time.Second)
+	// The first warmup seconds run at the same rate and are then discarded.
+	measured := start.Add(time.Duration(warmup) * time.Second)
+	stop := measured.Add(time.Duration(seconds) * time.Second)
 	go collect(samples, workers, done)
 	for _, conn := range connections {
-		go worker(t, conn, jobs, samples, stop)
+		go worker(t, conn, jobs, samples, measured, stop)
 	}
-	// The CPU share covers only the arrival window, not connection setup.
 	time.Sleep(time.Until(start))
-	cpu := cpuTime()
+	warm := rate * warmup
 	offered := rate * seconds
 	dropped := 0
-	for index := 0; index < offered; index++ {
+	var cpu time.Duration
+	for index := 0; index < warm+offered; index++ {
 		scheduled := start.Add(time.Duration(int64(index) * int64(time.Second) / int64(rate)))
 		if delay := time.Until(scheduled); delay > 0 {
 			time.Sleep(delay)
 		}
+		// The CPU share covers only the measured arrival window.
+		if index == warm {
+			cpu = cpuTime()
+		}
 		select {
 		case jobs <- scheduled:
 		default:
-			dropped++
+			if index >= warm {
+				dropped++
+			}
 		}
 	}
 	close(jobs)
 	r := <-done
 	r.Offered, r.Dropped = offered, dropped
-	r.ClientCPU = float64(cpuTime()-cpu) / float64(time.Since(start))
+	r.ClientCPU = float64(cpuTime()-cpu) / float64(time.Since(measured))
 	if r.Completed == 0 {
 		return r, errors.New("no complete responses")
 	}
@@ -251,11 +265,12 @@ func main() {
 	address := flag.String("address", "", "loopback listener address")
 	route := flag.String("route", "", "plaintext, json, store or bulk")
 	rate := flag.Int("rate", 0, "fixed arrivals per second")
-	seconds := flag.Int("seconds", 0, "duration of the arrival schedule")
+	seconds := flag.Int("seconds", 0, "duration of the measured arrival schedule")
+	warmup := flag.Int("warmup", 0, "seconds of arrivals before the measured schedule, discarded")
 	workers := flag.Int("connections", 64, "number of persistent TCP connections")
 	flag.Parse()
 	if *address == "" || *rate < 1 || *rate > 1_000_000 || *seconds < 1 ||
-		*seconds > 7200 || *workers < 1 || *workers > 256 {
+		*seconds > 7200 || *warmup < 0 || *warmup > 60 || *workers < 1 || *workers > 256 {
 		log.Fatal("invalid load configuration")
 	}
 	expectation, known := expect(*route)
@@ -265,7 +280,7 @@ func main() {
 	path := "/" + *route
 	r, err := run(target{*address, path,
 		"GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n", expectation},
-		*rate, *seconds, *workers)
+		*rate, *seconds, *warmup, *workers)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}

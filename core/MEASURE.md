@@ -144,10 +144,9 @@ python3 core/tools/measure.py --rust-src "$TWIN_INPUT" --out ../measurement-new
 ```
 
 The evidence directory must be new and outside the repo. The script writes the table
-incrementally to `core/BASELINE.tsv` and records the environment. Every normal run is
-compared against committed EXPECTED stdout. Raw perf/time/output logs stay in the lane's
-evidence directory; only the requested baseline table and environment enter Git.
-`BASELINE.md` is a compact view; the TSV contains all 216 configurations.
+incrementally to `baseline.tsv` in that directory (all 216 configurations) and records
+the environment beside it. Every normal run is compared against committed EXPECTED
+stdout. Nothing from a run enters Git.
 
 A failed command, missing counter, wrong output, memory kill, absent build or externally
 interrupted run is a row with its status and unavailable fields empty. An externally

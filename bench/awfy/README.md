@@ -40,8 +40,6 @@ taskset -c "$build_cpus" python3 bench/awfy/build.py "$out/build" --upstream "$a
   --rust "$resid/bench/v2/t1-awfy/rust"
 python3 bench/awfy/awfy_measure.py "$out/build" "$out/awfy" --upstream "$awfy" \
   --build-cpus "$build_cpus" --measure-cpus "$measure_cpus"
-python3 bench/awfy/profiles.py "$out/build" "$out/awfy/samples.json" \
-  "$out/profiles" --upstream "$awfy" --build-cpus "$build_cpus" --measure-cpus "$measure_cpus"
 ```
 
 Each AWFY execution selects one benchmark by name and takes an outer iteration

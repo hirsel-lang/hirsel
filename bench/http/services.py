@@ -22,6 +22,10 @@ ROUTES = ("plaintext", "json", "store")
 SOAK_ROUTES = ("plaintext", "store")
 TAIL_LEVELS = (50, 90)
 TAIL_SECONDS = 30
+# Each sweep and tail trial discards this many seconds of arrivals first.
+WARMUP_SECONDS = 1
+# Hirsel's median RSS over the last third of a soak may exceed the first third by at most 5%.
+MAX_SOAK_GROWTH = 1.05
 MIN_TAIL_REQUESTS = 5000
 LATENCIES = (("p50", "P50NS"), ("p99", "P99NS"), ("p99.9", "P999NS"), ("max", "MaxNS"))
 # The opt-in route replies with BULK_SIZE precomputed bytes, more than any server's writer buffer.
@@ -106,7 +110,9 @@ class ServiceSet:
         with self.server(name, label, soak) as (server, port, c_count, go_count):
             command = ["taskset", "-c", str(self.client_cpu), str(self.loader),
                        "--address", f"127.0.0.1:{port}", "--route", route, "--rate", str(rate),
-                       "--seconds", str(seconds), "--connections", str(self.connections)]
+                       "--seconds", str(seconds), "--connections", str(self.connections),
+                       # Soaks keep the minute grid aligned with the load's start.
+                       "--warmup", str(0 if soak else WARMUP_SECONDS)]
             with (self.out / f"{label}.load.stderr").open("wb") as errors:
                 load = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True)
                 memory = []
@@ -260,6 +266,8 @@ def latency_table(rows, routes=ROUTES, headroom=False):
 
 
 def soak_table(rows, out):
+    """Print the soak ratios and return the routes on which Hirsel's resident memory grew."""
+    leaks = []
     print("| Route | Metric | Hirsel / Hyper+Axum | Hirsel / Go |")
     print("| --- | --- | ---: | ---: |")
     per_minute = ["route\tminute\tmetric\tHirsel/Axum\tHirsel/Go"]
@@ -283,8 +291,11 @@ def soak_table(rows, out):
             if span:
                 growth = median(s["rss"] for s in samples[-span:]) / median(s["rss"] for s in samples[:span])
                 print(f"\n{route} {name} resident memory last / first third {growth:.2f}×"
-                      + (" (growth)" if growth > 1.05 else ""))
+                      + (" (growth)" if growth > MAX_SOAK_GROWTH else ""))
+                if name == "hirsel" and growth > MAX_SOAK_GROWTH:
+                    leaks.append(f"{route} {growth:.2f}×")
     (out / "soak-ratios.tsv").write_text("\n".join(per_minute) + "\n")
+    return leaks
 
 
 def main():
@@ -339,7 +350,8 @@ def main():
                 soaks[name, route] = service.trial(name, route, rate, args.soak_seconds,
                                                  f"{name}-{route}-soak", soak=True)
         print()
-        soak_table(soaks, out)
+        if leaks := soak_table(soaks, out):
+            sys.exit(f"Hirsel resident memory grew during the soak: {', '.join(leaks)}")
 
 
 if __name__ == "__main__":
