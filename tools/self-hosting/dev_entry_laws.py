@@ -535,7 +535,12 @@ def main():
         bad_source = "// header\r\nfn bad() { \"  é→😀  \" # }\r\n".encode()
         bad_stdin = fmt("fmt", "--stdin", data=bad_source)
         assert bad_stdin[:2] == (1, b"") and b"<stdin>:2:22-23: LANG-1: " in bad_stdin[2], bad_stdin
+        assert fmt("fmt", "--data", "--stdin", data=b"p.P(a:1)") == (0, b"p.P(\n    a: 1,\n)\n", b"")
+        assert fmt("fmt", "--data", "--stdin", "--check", data=b"p.P(a:1)") == (1, b"", b"")
+        assert fmt("fmt", "--data", "--stdin", "--check", data=b"p.P(\n    a: 1,\n)\n") == (0, b"", b"")
         for check_flag in ((), ("--check",)):
+            assert fmt("fmt", "--data", *check_flag) == (
+                2, b"", b"hirsel: data formatting requires files or --stdin\n")
             assert fmt("fmt", "--data", "--stdin", *check_flag, data=b"p.P(") == (
                 1, b"", b"<stdin>:1:5: LANG-5: expected `)` to close `(`\n")
             deep_data = b"p.P(a: " + b"[" * 64 + b"1" + b"]" * 64 + b")\n"
@@ -551,6 +556,13 @@ def main():
         hcfg_a.write_bytes(hcfg_a_raw)
         hcfg_bad.write_bytes(hcfg_bad_raw)
         hcfg_b.write_bytes(hcfg_b_raw)
+        for check_flag in ((), ("--check",)):
+            assert fmt("fmt", "--data", *check_flag) == (
+                2, b"", b"hirsel: data formatting requires files or --stdin\n")
+        assert fmt("fmt", "--data", "a.hcfg/x") == (
+            2, b"", b"hirsel: a.hcfg/x: Not a directory (os error 20)\n")
+        assert fmt("fmt", "--stdin", "--data", "a.hcfg/x") == (
+            2, b"", b"hirsel: fmt --stdin takes no paths\n")
         for perm in (("a.hcfg", "bad.hcfg", "b.hcfg"), ("b.hcfg", "bad.hcfg", "a.hcfg")):
             for check_flag in ((), ("--check",)):
                 assert fmt("fmt", *check_flag, *perm) == (
@@ -601,8 +613,79 @@ def main():
         assert missing[0] == 2 and b"missing.hirsel: No such file or directory" in missing[2], missing
         missing_check = fmt("fmt", "--check", "missing.hirsel")
         assert missing_check[0] == 2 and b"missing.hirsel: No such file or directory" in missing_check[2], missing_check
-        escape = fmt("fmt", "../escape.hirsel")
-        assert escape[0] == 70, escape
+
+        outside_src = Path(tmp) / "outside.hirsel"
+        outside_cfg = Path(tmp) / "outside.hcfg"
+        outside_dir = Path(tmp) / "outside-dir"
+        outside_dir.mkdir()
+        outside_dir_src = outside_dir / "a.hirsel"
+        outside_src.write_bytes(b"fn out(){1}")
+        outside_cfg.write_bytes(b"p.P(a:1)")
+        outside_dir_src.write_bytes(b"fn out(){1}")
+        os.symlink(str(outside_src), fmt_root / "link.hirsel")
+        os.symlink(str(outside_cfg), fmt_root / "link.hcfg")
+        os.symlink(str(outside_dir), fmt_root / "dirlink")
+        walk_link = fmt_root / "walk_link"
+        walk_link.mkdir()
+        (walk_link / "keep.hirsel").write_bytes(b"fn k(){1}")
+        os.symlink(str(outside_src), walk_link / "esc.hirsel")
+        sym_pkg = fmt_root / "sympkg"
+        sym_pkg.mkdir()
+        os.symlink(str(outside_cfg), sym_pkg / "hirsel.hcfg")
+        (sym_pkg / "m.hirsel").write_bytes(b"fn m(){1}")
+        for argv in (
+            ("fmt", "../outside.hirsel"),
+            ("fmt", "--data", "../outside.hcfg"),
+            ("fmt", "tree/../b.hirsel"),
+            ("fmt", str(outside_src)),
+            ("fmt", "--data", str(outside_cfg)),
+            ("fmt", "link.hirsel"),
+            ("fmt", "--data", "link.hcfg"),
+            ("fmt", "dirlink"),
+            ("fmt", "dirlink/a.hirsel"),
+            ("fmt", "walk_link"),
+            ("fmt", "sympkg/m.hirsel"),
+        ):
+            res = fmt(*argv)
+            assert res == (70, b"", b"hirsel: fmt is not served by the Hirsel command line yet\n"), (argv, res)
+        assert outside_src.read_bytes() == b"fn out(){1}"
+        assert outside_cfg.read_bytes() == b"p.P(a:1)"
+        assert outside_dir_src.read_bytes() == b"fn out(){1}"
+        assert (walk_link / "keep.hirsel").read_bytes() == b"fn k(){1}"
+        assert (sym_pkg / "m.hirsel").read_bytes() == b"fn m(){1}"
+
+        cycle = fmt_root / "cycle"
+        cycle.mkdir()
+        (cycle / "ok.hirsel").write_bytes(b"fn c(){1}")
+        os.symlink("..", cycle / "up")
+        assert fmt("fmt", "cycle") == (0, b"cycle/ok.hirsel\n", b"")
+        assert (cycle / "ok.hirsel").read_bytes() == b"fn c() {\n    1\n}\n"
+        assert outside_src.read_bytes() == b"fn out(){1}"
+
+        bad_pkg = fmt_root / "badpkg"
+        bad_pkg.mkdir()
+        (bad_pkg / "hirsel.hcfg").write_bytes(b"pkg_v1.Package(")
+        (bad_pkg / "m.hirsel").write_bytes(b"fn m(){1}")
+        assert fmt("fmt", "badpkg") == (2, b"", b"hirsel: badpkg/hirsel.hcfg: invalid package manifest\n")
+        assert (bad_pkg / "m.hirsel").read_bytes() == b"fn m(){1}"
+
+        if os.geteuid() != 0:
+            ro_file = fmt_root / "ro.hirsel"
+            ro_file.write_bytes(b"fn r(){1}")
+            locked_dir = fmt_root / "locked"
+            locked_dir.mkdir()
+            (locked_dir / "x.hirsel").write_bytes(b"fn x(){1}")
+            os.chmod(ro_file, 0o444)
+            os.chmod(locked_dir, 0o000)
+            try:
+                ro_res = fmt("fmt", "ro.hirsel")
+                assert ro_res == (2, b"", b"hirsel: ro.hirsel: Permission denied (os error 13)\n"), ro_res
+                assert ro_file.read_bytes() == b"fn r(){1}"
+                ld_res = fmt("fmt", "locked")
+                assert ld_res == (2, b"", b"hirsel: locked: Permission denied (os error 13)\n"), ld_res
+            finally:
+                os.chmod(ro_file, 0o644)
+                os.chmod(locked_dir, 0o755)
 
         ffi = fmt_root / "ffi"
         ffi.mkdir()
@@ -625,9 +708,10 @@ def main():
         assert (ffi / "native.hirsel").read_text() == ffi_canon
         assert fmt("fmt", "--check", "ffi") == (0, b"", b"")
 
-        # Real checkout package files (regular + foreign modules) via tools/hirsel.
+        # Real checkout package files (regular + foreign modules + HCFG) via tools/hirsel.
         root_cli = entry(ROOT)
         assert root_cli("fmt", "--check", "core/programs/ffi_laws") == (0, b"", b"")
+        assert root_cli("fmt", "--check", "compiler/hirsel-format/hirsel.hcfg") == (0, b"", b"")
 
     writes = Path(tempfile.mkdtemp())
     iso = isolated_objects(writes)

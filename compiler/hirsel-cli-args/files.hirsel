@@ -26,6 +26,25 @@ type ManifestCache {
     entries: List[ManifestEntry]
 }
 
+type DeniedKind = PermDenied | NotADir | SymlinkParent
+
+fn classify_denied(d: Dir, parts: List[String]) -> DeniedKind waits {
+    let n = list.len(parts)
+    if n <= 1 { return PermDenied }
+    for k in 1u64 .. n {
+        match host.stat(d, joined_slice(parts, 0, k)) {
+            Ok(meta) => match meta.kind {
+                Directory => {},
+                Symlink => return SymlinkParent,
+                _ => return NotADir,
+            },
+            Error(Denied) => return PermDenied,
+            Error(_) => return PermDenied,
+        }
+    }
+    PermDenied
+}
+
 fn components(path: String) -> Option[(bool, List[String])] {
     let b = string.as_bytes(path)
     if list.len(b) == 0 || b[0] == b'/' { return None }
@@ -202,8 +221,11 @@ fn resolve_layout(
                 },
                 File => {
                     let mut raw: Bytes = list.new()
-                    let Ok(()) = std.file.read(d, mut raw, clone(manifest)) else {
-                        return Error(render.unserved("fmt"))
+                    match std.file.read(d, mut raw, clone(manifest)) {
+                        Ok(()) => {},
+                        Error(Io(Denied)) => return Error(supplied.refusal("\(manifest): Permission denied (os error 13)")),
+                        Error(Io(NotFound)) => return Error(supplied.refusal("\(manifest): No such file or directory (os error 2)")),
+                        Error(_) => return Error(render.unserved("fmt")),
                     }
                     let Some(take foreign) = package_foreign(take raw) else {
                         return Error(supplied.refusal("\(manifest): invalid package manifest"))
@@ -251,6 +273,11 @@ pub fn run(d: Dir, input: Stdin, r: supplied.Request) -> render.Output waits {
                     _ => {},
                 },
                 Error(NotFound) => {},
+                Error(Denied) => match classify_denied(d, parts) {
+                    SymlinkParent => return render.unserved("fmt"),
+                    _ => {},
+                },
+                Error(Other(20)) => {},
                 Error(_) => return render.unserved("fmt"),
             }
         }
@@ -263,7 +290,12 @@ pub fn run(d: Dir, input: Stdin, r: supplied.Request) -> render.Output waits {
             None => render.unserved("fmt"),
         }
     }
-    if list.len(inputs) == 0 { list.push(mut inputs, Named(given: ".", layout: named)) }
+    if list.len(inputs) == 0 {
+        if let supplied.Data() = named {
+            return supplied.refusal("data formatting requires files or --stdin")
+        }
+        list.push(mut inputs, Named(given: ".", layout: named))
+    }
     files(d, r.check, inputs)
 }
 
@@ -280,24 +312,29 @@ fn child(given: String, name: String) -> String {
     if string.ends_with(given, "/") { "\(given)\(name)" } else { "\(given)/\(name)" }
 }
 
-fn discover(d: Dir, root: Source, mut out: List[Source]) -> bool waits {
+fn discover(d: Dir, root: Source, mut out: List[Source]) -> Result[(), render.Output] waits {
     let at = if list.len(root.parts) == 0 { None } else { Some(joined(root.parts)) }
     let mut entries: List[std.dir.Entry] = list.new()
-    let Ok(()) = std.dir.list(d, mut entries, at) else { return false }
+    match std.dir.list(d, mut entries, at) {
+        Ok(()) => {},
+        Error(Io(Denied)) => return Error(supplied.refusal("\(root.given): Permission denied (os error 13)")),
+        Error(Io(NotFound)) => return Error(supplied.refusal("\(root.given): No such file or directory (os error 2)")),
+        Error(_) => return Error(render.unserved("fmt")),
+    }
     for entry in entries {
         let mut parts = clone(root.parts)
         list.push(mut parts, clone(entry.name))
         let found = Source(given: child(root.given, entry.name), current: root.current, parts: take parts, layout: clone(root.layout))
         match entry.kind {
             Directory => {
-                if entry.name != ".git" && !discover(d, found, mut out) { return false }
+                if entry.name != ".git" { discover(d, found, mut out)? }
             },
             File => if hirsel_extension(entry.name) { list.push(mut out, take found) },
-            Symlink => if hirsel_extension(entry.name) { return false },
+            Symlink => if hirsel_extension(entry.name) { return Error(render.unserved("fmt")) },
             _ => {},
         }
     }
-    true
+    Ok(())
 }
 
 fn files(d: Dir, check: bool, inputs: List[Named]) -> render.Output waits {
@@ -311,16 +348,17 @@ fn files(d: Dir, check: bool, inputs: List[Named]) -> render.Output waits {
                 _ => return render.unserved("fmt"),
             },
             Error(NotFound) => return supplied.refusal("\(n.given): No such file or directory (os error 2)"),
-            Error(Denied) => return supplied.refusal("\(n.given): Permission denied (os error 13)"),
+            Error(Denied) => match classify_denied(d, parts) {
+                SymlinkParent => return render.unserved("fmt"),
+                NotADir => return supplied.refusal("\(n.given): Not a directory (os error 20)"),
+                PermDenied => return supplied.refusal("\(n.given): Permission denied (os error 13)"),
+            },
             Error(Other(20)) => return supplied.refusal("\(n.given): Not a directory (os error 20)"),
             Error(_) => return render.unserved("fmt"),
         }
         let named = Source(given: clone(n.given), current: current, parts: take parts, layout: clone(n.layout))
         if directory {
-            if !discover(d, named, mut sources) { return render.unserved("fmt") }
-            if list.len(sources) > 0 {
-                if let supplied.Data() = n.layout { return render.unserved("fmt") }
-            }
+            if let Error(output) = discover(d, named, mut sources) { return output }
         } else {
             if string.ends_with(n.given, "/") || string.ends_with(n.given, "/.") {
                 return supplied.refusal("\(n.given): Not a directory (os error 20)")
@@ -391,7 +429,12 @@ fn files(d: Dir, check: bool, inputs: List[Named]) -> render.Output waits {
     }
     if !check && !has_refusal {
         for p in prepared {
-            let Ok(()) = std.file.write(d, clone(p.path), p.text) else { return render.unserved("fmt") }
+            match std.file.write(d, clone(p.path), p.text) {
+                Ok(()) => {},
+                Error(Denied) => return supplied.refusal("\(p.given): Permission denied (os error 13)"),
+                Error(NotFound) => return supplied.refusal("\(p.given): No such file or directory (os error 2)"),
+                Error(_) => return render.unserved("fmt"),
+            }
         }
     }
     let mut out = string.new()

@@ -17,6 +17,7 @@ from registered_shell import standalone
 import settings_data
 
 UNSERVED = 70
+DATA_NO_PATH = (2, b"", b"hirsel: data formatting requires files or --stdin\n")
 HEX = "0123456789abcdef" * 2
 WELL_FORMED = ("store/" + HEX, "@r", f"host/{HEX}/{HEX.upper()}")
 MALFORMED = ("store/" + HEX.upper(), "store/1", "@", f"host/{HEX}/{HEX[:-1]}", f"x/{HEX}/{HEX}")
@@ -64,7 +65,8 @@ FILES = ((("a.hcfg", "ok.hcfg", "sub/b.hcfg"), True), (("./a.hcfg", "a.hcfg", "s
          (("a.hcfg", "bad.hcfg", "sub/b.hcfg"), "refuse"), (("sub/b.hcfg", "bad.hcfg", "a.hcfg"), "refuse"),
          (("bad.hcfg", "a.hcfg", "sub/b.hcfg"), "refuse"), (("--signatures", "s.hirsel", "sub/bad.hirsel"), True),
          (("--data", "ok.hcfg", "t.hirsel"), "refuse"), (("--data", "t.hirsel", "ok.hcfg"), "refuse"), (("missing.hcfg",), True), (("a.hcfg", "missing.hcfg"), True),
-         (("--data", "a.hcfg/"), True), (("t.hirsel",), True), (("sub",), True), (("--data",), False),
+         (("--data", "a.hcfg/"), True), (("--data", "a.hcfg/x"), True), (("--stdin", "--data", "a.hcfg/x"), True),
+         (("t.hirsel",), True), (("sub",), True), (("--data",), "refuse"),
          (("--data", "../a.hcfg"), False), (("sub/../a.hcfg",), False), (("--signatures", "sig"), True),
          (("--signatures", "sig/", "sig/a.hirsel", "./sig"), True), (("--signatures", "./sig//", "sig/n"), True), (("empty",), True),
          (("--signatures", "empty", "sub/empty"), True), (("--signatures",), True), (("--signatures", "sub"), True),
@@ -423,6 +425,11 @@ def snapshot_of(tree):
     return tuple(sorted(tree.items()))
 
 
+def data_no_path_argv(argv):
+    words = argv[1:]
+    return bool(argv) and argv[0] == "fmt" and "--data" in words and all(w in ("--data", "--check") for w in words)
+
+
 def compare(candidate, oracle, workers=8, heavy_workers=HEAVY_WORKERS):
     planned, refusals = plan(declarations(oracle))
     heavy = threading.BoundedSemaphore(heavy_workers)
@@ -432,12 +439,22 @@ def compare(candidate, oracle, workers=8, heavy_workers=HEAVY_WORKERS):
             return run(program, *key)
         with heavy:
             return run(program, *key)
+
+    def oracle_key(key):
+        argv, data, tree = key
+        return ((*argv, "."), data, tree) if data_no_path_argv(argv) else key
+
     with ThreadPoolExecutor(workers) as pool:
         ours = dict(zip(planned, pool.map(lambda key: bounded(candidate, key), planned)))
         asked = [key for key, name in planned.items()
                  if key in refusals or name is None and ours[key][0] != UNSERVED]
-        theirs = dict(zip(asked, pool.map(lambda key: bounded(oracle, key), asked)))
+        theirs = dict(zip(asked, pool.map(lambda key: bounded(oracle, oracle_key(key)), asked)))
     untouched = snapshot_of(fixture())
+    for key in asked:
+        if data_no_path_argv(key[0]):
+            expected = (*DATA_NO_PATH, untouched if key[2] else None)
+            if theirs[key] != expected:
+                raise SystemExit(f"oracle explicit-dot data refusal drifted for {list(key[0])}: {theirs[key][:3]!r}")
     accepted = [key for key in refusals if theirs[key][0] not in (1, 2) or not theirs[key][2]
                 or (theirs[key][1] if not key[2] else theirs[key][3] != untouched)]
     written = [key for key in theirs if key[2] and "--check" in key[0] and theirs[key][3] != untouched]
@@ -492,6 +509,9 @@ def controls(rows):
              (rejected, (0, b"", b"", None)),
              (data_refused, (*blank[:3], snapshot_of(fixture()))),
              (data_refused, (*rows[index[data_refused]][3][:3], stray)),
+             (plain(("fmt", "--data")), unserved("fmt")),
+             (plain(("fmt", "--data")), (2, b"", b"hirsel: no .hirsel sources in .\n", None)),
+             ((("fmt", "--data"), b"", True), (*blank[:3], snapshot_of(fixture()))),
              (plain(("fmt", "--data", "a.hcfg")), (2, b"", b"hirsel: data formatting requires files or --stdin\n", None)),
              (wrote, (*rows[index[wrote]][3][:3], snapshot_of(fixture()))),
              (planned, blank),
@@ -637,6 +657,59 @@ def check_fmt_contracts(candidate, oracle, base_env=None):
             assert invoke(program, cwd, ["fmt", "--check", "ffi"]) == (0, b"", b"")
         rc, _, err = invoke(oracle, cwd, ["check", "ffi"])
         assert rc == 0, (rc, err)
+
+    # 5. Permission refusals, invalid manifests, --data no-path, and Dir(".") confinement / symlink refusals.
+    with tempfile.TemporaryDirectory() as outer_tmp:
+        outer, cwd = Path(outer_tmp), Path(outer_tmp) / "work"
+        outside_src, outside_cfg, outside_dir = outer / "outside.hirsel", outer / "outside.hcfg", outer / "outside-dir"
+        for d in (outside_dir, cwd, cwd / "sub", cwd / "walk_link", cwd / "sympkg", cwd / "badpkg", cwd / "cycle_dir"):
+            d.mkdir(parents=True, exist_ok=True)
+        for p, raw in ((outside_src, b"fn out(){1}"), (outside_cfg, b"p.P(a:1)"),
+                       (outside_dir / "a.hirsel", b"fn out(){1}"), (outside_dir / "a.hcfg", b"p.P(a:1)")):
+            p.write_bytes(raw)
+        for check_flag in ([], ["--check"]):
+            assert invoke(candidate, cwd, ["fmt", "--data", *check_flag]) == DATA_NO_PATH
+        for p, raw in ((cwd / "a.hirsel", b"fn a(){1}"), (cwd / "a.hcfg", b"p.P(a:1)"),
+                       (cwd / "sub/keep.hirsel", b"fn k(){1}"), (cwd / "walk_link/sibling.hirsel", b"fn s(){1}"),
+                       (cwd / "sympkg/m.hirsel", b"fn m(){1}"), (cwd / "badpkg/hirsel.hcfg", b"pkg_v1.Package("),
+                       (cwd / "badpkg/m.hirsel", b"fn m(){1}"), (cwd / "cycle_dir/local.hirsel", b"fn c(){1}")):
+            p.write_bytes(raw)
+        for check_flag in ([], ["--check"]):
+            assert invoke(candidate, cwd, ["fmt", "--data", *check_flag]) == DATA_NO_PATH
+        assert (cwd / "a.hirsel").read_bytes() == b"fn a(){1}" and (cwd / "a.hcfg").read_bytes() == b"p.P(a:1)"
+        if os.geteuid() != 0:
+            unreadable, readonly, locked = cwd / "no_read.hirsel", cwd / "ro.hirsel", cwd / "locked_dir"
+            locked.mkdir()
+            for p, raw, mode in ((locked / "inner.hirsel", b"fn x(){1}", None), (unreadable, b"fn u(){1}", 0o000), (readonly, b"fn r(){1}", 0o444)):
+                p.write_bytes(raw)
+                if mode is not None:
+                    os.chmod(p, mode)
+            os.chmod(locked, 0o000)
+            try:
+                for argv in (["fmt", "no_read.hirsel"], ["fmt", "ro.hirsel"], ["fmt", "locked_dir"]):
+                    ours, theirs = invoke(candidate, cwd, argv), invoke(oracle, cwd, argv)
+                    assert ours == theirs and ours[0] == 2 and b"Permission denied" in ours[2], (argv, ours, theirs)
+                assert readonly.read_bytes() == b"fn r(){1}"
+            finally:
+                for p, mode in ((unreadable, 0o644), (readonly, 0o644), (locked, 0o755)):
+                    os.chmod(p, mode)
+        assert invoke(candidate, cwd, ["fmt", "badpkg"]) == (2, b"", b"hirsel: badpkg/hirsel.hcfg: invalid package manifest\n")
+        assert invoke(oracle, cwd, ["fmt", "badpkg"])[0] == 2 and (cwd / "badpkg/m.hirsel").read_bytes() == b"fn m(){1}"
+        for target, link in ((outside_src, cwd / "link.hirsel"), (outside_cfg, cwd / "link.hcfg"),
+                             (outside_dir, cwd / "dirlink"), (outside_src, cwd / "walk_link/esc.hirsel"),
+                             (outside_cfg, cwd / "sympkg/hirsel.hcfg"), ("..", cwd / "cycle_dir/up")):
+            os.symlink(str(target), link)
+        for argv in (["fmt", "../outside.hirsel"], ["fmt", "--data", "../outside.hcfg"], ["fmt", "sub/../a.hirsel"],
+                     ["fmt", str(outside_src)], ["fmt", "--data", str(outside_cfg)], ["fmt", "link.hirsel"],
+                     ["fmt", "--data", "link.hcfg"], ["fmt", "dirlink"], ["fmt", "dirlink/a.hirsel"],
+                     ["fmt", "--data", "dirlink/a.hcfg"], ["fmt", "walk_link"], ["fmt", "sympkg/m.hirsel"]):
+            assert invoke(candidate, cwd, argv) == (UNSERVED, b"", marker("fmt")), argv
+        assert outside_src.read_bytes() == b"fn out(){1}" and outside_cfg.read_bytes() == b"p.P(a:1)"
+        assert (outside_dir / "a.hirsel").read_bytes() == b"fn out(){1}" and (outside_dir / "a.hcfg").read_bytes() == b"p.P(a:1)"
+        assert (cwd / "walk_link/sibling.hirsel").read_bytes() == b"fn s(){1}" and (cwd / "sympkg/m.hirsel").read_bytes() == b"fn m(){1}"
+        assert invoke(candidate, cwd, ["fmt", "cycle_dir"]) == (0, b"cycle_dir/local.hirsel\n", b"")
+        assert (cwd / "cycle_dir/local.hirsel").read_bytes() == b"fn c() {\n    1\n}\n"
+        assert (cwd / "a.hirsel").read_bytes() == b"fn a(){1}" and outside_src.read_bytes() == b"fn out(){1}"
 
 
 def check_lock_inspect_contracts(candidate, oracle=None, base_env=None):
