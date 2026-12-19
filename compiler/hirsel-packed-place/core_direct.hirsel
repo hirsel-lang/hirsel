@@ -34,6 +34,7 @@ type Out {
 // What projecting an address does before its own place: an instruction, or a stop when
 // a pointer the walk leaves is null.
 type Piece = Emit(hcompiler.ir.Inst) | Stop(hcompiler.ir.ValueId)
+    | Failed(hcompiler.ir.ValueId)
     | Bounded(index: hcompiler.ir.ValueId, ty: hcompiler.ir.Int, n: u64)
 
 // How a walked segment ends: loading the pointer it reaches, whose null is a stop unless
@@ -339,7 +340,7 @@ fn place_step(lane: Option[u8], offset: u64) -> Result[hcompiler.ir.Step, String
     Ok(hcompiler.ir.Lane(offset: int.narrow(offset), width: width, signed: signed))
 }
 
-fn leb(raw: Bytes, mut at: u64) -> u64 {
+pkg fn leb(raw: Bytes, mut at: u64) -> u64 {
     let mut v = 0u64
     let mut shift = 0u64
     loop {
@@ -759,7 +760,7 @@ fn carrier_kind(raw: Bytes, shapes: Shapes, lb: Admission, r: Reference) -> At {
     unwrapped(raw, shapes, place_kind(raw, shapes, lb.addresses[int.widen(r.id)].place_at))
 }
 
-fn carrier_words(raw: Bytes, shapes: Shapes, placements: Placements, lb: Admission, refs: List[Reference],
+fn carrier_words(index: u32, raw: Bytes, shapes: Shapes, placements: Placements, lb: Admission, refs: List[Reference],
                  mut b: hcompiler.ir.Body, mut out: Out) -> Result[List[hcompiler.ir.ValueId], String] {
     let k = raw[refs[0].end]
     if k == 1 { return Ok([value(refs[1]), value(refs[2]), value(refs[3])]) }
@@ -773,7 +774,23 @@ fn carrier_words(raw: Bytes, shapes: Shapes, placements: Placements, lb: Admissi
         }
         return Ok([zero, zero, zero])
     }
-    if k == 4 || k == 5 || k == 13 { return Error("static carrier") }
+    if k == 4 || k == 5 || k == 13 {
+        let p = fresh(mut out)
+        symbol(mut b, hcompiler.ir.DataBase(index), p)
+        if k == 4 {
+            let len: u64 = list.word_le(raw, refs[1].end)
+            return Ok([p, constant(mut b, mut out, len), constant(mut b, mut out, 0)])
+        }
+        let len = load_word(mut b, mut out, p, 0)
+        let by = constant(mut b, mut out, if k == 5 { 8 } else { 16 })
+        let payload = wrapping(mut b, mut out, hcompiler.ir.Add, p, by)
+        if k == 5 {
+            let data = unless_zero(mut b, mut out, len, payload)
+            return Ok([data, len, constant(mut b, mut out, 0)])
+        }
+        let at: u64 = list.word_le(raw, refs[1].end)
+        return Ok([payload, len, constant(mut b, mut out, at), load_word(mut b, mut out, p, 8)])
+    }
     if k == 6 || k == 7 {
         let d = value(refs[1])
         let (p, len, offset) = if k == 6 {
@@ -1041,14 +1058,20 @@ fn alloc(raw: Bytes, shapes: Shapes, inst: admission.publication.Instruction, mu
 
 // The Direct instructions for Core instruction `inst`, appended to the body; an
 // allocation names the split it needs.
-fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, placements: Placements, inst: admission.publication.Instruction,
+fn instruction(raw: Bytes, lb: Admission, m: admission.publication.Module, index: u32, placements: Placements, inst: admission.publication.Instruction,
                places: List[Option[u8]], mut b: hcompiler.ir.Body, mut out: Out) -> Result[Option[Split], String] {
+    let shapes = view m.tables.shapes
     let t = inst.opcode
     let refs = view inst.operands.refs
     let one = match t {
         0 => {
             let bits: u64 = list.word_le(raw, refs[0].end)
             Some(hcompiler.ir.Const(result: value(refs[0]), bits: extended(lane_of(lb, refs[0]), bits)?))
+        },
+        1 | 2 | 3 => {
+            let base = if t == 2 { hcompiler.ir.FunctionBase(refs[1].id) } else { hcompiler.ir.DataBase(index) }
+            symbol(mut b, base, value(refs[0]))
+            None
         },
         4 => Some(unary(raw, lb, refs, mut b, mut out)?),
         5 => Some(binary(raw, lb, refs, b, mut out)?),
@@ -1073,7 +1096,10 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, placements: Placements
         },
         12 => {
             let mode = raw[refs[1].end]
-            if mode > 1 { return Error("Read mode \(mode)") }
+            if mode == 1 || mode >= 3 {
+                read_relative(mut b, mut out, mode, address(refs[1]), value(refs[0]))
+                return Ok(None)
+            }
             if places[int.widen(refs[1].id)] == None { return Error("Read of a layout place") }
             Some(hcompiler.ir.Read(result: value(refs[0]), address: address(refs[1])))
         },
@@ -1098,7 +1124,15 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, placements: Placements
                 None
             }
         },
-        17 => Some(hcompiler.ir.Call(call: hcompiler.ir.CallId(id: refs[0].id))),
+        17 => return call_site(raw, m, lb, lb.calls[int.widen(refs[0].id)], mut b, mut out),
+        54 => {
+            let dst = locate(mut b, mut out, address(refs[0]))
+            for i in 0u64 .. 2 {
+                let a = memory_at(mut b, dst, count(i * 8), 8)
+                list.push(mut b.insts, hcompiler.ir.Store(address: a, value: value(refs[i + 1])))
+            }
+            None
+        },
         18 => {
             if let Some(lane) = places[int.widen(refs[1].id)] {
                 if !word_lane(lane) { return Error("Pointer to a narrow place") }
@@ -1131,7 +1165,7 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, placements: Placements
             None
         },
         55 => {
-            let words = carrier_words(raw, shapes, placements, lb, refs, mut b, mut out)?
+            let words = carrier_words(index, raw, shapes, placements, lb, refs, mut b, mut out)?
             let dst = locate(mut b, mut out, address(refs[0]))
             for i in 0u64 .. list.len(words) {
                 let a = memory_at(mut b, dst, count(i * 8), 8)
@@ -1444,28 +1478,6 @@ fn address_values(m: admission.publication.Module, f: admission.publication.Func
     out
 }
 
-fn calls(raw: Bytes, lb: Admission, mut b: hcompiler.ir.Body) -> Result[(), String] {
-    let kinds: List[String] = ["", "indirect call", "runtime call", "pack export call", "closure call"]
-    for c in lb.calls {
-        let refs = view c.row.refs
-        let tag = raw[c.row.start]
-        if tag != 0 { return Error(clone(kinds[int.widen(tag)])) }
-        let start = list.len(b.args)
-        for i in c.args .. c.results.start {
-            let arg = match refs[i].kind {
-                admission.publication.AddressRef => hcompiler.ir.ByAddress(address(refs[i])),
-                _ => hcompiler.ir.ByValue(value(refs[i])),
-            }
-            list.push(mut b.args, arg)
-        }
-        let args = hcompiler.ir.Range(start: count(start), len: count(list.len(b.args) - start))
-        let results = pooled(mut b, refs, c.results.start, c.results.end)
-        list.push(mut b.calls, hcompiler.ir.CallRow(callee: hcompiler.ir.Direct(refs[0].id), args: args,
-                                                    results: results, fail: named_fail(refs)))
-    }
-    Ok(())
-}
-
 // Block `id` complete: an admitted block in order, or one the translation added.
 fn finish(mut b: hcompiler.ir.Body, mut out: Out, id: u32, blk: hcompiler.ir.Block) {
     let i: u64 = int.widen(id)
@@ -1490,7 +1502,6 @@ fn insts_from(b: hcompiler.ir.Body, start: u64) -> hcompiler.ir.Range {
 
 fn body(raw: Bytes, m: admission.publication.Module, f: admission.publication.Function, lb: Admission,
         placements: Placements) -> Result[hcompiler.ir.Body, String] {
-    let shapes = view m.tables.shapes
     if !list.is_empty(lb.roots) { return Error("frame roots") }
     for lane in lb.lanes {
         if lane > 12 { return Error("vector value") }
@@ -1500,7 +1511,6 @@ fn body(raw: Bytes, m: admission.publication.Module, f: admission.publication.Fu
                       fresh: count(list.len(lb.values)), slot_address: count(list.len(lb.addresses)),
                       rows: memory_rows(), preludes: list.new(), null_stop: None)
     let lanes = places(raw, m, lb, placements, address_values(m, f, lb), mut b, mut out)?
-    calls(raw, lb, mut b)?
     for e in lb.edges {
         let target = hcompiler.ir.BlockId(id: e.refs[0].id)
         let args = pooled(mut b, e.refs, 1, list.len(e.refs))
@@ -1512,7 +1522,7 @@ fn body(raw: Bytes, m: admission.publication.Module, f: admission.publication.Fu
         let mut params = pooled(mut b, blk.params.refs, 0, list.len(blk.params.refs))
         let mut start = list.len(b.insts)
         for k in blk.insts.start .. blk.insts.end {
-            let Some(split) = instruction(raw, lb, shapes, placements, lb.instructions[k], lanes, mut b, mut out)? else { continue }
+            let Some(split) = instruction(raw, lb, m, count(k), placements, lb.instructions[k], lanes, mut b, mut out)? else { continue }
             match split {
                 Zeroed(block: p, size: n) => {
                     let fill = new_block(mut out)
@@ -1536,6 +1546,15 @@ fn body(raw: Bytes, m: admission.publication.Module, f: admission.publication.Fu
                                 id = split_on(mut b, mut out, id, params, start, hcompiler.ir.Eq, v, stop)
                                 params = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
                                 start = list.len(b.insts)
+                            },
+                            Failed(status) => {
+                                let raise = new_block(mut out)
+                                id = split_on(mut b, mut out, id, params, start, hcompiler.ir.Ne, status, raise)
+                                params = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
+                                start = list.len(b.insts)
+                                let failed = hcompiler.ir.Block(params: params, insts: insts_from(b, start),
+                                                                term: hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: fail))
+                                finish(mut b, mut out, raise, failed)
                             },
                             Bounded(index: v, ty: ty, n: len) => {
                                 let limit = constant(mut b, mut out, len)
@@ -1586,4 +1605,166 @@ pub fn translate(raw: Bytes, m: admission.publication.Module, placements: Placem
         Ok(take b) => Ok(take b),
         Error(why) => Error("f\(function): \(why)"),
     }
+}
+
+fn symbol(mut b: hcompiler.ir.Body, base: hcompiler.ir.AddressBase, result: hcompiler.ir.ValueId) {
+    let a = hcompiler.ir.AddressId(id: count(list.len(b.addresses)))
+    list.push(mut b.addresses, hcompiler.ir.AddressRow(base: base, steps: hcompiler.ir.Range(start: 0, len: 0)))
+    list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
+    list.push(mut b.insts, hcompiler.ir.Locate(result: result, address: a))
+}
+
+fn read_relative(mut b: hcompiler.ir.Body, mut out: Out, mode: u8, a: hcompiler.ir.AddressId, dst: hcompiler.ir.ValueId) {
+    let p = locate(mut b, mut out, a)
+    if mode >= 4 {
+        let field = memory_at(mut b, p, if mode == 4 { 16 } else { 24 }, 8)
+        list.push(mut b.insts, hcompiler.ir.Read(result: dst, address: field))
+        return
+    }
+    let base = if mode == 3 {
+        let mask = constant(mut b, mut out, 0xfffffffffffffffe)
+        wrapping(mut b, mut out, hcompiler.ir.BitAnd, p, mask)
+    } else { p }
+    let distance = load_word(mut b, mut out, base, 0)
+    list.push(mut b.insts, hcompiler.ir.Binary(op: hcompiler.ir.Add, ty: hcompiler.ir.I64, result: dst,
+                                               left: base, right: distance, fail: None))
+}
+
+fn call_site(raw: Bytes, m: admission.publication.Module, lb: Admission, c: admission.publication.Call,
+             mut b: hcompiler.ir.Body, mut out: Out) -> Result[Option[Split], String] {
+    let refs = view c.row.refs
+    let tag = raw[c.row.start]
+    if tag == 2 { return runtime_call(raw, m.tables.shapes, lb, c, mut b, mut out) }
+    let mut env: Option[hcompiler.ir.ValueId] = None
+    let callee = match tag {
+        0 => hcompiler.ir.Direct(refs[0].id),
+        1 => hcompiler.ir.Indirect(value(refs[0])),
+        4 => {
+            let pair = locate(mut b, mut out, address(refs[0]))
+            let code = load_word(mut b, mut out, pair, 0)
+            env = Some(load_word(mut b, mut out, pair, 8))
+            hcompiler.ir.Indirect(code)
+        },
+        _ => return Error("pack export call"),
+    }
+    let sig = view m.tables.signatures[int.widen(refs[c.args - 1].id)]
+    let insert = if sig.dest == None { c.args } else { c.args + 1 }
+    let start = list.len(b.args)
+    for i in c.args .. c.results.start + 1 {
+        if i == insert {
+            if let Some(v) = env { list.push(mut b.args, hcompiler.ir.ByValue(v)) }
+        }
+        if i == c.results.start { break }
+        let arg = match refs[i].kind {
+            admission.publication.AddressRef => hcompiler.ir.ByAddress(address(refs[i])),
+            _ => hcompiler.ir.ByValue(value(refs[i])),
+        }
+        list.push(mut b.args, arg)
+    }
+    let args = hcompiler.ir.Range(start: count(start), len: count(list.len(b.args) - start))
+    let results = pooled(mut b, refs, c.results.start, c.results.end)
+    let id = hcompiler.ir.CallId(id: count(list.len(b.calls)))
+    list.push(mut b.calls, hcompiler.ir.CallRow(callee: callee, args: args, results: results, fail: named_fail(refs)))
+    list.push(mut b.insts, hcompiler.ir.Call(call: id))
+    Ok(None)
+}
+
+fn runtime_symbol(t: u8, reserve: bool) -> Result[(String, bool), String] {
+    let pair = match t {
+        15 => ("compare_bytes", false),
+        17 => ("sha256_blocks", false),
+        19 => ("cause_value", false),
+        20 => ("args_len", true),
+        27 => (if reserve { "reserve_enter" } else { "isolate_enter" }, true),
+        28 => (if reserve { "reserve_leave" } else { "isolate_leave" }, true),
+        29 => (if reserve { "reserve_catch" } else { "isolate_catch" }, true),
+        31 => ("step_leave", true),
+        32 => ("step_catch", true),
+        33 => ("launch_word", true),
+        35 => ("describe_emit", true),
+        38 => ("xxh3_short", false),
+        39 => ("xxh3_stripes", false),
+        44 => ("map_hash_add_word", false),
+        46 => ("map_hash_finish", false),
+        59 => ("zero_bytes", false),
+        62 => ("map_strong_word", true),
+        63 => ("map_strong_bytes", true),
+        64 => ("map_strong_start", true),
+        73 => ("shared_share", false),
+        85 => ("work_steps", true),
+        102 => ("static_string", false),
+        103 => ("static_frozen", false),
+        104 => ("release_static_bytes", false),
+        111 => ("byte_grant", true),
+        152 => ("xxh3_blocks", false),
+        183 => ("posted_publish", true),
+        _ => return Error("runtime call \(t)"),
+    }
+    Ok(take pair)
+}
+
+fn runtime_call(raw: Bytes, shapes: Shapes, lb: Admission, c: admission.publication.Call,
+                mut b: hcompiler.ir.Body, mut out: Out) -> Result[Option[Split], String] {
+    let refs = view c.row.refs
+    let t = raw[c.row.start + 1]
+    let mut args: List[hcompiler.ir.ValueId] = list.new()
+    for i in c.args .. c.results.start {
+        let arg = match refs[i].kind {
+            admission.publication.AddressRef => locate(mut b, mut out, address(refs[i])),
+            _ => value(refs[i]),
+        }
+        list.push(mut args, arg)
+    }
+    if t == 107 {
+        let byte_storage = match unwrapped(raw, shapes, Declared(refs[0].id)) {
+            Carrier(ft) => raw[ft] == 3 && raw[ft + 1] == 0 && raw[ft + 2] == 6,
+            _ => false,
+        }
+        let scale = if byte_storage {
+            let mask = constant(mut b, mut out, 0xc000000000000001)
+            let tag = constant(mut b, mut out, 0x4000000000000001)
+            let masked = wrapping(mut b, mut out, hcompiler.ir.BitAnd, args[0], mask)
+            let keep = fresh(mut out)
+            list.push(mut b.insts, hcompiler.ir.Compare(op: hcompiler.ir.Ne, ty: hcompiler.ir.U64, result: keep,
+                                                        left: masked, right: tag))
+            keep
+        } else { constant(mut b, mut out, 1) }
+        list.push(mut b.insts, hcompiler.ir.Binary(op: hcompiler.ir.Mul, ty: hcompiler.ir.I64, result: value(refs[c.results.start]),
+                                                   left: args[0], right: scale, fail: None))
+        return Ok(None)
+    }
+    let (name, context) = runtime_symbol(t, raw[c.row.start + 2] == 1)?
+    let row = row_of(rows.table(), "hirsel_core_\(name)")
+    let mut results: List[hcompiler.ir.ValueId] = list.new()
+    let mut extend: List[(u8, hcompiler.ir.ValueId, hcompiler.ir.ValueId)] = list.new()
+    for i in c.results.start .. c.results.end {
+        let lane = lane_of(lb, refs[i])
+        let dst = value(refs[i])
+        if lane < 9 && lane != 5 {
+            let v = fresh(mut out)
+            list.push(mut extend, (lane, v, dst))
+            list.push(mut results, v)
+        } else { list.push(mut results, dst) }
+    }
+    if t == 111 { list.push(mut args, constant(mut b, mut out, int.widen(raw[c.row.start + 2]))) }
+    if t == 85 { list.push(mut args, constant(mut b, mut out, 0)) }
+    if t == 85 || t == 29 {
+        let v = fresh(mut out)
+        list.push(mut results, v)
+        let status = fresh(mut out)
+        list.push(mut extend, (6u8, v, status))
+    }
+    import_call(mut b, row, context, false, args, results)
+    for (lane, v, dst) in extend {
+        let Some(ty) = bits_lane(lane) else { return Error("runtime result lane \(lane)") }
+        let fail = if hcompiler.direct.signed(ty) { propagate(b, mut out) } else { None }
+        let (ops, next) = extend_word(ty, v, dst, out.fresh, fail)
+        list.append(mut b.insts, ops)
+        out.fresh = next
+    }
+    if t == 85 || t == 29 {
+        let status = extend[list.len(extend) - 1].2
+        return Ok(Some(Guarded(pieces: [Failed(status)], fail: named_fail(refs))))
+    }
+    Ok(None)
 }
