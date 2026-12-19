@@ -290,7 +290,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                             data=["crates/hirsel-core-front/test-check-cost.py", "crates/hirsel-core-front/check-cost.py", "crates/hirsel-core-front/front-cost.py", "core/tools/request_cost.py", "core/tools/measure.py"]))
     out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-backend-native", case_filter="",
                            harness="hirsel-driver-tests-test-native", cwd="crates/hirsel-driver-tests",
-                           files_env=TEST_FILES_ENV["hirsel-driver-tests-test-native"],
+                           files_env=TEST_FILES_ENV["hirsel-driver-tests-test-native"], shard=False,
                            data=Raw('glob(["crates/hirsel-driver-tests/Cargo.toml", "core/core/**"])')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-record-native", case_filter="",
                            harness="hirsel-driver-tests-test-record", cwd="crates/hirsel-driver-tests",

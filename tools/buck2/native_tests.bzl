@@ -4,7 +4,7 @@ load(":platforms.bzl", "budget_constraint")
 load(":test_requirements.bzl", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "host_case_target", "without_dev_caches")
 load(":rust_rules.bzl", "TESTS_ON_HOST", "native_tool_inputs", _request = "request", _rust_test = "rust_test", _suite = "suite", _test_platform = "test_platform")
 
-def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", delegated_cgroup = [], harness = None, cwd = None, owner = "hirsel-core-driver", included = [], files_env = None, exclude = [], included_pool = []):
+def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", delegated_cgroup = [], harness = None, cwd = None, owner = "hirsel-core-driver", included = [], files_env = None, exclude = [], included_pool = [], shard = True):
     harness = harness or owner + "-unittest"
     cwd = cwd or "crates/" + owner
     if files_env == None:
@@ -28,10 +28,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
             files_env["HIRSEL_CORE_RT_OBSERVED_RECORD_ARCHIVE"] = "//:hirsel-core-rt-observed-record-archives[x86_64]"
             files_env["HIRSEL_CORE_RT_SCRIPTED_ARCHIVE"] = "//:core-scripted-runtime-pic"
             files_env["HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE"] = "//:core-scripted-record-runtime-pic"
-            files_env["HIRSEL_TEST_TAIL_CONTEXT"] = "//crates/hirsel-llvm-lazy/bridge:tail-context-test"
             files_env["HIRSEL_DEV_TEST_DRIVER"] = "//:hirsel-cli-bin-hirsel"
-            if owner == "hirsel-core-driver":
-                files_env["HIRSEL_TEST_STD_RELEASE"] = "//:std-release-x86_64-unknown-linux-gnu"
             if owner == "hirsel-cli":
                 files_env["HIRSEL_DEV_TEST_CACHE"] = "//:dev-fixture-cache"
     if owner == "hirsel-cli" and not delegated_cgroup:
@@ -72,15 +69,18 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
     # tools/consumers find this suite's shards and inventory by name.
     skips = [arg for case in cases + exclude for arg in ["--skip", case]]
     # The shard runs only ignored bodies; no dev law is ignored.
-    _rust_test(
-        name = name + "-shard-1",
-        args = [case_filter, "--ignored"] + skips,
-        extra_env = {"HIRSEL_TEST_SUITE_ARG_COUNT": str(2 + len(skips))},
-        exec_compatible_with = _test_platform(harness),
-        pool = not TESTS_ON_HOST,
-        test_binary = name,
-        **without_dev_caches(common)
-    )
+    shard_targets = []
+    if shard:
+        _rust_test(
+            name = name + "-shard-1",
+            args = [case_filter, "--ignored"] + skips,
+            extra_env = {"HIRSEL_TEST_SUITE_ARG_COUNT": str(2 + len(skips))},
+            exec_compatible_with = _test_platform(harness),
+            pool = not TESTS_ON_HOST,
+            test_binary = name,
+            **without_dev_caches(common)
+        )
+        shard_targets.append(":" + name + "-shard-1")
     _rust_test(
         name = name + "-inventory",
         args = ["--list"],
@@ -115,7 +115,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
     if cases or included:
         _suite(name = name + "-openat2", tests = host_targets + [target + "-openat2" for target in included],
                labels = ["local-execution", "requires-openat2"])
-    _suite(name = name, tests = [":" + name + "-shard-1"] + host_targets + included + included_pool)
+    _suite(name = name, tests = shard_targets + host_targets + included + included_pool)
 
 def hirsel_driver_archive_test(name, data, selection, harness, cwd, ios = False, installed_case = None, driver_companion = None, extra_env = {}, x86_64_floor = False, linux_embed = False):
     gate = name

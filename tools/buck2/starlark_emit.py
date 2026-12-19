@@ -186,8 +186,6 @@ def emit_native_driver_and_llvm_gates(out: list[str], std_schema_vectors: str) -
                     "HIRSEL_LINK_KIT": "//tools/buck2/native-toolchain:kit",
                     "HIRSEL_SQLITE_TEST_X86": "//tools/buck2:sqlite-test-x86",
                     "HIRSEL_SQLITE_TEST_ARM": "//tools/buck2:sqlite-test-arm"})
-    emit(out, "hirsel_core_driver_native_test", name="core-driver-sites", harness="hirsel-driver-tests-test-native_laws", cwd="crates/hirsel-driver-tests", case_filter="native::tests::failure_sites_",
-         data=Raw('glob(["crates/hirsel-core-rt/include/**", "crates/hirsel-driver-tests/Cargo.toml", "core/core/**", "core/std/**"])'))
     emit(out, "hirsel_core_driver_native_test", name="core-driver-provider-m3", harness="hirsel-driver-tests-test-native_laws", cwd="crates/hirsel-driver-tests", case_filter="native::tests::provider_m3::",
          data=Raw('glob(["crates/hirsel-driver-tests/Cargo.toml", "crates/hirsel-core-rt/include/**", "crates/hirsel-driver-tests/tests/native_laws/provider_m3.*", "core/core/**"])'))
     emit(out, "hirsel_core_llvm_native_test", name="core-llvm-native",

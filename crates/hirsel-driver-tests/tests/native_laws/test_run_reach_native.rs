@@ -148,7 +148,7 @@ pub fn main() -> Result[(), Exit] {
         let dir = tempfile::tempdir().unwrap();
         let product = Driver::new(hirsel_compiler_id::IDENTITY)
             .check(
-                revision_request(REACH_SOURCE, None, dir.path()),
+                object_request(REACH_SOURCE, dir.path(), "store"),
                 &mut Meter::new(false),
             )
             .unwrap();
