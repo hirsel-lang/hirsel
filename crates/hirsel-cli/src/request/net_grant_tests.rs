@@ -84,16 +84,12 @@ fn frozen_is_locked_offline_on_every_package_command() {
     ];
     let commands = [
         "check",
-        "fix",
         "build",
         "run",
         "test",
         "inspect",
         "tape replay",
-        "lock",
-        "fetch",
         "pack",
-        "audit",
     ];
     for command in commands {
         for (flags, network, writes_lock) in table {
@@ -105,9 +101,6 @@ fn frozen_is_locked_offline_on_every_package_command() {
             let mode = match hirsel_cli_args::parse(args.clone()) {
                 Ok(Action::Invoke(Invocation::Compiler(mut request))) => {
                     super::packages::options(&mut request, command).0
-                }
-                Ok(Action::Invoke(Invocation::Audit(request))) => {
-                    hirsel_cli_package::package_audit::mode(&request.options)
                 }
                 _ => panic!("{args:?} is not a package request"),
             };

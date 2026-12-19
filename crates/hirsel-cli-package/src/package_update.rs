@@ -20,11 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-mod custom;
 pub(crate) mod intent;
 pub(crate) mod plan;
-#[path = "package_remove.rs"]
-pub mod remove;
 pub(crate) mod transaction;
 use transaction::Edit;
 
@@ -362,32 +359,16 @@ fn overlay(workspace: &Workspace, cwd: &Path, edits: &[Edit]) -> Result<Workspac
         .ok_or("workspace changed while hirsel update ran".into())
 }
 
-pub fn run(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    request: Request<UpdateOption>,
-) -> Result<i32, Failure> {
-    if custom::requested(&request) {
-        return Ok(custom::run(compiler, request));
-    }
-    let plan = request.options.contains(&UpdateOption::PackagePlan);
-    let mut receipt = EditReceipt::new(
-        "update",
-        plan,
-        request.options.contains(&UpdateOption::Json),
-    );
-    let outcome = std::env::current_dir()
-        .map_err(Failure::from)
-        .and_then(|cwd| execute(compiler, request, &cwd, &mut receipt));
-    Ok(receipt.finish(outcome))
-}
-
 pub(crate) fn execute(
     compiler: hirsel_core_ids::CompilerIdentity,
     request: Request<UpdateOption>,
     cwd: &Path,
     receipt: &mut EditReceipt,
 ) -> Result<(), Failure> {
-    if custom::owner(cwd).is_some() {
+    if cwd
+        .ancestors()
+        .any(|dir| dir.join(".hirsel-origin.json").exists())
+    {
         return Err("This workspace retains private checks. Use `hirsel update --incoming DIR --plan` before trying a release.".into());
     }
     receipt.update_intent(cwd, &request);

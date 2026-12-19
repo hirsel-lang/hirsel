@@ -506,9 +506,7 @@ pub(super) fn finish(
             ContractMode, Effect, Envelope, ExitClass, Failure, Refusal, RefusalCode, RetryPolicy,
         };
         let build = command == "build";
-        let mut env = Envelope::read(if output.fix.is_some() {
-            "fix".to_owned()
-        } else if fleet_sim {
+        let mut env = Envelope::read(if fleet_sim {
             "fleet sim".to_owned()
         } else {
             command.to_owned()
@@ -520,21 +518,7 @@ pub(super) fn finish(
         if let Some(sizing) = &output.sizing {
             result_val["sizing"] = sizing.json.clone();
         }
-        if let Some(run) = output.fix {
-            let effect = if run.dry_run {
-                env.contract = ContractMode::Plan;
-                Effect::None
-            } else {
-                env.contract = ContractMode::Execute;
-                if run.report.applied.is_empty() {
-                    Effect::None
-                } else {
-                    Effect::Committed
-                }
-            };
-            env.set_outcome("Checked", effect);
-            result_val = serde_json::json!({"check":result_val,"fix":run.report});
-        } else if build {
+        if build {
             env.contract = ContractMode::Execute;
             let effect = if output.native.is_some() {
                 Effect::Committed
@@ -564,7 +548,7 @@ pub(super) fn finish(
             );
             env.fail(Failure::with_diagnostics(refusal, all_diags));
         } else if !output.diagnostics.is_empty() {
-            env.next = diagnostic_next_actions(&output.diagnostics, output.fix.is_none());
+            env.next = diagnostic_next_actions(&output.diagnostics, true);
             let code = if build {
                 RefusalCode::BuildRefused
             } else {

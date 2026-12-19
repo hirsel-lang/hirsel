@@ -1,11 +1,6 @@
-#[path = "publish_check.rs"]
-mod publish_check;
-#[path = "publish_minimum.rs"]
-mod publish_minimum;
 use super::output::admit_target;
 use super::*;
 use hirsel_cli_args::Invocation;
-use publish_minimum::prove_registry_minimum;
 #[path = "compute.rs"]
 mod compute;
 #[path = "envelope_worker.rs"]
@@ -157,23 +152,8 @@ pub(super) fn run(
             "lean extraction has been removed".into(),
             json,
         ))),
-        Invocation::RegistryKeygen(_) => {
+        Invocation::RegistryKeygen(_) | Invocation::RegistryAdmin(_) => {
             conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
-        }
-        Invocation::RegistryAdmin(request) => {
-            let command_name = request.command.name;
-            let dry_run = request
-                .options
-                .contains(&hirsel_cli_args::RegistryAdminOption::RegistryDryRun);
-            conclude(Outcome::Exit(
-                hirsel_cli_package::registry_publish::contract::render(
-                    command_name,
-                    hirsel_cli_args::default_contract(command_name),
-                    dry_run,
-                    json,
-                    hirsel_cli_package::registry_publish::admin::run(request),
-                ),
-            ))
         }
         Invocation::Publish(request)
             if crate::app_cli::distribution::archive(Path::new(
@@ -184,31 +164,8 @@ pub(super) fn run(
                 compiler, request,
             )?))
         }
-        Invocation::Publish(request) => {
-            let dry_run = request
-                .options
-                .contains(&hirsel_cli_args::PublishOption::RegistryDryRun);
-            conclude(Outcome::Exit(
-                hirsel_cli_package::registry_publish::contract::render(
-                    "publish",
-                    hirsel_cli_args::default_contract("publish"),
-                    dry_run,
-                    json,
-                    hirsel_cli_package::registry_publish::run(
-                        request,
-                        |resolution, id, libraries, scratch| {
-                            publish_check::check_registry_member(
-                                compiler, resolution, id, libraries, scratch,
-                            )
-                        },
-                        prove_registry_minimum,
-                    ),
-                ),
-            ))
-        }
-        Invocation::Add(request) => conclude(Outcome::Exit(hirsel_cli_package::package_add::run(
-            compiler, request,
-        )?)),
+        Invocation::Publish(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
+        Invocation::Add(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
         Invocation::Update(request)
             if request
                 .options
@@ -220,27 +177,16 @@ pub(super) fn run(
                 crate::app_cli::distribution::update(request)?,
             )))
         }
-        Invocation::Update(request) => conclude(Outcome::Exit(
-            hirsel_cli_package::package_update::run(compiler, request)?,
-        )),
-        Invocation::Remove(request) => conclude(Outcome::Exit(
-            hirsel_cli_package::package_update::remove::run(compiler, request)?,
-        )),
-        Invocation::Audit(request) => conclude(Outcome::Exit(
-            hirsel_cli_package::package_audit::run(compiler, request)?,
-        )),
-        Invocation::Assets(request) => {
-            conclude(Outcome::Exit(hirsel_cli_package::assets::run(request)?))
-        }
-        Invocation::Vendor(request) => {
-            conclude(Outcome::Exit(hirsel_cli_package::vendor::run(request)?))
-        }
+        Invocation::Update(_)
+        | Invocation::Remove(_)
+        | Invocation::Audit(_)
+        | Invocation::Assets(_)
+        | Invocation::Vendor(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
         Invocation::Cache(request) => {
             conclude(Outcome::Exit(crate::cache_cli::run(compiler, request)?))
         }
-        Invocation::PrepareClosure(request) => {
-            super::packages::prepare_closure(request)?;
-            conclude(Outcome::Exit(0))
+        Invocation::PrepareClosure(_) => {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
         }
         Invocation::Launcher(request) => match crate::launcher::run(compiler, request)? {},
         Invocation::Serve(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
@@ -434,6 +380,21 @@ pub(super) fn run(
         }
         Invocation::Lsp(_) => conclude(Outcome::Exit(crate::language_server::run()?)),
         Invocation::Eval(_) => conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?)),
+        Invocation::Compiler(request)
+            if matches!(request.command.name, "lock" | "fetch" | "fix") =>
+        {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
+        }
+        Invocation::Compiler(request)
+            if request.command.name == "pack"
+                && !crate::app_cli::distribution::applies(&request)?
+                && !request
+                    .options
+                    .iter()
+                    .any(|o| matches!(o, Opt::Libraries(_) | Opt::ClosedExample(_))) =>
+        {
+            conclude(Outcome::Exit(crate::native_cli::run(&raw_args)?))
+        }
         Invocation::Compiler(request) if remote_build_worker::requested(&request) => {
             crate::app_cli::refuse_remote(&request, &std::env::current_dir()?)?;
             run_compiler(compiler, request, None, sdk_describe)
@@ -650,27 +611,11 @@ pub(in crate::request) fn run_compiler(
     let profile = matches!(invocation.command.name, "prof run" | "prof replay")
         .then(|| crate::prof_command::Run::read(&mut invocation))
         .transpose()?;
-    let admit = (invocation.command.name == "fix").then(|| {
-        let mut admit = hirsel_core_driver::diagnostics::apply::Admit::default();
-        let mut dry_run = false;
-        for option in invocation.options.extract_if(.., |option| {
-            matches!(option, Opt::FixMaybe | Opt::FixPlaceholder | Opt::FixDryRun)
-        }) {
-            match option {
-                Opt::FixMaybe => admit.maybe = true,
-                Opt::FixPlaceholder => admit.placeholder = true,
-                _ => dry_run = true,
-            }
-        }
-        (admit, dry_run)
-    });
     let command = if invocation.command.name == "fleet sim" {
         if let Some(simulator) = launch::fleet_cli::prepare(&mut invocation)? {
             return conclude(Outcome::Launch(simulator));
         }
         "run"
-    } else if admit.is_some() {
-        "check"
     } else {
         invocation.command.name
     };
@@ -686,11 +631,7 @@ pub(in crate::request) fn run_compiler(
     }
     let (package_mode, package_store, package_out) = packages::options(&mut invocation, command);
     let json = invocation.options.contains(&Opt::Json);
-    let transport = if command == "fetch" {
-        hirsel_cli_package::progress::transport("fetch", package_mode, json)
-    } else {
-        package_mode.transport()
-    };
+    let transport = package_mode.transport();
     let mut remote_settings = crate::launch_settings::Assignments::default();
     for setting in invocation.options.extract_if(
         ..,
@@ -736,9 +677,9 @@ pub(in crate::request) fn run_compiler(
     }
     let name = invocation.command.name;
     let store = PackageSources::with_transport;
-    let result = if matches!(command, "lock" | "fetch" | "pack") {
+    let result = if command == "pack" {
         let store = store(package_store, transport)?;
-        packages::run(
+        packages::pack_internal(
             compiler,
             invocation,
             store,
@@ -746,57 +687,6 @@ pub(in crate::request) fn run_compiler(
             package_out,
             remote,
         )
-    } else if let Some((admit, dry_run)) = admit {
-        let mut run = super::output::fix::Run::new(admit, dry_run);
-        loop {
-            let round = hirsel_cli_args::Request {
-                command: invocation.command,
-                options: invocation.options.clone(),
-                positional: invocation.positional.clone(),
-                arguments: Vec::new(),
-                typed: Vec::new(),
-            };
-            let store = store(package_store.clone(), transport.clone());
-            let outcome = run_compiler_request(
-                compiler,
-                round,
-                command,
-                output_kind,
-                false,
-                None,
-                None,
-                PackageInput::Discover(package_mode, store),
-                remote.clone(),
-                std::sync::Arc::clone(&verdict_epochs),
-                None,
-                None,
-                Some(&mut run),
-            );
-            match outcome {
-                Err(error) => {
-                    if json
-                        && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                            error.get_ref().is_some_and(|cause| {
-                                cause.is::<hirsel_core_driver::checked::RejectedCheck>()
-                            })
-                        })
-                    {
-                        let mut env = error_to_envelope(name.into(), &[], error);
-                        if run.dry_run {
-                            env.contract = hirsel_cli_output::ContractMode::Plan;
-                        }
-                        run.decorate(&mut env.diagnostics);
-                        env.set_result(
-                            serde_json::json!({"check": {"accepted": false}, "fix": run.report}),
-                        );
-                        break Ok(Outcome::Exit(env.render(true)));
-                    }
-                    break Err(error);
-                }
-                Ok(outcome) if !std::mem::take(&mut run.again) => break Ok(outcome),
-                Ok(_) => {}
-            }
-        }
     } else if let Some(reference) = (name == "check")
         .then(|| super::check_against::reference(&mut invocation))
         .flatten()
@@ -828,7 +718,6 @@ pub(in crate::request) fn run_compiler(
             verdict_epochs,
             None,
             dev,
-            None,
         )
     };
     let result = match remote_build {

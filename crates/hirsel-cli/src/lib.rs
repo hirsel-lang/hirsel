@@ -79,6 +79,8 @@ pub fn enable_wake_phases() {
 #[cfg(test)]
 use hirsel_cli_launcher::sealed_store;
 #[cfg(test)]
+mod cli_dx_tests;
+#[cfg(test)]
 mod front_laws;
 
 /// An installed helper executable. In a managed generation `file` holds the

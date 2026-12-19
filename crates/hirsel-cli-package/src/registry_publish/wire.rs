@@ -1,182 +1,20 @@
 use super::contract::{self, Refusal, Result as AgentResult};
-use super::{
-    Failure, METADATA_LIMIT, decimal, hex, now, plan::ChildRelease, preflight::ReceivingLog, trust,
-};
-use hirsel_config_schema::registry::{DEFAULT_UPLOAD_FRAME_BYTES, DEFAULT_UPLOAD_TOTAL_BYTES};
+use super::{METADATA_LIMIT, decimal, hex, now, trust};
 use hirsel_envelope::RefusalCode;
-use hirsel_pkg::package_content::{CONTENT_LIMIT, Id, Root};
-use hirsel_pkg::package_docs::PackageDocs;
-use hirsel_pkg::package_manifest::name::Version;
+use hirsel_pkg::package_content::Root;
 use hirsel_pkg_registry::package_sources::PackageSources;
 use hirsel_pkg_registry::registry_fetch::Client;
 use hirsel_pkg_registry::registry_verify::notes::{Checkpoint, Log};
-use hirsel_pkg_registry::registry_verify::{Release, ReleaseClaim};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{self, Cursor, Read, Seek, Write};
-use std::slice;
+use serde_json::Value;
+use std::io::{Cursor, Read};
 
 const REPLY_LIMIT: usize = 4096;
 const REFUSAL_DETAIL_LIMIT: usize = 512;
 
-pub(super) struct Frames {
-    file: File,
-    offsets: BTreeMap<Root, (u64, usize)>,
-    encoder: hirsel_zstd::Encoder,
-    compressed: Vec<u8>,
-}
-
-impl Frames {
-    pub(super) fn new() -> Result<Self, Failure> {
-        Ok(Self {
-            file: tempfile::tempfile()?,
-            offsets: BTreeMap::new(),
-            encoder: hirsel_pkg::package_content::frame_encoder()?,
-            compressed: Vec::new(),
-        })
-    }
-
-    pub(super) fn stage(&mut self, root: Root, bytes: &[u8]) -> Result<(), Failure> {
-        if self.offsets.contains_key(&root) {
-            return Ok(());
-        }
-        if bytes.len() > CONTENT_LIMIT {
-            return Err(format!("{root}: package expands past 64 MiB").into());
-        }
-        self.encoder.encode_into(&mut self.compressed, bytes)?;
-        let len = self.compressed.len();
-        if len as u64 > DEFAULT_UPLOAD_FRAME_BYTES {
-            return Err(format!(
-                "{root}: compressed frame is {len} bytes, limit {DEFAULT_UPLOAD_FRAME_BYTES} bytes"
-            )
-            .into());
-        }
-        let at = self.file.stream_position()?;
-        self.file.write_all(&(len as u32).to_be_bytes())?;
-        self.file.write_all(&self.compressed)?;
-        self.offsets.insert(root, (at, len));
-        Ok(())
-    }
-
-    pub(super) fn finish_staging(&mut self) {
-        self.compressed = Vec::new();
-    }
-
-    pub(super) fn check_total(&self, roots: &[Root]) -> Result<(), Failure> {
-        let size: u64 = roots.iter().map(|root| self.offsets[root].1 as u64).sum();
-        if size > DEFAULT_UPLOAD_TOTAL_BYTES {
-            return Err(format!(
-                "compressed submission is {size} bytes, limit {DEFAULT_UPLOAD_TOTAL_BYTES} bytes"
-            )
-            .into());
-        }
-        Ok(())
-    }
-}
-
-struct Body<'a> {
-    metadata: Cursor<Vec<u8>>,
-    roots: slice::Iter<'a, Root>,
-    frames: &'a mut Frames,
-    remaining: usize,
-}
-
-impl Read for Body<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let n = self.metadata.read(output)?;
-        if n > 0 || output.is_empty() {
-            return Ok(n);
-        }
-        if self.remaining == 0 {
-            let Some(root) = self.roots.next() else {
-                return Ok(0);
-            };
-            let (offset, len) = self.frames.offsets[root];
-            self.frames.file.seek(io::SeekFrom::Start(offset))?;
-            self.remaining = len + 4;
-        }
-        let n = self.remaining.min(output.len());
-        self.frames.file.read_exact(&mut output[..n])?;
-        self.remaining -= n;
-        Ok(n)
-    }
-}
-
-#[derive(Default)]
-pub(super) struct ConfirmedChildren(BTreeMap<(ReceivingLog, Root), Release>);
-
-impl ConfirmedChildren {
-    pub(super) fn record(&mut self, client: &Client<'_>, release: Release) {
-        self.0
-            .insert((ReceivingLog::of(client), release.root()), release);
-    }
-
-    pub(super) fn hints(
-        &self,
-        client: &Client<'_>,
-        children: &BTreeMap<Root, ChildRelease>,
-    ) -> AgentResult<Vec<Value>> {
-        let receiving = ReceivingLog::of(client);
-        children
-            .iter()
-            .map(|(&root, child)| {
-                let release = match child {
-                    ChildRelease::Verified(release) => release,
-                    ChildRelease::Planned => {
-                        self.0.get(&(receiving.clone(), root)).ok_or_else(|| {
-                            Refusal::internal(format!("{root}: child release was not confirmed"))
-                        })?
-                    }
-                };
-                Ok(json!([
-                    release.id().to_string(),
-                    release.version().to_string(),
-                    hex(&release.root().0),
-                    release.index().to_string(),
-                ]))
-            })
-            .collect()
-    }
-}
-
 pub(super) struct Receipt {
-    checkpoint_origin: String,
-    pub(super) index: u64,
-    pub(super) head_size: u64,
-}
-
-pub(super) fn submit(
-    store: &PackageSources,
-    client: &Client<'_>,
-    root: Root,
-    metadata: &Value,
-    (roots, frames): (&[Root], &mut Frames),
-    docs: Option<&PackageDocs>,
-    proof: &str,
-) -> AgentResult<Receipt> {
-    let bytes = metadata_frame(metadata)?;
-    let trailer = docs.map_or_else(Vec::new, |docs| {
-        let payload = docs.payload();
-        let mut trailer = Vec::with_capacity(4 + payload.len());
-        trailer.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        trailer.extend_from_slice(payload);
-        trailer
-    });
-    let size = bytes.len() as u64
-        + roots
-            .iter()
-            .map(|root| frames.offsets[root].1 as u64 + 4)
-            .sum::<u64>()
-        + trailer.len() as u64;
-    let body = Body {
-        metadata: Cursor::new(bytes),
-        roots: roots.iter(),
-        frames,
-        remaining: 0,
-    }
-    .chain(Cursor::new(trailer));
-    send(store, client, Some(root), body, size, proof)
+    pub checkpoint_origin: String,
+    pub index: u64,
+    pub head_size: u64,
 }
 
 pub(super) fn submit_app(
@@ -199,29 +37,6 @@ pub(super) fn submit_app(
         size,
         proof,
     )
-}
-
-pub(super) fn submit_operation(
-    store: &PackageSources,
-    client: &Client<'_>,
-    root: Option<Root>,
-    metadata: &Value,
-    osv: Option<&[u8]>,
-    proof: &str,
-) -> AgentResult<Receipt> {
-    let mut frame = metadata_frame(metadata)?;
-    if let Some(osv) = osv {
-        if osv.len() > METADATA_LIMIT {
-            return Err(Refusal::refused(
-                RefusalCode::RegistryTooLarge,
-                "the OSV document exceeds one MiB",
-            ));
-        }
-        frame.extend_from_slice(&(osv.len() as u32).to_be_bytes());
-        frame.extend_from_slice(osv);
-    }
-    let size = frame.len() as u64;
-    send(store, client, root, Cursor::new(frame), size, proof)
 }
 
 fn metadata_frame(metadata: &Value) -> AgentResult<Vec<u8>> {
@@ -563,28 +378,5 @@ impl Receipt {
             ));
         }
         Ok(())
-    }
-
-    pub(super) fn verify(
-        &self,
-        client: &Client<'_>,
-        id: &Id,
-        version: &Version,
-        root: Root,
-    ) -> AgentResult<Release> {
-        let head = self.covering_head(client)?;
-        let release = client
-            .release(
-                &head,
-                self.index,
-                ReleaseClaim {
-                    identity: &id.to_string(),
-                    version: &version.to_string(),
-                    root,
-                    facts: None,
-                },
-            )
-            .map_err(trust)?;
-        Ok(release)
     }
 }

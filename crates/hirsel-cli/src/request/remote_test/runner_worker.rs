@@ -384,7 +384,6 @@ fn plan(compiler: CompilerIdentity, root: &Path, input: snapshot::Input) -> Resu
         verdict_epochs,
         None,
         None,
-        None,
     )
 }
 

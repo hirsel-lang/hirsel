@@ -4,7 +4,7 @@ use hirsel_core_driver::{
     native::Backend, native::Link, native::NativeOptions, prelude::*, product::ProductLibraries,
     remote::Remote,
 };
-use output::{Output, ReachableOutput, fix::warm_check, output_kind};
+use output::{Output, ReachableOutput, output_kind};
 use packages::{PackageInput, PackageStages};
 use std::path::{Path, PathBuf};
 use {flags::CompilerFlags, hirsel_cli_args::CompilerOption as Opt, hirsel_cli_args::Request};
@@ -46,7 +46,6 @@ fn run_compiler_request(
     verdict_epochs: std::sync::Arc<std::collections::BTreeMap<String, u64>>,
     capture: Option<test_revision::Capture<'_>>,
     dev: Option<launch::dev::compiler::BuildRequest<'_, '_>>,
-    mut fix: Option<&mut output::fix::Run>,
 ) -> Result<Outcome, Box<dyn std::error::Error>> {
     let _ice = hirsel_core_ids::ice::command(invocation.command.name);
     let channel = dev.as_ref().map(|r| r.channel);
@@ -196,8 +195,7 @@ fn run_compiler_request(
     let mut package_stages = PackageStages::new(metrics.is_some());
     let mut symbol_prefix = None;
     let mut minimum = packages::Minimums::default();
-    let dry_run = fix.as_ref().is_some_and(|run| run.dry_run);
-    let defer_lock = dry_run || sdk_describe || entry.is_some() || !test_exact.is_empty();
+    let defer_lock = sdk_describe || entry.is_some() || !test_exact.is_empty();
     let mut pending_lock = None;
     if manifest.is_some() {
         package_mode.require_workspace("--inputs")?;
@@ -288,7 +286,7 @@ fn run_compiler_request(
     use crate::launch_settings as settings;
     let (sizing_entry, hcfg) = flags::package_launch(
         command,
-        fix.is_none(),
+        true,
         workspace_app.as_ref(),
         (&mut root_limit, &mut n_place, &mut recording_build),
     )?;
@@ -515,7 +513,7 @@ fn run_compiler_request(
         remote_build_worker::admit_launch(needs_recording, &grants)?;
     }
     let compiler_args = flags::run_grants(command, &grants, compiler_args, &mut run_args)?;
-    if let Some((lock, workspace)) = pending_lock.filter(|_| !dry_run) {
+    if let Some((lock, workspace)) = pending_lock {
         package_stages.measure("lock publication", || lock.commit(&workspace))?;
     }
     package_stages.finish(&mut meter.result);
@@ -546,7 +544,7 @@ fn run_compiler_request(
     if prepare_library && let Some(install) = &installed {
         driver.select_prepared_library(install, &target, &mut request)?;
     }
-    let mut sources = hirsel_core_driver::SourceFiles::of(&request, diagnostic_paths);
+    let sources = hirsel_core_driver::SourceFiles::of(&request, diagnostic_paths);
     if command != "image" && inspect_library.is_none() && publication.is_none() {
         let product = core_product
             .clone()
@@ -612,7 +610,7 @@ fn run_compiler_request(
         None
     };
     let variant = (source_core, source_std, core_product.is_some());
-    let recordable_as = |module: bool, dev: bool, fix: bool| {
+    let recordable_as = |module: bool, dev: bool| {
         output::is_recordable(
             dir_rebind.is_empty() && assets.is_empty() && ceiling.is_none(),
             sizing_check.is_none(),
@@ -623,14 +621,10 @@ fn run_compiler_request(
             grants.foreign.is_empty(),
             inspection.is_none(),
             foreign_replay,
-            charge_observation || fix,
+            charge_observation,
         )
     };
-    let mut recordable = recordable_as(
-        output_kind == OutputKind::Module,
-        dev.is_some(),
-        fix.is_some(),
-    );
+    let mut recordable = recordable_as(output_kind == OutputKind::Module, dev.is_some());
     let mut request_key =
         output::build_request_key(command, variant, recordable, dev.is_some(), &mut prepared)?;
     let record = output::active_record(&request_key, recordable);
@@ -683,8 +677,7 @@ fn run_compiler_request(
             );
         }
         meter.trace_build = recipe_command && hirsel_meter::trace::enabled();
-        let captured = fix.as_deref().and_then(|run| run.capture(&request));
-        let mut checked = request.and_then(|request| {
+        let checked = request.and_then(|request| {
             if sdk_describe && let Some(package) = &package_owner {
                 let (checked, entry) = driver.check_for_sdk(request, package, &mut meter)?;
                 packages::select_sdk_entry(entry, &mut selected_entry, prepared.as_mut());
@@ -694,15 +687,9 @@ fn run_compiler_request(
                 Some(build) => {
                     driver.check_for_dev(request, &mut meter, build, request_key.as_ref(), record)
                 }
-                None if captured.is_some() => warm_check(&mut driver, request, &mut meter),
                 None => driver.check_recorded(request, &mut meter, record),
             }
         });
-        if let Some(run) = &mut fix
-            && run.after(&mut checked, &mut sources, json, (&mut driver, captured))?
-        {
-            return Ok(Outcome::Exit(0));
-        }
         let checked = match crate::inspect::driver::refused(inspection.as_ref(), checked, json)? {
             std::ops::ControlFlow::Continue(checked) => checked,
             std::ops::ControlFlow::Break(code) => return conclude(Outcome::Exit(code)),
@@ -752,7 +739,7 @@ fn run_compiler_request(
         use dev_executable::Next;
         if release::dev_dedicated(&product, place_module, selected_entry.as_ref(), &prepared) {
             (place_module, output_kind) = (false, OutputKind::Executable);
-            recordable = recordable_as(false, true, fix.is_some());
+            recordable = recordable_as(false, true);
             let rebound = (
                 recipe_command && !emit_recipe,
                 (installed.as_ref(), executable_toolchain, target.as_str()),
@@ -965,8 +952,7 @@ fn run_compiler_request(
                         place_timeout,
                         &mut meter,
                     );
-                    let mut output = output.inspect_err(|_| bundle.clear())?;
-                    output.fix = fix.as_deref();
+                    let output = output.inspect_err(|_| bundle.clear())?;
                     bundle.finish(staged, output.native.as_ref())?;
                     return finish_build(&output, &mut meter, metrics);
                 }
@@ -996,7 +982,6 @@ fn run_compiler_request(
         image.map(|i| i.identity.to_string()),
         native,
         module_unsupported,
-        fix.as_deref(),
         stopped,
     )?;
     output.driver_view = driver_view;

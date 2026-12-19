@@ -329,7 +329,6 @@ impl Report {
             image: None,
             native,
             module_unsupported,
-            fix: None,
             stopped,
             sizing: None,
             driver_view: None,

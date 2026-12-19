@@ -106,7 +106,6 @@ fn revision(
             result: &mut snapshot,
         }),
         None,
-        None,
     )?;
     match exit {
         Outcome::Exit(0) => snapshot.ok_or_else(|| "comparison produced no checked plan".into()),

@@ -11,9 +11,6 @@ use hirsel_core_layout::OutputKind;
 use serde::Serialize;
 use std::sync::LazyLock;
 
-#[path = "output/fix_worker.rs"]
-pub(super) mod fix;
-
 type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
 
 fn call<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> T {
@@ -159,8 +156,6 @@ pub(super) struct Output<'a> {
     #[serde(skip)]
     pub(super) module_unsupported: Option<String>,
     #[serde(skip)]
-    pub(super) fix: Option<&'a fix::Run>,
-    #[serde(skip)]
     pub(super) stopped: Option<String>,
     #[serde(skip)]
     pub(super) sizing: Option<crate::sizing::Evidence>,
@@ -206,10 +201,9 @@ impl<'a> Output<'a> {
         image: Option<String>,
         native: Option<BuildProduct>,
         module_unsupported: Option<String>,
-        fix: Option<&'a fix::Run>,
         stopped: Option<String>,
     ) -> std::io::Result<Self> {
-        let mut output = Self {
+        Ok(Self {
             accepted,
             root: if json {
                 product.root.to_string()
@@ -238,7 +232,6 @@ impl<'a> Output<'a> {
             image,
             native,
             module_unsupported,
-            fix,
             stopped: stopped.or_else(|| {
                 reach
                     .and_then(|r| r.instances.as_ref().err())
@@ -256,11 +249,7 @@ impl<'a> Output<'a> {
                 census: r.census(),
                 first_stops: &r.first_stops,
             }),
-        };
-        if json && let Some(run) = fix {
-            run.decorate(&mut output.diagnostics);
-        }
-        Ok(output)
+        })
     }
 }
 
@@ -573,7 +562,6 @@ pub(super) fn answer_hit(
         native,
         stopped,
         module_unsupported: None,
-        fix: None,
         sizing: None,
         driver_view: None,
         reachable,

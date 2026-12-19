@@ -116,7 +116,6 @@ fn plan(
                     Default::default(),
                     None,
                     None,
-                    None,
                 )
             })? {
                 Outcome::Exit(0) if output.is_file() => Ok(output),

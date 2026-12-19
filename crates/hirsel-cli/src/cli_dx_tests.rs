@@ -593,7 +593,25 @@ fn explicit_non_private_test_cache_warns_without_corrupting_json_or_chmodding() 
     let scratch = tempfile::tempdir().unwrap();
     let app = scratch.path().join("app");
     std::fs::create_dir(&app).unwrap();
-    new_package(app.to_str().unwrap(), Scaffold::Application).unwrap();
+    std::fs::write(
+        app.join("hirsel.hcfg"),
+        r#"pkg_v1.Package(
+    name: "local/app",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [],
+    program: Some(Program(entry: Some(Main), grants: Some([]))),
+)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("main.hirsel"),
+        "pub fn main() -> Result[(), Exit] { Ok(()) }\n\n@test\nfn smoke() -> Result[(), ()] { Ok(()) }\n",
+    )
+    .unwrap();
 
     let cache = scratch.path().join("shared-passes");
     std::fs::create_dir(&cache).unwrap();

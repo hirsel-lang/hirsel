@@ -1,10 +1,9 @@
 #[path = "minimums.rs"]
 mod minimums;
 use super::{Opt, Outcome, Remote, Request, launch, run_compiler_request};
-use hirsel_cli_args::PrepareClosureOption;
 use hirsel_core_layout::OutputKind;
 use hirsel_meter::Stage;
-use hirsel_pkg::package_content::{ARCHIVE_LIMIT, PACKAGE_LIMIT, PackageArchive};
+use hirsel_pkg::package_content::PackageArchive;
 use hirsel_pkg::package_dir::PackageDir;
 use hirsel_pkg::package_lock::Mode;
 use hirsel_pkg::package_workspace::Workspace;
@@ -147,41 +146,6 @@ pub(super) fn app_directory(
     .or_else(|| default_directory.then(|| PathBuf::from(".")))
 }
 
-pub(super) fn prepare_closure(
-    request: Request<PrepareClosureOption>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let archive = request
-        .positional
-        .as_deref()
-        .ok_or("prepare-closure requires an archive path")?;
-    let mut output = None;
-    let mut bytes = None;
-    let mut packages = None;
-    let limit = |value: &str, flag: &str, maximum: usize| {
-        value
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (1..=maximum).contains(n))
-            .ok_or_else(|| format!("prepare-closure: {flag} must be in 1..={maximum}"))
-    };
-    for option in request.options {
-        match option {
-            PrepareClosureOption::Output(path) => output = Some(path),
-            PrepareClosureOption::MaxBytes(value) => {
-                bytes = Some(limit(&value, "--max-bytes", ARCHIVE_LIMIT)?);
-            }
-            PrepareClosureOption::ClosureMaxPackages(value) => {
-                packages = Some(limit(&value, "--max-packages", PACKAGE_LIMIT)?);
-            }
-        }
-    }
-    let output = output.ok_or("prepare-closure requires --output FILE")?;
-    let bytes = bytes.ok_or("prepare-closure requires --max-bytes N")?;
-    let packages = packages.ok_or("prepare-closure requires --max-packages N")?;
-    PackageArchive::prepare_closure(Path::new(archive), Path::new(&output), bytes, packages)?;
-    Ok(())
-}
-
 pub(super) enum PackageInput {
     Discover(Mode, Result<PackageSources, &'static str>),
     Captured(PackageDir),
@@ -267,7 +231,7 @@ pub(super) fn options(
     )
 }
 
-pub(super) fn run(
+pub(super) fn pack_internal(
     compiler: hirsel_core_ids::CompilerIdentity,
     invocation: Request<Opt>,
     store: PackageSources,
@@ -281,114 +245,102 @@ pub(super) fn run(
         Opt::Libraries(root) => Some(Path::new(root)),
         _ => None,
     });
-    if invocation.command.name == "pack" {
-        let output = output.ok_or("pack requires --output FILE")?;
-        let workspace = Workspace::discover_pack(dir)?
-            .ok_or_else(|| format!("{} has no workspace manifest", dir.display()))?
-            .with_library_root(libraries);
-        let selected = workspace.selected()?.clone();
-        let example = invocation.options.iter().find_map(|option| match option {
-            Opt::ClosedExample(example) => Some(Path::new(example)),
-            _ => None,
-        });
-        // A driver checks only with its author's closed example bound to its Open alias
-        // (DRV-2), in a resolution of its own that the archive, lock and output never see.
-        let example = match (
-            workspace.members[&selected].package.open_alias.is_some(),
-            example,
-        ) {
-            (true, None) => {
-                return Err(format!(
-                    "pack: {selected} is a driver; pass --closed-example DIR, its author's closed example client"
-                )
-                .into());
-            }
-            (_, Some(example)) => {
-                let mut checked = Workspace::discover_pack(dir)?
-                    .ok_or_else(|| format!("{} has no workspace manifest", dir.display()))?
-                    .with_library_root(libraries);
-                let id = checked.add_closed_example(example, &selected)?;
-                let resolved = Resolution::resolve(checked, store.clone(), offline)?;
-                Some((resolved, id, example))
-            }
-            (false, None) => None,
-        };
-        let mut resolution = Resolution::resolve_pack(workspace, store, offline, &selected)?;
-        let lock = Lock::compare(&resolution, mode)?;
-        let check = hirsel_cli_args::COMMANDS
-            .iter()
-            .find(|spec| spec.name == "check")
-            .unwrap();
-        let manifest = &resolution.workspace.members[&selected].manifest_path;
-        let (resolved, checked_id, directory) = match &example {
-            Some((resolved, id, example)) => (resolved, id, *example),
-            None => (&resolution, &selected, manifest.parent().unwrap()),
-        };
-        let checked = (|| {
-            let app = resolved.package_dir(
-                checked_id,
-                false,
-                hirsel_core_driver::installation::installed_packages,
-            )?;
-            let invocation = Request {
-                command: check,
-                options: (invocation.options.iter())
-                    .filter(|option| !matches!(option, Opt::ClosedExample(_)))
-                    .cloned()
-                    .collect(),
-                positional: Some(directory.to_str().unwrap().to_owned()),
-                arguments: Vec::new(),
-                typed: Vec::new(),
-            };
-            run_compiler_request(
-                compiler,
-                invocation,
-                check.name,
-                OutputKind::Executable,
-                false,
-                None,
-                None,
-                PackageInput::Captured(app),
-                remote.clone(),
-                Default::default(),
-                None,
-                None,
-                None,
+    let output = output.ok_or("pack requires --output FILE")?;
+    let workspace = Workspace::discover_pack(dir)?
+        .ok_or_else(|| format!("{} has no workspace manifest", dir.display()))?
+        .with_library_root(libraries);
+    let selected = workspace.selected()?.clone();
+    let example = invocation.options.iter().find_map(|option| match option {
+        Opt::ClosedExample(example) => Some(Path::new(example)),
+        _ => None,
+    });
+    // A driver checks only with its author's closed example bound to its Open alias
+    // (DRV-2), in a resolution of its own that the archive, lock and output never see.
+    let example = match (
+        workspace.members[&selected].package.open_alias.is_some(),
+        example,
+    ) {
+        (true, None) => {
+            return Err(format!(
+                "pack: {selected} is a driver; pass --closed-example DIR, its author's closed example client"
             )
-        })();
-        match checked {
-            Ok(Outcome::Exit(0)) => (),
-            other => {
-                if let Err(error) = other {
-                    launch::report_request_error(error.as_ref());
-                }
-                return Err(format!(
-                    "pack: {} does not check; nothing was written",
-                    manifest.display()
-                )
-                .into());
-            }
+            .into());
         }
-        let (bytes, archive) = resolution.make_archive(&selected)?;
-        let output = PackOutput::stage(&resolution, &archive, &lock, &output)?;
-        lock.commit(&resolution.workspace)?;
-        resolution.store.cache.install(&archive)?;
-        output.write(&bytes)?;
-        let head = &archive.entries[&archive.head].content;
-        println!("{} {} {}", head.id, head.version, archive.head);
-        for (root, library) in &archive.entries {
-            if *root != archive.head {
-                println!("{} {} {root}", library.content.id, library.content.version);
-            }
+        (_, Some(example)) => {
+            let mut checked = Workspace::discover_pack(dir)?
+                .ok_or_else(|| format!("{} has no workspace manifest", dir.display()))?
+                .with_library_root(libraries);
+            let id = checked.add_closed_example(example, &selected)?;
+            let resolved = Resolution::resolve(checked, store.clone(), offline)?;
+            Some((resolved, id, example))
         }
-    } else {
-        let workspace = Workspace::discover_for(dir, false)?
-            .ok_or_else(|| format!("{} has no workspace manifest", dir.display()))?
-            .with_library_root(libraries);
-        let resolution = Resolution::resolve(workspace, store, offline)?;
-        Lock::compare(&resolution, mode)?.commit(&resolution.workspace)?;
-        if invocation.command.name == "fetch" {
-            resolution.fetch_workspace_dependencies(offline)?;
+        (false, None) => None,
+    };
+    let mut resolution = Resolution::resolve_pack(workspace, store, offline, &selected)?;
+    let lock = Lock::compare(&resolution, mode)?;
+    let check = hirsel_cli_args::COMMANDS
+        .iter()
+        .find(|spec| spec.name == "check")
+        .unwrap();
+    let manifest = &resolution.workspace.members[&selected].manifest_path;
+    let (resolved, checked_id, directory) = match &example {
+        Some((resolved, id, example)) => (resolved, id, *example),
+        None => (&resolution, &selected, manifest.parent().unwrap()),
+    };
+    let checked = (|| {
+        let app = resolved.package_dir(
+            checked_id,
+            false,
+            hirsel_core_driver::installation::installed_packages,
+        )?;
+        let invocation = Request {
+            command: check,
+            options: (invocation.options.iter())
+                .filter(|option| !matches!(option, Opt::ClosedExample(_)))
+                .cloned()
+                .collect(),
+            positional: Some(directory.to_str().unwrap().to_owned()),
+            arguments: Vec::new(),
+            typed: Vec::new(),
+        };
+        run_compiler_request(
+            compiler,
+            invocation,
+            check.name,
+            OutputKind::Executable,
+            false,
+            None,
+            None,
+            PackageInput::Captured(app),
+            remote.clone(),
+            Default::default(),
+            None,
+            None,
+        )
+    })();
+    match checked {
+        Ok(Outcome::Exit(0)) => (),
+        other => {
+            if let Err(error) = other {
+                launch::report_request_error(error.as_ref());
+            }
+            return Err(format!(
+                "pack: {} does not check; nothing was written",
+                manifest.display()
+            )
+            .into());
+        }
+    }
+    let (bytes, archive) = resolution.make_archive(&selected)?;
+    let output = PackOutput::stage(&resolution, &archive, &lock, &output)?;
+    lock.commit(&resolution.workspace)?;
+    resolution.store.cache.install(&archive)?;
+    output.write(&bytes)?;
+    let head = &archive.entries[&archive.head].content;
+    println!("{} {} {}", head.id, head.version, archive.head);
+    for (root, library) in &archive.entries {
+        if *root != archive.head {
+            println!("{} {} {root}", library.content.id, library.content.version);
         }
     }
     launch::conclude_with_remote(Outcome::Exit(0), remote.as_deref())

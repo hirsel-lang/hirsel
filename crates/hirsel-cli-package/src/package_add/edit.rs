@@ -2,7 +2,8 @@ use super::Failure;
 use PathPart::{Field, Index, Key};
 use hirsel_config_schema::{Document, Edit, Limits, PathPart, quote};
 use hirsel_pkg::package_content::{Id, Root};
-use hirsel_pkg::package_manifest::{Selections, SourceLocation, package_document};
+use hirsel_pkg::package_manifest::{Dependency, Selections, SourceLocation, package_document};
+use hirsel_pkg::package_workspace::Edge;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Table {
@@ -33,7 +34,7 @@ impl Table {
     pub(crate) fn dependencies(
         self,
         package: &hirsel_pkg::package_manifest::Package,
-    ) -> &std::collections::BTreeMap<String, super::Dependency> {
+    ) -> &std::collections::BTreeMap<String, Dependency> {
         match self {
             Self::Tests => &package.test_dependencies,
             Self::Package | Self::Workspace => &package.dependencies,
@@ -520,7 +521,7 @@ pub(crate) fn check_source(
     fetched: Root,
     selected_id: &hirsel_pkg::package_content::Id,
 ) -> Result<(), super::Failure> {
-    use super::{Dependency, Edge, git, root_relative};
+    use super::{git, paths::root_relative};
     let check = |alias: &str, root: Root, locator: &SourceLocation| -> Result<(), super::Failure> {
         if let (SourceLocation::Git(bound), SourceLocation::Git(new)) = (locator, source) {
             return git::check_moved(alias, bound, root, new, fetched);
@@ -554,37 +555,4 @@ pub(crate) fn check_source(
         }
     }
     Ok(())
-}
-
-pub(super) fn form<'a>(
-    path: Option<&'a str>,
-    root: Option<Root>,
-    source: Option<&'a SourceLocation>,
-) -> Form<'a> {
-    match (path, root) {
-        (Some(path), _) => Form::Member(path),
-        (None, Some(root)) => Form::Published(root, source),
-        (None, None) => Form::Toolchain,
-    }
-}
-
-pub(super) fn spelling(id: &hirsel_pkg::package_content::Id, edge: &super::Edge) -> String {
-    match edge {
-        super::Edge::Published(root, _) => format!("{id} {root}"),
-        super::Edge::Member => format!("{id} member"),
-        super::Edge::Toolchain => format!("{id} toolchain"),
-    }
-}
-
-pub(super) fn alias_taken(
-    manifest: &std::path::Path,
-    field: &str,
-    alias: &str,
-    existing: &hirsel_pkg::package_content::Id,
-) -> super::Failure {
-    format!(
-        "{}: {field}.{alias} already binds {existing}; pass --as to choose another alias",
-        manifest.display()
-    )
-    .into()
 }
