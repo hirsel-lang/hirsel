@@ -8,9 +8,15 @@
 // the text is a function of the set of functions, never of the order bodies arrive in.
 // Calls between functions stay inside the text; a call of a runtime row goes through that
 // row's data slot, which the loader binds, so the image lists the rows it imports and a
-// fixup for each slot field. Anything the projection cannot write exactly (a function
-// without a canonical instance, a row PACK-7 does not load, a runtime operation, a
-// constant pool, a root role that needs a PROG-9 descriptor) is refused by name.
+// fixup for each slot field. A root the loader enters through a PROG-9 descriptor (a
+// Place's activation, serving factory or local callable) carries the descriptor's pin,
+// and its descriptor follows the slots in the data with a Rel64Text fixup to its text;
+// the class Install and Prepare descriptors are the binding table's (finish_bindings).
+// The member an activation, class Install or Prepare root enters takes the name the
+// loader finds it by, and an Install or Prepare member enters no other role.
+// Anything the projection cannot write exactly (a function without a canonical instance,
+// a row PACK-7 does not load, a runtime operation, a constant pool, a descriptor role
+// without its pin) is refused by name.
 
 pub type Admitted {
     raw: Bytes,
@@ -18,12 +24,15 @@ pub type Admitted {
     placements: List[Option[admission.publication.Placement]],
 }
 
-// A requested entry: the function by its definition path and the record the loader keys.
+// A requested entry: the function by its definition path, the record the loader keys
+// and, for a role the loader enters through a PROG-9 descriptor, the descriptor's pin.
 pub type Root {
     definition: String,
     identity: Inline[u8, 32],
     signature: Inline[u8, 32],
     role: u32,
+    waits: bool,
+    descriptor: Option[Pinned],
 }
 
 pub type Toolchain {
@@ -33,7 +42,12 @@ pub type Toolchain {
 }
 
 pub const CALLABLE: u32 = 0
+pub const ACTIVATION: u32 = 1
+pub const LOCAL_CALLABLE: u32 = 2
 pub const PROGRAM: u32 = 3
+pub const SERVING_FACTORY: u32 = 4
+pub const CLASS_INSTALL: u32 = 5
+pub const PREPARE: u32 = 6
 
 const NO_DESCRIPTOR: u32 = 4294967295
 const X86_64_LINUX: u32 = 0
@@ -248,13 +262,36 @@ fn slot_fixups(sites: List[hcompiler.layout.SlotSite]) -> List[hirsel_mod.Fixup]
     out
 }
 
+// The name the loader finds a private root's member by.
+fn private_symbol(role: u32) -> Option[String] {
+    if role == ACTIVATION { return Some(hirsel_mod.ACTIVATOR) }
+    if role == CLASS_INSTALL { return Some(hirsel_mod.CLASS_INSTALL_SYMBOL) }
+    if role == PREPARE { return Some(hirsel_mod.PREPARE_SYMBOL) }
+    None
+}
+
+// Whether the projection writes the PROG-9 descriptor of a root with `role`: Some(true)
+// from its pin, Some(false) for none (the binding table writes the class Install and
+// Prepare descriptors), None for an unknown role.
+fn pinned_role(role: u32) -> Option[bool] {
+    if role == CALLABLE || role == PROGRAM || role == CLASS_INSTALL || role == PREPARE { return Some(false) }
+    if role == ACTIVATION || role == LOCAL_CALLABLE || role == SERVING_FACTORY { return Some(true) }
+    None
+}
+
 fn entry(r: Root, id: Hash, reached: List[Reached], spans: List[hirsel_mod.Span]) -> Result[hirsel_mod.Entry, String] {
-    if r.role != CALLABLE && r.role != PROGRAM {
-        return Error("\(r.definition): role \(r.role) needs a PROG-9 descriptor, which the projection does not write")
+    let Some(pinned) = pinned_role(r.role) else { return Error("\(r.definition): unknown entry role \(r.role)") }
+    if pinned != option.is_some(r.descriptor) {
+        return Error(if pinned { "\(r.definition): role \(r.role) needs its PROG-9 descriptor pin" }
+                     else { "\(r.definition): role \(r.role) takes no descriptor pin" })
+    }
+    let zero: Hash = [0; 32]
+    if r.role == LOCAL_CALLABLE && (r.signature != zero || r.waits) {
+        return Error("\(r.definition): a local callable has no signature and does not wait")
     }
     let i = index_of(reached, r.definition, id)?
     Ok(hirsel_mod.Entry(identity: r.identity, signature: r.signature, text: spans[int.widen(i)].start,
-                        descriptor: NO_DESCRIPTOR, waits: false, role: r.role))
+                        descriptor: NO_DESCRIPTOR, waits: r.waits, role: r.role))
 }
 
 // The Edit-density Direct image of `roots` and every function they reach in `bodies`.
@@ -286,16 +323,39 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
         list.push(mut spans, hirsel_mod.Span(start: int.narrow(link.starts[i] + s.start), length: int.narrow(s.len + s.zero)))
         list.push(mut names, clone(string.as_bytes(reached[i].name)))
     }
-    let mut entries: List[hirsel_mod.Entry] = list.new()
-    for i in 0u64 .. list.len(roots) { list.push(mut entries, entry(roots[i], rooted_ids[i].1, reached, spans)?) }
-    list.sort(mut entries, hirsel_mod.entry_order)
+    let mut entries: List[(hirsel_mod.Entry, Option[Pinned])] = list.new()
+    for i in 0u64 .. list.len(roots) {
+        list.push(mut entries, (entry(roots[i], rooted_ids[i].1, reached, spans)?, clone(roots[i].descriptor)))
+    }
+    list.sort(mut entries, fn(a: (hirsel_mod.Entry, Option[Pinned]), b: (hirsel_mod.Entry, Option[Pinned])) -> Order {
+        hirsel_mod.entry_order(a.0, b.0)
+    })
     for i in 1u64 .. list.len(entries) {
-        if entries[i - 1].identity == entries[i].identity { return Error("two roots share an identity") }
+        if entries[i - 1].0.identity == entries[i].0.identity { return Error("two roots share an identity") }
+    }
+    for (e, _) in entries {
+        let Some(symbol) = private_symbol(e.role) else { continue }
+        for (other, _) in entries {
+            if e.role != ACTIVATION && other.role != e.role && other.text == e.text {
+                return Error("a class install or prepare root shares its member with role \(other.role)")
+            }
+        }
+        for i in 0u64 .. list.len(spans) {
+            if spans[i].start == e.text { names[i] = clone(string.as_bytes(symbol)) }
+        }
     }
     let header = hirsel_mod.Header(target: X86_64_LINUX, backend: hirsel_mod.DIRECT, density: hirsel_mod.EDIT,
                                    policy: t.policy, abi: hirsel_mod.abi(), compiler: t.compiler, coreir: t.coreir,
                                    text_align: ALIGN, data_align: ALIGN)
-    Ok(hirsel_mod.Image(header: header, text: clone(link.image), data: list.filled(hirsel_mod.slot_bytes(), 0u8),
-                        imports: take imported, text_fixups: slot_fixups(sites), data_fixups: list.new(), entries: take entries,
-                        spans: take spans, names: take names, cfi: list.new(), sites: list.new()))
+    let mut rows: List[hirsel_mod.Entry] = list.new()
+    for (e, _) in entries { list.push(mut rows, e) }
+    let mut image = hirsel_mod.Image(header: header, text: clone(link.image), data: list.filled(hirsel_mod.slot_bytes(), 0u8),
+                                     imports: take imported, text_fixups: slot_fixups(sites), data_fixups: list.new(),
+                                     entries: take rows, spans: take spans, names: take names, cfi: list.new(), sites: list.new())
+    for i in 0u64 .. list.len(entries) {
+        if let Some(pin) = view entries[i].1 {
+            hirsel_mod.append_descriptor(mut image, i, (clone(pin.identity), pin.revision))?
+        }
+    }
+    Ok(take image)
 }

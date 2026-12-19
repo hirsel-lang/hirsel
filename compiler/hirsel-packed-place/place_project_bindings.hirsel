@@ -1,0 +1,175 @@
+// The binding adapters a Place activation's admitted bodies define: each toolchain
+// Runner `bound_*$pack_export` function with a body is a binding candidate, an accessor
+// of the registration table or the serving handoff, keyed by its member identity. A body
+// nests the same-module callees it reaches, so several bodies may define one adapter;
+// it binds once.
+
+const RUNNER: String = "runner@1/runner/"
+const PACK_EXPORT: String = "%24pack_export"
+const PACK_EXPORT_FLAG: u8 = 4
+const ADDRESS: u8 = 1
+const DECLARED: u8 = 1
+
+// The candidate operation of each adapter name.
+fn operation(source: String) -> Option[u32] {
+    match source {
+        "bound_compute" => Some(0),
+        "bound_granted" => Some(1),
+        "bound_transact" => Some(2),
+        "bound_query" | "bound_event" => Some(3),
+        "bound_fenced" => Some(4),
+        "bound_serve" => Some(5),
+        "bound_resume" => Some(6),
+        "bound_trigger" => Some(7),
+        "bound_transact_attempt" => Some(8),
+        _ => None,
+    }
+}
+
+fn accessor_slot(source: String) -> Option[u64] {
+    match source {
+        "bound_fact" => Some(0),
+        "bound_key" => Some(1),
+        "bound_release" => Some(2),
+        _ => None,
+    }
+}
+
+// The adapter name of a toolchain Runner pack export `definition`, the item name before
+// its `$pack_export` suffix; None for any other definition.
+fn adapter_source(definition: String) -> Option[String] {
+    let Some(item) = std.string.strip_prefix(definition, RUNNER) else { return None }
+    if std.string.find(item, 0, "/") != None { return None }
+    let Some(at) = std.string.find(item, 0, PACK_EXPORT) else { return None }
+    Some(string.from(string.slice(item, 0, at)))
+}
+
+// Whether a pack export's suffix after `$pack_export` closes its instance, so the link
+// designates it a local callable.
+fn designated(definition: String) -> bool {
+    let b = string.as_bytes(definition)
+    let mut start = list.len(b)
+    while start > 0 && b[start - 1] != b'/' { start -= 1 }
+    let Some(at) = std.string.find(definition, start, PACK_EXPORT) else { return false }
+    let suffix = string.slice(definition, at + string.byte_len(PACK_EXPORT), string.byte_len(definition))
+    suffix == "" || std.string.starts_with(suffix, "%5Binstance%3A")
+}
+
+type Place {
+    ty: u32,
+    size: u32,
+    align: u32,
+    plain: bool,
+}
+
+fn narrow(n: u64) -> Result[u32, String] {
+    if n > 4294967295 { return Error("a binding capture exceeds the row's width") }
+    Ok(int.narrow(n))
+}
+
+// The first declared place function `f` of `a` takes, which precedes the entry's own
+// parameters: its type, native size and alignment, and whether its values are plain.
+fn first_place(a: Admitted, f: u64, mut d: admission.publication.Debit) -> Result[Place, String] {
+    let m = view a.module
+    let sig = view m.tables.signatures[int.widen(m.functions[f].signature)]
+    let mut found: Option[u32] = None
+    for p in sig.params {
+        if p.mode != ADDRESS || a.raw[p.at] != DECLARED { continue }
+        for r in sig.refs {
+            if r.kind == admission.publication.LayoutRef && r.start == p.at + 1 {
+                found = Some(r.id)
+                break
+            }
+        }
+        break
+    }
+    let Some(ty) = found else { return Error("a binding adapter takes no declared place") }
+    let (size, align, plain) = admission.publication.type_layout(a.raw, m, ty, mut d) ?=> |_| "binding capture layout"
+    Ok(Place(ty: ty, size: narrow(size)?, align: narrow(align)?, plain: plain))
+}
+
+fn closure(a: Admitted, ty: u32, mut d: admission.publication.Debit) -> Result[Inline[u8, 32], String] {
+    Ok(admission.publication.type_closure(a.raw, a.module, ty, mut d) ?=> |_| "binding type closure")
+}
+
+/// The binding adapters `bodies` define: the candidates in definition order, the fact,
+/// key and release accessors, the registration table's size, alignment and type from the
+/// fact accessor's place, and the serving handoff. The descriptor pins and the schema
+/// are the serving recipe's (`place_binding`).
+pub fn collect_bindings(bodies: List[Admitted], mut d: admission.publication.Debit) -> Result[hirsel_mod.Binding, String] {
+    let mut out = hirsel_mod.Binding(candidates: list.new(), accessors: [None, None, None], schema: None, prepare: None,
+                                     class_install: None, size: 0, align: 0, table_type: None, dev: None, handoff: None)
+    let mut seen: Map[Inline[u8, 32], bool] = map.new()
+    for a in bodies {
+        let m = view a.module
+        for f in 0u64 .. list.len(m.functions) {
+            let function = view m.functions[f]
+            if function.flags & PACK_EXPORT_FLAG == 0 || option.is_none(function.body) { continue }
+            let Some(id) = view m.tables.instances[int.widen(function.instance)].identity else { continue }
+            let Some(source) = adapter_source(id.definition) else { continue }
+            let identity = member(id)
+            if option.is_some(map.get(seen, identity)) { continue }
+            map.insert(mut seen, identity, true)
+            if let Some(at) = accessor_slot(source) {
+                out.accessors[at] = Some(identity)
+                if at == 0 {
+                    let p = first_place(a, f, mut d)?
+                    out.size = p.size
+                    out.align = p.align
+                    out.table_type = Some(closure(a, p.ty, mut d)?)
+                }
+            } else if source == "bound_handoff" {
+                let input = first_place(a, f, mut d)?.ty
+                let Some(dest) = m.tables.signatures[int.widen(function.signature)].dest else {
+                    return Error("serving handoff has no result")
+                }
+                let handoff = (identity, closure(a, input, mut d)?, closure(a, dest, mut d)?)
+                if let Some(prior) = out.handoff {
+                    if prior != handoff { return Error("serving factory references conflicting handoffs") }
+                }
+                out.handoff = Some(handoff)
+            } else if let Some(op) = operation(source) {
+                let p = first_place(a, f, mut d)?
+                let signature = admission.publication.function_signature(a.raw, m, f, mut d) ?=> |_| "binding adapter signature"
+                list.push(mut out.candidates, hirsel_mod.Candidate(identity: identity, signature: signature,
+                    capture: closure(a, p.ty, mut d)?, operation: op, adapter: 0, size: p.size, align: p.align,
+                    waits: op == 1 || op == 3, plain: p.plain))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// The member identity and definition path of each pack export `bodies` define whose
+/// instance is closed: the functions the module link enters as local callables through
+/// their PROG-9 descriptors, ascending by identity and each once. One the link already
+/// enters as another root, as a Place's serving factory, is that root and no local
+/// callable; the caller leaves it out.
+pub fn local_callables(bodies: List[Admitted]) -> List[(Inline[u8, 32], String)] {
+    let mut out: List[(Inline[u8, 32], String)] = list.new()
+    let mut seen: Map[Inline[u8, 32], bool] = map.new()
+    for a in bodies {
+        let m = view a.module
+        for function in m.functions {
+            if function.flags & PACK_EXPORT_FLAG == 0 || option.is_none(function.body) { continue }
+            let Some(id) = view m.tables.instances[int.widen(function.instance)].identity else { continue }
+            if !designated(id.definition) { continue }
+            let identity = member(id)
+            if option.is_some(map.get(seen, identity)) { continue }
+            map.insert(mut seen, identity, true)
+            list.push(mut out, (identity, clone(id.definition)))
+        }
+    }
+    list.sort(mut out, fn(a: (Inline[u8, 32], String), b: (Inline[u8, 32], String)) -> Order { identity_order(a.0, b.0) })
+    out
+}
+
+/// The binding of a Place activation: what its bodies define, with the schema and the
+/// class Install and Prepare descriptor pins of its serving recipe.
+pub fn place_binding(take found: hirsel_mod.Binding, s: ServingRecipe) -> hirsel_mod.Binding {
+    let mut b = take found
+    b.schema = Some(s.schema)
+    b.class_install = Some((clone(s.install.descriptor.identity), s.install.descriptor.revision))
+    b.prepare = Some((clone(s.prepare.descriptor.identity), s.prepare.descriptor.revision))
+    b
+}
