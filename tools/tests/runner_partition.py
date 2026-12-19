@@ -130,7 +130,8 @@ class RunnerPartitionTest(unittest.TestCase):
                             for eng, item in runner_tests.R0_PARTITION[sub]
                             if eng == backend
                         )
-        expected = [entry for entries in runner_tests.R0_PARTITION.values() for entry in entries]
+        expected = [entry for entries in runner_tests.R0_PARTITION.values() for entry in entries
+                    if entry[0] != "evaluator"]
         self.assertEqual(len(covered), len(set(covered)), "duplicate R0 coverage across Buck targets")
         self.assertEqual(set(covered), set(expected), "Buck R0 targets miss or add laws")
 
@@ -172,37 +173,20 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertEqual(dupes, [], f"duplicate R1 laws across sub-parts: {dupes}")
         self.assertEqual(set(flattened), set(expected), "R1 partition does not match full R1 law set")
 
-    def test_r1_evaluator_calls_keep_fast_laws_and_singleton_floods(self):
-        parts = runner_tests.EVAL_CALL_PARTS
-        fast_parts = [f"r1-calls-eval-{i}" for i in range(1, 9)]
-        floods = {"r1-calls-eval-charge": ("calls_session_charge",),
-                  "r1-calls-eval-refusals": ("calls_refusals",)}
-        self.assertEqual(parts.keys(), set(fast_parts) | floods.keys())
-        self.assertEqual({name: parts[name] for name in floods}, floods)
-        self.assertTrue(all(parts[name] for name in fast_parts))
-        specs = {part: (name, backends, host, compiler, evaluator, files, extra)
-                 for name, part, backends, host, compiler, evaluator, files, extra in runner_gates.RUNNER_R1_SPLITS
-                 if part in parts}
-        self.assertEqual(specs, {part: (f"core-runner-{part}", (), False, False, True, {}, ())
-                                 for part in parts})
-
     def test_r1_buck_targets_match_r1_partition_exactly(self):
         covered = []
         for name, part, backends, _host, _comp, _ev, _env, extra in runner_gates.RUNNER_R1_SPLITS:
             self.assertIn(part, runner_tests.ALL_PARTS, name)
             self.assertIn(part, runner_tests.R1_PARTITION, name)
             only_calls = {extra[i + 1] for i in range(len(extra) - 1) if extra[i] == "--case"}
-            if part in runner_tests.EVAL_ONLY_PARTS:
-                self.assertEqual(backends, (), name)
-                covered.extend(runner_tests.R1_PARTITION[part])
-            else:
-                for backend in backends:
-                    covered.extend(
-                        (eng, item)
-                        for eng, item in runner_tests.R1_PARTITION[part]
-                        if eng == backend and (not only_calls or item in only_calls)
-                    )
-        expected = [entry for entries in runner_tests.R1_PARTITION.values() for entry in entries]
+            for backend in backends:
+                covered.extend(
+                    (eng, item)
+                    for eng, item in runner_tests.R1_PARTITION[part]
+                    if eng == backend and (not only_calls or item in only_calls)
+                )
+        expected = [entry for entries in runner_tests.R1_PARTITION.values() for entry in entries
+                    if entry[0] not in ("evaluator", "checker")]
         self.assertEqual(len(covered), len(set(covered)), "duplicate R1 coverage across Buck targets")
         self.assertEqual(set(covered), set(expected), "Buck R1 targets miss or add laws")
 
@@ -216,20 +200,6 @@ class RunnerPartitionTest(unittest.TestCase):
         emitted = []
         runner_gates.runner_gates(emitted)
         self.assertNotIn("core-runner-front-", "\n".join(emitted))
-
-    def test_observe_drive_children_preserve_every_original_group_and_mix(self):
-        groups = starlark_emit.OBSERVE_DRIVE_GROUPS
-        self.assertEqual(len(groups), 24)
-        self.assertTrue(all(groups))
-        mixes = observe_drive_tests.MIXES
-        for index in range(12):
-            pair = groups[2 * index:2 * index + 2]
-            expected = range(index, observe_drive_tests.TOTAL_SEEDS, 12)
-            self.assertEqual(sorted(seed for child in pair for seed in child), list(expected), index)
-            self.assertEqual({mixes[seed % len(mixes)] for child in pair for seed in child},
-                             set(mixes), index)
-            for child in pair:
-                self.assertEqual(tuple(sorted(child)), child, index)
 
     def test_store_disk_and_journal_parts_partition_all_laws_and_scenarios(self):
         s1_eval_combined = [
@@ -325,29 +295,23 @@ class RunnerPartitionTest(unittest.TestCase):
         self.assertCountEqual(covered, [*native, "ffi"])
         self.assertLessEqual(max(sizes) - min(sizes), 1)
 
-    def test_core_evaluator_shards_run_every_discovered_law_once(self):
-        # Every law the single core-evaluator leaf ran (the discovered laws without the cgroup
-        # leaf's) runs in exactly one shard leaf, whatever the inventory's size.
-        import gate_evaluator
-        with patch.object(starlark_emit, "emit") as emit:
-            starlark_emit.emit_core_and_tool_script_gates([], "", lambda: None, lambda: None)
-        gates = [call.kwargs for call in emit.call_args_list
-                 if call.kwargs.get("script") == "core/tools/gate_evaluator.py"]
-        laws = [f"law_{i:02}" for i in range(gate_evaluator.SHARDS * 4 + 3)]
-        covered = []
-        for gate in gates:
-            argv = gate["args"]
-            if "--cgroup" in argv:
-                self.assertEqual((gate["name"], "--shard" in argv), ("core-evaluator-cgroup", False))
-                continue
-            self.assertEqual(argv.count("--shard"), 1, gate["name"])
-            index, total = gate_evaluator.parse_shard(argv[argv.index("--shard") + 1])
-            self.assertEqual((gate["name"], total), (f"core-evaluator-{index}", gate_evaluator.SHARDS))
-            selected = gate_evaluator.shard_laws(laws, index, total)
-            self.assertTrue(selected, gate["name"])
-            covered.extend(selected)
-        self.assertEqual(len(gates), gate_evaluator.SHARDS + 1)
-        self.assertCountEqual(covered, laws)
+    def test_sdk_package_gate_replaces_retired_evaluator_gates(self):
+        emitted = []
+        starlark_emit.emit_core_and_tool_script_gates(
+            emitted, "", lambda: None, lambda: runner_gates.runner_gates(emitted),
+        )
+        text = "\n".join(emitted)
+        self.assertIn('name = "core-sdk-package"', text)
+        self.assertNotIn("hirsel-core-contract-eval", text)
+        self.assertNotIn('name = "core-evaluator-', text)
+        self.assertIn('name = "core-store-s1-checker"', text)
+        self.assertNotIn('name = "core-store-s1-eval-', text)
+        self.assertNotIn('name = "core-store-s1"', text)
+        self.assertNotIn('name = "core-store-s2', text)
+        self.assertNotIn('name = "core-store-s3', text)
+        self.assertNotIn('name = "core-observe-', text)
+        self.assertNotIn('name = "core-runner-r0"', text)
+        self.assertNotIn('name = "core-runner-r1"', text)
 
     def test_store_s1_requires_the_declared_config_exporter(self):
         command = [sys.executable, str(ROOT / "core/tools/store_tests.py"), "--checker-only"]
@@ -355,34 +319,6 @@ class RunnerPartitionTest(unittest.TestCase):
         outcome = subprocess.run(command, env=env, capture_output=True, text=True)
         self.assertEqual(outcome.returncode, 2, outcome.stderr)
         self.assertIn("Store S1 requires HIRSEL_CONFIG_EXPORTER", outcome.stderr)
-
-    def test_starlark_emit_splits_store_and_observe_targets(self):
-        emitted = []
-        starlark_emit.emit_core_and_tool_script_gates(
-            emitted, "", lambda: None, lambda: runner_gates.runner_gates(emitted),
-        )
-        text = "\n".join(emitted)
-        self.assertIn('name = "core-store-s1-checker"', text)
-        for shard in range(1, store_tests.S1_EVAL_SHARDS + 1):
-            self.assertIn(f'name = "core-store-s1-eval-{shard}"', text)
-        self.assertNotIn('name = "core-store-s1"', text)
-        self.assertIn('name = "core-store-s2-eval"', text)
-        self.assertNotIn('name = "core-store-s2"', text)
-        for backend in ("cranelift", "llvm", "llvm-release"):
-            self.assertNotIn(f'name = "core-store-s2-{backend}"', text)
-            self.assertNotIn(f'name = "core-store-disk-crash-{backend}"', text)
-        self.assertNotIn('name = "core-store-s3', text)
-        for backend in ("cranelift", "llvm", "llvm-release"):
-            self.assertNotIn(f'name = "core-store-journal-crash-{backend}"', text)
-        for shard in range(1, len(starlark_emit.OBSERVE_DRIVE_GROUPS) + 1):
-            self.assertIn(f'name = "core-observe-drive-{shard}"', text)
-        self.assertNotIn('name = "core-observe-drive"', text)
-        for model, shards in observe_model_tests.MODEL_SHARDS.items():
-            for shard in range(1, shards + 1):
-                self.assertIn(f'name = "core-observe-model-{model}-{shard}"', text)
-            self.assertNotIn(f'name = "core-observe-model-{model}"', text)
-        self.assertNotIn('name = "core-runner-r0"', text)
-        self.assertNotIn('name = "core-runner-r1"', text)
 
 
 if __name__ == "__main__":

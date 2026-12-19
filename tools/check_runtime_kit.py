@@ -28,7 +28,7 @@ RUNTIME = 'hirsel-core-rt'
 CONTAINED_FEATURE = 'contained'
 CONTAINED = {('hirsel-rt-contained', 'hirsel-core-contained')}
 FORBIDDEN = {
-    'hirsel-core-contract-eval', 'hirsel-core-diag', 'hirsel-core-driver', 'hirsel-core-eval', 'hirsel-core-front',
+    'hirsel-core-diag', 'hirsel-core-driver', 'hirsel-core-eval', 'hirsel-core-front',
     'hirsel-core-ir', 'hirsel-core-materialize', 'hirsel-core-resolve', 'hirsel-core-syntax',
     'hirsel-core-contained', 'hirsel-cranelift', 'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link',
     'hirsel-prof', 'regalloc2', 'wasmtime',

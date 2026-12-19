@@ -264,10 +264,8 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
     for name, host in (("core-m2b", False), ("core-m2b-host", True)):
         out.append("\n" + call("hirsel_script_test", name=name, script="core/tools/m2b.py",
                                 **({"host": True} if host else {}),
-                                args=["--compiler", "buck-out/tmp/cargo-bin-exe/" + name + "/hirsel",
-                                      "--evaluator", "buck-out/tmp/cargo-bin-exe/" + name + "/hirsel-core-contract-eval"] + (["--host"] if host else []),
-                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel",
-                                          "hirsel-core-contract-eval": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"},
+                                args=["--compiler", "buck-out/tmp/cargo-bin-exe/" + name + "/hirsel"] + (["--host"] if host else []),
+                                bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                                 files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"},
                                 data=Raw('glob(["core/core/**", "core/std/**", "core/programs/m2b/**", "core/corpus/m2b/**", "crates/hirsel-core-rt/include/**"]) + ["core/front/cases/body/callable-generic-fit.hirsel", "core/front/cases/body/callable-static-mut.hirsel", "core/front/cases/body/type-recursion-finite.hirsel"] + ["core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/case_progress.py"]')))
     out.append("\n" + call("hirsel_script_test", name="core-recursive-instances", script="core/tools/recursive_instances.py", host=True, production=True,

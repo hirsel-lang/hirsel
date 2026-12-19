@@ -361,9 +361,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
             kind == Kind::Production
                 && matches!(to, "hirsel-driver-fixtures" | "hirsel-native-link")
         }
-        _ if to == "hirsel-compiler-id" => {
-            kind == Kind::Production && from == "hirsel-core-contract-eval"
-        }
         _ if from == "hirsel-launch" => {
             kind == Kind::Production
                 && matches!(
@@ -459,10 +456,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
         _ if from == "hirsel-bundled" => to == "hirsel-config-schema" && kind == Kind::Build,
         _ if to == "hirsel-bundled" => {
             from == "hirsel-core-driver" && matches!(kind, Kind::Production | Kind::Build)
-                || matches!(
-                    from,
-                    "hirsel-core-check" | "hirsel-core-contract-eval" | "hirsel-prof"
-                ) && kind == Kind::Production
+                || matches!(from, "hirsel-core-check" | "hirsel-prof") && kind == Kind::Production
         }
         // Only the runtime archive links the contained engine, and the engine
         // alone loads Wasmtime artifacts: it sees the kernel, never the runtime.
@@ -529,10 +523,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
         _ if to == "hirsel-sdk" => {
             matches!(
                 from,
-                "hirsel-core-check"
-                    | "hirsel-core-driver"
-                    | "hirsel-core-contract-eval"
-                    | "hirsel-compute"
+                "hirsel-core-check" | "hirsel-core-driver" | "hirsel-compute"
             ) && kind == Kind::Production
         }
         _ if from == "hirsel-sdk" => {
@@ -907,19 +898,10 @@ fn layering_controls() {
         ("hirsel-prof", "hirsel-host-tools"),
         ("hirsel-sdk", "hirsel-host-tools"),
         ("hirsel-durable-publish", "hirsel-host-tools"),
-        ("hirsel-core-contract-eval", "hirsel-cli"),
     ] {
         assert!(check_edge(from, to, Kind::Production).is_err());
     }
     assert!(check_edge("hirsel-guard", "hirsel-core-ids", Kind::Production).is_err());
-    assert!(
-        check_edge(
-            "hirsel-core-driver",
-            "hirsel-core-contract-eval",
-            Kind::Production
-        )
-        .is_err()
-    );
     assert!(check_edge("hirsel-native-link", "hirsel-core-ir", Kind::Production).is_err());
     assert!(check_edge("hirsel-native-link", "hirsel-core-ir", Kind::Dev).is_ok());
     assert!(check_edge("hirsel-new", "hirsel-core-ir", Kind::Production).is_err());

@@ -9,8 +9,18 @@ import subprocess
 import tempfile
 import unittest
 
-from gate_evaluator import parse_shard, shard_laws
 from std_native import ROOT, discover, reviewed_cases, run
+
+
+def parse_shard(spec):
+    index, _, total = spec.partition('/')
+    if not (index.isdigit() and total.isdigit() and 1 <= int(index) <= int(total)):
+        raise argparse.ArgumentTypeError(f'expected I/N with 1 <= I <= N, got {spec!r}')
+    return int(index), int(total)
+
+
+def shard_laws(contracts, index, total):
+    return contracts[index - 1::total]
 
 
 def select_laws(contracts, shard, *, full=False):
@@ -82,7 +92,7 @@ def ffi_laws(args, root, backend):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--evaluator', type=Path, required=True)
+    parser.add_argument('--evaluator', type=Path)
     parser.add_argument('--node', type=Path, required=True)
     parser.add_argument('--schedule-runtime', type=Path)
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
@@ -106,7 +116,7 @@ def main():
             owners = json.loads(Path(__file__).with_name('std_native_owners.json').read_text())
             rows = run(root, args.compiler.resolve(), args.runtime.resolve(), contracts, engines, None, owners,
                        args.cc.resolve() if args.cc else None,
-                       evaluator=args.evaluator.resolve(), node=args.node.resolve(),
+                       evaluator=args.evaluator.resolve() if args.evaluator else None, node=args.node.resolve(),
                        schedule_runtime=args.schedule_runtime.resolve() if args.schedule_runtime else None,
                        record_runtime=args.record_runtime.resolve() if args.record_runtime else None)
             ffi = sum(ffi_laws(args, root, engine) for engine in engines) if include_ffi else 0

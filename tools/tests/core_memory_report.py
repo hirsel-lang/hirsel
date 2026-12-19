@@ -55,7 +55,6 @@ class MemoryReport(unittest.TestCase):
 
     def test_driver_option_preserves_status_and_output_on_both_engines(self):
         compiler = Path(os.environ['HIRSEL_REPORT_COMPILER']).resolve()
-        evaluator = Path(os.environ['HIRSEL_REPORT_EVALUATOR']).resolve()
         cc = Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
         with tempfile.TemporaryDirectory(prefix='hirsel-memory-driver-') as scratch:
             scratch = Path(scratch)
@@ -120,22 +119,7 @@ pub fn caught() -> Result[(), Exit] {
                                 self.assertEqual(report['charged_bytes'], 0)
                     self.assertEqual(outcomes[0], outcomes[1])
 
-            core = {'name': 'core', 'version': '1'}
-            inputs = scratch / 'inputs.json'
-            inputs.write_text(json.dumps({'core': core, 'packages': [
-                {'package': core, 'dependencies': [], 'sources': [
-                    {'file': str(p), 'modules': [p.stem], 'signatures': True}
-                    for p in sorted((ROOT / 'core/core').glob('*.hirsel'))
-                ]},
-                {'package': {'name': 'app', 'version': '1'}, 'dependencies': [core], 'sources': [
-                    {'file': str(main), 'modules': ['main'], 'signatures': False}
-                ]},
-            ]}))
-            result = subprocess.check_output([evaluator, inputs, 'app@1/main/caught'])
-            report = json.loads(result)
-            self.assertEqual(report['outcome'], {'kind': 'returned', 'values': [1]}, report)
-            caught_balances['evaluator'] = report['used']
-            self.assertEqual(caught_balances, {'cranelift': 0, 'llvm': 0, 'evaluator': 0})
+            self.assertEqual(caught_balances, {'cranelift': 0, 'llvm': 0})
             # The startup cell was refunded with the caught chain. Main still
             # owns its task record and the replacement cell at this checkpoint.
             self.assertEqual(caught_main_balances, {'cranelift': 288, 'llvm': 288})

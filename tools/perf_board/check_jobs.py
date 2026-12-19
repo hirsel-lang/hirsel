@@ -23,8 +23,6 @@ TOOLCHAIN = "//:hirsel-toolchain"
 COMPILER = "//:hirsel-cli-bin-hirsel"
 RUNTIME = "//:core-driver-runtime-pic"
 SHIPPING_RUNTIME = "//:hirsel-core-rt-archives"
-SCRIPTED = "//:core-scripted-runtime-pic"
-EVALUATOR = "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"
 CRASH = "//:core-store-crash-runtime"
 DECODERS = tuple(f"//:{name}-decoder-fuzz" for name in
                  ("hirsel-core-net", "hirsel-data", "hirsel-mod", "hirsel-pkg"))
@@ -48,8 +46,8 @@ JOBS = {
     "s4-counts": Job(3600, (TOOLCHAIN, "//:bench-store-transfer", RUNTIME, "//tools/buck2:sdk-node",
                           "//tools/buck2:sdk-typescript", "//tools/buck2:sdk-node-types",
                           "//tools/buck2:sdk-undici-types")),
-    "containment": Job(7200, (COMPILER, RUNTIME, SCRIPTED, EVALUATOR)),
-    "ownership": Job(3600, (COMPILER, RUNTIME, EVALUATOR)),
+    "containment": Job(7200, (COMPILER, RUNTIME)),
+    "ownership": Job(3600, (COMPILER, RUNTIME)),
     "media-vectors": Job(900, (TOOLCHAIN,)),
     # Its fsync ladders may not run on the controller.
     "store-disk-bench": Job(1800, (COMPILER, SHIPPING_RUNTIME), "boat-law"),
@@ -457,9 +455,8 @@ def s4_counts(w):
 def containment(w):
     return verdict(w.command(python(
         "core/tools/containment_fuzz.py", "nightly", "--cpu-seconds", "3600", "--base-seed", str(w.seed),
-        "--jobs", "4", "--run-jobs", "1", "--builds", "evaluator,cranelift-dev,llvm-dev,llvm-release",
-        "--compiler", w.artifact(COMPILER), "--runtime", w.artifact(RUNTIME), "--meter-runtime",
-        w.artifact(SCRIPTED), "--evaluator", w.artifact(EVALUATOR),
+        "--jobs", "4", "--run-jobs", "1", "--builds", "cranelift-dev,llvm-dev,llvm-release",
+        "--compiler", w.artifact(COMPILER), "--runtime", w.artifact(RUNTIME),
         "--out", w.out / "containment", "--alert", w.out / "containment/alert.txt")))
 
 
@@ -469,10 +466,9 @@ def ownership(w):
         return verdict(code)
     return verdict(w.command(python(
         "core/tools/ownership_soundness_fuzz.py", "nightly", "--count", "240", "--cpu-seconds", "600",
-        "--base-seed", str(w.seed), "--jobs", "4", "--builds", "evaluator,cranelift-dev,llvm-dev",
+        "--base-seed", str(w.seed), "--jobs", "4", "--builds", "cranelift-dev,llvm-dev",
         "--shrink", "--compiler", w.artifact(COMPILER), "--runtime-archive", w.artifact(RUNTIME),
-        "--evaluator", w.artifact(EVALUATOR), "--out", w.out / "ownership",
-        "--alert", w.out / "ownership/alert.txt")))
+        "--out", w.out / "ownership", "--alert", w.out / "ownership/alert.txt")))
 
 
 def store_disk_bench(w):

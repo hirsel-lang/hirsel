@@ -28,12 +28,8 @@ RUNNER_PLACES_ENV = {
 
 # Split specs: (name, part, backends, host, need_compiler, need_eval, files_env, extra_args)
 RUNNER_R0_SPLITS = (
-    ("core-runner-r0-eval-session", "r0-eval-session", (), False, True, True, {}, ()),
-    ("core-runner-r0-eval-laws", "r0-eval-laws", (), False, False, True, {}, ()),
-    ("core-runner-r0-eval-l12", "r0-eval-l12", (), False, False, True, {}, ()),
-    ("core-runner-r0-eval-l10", "r0-eval-l10", (), False, False, True, {}, ()),
     *(
-        (f"core-runner-r0-l12-{sub}-{eng}", f"r0-l12-{sub}", (eng,), False, True, True,
+        (f"core-runner-r0-l12-{sub}-{eng}", f"r0-l12-{sub}", (eng,), False, True, False,
          {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"}, ())
         for sub in ("shared", "fresh")
         for eng in ("cranelift", "llvm")
@@ -66,18 +62,7 @@ RUNNER_HUNG_ENV = {
 }
 
 RUNNER_R1_SPLITS = (
-    ("core-runner-r1-admission-state", "r1-admission-state", (), False, True, True, {}, ()),
-    ("core-runner-r1-admission-durable", "r1-admission-durable", (), False, False, True, {}, ()),
-    ("core-runner-r1-admission-args", "r1-admission-args", (), False, False, True, {}, ()),
-    ("core-runner-r1-admission-release", "r1-admission-release", (), False, False, True, {}, ()),
-    ("core-runner-r1-subs-a", "r1-subs-a", (), False, False, True, {}, ()),
-    ("core-runner-r1-subs-b", "r1-subs-b", (), False, False, True, {}, ()),
-    *(
-        (f"core-runner-{part}", part, (), False, False, True, {}, ())
-        for part in (*(f"r1-calls-eval-{i}" for i in range(1, 9)),
-                     "r1-calls-eval-refusals", "r1-calls-eval-charge")
-    ),
-    ("core-runner-r1-calls-persistent", "r1-calls-persistent", ("evaluator", "cranelift"), True, False, True,
+    ("core-runner-r1-calls-persistent", "r1-calls-persistent", ("cranelift",), True, True, False,
      RUNNER_PLACES_ENV, ()),
     ("core-runner-r1-calls-counts-cranelift", "r1-calls-counts", ("cranelift",), False, False, False,
      {**RUNNER_PLACES_ENV, **RUNNER_HUNG_ENV}, ()),
@@ -124,15 +109,12 @@ RUNNER_R1_SPLITS = (
 
 
 def _emit_runner_splits(out, splits, data_expr):
-    for name, part, backends, host, need_compiler, need_eval, files_env, extra_args in splits:
+    for name, part, backends, host, need_compiler, _need_eval, files_env, extra_args in splits:
         args = []
         bin_exes = {}
         if need_compiler:
             args += ["--compiler", f"buck-out/tmp/cargo-bin-exe/{name}/hirsel"]
             bin_exes["hirsel"] = "//:hirsel-cli-bin-hirsel"
-        if need_eval:
-            args += ["--evaluator", f"buck-out/tmp/cargo-bin-exe/{name}/hirsel-core-contract-eval"]
-            bin_exes["hirsel-core-contract-eval"] = "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"
         args += ["--part", part]
         for backend in backends:
             args += ["--backend", backend]

@@ -26,7 +26,7 @@ STORE_BACKEND_FLOOR = {'cranelift': (5400, 'm1b2/run-store-cranelift-compile-sta
 # Each except persistent calls selects one named law on one backend. The
 # persistent-call partition keeps the evaluator and placement checks for two laws.
 RUNNER_SECONDS = {
-    ('r1-calls-persistent', ('evaluator', 'cranelift')): 372,
+    ('r1-calls-persistent', ('cranelift',)): 372,
     ('idle-stop-core', ('llvm',)): 432,
     ('wake-report', ('cranelift',)): 372,
     ('wake-report', ('llvm',)): 588,

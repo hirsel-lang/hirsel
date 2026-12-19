@@ -25,9 +25,9 @@ class LeanVerdict(unittest.TestCase):
             (here / 'diff').mkdir()
             source = root / 'input.hirsel'
             source.write_text('initial input\n')
-            hirsel, evaluator = root / 'hirsel', root / 'evaluator'
+            hirsel, runtime = root / 'hirsel', root / 'libhirsel_core_rt.a'
             hirsel.touch()
-            evaluator.touch()
+            runtime.touch()
             inputs = {'packages': [{'sources': [{'file': str(source)}]}]}
             stored = {}
 
@@ -50,7 +50,7 @@ class LeanVerdict(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 1, 'Lean rejected the changed proof', None)
                 return subprocess.CompletedProcess(args, 0, '', '')
 
-            argv = ['check.py', '--hirsel', str(hirsel), '--evaluator', str(evaluator),
+            argv = ['check.py', '--hirsel', str(hirsel), '--runtime', str(runtime),
                     '--scratch', str(root / 'scratch')]
             with (patch.object(check, 'HERE', here), patch.object(check, 'ROOT', root / 'repo'),
                   patch.object(check.sys, 'argv', argv), patch.object(check.shutil, 'which', side_effect=lambda name: name),

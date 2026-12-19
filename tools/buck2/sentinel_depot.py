@@ -12,10 +12,9 @@ from test_qualification import BUCK_LEAF, canonical_label, configured_targets, f
 
 DOMAIN = BUCK_LEAF
 SENTINEL_JOBS = 16
-# These libtest bodies and Store evaluator byte laws consume fixed inputs. Host service, I/O,
+# These libtest bodies consume fixed inputs. Host service, I/O,
 # simulation and other unreviewed suites continue to run on every cycle.
-ELIGIBLE = {"//:hirsel-zstd-unittest", "//:hirsel-data-unittest",
-            *(f"//:core-store-s1-eval-{index}" for index in range(1, 9))}
+ELIGIBLE = {"//:hirsel-zstd-unittest", "//:hirsel-data-unittest"}
 HEX = re.compile(r"[0-9a-f]{64}")
 
 

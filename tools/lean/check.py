@@ -252,7 +252,7 @@ def register_expected():
     return register
 
 
-def differential(evaluator, inputs, work, project):
+def differential(hirsel, runtime, inputs, work, project):
     traces = copy.deepcopy(inputs)
     for package, module, file in (
         ('runner', 'triggers', 'diff_traces.hirsel'),
@@ -261,23 +261,36 @@ def differential(evaluator, inputs, work, project):
     ):
         add_source(traces, package, module, HERE / 'diff' / file)
     path = manifest(work / 'diff.json', traces)
-    entries = ('runner@1/triggers/diff_main', 'runner@1/lean_diff/lean_diff_omap',
-               'store@1/history/lean_diff_register')
-    requests = ''.join(json.dumps(dict(manifest=str(path), entry=entry, instructions=20_000_000_000))
-                       + '\n' for entry in entries)
-    output = run(evaluator, directory=work, stdin=requests).stdout
-    observations = [json.loads(line) for line in output.splitlines()]
-    if len(observations) != len(entries):
-        raise RuntimeError('the evaluator did not return three observations')
+    entries = (
+        ('runner@1/triggers/diff_main', ('Stdout', 'Tasks')),
+        ('runner@1/lean_diff/lean_diff_omap', ('Stdout',)),
+        ('store@1/history/lean_diff_register', ('Stdout',)),
+    )
+    outputs = []
     errors = []
-    for entry, observation in zip(entries, observations):
-        if observation.get('outcome') != dict(kind='returned', values=[1]):
-            errors.append(f'{entry}: {observation.get("outcome", observation)}')
-        if not observation.get('stdout'):
-            errors.append(f'{entry}: missing evaluator stdout')
+    for idx, (entry, grants) in enumerate(entries):
+        exe = work / f'diff_{idx}'
+        cmd = [hirsel, 'build', '--inputs', path, '--source-core', '--source-std',
+               '--entry', entry, '--runtime', runtime, '--store', work / 'diff-store', '-o', exe]
+        for grant in grants:
+            cmd.extend(['--grant', grant])
+        built = run(*cmd, directory=work, check=False)
+        if built.returncode:
+            errors.append(f'{entry}: build failed: {built.stdout.strip()}')
+            outputs.append('')
+            continue
+        ran = run(exe, directory=work, check=False)
+        if ran.returncode:
+            errors.append(f'{entry}: exited {ran.returncode}: {ran.stdout.strip()}')
+            outputs.append('')
+        elif not ran.stdout:
+            errors.append(f'{entry}: missing native stdout')
+            outputs.append('')
+        else:
+            outputs.append(ran.stdout)
     bins = project / '.lake/build/bin'
-    if observations[0].get('stdout'):
-        trigger_text = bytes(observations[0]['stdout']).decode()
+    if outputs[0]:
+        trigger_text = outputs[0]
         seeds = re.findall(r'^trace (.*)$', trigger_text, re.M)
         if seeds != [str(seed) for seed in range(1, 241)]:
             errors.append('expected trigger traces 1 through 240 in order')
@@ -290,13 +303,12 @@ def differential(evaluator, inputs, work, project):
             else:
                 print(result.stdout.strip(), flush=True)
     register = register_expected()
-    for which, observation, size in zip(('omap', 'register'), observations[1:], (65, len(register))):
-        if not observation.get('stdout'):
+    for which, report, size in zip(('omap', 'register'), outputs[1:], (65, len(register))):
+        if not report:
             continue
-        report = bytes(observation['stdout']).decode()
         generated = run(bins / 'diffprojections', which, directory=work).stdout
         if len(report.splitlines()) != size or report != generated:
-            errors.append(f'{which}: generated observations disagree with the evaluator')
+            errors.append(f'{which}: generated observations disagree with native Hirsel')
         elif which == 'register' and report.splitlines() != register:
             errors.append('register: expected only the exact observations at each length to match')
         else:
@@ -307,7 +319,7 @@ def differential(evaluator, inputs, work, project):
     return not errors
 
 
-def verification_key(hirsel, evaluator, inputs, versions, sources):
+def verification_key(hirsel, runtime, inputs, versions, sources):
     corpora = []
     for data in inputs:
         corpus = copy.deepcopy(data)
@@ -316,14 +328,14 @@ def verification_key(hirsel, evaluator, inputs, versions, sources):
                 source['file'] = file_hash(source['file'])
         corpora.append(corpus)
     files = [*sources, *sorted((HERE / 'diff').glob('*.hirsel')), HERE / 'check.py']
-    return key('hirsel.verify.lean-extract-check.v1', versions, file_hash(hirsel), file_hash(evaluator),
+    return key('hirsel.verify.lean-extract-check.v1', versions, file_hash(hirsel), file_hash(runtime),
                corpora, [(str(path.relative_to(HERE)), file_hash(path)) for path in files])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--hirsel', type=lambda x: Path(x).resolve(), required=True)
-    parser.add_argument('--evaluator', type=lambda x: Path(x).resolve())
+    parser.add_argument('--runtime', type=lambda x: Path(x).resolve())
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--probe-fleet', action='store_true',
                       help='Require the Fleet register reducer to probe with zero refusals without running Lean.')
@@ -331,8 +343,8 @@ def main():
                       help='Probe the Fleet register reducer, extract it, and compile it in Lean.')
     parser.add_argument('--scratch', type=Path, default=Path.home() / '.cache/hirsel/lean')
     args = parser.parse_args()
-    if not (args.probe_fleet or args.check_fleet) and args.evaluator is None:
-        parser.error('--evaluator is required for the proof checks')
+    if not (args.probe_fleet or args.check_fleet) and args.runtime is None:
+        parser.error('--runtime is required for the proof checks')
     scratch = args.scratch.resolve()
     if scratch.is_relative_to(ROOT):
         parser.error('Lean scratch must be outside the repository')
@@ -355,7 +367,7 @@ def main():
         return
     versions = [run(tool, '--version', directory=HERE).stdout for tool in (lean, lake, shutil.which('elan')) if tool]
     inputs = store_tests.inputs(ROOT, package='runner')
-    digest = verification_key(args.hirsel, args.evaluator, (inputs, fleet), versions, sources)
+    digest = verification_key(args.hirsel, args.runtime, (inputs, fleet), versions, sources)
     verdict = Verdict(args.hirsel, 'tool:lean-v1', digest)
     outcome = verdict.get()
     if isinstance(outcome, dict) and 'Proved' in outcome:
@@ -372,7 +384,7 @@ def main():
         axioms = check_axioms(proofs.stdout)
         print('KC2 PASS', flush=True)
         sensitivity(args.hirsel, inputs, work, project, lake)
-        if not differential(args.evaluator, inputs, work, project):
+        if not differential(args.hirsel, args.runtime, inputs, work, project):
             raise SystemExit(1)
     verdict.put({'Proved': {'axioms': axioms}}, started)
 

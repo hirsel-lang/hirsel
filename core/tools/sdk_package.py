@@ -186,14 +186,30 @@ def check(root, compiler, runtime, node_dist, tool_tarballs, *, packed_stdout=No
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('compiler', 'runtime', 'node_dist', 'out'):
-        parser.add_argument(name, type=lambda value: Path(value).resolve())
-    parser.add_argument('tarballs', nargs=3, type=lambda value: Path(value).resolve())
+    parser.add_argument('--check', action='store_true', help='run the full packed SDK verification gate')
+    parser.add_argument('--compiler', type=lambda value: Path(value).resolve())
+    parser.add_argument('--runtime', type=lambda value: Path(value).resolve(),
+                        default=Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
+                        if 'HIRSEL_CORE_RT_ARCHIVE' in os.environ else None)
+    parser.add_argument('--test-threads', type=int, choices=[1], default=1)
+    parser.add_argument('positional', nargs='*')
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='sdk-inputs-', dir=args.out.parent) as directory:
-        prepared, *_ = prepare(Path(__file__).resolve().parents[2], args.compiler, args.runtime,
-                               args.node_dist, args.tarballs, Path(directory))
-        prepared.rename(args.out)
+    root = Path(__file__).resolve().parents[2]
+    if args.check:
+        if not args.compiler or not args.runtime:
+            parser.error('--check requires --compiler and --runtime')
+        node_dist = Path(os.environ['HIRSEL_SDK_NODE_DIST']).resolve()
+        tools = [Path(os.environ['HIRSEL_SDK_' + name]).resolve()
+                 for name in ('TYPESCRIPT', 'NODE_TYPES', 'UNDICI_TYPES')]
+        check(root, args.compiler, args.runtime, node_dist, tools)
+        print(f'{SELECTOR}: PASS', flush=True)
+        return
+    if len(args.positional) != 7:
+        parser.error('expected compiler runtime node_dist out tarball1 tarball2 tarball3')
+    compiler, runtime, node_dist, out, *tarballs = (Path(value).resolve() for value in args.positional)
+    with tempfile.TemporaryDirectory(prefix='sdk-inputs-', dir=out.parent) as directory:
+        prepared, *_ = prepare(root, compiler, runtime, node_dist, tarballs, Path(directory))
+        prepared.rename(out)
 
 
 if __name__ == '__main__':

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import ssl
@@ -528,8 +529,8 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
     typescript_override = typescript
     typescript = typescript or root / 'crates/hirsel-sdk/src/sdk_codec.js'
     frame_codegen = typescript_override is None and any(c.package == 'runner' and c.call.startswith('ts_frame_') for c in contracts)
-    if frame_codegen and evaluator is None:
-        raise ValueError('Frame codec laws require --evaluator to derive runner.Frame')
+    if frame_codegen and evaluator is None and (compiler is None or runtime is None):
+        raise ValueError('Frame codec laws require --compiler/--runtime or --evaluator to derive runner.Frame')
     if any(c.evaluator_only for c in contracts) and 'evaluator' not in engines:
         engines.insert(0, 'evaluator')
     if ('evaluator' in engines or agree) and evaluator is None:
@@ -538,7 +539,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
           contextlib.ExitStack() as processes, contextlib.ExitStack() as active):
         work = Path(temporary)
         protocol_codec = None
-        resident = processes.enter_context(Evaluator(evaluator)) if 'evaluator' in engines or frame_codegen or agree else None
+        resident = processes.enter_context(Evaluator(evaluator)) if ('evaluator' in engines or agree or (frame_codegen and evaluator is not None)) else None
         builds = AGREE_BUILDS if agree else [(e, None if e == 'evaluator' else llvm_profile if e == 'llvm' else 'dev') for e in engines]
         for engine, profile in builds:
             started = time.monotonic()
@@ -590,22 +591,49 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                         schema_source.write_text(case.file.read_text())
                         probe_inputs = work / 'frame-schema.json'
                         probe_inputs.write_text(json.dumps(manifest(root, case, schema_source)))
-                        described = resident.evaluate(probe_inputs, 'runner@1/tests/codec_frames/ts_frame_describe',
-                                                      progress=progress)
-                        report = json.loads(described.stdout)
-                        if described.returncode or report.get('outcome') != {'kind': 'returned', 'values': [1]}:
-                            resident.errors.seek(0)
-                            detail = resident.errors.read().decode(errors='replace')
-                            raise ValueError('Frame Describe fixture failed: ' + str(report) + '\n' + detail)
                         description_file = work / 'description.bin'
-                        description_file.write_bytes(bytes(report['stdout']))
-                        built = resident.evaluate(probe_inputs, 'runner@1/tests/codec_frames/ts_frame_schema', progress=progress,
-                                                  sdk_out=generated, sdk_describe=description_file)
-                        report = json.loads(built.stdout)
-                        if built.returncode or report.get('error'):
-                            resident.errors.seek(0)
-                            detail = resident.errors.read().decode(errors='replace')
-                            raise ValueError('Frame SDK generation failed: ' + str(report) + '\n' + detail)
+                        if resident is not None:
+                            described = resident.evaluate(probe_inputs, 'runner@1/tests/codec_frames/ts_frame_describe',
+                                                          progress=progress)
+                            report = json.loads(described.stdout)
+                            if described.returncode or report.get('outcome') != {'kind': 'returned', 'values': [1]}:
+                                resident.errors.seek(0)
+                                detail = resident.errors.read().decode(errors='replace')
+                                raise ValueError('Frame Describe fixture failed: ' + str(report) + '\n' + detail)
+                            description_file.write_bytes(bytes(report['stdout']))
+                            built = resident.evaluate(probe_inputs, 'runner@1/tests/codec_frames/ts_frame_schema', progress=progress,
+                                                      sdk_out=generated, sdk_describe=description_file)
+                            report = json.loads(built.stdout)
+                            if built.returncode or report.get('error'):
+                                resident.errors.seek(0)
+                                detail = resident.errors.read().decode(errors='replace')
+                                raise ValueError('Frame SDK generation failed: ' + str(report) + '\n' + detail)
+                        else:
+                            def run_frame_entry(entry_name):
+                                cmd = [str(compiler), 'run', '--source-core', '--inputs', str(probe_inputs),
+                                       '--entry', entry_name, '--backend', engine, '--runtime', str(runtime),
+                                       '--store', str(work / 'frame-sdk-store'), '--grant', 'Stdout']
+                                if target:
+                                    cmd.extend(['--target', target])
+                                if emulator:
+                                    cmd.extend(['--emulator', str(emulator), '--sysroot', str(sysroot)])
+                                if cc:
+                                    cmd.extend(['--cc', str(cc)])
+                                res = progress.run(cmd, capture_output=True)
+                                if res.returncode:
+                                    raise ValueError(f'Frame fixture {entry_name} failed ({res.returncode}): {res.stderr.decode(errors="replace")}')
+                                return res.stdout
+                            description_file.write_bytes(run_frame_entry('runner@1/tests/codec_frames/ts_frame_describe'))
+                            schema_bytes = run_frame_entry('runner@1/tests/codec_frames/ts_frame_schema')
+                            if schema_bytes != (root / 'core/programs/runner/frame-schema.bin').read_bytes():
+                                raise ValueError('native Frame schema differs from frame-schema.bin')
+                            shim = work / 'frame-describe.sh'
+                            shim.write_text(f'#!/bin/sh\ncat {shlex.quote(str(description_file))}\n')
+                            shim.chmod(0o755)
+                            sdk = progress.run([str(compiler), 'sdk', 'ts', str(shim), '--output', str(generated)],
+                                               capture_output=True)
+                            if sdk.returncode:
+                                raise ValueError(f'Frame SDK generation failed ({sdk.returncode}): {sdk.stderr.decode(errors="replace")}')
                         protocol_codec = generated / 'codec.js'
                     module = (typescript_override or protocol_codec) if frame else typescript
                     law = 'vectors' if case.call.startswith(('ts_codec_vectors(', 'ts_frame_vectors(')) else 'differential'

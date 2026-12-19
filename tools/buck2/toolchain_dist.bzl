@@ -302,8 +302,6 @@ def _compiler_pair_impl(ctx):
     outputs["pin"] = ctx.actions.copy_file(ctx.actions.declare_output(
         "libexec/hirsel/" + pin.basename, has_content_based_path = False), pin)
     targets = {name: [DefaultInfo(default_output = out)] for name, out in outputs.items()}
-    if ctx.attrs.evaluator:
-        targets["evaluator"] = [_pin_source(ctx, ctx.attrs.evaluator[DefaultInfo].default_outputs[0], outputs["hirsel-read-source"])]
     return [DefaultInfo(default_output = outputs["hirsel"], other_outputs = [out for name, out in outputs.items() if name != "hirsel"],
                         sub_targets = targets)]
 
@@ -313,8 +311,6 @@ hirsel_compiler_pair = rule(
         "hirsel": attrs.dep(),
         "read_source": attrs.dep(),
         "worker": attrs.dep(),
-        "evaluator": attrs.option(attrs.dep(), default = None),
-        "_source_pin": attrs.dep(default = "root//:hirsel-pin-source"),
     },
 )
 

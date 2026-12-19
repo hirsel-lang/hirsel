@@ -520,6 +520,38 @@ def l12_holds(values):
             and all(values[v[0]] not in (None, 0, base) for v in L12[1:]))
 
 
+def l12_native_values(args, engine, root, work, variants):
+    values, revisions = {}, {}
+    for v in variants:
+        mod = work / f'runner_l12_probe_{v[0]}.hirsel'
+        l12_module(mod, v)
+        mod.write_text(mod.read_text() + '\npub fn l12_probe_main(out: Stdout) -> Result[(), Exit] waits {\n'
+                       '    let mut b: Bytes = list.new()\n'
+                       '    list.put_word_le(mut b, law_l12_describe())\n'
+                       '    list.put_word_le(mut b, law_l12_revision())\n'
+                       '    match stdout.write_bytes(out, b) { Ok(()) => Ok(()), Error(_) => Error(Exit(status: 1)) }\n'
+                       '}\n')
+        m = manifest(root, work, f'l12_probe_{v[0]}', extra=[(mod, 'runner_l12')])
+        exe = work / f'l12_probe_{v[0]}_{engine}'
+        cmd = [str(args.compiler.resolve()), 'build', '--inputs', str(m), '--source-core', '--source-std',
+               '--entry', 'runner@1/runner_l12/l12_probe_main', '--backend', engine,
+               '--runtime', str(args.runtime.resolve()), '--store', str(work / f'store-l12-probe-{engine}'),
+               '--grant', 'Stdout', '-o', str(exe)]
+        if engine == 'llvm':
+            cmd.append('--release')
+        if args.cc:
+            cmd += ['--cc', str(args.cc.resolve())]
+        built = run_case(f'l12_probe_{v[0]}', engine, cmd, capture_output=True)
+        if built.returncode:
+            raise RuntimeError(f'l12 probe build {v[0]} failed: {built.stderr.decode(errors="replace")[-1000:]}')
+        ran = run_case(f'l12_probe_run_{v[0]}', engine, [str(exe)], capture_output=True)
+        if ran.returncode or len(ran.stdout) != 16:
+            raise RuntimeError(f'l12 probe run {v[0]} failed ({ran.returncode}, {len(ran.stdout)} B)')
+        values[v[0]] = int.from_bytes(ran.stdout[:8], 'little')
+        revisions[v[0]] = int.from_bytes(ran.stdout[8:16], 'little')
+    return values, revisions
+
+
 def dir_for(store):
     host = Path(str(store) + '-dir')
     host.mkdir(exist_ok=True)
@@ -658,12 +690,12 @@ def main():
     do_r1_rc1_jwt = r1_all or part in ('rc1', 'rc1-jwt')
     active_crashes = {k: v for k, v in R1_CRASH_LAWS.items()
                       if r1_all or part == k or (part == 'r1-crash' and k in ('deadline', 'activation'))}
-    default_engines = ['evaluator'] if part in EVAL_ONLY_PARTS else ['evaluator', 'cranelift', 'llvm']
+    default_engines = ['evaluator'] if part in EVAL_ONLY_PARTS else ['cranelift', 'llvm']
     engines = args.backend or default_engines
     natives = [e for e in engines if e != 'evaluator']
-    needs_eval = (do_r0_eval_session or do_r0_eval_laws or do_r0_eval_l12 or do_r0_eval_l10 or do_r0_l12
+    needs_eval = (do_r0_eval_session or do_r0_eval_laws or do_r0_eval_l12 or do_r0_eval_l10
                   or do_r1_admission or do_r1_subs or do_r1_calls_eval or part in ('session', 'admission')
-                  or ('evaluator' in engines and (do_r1_calls_persistent or part == 'shared-views')))
+                  or ('evaluator' in engines and (do_r0_l12 or do_r1_calls_persistent or part == 'shared-views')))
     if needs_eval and not args.evaluator:
         p.error('--evaluator is required')
     if args.case and (refusal := case_refusal(part, args.case, {**R0_PARTITION, **R1_PARTITION}, CALLS)):
@@ -771,8 +803,11 @@ def main():
             row(engine='evaluator', law='l12_revision', passed=revision_holds(revisions), result=revisions)
         elif do_r0_l12 and natives:
             oracle_variants = L12[:2] if do_r0_l12_shared else (L12[1],)
-            values = l12_values(evaluator, root, work, 'tree', variants=oracle_variants)
-            revisions = l12_revisions(evaluator, root, work, variants=oracle_variants)
+            if evaluator is not None:
+                values = l12_values(evaluator, root, work, 'tree', variants=oracle_variants)
+                revisions = l12_revisions(evaluator, root, work, variants=oracle_variants)
+            else:
+                values, revisions = l12_native_values(args, natives[0], root, work, oracle_variants)
         if do_r0_eval_l10:
             l10 = l10_values(evaluator, root, work, 'tree')
             row(engine='evaluator', law='l10_e_only', passed=l10_holds(l10), result=l10)
@@ -864,7 +899,7 @@ def main():
                     or (do_r1_calls_placement and n in PLACEMENT_OBSERVERS
                         and not (part == 'r1-calls-placement' and engine == 'cranelift' and n in PERSISTENT_PLACE_CALLS))
                     or (part == 'r1-calls-persistent' and engine == launch_engine
-                        and n in launch_pairs and n in PLACEMENT_OBSERVERS)
+                        and (n in launch_pairs or 'evaluator' not in engines) and n in PLACEMENT_OBSERVERS)
                 ]
                 for name in native_calls:
                     definition = f'runner@1/runner_calls/test_{name}'

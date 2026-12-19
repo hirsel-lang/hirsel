@@ -15,7 +15,7 @@ from case_progress import Case, run_case
 from std_native import library_sources
 
 ROOT = Path(__file__).resolve().parents[2]
-ENGINES = ('evaluator', 'cranelift', 'llvm')
+ENGINES = ('cranelift', 'llvm')
 
 
 def inputs(root, manifest, workload):
@@ -228,7 +228,7 @@ def main():
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--cc', type=Path, default=(Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang')
                         if 'LLVM_SYS_231_PREFIX' in os.environ else None)
-    parser.add_argument('--engine', choices=ENGINES, action='append')
+    parser.add_argument('--engine', choices=('evaluator', *ENGINES), action='append')
     parser.add_argument('--only', nargs='+')
     parser.add_argument('--host', action='store_true', help='run the workloads that need a real directory')
     parser.add_argument('--root', type=Path, default=ROOT)

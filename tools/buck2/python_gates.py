@@ -310,7 +310,7 @@ def python_gates(out, reads, root):
          ["core/tools/aarch64.py", "core/tools/front_native.py", "core/tools/m1.py",
           "core/tools/std_native_owners.json"] + std_inputs),
         ("test-std-native", "core/tools/test_std_native.py",
-         ["core/tools/gate_native_laws.py", "core/tools/gate_evaluator.py", "core/tools/sdk_package.py",
+         ["core/tools/gate_native_laws.py", "core/tools/sdk_package.py",
           "core/tools/std_native_owners.json", "core/std/http.hirsel"]
          + [f"core/std/tests/{name}.hirsel" for name in ("io", "http_connection_request", "http_writer", "net", "noalloc")]
          + [f"core/std/http-{name}.hirsel" for name in ("app", "body", "ingress", "promotion", "reader", "server", "serving", "trailers")]
@@ -372,7 +372,7 @@ def python_gates(out, reads, root):
           "core/tools/runner_rest.py", "core/tools/frame_vectors.py", "core/tools/operator_fixture.py",
           "core/tools/scratch_xdg.py",
           "core/tools/store_tests.py", "core/tools/store_disk_tests.py",
-          "core/tools/gate_evaluator.py", "core/tools/gate_native_laws.py", "core/tools/sdk_package.py",
+          "core/tools/gate_native_laws.py", "core/tools/sdk_package.py",
           "core/tools/aarch64.py", "core/tools/front_native.py", "core/tools/m1.py",
           "core/tools/store_crash_tests.py", "core/tools/fault_fixture.py", "core/tools/observe_drive_tests.py",
           "core/tools/observe_model_tests.py", "core/tools/observe_tests.py",
