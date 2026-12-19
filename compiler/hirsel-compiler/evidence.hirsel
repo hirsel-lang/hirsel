@@ -672,6 +672,126 @@ fn resolve_selector(
     }
 }
 
+fn le_word(b: Bytes, at: u64, n: u64) -> u64 {
+    let mut v = 0u64
+    for i in 0u64 .. n {
+        v = v | (int.widen(b[at + i]) << (i * 8))
+    }
+    v
+}
+
+// The file range of `.text.hirsel` in the placed image, read from its section table.
+fn placed_text(image: Bytes) -> Result[(u64, u64), String] {
+    let total = list.len(image)
+    if total < 64 || image[4] != 2 || image[5] != 1 || le_word(image, 58, 2) != 64 {
+        return Error("placed image is not a little-endian ELF64 file")
+    }
+    let shoff = le_word(image, 40, 8)
+    let shnum = le_word(image, 60, 2)
+    let shstrndx = le_word(image, 62, 2)
+    if shstrndx >= shnum || shoff > total || shnum * 64 > total - shoff {
+        return Error("placed image section table out of range")
+    }
+    let names_at = le_word(image, shoff + shstrndx * 64 + 24, 8)
+    let names_len = le_word(image, shoff + shstrndx * 64 + 32, 8)
+    if names_at > total || names_len > total - names_at {
+        return Error("placed image section names out of range")
+    }
+    let want = string.as_bytes(".text.hirsel")
+    let wl = list.len(want)
+    let mut found: Option[(u64, u64)] = None
+    for i in 0u64 .. shnum {
+        let h = shoff + i * 64
+        let name = le_word(image, h, 4)
+        if name >= names_len || names_len - name <= wl {
+            continue
+        }
+        let at = names_at + name
+        if list.slice(image, at, at + wl) != want || image[at + wl] != 0 {
+            continue
+        }
+        let off = le_word(image, h + 24, 8)
+        let size = le_word(image, h + 32, 8)
+        if found != None || off > total || size > total - off {
+            return Error("placed image has no single in-range .text.hirsel section")
+        }
+        found = Some((off, size))
+    }
+    match found {
+        Some(r) => Ok(r),
+        None => Error("placed image has no .text.hirsel section"),
+    }
+}
+
+fn ref_kind_name(k: member.RefKind) -> String {
+    match k {
+        member.CallRel32 => "call_rel32",
+        member.JumpRel32 => "jump_rel32",
+        member.Call26 => "call26",
+        member.Jump26 => "jump26",
+        member.Page21 => "page21",
+        member.Low12Add => "low12_add",
+        member.Low12Load => "low12_load",
+    }
+}
+
+fn push_i64(mut out: String, v: i64) {
+    if v < 0 {
+        string.push(mut out, "-")
+    }
+    push_u64(mut out, int.unsigned_abs(v))
+}
+
+fn push_u64_list(mut out: String, xs: List[u64]) {
+    string.push(mut out, "[")
+    for j in 0u64 .. list.len(xs) {
+        if j > 0 { string.push(mut out, ",") }
+        push_u64(mut out, xs[j])
+    }
+    string.push(mut out, "]")
+}
+
+fn json_member_layout(mut out: String, item: member.Member) {
+    string.push(mut out, ",\"sections\":[")
+    for j in 0u64 .. list.len(item.sections) {
+        if j > 0 { string.push(mut out, ",") }
+        let s = item.sections[j]
+        push_kv_str(mut out, "{\"role\":", if s.role == member.Code { "code" } else { "data" })
+        push_kv_u64(mut out, ",\"align\":", s.align)
+        push_kv_u64(mut out, ",\"start\":", s.start)
+        push_kv_u64(mut out, ",\"len\":", s.len)
+        push_kv_u64(mut out, ",\"zero\":", s.zero)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "],\"refs\":[")
+    for j in 0u64 .. list.len(item.refs) {
+        if j > 0 { string.push(mut out, ",") }
+        let r = item.refs[j]
+        push_kv_str(mut out, "{\"kind\":", ref_kind_name(r.kind))
+        push_kv_u64(mut out, ",\"section\":", r.section)
+        push_kv_u64(mut out, ",\"insn\":", r.insn)
+        push_kv_u64(mut out, ",\"field\":", r.field)
+        push_kv_u64(mut out, ",\"width\":", r.width)
+        string.push(mut out, ",\"addend\":")
+        push_i64(mut out, r.addend)
+        push_kv_str(mut out, ",\"pc\":", if r.pc == member.FieldStart { "field_start" } else { "instruction_start" })
+        match r.target {
+            member.Function(id) => push_kv_u32(mut out, ",\"target\":{\"kind\":\"function\",\"id\":", id),
+            member.Pool(id) => push_kv_u32(mut out, ",\"target\":{\"kind\":\"pool\",\"id\":", id),
+            member.Runtime(id) => push_kv_u32(mut out, ",\"target\":{\"kind\":\"runtime\",\"id\":", id),
+        }
+        string.push(mut out, "}}")
+    }
+    string.push(mut out, "]")
+    push_kv_u64(mut out, ",\"entry\":", item.exec.entry)
+    push_kv_u64(mut out, ",\"frame\":", item.exec.frame)
+    push_kv_u64(mut out, ",\"status\":", item.exec.status)
+    string.push(mut out, ",\"returns\":")
+    push_u64_list(mut out, item.exec.returns)
+    string.push(mut out, ",\"calls\":")
+    push_u64_list(mut out, item.exec.calls)
+}
+
 pub fn export(
     req_id: u64,
     m: source.syntax.Module,
@@ -699,8 +819,13 @@ pub fn export(
     let target = link.members[0].header.target
     let count = list.len(code.inputs.rows)
     let reused = code.inputs.reused
+    let (text_offset, text_bytes) = placed_text(image)?
+    if text_bytes < list.len(link.image) {
+        return Error("placed text is shorter than the checked link")
+    }
+    let prefix_bytes = text_bytes - list.len(link.image)
     let mut out = string.new()
-    push_kv_u64(mut out, "{\"format\":\"hirsel.evidence.v1\",\"request\":", req_id)
+    push_kv_u64(mut out, "{\"format\":\"hirsel.evidence.v2\",\"request\":", req_id)
     push_kv_str(mut out, ",\"target\":", direct_error.target_text(target))
     push_kv_u32(mut out, ",\"backend\":\"direct\",\"member_schema\":", member.SCHEMA)
     push_kv_str(mut out, ",\"build\":{\"mode\":\"standalone\",\"relink\":", if code.work.full { "full" } else { "repaired" })
@@ -717,6 +842,9 @@ pub fn export(
     push_kv_u64(mut out, ",\"image_bytes\":", list.len(image))
     string.push(mut out, ",\"image_sha256\":")
     push_hex_quoted(mut out, standalone.sha256_bytes(image))
+    push_kv_u64(mut out, ",\"text_offset\":", text_offset)
+    push_kv_u64(mut out, ",\"text_bytes\":", text_bytes)
+    push_kv_u64(mut out, ",\"prefix_bytes\":", prefix_bytes)
     string.push(mut out, "},\"definitions\":[")
     for idx in 0u64 .. list.len(selectors) {
         if idx > 0 { string.push(mut out, ",") }
@@ -767,14 +895,19 @@ pub fn export(
         push_kv_bool(mut out, ",\"reused\":", native.input_reused(row))
         string.push(mut out, ",\"body_sha256\":")
         push_hex_quoted(mut out, standalone.sha256_bytes(string.as_bytes(canonical)))
+        let link_offset = link.starts[slot + 1]
+        let code_bytes = list.len(item.bytes)
+        let start = text_offset + prefix_bytes + link_offset
+        if link_offset > list.len(link.image) || code_bytes > list.len(link.image) - link_offset {
+            return Error("compiled member lies outside the placed text")
+        }
         push_kv_u32(mut out, ",\"member\":{\"origin\":", id)
         push_kv_u64(mut out, ",\"revision\":", item.header.revision)
-        push_kv_u64(mut out, ",\"code_bytes\":", list.len(item.bytes))
+        push_kv_u64(mut out, ",\"code_bytes\":", code_bytes)
         string.push(mut out, ",\"code_sha256\":")
-        push_hex_quoted(mut out, standalone.sha256_bytes(item.bytes))
-        push_kv_u64(mut out, ",\"link_offset\":", link.starts[slot + 1])
-        push_kv_u64(mut out, ",\"entry\":", item.exec.entry)
-        push_kv_u64(mut out, ",\"frame\":", item.exec.frame)
+        push_hex_quoted(mut out, standalone.sha256_bytes(list.slice(image, start, start + code_bytes)))
+        push_kv_u64(mut out, ",\"link_offset\":", link_offset)
+        json_member_layout(mut out, item)
         string.push(mut out, ",\"fails\":[")
         for j in 0u64 .. list.len(item.exec.fails) {
             if j > 0 { string.push(mut out, ",") }

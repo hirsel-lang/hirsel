@@ -273,6 +273,49 @@ private def decodeSignature (v : JsonVal) : Except String Signature := do
     entryParams := ← reqNat fs "entry_params"
   }
 
+private def decodeFailRecord (v : JsonVal) : Except String FailRecord := do
+  let fs ← asObj v
+  .ok { insn := ← reqNat fs "insn", site := ← reqNat fs "site" }
+
+private def decodeSection (v : JsonVal) : Except String MemberSection := do
+  let fs ← asObj v
+  let role ← reqStr fs "role"
+  if role != "code" && role != "data" then throw s!"unknown member section role `{role}`"
+  .ok {
+    role := role
+    align := ← reqNat fs "align"
+    start := ← reqNat fs "start"
+    len := ← reqNat fs "len"
+    zero := ← reqNat fs "zero"
+  }
+
+private def decodeMember (v : JsonVal) : Except String Member := do
+  let fs ← asObj v
+  let refs ← asArr (← req fs "refs")
+  if !refs.isEmpty then throw "member references are not modeled"
+  .ok {
+    origin := ← reqNat fs "origin"
+    revision := ← reqNat fs "revision"
+    codeBytes := ← reqNat fs "code_bytes"
+    codeSha256 := ← reqStr fs "code_sha256"
+    linkOffset := ← reqNat fs "link_offset"
+    sections := ← mapMList decodeSection (← asArr (← req fs "sections"))
+    refs := []
+    entry := ← reqNat fs "entry"
+    frame := ← reqNat fs "frame"
+    status := ← reqNat fs "status"
+    returns := ← mapMList asNat (← asArr (← req fs "returns"))
+    calls := ← mapMList asNat (← asArr (← req fs "calls"))
+    fails := ← mapMList decodeFailRecord (← asArr (← req fs "fails"))
+  }
+
+private def decodeDependencies (v : JsonVal) : Except String Dependencies := do
+  let fs ← asObj v
+  let direct ← asArr (← req fs "direct_callees")
+  let runtime ← asArr (← req fs "runtime_callees")
+  if !direct.isEmpty || !runtime.isEmpty then throw "call dependencies are not modeled"
+  .ok ⟨[], []⟩
+
 private def decodeDefinition (v : JsonVal) : Except String DefinitionEvidence := do
   let fs ← asObj v
   let defFs ← asObj (← req fs "definition")
@@ -287,6 +330,8 @@ private def decodeDefinition (v : JsonVal) : Except String DefinitionEvidence :=
     specialized := ← reqBool fs "specialized"
     reused := ← reqBool fs "reused"
     bodySha256 := ← reqStr fs "body_sha256"
+    member := ← decodeMember (← req fs "member")
+    dependencies := ← decodeDependencies (← req fs "dependencies")
     signature := ← decodeSignature (← req fs "signature")
     body := ← decodeBody (← req fs "body")
   }
@@ -305,13 +350,16 @@ private def decodeBuild (v : JsonVal) : Except String BuildMeta := do
     shellDescriptorSha256 := ← reqStr fs "shell_descriptor_sha256"
     imageBytes := ← reqNat fs "image_bytes"
     imageSha256 := ← reqStr fs "image_sha256"
+    textOffset := ← reqNat fs "text_offset"
+    textBytes := ← reqNat fs "text_bytes"
+    prefixBytes := ← reqNat fs "prefix_bytes"
   }
 
 def decodeEvidence (raw : String) : Except String EvidenceBundle := do
   let root ← Json.parse raw
   let fs ← asObj root
   let fmt ← reqStr fs "format"
-  if fmt != "hirsel.evidence.v1" then
+  if fmt != "hirsel.evidence.v2" then
     .error s!"unsupported evidence format `{fmt}`"
   let backend ← reqStr fs "backend"
   if backend != "direct" then

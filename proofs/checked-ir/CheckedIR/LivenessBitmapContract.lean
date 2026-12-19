@@ -1,12 +1,13 @@
 import Lean.Elab.Command
 import CheckedIR.LivenessBitmap
+import CheckedIR.TypedClaim
 
 /-!
-Independent statement and axiom audit for `hirsel.claim.liveness.bitmap.v1`.
-Each `example` restates the full required contract directly in terms of
-`EvidenceData.bundle`, `Decode.findDefinition`, `validateDefinition`,
-`evalValid`, `minimumWords`, and `exactTailMask`. Weakening or omitting any
-obligation fails `lake --no-cache --wfail build`.
+Named obligations of `hirsel.claim.liveness.bitmap.v2` and the build's root
+theorem `CheckedIR.fileProof : RequiredTyped EvidenceData.bundle`. Each claim
+theorem restates its obligation directly in terms of `EvidenceData.bundle`,
+`Decode.findDefinition`, `validateDefinition`, `evalValid`, `minimumWords` and
+`exactTailMask`, so weakening any obligation fails the build.
 -/
 
 namespace CheckedIR
@@ -32,8 +33,8 @@ private theorem find_and_validate_of_tailMask {vb : ValidScalarBody}
   | error e => rw [hf] at h; cases h
   | ok ev => rw [hf] at h; exact ⟨ev, rfl, h⟩
 
-example :
-    EvidenceData.bundle.format = "hirsel.evidence.v1" ∧
+theorem claim_provenance :
+    EvidenceData.bundle.format = "hirsel.evidence.v2" ∧
     EvidenceData.bundle.backend = "direct" ∧
     EvidenceData.bundle.build.mode = "standalone" ∧
     EvidenceData.bundle.build.imageSha256 = EvidenceData.expectedImageSha256 ∧
@@ -44,11 +45,11 @@ example :
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   exact ⟨h.1.1.1.1.1, h.1.1.1.1.2, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
 
-example (vb : ValidScalarBody) (args : List UInt64) :
+theorem claim_termination (vb : ValidScalarBody) (args : List UInt64) :
     evalValid vb args ≠ .outOfFuel :=
   evalValid_ne_outOfFuel vb args
 
-example (n : UInt64) :
+theorem claim_words_for_spec (n : UInt64) :
     ∃ ev vb w,
       Decode.findDefinition EvidenceData.bundle "liveness.words_for" = .ok ev ∧
       validateDefinition ev "liveness.words_for" ["u64"] "u64" = .ok vb ∧
@@ -58,7 +59,7 @@ example (n : UInt64) :
   obtain ⟨ev, hf, hv⟩ := find_and_validate_of_wordsFor hvb
   exact ⟨ev, vb, w, hf, hv, heval, hmin⟩
 
-example (n w : UInt64) (hw : minimumWords n.toNat w.toNat) :
+theorem claim_tail_mask_spec (n w : UInt64) (hw : minimumWords n.toNat w.toNat) :
     ∃ ev vb mask,
       Decode.findDefinition EvidenceData.bundle "liveness.tail_mask" = .ok ev ∧
       validateDefinition ev "liveness.tail_mask" ["u64", "u64"] "u64" = .ok vb ∧
@@ -68,7 +69,7 @@ example (n w : UInt64) (hw : minimumWords n.toNat w.toNat) :
   obtain ⟨ev, hf, hv⟩ := find_and_validate_of_tailMask hvb
   exact ⟨ev, vb, mask, hf, hv, heval, hmask⟩
 
-example (n : UInt64) :
+theorem claim_liveness_bitmap_composed (n : UInt64) :
     ∃ evW evT vbW vbT w mask,
       Decode.findDefinition EvidenceData.bundle "liveness.words_for" = .ok evW ∧
       validateDefinition evW "liveness.words_for" ["u64"] "u64" = .ok vbW ∧
@@ -83,6 +84,14 @@ example (n : UInt64) :
   obtain ⟨evW, hfW, hvW⟩ := find_and_validate_of_wordsFor hvbW
   obtain ⟨evT, hfT, hvT⟩ := find_and_validate_of_tailMask hvbT
   exact ⟨evW, evT, vbW, vbT, w, mask, hfW, hvW, hfT, hvT, hevalW, hevalT, hmin, hmask⟩
+
+end LivenessBitmapContract
+
+open LivenessBitmapContract in
+theorem fileProof : RequiredTyped EvidenceData.bundle :=
+  ⟨claim_termination, claim_words_for_spec, claim_tail_mask_spec, claim_liveness_bitmap_composed⟩
+
+namespace LivenessBitmapContract
 
 open Lean in
 run_cmd do

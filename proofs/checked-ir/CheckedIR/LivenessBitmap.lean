@@ -22,7 +22,7 @@ def tailMaskDecoded : Except String ValidScalarBody :=
 
 def provenanceMatches : Bool :=
   let b := EvidenceData.bundle
-  b.format == "hirsel.evidence.v1" &&
+  b.format == "hirsel.evidence.v2" &&
   b.backend == "direct" &&
   b.build.mode == "standalone" &&
   b.build.imageSha256 == EvidenceData.expectedImageSha256 &&

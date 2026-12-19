@@ -191,7 +191,7 @@ def _check_mutation(label: str, old: str, new: str, want_selector: str, want_inp
     evidence = res["evidence"]
     assert evidence["build"]["image_sha256"] == res["candidate_sha256"]
     contracts = verify_cli.load_contracts(ROOT)
-    consumer_cfg = contracts["claims"]["hirsel.claim.liveness.bitmap.v1"]["consumers"]["lean4"]
+    consumer_cfg = contracts["claims"]["hirsel.claim.liveness.bitmap.v2"]["consumers"]["lean4"]
     proof = verify_cli.run_lean_consumer(evidence, consumer_cfg, root=ROOT)
     assert proof["result"] == "disproved", f"mutation {label} expected disproved, got {proof}"
     witness = proof["witness"]
@@ -491,7 +491,7 @@ def main() -> int:
             "compiler/hirsel-compiler", "--only", "liveness.bitmap", "--explain", "--no-cache",
         ])
         assert proc.returncode == 0, f"verify --no-cache failed:\n{proc.stdout}\n{proc.stderr}"
-        assert "PROVED liveness.bitmap (hirsel.claim.liveness.bitmap.v1)" in proc.stdout, proc.stdout
+        assert "PROVED liveness.bitmap (hirsel.claim.liveness.bitmap.v2)" in proc.stdout, proc.stdout
         assert f"image_sha256:    {c3_sha}" in proc.stdout, proc.stdout
         assert "C2==C3=True, resident==C3=True" in proc.stdout, proc.stdout
         print("PASS verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache", flush=True)

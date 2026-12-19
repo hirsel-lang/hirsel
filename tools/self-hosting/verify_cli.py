@@ -1,6 +1,6 @@
 """Opt-in checked-IR verification entry (`python3 -B tools/self-hosting/verify_cli.py`).
 
-Exports canonical `hirsel.evidence.v1` from the same successful resident standalone
+Exports canonical `hirsel.evidence.v2` from the same successful resident standalone
 request after final image placement, checks provenance and image identity against
 the verified C2==C3 fixed point, and runs the configured proof consumer uncached.
 """
@@ -244,7 +244,7 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
         raise Refused("resident standalone succeeded without returning canonical evidence")
 
     build_meta = evidence.get("build", {})
-    if evidence.get("format") != "hirsel.evidence.v1":
+    if evidence.get("format") != "hirsel.evidence.v2":
         raise Refused(f"unexpected evidence format: {evidence.get('format')!r}")
     if evidence.get("backend") != "direct":
         raise Refused(f"unexpected evidence backend: {evidence.get('backend')!r}")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reuse audited Lean verdicts; run the proof on a miss."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -171,6 +172,15 @@ def checked_ir():
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(project / path, dest)
         subprocess.run([*lake, 'build'], cwd=work, env=env, check=True)
+        # The typed claim's export is the shared base every recheck suffix extends;
+        # its pin must follow the claim sources.
+        for claim_id, claim in contracts['claims'].items():
+            base = claim['consumers']['lean4']['base']
+            exported = subprocess.run([*lake[:2], 'env', 'leanexport', base['module'], '--', *base['roots']],
+                                      cwd=work, env=env, check=True, capture_output=True).stdout
+            if len(exported) != base['bytes'] or hashlib.sha256(exported).hexdigest() != base['sha256']:
+                raise SystemExit(f'pinned typed-claim base mismatch for {claim_id}: '
+                                 f'{len(exported)} B {hashlib.sha256(exported).hexdigest()}')
 
 
 def main():

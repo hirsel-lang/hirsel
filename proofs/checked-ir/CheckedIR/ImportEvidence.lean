@@ -31,6 +31,12 @@ deriving instance ToExpr for KnownConst
 deriving instance ToExpr for ResultSig
 deriving instance ToExpr for Signature
 deriving instance ToExpr for BuildMeta
+deriving instance ToExpr for FailRecord
+deriving instance ToExpr for MemberSection
+deriving instance ToExpr for MemberRef
+deriving instance ToExpr for Member
+deriving instance ToExpr for DirectCallee
+deriving instance ToExpr for Dependencies
 deriving instance ToExpr for DefinitionEvidence
 deriving instance ToExpr for EvidenceBundle
 
@@ -58,7 +64,7 @@ elab "load_checked_evidence " path:str img:str src:str shl:str : command => do
   let wantImg := img.getString
   let wantSrc := src.getString
   let wantShl := shl.getString
-  if bundle.format != "hirsel.evidence.v1" then
+  if bundle.format != "hirsel.evidence.v2" then
     throwError "unexpected evidence format `{bundle.format}`"
   if bundle.backend != "direct" then
     throwError "unexpected evidence backend `{bundle.backend}`"

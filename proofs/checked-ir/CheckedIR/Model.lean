@@ -200,6 +200,64 @@ structure BuildMeta where
   shellDescriptorSha256 : String
   imageBytes : Nat
   imageSha256 : String
+  textOffset : Nat
+  textBytes : Nat
+  prefixBytes : Nat
+  deriving Repr, DecidableEq, BEq
+
+structure FailRecord where
+  insn : Nat
+  site : Nat
+  deriving Repr, DecidableEq, BEq
+
+structure MemberSection where
+  role : String
+  align : Nat
+  start : Nat
+  len : Nat
+  zero : Nat
+  deriving Repr, DecidableEq, BEq
+
+/-- A semantic reference of a placed member. The bitmap leaves carry none, and the
+decoder refuses any until their targets are modeled. -/
+structure MemberRef where
+  kind : String
+  sectionIndex : Nat
+  insn : Nat
+  field : Nat
+  width : Nat
+  addend : Int
+  pc : String
+  targetKind : String
+  targetId : Nat
+  deriving Repr, DecidableEq, BEq
+
+structure DirectCallee where
+  id : Nat
+  unit : String
+  name : String
+  deriving Repr, DecidableEq, BEq
+
+/-- Call dependencies of a definition. Only leaves are admitted for now. -/
+structure Dependencies where
+  directCallees : List DirectCallee
+  runtimeCallees : List String
+  deriving Repr, DecidableEq, BEq
+
+structure Member where
+  origin : Nat
+  revision : Nat
+  codeBytes : Nat
+  codeSha256 : String
+  linkOffset : Nat
+  sections : List MemberSection
+  refs : List MemberRef
+  entry : Nat
+  frame : Nat
+  status : Nat
+  returns : List Nat
+  calls : List Nat
+  fails : List FailRecord
   deriving Repr, DecidableEq, BEq
 
 structure DefinitionEvidence where
@@ -213,6 +271,8 @@ structure DefinitionEvidence where
   specialized : Bool
   reused : Bool
   bodySha256 : String
+  member : Member
+  dependencies : Dependencies
   signature : Signature
   body : Body
   deriving Repr, DecidableEq, BEq

@@ -143,6 +143,10 @@ private def sampleDef : DefinitionEvidence :=
         noalloc := false
         entryParams := 1 }
     bodySha256 := ""
+    member :=
+      { origin := 0, revision := 0, codeBytes := 0, codeSha256 := "", linkOffset := 0, sections := []
+        refs := [], entry := 0, frame := 0, status := 0, returns := [], calls := [], fails := [] }
+    dependencies := ⟨[], []⟩
     body := baseBody }
 
 theorem rejects_mismatched_definition :
