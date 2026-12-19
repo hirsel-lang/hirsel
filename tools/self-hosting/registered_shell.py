@@ -16,7 +16,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from tools.compiler_cycle.seed import package_units
+from tools.compiler_cycle.seed import BWRAP, package_units
 
 WORKER_LIMIT = 8 << 20
 
@@ -982,3 +982,15 @@ def publish_workers(compiler, kit, work, *, root, layout):
             names = [*registry, *names]
         with_source(compiler, kit, names, (work / f"{group}.hirsel").read_bytes(),
                     work / f"published-{group}", root=root, layout=layout)
+
+
+def require_bwrap():
+    """Refuse when the self-hosting sandbox cannot run; check before building."""
+    try:
+        probe = subprocess.run([BWRAP, "--unshare-all", "--ro-bind", "/", "/", "true"],
+                               capture_output=True, timeout=30)
+    except OSError as error:
+        raise SystemExit(f"source-shell needs {BWRAP}: {error}")
+    if probe.returncode:
+        raise SystemExit(f"source-shell needs a working {BWRAP}: rc {probe.returncode} "
+                         f"{probe.stderr.decode(errors='replace').strip()}")

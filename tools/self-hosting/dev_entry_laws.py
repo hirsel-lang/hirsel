@@ -17,7 +17,6 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import check_build_json_laws
-import cli_args_differential
 import cli_dev_loop
 import config_export_cli_laws
 import package_store_cli_laws
@@ -794,8 +793,13 @@ def main():
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
     check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
 
-    # End-to-end lock inspect --stdin [--json] and config export FILE --json laws directly through standalone hirsel.
-    cli_args_differential.check_lock_inspect_contracts(str(staged / "hirsel"), base_env=iso)
+    # Native Hirsel @test laws for hirsel-cli-args (help, explain, fmt, lock inspect, new --place, dispatch)
+    # and end-to-end config export FILE --json laws directly through standalone hirsel.
+    st, out, err = checkout("test", "hirsel-cli-args", "--json")
+    assert st == 0 and err == b"", (st, out[:200], err[:200])
+    cli_doc = json.loads(out)
+    assert cli_doc["result"]["passed"] is True and len(cli_doc["result"]["tests"]) >= 11, cli_doc
+    assert all(row["source"] == "executed" and row["passed"] is True for row in cli_doc["result"]["tests"])
     config_export_cli_laws.verify_all(str(staged / "hirsel"), base_env=iso)
 
     assert checkout("check", "hirsel-read-source") == accepted

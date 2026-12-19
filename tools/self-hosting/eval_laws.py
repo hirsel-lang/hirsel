@@ -268,7 +268,7 @@ def test_flag_validation_and_dev_forwarding(binary, tmp):
     p = run_eval(binary, [], cwd=tmp)
     assert p.returncode == 2 and "requires an expression" in p.stderr, (p.returncode, p.stderr)
 
-    # Bare `-` matches Rust `hirsel-cli-args` parser refusal (`cli_args_differential.py`)
+    # Bare `-` matches `compiler/hirsel-cli-args` parser refusal
     p = run_eval(binary, ["-"], cwd=tmp)
     assert p.returncode == 2 and "unknown option `-` for eval" in p.stderr, (p.returncode, p.stderr)
 

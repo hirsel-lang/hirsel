@@ -12,7 +12,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(HERE))
 
-import cli_args_differential
+import cli_startup
 from package_capture import capture
 from package_shell_laws import FILES
 from tools.compiler_cycle import development, seed, session
@@ -27,7 +27,7 @@ def check_owner(driver, kit, compiler_units, pin, work):
         code = re.sub(rb"//[^\n]*", b"", src)
         assert not re.search(rb"\b(Exec|Proc|exec)\b", code), "unexpected launch token"
     owner = [("dir_view", contract), ("dir_view", owner_src),
-             *cli_args_differential.units(cli_args_differential.explain_data(driver, kit, work))]
+             *cli_startup.cli_args_units(cli_startup.explain_data())]
     data = b"".join(source for _, source in owner)
     names = ", ".join(f'"{name}"' for name, _ in owner)
     ends = ", ".join(map(str, accumulate(len(source) for _, source in owner)))

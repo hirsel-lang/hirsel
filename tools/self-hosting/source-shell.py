@@ -14,7 +14,6 @@ import tempfile
 import zlib
 
 sys.path[:0] = [str(Path(__file__).absolute().parent), str(Path(__file__).resolve().parents[2])]
-import cli_args_differential
 from tools.compiler_cycle.seed import hcfg_list
 from codec_derivation import check_codec_derivation
 from discovery_frames import (
@@ -23,7 +22,7 @@ from discovery_frames import (
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
     check_reader_frames, check_uncaught, expect, expect_reader, paired_program, publish_workers, reader_frame,
-    registered_shell, source_reader, standalone, std_sources,
+    registered_shell, require_bwrap, source_reader, standalone, std_sources,
 )
 
 
@@ -968,11 +967,11 @@ def check_reader_protocol(reader):
 def run():
     from source_shell_producer import build_compiler
 
-    cli_args_differential.require_bwrap()
+    require_bwrap()
     with tempfile.TemporaryDirectory() as work:
         work = Path(work).resolve()
         compiler = build_compiler(work)
-        driver = cli_args_differential.stage_installed_driver(Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve(), work)
+        driver = Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel"
         worker_reference(driver, work)
         workers = worker_units(work, Path.cwd())
         kit = registered_shell(work)
@@ -991,7 +990,6 @@ def run():
         check_source_pin(c2, kit, work, reader)
         publish_workers(c2, kit, work, root=Path.cwd(), layout=standalone)
         check_workers(work, workers)
-        cli_args_differential.check(c2, kit, work, driver)
         print("registered Direct: C2 reproduces itself through the registered shell")
 
 

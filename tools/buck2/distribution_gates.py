@@ -292,11 +292,10 @@ def distribution_gates(out, call, Raw, reads, slots):
                             script="tools/tests/direct_dev_kit.py", data=[], needs_llvm=False,
                             files_env=dict(shell_files, HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")))
     shell_files.update(HIRSEL_PREPARED_INSTALL="//:hirsel-repro",
-                       HIRSEL_EXPLAIN_HELPER="//:toolchain-helpers[explain]",
                        HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")
     out.append("\n" + call("hirsel_script_test", name="direct-source-shell",
                             script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
-                            # The cli_args step sandboxes in bwrap: the pool image has none, and bwrap cannot nest
+                            # Self-compilation sandboxes in bwrap: the pool image has none, and bwrap cannot nest
                             # in the launcher's loopback namespace. CI runners install bubblewrap.
                             host=True, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1", "HIRSEL_TEST_DEV_CACHE": "1"},
                             data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
@@ -309,7 +308,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
                                      '"tools/self-hosting/source_shell_producer.py", "tools/self-hosting/registered_shell.py", '
                                      '"crates/hirsel-config-schema/rules/pkg_v1.Lock.witness", '
-                                     '"tools/self-hosting/discovery_frames.py", "tools/self-hosting/cli_args_differential.py", "tools/self-hosting/codec_derivation.py", "//tools/target-shell:child.hirsel", '
+                                     '"tools/self-hosting/discovery_frames.py", "tools/self-hosting/codec_derivation.py", "//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
                             owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",

@@ -1,10 +1,11 @@
 """Build the private launch fixture and its independent renderer laws with Direct."""
 
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
-import cli_args_differential
+from tools.compiler_cycle.seed import package_units
 from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache, gen_units
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
@@ -14,12 +15,59 @@ from tools.compiler_cycle.session import isolated_command
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tools/self-hosting"
+PACKAGE = ROOT / "compiler/hirsel-cli-args"
 FLAGS = ("--dir", ".")
+STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
+       "float", "float-ieee", "float-math", "cursor", "path_pattern", "path", "file", "dir", "io",
+       "sha256")
+LOCK_GUEST_UNITS = (
+    ("release_manifest", ("release_manifest", "lock_inspect")),
+    ("hook_ops", ("crypto", "digests", "hook_ops", "signatures", "storage", "machine", "guest_image",
+                  "cleanup", "packed", "stream", "maps", "scalar", "vectors", "sink")),
+    ("ml_verify", ("ml_verify",)), ("hook_kernel", ("argon2_kernel",)), ("hook_blake", ("argon2_blake",)),
+    ("hook_block", ("argon2_block",)), ("meter", ("meter",)), ("exec", ("exec",)), ("guest", ("guest",)),
+    ("validate", ("origins", "validate")), ("plan", ("plan",)), ("witness", ("witness",)), ("decode", ("decode",)),
+)
+
+
+def explain_data():
+    gen_units(ROOT, write=True)
+    return (PACKAGE / "diag_data.hirsel").read_bytes()
+
+
+def cli_args_units(data):
+    diag = [("diag", (ROOT / "compiler/hirsel-core-diag" / name).read_bytes())
+            for name in ("types.hirsel", "spec.hirsel", "cases.hirsel", "codec.hirsel", "explain.hirsel")]
+    units = [
+        ("core.sha3", (ROOT / "core/core/sha3.hirsel").read_bytes()),
+        *((f"std.{s.partition('-')[0]}", (ROOT / f"core/std/{s}.hirsel").read_bytes()) for s in STD),
+        ("std.data", (ROOT / "core/std/data.hirsel").read_bytes()),
+        ("std.lock", (ROOT / "core/std/lock-schema.hirsel").read_bytes()),
+        *((f"evaluator.{m}", (ROOT / f"compiler/hirsel-guest-eval/{m}.hirsel").read_bytes())
+          for m in ("docs_library", "environment_plan")),
+        *((f"evaluator.{m}", (ROOT / f"compiler/hirsel-guest-eval/{s}.hirsel").read_bytes())
+          for m, fs in LOCK_GUEST_UNITS for s in fs),
+        *((u, p.read_bytes()) for p, u in package_units(ROOT / "compiler/hirsel-format")),
+    ]
+    gen_units(ROOT, write=True)
+    units.extend([
+        *diag,
+        ("diag_data", data),
+        ("lock_witness_data", (PACKAGE / "lock_witness_data.hirsel").read_bytes()),
+        ("settings_data", (PACKAGE / "settings_data.hirsel").read_bytes()),
+    ])
+    manifest = (PACKAGE / "hirsel.hcfg").read_text()
+    units.extend(
+        (m, (PACKAGE / f).read_bytes())
+        for f, m in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest)
+        if f not in ("diag_data.hirsel", "lock_witness_data.hirsel", "settings_data.hirsel")
+    )
+    return units
 
 
 def startup_spec(startup):
     units = [("std." + stem.partition("-")[0], ROOT / "core/std" / (stem + ".hirsel"))
-             for stem in (*cli_args_differential.STD, "hex", "map", "order")]
+             for stem in (*STD, "hex", "map", "order")]
     units.extend(("evaluator." + name, ROOT / "compiler/hirsel-guest-eval" / (name + ".hirsel"))
                  for name in ("docs_library", "environment_plan"))
     table = ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands")
@@ -35,7 +83,7 @@ def startup_spec(startup):
 def version_spec(data):
     # The request laws call cli.arrange directly, without the installed driver entry.
     units = [("cli" if name == "main" else name, data)
-             for name, data in cli_args_differential.units(data)]
+             for name, data in cli_args_units(data)]
     units.extend(("main", HERE / f"cli_{name}.hirsel")
                  for name in ("version", "version_request", "version_request_laws", "version_laws"))
     return ComponentSpec("cli-version-laws", tuple(units))

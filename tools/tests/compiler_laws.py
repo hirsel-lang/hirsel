@@ -197,6 +197,8 @@ def main(argv=None):
         for member in args.members:
             problems += run_native(member, hirsel=hirsel)
         if not problems and args.members == list(DEFAULT_MEMBERS):
+            problems += run_native('hirsel-cli-args', hirsel=hirsel)
+        if not problems and args.members == list(DEFAULT_MEMBERS):
             import check_build_json_laws
             check_build_json_laws.verify_all("hirsel-source", hirsel=hirsel)
             print('check/build --json and Unicode LANG-11 consumer laws passed')
