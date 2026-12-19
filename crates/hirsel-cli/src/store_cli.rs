@@ -5,7 +5,6 @@ use crate::operator::{self, Answer, Ask, Class};
 use hirsel_cli_args::{Request, StoreOption as Opt};
 use hirsel_cli_launcher::operator_cli::store_process;
 use hirsel_core_ids::hex;
-use rustix::fs::Dir;
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -34,15 +33,6 @@ fn backup_target(to: &Path) -> io::Result<File> {
     let target = open_dir(to)?;
     wsl_storage::reject_opened(to, "Store backup target", &target)?;
     Ok(target)
-}
-
-fn dir_is_empty(dir: &File) -> io::Result<bool> {
-    for entry in Dir::read_from(dir)? {
-        if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn valid_export_name(name: &str) -> bool {
@@ -167,8 +157,8 @@ fn capture_and_seal_offline(source: File, target: File, custody: &Path) -> Resul
 
 fn online_backup(state: &Path, group_name: &str, to: &Path, custody: &Path) -> Result<i32, Error> {
     let target = backup_target(to)?;
-    if !dir_is_empty(&target)? {
-        return store_process::repeat_backup(&target, custody);
+    if let Some(status) = store_process::repeat_backup(&target, custody)? {
+        return Ok(status);
     }
     let answer = match ask_host(state, &Ask::Backup(group_name.to_owned()))? {
         Ok(answer) => answer,
@@ -321,8 +311,8 @@ pub(in crate::request) fn run(invocation: Request<Opt>) -> Result<i32, Error> {
             return Err(format!("usage: hirsel {usage}").into());
         };
         let target = backup_target(Path::new(to))?;
-        if !dir_is_empty(&target)? {
-            return store_process::repeat_backup(&target, &custody);
+        if let Some(status) = store_process::repeat_backup(&target, &custody)? {
+            return Ok(status);
         }
         let source = open_dir(from)?;
         return capture_and_seal_offline(source, target, &custody);

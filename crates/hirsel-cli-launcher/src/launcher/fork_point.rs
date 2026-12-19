@@ -5,6 +5,7 @@ use super::super::{
     spawn::layout::{BucketFounder, Destination, ForkReader},
 };
 use super::*;
+use crate::operator_cli::store_process::custody_scope;
 use hirsel_code_admission::ObjectKind;
 use hirsel_core_driver::code_store::CodeStore;
 use hirsel_core_ids::{ContentHash, hex};
@@ -271,10 +272,7 @@ fn remove_founder_scratch(forks: &File, attempt: &Attempt) -> io::Result<()> {
 
 impl DirectoryForks {
     fn lacks_custody(&self, tenant: &str) -> bool {
-        match crate::launcher::seat::read_custody_record(&self.state) {
-            Ok(custody) => custody.tenant != tenant,
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-        }
+        custody_scope(&self.state, Some(tenant)).is_ok_and(|custody| custody.is_none())
     }
 
     fn offer(&mut self, journal: &mut Journal, dispatch: Dispatch) -> Result<Event, Dispatch> {
@@ -327,10 +325,8 @@ impl DirectoryForks {
         links: &[UnixStream],
         job: &FounderTask,
     ) -> io::Result<()> {
-        let custody = crate::launcher::seat::read_custody_record(&self.state)?;
-        if custody.tenant != job.tenant {
-            return Err(malformed("fork founder custody tenant"));
-        }
+        let custody = custody_scope(&self.state, Some(&job.tenant))?
+            .ok_or_else(|| malformed("fork founder custody tenant"))?;
         let signer =
             hex::decode(&custody.signer).ok_or_else(|| malformed("fork checkpoint signer"))?;
         let (forks, lease) = worker_lease(&self.state)?;
@@ -424,10 +420,8 @@ impl DirectoryForks {
         links: &[UnixStream],
         job: &ForkPointRequest,
     ) -> io::Result<()> {
-        let custody = crate::launcher::seat::read_custody_record(&self.state)?;
-        if custody.tenant != job.tenant {
-            return Err(malformed("fork source custody tenant"));
-        }
+        let custody = custody_scope(&self.state, Some(&job.tenant))?
+            .ok_or_else(|| malformed("fork source custody tenant"))?;
         let signer =
             hex::decode(&custody.signer).ok_or_else(|| malformed("fork checkpoint signer"))?;
         let (_, lease) = worker_lease(&self.state)?;

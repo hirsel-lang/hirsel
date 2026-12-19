@@ -1,67 +1,8 @@
 use super::session::{Launch, Seat};
-use crate::sealed_store::{FLEET_WORKER, STORE_BACKUP_OPENER_PUBLIC_LEN, Vault};
-use hirsel_core_ids::hex;
+use crate::sealed_store::{FLEET_WORKER, Vault};
 use hirsel_core_net::{CredSource, secret_rights::*};
 use hirsel_launch::resolver::Ceiling;
-use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
-
-/// The backup custody record, STATE/backup/custody.json. store_tool writes it
-/// (core/programs/platform/store-tool-custody.hirsel); a seat reads its scope and signer.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CustodyRecord {
-    pub schema_version: u32,
-    pub deployment: String,
-    pub tenant: String,
-    pub signer: String,
-    pub epoch: u64,
-    pub recipients: Vec<String>,
-}
-
-pub(crate) fn read_custody_record(state: &Path) -> io::Result<CustodyRecord> {
-    let bytes = fs::read(state.join("backup/custody.json"))?;
-    let record: CustodyRecord = serde_json::from_slice(&bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let scope = |id: &str| !id.is_empty() && id.len() <= 255;
-    if record.schema_version != 1
-        || !scope(&record.deployment)
-        || !scope(&record.tenant)
-        || record.epoch == 0
-        || !hex::decode(&record.signer).is_some_and(|b| b.len() == 32)
-        || record.recipients.is_empty()
-        || record.recipients.len() > 64
-        || record
-            .recipients
-            .iter()
-            .any(|r| !hex::decode(r).is_some_and(|b| b.len() == STORE_BACKUP_OPENER_PUBLIC_LEN))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid backup custody record",
-        ));
-    }
-    Ok(record)
-}
-
-/// Custody for laws that run without an installation: the vault's checkpoint and first
-/// opener, and the record `hirsel store custody-init` would write for them.
-#[cfg(test)]
-pub(crate) fn test_custody(state: &Path, deployment: &str, tenant: &str) -> io::Result<()> {
-    let vault = Vault::at(state);
-    let record = CustodyRecord {
-        schema_version: 1,
-        deployment: deployment.to_owned(),
-        tenant: tenant.to_owned(),
-        signer: hex::encode(&vault.make_store_backup_checkpoint()?),
-        epoch: 1,
-        recipients: vec![hex::encode(&vault.make_store_backup_opener(1)?)],
-    };
-    fs::create_dir_all(state.join("backup"))?;
-    let mut text = serde_json::to_string(&record)?;
-    text.push('\n');
-    fs::write(state.join("backup/custody.json"), text)
-}
+use std::{io, path::Path};
 
 pub(super) enum Credentials {
     Sealed(String),
@@ -171,19 +112,14 @@ pub(super) fn checkpoint_rights(
     tenant: Option<&str>,
 ) -> io::Result<Vec<SecretRight>> {
     use crate::operator_cli::store_process::{
-        BackupRight, is_recording_or_replaying, resolve_backup_right,
+        BackupRight, custody_scope, is_recording_or_replaying, resolve_backup_right,
     };
     if is_recording_or_replaying() {
         return Ok(Vec::new());
     }
-    let custody = match read_custody_record(state) {
-        Ok(record) => record,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    if tenant.is_some_and(|tenant| custody.tenant != tenant) {
+    let Some(custody) = custody_scope(state, tenant)? else {
         return Ok(Vec::new());
-    }
+    };
     let mut key = resolve_backup_right(&Vault::at(state), BackupRight::Seal)?;
     key.label = label(FLEET_SEAT, SEAT_CHECKPOINT_KEY);
     Ok(vec![

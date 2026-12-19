@@ -10,7 +10,7 @@ use hirsel_envelope::{
 };
 use std::{
     fs::{DirBuilder, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -395,14 +395,66 @@ fn spawn_keyed(
     child.wait_with_output()
 }
 
-/// `hirsel store backup` into a target that already holds a sealed backup.
-pub fn repeat_backup(target: &File, custody: &Path) -> Result<i32, Error> {
+/// The backup custody record's scope, as store_tool reads it: the signer is the record's
+/// hex text.
+pub(crate) struct CustodyScope {
+    pub deployment: String,
+    pub tenant: String,
+    pub signer: String,
+}
+
+/// The scope of the custody record under `state`, or None when there is none or it belongs
+/// to another `tenant`. An unreadable or invalid record is InvalidData with store_tool's cause.
+pub(crate) fn custody_scope(
+    state: &Path,
+    tenant: Option<&str>,
+) -> io::Result<Option<CustodyScope>> {
+    // Absence needs no helper; store_tool reads and checks any record that exists.
+    if let Err(e) = state.join("backup/custody.json").symlink_metadata() {
+        return match e.kind() {
+            io::ErrorKind::NotFound => Ok(None),
+            _ => Err(e),
+        };
+    }
+    let (root, _stand_in) = custody_reader(state)?;
+    let output = command("store_tool", &root, &root)
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .arg("custody-scope")
+        .args(tenant.map(|tenant| hex::encode(tenant.as_bytes())))
+        .stdin(Stdio::null())
+        .output()?;
+    let invalid = |cause: &str| io::Error::new(io::ErrorKind::InvalidData, cause.trim().to_owned());
+    if !output.status.success() {
+        return Err(invalid(&String::from_utf8_lossy(&output.stderr)));
+    }
+    let bad = || invalid("store_tool: bad custody scope");
+    let text = String::from_utf8(output.stdout).map_err(|_| bad())?;
+    let scoped = |line: &str| hex::decode(line).and_then(|raw| String::from_utf8(raw).ok());
+    match text.lines().collect::<Vec<_>>()[..] {
+        [] => Ok(None),
+        [deployment, tenant, signer] => Ok(Some(CustodyScope {
+            deployment: scoped(deployment).ok_or_else(bad)?,
+            tenant: scoped(tenant).ok_or_else(bad)?,
+            signer: signer.to_owned(),
+        })),
+        _ => Err(bad()),
+    }
+}
+
+/// `hirsel store backup` into an existing target: store_tool reports a sealed backup the
+/// target already holds, or answers None for an empty target, which takes a fresh capture.
+pub fn repeat_backup(target: &File, custody: &Path) -> Result<Option<i32>, Error> {
     let (root, _stand_in) = custody_reader(custody)?;
-    let status = command("store_tool", target, &root)?
+    let output = command("store_tool", target, &root)?
         .arg("repeat-backup")
         .arg(shown(custody))
-        .status()?;
-    Ok(status_code(status))
+        .output()?;
+    if output.status.success() && output.stdout == b"empty\n" {
+        return Ok(None);
+    }
+    io::stdout().write_all(&output.stdout)?;
+    io::stderr().write_all(&output.stderr)?;
+    Ok(Some(status_code(output.status)))
 }
 
 /// Seals the export of `store_id` at `capture` into the empty `target`.
@@ -527,7 +579,7 @@ pub(crate) fn run_bucket_open(
 }
 
 /// Runs custody-init or custody-recipient in store_tool, generating the keys it asks for
-/// in the vault, and renders its answer as text or as the `command` envelope.
+/// in the vault, and shows the text line or envelope result it answers.
 fn custody_write(
     command_name: &'static str,
     custody: &Path,
@@ -536,7 +588,12 @@ fn custody_write(
 ) -> Result<i32, Error> {
     let root = custody_root(custody)?;
     let mut cmd = command("store_tool", &root, &root)?;
-    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mode = if json_out { "json" } else { "text" };
+    cmd.arg(&args[0])
+        .arg(shown(custody))
+        .arg(mode)
+        .args(&args[1..]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     drop(cmd);
     let mut keys = child.stdin.take();
@@ -563,11 +620,18 @@ fn custody_write(
         writer.write_all(publics.as_bytes())?;
     }
     drop(keys);
+    answer.read_to_string(&mut line)?;
     let status = child.wait()?;
     let line = line.trim_end();
-    if let Some(record) = line.strip_prefix("written ") {
-        let record: serde_json::Value = serde_json::from_str(record)?;
-        return Ok(custody_written(command_name, custody, record, json_out));
+    if let Some(written) = line.strip_prefix("written ") {
+        if !json_out {
+            println!("{written}");
+            return Ok(0);
+        }
+        let result: serde_json::Value = serde_json::from_str(written)?;
+        let mut envelope = Envelope::ok(command_name, ContractMode::Execute, Some(result));
+        envelope.outcome = Outcome::new("Written", Effect::Committed);
+        return Ok(hirsel_cli_args::render::emit_json(&mut envelope));
     }
     if let Some(refusal) = line.strip_prefix("refuse ") {
         let (field, message) = refusal.split_once(' ').unwrap_or((refusal, ""));
@@ -629,50 +693,6 @@ fn custody_refusal(
         RetryPolicy::None,
         field.map(str::to_owned),
     );
-    hirsel_cli_args::render::emit_json(&mut envelope)
-}
-
-fn custody_written(
-    command_name: &'static str,
-    custody: &Path,
-    record: serde_json::Value,
-    json_out: bool,
-) -> i32 {
-    let text = |key: &str| record[key].as_str().unwrap_or_default().to_owned();
-    let (signer, epoch) = (text("signer"), record["epoch"].clone());
-    let primary = record["recipients"][0].clone();
-    let initial = command_name == "store custody-init";
-    if !json_out {
-        let primary = primary.as_str().unwrap_or_default();
-        if initial {
-            println!(
-                "custody {} signer {signer} epoch {epoch} recipient {primary}",
-                custody.display()
-            );
-        } else {
-            println!(
-                "custody {} epoch {epoch} recipient {primary}",
-                custody.display()
-            );
-        }
-        return 0;
-    }
-    let mut result = serde_json::Map::new();
-    result.insert("custody".into(), serde_json::json!(custody));
-    if initial {
-        result.insert("deployment".into(), text("deployment").into());
-        result.insert("tenant".into(), text("tenant").into());
-    }
-    result.insert("signer".into(), signer.into());
-    result.insert("epoch".into(), epoch);
-    result.insert("recipient".into(), primary);
-    result.insert("recipients".into(), record["recipients"].clone());
-    let mut envelope = Envelope::ok(
-        command_name,
-        ContractMode::Execute,
-        Some(serde_json::Value::Object(result)),
-    );
-    envelope.outcome = Outcome::new("Written", Effect::Committed);
     hirsel_cli_args::render::emit_json(&mut envelope)
 }
 

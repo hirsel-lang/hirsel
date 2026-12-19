@@ -527,6 +527,10 @@ fn launch_place_and_seat_carrier_invariants() {
 fn streamed_seat_rights_and_object_link() {
     const LAW: &str = "launcher::laws::streamed_seat_rights_and_object_link";
     const ISOLATED: &str = "HIRSEL_LAW_STREAMED_SEAT_ISOLATED";
+    // store_tool reads the custody record, so the law runs from an installation.
+    if !super::admit::test_installation::in_installed_harness(LAW) {
+        return;
+    }
     if std::env::var_os(ISOLATED).is_none() {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let xdg = dir.path().join("xdg");
@@ -603,7 +607,9 @@ def check_unnamed_stream(fd):
     let streamed_state = super::private_dir(streamed_work.join("state")).unwrap();
     let init_checkpoint = |state: &Path| {
         use sha2::{Digest, Sha256};
-        crate::launcher::seat::test_custody(state, "deploy-a", "acme").unwrap();
+        let written =
+            crate::operator_cli::store_process::custody_init(state, "deploy-a", "acme", &[], false);
+        assert_eq!(written.unwrap(), 0);
         let vault = crate::sealed_store::Vault::at(state);
         let key = vault
             .resolve(crate::sealed_store::STORE_BACKUP_CHECKPOINT)
@@ -950,4 +956,20 @@ with open("standalone-ok", "w") as f:
         fs::read_to_string(standalone_state.join("groups/g/standalone-ok")).unwrap(),
         standalone_checkpoint
     );
+
+    // Another tenant's record gives a seat no checkpoint; a corrupt one refuses the seat
+    // instead of reading as no custody.
+    assert!(
+        super::seat::checkpoint_rights(&standalone_state, Some("other"))
+            .unwrap()
+            .is_empty()
+    );
+    let record = standalone_state.join("backup/custody.json");
+    let mut corrupt = fs::read(&record).unwrap();
+    corrupt.truncate(corrupt.len() - 2);
+    fs::write(&record, corrupt).unwrap();
+    let Err(refused) = super::seat::checkpoint_rights(&standalone_state, None) else {
+        panic!("a corrupt custody record gave the seat checkpoint rights");
+    };
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData, "{refused}");
 }

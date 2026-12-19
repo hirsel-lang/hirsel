@@ -2,6 +2,10 @@
 fn fork_dispatch_unsupported_before_any_offer() {
     const LAW: &str = "launcher::laws::fork_dispatch_unsupported_before_any_offer";
     const CASE: &str = "HIRSEL_LAW_FORK_DISPATCH_CASE";
+    // store_tool reads the custody record, so the law runs from an installation.
+    if !super::admit::test_installation::in_installed_harness(LAW) {
+        return;
+    }
     let Some(case) = std::env::var_os(CASE) else {
         for (case, recorded) in [
             ("recorded", true),
@@ -38,7 +42,14 @@ fn fork_dispatch_unsupported_before_any_offer() {
     let vault = crate::sealed_store::Vault::at(&state);
     vault.init([7u8; 32]).unwrap();
     if case != "missing" {
-        crate::launcher::seat::test_custody(&state, "deploy-a", "acme").unwrap();
+        let written = crate::operator_cli::store_process::custody_init(
+            &state,
+            "deploy-a",
+            "acme",
+            &[],
+            false,
+        );
+        assert_eq!(written.unwrap(), 0);
     }
     let mut launcher = Launcher::new(&state, Leader, || Ok(images(&root, &[SLEEP]))).unwrap();
     launcher.supervisor.bucket = Some(super::seat::Credentials::Sealed("fleet_bucket".into()));
