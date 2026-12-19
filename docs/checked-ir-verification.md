@@ -25,6 +25,12 @@ Useful options:
   resident standalone export (Lean verification is always uncached).
 - `--timeout <seconds>` — bound proof-consumer runtime (timeout returns exit `3`
   and `inconclusive`; prior successes are never reused).
+- `--out <new-dir>` — publish the selected claim's proof bundle (`evidence.json`,
+  `proof.zst` and the build's executable as `image`). The bundle is written to a
+  sibling staging directory and renamed into place without replacing anything,
+  only after native recheck proves it. A failure, refusal or timeout publishes
+  nothing, and an existing `<new-dir>` is refused. Without `--out` the bundle
+  lives in temporary storage.
 
 Exit codes: `0` proved, `1` disproved/unsupported/failed, `2` usage or contract
 refusal, `3` inconclusive (e.g. timeout).
@@ -84,11 +90,15 @@ succeed:
 ## Offline Recheck (`hirsel verify --recheck`)
 
 ```bash
-hirsel verify --recheck DIR --only liveness.bitmap --image FILE [--json]
+python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --no-cache --out proof
+mkdir offline && mv proof offline/ && mv offline/proof/image offline/compiler-elf && cd offline
+hirsel verify --recheck proof --only liveness.bitmap --image ./compiler-elf --json
 ```
 
-`DIR` holds `evidence.json` and `proof.zst`; `FILE` is the placed executable,
-read as data and never run. The launcher's built-in verifier, with no Lean
+`hirsel verify --recheck DIR --only CLAIM --image FILE [--json]` reads
+`evidence.json` and `proof.zst` from `DIR`; `FILE` is the placed executable,
+read as data and never run. A native producer command (`hirsel verify
+<package-dir>`) is deferred; `verify_cli.py` produces bundles. The launcher's built-in verifier, with no Lean
 installation:
 
 1. decompresses the installed base (`verify/checked-ir/base.zst`) and the proof

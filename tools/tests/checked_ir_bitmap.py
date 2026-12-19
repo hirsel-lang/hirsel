@@ -11,7 +11,9 @@ Covers:
 7. Negative controls: timeout -> inconclusive, unknown --only, tampered verify.json,
    tampered contract file, static validator/decoder negative tests.
 8. Zero proof-tool dependency for ordinary standalone builds (empty PATH).
-9. Native `hirsel verify --recheck` refuses a tampered ELF, tampered evidence, a missing
+9. `--out` publishes the proof bundle atomically only on success; moved into an empty
+   directory with the image beside it, native `hirsel verify --recheck` proves it offline.
+10. Native `hirsel verify --recheck` refuses a tampered ELF, tampered evidence, a missing
    dependency, a wrong theorem statement and a bad proof value.
 """
 
@@ -311,14 +313,43 @@ def _check_replay_negative_controls(
 
 def _check_negative_controls(work: Path) -> None:
     # 1. Timeout -> inconclusive (exit 3), never reusing prior success.
+    timed_out_parent = work / "timeout-out"
+    timed_out_parent.mkdir()
     proc = _run_cmd([
         sys.executable, "-B", str(ROOT / "tools/self-hosting/verify_cli.py"),
         "compiler/hirsel-compiler", "--only", "liveness.bitmap", "--timeout", "0.01", "--json",
+        "--out", str(timed_out_parent / "proof"),
     ])
     assert proc.returncode == 3, f"timeout expected exit 3, got {proc.returncode}: {proc.stdout}\n{proc.stderr}"
     rep = json.loads(proc.stdout)
     assert rep["result"] == "inconclusive", rep
-    print("PASS timeout -> inconclusive (exit 3)", flush=True)
+    assert list(timed_out_parent.iterdir()) == [], list(timed_out_parent.iterdir())
+    print("PASS timeout -> inconclusive (exit 3) and publishes nothing", flush=True)
+
+    # An existing --out path is never replaced or reported as this run's result.
+    earlier = work / "earlier-proof"
+    earlier.mkdir()
+    (earlier / "evidence.json").write_text("earlier", encoding="utf-8")
+    proc = _run_cmd([
+        sys.executable, "-B", str(ROOT / "tools/self-hosting/verify_cli.py"),
+        "compiler/hirsel-compiler", "--only", "liveness.bitmap", "--out", str(earlier),
+    ])
+    assert proc.returncode == 2 and "must name a new path" in proc.stderr, (proc.returncode, proc.stderr)
+    assert [p.name for p in earlier.iterdir()] == ["evidence.json"], list(earlier.iterdir())
+    assert (earlier / "evidence.json").read_text(encoding="utf-8") == "earlier"
+
+    # A rejected recheck after the whole bundle was written publishes nothing and leaves no staging.
+    rejected_parent = work / "rejected-out"
+    rejected_parent.mkdir()
+    reject = work / "rejecting-hirsel"
+    reject.write_text("#!/bin/sh\necho '{\"verdict\":\"rejected\",\"reason\":\"forced\"}'\nexit 1\n", encoding="utf-8")
+    reject.chmod(0o700)
+    with mock.patch.object(verify_cli, "install_recheck", return_value=reject):
+        report = verify_cli.verify_package(ROOT / "compiler/hirsel-compiler", only="liveness.bitmap",
+                                           out=rejected_parent / "proof")
+    assert report["result"] == "failed" and "forced" in report["claims"][0]["reason"], report
+    assert list(rejected_parent.iterdir()) == [], list(rejected_parent.iterdir())
+    print("PASS --out refuses an existing path and publishes nothing on a rejected recheck", flush=True)
 
     # 2. Unknown --only selector -> refused (exit 2).
     proc = _run_cmd([
@@ -358,15 +389,27 @@ def _check_negative_controls(work: Path) -> None:
     print("PASS negative controls (timeout, unknown --only, tampered manifest/contract, validator tests)", flush=True)
 
 
-def _check_recheck_negative_controls(work: Path) -> None:
-    contracts = verify_cli.load_contracts(ROOT)
-    cfg = contracts["claims"]["hirsel.claim.liveness.bitmap.v2"]["consumers"]["lean4"]
-    export = verify_cli._build_and_export(ROOT / "compiler/hirsel-compiler", ("liveness.words_for", "liveness.tail_mask"),
-                                          no_cache=False, work=work / "recheck-build")
-    keep = work / "recheck"
-    proof = verify_cli.run_lean_consumer(export["evidence"], cfg, claim_name="liveness.bitmap",
-                                         image=export["image"], root=ROOT, keep=keep)
-    assert proof["result"] == "proved", proof
+def _check_offline_recheck(published: Path, c3_sha: str, work: Path) -> Path:
+    assert [p.name for p in published.iterdir()] == ["proof"], list(published.iterdir())
+    assert sorted(p.name for p in (published / "proof").iterdir()) == ["evidence.json", "image", "proof.zst"]
+    offline = work / "offline"
+    offline.mkdir()
+    (published / "proof").rename(offline / "proof")
+    (offline / "proof/image").rename(offline / "compiler-elf")
+    assert verify_cli.sha256_file(offline / "compiler-elf") == c3_sha
+    proc = subprocess.run([str(dev_entry.staged_binary()), "verify", "--recheck", "proof", "--only", "liveness.bitmap",
+                           "--image", "./compiler-elf", "--json"], cwd=offline, capture_output=True, text=True,
+                          timeout=300)
+    verdict = json.loads(proc.stdout)
+    assert proc.returncode == 0 and verdict["verdict"] == "proved", (proc.returncode, verdict, proc.stderr[-500:])
+    assert sorted(p.name for p in offline.iterdir()) == ["compiler-elf", "proof"]
+    assert sorted(p.name for p in (offline / "proof").iterdir()) == ["evidence.json", "proof.zst"]
+    print(f"PASS offline recheck in an empty directory: {verdict['reason']}", flush=True)
+    return offline
+
+
+def _check_recheck_negative_controls(keep: Path) -> None:
+    """`keep` is the offline directory holding `proof/` and `compiler-elf` that recheck proved."""
     suffix = subprocess.run(["zstd", "-q", "-d", "-c", str(keep / "proof/proof.zst")],
                             capture_output=True, check=True).stdout.splitlines(keepends=True)
     # The suffix closes with fileProof; its first theorem is a lemma fileProof depends on.
@@ -385,7 +428,7 @@ def _check_recheck_negative_controls(work: Path) -> None:
         changed["thm"][field] = lemma["thm"][field]
         return [*suffix[:-1], json.dumps(changed, separators=(",", ":")).encode() + b"\n"]
 
-    image = bytearray((keep / "image").read_bytes())
+    image = bytearray((keep / "compiler-elf").read_bytes())
     image[-1] ^= 1
     (keep / "tampered.image").write_bytes(image)
     (keep / "evidence").mkdir()
@@ -397,10 +440,10 @@ def _check_recheck_negative_controls(work: Path) -> None:
                                                  encoding="utf-8")
     cases = (
         ("tampered ELF", "proof", "tampered.image", "the image is not the one the evidence names"),
-        ("tampered evidence", "evidence", "image", "the evidence is not the bundle the proof is about"),
-        ("missing dependency", proof_case("missing", suffix[:first] + suffix[first + 1:]), "image", "con-leche --verified rejected"),
-        ("wrong theorem", proof_case("wrong", retarget("type")), "image", "does not state"),
-        ("bad proof", proof_case("bad", retarget("value")), "image", "con-leche --verified rejected"),
+        ("tampered evidence", "evidence", "compiler-elf", "the evidence is not the bundle the proof is about"),
+        ("missing dependency", proof_case("missing", suffix[:first] + suffix[first + 1:]), "compiler-elf", "con-leche --verified rejected"),
+        ("wrong theorem", proof_case("wrong", retarget("type")), "compiler-elf", "does not state"),
+        ("bad proof", proof_case("bad", retarget("value")), "compiler-elf", "con-leche --verified rejected"),
     )
     hirsel = str(dev_entry.staged_binary())
     for label, proof_dir, image_name, reason in cases:
@@ -543,16 +586,20 @@ def main() -> int:
         _check_boundary_execution(c3_path, c3_sha, dev["kit"], work)
         _check_empty_path_build(c3_path, c3_sha, dev["kit"], units, work)
 
-        # Full uncached CLI verification.
+        # Full uncached CLI verification, publishing the proof bundle.
+        published = work / "published"
+        published.mkdir()
         proc = _run_cmd([
             sys.executable, "-B", str(ROOT / "tools/self-hosting/verify_cli.py"),
             "compiler/hirsel-compiler", "--only", "liveness.bitmap", "--explain", "--no-cache",
+            "--out", str(published / "proof"),
         ])
         assert proc.returncode == 0, f"verify --no-cache failed:\n{proc.stdout}\n{proc.stderr}"
         assert "PROVED liveness.bitmap (hirsel.claim.liveness.bitmap.v2)" in proc.stdout, proc.stdout
         assert f"image_sha256:    {c3_sha}" in proc.stdout, proc.stdout
         assert "C2==C3=True, resident==C3=True" in proc.stdout, proc.stdout
-        print("PASS verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache", flush=True)
+        print("PASS verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache --out", flush=True)
+        offline = _check_offline_recheck(published, c3_sha, work)
 
         w_words = _check_mutation(
             "words-for-65",
@@ -586,7 +633,7 @@ def main() -> int:
         )
         _check_replay_negative_controls(w_words, units, c3_path, c3_sha, dev["kit"], work)
         _check_negative_controls(work)
-        _check_recheck_negative_controls(work)
+        _check_recheck_negative_controls(offline)
     print("ALL CHECKED-IR BITMAP CHECKS PASSED", flush=True)
     return 0
 

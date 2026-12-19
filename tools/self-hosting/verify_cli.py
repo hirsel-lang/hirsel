@@ -7,7 +7,7 @@ the verified C2==C3 fixed point, and runs the configured proof consumer uncached
 
 from __future__ import annotations
 
-import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -52,7 +52,7 @@ RECHECK_CHECKER_REL = Path("libexec/hirsel/con-leche")
 def usage() -> str:
     return (
         "usage: python3 -B tools/self-hosting/verify_cli.py <package-dir> [--only <claim>] [--explain] "
-        "[--json] [--no-cache] [--timeout <seconds>]\n"
+        "[--json] [--no-cache] [--timeout <seconds>] [--out <new-dir>]\n"
     )
 
 
@@ -567,9 +567,12 @@ def recheck_native(
     image: Path,
     *,
     timeout_s: float,
-    keep: Path | None = None,
+    bundle: Path | None = None,
 ) -> dict:
-    """Export the proved theorem and accept it only when native `hirsel verify --recheck` does."""
+    """Export the proved theorem and accept it only when native `hirsel verify --recheck` does.
+
+    The proof bundle (`evidence.json`, `proof.zst`, `image`) is written to `bundle`, an empty
+    directory the caller owns, or to temporary storage."""
     base = consumer_cfg["base"]
     roots = [*base["roots"], consumer_cfg["theorem"]]
     exported = subprocess.run([*lake, "env", "leanexport", consumer_cfg["contract_module"], "--", *roots],
@@ -585,16 +588,17 @@ def recheck_native(
     if sha256_bytes(checker) != consumer_cfg["checker"]["sha256"]:
         raise Refused(f"{consumer_cfg['checker']['name']} in {sysroot} does not match its pin")
     hirsel = install_recheck(prefix, checker)
-    with contextlib.nullcontext(keep) if keep else tempfile.TemporaryDirectory(prefix="hirsel-recheck-") as td:
-        work = Path(td)
-        (work / "proof").mkdir(parents=True)
-        (work / "proof/evidence.json").write_bytes(
+    with tempfile.TemporaryDirectory(prefix="hirsel-recheck-") as td:
+        proof = bundle if bundle is not None else Path(td) / "proof"
+        proof.mkdir(exist_ok=True)
+        (proof / "evidence.json").write_bytes(
             json.dumps(evidence, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-        (work / "proof/proof.zst").write_bytes(_zstd(exported.stdout[base["bytes"]:]))
-        shutil.copyfile(image, work / "image")
-        cmd = [str(hirsel), "verify", "--recheck", "proof", "--only", claim_name, "--image", "image", "--json"]
+        (proof / "proof.zst").write_bytes(_zstd(exported.stdout[base["bytes"]:]))
+        shutil.copyfile(image, proof / "image")
+        cmd = [str(hirsel), "verify", "--recheck", proof.name, "--only", claim_name,
+               "--image", f"{proof.name}/image", "--json"]
         try:
-            proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=timeout_s)
+            proc = subprocess.run(cmd, cwd=proof.parent, capture_output=True, text=True, timeout=timeout_s)
         except subprocess.TimeoutExpired:
             return {"result": "inconclusive", "reason": f"native recheck timed out after {timeout_s:g}s"}
     try:
@@ -617,7 +621,7 @@ def run_lean_consumer(
     image: Path,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     root: Path = ROOT,
-    keep: Path | None = None,
+    bundle: Path | None = None,
 ) -> dict:
     lake_bin = _find_lake()
     src_dir = root / consumer_cfg["project_dir"]
@@ -665,7 +669,7 @@ def run_lean_consumer(
 
         if proc.returncode == 0:
             recheck = recheck_native(dst, [lake_bin, f"+{toolchain}"], consumer_cfg, claim_name, evidence, image,
-                                     timeout_s=max(1.0, timeout_s - (time.monotonic() - started)), keep=keep)
+                                     timeout_s=max(1.0, timeout_s - (time.monotonic() - started)), bundle=bundle)
             return {**recheck, "elapsed_ms": round((time.monotonic() - started) * 1000.0, 1), "witness": None}
 
         # Proof failed: run WitnessCheck to classify disproved vs unsupported vs failed.
@@ -702,6 +706,29 @@ def run_lean_consumer(
         }
 
 
+def _publish(staging: Path, out: Path) -> None:
+    """Durably rename the complete proof bundle to `out`, never replacing an existing path."""
+    for item in staging.iterdir():
+        with open(item, "rb") as f:
+            os.fsync(f.fileno())
+    for directory in (staging, out.parent):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    libc = ctypes.CDLL(None, use_errno=True)
+    at_fdcwd, rename_noreplace = -100, 1
+    if libc.renameat2(at_fdcwd, os.fsencode(staging), at_fdcwd, os.fsencode(out), rename_noreplace) != 0:
+        err = ctypes.get_errno()
+        raise Refused(f"cannot publish the proof bundle at {out}: {os.strerror(err)}")
+    fd = os.open(out.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def verify_package(
     pkg_dir: Path,
     *,
@@ -709,7 +736,10 @@ def verify_package(
     no_cache: bool = False,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     root: Path = ROOT,
+    out: Path | None = None,
 ) -> dict:
+    """Verify the selected claims. With `out`, publish the one claim's proof bundle there,
+    atomically and only when native recheck proved it; any other outcome leaves no `out`."""
     contracts = load_contracts(root)
     pkg_doc = load_package_manifest(pkg_dir)
     claims = pkg_doc["claims"]
@@ -719,7 +749,30 @@ def verify_package(
             raise Refused(f"no verification claim named `{only}` in {pkg_dir / 'verify.json'}")
     if not claims:
         raise Refused(f"no verification claims declared in {pkg_dir / 'verify.json'}")
+    staging: Path | None = None
+    if out is not None:
+        if len(claims) != 1:
+            raise Refused("`--out` writes one proof bundle; select its claim with `--only`")
+        if os.path.lexists(out):
+            raise Refused(f"`--out` must name a new path; {out} exists")
+        if not out.parent.is_dir():
+            raise Refused(f"`--out` parent directory {out.parent} does not exist")
+        staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
+    try:
+        report = _verify_claims(pkg_doc, claims, contracts, pkg_dir, no_cache=no_cache, timeout_s=timeout_s,
+                                root=root, bundle=staging)
+        if staging is not None and report["result"] == "proved":
+            _publish(staging, out)
+            staging = None
+            report["out"] = str(out)
+        return report
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
 
+
+def _verify_claims(pkg_doc: dict, claims: list, contracts: dict, pkg_dir: Path, *, no_cache: bool,
+                   timeout_s: float, root: Path, bundle: Path | None) -> dict:
     reports = []
     with tempfile.TemporaryDirectory(prefix="hirsel-verify-") as td:
         work_root = Path(td)
@@ -728,7 +781,7 @@ def verify_package(
             selectors = tuple(sub["selector"] for sub in pinned["subjects"])
             export = _build_and_export(pkg_dir, selectors, no_cache=no_cache, work=work_root / f"claim-{idx}")
             proof = run_lean_consumer(export["evidence"], consumer_cfg, claim_name=claim["name"],
-                                      image=export["image"], timeout_s=timeout_s, root=root)
+                                      image=export["image"], timeout_s=timeout_s, root=root, bundle=bundle)
             reports.append({
                 "name": claim["name"],
                 "claim_id": claim["claim_id"],
@@ -806,6 +859,8 @@ def format_report(report: dict, *, explain: bool) -> str:
                 lines.append("  diagnostics:")
                 for dline in c["diagnostics"].splitlines()[-12:]:
                     lines.append(f"    {dline}")
+    if report.get("out"):
+        lines.append(f"published proof bundle: {report['out']}")
     return "\n".join(lines) + "\n"
 
 
@@ -816,6 +871,7 @@ def parse_args(args: list[str], *, json_default: bool = False) -> dict:
     as_json = json_default
     no_cache = False
     timeout_s = float(DEFAULT_TIMEOUT_S)
+    out: str | None = None
     i = 0
     while i < len(args):
         arg = args[i]
@@ -825,6 +881,12 @@ def parse_args(args: list[str], *, json_default: bool = False) -> dict:
             if i + 1 >= len(args) or only is not None:
                 raise Refused("`--only` requires one claim name")
             only = args[i + 1]
+            i += 2
+            continue
+        if arg == "--out":
+            if i + 1 >= len(args) or out is not None:
+                raise Refused("`--out` requires one new directory path")
+            out = args[i + 1]
             i += 2
             continue
         if arg == "--explain":
@@ -866,6 +928,7 @@ def parse_args(args: list[str], *, json_default: bool = False) -> dict:
         "as_json": as_json,
         "no_cache": no_cache,
         "timeout_s": timeout_s,
+        "out": None if out is None else Path(os.path.abspath(out)),
     }
 
 
@@ -884,6 +947,7 @@ def main(args: list[str], *, json_default: bool = False) -> int:
             only=opts["only"],
             no_cache=opts["no_cache"],
             timeout_s=opts["timeout_s"],
+            out=opts["out"],
         )
     except Refused as exc:
         if opts["as_json"]:
