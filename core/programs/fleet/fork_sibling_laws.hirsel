@@ -1,0 +1,700 @@
+type SiblingCut {
+    fleet: Bytes,
+    tenant: Bytes,
+    pool: String,
+    bucket: s3.Bucket,
+    staged: String,
+    point: store.RestorePoint,
+    cut: platform.operator.ForkCut,
+    ck: CutLawSigner
+}
+
+type Sibling {
+    q: platform.operator.ForkReservation,
+    plan: store.ForkRestorePlan,
+    encoded: Bytes,
+    pred: store.Claim,
+    founded: List[String],
+    order: Bytes
+}
+
+@test
+fn fleet_serves_two_children_of_one_cut_through_retirement(
+    dir: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    for suffix in [false, true] {
+        let objects = s3.bucket.start(tasks, clock, s3.bucket.spec(9524))
+        sibling_journey(dir, network, clock, random, tasks, objects, suffix)
+        drop(s3.bucket.finish(take objects))
+    }
+    Ok(())
+}
+
+fn sibling_journey(
+    dir: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    objects: s3.bucket.Bucket,
+    suffix: bool,
+) waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let key = want_key(mut cl, random)
+    live.control_detach_heads(mut cl.control)
+    let client = janitor_client(objects, tasks, random, "")
+    let bucket = clone(s3.bucket_config(client))
+    live.control_heads(mut cl.control, bucket, tasks, [take client])
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let fleet = live.fleet_key(cl.deliveries)
+    let pool = result
+        .unwrap(store.pack_pool_root(result.unwrap(store.pack_pool_base("", fleet)), tenant))
+    let point = sibling_parent(objects, clock, random, tasks, ck, pool, suffix)
+    let start = host.wall_ms(clock)
+    let until = start + 3600000
+    let at = result
+        .unwrap(live.cut_stage_begin(
+        mut cl.control,
+        mut cl.db,
+        fleet,
+        tenant,
+        point,
+        [23; 16],
+        9,
+        [17; 32],
+        0,
+        1u64 << 24,
+        until,
+        start,
+    ))
+    let mut ready = false
+    for _ in 0u64 .. 64 {
+        let _ = result.unwrap(live.cut_stage_pump(mut cl.control, fleet, mut cl.db, clock))
+        let row = result
+            .unwrap(store.get(
+            result.unwrap(store.reader(cl.db)),
+            store.snapshot(cl.db),
+            cl.control.tables.cut_pins,
+            (clone(tenant), clone(at.key)),
+        ))
+        if let Some(pin) = row {
+            if pin.state == Pinned {
+                ready = true;
+                break
+            }
+        }
+    }
+    assert(ready)
+    let staged = store.cut_dir_root(
+        result.unwrap(store.cut_pool_base("", fleet)),
+        tenant,
+        at.key,
+        at.generation,
+    )
+    let sc = SiblingCut(
+        fleet: clone(fleet),
+        tenant: clone(tenant),
+        pool: clone(pool),
+        bucket: clone(bucket),
+        staged: clone(staged),
+        point: clone(point),
+        cut: platform.operator.ForkCut(
+            cut: option.unwrap(store.restore_point_cut(point)),
+            generation: at.generation,
+            scope: [17; 32],
+        ),
+        ck,
+    )
+    let pinned = sibling_refs(cl, at.generation)
+    let qa = sibling_reserve(mut cl, clock, random, key, sc, "kid-a", KID_A, KID_A_PLACE, [23; 16])
+    let qb = sibling_reserve(mut cl, clock, random, key, sc, "kid-b", KID_B, KID_B_PLACE, [42; 16])
+    assert(qa.1.child != qb.1.child)
+    assert(sibling_refs(cl, at.generation) == pinned + 2)
+    assert(sibling_grant(mut cl, random, key, qa.0, qa.0.generation, qa.0.stream.2) == None)
+    assert(sibling_grant(mut cl, random, key, qb.0, qb.0.generation, qb.0.stream.2) == None)
+
+    let a = sibling_publish(mut cl, dir, clock, random, tasks, objects, key, sc, qa.0, qa.1)
+    assert(sibling_grant(mut cl, random, key, qb.0, qb.0.generation, qb.0.stream.2) == None)
+    assert(sibling_grant(mut cl, random, key, a.q, a.q.generation + 1, a.q.stream.2) == None)
+    assert(sibling_grant(mut cl, random, key, a.q, a.q.generation, a.q.stream.2 + 1) == None)
+    assert(sibling_grant(mut cl, random, key, a.q, a.q.generation, a.q.stream.2) != None)
+    let b = sibling_publish(mut cl, dir, clock, random, tasks, objects, key, sc, qb.0, qb.1)
+    assert(sibling_grant(mut cl, random, key, b.q, b.q.generation, b.q.stream.2) != None)
+    assert(a.order != b.order && a.pred != b.pred)
+    for name in a.founded {
+        assert(!list.contains(b.founded, name))
+    }
+    sibling_ordered(cl, a)
+    sibling_ordered(cl, b)
+
+    let published = sibling_pool(objects, tasks, random, pool)
+    let mut parent = janitor_client(objects, tasks, random, "place/9/")
+    for name in cut_law_names(mut parent) {
+        result.unwrap(s3.erase(mut parent, name, s3.deadline_after_ms(parent, 30000)))
+    }
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, until + 1))
+    let expired = until + 1 + cl.control.pack_gc.grace_ms
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, expired))
+    let mut erased = janitor_client(objects, tasks, random, staged)
+    assert(list.len(cut_law_names(mut erased)) == 0)
+    assert(sibling_refs(cl, at.generation) == 2)
+    let at_expiry = sibling_pool(objects, tasks, random, pool)
+    assert(list.len(at_expiry) < list.len(published))
+    let mut inherited: List[String] = list.new()
+    for name in at_expiry {
+        if !list.contains(a.founded, name) && !list.contains(b.founded, name) {
+            list.push(mut inherited, clone(name))
+        }
+    }
+    assert(list.len(inherited) != 0)
+    for name in a.founded {
+        assert(list.contains(at_expiry, name))
+    }
+    for name in b.founded {
+        assert(list.contains(at_expiry, name))
+    }
+
+    sibling_write(objects, tasks, clock, random, sc, a, Some(clone(a.pred)), 201, suffix)
+    let after_a = sibling_pool(objects, tasks, random, pool)
+    sibling_write(objects, tasks, clock, random, sc, b, Some(clone(b.pred)), 202, suffix)
+    let written = sibling_pool(objects, tasks, random, pool)
+
+    sibling_retire(mut cl, clock, random, objects, tasks, sc, a)
+    assert(sibling_refs(cl, at.generation) == 1)
+    sibling_restart(mut cl, objects, tasks, random)
+    let first_seen = expired + 1
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, first_seen))
+    let _ = result
+        .unwrap(live.pack_gc_round(
+        mut cl.control,
+        mut cl.db,
+        fleet,
+        first_seen + cl.control.pack_gc.grace_ms,
+    ))
+    let survivor_packs = sibling_pool(objects, tasks, random, pool)
+    let mut kept: List[String] = list.new()
+    for name in written {
+        let only_a = list.contains(a.founded, name)
+            || (list.contains(after_a, name) && !list.contains(at_expiry, name))
+        if !only_a {
+            list.push(mut kept, clone(name))
+        }
+    }
+    assert(survivor_packs == kept)
+    for name in inherited {
+        assert(list.contains(survivor_packs, name))
+    }
+
+    sibling_write(objects, tasks, clock, random, sc, b, None, 202, suffix)
+    sibling_retire(mut cl, clock, random, objects, tasks, sc, b)
+    assert(sibling_refs(cl, at.generation) == 0)
+    let last_seen = first_seen + cl.control.pack_gc.grace_ms + 1
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, last_seen))
+    let _ = result
+        .unwrap(live.pack_gc_round(
+        mut cl.control,
+        mut cl.db,
+        fleet,
+        last_seen + cl.control.pack_gc.grace_ms - 1,
+    ))
+    assert(sibling_pool(objects, tasks, random, pool) == survivor_packs)
+    let _ = result
+        .unwrap(live.pack_gc_round(
+        mut cl.control,
+        mut cl.db,
+        fleet,
+        last_seen + cl.control.pack_gc.grace_ms,
+    ))
+    assert(list.len(sibling_pool(objects, tasks, random, pool)) == 0)
+    live.control_detach_heads(mut cl.control)
+    drop(move_done(take cl))
+}
+
+fn sibling_parent(
+    objects: s3.bucket.Bucket,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    ck: CutLawSigner,
+    pool: String,
+    suffix: bool,
+) -> store.RestorePoint waits {
+    let mut db = cut_law_opened(objects, clock, random, tasks, ck, pool, true)
+    let items = cut_law_items(mut db)
+    cut_law_put(mut db, items, 1)
+    cut_law_put(mut db, items, 2)
+    let ticket = result.unwrap(store.checkpoint(mut db))
+    result.unwrap(store.durable(mut db, ticket))
+    if suffix {
+        cut_law_put(mut db, items, 3)
+    }
+    let selected = store.version(store.snapshot(db))
+    cut_law_write(mut db, items, 2, 29)
+    if suffix {
+        cut_law_write(mut db, items, 3, 39)
+    }
+    result.unwrap(store.close(take db))
+    cut_law_mount(objects, tasks, random, ck, pool, selected)
+}
+
+fn sibling_reserve(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    key: Secret[Bytes],
+    sc: SiblingCut,
+    group: String,
+    request: String,
+    place: u64,
+    attempt: Inline[u8, 16],
+) -> (platform.operator.ForkReservation, store.ForkRestorePlan) waits {
+    let plan = store.ForkRestorePlan(
+        point: clone(sc.point),
+        child: result.unwrap(store.fork_restore_identity(random, sc.point.token.parent)),
+        attempt,
+    )
+    let want = signed_want(key, random, group, request, place)
+    let q = platform.operator.ForkReservation(
+        fleet: clone(sc.fleet),
+        request: clone(want.request),
+        place: want.place,
+        group: clone(want.group),
+        group_incarnation: want.group_incarnation,
+        candidate: 0,
+        node: want.node,
+        incarnation: want.incarnation,
+        scope: clone(want.scope),
+        stream: clone(want.stream),
+        attempt,
+        generation: 1,
+        plan: store.fork_plan_digest(plan),
+        binding: sc.point.binding,
+        child: plan.child,
+        pool: clone(sc.tenant),
+        cut: Some(clone(sc.cut)),
+    )
+    assert(send_fork_reserve(mut cl, clock, random, key, q) == ForkHeld)
+    (take q, take plan)
+}
+
+fn sibling_grant(
+    mut cl: MoveCluster,
+    random: Random,
+    key: Secret[Bytes],
+    q: platform.operator.ForkReservation,
+    generation: u64,
+    stream_lo: u64,
+) -> Option[platform.operator.StreamGrant] waits {
+    let entry = platform.operator.StreamEntry(
+        place: q.place,
+        node: q.node,
+        incarnation: q.incarnation,
+        root: clone(q.stream.0),
+        stream_hi: q.stream.1,
+        stream_lo,
+    )
+    let mut signature: Bytes = list.with_capacity(64)
+    let _ = result
+        .unwrap(secret.sign(
+        key,
+        Ed25519,
+        random,
+        platform.operator.stream_request_message(entry, generation, q.pool),
+        mut signature,
+    ))
+    law_grant(
+        mut cl,
+        platform.operator.StreamGrant(entry, generation, pool: clone(q.pool), signature),
+    )
+}
+
+fn sibling_publish(
+    mut cl: MoveCluster,
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    objects: s3.bucket.Bucket,
+    key: Secret[Bytes],
+    sc: SiblingCut,
+    q: platform.operator.ForkReservation,
+    plan: store.ForkRestorePlan,
+) -> Sibling waits {
+    let co: std.codec.Codec[store.ForkRestorePlan] = std.codec.of()
+    let mut encoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(co, mut encoded, plan))
+    let source = store.CutSource(
+        staged: janitor_client(objects, tasks, random, sc.staged),
+        code: janitor_client(objects, tasks, random, "code/"),
+        pool: clone(sc.pool),
+        checkpoint: cut_law_verify(sc.ck),
+        op_ms: 30000,
+    )
+    let scratch = fork_law_dir(dir)
+    let opening = store.writer_opening(Directory, 1u64 << 28, store.default_settings())
+    let planned = result
+        .unwrap(store.prepare_bucket_fork(
+        tasks,
+        Some(Cut(take source)),
+        scratch,
+        clock,
+        random,
+        opening,
+        plan,
+        store.ForkRestoreBytes(capture: 1u64 << 24, reseal: 0),
+        Some(clone(sc.pool)),
+        runner.verified_fork_release,
+    ))
+    let proof = option.unwrap(planned.cut)
+    let dst = janitor_client(
+        objects,
+        tasks,
+        random,
+        platform.fleet_place_bucket(sc.bucket, q.place).prefix,
+    )
+    let (
+        terms,
+        _,
+    ) = result
+        .unwrap(store.host_stream.fork_link_terms(
+        "",
+        q.stream.0,
+        RepFound(q.place),
+        clone(planned.keys.place),
+        clone(planned.keys.pool),
+        Some(clone(sc.pool)),
+        None,
+    ))
+    let facts = s3.LinkFacts(
+        endpoint: clone(sc.bucket.endpoint),
+        aws_region: clone(sc.bucket.aws_region),
+        bucket: clone(sc.bucket.bucket),
+        prefix: clone(s3.bucket_config(dst).prefix),
+        simulated: true,
+    )
+    let mut lanes = result.unwrap(s3.lane_pool(take dst, tasks, 1, 0))
+    let (sends, replies) = result.unwrap(s3.link_replies())
+    let (_, calls) = result.unwrap(s3.serve_link(mut lanes, take terms, take sends))
+    let mut found = result
+        .unwrap(s3.relayed(tasks, clock, random, Local(take calls, take replies), take facts))
+    let pred = result
+        .unwrap(store.found_cut_bucket(
+        tasks,
+        mut found,
+        store.RestoreNamespaces(source_place: None, host_stream: None),
+        scratch,
+        clock,
+        random,
+        opening,
+        plan,
+        proof,
+        Some(clone(sc.pool)),
+        30000,
+    ))
+    drop(take found)
+    drop(s3.finish_pool(take lanes))
+    let inspect = platform.operator.ForkInspection(
+        reservation: clone(q),
+        plan: clone(encoded),
+        output: clone(proof),
+        predecessor: clone(pred),
+    )
+    let finish = platform.operator.ForkFinish(
+        reservation: clone(q),
+        plan: clone(encoded),
+        predecessor: clone(pred),
+        inspection: Some(inspected_child(mut cl, clock, random, key, inspect)),
+        receipt: [41; 32],
+    )
+    submit_finish(mut cl, random, key, finish)
+    let sent = host.mono_ns(clock)
+    while option
+        .is_none(result
+        .unwrap(store.get(
+        result.unwrap(store.reader(cl.db)),
+        store.snapshot(cl.db),
+        cl.control.tables.fork_orders,
+        q.place,
+    ))) {
+        move_step(mut cl, clock, random)
+        check_time(clock, sent, "the first publication was never recorded")
+    }
+    let order = result.unwrap(cut_order(mut cl, clock, random, key, finish))
+    Sibling(
+        q: clone(q),
+        plan: clone(plan),
+        encoded: take encoded,
+        pred: take pred,
+        founded: sorted_names(planned.keys.pool),
+        order: take order,
+    )
+}
+
+fn sibling_write(
+    objects: s3.bucket.Bucket,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sc: SiblingCut,
+    s: Sibling,
+    first: Option[store.Claim],
+    private: u64,
+    suffix: bool,
+) waits {
+    let prefix = platform.fleet_place_bucket(sc.bucket, s.q.place).prefix
+    let mut opts = store.writer_opening(
+        Bucket(Lanes(s3.LaneConfig(requested_lanes: 1, lane_bytes: 1048576))),
+        1u64 << 28,
+        store.default_settings(),
+    )
+    opts.settings.create = Some(false)
+    opts.expect = Some(s.plan.child)
+    opts.binding = Some(clone(bytebuf.view_inline(sc.point.binding, 0, 32)))
+    opts.claim_auth = Some(
+        if let Some(pred) = view first {
+            store.ClaimAuth(
+                expect: Some(clone(pred)),
+                expect_progress: None,
+                attempt: result.unwrap(std.hex.decode_string(KID_B)),
+                class: Continue,
+            )
+        } else {
+            let mut head = janitor_client(objects, tasks, random, prefix)
+            let seen = result.unwrap(store.head_view(mut head, Some(s.plan.child), 30000))
+            store.ClaimAuth(
+                expect: Some(clone(seen.claim)),
+                expect_progress: Some(seen.progress),
+                attempt: result.unwrap(std.hex.decode_string(KID_C)),
+                class: Continue,
+            )
+        },
+    )
+    let auth = cut_law_authority(janitor_client(objects, tasks, random, prefix), sc.ck, sc.pool)
+    let mut child = result.unwrap(store.open_authority(tasks, take auth, clock, random, opts))
+    assert(store.identity(child) == s.plan.child)
+    let rows = result
+        .unwrap(store.table(mut child, "items", std.codec.key_u64(), std.codec.of_u64()))
+    let rd = result.unwrap(store.reader(child))
+    let snap = store.snapshot(child)
+    let inherited = result.unwrap(store.get(rd, snap, rows, 1u64))
+    let own = result.unwrap(store.get(rd, snap, rows, 2u64))
+    let selected = result.unwrap(store.get(rd, snap, rows, 3u64))
+    drop(take rd)
+    assert(inherited == Some(10))
+    assert(
+        selected
+            == (
+                if suffix {
+                    Some(30)
+                } else {
+                    None
+                }
+            ),
+    )
+    if option.is_some(first) {
+        assert(own == Some(20))
+        cut_law_write(mut child, rows, 2, private)
+    } else {
+        assert(own == Some(private))
+    }
+    result.unwrap(store.close(take child))
+}
+
+fn sibling_retire(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    objects: s3.bucket.Bucket,
+    tasks: Tasks,
+    sc: SiblingCut,
+    s: Sibling,
+) waits {
+    let place = s.q.place
+    let prefix = platform.fleet_place_bucket(sc.bucket, place).prefix
+    let mut dst = janitor_client(objects, tasks, random, prefix)
+    let saved_head = option.unwrap(law_fetch(mut dst, "head"))
+    result.unwrap(s3.erase(mut dst, "head", s3.deadline_after_ms(dst, 15000)))
+    let RemovalRecorded(_, ReadyToErase, _) = operator_ask(mut cl, RemovePlace(place)) else {
+        fail("a published child was not scheduled for retirement")
+    }
+    law_store(mut dst, "head", take saved_head)
+    cl.control.erases_sent_ns = 0
+    result.unwrap(live.erase_pump(mut cl.control, cl.deliveries, mut cl.db, mut cl.root.hub, clock))
+    let (_, detach, _, _) = erase_order_for(mut cl, clock, random, place, 1, 1)
+    assert(detach.step == Detach && detach.store == Some(s.plan.child))
+    assert(detach.pool == Some(clone(sc.pool)))
+    let mut other: Bytes = list.new()
+    for i in 0 .. list.len(sc.tenant) {
+        list.push(
+            mut other,
+            if i == 0 {
+                sc.tenant[i] ^ 1u8
+            } else {
+                sc.tenant[i]
+            },
+        )
+    }
+    let elsewhere = result
+        .unwrap(store.pack_pool_root(result.unwrap(store.pack_pool_base("", sc.fleet)), other))
+    let before = law_fetch(mut dst, "head")
+    let offers: List[Option[String]] = [None, Some(take elsewhere)]
+    for offered in offers {
+        let mut refused = law_retiring_removal(
+            janitor_client(objects, tasks, random, prefix),
+            detach,
+            None,
+        )
+        refused.pool = clone(offered)
+        let Error(
+            Foreign,
+        ) = store.prepare_place_tombstone(
+            janitor_client(objects, tasks, random, prefix),
+            random,
+            refused,
+            ["bucket"],
+            15000,
+        ) else {
+            fail("a tombstone admitted a pool other than the recorded one")
+        }
+        assert(law_fetch(mut dst, "head") == before)
+    }
+    let TerminalInstalled(
+        take pair,
+    ) = result
+        .unwrap(store.prepare_place_tombstone(
+        janitor_client(objects, tasks, random, prefix),
+        random,
+        law_retiring_removal(janitor_client(objects, tasks, random, prefix), detach, None),
+        ["bucket"],
+        15000,
+    )) else {
+        fail("the child tombstone did not install")
+    }
+    let started = host.mono_ns(clock)
+    let until_ms = loop {
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+        if let RemovalRecorded(
+            _,
+            Retained(until_ms),
+            _,
+        ) = operator_ask(mut cl, RemovePlace(place)) {
+            break until_ms
+        }
+        check_time(clock, started, "the child removal was never pinned on its tombstone")
+    }
+    for _ in 0u64 .. 4 {
+        let TerminalInstalled(
+            again,
+        ) = result
+            .unwrap(store.prepare_place_tombstone(
+            janitor_client(objects, tasks, random, prefix),
+            random,
+            law_retiring_removal(janitor_client(objects, tasks, random, prefix), detach, None),
+            ["bucket"],
+            15000,
+        )) else {
+            fail("a repeated child tombstone did not read back")
+        }
+        assert(again == pair)
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+    }
+    let RemovalRecorded(
+        _,
+        Retained(until_ms: held),
+        _,
+    ) = operator_ask(mut cl, RemovePlace(place)) else {
+        fail("a repeated cleanup moved the child out of retention")
+    }
+    assert(held == until_ms)
+}
+
+fn sibling_ordered(cl: MoveCluster, s: Sibling) waits {
+    let Some(
+        order,
+    ) = result
+        .unwrap(store.get(
+        result.unwrap(store.reader(cl.db)),
+        store.snapshot(cl.db),
+        cl.control.tables.fork_orders,
+        s.q.place,
+    )) else {
+        fail("a published child has no fork order")
+    }
+    assert(
+        order.0.reservation == s.q
+            && order.0.reservation.child == s.plan.child
+            && order.1 == s.order,
+    )
+}
+
+fn sibling_restart(
+    mut cl: MoveCluster,
+    objects: s3.bucket.Bucket,
+    tasks: Tasks,
+    random: Random,
+) waits {
+    let trace = replace(mut cl.control.slot_trace, None)
+    let bucket = option.unwrap(clone(cl.control.heads.root))
+    live.control_detach_heads(mut cl.control)
+    cl
+        .control = result
+        .unwrap(live.control_open(
+        cl.db,
+        0,
+        clone(cl.control.tables),
+        fleet_kernel.move_kernel.Settings(
+            max_outbox: None,
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        live.test_coordinates(),
+    ))
+    cl.control.slot_trace = take trace
+    live.control_heads(mut cl.control, bucket, tasks, [janitor_client(objects, tasks, random, "")])
+    cl
+        .deliveries = result
+        .unwrap(live.delivery_open(
+        cl.db,
+        cl.control.tables.removals,
+        clone(cl.deliveries.tables),
+        fleet_signer(random),
+    ))
+    result.unwrap(live.places_open(mut cl.control, mut cl.deliveries, cl.db))
+}
+
+fn sibling_refs(cl: MoveCluster, generation: u64) -> u64 waits {
+    let held = result
+        .unwrap(store.get(
+        result.unwrap(store.reader(cl.db)),
+        store.snapshot(cl.db),
+        cl.control.tables.cut_index_refs,
+        generation,
+    ))
+    match held {
+        Some(owners) => owners.refs,
+        None => 0,
+    }
+}
+
+fn sibling_pool(
+    objects: s3.bucket.Bucket,
+    tasks: Tasks,
+    random: Random,
+    pool: String,
+) -> List[String] waits {
+    let mut client = janitor_client(objects, tasks, random, pool)
+    sorted_names(cut_law_names(mut client))
+}
+
+fn sorted_names(names: List[String]) -> List[String] {
+    let mut out = clone(names)
+    list.sort_ordered(mut out)
+    take out
+}
