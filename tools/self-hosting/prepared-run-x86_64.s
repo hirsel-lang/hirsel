@@ -1041,6 +1041,8 @@ prepared_parallelism:
 # Poll up to 256 active Proc pidfds (packed in the high 32 bits of each Proc word).
 # Direct ABI: rdi = sret Result[u64, ExecError], rsi = &List[Proc], rdx = timeout_ms (i64).
 # Returns Ok(index) for the first ready slot, Ok(n) on timeout/timed-EINTR, or Error(Other(errno)).
+# When List[Proc] is empty and timeout_ms >= 0, installs stop-signal handlers (SIGHUP/SIGINT/SIGQUIT/SIGTERM)
+# once, sleeps via poll(NULL, 0, timeout_ms), and returns Error(Other(4)) (EINTR) if a stop signal fired.
 .globl prepared_poll_ready
 .hidden prepared_poll_ready
 .type prepared_poll_ready,@function
@@ -1058,7 +1060,7 @@ prepared_poll_ready:
     mov qword ptr [r12 + 8], 3
     mov qword ptr [r12 + 16], 22
     test r14, r14
-    jz .Lpr_done
+    jz .Lpr_empty
     cmp r14, 256
     jbe .Lpr_clamp_to
     mov r14, 256
@@ -1115,6 +1117,68 @@ prepared_poll_ready:
     mov [r12 + 8], rcx
     mov qword ptr [r12 + 16], 0
     jmp .Lpr_done
+.Lpr_empty:
+    test rdx, rdx
+    js .Lpr_done
+    mov rax, 2147483647
+    cmp rdx, rax
+    cmova rdx, rax
+    mov r15d, edx
+    cmp byte ptr [rip + .Lwatch_installed], 0
+    jne .Lpr_empty_check
+    lea rax, [rip + .Lwatch_sig_handler]
+    mov [rsp], rax
+    mov qword ptr [rsp + 8], 0x04000000
+    lea rax, [rip + .Lwatch_sig_restorer]
+    mov [rsp + 16], rax
+    mov qword ptr [rsp + 24], 0
+    mov edi, 1                       # SIGHUP
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13                      # rt_sigaction
+    syscall
+    mov edi, 2                       # SIGINT
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    mov edi, 3                       # SIGQUIT
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    mov edi, 15                      # SIGTERM
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    mov eax, 13
+    syscall
+    mov byte ptr [rip + .Lwatch_installed], 1
+.Lpr_empty_check:
+    cmp byte ptr [rip + .Lwatch_stopped], 0
+    jne .Lpr_eintr
+    test r15d, r15d
+    jz .Lpr_timeout
+    xor edi, edi
+    xor esi, esi
+    mov edx, r15d
+    mov eax, 7                       # poll(NULL, 0, timeout_ms)
+    syscall
+    cmp byte ptr [rip + .Lwatch_stopped], 0
+    jne .Lpr_eintr
+    cmp rax, -4                      # EINTR
+    je .Lpr_eintr
+    test rax, rax
+    js .Lpr_err
+    jmp .Lpr_timeout
+.Lpr_eintr:
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 8], 3
+    mov qword ptr [r12 + 16], 4
+    jmp .Lpr_done
 .Lpr_err:
     neg rax
     mov qword ptr [r12], 1
@@ -1129,4 +1193,18 @@ prepared_poll_ready:
     pop rbx
     finish
 .size prepared_poll_ready, .-prepared_poll_ready
+
+.Lwatch_sig_handler:
+    mov byte ptr [rip + .Lwatch_stopped], 1
+    ret
+
+.Lwatch_sig_restorer:
+    mov eax, 15                      # rt_sigreturn
+    syscall
+
+.section .bss
+.Lwatch_installed:
+    .byte 0
+.Lwatch_stopped:
+    .byte 0
 .section .note.GNU-stack,"",@progbits

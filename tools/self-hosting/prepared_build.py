@@ -85,6 +85,7 @@ def owner_units(
         ("evaluator.show_settings", (ROOT / "compiler/hirsel-guest-eval/show_settings.hirsel").read_bytes()),
         ("show_settings_cli", (HERE / "prepared_show_settings.hirsel").read_bytes()),
         ("serve_cli", (HERE / "prepared_serve.hirsel").read_bytes()),
+        ("watch_cli", (HERE / "prepared_watch.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 
