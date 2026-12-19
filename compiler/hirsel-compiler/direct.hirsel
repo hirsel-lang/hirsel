@@ -1037,16 +1037,42 @@ pub fn is_import(c: ir.Callee) -> bool {
     }
 }
 
-// The argument register of argument `i` of an import call: the module context takes
-// the register after the result buffer of an indirect call, or the first one.
-pub fn import_reg(i: u64, context: bool, indirect: bool) -> u8 {
-    let at: u64 = if indirect { 1 } else { 0 }
-    machine.arg_reg(if context && i >= at { i + 1 } else { i })
+// The word an import call passes at position `p`: the result buffer's address first when
+// the results return through memory, then the module context when passed, then the
+// arguments; six in registers and the rest in the outgoing words at the frame's bottom.
+pub fn import_word(p: u64, frame: u64) -> machine.Loc {
+    if p < machine.ARGS {
+        machine.Reg(machine.arg_reg(p))
+    } else {
+        machine.Slot(frame - 8 - 8 * (p - machine.ARGS))
+    }
 }
 
-// The register an import call takes the module context in.
-pub fn context_reg(indirect: bool) -> u8 {
-    machine.arg_reg(if indirect { 1 } else { 0 })
+// How many words an import call passes, and how many of them go on the stack.
+pub fn import_words(row: ir.CallRow) -> (u64, u64) {
+    let ir.Import(context: context, indirect: indirect, ..) = row.callee else { return (0, 0) }
+    let words: u64 = int.widen(row.args.len) + (if context { 1 } else { 0 }) + (if indirect { 1 } else { 0 })
+    (words, if words > machine.ARGS { words - machine.ARGS } else { 0 })
+}
+
+// The frame slot of word `k` of an indirect import's result buffer, just above the
+// call's stack arguments.
+pub fn import_buffer(stack: u64, k: u64, frame: u64) -> u64 {
+    frame - 8 - 8 * (stack + k)
+}
+
+// The outgoing words the import calls of `b` need at the bottom of the frame.
+fn import_out(b: ir.Body) -> u64 {
+    let mut out = 0u64
+    for row in b.calls {
+        if let ir.Import(indirect: indirect, ..) = row.callee {
+            let (_, stack) = import_words(row)
+            let buffer: u64 = if indirect { int.widen(row.results.len) } else { 0 }
+            let need = align16(8 * (stack + buffer))
+            if need > out { out = need }
+        }
+    }
+    out
 }
 
 type Builder {
@@ -1330,8 +1356,9 @@ fn inst_ops(
     Ok(())
 }
 
-// The SysV call through import slot `slot`: each argument in its register, the module
-// context from r15, then results in rax and rdx and no status to test.
+// The SysV call through import slot `slot`: the stack arguments through r10, the
+// register arguments, the result buffer's address and the module context from r15; then
+// results in rax and rdx, or read back from the buffer, and no status to test.
 fn import_ops(
     b: ir.Body,
     h: Homes,
@@ -1344,17 +1371,12 @@ fn import_ops(
     mut ops: List[machine.Op],
 ) -> Result[(), SelectError] {
     let n: u64 = int.widen(row.args.len)
-    let hidden: u64 = if context { 1 } else { 0 }
-    if !bl.contained || row.fail != None || n + hidden > machine.ARGS || row.results.len > 2 {
+    let first: u64 = (if context { 1 } else { 0 }) + (if indirect { 1 } else { 0 })
+    let results: u64 = int.widen(row.results.len)
+    if !bl.contained || row.fail != None || (indirect && results == 0) || (!indirect && results > 2) {
         return Error(Unsupported(inst: k))
     }
-    if indirect {
-        let buffer = if n == 0 { None } else { Some(b.args[int.widen(row.args.start)]) }
-        let Some(ir.ByAddress(_)) = buffer else { return Error(Unsupported(inst: k)) }
-        if row.results.len != 0 {
-            return Error(Unsupported(inst: k))
-        }
-    }
+    let (_, stack) = import_words(row)
     let mut dst: List[machine.Loc] = list.new()
     let mut src: List[machine.Loc] = list.new()
     let mut want: List[u64] = list.new()
@@ -1363,26 +1385,39 @@ fn import_ops(
             ir.ByValue(v) => ir.value_name(v),
             ir.ByAddress(a) => ir.address_name(b, a),
         }
-        list.push(mut dst, machine.Reg(import_reg(i, context, indirect)))
-        list.push(mut src, h.locs[name])
+        let at = import_word(first + i, h.frame)
+        if first + i >= machine.ARGS {
+            transfer(mut ops, machine.Reg(machine.R10), h.locs[name])
+            transfer(mut ops, at, machine.Reg(machine.R10))
+        } else {
+            list.push(mut dst, at)
+            list.push(mut src, h.locs[name])
+        }
         list.push(mut want, name)
     }
     parallel(mut ops, take dst, take src)
+    if indirect {
+        list.push(mut ops, machine.Lea(dst: machine.RDI, slot: import_buffer(stack, 0, h.frame)))
+    }
     if context {
-        list.push(mut ops, machine.Move(dst: machine.Reg(context_reg(indirect)), src: machine.Reg(machine.R15)))
+        let at = import_word(if indirect { 1 } else { 0 }, h.frame)
+        list.push(mut ops, machine.Move(dst: at, src: machine.Reg(machine.R15)))
     }
     for i in 0u64 .. n {
-        list.push(mut ops, machine.Expect(loc: machine.Reg(import_reg(i, context, indirect)), name: want[i]))
+        list.push(mut ops, machine.Expect(loc: import_word(first + i, h.frame), name: want[i]))
     }
     list.push(mut ops, machine.Call(member.Slot(slot)))
-    if row.results.len >= 1 {
-        let r = ir.value_name(b.pool[int.widen(row.results.start)])
-        result_to(mut ops, h.locs[r], r)
-    }
-    if row.results.len == 2 {
-        let r = ir.value_name(b.pool[int.widen(row.results.start) + 1])
-        transfer(mut ops, h.locs[r], machine.Reg(machine.RDX))
-        list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
+    for j in 0u64 .. results {
+        let r = ir.value_name(b.pool[int.widen(row.results.start) + j])
+        if indirect {
+            transfer(mut ops, machine.Reg(machine.RAX), machine.Slot(import_buffer(stack, j, h.frame)))
+            result_to(mut ops, h.locs[r], r)
+        } else if j == 0 {
+            result_to(mut ops, h.locs[r], r)
+        } else {
+            transfer(mut ops, h.locs[r], machine.Reg(machine.RDX))
+            list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
+        }
     }
     Ok(())
 }
@@ -1639,7 +1674,8 @@ pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
 
 // The machine plan of a body of contained code, which may call imports.
 pub fn select_contained(b: ir.Body) -> Result[machine.Plan, SelectError] {
-    let (h, _) = allocation(b, contained_pool())?
+    let (mut h, _) = allocation(b, contained_pool())?
+    h.frame = h.frame + import_out(b)
     plan(b, h, true)
 }
 

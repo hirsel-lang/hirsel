@@ -2,11 +2,14 @@
 //
 // Each body defines functions and declares the ones it calls by their closed instance.
 // Starting from the requested roots, every reached function is translated, selected,
-// checked and encoded by Direct; the members are linked in definition-path order, so the
-// text is a function of the set of functions, never of the order bodies arrive in. Calls
-// stay inside the text. Anything the projection cannot write exactly (a generic instance,
-// a runtime import, a constant pool, a root role that needs a PROG-9 descriptor) is
-// refused by name.
+// checked and encoded by Direct as contained code; the members are linked in
+// definition-path order, so the text is a function of the set of functions, never of the
+// order bodies arrive in. Calls between functions stay inside the text; a call of a
+// runtime row goes through that row's data slot, which the loader binds, so the image
+// lists the rows it imports and a fixup for each slot field. Anything the projection
+// cannot write exactly (a generic instance, a row PACK-7 does not load, a runtime
+// operation, a constant pool, a root role that needs a PROG-9 descriptor) is refused by
+// name.
 
 pub type Admitted {
     raw: Bytes,
@@ -33,6 +36,7 @@ pub const PROGRAM: u32 = 3
 const NO_DESCRIPTOR: u32 = 4294967295
 const X86_64_LINUX: u32 = 0
 const ALIGN: u32 = 64
+const REL32_DATA: u8 = 3
 
 type Def {
     body: u64,
@@ -79,15 +83,15 @@ fn defined(defs: Map[String, Def], name: String) -> Result[Def, String] {
     }
 }
 
-// The definition path each call of `g` reaches, in call order.
-fn callees(a: Admitted, g: hcompiler.ir.Body) -> Result[List[String], String] {
-    let mut out: List[String] = list.new()
+// The definition path each call of `g` reaches, in call order; None for a row import.
+fn callees(a: Admitted, g: hcompiler.ir.Body) -> Result[List[Option[String]], String] {
+    let mut out: List[Option[String]] = list.new()
     for c in g.calls {
-        let local = match c.callee {
-            hcompiler.ir.Direct(id) => id,
-            _ => return Error("a call that is not direct"),
+        match c.callee {
+            hcompiler.ir.Direct(id) => list.push(mut out, Some(definition(a.module, int.widen(id))?)),
+            hcompiler.ir.Import(..) => list.push(mut out, None),
+            _ => return Error("a call that is neither direct nor a row import"),
         }
-        list.push(mut out, definition(a.module, int.widen(local))?)
     }
     Ok(out)
 }
@@ -107,7 +111,9 @@ fn reach(bodies: List[Admitted], roots: List[Root]) -> Result[List[Reached], Str
         let a = view bodies[d.body]
         let g = core_direct.translate(a.raw, a.module, d.function)?
         let mut next = callees(a, g)?
-        while let Some(c) = list.pop(mut next) { list.push(mut work, take c) }
+        while let Some(c) = list.pop(mut next) {
+            if let Some(take name) = c { list.push(mut work, take name) }
+        }
         list.push(mut out, Reached(name: take name, def: d, graph: take g))
     }
     list.sort(mut out, fn(a: Reached, b: Reached) -> Order { order.compare(a.name, b.name) })
@@ -121,14 +127,17 @@ fn index_of(reached: List[Reached], name: String) -> Result[u32, String] {
     Error("\(name) was not reached")
 }
 
-// `g` with each call naming its callee's member instead of its body-local function.
+// `g` with each direct call naming its callee's member instead of its body-local function.
 fn relinked(a: Admitted, reached: List[Reached], g: hcompiler.ir.Body) -> Result[hcompiler.ir.Body, String] {
     let names = callees(a, g)?
     let mut out = clone(g)
     let mut calls: List[hcompiler.ir.CallRow] = list.new()
     for i in 0u64 .. list.len(g.calls) {
         let c = g.calls[i]
-        let callee = hcompiler.ir.Direct(index_of(reached, names[i])?)
+        let callee = match names[i] {
+            Some(name) => hcompiler.ir.Direct(index_of(reached, name)?),
+            None => c.callee,
+        }
         list.push(mut calls, hcompiler.ir.CallRow(callee: callee, args: c.args, results: c.results, fail: c.fail))
     }
     out.calls = calls
@@ -137,11 +146,11 @@ fn relinked(a: Admitted, reached: List[Reached], g: hcompiler.ir.Body) -> Result
 
 // Member `id`: the Direct code of `g`, which must be one code section entered at its start.
 fn compiled(name: String, g: hcompiler.ir.Body, id: u32) -> Result[hcompiler.member.Member, String] {
-    let p = match hcompiler.direct.select(g) {
+    let p = match hcompiler.direct.select_contained(g) {
         Ok(take p) => take p,
         Error(e) => return Error("\(name): \(hcompiler.direct_error.select_error_text(e, hcompiler.ir.names(g)))"),
     }
-    if let Error(f) = hcompiler.direct_check.plan(g, p) {
+    if let Error(f) = hcompiler.direct_check.contained_plan(g, p) {
         return Error("\(name): \(hcompiler.direct_error.check_fault_text(f))")
     }
     let m = match hcompiler.x86_64.encode(p, id, 0) {
@@ -154,11 +163,56 @@ fn compiled(name: String, g: hcompiler.ir.Body, id: u32) -> Result[hcompiler.mem
     for r in m.refs {
         match r.target {
             hcompiler.member.Function(_) => {},
-            _ => return Error("\(name): a runtime import or pool reference"),
+            hcompiler.member.Slot(_) => {},
+            _ => return Error("\(name): a runtime operation or pool reference"),
         }
     }
     if m.exec.entry != 0 { return Error("\(name): entered past the start of its code") }
     Ok(take m)
+}
+
+fn class_name(c: rows.Class) -> String {
+    match c {
+        rows.Pure => "pure",
+        rows.Metered => "metered",
+        rows.Task => "task",
+        rows.Provider => "provider",
+        rows.Foreign => "foreign",
+        rows.Exec => "exec",
+        rows.Launch => "launch",
+    }
+}
+
+// The rows `sites` import, ascending and each once, refused unless every one is of a
+// class the serving pool's PACK-7 mask admits: pure, metered, task or provider. The
+// refusal is the one the launcher parses back into its row, symbol and class.
+pub fn imports(sites: List[hcompiler.layout.SlotSite]) -> Result[List[u32], String] {
+    let table = rows.table()
+    let mut out: List[u32] = list.new()
+    for x in sites {
+        if !list.contains(out, x.row) { list.push(mut out, x.row) }
+    }
+    list.sort_ordered(mut out)
+    for row in out {
+        let r = view table[int.widen(row)]
+        match r.class {
+            rows.Pure | rows.Metered | rows.Task | rows.Provider => {},
+            _ => return Error("PACK-7: serving pool refuses import row \(row) (\(r.symbol), class \(class_name(r.class)))"),
+        }
+    }
+    Ok(take out)
+}
+
+// The loader's patch of each slot field: rip-relative to the end of the field, at the
+// row's word of the data section.
+fn slot_fixups(sites: List[hcompiler.layout.SlotSite]) -> List[hirsel_mod.Fixup] {
+    let mut out: List[hirsel_mod.Fixup] = list.new()
+    for x in sites {
+        let row: u64 = int.widen(x.row)
+        list.push(mut out, hirsel_mod.Fixup(site: int.narrow(x.field), kind: REL32_DATA, bias: 4, addend: 8 * row))
+    }
+    list.sort(mut out, fn(a: hirsel_mod.Fixup, b: hirsel_mod.Fixup) -> Order { order.compare(a.site, b.site) })
+    out
 }
 
 fn entry(r: Root, reached: List[Reached], spans: List[hirsel_mod.Span]) -> Result[hirsel_mod.Entry, String] {
@@ -185,6 +239,8 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
         Ok(take l) => l,
         Error(f) => return Error(hcompiler.direct_error.link_error("", Some(hcompiler.member.X86_64Linux), false, f)),
     }
+    let sites = hcompiler.layout.slot_sites(link)
+    let imported = imports(sites)?
     let mut spans: List[hirsel_mod.Span] = list.new()
     let mut names: List[Bytes] = list.new()
     for i in 0u64 .. list.len(reached) {
@@ -204,6 +260,6 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
                                    policy: t.policy, abi: hirsel_mod.abi(), compiler: t.compiler, coreir: t.coreir,
                                    text_align: ALIGN, data_align: ALIGN)
     Ok(hirsel_mod.Image(header: header, text: clone(link.image), data: list.filled(hirsel_mod.slot_bytes(), 0u8),
-                        imports: list.new(), text_fixups: list.new(), data_fixups: list.new(), entries: take entries,
+                        imports: take imported, text_fixups: slot_fixups(sites), data_fixups: list.new(), entries: take entries,
                         spans: take spans, names: take names, cfi: list.new(), sites: list.new()))
 }

@@ -1,6 +1,8 @@
 // Contained code calling SysV C imports through loader-bound slots. Registers follow the
-// SysV AMD64 psABI: integer arguments in rdi, rsi, rdx, rcx, r8, r9, a hidden result
-// buffer address first, two-word results in rax and rdx. The slot call is `call qword
+// SysV AMD64 psABI: integer arguments in rdi, rsi, rdx, rcx, r8, r9, then at [rsp],
+// [rsp + 8] and up at the call; a hidden result buffer address first; two-word results
+// in rax and rdx. The frame slot at offset `off` is [rbp - 8 - off], so [rsp + 8i] is
+// offset frame - 8 - 8i. The slot call is `call qword
 // [rip + disp32]`, FF /2 with ModRM 0x15, and the loader's x86-64 Rel32Data fixup
 // patches the four bytes that end it. Expected values are worked from those rules.
 
@@ -19,16 +21,31 @@ fn importer() -> String {
     #|
 }
 
-// Import row 5 returns through the buffer at a0; the context follows the buffer.
+// Import row 5 returns three words through its hidden buffer; the context follows the
+// buffer's address.
 fn buffered() -> String {
     #|graph v1
-    #|values 2
-    #|addr a0 = s0
+    #|values 5
     #|b0(v0):
-    #|  address a0
-    #|  call import.ctx.sret.5 (&a0, v0)
-    #|  v1 = read a0
-    #|  return v1
+    #|  v1, v2, v3 = call import.ctx.sret.5 (v0)
+    #|  v4 = add v1, v3 fail b1
+    #|  return v4
+    #|b1:
+    #|  propagate
+    #|
+}
+
+// Import row 9 takes nine words with its buffer and context, so the last three go on the
+// stack.
+fn spilled() -> String {
+    #|graph v1
+    #|values 9
+    #|b0(v0, v1, v2, v3, v4, v5):
+    #|  v6 = add v4, v5 fail b1
+    #|  v7, v8 = call import.ctx.sret.9 (v0, v1, v2, v3, v4, v5, v6)
+    #|  return v8
+    #|b1:
+    #|  propagate
     #|
 }
 
@@ -144,6 +161,26 @@ fn lands(l: layout.Link, r: u64, p: u64) -> bool {
     next + i32_at(l.image, l.starts[0] + x.field) == int.narrow(l.starts[p])
 }
 
+// Whether `ops` expect value `v` in frame slot `off`.
+fn expects(ops: List[machine.Op], off: u64, v: u64) -> bool {
+    for o in ops {
+        if let machine.Expect(loc: machine.Slot(x), name: n) = o {
+            if x == off && n == v { return true }
+        }
+    }
+    false
+}
+
+// Whether `ops` load the address of frame slot `off` into rdi.
+fn leads(ops: List[machine.Op], off: u64) -> bool {
+    for o in ops {
+        if let machine.Lea(dst: d, slot: x) = o {
+            if d == machine.RDI && x == off { return true }
+        }
+    }
+    false
+}
+
 fn writes_reg(p: machine.Plan, r: u8) -> bool {
     for blk in p.blocks {
         for o in blk.ops {
@@ -161,19 +198,62 @@ fn writes_reg(p: machine.Plan, r: u8) -> bool {
 fn import_arguments_follow_the_result_buffer_then_the_context() -> Result[(), ()] {
     let b = load(buffered())
     // Ordinary code keeps no context in r15, so it may not call an import.
-    let Error(direct.Unsupported(inst: 1)) = direct.select(b) else { fail("plain selection took an import") }
+    let Error(direct.Unsupported(inst: 0)) = direct.select(b) else { fail("plain selection took an import") }
     let p = contained_plan_of(b)
     assert(direct_check.contained_plan(b, p) == Ok(()))
     // The ordinary check has no context to pass.
-    assert(direct_check.plan(b, p) == Error(direct_check.Operands(inst: 1)))
+    assert(direct_check.plan(b, p) == Error(direct_check.Operands(inst: 0)))
     let (blk, at) = slot_call(p, 5)
-    let from = origin_at(p, blk, 1)
+    let from = origin_at(p, blk, 0)
     // The buffer address belongs in rdi and the context in rsi, not the other way.
     let flipped = exchanged(p, blk, from, at, machine.RDI, machine.RSI)
-    assert(direct_check.contained_plan(b, flipped) == Error(direct_check.Operands(inst: 1)))
+    assert(direct_check.contained_plan(b, flipped) == Error(direct_check.Operands(inst: 0)))
     // The value argument follows the context, in rdx.
     let late = exchanged(p, blk, from, at, machine.RSI, machine.RDX)
-    assert(direct_check.contained_plan(b, late) == Error(direct_check.Operands(inst: 1)))
+    assert(direct_check.contained_plan(b, late) == Error(direct_check.Operands(inst: 0)))
+    Ok(())
+}
+
+@test
+fn import_stack_arguments_sit_below_the_result_buffer() -> Result[(), ()] {
+    let b = load(spilled())
+    let p = contained_plan_of(b)
+    assert(direct_check.contained_plan(b, p) == Ok(()))
+    let (blk, at) = slot_call(p, 9)
+    let from = origin_at(p, blk, 1)
+    // v4, v5 and v6 are words 6, 7 and 8, at [rsp], [rsp + 8] and [rsp + 16]; the
+    // buffer follows them at [rsp + 24].
+    let ops = p.blocks[blk].ops
+    let expected: List[(u64, u64)] = [(p.frame - 8, 4), (p.frame - 16, 5), (p.frame - 24, 6)]
+    for (off, v) in expected {
+        assert(expects(ops, off, v))
+    }
+    assert(leads(ops, p.frame - 32))
+    // A buffer over the stack arguments lets the callee's results overwrite them.
+    let mut over = clone(p)
+    let mut swapped_stores = clone(p)
+    let mut seen = 0u64
+    for j in from .. at {
+        match p.blocks[blk].ops[j] {
+            machine.Lea(dst: d, slot: _) => {
+                over.blocks[blk].ops[j] = machine.Lea(dst: d, slot: p.frame - 8)
+            }
+            machine.Move(dst: machine.Slot(off), src: s) => {
+                if off == p.frame - 8 {
+                    swapped_stores.blocks[blk].ops[j] = machine.Move(dst: machine.Slot(p.frame - 16), src: s)
+                    seen += 1
+                } else if off == p.frame - 16 {
+                    swapped_stores.blocks[blk].ops[j] = machine.Move(dst: machine.Slot(p.frame - 8), src: s)
+                    seen += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    assert(seen == 2)
+    assert(direct_check.contained_plan(b, over) == Error(direct_check.Operands(inst: 1)))
+    // The seventh word in the eighth's place passes v5 where v4 belongs.
+    assert(direct_check.contained_plan(b, swapped_stores) != Ok(()))
     Ok(())
 }
 

@@ -27,51 +27,60 @@ fn group_import(b: ir.Body, g: Group) -> Option[ir.CallRow] {
     if imported(row.callee) { Some(row) } else { None }
 }
 
-// Whether `s` holds a SysV call of import `row` through slot `slot`: a result buffer's
-// address first for an indirect result, then the module context when passed, then the
-// other arguments in order, one register each.
-fn import_arguments(b: ir.Body, row: ir.CallRow, slot: u32, s: List[u64]) -> bool {
+// Whether the words before call `j` of `ops` pass import `row` through slot `slot` as
+// `direct.import_word` lays them out: the result buffer's address, set by the last op
+// before the context and the expectations, then the module context, then the arguments.
+fn import_arguments(b: ir.Body, c: Ctx, row: ir.CallRow, slot: u32, s: List[u64], ops: List[machine.Op], j: u64) -> bool {
     let ir.Import(row: r, context: context, indirect: indirect) = row.callee else { return false }
-    if r != slot || row.fail != None || row.results.len > 2 {
+    let results: u64 = int.widen(row.results.len)
+    if r != slot || row.fail != None || (indirect && results == 0) || (!indirect && results > 2) {
         return false
     }
+    let (words, stack) = direct.import_words(row)
     let mut want: List[u64] = list.new()
+    if indirect { list.push(mut want, UNKNOWN) }
+    if context { list.push(mut want, CONTEXT) }
     for i in int.widen(row.args.start) .. ir.end(row.args) {
         match b.args[i] {
             ir.ByValue(v) => list.push(mut want, ir.value_name(v)),
             ir.ByAddress(a) => list.push(mut want, ir.address_name(b, a)),
         }
     }
-    if indirect {
-        if row.args.len == 0 || row.results.len != 0 {
-            return false
-        }
-        let ir.ByAddress(_) = b.args[int.widen(row.args.start)] else { return false }
-    }
-    if context {
-        list.insert(mut want, if indirect { 1 } else { 0 }, CONTEXT)
-    }
-    if list.len(want) > machine.ARGS {
-        return false
-    }
-    for i in 0u64 .. list.len(want) {
-        if s[int.widen(machine.arg_reg(i))] != want[i] {
+    let first: u64 = if indirect { 1 } else { 0 }
+    for p in first .. words {
+        let Some(at) = index(c, direct.import_word(p, c.frame)) else { return false }
+        if s[at] != want[p] {
             return false
         }
     }
-    true
+    if !indirect {
+        return true
+    }
+    let mut k = j
+    while k > 0 {
+        k -= 1
+        match ops[k] {
+            machine.Expect(..) => {}
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(x)) if context && x == machine.R15 && d == machine.arg_reg(1) => {}
+            machine.Lea(dst: d, slot: off) => return d == machine.RDI && off == direct.import_buffer(stack, 0, c.frame),
+            _ => return false,
+        }
+    }
+    false
 }
 
-// What call `o` leaves: every register a call may change unknown, then a Direct callee's
-// results in rax and r11 with its status in rdx, or an import's results in rax and rdx.
+// What call `ops[j]` leaves: every register a call may change unknown, then a Direct
+// callee's results in rax and r11 with its status in rdx; or an import's results in rax
+// and rdx, or in its result buffer, with its stack arguments unknown.
 fn call_effects(
     b: ir.Body,
     c: Ctx,
     mut sc: Scratch,
-    o: machine.Op,
+    ops: List[machine.Op],
     i: u64,
     j: u64,
 ) -> Result[(), CheckFault] {
+    let o = ops[j]
     let import = group_import(b, sc.group)
     let slot = match o {
         machine.Call(member.Slot(s)) => Some(s),
@@ -79,7 +88,7 @@ fn call_effects(
     }
     match (import, slot) {
         (Some(row), Some(s)) => {
-            if !c.contained || !import_arguments(b, row, s, sc.state) {
+            if !c.contained || !import_arguments(b, c, row, s, sc.state, ops, j) {
                 return Error(Operands(inst: sc.group.inst))
             }
         }
@@ -110,6 +119,20 @@ fn call_effects(
         if machine.clobbered(int.narrow(r)) && !(c.contained && r == int.widen(machine.R15)) {
             sc.state[r] = UNKNOWN
             sc.live[0] = sc.live[0] & ~(1u64 << int.narrow(r))
+        }
+    }
+    if let Some(row) = import {
+        let (words, stack) = direct.import_words(row)
+        for p in machine.ARGS .. words {
+            let _ = set_live(c, mut sc.state, mut sc.live, direct.import_word(p, c.frame), UNKNOWN, i, j)?
+        }
+        let ir.Import(indirect: indirect, ..) = row.callee else { return Ok(()) }
+        if indirect {
+            for k in 0u64 .. int.widen(row.results.len) {
+                let at = machine.Slot(direct.import_buffer(stack, k, c.frame))
+                let _ = set_live(c, mut sc.state, mut sc.live, at, RESULT, i, j)?
+            }
+            return Ok(())
         }
     }
     let second = if slot == None { machine.R11 } else { machine.RDX }
