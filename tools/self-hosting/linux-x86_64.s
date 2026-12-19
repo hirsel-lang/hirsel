@@ -3752,3 +3752,39 @@
     mov rax, -36
     leave
     finish
+
+# dir_create_readonly(dir, path) atomically creates a read-only (0444, subject to
+# umask) write-only handle beneath a writable Dir without following any symlink.
+.section .text.dir_create_readonly,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4128
+    mov r9, 0x100000000
+    and r9, rdi
+    test r9, r9
+    jnz .Lcr_denied
+    mov edi, edi
+    mov QWORD PTR [rbp-24], 0x800c1  # O_CLOEXEC | O_WRONLY | O_CREAT | O_EXCL
+    mov QWORD PTR [rbp-16], 292      # 0444, subject to umask
+    mov QWORD PTR [rbp-8], 14        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    beneath_path .Lcr_denied, .Lcr_long
+    mov rdx, rbp
+    sub rdx, 24
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lcr_done
+    mov rdx, 0x200000000
+    or rax, rdx
+.Lcr_done:
+    leave
+    finish
+.Lcr_denied:
+    mov rax, -13
+    leave
+    finish
+.Lcr_long:
+    mov rax, -36
+    leave
+    finish

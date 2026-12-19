@@ -2239,3 +2239,63 @@
     mov x8, #215                     // munmap
     svc #0
     finish
+
+// dir_create_readonly(dir, path) atomically creates a read-only (0444, subject to
+// umask) write-only handle beneath a writable Dir without following any symlink.
+.section .text.dir_create_readonly,"ax"
+    tbnz x0, #32, .Lcr_denied
+    mov w0, w0
+    ldp x4, x5, [x1]
+    cmp x5, #4096
+    b.hs .Lcr_long
+    sub sp, sp, #32
+    movz x11, #0x00c1                // O_WRONLY | O_CREAT | O_EXCL
+    movk x11, #0x0008, lsl #16       // | O_CLOEXEC (0x80000)
+    mov x12, #292                    // 0444, subject to umask
+    stp x11, x12, [sp]
+    mov x3, #14                      // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    str x3, [sp, #16]
+    mov x2, sp
+    sub sp, sp, #4096
+    mov x1, sp
+    mov x6, #0
+    mov x7, #0
+1:  cmp x6, x5
+    b.eq 4f
+    ldrb w3, [x4, x6]
+    cbz w3, 5f
+    strb w3, [x1, x6]
+    add x6, x6, #1
+    cmp w3, #47
+    b.eq 3f
+    cmp w3, #46
+    b.ne 2f
+    add x7, x7, #1
+    b 1b
+2:  mov x7, #3
+    b 1b
+3:  cmp x7, #3
+    b.lo 5f
+    mov x7, #0
+    b 1b
+4:  cmp x7, #3
+    b.lo 5f
+    strb wzr, [x1, x6]
+    mov x3, #24
+    mov x8, #437
+    svc #0
+    add sp, sp, #4096
+    add sp, sp, #32
+    tbnz x0, #63, .Lcr_done
+    mov x10, #0x200000000
+    orr x0, x0, x10
+.Lcr_done:
+    finish
+5:  add sp, sp, #4096
+    add sp, sp, #32
+.Lcr_denied:
+    mov x0, #-13
+    finish
+.Lcr_long:
+    mov x0, #-36
+    finish
