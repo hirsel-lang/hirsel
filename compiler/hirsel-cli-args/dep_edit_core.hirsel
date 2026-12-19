@@ -975,6 +975,205 @@ pub fn dep_plan_json(manifest_paths: List[String], lock_rel: String, lock_change
     take out
 }
 
+pub fn dep_plan_digest(plan_json: String) -> String {
+    "sha256:\(watch_cli.hex_digest(std.sha256.hash(string.as_bytes(plan_json))))"
+}
+
+pub type UpdateDecisionReceipt {
+    plan_digest: String,
+    approved: bool,
+}
+
+fn json_parse_verdict(fields: IndexedSpan[std.json.Member], default_approved: bool) -> Result[bool, String] {
+    let Some(vnode) = std.json.find(fields, "verdict") else {
+        return Ok(default_approved)
+    }
+    let Some(vtext) = std.json.as_text(vnode) else {
+        return Error("invalid verdict in decision receipt")
+    }
+    if vtext == "approve" {
+        Ok(true)
+    } else if vtext == "refuse" {
+        Ok(false)
+    } else {
+        Error("invalid verdict in decision receipt")
+    }
+}
+
+fn json_has_held_fates(fields: IndexedSpan[std.json.Member]) -> bool {
+    if let Some(anode) = std.json.find(fields, "all") {
+        match anode {
+            Null => {},
+            _ => return true,
+        }
+    }
+    if let Some(enode) = std.json.find(fields, "entries") {
+        if let Arr(items) = enode {
+            if seq.len(items) > 0u64 {
+                return true
+            }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+pub fn dep_parse_update_receipt(raw: Bytes) -> Result[UpdateDecisionReceipt, String] {
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return Error("decision receipt is not valid UTF-8")
+    }
+    let mut out_digest = string.new()
+    let mut out_approved = true
+    let mut err_msg = string.new()
+    let mut ok = false
+    region r {
+        match std.json.parse(r, text) {
+            Error(_) => {
+                err_msg = "invalid JSON in decision receipt"
+            },
+            Ok(doc) => {
+                if let Obj(fields) = doc {
+                    if let Some(res_node) = std.json.find(fields, "result") {
+                        // Saved v2 PackageEdit receipt envelope
+                        if let Some(vnode) = std.json.find(fields, "v") {
+                            match std.json.as_u64(vnode) {
+                                Some(v) => {
+                                    if v != 2u64 {
+                                        err_msg = "expected a v2 package edit receipt"
+                                    }
+                                },
+                                None => {
+                                    err_msg = "expected a v2 package edit receipt"
+                                },
+                            }
+                        }
+                        if string.is_empty(err_msg) {
+                            if let Obj(rfields) = res_node {
+                                let mut action_ok = false
+                                if let Some(anode) = std.json.find(rfields, "action") {
+                                    if let Some(act) = std.json.as_text(anode) {
+                                        if act == "update" {
+                                            action_ok = true
+                                        }
+                                    }
+                                } else if let Some(cnode) = std.json.find(fields, "command") {
+                                    if let Some(cmd) = std.json.as_text(cnode) {
+                                        if cmd == "update" {
+                                            action_ok = true
+                                        }
+                                    }
+                                }
+                                if !action_ok {
+                                    err_msg = "expected update in the receipt"
+                                } else if json_has_held_fates(fields) || json_has_held_fates(rfields) {
+                                    err_msg = "expected the receipt's plan_digest and no held fates"
+                                } else if let Some(dnode) = std.json.find(rfields, "plan_digest") {
+                                    if let Some(dtext) = std.json.as_text(dnode) {
+                                        if !string.starts_with(dtext, "sha256:")
+                                            || string.byte_len(dtext) <= 7u64 {
+                                            err_msg = "invalid plan_digest in receipt"
+                                        } else {
+                                            match json_parse_verdict(fields, true) {
+                                                Ok(v1) => match json_parse_verdict(rfields, v1) {
+                                                    Ok(v2) => {
+                                                        out_digest = clone(dtext)
+                                                        out_approved = v2
+                                                        ok = true
+                                                    },
+                                                    Error(take m) => {
+                                                        err_msg = take m
+                                                    },
+                                                },
+                                                Error(take m) => {
+                                                    err_msg = take m
+                                                },
+                                            }
+                                        }
+                                    } else {
+                                        err_msg = "invalid plan_digest in receipt"
+                                    }
+                                } else {
+                                    err_msg = "missing plan_digest in receipt"
+                                }
+                            } else {
+                                err_msg = "invalid package edit receipt"
+                            }
+                        }
+                    } else if let Some(dnode) = std.json.find(fields, "plan_digest") {
+                        // Direct Decision JSON receipt: {"plan_digest":"sha256:...","verdict":"approve"|"refuse"}
+                        if json_has_held_fates(fields) {
+                            err_msg = "expected the receipt's plan_digest and no held fates"
+                        } else if let Some(dtext) = std.json.as_text(dnode) {
+                            if !string.starts_with(dtext, "sha256:")
+                                || string.byte_len(dtext) <= 7u64 {
+                                err_msg = "invalid plan_digest in decision receipt"
+                            } else if option.is_none(std.json.find(fields, "verdict")) {
+                                err_msg = "missing verdict in decision receipt"
+                            } else {
+                                match json_parse_verdict(fields, false) {
+                                    Ok(v) => {
+                                        out_digest = clone(dtext)
+                                        out_approved = v
+                                        ok = true
+                                    },
+                                    Error(take m) => {
+                                        err_msg = take m
+                                    },
+                                }
+                            }
+                        } else {
+                            err_msg = "invalid plan_digest in decision receipt"
+                        }
+                    } else {
+                        err_msg = "invalid package edit receipt"
+                    }
+                } else {
+                    err_msg = "decision receipt must be a JSON object"
+                }
+            },
+        }
+    }
+    if !ok {
+        return Error(take err_msg)
+    }
+    Ok(UpdateDecisionReceipt(plan_digest: take out_digest, approved: out_approved))
+}
+
+pub fn dep_verify_update_receipt(
+    receipt: UpdateDecisionReceipt,
+    recomputed_plan_json: String,
+) -> Result[bool, String] {
+    let current = dep_plan_digest(recomputed_plan_json)
+    if receipt.plan_digest != current {
+        return Error("the package plan changed; review the current plan")
+    }
+    Ok(receipt.approved)
+}
+
+pub fn dep_emit_package_edit_declined_json(
+    command: String,
+    plan_json: String,
+    operands: List[String],
+    evidence_json: String,
+) -> render.Output {
+    let digest = dep_plan_digest(clone(plan_json))
+    let mut out = string.from("{\"v\":2,\"command\":")
+    std.json.push_quoted(mut out, command)
+    string.push(
+        mut out,
+        ",\"contract\":\"submit\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Declined\",\"effect\":\"none\"},\"result\":{\"change\":\"declined\",\"plan\":\(plan_json),\"plan_digest\":",
+    )
+    std.json.push_quoted(mut out, digest)
+    string.push(mut out, ",\"action\":")
+    std.json.push_quoted(mut out, command)
+    string.push(
+        mut out,
+        ",\"intent\":\(dep_json_intent(operands)),\"committed\":[],\"pending\":[],\"evidence\":\(evidence_json)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+    )
+    render.Output(status: 0u8, out: take out, err: "")
+}
+
 pub fn dep_emit_package_edit_json(
     command: String,
     plan_mode: bool,
@@ -984,7 +1183,7 @@ pub fn dep_emit_package_edit_json(
     committed: List[String],
     evidence_json: String,
 ) -> render.Output {
-    let digest = "sha256:\(watch_cli.hex_digest(std.sha256.hash(string.as_bytes(plan_json))))"
+    let digest = dep_plan_digest(clone(plan_json))
     let contract = if plan_mode {
         "plan"
     } else {
