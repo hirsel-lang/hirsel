@@ -944,6 +944,12 @@ The native host binds this `u64` at startup. Default: 80. Replay memory includes
 
 The native host binds this `u64` at startup. Default: 65536. Explicit memory observation can track 1 through 1048576 entries. Exhaustion records lost state in the capture.
 
+<a id="host-prof-mem-rate"></a>
+
+## `host.prof.mem_rate`
+
+The native host binds this `u64` at startup. Default: 524288. Sampled memory takes one byte in this many on average, so an allocation of n bytes is included with probability 1 - (1 - 1/rate)^n. One samples every allocation; the ceiling is 1 TiB.
+
 <a id="host-prof-recorder-bytes"></a>
 
 ## `host.prof.recorder_bytes`

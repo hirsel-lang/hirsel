@@ -23,7 +23,7 @@ pub fn run(
     if mem == Some(MemMode::Exact) {
         return Err(LIVE_EXACT.into());
     }
-    perf::validate_settings(options.freq, options.stack_bytes)?;
+    perf::validate_settings(options.freq)?;
     let path = launch.executable.canonicalize()?;
     // A development slab script runs as `HOST SCRIPT ARGS...`, as Hirsel starts
     // every slab: the host is the executable and the script's image its text.
@@ -85,6 +85,7 @@ pub fn run(
     };
     stage.events(&events);
     let start = perf::monotonic_ns()?;
+    let cpu = crate::capture::process_cpu_ns()?;
     let producer = endpoint.map(|e| e.start(pid, start, false)).transpose()?;
     child
         .resume()
@@ -113,6 +114,7 @@ pub fn run(
             stage.record(record)?;
         }
     }
+    let profiler_cpu_ns = crate::capture::process_cpu_ns()?.saturating_sub(cpu);
     if let Some(options) = launch.observation {
         stage.observations(
             options,
@@ -140,6 +142,7 @@ pub fn run(
             events,
             flight,
             perf_buffers,
+            profiler_cpu_ns,
         },
     )?;
     Ok(status)
@@ -152,7 +155,7 @@ pub(super) fn open_perf(
     enable_on_exec: bool,
 ) -> Result<(PerfGroup, Vec<Event>, String, bool)> {
     let mut events = perf::events(options.pmu.unwrap_or("cycles"))?;
-    let open = |events: &[Event]| {
+    let open = |events: &mut [Event]| {
         let plan = perf::Plan::sampling(
             cpus.len(),
             events.len(),
@@ -161,7 +164,7 @@ pub(super) fn open_perf(
             enable_on_exec,
         )
         .map_err(|e| (e, events[0]))?;
-        let open = |kernel| {
+        let mut open = |kernel| {
             let mut plan = plan;
             loop {
                 let mut group = PerfGroup::new();
@@ -177,6 +180,7 @@ pub(super) fn open_perf(
                 ) {
                     Ok(()) => return Ok(group),
                     Err((ref err, _)) if plan.reduce(err) => continue,
+                    Err((ref err, event)) if perf::imprecise(events, event, err) => continue,
                     Err(err) => return Err(err),
                 }
             }
@@ -196,7 +200,7 @@ pub(super) fn open_perf(
             Err(err) => Err(err),
         }
     };
-    match open(&events) {
+    match open(&mut events) {
         Ok((group, reason, kernel)) => Ok((group, events, reason, kernel)),
         Err((first, event))
             if options.pmu.is_none()
@@ -207,7 +211,7 @@ pub(super) fn open_perf(
         {
             let reason = format!("{} unavailable: {first}", event.name);
             events[0] = perf::CPU_CLOCK;
-            let (group, kernel_reason, kernel) = open(&events).map_err(|(err, event)| {
+            let (group, kernel_reason, kernel) = open(&mut events).map_err(|(err, event)| {
                 format!("{reason}; fallback {}", perf::open_error(err, event))
             })?;
             let reason = if kernel_reason.is_empty() {

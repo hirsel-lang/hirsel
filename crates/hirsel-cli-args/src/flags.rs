@@ -220,7 +220,7 @@ flags! {
     ProfRows ["--limit"] "ROWS" => "Return at most this many rows (default 20, 1024 per timeline track).";
     ProfDepth ["--depth"] "FRAMES" => "Include at most this many frames above or below the function (default 5).";
     ProfMinDeltaPct ["--min-delta-pct"] "PERCENT" => "Omit matched functions below this absolute change (default 1.0).";
-    ProfFormat ["--format"] "pprof" => "Write standard pprof protobuf.";
+    ProfFormat ["--format"] "pprof|folded" => "Write a pprof protobuf or folded stack text.";
     UpgradeCheck ["--check"] => "Check whether a toolchain change is available.";
     UpgradeDryRun ["--dry-run"] => "Show the selected asset and checksum.";
     UpgradeVersion ["--version"] "<ver>" => "Select an exact SemVer release, including an older release.";

@@ -202,6 +202,12 @@ profiler retries with user-only events and records the reason in
 `user_only` or `unavailable`. When requested kernel samples are absent,
 the summary warns with `kernel_samples_unavailable` or `no_kernel_samples`.
 
+Hardware events request `precise_ip` 2, which bounds sample skid through
+PEBS on Intel or IBS on AMD. When perf refuses a level, the profiler retries
+that event one level lower, down to 0. The `precise_ip` object in
+`run_meta` maps each sampling event to the level it was opened with.
+Software events such as `cpu-clock` always use 0.
+
 The unwinder reads DWARF CFI (`.eh_frame`, `.debug_frame`) with gimli and
 uses the captured stack and registers. A Mach-O image's linker keeps an
 `__eh_frame` FDE only where compact unwind cannot state the rules, so for
@@ -484,10 +490,12 @@ selection only after reviewing its identifiers and symbols.
 
 `prof replay --mem` observes a serial replay using the recorded tape's
 divergence check. A bare `--mem` selects sampled mode. `--mem=sampled` samples
-backing allocations with a 512 KiB mean geometric byte interval. An allocation
-of `n` bytes is included with
-probability `1 - (1 - 1/524288)^n`. The estimate weights its count and bytes
-by the inverse of that probability. `--mem=exact` records every observed
+backing allocations with a geometric byte interval whose mean is the
+[memory sampling rate](../operator-settings.md#host-prof-mem-rate), 512 KiB by
+default. Set it with `--set host.prof.mem_rate=BYTES`. An allocation of `n`
+bytes is included with probability `1 - (1 - 1/rate)^n`, and `run_meta`
+records the rate as `host.prof.mem_rate`. The estimate weights its count and
+bytes by the inverse of that probability. `--mem=exact` records every observed
 backing lifetime and tracks the peak membership in bounded runtime storage.
 The offline importer unwinds the captured registers and stack bytes with
 the same CFI evaluator as CPU profiles, then aggregates by callsite.
@@ -523,7 +531,7 @@ concurrently, and forcing them to run serially would change scheduling.
 
 `prof run --mem` profiles a live process with sampling only; `--mem=exact`
 refuses and names replay. Each worker has its own sampler with the same
-512 KiB mean byte interval and records stack snapshots in its own chunks.
+mean byte interval and records stack snapshots in its own chunks.
 A sampled allocation marks its address bucket so a free on any worker can
 skip the live sample lookup when that bucket is empty. More simultaneous samples than the observation entry budget or a free on a thread
 without a runtime stream counts toward `mem_state_lost`.
@@ -556,7 +564,13 @@ would miss everything the process allocated before it.
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
 Except for the standalone timeline, every JSON query includes `quality` and `result`. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
-and one, a `verdict` and `warnings`. A host-root stack is a successful
+and one, a `verdict` and `warnings`. A capture made by `prof run`, `prof attach`
+or `prof replay` records `profiler_cpu_ns`. That value is the CPU time the profiler
+process itself spent from the target's start through its final perf drain,
+including perf reads, the task-event receiver and staging. Quality divides it
+by `duration_ns` and reports the result as `profiler_cpu_pct`. The value
+excludes the in-process runtime recorder and the kernel's PMU interrupt
+cost, which the target pays. A host-root stack is a successful
 unwind, whether it ends at a native thread's root or at a host stack
 boundary. Its share describes how much of the capture reached host roots.
 A share is null when no samples were captured. Query results encode
@@ -597,8 +611,15 @@ the scope is unknown and compares only with another unknown scope.
 Each row reports base and head sums of raw sample periods and their
 difference, head minus base. The result identifies functions found in only
 one capture. `--min-delta-pct` defaults to 1.0 and filters matched functions
-by absolute percent change. `statistical_noise` flags possible sampling
-noise for all events, including `instructions`. The result includes
+by absolute percent change. Each row also reports `p_value` and
+`significant`. The p-value comes from a two-sided pooled two-proportion
+z-test. The test compares the function's share of the event's samples in
+each capture, counting leaf samples for self cost and samples anywhere in
+the stack for inclusive cost. A Holm correction over every compared function
+holds the family-wise error rate at 0.05. A row is `significant` when it
+survives that correction. `statistical_noise` is true when no function
+does, so a self-diff or a difference within sampling noise reports it for
+every event, including `instructions`. The result includes
 `head_quality` alongside the outer `quality` for the base capture.
 `comparison_warnings` names differences in capture mode, command line,
 sampling frequency, duration, enabled collections and memory mode. It includes `capture_quality`
@@ -644,6 +665,12 @@ CPU samples.
 requested path. It preserves mapping addresses, inline frame order and one
 value per event. Values that exceed the signed
 64-bit fields in pprof are refused.
+
+`prof export --format folded` writes folded stack text for flame graph
+tools. It emits one `root;...;leaf weight` line per distinct stack of the
+primary event. The weight is the stack's summed sample period, and lines
+are sorted by stack. Frame labels match `prof top`. Inside a label, `;`
+becomes `:` and line breaks become spaces.
 
 ## Runtime archives
 

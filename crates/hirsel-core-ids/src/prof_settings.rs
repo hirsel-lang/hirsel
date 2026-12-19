@@ -49,6 +49,14 @@ pub const MEM_ENTRIES: Field = Field {
     max: 1048576,
 };
 
+/// Sampled memory takes one byte in this many on average, so an allocation of n bytes is included with probability 1 - (1 - 1/rate)^n. One samples every allocation; the ceiling is 1 TiB.
+pub const MEM_RATE: Field = Field {
+    key: "host.prof.mem_rate",
+    default: 524288,
+    min: 1,
+    max: 1 << 40,
+};
+
 /// A rolling capture holds producer buffers, retained history, bookkeeping and snapshot working space within this many bytes. Setting it selects rolling capture.
 pub const RECORDER_BYTES: Field = Field {
     key: "host.prof.recorder_bytes",
@@ -66,11 +74,12 @@ pub const SNAPSHOT_AFTER_NS: Field = Field {
 };
 
 /// Transport of memory settings from an explicit observer to its own child.
-pub const MEMORY_ENV: [&str; 4] = [
+pub const MEMORY_ENV: [&str; 5] = [
     "HIRSEL_OBSERVER_RSS_MS",
     "HIRSEL_OBSERVER_NEAR_MISSES",
     "HIRSEL_OBSERVER_THRESHOLD",
     "HIRSEL_OBSERVER_MEM_ENTRIES",
+    "HIRSEL_OBSERVER_MEM_RATE",
 ];
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -79,6 +88,7 @@ pub struct Memory {
     pub near_misses: u64,
     pub threshold: u64,
     pub mem_entries: u64,
+    pub mem_rate: u64,
 }
 
 impl Default for Memory {
@@ -88,6 +98,7 @@ impl Default for Memory {
             near_misses: NEAR_MISSES.default,
             threshold: THRESHOLD.default,
             mem_entries: MEM_ENTRIES.default,
+            mem_rate: MEM_RATE.default,
         }
     }
 }
@@ -98,6 +109,7 @@ impl Memory {
         NEAR_MISSES.check(self.near_misses)?;
         THRESHOLD.check(self.threshold)?;
         MEM_ENTRIES.check(self.mem_entries)?;
+        MEM_RATE.check(self.mem_rate)?;
         if self.near_misses > self.mem_entries {
             return Err("host.prof.near_misses exceeds host.prof.mem_entries".into());
         }

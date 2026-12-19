@@ -99,6 +99,7 @@ pub fn run(
         command.env("HIRSEL_PROFILE_EVENTS", &e.path);
     }
     let start = monotonic_ns()?;
+    let cpu = crate::capture::process_cpu_ns()?;
     launch.redirect(&mut command)?;
     let mut child = command.spawn()?;
     let pid = child.id();
@@ -117,6 +118,7 @@ pub fn run(
     let flight = producer
         .map(|observer| observer.snapshot(false))
         .transpose()?;
+    let profiler_cpu_ns = crate::capture::process_cpu_ns()?.saturating_sub(cpu);
     stage.events(&[CPU_CLOCK]);
     // The runtime's CPU samples carry its own losses as gaps, which the
     // builder counts as the profile's lost samples.
@@ -148,6 +150,7 @@ pub fn run(
             events: vec![CPU_CLOCK],
             flight,
             perf_buffers: None,
+            profiler_cpu_ns,
         },
     )?;
     Ok(status)

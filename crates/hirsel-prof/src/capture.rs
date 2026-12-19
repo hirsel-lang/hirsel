@@ -14,8 +14,8 @@ use hirsel_core_ids::{ContentHash, source};
 use crate::Result;
 use crate::flight::FlightSnapshot;
 use crate::prof_image::{
-    ProfImageExec, push_bool, push_bytes, push_len, push_opt_u64, push_str, push_u8, push_u32,
-    push_u64, stage_readonly_file,
+    ProfImageExec, push_bool, push_len, push_str, push_u8, push_u16, push_u32, push_u64,
+    stage_readonly_file,
 };
 use crate::record::{Event, Identity, Kind, Mapping, RUNTIME, Record, parse_mappings};
 use crate::sources::Snapshot;
@@ -47,7 +47,7 @@ pub struct ObservationOptions<'a> {
 impl<'a> ObservationOptions<'a> {
     /// The runtime's observation settings, then the rate at which a runtime
     /// that samples its own threads does so.
-    pub(crate) const KEYS: [&str; 12] = [
+    pub(crate) const KEYS: [&str; 13] = [
         "HIRSEL_PROFILE",
         "HIRSEL_PROFILE_TASKS",
         "HIRSEL_PROFILE_MEM",
@@ -56,6 +56,7 @@ impl<'a> ObservationOptions<'a> {
         hirsel_core_ids::prof_settings::MEMORY_ENV[1],
         hirsel_core_ids::prof_settings::MEMORY_ENV[2],
         hirsel_core_ids::prof_settings::MEMORY_ENV[3],
+        hirsel_core_ids::prof_settings::MEMORY_ENV[4],
         "HIRSEL_PROFILE_MEM_ENTRIES",
         "HIRSEL_OBSERVER_RECORDER_BYTES",
         "HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS",
@@ -100,6 +101,12 @@ impl<'a> ObservationOptions<'a> {
                 self.mem.is_some(),
                 fields::MEM_ENTRIES.default,
             ),
+            (
+                fields::MEM_RATE,
+                policy.mem_rate,
+                self.mem == Some(MemMode::Sampled),
+                fields::MEM_RATE.default,
+            ),
         ] {
             if !applicable && value != implicit {
                 return Err(io::Error::other(format!(
@@ -115,6 +122,7 @@ impl<'a> ObservationOptions<'a> {
                 policy.near_misses,
                 policy.threshold,
                 policy.mem_entries,
+                policy.mem_rate,
             ]) {
                 env.push((key, n.to_string().into()));
             }
@@ -154,6 +162,7 @@ pub fn replay(
     let path = launch.executable.canonicalize()?;
     let mut file = File::open(&path)?;
     let start = crate::host::monotonic_ns()?;
+    let cpu = process_cpu_ns()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "the profiled program runs in the caller's own session, less the recording names"
@@ -174,6 +183,7 @@ pub fn replay(
         return Ok(status);
     }
     let end = crate::host::monotonic_ns()?;
+    let profiler_cpu_ns = process_cpu_ns()?.saturating_sub(cpu);
     let mut stage = Stage::new(prof_image, out, pid, &path, &mut file, resolve)?;
     if let Some(options) = launch.observation {
         stage.observations(
@@ -198,6 +208,7 @@ pub fn replay(
             events: vec![RUNTIME],
             flight: None,
             perf_buffers: None,
+            profiler_cpu_ns,
         },
     )?;
     Ok(status)
@@ -260,6 +271,23 @@ pub(crate) struct Capture {
     pub(crate) events: Vec<Event>,
     pub(crate) flight: Option<FlightSnapshot>,
     pub(crate) perf_buffers: Option<String>,
+    /// CPU time this supervisor spent from the target's start through the
+    /// final drain: its perf reads, flight receiver and staging.
+    pub(crate) profiler_cpu_ns: u64,
+}
+
+/// CPU time consumed so far by every thread of this process.
+pub(crate) fn process_cpu_ns() -> io::Result<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to fill.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut now) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000
+        + u64::try_from(now.tv_nsec).unwrap_or(0))
 }
 
 struct Aux {
@@ -399,38 +427,14 @@ impl<'a> Stage<'a> {
         match record.kind {
             Kind::Sample(sample) => {
                 push_u8(&mut frame, 0);
-                push_u64(&mut frame, sample.pc);
-                push_bool(&mut frame, sample.kernel);
-                match sample.cpu {
-                    Some(cpu) => {
-                        push_u8(&mut frame, 1);
-                        push_u32(&mut frame, cpu);
-                    }
-                    None => push_u8(&mut frame, 0),
-                }
-                push_u64(&mut frame, sample.period);
                 let event = self
                     .events
                     .iter()
                     .position(|event| event.name == sample.event.name)
                     .ok_or("perf sample from an unopened event")?;
                 push_u32(&mut frame, event as u32);
-                match sample.registers {
-                    Some(regs) => {
-                        push_u8(&mut frame, 1);
-                        push_u64(&mut frame, regs.pc);
-                        push_u64(&mut frame, regs.sp);
-                        push_opt_u64(&mut frame, regs.fp);
-                        push_opt_u64(&mut frame, regs.link);
-                        push_opt_u64(&mut frame, regs.probe);
-                    }
-                    None => push_u8(&mut frame, 0),
-                }
-                push_bytes(&mut frame, &sample.stack)?;
-                push_len(&mut frame, sample.callers.len())?;
-                for caller in sample.callers {
-                    push_u64(&mut frame, caller);
-                }
+                push_u16(&mut frame, sample.misc);
+                frame.extend_from_slice(&sample.raw);
             }
             Kind::Mapping(map) => {
                 push_u8(&mut frame, 1);
@@ -482,6 +486,10 @@ impl<'a> Stage<'a> {
                 policy.mem_entries.to_string(),
                 true,
             ));
+            if options.mem == Some(MemMode::Sampled) {
+                self.meta
+                    .push((fields::MEM_RATE.key, policy.mem_rate.to_string(), true));
+            }
             if import.live {
                 self.meta
                     .push((fields::RSS_MS.key, policy.rss_ms.to_string(), true));
@@ -615,6 +623,7 @@ impl<'a> Stage<'a> {
         for event in &capture.events {
             push_str(&mut buf, event.name)?;
             push_str(&mut buf, event.unit)?;
+            push_u64(&mut buf, u64::from(event.precise));
         }
         let kallsyms = if self.kernel_samples
             && let Some(text) = crate::host::kallsyms()
@@ -646,7 +655,14 @@ impl<'a> Stage<'a> {
             .perf_buffers
             .as_ref()
             .map(|json| ("perf_buffers", json.clone(), false));
-        let meta: Vec<_> = self.meta.iter().cloned().chain(perf_buffers).collect();
+        let profiler_cpu = ("profiler_cpu_ns", capture.profiler_cpu_ns.to_string(), true);
+        let meta: Vec<_> = self
+            .meta
+            .iter()
+            .cloned()
+            .chain(perf_buffers)
+            .chain([profiler_cpu])
+            .collect();
         push_len(&mut buf, meta.len())?;
         for (key, value, is_u64) in &meta {
             push_str(&mut buf, key)?;

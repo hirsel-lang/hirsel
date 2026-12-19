@@ -112,6 +112,12 @@ impl Sampling {
             mem.is_some(),
         )?
         .unwrap_or(prof::MEM_ENTRIES.default);
+        let mem_rate = read(
+            prof::MEM_RATE,
+            file.and_then(|f| f.mem_rate),
+            mem == Some(MemMode::Sampled),
+        )?
+        .unwrap_or(prof::MEM_RATE.default);
         let near = read(prof::NEAR_MISSES, file.and_then(|f| f.near_misses), budgets)?
             .unwrap_or(prof::NEAR_MISSES.default.min(entries));
         let threshold = read(prof::THRESHOLD, file.and_then(|f| f.threshold), budgets)?
@@ -121,6 +127,7 @@ impl Sampling {
             near_misses: near,
             threshold,
             mem_entries: entries,
+            mem_rate,
         }
         .check()?;
         cli.finish()?;
@@ -861,9 +868,11 @@ pub(crate) fn export(invocation: Request<ProfileExportOption>) -> Result<()> {
             ProfileExportOption::ProfOut(value) => out = Some(value),
         }
     }
-    if format.as_deref() != Some("pprof") {
-        return Err("prof export requires --format pprof".into());
-    }
+    let helper_command = match format.as_deref() {
+        Some("pprof") => "export-pprof",
+        Some("folded") => "export-folded",
+        _ => return Err("prof export requires --format pprof|folded".into()),
+    };
     let out = out.ok_or("prof export requires --out PATH")?;
     let input_path = Path::new(input);
     let input_name = input_path
@@ -874,7 +883,7 @@ pub(crate) fn export(invocation: Request<ProfileExportOption>) -> Result<()> {
     let scratch = tempfile::NamedTempFile::new_in(raw_observation_dir(out_path))?;
     let stdout_file = scratch.as_file().try_clone()?;
     let (_helper_fd, mut command) =
-        prof_image("prof export", &[OsStr::new("export-pprof"), input_name])?;
+        prof_image("prof export", &[OsStr::new(helper_command), input_name])?;
     command
         .current_dir(input_dir)
         .stdout(Stdio::from(stdout_file));

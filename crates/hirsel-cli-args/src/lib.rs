@@ -651,7 +651,7 @@ commands! {
         [ProfQuery] ProfileQuery(ProfileQueryOption), Pair: HELP, ProfRows, ProfDepth, Json;
     "prof diff", "prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct 1.0] [--json]", "Compare compatible captures and report changed and unmatched functions.";
         [ProfQuery] ProfileQuery(ProfileQueryOption), Pair: HELP, ProfBy, ProfGroup, ProfRows, ProfMinDeltaPct, Json;
-    "prof export", "prof export <FILE.hprof> --format pprof --out <PATH>", "Export a pprof profile.";
+    "prof export", "prof export <FILE.hprof> --format pprof|folded --out <PATH>", "Export a pprof profile or folded stacks.";
         ProfileExport(ProfileExportOption), One: HELP, ProfOut, ProfFormat;
     "coverage", "coverage <merge|diff>", "Merge, report and diff saved coverage profiles without running anything.";
         Simple(NoOption), Namespace: HELP;

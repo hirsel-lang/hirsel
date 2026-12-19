@@ -635,6 +635,84 @@ type DiffEntry {
     match_kind: String,
     neg: bool,
     abs_delta: u64,
+    p_value: f64,
+    significant: bool,
+}
+
+// The family-wise error rate the diff's significance flags hold across rows.
+const DIFF_ALPHA: f64 = 0.05
+
+const SQRT_2: f64 = 1.4142135623730951
+
+// Complementary error function for x >= 0 (Numerical Recipes `erfcc`), with
+// fractional error below 1.2e-7 everywhere.
+fn erfc(x: f64) -> f64 noalloc {
+    let t: f64 = 1.0 / (1.0 + 0.5 * x)
+    let poly: f64 = -1.26551223
+        + t * (1.00002368
+        + t * (0.37409196
+        + t * (0.09678418
+        + t * (-0.18628806
+        + t * (0.27886807
+        + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))))))
+    t * std.float.exp(0.0 - x * x + poly)
+}
+
+// Two-sided p-value of a two-proportion z-test: whether a function holds a
+// different share of the base's nb samples (kb of them) than of the head's
+// nh samples (kh). Each sample lands in the function independently.
+pub fn share_p_value(kb: u64, nb: u64, kh: u64, nh: u64) -> f64 noalloc {
+    if nb == 0 || nh == 0 {
+        return 1.0
+    }
+    let fkb: f64 = float.from_int(kb)
+    let fnb: f64 = float.from_int(nb)
+    let fkh: f64 = float.from_int(kh)
+    let fnh: f64 = float.from_int(nh)
+    let pooled: f64 = (fkb + fkh) / (fnb + fnh)
+    let variance: f64 = pooled * (1.0 - pooled) * (1.0 / fnb + 1.0 / fnh)
+    if float.le(variance, 0.0) {
+        return 1.0
+    }
+    let z: f64 = float.abs(fkh / fnh - fkb / fnb) / float.sqrt(variance)
+    erfc(z / SQRT_2)
+}
+
+// Holm's step-down procedure: the flags hold the family-wise error rate at
+// DIFF_ALPHA over all `p_values`.
+fn holm(p_values: List[f64]) -> List[bool] {
+    let m = list.len(p_values)
+    let mut order: List[u64] = list.with_capacity(m)
+    let mut flags: List[bool] = list.with_capacity(m)
+    for i in 0u64 .. m {
+        list.push(mut order, i)
+        list.push(mut flags, false)
+    }
+    std.list.sort_stable(
+        mut order,
+        scoped fn(a: u64, b: u64) -> Order {
+            float.total_order(p_values[a], p_values[b])
+        },
+    )
+    for rank in 0u64 .. m {
+        let i = order[rank]
+        let remaining: f64 = float.from_int(m - rank)
+        if !float.le(p_values[i], DIFF_ALPHA / remaining) {
+            break
+        }
+        flags[i] = true
+    }
+    flags
+}
+
+fn event_samples(p: hprof_format.Hprof, event: String) -> u64 noalloc {
+    let mut n = 0u64
+    for i in 0u64 .. list.len(p.cpu_samples) {
+        if p.cpu_samples[i].event == event {
+            n += 1
+        }
+    }
+    n
 }
 
 fn achieved_kernel_scope(p: hprof_format.Hprof) -> Result[String, String] {
@@ -725,32 +803,29 @@ pub fn query_diff(
     }
     std.list.sort_ordered(mut keys)
 
-    let mut diffs: List[DiffEntry] = list.new()
+    let nb = event_samples(base, ev)
+    let nh = event_samples(head, ev)
+    let mut tested: List[DiffEntry] = list.new()
+    let mut p_values: List[f64] = list.new()
     for i in 0u64 .. list.len(keys) {
         let k = keys[i]
         let mut bv: Option[u64] = None
+        let mut kb = 0u64
         for bi in 0u64 .. list.len(b_rows) {
             if b_rows[bi].key == k {
-                bv = Some(
-                    if by_inclusive {
-                        b_rows[bi].inclusive_total
-                    } else {
-                        b_rows[bi].self_total
-                    },
-                )
+                let r = b_rows[bi]
+                bv = Some(if by_inclusive { r.inclusive_total } else { r.self_total })
+                kb = if by_inclusive { r.sample_count } else { r.self_count }
                 break
             }
         }
         let mut hv: Option[u64] = None
+        let mut kh = 0u64
         for hi in 0u64 .. list.len(h_rows) {
             if h_rows[hi].key == k {
-                hv = Some(
-                    if by_inclusive {
-                        h_rows[hi].inclusive_total
-                    } else {
-                        h_rows[hi].self_total
-                    },
-                )
+                let r = h_rows[hi]
+                hv = Some(if by_inclusive { r.inclusive_total } else { r.self_total })
+                kh = if by_inclusive { r.sample_count } else { r.self_count }
                 break
             }
         }
@@ -773,12 +848,35 @@ pub fn query_diff(
         } else {
             hnum - bnum
         }
-        if mkind == "matched" && min_delta_pct_x100 > 0 {
-            if let Some(b0) = bv {
+        let pv = share_p_value(kb, nb, kh, nh)
+        list.push(mut p_values, pv)
+        list.push(
+            mut tested,
+            DiffEntry(
+                function: clone(k),
+                base: bv,
+                head: hv,
+                match_kind: mkind,
+                neg: neg,
+                abs_delta: abs_d,
+                p_value: pv,
+                significant: false,
+            ),
+        )
+    }
+    // Every function is one test, including those --min-delta-pct hides.
+    let flags = holm(p_values)
+    let mut any_significant = false
+    let mut diffs: List[DiffEntry] = list.new()
+    for i in 0u64 .. list.len(tested) {
+        let mut d = clone(tested[i])
+        d.significant = flags[i]
+        any_significant = any_significant || flags[i]
+        if d.match_kind == "matched" && min_delta_pct_x100 > 0 {
+            if let Some(b0) = d.base {
                 if b0 > 0 {
-                    // Check abs_d / b0 * 100 < min_delta_pct_x100 / 100
-                    // i.e. abs_d * 10000 < min_delta_pct_x100 * b0
-                    let lhs = match int.checked_mul(abs_d, 10000) {
+                    // abs_delta / b0 * 100 < min_delta_pct_x100 / 100
+                    let lhs = match int.checked_mul(d.abs_delta, 10000) {
                         Some(v) => v,
                         None => int.U64_MAX,
                     }
@@ -792,17 +890,7 @@ pub fn query_diff(
                 }
             }
         }
-        list.push(
-            mut diffs,
-            DiffEntry(
-                function: clone(k),
-                base: bv,
-                head: hv,
-                match_kind: mkind,
-                neg: neg,
-                abs_delta: abs_d,
-            ),
-        )
+        list.push(mut diffs, take d)
     }
     let dn = list.len(diffs)
     std.list.sort_stable(
@@ -820,7 +908,7 @@ pub fn query_diff(
     std.json.begin_object(mut doc)
     result.unwrap(std.json.builder_field_raw(mut doc, "head_quality", hq.json))
     std.json.builder_field_str(mut doc, "event", ev)
-    std.json.builder_field_bool(mut doc, "statistical_noise", true)
+    std.json.builder_field_bool(mut doc, "statistical_noise", !any_significant)
     std.json.builder_field_array(mut doc, "comparison_warnings")
     for item in comp_warnings {
         std.json.builder_string(mut doc, item)
@@ -836,6 +924,8 @@ pub fn query_diff(
         std.json.builder_key(mut doc, "head")
         prof_export.write_optional_count(mut doc, d.head)
         std.json.builder_field_str(mut doc, "match", d.match_kind)
+        std.json.builder_field_f64(mut doc, "p_value", d.p_value)
+        std.json.builder_field_bool(mut doc, "significant", d.significant)
         std.json.builder_key(mut doc, "delta")
         if d.neg && d.abs_delta != 0 {
             if d.abs_delta > prof_export.JS_EXACT_U64 {

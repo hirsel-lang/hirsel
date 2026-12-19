@@ -1,7 +1,7 @@
 // Checked Hirsel builder for `hirsel prof run | attach | replay`. The Rust
 // supervisor samples the process and stages what it saw: an HCAPT001 bundle
 // naming the capture, its images and settings, and an HPERF001 stream of
-// decoded perf records. `build-capture` resolves, unwinds and interns them with
+// perf records, samples as the kernel wrote them. `build-capture` resolves, unwinds and interns them with
 // the runtime's observations into an HPROF v1 profile and lists the source
 // lines its frames name; `add-sources` adds the snippets the supervisor read.
 
@@ -10,6 +10,7 @@ const PERF_CHUNK_BYTES: u64 = 8388608
 type CaptureEvent {
     name: String,
     unit: String,
+    precise: u64,
 }
 
 type CaptureSnapshot {
@@ -89,14 +90,6 @@ fn cap_text(mut c: std.cursor.Cursor) -> Result[String, String] {
     ))
 }
 
-fn cap_opt_u64(mut c: std.cursor.Cursor) -> Result[Option[u64], String] {
-    if cap_bool(mut c)? {
-        Ok(Some(cap_u64(mut c)?))
-    } else {
-        Ok(None)
-    }
-}
-
 fn cap_mapping(mut c: std.cursor.Cursor) -> Result[record.Mapping, String] {
     let start = cap_u64(mut c)?
     let end = cap_u64(mut c)?
@@ -152,7 +145,11 @@ fn decode_capture_bundle(take raw: Bytes) -> Result[CaptureBundle, String] {
     for _ in 0u64 .. event_count {
         let name = cap_text(mut c)?
         let unit = cap_text(mut c)?
-        list.push(mut events, CaptureEvent(name: take name, unit: take unit))
+        let precise = cap_u64(mut c)?
+        if precise > 3 {
+            return Error("capture event precise_ip exceeds 3")
+        }
+        list.push(mut events, CaptureEvent(name: take name, unit: take unit, precise: precise))
     }
     let kallsyms_file = cap_text(mut c)?
     let obs_file = cap_text(mut c)?
@@ -349,59 +346,33 @@ type PerfChunks {
     eof: bool,
 }
 
-fn decode_perf_frame(frame: Bytes, events: List[CaptureEvent]) -> Result[record.Record, String] {
+fn decode_perf_frame(
+    frame: Bytes,
+    events: List[CaptureEvent],
+    arch: object.Arch,
+) -> Result[record.Record, String] {
     let mut c = std.cursor.new(frame)
     let time = cap_u64(mut c)?
     let pid: u64 = int.widen(cap_u32(mut c)?)
     let tid: u64 = int.widen(cap_u32(mut c)?)
     let tag = std.cursor.take_le::[u8](mut c) ?=> |_| "truncated capture data"
     let kind = if tag == 0 {
-        let pc = cap_u64(mut c)?
-        let kernel = cap_bool(mut c)?
-        let cpu: Option[u64] = if cap_bool(mut c)? {
-            let v: u64 = int.widen(cap_u32(mut c)?)
-            Some(v)
-        } else {
-            None
-        }
-        let period = cap_u64(mut c)?
         let ev: u64 = int.widen(cap_u32(mut c)?)
+        let misc: u64 = int.widen(std.cursor.take_le::[u16](mut c) ?=> |_| "truncated capture data")
         if ev >= list.len(events) {
             return Error("perf sample names an unknown event")
         }
-        let registers: Option[cfi.Registers] = if cap_bool(mut c)? {
-            let rpc = cap_u64(mut c)?
-            let sp = cap_u64(mut c)?
-            let fp = cap_opt_u64(mut c)?
-            let link = cap_opt_u64(mut c)?
-            let probe = cap_opt_u64(mut c)?
-            Some(cfi.Registers(pc: rpc, sp: sp, fp: fp, link: link, probe: probe))
-        } else {
-            None
-        }
-        let stack = clone(
-            std.cursor.take_frame(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated capture data",
+        let event = record.Event(
+            name: clone(events[ev].name),
+            unit: clone(events[ev].unit),
+            kind: 0,
+            config: 0,
         )
-        let caller_count = cap_len(mut c)?
-        let mut callers: List[u64] = list.with_capacity(caller_count)
-        for _ in 0u64 .. caller_count {
-            list.push(mut callers, cap_u64(mut c)?)
+        let raw = list.slice(frame, list.len(frame) - std.cursor.remaining(c), list.len(frame))
+        let Some(sample) = perf_policy.decode_perf_record(9, misc, raw, event, arch)? else {
+            return Error("perf sample did not decode")
         }
-        record.SampleKind(record.Sample(
-            pc: pc,
-            kernel: kernel,
-            cpu: cpu,
-            period: period,
-            event: record.Event(
-                name: clone(events[ev].name),
-                unit: clone(events[ev].unit),
-                kind: 0,
-                config: 0,
-            ),
-            registers: registers,
-            stack: take stack,
-            callers: take callers,
-        ))
+        return Ok(sample)
     } else if tag == 1 {
         record.MappingKind(cap_mapping(mut c)?)
     } else if tag == 2 {
@@ -430,6 +401,7 @@ fn next_perf_chunk(
     mut f: HostFile,
     mut st: PerfChunks,
     events: List[CaptureEvent],
+    arch: object.Arch,
 ) -> Result[Option[List[record.Record]], String] waits {
     if st.eof {
         return Ok(None)
@@ -465,7 +437,7 @@ fn next_perf_chunk(
                 need = 4 + flen
                 break
             }
-            list.push(mut out, decode_perf_frame(list.slice(buf, pos + 4, end), events)?)
+            list.push(mut out, decode_perf_frame(list.slice(buf, pos + 4, end), events, arch)?)
             pos = end
         }
         if eof {
@@ -1772,7 +1744,7 @@ pub fn build_capture_output(d: Dir, bundle_path: String) -> Result[Bytes, String
         let mut f = std.file.open(d, bundle.perf_file, Read)
             ?=> |_| "could not open perf record stream"
         let mut st = PerfChunks(base: 0, cap: PERF_CHUNK_BYTES, started: false, eof: false)
-        while let Some(records) = next_perf_chunk(mut f, mut st, bundle.events)? {
+        while let Some(records) = next_perf_chunk(mut f, mut st, bundle.events, arch)? {
             for i in 0u64 .. list.len(records) {
                 let rec = view records[i]
                 if snapshot_due {
@@ -1820,6 +1792,9 @@ pub fn build_capture_output(d: Dir, bundle_path: String) -> Result[Bytes, String
     if string.byte_len(bundle.kernel_capture) > 0 {
         hprof_format.meta_set(mut b.hprof.meta, "kernel_capture", bundle.kernel_capture, false)
     }
+    if string.byte_len(bundle.perf_file) > 0 {
+        hprof_format.meta_set(mut b.hprof.meta, "precise_ip", precise_levels(bundle.events), false)
+    }
     if let Some(sc) = sidecar_sha {
         hprof_format.meta_set(mut b.hprof.meta, "sidecar_sha256", sc, false)
     }
@@ -1852,6 +1827,19 @@ pub fn build_capture_output(d: Dir, bundle_path: String) -> Result[Bytes, String
     )?
     validate_hprof(finalized)?
     Ok(encode_capture_output(hprof_format.encode(finalized), notes))
+}
+
+// The skid bound each sampled event opened with, by event name: 0 is the
+// PMU's interrupt IP, 1 and 2 bound the skid (PEBS or IBS).
+fn precise_levels(events: List[CaptureEvent]) -> String {
+    let mut out = std.json.builder()
+    std.json.begin_object(mut out)
+    for i in 0u64 .. list.len(events) {
+        std.json.builder_key(mut out, events[i].name)
+        std.json.builder_u64(mut out, events[i].precise)
+    }
+    std.json.end_object(mut out)
+    std.json.finish_builder(take out)
 }
 
 // `prof-image add-sources`: the profile with the source snippets the

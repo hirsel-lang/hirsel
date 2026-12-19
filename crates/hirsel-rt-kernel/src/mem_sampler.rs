@@ -1,13 +1,10 @@
 //! Geometric gaps between independently sampled bytes.
 
-use std::sync::LazyLock;
-
-const MEAN_BYTES: f64 = (512 * 1024) as f64;
-static LOG_MISS: LazyLock<f64> = LazyLock::new(|| (-1.0 / MEAN_BYTES).ln_1p());
-
 pub struct Sampler {
     state: u64,
     until_hit: u64,
+    /// ln(1 - 1/mean): the log probability that one byte is not sampled.
+    log_miss: f64,
 }
 
 pub fn near_miss(peak: u64, limit: u64, threshold: u64) -> bool {
@@ -15,10 +12,13 @@ pub fn near_miss(peak: u64, limit: u64, threshold: u64) -> bool {
 }
 
 impl Sampler {
-    pub fn new(seed: u64) -> Self {
+    /// A sampler taking one byte in `mean_bytes` on average. A mean of one
+    /// takes every byte.
+    pub fn new(seed: u64, mean_bytes: u64) -> Self {
         let mut sampler = Self {
             state: seed,
             until_hit: 0,
+            log_miss: (-1.0 / mean_bytes as f64).ln_1p(),
         };
         sampler.next_gap();
         sampler
@@ -32,7 +32,7 @@ impl Sampler {
         mixed ^= mixed >> 31;
         // Use an open lower endpoint so ln never sees zero.
         let unit = ((mixed >> 11) + 1) as f64 * (1.0 / (1u64 << 53) as f64);
-        self.until_hit = (unit.ln() / *LOG_MISS).floor() as u64 + 1;
+        self.until_hit = (unit.ln() / self.log_miss).floor() as u64 + 1;
     }
 
     /// The probability that at least one of this allocation's bytes hits.
@@ -43,7 +43,7 @@ impl Sampler {
             return None;
         }
         self.next_gap();
-        Some(-(bytes as f64 * *LOG_MISS).exp_m1())
+        Some(-(bytes as f64 * self.log_miss).exp_m1())
     }
 }
 
@@ -63,31 +63,35 @@ mod tests {
 
     #[test]
     fn byte_interval_estimate_respects_inclusion_probability() {
-        assert!((LOG_MISS.exp_m1() + 1.0 / MEAN_BYTES).abs() < 1e-18);
-        let mut sampler = Sampler::new(12345);
-        let mut total = 0u64;
-        let mut estimated = 0.0;
-        let mut variance = 0.0;
-        for bytes in [4_096, 256 * 1024, 2 * 1024 * 1024]
-            .into_iter()
-            .cycle()
-            .take(30_000)
-        {
-            total += bytes;
-            let size = bytes as f64;
-            let probability = 1.0 - (1.0 - 1.0 / MEAN_BYTES).powf(size);
-            variance += size * size * (1.0 - probability) / probability;
-            if let Some(inclusion) = sampler.include(bytes) {
-                assert!((inclusion - probability).abs() < 1e-12);
-                estimated += size / inclusion;
+        // One samples every allocation; the others are sparser than some sizes.
+        for mean in [1u64, 4096, 512 * 1024] {
+            let mean_bytes = mean as f64;
+            let mut sampler = Sampler::new(12345, mean);
+            assert!((sampler.log_miss.exp_m1() + 1.0 / mean_bytes).abs() < 1e-18);
+            let mut total = 0u64;
+            let mut estimated = 0.0;
+            let mut variance = 0.0;
+            for bytes in [4_096, 256 * 1024, 2 * 1024 * 1024]
+                .into_iter()
+                .cycle()
+                .take(30_000)
+            {
+                total += bytes;
+                let size = bytes as f64;
+                let probability = 1.0 - (1.0 - 1.0 / mean_bytes).powf(size);
+                variance += size * size * (1.0 - probability) / probability;
+                if let Some(inclusion) = sampler.include(bytes) {
+                    assert!((inclusion - probability).abs() < 1e-12);
+                    estimated += size / inclusion;
+                }
             }
+            // Horvitz-Thompson variance for independent Bernoulli inclusion.
+            let error = (estimated - total as f64).abs();
+            assert!(
+                error <= 6.0 * variance.sqrt(),
+                "mean {mean}: estimated {estimated}, exact {total}"
+            );
+            assert_eq!(sampler.include(0), None);
         }
-        // Horvitz-Thompson variance for independent Bernoulli inclusion.
-        let error = (estimated - total as f64).abs();
-        assert!(
-            error <= 6.0 * variance.sqrt(),
-            "estimated {estimated}, exact {total}"
-        );
-        assert_eq!(sampler.include(0), None);
     }
 }

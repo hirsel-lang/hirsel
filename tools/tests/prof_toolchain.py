@@ -31,6 +31,16 @@ pub fn spin(n: u64) -> u64 {
     acc
 }
 """
+ALLOC_PROGRAM = """pub fn main(out: Stdout) -> Result[(), WriteError] waits {
+    let mut total: u64 = 0
+    for i in 0u64 .. 200u64 {
+        let mut xs: List[u64] = list.with_capacity(65536u64 + i)
+        list.push(mut xs, i)
+        total = total + list.len(xs)
+    }
+    stdout.write(out, if total == 7 { "seven\\n" } else { "done\\n" })
+}
+"""
 READERS = (["summary"], ["tail"], ["schema"], ["stages"], ["units"], ["losses"], ["top"],
            ["timeline"], ["annotate", SPIN], ["callers", SPIN], ["callees", SPIN])
 
@@ -86,9 +96,13 @@ def run(hirsel, work, env):
     assert refused.returncode == 2 and "no memory capture" in refused.stderr, refused.stderr
 
     # The program spends its time in one loop, so that function holds most leaf samples.
-    rows = query(hirsel, work, env, "top", profile)["result"]["result"]["rows"]
+    rows = query(hirsel, work, env, "top", profile, "--limit", "1000")["result"]["result"]["rows"]
     total = sum(row["self_total"] for row in rows)
     assert rows[0]["function"] == SPIN and rows[0]["self_total"] * 10 > total * 9, rows
+
+    # The supervisor only drains perf rings while the target burns a whole CPU.
+    quality = query(hirsel, work, env, "summary", profile)["result"]["quality"]
+    assert 0 <= quality["profiler_cpu_pct"] < 25, quality
 
     # A capture compared with itself has no changed functions.
     same = query(hirsel, work, env, "diff", profile, profile)["result"]["result"]
@@ -101,6 +115,36 @@ def run(hirsel, work, env):
     p = prof(hirsel, work, env, "export", profile, "--format", "pprof", "--out", pprof)
     assert p.returncode == 0 and SPIN.encode() in pprof.read_bytes(), p.stderr
 
+    # Folded stacks ending in the loop carry the loop's whole self cost.
+    folded = work / "run.folded"
+    p = prof(hirsel, work, env, "export", profile, "--format", "folded", "--out", folded)
+    assert p.returncode == 0, p.stderr
+    stacks = [line.rsplit(" ", 1) for line in folded.read_text().splitlines()]
+    leaf = sum(int(weight) for stack, weight in stacks if stack.split(";")[-1] == SPIN)
+    assert leaf == rows[0]["self_total"], (leaf, rows[0])
+
+
+def mem_rate(hirsel, work, env):
+    app = work / "alloc"
+    app.mkdir()
+    (app / "hirsel.hcfg").write_text(MANIFEST)
+    (app / "main.hirsel").write_text(ALLOC_PROGRAM)
+    profile = work / "mem.hprof"
+    refused = prof(hirsel, app, env, "run", ".", "--set", "host.prof.mem_rate=1", "--out", profile)
+    assert refused.returncode != 0 and "host.prof.mem_rate" in refused.stderr, refused.stderr
+    p = prof(hirsel, app, env, "run", ".", "--mem", "--set", "host.prof.mem_rate=1", "--out", profile)
+    assert p.returncode == 0 and p.stdout == "done\n", p.stdout + p.stderr
+    report = query(hirsel, work, env, "peak-mem", profile, "--limit", "1000")["result"]
+    assert report["quality"]["host.prof.mem_rate"] == 1, report["quality"]
+    # A rate of one includes every allocation with probability one, so each
+    # estimate is the observed traffic itself.
+    table = report["result"]["allocations"]
+    rows = [dict(zip(table["columns"], row)) for row in table["rows"]]
+    assert rows, table
+    for row in rows:
+        assert row["estimated_count"] == row["observed_count"], row
+        assert row["estimated_bytes"] == row["observed_bytes"], row
+
 
 def main():
     hirsel = Path(os.environ["HIRSEL_TOOLCHAIN_BUNDLE"]).resolve() / "hirsel"
@@ -109,7 +153,8 @@ def main():
         env = dict(os.environ, HIRSEL_JOBS=os.environ.get("HIRSEL_JOBS", "2"))
         attach(hirsel, work, env)
         run(hirsel, work, env)
-    print("prof toolchain: attach and run captures read by every query and export")
+        mem_rate(hirsel, work, env)
+    print("prof toolchain: attach, run and sampled-memory captures read by every query and export")
 
 
 if __name__ == "__main__":

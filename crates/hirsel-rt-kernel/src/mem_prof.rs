@@ -164,6 +164,7 @@ pub(crate) fn read_settings() -> Result<Option<Settings>, String> {
         near_misses: read(1, prof_policy::NEAR_MISSES)?,
         threshold: read(2, prof_policy::THRESHOLD)?,
         mem_entries: read(3, prof_policy::MEM_ENTRIES)?,
+        mem_rate: read(4, prof_policy::MEM_RATE)?,
     }
     .check()?;
     // SAFETY: called at process entry before threads and grant snapshots.
@@ -178,7 +179,7 @@ pub(crate) fn read_settings() -> Result<Option<Settings>, String> {
 
 pub(crate) fn start(Settings { sampled, policy }: Settings) {
     let capacity = policy.mem_entries as usize;
-    let sampler = sampled.then(|| Sampler::new(prof::now_ns()));
+    let sampler = sampled.then(|| Sampler::new(prof::now_ns(), policy.mem_rate));
     RUN.with_borrow_mut(|run| {
         assert!(run.is_none(), "one memory profile per serial replay worker");
         *run = Some(Run {
@@ -638,6 +639,8 @@ struct Live {
     /// allocations on a thread with no runtime stream.
     lost: AtomicU64,
     workers: AtomicU64,
+    /// The mean byte interval every worker's sampler draws from.
+    mem_rate: u64,
 }
 
 struct LiveSample {
@@ -664,6 +667,7 @@ pub(crate) fn start_live(Settings { policy, .. }: Settings) {
         marks: (0..slots).map(|_| AtomicU32::new(0)).collect(),
         lost: AtomicU64::new(0),
         workers: AtomicU64::new(1),
+        mem_rate: policy.mem_rate,
     };
     assert!(
         LIVE.set(live).is_ok(),
@@ -718,7 +722,10 @@ impl Live {
         let tid = crate::host::sys::thread_id();
         super::prof_stack::prepare();
         LiveWorker {
-            sampler: Sampler::new(prof::now_ns() ^ tid.wrapping_mul(0xff51_afd7_ed55_8ccd)),
+            sampler: Sampler::new(
+                prof::now_ns() ^ tid.wrapping_mul(0xff51_afd7_ed55_8ccd),
+                self.mem_rate,
+            ),
             prefix: self.workers.fetch_add(1, Ordering::Relaxed) << WORKER_SHIFT,
             next: 0,
         }

@@ -27,7 +27,7 @@ pub fn attach(
     }
     let exit = ProcessExit::open(pid_arg)?;
     let cpus = perf::online_cpus()?;
-    perf::validate_settings(options.freq, options.stack_bytes)?;
+    perf::validate_settings(options.freq)?;
     let threads = procfs::thread_count(pid)?;
     let cpus = if cpus.len().saturating_mul(threads.saturating_add(1)) >= 1_000 {
         &[-1][..]
@@ -99,6 +99,7 @@ pub fn attach(
     // at or after it.
     stage.snapshot(snapshot_time, threads, maps)?;
     let start = perf::monotonic_ns()?;
+    let cpu = crate::capture::process_cpu_ns()?;
     let instant = Instant::now();
     group.enable(0)?;
     while !exit.ready()?
@@ -121,6 +122,7 @@ pub fn attach(
     for record in group.collect(true)? {
         stage.record(record)?;
     }
+    let profiler_cpu_ns = crate::capture::process_cpu_ns()?.saturating_sub(cpu);
     let perf_buffers = group.buffers(options.stack_bytes, stage.lost())?;
     let missing_sources = stage.build(
         sources,
@@ -135,6 +137,7 @@ pub fn attach(
             events,
             flight: None,
             perf_buffers,
+            profiler_cpu_ns,
         },
     )?;
     if let Some(message) = missing_sources {

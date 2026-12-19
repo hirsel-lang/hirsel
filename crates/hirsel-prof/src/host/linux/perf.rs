@@ -10,7 +10,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::Result;
-use crate::record::Registers;
 pub(crate) use crate::record::{CPU_CLOCK, Event, Kind, Mapping, RUNTIME, Record, Sample};
 
 mod buffer;
@@ -63,6 +62,7 @@ pub(crate) const TRACKING: Event = Event {
     unit: "",
     kind: 1,
     config: 9,
+    precise: 0,
 };
 
 pub(crate) fn events(list: &str) -> Result<Vec<Event>> {
@@ -97,6 +97,7 @@ pub(crate) fn events(list: &str) -> Result<Vec<Event>> {
             unit: name,
             kind: 0,
             config,
+            precise: 2,
         });
     }
     Ok(result)
@@ -114,11 +115,8 @@ pub(crate) fn monotonic_ns() -> io::Result<u64> {
 /// The user stack bytes each sample copies when `host.prof.stack_bytes` is absent.
 pub(crate) const STACK_BYTES: u32 = hirsel_core_ids::prof_settings::STACK_BYTES.default as u32;
 
-pub(crate) fn validate_settings(freq: u64, bytes: Option<u32>) -> Result<()> {
-    let bytes = bytes.unwrap_or(STACK_BYTES);
-    if freq == 0 {
-        return Err("host.prof.cpu_hz must be positive".into());
-    }
+/// The CLI bounds both settings; only the host's sample-rate limit is left.
+pub(crate) fn validate_settings(freq: u64) -> Result<()> {
     let path = "/proc/sys/kernel/perf_event_max_sample_rate";
     if let Some(max) = std::fs::read_to_string(path)
         .ok()
@@ -129,9 +127,6 @@ pub(crate) fn validate_settings(freq: u64, bytes: Option<u32>) -> Result<()> {
             "host.prof.cpu_hz {freq} exceeds {path} ({max}); lower host.prof.cpu_hz"
         )
         .into());
-    }
-    if bytes == 0 || bytes > 65_408 || !bytes.is_multiple_of(8) {
-        return Err("host.prof.stack_bytes must be a multiple of 8 between 8 and 65408".into());
     }
     Ok(())
 }
@@ -165,6 +160,23 @@ pub(crate) fn open_error(err: io::Error, event: Event) -> String {
         _ => {}
     }
     result
+}
+
+/// Lowers `failed`'s precision by one level after its PMU refused the open, as
+/// perf does for a `:pp` event; false when nothing is left to lower or the
+/// refusal is not about precision.
+pub(crate) fn imprecise(events: &mut [Event], failed: Event, err: &io::Error) -> bool {
+    let refused = matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOENT)
+    );
+    if failed.precise == 0 || !refused {
+        return false;
+    }
+    for event in events.iter_mut().filter(|event| event.name == failed.name) {
+        event.precise = failed.precise - 1;
+    }
+    true
 }
 
 pub(crate) fn online_cpus() -> Result<Vec<i32>> {
@@ -226,7 +238,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn record_bytes(record: &Record) -> usize {
     size_of::<Record>()
         + match &record.kind {
-            Kind::Sample(sample) => sample.stack.len() + size_of_val(sample.callers.as_slice()),
+            Kind::Sample(sample) => sample.raw.len(),
             _ => 0,
         }
 }
@@ -485,6 +497,7 @@ impl Ring {
         pages: usize,
     ) -> io::Result<Self> {
         let mut flags = (1 << 0) | (1 << 6) | (1 << 18) | (1 << 25);
+        flags |= u64::from(event.precise) << 15; // precise_ip
         if !settings.as_ref().is_some_and(|settings| settings.kernel) {
             flags |= 1 << 5; // exclude_kernel
         }
@@ -735,60 +748,6 @@ pub(crate) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
         let pid = payload.u32()?;
         let tid = payload.u32()?;
         let time = payload.u64()?;
-        let cpu = payload.u32()?;
-        payload.u32()?; // reserved
-        let period = payload.u64()?;
-        let count = usize::try_from(payload.u64()?)?;
-        let chain = payload.read(
-            count
-                .checked_mul(8)
-                .ok_or("perf callchain length overflow")?,
-        )?;
-        let mut ips = chain
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .copied()
-            .map(u64::from_ne_bytes);
-        // PERF_CONTEXT_USER begins the user segment with the interrupted PC.
-        let callers = if ips.any(|ip| ip == (-512i64) as u64) && ips.next() == Some(pc) {
-            ips.take_while(|ip| *ip < (-4095i64) as u64).collect()
-        } else {
-            Vec::new()
-        };
-        let abi = payload.u64()?;
-        let registers = if abi == 0 {
-            None
-        } else {
-            #[cfg(target_arch = "aarch64")]
-            let probe = payload.u64()?;
-            let bp = payload.u64()?;
-            let second = payload.u64()?;
-            let third = payload.u64()?;
-            #[cfg(target_arch = "x86_64")]
-            let probe = payload.u64()?;
-            #[cfg(target_arch = "x86_64")]
-            let (sp, pc_or_lr) = (second, third);
-            #[cfg(target_arch = "aarch64")]
-            let (sp, pc_or_lr) = {
-                payload.u64()?; // PC is also the unadjusted PERF_SAMPLE_IP.
-                (third, second)
-            };
-            (abi == 2).then_some(Registers {
-                probe: Some(probe),
-                ..Registers::new(pc, sp, bp, pc_or_lr)
-            })
-        };
-        let saved = usize::try_from(payload.u64()?)?;
-        let stack = if saved > 0 {
-            let raw = payload.read(saved)?;
-            let count = usize::try_from(payload.u64()?)?;
-            raw.get(..count)
-                .ok_or("invalid perf stack capture size")?
-                .to_vec()
-        } else {
-            Vec::new()
-        };
         return Ok(Some(Record {
             time,
             pid,
@@ -796,12 +755,9 @@ pub(crate) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
             kind: Kind::Sample(Sample {
                 pc,
                 kernel: misc & PERF_RECORD_MISC_CPUMODE_MASK == PERF_RECORD_MISC_KERNEL,
-                cpu: Some(cpu),
-                period,
+                misc,
                 event,
-                registers,
-                stack,
-                callers,
+                raw: bytes.to_vec(),
             }),
         }));
     }

@@ -1,5 +1,5 @@
 // Pure Hirsel JSON formatting helpers, redacted offline timeline/view export,
-// and Google pprof protobuf exporter.
+// the Google pprof protobuf exporter, and the folded-stack text exporter.
 
 pub const JS_EXACT_U64: u64 = 9007199254740992 // 1 << 53
 
@@ -188,6 +188,162 @@ fn intern_pb_location(
     put_pb_field(mut out, 4, msg)
     list.push(mut locs, PbLocKey(address: address, frame_ids: take fids, loc_id: id))
     Ok(id)
+}
+
+// A frame's display label (definition path, else instance label, else name,
+// else file:line), with its name and definition path for glob matching.
+pub fn frame_label(
+    p: hprof_format.Hprof,
+    fr: hprof_format.FrameRow,
+    by_instance: bool,
+) -> (Option[String], Option[String], Option[String]) {
+    let mut def_p: Option[String] = None
+    let mut name: Option[String] = None
+    let mut inst: Option[String] = None
+    if let Some(fid) = fr.function_id {
+        if let Some(f) = hprof_format.find_function(p, fid) {
+            def_p = clone(f.def_path)
+            if string.byte_len(f.name) > 0 {
+                name = Some(clone(f.name))
+            }
+            if string.byte_len(f.instance_label) > 0 {
+                inst = Some(clone(f.instance_label))
+            }
+        }
+    }
+    let mut label: Option[String] = None
+    if !by_instance {
+        if let Some(d) = def_p {
+            if string.byte_len(d) > 0 {
+                label = Some(clone(d))
+            }
+        }
+    }
+    if option.is_none(label) {
+        if let Some(ins) = inst {
+            label = Some(clone(ins))
+        }
+    }
+    if option.is_none(label) {
+        if let Some(nm) = name {
+            label = Some(clone(nm))
+        }
+    }
+    if option.is_none(label) {
+        if let Some(file) = fr.file {
+            if let Some(ln) = fr.line {
+                let mut fl = clone(file)
+                string.push_char(mut fl, ':')
+                string.push(mut fl, "\(ln)")
+                label = Some(take fl)
+            }
+        }
+    }
+    (label, name, def_p)
+}
+
+// Brendan Gregg's folded-stack text: one `root;...;leaf weight` line per
+// distinct stack of the primary event, weighted by summed sample period and
+// sorted by stack. Labels are `top`'s; `;` inside a label becomes `:` and line
+// breaks become spaces so every line stays one well-formed stack.
+pub fn export_folded(p: hprof_format.Hprof) -> Result[Bytes, String] {
+    let Some(primary) = hprof_format.meta_get(p, "primary_event") else {
+        return Error("profile is missing primary_event")
+    }
+    let mut by_callsite: Map[u64, u64] = map.new()
+    let mut callsites: List[u64] = list.new()
+    for si in 0u64 .. list.len(p.cpu_samples) {
+        let s = p.cpu_samples[si]
+        if s.event != primary {
+            continue
+        }
+        let prior = match option.copied(map.get(by_callsite, s.callsite_id)) {
+            Some(w) => w,
+            None => {
+                list.push(mut callsites, s.callsite_id)
+                0u64
+            },
+        }
+        let Some(sum) = int.checked_add(prior, s.period) else {
+            return Error("folded stack weight overflows u64")
+        }
+        map.insert(mut by_callsite, s.callsite_id, sum)
+    }
+    let mut by_stack: Map[String, u64] = map.new()
+    let mut stacks: List[String] = list.new()
+    for ci in 0u64 .. list.len(callsites) {
+        let cid = callsites[ci]
+        let Some(weight) = option.copied(map.get(by_callsite, cid)) else {
+            return Error("folded callsite weight missing")
+        }
+        let mut labels: List[Bytes] = list.new()
+        let mut cur: Option[u64] = Some(cid)
+        while let Some(id) = cur {
+            let Some(cs) = hprof_format.find_callsite(p, id) else {
+                return Error("missing callsite in profile")
+            }
+            if let Some(pid) = cs.parent_id {
+                if pid >= id {
+                    return Error("invalid callsite ancestry")
+                }
+            }
+            let mut label: Bytes = list.new()
+            if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
+                let (lbl, _, _) = frame_label(p, fr, false)
+                if let Some(l) = lbl {
+                    let raw = string.as_bytes(l)
+                    for bi in 0u64 .. list.len(raw) {
+                        let ch = raw[bi]
+                        list.push(mut label, if ch == b';' {
+                            b':'
+                        } else if ch == b'\n' || ch == b'\r' {
+                            b' '
+                        } else {
+                            ch
+                        })
+                    }
+                }
+            }
+            if list.len(label) == 0 {
+                list.append(mut label, string.as_bytes("[unknown]"))
+            }
+            list.push(mut labels, take label)
+            cur = cs.parent_id
+        }
+        let mut line: Bytes = list.new()
+        let mut li = list.len(labels)
+        while li > 0 {
+            li = li - 1
+            list.append(mut line, labels[li])
+            if li > 0 {
+                list.push(mut line, b';')
+            }
+        }
+        let Ok(stack) = string.from_utf8(take line) else {
+            return Error("folded stack label is not UTF-8")
+        }
+        let prior = match option.copied(map.get(by_stack, stack)) {
+            Some(w) => w,
+            None => {
+                list.push(mut stacks, clone(stack))
+                0u64
+            },
+        }
+        let Some(sum) = int.checked_add(prior, weight) else {
+            return Error("folded stack weight overflows u64")
+        }
+        map.insert(mut by_stack, take stack, sum)
+    }
+    std.list.sort_ordered(mut stacks)
+    let mut out: Bytes = list.new()
+    for si in 0u64 .. list.len(stacks) {
+        let Some(weight) = option.copied(map.get(by_stack, stacks[si])) else {
+            return Error("folded stack weight missing")
+        }
+        list.append(mut out, string.as_bytes(stacks[si]))
+        list.append(mut out, string.as_bytes(" \(weight)\n"))
+    }
+    Ok(take out)
 }
 
 pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {

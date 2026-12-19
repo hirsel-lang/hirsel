@@ -78,7 +78,7 @@ impl RollingCpu {
         }
         #[cfg(target_os = "linux")]
         let producer = if freq > 0 {
-            perf::validate_settings(freq, options.stack_bytes)?;
+            perf::validate_settings(freq)?;
             Some(linux::Producer::new(bytes as usize, options.stack_bytes)?)
         } else {
             None

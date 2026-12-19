@@ -7,35 +7,15 @@ use std::path::Path;
 
 use crate::Result;
 
-/// The sampled thread's registers a walk starts from.
-#[derive(Clone, Copy)]
-pub(crate) struct Registers {
-    pub(crate) pc: u64,
-    pub(crate) sp: u64,
-    pub(crate) fp: Option<u64>,
-    pub(crate) link: Option<u64>,
-    /// The caller-saved stack-probe register from the sampled frame.
-    pub(crate) probe: Option<u64>,
-}
-
-impl Registers {
-    pub(crate) fn new(pc: u64, sp: u64, fp: u64, link: u64) -> Self {
-        Self {
-            pc,
-            sp,
-            fp: Some(fp),
-            link: Some(link),
-            probe: None,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Event {
     pub(crate) name: &'static str,
     pub(crate) unit: &'static str,
     pub(crate) kind: u32,
     pub(crate) config: u64,
+    /// The requested skid bound: 2 asks for PEBS or IBS sampling, and
+    /// opening lowers it to what the PMU accepts.
+    pub(crate) precise: u8,
 }
 
 // Runtime timing does not open a sampling event.
@@ -44,6 +24,7 @@ pub(crate) const RUNTIME: Event = Event {
     unit: "nanoseconds",
     kind: 0,
     config: 0,
+    precise: 0,
 };
 
 pub(crate) const CPU_CLOCK: Event = Event {
@@ -51,6 +32,7 @@ pub(crate) const CPU_CLOCK: Event = Event {
     unit: "nanoseconds",
     kind: 1,
     config: 0,
+    precise: 0,
 };
 
 pub(crate) struct Record {
@@ -82,13 +64,10 @@ pub(crate) struct Mapping {
 pub(crate) struct Sample {
     pub(crate) pc: u64,
     pub(crate) kernel: bool,
-    pub(crate) cpu: Option<u32>,
-    pub(crate) period: u64,
+    pub(crate) misc: u16,
     pub(crate) event: Event,
-    pub(crate) registers: Option<Registers>,
-    pub(crate) stack: Vec<u8>,
-    /// User return addresses read by perf from the interrupted frame-pointer chain.
-    pub(crate) callers: Vec<u64>,
+    /// The kernel's PERF_RECORD_SAMPLE body, which the importer decodes.
+    pub(crate) raw: Vec<u8>,
 }
 
 /// The executable mappings of `/proc/PID/maps` text, the form both hosts'
