@@ -82,6 +82,9 @@ def cli_args_units(data):
             "startup_cmds.hirsel",
             "config_cut1_cli.hirsel",
             "compiler_flags_core.hirsel",
+            "build_describe_core.hirsel",
+            "ed25519_core.hirsel",
+            "dev_launch_core.hirsel",
         )
     )
     return units
