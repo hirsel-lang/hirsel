@@ -527,3 +527,184 @@ pub fn verify_runtime_shell(data: Bytes) -> bool {
 pub fn compiler_pin_bytes() -> Bytes {
     compiler_pin()
 }
+
+fn join_mod_slashes(parts: List[String]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0u64 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, parts[i])
+    }
+    take out
+}
+
+pub fn compile_test_entry(
+    capture: Bytes,
+    member: String,
+    std_bytes: Bytes,
+    shell_bytes: Bytes,
+    entry_def: String,
+    grant_specs: List[String],
+    dir_specs: List[String],
+    root_limit_opt: Option[u64],
+) -> PackageOutcome {
+    let root_hex = hex_of_digest_bytes(standalone.sha256_bytes(capture))
+    let input = match check.member_test_input(capture, member, std_bytes) {
+        Ok(take x) => take x,
+        Error(why) => {
+            let empty = Counts(files: 0, checked_definitions: 0, source_bytes: 0, root: take root_hex)
+            return Refused(take empty, [plain_diag("refusal", clone(why))])
+        },
+    }
+    let mut next = check.source_reads(false)
+    let parsed = check.read_member(input, MAX_REQUEST_BYTES, check.source_reads(false), mut next)
+    let mut m = match take parsed {
+        Ok(take parsed_m) => take parsed_m,
+        Error(fault) => {
+            let counts = unit_counts(input.units, root_hex)
+            return Refused(take counts, [fault_diag(input.text, input.units, fault)])
+        },
+    }
+    let counts = module_counts(m, input.units, root_hex)
+    if let Error(_) = standalone.bind_target(mut m, shell_bytes) {
+        return Refused(take counts, [plain_diag("refusal", "invalid core.target declarations")])
+    }
+    let parsed_shell = match standalone.read_shell(standalone.shell_target(shell_bytes), shell_bytes) {
+        Ok(take ps) => take ps,
+        Error(_) => return Failed(65, "invalid runtime target shell"),
+    }
+    let shell_desc = clone(parsed_shell.descriptor_digest)
+    let mut found_row: Option[u32] = None
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        let u = view m.units[int.widen(f.unit)]
+        let pkg_idx: u64 = int.widen(u.package)
+        let pkg_id = if pkg_idx < list.len(m.packages) {
+            clone(m.packages[pkg_idx].id)
+        } else {
+            ""
+        }
+        let mod_path = join_mod_slashes(u.module)
+        let fn_name = check.token_text(m, f.name)
+        let full_def = if string.is_empty(mod_path) {
+            "\(pkg_id)/\(fn_name)"
+        } else {
+            "\(pkg_id)/\(mod_path)/\(fn_name)"
+        }
+        let short_def = if string.is_empty(mod_path) {
+            clone(fn_name)
+        } else {
+            "\(mod_path)/\(fn_name)"
+        }
+        let matches_def = full_def == entry_def
+            || (u.package == input.selected && (short_def == entry_def || (u.module == ["main"] && fn_name == entry_def)))
+        if matches_def {
+            if f.visibility != source.syntax.PUBLIC || f.generics.len != 0 || f.test {
+                return Refused(
+                    take counts,
+                    [plain_diag("refusal", "expected a public nongeneric non-test entry for --entry \(entry_def)")],
+                )
+            }
+            found_row = Some(int.narrow(i))
+            break
+        }
+    }
+    let Some(entry_row) = found_row else {
+        return Refused(take counts, [plain_diag("refusal", "missing test entry \(entry_def)")])
+    }
+    let mut streams = input.streams
+    let mut cli_grants: List[native.Grant] = list.new()
+    for ds in dir_specs {
+        list.push(
+            mut cli_grants,
+            native.Grant(kind: types.DIR, value: clone(ds), read_only: false, installed: false),
+        )
+    }
+    for gs in grant_specs {
+        if gs == "Stdin" {
+            streams = streams | 1u32
+            continue
+        }
+        if gs == "Stdout" {
+            streams = streams | 2u32
+            continue
+        }
+        if gs == "Stderr" {
+            streams = streams | 4u32
+            continue
+        }
+        if gs == "Args" {
+            streams = streams | 8u32
+            continue
+        }
+        if let Some(take g) = native.grant(clone(gs)) {
+            list.push(mut cli_grants, take g)
+        }
+    }
+    let has_cli_dirs = !list.is_empty(dir_specs)
+    let dir_count: u32 = if has_cli_dirs {
+        int.narrow(list.len(dir_specs))
+    } else {
+        int.narrow(list.len(input.dirs))
+    }
+    let eff_limit = match root_limit_opt {
+        Some(n) => Some(n),
+        None => input.root_limit,
+    }
+    let entry = check.MemberEntry(
+        suite: [],
+        row: entry_row,
+        library: false,
+        streams: streams,
+        dir_count: dir_count,
+        fixtures: list.new(),
+        root_limit: eff_limit,
+        comptime: clone(input.comptime),
+        stated_loops: clone(input.stated_loops),
+        authority: clone(input.authority),
+        ceilings: clone(input.ceilings),
+    )
+    let checked = match check.check_entry(mut m, Some(entry)) {
+        Ok(take c) => take c,
+        Error(r) => return Refused(take counts, [refusal_diag(m, capture, r)]),
+    }
+    if !has_cli_dirs {
+        for d in input.dirs {
+            list.push(
+                mut cli_grants,
+                native.Grant(kind: types.DIR, value: clone(d.path), read_only: d.read_only, installed: d.installed),
+            )
+        }
+    }
+    let pin = standalone.Pin(
+        target: standalone.shell_target(shell_bytes),
+        shell_digest: Some(take shell_desc),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 67108864,
+    )
+    let mut code = native.one_shot()
+    match standalone.compile_standalone(mut code, m, checked, cli_grants, shell_bytes, pin) {
+        Ok(take image) => Accepted(take counts, take image),
+        Error(standalone.CompileFailed(reason: why)) => {
+            Failed(70, clone(string.trim(place(m.source, m.units, why))))
+        },
+        Error(_) => Failed(70, "standalone test entry compilation failed"),
+    }
+}
+
+fn hex_of_digest_bytes(digest: Bytes) -> String {
+    let mut out = string.new()
+    for b in digest {
+        let (hi, lo) = std.hex.encode_byte(b, false)
+        let mut pair: Bytes = list.new()
+        list.push(mut pair, hi)
+        list.push(mut pair, lo)
+        if let Ok(s) = string.from_utf8(take pair) {
+            string.push(mut out, s)
+        }
+    }
+    take out
+}

@@ -265,6 +265,328 @@ fn serve_emit_recipe(
     render.Output(status: 0u8, out: "\(root_hex)\n", err: "")
 }
 
+fn test_entry_word(mut out: Bytes, n: u64) {
+    for i in 0u64 .. 4 {
+        list.push(mut out, int.truncate(n >> (i * 8)))
+    }
+}
+
+fn test_entry_record(mut capture: Bytes, path: String, data: Bytes) {
+    let path_bytes = string.as_bytes(path)
+    test_entry_word(mut capture, list.len(path_bytes))
+    list.append(mut capture, path_bytes)
+    test_entry_word(mut capture, list.len(data))
+    list.append(mut capture, data)
+}
+
+fn test_entry_capture_round(
+    ws_dir: Dir,
+    launcher: prepared_run.Launcher,
+    member: String,
+    mut capture: Bytes,
+    expected_head: String,
+) -> Result[String, String] waits {
+    let mut words: List[String] = list.new()
+    list.push(mut words, "capture-paths")
+    list.push(mut words, "--package")
+    list.push(mut words, clone(member))
+    list.push(mut words, compiler_flags_core.hex_of_digest(std.sha256.hash(capture)))
+    list.push(mut words, "--test")
+    let answer = match driver_call.call(launcher, words, capture) {
+        Ok(take a) => take a,
+        Error(_) => return Error("failed to plan test package capture"),
+    }
+    if answer.status != 0u8 {
+        let msg = match string.from_utf8(clone(answer.err)) {
+            Ok(take s) => clone(string.trim(s)),
+            Error(_) => "failed to plan test package capture",
+        }
+        return Error(take msg)
+    }
+    let body = match string.from_utf8(clone(answer.out)) {
+        Ok(take s) => take s,
+        Error(_) => return Error("unreadable capture plan"),
+    }
+    let mut head = string.new()
+    let mut wanted: List[String] = list.new()
+    let mut first = true
+    let mut rem = take body
+    while !string.is_empty(rem) {
+        let (line, rest) = match string.split_once(rem, "\n") {
+            Some((l, r)) => (clone(l), clone(r)),
+            None => (clone(rem), ""),
+        }
+        if first {
+            head = take line
+            first = false
+        } else if !string.is_empty(line) {
+            list.push(mut wanted, take line)
+        }
+        rem = take rest
+    }
+    if !string.starts_with(head, expected_head) {
+        return Error("unexpected capture plan header")
+    }
+    for path in wanted {
+        let mut data: Bytes = list.new()
+        if let Error(_) = std.file.read(ws_dir, mut data, clone(path)) {
+            return Error("cannot read \(path)")
+        }
+        test_entry_record(mut capture, path, data)
+    }
+    Ok(take head)
+}
+
+fn serve_link_test_entry(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    positional: Option[String],
+    entry_def: String,
+    output_path: String,
+    libraries: Option[String],
+    runtime_path: Option[String],
+    grants: List[String],
+    dirs: List[String],
+    root_limit: Option[u64],
+    json: bool,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
+    if let Some(lib_dir) = libraries {
+        if string.is_empty(lib_dir) || compiler_flags_core.has_nul(clone(lib_dir)) {
+            return compiler_flags_core.invalid_output(
+                "test",
+                "execute",
+                json,
+                Some("request"),
+                "--libraries requires a nonempty path without NUL",
+            )
+        }
+        let ok_lib = if string.starts_with(lib_dir, "/") {
+            match driver_call.open_readonly_dir(clone(lib_dir)) {
+                Ok(_) => true,
+                Error(_) => false,
+            }
+        } else {
+            let mut probe: List[std.dir.Entry] = list.new()
+            match std.dir.list(d, mut probe, Some(clone(lib_dir))) {
+                Ok(_) => true,
+                Error(_) => false,
+            }
+        }
+        if !ok_lib {
+            return compiler_flags_core.invalid_output(
+                "test",
+                "execute",
+                json,
+                Some("request"), "cannot open --libraries \(lib_dir)",
+            )
+        }
+    }
+
+    let shell_bytes = match runtime_path {
+        Some(rt) => {
+            if let Error(msg) = check_runtime_path(d, clone(rt)) {
+                return compiler_flags_core.invalid_output(
+                    "test",
+                    "execute",
+                    json,
+                    Some("request"),
+                    msg,
+                )
+            }
+            match read_any_file(d, rt, MAX_RUNTIME_BYTES) {
+                Ok(take b) => take b,
+                Error(msg) => return compiler_flags_core.invalid_output(
+                    "test",
+                    "execute",
+                    json,
+                    Some("request"),
+                    msg,
+                ),
+            }
+        },
+        None => {
+            let mut sb: Bytes = list.new()
+            if let Error(_) = std.file.read(t, mut sb, "shell") {
+                return compiler_flags_core.invalid_output(
+                    "test",
+                    "execute",
+                    json,
+                    Some("request"),
+                    "staged toolchain is missing shell",
+                )
+            }
+            take sb
+        },
+    }
+
+    let target_arg = match positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    let (ws_dir, member) = if target_arg == "." || target_arg == "./" {
+        (d, ".")
+    } else if string.starts_with(target_arg, "/") {
+        match driver_call.open_readonly_dir(clone(target_arg)) {
+            Ok((opened, _, _)) => (opened, "."),
+            Error(_) => return compiler_flags_core.invalid_output(
+                "test",
+                "execute",
+                json,
+                Some("request"), "cannot open package directory \(target_arg)",
+            ),
+        }
+    } else {
+        // Check if target_arg is a direct package dir or a member of the current workspace
+        let mut root_probe: Bytes = list.new()
+        let has_ws_root = match std.file.read(d, mut root_probe, "hirsel.hcfg") {
+            Ok(()) => match driver_call.root_workspace_members(clone(root_probe)) {
+                Ok(Some(ms)) => {
+                    let mut found = false
+                    for mname in ms {
+                        if mname == target_arg {
+                            found = true
+                            break
+                        }
+                    }
+                    found
+                },
+                _ => false,
+            },
+            Error(_) => false,
+        }
+        if has_ws_root {
+            (d, clone(target_arg))
+        } else {
+            // Check if parent of target_arg is a workspace (e.g. core/programs/platform -> core/programs + platform)
+            let mut resolved_dir = d
+            let mut resolved_member = "."
+            let mut opened_ok = false
+            if let Some((parent_path, leaf)) = compiler_flags_core.split_parent_leaf(clone(target_arg)) {
+                if parent_path != "." {
+                    let mut pmanifest: Bytes = list.new()
+                    if let Ok(()) = std.file.read(d, mut pmanifest, "\(parent_path)/hirsel.hcfg") {
+                        if let Ok(Some(ms)) = driver_call.root_workspace_members(clone(pmanifest)) {
+                            for mname in ms {
+                                if mname == leaf {
+                                    if let Ok((pdir, _, _)) = driver_call.open_readonly_dir(clone(parent_path)) {
+                                        resolved_dir = pdir
+                                        resolved_member = clone(leaf)
+                                        opened_ok = true
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !opened_ok {
+                match driver_call.open_readonly_dir(clone(target_arg)) {
+                    Ok((opened, _, _)) => {
+                        resolved_dir = opened
+                        resolved_member = "."
+                    },
+                    Error(_) => return compiler_flags_core.invalid_output(
+                        "test",
+                        "execute",
+                        json,
+                        Some("request"), "cannot open package directory \(target_arg)",
+                    ),
+                }
+            }
+            (resolved_dir, take resolved_member)
+        }
+    }
+
+    let mut root_manifest: Bytes = list.new()
+    if let Error(_) = std.file.read(ws_dir, mut root_manifest, "hirsel.hcfg") {
+        return compiler_flags_core.invalid_output(
+            "test",
+            "execute",
+            json,
+            Some("request"),
+            "cannot read hirsel.hcfg",
+        )
+    }
+    let mut capture: Bytes = list.new()
+    test_entry_record(mut capture, "hirsel.hcfg", root_manifest)
+    let _ = match test_entry_capture_round(ws_dir, launcher, clone(member), mut capture, "manifests") {
+        Ok(take h) => take h,
+        Error(msg) => return compiler_flags_core.invalid_output("test", "execute", json, None, msg),
+    }
+    let sources_head = match test_entry_capture_round(ws_dir, launcher, clone(member), mut capture, "sources") {
+        Ok(take h) => take h,
+        Error(msg) => return compiler_flags_core.invalid_output("test", "execute", json, None, msg),
+    }
+    let std_bytes = if sources_head == "sources std@1" {
+        let mut sb: Bytes = list.new()
+        if let Error(_) = std.file.read(t, mut sb, "std@1.capture") {
+            return compiler_flags_core.invalid_output(
+                "test",
+                "execute",
+                json,
+                None,
+                "staged toolchain is missing std@1.capture",
+            )
+        }
+        take sb
+    } else {
+        b""
+    }
+
+    let image = match driver_call.compile_test_entry(
+        capture,
+        member,
+        std_bytes,
+        shell_bytes,
+        entry_def,
+        grants,
+        dirs,
+        root_limit,
+    ) {
+        driver_call.Accepted(_, take img) => take img,
+        driver_call.Refused(_, diags) => {
+            let msg = if list.is_empty(diags) {
+                "test entry compilation refused"
+            } else {
+                clone(diags[0u64].message)
+            }
+            if json {
+                return driver.json_test_check_refusal(msg)
+            }
+            return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+        },
+        driver_call.Failed(st, msg) => {
+            if json {
+                return driver.json_test_check_refusal(msg)
+            }
+            return render.Output(
+                status: if st == 0u8 { 1u8 } else { st },
+                out: "",
+                err: "hirsel: \(msg)\n",
+            )
+        },
+    }
+
+    if let Error(msg) = save_exe(clone(output_path), clone(image)) {
+        if json {
+            return driver.json_build_write_refused(output_path)
+        }
+        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+    }
+    if json {
+        let identity = compiler_flags_core.hex_of_digest(std.sha256.hash(image))
+        let q_exe = compiler_flags_core.quote_json(output_path)
+        let q_id = compiler_flags_core.quote_json(identity)
+        let native = "{\"executable\":\(q_exe),\"identity\":\(q_id),\"linked\":true,\"observation_mode\":false,\"debug_lines\":false}"
+        let out = "{\"v\":2,\"command\":\"test\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":{\"accepted\":true,\"native\":\(native)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        return render.Output(status: 0u8, out: take out, err: "")
+    }
+    render.Output(status: 0u8, out: "built \(output_path)\n", err: "")
+}
+
 pub fn serve(
     d: Dir,
     t: Dir,
@@ -339,6 +661,30 @@ pub fn serve(
                 json,
             ))
         },
+        compiler_flags_core.LinkTestEntry(
+            entry: take entry_def,
+            output_path: take out_path,
+            libraries: take libs,
+            runtime_path: take rt_path,
+            grants: take grants,
+            dirs: take dirs,
+            root_limit: root_limit,
+            package_store: _,
+        ) => Some(serve_link_test_entry(
+            d,
+            t,
+            launcher,
+            clone(request.positional),
+            take entry_def,
+            take out_path,
+            take libs,
+            take rt_path,
+            take grants,
+            take dirs,
+            root_limit,
+            json,
+            save_exe,
+        )),
         compiler_flags_core.Proceed(runtime_path: take rt_path) => {
             if let Some(rt) = take rt_path {
                 if let Error(msg) = check_runtime_path(d, rt) {
