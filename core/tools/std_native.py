@@ -908,7 +908,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path)
-    parser.add_argument('--runtime', type=Path)
+    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--record-runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_RECORD_ARCHIVE'))
     parser.add_argument('--replay', action='store_true', help='record and replay selected native contracts, requiring Sealed')
     parser.add_argument('--schedule-runtime', type=Path)

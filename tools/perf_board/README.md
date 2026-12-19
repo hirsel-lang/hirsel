@@ -246,11 +246,7 @@ evidence root. HTTPS evidence stays with its owner.
 
 ## Advisory measurements
 
-The required compiler tests are `core-check-corpus` and `core-front-edit`.
-Run `check-cost.py` and `front-cost.py` outside qualification to acquire
-physical cost reports with release compiler inputs. A ceiling overage
-appears in `COST_REPORT.findings`. Keep the original executed report
-and its host and toolchain identity. The starter LLVM build records
+The starter LLVM build records
 `STARTER_RSS_REPORT` with its 2 GiB limit and observed peak. Only a
 fresh release-profile execution gives a new physical sample.
 

@@ -15,8 +15,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core/tools"))
 sys.path.insert(0, str(ROOT / "tools/buck2"))
 
-import observe_drive_tests
-import observe_model_tests
 import runner_gates
 import runner_tests
 import starlark_emit
