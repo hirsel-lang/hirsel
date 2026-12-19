@@ -78,6 +78,18 @@ def main():
         sinks += declarations("codec_sink", "unit" if scalar == "unit" else f"write_{scalar}")
         rule = scalar.upper() + "_RULE"
         schema += declarations("codec-schema", f"{rule} KEY_{rule} schema_{scalar}")
+    wire += declarations("codec", """
+        is_empty least emit_with zero_width room of_string describe_string
+        of_bytes storage_checked size_bytes validate_bytes take_bytes take_bytes_view describe_bytes
+        of_list list_encode list_decode describe_list emit_list take_list
+        of_option option_encode option_decode describe_option emit_option take_option
+        of_result result_encode result_decode describe_result emit_result take_result
+    """)
+    schema += declarations("codec-schema", """
+        STRING_RULE KEY_STRING_RULE schema_string LIST_RULE schema_list OPTION_RULE schema_option
+        RESULT_RULE schema_result TUPLE_RULE KEY_TUPLE_RULE schema_tuple
+    """)
+    sinks += declarations("codec_sink", "put_count append_octets write_octets write_bytes")
     types = declarations("codec", "DecodeError EncodeError BoundedEncodeError Sink Codec Leaf")
     types += declarations("codec-schema", "Schema SchemaDefault SchemaAlias SchemaJson")
     types += declarations("codec-evolve", "Reader")

@@ -776,6 +776,70 @@ pub fn main() -> Result[(), Exit] {
 """)
 
 
+def check_codec(driver, compiler, kit, work):
+    paired_program(driver, compiler, kit, work, "structural_codec", b"""type Row: codec { id: u64, note: Option[String] }
+fn enc[T: codec](x: T) -> Bytes {
+    let c: std.codec.Codec[T] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let Ok(()) = std.codec.encode(c, mut out, x) else { fail("encode") }
+    out
+}
+fn root[T: codec](want: Bytes) -> bool {
+    let c: std.codec.Codec[T] = std.codec.of()
+    let Ok(s) = std.codec.describe(c) else { fail("describe") }
+    let r = std.codec.schema_root(s)
+    if list.len(r) != list.len(want) { return false }
+    for i in 0u64 .. list.len(want) {
+        if r[i] != want[i] { return false }
+    }
+    true
+}
+pub fn main() -> Result[(), Exit] {
+    let hi: Option[String] = Some(string.from("hi"))
+    assert(enc(hi) == [1u8, 0, 0, 0, 2, 0, 0, 0, 104, 105])
+    let none: Option[String] = None
+    assert(enc(none) == [0u8, 0, 0, 0])
+    let oc: std.codec.Codec[Option[String]] = std.codec.of()
+    let Ok(Some(back)) = std.codec.decode(oc, [1u8, 0, 0, 0, 2, 0, 0, 0, 104, 105]) else { fail("option") }
+    assert(back == "hi")
+    let Error(Invalid(tag)) = std.codec.decode(oc, [2u8, 0, 0, 0]) else { fail("tag") }
+    assert(tag == 0)
+    let Error(Trailing(end)) = std.codec.decode(oc, [0u8, 0, 0, 0, 9]) else { fail("trailing") }
+    assert(end == 4)
+    let rows: List[(u64, String, Result[String, String])] = [(7, string.from("a"), Error(string.from("e")))]
+    let wire = enc(rows)
+    assert(wire == [1u8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 97, 1, 0, 0, 0, 1, 0, 0, 0, 101])
+    let lc: std.codec.Codec[List[(u64, String, Result[String, String])]] = std.codec.of()
+    let Ok(again) = std.codec.decode(lc, wire) else { fail("rows") }
+    assert(enc(again) == wire)
+    let Error(Truncated(short)) = std.codec.decode(lc, [2u8, 0, 0, 0]) else { fail("count") }
+    assert(short == 0)
+    let data: Bytes = [5u8, 6]
+    assert(enc(data) == [2u8, 0, 0, 0, 5, 6])
+    let bc: std.codec.Codec[Bytes] = std.codec.of()
+    let Error(Truncated(cut)) = std.codec.decode(bc, [3u8, 0, 0, 0, 5, 6]) else { fail("bytes") }
+    assert(cut == 0)
+    let ok: (Result[String, (String, String)], u8, String, bool) = (Ok(string.from("x")), 3, string.from(""), true)
+    assert(enc(ok) == [0u8, 0, 0, 0, 1, 0, 0, 0, 120, 3, 0, 0, 0, 0, 1])
+    let err: (Result[String, (String, String)], u8, String, bool) =
+        (Error((string.from("a"), string.from("b"))), 0, string.from(""), false)
+    assert(enc(err) == [1u8, 0, 0, 0, 1, 0, 0, 0, 97, 1, 0, 0, 0, 98, 0, 0, 0, 0, 0, 0])
+    let tc: std.codec.Codec[(Result[String, (String, String)], u8, String, bool)] = std.codec.of()
+    let Error(Invalid(flag)) = std.codec.decode(tc, [0u8, 0, 0, 0, 1, 0, 0, 0, 120, 3, 0, 0, 0, 0, 2]) else { fail("bool") }
+    assert(flag == 14)
+    let records: List[Row] = [Row(id: 1, note: Some(string.from("z")))]
+    assert(enc(records) == [1u8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 122])
+    assert(root::[Option[String]]([16u8, 13]))
+    assert(root::[Bytes]([14u8, 3]))
+    assert(root::[List[u64]]([14u8, 6]))
+    assert(root::[Result[String, bool]]([17u8, 13, 1]))
+    assert(root::[(u8, bool)]([18u8, 2, 0, 0, 0, 3, 1]))
+    assert(root::[Option[(u8, String)]]([16u8, 18, 2, 0, 0, 0, 3, 13]))
+    Error(Exit(status: 42))
+}
+""", units=[("std.float", b"")])
+
+
 def check_box(driver, compiler, kit, work):
     paired_program(driver, compiler, kit, work, "box_node", b"""resource type Note { err: Stderr } drop(n) {
     let _ = stderr.write(n.err, "cleanup\\n")
@@ -906,6 +970,7 @@ def run():
         check_capabilities(compiler, kit, work)
         check_uncaught(driver, compiler, kit, work)
         check_list_get(driver, compiler, kit, work)
+        check_codec(driver, compiler, kit, work)
         check_box(driver, compiler, kit, work)
         check_utf8_tail(driver, compiler, kit, work)
         check_process(compiler, kit, work)
