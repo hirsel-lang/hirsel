@@ -1,0 +1,209 @@
+// Admitted Core IR bodies linked into one Direct `.hirsel-mod` image for x86-64 Linux.
+//
+// Each body defines functions and declares the ones it calls by their closed instance.
+// Starting from the requested roots, every reached function is translated, selected,
+// checked and encoded by Direct; the members are linked in definition-path order, so the
+// text is a function of the set of functions, never of the order bodies arrive in. Calls
+// stay inside the text. Anything the projection cannot write exactly (a generic instance,
+// a runtime import, a constant pool, a root role that needs a PROG-9 descriptor) is
+// refused by name.
+
+pub type Admitted {
+    raw: Bytes,
+    module: admission.publication.Module,
+}
+
+// A requested entry: the function by its definition path and the record the loader keys.
+pub type Root {
+    definition: String,
+    identity: Inline[u8, 32],
+    signature: Inline[u8, 32],
+    role: u32,
+}
+
+pub type Toolchain {
+    policy: u64,
+    compiler: Inline[u8, 32],
+    coreir: Inline[u8, 32],
+}
+
+pub const CALLABLE: u32 = 0
+pub const PROGRAM: u32 = 3
+
+const NO_DESCRIPTOR: u32 = 4294967295
+const X86_64_LINUX: u32 = 0
+const ALIGN: u32 = 64
+
+type Def {
+    body: u64,
+    function: u64,
+}
+
+// A reached function: its path, where it is defined and its graph before relinking.
+type Reached {
+    name: String,
+    def: Def,
+    graph: hcompiler.ir.Body,
+}
+
+// The definition path of function `f` of `m`; only a closed, monomorphic instance has one.
+fn definition(m: admission.publication.Module, f: u64) -> Result[String, String] {
+    let key = view m.tables.instances[int.widen(m.functions[f].instance)]
+    let Some(id) = view key.identity else { return Error("f\(f) has no canonical instance") }
+    if !list.is_empty(key.refs) || !list.is_empty(id.dictionaries) || !list.is_empty(id.closures) {
+        return Error("\(id.definition) is a generic instance, which the projection does not link")
+    }
+    Ok(clone(id.definition))
+}
+
+// Every function a body defines, by its definition path.
+fn definitions(bodies: List[Admitted]) -> Result[Map[String, Def], String] {
+    let mut out: Map[String, Def] = map.new()
+    for i in 0u64 .. list.len(bodies) {
+        let m = view bodies[i].module
+        for f in 0u64 .. list.len(m.functions) {
+            if option.is_some(m.functions[f].body) {
+                let name = definition(m, f)?
+                if option.is_some(map.get(out, name)) { return Error("\(name) is defined twice") }
+                map.insert(mut out, take name, Def(body: i, function: f))
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn defined(defs: Map[String, Def], name: String) -> Result[Def, String] {
+    match map.get(defs, name) {
+        Some(d) => Ok(Def(body: d.body, function: d.function)),
+        None => Error("no admitted body defines \(name)"),
+    }
+}
+
+// The definition path each call of `g` reaches, in call order.
+fn callees(a: Admitted, g: hcompiler.ir.Body) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    for c in g.calls {
+        let local = match c.callee {
+            hcompiler.ir.Direct(id) => id,
+            _ => return Error("a call that is not direct"),
+        }
+        list.push(mut out, definition(a.module, int.widen(local))?)
+    }
+    Ok(out)
+}
+
+// The roots and every function they reach, sorted by definition path.
+fn reach(bodies: List[Admitted], roots: List[Root]) -> Result[List[Reached], String] {
+    let defs = definitions(bodies)?
+    let mut seen: Map[String, bool] = map.new()
+    let mut work: List[String] = list.new()
+    for r in roots { list.push(mut work, clone(r.definition)) }
+    let mut out: List[Reached] = list.new()
+    while !list.is_empty(work) {
+        let Some(name) = list.pop(mut work) else { break }
+        if option.is_some(map.get(seen, name)) { continue }
+        map.insert(mut seen, clone(name), true)
+        let d = defined(defs, name)?
+        let a = view bodies[d.body]
+        let g = core_direct.translate(a.raw, a.module, d.function)?
+        let mut next = callees(a, g)?
+        while let Some(c) = list.pop(mut next) { list.push(mut work, take c) }
+        list.push(mut out, Reached(name: take name, def: d, graph: take g))
+    }
+    list.sort(mut out, fn(a: Reached, b: Reached) -> Order { order.compare(a.name, b.name) })
+    Ok(out)
+}
+
+fn index_of(reached: List[Reached], name: String) -> Result[u32, String] {
+    for i in 0u64 .. list.len(reached) {
+        if reached[i].name == name { return Ok(int.narrow(i)) }
+    }
+    Error("\(name) was not reached")
+}
+
+// `g` with each call naming its callee's member instead of its body-local function.
+fn relinked(a: Admitted, reached: List[Reached], g: hcompiler.ir.Body) -> Result[hcompiler.ir.Body, String] {
+    let names = callees(a, g)?
+    let mut out = clone(g)
+    let mut calls: List[hcompiler.ir.CallRow] = list.new()
+    for i in 0u64 .. list.len(g.calls) {
+        let c = g.calls[i]
+        let callee = hcompiler.ir.Direct(index_of(reached, names[i])?)
+        list.push(mut calls, hcompiler.ir.CallRow(callee: callee, args: c.args, results: c.results, fail: c.fail))
+    }
+    out.calls = calls
+    Ok(out)
+}
+
+// Member `id`: the Direct code of `g`, which must be one code section entered at its start.
+fn compiled(name: String, g: hcompiler.ir.Body, id: u32) -> Result[hcompiler.member.Member, String] {
+    let p = match hcompiler.direct.select(g) {
+        Ok(take p) => take p,
+        Error(e) => return Error("\(name): \(hcompiler.direct_error.select_error_text(e, hcompiler.ir.names(g)))"),
+    }
+    if let Error(f) = hcompiler.direct_check.plan(g, p) {
+        return Error("\(name): \(hcompiler.direct_error.check_fault_text(f))")
+    }
+    let m = match hcompiler.x86_64.encode(p, id, 0) {
+        Ok(take m) => take m,
+        Error(f) => return Error("\(name): \(hcompiler.direct_error.x86_encode_text(f))"),
+    }
+    for s in m.sections {
+        if s.role == hcompiler.member.Data { return Error("\(name): a constant pool") }
+    }
+    for r in m.refs {
+        match r.target {
+            hcompiler.member.Function(_) => {},
+            _ => return Error("\(name): a runtime import or pool reference"),
+        }
+    }
+    if m.exec.entry != 0 { return Error("\(name): entered past the start of its code") }
+    Ok(take m)
+}
+
+fn entry(r: Root, reached: List[Reached], spans: List[hirsel_mod.Span]) -> Result[hirsel_mod.Entry, String] {
+    if r.role != CALLABLE && r.role != PROGRAM {
+        return Error("\(r.definition): role \(r.role) needs a PROG-9 descriptor, which the projection does not write")
+    }
+    let i = index_of(reached, r.definition)?
+    Ok(hirsel_mod.Entry(identity: r.identity, signature: r.signature, text: spans[int.widen(i)].start,
+                        descriptor: NO_DESCRIPTOR, waits: false, role: r.role))
+}
+
+// The Edit-density Direct image of `roots` and every function they reach in `bodies`.
+pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Result[hirsel_mod.Image, String] {
+    if list.is_empty(roots) { return Error("no root") }
+    let reached = reach(bodies, roots)?
+    let mut members: List[hcompiler.member.Member] = list.new()
+    for i in 0u64 .. list.len(reached) {
+        let r = view reached[i]
+        let g = relinked(bodies[r.def.body], reached, r.graph)?
+        list.push(mut members, compiled(r.name, g, int.narrow(i))?)
+    }
+    let plan = hcompiler.layout.Plan(cell: 64, fill: 0xCC)
+    let link = match hcompiler.layout.link(plan, take members) {
+        Ok(take l) => l,
+        Error(f) => return Error(hcompiler.direct_error.link_error("", Some(hcompiler.member.X86_64Linux), false, f)),
+    }
+    let mut spans: List[hirsel_mod.Span] = list.new()
+    let mut names: List[Bytes] = list.new()
+    for i in 0u64 .. list.len(reached) {
+        let m = view link.members[i]
+        let Some(c) = hcompiler.member.code_section(m) else { return Error("\(reached[i].name): no single code section") }
+        let s = view m.sections[c]
+        list.push(mut spans, hirsel_mod.Span(start: int.narrow(link.starts[i] + s.start), length: int.narrow(s.len + s.zero)))
+        list.push(mut names, clone(string.as_bytes(reached[i].name)))
+    }
+    let mut entries: List[hirsel_mod.Entry] = list.new()
+    for r in roots { list.push(mut entries, entry(r, reached, spans)?) }
+    list.sort(mut entries, hirsel_mod.entry_order)
+    for i in 1u64 .. list.len(entries) {
+        if entries[i - 1].identity == entries[i].identity { return Error("two roots share an identity") }
+    }
+    let header = hirsel_mod.Header(target: X86_64_LINUX, backend: hirsel_mod.DIRECT, density: hirsel_mod.EDIT,
+                                   policy: t.policy, abi: hirsel_mod.abi(), compiler: t.compiler, coreir: t.coreir,
+                                   text_align: ALIGN, data_align: ALIGN)
+    Ok(hirsel_mod.Image(header: header, text: clone(link.image), data: list.filled(hirsel_mod.slot_bytes(), 0u8),
+                        imports: list.new(), text_fixups: list.new(), data_fixups: list.new(), entries: take entries,
+                        spans: take spans, names: take names, cfi: list.new(), sites: list.new()))
+}
