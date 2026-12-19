@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from pathlib import Path
@@ -22,12 +23,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 
 from tools.compiler_cycle import development, producer
+from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources
 import verify_cli
 
@@ -345,6 +348,108 @@ def _check_negative_controls(work: Path) -> None:
     print("PASS negative controls (timeout, unknown --only, tampered manifest/contract, validator tests)", flush=True)
 
 
+def _check_layout_limit_refusals(c3_path: Path, c3_sha: str, kit: tuple[bytes, str],
+                                 units: list[tuple[str, bytes]], work: Path) -> None:
+    assert producer.LAYOUT_LIMIT == 16 << 20, f"expected 16 MiB cap, got {producer.LAYOUT_LIMIT}"
+    for fn in (producer._publish, producer.fresh_layout, producer.ProducerSession.lay_out):
+        params = set(inspect.signature(fn).parameters)
+        assert not (params & {"limit", "layout_limit", "max_bytes", "budget"}), (
+            f"unexpected caller-selectable size override on {fn.__name__}: {params}"
+        )
+
+    exact = b"\x7fELF" + b"\x00" * ((16 << 20) - 4)
+    oversized = b"\x7fELF" + b"\x00" * (16 << 20)
+
+    # 1. Exact 16 MiB succeeds; 16 MiB + 4 refuses without publication.
+    ok_dest = work / "limit_exact_ok"
+    pub = producer._publish(exact, ok_dest)
+    assert pub["candidate_bytes"] == 16 << 20 and ok_dest.is_file()
+    ok_dest.unlink()
+
+    bad_dest = work / "limit_pub_over"
+    try:
+        producer._publish(oversized, bad_dest)
+    except Refused as exc:
+        assert "exceeds its 16777216-byte budget" in str(exc), str(exc)
+    else:
+        raise AssertionError("_publish accepted >16 MiB image")
+    assert not bad_dest.exists(), "oversized _publish created destination file"
+
+    # 2. Ordinary one-shot fresh_layout refuses >16 MiB without publication.
+    fresh_dest = work / "limit_fresh_over"
+    fake_proc = subprocess.CompletedProcess(["compiler"], 0, stdout=oversized, stderr=b"")
+    with mock.patch.object(producer.subprocess, "run", return_value=fake_proc):
+        try:
+            producer.fresh_layout(c3_path, kit, units, fresh_dest, expected_sha256=c3_sha)
+        except Refused as exc:
+            assert "exceeds its 16777216-byte budget" in str(exc), str(exc)
+        else:
+            raise AssertionError("fresh_layout accepted >16 MiB image")
+    assert not fresh_dest.exists(), "oversized fresh_layout created destination file"
+
+    # 3. Resident ProducerSession.lay_out refuses >16 MiB without publication.
+    res_dest = work / "limit_resident_over"
+    sess = object.__new__(producer.ProducerSession)
+    sess.compiler = c3_path
+    sess.sha256 = c3_sha
+    sess.kit = kit
+    sess.requests = 0
+    sess.causes = []
+
+    class _FakeClient:
+        def request(self, mode, payload, args):
+            return {
+                "status": 0,
+                "exec_ms": 1.0,
+                "body": oversized,
+                "meta": {"mode": "standalone", "request": 1},
+            }
+
+    sess._client = _FakeClient()
+    try:
+        sess.lay_out(units, res_dest)
+    except Refused as exc:
+        assert "exceeds its 16777216-byte budget" in str(exc), str(exc)
+    else:
+        raise AssertionError("ProducerSession.lay_out accepted >16 MiB image")
+    assert not res_dest.exists(), "oversized ProducerSession.lay_out created destination file"
+
+    # 4. Final stages (C2 and C3) in _fixed_point refuse >16 MiB without publication.
+    for fail_stage in ("c2", "c3"):
+        fp_over = work / f"limit_fp_{fail_stage}"
+        fp_over.mkdir()
+        real_fresh = producer.fresh_layout
+        calls = {"n": 0}
+
+        def _stage_stub(compiler, sk, u, dest, **kw):
+            calls["n"] += 1
+            stage_name = dest.name
+            if stage_name == fail_stage:
+                with mock.patch.object(producer.subprocess, "run", return_value=fake_proc):
+                    return real_fresh(compiler, sk, u, dest, **kw)
+            dest.write_bytes(exact)
+            dest.chmod(0o555)
+            return {
+                "rc": 0,
+                "layout_ms": 1.0,
+                "stderr": "",
+                "candidate_sha256": producer.sha256_bytes(exact),
+                "candidate_bytes": len(exact),
+            }
+
+        with mock.patch.object(producer, "fresh_layout", side_effect=_stage_stub), \
+             mock.patch.object(producer, "_verified_compiler", return_value=None):
+            try:
+                producer._fixed_point(fp_over, c3_path, c3_sha, kit, units)
+            except Refused as exc:
+                assert "exceeds its 16777216-byte budget" in str(exc), str(exc)
+            else:
+                raise AssertionError(f"_fixed_point accepted >16 MiB at {fail_stage}")
+        assert not (fp_over / fail_stage).exists(), f"oversized {fail_stage} created destination file"
+
+    print("PASS 16 MiB layout cap refusals without publication (_publish, fresh_layout, resident, c2, c3)", flush=True)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="hirsel-checked-ir-suite-", dir="/dev/shm") as td:
         work = Path(td)
@@ -358,9 +463,17 @@ def main() -> int:
         c3_path, c3_sha, stages = producer._fixed_point(
             fp_dir, dev["path"], dev["record"]["producer_sha256"], dev["kit"], units
         )
+        for st in ("c1", "c2", "c3"):
+            assert stages[st]["bytes"] <= 16 << 20, f"{st} exceeded 16 MiB: {stages[st]['bytes']}"
         assert stages["c2"]["sha256"] == stages["c3"]["sha256"] == c3_sha
         c3_bytes = c3_path.read_bytes()
-        print(f"PASS fresh C1->C2->C3 fixed point: {c3_sha} ({len(c3_bytes)} bytes)", flush=True)
+        print(
+            f"PASS fresh C1->C2->C3 fixed point under 16 MiB: "
+            f"c1={stages['c1']['bytes']} c2=c3={len(c3_bytes)} sha={c3_sha}",
+            flush=True,
+        )
+
+        _check_layout_limit_refusals(c3_path, c3_sha, dev["kit"], units, work)
 
         _check_cold_warm_and_refusal(c3_path, c3_sha, c3_bytes, dev["kit"], units, work)
         _check_boundary_execution(c3_path, c3_sha, dev["kit"], work)
