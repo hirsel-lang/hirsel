@@ -1,0 +1,715 @@
+// Compiled scalar loop fast path for the constant evaluator (MEM-34).
+// Integer and bool values only, mapped onto direct `ev.vals` slots once on loop entry.
+// Any non-scalar type, call, field/index write, or unsupported construct bails before
+// taking a step, leaving the general `ev.jobs` evaluator to run unchanged.
+
+type CtFastOp: plain {
+    kind: u8,
+    op: u8,
+    ty: u32,
+    dst: u64,
+    a: u64,
+    b: u64
+}
+
+type CtFastBuild {
+    outer_ids: List[u32],
+    outer_slots: List[u64],
+    outer_regs: List[u64],
+    scoped_ids: List[u32],
+    scoped_regs: List[u64],
+    regs: List[u64]
+}
+
+const FOP_MOV: u8 = 0
+
+const FOP_CONST: u8 = 1
+
+const FOP_UNARY: u8 = 2
+
+const FOP_BIN_RR: u8 = 3
+
+const FOP_BIN_RC: u8 = 4
+
+const FOP_BIN_CR: u8 = 5
+
+const FOP_JZ: u8 = 6
+
+const FOP_JNZ: u8 = 7
+
+const FOP_JMP: u8 = 8
+
+const FOP_BREAK: u8 = 9
+
+const FOP_CONTINUE: u8 = 10
+
+const FOP_LT_U64_RC: u8 = 11
+
+const FOP_ADD_U64_RC: u8 = 12
+
+const FOP_SUB_U64_RC: u8 = 13
+
+fn ct_fast_build() -> CtFastBuild {
+    CtFastBuild(
+        outer_ids: list.new(),
+        outer_slots: list.new(),
+        outer_regs: list.new(),
+        scoped_ids: list.new(),
+        scoped_regs: list.new(),
+        regs: list.new(),
+    )
+}
+
+fn ct_fast_scalar_ty(ty: u32) -> bool {
+    types.is_integer(ty) || ty == types.BOOL
+}
+
+fn ct_fast_alloc(mut b: CtFastBuild, init: u64) -> u64 {
+    let r = list.len(b.regs)
+    list.push(mut b.regs, init)
+    r
+}
+
+fn ct_fast_emit(mut ops: List[CtFastOp], kind: u8, op: u8, ty: u32, dst: u64, a: u64, b: u64) {
+    list.push(mut ops, CtFastOp(kind: kind, op: op, ty: ty, dst: dst, a: a, b: b))
+}
+
+fn ct_fast_local_reg(ev: CtEval, mut b: CtFastBuild, local: u32) -> Option[u64] {
+    let mut i = list.len(b.scoped_ids)
+    while i > 0 {
+        i -= 1
+        if b.scoped_ids[i] == local {
+            return Some(b.scoped_regs[i])
+        }
+    }
+    for k in 0u64 .. list.len(b.outer_ids) {
+        if b.outer_ids[k] == local {
+            return Some(b.outer_regs[k])
+        }
+    }
+    let mut s = list.len(ev.locals)
+    while s > ev.frame {
+        s -= 1
+        if ev.locals[s] == local {
+            let CtBits(w) = ev.vals[s] else {
+                return None
+            }
+            let r = ct_fast_alloc(mut b, w)
+            list.push(mut b.outer_ids, local)
+            list.push(mut b.outer_slots, s)
+            list.push(mut b.outer_regs, r)
+            return Some(r)
+        }
+    }
+    None
+}
+
+fn ct_fast_flush(mut ev: CtEval, b: CtFastBuild) {
+    for k in 0u64 .. list.len(b.outer_slots) {
+        ev.vals[b.outer_slots[k]] = CtBits(b.regs[b.outer_regs[k]])
+    }
+}
+
+fn ct_fast_compile_expr(
+    m: source.syntax.Module,
+    c: Ctx,
+    ev: CtEval,
+    mut b: CtFastBuild,
+    x: source.syntax.ExprId,
+    mut ops: List[CtFastOp],
+) -> Option[(bool, u64)] {
+    let at: u64 = int.widen(x.index)
+    let ty = c.types[at]
+    if !ct_fast_scalar_ty(ty) {
+        return None
+    }
+    match source.syntax.expr(m, x) {
+        SizeOf(..) | Literal(..) => if c.constant[at] {
+            Some((true, c.bits[at]))
+        } else {
+            None
+        },
+        Name(..) => if c.kind[at] == LOCAL {
+            let r = ct_fast_local_reg(ev, mut b, c.target[at])?
+            Some((false, r))
+        } else if c.kind[at] != VARIANT && c.constant[at] {
+            Some((true, c.bits[at]))
+        } else {
+            None
+        },
+        Field(..) => if c.kind[at] != VARIANT && c.constant[at] {
+            Some((true, c.bits[at]))
+        } else {
+            None
+        },
+        Ascribe(value: v, ..) | Moved(operand: v, ..) | Entered(body: v, ..) => {
+            ct_fast_compile_expr(m, c, ev, mut b, v, mut ops)
+        }
+        Unary(op: op, operand: operand, ..) => {
+            if c.constant[at] {
+                return Some((true, c.bits[at]))
+            }
+            let (oc, ov) = ct_fast_compile_expr(m, c, ev, mut b, operand, mut ops)?
+            let src = if oc {
+                let t = ct_fast_alloc(mut b, 0)
+                ct_fast_emit(mut ops, FOP_CONST, 0, 0, t, ov, 0)
+                t
+            } else {
+                ov
+            }
+            let dst = ct_fast_alloc(mut b, 0)
+            ct_fast_emit(mut ops, FOP_UNARY, op, ty, dst, src, 0)
+            Some((false, dst))
+        }
+        Binary(op: op, left: l, right: r, ..) => {
+            if op == source.syntax.AND || op == source.syntax.OR {
+                let dst = ct_fast_alloc(mut b, 0)
+                let (lc, lv) = ct_fast_compile_expr(m, c, ev, mut b, l, mut ops)?
+                if lc {
+                    ct_fast_emit(
+                        mut ops,
+                        FOP_CONST,
+                        0,
+                        0,
+                        dst,
+                        if lv != 0 {
+                            1
+                        } else {
+                            0
+                        },
+                        0,
+                    )
+                } else {
+                    ct_fast_emit(mut ops, FOP_MOV, 0, 0, dst, lv, 0)
+                }
+                let j_idx = list.len(ops)
+                let j_kind = if op == source.syntax.AND {
+                    FOP_JZ
+                } else {
+                    FOP_JNZ
+                }
+                ct_fast_emit(mut ops, j_kind, 0, 0, 0, dst, 0)
+                let (rc, rv) = ct_fast_compile_expr(m, c, ev, mut b, r, mut ops)?
+                if rc {
+                    ct_fast_emit(
+                        mut ops,
+                        FOP_CONST,
+                        0,
+                        0,
+                        dst,
+                        if rv != 0 {
+                            1
+                        } else {
+                            0
+                        },
+                        0,
+                    )
+                } else {
+                    ct_fast_emit(mut ops, FOP_MOV, 0, 0, dst, rv, 0)
+                }
+                ops[j_idx].b = list.len(ops)
+                return Some((false, dst))
+            }
+            let lty = c.types[int.widen(l.index)]
+            let rty = c.types[int.widen(r.index)]
+            if !ct_fast_scalar_ty(lty) || !ct_fast_scalar_ty(rty) {
+                return None
+            }
+            let (lc, lv) = ct_fast_compile_expr(m, c, ev, mut b, l, mut ops)?
+            let (rc, rv) = ct_fast_compile_expr(m, c, ev, mut b, r, mut ops)?
+            let is_cmp = op >= source.syntax.EQ && op <= source.syntax.GE
+            let op_ty = if is_cmp {
+                lty
+            } else {
+                ty
+            }
+            let dst = ct_fast_alloc(mut b, 0)
+            if !lc && rc {
+                if op == source.syntax.LT && op_ty == types.U64 {
+                    ct_fast_emit(mut ops, FOP_LT_U64_RC, op, op_ty, dst, lv, rv)
+                } else if op == source.syntax.ADD && op_ty == types.U64 {
+                    ct_fast_emit(mut ops, FOP_ADD_U64_RC, op, op_ty, dst, lv, rv)
+                } else if op == source.syntax.SUB && op_ty == types.U64 {
+                    ct_fast_emit(mut ops, FOP_SUB_U64_RC, op, op_ty, dst, lv, rv)
+                } else {
+                    ct_fast_emit(mut ops, FOP_BIN_RC, op, op_ty, dst, lv, rv)
+                }
+            } else if lc && !rc {
+                ct_fast_emit(mut ops, FOP_BIN_CR, op, op_ty, dst, lv, rv)
+            } else if lc && rc {
+                let tmp = ct_fast_alloc(mut b, 0)
+                ct_fast_emit(mut ops, FOP_CONST, 0, 0, tmp, lv, 0)
+                ct_fast_emit(mut ops, FOP_BIN_RC, op, op_ty, dst, tmp, rv)
+            } else {
+                ct_fast_emit(mut ops, FOP_BIN_RR, op, op_ty, dst, lv, rv)
+            }
+            Some((false, dst))
+        }
+        _ => None,
+    }
+}
+
+fn ct_fast_compile_void(
+    m: source.syntax.Module,
+    c: Ctx,
+    ev: CtEval,
+    mut b: CtFastBuild,
+    x: source.syntax.ExprId,
+    mut ops: List[CtFastOp],
+) -> bool {
+    match source.syntax.expr(m, x) {
+        Unit(..) => true,
+        Continue(..) => {
+            ct_fast_emit(mut ops, FOP_CONTINUE, 0, 0, 0, 0, 0)
+            true
+        }
+        Break(value: None, ..) => {
+            ct_fast_emit(mut ops, FOP_BREAK, 0, 0, 0, 0, 0)
+            true
+        }
+        Block(..) => ct_fast_compile_block(m, c, ev, mut b, x, mut ops),
+        If(condition: cx, yes: y, no: n, ..) => {
+            let Some((cc, cv)) = ct_fast_compile_expr(m, c, ev, mut b, cx, mut ops) else {
+                return false
+            }
+            let creg = if cc {
+                let t = ct_fast_alloc(mut b, 0)
+                ct_fast_emit(mut ops, FOP_CONST, 0, 0, t, cv, 0)
+                t
+            } else {
+                cv
+            }
+            let jz_idx = list.len(ops)
+            ct_fast_emit(mut ops, FOP_JZ, 0, 0, 0, creg, 0)
+            if !ct_fast_compile_void(m, c, ev, mut b, y, mut ops) {
+                return false
+            }
+            match n {
+                Some(nx) => {
+                    let jmp_idx = list.len(ops)
+                    ct_fast_emit(mut ops, FOP_JMP, 0, 0, 0, 0, 0)
+                    ops[jz_idx].b = list.len(ops)
+                    if !ct_fast_compile_void(m, c, ev, mut b, nx, mut ops) {
+                        return false
+                    }
+                    ops[jmp_idx].b = list.len(ops)
+                }
+                None => {
+                    ops[jz_idx].b = list.len(ops)
+                }
+            }
+            true
+        }
+        _ => ct_fast_compile_expr(m, c, ev, mut b, x, mut ops) != None,
+    }
+}
+
+fn ct_fast_compile_block(
+    m: source.syntax.Module,
+    c: Ctx,
+    ev: CtEval,
+    mut b: CtFastBuild,
+    e: source.syntax.ExprId,
+    mut ops: List[CtFastOp],
+) -> bool {
+    let Block(stmts: stmts, tail: tail, ..) = source.syntax.expr(m, e) else {
+        return false
+    }
+    let scoped_mark = list.len(b.scoped_ids)
+    for s in low(stmts) .. high(stmts) {
+        let ok = match m.stmts[s] {
+            Let(value: v, ..) => match ct_fast_compile_expr(m, c, ev, mut b, v, mut ops) {
+                Some((vc, vv)) => {
+                    if c.binds[s] != NONE {
+                        let r = ct_fast_alloc(mut b, 0)
+                        if vc {
+                            ct_fast_emit(mut ops, FOP_CONST, 0, 0, r, vv, 0)
+                        } else {
+                            ct_fast_emit(mut ops, FOP_MOV, 0, 0, r, vv, 0)
+                        }
+                        list.push(mut b.scoped_ids, c.binds[s])
+                        list.push(mut b.scoped_regs, r)
+                    }
+                    true
+                }
+                None => false,
+            },
+            Eval(x) => ct_fast_compile_void(m, c, ev, mut b, x, mut ops),
+            Assign(op: op, target: tx, value: vx, ..) => {
+                let tat: u64 = int.widen(tx.index)
+                let tty = c.types[tat]
+                let target_ok = match source.syntax.expr(m, tx) {
+                    Name(..) => c.kind[tat] == LOCAL && ct_fast_scalar_ty(tty),
+                    _ => false,
+                }
+                if !target_ok {
+                    false
+                } else if let Some(treg) = ct_fast_local_reg(ev, mut b, c.target[tat]) {
+                    match ct_fast_compile_expr(m, c, ev, mut b, vx, mut ops) {
+                        Some((vc, vv)) => if op == source.syntax.SET {
+                            if vc {
+                                ct_fast_emit(mut ops, FOP_CONST, 0, 0, treg, vv, 0)
+                            } else {
+                                ct_fast_emit(mut ops, FOP_MOV, 0, 0, treg, vv, 0)
+                            }
+                            true
+                        } else if !types.is_integer(tty) {
+                            false
+                        } else {
+                            if vc {
+                                if op == source.syntax.ADD && tty == types.U64 {
+                                    ct_fast_emit(mut ops, FOP_ADD_U64_RC, op, tty, treg, treg, vv)
+                                } else if op == source.syntax.SUB && tty == types.U64 {
+                                    ct_fast_emit(mut ops, FOP_SUB_U64_RC, op, tty, treg, treg, vv)
+                                } else {
+                                    ct_fast_emit(mut ops, FOP_BIN_RC, op, tty, treg, treg, vv)
+                                }
+                            } else {
+                                ct_fast_emit(mut ops, FOP_BIN_RR, op, tty, treg, treg, vv)
+                            }
+                            true
+                        },
+                        None => false,
+                    }
+                } else {
+                    false
+                }
+            }
+        }
+        if !ok {
+            list.truncate(mut b.scoped_ids, scoped_mark)
+            list.truncate(mut b.scoped_regs, scoped_mark)
+            return false
+        }
+    }
+    let tail_ok = match tail {
+        Some(tx) => ct_fast_compile_void(m, c, ev, mut b, tx, mut ops),
+        None => true,
+    }
+    list.truncate(mut b.scoped_ids, scoped_mark)
+    list.truncate(mut b.scoped_regs, scoped_mark)
+    tail_ok
+}
+
+fn ct_fast_bin(op: u8, ty: u32, a: u64, b: u64) -> CtStep {
+    if op >= source.syntax.EQ && op <= source.syntax.GE {
+        return CtOk(CtBits(
+            if ct_compare(op, ty, a, b) {
+                1
+            } else {
+                0
+            },
+        ))
+    }
+    if ty == types.U64 {
+        if op == source.syntax.ADD {
+            return match int.checked_add(a, b) {
+                Some(v) => CtOk(CtBits(v)),
+                None => CtOverflow,
+            }
+        }
+        if op == source.syntax.SUB {
+            return match int.checked_sub(a, b) {
+                Some(v) => CtOk(CtBits(v)),
+                None => CtOverflow,
+            }
+        }
+        if op == source.syntax.MUL {
+            return match int.checked_mul(a, b) {
+                Some(v) => CtOk(CtBits(v)),
+                None => CtOverflow,
+            }
+        }
+        if op == source.syntax.DIV {
+            return if b == 0 {
+                CtDivZero
+            } else {
+                CtOk(CtBits(a / b))
+            }
+        }
+        if op == source.syntax.REM {
+            return if b == 0 {
+                CtDivZero
+            } else {
+                CtOk(CtBits(a % b))
+            }
+        }
+        if op == source.syntax.BIT_AND {
+            return CtOk(CtBits(a & b))
+        }
+        if op == source.syntax.BIT_OR {
+            return CtOk(CtBits(a | b))
+        }
+        if op == source.syntax.BIT_XOR {
+            return CtOk(CtBits(a ^ b))
+        }
+        if op == source.syntax.SHL {
+            return if b >= 64 {
+                CtOverflow
+            } else {
+                CtOk(CtBits(a << b))
+            }
+        }
+        if op == source.syntax.SHR {
+            return if b >= 64 {
+                CtOverflow
+            } else {
+                CtOk(CtBits(a >> b))
+            }
+        }
+    }
+    ct_arith(op, ty, a, b)
+}
+
+fn ct_fast_exec(ops: List[CtFastOp], mut regs: List[u64]) -> CtStep {
+    let n = list.len(ops)
+    let mut pc = 0u64
+    while pc < n {
+        let op = ops[pc]
+        pc += 1
+        let k = op.kind
+        if k == FOP_ADD_U64_RC {
+            let Some(v) = int.checked_add(regs[op.a], op.b) else {
+                return CtOverflow
+            }
+            regs[op.dst] = v
+        } else if k == FOP_LT_U64_RC {
+            regs[op.dst] = if regs[op.a] < op.b {
+                1
+            } else {
+                0
+            }
+        } else if k == FOP_SUB_U64_RC {
+            let Some(v) = int.checked_sub(regs[op.a], op.b) else {
+                return CtOverflow
+            }
+            regs[op.dst] = v
+        } else if k == FOP_MOV {
+            regs[op.dst] = regs[op.a]
+        } else if k == FOP_CONST {
+            regs[op.dst] = op.a
+        } else if k == FOP_BIN_RR {
+            match ct_fast_bin(op.op, op.ty, regs[op.a], regs[op.b]) {
+                CtOk(CtBits(v)) => {
+                    regs[op.dst] = v
+                }
+                other => return other,
+            }
+        } else if k == FOP_BIN_RC {
+            match ct_fast_bin(op.op, op.ty, regs[op.a], op.b) {
+                CtOk(CtBits(v)) => {
+                    regs[op.dst] = v
+                }
+                other => return other,
+            }
+        } else if k == FOP_BIN_CR {
+            match ct_fast_bin(op.op, op.ty, op.a, regs[op.b]) {
+                CtOk(CtBits(v)) => {
+                    regs[op.dst] = v
+                }
+                other => return other,
+            }
+        } else if k == FOP_UNARY {
+            match ct_unary(op.op, op.ty, regs[op.a]) {
+                CtOk(CtBits(v)) => {
+                    regs[op.dst] = v
+                }
+                other => return other,
+            }
+        } else if k == FOP_JZ {
+            if regs[op.a] == 0 {
+                pc = op.b
+            }
+        } else if k == FOP_JNZ {
+            if regs[op.a] != 0 {
+                pc = op.b
+            }
+        } else if k == FOP_JMP {
+            pc = op.b
+        } else if k == FOP_BREAK {
+            return CtBreak(CtUnit)
+        } else if k == FOP_CONTINUE {
+            return CtContinue
+        } else {
+            return CtNonConst
+        }
+    }
+    CtOk(CtUnit)
+}
+
+fn ct_while_enter(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut ev: CtEval,
+    e: source.syntax.ExprId,
+    count: u64,
+    max: CtVal,
+) -> CtGo {
+    let While(condition: cond, body: body, ..) = source.syntax.expr(m, e) else {
+        return GoDone(CtNonConst)
+    }
+    let mut b = ct_fast_build()
+    let mut cond_ops: List[CtFastOp] = list.new()
+    let Some(
+        (cond_const, cond_val),
+    ) = ct_fast_compile_expr(m, c, ev, mut b, cond, mut cond_ops) else {
+        return ct_while(m, mut ev, e, count, max)
+    }
+    let mut body_ops: List[CtFastOp] = list.new()
+    if !ct_fast_compile_block(m, c, ev, mut b, body, mut body_ops) {
+        return ct_while(m, mut ev, e, count, max)
+    }
+    let (has_limit, max_turns) = match max {
+        CtBits(n) => (true, n),
+        _ => (false, 0u64),
+    }
+    let mut turns = count
+    let mut result = CtOk(CtUnit)
+    loop {
+        if !cond_const {
+            match ct_fast_exec(cond_ops, mut b.regs) {
+                CtOk(_) => {}
+                other => {
+                    result = other
+                    break
+                }
+            }
+            if b.regs[cond_val] == 0 {
+                break
+            }
+        } else if cond_val == 0 {
+            break
+        }
+        if has_limit {
+            if turns >= max_turns {
+                result = CtFail
+                break
+            }
+            turns += 1
+        }
+        match ct_fast_exec(body_ops, mut b.regs) {
+            CtOk(_) | CtContinue => {
+                if ev.steps >= ev.limit {
+                    result = CtOutOfTime
+                    break
+                }
+                ev.steps += 1
+            }
+            CtBreak(_) => break,
+            other => {
+                result = other
+                break
+            }
+        }
+    }
+    ct_fast_flush(mut ev, b)
+    GoDone(result)
+}
+
+fn ct_loop_enter(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut ev: CtEval,
+    e: source.syntax.ExprId,
+    count: u64,
+    max: CtVal,
+) -> CtGo {
+    let Loop(body: body, ..) = source.syntax.expr(m, e) else {
+        return GoDone(CtNonConst)
+    }
+    let mut b = ct_fast_build()
+    let mut body_ops: List[CtFastOp] = list.new()
+    if !ct_fast_compile_block(m, c, ev, mut b, body, mut body_ops) {
+        return ct_loop(m, mut ev, e, count, max)
+    }
+    let (has_limit, max_turns) = match max {
+        CtBits(n) => (true, n),
+        _ => (false, 0u64),
+    }
+    let mut turns = count
+    let mut result = CtOk(CtUnit)
+    loop {
+        if has_limit {
+            if turns >= max_turns {
+                result = CtFail
+                break
+            }
+            turns += 1
+        }
+        match ct_fast_exec(body_ops, mut b.regs) {
+            CtOk(_) | CtContinue => {
+                if ev.steps >= ev.limit {
+                    result = CtOutOfTime
+                    break
+                }
+                ev.steps += 1
+            }
+            CtBreak(_) => break,
+            other => {
+                result = other
+                break
+            }
+        }
+    }
+    ct_fast_flush(mut ev, b)
+    GoDone(result)
+}
+
+fn ct_fast_for_range(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut ev: CtEval,
+    pt: source.syntax.PatId,
+    body: source.syntax.ExprId,
+    cur: u64,
+    end: u64,
+    inc: bool,
+    signed: bool,
+) -> Option[CtStep] {
+    let pat_at: u64 = int.widen(pt.index)
+    let pkind = c.pat_kind[pat_at]
+    if pkind != patterns.P_BIND && pkind != patterns.P_WILD {
+        return None
+    }
+    let mut b = ct_fast_build()
+    let has_var = pkind == patterns.P_BIND
+    let loop_reg = if has_var {
+        ct_fast_local_reg(ev, mut b, c.pat_target[pat_at])?
+    } else {
+        0u64
+    }
+    let mut body_ops: List[CtFastOp] = list.new()
+    if !ct_fast_compile_block(m, c, ev, mut b, body, mut body_ops) {
+        return None
+    }
+    let mut cval = cur
+    let mut result = CtOk(CtUnit)
+    loop {
+        if has_var {
+            b.regs[loop_reg] = cval
+        }
+        match ct_fast_exec(body_ops, mut b.regs) {
+            CtOk(_) | CtContinue => {
+                if ev.steps >= ev.limit {
+                    result = CtOutOfTime
+                    break
+                }
+                ev.steps += 1
+                if inc && cval == end {
+                    break
+                }
+                cval = int.wrapping_add(cval, 1)
+                if ct_range_done(cval, end, inc, signed) {
+                    break
+                }
+            }
+            CtBreak(_) => break,
+            other => {
+                result = other
+                break
+            }
+        }
+    }
+    ct_fast_flush(mut ev, b)
+    Some(result)
+}
