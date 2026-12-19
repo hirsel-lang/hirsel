@@ -11,7 +11,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "tools/lib"), str(ROOT)]
-import dev_entry
+from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel
 import hcfg
 
 
@@ -60,7 +60,7 @@ def assert_v2_invalid(result, expected_substring: str) -> str:
 
 
 def verify_all(compiler: str | None = None, base_env: dict[str, str] | None = None) -> None:
-    binary = str(dev_entry.staged_binary().resolve()) if compiler is None else str(Path(compiler).resolve())
+    binary = str(staged_hirsel().resolve()) if compiler is None else str(Path(compiler).resolve())
     projections_path = ROOT / ".buck2/config-projections.json"
     re_records = json.loads(projections_path.read_bytes()) if projections_path.is_file() else {}
 
@@ -281,4 +281,4 @@ def verify_all(compiler: str | None = None, base_env: dict[str, str] | None = No
 
 
 if __name__ == "__main__":
-    verify_all(str(dev_entry.ensure_staged()))
+    verify_all(str(ensure_staged_hirsel()))

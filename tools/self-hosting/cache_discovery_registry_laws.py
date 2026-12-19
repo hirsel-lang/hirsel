@@ -9,11 +9,13 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-import dev_entry
+from tools.compiler_cycle.cache import staged_hirsel
 
-HIRSEL = dev_entry.staged_binary()
+HIRSEL = staged_hirsel()
 
 
 def _run(args, *, cwd):

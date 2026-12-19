@@ -13,11 +13,14 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-import dev_entry
+from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel
 
-HIRSEL = dev_entry.staged_binary()
+HIRSEL = staged_hirsel()
 
 # RFC 7748 section 6.1 test vectors
 ALICE_PRIV = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
@@ -373,7 +376,7 @@ def test_host_test_runner(tmp: Path) -> None:
 
 
 def main() -> None:
-    dev_entry.ensure_staged()
+    ensure_staged_hirsel()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         test_recovery_public(tmp)

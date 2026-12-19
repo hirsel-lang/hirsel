@@ -10,11 +10,14 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-import dev_entry
+from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel
 
-HIRSEL = dev_entry.staged_binary()
+HIRSEL = staged_hirsel()
 
 HPKG_MAGIC = b"HIRSCLOS"
 HPKG_VERSION = 1
@@ -865,7 +868,7 @@ def check_app_cli_slice3() -> None:
 
 def main() -> None:
     global HIRSEL
-    HIRSEL = dev_entry.ensure_staged()
+    HIRSEL = ensure_staged_hirsel()
     check_prepare_closure()
     check_vendor_and_assets()
     check_app_cli_slice2()

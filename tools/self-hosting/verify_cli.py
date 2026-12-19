@@ -548,11 +548,11 @@ def install_recheck(base: bytes, checker: bytes) -> Path:
     """Install the shared proof base and the pinned checker beside the staged launcher.
 
     Both come from the reviewed Lean toolchain; `hirsel verify --recheck` checks both pins."""
-    import dev_entry
-    hirsel = dev_entry.staged_binary()
+    from tools.compiler_cycle.cache import SELF_HOST_STAGE_CMD, staged_hirsel, staged_hirsel_dir
+    hirsel = staged_hirsel()
     if not hirsel.is_file():
-        raise Refused(f"no staged development launcher; run {dev_entry.STAGE}")
-    toolchain = dev_entry.staged_dir() / "toolchain"
+        raise Refused(f"no staged development launcher; run {SELF_HOST_STAGE_CMD}")
+    toolchain = staged_hirsel_dir() / "toolchain"
     _install_atomically(toolchain / RECHECK_BASE_REL, _zstd(base), 0o400)
     _install_atomically(toolchain / RECHECK_CHECKER_REL, checker, 0o500)
     return hirsel

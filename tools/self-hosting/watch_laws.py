@@ -11,10 +11,13 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import cli_dev_loop
-import dev_entry
+from tools.compiler_cycle.cache import staged_hirsel
 
 CLEAN_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
@@ -322,7 +325,7 @@ def test_test_watch_cancels_in_flight_run(exe):
 
 
 def main():
-    staged = dev_entry.staged_binary()
+    staged = staged_hirsel()
     test_disallowed_flags(staged)
     test_check_watch_json_session_and_lexed_layout(staged)
     test_workspace_check_watch_text(staged)

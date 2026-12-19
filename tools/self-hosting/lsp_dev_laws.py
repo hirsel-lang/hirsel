@@ -26,7 +26,7 @@ if str(HERE) not in sys.path:
 for extra in (ROOT, ROOT / "tools/lib", ROOT / "tools/toolchain-dist"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
-import dev_entry
+from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel_dir
 import toolchain_programs
 
 
@@ -233,7 +233,7 @@ def run_editor_session(
 
 
 def verify_lsp(hirsel: Path | None = None, staged: Path | None = None) -> None:
-    staged = dev_entry.staged_dir() if staged is None else staged
+    staged = staged_hirsel_dir() if staged is None else staged
     hirsel = (staged / "hirsel") if hirsel is None else Path(hirsel)
     clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
     with tempfile.TemporaryDirectory(prefix="lsp-dev-laws-") as tmp:
@@ -454,5 +454,5 @@ def verify_lsp(hirsel: Path | None = None, staged: Path | None = None) -> None:
 
 
 if __name__ == "__main__":
-    verify_lsp(dev_entry.ensure_staged())
+    verify_lsp(ensure_staged_hirsel())
     print("lsp_dev_laws passed")

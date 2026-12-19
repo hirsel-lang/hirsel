@@ -14,8 +14,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import dev_entry
+from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel
 
 
 def run_hirsel(hirsel: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -450,9 +452,9 @@ def law_since_and_error_cases(hirsel: Path) -> None:
 
 
 def main() -> None:
-    staged = dev_entry.staged_dir() / "hirsel"
+    staged = staged_hirsel()
     if not staged.is_file():
-        dev_entry.stage()
+        stage_hirsel()
     law_zero_deps_standalone(staged)
     law_workspace_cards_assets_and_minimums(staged)
     law_cap10_authority_refusal_and_witness(staged)

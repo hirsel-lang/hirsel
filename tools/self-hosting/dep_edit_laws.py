@@ -14,14 +14,16 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-import dev_entry
+from tools.compiler_cycle.cache import SELF_HOST_STAGE_CMD, staged_hirsel as _staged_hirsel
 
 
 def staged_hirsel() -> Path:
-    path = dev_entry.staged_dir() / "hirsel"
+    path = _staged_hirsel()
     if not path.is_file():
-        raise RuntimeError(f"staged hirsel missing at {path}; run dev_entry.py stage first")
+        raise RuntimeError(f"staged hirsel missing at {path}; run `{SELF_HOST_STAGE_CMD}` first")
     return path
 
 

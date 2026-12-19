@@ -13,12 +13,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 import config_export
-import prepared_build
 from package_capture import capture, standard_library
 from package_shell_laws import FILES
 from registered_shell import standalone
 from source_tools import _read_regular_nofollow
-from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel_dir
 from tools.compiler_cycle.session import isolated_command
 
 LIB = "lib/lib.hirsel"
@@ -86,6 +85,7 @@ def toolchain(work, kit):
 
 
 def component(cache, name, units, grants, limit, dest, deps=()):
+    from tools.compiler_cycle.build_cache import ComponentSpec
     def build(seed, resolved, work):
         return standalone(seed["path"], seed["kit"], resolved, list(grants), work / name, limit).read_bytes()
     built = cache.build_component(ComponentSpec(name, tuple(units), flags=tuple(grants), deps=deps),
@@ -114,15 +114,16 @@ def write(src, files):
         (src / path).write_bytes(data)
 
 
-def exercise(state):
-    with NativeBuildCache.open(state) as cache, tempfile.TemporaryDirectory() as tmp:
+def exercise(state=None):
+    built = stage_hirsel(refresh_units=False)
+    print("private launcher", "hit" if built["hit"] else "built", built["digest"], flush=True)
+    staged = staged_hirsel_dir()
+    with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        built, _ = prepared_build.launcher(cache, work)
-        print("private launcher", "hit" if built.hit else "built", built.digest, flush=True)
         files = workspace()
         src = work / "src"
         write(src, files)
-        invoke = launcher(work, src)
+        invoke = launcher(staged, src)
         assert invoke("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
 
         checked = invoke("check", "app")
@@ -168,4 +169,4 @@ def exercise(state):
 
 
 if __name__ == "__main__":
-    exercise(Path(sys.argv[1]).resolve())
+    exercise(Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None)

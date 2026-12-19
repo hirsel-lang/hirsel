@@ -610,13 +610,40 @@ def publication_driver_law():
         print("checked publication driver closure, opaque history, route trust, single-member path proof and floor/diamond refusals")
 
 
+def _pub_constant(name, digest):
+    return f'fn {name}() -> Bytes {{ b"{"".join(f"\\x{b:02x}" for b in bytes.fromhex(digest))}" }}\n'.encode()
+
+def _pub_metadata(owner):
+    from itertools import accumulate
+    return (f"fn unit_names() -> List[String] {{ [{', '.join(f'\"{n}\"' for n, _ in owner)}] }}\n"
+            f"fn unit_ends() -> List[u64] {{ [{', '.join(map(str, accumulate(len(s) for _, s in owner)))}] }}\n").encode()
+
+def _pub_bind(work, obj, sources):
+    import struct
+    from tools.compiler_cycle.errors import Refused
+    first, end, size = struct.unpack_from("<3Q", obj)
+    targets = (".Lproof_root", ".Lproof_regular", ".Lproof_dir", ".Lproof_dir")
+    if not (first and first + 64 * len(targets) == end and end < size < len(obj) - 24) or obj[24 + first:24 + end] != (b"\x0f\x0b" + b"\xcc" * 62) * len(targets):
+        raise Refused("invalid publication slot layout")
+    (work / "program").write_bytes(obj)
+    lines = [f'.incbin "program",24,{first}', *[s for t in targets for s in (f"    jmp {t}", "    .fill 59,1,0xcc")],
+             f'.incbin "program",{24 + end},{size - end}', '.section .rodata,"a",@progbits', '.Lpool:', f'.incbin "program",{24 + size}']
+    (work / "program.s").write_text("\n".join(lines) + "\n")
+    for name, data in sources:
+        (work / name).write_bytes(data)
+    objs = ("prepared_entry", "checker-files-x86_64", "checker-stat-x86_64")
+    for name in objs:
+        subprocess.run(["as", "--64", *(["--defsym", "PUBLICATION=1"] if name == "prepared_entry" else []), "-o", name + ".o", name + ".s"], cwd=work, check=True)
+    subprocess.run(["ld", "-static", "--gc-sections", "-z", "noexecstack", "-o", "cli", *(n + ".o" for n in objs)], cwd=work, check=True)
+    return (work / "cli").read_bytes()
+
+
 def publication_entry(repo, standard, issuer):
-    from prepared_build import constant
     sys.path.insert(0, str(repo / "compiler/hirsel-compiler"))
     from project_codec import declarations
     helpers = declarations("main", "MAX_REQUEST_BYTES parse_u64 hex_digest", repo / "compiler/hirsel-compiler")
     entry = repo / "tools/self-hosting/cli_publish_main.hirsel"
-    return ("main", b"\n".join([*(h.encode() for h in helpers), constant("standard_pin", sha256(standard).hexdigest()),
+    return ("main", b"\n".join([*(h.encode() for h in helpers), _pub_constant("standard_pin", sha256(standard).hexdigest()),
                                entry.with_name("cli_publish_registry_laws.hirsel").read_bytes(),
                                issuer.read_bytes(), entry.read_bytes()]))
 
@@ -833,14 +860,12 @@ def publication_library_law(repo, cache, work, owner):
 
 
 def publication_builder(owner, kit, *, publication=False):
-    from prepared_build import constant, metadata
-
     shell, descriptor = kit
     raw = shell + b"".join(source for _, source in owner)
     signatures = "[true, true]" if publication else "[true]"
-    entry = (metadata(owner) + f"fn unit_signatures() -> List[bool] {{ {signatures} }}\n".encode()
-             + constant("source_pin", sha256(raw).hexdigest())
-             + constant("descriptor_pin", descriptor)
+    entry = (_pub_metadata(owner) + f"fn unit_signatures() -> List[bool] {{ {signatures} }}\n".encode()
+             + _pub_constant("source_pin", sha256(raw).hexdigest())
+             + _pub_constant("descriptor_pin", descriptor)
              + f"fn shell_size() -> u64 {{ {len(shell)} }}\n".encode()
              + Path(__file__).with_name("cli_publish_builder.hirsel").read_bytes())
     return raw, entry
@@ -852,8 +877,6 @@ def stage_proof(cache, work, units, *, publication=False):
     from tools.compiler_cycle.build_cache import ComponentSpec
     from tools.compiler_cycle.errors import Refused
     from tools.lib.atomic import atomic_write_bytes
-
-    import prepared_build
 
     repo = Path(__file__).resolve().parents[2]
     sources = repo / "tools/self-hosting"
@@ -880,7 +903,7 @@ def stage_proof(cache, work, units, *, publication=False):
         build_units.extend(("native", sources / name) for name in ("prepared_link.hirsel", "prepared_publication.hirsel"))
         assembly = [(n, sources / n) for n in ("prepared_entry.s", "prepared_proof.s", "dir-view-x86_64.s",
                                                "checker-stat-x86_64.s", "checker-files-x86_64.s")]
-        deps.append(("linker", sha256(Path(prepared_build.__file__).read_bytes()).hexdigest()))
+        deps.append(("linker", sha256(Path(__file__).read_bytes()).hexdigest()))
     emitter = "cli_publish_prepared.hirsel" if publication else "cli_publish_layout.hirsel"
     grants = (sources / "cli_publish_grants.hirsel").read_bytes()
     build_units.append(("main", entry + grants + (sources / emitter).read_bytes()))
@@ -894,7 +917,7 @@ def stage_proof(cache, work, units, *, publication=False):
         run = subprocess.run(isolated_command(builder), input=data, capture_output=True, env={})
         if run.returncode or run.stderr:
             raise Refused(f"publication layout refused ({run.returncode}): {run.stderr[:500]!r}")
-        image = prepared_build.bind(tmp, run.stdout, resolved[len(owner):], publication=True) if publication else run.stdout
+        image = _pub_bind(tmp, run.stdout, resolved[len(owner):]) if publication else run.stdout
         if not image.startswith(b"\x7fELF") or len(image) > 16 << 20:
             raise Refused("invalid publication image")
         return image
@@ -966,21 +989,10 @@ def minimum_law(record=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--publish-plan"]:
-        publication_law(*sys.argv[2:])
-        sys.exit(0)
-    if sys.argv[1:] == ["--publish-leased"]:
-        leased_law()
-        sys.exit(0)
-    if sys.argv[1:] == ["--publish-driver"]:
-        publication_driver_law()
-        sys.exit(0)
-    if sys.argv[1:2] == ["--minimum"]:
-        minimum_law(*sys.argv[2:])
+    handlers = {"--publish-plan": publication_law, "--publish-leased": leased_law, "--publish-driver": publication_driver_law, "--minimum": minimum_law}
+    if sys.argv[1:2] and sys.argv[1] in handlers:
+        handlers[sys.argv[1]](*sys.argv[2:])
         sys.exit(0)
     producer = load_producer(Path(sys.argv[1]))
-    standard = None
-    if len(sys.argv) > 2:
-        root, binding, projection_pin, std_pin = sys.argv[2:]
-        standard = standard_library(root, Path(binding), projection_pin), std_pin
+    standard = (standard_library(sys.argv[2], Path(sys.argv[3]), sys.argv[4]), sys.argv[5]) if len(sys.argv) > 2 else None
     exercise(producer["path"], producer["kit"], standard)

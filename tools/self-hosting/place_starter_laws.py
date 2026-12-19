@@ -392,9 +392,9 @@ def check_differential(starter: Path, oracle: Path | None, fmt_candidate: Path |
 
 def check_staged_entry() -> None:
     """Verify standalone native `hirsel` routes `new --place` to `place-starter`, refuses tampered binary, and passes fmt."""
-    import dev_entry
+    from tools.compiler_cycle.cache import UNAVAILABLE, staged_hirsel_dir
 
-    staged = dev_entry.staged_dir()
+    staged = staged_hirsel_dir()
     hirsel = staged / "hirsel"
     starter_bin = staged / "toolchain/libexec/hirsel/place-starter"
     assert hirsel.is_file() and starter_bin.is_file(), f"missing staged binaries under {staged}"
@@ -422,13 +422,13 @@ def check_staged_entry() -> None:
             starter_bin.chmod(0o700)
             bad = subprocess.run([str(hirsel), "new", "tampered", "--place"],
                                  cwd=cwd, env=clean_env, capture_output=True, timeout=60)
-            assert bad.returncode == dev_entry.UNAVAILABLE and b"image is invalid" in bad.stderr, bad
+            assert bad.returncode == UNAVAILABLE and b"image is invalid" in bad.stderr, bad
             starter_bin.chmod(0o600)
             starter_bin.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
             starter_bin.chmod(0o500)
             bad2 = subprocess.run([str(hirsel), "new", "tampered2", "--place"],
                                   cwd=cwd, env=clean_env, capture_output=True, timeout=60)
-            assert bad2.returncode == dev_entry.UNAVAILABLE and b"image is invalid" in bad2.stderr, bad2
+            assert bad2.returncode == UNAVAILABLE and b"image is invalid" in bad2.stderr, bad2
         finally:
             starter_bin.chmod(0o600)
             starter_bin.write_bytes(raw)
@@ -443,10 +443,10 @@ def check_all(starter: Path, oracle: Path | None = None, fmt_candidate: Path | N
 
 
 if __name__ == "__main__":
-    import dev_entry
+    from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel_dir
 
-    dev_entry.stage()
-    staged = dev_entry.staged_dir()
+    stage_hirsel()
+    staged = staged_hirsel_dir()
     oracle = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     check_all(staged / "toolchain/libexec/hirsel/place-starter", oracle, staged / "hirsel")
     check_staged_entry()

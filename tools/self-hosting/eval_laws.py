@@ -13,7 +13,7 @@ for p in (ROOT, HERE):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-import dev_entry
+from tools.compiler_cycle.cache import staged_hirsel
 
 CLEAN_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
 
@@ -296,7 +296,7 @@ def test_flag_validation_and_dev_forwarding(binary, tmp):
 
 
 def main():
-    binary = dev_entry.staged_binary()
+    binary = staged_hirsel()
     with tempfile.TemporaryDirectory(prefix="hirsel-eval-laws-") as td:
         tmp = Path(td)
         test_pure_expressions(binary, tmp)

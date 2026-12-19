@@ -7,9 +7,12 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-import dev_entry
+from tools.compiler_cycle.cache import staged_hirsel
 
 CLEAN_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
@@ -318,7 +321,7 @@ def test_serve_validation_and_session(exe, label, env):
 
 
 def main():
-    staged = dev_entry.staged_binary()
+    staged = staged_hirsel()
     test_show_settings(staged, "staged", CLEAN_ENV)
     test_serve_validation_and_session(staged, "staged", CLEAN_ENV)
     print("serve_settings_laws: OK (standalone staged native hirsel)")

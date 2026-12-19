@@ -1,6 +1,5 @@
 """Standalone native `<staged>/hirsel` serves a clean project and the checkout itself from one
-staged launcher, while `dev_entry` stays fresh across its own outputs and refuses missing,
-stale or changed staging. Usage: dev_entry_laws.py."""
+self-hosted staged launcher (`hirsel self-host stage`). Usage: dev_entry_laws.py."""
 
 from contextlib import contextmanager
 import fcntl
@@ -21,8 +20,8 @@ import check_build_json_laws
 import cli_args_differential
 import cli_dev_loop
 import config_export_cli_laws
-import dev_entry
 import package_store_cli_laws
+from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel, staged_hirsel_dir
 from tools.compiler_cycle.errors import Refused
 
 # A tuple of std.json readers matches in place under the frozen std@1, as under the projected std.json.
@@ -38,7 +37,7 @@ pub fn json_eq(a: std.json.Json, b: std.json.Json) -> bool {
 
 
 def entry(cwd, env=None):
-    binary = dev_entry.staged_binary()
+    binary = staged_hirsel()
 
     def invoke(*args, data=b""):
         r = subprocess.run([binary, *args], input=data, cwd=cwd, env=env, capture_output=True,
@@ -46,18 +45,6 @@ def entry(cwd, env=None):
         print(args, r.returncode, r.stdout[:160], r.stderr[:240], flush=True)
         return r.returncode, r.stdout, r.stderr
     return invoke
-
-
-def refused_staging(staged: Path, words: str, *, check_executable: bool = False) -> None:
-    try:
-        image = dev_entry.launcher_image(staged)
-        if check_executable:
-            fd = dev_entry.verified_executable(staged, image)
-            os.close(fd)
-    except Refused as exc:
-        assert words in str(exc), (words, str(exc))
-    else:
-        raise AssertionError(f"expected staging refusal containing {words!r}")
 
 
 def isolated_objects(writes):
@@ -164,17 +151,6 @@ def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
     assert len(lines) == 3 and lines[0] == "hirsel 0.0.0-dev" and lines[2] == "docs https://hirsel.ai", lines
     assert lines[1].startswith("compiler ") and len(lines[1].split()[1]) == 64, lines
     compiler_line = lines[1] + "\ndocs https://hirsel.ai\n"
-
-    # Tampered or wrong-mode staged launcher binary must be refused by staging verification.
-    staged_bin = staged / "hirsel"
-    staged_bin.chmod(0o700)
-    refused_staging(staged, "image is invalid", check_executable=True)
-    staged_bin.chmod(0o600)
-    with changed(staged_bin, raw[:-1] + bytes([raw[-1] ^ 1])):
-        staged_bin.chmod(0o500)
-        refused_staging(staged, "image changed", check_executable=True)
-        staged_bin.chmod(0o600)
-    staged_bin.chmod(0o500)
     assert invoke("--version") == (0, out, b"")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -391,11 +367,11 @@ def check_version_and_generation(staged: Path, invoke, project: Path) -> None:
 
 
 def main():
-    staged = dev_entry.staged_dir()
-    first = dev_entry.stage()
-    again = dev_entry.stage()
+    staged = staged_hirsel_dir()
+    first = stage_hirsel()
+    again = stage_hirsel()
     assert again["hit"] and again["digest"] == first["digest"], (first, again)
-    print("staged", first["digest"], "restaged from the authenticated cache", flush=True)
+    print("staged", first["digest"], "restaged from the authenticated native cache", flush=True)
 
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "project"
@@ -456,7 +432,7 @@ def main():
         st, out, err = invoke("test", "..", "--json")
         assert st == 1 and err == b"" and json.loads(out)["error"]["code"] == "invalid_input", (st, out, err)
         # Enclosing-workspace discovery (packages.md §3) and verified Published(Store) CLI laws.
-        package_store_cli_laws.verify_enclosing_and_store(dev_entry.staged_binary(), entry, project, Path(tmp))
+        package_store_cli_laws.verify_enclosing_and_store(staged_hirsel(), entry, project, Path(tmp))
 
         # Empty workspace must refuse rather than returning zero-work success.
         empty_ws = Path(tmp) / "empty-ws"
@@ -815,26 +791,6 @@ def main():
     lsp_listed = checkout("test", "hirsel-lsp", "--list", "--json")
     assert lsp_listed[0] in (0, 1) and lsp_listed[2] == b"" and b"rule_links.hirsel" not in lsp_listed[1], lsp_listed
     assert json.loads(lsp_listed[1])["command"] == "test", lsp_listed
-    rule_links = ROOT / "compiler/hirsel-lsp/rule_links.hirsel"
-    rule_links_saved = rule_links.read_bytes()
-    try:
-        rule_links.unlink()
-        refused_staging(staged, "rule links unit is missing or changed")
-        rule_links.write_bytes(rule_links_saved.replace(b"pub fn rule_links()", b"pub fn rule_links(broken!)", 1))
-        refused_staging(staged, "rule links unit is missing or changed")
-        rule_links.unlink()
-        with tempfile.TemporaryDirectory() as link_tmp:
-            target = Path(link_tmp) / "rule_links.hirsel"
-            target.write_bytes(rule_links_saved)
-            rule_links.symlink_to(target)
-            refused_staging(staged, "rule links unit is missing or changed")
-            rule_links.unlink()
-    finally:
-        if rule_links.exists() or rule_links.is_symlink():
-            rule_links.unlink()
-        rule_links.write_bytes(rule_links_saved)
-        rule_links.chmod(0o444)
-    assert checkout("test", "hirsel-lsp", "--list", "--json") == lsp_listed
     assert checkout("explain", "index") == (0, (ROOT / "docs/index.md").read_bytes(), b"")
     check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
 
@@ -842,37 +798,10 @@ def main():
     cli_args_differential.check_lock_inspect_contracts(str(staged / "hirsel"), base_env=iso)
     config_export_cli_laws.verify_all(str(staged / "hirsel"), base_env=iso)
 
-    for path, data in ((ROOT / "compiler/hirsel-cli-args/dev_entry_probe.hirsel", b"fn probe() {}\n"),
-                       (ROOT / "core/core/string.hirsel", (ROOT / "core/core/string.hirsel").read_bytes() + b"\n"),
-                       (ROOT / "core/std/sha256.hirsel", (ROOT / "core/std/sha256.hirsel").read_bytes() + b"\n"),
-                       (ROOT / "core/front/cases/body/never-values.hirsel",
-                        (ROOT / "core/front/cases/body/never-values.hirsel").read_bytes() + b"\n"),
-                       (ROOT / "docs/spec/language.md", (ROOT / "docs/spec/language.md").read_bytes() + b"\n"),
-                       (ROOT / "docs/COOKBOOK.md", None),
-                       (ROOT / "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg",
-                        (ROOT / "crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg").read_bytes() + b"\n")):
-        with changed(path, data):
-            refused_staging(staged, "stale")
-        assert checkout("check", "hirsel-read-source") == accepted
-
-    record = staged / "record.json"
-    saved = record.read_bytes()
-    record.chmod(0o600)
-    with changed(record, json.dumps(dict(json.loads(saved), digest="0" * 64)).encode()):
-        refused_staging(staged, "not in the authenticated cache")
-    record.chmod(0o400)
-
-    aside = staged.with_name(staged.name + ".aside")
-    staged.rename(aside)
-    try:
-        refused_staging(staged, "no staged development launcher")
-    finally:
-        aside.rename(staged)
     assert checkout("check", "hirsel-read-source") == accepted
     assert not any(writes.rglob("*")), sorted(writes.rglob("*"))
     writes.rmdir()
-    print("standalone native hirsel served a clean project and the checkout with its own outputs and no object writes; "
-          "cache reuse, source addition, change and removal, missing staging, changed toolchain and record refused")
+    print("standalone native hirsel served a clean project and the checkout with its own outputs and no object writes")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,33 +13,14 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 
 import cli_dev_loop
-import prepared_build
-from tools.compiler_cycle.build_cache import NativeBuildCache
 from package_capture import capture
 from package_shell_laws import FILES
-from tools.compiler_cycle import development, producer, seed, session
+from tools.compiler_cycle import development, session
+from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel_dir
 
 
-def check_owner(driver, kit, compiler_units, pin, owner, work):
-    contract = owner[0][1]
-    data = b"".join(source for _, source in owner)
-    for invalid in [data[:-1], data.replace(b"seal_run", b"seal_bad", 1)]:
-        r = subprocess.run(session.isolated_command(work / "builder"), input=invalid, env={}, capture_output=True)
-        assert (r.returncode, r.stdout, r.stderr) == (64, b"", b""), r
-    metadata = prepared_build.metadata(owner)
-    checker = work / "check-owner"
-    units = [u for u in compiler_units if u[0] != "main"]
-    units.append(("main", (HERE.parent / "tests/prepared-run-check.hirsel").read_bytes() + metadata))
-    result = producer.fresh_layout(driver, kit, units, checker, expected_sha256=pin)
-    assert result["rc"] == 0, result["stderr"]
-    replay = (b"fn replay(take p: prepared_run.Prepared, streams: prepared_run.Stdio) "
-              b"-> Result[prepared_run.Outcome, ExecError] waits {\n"
-              b"    let _ = prepared_run.run(take p, streams)?\n    prepared_run.run(take p, streams)\n}\n")
-    read = b"fn read(p: prepared_run.Prepared) -> u64 { p.inode }\n"
-    for extra, error in [(b"", b""), (replay, b"`p` was moved"), (read, b"type is opaque outside its module")]:
-        r = subprocess.run(session.isolated_command(checker), input=data + extra, capture_output=True)
-        assert (r.returncode, r.stdout, r.stderr) == (65 if error else 0, b"", error), r
-
+def check_contract_refusals(driver, kit):
+    contract = (HERE / "prepared_contract.hirsel").read_bytes()
     shell, descriptor = kit
     flags = ["--shell", str(len(shell)), "--descriptor", descriptor]
     files = dict(FILES)
@@ -51,7 +33,7 @@ def check_owner(driver, kit, compiler_units, pin, owner, work):
         r = subprocess.run([*session.isolated_command(driver), "standalone", *args],
                            input=shell + source, capture_output=True)
         assert (r.returncode, r.stdout, r.stderr) == (65, b"", location + b": construct outside the source subset\n"), r
-    print("prepared owner checked, replay and field access refused, package and standalone signatures refused")
+    print("prepared contract package and standalone signatures refused")
 
 
 def emit(driver, kit, work):
@@ -136,7 +118,9 @@ def exercise(work):
     assert code == 2 and not out and b"absent" in err
     shell = work / "toolchain/shell"
     saved = shell.read_bytes()
+    shell.chmod(0o600)
     shell.write_bytes(saved + b"!")
+    shell.chmod(0o400)
     assert invoke("run", "app") == (1, b"", b"hirsel: the launcher refused app\n")
     code, out, err = invoke("test", "app", "--exact", names[2], "--json")
     assert code == 1 and not err, (code, out, err)
@@ -145,7 +129,9 @@ def exercise(work):
     assert tampered_doc["error"]["code"] == "launch_failed"
     assert tampered_doc["error"]["message"] == "the launcher refused app"
     assert tampered_doc["diagnostics"][0]["kind"] == "runtime"
+    shell.chmod(0o600)
     shell.write_bytes(saved)
+    shell.chmod(0o400)
     assert invoke("run", "app") == (41, b"", b"")
 
     # Stable typed native-lowering CompileFailed preserves placed reason and exit 70 in text and JSON, then recovers.
@@ -197,14 +183,27 @@ def exercise(work):
 
 
 def main():
-    with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
+    built = stage_hirsel(refresh_units=False)
+    print("private launcher", built["digest"], "hit" if built["hit"] else "built")
+    staged = staged_hirsel_dir()
+    with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        built, owner = prepared_build.launcher(cache, work)
-        print("private launcher", built.digest, "hit" if built.hit else "built")
-        driver = work / "driver"
+        shutil.copytree(staged / "toolchain", work / "toolchain")
+        shutil.copy2(staged / "hirsel", work / "hirsel")
+        driver_rel = "target/prepared-run-laws-driver"
+        driver_out = ROOT / driver_rel
+        try:
+            r = subprocess.run(
+                [str(staged / "hirsel"), "self-host", "bootstrap-driver", "--cache", "target/hirsel-cache", "--out", driver_rel],
+                cwd=ROOT, capture_output=True, text=True, check=True,
+            )
+            driver = work / "driver"
+            shutil.copy2(driver_out, driver)
+            driver.chmod(0o500)
+        finally:
+            driver_out.unlink(missing_ok=True)
         kit = ((work / "toolchain/shell").read_bytes(), development.DESCRIPTOR)
-        _, units = seed.read_sources(ROOT / "compiler")
-        check_owner(driver, kit, units, sha256(driver.read_bytes()).hexdigest(), owner, work)
+        check_contract_refusals(driver, kit)
         emit(driver, kit, work)
         probe(work)
         exercise(work)

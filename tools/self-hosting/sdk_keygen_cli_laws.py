@@ -11,10 +11,23 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-import dev_entry
-import sdk_protocol_data
+from tools.compiler_cycle.cache import staged_hirsel
+
+RUST_PROTOCOL_FILE = ("protocol.rs", "crates/hirsel-client/src/protocol.rs")
+TS_PROTOCOL_FILES = (
+    ("codec.d.ts", "crates/hirsel-sdk/client/protocol/codec.d.ts"),
+    ("codec.js", "crates/hirsel-sdk/client/protocol/codec.js"),
+    ("frame.d.ts", "crates/hirsel-sdk/client/protocol/frame.d.ts"),
+    ("frame.js", "crates/hirsel-sdk/client/protocol/frame.js"),
+    ("package.json", "crates/hirsel-sdk/client/protocol/package.json"),
+    ("step-schema.json", "crates/hirsel-sdk/client/protocol/step-schema.json"),
+    ("step.d.ts", "crates/hirsel-sdk/client/protocol/step.d.ts"),
+    ("step.js", "crates/hirsel-sdk/client/protocol/step.js"),
+)
 
 SEED_PREFIX = bytes([
     0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0B, 0x06, 0x09, 0x60, 0x86,
@@ -23,7 +36,7 @@ SEED_PREFIX = bytes([
 
 
 def _run(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    hirsel = dev_entry.staged_dir() / "hirsel"
+    hirsel = staged_hirsel()
     return subprocess.run(
         [str(hirsel), *args],
         cwd=cwd,
@@ -238,13 +251,13 @@ def test_sdk_commands(tmp: Path) -> None:
     r = _run(["sdk", "rust-protocol", "-o", "out/rust-proto"], cwd=tmp)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (r.returncode, r.stdout, r.stderr)
     got_rs = (tmp / "out/rust-proto/protocol.rs").read_bytes()
-    want_rs = (ROOT / sdk_protocol_data.RUST_PROTOCOL_FILE[1]).read_bytes()
+    want_rs = (ROOT / RUST_PROTOCOL_FILE[1]).read_bytes()
     assert got_rs == want_rs
 
     # sdk ts-protocol writes byte-exact 8 files
     r = _run(["sdk", "ts-protocol", "-o", "out/ts-proto"], cwd=tmp)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (r.returncode, r.stdout, r.stderr)
-    for name, rel in sdk_protocol_data.TS_PROTOCOL_FILES:
+    for name, rel in TS_PROTOCOL_FILES:
         assert (tmp / "out/ts-proto" / name).read_bytes() == (ROOT / rel).read_bytes(), name
 
     # sdk ts-protocol --browser-only refuses existing package.json
@@ -255,7 +268,7 @@ def test_sdk_commands(tmp: Path) -> None:
     r = _run(["sdk", "ts-protocol", "-o", "out/ts-browser", "--browser-only"], cwd=tmp)
     assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (r.returncode, r.stdout, r.stderr)
     assert not (tmp / "out/ts-browser/package.json").exists()
-    for name, rel in sdk_protocol_data.TS_PROTOCOL_FILES:
+    for name, rel in TS_PROTOCOL_FILES:
         if name == "package.json":
             continue
         assert (tmp / "out/ts-browser" / name).read_bytes() == (ROOT / rel).read_bytes(), name

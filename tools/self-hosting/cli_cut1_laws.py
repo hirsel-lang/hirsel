@@ -9,11 +9,13 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
-import dev_entry
+from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel, staged_hirsel_dir
 
-HIRSEL = dev_entry.staged_binary()
+HIRSEL = staged_hirsel()
 
 
 def _put_bytes(b: bytes) -> bytes:
@@ -424,9 +426,8 @@ def check_standalone_boot_and_libexec() -> None:
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
     import cli_dev_control_laws as dc_laws
-    import dev_entry
 
-    staged = dev_entry.staged_dir()
+    staged = staged_hirsel_dir()
     native_bin = staged / "hirsel"
     dev_ctrl_bin = staged / "toolchain/libexec/hirsel/dev-control"
     starter_bin = staged / "toolchain/libexec/hirsel/place-starter"
@@ -922,7 +923,7 @@ def check_dev_cli() -> None:
 
 def main() -> None:
     global HIRSEL
-    HIRSEL = dev_entry.ensure_staged()
+    HIRSEL = ensure_staged_hirsel()
     check_settings_describe()
     check_simple_namespaces()
     check_manifest_show()

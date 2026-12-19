@@ -654,12 +654,13 @@ def main() -> None:
             "deterministic": True,
         }
         if args.verify_cli:
-            import dev_entry
+            from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel, staged_hirsel_dir
 
-            staged = dev_entry.stage()
-            explain_info = verify_live_explain(dev_entry.staged_binary(), work)
+            staged = stage_hirsel()
+            explain_info = verify_live_explain(staged_hirsel(), work)
             receipt["launcher_digest"] = staged["digest"]
-            receipt["diag_data_staged_sha256"] = staged["diag_data_sha256"]
+            rec = json.loads((staged_hirsel_dir() / "record.json").read_text())
+            receipt["diag_data_staged_sha256"] = rec["diag_data_sha256"]
             receipt["explain"] = explain_info
         print(json.dumps(receipt, indent=2))
 

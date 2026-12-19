@@ -34,9 +34,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 
 from tools.compiler_cycle import development, producer
+from tools.compiler_cycle.cache import staged_hirsel
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources
-import dev_entry
 import verify_cli
 
 BOUNDARY_POINTS = [0, 1, 2, 63, 64, 65, 127, 128, 129, (1 << 64) - 1]
@@ -397,7 +397,7 @@ def _check_offline_recheck(published: Path, c3_sha: str, work: Path) -> Path:
     (published / "proof").rename(offline / "proof")
     (offline / "proof/image").rename(offline / "compiler-elf")
     assert verify_cli.sha256_file(offline / "compiler-elf") == c3_sha
-    proc = subprocess.run([str(dev_entry.staged_binary()), "verify", "--recheck", "proof", "--only", "liveness.bitmap",
+    proc = subprocess.run([str(staged_hirsel()), "verify", "--recheck", "proof", "--only", "liveness.bitmap",
                            "--image", "./compiler-elf", "--json"], cwd=offline, capture_output=True, text=True,
                           timeout=300)
     verdict = json.loads(proc.stdout)
@@ -445,7 +445,7 @@ def _check_recheck_negative_controls(keep: Path) -> None:
         ("wrong theorem", proof_case("wrong", retarget("type")), "compiler-elf", "does not state"),
         ("bad proof", proof_case("bad", retarget("value")), "compiler-elf", "con-leche --verified rejected"),
     )
-    hirsel = str(dev_entry.staged_binary())
+    hirsel = str(staged_hirsel())
     for label, proof_dir, image_name, reason in cases:
         proc = subprocess.run([hirsel, "verify", "--recheck", proof_dir, "--only", "liveness.bitmap",
                                "--image", image_name, "--json"], cwd=keep, capture_output=True, text=True, timeout=300)

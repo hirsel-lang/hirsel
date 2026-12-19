@@ -20,8 +20,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import cli_dev_loop
-import dev_entry
+from tools.compiler_cycle.cache import ensure_staged_hirsel, staged_hirsel, staged_hirsel_dir
 import lsp_dev_laws
 
 _ACTIVE_HIRSEL: Path | None = None
@@ -32,7 +34,7 @@ def _hirsel_path(hirsel: Path | None = None) -> Path:
         return Path(hirsel)
     if _ACTIVE_HIRSEL is not None:
         return _ACTIVE_HIRSEL
-    return dev_entry.staged_binary()
+    return staged_hirsel()
 
 ENVELOPE_KEYS = frozenset((
     "v", "command", "contract", "exit", "exit_class", "outcome", "result", "diagnostics", "error", "next",
@@ -286,7 +288,7 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
     rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json"], compiler)
     assert rc == 1 and err == "", (rc, out, err)
     assert "wasm_box.hirsel:148" in json.loads(out)["error"]["message"], out
-    staged_rec = json.loads((dev_entry.staged_dir() / "record.json").read_text())
+    staged_rec = json.loads((staged_hirsel_dir() / "record.json").read_text())
     if has_repo_wasm:
         for ext in (f"wasm_laws={repo_wasm_laws}", "wasm_laws=../core/programs/wasm_laws"):
             rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture", ext], compiler)
@@ -947,6 +949,6 @@ if __name__ == "__main__":
     verify_all(
         sys.argv[1] if len(sys.argv) > 1 else "hirsel-cli-args",
         require_repo_wasm_laws=True,
-        hirsel=dev_entry.ensure_staged(),
+        hirsel=ensure_staged_hirsel(),
     )
     print("check_build_json_laws passed")

@@ -128,20 +128,20 @@ def check_report(member, expected, stdout, returncode, stderr=''):
 
 def ensure_native_entry():
     """Ensure the checkout's verified standalone native launcher is staged and fresh."""
-    import dev_entry
+    from tools.compiler_cycle.cache import ensure_staged_hirsel
 
-    return dev_entry.ensure_staged()
+    return ensure_staged_hirsel()
 
 
 def run_native_checked(member, hirsel=None):
-    import dev_entry
+    from tools.compiler_cycle.cache import staged_hirsel
 
     expected, dup_declared = declared(member)
     if dup_declared:
         return [f'{member}: duplicate @test declaration {name}' for name in dup_declared], 0
     if not expected:
         return [f'{member}: its test sources declare no @test'], 0
-    binary = dev_entry.staged_binary() if hirsel is None else Path(hirsel)
+    binary = staged_hirsel() if hirsel is None else Path(hirsel)
     command = [str(binary), 'test', member, '--json']
     result = subprocess.run(command, cwd=WORKSPACE, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -193,9 +193,9 @@ def main(argv=None):
             print('compiler_laws: native checkout entry requires Linux x86-64; pass --compiler on other hosts',
                   file=sys.stderr)
             return 2
-        import dev_entry
+        from tools.compiler_cycle.cache import staged_hirsel
 
-        hirsel = dev_entry.staged_binary() if args.no_stage else ensure_native_entry()
+        hirsel = staged_hirsel() if args.no_stage else ensure_native_entry()
         for member in args.members:
             problems += run_native(member, hirsel=hirsel)
         if not problems and args.members == list(DEFAULT_MEMBERS):
