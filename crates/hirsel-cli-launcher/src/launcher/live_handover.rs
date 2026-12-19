@@ -10,50 +10,16 @@ fn build_fixture(dir: &Path) -> PathBuf {
         .unwrap();
     let driver = root.join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
     let runtime = root.join(std::env::var_os("HIRSEL_CORE_RT_ARCHIVE").unwrap());
-    let inputs = dir.join("inputs.json");
     let binary = dir.join("live");
     let libraries = root.join("core");
-    let workspace =
-        hirsel_pkg::package_workspace::Workspace::discover(&libraries.join("programs/platform"))
-            .unwrap()
-            .unwrap()
-            .with_library_root(Some(&libraries));
-    let selected = workspace.selected().unwrap().clone();
-    let sources = hirsel_pkg_registry::package_sources::PackageSources::new(None).unwrap();
-    let resolution =
-        hirsel_pkg_registry::package_resolve::Resolution::resolve_tests(workspace, sources, true)
-            .unwrap();
-    let app = resolution
-        .package_dir(
-            &selected,
-            true,
-            hirsel_core_driver::installation::installed_packages,
-        )
-        .unwrap();
-    let mut corpus = hirsel_core_driver::CheckRequest::from_app(app, Some(&libraries), dir)
-        .unwrap()
-        .inputs;
-    for (index, source) in corpus
-        .packages
-        .iter_mut()
-        .flat_map(|p| &mut p.sources)
-        .enumerate()
-    {
-        if source.disk_path().is_none() {
-            let path = dir.join(format!("vendor-{index}.hirsel"));
-            fs::write(&path, source.read().unwrap()).unwrap();
-            source.file = path;
-        }
-    }
-    serde_json::to_writer(fs::File::create(&inputs).unwrap(), &corpus).unwrap();
     let built = Command::new(driver)
         .current_dir(&root)
         .env("HIRSEL_NO_RESIDENT", "1")
-        .args(["build", "--inputs"])
-        .arg(inputs)
+        .arg("test")
+        .arg(libraries.join("programs/platform"))
+        .arg("--libraries")
+        .arg(&libraries)
         .args([
-            "--source-core",
-            "--source-std",
             "--backend",
             "cranelift",
             "--no-debug-bundle",
