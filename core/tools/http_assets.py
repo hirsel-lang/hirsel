@@ -14,6 +14,7 @@ import posixpath
 import re
 import sys
 import urllib.parse
+import zlib
 
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
@@ -36,6 +37,10 @@ _HEAD_TAGS = frozenset({
 COMPRESSIBLE_EXTENSIONS = frozenset({
     'html', 'htm', 'css', 'js', 'mjs', 'json', 'map', 'wasm', 'svg', 'txt',
 })
+# hirsel.ai/assets `from_dir` serves a `.gz` sibling only when a record of this root
+# file binds it to its original's bytes; the file itself is never served.
+CODINGS_FILE = '.hirsel-codings'
+CODINGS_HEADER = 'hirsel-codings 1'
 
 
 @dataclass(frozen=True)
@@ -77,6 +82,21 @@ def gzip_bytes(data):
     with gzip.GzipFile(filename='', fileobj=destination, mode='wb', mtime=0) as output:
         output.write(data)
     return destination.getvalue()
+
+
+def codings_binding(files, gzip_files):
+    """The canonical `.hirsel-codings` text for `gzip_files`: the header, then one
+    `gzip <identity sha256> <sidecar sha256> <path>` record per sidecar in bytewise
+    order, every line ending in a newline."""
+    records = []
+    for gz_path, gz_data in gzip_files.items():
+        name = gz_path.as_posix()[:-3]
+        if any(ord(c) < 0x20 or ord(c) == 0x7f for c in name):
+            raise ValueError(f'asset path holds a control character: {name!r}')
+        identity = hashlib.sha256(files[Path(name)]).hexdigest()
+        records.append(f'gzip {identity} {hashlib.sha256(gz_data).hexdigest()} {name}')
+    records.sort(key=lambda line: line.encode('utf-8'))
+    return '\n'.join([CODINGS_HEADER, *records]) + '\n'
 
 
 def _name_parts(base):
@@ -687,9 +707,20 @@ def _split_input_sidecars(all_files):
     sidecars = {}
     for path, data in sorted(all_files.items()):
         name = path.as_posix()
-        if name.endswith('.gz'):
+        if name == CODINGS_FILE:
+            continue
+        if name.endswith(('.gz', '.br')):
             base = Path(name[:-3])
             if base in all_files and is_compressible(base):
+                if name.endswith('.br'):
+                    raise ValueError(f'{name}: give identity files and .gz siblings only; '
+                                     'Brotli siblings come from hirsel.ai/assets tools/precompress.py')
+                try:
+                    decoded = gzip.decompress(data)
+                except (OSError, EOFError, zlib.error):
+                    decoded = None
+                if decoded != all_files[base]:
+                    raise ValueError(f'{name} does not decode to {base.as_posix()}')
                 sidecars[base] = data
                 continue
         assets[path] = data
@@ -749,6 +780,8 @@ def prepare_directory(src_dir, out_dir, *, mount='/', gzip_sidecars=False):
         dest = out_dir / gz_path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(gz_data)
+    if gzip_outputs:
+        (out_dir / CODINGS_FILE).write_bytes(codings_binding(final_bytes, gzip_outputs).encode('utf-8'))
 
     return PrepareResult(
         files=final_bytes,
@@ -764,7 +797,8 @@ def main():
     parser.add_argument('output', type=Path, help='Output directory to prepare for assets.from_dir')
     parser.add_argument('--mount', default='/', help='URL mount prefix matching assets.from_dir (default: /)')
     parser.add_argument('--gzip', action='store_true',
-                        help='Write deterministic .gz sidecars for compressible media types')
+                        help='Write deterministic .gz sidecars for compressible media types '
+                             f'(every kept sidecar is bound in {CODINGS_FILE})')
     options = parser.parse_args()
     try:
         prepare_directory(options.source, options.output, mount=options.mount, gzip_sidecars=options.gzip)

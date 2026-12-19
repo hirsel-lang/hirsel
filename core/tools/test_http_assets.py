@@ -302,6 +302,13 @@ class HttpAssetsModuleGraphLaws(unittest.TestCase):
                 gz = w1[name + '.gz']
                 self.assertEqual(gz[4:8], b'\x00\x00\x00\x00', f'nonzero gzip mtime for {name}')
                 self.assertEqual(gzip.decompress(gz), w1[name])
+            # hirsel.ai/assets refuses an unbound sibling: one bytewise-sorted record per
+            # .gz binding the SHA-256 of the bytes written for it and for its original.
+            sha = lambda b: hashlib.sha256(b).hexdigest()
+            self.assertEqual(w1['.hirsel-codings'].decode('utf-8'), (
+                'hirsel-codings 1\n'
+                + ''.join(sorted(f'gzip {sha(w1[n])} {sha(w1[n + ".gz"])} {n}\n'
+                                 for n in ('app.js', 'index.html', 'leaf.js')))))
 
             html = w1['index.html'].decode('utf-8')
             meta_pos = html.index('<meta charset="utf-8">')
@@ -314,6 +321,15 @@ class HttpAssetsModuleGraphLaws(unittest.TestCase):
             app_alias = '/vm/assets/r1/' + alias_of('app.js', w1['app.js'])
             self.assertEqual(LINK_RE.findall(html[:h1_pos]), [leaf_alias, app_alias])
             self.assertIn(app_alias, html[h1_pos:])
+
+    def test_given_gz_sibling_that_decodes_to_other_bytes_refused(self):
+        # The binding would otherwise endorse a stale sibling for the new original.
+        with tempfile.TemporaryDirectory() as s, tempfile.TemporaryDirectory() as o:
+            src = Path(s)
+            (src / 'data.json').write_text('{"v": 2}\n', encoding='utf-8')
+            (src / 'data.json.gz').write_bytes(gzip.compress(b'{"v": 1}\n'))
+            with self.assertRaisesRegex(ValueError, 'data.json.gz does not decode to data.json'):
+                http_assets.prepare_directory(src, Path(o))
 
 
 if __name__ == '__main__':
