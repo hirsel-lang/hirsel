@@ -1,0 +1,1212 @@
+// Pure manifest editing, dependency spec/path/target parsing, JSON v2 envelope
+// builders, and `fix` manifest/edit helpers shared by `hirsel add`, `remove`,
+// `lock`, `fetch`, `update`, and `fix`.
+
+pub const TABLE_PACKAGE: u8 = 0u8
+pub const TABLE_WORKSPACE: u8 = 1u8
+pub const TABLE_TESTS: u8 = 2u8
+
+pub const FIX_APP_SAFE: u8 = 0u8
+pub const FIX_APP_MAYBE: u8 = 1u8
+pub const FIX_APP_PLACEHOLDER: u8 = 2u8
+
+pub const FIX_REASON_APPLICABILITY: u32 = 0u32
+pub const FIX_REASON_CANDIDATES: u32 = 1u32
+pub const FIX_REASON_UNAVAILABLE: u32 = 2u32
+pub const FIX_REASON_STALE: u32 = 3u32
+pub const FIX_REASON_OVERLAP: u32 = 4u32
+pub const FIX_REASON_INTRODUCED: u32 = 5u32
+pub const FIX_REASON_INCONCLUSIVE: u32 = 6u32
+pub const FIX_REASON_ROUNDS: u32 = 7u32
+
+pub type UpdateTarget =
+    TargetAll()
+    | TargetAlias(String)
+    | TargetAliasVersion(String, String)
+    | TargetIdentity(String)
+    | TargetVersion(String, String)
+
+pub type FixManifestGrants {
+    has_program_grants: bool,
+    program_entry_mod: List[String],
+    program_entry_fn: String,
+    program_grants: List[String],
+    has_tests: bool,
+    test_grants: List[String],
+}
+
+pub fn dep_opt_has(names: List[String], flag: String) -> bool {
+    for n in names {
+        if n == flag {
+            return true
+        }
+    }
+    false
+}
+
+pub fn dep_str_lt(a: String, b: String) -> bool {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b)) == Less
+}
+
+pub fn dep_sort_strings(mut xs: List[String]) {
+    let n = list.len(xs)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && dep_str_lt(xs[j], xs[j - 1]) {
+            let a = clone(xs[j - 1])
+            let b = clone(xs[j])
+            xs[j - 1] = take b
+            xs[j] = take a
+            j -= 1
+        }
+    }
+}
+
+pub fn dep_dedup_sorted(xs: List[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for s in xs {
+        let n = list.len(out)
+        if n == 0 || out[n - 1] != s {
+            list.push(mut out, clone(s))
+        }
+    }
+    take out
+}
+
+pub fn dep_trim_ascii(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut lo = 0u64
+    let mut hi = list.len(b)
+    while lo < hi && (b[lo] == b' ' || b[lo] == b'\t' || b[lo] == b'\r' || b[lo] == b'\n') {
+        lo += 1
+    }
+    while hi > lo
+        && (b[hi - 1] == b' ' || b[hi - 1] == b'\t' || b[hi - 1] == b'\r' || b[hi - 1] == b'\n') {
+        hi -= 1
+    }
+    clone(string.slice(s, lo, hi))
+}
+
+pub fn dep_valid_setting(val: String) -> bool {
+    let b = string.as_bytes(val)
+    let n = list.len(b)
+    if n < 2 {
+        return false
+    }
+    let mut eq = n
+    for i in 0u64 .. n {
+        if b[i] == b'=' {
+            eq = i
+            break
+        }
+    }
+    eq > 0 && eq < n
+}
+
+pub fn dep_valid_alias(s: String) -> bool {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 || n > 64 {
+        return false
+    }
+    let c0 = b[0]
+    if !((c0 >= b'a' && c0 <= b'z') || c0 == b'_') {
+        return false
+    }
+    for i in 1u64 .. n {
+        let c = b[i]
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn dep_default_alias(pkg_name: String) -> String {
+    let b = string.as_bytes(pkg_name)
+    let n = list.len(b)
+    let mut slash = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            slash = i
+        }
+    }
+    if slash < n && slash + 1 < n {
+        return clone(string.slice(pkg_name, slash + 1, n))
+    }
+    clone(pkg_name)
+}
+
+pub fn dep_norm_dir_rel(given: String) -> Option[String] {
+    if string.is_empty(given) || given == "." {
+        return Some("")
+    }
+    let b = string.as_bytes(given)
+    let n = list.len(b)
+    if b[0] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(given, start, i)
+            if part == ".." {
+                if list.is_empty(parts) {
+                    return None
+                }
+                let _ = list.pop(mut parts)
+            } else if !string.is_empty(part) && part != "." {
+                list.push(mut parts, clone(part))
+            }
+            start = i + 1
+        } else if b[i] == 0u8 {
+            return None
+        }
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+pub fn dep_join_rel(prefix: String, name: String) -> String {
+    if string.is_empty(prefix) || prefix == "." {
+        return clone(name)
+    }
+    if string.is_empty(name) || name == "." {
+        return clone(prefix)
+    }
+    "\(prefix)/\(name)"
+}
+
+pub fn dep_parent_dir_rel(rel: String) -> Option[String] {
+    if string.is_empty(rel) {
+        return None
+    }
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    let mut cut = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            cut = i
+        }
+    }
+    if cut == n {
+        return Some("")
+    }
+    Some(clone(string.slice(rel, 0, cut)))
+}
+
+pub fn dep_split_segments(rel: String) -> List[String] {
+    let mut parts: List[String] = list.new()
+    if string.is_empty(rel) || rel == "." {
+        return take parts
+    }
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    let mut s = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let p = string.slice(rel, s, i)
+            if !string.is_empty(p) && p != "." {
+                list.push(mut parts, clone(p))
+            }
+            s = i + 1
+        }
+    }
+    take parts
+}
+
+pub fn dep_resolve_rel_from(base_dir: String, rel_path: String) -> Option[String] {
+    let b = string.as_bytes(rel_path)
+    if list.is_empty(b) || b[0] == b'/' {
+        return None
+    }
+    let mut parts = dep_split_segments(base_dir)
+    let mut s = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == b'/' {
+            let p = string.slice(rel_path, s, i)
+            if p == ".." {
+                if list.is_empty(parts) {
+                    return None
+                }
+                let _ = list.pop(mut parts)
+            } else if !string.is_empty(p) && p != "." {
+                list.push(mut parts, clone(p))
+            }
+            s = i + 1
+        } else if b[i] == 0u8 {
+            return None
+        }
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+pub fn dep_relative_path(from_dir: String, to_dir: String) -> String {
+    let a = dep_split_segments(from_dir)
+    let b = dep_split_segments(to_dir)
+    let mut k = 0u64
+    while k < list.len(a) && k < list.len(b) && a[k] == b[k] {
+        k += 1
+    }
+    let mut out = string.new()
+    for _ in k .. list.len(a) {
+        if !string.is_empty(out) {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, "..")
+    }
+    for i in k .. list.len(b) {
+        if !string.is_empty(out) {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, b[i])
+    }
+    if string.is_empty(out) {
+        return "."
+    }
+    take out
+}
+
+pub fn dep_lock_dir_str(ws_root: String, member_dir: String) -> String {
+    if ws_root == member_dir {
+        return "."
+    }
+    if string.is_empty(ws_root) {
+        return clone(member_dir)
+    }
+    let prefix = "\(ws_root)/"
+    match string.strip_prefix(member_dir, prefix) {
+        Some(rest) => clone(rest),
+        None => clone(member_dir),
+    }
+}
+
+pub fn is_remote_source_spec(spec: String) -> bool {
+    option.is_some(string.strip_prefix(spec, "https://"))
+        || option.is_some(string.strip_prefix(spec, "http://"))
+        || option.is_some(string.strip_prefix(spec, "git+"))
+        || option.is_some(string.strip_prefix(spec, "git:"))
+        || option.is_some(string.strip_prefix(spec, "github:"))
+        || option.is_some(string.strip_prefix(spec, "ssh://"))
+        || option.is_some(string.strip_prefix(spec, "registry:"))
+}
+
+pub fn looks_like_registry_spec(spec: String) -> bool {
+    let b = string.as_bytes(spec)
+    let n = list.len(b)
+    if n == 0 || b[0] == b'.' || b[0] == b'/' {
+        return false
+    }
+    let mut slash = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            slash = i
+            break
+        }
+    }
+    if slash == 0 || slash >= n - 1 {
+        return false
+    }
+    let head = string.slice(spec, 0, slash)
+    if head == "local" {
+        return false
+    }
+    let hb = string.as_bytes(head)
+    let mut has_dot = false
+    for c in hb {
+        if c == b'.' {
+            has_dot = true
+        }
+    }
+    has_dot
+}
+
+pub fn dep_quote_hcfg(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+pub fn dep_hcfg_limits() -> source.hcfg.Limits {
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    syntax
+}
+
+pub fn dep_cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: String) -> bool {
+    let n = source.hcfg.node(doc, id)
+    n.kind == kind
+        && n.token.index != source.hcfg.NONE
+        && source.lex.spelled(doc.source, source.hcfg.token(doc, n.token).span, name)
+}
+
+pub fn dep_cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL || n.token.index == source.hcfg.NONE {
+        return None
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    let mut data: Bytes = list.new()
+    if tok.kind != source.lex.STRING || !source.lex.decode(doc.source, tok, mut data, 65536) {
+        return None
+    }
+    match string.from_utf8(take data) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+pub fn dep_cfg_u32(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[u32] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL {
+        return None
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    if tok.kind != source.lex.INTEGER {
+        return None
+    }
+    match source.number.integer(doc.source, tok, source.number.U32, false) {
+        Ok(v) => Some(int.narrow(v.magnitude)),
+        Error(_) => None,
+    }
+}
+
+pub fn dep_cfg_name(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.NAME || n.token.index == source.hcfg.NONE {
+        return None
+    }
+    let sp = source.hcfg.token(doc, n.token).span
+    let raw = list.slice(doc.source, int.widen(sp.start), int.widen(source.lex.end(sp)))
+    match string.from_utf8(clone(raw)) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+pub fn dep_cfg_some(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[source.hcfg.NodeId] {
+    if dep_cfg_is(doc, id, source.hcfg.CALL, "Some") && source.hcfg.node(doc, id).count == 1 {
+        return Some(source.hcfg.child(doc, id, 0))
+    }
+    None
+}
+
+fn dep_hcfg_significant(tokens: List[source.lex.Token], from: u64) -> u64 {
+    if from >= list.len(tokens) {
+        return list.len(tokens) - 1
+    }
+    let mut i = from
+    while tokens[i].kind == source.lex.COMMENT || tokens[i].kind == source.lex.DOC {
+        i += 1
+    }
+    i
+}
+
+pub fn dep_manifest_root_kind(doc: source.hcfg.Document) -> u8 {
+    let root = source.hcfg.root()
+    let first_tok = source.hcfg.node(doc, root).token
+    let first_idx: u64 = int.widen(first_tok.index)
+    let dot_idx = dep_hcfg_significant(doc.tokens, first_idx + 1)
+    let last_tok = source.lex.TokenId(index: int.narrow(dep_hcfg_significant(doc.tokens, dot_idx + 1)))
+    let mod_sp = source.hcfg.token(doc, first_tok).span
+    let root_sp = source.hcfg.token(doc, last_tok).span
+    if !source.lex.spelled(doc.source, mod_sp, "pkg_v1") {
+        return 0u8
+    }
+    if source.lex.spelled(doc.source, root_sp, "Package") {
+        return 1u8
+    }
+    if source.lex.spelled(doc.source, root_sp, "Workspace") {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn dep_parse_semver_major(s: String) -> Option[u32] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 {
+        return None
+    }
+    let mut dot = n
+    for i in 0u64 .. n {
+        if b[i] == b'.' {
+            dot = i
+            break
+        }
+    }
+    if dot == 0 || dot >= n {
+        return None
+    }
+    let mut v = 0u64
+    for i in 0u64 .. dot {
+        let c = b[i]
+        if c < b'0' || c > b'9' {
+            return None
+        }
+        v = v * 10 + int.widen(c - b'0')
+        if v > 4294967295 {
+            return None
+        }
+    }
+    Some(int.narrow(v))
+}
+
+pub fn dep_split_dot_module(s: String) -> Option[List[String]] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0 {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'.' {
+            if i == start {
+                return None
+            }
+            list.push(mut parts, clone(string.slice(s, start, i)))
+            start = i + 1
+        }
+    }
+    Some(take parts)
+}
+
+pub fn hcfg_splice(raw: Bytes, start: u64, end: u64, replacement: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(raw) - (end - start) + list.len(replacement))
+    if start > 0 {
+        list.append(mut out, list.slice(raw, 0, start))
+    }
+    list.append(mut out, replacement)
+    if end < list.len(raw) {
+        list.append(mut out, list.slice(raw, end, list.len(raw)))
+    }
+    take out
+}
+
+pub fn hcfg_format_and_verify(raw: Bytes) -> Result[Bytes, String] {
+    let formatted = match supplied.attempt(supplied.Data(), clone(raw)) {
+        Ok(take out_bytes) => take out_bytes,
+        Error(_) => return Error("edited manifest does not format as valid HCFG data"),
+    }
+    if let Error(_) = source.hcfg.read(clone(formatted), dep_hcfg_limits()) {
+        return Error("edited manifest failed HCFG verification")
+    }
+    Ok(take formatted)
+}
+
+pub fn hcfg_find_field(
+    doc: source.hcfg.Document,
+    container: source.hcfg.NodeId,
+    name: String,
+) -> Option[(source.hcfg.NodeId, source.hcfg.NodeId)] {
+    let cn = source.hcfg.node(doc, container)
+    for i in 0u32 .. cn.count {
+        let ch = source.hcfg.child(doc, container, i)
+        let chn = source.hcfg.node(doc, ch)
+        if chn.kind == source.hcfg.LABELLED
+            && chn.token.index != source.hcfg.NONE
+            && source.lex.spelled(doc.source, source.hcfg.token(doc, chn.token).span, name) {
+            return Some((ch, source.hcfg.child(doc, ch, 0)))
+        }
+    }
+    None
+}
+
+pub fn hcfg_insert_field(
+    raw: Bytes,
+    doc: source.hcfg.Document,
+    container: source.hcfg.NodeId,
+    field_name: String,
+    value_literal: String,
+) -> Bytes {
+    let cn = source.hcfg.node(doc, container)
+    if cn.count == 0 {
+        let pos: u64 = int.widen(source.lex.end(cn.span)) - 1
+        let ins = string.as_bytes("\(field_name): \(value_literal)")
+        return hcfg_splice(raw, pos, pos, ins)
+    }
+    let last = source.hcfg.child(doc, container, cn.count - 1)
+    let last_end: u64 = int.widen(source.lex.end(source.hcfg.node(doc, last).span))
+    let ins = string.as_bytes(", \(field_name): \(value_literal)")
+    hcfg_splice(raw, last_end, last_end, ins)
+}
+
+pub fn hcfg_upsert_in_list(
+    raw: Bytes,
+    doc: source.hcfg.Document,
+    list_id: source.hcfg.NodeId,
+    alias: String,
+    rhs_literal: String,
+) -> Result[Bytes, String] {
+    let ln = source.hcfg.node(doc, list_id)
+    if ln.kind != source.hcfg.LIST {
+        return Error("dependencies field is not a list")
+    }
+    for i in 0u32 .. ln.count {
+        let pair = source.hcfg.child(doc, list_id, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind == source.hcfg.TUPLE && pn.count == 2 {
+            if let Some(k) = dep_cfg_text(doc, source.hcfg.child(doc, pair, 0)) {
+                if k == alias {
+                    let val_node = source.hcfg.node(doc, source.hcfg.child(doc, pair, 1))
+                    let s: u64 = int.widen(val_node.span.start)
+                    let e: u64 = int.widen(source.lex.end(val_node.span))
+                    return Ok(hcfg_splice(raw, s, e, string.as_bytes(rhs_literal)))
+                }
+            }
+        }
+    }
+    let entry = "(\(dep_quote_hcfg(alias)), \(rhs_literal))"
+    if ln.count == 0 {
+        let s: u64 = int.widen(ln.span.start)
+        let e: u64 = int.widen(source.lex.end(ln.span))
+        return Ok(hcfg_splice(raw, s, e, string.as_bytes("[\(entry)]")))
+    }
+    let last = source.hcfg.child(doc, list_id, ln.count - 1)
+    let last_end: u64 = int.widen(source.lex.end(source.hcfg.node(doc, last).span))
+    Ok(hcfg_splice(raw, last_end, last_end, string.as_bytes(", \(entry)")))
+}
+
+pub fn hcfg_remove_from_list(
+    raw: Bytes,
+    doc: source.hcfg.Document,
+    list_id: source.hcfg.NodeId,
+    alias: String,
+) -> Result[(Bytes, bool), String] {
+    let ln = source.hcfg.node(doc, list_id)
+    if ln.kind != source.hcfg.LIST {
+        return Error("dependencies field is not a list")
+    }
+    let mut found = false
+    let mut rebuilt: Bytes = list.new()
+    list.push(mut rebuilt, b'[')
+    let mut kept = 0u64
+    for i in 0u32 .. ln.count {
+        let pair = source.hcfg.child(doc, list_id, i)
+        let pn = source.hcfg.node(doc, pair)
+        let mut is_target = false
+        if pn.kind == source.hcfg.TUPLE && pn.count == 2 {
+            if let Some(k) = dep_cfg_text(doc, source.hcfg.child(doc, pair, 0)) {
+                if k == alias {
+                    is_target = true
+                }
+            }
+        }
+        if is_target {
+            found = true
+            continue
+        }
+        if kept > 0 {
+            list.append(mut rebuilt, b", ")
+        }
+        let ps: u64 = int.widen(pn.span.start)
+        let pe: u64 = int.widen(source.lex.end(pn.span))
+        list.append(mut rebuilt, list.slice(raw, ps, pe))
+        kept += 1
+    }
+    list.push(mut rebuilt, b']')
+    if !found {
+        return Ok((clone(raw), false))
+    }
+    let ls: u64 = int.widen(ln.span.start)
+    let le: u64 = int.widen(source.lex.end(ln.span))
+    Ok((hcfg_splice(raw, ls, le, take rebuilt), true))
+}
+
+pub fn hcfg_package_container(doc: source.hcfg.Document) -> Result[source.hcfg.NodeId, String] {
+    let kind = dep_manifest_root_kind(doc)
+    let root = source.hcfg.root()
+    if kind == 1u8 {
+        return Ok(root)
+    }
+    if kind == 2u8 {
+        if let Some((_, val)) = hcfg_find_field(doc, root, "root_package") {
+            if let Some(inner) = dep_cfg_some(doc, val) {
+                return Ok(inner)
+            }
+        }
+        return Error("workspace root has no root_package")
+    }
+    Error("expected pkg_v1.Package or pkg_v1.Workspace")
+}
+
+pub fn hcfg_edit_set_binding(
+    raw: Bytes,
+    table: u8,
+    alias: String,
+    rhs_literal: String,
+) -> Result[Bytes, String] {
+    let doc = match source.hcfg.read(clone(raw), dep_hcfg_limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid HCFG manifest"),
+    }
+    let root = source.hcfg.root()
+    let edited = if table == TABLE_WORKSPACE {
+        if dep_manifest_root_kind(doc) != 2u8 {
+            return Error("--workspace requires a pkg_v1.Workspace manifest")
+        }
+        match hcfg_find_field(doc, root, "dependencies") {
+            None => hcfg_insert_field(
+                raw,
+                doc,
+                root,
+                "dependencies",
+                "Some([(\(dep_quote_hcfg(alias)), \(rhs_literal))])",
+            ),
+            Some((_, val)) => match dep_cfg_some(doc, val) {
+                Some(list_id) => hcfg_upsert_in_list(raw, doc, list_id, alias, rhs_literal)?,
+                None => {
+                    let vn = source.hcfg.node(doc, val)
+                    let s: u64 = int.widen(vn.span.start)
+                    let e: u64 = int.widen(source.lex.end(vn.span))
+                    hcfg_splice(
+                        raw,
+                        s,
+                        e,
+                        string.as_bytes("Some([(\(dep_quote_hcfg(alias)), \(rhs_literal))])"),
+                    )
+                },
+            },
+        }
+    } else if table == TABLE_PACKAGE {
+        let pkg_node = hcfg_package_container(doc)?
+        match hcfg_find_field(doc, pkg_node, "dependencies") {
+            None => hcfg_insert_field(
+                raw,
+                doc,
+                pkg_node,
+                "dependencies",
+                "[(\(dep_quote_hcfg(alias)), \(rhs_literal))]",
+            ),
+            Some((_, val)) => hcfg_upsert_in_list(raw, doc, val, alias, rhs_literal)?,
+        }
+    } else {
+        let pkg_node = hcfg_package_container(doc)?
+        match hcfg_find_field(doc, pkg_node, "tests") {
+            None => hcfg_insert_field(
+                raw,
+                doc,
+                pkg_node,
+                "tests",
+                "Some(Tests(sources: [], dependencies: Some([(\(dep_quote_hcfg(alias)), \(rhs_literal))]), root_limit: None, grants: [], runs: []))",
+            ),
+            Some((_, tval)) => match dep_cfg_some(doc, tval) {
+                None => {
+                    let vn = source.hcfg.node(doc, tval)
+                    let s: u64 = int.widen(vn.span.start)
+                    let e: u64 = int.widen(source.lex.end(vn.span))
+                    hcfg_splice(
+                        raw,
+                        s,
+                        e,
+                        string.as_bytes(
+                            "Some(Tests(sources: [], dependencies: Some([(\(dep_quote_hcfg(alias)), \(rhs_literal))]), root_limit: None, grants: [], runs: []))",
+                        ),
+                    )
+                },
+                Some(tests_rec) => match hcfg_find_field(doc, tests_rec, "dependencies") {
+                    None => hcfg_insert_field(
+                        raw,
+                        doc,
+                        tests_rec,
+                        "dependencies",
+                        "Some([(\(dep_quote_hcfg(alias)), \(rhs_literal))])",
+                    ),
+                    Some((_, dval)) => match dep_cfg_some(doc, dval) {
+                        Some(list_id) => hcfg_upsert_in_list(raw, doc, list_id, alias, rhs_literal)?,
+                        None => {
+                            let vn = source.hcfg.node(doc, dval)
+                            let s: u64 = int.widen(vn.span.start)
+                            let e: u64 = int.widen(source.lex.end(vn.span))
+                            hcfg_splice(
+                                raw,
+                                s,
+                                e,
+                                string.as_bytes(
+                                    "Some([(\(dep_quote_hcfg(alias)), \(rhs_literal))])",
+                                ),
+                            )
+                        },
+                    },
+                },
+            },
+        }
+    }
+    hcfg_format_and_verify(take edited)
+}
+
+pub fn hcfg_edit_remove_binding(
+    raw: Bytes,
+    table: u8,
+    alias: String,
+) -> Result[(Bytes, bool), String] {
+    let doc = match source.hcfg.read(clone(raw), dep_hcfg_limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid HCFG manifest"),
+    }
+    let pkg_node = hcfg_package_container(doc)?
+    let list_id_opt: Option[source.hcfg.NodeId] = if table == TABLE_PACKAGE {
+        match hcfg_find_field(doc, pkg_node, "dependencies") {
+            Some((_, val)) => Some(val),
+            None => None,
+        }
+    } else {
+        match hcfg_find_field(doc, pkg_node, "tests") {
+            Some((_, tval)) => match dep_cfg_some(doc, tval) {
+                Some(tests_rec) => match hcfg_find_field(doc, tests_rec, "dependencies") {
+                    Some((_, dval)) => match dep_cfg_some(doc, dval) {
+                        Some(lid) => Some(lid),
+                        None => if source.hcfg.node(doc, dval).kind == source.hcfg.LIST {
+                            Some(dval)
+                        } else {
+                            None
+                        },
+                    },
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        }
+    }
+    let Some(list_id) = list_id_opt else {
+        return Ok((clone(raw), false))
+    }
+    let (edited, removed) = hcfg_remove_from_list(raw, doc, list_id, alias)?
+    if !removed {
+        return Ok((take edited, false))
+    }
+    let formatted = hcfg_format_and_verify(take edited)?
+    Ok((take formatted, true))
+}
+
+pub fn format_authority_names(names: List[String]) -> String {
+    let mut out = string.from("[")
+    for i in 0u64 .. list.len(names) {
+        if i > 0 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, names[i])
+    }
+    string.push_char(mut out, ']')
+    take out
+}
+
+pub fn format_path_dep_literal(
+    pkg_name: String,
+    major: u32,
+    rel_path: String,
+    authority_names: List[String],
+) -> String {
+    "Path(package: \(dep_quote_hcfg(pkg_name)), major: \(major), path: \(dep_quote_hcfg(rel_path)), authority: \(format_authority_names(authority_names)))"
+}
+
+pub fn format_toolchain_dep_literal(pkg_name: String, major: u32) -> String {
+    "Toolchain(package: \(dep_quote_hcfg(pkg_name)), major: \(major), authority: [])"
+}
+
+pub fn format_published_archive_dep_literal(
+    pkg_name: String,
+    major: u32,
+    root_hex: String,
+    archive_rel: String,
+    authority_names: List[String],
+) -> String {
+    "Published(package: \(dep_quote_hcfg(pkg_name)), major: \(major), root: \(dep_quote_hcfg(root_hex)), locator: Archive(\(dep_quote_hcfg(archive_rel))), authority: \(format_authority_names(authority_names)))"
+}
+
+pub fn ops_parse_update_target(spec_opt: Option[String]) -> Result[UpdateTarget, String] {
+    let Some(spec) = spec_opt else {
+        return Ok(TargetAll())
+    }
+    let s = dep_trim_ascii(spec)
+    if string.is_empty(s) {
+        return Error("empty update target")
+    }
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut has_slash = false
+    let mut at_pos = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            has_slash = true
+        }
+        if b[i] == b'@' && at_pos == n {
+            at_pos = i
+        }
+    }
+    if has_slash {
+        if at_pos == n || at_pos == 0 || at_pos + 1 >= n {
+            return Error("update target \(s) must be ALIAS, ALIAS@VERSION, ID, or ID@VERSION")
+        }
+        let name = clone(string.slice(s, 0, at_pos))
+        let rest = clone(string.slice(s, at_pos + 1, n))
+        let mut has_dot = false
+        for c in string.as_bytes(rest) {
+            if c == b'.' {
+                has_dot = true
+            }
+        }
+        if has_dot {
+            let Some(major) = dep_parse_semver_major(clone(rest)) else {
+                return Error("invalid version \(rest) in update target \(s)")
+            }
+            return Ok(TargetVersion("\(name)@\(major)", take rest))
+        }
+        let Ok(_) = int.parse_decimal_span(string.as_bytes(rest), 0, string.byte_len(rest), 4294967295) else {
+            return Error("invalid major version \(rest) in update target \(s)")
+        }
+        return Ok(TargetIdentity("\(name)@\(rest)"))
+    }
+    if at_pos < n {
+        let alias = clone(string.slice(s, 0, at_pos))
+        let ver = clone(string.slice(s, at_pos + 1, n))
+        if string.is_empty(alias) || string.is_empty(ver) {
+            return Error("invalid update target \(s)")
+        }
+        if option.is_none(dep_parse_semver_major(clone(ver))) {
+            return Error("invalid version \(ver) in update target \(s)")
+        }
+        return Ok(TargetAliasVersion(take alias, take ver))
+    }
+    Ok(TargetAlias(clone(s)))
+}
+
+pub fn ops_target_requested_version(target: UpdateTarget) -> Option[String] {
+    match target {
+        TargetAliasVersion(_, v) => Some(clone(v)),
+        TargetVersion(_, v) => Some(clone(v)),
+        _ => None,
+    }
+}
+
+pub fn dep_json_intent(operands: List[String]) -> String {
+    let mut out = string.from("{\"directory\":\".\",\"arguments\":[")
+    for i in 0u64 .. list.len(operands) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        std.json.push_quoted(mut out, operands[i])
+    }
+    string.push(mut out, "]}")
+    take out
+}
+
+pub fn dep_error_output(
+    command: String,
+    plan_mode: bool,
+    status: u8,
+    exit_class: String,
+    code: String,
+    message: String,
+    field: Option[String],
+    json: bool,
+) -> render.Output {
+    if !json {
+        return render.Output(status: status, out: "", err: "hirsel: \(message)\n")
+    }
+    let contract = if plan_mode {
+        "plan"
+    } else {
+        "submit"
+    }
+    let mut out = string.from("{\"v\":2,\"command\":")
+    std.json.push_quoted(mut out, command)
+    string.push(mut out, ",\"contract\":")
+    std.json.push_quoted(mut out, contract)
+    string.push(mut out, ",\"exit\":\(status),\"exit_class\":")
+    std.json.push_quoted(mut out, exit_class)
+    string.push(
+        mut out,
+        ",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"package\",\"code\":",
+    )
+    std.json.push_quoted(mut out, code)
+    string.push(mut out, ",\"message\":")
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "}],\"error\":{\"code\":")
+    std.json.push_quoted(mut out, code)
+    string.push(mut out, ",\"exit_class\":")
+    std.json.push_quoted(mut out, exit_class)
+    string.push(mut out, ",\"message\":")
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, ",\"retry\":\"none\"")
+    if let Some(f) = field {
+        string.push(mut out, ",\"field\":")
+        std.json.push_quoted(mut out, f)
+    }
+    string.push(mut out, "},\"next\":[]}\n")
+    render.Output(status: status, out: take out, err: "")
+}
+
+pub fn dep_plan_json(manifest_paths: List[String], lock_rel: String, lock_changed: bool) -> String {
+    let mut out = string.from("{\"manifests\":[")
+    for i in 0u64 .. list.len(manifest_paths) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        std.json.push_quoted(mut out, manifest_paths[i])
+    }
+    string.push(mut out, "],\"lock\":{\"path\":")
+    std.json.push_quoted(mut out, lock_rel)
+    string.push(
+        mut out,
+        if lock_changed {
+            ",\"changed\":true}}"
+        } else {
+            ",\"changed\":false}}"
+        },
+    )
+    take out
+}
+
+pub fn dep_emit_package_edit_json(
+    command: String,
+    plan_mode: bool,
+    change: String,
+    plan_json: String,
+    operands: List[String],
+    committed: List[String],
+    evidence_json: String,
+) -> render.Output {
+    let digest = "sha256:\(watch_cli.hex_digest(std.sha256.hash(string.as_bytes(plan_json))))"
+    let contract = if plan_mode {
+        "plan"
+    } else {
+        "submit"
+    }
+    let outcome_kind = if plan_mode {
+        "Planned"
+    } else if list.is_empty(committed) {
+        "Unchanged"
+    } else {
+        "Applied"
+    }
+    let outcome_effect = if plan_mode || list.is_empty(committed) {
+        "none"
+    } else {
+        "committed"
+    }
+    let mut out = string.from("{\"v\":2,\"command\":")
+    std.json.push_quoted(mut out, command)
+    string.push(mut out, ",\"contract\":")
+    std.json.push_quoted(mut out, contract)
+    string.push(mut out, ",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":")
+    std.json.push_quoted(mut out, outcome_kind)
+    string.push(mut out, ",\"effect\":")
+    std.json.push_quoted(mut out, outcome_effect)
+    string.push(mut out, "},\"result\":{\"change\":")
+    std.json.push_quoted(mut out, change)
+    string.push(mut out, ",\"plan\":\(plan_json),\"plan_digest\":")
+    std.json.push_quoted(mut out, digest)
+    string.push(mut out, ",\"action\":")
+    std.json.push_quoted(mut out, command)
+    string.push(mut out, ",\"intent\":\(dep_json_intent(operands)),\"committed\":[")
+    for i in 0u64 .. list.len(committed) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        std.json.push_quoted(mut out, committed[i])
+    }
+    string.push(
+        mut out,
+        "],\"pending\":[],\"evidence\":\(evidence_json)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+    )
+    render.Output(status: 0u8, out: take out, err: "")
+}
+
+pub fn fix_extract_grant_names(
+    doc: source.hcfg.Document,
+    list_node: source.hcfg.NodeId,
+) -> List[String] {
+    let mut out: List[String] = list.new()
+    let lnode = source.hcfg.node(doc, list_node)
+    if lnode.kind != source.hcfg.LIST {
+        return take out
+    }
+    for i in 0u32 .. lnode.count {
+        let item = source.hcfg.child(doc, list_node, i)
+        let n = source.hcfg.node(doc, item)
+        if n.kind == source.hcfg.NAME {
+            if let Some(take name) = dep_cfg_name(doc, item) {
+                list.push(mut out, take name)
+            }
+        } else if n.kind == source.hcfg.CALL && n.token.index != source.hcfg.NONE {
+            let sp = source.hcfg.token(doc, n.token).span
+            let raw = list.slice(doc.source, int.widen(sp.start), int.widen(source.lex.end(sp)))
+            if let Ok(take ctor) = string.from_utf8(clone(raw)) {
+                if !string.is_empty(ctor) {
+                    list.push(mut out, take ctor)
+                }
+            }
+        }
+    }
+    take out
+}
+
+pub fn fix_parse_manifest_grants(manifest_bytes: Bytes) -> Result[FixManifestGrants, String] {
+    let syntax = dep_hcfg_limits()
+    let doc = match source.hcfg.read(clone(manifest_bytes), syntax) {
+        Ok(take parsed) => take parsed,
+        Error(_) => return Error("invalid HCFG manifest"),
+    }
+    let root = source.hcfg.root()
+    let mut has_program_grants = false
+    let mut program_entry_mod: List[String] = ["main"]
+    let mut program_entry_fn = "main"
+    let mut program_grants: List[String] = list.new()
+    if let Ok(Some(pn)) = source.hcfg.field(doc, root, "program") {
+        if let Some(pinner) = dep_cfg_some(doc, pn) {
+            if let Ok(Some(mn)) = source.hcfg.field(doc, pinner, "module") {
+                if let Some(minner) = dep_cfg_some(doc, mn) {
+                    if let Some(mstr) = dep_cfg_text(doc, minner) {
+                        if let Some(take parts) = dep_split_dot_module(mstr) {
+                            program_entry_mod = take parts
+                        }
+                    }
+                } else if let Some(mstr) = dep_cfg_text(doc, mn) {
+                    if let Some(take parts) = dep_split_dot_module(mstr) {
+                        program_entry_mod = take parts
+                    }
+                }
+            }
+            if let Ok(Some(fn_node)) = source.hcfg.field(doc, pinner, "function") {
+                if let Some(finner) = dep_cfg_some(doc, fn_node) {
+                    if let Some(take fstr) = dep_cfg_text(doc, finner) {
+                        program_entry_fn = take fstr
+                    }
+                } else if let Some(take fstr) = dep_cfg_text(doc, fn_node) {
+                    program_entry_fn = take fstr
+                }
+            }
+            if let Ok(Some(gn)) = source.hcfg.field(doc, pinner, "grants") {
+                if let Some(glist) = dep_cfg_some(doc, gn) {
+                    has_program_grants = true
+                    program_grants = fix_extract_grant_names(doc, glist)
+                } else if source.hcfg.node(doc, gn).kind == source.hcfg.LIST {
+                    has_program_grants = true
+                    program_grants = fix_extract_grant_names(doc, gn)
+                }
+            }
+        }
+    }
+    let mut has_tests = false
+    let mut test_grants: List[String] = list.new()
+    if let Ok(Some(tn)) = source.hcfg.field(doc, root, "tests") {
+        if let Some(tinner) = dep_cfg_some(doc, tn) {
+            has_tests = true
+            if let Ok(Some(gn)) = source.hcfg.field(doc, tinner, "grants") {
+                let glist = option.unwrap_or(dep_cfg_some(doc, gn), gn)
+                test_grants = fix_extract_grant_names(doc, glist)
+            }
+        }
+    }
+    Ok(FixManifestGrants(
+        has_program_grants: has_program_grants,
+        program_entry_mod: take program_entry_mod,
+        program_entry_fn: take program_entry_fn,
+        program_grants: take program_grants,
+        has_tests: has_tests,
+        test_grants: take test_grants,
+    ))
+}
+
+pub fn fix_admits(app: u8, maybe: bool, placeholder: bool) -> bool {
+    if app == FIX_APP_SAFE {
+        return true
+    }
+    if app == FIX_APP_MAYBE {
+        return maybe
+    }
+    if app == FIX_APP_PLACEHOLDER {
+        return placeholder
+    }
+    false
+}
+
+pub fn fix_spans_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start == b_start || (a_start < b_end && b_start < a_end)
+}
+
+pub fn fix_slice_matches(data: Bytes, start: u32, end: u32, old: String) -> bool {
+    let s: u64 = int.widen(start)
+    let e: u64 = int.widen(end)
+    if s > e || e > list.len(data) {
+        return false
+    }
+    let expected = string.as_bytes(old)
+    if e - s != list.len(expected) {
+        return false
+    }
+    for i in 0u64 .. list.len(expected) {
+        if data[s + i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn fix_reason_name(code: u32) -> String {
+    match code {
+        0u32 => "applicability",
+        1u32 => "candidates",
+        2u32 => "unavailable",
+        3u32 => "stale",
+        4u32 => "overlap",
+        5u32 => "introduced",
+        6u32 => "inconclusive",
+        7u32 => "rounds",
+        _ => "unknown",
+    }
+}
+
+pub fn fix_applicability_name(app: u8) -> String {
+    if app == FIX_APP_SAFE {
+        return "safe"
+    }
+    if app == FIX_APP_MAYBE {
+        return "maybe"
+    }
+    "placeholder"
+}
+
+pub fn fix_error_output(
+    command: String,
+    dry_run: bool,
+    json: bool,
+    status: u8,
+    message: String,
+) -> render.Output {
+    if !json {
+        return render.Output(status: status, out: "", err: "hirsel: \(message)\n")
+    }
+    let contract = if dry_run { "plan" } else { "execute" }
+    let mut out = string.from("{\"v\":2,\"command\":")
+    std.json.push_quoted(mut out, command)
+    string.push(mut out, ",\"contract\":")
+    std.json.push_quoted(mut out, contract)
+    string.push(
+        mut out,
+        ",\"exit\":\(status),\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"package\",\"message\":",
+    )
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "}],\"error\":{\"code\":\"refused\",\"exit_class\":\"negative\",\"message\":")
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "},\"next\":[]}\n")
+    render.Output(status: status, out: take out, err: "")
+}

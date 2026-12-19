@@ -67,6 +67,7 @@ def cli_args_units(data):
             "show_settings_cli.hirsel",
             "serve_settings_cli.hirsel",
             "watch_cli.hirsel",
+            "dep_edit_core.hirsel",
         )
     )
     return units
