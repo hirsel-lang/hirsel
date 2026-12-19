@@ -183,20 +183,75 @@ fn match_expr(
     }
     let join = block(mut l, width)
     let mut entries: List[u32] = list.new()
-    for _ in 0u64 .. n {
-        let b = block(mut l, 0)
-        list.push(mut entries, b)
+    let mut key_pool: List[u64] = list.new()
+    let mut arm_keys: List[Option[ir.Range]] = list.new()
+    let mut can_fail: List[bool] = list.new()
+    for i in 0u64 .. n {
+        let a = m.arms[int.widen(arms.start) + i]
+        list.push(mut entries, block(mut l, 0))
+        list.push(mut arm_keys, collect_keys(m, c, a.pattern, st, mut key_pool))
+        let keyed = key_of(c, a.pattern, st)
+        list.push(mut can_fail, a.guard != None || pattern_can_fail(m, c, a.pattern, keyed))
     }
-    let mut retry: List[u32] = list.new()
+    let mut next_non_keyed: List[u64] = list.new()
     for _ in 0u64 .. n + 1 {
-        let b = block(mut l, 0)
-        list.push(mut retry, b)
+        list.push(mut next_non_keyed, n)
     }
-    let _ = start
-    jump(mut l, retry[0], list.new())
-    for i in 0u64 .. n + 1 {
-        l.cur = Some(retry[i])
-        dispatch(m, c, mut l, arms, i, entries, st, v)
+    let mut back = n
+    while back > 0 {
+        back -= 1
+        if option.is_none(arm_keys[back]) {
+            next_non_keyed[back] = back
+        } else {
+            next_non_keyed[back] = next_non_keyed[back + 1]
+        }
+    }
+    let mut dead = check.NONE
+    l.cur = Some(start)
+    dispatch_run(c, mut l, key_pool, arm_keys, 0, next_non_keyed[0], entries, mut dead, st, v)
+    let mut fails: List[u32] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut fails, check.NONE)
+    }
+    let mut next_for_key: Map[u64, u32] = map.new()
+    let mut idx = n
+    while idx > 0 {
+        idx -= 1
+        match arm_keys[idx] {
+            None => {
+                if can_fail[idx] {
+                    let from = idx + 1
+                    let end = next_non_keyed[from]
+                    if from == n {
+                        fails[idx] = match_dead(mut l, mut dead)
+                    } else if from == end {
+                        fails[idx] = entries[from]
+                    } else {
+                        let b = block(mut l, 0)
+                        l.cur = Some(b)
+                        dispatch_run(
+                            c, mut l, key_pool, arm_keys, from, end, entries, mut dead, st, v,
+                        )
+                        fails[idx] = b
+                    }
+                }
+                next_for_key = map.new()
+            }
+            Some(ks) => {
+                if can_fail[idx] {
+                    let end = next_non_keyed[idx + 1]
+                    let fb = if end < n {
+                        entries[end]
+                    } else {
+                        match_dead(mut l, mut dead)
+                    }
+                    fails[idx] = keyed_fail_target(c, mut l, key_pool, ks, next_for_key, fb, st, v)
+                }
+                for q in int.widen(ks.start) .. ir.end(ks) {
+                    map.insert(mut next_for_key, key_pool[q], entries[idx])
+                }
+            }
+        }
     }
     let mut legs: List[Leg] = list.new()
     for i in 0u64 .. n {
@@ -206,7 +261,7 @@ fn match_expr(
         let p = a.pattern
         let keyed = key_of(c, p, st)
         l.taken = list.new()
-        test_place(m, c, mut l, p, v, retry[i + 1], keyed, own, 0, origin)?
+        test_place(m, c, mut l, p, v, fails[i], keyed, own, 0, origin)?
         let taken = replace(mut l.taken, list.new())
         match a.guard {
             Some(g) => {
@@ -214,7 +269,7 @@ fn match_expr(
                 close_to(m, c, mut l, mark)
                 if l.cur != None {
                     let body = block(mut l, 0)
-                    branch(mut l, ok, body, retry[i + 1])
+                    branch(mut l, ok, body, fails[i])
                     l.cur = Some(body)
                 }
             }
@@ -308,80 +363,142 @@ fn key_of(c: check.Checked, p: source.syntax.PatId, st: u32) -> bool {
             )
 }
 
-fn keys(
+fn append_keys(
     m: source.syntax.Module,
     c: check.Checked,
     p: source.syntax.PatId,
     st: u32,
-) -> Option[List[u64]] {
+    mut pool: List[u64],
+) -> bool {
     let at: u64 = int.widen(p.index)
     let k = c.pat_kind[at]
     if k == patterns.P_ALT {
         let source.syntax.Alt(items: is) = source.syntax.pattern_of(m, p) else {
-            return None
+            return false
         }
-        let mut out: List[u64] = list.new()
+        let mark = list.len(pool)
         for i in int.widen(is.start) .. ir.end(ir.Range(start: is.start, len: is.len)) {
-            let more = keys(m, c, m.pat_fields[i].pattern, st)?
-            list.append(mut out, more)
+            if !append_keys(m, c, m.pat_fields[i].pattern, st, mut pool) {
+                list.truncate(mut pool, mark)
+                return false
+            }
         }
-        return Some(out)
+        return true
     }
     if !key_of(c, p, st) {
-        return None
+        return false
     }
     if k == patterns.P_TAG {
-        Some([int.widen(c.pat_target[at])])
+        list.push(mut pool, int.widen(c.pat_target[at]))
     } else {
-        Some([c.pat_bits[at]])
+        list.push(mut pool, c.pat_bits[at])
+    }
+    true
+}
+
+fn collect_keys(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+    st: u32,
+    mut pool: List[u64],
+) -> Option[ir.Range] {
+    let start: u32 = int.narrow(list.len(pool))
+    if !append_keys(m, c, p, st, mut pool) {
+        list.truncate(mut pool, int.widen(start))
+        return None
+    }
+    Some(ir.Range(start: start, len: int.narrow(list.len(pool) - int.widen(start))))
+}
+
+fn pattern_can_fail(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+    decided: bool,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Wild(..) => false,
+        source.syntax.Bind(..) => c.pat_kind[at] == patterns.P_TAG && !decided,
+        source.syntax.ScalarRange(..) => true,
+        source.syntax.Scalar(..) => !decided,
+        source.syntax.Ctor(fields: fs, ..) => {
+            let record = c.pat_kind[at] == patterns.P_RECORD
+            if !record && !decided {
+                return true
+            }
+            for f in check.low(fs) .. check.high(fs) {
+                if pattern_can_fail(m, c, m.pat_fields[f].pattern, false) {
+                    return true
+                }
+            }
+            false
+        }
+        source.syntax.Alt(..) => true,
+        source.syntax.TuplePattern(items: fs, ..) => {
+            for f in check.low(fs) .. check.high(fs) {
+                if pattern_can_fail(m, c, m.pat_fields[f].pattern, false) {
+                    return true
+                }
+            }
+            false
+        }
     }
 }
 
-fn dispatch(
-    m: source.syntax.Module,
+fn match_dead(mut l: Lower, mut dead: u32) -> u32 {
+    if dead == check.NONE {
+        dead = block(mut l, 0)
+    }
+    dead
+}
+
+fn dispatch_run(
     c: check.Checked,
     mut l: Lower,
-    arms: source.syntax.Range,
+    key_pool: List[u64],
+    arm_keys: List[Option[ir.Range]],
     from: u64,
+    end: u64,
     entries: List[u32],
+    mut dead: u32,
     st: u32,
     v: List[ir.ValueId],
 ) {
-    let n: u64 = int.widen(arms.len)
-    let mut seen: List[u64] = list.new()
+    let n = list.len(entries)
+    let mut seen: Map[u64, bool] = map.new()
+    let mut switch_keys: List[u64] = list.new()
     let mut targets: List[u32] = list.new()
-    let mut otherwise = check.NONE
-    for i in from .. n {
-        match keys(m, c, m.arms[int.widen(arms.start) + i].pattern, st) {
-            Some(ks) => for k in 0u64 .. list.len(ks) {
-                let mut known = false
-                for q in 0u64 .. list.len(seen) {
-                    if seen[q] == ks[k] {
-                        known = true
-                    }
-                }
-                if !known {
-                    list.push(mut seen, ks[k])
+    for i in from .. end {
+        if let Some(ks) = arm_keys[i] {
+            for q in int.widen(ks.start) .. ir.end(ks) {
+                let key = key_pool[q]
+                if option.is_none(map.get(seen, key)) {
+                    map.insert(mut seen, key, true)
+                    list.push(mut switch_keys, key)
                     list.push(mut targets, entries[i])
                 }
-            },
-            None => {
-                otherwise = entries[i]
-                break
             }
         }
     }
-    if otherwise == check.NONE {
-        otherwise = block(mut l, 0)
-    }
-    if list.len(seen) == 0 {
-        jump(mut l, otherwise, list.new())
+    if list.len(switch_keys) == 0 {
+        if end < n {
+            jump(mut l, entries[end], list.new())
+        } else {
+            close(mut l, ir.Unreachable)
+        }
         return
     }
+    let otherwise = if end < n {
+        entries[end]
+    } else {
+        match_dead(mut l, mut dead)
+    }
     let start: u32 = int.narrow(list.len(l.arms))
-    for q in 0u64 .. list.len(seen) {
+    for q in 0u64 .. list.len(switch_keys) {
         let e = edge(mut l, targets[q], list.new())
-        list.push(mut l.arms, ir.Arm(key: seen[q], edge: e))
+        list.push(mut l.arms, ir.Arm(key: switch_keys[q], edge: e))
     }
     let key = subject_key(c, mut l, st, v)
     let o = edge(mut l, otherwise, list.new())
@@ -389,10 +506,74 @@ fn dispatch(
         mut l,
         ir.Switch(
             value: key,
-            arms: ir.Range(start: start, len: int.narrow(list.len(seen))),
+            arms: ir.Range(start: start, len: int.narrow(list.len(switch_keys))),
             otherwise: o,
         ),
     )
+}
+
+fn keyed_fail_target(
+    c: check.Checked,
+    mut l: Lower,
+    key_pool: List[u64],
+    ks: ir.Range,
+    next_for_key: Map[u64, u32],
+    fb: u32,
+    st: u32,
+    v: List[ir.ValueId],
+) -> u32 {
+    if ks.len == 1 {
+        return match option.copied(map.get(next_for_key, key_pool[int.widen(ks.start)])) {
+            Some(t) => t,
+            None => fb,
+        }
+    }
+    let mut seen: Map[u64, bool] = map.new()
+    let mut switch_keys: List[u64] = list.new()
+    let mut targets: List[u32] = list.new()
+    let mut single = check.NONE
+    let mut uniform = true
+    for q in int.widen(ks.start) .. ir.end(ks) {
+        let key = key_pool[q]
+        if option.is_some(map.get(seen, key)) {
+            continue
+        }
+        map.insert(mut seen, key, true)
+        let target = match option.copied(map.get(next_for_key, key)) {
+            Some(t) => t,
+            None => fb,
+        }
+        if single == check.NONE {
+            single = target
+        } else if single != target {
+            uniform = false
+        }
+        if target != fb {
+            list.push(mut switch_keys, key)
+            list.push(mut targets, target)
+        }
+    }
+    if uniform {
+        return if single == check.NONE { fb } else { single }
+    }
+    let b = block(mut l, 0)
+    l.cur = Some(b)
+    let start: u32 = int.narrow(list.len(l.arms))
+    for q in 0u64 .. list.len(switch_keys) {
+        let e = edge(mut l, targets[q], list.new())
+        list.push(mut l.arms, ir.Arm(key: switch_keys[q], edge: e))
+    }
+    let key = subject_key(c, mut l, st, v)
+    let o = edge(mut l, fb, list.new())
+    close(
+        mut l,
+        ir.Switch(
+            value: key,
+            arms: ir.Range(start: start, len: int.narrow(list.len(switch_keys))),
+            otherwise: o,
+        ),
+    )
+    b
 }
 
 fn test(
