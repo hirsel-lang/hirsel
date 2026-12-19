@@ -64,6 +64,25 @@ fn packed_and_dedicated_wire_types_roundtrip_and_match_tags() {
     assert_eq!(&reply_bytes[..4], &1u32.to_le_bytes());
     assert_eq!(decode::<PackedReply>(&reply_bytes).unwrap(), unassembled);
 
+    let proved = PackedReply::Proved(Hash32([0x0b; 32]));
+    let proved_bytes = encode(&proved).unwrap();
+    assert_eq!(&proved_bytes[..4], &2u32.to_le_bytes());
+    assert_eq!(decode::<PackedReply>(&proved_bytes).unwrap(), proved);
+
+    assert_eq!(ROLE_CALLABLE, 0);
+    assert_eq!(ROLE_ACTIVATION, 1);
+    assert_eq!(ROLE_LOCAL_CALLABLE, 2);
+    assert_eq!(ROLE_PROGRAM, 3);
+    assert_eq!(ROLE_SERVING_FACTORY, 4);
+    assert_eq!(ROLE_CLASS_INSTALL, 5);
+    assert_eq!(ROLE_PREPARE, 6);
+
+    let framed = encode_packed_request_with_frame(&packed_req, Some(b"HIRSCLOS\x01")).unwrap();
+    let mut reader = Reader::new(&framed, false);
+    assert_eq!(PackedRequest::read(&mut reader).unwrap(), packed_req);
+    assert_eq!(Vec::<u8>::read(&mut reader).unwrap(), b"HIRSCLOS\x01");
+    assert_eq!(reader.position(), framed.len());
+
     assert_eq!(encode(&Backend::Direct).unwrap(), 0u32.to_le_bytes());
     assert_eq!(encode(&Backend::Cranelift).unwrap(), 1u32.to_le_bytes());
     assert_eq!(encode(&Backend::Llvm).unwrap(), 2u32.to_le_bytes());
@@ -362,6 +381,9 @@ b0:
     assert!(record.packed);
     assert_eq!(record.recipe, root_ref.hash);
     assert_eq!(hirsel_mod::digest(&hmod), record.digest);
+
+    let offline_reply = assemble_packed_offline(&packed_req).unwrap();
+    assert_eq!(offline_reply, PackedReply::Proved(toolchain.into()));
 
     // 2. Live `assemble-dedicated` through `closure_bundle_from_store` + `stage_assembled_executable`
     //    and execute the emitted x86-64 ELF64 binary.

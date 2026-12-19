@@ -15,18 +15,20 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// `place_project.CALLABLE`
-pub const ROLE_CALLABLE: u32 = 0;
+/// `hirsel_mod::EntryRole::Callable` (`place_project.CALLABLE`)
+pub const ROLE_CALLABLE: u32 = hirsel_mod::EntryRole::Callable as u32;
+/// `hirsel_mod::EntryRole::Activation`
+pub const ROLE_ACTIVATION: u32 = hirsel_mod::EntryRole::Activation as u32;
+/// `hirsel_mod::EntryRole::LocalCallable`
+pub const ROLE_LOCAL_CALLABLE: u32 = hirsel_mod::EntryRole::LocalCallable as u32;
+/// `hirsel_mod::EntryRole::Program` (`place_project.PROGRAM`)
+pub const ROLE_PROGRAM: u32 = hirsel_mod::EntryRole::Program as u32;
 /// `hirsel_mod::EntryRole::ServingFactory`
-pub const ROLE_SERVING_FACTORY: u32 = 1;
-/// `place_project.PROGRAM`
-pub const ROLE_PROGRAM: u32 = 3;
-/// `hirsel_mod::EntryRole::ServingMethod`
-pub const ROLE_SERVING_METHOD: u32 = 4;
-/// `hirsel_mod::EntryRole::ServingHandler`
-pub const ROLE_SERVING_HANDLER: u32 = 5;
-/// `hirsel_mod::EntryRole::ServingTask`
-pub const ROLE_SERVING_TASK: u32 = 6;
+pub const ROLE_SERVING_FACTORY: u32 = hirsel_mod::EntryRole::ServingFactory as u32;
+/// `hirsel_mod::EntryRole::ClassInstall`
+pub const ROLE_CLASS_INSTALL: u32 = hirsel_mod::EntryRole::ClassInstall as u32;
+/// `hirsel_mod::EntryRole::Prepare`
+pub const ROLE_PREPARE: u32 = hirsel_mod::EntryRole::Prepare as u32;
 
 /// `Inline[u8, 32]` in `std.codec`: 32 raw bytes with no length prefix.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -128,6 +130,7 @@ hirsel_client::wire! {
             hmod: Vec<u8>
         ),
         1 => Unassembled(toolchain: Hash32, why: String),
+        2 => Proved(toolchain: Hash32),
     }
 }
 
@@ -318,6 +321,41 @@ pub fn assemble_packed(request: &PackedRequest) -> Result<PackedReply, String> {
     assemble_packed_with(request, crate::packed_place)
 }
 
+pub fn assemble_packed_offline(request: &PackedRequest) -> Result<PackedReply, String> {
+    assemble_packed_with(request, |verb, input| {
+        crate::packed_place_with(verb, &["--offline-pack7"], input)
+    })
+}
+
+/// Encode a `PackedRequest` with an optional trailing `std.codec` `Bytes` payload carrying the
+/// canonical `HIRSCLOS` closure bundle for `request.recipe`.
+pub fn encode_packed_request_with_frame(
+    request: &PackedRequest,
+    frame: Option<&[u8]>,
+) -> Result<Vec<u8>, CodecError> {
+    let mut writer = Writer::new(false);
+    request.write(&mut writer)?;
+    if let Some(frame) = frame {
+        writer.count(frame.len())?;
+        for byte in frame {
+            byte.write(&mut writer)?;
+        }
+    }
+    Ok(writer.finish())
+}
+
+pub fn assemble_packed_with_frame(
+    request: &PackedRequest,
+    frame: Option<&[u8]>,
+    offline: bool,
+) -> Result<PackedReply, String> {
+    let input = encode_packed_request_with_frame(request, frame)
+        .map_err(|e| format!("encode assemble-packed request: {e}"))?;
+    let extra: &[&str] = if offline { &["--offline-pack7"] } else { &[] };
+    let output = crate::packed_place_with("assemble-packed", extra, input)?;
+    decode(&output).map_err(|e| format!("decode assemble-packed reply: {e}"))
+}
+
 pub fn assemble_dedicated(request: &DedicatedRequest) -> Result<DedicatedReply, String> {
     assemble_dedicated_with(request, crate::packed_place)
 }
@@ -502,20 +540,16 @@ pub fn verify_packed_reply(
     decoded_bytes: u64,
     reply: PackedReply,
 ) -> Result<(AssemblyRecord, Vec<u8>), String> {
-    let PackedReply::Assembled(
-        reply_toolchain,
-        reply_key,
-        reply_module,
-        reply_record,
-        reply_record_identity,
-        hmod,
-    ) = reply
-    else {
-        let PackedReply::Unassembled(_, why) = reply else {
-            unreachable!()
+    let (reply_toolchain, reply_key, reply_module, reply_record, reply_record_identity, hmod) =
+        match reply {
+            PackedReply::Assembled(toolchain, key, module, record, record_identity, hmod) => {
+                (toolchain, key, module, record, record_identity, hmod)
+            }
+            PackedReply::Unassembled(_, why) => return Err(why),
+            PackedReply::Proved(_) => {
+                return Err("expected assembled module, got offline proof".into());
+            }
         };
-        return Err(why);
-    };
     if ContentHash::from(reply_toolchain) != toolchain {
         return Err("packed compiler toolchain digest mismatch".into());
     }
