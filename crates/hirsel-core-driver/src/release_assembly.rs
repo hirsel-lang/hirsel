@@ -277,7 +277,10 @@ impl Publication {
         lease: &crate::code_admission::ReleaseLease<'_>,
         decoded_bytes: u64,
     ) -> Result<Self, AdmissionError> {
-        let source = Arc::new(lease.body_source(&release.recipe.packs));
+        let source = Arc::new(crate::code_admission::body_source(
+            lease.reservation(),
+            &release.recipe.packs,
+        ));
         Self::from_closure(
             (
                 release.root(),

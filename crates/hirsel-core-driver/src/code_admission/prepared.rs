@@ -327,13 +327,10 @@ impl AdmissionStore {
             host,
             limits,
             deadline(limits)?,
-            false,
-            None,
-            None,
-            None,
+            HostPolicy::NONE,
             |_| Ok(()),
             |root, bytes, recipe, reservation, held| {
-                let source = std::sync::Arc::new(reservation.body_source(&recipe.packs));
+                let source = std::sync::Arc::new(body_source(reservation, &recipe.packs));
                 verify_release::<true>(
                     root,
                     bytes,

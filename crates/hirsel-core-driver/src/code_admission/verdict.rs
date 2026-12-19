@@ -689,10 +689,12 @@ impl AdmissionStore {
                 HostInstallation::Current(compiler),
                 limits,
                 deadline,
-                recording,
-                foreign,
-                exec,
-                attested,
+                HostPolicy {
+                    recording,
+                    approved_foreign: foreign,
+                    approved_exec: exec,
+                    attested,
+                },
                 |recipe| {
                     use crate::foreign_archive::late_load::{
                         require_installed_p3, require_stored_p3,
@@ -750,7 +752,7 @@ impl AdmissionStore {
                         }
                     } else {
                         let observed = Observe(semantics, RefCell::default());
-                        let source = Arc::new(reservation.body_source(&recipe.packs));
+                        let source = Arc::new(body_source(reservation, &recipe.packs));
                         let mut verified = verify_release::<true>(
                             root,
                             recipe_bytes,
@@ -786,47 +788,5 @@ impl AdmissionStore {
         })?;
         *passes.live.lock().unwrap() = Arc::downgrade(&admitted.release().closure);
         Ok(admitted)
-    }
-}
-
-impl Reservation<'_> {
-    /// The exchange already checked staged objects. Check a reserved object's
-    /// bytes with bounded scratch before using the facts recorded for them.
-    fn check_bytes(
-        &self,
-        key: ObjectKey,
-        len: u64,
-        held: &Debit<'_>,
-    ) -> Result<(), AdmissionError> {
-        let mut file = self.open(key).map_err(|e| object_error(key.hash, e))?;
-        if file.len() != len {
-            return Err(AdmissionError::Hash(key.hash));
-        }
-        let mut remaining = len;
-        let hash = key
-            .kind
-            .hash_stream(len, |hasher| {
-                let mut buf = [0; 8192];
-                while remaining != 0 {
-                    held.check()?;
-                    let count = remaining.min(buf.len() as u64) as usize;
-                    let n = file.read(&mut buf[..count])?;
-                    if n == 0 {
-                        return Err(io::ErrorKind::UnexpectedEof.into());
-                    }
-                    hasher.write_all(&buf[..n])?;
-                    remaining -= n as u64;
-                }
-                Ok(())
-            })
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::UnexpectedEof => AdmissionError::Hash(key.hash),
-                _ => AdmissionError::from(e),
-            })?;
-        if file.read(&mut [0; 1])? != 0 {
-            return Err(AdmissionError::Hash(key.hash));
-        }
-        held.check()?;
-        check_hash(hash, key.hash)
     }
 }

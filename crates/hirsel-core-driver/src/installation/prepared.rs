@@ -208,20 +208,7 @@ fn object_store(root: &Path) -> CodeStore {
     CodeStore::new(hirsel_pkg::installed::prepared_directory(root).join("objects"))
 }
 
-/// One or more installed prepared libraries resolved for an admission attempt.
-/// All prepared packages in an installation share `objects: CodeStore`.
-pub(crate) struct PreparedObjects {
-    pub(crate) libraries: Vec<PreparedIndex>,
-    pub(crate) objects: CodeStore,
-}
-
-impl PreparedObjects {
-    pub(crate) fn contains(&self, kind: ObjectKind, hash: ContentHash) -> bool {
-        self.libraries
-            .iter()
-            .any(|library| library.contains(kind, hash))
-    }
-}
+pub(crate) use hirsel_code_admission::receive::PreparedObjects;
 
 impl Installed {
     pub(crate) fn prepared_digest(&self, target: &str, image: ContentHash) -> Option<ContentHash> {

@@ -108,7 +108,10 @@ impl crate::code_admission::RuntimeRelease {
             .place
             .as_ref()
             .expect("verified Place projection");
-        let body_source = Arc::new(lease.body_source(&self.recipe().packs));
+        let body_source = Arc::new(crate::code_admission::body_source(
+            lease.reservation(),
+            &self.recipe().packs,
+        ));
         let startup = dev_config::project(self.recipe(), &self.closure.export, &body_source)?;
         let phase = crate::meter::trace::span("Place verified projection");
         let server_adapter_id =

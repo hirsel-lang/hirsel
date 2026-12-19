@@ -349,7 +349,10 @@ impl RuntimeRelease {
             .ok_or_else(|| NativeStop::Entry("the release is no Place".into()))?;
         let parts = ViewParts::new(self.root(), self.recipe(), &self.closure.export)?;
         let packs = self.recipe().packs.clone();
-        let source = Arc::new(lease.body_source(&packs));
+        let source = Arc::new(crate::code_admission::body_source(
+            lease.reservation(),
+            &packs,
+        ));
         Ok(parts.bind(source, packs, digest, place.recipe.factory.revision))
     }
 
@@ -367,7 +370,10 @@ impl RuntimeRelease {
         }
         let parts = ViewParts::new(self.root(), self.recipe(), &self.closure.export)?;
         let packs = self.recipe().packs.clone();
-        let source = Arc::new(lease.body_source(&packs));
+        let source = Arc::new(crate::code_admission::body_source(
+            lease.reservation(),
+            &packs,
+        ));
         let serve = self.recipe().serve().expect("admitted Serve");
         let revision = hirsel_core_ir::code_revision(serve.address);
         Ok(move |digest| parts.bind(source, packs, digest, revision))

@@ -1,18 +1,41 @@
-use super::{
-    AdmissionError, BodySource, Limit, LimitContext, ObjectKey, ObjectKind, PreparedObjects,
+//! Receive an attested release's recipe and objects on the host control socket
+//! into a reservation of the host's code store.
+use crate::code_store::{CodeStore, Object};
+use crate::exchange::{ControlConnection, Exchange};
+use crate::limits::budget;
+use crate::listing::{Listing, listed_objects};
+use crate::prepared::PreparedIndex;
+use crate::stored::{object_error, read_unverified, read_verified};
+use crate::{
+    AdmissionError, AdmissionLimits, Limit, LimitContext, ObjectKey, ObjectKind, check_hash,
+    check_recipe_hash,
 };
-use hirsel_code_admission::code_store::{CodeStore, Object};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::decode::Debit;
-use std::collections::BTreeMap;
+use hirsel_core_ir::release_recipe::{ObjectRef, Recipe};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 use tempfile::TempDir;
 
-use hirsel_code_admission::listing::Listing;
+/// One or more installed prepared libraries resolved for an admission attempt.
+/// All prepared packages in an installation share `objects: CodeStore`.
+pub struct PreparedObjects {
+    pub libraries: Vec<PreparedIndex>,
+    pub objects: CodeStore,
+}
+
+impl PreparedObjects {
+    pub fn contains(&self, kind: ObjectKind, hash: ContentHash) -> bool {
+        self.libraries
+            .iter()
+            .any(|library| library.contains(kind, hash))
+    }
+}
 
 /// The live reservations for a host-owned code store. The host must use this
 /// owner for collection, and keep the contents of published objects immutable.
@@ -84,7 +107,7 @@ impl AdmissionStore {
         action(&|key| collection.pins.contains_key(&key))
     }
 
-    pub(super) fn reserve(
+    fn reserve(
         &self,
         root: ContentHash,
         mut objects: Listing,
@@ -218,21 +241,21 @@ impl AdmissionStore {
     }
 }
 
-pub(super) struct Reservation<'a> {
+pub struct Reservation<'a> {
     owner: &'a AdmissionStore,
     recipe: ObjectKey,
-    pub(super) objects: Listing,
-    pub(super) prepared: Option<PreparedObjects>,
+    pub objects: Listing,
+    pub prepared: Option<PreparedObjects>,
     staging: Option<TempDir>,
     bytes: u64,
 }
 
 impl Reservation<'_> {
-    pub(super) fn root(&self) -> ContentHash {
+    pub fn root(&self) -> ContentHash {
         self.recipe.hash
     }
 
-    pub(super) fn staged_path(&self, key: ObjectKey) -> Option<PathBuf> {
+    pub fn staged_path(&self, key: ObjectKey) -> Option<PathBuf> {
         self.staging.as_ref().map(|staging| {
             let kind = match key.kind {
                 ObjectKind::Group => "group",
@@ -252,7 +275,7 @@ impl Reservation<'_> {
     /// The installation and the launcher's store can live on different filesystems.
     /// An installed object already durable in `store` is refreshed in place,
     /// as `put` of its bytes would, without reading it from the installation.
-    pub(super) fn publish_installed(&self, store: &CodeStore) -> io::Result<()> {
+    fn publish_installed(&self, store: &CodeStore) -> io::Result<()> {
         let mut installed: Vec<_> = self
             .objects
             .iter()
@@ -264,7 +287,7 @@ impl Reservation<'_> {
         for group in installed.chunk_by(|(a, _), (b, _)| a.kind == b.kind) {
             let objects: Vec<_> = group
                 .iter()
-                .map(|&(key, len)| hirsel_core_ir::release_recipe::ObjectRef {
+                .map(|&(key, len)| ObjectRef {
                     hash: key.hash,
                     len,
                 })
@@ -296,12 +319,12 @@ impl Reservation<'_> {
             installed.chunks(32).collect(),
             |chunk| -> io::Result<()> {
                 for &(key, len) in chunk {
-                    let object = hirsel_core_ir::release_recipe::ObjectRef {
+                    let object = ObjectRef {
                         hash: key.hash,
                         len,
                     };
                     let bytes = self
-                        .read(key.kind, &object, &super::limits::local_budget().debit())
+                        .read(key.kind, &object, &crate::limits::local_budget().debit())
                         .map_err(io::Error::other)?;
                     store.put_addressed(key.kind, key.hash, &bytes)?;
                 }
@@ -311,7 +334,7 @@ impl Reservation<'_> {
         Ok(())
     }
 
-    pub(super) fn open(&self, key: ObjectKey) -> io::Result<Object> {
+    pub fn open(&self, key: ObjectKey) -> io::Result<Object> {
         if self.objects[&key].received {
             Object::file(File::open(
                 self.staged_path(key).expect("received in staging"),
@@ -347,51 +370,299 @@ impl Drop for Reservation<'_> {
 }
 
 impl Reservation<'_> {
-    pub(super) fn body_source(
-        &self,
-        packs: &[hirsel_core_ir::release_recipe::ObjectRef],
-    ) -> BodySource {
-        let staged = self
-            .objects
+    /// The host's code store this reservation pins.
+    pub fn store(&self) -> &CodeStore {
+        &self.owner.store
+    }
+
+    /// The private files containing objects received in this attempt.
+    pub fn staged_objects(&self) -> impl Iterator<Item = (ObjectKey, PathBuf)> + '_ {
+        self.objects
             .iter()
             .filter(|(_, row)| row.received)
             .map(|(&key, _)| (key, self.staged_path(key).expect("received in staging")))
-            .collect();
-        BodySource::reservation(
-            self.owner.store.clone(),
-            self.prepared.as_ref().map(|p| p.objects.clone()),
-            staged,
-            packs,
-        )
     }
 
-    pub(super) fn read(
+    pub fn read(
         &self,
         kind: ObjectKind,
-        object: &hirsel_core_ir::release_recipe::ObjectRef,
-        budget: &hirsel_core_ir::decode::Debit<'_>,
+        object: &ObjectRef,
+        budget: &Debit<'_>,
     ) -> Result<Vec<u8>, AdmissionError> {
-        super::read_verified(self.file(kind, object)?, kind, object, budget)
+        read_verified(self.file(kind, object)?, kind, object, budget)
     }
 
-    pub(super) fn read_unverified(
+    pub fn read_unverified(
         &self,
         kind: ObjectKind,
-        object: &hirsel_core_ir::release_recipe::ObjectRef,
-        budget: &hirsel_core_ir::decode::Debit<'_>,
+        object: &ObjectRef,
+        budget: &Debit<'_>,
     ) -> Result<Vec<u8>, AdmissionError> {
-        super::read_unverified(self.file(kind, object)?, kind, object, budget)
+        read_unverified(self.file(kind, object)?, kind, object, budget)
     }
 
-    fn file(
-        &self,
-        kind: ObjectKind,
-        object: &hirsel_core_ir::release_recipe::ObjectRef,
-    ) -> Result<Object, AdmissionError> {
+    fn file(&self, kind: ObjectKind, object: &ObjectRef) -> Result<Object, AdmissionError> {
         self.open(ObjectKey {
             kind,
             hash: object.hash,
         })
-        .map_err(|error| super::object_error(object.hash, error))
+        .map_err(|error| object_error(object.hash, error))
     }
+}
+
+impl Reservation<'_> {
+    /// The exchange already checked staged objects. Check a reserved object's
+    /// bytes with bounded scratch before using the facts recorded for them.
+    pub fn check_bytes(
+        &self,
+        key: ObjectKey,
+        len: u64,
+        held: &Debit<'_>,
+    ) -> Result<(), AdmissionError> {
+        let mut file = self.open(key).map_err(|e| object_error(key.hash, e))?;
+        if file.len() != len {
+            return Err(AdmissionError::Hash(key.hash));
+        }
+        let mut remaining = len;
+        let hash = key
+            .kind
+            .hash_stream(len, |hasher| {
+                let mut buf = [0; 8192];
+                while remaining != 0 {
+                    held.check()?;
+                    let count = remaining.min(buf.len() as u64) as usize;
+                    let n = file.read(&mut buf[..count])?;
+                    if n == 0 {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    hasher.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                }
+                Ok(())
+            })
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::UnexpectedEof => AdmissionError::Hash(key.hash),
+                _ => AdmissionError::from(e),
+            })?;
+        if file.read(&mut [0; 1])? != 0 {
+            return Err(AdmissionError::Hash(key.hash));
+        }
+        held.check()?;
+        check_hash(hash, key.hash)
+    }
+}
+
+/// Keeps the staged files and collection pins until the host has published its
+/// durable roots. Dropping the lease frees the pins and discards staging.
+pub struct ReleaseLease<'a>(Reservation<'a>);
+
+impl<'a> ReleaseLease<'a> {
+    pub fn reservation(&self) -> &Reservation<'a> {
+        &self.0
+    }
+
+    pub fn root(&self) -> ContentHash {
+        self.0.root()
+    }
+
+    /// The private files containing verified objects received in this attempt.
+    pub fn staged_objects(&self) -> impl Iterator<Item = (ObjectKey, PathBuf)> + '_ {
+        self.0.staged_objects()
+    }
+
+    pub fn publish(&self, store: &CodeStore, recipe: &[u8]) -> io::Result<()> {
+        self.0.publish_installed(store)?;
+        for (key, path) in self.staged_objects() {
+            store.publish_staged(key.kind, key.hash, &path)?;
+        }
+        store.put(ObjectKind::Recipe, recipe)?;
+        Ok(())
+    }
+}
+
+/// The verified inputs and their collection and staging leases.
+pub struct AdmittedRelease<'a, R> {
+    pub exec_lines: String,
+    release: R,
+    lease: ReleaseLease<'a>,
+}
+
+impl<'a, R> AdmittedRelease<'a, R> {
+    pub fn release(&self) -> &R {
+        &self.release
+    }
+
+    /// Move the verified inputs into assembly while retaining the host's leases.
+    pub fn into_parts(self) -> (R, ReleaseLease<'a>) {
+        (self.release, self.lease)
+    }
+
+    pub fn staged_objects(&self) -> impl Iterator<Item = (ObjectKey, PathBuf)> + '_ {
+        self.lease.staged_objects()
+    }
+}
+
+/// The host policy a received recipe must meet before any object is requested.
+pub struct HostPolicy<'a> {
+    pub recording: bool,
+    pub approved_foreign: Option<&'a BTreeSet<String>>,
+    pub approved_exec: Option<(&'a BTreeSet<String>, crate::exec_launch::PolicyDir<'a>)>,
+    pub attested: Option<ContentHash>,
+}
+
+impl HostPolicy<'_> {
+    /// A local caller's admission, held to no host approvals.
+    pub const NONE: HostPolicy<'static> = HostPolicy {
+        recording: false,
+        approved_foreign: None,
+        approved_exec: None,
+        attested: None,
+    };
+}
+
+impl AdmissionStore {
+    /// Receive the recipe offered on `connection`, check it against `policy`
+    /// and `check_recipe`, reserve its closure against the installation that
+    /// `prepared` resolves, take every missing object, then `verify` the
+    /// reservation under the same decode budget.
+    #[expect(clippy::too_many_arguments, reason = "one admission's whole input")]
+    pub fn receive<R>(
+        &self,
+        connection: &mut ControlConnection,
+        limits: &AdmissionLimits,
+        deadline: Instant,
+        policy: HostPolicy<'_>,
+        check_recipe: impl FnOnce(&Recipe) -> Result<(), AdmissionError>,
+        prepared: impl FnOnce(&Recipe, &Debit<'_>) -> Result<Option<PreparedObjects>, AdmissionError>,
+        verify: impl FnOnce(
+            ContentHash,
+            Vec<u8>,
+            Recipe,
+            &Reservation<'_>,
+            &Debit<'_>,
+        ) -> Result<R, AdmissionError>,
+    ) -> Result<AdmittedRelease<'_, R>, AdmissionError> {
+        let offer = hirsel_meter::trace::span("admission offer and reservation");
+        let mut exchange = Exchange::new(connection, deadline);
+        let (root, recipe_bytes) = exchange.recipe(limits.recipe_bytes)?;
+        check_recipe_hash(&recipe_bytes, root)?;
+        if policy.attested.is_some_and(|attested| attested != root) {
+            return Err(AdmissionError::Malformed(
+                "the recipe is not the attested root",
+            ));
+        }
+
+        let budget = budget(limits, Some(deadline));
+        let held = budget.debit();
+        let recipe = Recipe::decode(&recipe_bytes, &held).map_err(|e| {
+            AdmissionError::from(e).with_limit_context(
+                Some(root),
+                Some(ObjectKind::Recipe),
+                Some(root),
+            )
+        })?;
+        if policy.recording
+            && let Some(reason) = crate::foreign_recording_refusal(&recipe)
+        {
+            return Err(AdmissionError::RecordingForeign(reason));
+        }
+        if let Some(approved) = policy.approved_foreign
+            && let Some(reason) = crate::foreign_grant_refusal(&recipe, approved)
+        {
+            return Err(AdmissionError::Refused(reason));
+        }
+        check_recipe(&recipe)?;
+        let exec_lines = if let Some((approved, at)) = policy.approved_exec {
+            if let Some(reason) = crate::exec_launch::refuse_missing(&recipe, approved) {
+                return Err(AdmissionError::Refused(reason));
+            }
+            crate::exec_launch::approval_lines(&recipe, at).map_err(AdmissionError::Refused)?
+        } else {
+            String::new()
+        };
+        let prepared =
+            prepared(&recipe, &held).map_err(|e| e.with_limit_context(Some(root), None, None))?;
+        let objects = listed_objects(root, &recipe, limits, &held)?;
+        let mut reservation = self.reserve(root, objects, prepared, limits.outstanding, &held)?;
+        drop(offer);
+        let transfer_span = hirsel_meter::trace::span("admission object transfer");
+        transfer(
+            root,
+            &mut exchange,
+            &mut reservation,
+            limits.object_bytes,
+            &held,
+        )?;
+
+        drop(transfer_span);
+        let _verification = hirsel_meter::trace::span("admission verification");
+        let release = verify(root, recipe_bytes, recipe, &reservation, &held)
+            .map_err(|e| e.with_limit_context(Some(root), None, None))?;
+        exchange
+            .check_deadline()
+            .map_err(|e| e.with_limit_context(Some(root), None, None))?;
+        Ok(AdmittedRelease {
+            exec_lines,
+            release,
+            lease: ReleaseLease(reservation),
+        })
+    }
+}
+fn transfer(
+    root: ContentHash,
+    exchange: &mut Exchange<'_>,
+    reservation: &mut Reservation<'_>,
+    max_bytes: u64,
+    budget: &Debit<'_>,
+) -> Result<(), AdmissionError> {
+    let needs = reservation
+        .objects
+        .iter()
+        .filter_map(|(&key, row)| row.needed().then_some(key));
+    exchange.need(needs.clone().count(), needs)?;
+    while let Some(key) = exchange.next_key()? {
+        let len = reservation
+            .objects
+            .get(&key)
+            .filter(|row| row.needed())
+            .ok_or(AdmissionError::Unsolicited(key))?
+            .len;
+        let frame_len = exchange.length()?;
+        if frame_len > len {
+            return Err(AdmissionError::limit_with(
+                Limit::ObjectBytes,
+                LimitContext {
+                    recipe: Some(root),
+                    object_kind: Some(key.kind),
+                    hash: Some(key.hash),
+                    used: Some(frame_len),
+                    limit: Some(len),
+                },
+            ));
+        }
+        if frame_len != len {
+            return Err(AdmissionError::Malformed(
+                "object frame length differs from the recipe",
+            ));
+        }
+        let path = reservation
+            .staged_path(key)
+            .expect("needed object has staging");
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        exchange
+            .object(key, len, max_bytes, &mut file)
+            .map_err(|e| e.with_limit_context(Some(root), Some(key.kind), Some(key.hash)))?;
+        reservation
+            .objects
+            .get_mut(&key)
+            .expect("listed object")
+            .received = true;
+    }
+    if let Some((key, _)) = reservation.objects.iter().find(|(_, row)| row.needed()) {
+        return Err(AdmissionError::Missing(key.hash));
+    }
+    budget
+        .check()
+        .map_err(|e| AdmissionError::from(e).with_limit_context(Some(root), None, None))?;
+    Ok(())
 }

@@ -70,7 +70,7 @@ BUDGET_SITES = {
     },
     'local_budget()': {path: LOCAL_BUDGET for path in (
         'crates/hirsel-core-check/src/program_exports.rs',
-        'crates/hirsel-core-driver/src/code_admission/reservation.rs',
+        'crates/hirsel-code-admission/src/receive.rs',
         'crates/hirsel-core-driver/src/code_admission/types.rs',
         'crates/hirsel-core-driver/src/code_admission/verdict.rs',
         'crates/hirsel-core-driver/src/installation/prepared.rs',

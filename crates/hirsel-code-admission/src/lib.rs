@@ -105,6 +105,7 @@ pub mod packed;
 pub mod placement;
 pub mod prepared;
 pub mod publication;
+pub mod receive;
 pub mod recipe_grants;
 mod recipe_root;
 mod recipe_store;
