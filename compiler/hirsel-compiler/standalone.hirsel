@@ -130,8 +130,15 @@ pub type ExecBinding: key {
     object: u64
 }
 
+pub type CompilerBinding: key {
+    slot: u64,
+    relative: u64,
+    table: u64
+}
+
 pub type Shell {
     exec_binding: Option[ExecBinding],
+    compiler_binding: Option[CompilerBinding],
     target: member.Target,
     page: u64,
     phoff: u64,
@@ -183,6 +190,7 @@ pub type DataReloc: key =
     RelCode(site: u64, code_offset: u64)
     | RelData(site: u64, target_offset: u64)
     | RelExecOps
+    | RelCompilerOps(source_pin: Bytes, guest_pin: Bytes)
     | RelExport(site: u64, name: String, addend: i64)
 
 pub type UnwindFde: key {
@@ -235,6 +243,7 @@ pub type Fault: key =
     | ShellRelocation(slot: u64)
     | ShellWindow
     | ExecClosed
+    | CompilerPinInvalid
     | PinTarget
     | PinShellDigest
     | PinImageDigest
@@ -605,13 +614,14 @@ fn put_ranges(mut out: Bytes, rs: List[ByteRange]) {
 }
 
 pub fn shell_abi_digest(target: member.Target, exports: List[String]) -> Bytes {
-    variant_abi_digest(target, exports, None)
+    variant_abi_digest(target, exports, None, None)
 }
 
 fn variant_abi_digest(
     target: member.Target,
     exports: List[String],
     binding: Option[ExecBinding],
+    compiler: Option[CompilerBinding],
 ) -> Bytes {
     let mut out: Bytes = clone(string.as_bytes("hirsel-target-shell-abi"))
     list.push(mut out, 0u8)
@@ -634,6 +644,12 @@ fn variant_abi_digest(
         list.put_word_le(mut out, 8u64)
         list.put_word_le(mut out, b.relative)
     }
+    if let Some(cb) = compiler {
+        put_str_len(mut out, COMPILER_ABI)
+        list.put_word_le(mut out, 8u64)
+        list.put_word_le(mut out, COMPILER_OPS_BYTES)
+        list.put_word_le(mut out, cb.relative)
+    }
     sha256_bytes(out)
 }
 
@@ -651,6 +667,7 @@ fn shell_descriptor_digest(
     link_fields: List[ByteRange],
     unwind_anchor: u64,
     binding: Option[ExecBinding],
+    compiler: Option[CompilerBinding],
 ) -> Bytes {
     let mut out: Bytes = clone(string.as_bytes("hirsel-target-shell"))
     list.push(mut out, 0u8)
@@ -679,6 +696,11 @@ fn shell_descriptor_digest(
         list.put_word_le(mut out, b.slot)
         list.put_word_le(mut out, b.relative)
         list.put_word_le(mut out, b.object)
+    }
+    if let Some(cb) = compiler {
+        list.put_word_le(mut out, cb.slot)
+        list.put_word_le(mut out, cb.relative)
+        list.put_word_le(mut out, cb.table)
     }
     sha256_bytes(out)
 }
@@ -747,9 +769,27 @@ fn address_in_exec_load(loads: List[ProgramHeader], address: u64) -> bool {
     false
 }
 
+fn address_in_read_load(loads: List[ProgramHeader], address: u64, size: u64) -> bool {
+    for i in 0u64 .. list.len(loads) {
+        let p = loads[i]
+        if (p.flags & PF_R) != 0 && ph_file_offset(p, address, size) != None {
+            return true
+        }
+    }
+    false
+}
+
 const EXEC_MARKER: String = ".hirsel_exec_binding"
 
 const EXEC_ABI: String = "v1:relro-object:hirsel_core_os_exec_ops"
+
+pub const COMPILER_MARKER: String = ".hirsel_compiler_binding"
+
+pub const COMPILER_ABI: String = "v1:relro-table:hirsel_core_os_compiler_table"
+
+const COMPILER_TABLE_BYTES: u64 = 16
+
+pub const COMPILER_OPS_BYTES: u64 = 72
 
 const TASK_ABI: String = ".hirsel_task_abi"
 
@@ -770,6 +810,7 @@ fn check_inventory(
     surface: SectionHeader,
     exports: List[String],
     exec: bool,
+    compiler: bool,
 ) -> Result[(), Fault] {
     if !exec
         && !has_section(names, TASK_ABI)
@@ -789,7 +830,7 @@ fn check_inventory(
     list.append(mut inventory, list.slice(raw, abi.offset, abi.offset + abi.size))
     let got = sha256_bytes(inventory)
     if list.is_empty(exports) {
-        if (target != member.X86_64Linux && target != member.Aarch64Linux) || exec {
+        if (target != member.X86_64Linux && target != member.Aarch64Linux) || exec || compiler {
             return Error(ShellSection(what: TASK_ABI))
         }
         // SHA-256 of empty .hirsel_host_names, NUL and "hirsel-direct-empty-v1 linux-lp64 empty\n".
@@ -1029,42 +1070,44 @@ fn dynamic_tables(
     ))
 }
 
-fn exec_pointer(
+fn relro_symbol(
     raw: Bytes,
     at: u64,
     info: u8,
+    size: u64,
     index: u64,
     storage: SectionHeader,
     protected: ByteRange,
     functions: ByteRange,
     patches: List[ByteRange],
     loads: List[ProgramHeader],
+    what: String,
 ) -> Result[u64, Fault] {
     let address = u64_le(raw, at + 8)
-    let word = ByteRange(start: address, len: 8)
+    let span = ByteRange(start: address, len: size)
     let section: u64 = int.widen(u16_le(raw, at + 6))
     if raw[at + 4] != info
-        || u64_le(raw, at + 16) != 8
+        || u64_le(raw, at + 16) != size
         || section != index
         || address % 8 != 0
-        || !range_contains(ByteRange(start: storage.address, len: storage.size), word)
-        || !range_contains(protected, word)
-        || range_overlaps(functions, word) {
-        return Error(ShellSection(what: EXEC_MARKER))
+        || !range_contains(ByteRange(start: storage.address, len: storage.size), span)
+        || !range_contains(protected, span)
+        || range_overlaps(functions, span) {
+        return Error(ShellSection(what: clone(what)))
     }
-    let file = ByteRange(start: storage.offset + (address - storage.address), len: 8)
+    let file = ByteRange(start: storage.offset + (address - storage.address), len: size)
     for i in 0u64 .. list.len(patches) {
         if range_overlaps(patches[i], file) {
-            return Error(ShellSection(what: EXEC_MARKER))
+            return Error(ShellSection(what: clone(what)))
         }
     }
     for i in 0u64 .. list.len(loads) {
         if loads[i].flags == (PF_R | PF_W)
-            && ph_file_offset(loads[i], address, 8) == Some(file.start) {
+            && ph_file_offset(loads[i], address, size) == Some(file.start) {
             return Ok(address)
         }
     }
-    Error(ShellSection(what: EXEC_MARKER))
+    Error(ShellSection(what: clone(what)))
 }
 
 fn check_loader_writes(
@@ -1076,7 +1119,9 @@ fn check_loader_writes(
     functions: ByteRange,
     targets: List[u64],
     binding: Option[ExecBinding],
+    compiler: Option[CompilerBinding],
     entry: ByteRange,
+    data_range: ByteRange,
 ) -> Result[(), Fault] {
     let relative = target_relative(target)
     let (global_data, jump_slot, alignment) = match target {
@@ -1087,6 +1132,9 @@ fn check_loader_writes(
     list.fill(mut relocated, list.len(targets), false)
     let mut saw_slot = false
     let mut saw_object = false
+    let mut saw_comp_slot = false
+    let mut saw_comp_methods = false
+    let mut saw_comp_install = false
     for part in 0u64 .. 2 {
         let plt = part == 1
         let index = if plt {
@@ -1126,6 +1174,41 @@ fn check_loader_writes(
                     }
                     saw_object = true
                 }
+            }
+            if let Some(cb) = compiler {
+                if range_overlaps(write, ByteRange(start: cb.slot, len: 8)) {
+                    if plt || saw_comp_slot || site != cb.slot || info != relative || value != cb.table {
+                        return Error(ShellSection(what: COMPILER_MARKER))
+                    }
+                    saw_comp_slot = true
+                }
+                if range_overlaps(write, ByteRange(start: cb.table, len: COMPILER_TABLE_BYTES)) {
+                    if plt || info != relative {
+                        return Error(ShellSection(what: COMPILER_MARKER))
+                    }
+                    if site == cb.table {
+                        if saw_comp_methods
+                            || value % 8 != 0
+                            || !address_in_read_load(loads, value, 8)
+                            || range_overlaps(entry, ByteRange(start: value, len: 8))
+                            || range_overlaps(data_range, ByteRange(start: value, len: 8)) {
+                            return Error(ShellSection(what: COMPILER_MARKER))
+                        }
+                        saw_comp_methods = true
+                    } else if site == cb.table + 8 {
+                        if saw_comp_install
+                            || !address_in_exec_load(loads, value)
+                            || value % alignment != 0
+                            || range_contains(entry, ByteRange(start: value, len: 1)) {
+                            return Error(ShellSection(what: COMPILER_MARKER))
+                        }
+                        saw_comp_install = true
+                    } else {
+                        return Error(ShellSection(what: COMPILER_MARKER))
+                    }
+                }
+            }
+            if binding != None || compiler != None {
                 let kind = info & 0xFFFFFFFFu64
                 if (plt && kind != jump_slot) || (!plt && info != relative && kind != global_data) {
                     return Error(ShellSection(what: ".dynamic"))
@@ -1150,6 +1233,9 @@ fn check_loader_writes(
     }
     if binding != None && (!saw_slot || !saw_object) {
         return Error(ShellSection(what: EXEC_MARKER))
+    }
+    if compiler != None && (!saw_comp_slot || !saw_comp_methods || !saw_comp_install) {
+        return Error(ShellSection(what: COMPILER_MARKER))
     }
     for i in 0u64 .. list.len(targets) {
         if !relocated[i] {
@@ -1389,6 +1475,8 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
 
     let mut slot_at: Option[u64] = None
     let mut object_at: Option[u64] = None
+    let mut comp_slot_at: Option[u64] = None
+    let mut comp_table_at: Option[u64] = None
     let mut has_core_sym = false
     let sym_count = sym_sec.size / SYM_SIZE
     for i in 0u64 .. sym_count {
@@ -1421,6 +1509,18 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
                 return Error(ShellSection(what: EXEC_MARKER))
             }
             object_at = Some(at)
+        }
+        if bytes_eq_str(sym_name, "__hirsel_atom_compiler_binding") {
+            if comp_slot_at != None {
+                return Error(ShellSection(what: COMPILER_MARKER))
+            }
+            comp_slot_at = Some(at)
+        }
+        if bytes_eq_str(sym_name, "hirsel_core_os_compiler_table") {
+            if comp_table_at != None {
+                return Error(ShellSection(what: COMPILER_MARKER))
+            }
+            comp_table_at = Some(at)
         }
         if shndx != 0 && (info >> 4) == STB_GLOBAL && (info & 0xF) == STT_FUNC {
             for e in 0u64 .. n_exports {
@@ -1574,13 +1674,16 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
     sort_ranges(mut link_fields)
 
     let has_exec = slot_at != None || object_at != None || has_section(section_names, EXEC_MARKER)
-    let mut binding: Option[ExecBinding] = None
-    if has_exec {
+    let has_compiler = comp_slot_at != None || comp_table_at != None || has_section(section_names, COMPILER_MARKER)
+    if has_exec || has_compiler {
         for i in 1u64 .. list.len(occupied) {
             if occupied[i - 1].start + occupied[i - 1].len > occupied[i].start {
                 return Error(ShellRelro)
             }
         }
+    }
+    let mut binding: Option[ExecBinding] = None
+    if has_exec {
         let Some(slot_sym) = slot_at else {
             return Error(ShellSection(what: EXEC_MARKER))
         }
@@ -1606,32 +1709,71 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         }
         let mut patches = clone(patchable)
         list.append(mut patches, link_fields)
-        let slot = exec_pointer(
-            raw,
-            slot_sym,
-            1,
-            index,
-            storage,
-            protected,
-            functions,
-            patches,
-            loads,
+        let slot = relro_symbol(
+            raw, slot_sym, 1, 8, index, storage, protected, functions, patches, loads, EXEC_MARKER,
         )?
-        let object = exec_pointer(
-            raw,
-            obj_sym,
-            17,
-            index,
-            storage,
-            protected,
-            functions,
-            patches,
-            loads,
+        let object = relro_symbol(
+            raw, obj_sym, 17, 8, index, storage, protected, functions, patches, loads, EXEC_MARKER,
         )?
         if slot == object || range_end(functions) != Some(slot) {
             return Error(ShellSection(what: EXEC_MARKER))
         }
         binding = Some(ExecBinding(slot: slot, relative: target_relative(target), object: object))
+    }
+    let mut compiler: Option[CompilerBinding] = None
+    if has_compiler {
+        let Some(cslot_sym) = comp_slot_at else {
+            return Error(ShellSection(what: COMPILER_MARKER))
+        }
+        let Some(ctable_sym) = comp_table_at else {
+            return Error(ShellSection(what: COMPILER_MARKER))
+        }
+        let marker_index = find_unique_section(section_names, COMPILER_MARKER)?
+        let marker = sections[marker_index]
+        if marker.kind != SHT_PROGBITS
+            || marker.flags != 0x200000
+            || marker.size != string.byte_len(COMPILER_ABI)
+            || !bytes_eq_at(raw, marker.offset, string.as_bytes(COMPILER_ABI), 0, marker.size)
+            || data_load == None
+            || data_sec.size < page {
+            return Error(ShellSection(what: COMPILER_MARKER))
+        }
+        let index = find_unique_section(section_names, ".data.rel.ro")?
+        let storage = sections[index]
+        if storage.kind != SHT_PROGBITS
+            || !mapped_section(loads, storage)
+            || (storage.flags & (SHF_WRITE | SHF_EXECINSTR)) != SHF_WRITE {
+            return Error(ShellSection(what: COMPILER_MARKER))
+        }
+        let mut patches = clone(patchable)
+        list.append(mut patches, link_fields)
+        let cslot = relro_symbol(
+            raw, cslot_sym, 1, 8, index, storage, protected, functions, patches, loads, COMPILER_MARKER,
+        )?
+        let ctable = relro_symbol(
+            raw, ctable_sym, 17, COMPILER_TABLE_BYTES, index, storage, protected, functions, patches, loads,
+            COMPILER_MARKER,
+        )?
+        let expected_slot = match binding {
+            Some(eb) => Some(eb.slot + 8),
+            None => range_end(functions),
+        }
+        let cslot_r = ByteRange(start: cslot, len: 8)
+        let ctable_r = ByteRange(start: ctable, len: COMPILER_TABLE_BYTES)
+        if expected_slot != Some(cslot) || range_overlaps(cslot_r, ctable_r) {
+            return Error(ShellSection(what: COMPILER_MARKER))
+        }
+        if let Some(eb) = binding {
+            let eslot_r = ByteRange(start: eb.slot, len: 8)
+            let eobj_r = ByteRange(start: eb.object, len: 8)
+            if range_overlaps(cslot_r, eslot_r)
+                || range_overlaps(cslot_r, eobj_r)
+                || range_overlaps(ctable_r, eslot_r)
+                || range_overlaps(ctable_r, eobj_r) {
+                return Error(ShellSection(what: COMPILER_MARKER))
+            }
+        }
+        compiler = Some(CompilerBinding(slot: cslot, relative: target_relative(target), table: ctable))
     }
     check_loader_writes(
         raw,
@@ -1642,9 +1784,11 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         functions,
         target_addrs,
         binding,
+        compiler,
         ByteRange(start: entry_sec.address, len: entry_sec.size),
+        ByteRange(start: data_sec.address, len: data_sec.size),
     )?
-    check_inventory(target, raw, section_names, sections, names_sec, export_names, has_exec)?
+    check_inventory(target, raw, section_names, sections, names_sec, export_names, has_exec, has_compiler)?
     if list.is_empty(export_names) {
         if has_core_sym {
             return Error(ShellNames)
@@ -1652,7 +1796,7 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         check_empty_needed(raw, loads, section_names, sections)?
     }
     let image_digest = sha256_bytes(raw)
-    let abi_digest = variant_abi_digest(target, export_names, binding)
+    let abi_digest = variant_abi_digest(target, export_names, binding, compiler)
     let window = ByteRange(start: window_start, len: reach - window_start)
     let descriptor_digest = shell_descriptor_digest(
         target,
@@ -1668,10 +1812,12 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         link_fields,
         eh_frame.offset,
         binding,
+        compiler,
     )
 
     Ok(Shell(
         exec_binding: binding,
+        compiler_binding: compiler,
         target: target,
         page: page,
         phoff: phoff,

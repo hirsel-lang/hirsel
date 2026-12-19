@@ -2,7 +2,8 @@ fn check_shell_pin(shell: Shell, pin: Pin) -> Result[(), Fault] {
     if shell.target != pin.target {
         return Error(PinTarget)
     }
-    if (shell.exec_binding != None || list.is_empty(shell.exports)) && pin.shell_digest == None {
+    if (shell.exec_binding != None || shell.compiler_binding != None || list.is_empty(shell.exports))
+        && pin.shell_digest == None {
         return Error(PinShellDigest)
     }
     if let Some(want) = pin.shell_digest {
@@ -327,12 +328,32 @@ pub fn lay_out(
     place(shell_bytes, shell, pin, prog, link)
 }
 
-// The object word has no caller-selected site or addend. It follows all
-// callable words and the mutable payload begins on the next page.
+// The object word and Compiler launch grant table have no caller-selected site
+// or addend. They follow all callable words and the mutable payload begins on
+// the next page under PT_GNU_RELRO.
+type CompilerTablePlan {
+    offset: u64,
+    table: u64,
+    source_pin: Bytes,
+    guest_pin: Bytes
+}
+
 type ImportPrefix {
     words: List[u64],
+    compiler: Option[CompilerTablePlan],
     size: u64,
     rows: u64
+}
+
+pub fn valid_compiler_pin(pin: Bytes) -> bool {
+    if list.len(pin) != 32 {
+        return false
+    }
+    let mut nz = 0u8
+    for i in 0u64 .. 32 {
+        nz = nz | pin[i]
+    }
+    nz != 0
 }
 
 fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
@@ -343,38 +364,75 @@ fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
         }
         list.push(mut words, addr)
     }
-    let mut typed = false
+    let mut has_exec = false
+    let mut comp_pins: Option[(Bytes, Bytes)] = None
     for i in 0u64 .. list.len(prog.data_relocs) {
-        if prog.data_relocs[i] == RelExecOps {
-            let Some(b) = shell.exec_binding else {
-                return Error(RelocInvalid(index: i))
+        match view prog.data_relocs[i] {
+            RelExecOps => {
+                if shell.exec_binding == None || has_exec {
+                    return Error(RelocInvalid(index: i))
+                }
+                has_exec = true
             }
-            if typed {
-                return Error(RelocInvalid(index: i))
+            RelCompilerOps(source_pin: sp, guest_pin: gp) => {
+                if !valid_compiler_pin(sp) || !valid_compiler_pin(gp) {
+                    return Error(CompilerPinInvalid)
+                }
+                if shell.compiler_binding == None || comp_pins != None {
+                    return Error(RelocInvalid(index: i))
+                }
+                comp_pins = Some((clone(sp), clone(gp)))
             }
-            list.push(mut words, b.object)
-            typed = true
+            _ => {}
         }
     }
-    if shell.exec_binding != None && !typed {
+    if shell.exec_binding != None && !has_exec {
         return Error(RelocInvalid(index: list.len(prog.data_relocs)))
+    }
+    if shell.compiler_binding != None && comp_pins == None {
+        return Error(CompilerPinInvalid)
+    }
+    if has_exec {
+        let Some(eb) = shell.exec_binding else {
+            return Error(RelocInvalid(index: 0))
+        }
+        list.push(mut words, eb.object)
     }
     let Some(word_bytes) = int.checked_mul(list.len(words), 8) else {
         return Error(GeometryOverflow)
     }
+    let mut compiler: Option[CompilerTablePlan] = None
+    let mut used_bytes = word_bytes
+    if let Some((take sp, take gp)) = take comp_pins {
+        let Some(cb) = shell.compiler_binding else {
+            return Error(RelocInvalid(index: 0))
+        }
+        let Some(after) = int.checked_add(word_bytes, COMPILER_OPS_BYTES) else {
+            return Error(GeometryOverflow)
+        }
+        used_bytes = after
+        compiler = Some(CompilerTablePlan(
+            offset: word_bytes,
+            table: cb.table,
+            source_pin: take sp,
+            guest_pin: take gp,
+        ))
+    }
+    let typed = has_exec || option.is_some(compiler)
     let size = if typed {
-        let Some(n) = page_ceil(word_bytes, shell.page) else {
+        let Some(n) = page_ceil(used_bytes, shell.page) else {
             return Error(GeometryOverflow)
         }
         n
     } else {
-        word_bytes
+        used_bytes
     }
     if typed && prog.relro_growth != size {
         return Error(RelroGrowth(growth: prog.relro_growth))
     }
     Ok(ImportPrefix(
         words: take words,
+        compiler: take compiler,
         size: size,
         rows: list.len(prog.imports) + list.len(prog.data_relocs),
     ))
@@ -554,8 +612,10 @@ fn place(
                 let marker = if load { 0xD4200020u32 } else { 0xD4200040u32 }
                 let low = if load { 0xF9400210u32 } else { 0x91000210u32 }
                 let ordinary = !load && prog.relro_growth == 0 && import_bytes == 0
+                let compiler_data = !load && shell.compiler_binding != None && prog.relro_growth == prefix.size
+                let task_ok = list.len(shell.exports) == 68 && prog.relro_growth == shell.page
                 if shell.target != member.Aarch64Linux || shell.exec_binding != None || pin.shell_digest == None
-                    || (!ordinary && (list.len(shell.exports) != 68 || prog.relro_growth != shell.page))
+                    || (!ordinary && !compiler_data && !task_ok)
                     || site % 4 != 0 || site > text_len
                     || text_len - site < 8 || off >= capacity || u32_le(out, t + site) != marker
                     || u32_le(out, t + site + 4) != low
@@ -612,9 +672,16 @@ fn place(
         list.push(mut added_addends, prefix.words[i])
         set_u64_le(mut out, data_file + site, prefix.words[i])
     }
+    if let Some(cp) = view prefix.compiler {
+        list.push(mut added_sites, d + cp.offset)
+        list.push(mut added_addends, cp.table)
+        set_u64_le(mut out, data_file + cp.offset, cp.table)
+        list.copy_from_slice(mut out, data_file + cp.offset + 8, cp.source_pin)
+        list.copy_from_slice(mut out, data_file + cp.offset + 40, cp.guest_pin)
+    }
     for i in 0u64 .. list.len(prog.data_relocs) {
-        let (site_off, target_addr) = match prog.data_relocs[i] {
-            RelExecOps => continue,
+        let (site_off, target_addr) = match view prog.data_relocs[i] {
+            RelExecOps | RelCompilerOps(..) => continue,
             RelCode(site: site, code_offset: off) => {
                 if off >= text_len {
                     return Error(RelocInvalid(index: i))
@@ -1031,12 +1098,15 @@ pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), 
     if shell.exec_binding != None {
         return Error(ExecClosed)
     }
-    verify_image(shell_bytes, shell, pin, filled, ImportPrefix(words: [], size: 0, rows: 0))
+    if shell.compiler_binding != None {
+        return Error(CompilerPinInvalid)
+    }
+    verify_image(shell_bytes, shell, pin, filled, ImportPrefix(words: [], compiler: None, size: 0, rows: 0))
 }
 
 // Cold placement and reuse both start from the original authenticated bytes
 // and the typed plan. Never infer the expected object site from the output.
-fn verify_planned(shell_bytes: Bytes, pin: Pin, filled: Bytes, prog: Program) -> Result[(), Fault] {
+pub fn verify_planned(shell_bytes: Bytes, pin: Pin, filled: Bytes, prog: Program) -> Result[(), Fault] {
     let shell = read_shell(pin.target, shell_bytes)?
     check_shell_pin(shell, pin)?
     let prefix = import_prefix(shell, prog)?
@@ -1219,7 +1289,8 @@ fn verify_image(
         return Error(RelroGrowth(growth: relro_growth))
     }
 
-    if shell.exec_binding != None {
+    let typed_binding = shell.exec_binding != None || shell.compiler_binding != None
+    if typed_binding {
         if relro_growth != prefix.size {
             return Error(RelroGrowth(growth: relro_growth))
         }
@@ -1244,7 +1315,24 @@ fn verify_image(
                 return Error(VerifyRelocation(row: i))
             }
         }
-        for i in list.len(prefix.words) * 8 .. prefix.size {
+        let used_end = if let Some(cp) = view prefix.compiler {
+            if !valid_compiler_pin(cp.source_pin) || !valid_compiler_pin(cp.guest_pin) {
+                return Error(CompilerPinInvalid)
+            }
+            if u64_le(filled, data_offset + cp.offset) != cp.table {
+                return Error(VerifyRelocation(row: list.len(prefix.words)))
+            }
+            if !bytes_eq_at(filled, data_offset + cp.offset + 8, cp.source_pin, 0, 32) {
+                return Error(VerifyUnauthorized(at: data_offset + cp.offset + 8))
+            }
+            if !bytes_eq_at(filled, data_offset + cp.offset + 40, cp.guest_pin, 0, 32) {
+                return Error(VerifyUnauthorized(at: data_offset + cp.offset + 40))
+            }
+            cp.offset + COMPILER_OPS_BYTES
+        } else {
+            list.len(prefix.words) * 8
+        }
+        for i in used_end .. prefix.size {
             if filled[data_offset + i] != 0 {
                 return Error(VerifyStray(at: data_offset + i))
             }
@@ -1293,7 +1381,7 @@ fn verify_image(
     let rela_addr = u64_le(filled, shell.rela_at)
     let rela_size = u64_le(filled, shell.rela_size_at)
     let mut rela_moved: Option[(u64, u64, u64)] = None
-    if shell.exec_binding != None && (rela_addr == rela_sec.address || rela_size == rela_sec.size) {
+    if typed_binding && (rela_addr == rela_sec.address || rela_size == rela_sec.size) {
         return Error(VerifyRelocation(row: 0))
     }
     if rela_addr != rela_sec.address || rela_size != rela_sec.size {
@@ -1312,7 +1400,7 @@ fn verify_image(
             lead += 1
         }
         let added = (rela_size - rela_sec.size) / RELA_SIZE
-        if shell.exec_binding != None && added != prefix.rows {
+        if typed_binding && added != prefix.rows {
             return Error(VerifyRelocation(row: lead))
         }
         for r in 0u64 .. lead {
@@ -1327,6 +1415,8 @@ fn verify_image(
             }
         }
         let mut seen_sites: List[u64] = list.new()
+        let word_rows = list.len(prefix.words)
+        let comp_rows = if option.is_some(prefix.compiler) { 1u64 } else { 0u64 }
         for r in 0u64 .. added {
             let at = ro_off + (lead + r) * RELA_SIZE
             let site = u64_le(filled, at)
@@ -1343,15 +1433,34 @@ fn verify_image(
                 }
             }
             list.push(mut seen_sites, site)
-            if let Some(b) = shell.exec_binding {
-                if r < list.len(prefix.words) {
+            if typed_binding {
+                if r < word_rows {
                     if site != data_addr + 8 * r || addend != prefix.words[r] {
                         return Error(VerifyRelocation(row: lead + r))
                     }
                     continue
                 }
-                if site - data_addr < prefix.size || addend == b.object {
+                if r == word_rows && comp_rows == 1 {
+                    let Some(cp) = view prefix.compiler else {
+                        return Error(VerifyRelocation(row: lead + r))
+                    }
+                    if site != data_addr + cp.offset || addend != cp.table {
+                        return Error(VerifyRelocation(row: lead + r))
+                    }
+                    continue
+                }
+                if site - data_addr < prefix.size {
                     return Error(VerifyRelocation(row: lead + r))
+                }
+                if let Some(b) = shell.exec_binding {
+                    if addend == b.object {
+                        return Error(VerifyRelocation(row: lead + r))
+                    }
+                }
+                if let Some(cb) = shell.compiler_binding {
+                    if addend == cb.table {
+                        return Error(VerifyRelocation(row: lead + r))
+                    }
                 }
             }
             let target_ok = is_shell_export_addr(shell, addend)
@@ -1591,7 +1700,22 @@ pub fn compile_standalone(
     shell_bytes: Bytes,
     pin: Pin,
 ) -> Result[Bytes, Fault] {
+    let mut comp_pins: Option[(Bytes, Bytes)] = None
+    for g in grants {
+        if g.kind == types.COMPILER {
+            if comp_pins != None {
+                return Error(CompileFailed(reason: "multiple Compiler grants"))
+            }
+            let Some((take sp, take gp)) = native.compiler_pins(g.value) else {
+                return Error(CompilerPinInvalid)
+            }
+            comp_pins = Some((take sp, take gp))
+        }
+    }
     if pin.target == member.Aarch64Darwin {
+        if comp_pins != None {
+            return Error(CompileFailed(reason: "Compiler grant requires a verified Linux target shell"))
+        }
         let Some(expected) = view pin.shell_digest else {
             return Error(PinShellDigest)
         }
@@ -1619,6 +1743,13 @@ pub fn compile_standalone(
     if shell.exec_binding != None {
         return Error(ExecClosed)
     }
+    let has_compiler = comp_pins != None
+    if has_compiler && shell.compiler_binding == None {
+        return Error(ShellMissing(what: COMPILER_MARKER))
+    }
+    if !has_compiler && shell.compiler_binding != None {
+        return Error(CompilerPinInvalid)
+    }
     let tasks = lower.task_root(c)
     if tasks && (list.len(shell.exports) != 68
         || pin.shell_digest == None) {
@@ -1637,7 +1768,7 @@ pub fn compile_standalone(
     let mut imports: List[String] = []
     let mut fixups: List[CodeFixup] = []
     let mut payload: Bytes = []
-    let growth = if tasks { shell.page } else { 0u64 }
+    let growth = if tasks || has_compiler { shell.page } else { 0u64 }
     if arm {
         list.push(mut fixups, Aarch64ShellAddress(site: 0, data_offset: growth, load: false))
     } else {
@@ -1658,11 +1789,18 @@ pub fn compile_standalone(
             }
             list.push(mut imports, clone(name))
         }
-        if list.len(imports) * 8 > growth { return Error(GeometryOverflow) }
-        list.fill(mut payload, growth - 8 * list.len(imports), 0u8)
+        let table_bytes = if has_compiler { COMPILER_OPS_BYTES } else { 0u64 }
+        if list.len(imports) * 8 + table_bytes > growth { return Error(GeometryOverflow) }
+        if !has_compiler {
+            list.fill(mut payload, growth - 8 * list.len(imports), 0u8)
+        }
     }
     list.append(mut payload, data)
     if tasks { task_sources(m, c, s, mut payload) }
+    let mut data_relocs: List[DataReloc] = []
+    if let Some((take sp, take gp)) = take comp_pins {
+        list.push(mut data_relocs, RelCompilerOps(source_pin: take sp, guest_pin: take gp))
+    }
     let prog = Program(
         entry: member.Runtime(native.START),
         prefix: take prefix,
@@ -1672,7 +1810,7 @@ pub fn compile_standalone(
         imports: take imports,
         data: take payload,
         data_align: 8,
-        data_relocs: [],
+        data_relocs: take data_relocs,
         relro_growth: growth,
         unwind: [],
         named_data: [],
@@ -1688,6 +1826,7 @@ pub fn compile_standalone(
 pub fn fault_text(f: Fault) -> String {
     match f {
         ExecClosed => "exec binding closed",
+        CompilerPinInvalid => "compiler pin invalid or missing",
         ShellTruncated => "shell truncated",
         ShellHeader => "shell header",
         ShellHeaderReservation => "shell program header reservation",
