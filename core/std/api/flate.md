@@ -71,23 +71,29 @@ spare capacity is the step's window, the one exception to the
   `NeedOutput` until then.
 
 `reset` starts another stream on an encoder and keeps its buffers, so a caller that writes
-many short streams makes one encoder and resets it for each. The new stream's bytes are those
-of a fresh encoder with the same format, level and block size. Reset drops any
-unfinished stream. `compact_encoder` uses 1 KiB blocks and smaller match tables
-for callers with a smaller byte grant. It produces the same stream formats and
-uses the same step operations.
+many short streams makes one encoder and resets it for each. Reset drops any unfinished
+stream, and the new stream's bytes are those of a fresh encoder of the same kind with the
+same format and level, so no match reaches back into an earlier stream.
 
-Above level 0, each block of up to 32 KiB is written as stored bytes, fixed codes or dynamic
-codes, whichever is smallest.
+Matches reach back across block boundaries over a sliding history: 32 KiB for `encoder`,
+and 4 KiB with smaller match tables for `compact_encoder`, which serves callers with a
+smaller byte grant. Both write the same stream formats, use the same step operations,
+and give the same bytes however the input and output are split across steps.
+
+Above level 0, a block covers at most 48 KiB of input for `encoder` and 5 KiB for
+`compact_encoder`, less when its token buffer fills first, and is written as stored bytes,
+fixed codes or dynamic codes, whichever is smallest. At level 0 every block is stored and
+holds up to 16 KiB or 1 KiB. A block's bytes reach `out` when it closes, so before then a
+step writes only the gzip or zlib header.
 
 A caller branches on `stop`, never on `consumed` or `produced` being zero: a step can
 consume header bytes and still need output room, and a full `out` is not the end of input.
 
 - **Authority.** None. Compression is pure computation over bytes the caller holds.
 - **Charging.** `decoder` admits its 32 KiB window plus its code tables, and `encoder` its
-  block and staging buffers and, above level 0, its hash chains, token buffer and code
-  tables (about 72 KiB at level 0 and 400 KiB above it). The compact encoder charges
-  2,192 B for buffer storage at level 0 and 22,208 B above level 0. Both constructors
+  input window and, above level 0, its history, hash chains, token buffer and code tables
+  (16,384 B at level 0 and 201,384 B above it). The compact encoder charges 1,024 B at
+  level 0 and 24,232 B above level 0. Both constructors
   are under the current limit, and the state is refunded when it is dropped. The step
   operations admit nothing. `reset` admits nothing, except that an encoder made at level 0
   admits the chains, tokens and tables on its first reset to a higher level. The whole-buffer operations admit their state and their

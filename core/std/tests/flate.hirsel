@@ -277,32 +277,75 @@ fn hostile_decode() -> bool {
         && truncated(Gzip(), old_gzip, 12)
 }
 
+// Offers width input bytes and room bytes of sink per step; a step that grows
+// the sink past its room fails the run.
 fn split_encode(
     mut e: flate.Encoder,
     format: flate.Format,
     data: Bytes,
     level: flate.Level,
+    width: u64,
+    room: u64,
 ) -> Bytes {
     flate.reset(mut e, format, level)
-    let mut piece: Bytes = list.with_capacity(1)
+    let mut piece: Bytes = list.with_capacity(room)
+    let cap = list.capacity(piece)
     let mut out: Bytes = list.new()
     let end = list.len(data)
     let mut at: u64 = 0
     while at < end {
         list.clear(mut piece)
-        let step = flate.encode_step(mut e, mut piece, data, at, at + 1)
+        let step = flate.encode_step(mut e, mut piece, data, at, order.min(end, at + width))
         at += step.consumed
+        assert(list.capacity(piece) == cap && step.produced == list.len(piece))
         list.append(mut out, piece)
     }
     while true {
         list.clear(mut piece)
         let step = flate.finish_step(mut e, mut piece)
+        assert(list.capacity(piece) == cap)
         list.append(mut out, piece)
         if step.stop == Done {
             return take out
         }
     }
     take out
+}
+
+fn new_encoder(compact: bool, format: flate.Format, level: flate.Level) -> flate.Encoder {
+    if compact {
+        flate.compact_encoder(format, level)
+    } else {
+        flate.encoder(format, level)
+    }
+}
+
+// Bytes of a 32-bit LCG's high byte from seed, restarting every period bytes.
+fn noise(seed: u64, period: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    let mut x = seed
+    for i in 0 .. n {
+        if i % period == 0 {
+            x = seed
+        }
+        x = (x * 1664525 + 1013904223) % 4294967296
+        list.push(mut out, int.truncate(x >> 24))
+    }
+    take out
+}
+
+// Streams data into the spare capacity of out, width bytes per step.
+fn stream_into(mut e: flate.Encoder, mut out: Bytes, data: Bytes, width: u64) -> bool {
+    let end = list.len(data)
+    let mut at: u64 = 0
+    while at < end {
+        let step = flate.encode_step(mut e, mut out, data, at, order.min(end, at + width))
+        at += step.consumed
+        if step.stop == NeedOutput {
+            return false
+        }
+    }
+    flate.finish_step(mut e, mut out).stop == Done
 }
 
 // One whole-input step must reach zlib's verdict: 0 stream end with zlib's trailing byte
@@ -456,12 +499,151 @@ fn encode_interop_and_ratio() -> bool {
             || list.slice(member, 10, m - 8) != raw
             || crc != crc32.hash(input)
             || size64 != n
-            || split_encode(mut reused, Zlib(), input, level) != wire
-            || split_encode(mut reused, Gzip(), input, level) != member {
+            || split_encode(mut reused, Zlib(), input, level, 1, 1) != wire
+            || split_encode(mut reused, Gzip(), input, level, 1, 1) != member {
             return false
         }
     }
     list.len(fixtures) == 6
+}
+
+// Every split of the input and of the sink gives the one-shot stream, which
+// decodes to the input, for both encoders, all three framings and every level.
+// Widths 1023 to 1025, 5119 to 5121 and 16385 straddle the compact encoder's
+// input chunk and window and the normal encoder's chunk; the inputs are empty,
+// tiny, text, noise and text around noise.
+// expect: run encode_splits() = true
+fn encode_splits() -> bool {
+    let text = texts()[0]
+    let mut mixed: Bytes = list.new()
+    list.append(mut mixed, text)
+    list.append(mut mixed, noise(7, 1 << 32, 8192))
+    list.append(mut mixed, text)
+    let head = clone(list.slice(text, 0, 300))
+    let inputs: List[Bytes] = [b"", b"x", head, noise(9, 1 << 32, 2000), mixed]
+    let cuts: List[
+        (u64, u64),
+    ] = [
+        (1, 1),
+        (3, 7),
+        (1023, 4093),
+        (1024, 1),
+        (1025, 64),
+        (5119, 5),
+        (5120, 1024),
+        (5121, 3),
+        (16385, 100000),
+        (100000, 2),
+    ]
+    for compact in [false, true] {
+        for n_level in 0u8 .. 10 {
+            let level = option.unwrap(flate.checked_level(n_level))
+            for id in 0u8 .. 3 {
+                let format = framing(id)
+                let mut e = new_encoder(compact, format, level)
+                for input in inputs {
+                    let n = list.len(input)
+                    let whole = split_encode(mut e, format, input, level, n + 1, 2 * n + 64)
+                    let mut plain: Bytes = list.new()
+                    result.unwrap(flate.decode(mut plain, format, whole, n))
+                    if plain != input {
+                        return false
+                    }
+                    for (width, room) in cuts {
+                        if split_encode(mut e, format, input, level, width, room) != whole {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// Matches reach back across blocks and input chunks: 64 KiB repeating one 1 KiB
+// noise period, which no 1 KiB alone compresses, packs below a tenth of its
+// size in either encoder.
+// expect: run history_across_blocks() = true
+fn history_across_blocks() -> bool {
+    let data = noise(11, 1024, 65536)
+    for compact in [false, true] {
+        for n_level in [1u8, 3u8, 6u8, 9u8] {
+            let level = option.unwrap(flate.checked_level(n_level))
+            let mut e = new_encoder(compact, Gzip(), level)
+            let wire = split_encode(mut e, Gzip(), data, level, 1000, 333)
+            let mut plain: Bytes = list.new()
+            result.unwrap(flate.decode(mut plain, Gzip(), wire, 65536))
+            if plain != data || list.len(wire) * 10 >= 65536 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// After reset no match reaches the dropped stream: text that follows a finished
+// stream of the same text, and then half of one abandoned, gives the fresh
+// encoder's bytes. Steps and resets admit nothing, and a compact encoder with a
+// 1 KiB sink streams within the 32 KiB that Runner Front grants it.
+// expect: run reset_isolation() = true
+fn reset_isolation() -> bool {
+    let text = texts()[1]
+    let n = list.len(text)
+    for compact in [false, true] {
+        for n_level in [0u8, 1u8, 3u8, 9u8] {
+            let level = option.unwrap(flate.checked_level(n_level))
+            let mut fresh_encoder = new_encoder(compact, Raw(), level)
+            let fresh = split_encode(mut fresh_encoder, Raw(), text, level, n, 2 * n)
+            let mut e = new_encoder(compact, Raw(), level)
+            let mut first: Bytes = list.with_capacity(2 * n)
+            let mut dropped: Bytes = list.with_capacity(2 * n)
+            let mut second: Bytes = list.with_capacity(2 * n)
+            let quiet = bound bytes 0 {
+                let finished = stream_into(mut e, mut first, text, 777)
+                flate.reset(mut e, Raw(), level)
+                let _ = flate.encode_step(mut e, mut dropped, text, 0, n / 2)
+                flate.reset(mut e, Raw(), level)
+                finished && stream_into(mut e, mut second, text, 777)
+            }
+            let Ok(true) = quiet else {
+                return false
+            }
+            if first != fresh || second != fresh {
+                return false
+            }
+        }
+    }
+    let period = noise(13, 1024, 65536)
+    let level = option.unwrap(flate.checked_level(9))
+    let fits = bound bytes 32768 {
+        let mut e = flate.compact_encoder(Gzip(), level)
+        let mut sink: Bytes = list.with_capacity(1024)
+        let mut sizes = 0u64
+        for data in [period, clone(text)] {
+            flate.reset(mut e, Gzip(), level)
+            let end = list.len(data)
+            let mut at: u64 = 0
+            while true {
+                list.clear(mut sink)
+                let step = if at < end {
+                    flate.encode_step(mut e, mut sink, data, at, end)
+                } else {
+                    flate.finish_step(mut e, mut sink)
+                }
+                at += step.consumed
+                sizes += step.produced
+                if step.stop == Done {
+                    break
+                }
+            }
+        }
+        sizes
+    }
+    match fits {
+        Ok(sizes) => sizes > 0,
+        _ => false,
+    }
 }
 
 // expect: run checked_levels() = true

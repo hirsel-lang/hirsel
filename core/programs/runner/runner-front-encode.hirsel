@@ -12,7 +12,9 @@ fn front_accepts_gzip(raw: Bytes, head: std.http1.Head) -> bool noalloc {
     std.http1.wants_gzip(weights)
 }
 
-type FrontEncoding: key = Unchanged | VaryEncoding | GzipEncoding
+// GzipNotModified is a 304 whose 200 would be gzip: it carries that reply's
+// Vary and weak ETag (RFC 9110 15.4.5) but no body or content coding.
+type FrontEncoding: key = Unchanged | VaryEncoding | GzipEncoding | GzipNotModified
 
 fn front_media_compressible(value: Bytes) -> bool noalloc {
     let mut end = 0u64
@@ -37,10 +39,13 @@ fn front_encoding(
     framing: std.http.Framing,
     gzip: bool,
 ) -> FrontEncoding noalloc {
-    match framing {
-        Empty => return Unchanged,
-        ContentLength(n) if n < 512u64 => return Unchanged,
-        _ => {},
+    let not_modified = head.status == 304u16
+    if !not_modified {
+        match framing {
+            Empty => return Unchanged,
+            ContentLength(n) if n < 512u64 => return Unchanged,
+            _ => {},
+        }
     }
     if head.status == 206u16 {
         return Unchanged
@@ -69,19 +74,45 @@ fn front_encoding(
             }
             content_type = true
         }
+        if not_modified
+            && std.http1.equal_ascii(name, string.as_bytes("content-length"))
+            && front_decimal_below(value, 512u64) {
+            return Unchanged
+        }
     }
     if !content_type {
         return Unchanged
     }
-    if gzip {
-        GzipEncoding
-    } else {
+    if !gzip {
         VaryEncoding
+    } else if not_modified {
+        GzipNotModified
+    } else {
+        GzipEncoding
     }
 }
 
+fn front_decimal_below(value: Bytes, limit: u64) -> bool noalloc {
+    let digits = std.http1.trim_ows(value)
+    if list.len(digits) == 0u64 {
+        return false
+    }
+    let mut n = 0u64
+    for b in digits {
+        if b < b'0' || b > b'9' {
+            return false
+        }
+        let digit: u64 = int.widen(b - b'0')
+        n = n * 10u64 + digit
+        if n >= limit {
+            return false
+        }
+    }
+    true
+}
+
 fn front_encoding_omit(mode: FrontEncoding, name: Bytes) -> bool noalloc {
-    mode == GzipEncoding
+    (mode == GzipEncoding || mode == GzipNotModified)
         && (
             std.http1.equal_ascii(name, string.as_bytes("content-length"))
                 || std.http1.equal_ascii(name, string.as_bytes("transfer-encoding"))
@@ -134,7 +165,7 @@ fn front_encoding_has_vary(raw: Bytes, head: std.http1.Head) -> bool noalloc {
 }
 
 fn front_encoding_weakens(mode: FrontEncoding, name: Bytes, value: Bytes) -> bool noalloc {
-    mode == GzipEncoding
+    (mode == GzipEncoding || mode == GzipNotModified)
         && std.http1.equal_ascii(name, string.as_bytes("etag"))
         && list.len(value) >= 2u64
         && value[0u64] == b'"'
@@ -526,26 +557,23 @@ fn front_http1_transform(
                     }
                 } else {
                     let need_vary = mode != Unchanged && !front_encoding_has_vary(h.raw, h.fields)
+                    let head_mode = if mode == GzipNotModified {
+                        mode
+                    } else if need_vary {
+                        VaryEncoding
+                    } else {
+                        Unchanged
+                    }
                     let need_alt = status >= 200u16
                         && match h.alt_svc {
                             Some(_) => !front_has_header(h.raw, h.fields, b"alt-svc"),
                             None => false,
                         }
-                    if !need_vary && !need_alt {
+                    if head_mode == Unchanged && !need_alt {
                         if !write(h.raw) {
                             return None
                         }
-                    } else if !front_http1_head(
-                        h.raw,
-                        h.fields,
-                        if need_vary {
-                            VaryEncoding
-                        } else {
-                            Unchanged
-                        },
-                        h.alt_svc,
-                        write,
-                    )
+                    } else if !front_http1_head(h.raw, h.fields, head_mode, h.alt_svc, write)
                         || !write(list.slice(h.raw, body_at, list.len(h.raw))) {
                         return None
                     }
