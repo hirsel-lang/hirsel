@@ -111,6 +111,7 @@ fn main() -> io::Result<()> {
                 ("keys", "hcfg"),
                 ("syntax", "syntax"),
                 ("syntax_items", "syntax"),
+                ("syntax_wire", "syntax"),
             ],
             &["core"],
         ),
