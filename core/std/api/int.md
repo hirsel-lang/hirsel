@@ -11,6 +11,20 @@ The parsers take O(input length) time and skip per-digit overflow checks when
 the decimal digit count guarantees that the value fits. They and the ASCII
 helpers declare `noalloc`.
 
+The byte helpers follow Rust's `u8` ASCII methods. `int.is_ascii_digit`,
+`int.is_ascii_alpha`, `int.is_ascii_alnum` and `int.is_ascii_hex` classify one
+byte, `int.is_ascii_whitespace` accepts space, tab, line feed, form feed and
+carriage return but not vertical tab, and `int.to_ascii_lower` and
+`int.to_ascii_upper` change only ASCII letters. Bytes from 0x80 are never
+letters, digits or whitespace. The `char` module has the same tests for scalars.
+
+```hirsel
+fn is_sha256_hex(text: String) -> bool {
+    let b = string.as_bytes(text)
+    list.len(b) == 64 && list.all(b, int.is_ascii_hex)
+}
+```
+
 Core's `int.add_carry` and `int.sub_borrow` return a wrapping word and a
 boolean carry or borrow. `int.div_wide` divides a high and low word by a
 single word and returns the quotient and remainder if the quotient fits.

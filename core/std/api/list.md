@@ -34,6 +34,24 @@ leaves every original element in the list. Use core's `list.sort_ordered(mut xs)
 for the natural order. It sorts fixed-width integers without allocating and
 uses the stable comparison sort for other ordered types.
 
+`list.is_sorted(xs)` and `list.is_sorted_by(xs, before)` report whether no
+element is less than its predecessor, the order the sorts produce; equal
+neighbours count as sorted. They stop at the first descent. `list.dedup(mut xs)`
+keeps the first element of each run of equal neighbours, and
+`list.dedup_by(mut xs, same)` lets the caller group neighbours. `same(kept, next)`
+compares the next candidate with the last kept element, so a run is judged
+against its first element. Sort first to remove every duplicate. Both allocate
+nothing, keep order and clean removed elements; a failing callback leaves every
+original element in the list exactly once.
+
+```hirsel
+fn unique_hosts(mut hosts: List[String]) {
+    list.sort_stable(mut hosts, fn(a: String, b: String) -> Order { order.compare(a, b) })
+    list.dedup_by(mut hosts, fn(a: String, b: String) -> bool { string.eq_ignore_ascii_case(a, b) })
+    assert(list.is_sorted(hosts))
+}
+```
+
 `list.map(mut out, xs, f)` and `list.try_map(mut out, xs, f)` call their
 callbacks in list order and append the results to `out`, reserving room for
 `len(xs)` more elements first, so an `out` sized for them does not grow. A refused reservation raises `Capacity` before the

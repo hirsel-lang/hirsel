@@ -46,6 +46,18 @@ mapping of each scalar of `s`.
 and `"STRASSE"` compare equal, while `"I"` and `"ı"` compare unequal.
 [Unicode text specification](../../../docs/spec/unicode.md).
 
+`string.eq_ignore_ascii_case(a, b)` compares bytes after mapping only ASCII
+`A`-`Z` to `a`-`z`, for protocol tokens such as header names and hostnames. Other
+bytes, including non-ASCII UTF-8, must match exactly. It allocates nothing.
+`string.trim_ascii` removes the same ASCII whitespace that `int.is_ascii_whitespace`
+accepts.
+
+```hirsel
+fn is_chunked(coding: String) -> bool noalloc {
+    string.eq_ignore_ascii_case(string.trim_ascii(coding), "chunked")
+}
+```
+
 `string.push_normalized(mut out, s, form)` appends `s` in the chosen Unicode
 normalization form. `string.NormalizationForm` has variants `NFC`, `NFD`,
 `NFKC` and `NFKD`. The canonical forms can expand to three times the input's
