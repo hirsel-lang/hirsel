@@ -3788,3 +3788,15 @@
     mov rax, -36
     leave
     finish
+
+# poll([{fd: 0, events: POLLIN}], 1, 0). HUP and errors also count as ready.
+.section .text.stdin_ready,"ax"
+    mov rbx, 0x100000000
+    push rbx
+    mov rdi, rsp
+    mov esi, 1
+    xor edx, edx
+    mov eax, 7
+    syscall
+    pop rbx
+    finish

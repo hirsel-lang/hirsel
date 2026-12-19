@@ -561,6 +561,21 @@
     mov x3, #0
     read_spare 0
 
+// ppoll([{fd: 0, events: POLLIN}], 1, {0, 0}, NULL, 8).
+.section .text.stdin_ready,"ax"
+    stp xzr, xzr, [sp, #-32]!
+    mov x9, #0x100000000
+    str x9, [sp, #16]
+    add x0, sp, #16
+    mov x1, #1
+    mov x2, sp
+    mov x3, #0
+    mov x4, #8
+    mov x8, #73
+    svc #0
+    add sp, sp, #32
+    finish
+
 .section .text.file_read,"ax"
     tbz x0, #32, 4f
     mov w3, w0

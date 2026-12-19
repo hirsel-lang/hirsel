@@ -3,12 +3,13 @@
 [API overview](../API.md). [Io](io.md). [Core provider signatures](../../core/stdin.hirsel).
 [Host contract](../../../docs/spec/core.md#contracts-the-signatures-do-not-state).
 
-Core module `stdin` holds two
+Core module `stdin` holds these
 [provider operations](../../../docs/spec/capabilities.md#cap-5-provider-operations):
 
 ```
 pub type StdinError = Aborted | TimedOut | Other(u32)
 pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError] waits
+pub fn try_read(i: Stdin, mut buf: Bytes) -> Result[Option[u64], StdinError] waits
 pub fn is_terminal(i: Stdin) -> bool
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
 pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
@@ -30,6 +31,13 @@ terminal can deliver more after Ctrl-D, as in Go's `os.Stdin.Read` and Rust's
 `Stdin::read`. A read that returns an error has appended nothing. Copies of one `Stdin`
 read one stream: each byte the host supplies is delivered by exactly one read. Bytes
 reach one task's successive reads in stream order.
+
+**Checking for input.** On Direct Linux x86-64 and AArch64, `try_read` checks readiness
+with a zero timeout and leaves the inherited descriptor flags unchanged. `Ok(None)`
+means no input is ready. Otherwise it makes one `read` into the spare capacity and
+returns `Ok(Some(n))`. With room in the buffer, `Some(0)` means EOF. A pipe whose
+writer has closed still delivers its buffered bytes before EOF. Use one reader for
+the stream so another reader cannot consume the bytes between the check and the read.
 
 **Waiting.** `read` waits after issue until input is ready
 ([cancellation points](../../../docs/spec/tasks.md#conc-7-cancellation-points)). It is a
