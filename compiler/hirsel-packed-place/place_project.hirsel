@@ -1,15 +1,16 @@
 // Admitted Core IR bodies linked into one Direct `.hirsel-mod` image for x86-64 Linux.
 //
 // Each body defines functions and declares the ones it calls by their closed instance.
-// Starting from the requested roots, every reached function is translated, selected,
-// checked and encoded by Direct as contained code; the members are linked in
-// definition-path order, so the text is a function of the set of functions, never of the
-// order bodies arrive in. Calls between functions stay inside the text; a call of a
-// runtime row goes through that row's data slot, which the loader binds, so the image
-// lists the rows it imports and a fixup for each slot field. Anything the projection
-// cannot write exactly (a generic instance, a row PACK-7 does not load, a runtime
-// operation, a constant pool, a root role that needs a PROG-9 descriptor) is refused by
-// name.
+// A function is linked by its member identity, the digest of its canonical instance, so
+// two instances of one generic definition are two members. Starting from the requested
+// roots, every reached function is translated, selected, checked and encoded by Direct as
+// contained code; the members are linked in definition-path order, then identity order, so
+// the text is a function of the set of functions, never of the order bodies arrive in.
+// Calls between functions stay inside the text; a call of a runtime row goes through that
+// row's data slot, which the loader binds, so the image lists the rows it imports and a
+// fixup for each slot field. Anything the projection cannot write exactly (a function
+// without a canonical instance, a row PACK-7 does not load, a runtime operation, a
+// constant pool, a root role that needs a PROG-9 descriptor) is refused by name.
 
 pub type Admitted {
     raw: Bytes,
@@ -38,57 +39,77 @@ const X86_64_LINUX: u32 = 0
 const ALIGN: u32 = 64
 const REL32_DATA: u8 = 3
 
+type Hash = Inline[u8, 32]
+
 type Def {
     body: u64,
     function: u64,
 }
 
-// A reached function: its path, where it is defined and its graph before relinking.
+// A reached function: its definition path, its member identity, where it is defined and
+// its graph before relinking.
 type Reached {
     name: String,
+    identity: Hash,
     def: Def,
     graph: hcompiler.ir.Body,
 }
 
-// The definition path of function `f` of `m`; only a closed, monomorphic instance has one.
-fn definition(m: admission.publication.Module, f: u64) -> Result[String, String] {
-    let key = view m.tables.instances[int.widen(m.functions[f].instance)]
-    let Some(id) = view key.identity else { return Error("f\(f) has no canonical instance") }
-    if !list.is_empty(key.refs) || !list.is_empty(id.dictionaries) || !list.is_empty(id.closures) {
-        return Error("\(id.definition) is a generic instance, which the projection does not link")
+// The definition path and member identity of function `f` of `m`.
+fn instance(m: admission.publication.Module, f: u64) -> Result[(String, Hash), String] {
+    let Some(id) = view m.tables.instances[int.widen(m.functions[f].instance)].identity else {
+        return Error("f\(f) has no canonical instance")
     }
-    Ok(clone(id.definition))
+    Ok((clone(id.definition), member(id)))
 }
 
-// Every function a body defines, by its definition path.
-fn definitions(bodies: List[Admitted]) -> Result[Map[String, Def], String] {
-    let mut out: Map[String, Def] = map.new()
+// Every function a body defines, by its member identity, and each definition path's
+// instances. A body nests every same-module callee it reaches, so one instance may be
+// defined by several bodies; its member identity names one code, and the first is kept.
+fn definitions(bodies: List[Admitted]) -> Result[(Map[Hash, Def], Map[String, List[Hash]]), String] {
+    let mut out: Map[Hash, Def] = map.new()
+    let mut named: Map[String, List[Hash]] = map.new()
     for i in 0u64 .. list.len(bodies) {
         let m = view bodies[i].module
         for f in 0u64 .. list.len(m.functions) {
             if option.is_some(m.functions[f].body) {
-                let name = definition(m, f)?
-                if option.is_some(map.get(out, name)) { return Error("\(name) is defined twice") }
-                map.insert(mut out, take name, Def(body: i, function: f))
+                let (name, id) = instance(m, f)?
+                if option.is_some(map.get(out, id)) { continue }
+                map.insert(mut out, id, Def(body: i, function: f))
+                let mut ids = match map.get(named, name) {
+                    Some(xs) => clone(xs),
+                    None => list.new(),
+                }
+                list.push(mut ids, id)
+                map.insert(mut named, take name, take ids)
             }
         }
     }
-    Ok(out)
+    Ok((take out, take named))
 }
 
-fn defined(defs: Map[String, Def], name: String) -> Result[Def, String] {
-    match map.get(defs, name) {
+// The member identity of the one instance a root's definition path names.
+fn rooted(named: Map[String, List[Hash]], name: String) -> Result[Hash, String] {
+    match map.get(named, name) {
+        Some(ids) if list.len(ids) == 1 => Ok(ids[0]),
+        Some(_) => Error("\(name) names more than one instance"),
+        None => Error("no admitted body defines \(name)"),
+    }
+}
+
+fn defined(defs: Map[Hash, Def], name: String, id: Hash) -> Result[Def, String] {
+    match map.get(defs, id) {
         Some(d) => Ok(Def(body: d.body, function: d.function)),
         None => Error("no admitted body defines \(name)"),
     }
 }
 
-// The definition path each call of `g` reaches, in call order; None for a row import.
-fn callees(a: Admitted, g: hcompiler.ir.Body) -> Result[List[Option[String]], String] {
-    let mut out: List[Option[String]] = list.new()
+// The member identity each call of `g` reaches, in call order; None for a row import.
+fn callees(a: Admitted, g: hcompiler.ir.Body) -> Result[List[Option[(String, Hash)]], String] {
+    let mut out: List[Option[(String, Hash)]] = list.new()
     for c in g.calls {
         match c.callee {
-            hcompiler.ir.Direct(id) => list.push(mut out, Some(definition(a.module, int.widen(id))?)),
+            hcompiler.ir.Direct(id) => list.push(mut out, Some(instance(a.module, int.widen(id))?)),
             hcompiler.ir.Import(..) => list.push(mut out, None),
             _ => return Error("a call that is neither direct nor a row import"),
         }
@@ -96,33 +117,44 @@ fn callees(a: Admitted, g: hcompiler.ir.Body) -> Result[List[Option[String]], St
     Ok(out)
 }
 
-// The roots and every function they reach, sorted by definition path.
-fn reach(bodies: List[Admitted], roots: List[Root]) -> Result[List[Reached], String] {
-    let defs = definitions(bodies)?
-    let mut seen: Map[String, bool] = map.new()
-    let mut work: List[String] = list.new()
-    for r in roots { list.push(mut work, clone(r.definition)) }
+fn identity_order(a: Hash, b: Hash) -> Order {
+    for i in 0u64 .. 32 {
+        if a[i] != b[i] { return if a[i] < b[i] { Less } else { Greater } }
+    }
+    Equal
+}
+
+// The functions `roots` name and every function they reach, sorted by definition path,
+// then member identity.
+fn reach(bodies: List[Admitted], defs: Map[Hash, Def], roots: List[(String, Hash)]) -> Result[List[Reached], String] {
+    let mut seen: Map[Hash, bool] = map.new()
+    let mut work = clone(roots)
     let mut out: List[Reached] = list.new()
     while !list.is_empty(work) {
-        let Some(name) = list.pop(mut work) else { break }
-        if option.is_some(map.get(seen, name)) { continue }
-        map.insert(mut seen, clone(name), true)
-        let d = defined(defs, name)?
+        let Some((name, id)) = list.pop(mut work) else { break }
+        if option.is_some(map.get(seen, id)) { continue }
+        map.insert(mut seen, id, true)
+        let d = defined(defs, name, id)?
         let a = view bodies[d.body]
         let g = core_direct.translate(a.raw, a.module, d.function)?
         let mut next = callees(a, g)?
         while let Some(c) = list.pop(mut next) {
-            if let Some(take name) = c { list.push(mut work, take name) }
+            if let Some(take callee) = c { list.push(mut work, take callee) }
         }
-        list.push(mut out, Reached(name: take name, def: d, graph: take g))
+        list.push(mut out, Reached(name: take name, identity: id, def: d, graph: take g))
     }
-    list.sort(mut out, fn(a: Reached, b: Reached) -> Order { order.compare(a.name, b.name) })
+    list.sort(mut out, fn(a: Reached, b: Reached) -> Order {
+        match order.compare(a.name, b.name) {
+            Equal => identity_order(a.identity, b.identity),
+            o => o,
+        }
+    })
     Ok(out)
 }
 
-fn index_of(reached: List[Reached], name: String) -> Result[u32, String] {
+fn index_of(reached: List[Reached], name: String, id: Hash) -> Result[u32, String] {
     for i in 0u64 .. list.len(reached) {
-        if reached[i].name == name { return Ok(int.narrow(i)) }
+        if reached[i].identity == id { return Ok(int.narrow(i)) }
     }
     Error("\(name) was not reached")
 }
@@ -135,7 +167,7 @@ fn relinked(a: Admitted, reached: List[Reached], g: hcompiler.ir.Body) -> Result
     for i in 0u64 .. list.len(g.calls) {
         let c = g.calls[i]
         let callee = match names[i] {
-            Some(name) => hcompiler.ir.Direct(index_of(reached, name)?),
+            Some((name, id)) => hcompiler.ir.Direct(index_of(reached, name, id)?),
             None => c.callee,
         }
         list.push(mut calls, hcompiler.ir.CallRow(callee: callee, args: c.args, results: c.results, fail: c.fail))
@@ -215,11 +247,11 @@ fn slot_fixups(sites: List[hcompiler.layout.SlotSite]) -> List[hirsel_mod.Fixup]
     out
 }
 
-fn entry(r: Root, reached: List[Reached], spans: List[hirsel_mod.Span]) -> Result[hirsel_mod.Entry, String] {
+fn entry(r: Root, id: Hash, reached: List[Reached], spans: List[hirsel_mod.Span]) -> Result[hirsel_mod.Entry, String] {
     if r.role != CALLABLE && r.role != PROGRAM {
         return Error("\(r.definition): role \(r.role) needs a PROG-9 descriptor, which the projection does not write")
     }
-    let i = index_of(reached, r.definition)?
+    let i = index_of(reached, r.definition, id)?
     Ok(hirsel_mod.Entry(identity: r.identity, signature: r.signature, text: spans[int.widen(i)].start,
                         descriptor: NO_DESCRIPTOR, waits: false, role: r.role))
 }
@@ -227,7 +259,10 @@ fn entry(r: Root, reached: List[Reached], spans: List[hirsel_mod.Span]) -> Resul
 // The Edit-density Direct image of `roots` and every function they reach in `bodies`.
 pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Result[hirsel_mod.Image, String] {
     if list.is_empty(roots) { return Error("no root") }
-    let reached = reach(bodies, roots)?
+    let (defs, named) = definitions(bodies)?
+    let mut rooted_ids: List[(String, Hash)] = list.new()
+    for r in roots { list.push(mut rooted_ids, (clone(r.definition), rooted(named, r.definition)?)) }
+    let reached = reach(bodies, defs, rooted_ids)?
     let mut members: List[hcompiler.member.Member] = list.new()
     for i in 0u64 .. list.len(reached) {
         let r = view reached[i]
@@ -251,7 +286,7 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
         list.push(mut names, clone(string.as_bytes(reached[i].name)))
     }
     let mut entries: List[hirsel_mod.Entry] = list.new()
-    for r in roots { list.push(mut entries, entry(r, reached, spans)?) }
+    for i in 0u64 .. list.len(roots) { list.push(mut entries, entry(roots[i], rooted_ids[i].1, reached, spans)?) }
     list.sort(mut entries, hirsel_mod.entry_order)
     for i in 1u64 .. list.len(entries) {
         if entries[i - 1].identity == entries[i].identity { return Error("two roots share an identity") }
