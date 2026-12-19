@@ -1,0 +1,343 @@
+// A client holding the files a rename touches. Open documents carry the
+// version the client last saw; closed files carry none.
+type ClientFile {
+    path: String,
+    text: Bytes,
+    version: Option[i64]
+}
+
+type PlannedEdit {
+    start: u64,
+    end: u64,
+    replacement: Bytes
+}
+
+type PlannedFile {
+    file: u64,
+    edits: List[PlannedEdit]
+}
+
+fn client_index(files: List[ClientFile], path: String) -> Option[u64] {
+    for i in 0u64 .. list.len(files) {
+        if files[i].path == path {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn json_u64(x: std.json.Json, outer: String, inner: String) -> Option[u64] {
+    let Obj(ms) = x else { return None }
+    let Obj(ins) = std.json.find(ms, outer)? else { return None }
+    std.json.as_u64(std.json.find(ins, inner)?)
+}
+
+// Plans one documentChanges entry against the client's current state. The
+// client owns version checks for open documents; a closed file's null version
+// promises nothing about staleness, so the client applies it as it stands.
+fn plan_entry(files: List[ClientFile], entry: std.json.Json, enc: u8) -> Result[PlannedFile, String] {
+    let Obj(ms) = entry else { return Error("entry is not an object") }
+    let Some(td_v) = std.json.find(ms, "textDocument") else { return Error("missing textDocument") }
+    let Obj(td) = td_v else { return Error("textDocument is not an object") }
+    let Some(uri_v) = std.json.find(td, "uri") else { return Error("missing uri") }
+    let Some(uri) = std.json.as_text(uri_v) else { return Error("uri is not text") }
+    let Some(path) = text.file_path(clone(uri)) else { return Error("uri is not a file path") }
+    let Some(fi) = client_index(files, path) else { return Error("unknown target") }
+    let Some(ver_v) = std.json.find(td, "version") else { return Error("missing version") }
+    let sent: Option[i64] = match ver_v {
+        Null => None,
+        _ => match std.json.as_i64(ver_v) {
+            Some(v) => Some(v),
+            None => return Error("version is not an integer"),
+        },
+    }
+    if sent != files[fi].version {
+        return Error("version mismatch")
+    }
+    let Some(edits_v) = std.json.find(ms, "edits") else { return Error("missing edits") }
+    let Arr(xs) = edits_v else { return Error("edits is not an array") }
+    let lines = text.compute_lines(files[fi].text)
+    let mut edits: List[PlannedEdit] = list.new()
+    let mut i = 0u64
+    loop {
+        let Some(e) = indexed.get(xs, i) else { break }
+        i += 1
+        let Obj(em) = e else { return Error("edit is not an object") }
+        let Some(range) = std.json.find(em, "range") else { return Error("missing range") }
+        let Some(nt_v) = std.json.find(em, "newText") else { return Error("missing newText") }
+        let Some(nt) = std.json.as_text(nt_v) else { return Error("newText is not text") }
+        let (Some(sl), Some(sc), Some(el), Some(ec)) = (
+            json_u64(range, "start", "line"),
+            json_u64(range, "start", "character"),
+            json_u64(range, "end", "line"),
+            json_u64(range, "end", "character"),
+        ) else {
+            return Error("malformed range")
+        }
+        let Some(s) = text.position_to_offset(files[fi].text, lines, sl, sc, enc) else { return Error("start outside text") }
+        let Some(en) = text.position_to_offset(files[fi].text, lines, el, ec, enc) else { return Error("end outside text") }
+        if s > en {
+            return Error("reversed range")
+        }
+        list.push(mut edits, PlannedEdit(start: s, end: en, replacement: string.into_bytes(clone(nt))))
+    }
+    let n = list.len(edits)
+    for a in 1u64 .. n {
+        let mut j = a
+        while j > 0 && edits[j - 1].start > edits[j].start {
+            let tmp = clone(edits[j - 1])
+            edits[j - 1] = clone(edits[j])
+            edits[j] = tmp
+            j -= 1
+        }
+    }
+    for k in 1u64 .. n {
+        if edits[k - 1].end > edits[k].start {
+            return Error("overlapping edits")
+        }
+    }
+    Ok(PlannedFile(file: fi, edits: take edits))
+}
+
+// Applies a rename reply all-or-nothing: every entry is planned against the
+// current state before any file changes. Open documents advance one version.
+fn apply_rename(mut files: List[ClientFile], reply: String, enc: u8) -> Result[(), String] {
+    let mut plan: List[PlannedFile] = list.new()
+    region reg {
+        let Ok(doc) = std.json.parse(reg, reply) else { return Error("reply is not JSON") }
+        let Obj(ms) = doc else { return Error("reply is not an object") }
+        let Some(dc) = std.json.find(ms, "documentChanges") else { return Error("missing documentChanges") }
+        let Arr(xs) = dc else { return Error("documentChanges is not an array") }
+        let mut i = 0u64
+        loop {
+            let Some(entry) = indexed.get(xs, i) else { break }
+            i += 1
+            let p = plan_entry(files, entry, enc)?
+            for q in plan {
+                if q.file == p.file {
+                    return Error("duplicate target")
+                }
+            }
+            list.push(mut plan, p)
+        }
+    }
+    for p in plan {
+        let old = clone(files[p.file].text)
+        let mut out: Bytes = list.new()
+        let mut at = 0u64
+        for e in p.edits {
+            list.append(mut out, list.slice(old, at, e.start))
+            list.append(mut out, e.replacement)
+            at = e.end
+        }
+        list.append(mut out, list.slice(old, at, list.len(old)))
+        files[p.file].text = take out
+        if let Some(v) = files[p.file].version {
+            files[p.file].version = Some(v + 1)
+        }
+    }
+    Ok(())
+}
+
+fn open_docs(files: List[ClientFile]) -> List[text.Document] {
+    let mut docs: List[text.Document] = list.new()
+    for f in files {
+        if let Some(v) = f.version {
+            list.push(mut docs, text.open_document(text.file_uri(f.path), clone(f.path), v, clone(f.text)))
+        }
+    }
+    take docs
+}
+
+fn file_text(files: List[ClientFile], path: String) -> Bytes {
+    match client_index(files, path) {
+        Some(i) => clone(files[i].text),
+        None => list.new(),
+    }
+}
+
+fn nth(src: Bytes, needle: Bytes, n: u64) -> u64 {
+    let mut seen = 0u64
+    for i in 0u64 .. list.len(src) - list.len(needle) + 1 {
+        if list.slice(src, i, i + list.len(needle)) == needle {
+            if seen == n {
+                return i
+            }
+            seen += 1
+        }
+    }
+    fail("needle not found")
+}
+
+// Sends a rename from the byte offset `at` in `path` the way an editor would:
+// the position is the client's view of the current open or closed text.
+fn rename_reply(
+    files: List[ClientFile],
+    path: String,
+    at: u64,
+    new_name: String,
+    enc: u8,
+) -> Result[String, String] {
+    let prov = shared_workspace(file_text(files, "/ws/main.hirsel"), file_text(files, "/ws/lib.hirsel"))
+    let docs = open_docs(files)
+    let raw = file_text(files, path)
+    let (line, ch) = text.byte_to_position(raw, text.compute_lines(raw), at, enc)
+    let params_json = "{\"textDocument\":{\"uri\":\"\(text.file_uri(path))\"},\"position\":{\"line\":\(line),\"character\":\(ch)},\"newName\":\"\(new_name)\"}"
+    let mut src = requests.new_sources()
+    region reg {
+        let Ok(params) = std.json.parse(reg, params_json) else { fail("parse params") }
+        match requests.respond("textDocument/rename", params, prov, "/ws", docs, mut src, enc, false, false) {
+            Some(Ok(take reply)) => Ok(reply),
+            Some(Error((_, take msg))) => Error(msg),
+            None => fail("rename unanswered"),
+        }
+    }
+}
+
+type Site {
+    path: String,
+    start: u64,
+    end: u64
+}
+
+fn compare_site(a: Site, b: Site) -> Order {
+    if a.path < b.path { return Less }
+    if a.path > b.path { return Greater }
+    if a.start < b.start { return Less }
+    if a.start > b.start { return Greater }
+    if a.end < b.end { Less } else if a.end > b.end { Greater } else { Equal }
+}
+
+// The user-visible result: the files hold exactly the intended bytes, and
+// resolving references afresh from the first intended site finds exactly the
+// intended sites.
+fn final_state_matches(files: List[ClientFile], main_want: Bytes, lib_want: Bytes, intended: List[Site]) -> bool {
+    if file_text(files, "/ws/main.hirsel") != main_want || file_text(files, "/ws/lib.hirsel") != lib_want {
+        return false
+    }
+    let prov = shared_workspace(clone(main_want), clone(lib_want))
+    if !list.is_empty(workspace.diagnostics(prov).members[0].diagnostics.rows) {
+        return false
+    }
+    let Some(found) = workspace.references_at(prov, "/ws", clone(intended[0].path), intended[0].start, true) else {
+        return false
+    }
+    let mut got: List[Site] = list.new()
+    for f in found {
+        list.push(mut got, Site(path: clone(f.path), start: f.selection_start, end: f.selection_end))
+    }
+    let mut want = clone(intended)
+    list.sort(mut got, compare_site)
+    list.sort(mut want, compare_site)
+    if list.len(got) != list.len(want) {
+        return false
+    }
+    for i in 0u64 .. list.len(got) {
+        if got[i].path != want[i].path || got[i].start != want[i].start || got[i].end != want[i].end {
+            return false
+        }
+    }
+    true
+}
+
+fn swap_once(s: String, from: String, to: String) -> String {
+    let Some(at) = std.string.find(s, 0, from) else { fail("corruption anchor missing") }
+    let mut out = string.from(string.slice(s, 0, at))
+    string.push(mut out, to)
+    string.push(mut out, string.slice(s, at + string.byte_len(from), string.byte_len(s)))
+    take out
+}
+
+fn client(take main: Bytes, take lib: Bytes) -> List[ClientFile] {
+    [
+        ClientFile(path: "/ws/lib.hirsel", text: take lib, version: None),
+        ClientFile(path: "/ws/main.hirsel", text: take main, version: Some(1)),
+    ]
+}
+
+fn add_sites(mut out: List[Site], path: String, src: Bytes, needle: Bytes, count: u64) {
+    for k in 0u64 .. count {
+        let s = nth(src, needle, k)
+        list.push(mut out, Site(path: clone(path), start: s, end: s + list.len(needle)))
+    }
+}
+
+@test
+fn applied_renames_leave_the_intended_bytes_and_references_in_both_encodings() -> Result[(), ()] {
+    let lib = string.into_bytes("pub fn twice(x: u64) -> u64 {\n    x + x\n}\npub fn tag(s: String, n: u64) -> u64 {\n    n\n}\npub fn pair() -> u64 { tag(\"🚲\", twice(3u64)) }\n")
+    let main = string.into_bytes("// 🚲 header\npub fn f0() -> u64 {\n    tag(\"🚲\", twice(0u64))\n}\npub fn scale(v: u64) -> u64 {\n    let w = v + 1u64\n    let v = w * 2u64\n    tag(\"🚲\", v)\n}\npub fn shift(a: u64, b: u64) -> u64 {\n    a + b\n}\n")
+    // Intended results, written out independently of the server.
+    let lib_double = string.into_bytes("pub fn double(x: u64) -> u64 {\n    x + x\n}\npub fn tag(s: String, n: u64) -> u64 {\n    n\n}\npub fn pair() -> u64 { tag(\"🚲\", double(3u64)) }\n")
+    let main_double = string.into_bytes("// 🚲 header\npub fn f0() -> u64 {\n    tag(\"🚲\", double(0u64))\n}\npub fn scale(v: u64) -> u64 {\n    let w = v + 1u64\n    let v = w * 2u64\n    tag(\"🚲\", v)\n}\npub fn shift(a: u64, b: u64) -> u64 {\n    a + b\n}\n")
+    let main_amount = string.into_bytes("// 🚲 header\npub fn f0() -> u64 {\n    tag(\"🚲\", twice(0u64))\n}\npub fn scale(amount: u64) -> u64 {\n    let w = amount + 1u64\n    let v = w * 2u64\n    tag(\"🚲\", v)\n}\npub fn shift(a: u64, b: u64) -> u64 {\n    a + b\n}\n")
+    let mut double_sites: List[Site] = list.new()
+    add_sites(mut double_sites, "/ws/main.hirsel", main_double, b"double", 1)
+    add_sites(mut double_sites, "/ws/lib.hirsel", lib_double, b"double", 2)
+    let mut amount_sites: List[Site] = list.new()
+    add_sites(mut amount_sites, "/ws/main.hirsel", main_amount, b"amount", 2)
+
+    for enc in [text.ENC_UTF16, text.ENC_UTF8] {
+        // Cross-file rename from an open document over non-BMP prefixes; the
+        // closed file is attributed with a null version.
+        let mut files = client(clone(main), clone(lib))
+        let Ok(reply) = rename_reply(files, "/ws/main.hirsel", nth(main, b"twice", 0), "double", enc) else { fail("cross-file rename refused") }
+        assert(std.string.contains(reply, "{\"textDocument\":{\"uri\":\"file:///ws/lib.hirsel\",\"version\":null}"))
+        assert(std.string.contains(reply, "{\"textDocument\":{\"uri\":\"file:///ws/main.hirsel\",\"version\":1}"))
+        assert(apply_rename(mut files, reply, enc) == Ok(()))
+        assert(files[1].version == Some(2))
+        assert(final_state_matches(files, main_double, lib_double, double_sites))
+
+        // Negative controls: valid JSON with a shifted range or a wrong name
+        // still applies, and only the final-state check catches it.
+        for (from, to) in [("\"character\":7},\"end\":{\"line\":0,\"character\":12}", "\"character\":8},\"end\":{\"line\":0,\"character\":13}"), ("\"newText\":\"double\"}]}", "\"newText\":\"doubel\"}]}")] {
+            let bad = swap_once(reply, from, to)
+            let mut corrupted = client(clone(main), clone(lib))
+            assert(apply_rename(mut corrupted, bad, enc) == Ok(()))
+            assert(!final_state_matches(corrupted, main_double, lib_double, double_sites))
+        }
+
+        // Same-spelled shadow: only the parameter and its use before the
+        // shadowing `let v` change.
+        let mut shadow = client(clone(main), clone(lib))
+        let Ok(shadow_reply) = rename_reply(shadow, "/ws/main.hirsel", nth(main, b"v: u64", 0), "amount", enc) else { fail("parameter rename refused") }
+        assert(apply_rename(mut shadow, shadow_reply, enc) == Ok(()))
+        assert(final_state_matches(shadow, main_amount, lib, amount_sites))
+
+        // A rename that would make `a + b` read `b + b` is refused and writes nothing.
+        let capture = client(clone(main), clone(lib))
+        let Error(_) = rename_reply(capture, "/ws/main.hirsel", nth(main, b"a: u64", 0), "b", enc) else { fail("capturing rename must be refused") }
+        let Ok(_) = rename_reply(capture, "/ws/main.hirsel", nth(main, b"a: u64", 0), "c", enc) else { fail("the same site must accept a free name") }
+        assert(capture[0].text == lib && capture[1].text == main)
+
+        // A same-length client edit after the reply makes the open document's
+        // version stale; the whole reply is refused, including the closed file.
+        let mut raced = client(clone(main), clone(lib))
+        let Ok(race_reply) = rename_reply(raced, "/ws/main.hirsel", nth(main, b"twice", 0), "double", enc) else { fail("rename refused") }
+        let header = text.Change(has_range: true, start_line: 0, start_char: 3, end_line: 0, end_char: if enc == text.ENC_UTF16 { 5 } else { 7 }, replacement: b"abcd")
+        let typed = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 1, clone(main))
+        let Some((take edited, _)) = text.apply_changes(typed, 2, [header], enc) else { fail("header edit refused") }
+        assert(list.len(edited) == list.len(main))
+        raced[1].text = clone(edited)
+        raced[1].version = Some(2)
+        assert(apply_rename(mut raced, race_reply, enc) == Error("version mismatch"))
+        assert(raced[0].text == lib && raced[1].text == edited && raced[1].version == Some(2))
+
+        // A closed file changed on disk after the reply carries no version to
+        // detect it: the client applies it, and only the final state shows
+        // whether the old coordinates still name the same bytes.
+        let mut stale = client(clone(main), clone(lib))
+        let Ok(stale_reply) = rename_reply(stale, "/ws/main.hirsel", nth(main, b"twice", 0), "double", enc) else { fail("rename refused") }
+        let disk = string.into_bytes("pub fn twice(x: u64) -> u64 {\n    x + x\n}\npub fn tag(s: String, n: u64) -> u64 {\n    n\n}\npub fn pair() -> u64 { tag(\"abcd\", twice(3u64)) }\n")
+        let disk_double = string.into_bytes("pub fn double(x: u64) -> u64 {\n    x + x\n}\npub fn tag(s: String, n: u64) -> u64 {\n    n\n}\npub fn pair() -> u64 { tag(\"abcd\", double(3u64)) }\n")
+        assert(list.len(disk) == list.len(lib))
+        stale[0].text = clone(disk)
+        assert(apply_rename(mut stale, stale_reply, enc) == Ok(()))
+        let mut disk_sites: List[Site] = list.new()
+        add_sites(mut disk_sites, "/ws/main.hirsel", main_double, b"double", 1)
+        add_sites(mut disk_sites, "/ws/lib.hirsel", disk_double, b"double", 2)
+        // UTF-8 columns are bytes, so same-length bytes keep them valid; UTF-16
+        // columns shift when four one-unit bytes replace a two-unit scalar.
+        assert(final_state_matches(stale, main_double, disk_double, disk_sites) == (enc == text.ENC_UTF8))
+    }
+    Ok(())
+}
