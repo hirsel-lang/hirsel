@@ -1,7 +1,6 @@
 use super::*;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::process::Command;
 
 fn sample_limits() -> Limits {
@@ -393,9 +392,14 @@ b0:
     assert!(!exec_record.packed);
     assert_eq!(exec_record.recipe, root_ref.hash);
     assert_eq!(exec_record.digest, executable.image_digest.into());
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        let status = Command::new(&image_path).status().unwrap();
-        assert!(status.success(), "assembled ELF exited with {status}");
+    match hirsel_code::TARGET {
+        hirsel_core_layout::Target::X86_64Linux => {
+            let status = Command::new(&image_path).status().unwrap();
+            assert!(status.success(), "assembled ELF exited with {status}");
+        }
+        hirsel_core_layout::Target::Aarch64Linux
+        | hirsel_core_layout::Target::Aarch64Darwin
+        | hirsel_core_layout::Target::Aarch64Ios
+        | hirsel_core_layout::Target::Aarch64IosSim => {}
     }
 }
