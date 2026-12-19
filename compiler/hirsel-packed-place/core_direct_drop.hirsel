@@ -1,0 +1,325 @@
+type Cursor {
+    id: u32,
+    start: u64,
+    params: hcompiler.ir.Range,
+}
+
+fn empty_range() -> hcompiler.ir.Range {
+    hcompiler.ir.Range(start: 0, len: 0)
+}
+
+fn begin(b: hcompiler.ir.Body, id: u32) -> Cursor {
+    Cursor(id: id, start: list.len(b.insts), params: empty_range())
+}
+
+fn complete(mut b: hcompiler.ir.Body, mut out: Out, c: Cursor, term: hcompiler.ir.Terminator) {
+    let block = hcompiler.ir.Block(params: c.params, insts: insts_from(b, c.start), term: term)
+    finish(mut b, mut out, c.id, block)
+}
+
+fn jump(mut b: hcompiler.ir.Body, mut out: Out, c: Cursor, target: u32) {
+    let edge = edge_to(mut b, target)
+    complete(mut b, mut out, c, hcompiler.ir.Jump(edge))
+}
+
+fn checked_sum(a: u64, b: u64) -> Result[u64, String] {
+    let Some(sum) = int.checked_add(a, b) else { return Error("logical size overflow") }
+    Ok(sum)
+}
+
+// Allocation accounting uses the unpadded field sum and a word per variant tag.
+fn logical_shape(raw: Bytes, shapes: Shapes, placements: Placements, t: u64) -> Result[u64, String] {
+    let row = view shapes[t]
+    if repr(raw, row) == 1 { return Ok(8) }
+    let mut largest = 0u64
+    for span in row.cases {
+        let mut size = if row.is_variant { 8u64 } else { 0u64 }
+        for i in span.start .. span.end {
+            size = checked_sum(size, logical_field(raw, shapes, placements, row.field_ranges[i].start)?)?
+        }
+        if size > largest { largest = size }
+    }
+    Ok(largest)
+}
+
+fn logical_field(raw: Bytes, shapes: Shapes, placements: Placements, at: u64) -> Result[u64, String] {
+    let mut i = at + 1
+    match raw[at] {
+        1 => logical_shape(raw, shapes, placements, leb(raw, mut i)),
+        6 | 19 => Ok(16),
+        7 => {
+            let item = logical_field(raw, shapes, placements, i)?
+            let n: u64 = list.word_le(raw, field_end(raw, i))
+            let Some(sum) = int.checked_mul(item, n) else { return Error("logical array size overflow") }
+            Ok(sum)
+        },
+        11 => {
+            let mut j = i + 1
+            if raw[i] == 1 && repr(raw, shapes[leb(raw, mut j)]) == 3 { return Ok(16) }
+            logical_field(raw, shapes, placements, i)
+        },
+        12 if raw[i] == 1 || raw[i] == 2 => Ok(24),
+        32 => Ok(56),
+        _ => element_size(raw, shapes, placements, at),
+    }
+}
+
+fn cleanup_pointer(mut b: hcompiler.ir.Body, mut out: Out, p: hcompiler.ir.ValueId, offset: u64) -> hcompiler.ir.ValueId {
+    if offset == 0 { return p }
+    let by = constant(mut b, mut out, offset)
+    wrapping(mut b, mut out, hcompiler.ir.Add, p, by)
+}
+
+fn clean_buffer(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: hcompiler.ir.ValueId,
+                mut b: hcompiler.ir.Body, mut out: Out, mut c: Cursor, mut open: List[u32]) -> Result[(), String] {
+    let kind = raw[ft]
+    let elem = ft + 1
+    let mut owned = native_kind(raw, shapes, elem) != 0
+    let mut logical = logical_field(raw, shapes, placements, elem)?
+    if kind == 13 {
+        let val = field_end(raw, elem)
+        logical = checked_sum(checked_sum(logical, logical_field(raw, shapes, placements, val)?)?, 16)?
+        owned = owned || native_kind(raw, shapes, val) != 0
+    } else if element_size(raw, shapes, placements, elem)? == 0 { return Ok(()) }
+    let cap = load_word(mut b, mut out, p, 16)
+    let done = new_block(mut out)
+    let heap = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, cap, done)
+    c = begin(b, heap)
+    if kind == 3 && raw[elem] == 0 && raw[elem + 1] == 6 {
+        let mask = constant(mut b, mut out, 0xc000000000000001)
+        let tag = constant(mut b, mut out, 0x4000000000000001)
+        let bits = wrapping(mut b, mut out, hcompiler.ir.BitAnd, cap, mask)
+        let literal = compare_words(mut b, mut out, hcompiler.ir.Eq, bits, tag)
+        let release = new_block(mut out)
+        let allocated = branch_on(mut b, mut out, c.id, c.params, c.start, literal, release)
+        let side = begin(b, release)
+        import_call(mut b, row_of(rows.table(), "hirsel_core_release_static_bytes"), false, false, [cap], [])
+        jump(mut b, mut out, side, done)
+        c = begin(b, allocated)
+    }
+    let data = load_word(mut b, mut out, p, 0)
+    let unit = constant(mut b, mut out, logical)
+    let size = wrapping(mut b, mut out, hcompiler.ir.Mul, cap, unit)
+    let rounded = cleanup_pointer(mut b, mut out, size, 7)
+    let mask = constant(mut b, mut out, 0xfffffffffffffff8)
+    let charge = wrapping(mut b, mut out, hcompiler.ir.BitAnd, rounded, mask)
+    if !owned {
+        import_call(mut b, out.rows.free, true, false, [data, charge], [])
+    } else {
+        if kind == 22 { return Error("column cleanup needs column strides") }
+        let length = load_word(mut b, mut out, p, 8)
+        let zero = constant(mut b, mut out, 0)
+        let entries = if kind == 13 { Some(map_entry(raw, shapes, placements, ft)?) } else { None }
+        clean_elements(raw, shapes, placements, elem, entries, data, zero, length, mut b, mut out, mut c, mut open)?
+        import_call(mut b, row_of(rows.table(), "hirsel_core_free_box"), true, false, [data, charge], [])
+    }
+    jump(mut b, mut out, c, done)
+    c = begin(b, done)
+    Ok(())
+}
+
+fn clean_elements(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, entries: Option[Entry],
+                  data: hcompiler.ir.ValueId, first: hcompiler.ir.ValueId, length: hcompiler.ir.ValueId,
+                  mut b: hcompiler.ir.Body, mut out: Out, mut c: Cursor, mut open: List[u32]) -> Result[(), String] {
+    let stride = match entries { Some(e) => e.stride, None => element_size(raw, shapes, placements, ft)? }
+    let width = constant(mut b, mut out, stride)
+    let head = new_block(mut out)
+    let item = new_block(mut out)
+    let enter = jump_with(mut b, head, [first])
+    complete(mut b, mut out, c, enter)
+    let start = list.len(b.insts)
+    let index = fresh(mut out)
+    let state = pool_values(mut b, [index])
+    let more = compare_words(mut b, mut out, hcompiler.ir.Lt, index, length)
+    let end = branch_on(mut b, mut out, head, state, start, more, item)
+    c = begin(b, item)
+    let step = wrapping(mut b, mut out, hcompiler.ir.Mul, index, width)
+    let p = wrapping(mut b, mut out, hcompiler.ir.Add, data, step)
+    if let Some(entry) = entries {
+        let state_at = cleanup_pointer(mut b, mut out, p, entry.offsets[0])
+        let meta = load_word(mut b, mut out, state_at, 0)
+        let skip = new_block(mut out)
+        let live = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, meta, skip)
+        c = begin(b, live)
+        let key = cleanup_pointer(mut b, mut out, p, entry.offsets[1])
+        clean_field(raw, shapes, placements, entry.key_at, key, mut b, mut out, mut c, mut open)?
+        let val = cleanup_pointer(mut b, mut out, p, entry.offsets[2])
+        clean_field(raw, shapes, placements, entry.value_at, val, mut b, mut out, mut c, mut open)?
+        jump(mut b, mut out, c, skip)
+        c = begin(b, skip)
+    } else {
+        clean_field(raw, shapes, placements, ft, p, mut b, mut out, mut c, mut open)?
+    }
+    let next = cleanup_pointer(mut b, mut out, index, 1)
+    let again = jump_with(mut b, head, [next])
+    complete(mut b, mut out, c, again)
+    c = begin(b, end)
+    Ok(())
+}
+
+fn clean_counted(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, atomic: bool, node: hcompiler.ir.ValueId,
+                 mut b: hcompiler.ir.Body, mut out: Out, mut c: Cursor, mut open: List[u32]) -> Result[(), String] {
+    let one = constant(mut b, mut out, 1)
+    let last = if atomic {
+        let v = fresh(mut out)
+        import_call(mut b, row_of(rows.table(), "hirsel_core_arc_decrement_for_replay"), false, false, [node], [v])
+        wrapping(mut b, mut out, hcompiler.ir.BitAnd, v, one)
+    } else {
+        let old = load_word(mut b, mut out, node, 0)
+        let next = wrapping(mut b, mut out, hcompiler.ir.Sub, old, one)
+        store_word(mut b, node, 0, next)
+        compare_words(mut b, mut out, hcompiler.ir.Eq, old, one)
+    }
+    let release = new_block(mut out)
+    let done = branch_on(mut b, mut out, c.id, c.params, c.start, last, release)
+    c = begin(b, release)
+    let logical = logical_shape(raw, shapes, placements, int.widen(t))?
+    let charge = constant(mut b, mut out, checked_sum(logical, 15)? & ~7u64)
+    if plain(raw, shapes, t) {
+        import_call(mut b, out.rows.free, true, false, [node, charge], [])
+    } else {
+        let payload = cleanup_pointer(mut b, mut out, node, 8)
+        clean_shape(raw, shapes, placements, t, payload, mut b, mut out, mut c, mut open)?
+        import_call(mut b, row_of(rows.table(), "hirsel_core_free_box"), true, false, [node, charge], [])
+    }
+    jump(mut b, mut out, c, done)
+    c = begin(b, done)
+    Ok(())
+}
+
+fn clean_field(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: hcompiler.ir.ValueId,
+               mut b: hcompiler.ir.Body, mut out: Out, mut c: Cursor, mut open: List[u32]) -> Result[(), String] {
+    let kind = raw[ft]
+    let mut at = ft + 1
+    match kind {
+        1 => {
+            let t = count(leb(raw, mut at))
+            if !plain(raw, shapes, t) { clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)? }
+        },
+        2 => {
+            let t = count(leb(raw, mut at))
+            let block = load_word(mut b, mut out, p, 0)
+            let logical = logical_shape(raw, shapes, placements, int.widen(t))?
+            let charge = constant(mut b, mut out, checked_sum(logical, 7)? & ~7u64)
+            if plain(raw, shapes, t) {
+                import_call(mut b, out.rows.free, true, false, [block, charge], [])
+            } else {
+                clean_shape(raw, shapes, placements, t, block, mut b, mut out, mut c, mut open)?
+                import_call(mut b, row_of(rows.table(), "hirsel_core_free_box"), true, false, [block, charge], [])
+            }
+        },
+        4 | 5 => {
+            let t = count(leb(raw, mut at))
+            let node = load_word(mut b, mut out, p, 0)
+            clean_counted(raw, shapes, placements, t, kind == 5, node, mut b, mut out, mut c, mut open)?
+        },
+        3 | 13 | 22 => clean_buffer(raw, shapes, placements, ft, p, mut b, mut out, mut c, mut open)?,
+        7 => {
+            let n: u64 = list.word_le(raw, field_end(raw, at))
+            let length = constant(mut b, mut out, n)
+            let zero = constant(mut b, mut out, 0)
+            clean_elements(raw, shapes, placements, at, None, p, zero, length, mut b, mut out, mut c, mut open)?
+        },
+        12 => {
+            let (name, ctx) = match raw[at] {
+                1 => ("sender_drop", false),
+                3 => ("latest_drop", true),
+                4 => return Ok(()),
+                5 => ("causes_drop", false),
+                9 => ("flow_drop", false),
+                10 => ("client_drop", true),
+                17 => ("posted_publisher_drop", true),
+                18 => ("posted_reader_drop", true),
+                19 => ("cores_drop", true),
+                _ => return Error("cleanup handle \(raw[at])"),
+            }
+            let handle = load_word(mut b, mut out, p, 0)
+            import_call(mut b, row_of(rows.table(), "hirsel_core_\(name)"), ctx, false, [handle], [])
+        },
+        20 => import_call(mut b, row_of(rows.table(), "hirsel_core_drop_frozen_bytes"), true, false, [p], []),
+        21 => {
+            let shared = load_word(mut b, mut out, p, 0)
+            import_call(mut b, row_of(rows.table(), "hirsel_core_shared_release"), true, false, [shared], [])
+        },
+        9 | 26 | 29 => return Error("cleanup field \(kind)"),
+        _ => {},
+    }
+    Ok(())
+}
+
+fn clean_row(raw: Bytes, shapes: Shapes, placements: Placements, t: u64, case_id: u64, p: hcompiler.ir.ValueId,
+             mut b: hcompiler.ir.Body, mut out: Out, mut c: Cursor, mut open: List[u32]) -> Result[(), String] {
+    let row = view shapes[t]
+    let Some(place) = view placements[t] else { return Error("unplaced cleanup row") }
+    let span = row.cases[case_id]
+    for i in span.start .. span.end {
+        let ft = row.field_ranges[i].start
+        if field_free(raw, shapes, row, ft, mut open) { continue }
+        let field = cleanup_pointer(mut b, mut out, p, place.cases[case_id][i - span.start])
+        clean_field(raw, shapes, placements, ft, field, mut b, mut out, mut c, mut open)?
+    }
+    Ok(())
+}
+
+fn clean_shape(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, p: hcompiler.ir.ValueId,
+               mut b: hcompiler.ir.Body, mut out: Out, mut c: Cursor, mut open: List[u32]) -> Result[(), String] {
+    let id: u64 = int.widen(t)
+    let row = view shapes[id]
+    if list.contains(open, t) { return Error("recursive cleanup \(row.name)") }
+    if repr(raw, row) == 1 || row.hooks[0] != None { return Error("effectful cleanup \(row.name)") }
+    let Some(place) = view placements[id] else { return Error("unplaced cleanup \(row.name)") }
+    list.push(mut open, t)
+    if let Some(tag) = place.tag {
+        if tag.offset > 2147483647 { return Error("cleanup tag offset") }
+        let a = memory_at(mut b, p, count(tag.offset), int.narrow(tag.width))
+        let v = fresh(mut out)
+        list.push(mut b.insts, hcompiler.ir.Read(result: v, address: a))
+        let which = if tag.niche {
+            let decoded = fresh(mut out)
+            let (insts, next) = decode_niche(tag, v, decoded, out.fresh)
+            list.append(mut b.insts, insts)
+            out.fresh = next
+            decoded
+        } else { v }
+        let done = new_block(mut out)
+        let start = list.len(b.arms)
+        let mut blocks: List[u32] = []
+        for i in 0u64 .. list.len(row.cases) {
+            let target = new_block(mut out)
+            list.push(mut blocks, target)
+            if i == 0 { continue }
+            let edge = edge_to(mut b, target)
+            list.push(mut b.arms, hcompiler.ir.Arm(key: i, edge: edge))
+        }
+        let arms = hcompiler.ir.Range(start: count(start), len: count(list.len(b.arms) - start))
+        let fallback = edge_to(mut b, blocks[0])
+        complete(mut b, mut out, c, hcompiler.ir.Switch(value: which, arms: arms, otherwise: fallback))
+        for i in 0u64 .. list.len(blocks) {
+            c = begin(b, blocks[i])
+            clean_row(raw, shapes, placements, id, i, p, mut b, mut out, mut c, mut open)?
+            jump(mut b, mut out, c, done)
+        }
+        c = begin(b, done)
+    } else {
+        clean_row(raw, shapes, placements, id, 0, p, mut b, mut out, mut c, mut open)?
+    }
+    let _ = list.pop(mut open)
+    Ok(())
+}
+
+fn glue(raw: Bytes, shapes: Shapes, placements: Placements, t: u32) -> Result[hcompiler.ir.Body, String] {
+    let mut b = hcompiler.ir.empty()
+    let mut out = Out(raw_blocks: 1, propagate: None, late: [], fresh: 1, slot_address: 0,
+                      rows: memory_rows(), preludes: [], null_stop: None, frames: map.new(), drops: [])
+    let p = hcompiler.ir.ValueId(id: 0)
+    let mut c = Cursor(id: 0, start: 0, params: pool_values(mut b, [p]))
+    let mut open: List[u32] = []
+    clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)?
+    complete(mut b, mut out, c, hcompiler.ir.Return(empty_range()))
+    for x in out.late {
+        let Some(block) = x else { return Error("incomplete cleanup block") }
+        list.push(mut b.blocks, block)
+    }
+    b.values = out.fresh
+    Ok(take b)
+}

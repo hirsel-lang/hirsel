@@ -443,10 +443,35 @@ fn boxed_allocates_zeroes_and_frees_through_core_rows() {
     )
 }
 
-// A Box[u64] owns its box, so dropping one needs glue Direct does not have yet.
+fn cleanup_unit(raw: Bytes) -> core_direct.Unit {
+    let limits = admission.publication.Limits(recipe_bytes: 65536, closure_objects: 8, object_bytes: 65536,
+                                              decoded_bytes: 1048576, members: 8, edges: 8, nesting: 8)
+    let root: Inline[u8, 32] = [0; 32]
+    let mut d = admission.publication.debit(limits, root)
+    let Ok(decoded) = admission.publication.decode_body(raw, mut d) else { fail("admission refused") }
+    let Ok(placements) = admission.publication.type_placements(raw, decoded.module, mut d) else { fail("placement refused") }
+    let Ok(unit) = core_direct.unit(raw, decoded.module, placements, 0) else { fail("translation refused") }
+    take unit
+}
+
 @test
-fn drop_with_glue_is_refused() {
-    assert(translated(glued_body(), 0) == Error("f0: Drop of t1, which needs drop glue"))
+fn box_cleanup_loads_the_owned_pointer_and_refunds_the_logical_charge() {
+    let raw = glued_body()
+    let unit = cleanup_unit(raw)
+    let caller = checked_graph(raw)
+    let call = caller.calls[list.len(caller.calls) - 1]
+    assert(call.callee == hcompiler.ir.Direct(1) && call.args.len == 1)
+    assert(caller.args[int.widen(call.args.start)] == hcompiler.ir.ByAddress(hcompiler.ir.AddressId(id: 0)))
+    assert(list.len(unit.drops) == 1 && unit.drops[0].0 == 1)
+    let g = view unit.drops[0].1
+    let Ok(plan) = hcompiler.direct.select_contained(g, core_direct.step_out_row()) else { fail("cleanup selection refused") }
+    assert(hcompiler.direct_check.contained_plan(g, plan) == Ok(()))
+    let hcompiler.ir.Read(result: block, address: a) = g.insts[1] else { fail("missing payload") }
+    assert(g.addresses[int.widen(a.id)].base == hcompiler.ir.ValueBase(hcompiler.ir.ValueId(id: 0)))
+    let hcompiler.ir.Const(result: charge, bits: 8) = g.insts[2] else { fail("wrong charge") }
+    let hcompiler.ir.Import(row: r, context: true, indirect: false) = g.calls[0].callee else { fail("missing free") }
+    assert(rows.table()[int.widen(r)].symbol == "hirsel_core_free_value")
+    assert(g.args == [hcompiler.ir.ByValue(block), hcompiler.ir.ByValue(charge)])
 }
 
 // Direct's meaning of the operations an IntArith lowering emits, on words: a Binary
@@ -1350,4 +1375,63 @@ fn provider_outcome_unpacks_error_and_branches_on_the_status_byte() {
         assert(at(r, hcompiler.ir.ValueId(id: 3)) == 0x12345678)
         assert(r.faults == 0 && at(r, flag) == status % 256)
     }
+}
+
+fn buffer_release(g: hcompiler.ir.Body, capacity: u64) -> List[(String, List[u64])] {
+    let mut r = Run(vals: map.new(), faults: 0)
+    map.insert(mut r.vals, 0, 1000)
+    let mut called: List[(String, List[u64])] = []
+    let mut block = 0u64
+    for _ in 0u64 .. list.len(g.blocks) {
+        let cur = g.blocks[block]
+        for j in int.widen(cur.insts.start) .. hcompiler.ir.end(cur.insts) {
+            let inst = g.insts[j]
+            match inst {
+                hcompiler.ir.Place(..) => {},
+                hcompiler.ir.Read(result: dst, address: a) => {
+                    let row = g.addresses[int.widen(a.id)]
+                    let hcompiler.ir.ValueBase(base) = row.base else { fail("missing carrier") }
+                    assert(at(r, base) == 1000)
+                    let hcompiler.ir.Lane(offset: offset, width: 8, ..) = g.steps[int.widen(row.steps.start)] else { fail("word") }
+                    assert(offset == 0 || offset == 16)
+                    map.insert(mut r.vals, dst.id, if offset == 0 { 9000 } else { capacity })
+                },
+                hcompiler.ir.Call(call: c) => {
+                    let call = g.calls[int.widen(c.id)]
+                    let hcompiler.ir.Import(row: index, ..) = call.callee else { fail("missing import") }
+                    let mut args: List[u64] = []
+                    for i in int.widen(call.args.start) .. hcompiler.ir.end(call.args) {
+                        let hcompiler.ir.ByValue(v) = g.args[i] else { fail("missing value") }
+                        list.push(mut args, at(r, v))
+                    }
+                    list.push(mut called, (clone(rows.table()[int.widen(index)].symbol), take args))
+                },
+                _ => step(mut r, inst),
+            }
+        }
+        let edge = match cur.term {
+            hcompiler.ir.Jump(e) => e,
+            hcompiler.ir.Branch(condition: test, yes: a, no: b) => if at(r, test) != 0 { a } else { b },
+            hcompiler.ir.Return(_) => {
+                assert(r.faults == 0)
+                return take called
+            },
+            _ => fail("unexpected cleanup transfer"),
+        }
+        block = int.widen(g.edges[int.widen(edge.id)].target.id)
+    }
+    fail("cleanup did not return")
+}
+
+@test
+fn buffer_cleanup_distinguishes_literals_and_rounds_only_the_logical_charge() {
+    let ops: Bytes = [3, 11, 0, 0, 39, 1, 1, 0, 31, 0, 0, 0]
+    let seq = cleanup_unit(record_body([0, 1, 1, 97, 3, 0, 6], ops, 9))
+    let g = view seq.drops[0].1
+    assert(list.is_empty(buffer_release(g, 0)))
+    assert(buffer_release(g, 9) == [("hirsel_core_free_value", [9000, 16])])
+    let literal = 0x4000000000000221u64
+    assert(buffer_release(g, literal) == [("hirsel_core_release_static_bytes", [literal])])
+    let table = cleanup_unit(record_body([0, 1, 1, 97, 13, 0, 6, 0, 9], ops, 9))
+    assert(buffer_release(table.drops[0].1, 3) == [("hirsel_core_free_value", [9000, 80])])
 }
