@@ -330,3 +330,195 @@ pub fn verify_package_schema(data: Bytes) -> Result[(), String] {
     }
     Error("missing pkg_v1.Package schema")
 }
+
+type CapabilitySite: key = SelectedProgram | CheckProgram | OtherProgram | TestDeclaration
+
+fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: CapabilitySite) -> Result[(u32, List[DirGrant]), String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LIST { return Error("expected capability list") }
+    let mut mask = 0u32
+    let mut dirs: List[DirGrant] = list.new()
+    let mut seen_compiler = false
+    let mut seen_tasks = false
+    let mut seen_dirs: Map[String, bool] = map.new()
+    let allow_check = site == CheckProgram || site == OtherProgram || site == TestDeclaration
+
+    for i in 0u32 .. n.count {
+        let v = source.hcfg.child(doc, id, i)
+        if allow_check && cfg_is(doc, v, source.hcfg.NAME, "Compiler") {
+            if seen_compiler { return Error("duplicate member capability") }
+            seen_compiler = true
+            if site != OtherProgram { mask = mask | 64 }
+            continue
+        }
+        if cfg_is(doc, v, source.hcfg.NAME, "Tasks") {
+            if seen_tasks { return Error("duplicate member capability") }
+            seen_tasks = true
+            if site != OtherProgram { mask = mask | 32 }
+            continue
+        }
+        let is_dir = cfg_is(doc, v, source.hcfg.CALL, "Dir")
+        let is_ro = cfg_is(doc, v, source.hcfg.CALL, "ReadOnlyDir")
+        let is_inst = cfg_is(doc, v, source.hcfg.CALL, "InstalledDir")
+        if is_dir || is_ro || is_inst {
+            if source.hcfg.node(doc, v).count != 1 { return Error("invalid directory grant") }
+            let path = cfg_text(doc, source.hcfg.child(doc, v, 0))?
+            if is_inst {
+                if !valid_installed_dir(path) { return Error("invalid directory grant") }
+            } else if !valid_plain_dir(path) {
+                return Error("invalid directory grant")
+            }
+            let key = dir_grant_key(path)
+            if option.is_some(map.get(seen_dirs, key)) { return Error("duplicate directory grant") }
+            map.insert(mut seen_dirs, take key, true)
+            if site != OtherProgram {
+                mask = mask | 16
+                list.push(mut dirs, DirGrant(path: take path, read_only: is_ro || is_inst, installed: is_inst))
+            }
+            continue
+        }
+        if site == TestDeclaration {
+            let bit = if cfg_is(doc, v, source.hcfg.NAME, "Clock") { CLOCK_USE }
+                else if cfg_is(doc, v, source.hcfg.NAME, "Random") { RANDOM_USE }
+                else if cfg_is(doc, v, source.hcfg.NAME, "Telemetry") { TELEMETRY_USE }
+                else { 0u32 }
+            if bit != 0 {
+                if mask & bit != 0 { return Error("duplicate member capability") }
+                mask = mask | bit
+                continue
+            }
+            if cfg_is(doc, v, source.hcfg.CALL, "Env") {
+                if mask & ENV_USE != 0 { return Error("duplicate member capability") }
+                if source.hcfg.node(doc, v).count != 1 { return Error("expected Env names") }
+                let names = source.hcfg.child(doc, v, 0)
+                let items = source.hcfg.node(doc, names)
+                if items.kind != source.hcfg.LIST { return Error("expected Env names") }
+                let mut seen: Map[String, bool] = map.new()
+                for j in 0u32 .. items.count {
+                    let key = cfg_text(doc, source.hcfg.child(doc, names, j))?
+                    if string.is_empty(key) || string.contains(key, "=") || option.is_some(map.get(seen, key)) {
+                        return Error("invalid Env name")
+                    }
+                    map.insert(mut seen, take key, true)
+                }
+                mask = mask | ENV_USE
+                continue
+            }
+            if cfg_is(doc, v, source.hcfg.CALL, "Net") {
+                if source.hcfg.node(doc, v).count != 1 { return Error("expected Net rule") }
+                let rule = source.hcfg.child(doc, v, 0)
+                if !cfg_is(doc, rule, source.hcfg.CALL, "Connect") && !cfg_is(doc, rule, source.hcfg.CALL, "Listen") {
+                    return Error("unsupported Net rule")
+                }
+                cfg_fields(doc, rule, ["cidr", "first_port", "last_port"])?
+                let cidr = cfg_text(doc, cfg_get(doc, rule, "cidr")?)?
+                let first = cfg_uint(doc, cfg_get(doc, rule, "first_port")?, source.number.U16)?
+                let last = cfg_uint(doc, cfg_get(doc, rule, "last_port")?, source.number.U16)?
+                if first > last || string.is_empty(cidr) { return Error("invalid Net rule") }
+                mask = mask | NET_USE
+                continue
+            }
+        }
+        if site == OtherProgram {
+            if let Some(_) = is_known_authority(doc, v) { continue }
+            if cfg_is(doc, v, source.hcfg.CALL, "Net") || cfg_is(doc, v, source.hcfg.CALL, "Env")
+                || cfg_is(doc, v, source.hcfg.CALL, "Secret") || cfg_is(doc, v, source.hcfg.CALL, "Cred")
+                || cfg_is(doc, v, source.hcfg.CALL, "Foreign") || cfg_is(doc, v, source.hcfg.CALL, "Exec") {
+                continue
+            }
+        }
+        let t = if cfg_is(doc, v, source.hcfg.NAME, "Stdin") { types.STDIN }
+            else if cfg_is(doc, v, source.hcfg.NAME, "Stdout") { types.STDOUT }
+            else if cfg_is(doc, v, source.hcfg.NAME, "Stderr") { types.STDERR }
+            else { return Error("unsupported member capability") }
+        let bit = stream_bit(t)
+        if mask & bit != 0 { return Error("duplicate member capability") }
+        mask = mask | bit
+    }
+    Ok((mask, take dirs))
+}
+
+fn member_program(doc: source.hcfg.Document, at: source.hcfg.NodeId, selected: bool, check_only: bool) -> Result[Option[(List[String], String, u32, List[DirGrant])], String] {
+    let Some(id) = cfg_option(doc, at, "program")? else { return Ok(None) }
+    if !cfg_is(doc, id, source.hcfg.CALL, "Program") { return Error("expected Program") }
+    if selected && check_only {
+        cfg_fields(doc, id, ["module", "function", "grants", "exports"])?
+        check_exports(doc, id)?
+    } else if selected {
+        cfg_fields(doc, id, ["module", "function", "grants"])?
+    } else {
+        cfg_fields(doc, id, ["module", "function", "grants", "sizing", "exports", "driver", "entry", "protocol"])?
+    }
+    let site: CapabilitySite = if selected {
+        if check_only { CheckProgram } else { SelectedProgram }
+    } else {
+        OtherProgram
+    }
+    let (grants, take dirs) = if let Some(g) = cfg_option(doc, id, "grants")? { stream_set(doc, g, site)? } else { (0u32, list.new()) }
+    let name = if let Some(v) = cfg_option(doc, id, "module")? { cfg_text(doc, v)? } else { "main" }
+    let function = if let Some(v) = cfg_option(doc, id, "function")? { cfg_text(doc, v)? } else { "main" }
+    Ok(Some((member_module(name)?, take function, grants, take dirs)))
+}
+
+
+fn check_exports(doc: source.hcfg.Document, program: source.hcfg.NodeId) -> Result[(), String] {
+    let Some(exports) = cfg_option(doc, program, "exports")? else { return Ok(()) }
+    for (name, id) in cfg_pairs_of(doc, exports, "exports")? {
+        if string.is_empty(name) || !cfg_is(doc, id, source.hcfg.CALL, "Export") { return Error("expected Export") }
+        cfg_fields(doc, id, ["role", "module", "function"])?
+        let role = cfg_get(doc, id, "role")?
+        if !cfg_is(doc, role, source.hcfg.NAME, "Replay") && !cfg_is(doc, role, source.hcfg.NAME, "Publish")
+            && !cfg_is(doc, role, source.hcfg.NAME, "Public") && !cfg_is(doc, role, source.hcfg.NAME, "Host") {
+            return Error("invalid Export role")
+        }
+        if let Some(v) = cfg_option(doc, id, "module")? { let _ = member_module(cfg_text(doc, v)?)? }
+        let function = cfg_text(doc, cfg_get(doc, id, "function")?)?
+        if !local_word(function) { return Error("invalid Export function") }
+    }
+    Ok(())
+}
+
+pub type TestOverride: key {
+    name: String,
+    limit: Option[u64],
+    non_dir: Option[u32],
+    unsupported: bool,
+}
+
+fn test_override(doc: source.hcfg.Document, run: source.hcfg.NodeId, name: String) -> Result[TestOverride, String] {
+    let mut limit: Option[u64] = None
+    if let Some(id) = cfg_option(doc, run, "root_limit")? {
+        let n = cfg_uint(doc, id, source.number.U64)?
+        if n < ENTRY_CHARGE { return Error("test root limit below entry charge") }
+        limit = Some(n)
+    }
+    let mut unsupported = false
+    for label in ["place_seed", "open_places", "sealed_creds"] {
+        if let Some(_) = cfg_option(doc, run, label)? { unsupported = true }
+    }
+    let mut non_dir: Option[u32] = None
+    if let Some(change) = cfg_option(doc, run, "grant_change")? {
+        if cfg_is(doc, change, source.hcfg.CALL, "ReplaceNonDir") {
+            if source.hcfg.node(doc, change).count != 1 { return Error("expected ReplaceNonDir list") }
+            let (mask, dirs) = stream_set(doc, source.hcfg.child(doc, change, 0), TestDeclaration)?
+            if !list.is_empty(dirs) { return Error("directory in ReplaceNonDir") }
+            non_dir = Some(mask)
+        } else {
+            unsupported = true
+        }
+    }
+    Ok(TestOverride(name: clone(name), limit: limit, non_dir: non_dir, unsupported: unsupported))
+}
+
+fn test_settings(input: MemberInput, name: String) -> Result[(u32, Option[u64]), (u8, String)] {
+    let mut streams = input.streams
+    let mut limit = input.root_limit
+    for run in input.runs {
+        if run.name != name { continue }
+        if run.unsupported { return Error((65, "tests.runs: unsupported override for \(name)")) }
+        if let Some(bits) = run.non_dir { streams = (streams & 16) | bits }
+        if run.limit != None { limit = run.limit }
+    }
+    // A check-only declaration cannot supply a live host handle to Direct.
+    Ok((streams & 127, limit))
+}

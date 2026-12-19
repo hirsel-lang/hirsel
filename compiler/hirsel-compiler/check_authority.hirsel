@@ -16,6 +16,9 @@ const RANDOM_USE: u32 = 1024
 const SECRET_USE: u32 = 2048
 const CRED_USE: u32 = 4096
 const TELEMETRY_USE: u32 = 8192
+const PROCESS_USE: u32 = 16384
+const PLACES_USE: u32 = 32768
+const ENV_USE: u32 = 65536
 
 fn cap_name(bit: u32) -> String {
     if bit == 1 { return "Stdin" }
@@ -30,12 +33,14 @@ fn cap_name(bit: u32) -> String {
     if bit == RANDOM_USE { return "Random" }
     if bit == SECRET_USE { return "Secret" }
     if bit == CRED_USE { return "Cred" }
+    if bit == PROCESS_USE { return "Process" }
+    if bit == PLACES_USE { return "Places" }
     if bit == TELEMETRY_USE { return "Telemetry" }
     ""
 }
 
 fn cap_mask_names(mask: u32, quoted: bool) -> String {
-    let order: List[u32] = [16, NET_USE, CLOCK_USE, RANDOM_USE, 32, SECRET_USE, CRED_USE, TELEMETRY_USE, 2, 4, 1, 8, 64]
+    let order: List[u32] = [16, NET_USE, CLOCK_USE, RANDOM_USE, 32, SECRET_USE, CRED_USE, TELEMETRY_USE, PROCESS_USE, PLACES_USE, 2, 4, 1, 8, 64]
     let mut out = string.new()
     let mut first = true
     for b in order {
@@ -96,6 +101,8 @@ fn handle_call_authority(m: source.syntax.Module, e: u32) -> Option[u32] {
         || (spelled(m, q, "conn") && (spelled(m, op, "send") || spelled(m, op, "receive") || spelled(m, op, "receive_until"))) {
         return Some(32u32)
     }
+    if spelled(m, q, "process") { return Some(PROCESS_USE) }
+    if spelled(m, q, "places") { return Some(PLACES_USE) }
     if spelled(m, q, "net") || spelled(m, q, "tls") { return Some(NET_USE) }
     if spelled(m, q, "random") { return Some(RANDOM_USE) }
     if spelled(m, q, "secret") { return Some(SECRET_USE) }
@@ -133,6 +140,9 @@ fn handle_call_authority(m: source.syntax.Module, e: u32) -> Option[u32] {
 }
 
 fn reached_capability(t: u32) -> u32 {
+    if t == types.ENV { return ENV_USE }
+    if t == types.PROCESS || t == types.PROC { return PROCESS_USE }
+    if t == types.PLACES || t == types.SERVING_ENTRY { return PLACES_USE }
     if t == types.CLOCK || t == types.CLOCK_HAND { return CLOCK_USE }
     if t == types.NET || (t >= 45u32 && t <= 52u32) || t == 67u32 || t == types.UNIX_CLIENT { return NET_USE }
     if t == types.RANDOM { return RANDOM_USE }
@@ -148,11 +158,24 @@ fn pkg_allowed(entry: MemberEntry, pkg: u32, owner: u32, mask: u32) -> u32 {
     if idx < list.len(entry.authority) { entry.authority[idx] } else { 0u32 }
 }
 
+fn declared_test_streams(m: source.syntax.Module, i: u64, entry: MemberEntry) -> u32 {
+    if !list.is_empty(entry.runs) {
+        let name = def_path(m, i)
+        for run in entry.runs {
+            if run.name == name {
+                if let Some(bits) = run.non_dir { return (entry.streams & 16) | bits }
+            }
+        }
+    }
+    entry.streams
+}
+
 // The native shell carries streams directly and synthesizes Args from
 // argv. Neither consumes a host grant record. Match the declared streams
 // and directory bindings exactly against by-value entry parameters.
 fn check_test_signature(m: source.syntax.Module, c: Ctx, i: u64, entry: MemberEntry) -> Result[(), Refusal] {
     let f = view m.functions[i]
+    let streams = declared_test_streams(m, i, entry)
     if f.generics.len != 0 {
         return Error(refuse(m, f.name, "a test takes no type parameters"))
     }
@@ -178,17 +201,17 @@ fn check_test_signature(m: source.syntax.Module, c: Ctx, i: u64, entry: MemberEn
             }
             if has_string(entry.fixtures, token_text(m, pname)) { continue }
             dir_params += 1
-            if (16u32 & entry.streams) == 0 || dir_params > entry.dir_count {
+            if (16u32 & streams) == 0 || dir_params > entry.dir_count {
                 return Error(refuse(m, pname, "test parameters exceed declared test stream grants"))
             }
             used = used | 16
             continue
         }
-        let bit = cap_bit(pt)
+        let bit = if entry.row == NONE { reached_capability(pt) } else { cap_bit(pt) }
         if sig.modes[j] != source.syntax.PLAIN || bit == 0 || used & bit != 0 {
             return Error(refuse(m, pname, "unsupported or repeated entry capability"))
         }
-        if bit & entry.streams == 0 {
+        if bit & streams == 0 {
             return Error(refuse(m, pname, "test parameters exceed declared test stream grants"))
         }
         used = used | bit
@@ -417,7 +440,9 @@ fn member_authority(
                     Some(b) => { bits[fi] = bits[fi] | b },
                     None => { unsup[fi] = true },
                 }
-            } else if k == STREAM_PROVIDER || k == ENV_CALL {
+            } else if k == ENV_CALL {
+                bits[fi] = bits[fi] | ENV_USE
+            } else if k == STREAM_PROVIDER {
                 unsup[fi] = true
             }
             if t != types.CAUSES && (types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE) {
@@ -447,6 +472,15 @@ fn member_authority(
         if fpkg <= STD_PACKAGE { continue }
         if fpkg == owner && (entry.library || (is_test && !f.test) || (!is_test && fi != int.widen(entry.row))) { continue }
         let mut allowed = pkg_allowed(entry, fpkg, owner, mask)
+        if is_test && fpkg == owner {
+            if entry.row == NONE {
+                allowed = 15u32 | declared_test_streams(m, fi, entry)
+            } else if fi != int.widen(entry.row) {
+                let mut selected = false
+                for row in entry.suite { if fi == int.widen(row) { selected = true } }
+                if !selected { continue }
+            }
+        }
         // A test cannot take Clock. Its own virtual provider supplies
         // the cell, without granting Clock to any dependency.
         if is_test && fpkg == owner && bits[fi] & CLOCK_PROVIDER != 0 {
@@ -461,7 +495,7 @@ fn member_authority(
         if unsup[fi] || (bits[fi] & allowed) != bits[fi] {
             if !unsup[fi] && fpkg != owner {
                 let denied_bits = bits[fi] & ~allowed
-                if (denied_bits & (CLOCK_USE | CLOCK_PROVIDER | NET_USE | RANDOM_USE | SECRET_USE | CRED_USE | TELEMETRY_USE)) != 0 {
+                if (denied_bits & (CLOCK_USE | CLOCK_PROVIDER | NET_USE | RANDOM_USE | SECRET_USE | CRED_USE | TELEMETRY_USE | PROCESS_USE | PLACES_USE)) != 0 {
                     if let Some(take cap_err) = cap10_refusal(
                         m, f, fi, fpkg, entry, denied_bits, (bits[fi] & CLOCK_PROVIDER) != 0,
                     ) {
