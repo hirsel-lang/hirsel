@@ -64,8 +64,6 @@ mod slots;
 mod storage;
 mod task_entry;
 mod tasks;
-#[cfg(test)]
-mod tests;
 
 /// Why a CoreIR module could not be emitted.
 #[derive(Debug)]

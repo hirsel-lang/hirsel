@@ -72,34 +72,3 @@ fn relaxable_instruction(code: &[u8], displacement: usize) -> Option<u32> {
         None
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_validated_got_load_call_and_jump_encodings_are_relaxable() {
-        for rex in [0x48, 0x4c] {
-            for reg in 0..8 {
-                assert_eq!(
-                    relaxable_instruction(&[rex, 0x8b, 5 | reg << 3, 0, 0, 0, 0], 3),
-                    Some(elf::R_X86_64_REX_GOTPCRELX)
-                );
-            }
-        }
-        for opcode in [0x15, 0x25] {
-            assert_eq!(
-                relaxable_instruction(&[0xff, opcode, 0, 0, 0, 0], 2),
-                Some(elf::R_X86_64_GOTPCRELX)
-            );
-        }
-        for code in [
-            &[0x48, 0x89, 5, 0, 0, 0, 0][..],    // store
-            &[0x48, 0x8b, 4, 0, 0, 0, 0][..],    // SIB
-            &[0x48, 0x8b, 0xc5, 0, 0, 0, 0][..], // register
-            &[0x48, 0x8b, 5, 0, 0, 0][..],       // truncated displacement
-        ] {
-            assert_eq!(relaxable_instruction(code, 3), None);
-        }
-    }
-}

@@ -31,11 +31,11 @@ pub fn local_capability() -> LocalCapability {
 }
 
 ";
-use hirsel_core_syntax::{ParseMode, format_generated};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
+pub(crate) mod format;
 mod live;
 mod names;
 mod ordered_key;
@@ -109,11 +109,11 @@ fn generate_ir(ir: &BindingIr<'_>, package_name: &str) -> Result<BTreeMap<String
     let live = live::render_live(ir, &planned)?;
     let mut files = BTreeMap::new();
     for (name, source, mode) in [
-        ("hirsel.hcfg", manifest, ParseMode::Data),
-        ("place.hirsel", place, ParseMode::Source),
-        ("live.hirsel", live, ParseMode::Source),
+        ("hirsel.hcfg", manifest, format::FormatMode::Data),
+        ("place.hirsel", place, format::FormatMode::Source),
+        ("live.hirsel", live, format::FormatMode::Source),
     ] {
-        files.insert(name.to_owned(), format_generated(name, &source, mode)?);
+        files.insert(name.to_owned(), format::format_hirsel(&source, mode));
     }
     Ok(files)
 }

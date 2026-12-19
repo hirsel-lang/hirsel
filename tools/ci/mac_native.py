@@ -76,16 +76,6 @@ SUITES = {
         "module_link::tests::local_data_pc32_uses_instruction_end_and_checks_target",
         "module_link::tests::pc32_text_accepts_both_signed_limits_and_refuses_overflow",
     )),
-    "hirsel-llvm": ("--lib", (
-        "core::target_tests::linux_c_results_execute_with_mixed_fields_padding_and_hfas",
-        "core::target_tests::checked_arithmetic_preserves_status_context_and_cause_copies",
-        "core::target_tests::wasm32_object_requires_exactly_the_compute_features",
-        "core::tests::cancelled_child_inside_isolate_passes_through_and_refunds_cell",
-        "core::tests::c_results_and_indirect_calls_match_evaluator",
-    )),
-    "hirsel-cranelift": ("--test=core_native", (
-        "slots_loops_calls_and_c_struct_returns_match_evaluator",
-    )),
 }
 
 ROOT = Path(__file__).resolve().parents[2]

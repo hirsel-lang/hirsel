@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_syntax::{ParseMode, format_generated};
+use crate::hirsel::format::{FormatMode, format_hirsel};
 
 mod describe_wire;
 mod export_keys;
@@ -828,11 +828,11 @@ fn sdk_hirsel_generates_typed_bindings_without_server_bodies() {
     // Published bytes are a fixed point of the printer that produced them: a
     // second pass returns the same bytes for every generated file.
     for (name, mode) in [
-        ("hirsel.hcfg", ParseMode::Data),
-        ("place.hirsel", ParseMode::Source),
-        ("live.hirsel", ParseMode::Source),
+        ("hirsel.hcfg", FormatMode::Data),
+        ("place.hirsel", FormatMode::Source),
+        ("live.hirsel", FormatMode::Source),
     ] {
-        let reprinted = format_generated(name, &files[name], mode).unwrap();
+        let reprinted = format_hirsel(&files[name], mode);
         assert_eq!(reprinted, files[name], "{name} is not canonical");
     }
 

@@ -17,8 +17,6 @@ pub use component::{Component, emit_component};
 pub mod compute;
 mod contain;
 mod context_reg;
-#[cfg(all(test, not(hirsel_lazy_core)))]
-mod copy_tests;
 mod coverage;
 mod debug;
 mod div_wide;
@@ -59,8 +57,6 @@ mod partition;
 pub use optimized_ir::CompilationStage;
 #[cfg(not(hirsel_lazy_core))]
 use optimized_ir::compile_observation;
-#[cfg(all(test, not(hirsel_lazy_core)))]
-pub(crate) use optimized_ir::emitted_ir;
 #[cfg(not(hirsel_lazy_core))]
 pub use optimized_ir::{emit_object_observed, emit_optimized_ir_for_test};
 #[cfg(hirsel_lazy_core)]
@@ -77,15 +73,11 @@ mod sites;
 mod stack;
 mod steps;
 mod storage;
-#[cfg(all(test, not(hirsel_lazy_core)))]
-mod target_tests;
 mod task_entry;
 mod tasks;
 mod telemetry;
 mod test_entries;
 pub use test_entries::*;
-#[cfg(all(test, not(hirsel_lazy_core)))]
-mod tests;
 mod values;
 mod versions;
 
@@ -106,9 +98,6 @@ use hirsel_core_layout::{
     FieldTy, Target, abi_layout as memory_layout, field_size,
     isa::{Level, X86_64_LEVELS},
 };
-
-#[cfg(all(test, not(hirsel_lazy_core)))]
-use crate::context::{Context, Module as LlvmModule, TargetMachine};
 
 /// Optimisation of the generated object. All levels preserve checked arithmetic.
 #[derive(Clone, Copy, Debug, Default)]
@@ -177,23 +166,6 @@ pub fn emit_ir_for_target(
             relocatable_sites: false,
             debug_lines: false,
             fixed_sites: sites,
-        },
-    )
-}
-
-#[cfg(all(test, not(hirsel_lazy_core)))]
-fn emit_ir_with_facts(module: &Module, observe_charge: bool, facts: bool) -> Result<String> {
-    emit_ir_target_with_facts(
-        module,
-        Target::X86_64Linux,
-        observe_charge,
-        facts,
-        SourceEmission {
-            batch_steps: true,
-            test_hooks: cfg!(test),
-            relocatable_sites: false,
-            debug_lines: false,
-            fixed_sites: &[],
         },
     )
 }

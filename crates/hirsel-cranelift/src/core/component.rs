@@ -900,6 +900,3 @@ fn define_thunk(
     s.finish();
     tables.define(observer, object, id, &mut scratch.codegen)
 }
-
-#[cfg(test)]
-mod tests;

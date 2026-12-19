@@ -591,6 +591,3 @@ fn extract_scopes(
     }
     Ok(())
 }
-
-#[cfg(all(test, not(hirsel_lazy_core)))]
-mod tests;

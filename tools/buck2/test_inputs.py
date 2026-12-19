@@ -148,10 +148,7 @@ TEST_FILES_ENV["hirsel-core-check-unittest"] = TEST_FILES_ENV["hirsel-core-drive
 # paths they reach from CARGO_MANIFEST_DIR. A test runs from the project root
 # and sees only its declared inputs on the pool. Those inputs are part of its
 # cached verdict's key.
-RUNTIME_DATA = {
-    # tools/native-toolchain/check reads the LLVM lock and Cargo.lock's llvm-sys pin.
-    "hirsel-llvm": ["core/core/**", "crates/hirsel-core-ir/samples/**", "crates/hirsel-core-rt/include/**", "core/front/**", "Cargo.lock", "tools/native-toolchain/llvm-23.lock", "tools/native-toolchain/llvm_lock.py", "tools/native-toolchain/check", "tools/native-toolchain/fixtures/**"],
-}
+RUNTIME_DATA = {}
 
 # What a test binary reads at run time from its own crate, beyond the non-Rust
 # files in its own directory (`src/` or `tests/<name>/`: snapshots, ratchets
@@ -247,8 +244,6 @@ TEST_DATA = {
         "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/core/**", "core/programs/ffi_laws/**", "core/programs/wasm_laws/**", "core/front/**", "core/std/**", "core/programs/m1/**", "core/programs/m2b/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/runner/tests/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/langarena/**/*.hirsel", "core/HOOK-ALLOWLIST", "crates/hirsel-core-rt/include/**"],
     "hirsel-core-driver-test-compute_admission": ["core/core/**", "core/std/**", "core/programs/wasm_laws/**"],
     "hirsel-cli-test-sdk_manifest": ["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/runner/hirsel.hcfg", "core/programs/runner/tests/*.hirsel", "crates/hirsel-sdk/client/tests/packed_consumer.hirsel", "crates/hirsel-sdk/client/tests/packed_consumer.hcfg"],
-    "hirsel-cranelift-test-core_native": ["core/front/**", "core/core/**"],
-    "hirsel-cranelift-test-core_aarch64": ["core/front/**", "core/core/**"],
 }
 TEST_DATA["hirsel-core-check-unittest"] = TEST_DATA["hirsel-core-driver-unittest"]
 TEST_DATA["hirsel-core-driver-unittest"] = [

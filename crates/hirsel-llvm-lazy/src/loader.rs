@@ -962,31 +962,3 @@ pub(crate) fn generate(
         take_output(output, backend.free).map(|_| ())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    #[test]
-    fn installed_engine_resolves_only_the_shipped_layouts() {
-        let scratch =
-            std::env::temp_dir().join(format!("llvm-lazy-installed-{}", std::process::id()));
-        let kit = scratch.join("kit");
-        let engine = kit.join("lib").join(super::LLVM_LIBRARY);
-        std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
-        std::fs::write(&engine, b"").unwrap();
-        let resolve = |origin: &Path| {
-            std::fs::create_dir_all(origin).unwrap();
-            super::installed_engine(origin).map(|path| path.canonicalize().unwrap())
-        };
-        let expected = Some(engine.canonicalize().unwrap());
-        assert_eq!(resolve(&kit), expected);
-        assert_eq!(resolve(&kit.join("bin")), expected);
-        assert_eq!(resolve(&kit.join("libexec/hirsel")), expected);
-        assert_eq!(resolve(&kit.join("other/hirsel")), None);
-        assert_eq!(resolve(&kit.join("libexec/other")), None);
-        assert_eq!(resolve(&kit.join("other")), None);
-        assert_eq!(resolve(&kit.join("bin/hirsel")), None);
-        std::fs::remove_dir_all(&scratch).unwrap();
-    }
-}

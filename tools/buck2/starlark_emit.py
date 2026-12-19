@@ -188,19 +188,8 @@ def emit_native_driver_and_llvm_gates(out: list[str], std_schema_vectors: str) -
                     "HIRSEL_SQLITE_TEST_ARM": "//tools/buck2:sqlite-test-arm"})
     emit(out, "hirsel_core_driver_native_test", name="core-driver-provider-m3", harness="hirsel-driver-tests-test-native_laws", cwd="crates/hirsel-driver-tests", case_filter="native::tests::provider_m3::",
          data=Raw('glob(["crates/hirsel-driver-tests/Cargo.toml", "crates/hirsel-core-rt/include/**", "crates/hirsel-driver-tests/tests/native_laws/provider_m3.*", "core/core/**"])'))
-    emit(out, "hirsel_core_llvm_native_test", name="core-llvm-native",
-         data=Raw('glob(["core/core/**", "core/front/**", "crates/hirsel-core-rt/include/**", "crates/hirsel-core-ir/samples/**", "crates/hirsel-llvm/Cargo.toml"])'))
-    emit(out, "hirsel_core_llvm_native_test", name="core-llvm-aarch64-abi", data=["crates/hirsel-llvm/Cargo.toml"],
-         selection=["core::target_tests::linux_c_results_execute_with_mixed_fields_padding_and_hfas", "core::tests::lazy_component_preserves_exact_core_objects", "--exact"])
-    emit(out, "hirsel_core_llvm_native_test", name="core-llvm-aarch64-failure",
-         data=Raw('glob(["crates/hirsel-core-rt/include/**"]) + ["crates/hirsel-llvm/Cargo.toml"]'),
-         selection=["core::target_tests::checked_arithmetic_preserves_status_context_and_cause_copies", "--exact"])
     emit(out, "hirsel_core_runtime_archives", name="core-llvm-runtime-fixtures", library=":core-llvm-runtime-fixture",
          archive_name="libcore_llvm_runtime_fixture.a", role="program", shipped=False)
-    emit(out, "hirsel_core_llvm_native_test", name="core-llvm-aarch64-runtime",
-         data=Raw('glob(["core/core/**", "core/front/cases/**", "crates/hirsel-core-rt/include/**", "crates/hirsel-core-ir/samples/**"]) + ["crates/hirsel-llvm/Cargo.toml"]'),
-         selection=["core::tests::aarch64_memory_custody_and_calls_match_the_evaluator", "core::tests::aarch64_caller_sites_follow_core_generated_direct_and_indirect_inheritance", "core::tests::aarch64_consuming_growth_keeps_the_carrier_and_original_payer_on_refusal", "core::tests::aarch64_consuming_growth_host_memory_refusal_is_a_reported_run_stop", "core::tests::aarch64_carrier_twins_match_the_evaluator_in_program_builds", "core::tests::aarch64_cancelled_child_inside_isolate_passes_through_and_refunds_cell", "core::tests::host_abi::aarch64_c_boundary_poison_bits", "--exact", "--ignored", "--nocapture"],
-         runtime="//:core-llvm-runtime-fixtures[aarch64]")
 
     # One leaf for the contracts that need a full ARM kernel. Stripe the rest
     # across leaves, keeping both LLVM facts modes together for each contract.

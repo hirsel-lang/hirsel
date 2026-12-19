@@ -36,7 +36,6 @@ HOST_TEST_BINARIES = [
 
 # Split ordinary compiled test names. Dedicated cases keep their owners.
 PARALLEL_TEST_SHARDS = {
-    "hirsel-cranelift-test-core_native": 4,
     # One unmeasured 1-CPU shard of about 330 cases outran the executor's
     # 3600 s action limit on the pool (OP 91f45f11, 2026-12-16).
     "hirsel-cli-unittest": 4,

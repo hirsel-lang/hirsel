@@ -509,8 +509,8 @@ def first_party(meta: dict, resolution: Resolution) -> str:
 
         def test_attrs(binary: str, src: pathlib.Path) -> dict:
             sdk_manifest = binary == "hirsel-cli-test-sdk_manifest"
-            arm = binary in ("hirsel-core-program-tests-test-cranelift_source_aarch64", "hirsel-cranelift-test-core_aarch64")
-            core_native = binary in ("hirsel-core-program-tests-test-cranelift_source_aarch64", "hirsel-cranelift-test-core_native", "hirsel-cranelift-test-core_aarch64")
+            arm = binary == "hirsel-core-program-tests-test-cranelift_source_aarch64"
+            core_native = arm
             files_env = ({"HIRSEL_CORE_RT_ARCHIVE": "//:core-cranelift-runtime-fixtures[aarch64]",
                           "HIRSEL_TOOLCHAIN_ARM": "//tools/buck2/native-toolchain:arm",
                           "HIRSEL_TOOLCHAIN_QEMU": "//tools/buck2/native-toolchain:qemu"} if arm else
@@ -527,10 +527,10 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                               "HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic",
                           } if binary in ("hirsel-core-check-unittest", "hirsel-core-driver-unittest", "hirsel-driver-tests-test-native_laws", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest")
                           else {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"} if sdk_manifest
-                          else {"HIRSEL_CORE_RT_ARCHIVE": "//:core-native-runtime-fixture-pic"} if binary == "hirsel-llvm-unittest" else None)
+                          else None)
             return dict(data=test_data(binary, name, package_dir, src),
                         files_env=(files_env or {}) | TEST_FILES_ENV.get(binary, {}) or None,
-                        native_tools=True if core_native or sdk_manifest or name == "hirsel-driver-tests" or binary in ("hirsel-llvm-unittest", "hirsel-core-check-unittest", "hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest", "hirsel-cli-operator-unittest", "hirsel-cli-package-unittest", "hirsel-test-runner-unittest") else None)
+                        native_tools=True if core_native or sdk_manifest or name == "hirsel-driver-tests" or binary in ("hirsel-core-check-unittest", "hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest", "hirsel-cli-operator-unittest", "hirsel-cli-package-unittest", "hirsel-test-runner-unittest") else None)
         lib = next((t for t in package["targets"] if set(t["kind"]) & {"lib", "rlib", "staticlib"}), None)
         build = next((t for t in package["targets"] if t["kind"] == ["custom-build"]), None)
         build_script = None

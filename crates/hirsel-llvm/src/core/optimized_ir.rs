@@ -54,11 +54,6 @@ pub fn emit_object_observed(
     compile(module, opt, |_| (), observer).map(|(bytes, ())| bytes)
 }
 
-#[cfg(all(test, not(hirsel_lazy_core)))]
-pub(crate) fn emitted_ir(module: &Module, opt: Optimization) -> Result<String> {
-    compile(module, opt, |llvm| llvm.text(), |_| ()).map(|(_, ir)| ir)
-}
-
 #[cfg(not(hirsel_lazy_core))]
 fn compile<R>(
     module: &Module,

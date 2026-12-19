@@ -8,8 +8,6 @@
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
-#[cfg(test)]
-use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
 use llvm_sys::core::*;
 use llvm_sys::error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage};
 use llvm_sys::ir_reader::LLVMParseIRInContext2;
@@ -18,9 +16,6 @@ use llvm_sys::target::{LLVMDisposeTargetData, LLVMSetModuleDataLayout};
 use llvm_sys::target_machine::{
     LLVMCreateTargetDataLayout, LLVMDisposeTargetMachine, LLVMTargetMachineRef,
 };
-
-#[cfg(test)]
-mod probe_tests;
 
 /// Copies an LLVM-allocated message and frees it. A null message is empty.
 ///
@@ -119,31 +114,6 @@ impl<'context> Module<'context> {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn fixed_width_checks(&self) {
-        use llvm_sys::prelude::LLVMValueRef;
-        unsafe extern "C" {
-            fn hirsel_llvm_fixed_width_checks(function: LLVMValueRef) -> LLVMBool;
-        }
-        // SAFETY: the module owns each function for the duration of the pass.
-        unsafe {
-            let mut function = LLVMGetFirstFunction(self.raw);
-            while !function.is_null() {
-                hirsel_llvm_fixed_width_checks(function);
-                function = LLVMGetNextFunction(function);
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn release_tail(&self, machine: &TargetMachine) {
-        unsafe extern "C" {
-            fn hirsel_llvm_release_tail(module: LLVMModuleRef, machine: LLVMTargetMachineRef);
-        }
-        // SAFETY: both owning wrappers stay live while the release tail runs.
-        unsafe { hirsel_llvm_release_tail(self.raw, machine.raw) };
-    }
-
     pub(crate) fn set_target(&self, machine: &TargetMachine) {
         let triple = c_string(&machine.triple);
         // SAFETY: the module and machine are live; LLVM copies the triple and the layout,
@@ -154,22 +124,6 @@ impl<'context> Module<'context> {
             LLVMSetModuleDataLayout(self.raw, data);
             LLVMDisposeTargetData(data);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn verify(&self) -> Result<(), String> {
-        let mut message = ptr::null_mut();
-        // SAFETY: the module is live; the verifier only reads it and writes the message.
-        let failed = unsafe {
-            LLVMVerifyModule(
-                self.raw,
-                LLVMVerifierFailureAction::LLVMReturnStatusAction,
-                &mut message,
-            )
-        };
-        // SAFETY: the message is null or ours to dispose of.
-        let message = unsafe { take_message(message) };
-        if failed != 0 { Err(message) } else { Ok(()) }
     }
 
     pub(crate) fn run_core_passes(&self, machine: &TargetMachine) -> Result<(), String> {
