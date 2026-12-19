@@ -77,8 +77,10 @@ Refused edits:
 
 - Make the region block's value `w` instead of `w.len`: refused, LANG-11 at 29:7, the bound's
   body must be the `u64` that `measure` returns.
+  <!-- hirsel-edit {"example":1,"line":29,"op":"replace","original":"      w.len","replacement":"      w","rule":"LANG-11","primary_line":29,"primary_column":7,"anchor":"w"} -->
 - Drop the region from `Word`'s field (`type Word[in r] { text: Text, len: u64 }`): refused,
   MEM-6 at 2:19, a stored region field names its region.
+  <!-- hirsel-edit {"example":1,"line":2,"op":"replace","original":"type Word[in r] { text: Text in r, len: u64 }","replacement":"type Word[in r] { text: Text, len: u64 }","rule":"MEM-6","primary_line":2,"primary_column":19,"anchor":"text"} -->
 
 ## 2. Expression tree in one compact blob
 
@@ -147,8 +149,10 @@ Refused edits:
 - Bind a link as a value: replace `eval(a)` with `{ let k: Link[Expr] = a; eval(k) }`:
   refused, LANG-11 at 17:61, `a` is a view of the target, since a link is never a value
   (MEM-10).
+  <!-- hirsel-edit {"example":2,"line":17,"op":"replace","original":"  match e { Num(n) => n, Add(a, b) => eval(a) + eval(b) }","replacement":"  match e { Num(n) => n, Add(a, b) => { let k: Link[Expr] = a; eval(k) } + eval(b) }","rule":"LANG-11","primary_line":17,"primary_column":61,"anchor":"a"} -->
 - Add a variant `Str(String)` to `Expr`: refused, MEM-9 at 2:72, a compact type has no own
   field.
+  <!-- hirsel-edit {"example":2,"line":2,"op":"replace","original":"@compact(u32) type Expr = Num(u64) | Add(Link[Expr], Link[Expr])","replacement":"@compact(u32) type Expr = Num(u64) | Add(Link[Expr], Link[Expr]) | Str(String)","rule":"MEM-9","primary_line":2,"primary_column":72,"anchor":"String"} -->
 
 ## 3. Tallying words, and a refused push
 
@@ -233,8 +237,10 @@ Refused edits:
 
 - Drop the `?` after `say(out, "distinct ", map.len(m))`: refused, LANG-18 at 55:3, an
   expression statement whose value is a `Result`.
+  <!-- hirsel-edit {"example":3,"line":55,"op":"replace","original":"  say(out, \"distinct \", map.len(m))?","replacement":"  say(out, \"distinct \", map.len(m))","rule":"LANG-18","primary_line":55,"primary_column":3,"anchor":"say"} -->
 - Grow `ws` while iterating it: insert `for w in ws { list.push(mut ws, "d") }` before `let m`:
   refused, OWN-10 at 53:27, `ws` is frozen by the loop.
+  <!-- hirsel-edit {"example":3,"line":53,"op":"before","original":"  let m = tally(ws)","replacement":"  for w in ws { list.push(mut ws, \"d\") }","rule":"OWN-10","primary_line":53,"primary_column":27,"anchor":"mut"} -->
 
 ## 4. Pieces shared between a document and its undo list
 
@@ -298,8 +304,10 @@ Refused edits:
 
 - Insert `type Doc: send { pieces: List[Rc[Piece]] }` as line 3: refused, CONC-2 at 3:18,
   `pieces` holds an `Rc`, which is not `send`.
+  <!-- hirsel-edit {"example":4,"line":3,"op":"before","original":"","replacement":"type Doc: send { pieces: List[Rc[Piece]] }","rule":"CONC-2","primary_line":3,"primary_column":18,"anchor":"pieces"} -->
 - Use `first` after `try_unwrap`: insert `let again = rc.share(first)` before the last
   `Ok(())`: refused, OWN-5 at 39:24, `first` was moved.
+  <!-- hirsel-edit {"example":4,"line":39,"op":"before","original":"  Ok(())","replacement":"  let again = rc.share(first)","rule":"OWN-5","primary_line":39,"primary_column":24,"anchor":"first"} -->
 
 ## 5. Cleanup order and fallible close
 
@@ -360,8 +368,10 @@ Refused edits:
 
 - Close `c` twice: repeat the line `close(take c)?`: refused, OWN-5 at 26:9, `c` was
   moved.
+  <!-- hirsel-edit {"example":5,"line":26,"op":"before","original":"  Ok(())","replacement":"  close(take c)?","rule":"OWN-5","primary_line":26,"primary_column":9,"anchor":"take"} -->
 - Use `?` in the finalizer: `drop(s) { stdout.write(s.out, s.name)? }`: refused, FAIL-11 at
   4:40, no `?` in a finalizer.
+  <!-- hirsel-edit {"example":5,"line":4,"op":"replace","original":"  drop(s) { let _ = stdout.write(s.out, \"drop \"); let _ = stdout.write(s.out, s.name) }","replacement":"  drop(s) { stdout.write(s.out, s.name)? }","rule":"FAIL-11","primary_line":4,"primary_column":40,"anchor":"?"} -->
 
 ## 6. Three tasks with bounded channels
 
@@ -434,8 +444,10 @@ Refused edits:
 
 - Receive from `rx1` after it moved into `ends`: insert `let _ = channel.receive(rx1)`
   before `let mut total`: refused, OWN-5 at 42:27, `rx1` was moved.
+  <!-- hirsel-edit {"example":6,"line":42,"op":"before","original":"  let mut total: u64 = 0","replacement":"  let _ = channel.receive(rx1)","rule":"OWN-5","primary_line":42,"primary_column":27,"anchor":"rx1"} -->
 - Give `Ends` a field `seen: Rc[u64]`: refused, CONC-2 at 2:62, `seen` holds an `Rc`, which
   is not `send`.
+  <!-- hirsel-edit {"example":6,"line":2,"op":"replace","original":"type Ends: send { input: Receiver[u64], output: Sender[u64] }","replacement":"type Ends: send { input: Receiver[u64], output: Sender[u64], seen: Rc[u64] }","rule":"CONC-2","primary_line":2,"primary_column":62,"anchor":"seen"} -->
 
 ## 7. A child's failure is a value at join
 
@@ -484,8 +496,10 @@ Refused edits:
 
 - Use `xs` after the spawn: insert `let n = list.len(xs)` before `match task.join`:
   refused, OWN-5 at 17:20, `xs` was moved.
+  <!-- hirsel-edit {"example":7,"line":17,"op":"before","original":"  match task.join(take h) {","replacement":"  let n = list.len(xs)","rule":"OWN-5","primary_line":17,"primary_column":20,"anchor":"xs"} -->
 - Pass `xs` to the spawn without `take`: refused, OWN-7 at 16:41, a `take` parameter needs
   `take xs` for a place.
+  <!-- hirsel-edit {"example":7,"line":16,"op":"replace","original":"  let h = task.spawn(tasks, bytes 4096, take xs, sum)","replacement":"  let h = task.spawn(tasks, bytes 4096, xs, sum)","rule":"OWN-7","primary_line":16,"primary_column":41,"anchor":"xs"} -->
 
 ## 8. A JSON document written in place
 
@@ -668,5 +682,7 @@ Refused edits:
 
 - Replace `writer.append(..)?` on line 87 with `let _ = writer.append(..)`: refused, MEM-4 at
   87:17, a writer call's result is propagated or returned.
+  <!-- hirsel-edit {"example":8,"line":87,"op":"replace","original":"        writer.append(mut xs, fn(take x: Writer[Json, in r]) -> Result[Child[Json], BuildError] { value(s, mut i, take x) })?","replacement":"        let _ = writer.append(mut xs, fn(take x: Writer[Json, in r]) -> Result[Child[Json], BuildError] { value(s, mut i, take x) })","rule":"MEM-4","primary_line":87,"primary_column":17,"anchor":"writer"} -->
 - Add a variant `Ref(Link[Json])` to `Json`: refused, LANG-12 at 101:37, `Json` is no longer
   `streamable`.
+  <!-- hirsel-edit {"example":8,"line":2,"op":"replace","original":"@compact(u32) type Json = Null | False | True | Num(u64) | Str(Text) | Arr(IndexedSpan[Json])","replacement":"@compact(u32) type Json = Null | False | True | Num(u64) | Str(Text) | Arr(IndexedSpan[Json]) | Ref(Link[Json])","rule":"LANG-12","primary_line":101,"primary_column":37,"anchor":"fn"} -->

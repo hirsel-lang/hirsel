@@ -304,6 +304,50 @@ def check_onboarding_release_versions(root):
                 yield f'{rel_path}: HIRSEL_VERSION={tag} drifts from latest {latest}'
 
 
+def commands_gated_docs(root):
+    registry = root / 'docs/gated-documents.txt'
+    if not registry.is_file():
+        return []
+    found = []
+    for line in registry.read_text(encoding='utf-8').splitlines():
+        if not line.strip() or line.startswith('#'):
+            continue
+        path, _, rest = line.partition(' ')
+        if path.startswith('rendered:') or rest.startswith('exempt:'):
+            continue
+        if 'commands' in rest.split():
+            found.append(root / path)
+    return found
+
+
+def check_command_refs(root, doc, text, commands, flags):
+    refs = list(references(text))
+    # Positive control: every checked doc quotes code, so a doc with no
+    # references means extraction (CODE_SPAN, FENCE) stopped matching.
+    if not refs:
+        yield f'{doc.relative_to(root)}: no code spans or shell commands extracted'
+    for line, ref in refs:
+        location = f'{doc.relative_to(root)}:{line}'
+        if REPO_PATH.fullmatch(ref):
+            continue
+
+        command = COMMAND.match(ref)
+        if command:
+            name, child = command.groups()
+            if name not in commands:
+                yield f'{location}: unknown Hirsel command {name}'
+            elif child and commands[name] and child not in commands[name]:
+                yield f'{location}: unknown Hirsel command {name} {child}'
+            elif name == 'help' and child and child not in commands:
+                yield f'{location}: unknown Hirsel command {child}'
+        if command or ref.startswith(('--', 'hirsel --')) or ref.split(' ', 1)[0] in commands:
+            # A bare -- forwards the rest of the example to the program.
+            arguments = re.split(r'(?<![\w/-])--(?=\s|$)|\s+#', ref, maxsplit=1)[0]
+            for flag in FLAG.findall(arguments):
+                if flag not in flags:
+                    yield f'{location}: unknown Hirsel flag {flag}'
+
+
 def check(root):
     yield from check_onboarding_release_versions(root)
     packing_terms = subprocess.run(
@@ -324,35 +368,13 @@ def check(root):
         yield 'docs/building.md: The installation command must match STANDALONE_INSTALLER'
 
     commands, flags = cli_names(root)
-    docs = sorted([*(root / name for name in DOCS), *(root / 'docs/spec').glob('*.md')])
-    for doc in docs:
+    ref_docs = set([*(root / name for name in DOCS), *(root / 'docs/spec').glob('*.md')])
+    all_docs = sorted(ref_docs | set(commands_gated_docs(root)))
+    for doc in all_docs:
         text = doc.read_text(encoding='utf-8')
-        yield from reference_errors(root, doc, text)
-        refs = list(references(text))
-        # Positive control: every checked doc quotes code, so a doc with no
-        # references means extraction (CODE_SPAN, FENCE) stopped matching.
-        if not refs:
-            yield f'{doc.relative_to(root)}: no code spans or shell commands extracted'
-        for line, ref in refs:
-            location = f'{doc.relative_to(root)}:{line}'
-            if REPO_PATH.fullmatch(ref):
-                continue
-
-            command = COMMAND.match(ref)
-            if command:
-                name, child = command.groups()
-                if name not in commands:
-                    yield f'{location}: unknown Hirsel command {name}'
-                elif child and commands[name] and child not in commands[name]:
-                    yield f'{location}: unknown Hirsel command {name} {child}'
-                elif name == 'help' and child and child not in commands:
-                    yield f'{location}: unknown Hirsel command {child}'
-            if command or ref.startswith(('--', 'hirsel --')) or ref.split(' ', 1)[0] in commands:
-                # A bare -- forwards the rest of the example to the program.
-                arguments = re.split(r'(?<![\w/-])--(?=\s|$)|\s+#', ref, maxsplit=1)[0]
-                for flag in FLAG.findall(arguments):
-                    if flag not in flags:
-                        yield f'{location}: unknown Hirsel flag {flag}'
+        if doc in ref_docs:
+            yield from reference_errors(root, doc, text)
+        yield from check_command_refs(root, doc, text, commands, flags)
 
 
 def main():

@@ -4,6 +4,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -107,6 +108,181 @@ class DocGateTests(GitRepoMixin, unittest.TestCase):
             errors = list(doc_gate.check(root))
         self.assertTrue(any("does not exist" in err for err in errors), errors)
 
+    def test_real_examples_page_parses_and_all_16_edits_match_anchors(self):
+        page = (ROOT / "docs/examples.md").read_text(encoding="utf-8")
+        examples = doc_gate.parse_examples_page(page)
+        self.assertEqual([e["number"] for e in examples], list(range(1, 9)))
+        self.assertEqual(sum(len(e["edits"]) for e in examples), 16)
+        for example in examples:
+            self.assertEqual(len(example["edits"]), 2)
+            for edit in example["edits"]:
+                edited = doc_gate.apply_example_edit(example["source"], edit)
+                self.assertNotEqual(edited, example["source"])
+        ex3_edit = examples[2]["edits"][0]
+        self.assertEqual((ex3_edit["rule"], ex3_edit["primary_line"], ex3_edit["primary_column"], ex3_edit["anchor"]),
+                         ("LANG-18", 55, 3, "say"))
+
+    def _examples_fixture(self):
+        root = self.make_repo()
+        self.write(root, "docs/gated-documents.txt", "docs/examples.md fences\n")
+        page = (
+            "# Examples\n\n"
+            "## 1. First\n\n"
+            "```hirsel run\n"
+            "pub fn main(out: Stdout) -> Result[(), WriteError] {\n"
+            "  stdout.write(out, \"ok\\n\")\n"
+            "}\n"
+            "```\n\n"
+            "Output:\n\n"
+            "```text\n"
+            "ok\n"
+            "```\n\n"
+            "Outcome: success.\n\n"
+            "Refused edits:\n\n"
+            "- Break line 2: refused, LANG-11 at 2:3.\n"
+            '  <!-- hirsel-edit {"example":1,"line":2,"op":"replace","original":"  stdout.write(out, \\"ok\\\\n\\")","replacement":"  bad(out)","rule":"LANG-11","primary_line":2,"primary_column":3,"anchor":"bad"} -->\n'
+            "- Break line 3: refused, OWN-5 at 3:3.\n"
+            '  <!-- hirsel-edit {"example":1,"line":3,"op":"before","original":"}","replacement":"  moved","rule":"OWN-5","primary_line":3,"primary_column":3,"anchor":"moved"} -->\n\n'
+            "## 2. Second\n\n"
+            "```hirsel run\n"
+            "pub fn main(out: Stdout) -> Result[(), WriteError] {\n"
+            "  let _ = stdout.write(out, \"drop\\n\")\n"
+            "  core.fail(\"stop\")\n"
+            "}\n"
+            "```\n\n"
+            "Output:\n\n"
+            "```text\n"
+            "drop\n"
+            "```\n\n"
+            "Outcome: fails with Fail(\"stop\") at 3:3.\n\n"
+            "Refused edits:\n\n"
+            "- Break line 2: refused, FAIL-11 at 2:11.\n"
+            '  <!-- hirsel-edit {"example":2,"line":2,"op":"replace","original":"  let _ = stdout.write(out, \\"drop\\\\n\\")","replacement":"  let _ = ?","rule":"FAIL-11","primary_line":2,"primary_column":11,"anchor":"?"} -->\n'
+            "- Break line 3: refused, MEM-4 at 3:3.\n"
+            '  <!-- hirsel-edit {"example":2,"line":3,"op":"replace","original":"  core.fail(\\"stop\\")","replacement":"  drop_it","rule":"MEM-4","primary_line":3,"primary_column":3,"anchor":"drop_it"} -->\n'
+        )
+        self.write(root, "docs/examples.md", page)
+        return root, page
+
+    @staticmethod
+    def _mock_runner(extra_diag=False, unserved_ex2=False):
+        def run(command, cwd, _env):
+            src = (cwd / "main.hirsel").read_text(encoding="utf-8")
+            sub = command[1]
+            if sub == "run":
+                if "core.fail" in src:
+                    if unserved_ex2:
+                        return subprocess.CompletedProcess(command, 70, "", "Tasks requires a staged live target shell\n")
+                    return subprocess.CompletedProcess(command, 101, "drop\n", "Fail at main.hirsel:3:3\n")
+                return subprocess.CompletedProcess(command, 0, "ok\n", "")
+            for needle, rule, line, col in (
+                ("bad(out)", "LANG-11", 2, 3),
+                ("moved", "OWN-5", 3, 3),
+                ("let _ = ?", "FAIL-11", 2, 11),
+                ("drop_it", "MEM-4", 3, 3),
+            ):
+                if needle in src:
+                    diags = [{"rule": rule, "primary": {"line": line, "column": col}, "message": "refused"}]
+                    if extra_diag:
+                        diags.append({"rule": "LANG-18", "primary": {"line": 1, "column": 1}, "message": "extra"})
+                    return subprocess.CompletedProcess(
+                        command, 1, json.dumps({"v": 2, "result": {"accepted": False}, "diagnostics": diags}), ""
+                    )
+            return subprocess.CompletedProcess(
+                command, 0, json.dumps({"v": 2, "result": {"accepted": True}, "diagnostics": []}), ""
+            )
+        return run
+
+    def test_examples_verifier_passes_and_catches_all_six_mutations(self):
+        root, page = self._examples_fixture()
+        runner = self._mock_runner()
+        self.assertEqual(
+            doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner),
+            [],
+        )
+
+        # 1. Changed output byte.
+        self.write(root, "docs/examples.md", page.replace("```text\nok\n```", "```text\nOK\n```"))
+        errs = doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner)
+        self.assertTrue(any("stdout mismatch" in e for e in errs), errs)
+
+        # 2. Intentional failure changed to success.
+        self.write(root, "docs/examples.md", page.replace('Outcome: fails with Fail("stop") at 3:3.', "Outcome: success."))
+        errs = doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner)
+        self.assertTrue(any("expected exit 0" in e for e in errs), errs)
+
+        # 3. Deleted example.
+        self.write(root, "docs/examples.md", page.split("## 2. Second")[0])
+        errs = doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner)
+        self.assertTrue(any("expected 2 examples, found 1" in e for e in errs), errs)
+
+        # 4. Duplicated edit.
+        dup_line = next(line for line in page.splitlines() if "hirsel-edit" in line)
+        self.write(root, "docs/examples.md", page.replace(dup_line, dup_line + "\n" + dup_line, 1))
+        with self.assertRaisesRegex(ValueError, "duplicate hirsel-edit"):
+            doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner)
+
+        # 5. Shifted column (both prose drift and synchronized metadata shift).
+        self.write(root, "docs/examples.md", page.replace("LANG-11 at 2:3", "LANG-11 at 2:4"))
+        with self.assertRaisesRegex(ValueError, "prose bullet must cite"):
+            doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner)
+        self.write(
+            root,
+            "docs/examples.md",
+            page.replace("LANG-11 at 2:3", "LANG-11 at 2:4").replace('"primary_column":3,"anchor":"bad"', '"primary_column":4,"anchor":"bad"'),
+        )
+        errs = doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner)
+        self.assertTrue(any("anchor 'bad' not at 2:4" in e for e in errs), errs)
+
+        # 6. Changed old line.
+        self.write(root, "docs/examples.md", page.replace('"original":"  core.fail(\\"stop\\")"', '"original":"  other()"'))
+        errs = doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=runner)
+        self.assertTrue(any("old line 3 does not match page" in e for e in errs), errs)
+
+        # Unlisted extra diagnostic and unserved base blocking both edits.
+        self.write(root, "docs/examples.md", page)
+        errs = doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=self._mock_runner(extra_diag=True))
+        self.assertTrue(any("diagnostics" in e for e in errs), errs)
+        errs = doc_gate.verify_examples(root, root / "hirsel", expected_examples=2, runner=self._mock_runner(unserved_ex2=True))
+        self.assertTrue(any("example 2 run: unserved" in e for e in errs), errs)
+        self.assertEqual(sum("unverified because base example 2 failed" in e for e in errs), 2, errs)
+
+    def test_verify_fences_checks_registry_fences_and_fences_std(self):
+        root, _ = self._examples_fixture()
+        self.write(
+            root,
+            "docs/gated-documents.txt",
+            "docs/examples.md fences\ndocs/std-guide.md fences-std\ndocs/core-guide.md fences\n",
+        )
+        self.write(
+            root,
+            "docs/std-guide.md",
+            "# Std\n\n```hirsel\nfn ok() {}\n```\n\n```hirsel\n// refused: OWN-5\nfn bad() {}\n```\n",
+        )
+        self.write(root, "docs/core-guide.md", "# Core\n\n```hirsel\nfn core_only() {}\n```\n")
+        seen_locks = {}
+
+        def run(command, cwd, env):
+            src = (cwd / "main.hirsel").read_text(encoding="utf-8")
+            lock = (cwd / "hirsel.lock").read_text(encoding="utf-8")
+            if "fn ok()" in src:
+                seen_locks["std"] = '"std@1"' in lock
+                return subprocess.CompletedProcess(command, 0, json.dumps({"v": 2, "result": {"accepted": True}, "diagnostics": []}), "")
+            if "fn core_only()" in src:
+                seen_locks["core"] = '"std@1"' in lock
+                return subprocess.CompletedProcess(command, 0, json.dumps({"v": 2, "result": {"accepted": True}, "diagnostics": []}), "")
+            if "fn bad()" in src:
+                return subprocess.CompletedProcess(
+                    command, 1,
+                    json.dumps({"v": 2, "result": {"accepted": False}, "diagnostics": [{"rule": "OWN-5", "primary": {"line": 2, "column": 1}, "message": "moved"}]}),
+                    "",
+                )
+            return self._mock_runner()(command, cwd, env)
+
+        with patch.object(doc_gate, "verify_examples", return_value=[]):
+            self.assertEqual(doc_gate.verify_fences(root, root / "hirsel", runner=run), [])
+        self.assertEqual(seen_locks, {"std": True, "core": False})
+
 
 class CheckDocRefsTests(GitRepoMixin, unittest.TestCase):
     def _fixture(self):
@@ -169,6 +345,16 @@ if name == "--version" {}
         errors = list(check_doc_refs.check(root))
         self.assertTrue(any("STANDALONE_INSTALLER" in e for e in errors), errors)
         self.assertTrue(any("unknown Hirsel command bogus" in e for e in errors), errors)
+
+    def test_checks_commands_gated_documents_from_registry(self):
+        root = self._fixture()
+        self.write(root, "docs/gated-documents.txt", "docs/custom-cli.md commands\n")
+        self.write(root, "docs/custom-cli.md", "# Custom CLI\n\nRun `hirsel build --release`.\n")
+        self.assertEqual(list(check_doc_refs.check(root)), [])
+        self.write(root, "docs/custom-cli.md", "# Custom CLI\n\nRun `hirsel bogus-cmd` and `hirsel build --bogus-flag`.\n")
+        errors = list(check_doc_refs.check(root))
+        self.assertTrue(any("docs/custom-cli.md" in e and "unknown Hirsel command bogus-cmd" in e for e in errors), errors)
+        self.assertTrue(any("docs/custom-cli.md" in e and "unknown Hirsel flag --bogus-flag" in e for e in errors), errors)
 
 
 class CheckAgentDocsTests(unittest.TestCase):
