@@ -100,6 +100,14 @@ def _package_archives(packages):
         archives.update(dep[ToolchainPackageInfo].archives)
     return archives
 
+_COMPILER_TOOLCHAIN_SOURCES = {"source": "compiler/hirsel-source/", "hcompiler": "compiler/hirsel-compiler/", "workspace_analysis": "compiler/hirsel-workspace-analysis/"}
+
+def _toolchain_source_dest(package, short_path):
+    prefix = _COMPILER_TOOLCHAIN_SOURCES.get(package)
+    if prefix != None and short_path.startswith(prefix):
+        return "programs/{}/{}".format(package, short_path.removeprefix(prefix))
+    return short_path.removeprefix("core/")
+
 def _toolchain_package_impl(ctx):
     # One toolchain package other than std, packed alone from
     # core/programs/<package> as <package>-<major>.hpkg by
@@ -107,7 +115,7 @@ def _toolchain_package_impl(ctx):
     # come in as their own actions' archives, so each package is its own
     # cached remote action and independent packages pack in parallel.
     sources = ctx.actions.symlinked_dir("library-sources", {
-        src.short_path.removeprefix("core/"): src
+        _toolchain_source_dest(ctx.attrs.package, src.short_path): src
         for src in ctx.attrs.sources
     })
     archive = ctx.actions.declare_output(ctx.attrs.archive)
@@ -148,7 +156,12 @@ _toolchain_package = rule(
 
 def hirsel_toolchain_package(name, hirsel, package, archive, deps, closed_example = None):
     sources = native.glob(["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"], exclude = ["core/std/tests/**"])
-    sources += native.glob(["core/programs/{}/**/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
+    compiler_prefix = _COMPILER_TOOLCHAIN_SOURCES.get(package)
+    if compiler_prefix != None:
+        exclude = ["{}tests/**".format(compiler_prefix)] + (["{}main.hirsel".format(compiler_prefix), "{}guest_*.hirsel".format(compiler_prefix), "{}prepared_app*.hirsel".format(compiler_prefix)] if package == "hcompiler" else [])
+        sources += native.glob(["{}*.hirsel".format(compiler_prefix)], exclude = exclude) + ["core/programs/{}/hirsel.hcfg".format(package)]
+    else:
+        sources += native.glob(["core/programs/{}/**/*.hirsel".format(package)]) + ["core/programs/{}/hirsel.hcfg".format(package)]
     if closed_example:
         sources.append("core/programs/{}/{}/hirsel.hcfg".format(package, closed_example))
     _toolchain_package(name = name, hirsel = _arm_cross_dep(hirsel),

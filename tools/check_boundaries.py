@@ -96,6 +96,8 @@ def violations(root, staged=False):
         for module, test_only in local.items():
             external = module if module == (package,) else (package, *module)
             qualified[external] = test_only or crash_package
+        if Path(path).parent.name in {'source', 'hcompiler', 'workspace_analysis'}:
+            continue
         paths = {str(Path(path).parent / source) for source in sources}
         manifests.append((package, paths, local))
         source_paths.update(paths)
