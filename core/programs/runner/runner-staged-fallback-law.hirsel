@@ -1,0 +1,516 @@
+// L61 fallback (§4 "Pipelining"): a staged round the Release cannot install is discarded,
+// and the Release runs the round as usual. Each case drives the publisher mailbox to two
+// views and compares every observation with an unstaged control that receives the same
+// Releases in the same grouping: the round's group bytes, the replies, the fences, R and
+// the publisher's charge, on that Release and on one later change to both read sets.
+//
+// View A is q1 (reads key 0, answers rows [1, 2]); view B is q_range_prefix(2) (scans
+// keys 1 and 2, answers row 2). Base a holds 0=1 1=3 2=4 3=5; v writes 0=2 2=7, w writes
+// 2=6 and x writes 0=9 2=8, so every change alters row 2 and with it both answers.
+
+const FALLBACK_SMALL: u64 = 16384u64
+
+const FALLBACK_LARGE: u64 = 131072u64
+
+// A's query admits less than B's, so staging at B's allowance prepares A and then cannot
+// admit B: a failure after one view has prepared.
+fn fallback_split_place(mut r: Registry[(), Qh]) -> Result[(), RegisterError] {
+    query(mut r, q1, law_query_slots()?, FALLBACK_SMALL, DEFAULT_STEPS)?
+    query(mut r, q_range_prefix, law_query_slots()?, FALLBACK_LARGE, DEFAULT_STEPS)
+}
+
+// Both queries admit B's allowance, so staging at that allowance is exhausted before the
+// first view: the round's own bookkeeping already holds part of the staging space.
+fn fallback_even_place(mut r: Registry[(), Qh]) -> Result[(), RegisterError] {
+    query(mut r, q1, law_query_slots()?, FALLBACK_LARGE, DEFAULT_STEPS)?
+    query(mut r, q_range_prefix, law_query_slots()?, FALLBACK_LARGE, DEFAULT_STEPS)
+}
+
+// Supersede: staged at v, released at w with no plan for w.
+// PartialFailure: staging fails after view A prepared; released at v.
+// Exhausted: staging space runs out before any view; released at v.
+// Coalesced: staged at v, then Releases v and w arrive as one run; the run releases w.
+type FallbackCase: key = Supersede | PartialFailure | Exhausted | Coalesced
+
+fn fallback_name(case: FallbackCase) -> String {
+    match case {
+        Supersede => string.from("supersede"),
+        PartialFailure => string.from("partial failure"),
+        Exhausted => string.from("exhausted staging"),
+        Coalesced => string.from("coalesced release"),
+    }
+}
+
+fn fallback_write(
+    mut db: store.Db,
+    data: store.Table[u64, u64],
+    first: (u64, u64),
+    second: (u64, u64),
+) waits {
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(data), first, second),
+        fn(mut tx, call_env) -> Result[(), store.Error] {
+            store.put(mut tx, call_env.0, call_env.1.0, call_env.1.1)?
+            store.put(mut tx, call_env.0, call_env.2.0, call_env.2.1)
+        },
+    )
+    match take done {
+        Ok(Committed(_)) => (),
+        _ => fail("L61 fallback: a fixture write"),
+    }
+}
+
+fn fallback_arg(limit: u32) -> Bytes {
+    let ca: std.codec.Codec[u32] = std.codec.of()
+    let mut a: Bytes = list.new()
+    result.unwrap(std.codec.encode(ca, mut a, limit))
+    a
+}
+
+fn fallback_input(
+    f: StaticFn[fn(store.Tx, Qh, take u32) -> Result[Answer[()], Capacity]],
+    limit: u32,
+) -> SubscriptionInput {
+    SubscriptionInput(
+        required: None,
+        grants: None,
+        room: None,
+        key: arc.new(query_key(f)),
+        arg: fallback_arg(limit),
+        caller: arc.new(law_caller(1u64)),
+    )
+}
+
+type FallbackOwner {
+    from: Receiver[WireEvent],
+    to: WirePort,
+    admitted: Receiver[Admit],
+    closing: Sender[()],
+    fence: Latest[Fence]
+}
+
+fn fallback_join(to: PublisherPost) -> FallbackOwner waits {
+    let (events, from): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(8u64)
+    let (told, admitted): (Sender[Admit], Receiver[Admit]) = channel.new(1u64)
+    let (closing, closed): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let fence = latest.new(arc.new(std.http.ReleaseFence(prior: 0u64, latest: 0u64)))
+    let port = wire_port(channel.sender(events))
+    let join = Join(
+        to: wire_port(take events),
+        told: take told,
+        mark: None,
+        closed: Some(take closed),
+        identity: None,
+        fence: Some(latest.handle(fence)),
+        progress: None,
+        taken: None,
+        first: None,
+        http_credit: None,
+    )
+    result.unwrap(send_input(to, Joined(take join)))
+    FallbackOwner(
+        from: take from,
+        to: take port,
+        admitted: take admitted,
+        closing: take closing,
+        fence: take fence,
+    )
+}
+
+fn fallback_admitted(owner: FallbackOwner, who: u64) -> Result[(), String] waits {
+    let Ok(Admit(who: admitted, ..)) = channel.receive(owner.admitted) else {
+        return Error("L61 fallback: an owner was not admitted")
+    }
+    if admitted != who {
+        return Error("L61 fallback: an owner was admitted under another number")
+    }
+    let Ok(WireEvent(e: JoinReady)) = channel.receive(owner.from) else {
+        return Error("L61 fallback: an owner did not become ready")
+    }
+    Ok(())
+}
+
+// One Release with one reply owed to owner 1, so every Release carries a reply row.
+fn fallback_release(
+    version: u64,
+    take snapshot: store.Snapshot,
+    owner: FallbackOwner,
+    p: u64,
+) -> PubIn {
+    let mut answers = no_owed()
+    let mut reply: Bytes = list.new()
+    std.codec.put_u64(mut reply, p)
+    owe_to(
+        mut answers,
+        1u64,
+        owner.to,
+        DeliveryRow(stream: no_arg(), p: p, outcome: Immediate(Returned(take reply)), credit: None),
+    )
+    Released(Release(version: Some(version), snapshot: Some(take snapshot), owed: take answers))
+}
+
+// Appends one Update's observable content: version, group bytes, ends, row and due counts,
+// and each reply's stream, position and outcome bytes. Returns the version and the
+// number of ended subscriptions.
+fn fallback_note(mut out: Bytes, take event: WireEvent) -> (u64, u64) {
+    let WireEvent(e: FromRunner(Notice(e: Updated(received)))) = take event else {
+        fail("L61 fallback: expected a publisher Update")
+    }
+    let outcome_codec: std.codec.Codec[Outcome] = std.codec.of()
+    std.codec.put_u64(mut out, received.version)
+    let mut ended = 0u64
+    match view received.content {
+        None => std.codec.put_u64(mut out, 0u64),
+        Some(owed) => {
+            if owe_is_reset(owed) {
+                std.codec.put_u64(mut out, 2u64)
+            } else {
+                std.codec.put_u64(mut out, 1u64)
+            }
+            let content = owe_content_view(owed)
+            std.codec.put_u64(mut out, list.len(content.groups))
+            for group in content.groups {
+                std.codec.put_u64(mut out, int.widen(group.sub))
+                std.codec.put_u64(
+                    mut out,
+                    if group.complete {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                )
+                std.codec.put_u64(mut out, list.len(group.payload))
+                list.append(mut out, group.payload)
+            }
+            ended = list.len(content.ended)
+            std.codec.put_u64(mut out, ended)
+            for end in content.ended {
+                std.codec.put_u64(mut out, int.widen(end.sub))
+                std.codec.put_u64(mut out, end.version)
+                result.unwrap(std.codec.encode(outcome_codec, mut out, clone(end.outcome)))
+            }
+            std.codec.put_u64(mut out, list.len(content.rows))
+            std.codec.put_u64(mut out, list.len(content.due))
+        },
+    }
+    std.codec.put_u64(mut out, list.len(received.outcomes))
+    for row in received.outcomes {
+        let DeliveryRow(stream: stream, p: p, outcome: outcome, ..) = view row else {
+            fail("L61 fallback: a local completion on a wire owner")
+        }
+        std.codec.put_u64(mut out, p)
+        std.codec.put_u64(mut out, list.len(stream))
+        list.append(mut out, stream)
+        fill_delivery(outcome, mut out)
+    }
+    (received.version, ended)
+}
+
+type FallbackSeen {
+    views: List[u64],
+    ended: u64,
+    replies: u64
+}
+
+// Drains an owner's mail into `out`: the versions of the Updates that carried view content,
+// how many views ended and how many replies arrived.
+fn fallback_drain(mut out: Bytes, owner: FallbackOwner) -> FallbackSeen {
+    let mut seen = FallbackSeen(views: list.new(), ended: 0u64, replies: 0u64)
+    let start = list.len(out)
+    while let Ok(take event) = channel.try_receive(owner.from) {
+        let (replies, content) = match event.e {
+            FromRunner(
+                Notice(e: Updated(received)),
+            ) => (
+                list.len(received.outcomes),
+                if let Some(_) = received.content {
+                    1u64
+                } else {
+                    0u64
+                },
+            ),
+            _ => (0u64, 0u64),
+        }
+        let (version, ended) = fallback_note(mut out, take event)
+        if content == 1u64 {
+            list.push(mut seen.views, version)
+        }
+        seen.ended += ended
+        seen.replies += replies
+    }
+    std.codec.put_u64(mut out, list.len(out) - start)
+    take seen
+}
+
+type FallbackPhase {
+    first: FallbackSeen,
+    second: FallbackSeen,
+    round: u64,
+    priors: (u64, u64),
+    latests: (u64, u64)
+}
+
+// Waits until the publisher has handled everything sent before, then appends R, both
+// fences, the publisher's charge and both owners' mail to `phases` as one entry.
+fn fallback_phase(
+    mut phases: List[Bytes],
+    to: PublisherPost,
+    visible: Latest[RoundAt],
+    first: FallbackOwner,
+    second: FallbackOwner,
+    charged: bool,
+) -> FallbackPhase waits {
+    let (
+        measured_to,
+        measured,
+    ): (Sender[(u64, u64, u64)], Receiver[(u64, u64, u64)]) = channel.new(1u64)
+    result.unwrap(send_input(to, MeasurePublisher(take measured_to)))
+    let Ok((free, joined, rows)) = channel.receive(measured) else {
+        fail("L61 fallback: the publisher did not measure")
+    }
+    let mut seen: Bytes = list.new()
+    let round = latest.read(visible).at
+    let one = latest.read(first.fence)
+    let two = latest.read(second.fence)
+    std.codec.put_u64(mut seen, round)
+    std.codec.put_u64(mut seen, one.prior)
+    std.codec.put_u64(mut seen, one.latest)
+    std.codec.put_u64(mut seen, two.prior)
+    std.codec.put_u64(mut seen, two.latest)
+    if charged {
+        std.codec.put_u64(mut seen, free)
+    }
+    std.codec.put_u64(mut seen, joined)
+    std.codec.put_u64(mut seen, rows)
+    let first_seen = fallback_drain(mut seen, first)
+    let second_seen = fallback_drain(mut seen, second)
+    list.push(mut phases, take seen)
+    FallbackPhase(
+        first: take first_seen,
+        second: take second_seen,
+        round,
+        priors: (one.prior, two.prior),
+        latests: (one.latest, two.latest),
+    )
+}
+
+fn fallback_versions(views: List[u64]) -> String {
+    let mut shown = ""
+    for version in views {
+        shown = "\(shown)@\(version)"
+    }
+    shown
+}
+
+fn fallback_seen_shown(seen: FallbackSeen) -> String {
+    "views \(fallback_versions(seen.views)) ended \(seen.ended) replies \(seen.replies)"
+}
+
+fn fallback_shown(phase: FallbackPhase) -> String {
+    let fences = "\(phase.priors.0)->\(phase.latests.0) \(phase.priors.1)->\(phase.latests.1)"
+    let one = fallback_seen_shown(phase.first)
+    let two = fallback_seen_shown(phase.second)
+    "R \(phase.round), fences \(fences); A: \(one); B: \(two)"
+}
+
+// R is `at`, both fences read `prior` -> `at`, each owner's view content arrived at exactly
+// `views`, owner 1 got `replies` replies, owner 2 none, and no view ended.
+fn fallback_released(
+    phase: FallbackPhase,
+    prior: u64,
+    at: u64,
+    views: List[u64],
+    replies: u64,
+) -> bool {
+    phase.round == at
+        && phase.priors.0 == prior
+        && phase.latests.0 == at
+        && phase.priors.1 == prior
+        && phase.latests.1 == at
+        && phase.first.views == views
+        && phase.first.ended == 0u64
+        && phase.first.replies == replies
+        && phase.second.views == views
+        && phase.second.ended == 0u64
+        && phase.second.replies == 0u64
+}
+
+fn fallback_trial(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    case: FallbackCase,
+    staged: bool,
+) -> Result[List[Bytes], String] waits {
+    let mut name = string.with_capacity(64u64)
+    let dir = result.unwrap(std.dir.create_temp(d, mut name))
+    let opts = store.writer_opening(Directory, 134217728u64, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opts))
+    let mut schema = result.unwrap(store.declare(db, Migrate))
+    let data = result.unwrap(staged_law_table(mut schema))
+    let schema_ticket = result.unwrap(store.seal(mut db, take schema))
+    result.unwrap(store.durable(mut db, schema_ticket))
+    set(mut db, data, 0u64, 1u64)
+    set(mut db, data, 1u64, 3u64)
+    set(mut db, data, 2u64, 4u64)
+    set(mut db, data, 3u64, 5u64)
+    let base = store.snapshot(db)
+    let a = store.version(base)
+    fallback_write(mut db, data, (0u64, 2u64), (2u64, 7u64))
+    let at_v = store.snapshot(db)
+    let v = store.version(at_v)
+    set(mut db, data, 2u64, 6u64)
+    let at_w = store.snapshot(db)
+    let w = store.version(at_w)
+    fallback_write(mut db, data, (0u64, 9u64), (2u64, 8u64))
+    let at_x = store.snapshot(db)
+    let x = store.version(at_x)
+    let registration = if case == PartialFailure {
+        result.unwrap(placed(fallback_split_place, 1048576u64))
+    } else {
+        result.unwrap(placed(fallback_even_place, 1048576u64))
+    }
+    let staging: Option[u64] = if case == PartialFailure || case == Exhausted {
+        Some(FALLBACK_LARGE)
+    } else {
+        None
+    }
+    let Mailbox(
+        to: take out,
+        from: take inbox,
+        rounds: take rounds,
+    ) = result.unwrap(mailbox(32u64, RowsOnly))
+    let visible = latest.handle(rounds.round)
+    let (
+        ready_to,
+        ready_from,
+    ): (Sender[Option[RegisterError]], Receiver[Option[RegisterError]]) = channel.new(1u64)
+    let job = Publish(
+        registration: take registration,
+        staging,
+        h: arc.new(Qh(t: clone(data))),
+        read_handle: result.unwrap(store.reader(db)),
+        base: RowsAt(take base),
+        from: take inbox,
+        rounds: take rounds,
+        ready: take ready_to,
+        generations: None,
+        waker: None,
+    )
+    // Everything up to the first observation is queued before the publisher runs, so a
+    // run of Releases reaches it as one run in both trials.
+    let first = fallback_join(out)
+    let second = fallback_join(out)
+    let view_a = fallback_input(q1, 0u32)
+    let view_b = fallback_input(q_range_prefix, 2u32)
+    result.unwrap(send_input(out, WireSubscribed(1u64, 1u32, 1u64, take view_a)))
+    result.unwrap(send_input(out, WireSubscribed(2u64, 1u32, 1u64, take view_b)))
+    if staged {
+        result.unwrap(send_input(out, Staged(clone(at_v))))
+    }
+    if case == Coalesced {
+        result.unwrap(send_input(out, fallback_release(v, clone(at_v), first, 1u64)))
+        result.unwrap(send_input(out, fallback_release(w, clone(at_w), first, 2u64)))
+    }
+    let publishing = task.spawn(tasks, bytes 8388608u64, take job, publish)
+    if let Ok(None) = channel.receive(ready_from) {} else {
+        return Error("L61 fallback: the publisher did not start")
+    }
+    fallback_admitted(first, 1u64)?
+    fallback_admitted(second, 2u64)?
+    let mut phases: List[Bytes] = list.new()
+    // A held staged plan is charged to the publisher until its Release, so before a
+    // Release the charge is compared only where staging held nothing.
+    let opened = fallback_phase(mut phases, out, visible, first, second, case != Supersede)
+    let released_at = if case == Coalesced {
+        // The opening phase holds the initial image and then the coalesced run: content at
+        // w carrying both replies, and no fence, R or Update names v.
+        if !fallback_released(opened, 0u64, w, [a, w], 2u64) {
+            return Error(
+                "L61 fallback: the coalesced run did not release w alone (\(fallback_shown(opened)))",
+            )
+        }
+        w
+    } else {
+        // Nothing staged is visible before the Release: R stays at a, no fence has been
+        // released yet, and each owner holds only its initial image.
+        if opened.round != a
+            || opened.latests.0 != 0u64
+            || opened.latests.1 != 0u64
+            || opened.first.views != [a]
+            || opened.first.ended != 0u64
+            || opened.second.views != [a]
+            || opened.second.ended != 0u64 {
+            return Error(
+                "L61 fallback: staging published before the Release (\(fallback_shown(opened)))",
+            )
+        }
+        let (at, snapshot) = if case == Supersede {
+            (w, clone(at_w))
+        } else {
+            (v, clone(at_v))
+        }
+        result.unwrap(send_input(out, fallback_release(at, take snapshot, first, 1u64)))
+        let released = fallback_phase(mut phases, out, visible, first, second, true)
+        if !fallback_released(released, 0u64, at, [at], 1u64) {
+            return Error(
+                "L61 fallback: the Release did not run the round at its version (\(fallback_shown(released)))",
+            )
+        }
+        at
+    }
+    result.unwrap(send_input(out, fallback_release(x, take at_x, first, 3u64)))
+    let later = fallback_phase(mut phases, out, visible, first, second, true)
+    if !fallback_released(later, released_at, x, [x], 1u64) {
+        return Error(
+            "L61 fallback: the later change was not published from the Release (\(fallback_shown(later)))",
+        )
+    }
+    result.unwrap(send_input(out, Halt))
+    result.unwrap(task.join(take publishing))
+    result.unwrap(store.close(take db))
+    result.unwrap(std.dir.remove_all(d, name))
+    Ok(take phases)
+}
+
+fn fallback_case(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    case: FallbackCase,
+) -> Result[(), String] waits {
+    let label = fallback_name(case)
+    let staged = fallback_trial(d, clock, random, tasks, case, true)
+        ?=> |problem| "\(label): \(problem)"
+    let control = fallback_trial(d, clock, random, tasks, case, false)
+        ?=> |problem| "\(label) control: \(problem)"
+    if list.len(staged) != list.len(control) {
+        return Error("L61 fallback \(label): the trials observed different phases")
+    }
+    for i in 0 .. list.len(staged) {
+        if staged[i] != control[i] {
+            return Error(
+                "L61 fallback \(label): phase \(i) differs from the unstaged control in bytes, replies, fences or charge",
+            )
+        }
+    }
+    Ok(())
+}
+
+@test
+fn test_staged_publication_falls_back(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    fallback_case(d, clock, random, tasks, Supersede)?
+    fallback_case(d, clock, random, tasks, PartialFailure)?
+    fallback_case(d, clock, random, tasks, Exhausted)?
+    fallback_case(d, clock, random, tasks, Coalesced)?
+    Ok(())
+}
