@@ -39,10 +39,9 @@ No lane commits a generated file, so no rebase can conflict on one
 ## Native input for the Rust driver and float tests
 
 On Linux x86-64, produce the verified zero-import startup shell without Buck
-using `python3 -B -m tools.compiler_cycle.empty_shell` ([empty_shell.py](../compiler_cycle/empty_shell.py)),
+using `hirsel self-host empty-shell`,
 then install the declared development compiler once with
 `python3 -B -m tools.compiler_cycle.development --inputs DIR --shell "$shell"`
-(or `python3 -B -m tools.compiler_cycle.empty_shell --install-development DIR`)
 as described in [development.py](../compiler_cycle/development.py). Run
 `python3 -B -m tools.compiler_cycle.baseline_fma` outside Buck. The command
 reopens the verified producer and uses the native build cache to authenticate

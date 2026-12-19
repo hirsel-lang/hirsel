@@ -14,8 +14,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools/self-hosting")]
 import empty_shell_laws
-from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.cache import NativeBuildCache
+from tools.compiler_cycle import producer
+from tools.compiler_cycle.cache import NativeBuildCache, ensure_empty_shell
 
 
 PRICE = b'''fn main() -> i64 {
@@ -70,7 +70,7 @@ EVICT = b'''fn main() -> i64 {
 def check(driver, work, triple, emulator):
     work = work / triple
     work.mkdir()
-    info = empty_shell.ensure_empty_shell(target=triple)
+    info = ensure_empty_shell(target=triple)
     shell = info["shell"].read_bytes()
     pin = info["receipt"]["descriptor_digest"]
     inventory = empty_shell_laws.read_empty_shell(triple, shell)

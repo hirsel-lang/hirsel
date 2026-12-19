@@ -4,22 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
 from .errors import Refused
-from tools.lib.atomic import atomic_write_bytes
-from tools.lib.hashutil import sha256_bytes
+from tools.lib.atomic import atomic_write_bytes, canonical_json
+from tools.lib.hashutil import fetch_verified, sha256_bytes, sha256_file
 
 ROOT = Path(__file__).resolve().parents[2]
+LINUX_X86_TRIPLE = "x86_64-unknown-linux-gnu"
 UNAVAILABLE = 69
 SELF_HOST_STAGE_CMD = "hirsel self-host stage --cache target/hirsel-cache --out target/self-host-stage"
 
@@ -470,3 +474,207 @@ class NativeBuildCache:
             pack_path=pack_path,
             elapsed_ms=elapsed_ms,
         )
+
+
+def _verified_download(path: Path, digest: str, size: int) -> bool:
+    return (
+        not path.is_symlink()
+        and path.is_file()
+        and path.stat().st_size == size
+        and sha256_file(path) == digest
+    )
+
+
+def ensure_pinned_asset(asset: dict, downloads_cache: Path, downloads_dir: Path | None = None) -> Path:
+    digest, size = asset["sha256"], int(asset["size"])
+    target = downloads_cache / digest
+    if _verified_download(target, digest, size):
+        return target
+    downloads_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    guard = os.open(downloads_cache, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        if _verified_download(target, digest, size):
+            return target
+        if downloads_dir is not None:
+            for cand in (downloads_dir / digest, downloads_dir / asset["name"]):
+                if _verified_download(cand, digest, size):
+                    fd, tmp = tempfile.mkstemp(prefix=f".{digest}.", dir=downloads_cache)
+                    os.close(fd)
+                    tmp_path = Path(tmp)
+                    try:
+                        shutil.copyfile(cand, tmp_path)
+                        if not _verified_download(tmp_path, digest, size):
+                            raise Refused(f"download mirror file changed during copy: {cand}")
+                        tmp_path.chmod(0o444)
+                        os.replace(tmp_path, target)
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+                    return target
+        fd, tmp = tempfile.mkstemp(prefix=f".{digest}.", dir=downloads_cache)
+        os.close(fd)
+        tmp_path = Path(tmp)
+        try:
+            fetch_verified(asset["url"], tmp_path, sha256=digest, size=size, label=asset["name"])
+            tmp_path.chmod(0o444)
+            os.replace(tmp_path, target)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return target
+    finally:
+        os.close(guard)
+
+
+def _parse_llvm_lock(root: Path) -> dict[str, list[str]]:
+    records: dict[str, list[str]] = {}
+    for line in (root / "tools/native-toolchain/llvm-23.lock").read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        records[parts[0]] = parts[1:]
+    return records
+
+
+def _empty_shell_assets(root: Path, target: str) -> list[dict]:
+    deb_arch = {"x86_64-unknown-linux-gnu": "amd64", "aarch64-unknown-linux-gnu": "arm64"}.get(target)
+    if deb_arch is None:
+        raise Refused(f"unsupported empty-shell target: {target}")
+    recs = _parse_llvm_lock(root)
+    pool = recs["asset_pool"][0]
+    assets = []
+    for key in ("bootstrap_llvm", "static_lld"):
+        digest, size, name = recs[key]
+        assets.append({"name": name, "url": f"{pool}/{name}", "sha256": digest, "size": int(size)})
+    link_kit = json.loads((root / "tools/native-toolchain/native.lock.json").read_text(encoding="utf-8"))["link_kit"]
+    for key in (f"glibc:{deb_arch}", f"glibc-dev:{deb_arch}", f"linux-headers:{deb_arch}", "abilists", "compiler-rt"):
+        row = link_kit[key]
+        assets.append({
+            "name": row["url"].rsplit("/", 1)[-1],
+            "url": row["url"],
+            "sha256": row["sha256"],
+            "size": int(row["size"]),
+        })
+    return assets
+
+
+def _empty_shell_key(root: Path, target: str) -> str:
+    startup = {
+        "x86_64-unknown-linux-gnu": "tools/target-shell/x86_64-unknown-linux-gnu.s",
+        "aarch64-unknown-linux-gnu": "tools/target-shell/aarch64-unknown-linux-gnu.s",
+    }.get(target)
+    if startup is None:
+        raise Refused(f"unsupported empty-shell target: {target}")
+    tracked = (
+        "tools/native-toolchain/llvm-23.lock",
+        "tools/native-toolchain/native.lock.json",
+        "tools/native-toolchain/linux/glibc.symbols",
+        "tools/target-shell/empty.ld",
+        startup,
+    )
+    payload = {
+        "schema": 2,
+        "target": target,
+        "inputs": {rel: sha256_file(root / rel) for rel in tracked},
+    }
+    return sha256_bytes(canonical_json(payload))
+
+
+def _verify_cached_empty_shell(entry: Path, build_key: str, target: str) -> dict | None:
+    if entry.is_symlink() or not entry.is_dir():
+        return None
+    shell_p, map_p, rec_p = entry / "hirsel-target-shell", entry / "link.map", entry / "receipt.json"
+    for p in (shell_p, map_p, rec_p):
+        if p.is_symlink() or not p.is_file() or (stat.S_IMODE(p.stat().st_mode) & 0o222):
+            return None
+    try:
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        if rec.get("build_key") != build_key or rec.get("target") != target:
+            return None
+        if sha256_file(shell_p) != rec.get("image_sha256"):
+            return None
+        if sha256_file(map_p) != rec.get("link_map_sha256"):
+            return None
+        return rec
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def ensure_empty_shell(
+    *,
+    target: str = LINUX_X86_TRIPLE,
+    downloads_dir: Path | None = None,
+    output: Path | None = None,
+    force: bool = False,
+    root: Path = ROOT,
+    hirsel: Path | None = None,
+) -> dict:
+    """Build or verify cached Linux zero-import startup shell via native `hirsel self-host empty-shell`."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise Refused("native empty shell builder requires Linux x86-64")
+    build_key = _empty_shell_key(root, target)
+    shells_root = cache_root() / "empty-shell"
+    downloads_cache = cache_root() / "native-kit" / "downloads"
+    shells_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    entry = shells_root / build_key
+
+    guard = os.open(shells_root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        cached_rec = None if force else _verify_cached_empty_shell(entry, build_key, target)
+        if cached_rec is not None:
+            receipt = cached_rec
+            cached = True
+        else:
+            for asset in _empty_shell_assets(root, target):
+                ensure_pinned_asset(asset, downloads_cache, downloads_dir)
+            cli = ensure_staged_hirsel(root=root) if hirsel is None else Path(hirsel)
+            with tempfile.TemporaryDirectory(prefix=".stage-", dir=shells_root) as stage_tmp:
+                stage = Path(stage_tmp) / "entry"
+                stage.mkdir(mode=0o700)
+                proc = subprocess.run(
+                    [
+                        str(cli),
+                        "self-host",
+                        "empty-shell",
+                        "--target",
+                        target,
+                        "--downloads",
+                        str(downloads_cache),
+                        "--out",
+                        str(stage),
+                        "--repo",
+                        str(root),
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    raise Refused(proc.stderr.strip() or f"hirsel self-host empty-shell failed ({proc.returncode})")
+                info = json.loads(proc.stdout)
+                receipt = {"build_key": build_key, **info}
+                receipt_bytes = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                atomic_write_bytes(stage / "receipt.json", receipt_bytes, mode=0o444)
+                if entry.exists() or entry.is_symlink():
+                    old = Path(stage_tmp) / "old"
+                    entry.rename(old)
+                    shutil.rmtree(old, ignore_errors=True)
+                stage.rename(entry)
+            if _verify_cached_empty_shell(entry, build_key, target) is None:
+                raise Refused("published empty-shell entry failed post-write verification")
+            cached = False
+    finally:
+        os.close(guard)
+
+    shell_path = entry / "hirsel-target-shell"
+    map_path = entry / "link.map"
+    if output is not None:
+        output.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(output / "hirsel-target-shell", shell_path.read_bytes(), mode=0o444)
+        atomic_write_bytes(output / "link.map", map_path.read_bytes(), mode=0o444)
+        atomic_write_bytes(output / "receipt.json", (entry / "receipt.json").read_bytes(), mode=0o444)
+        shell_path = output / "hirsel-target-shell"
+        map_path = output / "link.map"
+
+    return {"shell": shell_path, "map": map_path, "receipt": receipt, "cached": cached}

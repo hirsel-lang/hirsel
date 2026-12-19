@@ -1432,3 +1432,378 @@ pub fn serve_darwin_runtime(d: Dir, words: List[String]) -> render.Output waits 
     }
     render.Output(status: 0, out: "", err: "")
 }
+
+fn lnx_apply_disp32(src: String, include_rbp: bool) -> String {
+    let sb = string.as_bytes(src)
+    let n = list.len(sb)
+    let mut out = ""
+    let mut i = 0u64
+    while i < n {
+        let mut eol = i
+        while eol < n && sb[eol] != b'\n' {
+            eol += 1
+        }
+        let line = match string.from_utf8(clone(list.slice(sb, i, eol))) {
+            Ok(take s) => take s,
+            Error(_) => "",
+        }
+        let lb = string.as_bytes(line)
+        let ln = list.len(lb)
+        let mut insert_disp32 = false
+        if ln >= 7 && lb[0] == b' ' && lb[1] == b' ' && lb[2] == b' ' && lb[3] == b' ' {
+            if lb[4] == b'j' {
+                let mut k = 5u64
+                while k < ln && drw_is_ident_char(lb[k]) {
+                    k += 1
+                }
+                if k > 5 && k < ln && lb[k] == b' ' {
+                    insert_disp32 = true
+                }
+            }
+            if !insert_disp32 && include_rbp {
+                let rest = match string.from_utf8(clone(list.slice(lb, 4, ln))) {
+                    Ok(take s) => take s,
+                    Error(_) => "",
+                }
+                if drw_str_contains(rest, "[rbp-") {
+                    insert_disp32 = true
+                }
+            }
+        }
+        if insert_disp32 {
+            let rest = match string.from_utf8(clone(list.slice(lb, 4, ln))) {
+                Ok(take s) => take s,
+                Error(_) => "",
+            }
+            string.push(mut out, "    {disp32} \(rest)")
+        } else {
+            string.push(mut out, line)
+        }
+        if eol < n {
+            string.push(mut out, "\n")
+            i = eol + 1
+        } else {
+            i = n
+        }
+    }
+    take out
+}
+
+fn lnx_push_byte_literal(mut out: Bytes, data: Bytes) {
+    let hex_chars = string.as_bytes("0123456789abcdef")
+    push_str(mut out, "b\"")
+    for k in 0u64 .. list.len(data) {
+        let b = data[k]
+        list.push(mut out, b'\\')
+        list.push(mut out, b'x')
+        list.push(mut out, hex_chars[int.widen(b >> 4)])
+        list.push(mut out, hex_chars[int.widen(b & 15u8)])
+    }
+    list.push(mut out, b'"')
+}
+
+fn lnx_assemble_no_relocs(
+    d: Dir,
+    as_path: String,
+    argv: List[String],
+    source: Bytes,
+    label: String,
+) -> Result[(Bytes, List[DrwElfSection]), String] waits {
+    let as_bytes = drw_read_file(d, as_path, 67108864u64)?
+    let (
+        status,
+        timed_out,
+        obj,
+        err_bytes,
+    ) = match prepared_run.run_sealed_piped(d, as_bytes, argv, source, STAGE_TIMEOUT_MS) {
+        Ok(res) => res,
+        Error(_) => return Error("failed to invoke assembler for \(label)"),
+    }
+    if timed_out || status != 0 {
+        let emsg = match string.from_utf8(err_bytes) {
+            Ok(take s) => take s,
+            Error(_) => "assembler failed",
+        }
+        return Error("assembler failed for \(label) (\(status)): \(emsg)")
+    }
+    let sections = drw_parse_elf64_sections(obj)?
+    for idx in 0u64 .. list.len(sections) {
+        let sec = view sections[idx]
+        if (sec.sh_type == 4u32 || sec.sh_type == 9u32) && sec.size > 0 {
+            return Error("unexpected relocation in \(label) (\(sec.name))")
+        }
+    }
+    Ok((take obj, take sections))
+}
+
+fn lnx_find_section_bytes(
+    obj: Bytes,
+    sections: List[DrwElfSection],
+    sec_name: String,
+) -> Result[(u64, Bytes), String] {
+    for idx in 0u64 .. list.len(sections) {
+        if sections[idx].name == sec_name {
+            let sec = view sections[idx]
+            if sec.offset + sec.size > list.len(obj) {
+                return Error("\(sec_name): section exceeds object size")
+            }
+            return Ok((idx, clone(list.slice(obj, sec.offset, sec.offset + sec.size))))
+        }
+    }
+    Error("missing ELF section \(sec_name)")
+}
+
+fn lnx_find_data_starts(obj: Bytes, sections: List[DrwElfSection]) -> Map[u64, u64] {
+    let mut data_starts: Map[u64, u64] = map.new()
+    for idx in 0u64 .. list.len(sections) {
+        if sections[idx].sh_type == 2u32 {
+            let sym_sec = view sections[idx]
+            let str_idx: u64 = int.widen(sym_sec.link)
+            if str_idx < list.len(sections) && sym_sec.entsize >= 24 {
+                let str_sec = view sections[str_idx]
+                let count = sym_sec.size / sym_sec.entsize
+                for si in 0u64 .. count {
+                    let ent = sym_sec.offset + si * sym_sec.entsize
+                    let st_name: u64 = int.widen(drw_u32_le(obj, ent))
+                    let st_shndx: u64 = int.widen(drw_u16_le(obj, ent + 6))
+                    let st_value = drw_u64_le(obj, ent + 8)
+                    let nm = drw_cstr(obj, str_sec.offset + st_name, str_sec.offset + str_sec.size)
+                    if nm == "$d" && st_shndx < list.len(sections) {
+                        let prev_opt = option.copied(map.get(data_starts, st_shndx))
+                        if let Some(prev) = prev_opt {
+                            if st_value < prev {
+                                map.insert(mut data_starts, st_shndx, st_value)
+                            }
+                        } else {
+                            map.insert(mut data_starts, st_shndx, st_value)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    take data_starts
+}
+
+fn lnx_generate_sources(d: Dir, repo: Dir) -> Result[(Bytes, Bytes), String] waits {
+    let linux_s = read_regular_bounded(
+        repo,
+        "tools/self-hosting/linux-x86_64.s",
+        SOURCE_FILE_LIMIT_BYTES,
+    )?
+    let git_s = read_regular_bounded(
+        repo,
+        "tools/self-hosting/git-credential-x86_64.s",
+        SOURCE_FILE_LIMIT_BYTES,
+    )?
+    let linux_text = match string.from_utf8(take linux_s) {
+        Ok(take s) => take s,
+        Error(_) => return Error("linux-x86_64.s is not valid UTF-8"),
+    }
+    let git_text = match string.from_utf8(take git_s) {
+        Ok(take s) => take s,
+        Error(_) => return Error("git-credential-x86_64.s is not valid UTF-8"),
+    }
+    let combined = lnx_apply_disp32("\(linux_text)\n.set EMPTY_SHELL, 1\n\(git_text)", true)
+    let x86_members = drw_extract_section_members(combined)
+    let (
+        x86_obj,
+        x86_secs,
+    ) = lnx_assemble_no_relocs(
+        d,
+        "/usr/bin/x86_64-linux-gnu-as",
+        ["as", "--64", "-o", "/proc/self/fd/1", "-"],
+        clone(string.as_bytes(combined)),
+        "Linux x86_64 routines",
+    )?
+
+    let mut native_linux: Bytes = list.with_capacity(65536)
+    push_str(mut native_linux, "// Generated by hirsel self-host linux-runtime.\n")
+    push_str(mut native_linux, "fn linux_members() -> List[(String, Bytes)] {\n    [\n")
+    let mut uncaught_bytes: Option[Bytes] = None
+    for i in 0u64 .. list.len(x86_members) {
+        let name = clone(x86_members[i])
+        let (_, code) = lnx_find_section_bytes(x86_obj, x86_secs, ".text.\(name)")?
+        if name == "uncaught" {
+            uncaught_bytes = Some(take code)
+        } else {
+            push_str(mut native_linux, "        (\"\(name)\", ")
+            lnx_push_byte_literal(mut native_linux, code)
+            push_str(mut native_linux, "),\n")
+        }
+    }
+    let Some(report) = uncaught_bytes else {
+        return Error("linux-x86_64.s missing .text.uncaught")
+    }
+    push_str(mut native_linux, "    ]\n}\n\nfn uncaught() -> Bytes {\n    ")
+    lnx_push_byte_literal(mut native_linux, report)
+    push_str(mut native_linux, "\n}\n\n")
+
+    let arm_s = read_regular_bounded(
+        repo,
+        "tools/self-hosting/linux-aarch64.s",
+        SOURCE_FILE_LIMIT_BYTES,
+    )?
+    let arm_text = match string.from_utf8(clone(arm_s)) {
+        Ok(take s) => take s,
+        Error(_) => return Error("linux-aarch64.s is not valid UTF-8"),
+    }
+    let arm_members = drw_extract_section_members(arm_text)
+    let (
+        arm_obj,
+        arm_secs,
+    ) = lnx_assemble_no_relocs(
+        d,
+        "/usr/bin/aarch64-linux-gnu-as",
+        ["aarch64-linux-gnu-as", "-o", "/proc/self/fd/1", "-"],
+        take arm_s,
+        "AArch64 Linux routines",
+    )?
+    let arm_data_starts = lnx_find_data_starts(arm_obj, arm_secs)
+    push_str(
+        mut native_linux,
+        "fn arm_linux(name: String) -> Option[(Bytes, u64)] {\n    match name {\n",
+    )
+    for i in 0u64 .. list.len(arm_members) {
+        let name = clone(arm_members[i])
+        let (sec_idx, data) = lnx_find_section_bytes(arm_obj, arm_secs, ".text.\(name)")?
+        let code_len = match map.get(arm_data_starts, sec_idx) {
+            Some(v) => v,
+            None => list.len(data),
+        }
+        let literal = list.len(data) - code_len
+        push_str(mut native_linux, "        \"\(name)\" => Some((")
+        lnx_push_byte_literal(mut native_linux, data)
+        push_str(mut native_linux, ", \(literal))),\n")
+    }
+    push_str(mut native_linux, "        _ => arm_xxh3(name),\n    }\n}\n")
+
+    let mut task_code: Bytes = list.with_capacity(16384)
+    push_str(mut task_code, "// Generated by hirsel self-host linux-runtime.\n")
+
+    let tx86_raw = read_regular_bounded(
+        repo,
+        "tools/self-hosting/tasks-x86_64.s",
+        SOURCE_FILE_LIMIT_BYTES,
+    )?
+    let tx86_text = match string.from_utf8(take tx86_raw) {
+        Ok(take s) => take s,
+        Error(_) => return Error("tasks-x86_64.s is not valid UTF-8"),
+    }
+    let tx86_patched = lnx_apply_disp32(tx86_text, false)
+    let tx86_members = drw_extract_section_members(tx86_patched)
+    let (
+        tx86_obj,
+        tx86_secs,
+    ) = lnx_assemble_no_relocs(
+        d,
+        "/usr/bin/x86_64-linux-gnu-as",
+        ["as", "-o", "/proc/self/fd/1", "-"],
+        clone(string.as_bytes(tx86_patched)),
+        "x86_64 task adapters",
+    )?
+    for i in 0u64 .. list.len(tx86_members) {
+        let name = clone(tx86_members[i])
+        let (_, data) = lnx_find_section_bytes(tx86_obj, tx86_secs, ".text.\(name)")?
+        let pub_kw = if name == "task_prologue"
+            || name == "task_epilogue"
+            || name == "task_callback" {
+            "pub "
+        } else {
+            ""
+        }
+        push_str(mut task_code, "\n\(pub_kw)fn \(name)() -> Bytes {\n    ")
+        lnx_push_byte_literal(mut task_code, data)
+        push_str(mut task_code, "\n}\n")
+    }
+
+    let tarm_raw = read_regular_bounded(
+        repo,
+        "tools/self-hosting/tasks-aarch64.s",
+        SOURCE_FILE_LIMIT_BYTES,
+    )?
+    let tarm_text = match string.from_utf8(clone(tarm_raw)) {
+        Ok(take s) => take s,
+        Error(_) => return Error("tasks-aarch64.s is not valid UTF-8"),
+    }
+    let tarm_members = drw_extract_section_members(tarm_text)
+    let (
+        tarm_obj,
+        tarm_secs,
+    ) = lnx_assemble_no_relocs(
+        d,
+        "/usr/bin/aarch64-linux-gnu-as",
+        ["aarch64-linux-gnu-as", "-o", "/proc/self/fd/1", "-"],
+        take tarm_raw,
+        "aarch64 task adapters",
+    )?
+    for i in 0u64 .. list.len(tarm_members) {
+        let name = clone(tarm_members[i])
+        let (_, data) = lnx_find_section_bytes(tarm_obj, tarm_secs, ".text.\(name)")?
+        let pub_kw = if name == "task_prologue"
+            || name == "task_epilogue"
+            || name == "task_callback" {
+            "pub "
+        } else {
+            ""
+        }
+        push_str(mut task_code, "\n\(pub_kw)fn arm_\(name)() -> Bytes {\n    ")
+        lnx_push_byte_literal(mut task_code, data)
+        push_str(mut task_code, "\n}\n")
+    }
+
+    Ok((take native_linux, take task_code))
+}
+
+pub fn serve_linux_runtime(d: Dir, words: List[String]) -> render.Output waits {
+    let mut check_only = false
+    let mut repo_opt: Option[String] = None
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--check" {
+            check_only = true
+            i += 1
+        } else if w == "--repo" {
+            let v = match parse_opt_value(words, i, "--repo") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            repo_opt = Some(take v)
+            i += 2
+        } else {
+            return sh_err(2, "unknown option `\(w)` for self-host linux-runtime")
+        }
+    }
+    let repo = match drw_open_repo(d, repo_opt) {
+        Ok(r) => r,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let (native_linux, task_code) = match lnx_generate_sources(d, repo) {
+        Ok(pair) => pair,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let linux_rel = "compiler/hirsel-compiler/native_linux.hirsel"
+    let task_rel = "compiler/hirsel-compiler/native_task_code.hirsel"
+    if check_only {
+        let existing_linux = match read_regular_bounded(repo, linux_rel, SOURCE_FILE_LIMIT_BYTES) {
+            Ok(take b) => take b,
+            Error(msg) => return sh_err(1, msg),
+        }
+        let existing_task = match read_regular_bounded(repo, task_rel, SOURCE_FILE_LIMIT_BYTES) {
+            Ok(take b) => take b,
+            Error(msg) => return sh_err(1, msg),
+        }
+        if existing_linux != native_linux || existing_task != task_code {
+            return sh_err(1, "Linux Direct runtime members are out of date")
+        }
+        return render.Output(status: 0, out: "", err: "")
+    }
+    if let Error(msg) = atomic_write_rel(d, linux_rel, native_linux) {
+        return sh_err(1, msg)
+    }
+    if let Error(msg) = atomic_write_rel(d, task_rel, task_code) {
+        return sh_err(1, msg)
+    }
+    render.Output(status: 0, out: "", err: "")
+}

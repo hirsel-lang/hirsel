@@ -5,14 +5,21 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.compiler_cycle import empty_shell
-from tools.compiler_cycle.cache import ROOT, cache_root, ensure_staged_hirsel
+from tools.compiler_cycle.cache import (
+    ROOT,
+    _parse_llvm_lock,
+    cache_root,
+    ensure_pinned_asset,
+    ensure_staged_hirsel,
+)
 from tools.compiler_cycle.errors import Refused
 from tools.lib.hashutil import sha256_bytes, sha256_file
 
@@ -23,11 +30,10 @@ def _staged_hirsel() -> Path:
 
 
 def _darwin_assets() -> dict[str, dict]:
-    llvm_lock = empty_shell._load_module("_hirsel_llvm_lock", empty_shell.LLVM_LOCK_PY)
-    records = llvm_lock.parse_lock(empty_shell.LLVM_LOCK.read_text(encoding="utf-8"))
+    records = _parse_llvm_lock(ROOT)
     pool = records["asset_pool"][0]
     digest, size, name = records["static_lld"]
-    tbd_row = json.loads(empty_shell.NATIVE_LOCK.read_text(encoding="utf-8"))["link_kit"]["libSystem-tbd"]
+    tbd_row = json.loads((ROOT / "tools/native-toolchain/native.lock.json").read_text(encoding="utf-8"))["link_kit"]["libSystem-tbd"]
     return {
         "static_lld": {"name": name, "url": f"{pool}/{name}", "sha256": digest, "size": int(size)},
         "libSystem_tbd": {
@@ -62,11 +68,12 @@ def _read_verified_lld(path: Path, expected_sha256: str, expected_size: int) -> 
 
 
 def _ensure_darwin_kit(*, downloads_dir: Path, hirsel: Path) -> dict:
-    empty_shell._check_host()
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise Refused("Darwin helper builder requires Linux x86-64")
     assets = _darwin_assets()
     downloads_cache = cache_root() / "native-kit" / "downloads"
-    lld_raw = empty_shell._ensure_asset(assets["static_lld"], downloads_cache, downloads_dir)
-    zig_tbd = empty_shell._ensure_asset(assets["libSystem_tbd"], downloads_cache, downloads_dir)
+    lld_raw = ensure_pinned_asset(assets["static_lld"], downloads_cache, downloads_dir)
+    zig_tbd = ensure_pinned_asset(assets["libSystem_tbd"], downloads_cache, downloads_dir)
     proc = subprocess.run(
         [str(hirsel), "self-host", "darwin-tbd", "--zig-tbd", str(zig_tbd), "--repo", str(ROOT), "--json"],
         capture_output=True,

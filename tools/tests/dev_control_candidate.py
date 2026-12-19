@@ -38,8 +38,8 @@ sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 sys.path.insert(0, str(ROOT / "tools/toolchain-dist"))
 
 import cli_dev_control_laws as laws
-from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.cache import NativeBuildCache
+from tools.compiler_cycle import producer
+from tools.compiler_cycle.cache import NativeBuildCache, ensure_empty_shell
 import toolchain_programs
 
 
@@ -449,7 +449,7 @@ def main() -> None:
     args = parser.parse_args()
     hirsel_src = args.hirsel.resolve(strict=True)
 
-    shell_info = empty_shell.ensure_empty_shell(target="x86_64-unknown-linux-gnu")
+    shell_info = ensure_empty_shell(target="x86_64-unknown-linux-gnu")
     shell_path: Path = shell_info["shell"]
     receipt = shell_info["receipt"]
     shell_sha = receipt["image_sha256"]

@@ -1,4 +1,4 @@
-# Linux LP64 Direct adapters. No linked objects: linux-runtime.py encodes
+# Linux LP64 Direct adapters. No linked objects: `hirsel self-host linux-runtime` encodes
 # these as ordinary members. Each IMPORT must be bound by the verified placer.
 .intel_syntax noprefix
 .macro IMPORT

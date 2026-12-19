@@ -9,8 +9,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle import producer
+from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache, ensure_empty_shell
 
 
 def exercise(command, fd, expected):
@@ -50,7 +50,7 @@ def cases(command):
 
 
 def run(cache, work, target, prefix, driver, digest):
-    info = empty_shell.ensure_empty_shell(target=target)
+    info = ensure_empty_shell(target=target)
     shell = info["shell"].read_bytes()
     receipt = info["receipt"]
     assert sha256(shell).hexdigest() == receipt["image_sha256"]

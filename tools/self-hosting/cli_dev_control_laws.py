@@ -35,9 +35,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 
 from registered_shell import standalone
-from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.cache import NativeBuildCache
-from tools.compiler_cycle.cache import cache_root
+from tools.compiler_cycle import producer
+from tools.compiler_cycle.cache import NativeBuildCache, cache_root, ensure_empty_shell
 
 BWRAP = Path("/usr/bin/bwrap")
 DBUS_SOCKET = Path("/run/dbus/system_bus_socket")
@@ -650,7 +649,7 @@ def main() -> None:
     parser.add_argument("--compiler", type=Path, default=None, help="reuse an existing compiled Hirsel driver")
     args = parser.parse_args()
 
-    shell_info = empty_shell.ensure_empty_shell()
+    shell_info = ensure_empty_shell()
     shell_path: Path = shell_info["shell"]
     receipt = shell_info["receipt"]
     shell_bytes = shell_path.read_bytes()
