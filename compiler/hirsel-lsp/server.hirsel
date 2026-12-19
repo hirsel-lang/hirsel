@@ -714,15 +714,7 @@ fn publish_all(
     mut st: State,
     take next_projects: List[Project],
     next_configs: List[config.CachedConfig],
-    rx: Receiver[Result[Option[Bytes], String]],
-    mut inbox: Inbox,
 ) -> Result[bool, WriteError] waits {
-    flush_cancelled(out, rx, mut inbox)?
-    if inbox_has_change(inbox) {
-        st.projects = take next_projects
-        st.configs = clone(next_configs)
-        return Ok(false)
-    }
     let mut by_uri: Map[String, List[String]] = map.new()
     let mut cfg_has_diags: Map[String, bool] = map.new()
     for doc in st.docs {
@@ -838,8 +830,6 @@ fn sync(
     take changed_bytes: Bytes,
     all: bool,
     quiet: bool,
-    rx: Receiver[Result[Option[Bytes], String]],
-    mut inbox: Inbox,
 ) -> Result[bool, WriteError] waits {
     let mut wanted: List[(String, bool)] = list.new()
     let mut paths: List[String] = list.new()
@@ -935,7 +925,7 @@ fn sync(
         st.configs = take next_configs
         return Ok(false)
     }
-    publish_all(out, mut st, take next, next_configs, rx, mut inbox)
+    publish_all(out, mut st, take next, next_configs)
 }
 
 fn config_position_offset(params: std.json.Json, doc: text.Document, enc: u8) -> Option[u64] {
@@ -1390,68 +1380,18 @@ fn hex_digest(d: Inline[u8, 32]) -> String {
     }
 }
 
-type ReaderJob: send {
-    input: Stdin,
-    tx: Sender[Result[Option[Bytes], String]],
-}
-
-fn read_frames_task(take job: ReaderJob) -> () waits {
-    let ReaderJob(input: input, tx: tx) = take job
-    let mut r = protocol.reader()
-    loop {
-        let frame = protocol.read_frame(input, mut r)
-        let stop = match view frame {
-            Ok(None) | Error(_) => true,
-            Ok(Some(_)) => false,
+fn change_pending(r: protocol.StreamReader) -> bool {
+    for take body in protocol.buffered(r) {
+        let Ok(text) = string.from_utf8(take body) else {
+            continue
         }
-        if let Error(_) = channel.send(tx, take frame) {
-            return
-        }
-        if stop {
-            return
-        }
-    }
-}
-
-type Inbox {
-    items: List[Result[Option[Bytes], String]],
-    pos: u64,
-    cancelled_done: List[String],
-}
-
-fn drain_inbox(rx: Receiver[Result[Option[Bytes], String]], mut inbox: Inbox) {
-    loop {
-        match channel.try_receive(rx) {
-            Ok(take item) => list.push(mut inbox.items, take item),
-            Error(_) => break,
-        }
-    }
-}
-
-fn next_inbox_frame(rx: Receiver[Result[Option[Bytes], String]], mut inbox: Inbox) -> Result[Option[Bytes], String] waits {
-    drain_inbox(rx, mut inbox)
-    if inbox.pos < list.len(inbox.items) {
-        let item = clone(inbox.items[inbox.pos])
-        inbox.pos += 1
-        if inbox.pos == list.len(inbox.items) {
-            list.clear(mut inbox.items)
-            inbox.pos = 0
-        }
-        return item
-    }
-    match channel.receive(rx) {
-        Ok(take item) => item,
-        Error(_) => Ok(None),
-    }
-}
-
-fn inbox_has_change(inbox: Inbox) -> bool {
-    for i in inbox.pos .. list.len(inbox.items) {
-        let Ok(Some(body)) = view inbox.items[i] else { continue }
-        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
         region reg {
-            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
-            let Some(m) = jfield(msg, "method") else { continue }
+            let Ok(msg) = std.json.parse(reg, text) else {
+                continue
+            }
+            let Some(m) = jfield(msg, "method") else {
+                continue
+            }
             if jstr(m) == Some("textDocument/didChange") {
                 return true
             }
@@ -1460,16 +1400,27 @@ fn inbox_has_change(inbox: Inbox) -> bool {
     false
 }
 
-fn inbox_has_cancel(inbox: Inbox, id_raw: String) -> bool {
-    for i in inbox.pos .. list.len(inbox.items) {
-        let Ok(Some(body)) = view inbox.items[i] else { continue }
-        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
+fn cancel_pending(r: protocol.StreamReader, id_raw: String) -> bool {
+    for take body in protocol.buffered(r) {
+        let Ok(text) = string.from_utf8(take body) else {
+            continue
+        }
         region reg {
-            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
-            let Some(m) = jfield(msg, "method") else { continue }
-            if jstr(m) != Some("$/cancelRequest") { continue }
-            let Some(pv) = jfield(msg, "params") else { continue }
-            let Some(iv) = jfield(pv, "id") else { continue }
+            let Ok(msg) = std.json.parse(reg, text) else {
+                continue
+            }
+            let Some(m) = jfield(msg, "method") else {
+                continue
+            }
+            if jstr(m) != Some("$/cancelRequest") {
+                continue
+            }
+            let Some(pv) = jfield(msg, "params") else {
+                continue
+            }
+            let Some(iv) = jfield(pv, "id") else {
+                continue
+            }
             if jraw_id(iv) == Some(clone(id_raw)) {
                 return true
             }
@@ -1478,62 +1429,7 @@ fn inbox_has_cancel(inbox: Inbox, id_raw: String) -> bool {
     false
 }
 
-fn flush_cancelled(out: Stdout, rx: Receiver[Result[Option[Bytes], String]], mut inbox: Inbox) -> Result[(), WriteError] waits {
-    drain_inbox(rx, mut inbox)
-    let mut cancels: List[String] = list.new()
-    for i in inbox.pos .. list.len(inbox.items) {
-        let Ok(Some(body)) = view inbox.items[i] else { continue }
-        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
-        region reg {
-            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
-            let Some(m) = jfield(msg, "method") else { continue }
-            if jstr(m) != Some("$/cancelRequest") { continue }
-            let Some(pv) = jfield(msg, "params") else { continue }
-            let Some(iv) = jfield(pv, "id") else { continue }
-            if let Some(take cid) = jraw_id(iv) {
-                if !has_string(cancels, cid) {
-                    list.push(mut cancels, take cid)
-                }
-            }
-        }
-    }
-    if list.is_empty(cancels) {
-        return Ok(())
-    }
-    for i in inbox.pos .. list.len(inbox.items) {
-        let Ok(Some(body)) = view inbox.items[i] else { continue }
-        let Ok(text_body) = string.from_utf8(clone(body)) else { continue }
-        region reg {
-            let Ok(msg) = std.json.parse(reg, text_body) else { continue }
-            let Some(iv) = jfield(msg, "id") else { continue }
-            let Some(id_raw) = jraw_id(iv) else { continue }
-            let Some(_) = jfield(msg, "method") else { continue }
-            if has_string(cancels, id_raw) && !has_string(inbox.cancelled_done, id_raw) {
-                protocol.write_frame(out, protocol.json_error(clone(id_raw), -32800, "Request cancelled"))?
-                list.push(mut inbox.cancelled_done, take id_raw)
-            }
-        }
-    }
-    Ok(())
-}
-
-fn take_cancelled_done(mut inbox: Inbox, id_raw: String) -> bool {
-    if !has_string(inbox.cancelled_done, id_raw) {
-        return false
-    }
-    let old = replace(mut inbox.cancelled_done, list.new())
-    let mut removed = false
-    for x in old {
-        if !removed && x == id_raw {
-            removed = true
-        } else {
-            list.push(mut inbox.cancelled_done, clone(x))
-        }
-    }
-    true
-}
-
-pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools: Dir, schemas_dir: Dir, tasks: Tasks) -> Result[u8, String] waits {
+pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools: Dir, schemas_dir: Dir) -> Result[u8, String] waits {
     let usage = "hirsel-lsp takes the std@1 source directory and an optional --stats"
     if args.len(argv) > 2 {
         return Error(usage)
@@ -1551,20 +1447,14 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
     st.schemas = config.load_store(schemas_dir, args.get(argv, 0))
     let mut empty = workspace.new()
     workspace.set_std(mut empty, clone(st.standard), clone(st.std_sources))
-    let (tx, rx) = channel.new::[Result[Option[Bytes], String]](64)
-    let mut reader_task = task.spawn(tasks, bytes 33554432, ReaderJob(input: input, tx: take tx), read_frames_task)
-    let mut inbox = Inbox(items: list.new(), pos: 0, cancelled_done: list.new())
+    let mut r = protocol.reader()
     loop {
-        let frame = match next_inbox_frame(rx, mut inbox) {
+        let frame = match protocol.read_frame(input, mut r) {
             Ok(None) => {
-                task.cancel(mut reader_task)
-                let _ = task.join(take reader_task)
                 return Ok(0u8)
             },
             Ok(Some(take b)) => b,
             Error(take msg) => {
-                task.cancel(mut reader_task)
-                let _ = task.join(take reader_task)
                 return Error(take msg)
             },
         }
@@ -1625,9 +1515,6 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                 },
             }
             if let Some(id_raw) = id_opt {
-                if take_cancelled_done(mut inbox, clone(id_raw)) {
-                    continue
-                }
                 if st.phase == PHASE_BEFORE_INIT {
                     if method == "initialize" {
                         let ok = match jfield(msg, "params") {
@@ -1643,13 +1530,12 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                         protocol.write_frame(out, protocol.json_error(id_raw, -32002, "Server not initialized")) ?=> |_| "stdout write failed"
                     }
                 } else if st.phase == PHASE_RUNNING {
-                    drain_inbox(rx, mut inbox)
                     if method == "shutdown" {
                         st.phase = PHASE_SHUTDOWN
                         protocol.write_frame(out, protocol.json_result(id_raw, "null")) ?=> |_| "stdout write failed"
                     } else if method == "initialize" {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32600, "Invalid request")) ?=> |_| "stdout write failed"
-                    } else if inbox_has_cancel(inbox, id_raw) {
+                    } else if cancel_pending(r, id_raw) {
                         protocol.write_frame(out, protocol.json_error(id_raw, -32800, "Request cancelled")) ?=> |_| "stdout write failed"
                     } else if let Some(pv) = jfield(msg, "params") {
                         let answer = match project_for(st, request_path(pv)) {
@@ -1678,8 +1564,6 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                 }
             } else if method == "exit" {
                 let code = if st.phase == PHASE_SHUTDOWN { 0u8 } else { 1u8 }
-                task.cancel(mut reader_task)
-                let _ = task.join(take reader_task)
                 return Ok(code)
             } else if st.phase == PHASE_RUNNING {
                 if method == "initialized" {
@@ -1688,7 +1572,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                     }
                 } else if method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles" {
                     st.generation += 1
-                    let _ = sync(root, out, mut st, "", list.new(), true, false, rx, mut inbox) ?=> |_| "stdout write failed"
+                    let _ = sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
                 } else if method == "workspace/didChangeWorkspaceFolders" {
                     st.generation += 1
                     if let Some(pv) = jfield(msg, "params") {
@@ -1752,7 +1636,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                 }
                             }
                             st.folders = Some(take folders)
-                            let _ = sync(root, out, mut st, "", list.new(), true, false, rx, mut inbox) ?=> |_| "stdout write failed"
+                            let _ = sync(root, out, mut st, "", list.new(), true, false) ?=> |_| "stdout write failed"
                         }
                     }
                 } else if method == "textDocument/didOpen" {
@@ -1775,7 +1659,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                             }
                                         }
                                         trace_work(err, st, "checking", "")
-                                        let published = sync(root, out, mut st, path, take raw, false, false, rx, mut inbox) ?=> |_| "stdout write failed"
+                                        let published = sync(root, out, mut st, path, take raw, false, false) ?=> |_| "stdout write failed"
                                         trace_work(err, st, if published { "published" } else { "discarded" }, path)
                                     }
                                 }
@@ -1794,10 +1678,9 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 st.docs[idx].version = ver
                                                 st.docs[idx].text = clone(updated_bytes)
                                                 st.docs[idx].lines = take updated_lines
-                                                drain_inbox(rx, mut inbox)
-                                                let pending = inbox_has_change(inbox)
+                                                let pending = change_pending(r)
                                                 trace_work(err, st, "checking", "")
-                                                let published = sync(root, out, mut st, path, take updated_bytes, false, pending, rx, mut inbox) ?=> |_| "stdout write failed"
+                                                let published = sync(root, out, mut st, path, take updated_bytes, false, pending) ?=> |_| "stdout write failed"
                                                 trace_work(err, st, if published { "published" } else { "discarded" }, path)
                                             }
                                         }
@@ -1847,7 +1730,7 @@ pub fn run(argv: Args, input: Stdin, out: Stdout, err: Stderr, root: Dir, tools:
                                                 st.projects[i].published = take kept_uris
                                             }
                                         }
-                                        let _ = sync(root, out, mut st, "", list.new(), false, false, rx, mut inbox) ?=> |_| "stdout write failed"
+                                        let _ = sync(root, out, mut st, "", list.new(), false, false) ?=> |_| "stdout write failed"
                                     }
                                 }
                             }
