@@ -1,0 +1,205 @@
+pub const ACCOUNTS: u64 = 8u64
+
+pub const SEED: u64 = 1000000u64
+
+pub const OPS: u64 = 1000000000u64
+
+pub const TRANSFER: u64 = 7u64
+
+pub const REFUSED_REPEAT: u32 = 3u32
+
+pub const N_PLACE: u64 = 1048576u64
+
+pub const WAIT_MS: u64 = 5000u64
+
+pub type Hd: shareable + send {
+    t: store.Table[u64, u64]
+}
+
+type Calls = runner.Registry[(), Hd]
+
+pub fn debit_account(k: u64) -> u64 {
+    1u64 + (k * 5u64) % ACCOUNTS
+}
+
+pub fn credit_account(k: u64) -> u64 {
+    1u64 + (k * 5u64 + 1u64 + k % 7u64) % ACCOUNTS
+}
+
+pub fn amount(k: u64) -> u64 {
+    1u64 + k % 13u64
+}
+
+fn read_or(tx: store.Tx, h: Hd, key: u64, absent: u64) -> Result[u64, u32] {
+    match store.fetch(tx, h.t, key) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => Ok(absent),
+        Error(_) => Error(1u32),
+    }
+}
+
+fn put(mut tx: store.Tx, h: Hd, key: u64, v: u64) -> Result[(), u32] {
+    match store.put(mut tx, h.t, key, v) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(1u32),
+    }
+}
+
+// The Runner transfer workload: move `amount(k)` between two accounts, count the
+// application under `OPS + k`, and answer the commit version as the effect identity.
+fn apply(mut tx: store.Tx, h: Hd, k: u64) -> Result[u64, u32] {
+    let from = debit_account(k)
+    let to = credit_account(k)
+    let moved = amount(k)
+    let from_balance = read_or(tx, h, from, SEED)?
+    if from_balance < moved {
+        return Error(2u32)
+    }
+    let to_balance = read_or(tx, h, to, SEED)?
+    let applied = read_or(tx, h, OPS + k, 0u64)?
+    put(mut tx, h, from, from_balance - moved)?
+    put(mut tx, h, to, to_balance + moved)?
+    put(mut tx, h, OPS + k, applied + 1u64)?
+    Ok(store.info(mut tx).id.version)
+}
+
+pub fn xfer(mut tx: store.Tx, h: Hd, author: runner.Caller, take k: u64) -> Result[u64, u32] {
+    apply(mut tx, h, k)
+}
+
+// The positive control: the same transfer, refused in its own transaction once the key
+// has been applied.
+pub fn xfer_guarded(
+    mut tx: store.Tx,
+    h: Hd,
+    author: runner.Caller,
+    take k: u64,
+) -> Result[u64, u32] {
+    if read_or(tx, h, OPS + k, 0u64)? != 0u64 {
+        return Error(REFUSED_REPEAT)
+    }
+    apply(mut tx, h, k)
+}
+
+pub fn xfer_probe(
+    mut tx: store.Tx,
+    h: Hd,
+    author: runner.Caller,
+    take key: u64,
+) -> Result[u64, u32] {
+    let absent = if key >= 1u64 && key <= ACCOUNTS {
+        SEED
+    } else {
+        0u64
+    }
+    read_or(tx, h, key, absent)
+}
+
+pub fn place(mut r: Calls) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut r, code.describe(xfer), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(xfer_guarded), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(xfer_probe), 65536u64, runner.DEFAULT_STEPS)
+}
+
+fn schema(mut d: store.Declare) -> Result[Hd, store.Error] {
+    let cv: std.codec.Codec[u64] = std.codec.of()
+    let table = store.declare_table_with(mut d, "data", std.codec.key_u64(), cv)?
+    let t = store.finish(mut d, take table)?
+    Ok(Hd(t: t))
+}
+
+fn caller(
+    _seed: (),
+    supplied: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    let presented = runner.fixture.presented(supplied)
+    if list.len(presented) != 16u64 {
+        return Error(Rejected)
+    }
+    let tag = string.as_bytes("hirsel.example.credential.v1")
+    let mut hash = std.sha256.start()
+    std.sha256.add(mut hash, tag, 0u64, list.len(tag))
+    std.sha256.add(mut hash, presented, 0u64, list.len(presented))
+    let digest = std.sha256.finish(hash)
+    let mut subject: Bytes = list.with_capacity(16u64)
+    for i in 0 .. 16u64 {
+        list.push(mut subject, digest[i])
+    }
+    Ok(Named(runner.BoundCaller(
+        origin: None,
+        caller: store.Caller(issuer: 2u8, subject: take subject),
+        expires_at_ms: None,
+    )))
+}
+
+fn binding() -> runner.Wire[()] {
+    let binder: StaticFn[
+        fn((), Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] waits,
+    ] = code.describe(caller)
+    runner.wire(binder, 4096u64, 65536u64)
+}
+
+fn unit_grant(_seed: (), _handles: Hd, _input: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn grants() -> runner.Grants[(), Hd, ()] {
+    let mint: fn((), Hd, ()) -> Result[(), Capacity] = unit_grant
+    runner.Grants(
+        attempt: None,
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: (),
+            mint: mint,
+            mint_bytes: 4096u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+}
+
+pub fn config(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> runner.PlaceConfig[(), Hd, (), ()] {
+    let mut wire = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    wire.n_pool = 4194304u64
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(1048576u64)
+    sizes.checkpoint_bytes = Some(16384u64)
+    sizes.pack_bytes = Some(512u64)
+    sizes.group_bytes = Some(1048576u64)
+    sizes.group_commits = Some(2u32)
+    let setup: runner.PlaceSetup[
+        (),
+        Hd,
+        (),
+    ] = runner.PlaceSetup(
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: Reopen,
+        place: code.describe(place),
+        n_place: N_PLACE,
+        schema: code.describe(schema),
+        session: wire,
+        max_sessions: 2u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net: net,
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        trigger_entries: runner.triggers.empty_entries(),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    result.unwrap(runner.place_config(take setup, Some(binding()), Some(grants()), None))
+}

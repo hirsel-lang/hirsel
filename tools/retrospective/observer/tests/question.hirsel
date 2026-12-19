@@ -1,0 +1,418 @@
+const TRANSFER: u64 = 7u64
+
+fn ask(after: u64) -> retro.Question {
+    let value: std.codec.Codec[u64] = std.codec.of()
+    retro.Question(
+        namespace: "data",
+        schema: result.unwrap(std.codec.schema_fingerprint(value)),
+        subject: retro.Subject(key: TRANSFER, generation: 1u64),
+        after: after,
+    )
+}
+
+@test
+fn transfer_applied_once(out: Stdout, evidence: Dir) -> Result[(), ()] waits {
+    let answer = match retro.read(evidence, "case") {
+        Ok(take c) => retro.inspect(ask(0u64), c),
+        Error(why) => Error(why),
+    }
+    match answer {
+        Ok(r) => {
+            result.unwrap(stdout.write(out, retro.describe(r)))
+            if r.outcome == Held && r.exercised == 1u64 {
+                Ok(())
+            } else {
+                Error(())
+            }
+        },
+        Error(why) => {
+            result.unwrap(stdout.write(out, retro.refusal_text(why)))
+            Error(())
+        },
+    }
+}
+
+fn effect(branch: u32, version: u64, generation: u64) -> retro.Effect {
+    retro.Effect(
+        branch: branch,
+        version: version,
+        slot: 0u32,
+        subject: retro.Subject(key: TRANSFER, generation: generation),
+    )
+}
+
+fn scan(branch: u32, from: u64, to: u64) -> retro.Scan {
+    retro.Scan(branch: branch, from: from, to: to)
+}
+
+fn count(branch: u32, at: u64, value: u64) -> retro.Count {
+    retro.Count(
+        branch: branch,
+        at: at,
+        subject: retro.Subject(key: TRANSFER, generation: 1u64),
+        value: value,
+    )
+}
+
+fn root() -> List[retro.Branch] {
+    [retro.Branch(id: 0u32, parent: None, fork: 0u64)]
+}
+
+fn make_case(
+    branch: u32,
+    take ancestry: List[retro.Branch],
+    after: u64,
+    take scans: List[retro.Scan],
+    take effects: List[retro.Effect],
+    take counts: List[retro.Count],
+) -> retro.Case {
+    let q = ask(after)
+    retro.Case(
+        source: retro.Source(
+            store_hi: 1u64,
+            store_lo: 2u64,
+            schema: q.schema,
+            namespace: "data",
+            branch: branch,
+            ancestry: take ancestry,
+            interval: retro.Interval(after: after, cut: 100u64),
+        ),
+        subject: q.subject,
+        scans: take scans,
+        effects: take effects,
+        counts: take counts,
+        balances: None,
+        replies: list.new(),
+    )
+}
+
+fn decided(c: retro.Case) -> retro.Report {
+    result.unwrap(retro.inspect(ask(c.source.interval.after), c))
+}
+
+fn refused(c: retro.Case) -> retro.Refusal {
+    match retro.inspect(ask(c.source.interval.after), c) {
+        Ok(_) => fail("a malformed case reached a verdict"),
+        Error(why) => why,
+    }
+}
+
+// Simulated crash points of one transfer, as an extraction would see them. None of these
+// runs a Store; the recorded exercise covers the real settle and fresh-stream retry.
+@test
+fn simulated_crash_points() -> Result[(), ()] {
+    let before_commit = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 100u64)],
+        list.new(),
+        [count(0u32, 100u64, 0u64)],
+    ))
+    assert(before_commit.outcome == Unexercised)
+    let mut after_commit = make_case(
+        0u32,
+        root(),
+        0u64,
+        list.new(),
+        list.new(),
+        [count(0u32, 100u64, 1u64)],
+    )
+    after_commit.replies = [retro.Reply(stream_t: 1u64, stream_n: 1u64, position: 0u64)]
+    let lost_reply = decided(after_commit)
+    assert(lost_reply.outcome == Held && lost_reply.basis == Counted)
+    let settled = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 100u64)],
+        [effect(0u32, 40u64, 1u64), effect(0u32, 40u64, 1u64)],
+        list.new(),
+    ))
+    assert(settled.outcome == Held && settled.basis == Rows && settled.exercised == 1u64)
+    let reconnected = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 100u64)],
+        [effect(0u32, 40u64, 1u64), effect(0u32, 70u64, 1u64)],
+        list.new(),
+    ))
+    assert(reconnected.outcome == Violated)
+    match reconnected.explanation {
+        Witnesses(a, b) => assert(a.version == 40u64 && b.version == 70u64),
+        _ => fail("a violation without its two witnesses"),
+    }
+    Ok(())
+}
+
+@test
+fn violation_survives_unrelated_pruning() -> Result[(), ()] {
+    let pruned = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 50u64), scan(0u32, 60u64, 100u64)],
+        [effect(0u32, 40u64, 1u64), effect(0u32, 70u64, 1u64)],
+        list.new(),
+    ))
+    assert(pruned.outcome == Violated)
+    Ok(())
+}
+
+@test
+fn missing_history_is_incomplete() -> Result[(), ()] {
+    let gap = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 50u64), scan(0u32, 80u64, 100u64)],
+        [effect(0u32, 40u64, 1u64)],
+        list.new(),
+    ))
+    assert(gap.outcome == Incomplete && gap.explanation == Lacks(Rows(0u32, 51u64, 79u64)))
+    let unscanned = decided(make_case(0u32, root(), 0u64, list.new(), list.new(), list.new()))
+    assert(
+        unscanned.outcome == Incomplete && unscanned.explanation == Lacks(Rows(0u32, 1u64, 100u64)),
+    )
+    let baseline = decided(make_case(
+        0u32,
+        root(),
+        30u64,
+        list.new(),
+        list.new(),
+        [count(0u32, 100u64, 1u64)],
+    ))
+    assert(baseline.outcome == Incomplete && baseline.explanation == Lacks(Baseline(30u64)))
+    let stale = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        list.new(),
+        list.new(),
+        [count(0u32, 90u64, 1u64)],
+    ))
+    assert(stale.explanation == Lacks(FinalCount(0u32, 100u64)))
+    let mut replies = make_case(0u32, root(), 0u64, list.new(), list.new(), list.new())
+    replies
+        .replies = [
+        retro.Reply(stream_t: 1u64, stream_n: 1u64, position: 0u64),
+        retro.Reply(stream_t: 1u64, stream_n: 2u64, position: 0u64),
+    ]
+    assert(decided(replies).explanation == Lacks(EffectIdentity(2u64)))
+    Ok(())
+}
+
+@test
+fn durable_count_decides_over_pruned_rows() -> Result[(), ()] {
+    let once = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 50u64)],
+        [effect(0u32, 40u64, 1u64)],
+        [count(0u32, 100u64, 1u64)],
+    ))
+    assert(once.outcome == Held && once.basis == Counted)
+    let twice = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 50u64)],
+        [effect(0u32, 40u64, 1u64)],
+        [count(0u32, 100u64, 2u64)],
+    ))
+    assert(twice.outcome == Violated && twice.basis == Counted)
+    let interval = decided(make_case(
+        0u32,
+        root(),
+        30u64,
+        list.new(),
+        list.new(),
+        [count(0u32, 30u64, 1u64), count(0u32, 100u64, 2u64)],
+    ))
+    assert(interval.outcome == Held && interval.scope.after == 30u64)
+    Ok(())
+}
+
+fn forked() -> List[retro.Branch] {
+    [
+        retro.Branch(id: 0u32, parent: None, fork: 0u64),
+        retro.Branch(id: 1u32, parent: Some(0u32), fork: 50u64),
+        retro.Branch(id: 2u32, parent: Some(0u32), fork: 50u64),
+    ]
+}
+
+@test
+fn siblings_and_generations_do_not_duplicate() -> Result[(), ()] {
+    let sibling = decided(make_case(
+        1u32,
+        forked(),
+        0u64,
+        [scan(0u32, 1u64, 50u64), scan(1u32, 51u64, 100u64)],
+        [effect(1u32, 60u64, 1u64), effect(2u32, 61u64, 1u64)],
+        list.new(),
+    ))
+    assert(sibling.outcome == Held)
+    let shared = decided(make_case(
+        2u32,
+        forked(),
+        0u64,
+        [scan(0u32, 1u64, 50u64), scan(2u32, 51u64, 100u64)],
+        [effect(0u32, 30u64, 1u64), effect(0u32, 30u64, 1u64)],
+        list.new(),
+    ))
+    assert(shared.outcome == Held && shared.exercised == 1u64)
+    let renewed = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 100u64)],
+        [effect(0u32, 40u64, 1u64), effect(0u32, 70u64, 2u64)],
+        list.new(),
+    ))
+    assert(renewed.outcome == Held)
+    let beyond = decided(make_case(
+        1u32,
+        forked(),
+        0u64,
+        [scan(0u32, 1u64, 50u64), scan(1u32, 51u64, 100u64)],
+        [effect(1u32, 60u64, 1u64), effect(1u32, 140u64, 1u64)],
+        list.new(),
+    ))
+    assert(beyond.outcome == Held)
+    Ok(())
+}
+
+@test
+fn empty_scope_cannot_pass() -> Result[(), ()] {
+    let rows = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        [scan(0u32, 1u64, 100u64)],
+        list.new(),
+        list.new(),
+    ))
+    assert(rows.outcome == Unexercised && rows.exercised == 0u64)
+    let counted = decided(make_case(
+        0u32,
+        root(),
+        0u64,
+        list.new(),
+        list.new(),
+        [count(0u32, 100u64, 0u64)],
+    ))
+    assert(counted.outcome == Unexercised)
+    Ok(())
+}
+
+@test
+fn invalid_or_conflicting_input_refuses() -> Result[(), ()] {
+    let mut renamed = retro.Effect(
+        branch: 0u32,
+        version: 40u64,
+        slot: 0u32,
+        subject: retro.Subject(key: TRANSFER + 1u64, generation: 1u64),
+    )
+    assert(
+        refused(make_case(
+            0u32,
+            root(),
+            0u64,
+            list.new(),
+            [effect(0u32, 40u64, 1u64), take renamed],
+            list.new(),
+        ))
+            == Conflicting(SameEffect(0u32, 40u64, 0u32)),
+    )
+    assert(
+        refused(make_case(
+            0u32,
+            root(),
+            0u64,
+            list.new(),
+            list.new(),
+            [count(0u32, 100u64, 1u64), count(0u32, 100u64, 2u64)],
+        ))
+            == Conflicting(CountRead(0u32, 100u64)),
+    )
+    assert(
+        refused(make_case(
+            0u32,
+            root(),
+            0u64,
+            list.new(),
+            list.new(),
+            [count(0u32, 60u64, 2u64), count(0u32, 100u64, 1u64)],
+        ))
+            == Conflicting(CountRegressed(60u64, 100u64)),
+    )
+    assert(
+        refused(make_case(
+            0u32,
+            root(),
+            0u64,
+            [scan(0u32, 1u64, 100u64)],
+            [effect(0u32, 40u64, 1u64), effect(0u32, 70u64, 1u64)],
+            [count(0u32, 100u64, 1u64)],
+        ))
+            == Conflicting(CountBelowRows(1u64, 2u64)),
+    )
+    let mut balances = make_case(
+        0u32,
+        root(),
+        0u64,
+        list.new(),
+        list.new(),
+        [count(0u32, 100u64, 1u64)],
+    )
+    balances
+        .balances = Some(retro.Balances(
+        amount: 8u64,
+        debit_before: 100u64,
+        debit_after: 84u64,
+        credit_before: 100u64,
+        credit_after: 116u64,
+    ))
+    assert(refused(balances) == Conflicting(CountVsBalances(1u64, 2u64)))
+    assert(
+        refused(make_case(0u32, root(), 0u64, list.new(), [effect(9u32, 40u64, 1u64)], list.new()))
+            == ForeignBranch(9u32),
+    )
+    let looped: List[
+        retro.Branch,
+    ] = [
+        retro.Branch(id: 1u32, parent: Some(2u32), fork: 10u64),
+        retro.Branch(id: 2u32, parent: Some(1u32), fork: 10u64),
+    ]
+    assert(
+        refused(make_case(1u32, take looped, 0u64, list.new(), list.new(), list.new())) == Ancestry,
+    )
+    let mut other = make_case(0u32, root(), 0u64, list.new(), list.new(), list.new())
+    other.source.namespace = "ledger"
+    assert(refused(other) == WrongQuestion)
+    Ok(())
+}
+
+@test
+fn case_bytes_are_bounded_and_typed() -> Result[(), ()] {
+    let valid = retro.encode(make_case(0u32, root(), 0u64, list.new(), list.new(), list.new()))
+    let mut stale = clone(valid)
+    stale[0u64] = stale[0u64] ^ 1u8
+    match retro.decode(stale) {
+        Error(SchemaMismatch(_)) => (),
+        _ => fail("a case with another schema word decoded"),
+    }
+    let cut = list.slice(valid, 0u64, list.len(valid) - 1u64)
+    match retro.decode(clone(cut)) {
+        Error(Undecodable) => (),
+        _ => fail("a truncated case decoded"),
+    }
+    let huge: Bytes = list.filled(retro.CASE_BYTES_MAX + 1u64, 0u8)
+    match retro.decode(huge) {
+        Error(TooLarge(n)) if n == retro.CASE_BYTES_MAX => (),
+        _ => fail("an oversized case was decoded"),
+    }
+    Ok(())
+}

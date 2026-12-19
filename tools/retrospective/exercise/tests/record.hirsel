@@ -1,0 +1,275 @@
+fn started(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> (runner.fixture.Fixture, Addr) waits {
+    let running = match runner.fixture.start(
+        transfer.config(dir, clock, random, tasks, net, trace_sink),
+        transfer.WAIT_MS,
+    ) {
+        Ok(take running) => take running,
+        Error(Start(why)) => fail(runner.start_text(why)),
+        Error(Full(_)) => fail("record: the place's allowance is not funded"),
+        Error(Deadline(_)) => fail("record: the place did not start in time"),
+    }
+    let address = option.unwrap(runner.fixture.status(running).addr)
+    (take running, address)
+}
+
+fn ended(take running: runner.fixture.Fixture) waits {
+    let Ok(_) = runner.fixture.end(take running, transfer.WAIT_MS) else {
+        fail("record: the place did not stop")
+    }
+}
+
+fn credential(random: Random) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16u64)
+    host.random(random, mut out)
+    take out
+}
+
+fn connect(
+    tasks: Tasks,
+    address: Addr,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    take supplied: Bytes,
+) -> runner.client.Client waits {
+    let wanted = result.unwrap(runner.client.entry_keys(code.describe(transfer.place)))
+    let source: runner.credential.Credential = runner
+        .credential
+        .fixed(runner.fixture.token(supplied))
+    result
+        .unwrap(runner.client.open(
+        tasks,
+        runner.client.worker_cost(SocketWithProvider),
+        Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        1u32,
+        clock,
+        random,
+        wanted,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        take source,
+        None,
+        transfer.WAIT_MS,
+    ))
+}
+
+fn probe(mut c: runner.client.Client, key: u64) -> u64 waits {
+    let entry = runner.client.transact_entry(code.describe(transfer.xfer_probe))
+    let Ok(
+        runner.client.Replied(answer: Returned(Ok(value)), ..),
+    ) = runner.client.call(mut c, entry, key, 5000u32) else {
+        fail("record: the probe did not answer")
+    }
+    value
+}
+
+/// What the read-only reader saw at the recovered head.
+type Facts {
+    store: store.StoreId,
+    head: u64,
+    applied: u64,
+    debit: u64,
+    credit: u64
+}
+
+fn stored(ro: store.ReadOnly, t: store.Table[u64, u64], key: u64, absent: u64) -> u64 waits {
+    match result.unwrap(store.read_only_get(ro, t, key)) {
+        Some(v) => v,
+        None => absent,
+    }
+}
+
+// The explicit local extraction step: the only Store open here is read-only.
+fn extract(dir: Dir, clock: Clock) -> Facts waits {
+    let opening = result.unwrap(store.read_only_opening(dir))
+    let ro = result.unwrap(store.open_read_only(dir, clock, opening))
+    let value: std.codec.Codec[u64] = std.codec.of()
+    let t = result.unwrap(store.read_only_table(ro, "data", std.codec.key_u64(), value))
+    let snap = store.read_only_snapshot(ro)
+    Facts(
+        store: store.snapshot_identity(snap),
+        head: store.version(snap),
+        applied: stored(ro, t, transfer.OPS + transfer.TRANSFER, 0u64),
+        debit: stored(ro, t, transfer.debit_account(transfer.TRANSFER), transfer.SEED),
+        credit: stored(ro, t, transfer.credit_account(transfer.TRANSFER), transfer.SEED),
+    )
+}
+
+fn checked(f: Facts, applications: u64) {
+    let moved = applications * transfer.amount(transfer.TRANSFER)
+    if f.applied != applications
+        || f.debit != transfer.SEED - moved
+        || f.credit != transfer.SEED + moved {
+        fail("record: the extracted count or balances disagree with the replies")
+    }
+}
+
+fn case_of(f: Facts, at: store.Position, versions: List[u64]) -> retrospective.retro.Case {
+    if at.store != f.store {
+        fail("record: the client's position names another Store")
+    }
+    let value: std.codec.Codec[u64] = std.codec.of()
+    let subject = retrospective.retro.Subject(key: transfer.TRANSFER, generation: 1u64)
+    let mut effects: List[retrospective.retro.Effect] = list.new()
+    for v in versions {
+        list.push(
+            mut effects,
+            retrospective.retro.Effect(branch: at.branch, version: v, slot: 0u32, subject: subject),
+        )
+    }
+    retrospective.retro.Case(
+        source: retrospective.retro.Source(
+            store_hi: f.store.hi,
+            store_lo: f.store.lo,
+            schema: result.unwrap(std.codec.schema_fingerprint(value)),
+            namespace: "data",
+            branch: at.branch,
+            ancestry: [retrospective.retro.Branch(id: at.branch, parent: None, fork: 0u64)],
+            interval: retrospective.retro.Interval(after: 0u64, cut: f.head),
+        ),
+        subject: subject,
+        scans: list.new(),
+        effects: take effects,
+        counts: [
+            retrospective.retro.Count(
+                branch: at.branch,
+                at: f.head,
+                subject: subject,
+                value: f.applied,
+            ),
+        ],
+        balances: Some(retrospective.retro.Balances(
+            amount: transfer.amount(transfer.TRANSFER),
+            debit_before: transfer.SEED,
+            debit_after: f.debit,
+            credit_before: transfer.SEED,
+            credit_after: f.credit,
+        )),
+        replies: list.new(),
+    )
+}
+
+fn written(out: Dir, name: String, c: retrospective.retro.Case) waits {
+    let d = result.unwrap(std.dir.create_dir_all(out, name))
+    result.unwrap(std.file.replace(d, "case", retrospective.retro.encode(c)))
+}
+
+// One disposable Store lifetime: a transfer whose reply is cut after commit, settled from
+// its pending position after a reopen, then the same key sent on a fresh stream.
+fn lifetime(
+    out: Dir,
+    say: Stdout,
+    label: String,
+    entry: runner.client.Callee[u64, Result[u64, u32]],
+    guarded: bool,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> (retrospective.retro.Case, retrospective.retro.Case) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(out, mut name))
+    let supplied = credential(random)
+
+    let (take first, address) = started(dir, clock, random, tasks, net, trace_sink)
+    let near = result.unwrap(runner.fixture.relay(tasks, net, address, clock, random))
+    let mut a = connect(
+        tasks,
+        runner.fixture.relay_address(near),
+        clock,
+        random,
+        net,
+        clone(supplied),
+    )
+    let original = runner.client.resume_at(a).stream
+    runner.fixture.relay_cut(near)
+    let Error(
+        Unsettled(take pending),
+    ) = runner.client.call(mut a, entry, transfer.TRANSFER, 5000u32) else {
+        fail("record: the cut call did not keep its pending position")
+    }
+    runner.client.close(take a)
+    runner.fixture.relay_end(take near)
+    ended(take first)
+
+    let (take second, reopened) = started(dir, clock, random, tasks, net, trace_sink)
+    let mut d = connect(tasks, reopened, clock, random, net, take supplied)
+    let Ok(
+        runner.client.Replied(answer: Returned(Ok(effect)), version: image),
+    ) = runner.client.settle(mut d, entry, take pending, 5000u32) else {
+        fail("record: the pending call did not settle to its reply")
+    }
+    let at = option.unwrap(runner.client.client_position_for(d, image))
+    if probe(mut d, transfer.OPS + transfer.TRANSFER) != 1u64 {
+        fail("record: settlement applied the transfer again")
+    }
+    runner.client.close(take d)
+    ended(take second)
+    let settled = extract(dir, clock)
+    checked(settled, 1u64)
+    let mut effects: List[u64] = [effect]
+    let settled_case = case_of(settled, at, effects)
+
+    let (take third, fresh) = started(dir, clock, random, tasks, net, trace_sink)
+    let mut e = connect(tasks, fresh, clock, random, net, credential(random))
+    let retry = runner.client.resume_at(e).stream
+    if retry == original {
+        fail("record: the retry reused the original stream")
+    }
+    match runner.client.call(mut e, entry, transfer.TRANSFER, 5000u32) {
+        Ok(
+            runner.client.Replied(answer: Returned(Ok(again)), ..),
+        ) if !guarded && again != effect => {
+            list.push(mut effects, again)
+        },
+        Ok(
+            runner.client.Replied(answer: Returned(Error(code)), ..),
+        ) if guarded && code == transfer.REFUSED_REPEAT => (),
+        _ => fail("record: the retry neither applied anew nor met its guard"),
+    }
+    runner.client.close(take e)
+    ended(take third)
+    let retried = extract(dir, clock)
+    checked(retried, list.len(effects))
+    result.unwrap(std.dir.remove_all(out, name))
+
+    let mut line = string.from(label)
+    string.push(
+        mut line, " store=\(retried.store.hi:x):\(retried.store.lo:x) branch=\(at.branch) original_stream=(\(original.t),\(original.n)) settled_effect=\(effect) retry_stream=(\(retry.t),\(retry.n)) effects=\(list.len(effects)) count=\(retried.applied) debit=\(retried.debit) credit=\(retried.credit) head=\(retried.head)\n",
+    )
+    result.unwrap(stdout.write(say, line))
+    (take settled_case, case_of(retried, at, effects))
+}
+
+@test
+fn record_transfer_history(
+    out: Dir,
+    say: Stdout,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let unguarded = runner.client.transact_entry(code.describe(transfer.xfer))
+    let (
+        settled,
+        repeated,
+    ) = lifetime(out, say, "unguarded", unguarded, false, clock, random, tasks, net, trace_sink)
+    written(out, "settled", settled)
+    written(out, "repeated", repeated)
+    let guard = runner.client.transact_entry(code.describe(transfer.xfer_guarded))
+    let (
+        _,
+        guarded,
+    ) = lifetime(out, say, "guarded", guard, true, clock, random, tasks, net, trace_sink)
+    written(out, "guarded", guarded)
+    Ok(())
+}

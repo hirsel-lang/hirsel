@@ -1,0 +1,553 @@
+/// The largest case file read. The bound is checked before the case is allocated.
+pub const CASE_BYTES_MAX: u64 = 65536u64
+
+pub const BRANCHES_MAX: u64 = 64u64
+
+pub const ROWS_MAX: u64 = 512u64
+
+/// Versions `after < v <= cut`. `after == 0` is the Store lifetime from genesis.
+pub type Interval: codec + key {
+    after: u64,
+    cut: u64
+}
+
+/// One branch of the source lineage. A root has no parent; a child shares its parent's
+/// history up to and including `fork`.
+pub type Branch: codec {
+    id: u32,
+    parent: Option[u32],
+    fork: u64
+}
+
+/// What the extraction bound the case to: one Store incarnation, the application's value
+/// schema and namespace, and the selected branch's ancestry up to the cut.
+pub type Source: codec {
+    store_hi: u64,
+    store_lo: u64,
+    schema: u64,
+    namespace: String,
+    branch: u32,
+    ancestry: List[Branch],
+    interval: Interval
+}
+
+/// One application operation key and the generation of that key's lifetime.
+pub type Subject: codec + key {
+    key: u64,
+    generation: u64
+}
+
+/// A retained immutable effect row. `(branch, version, slot)` is its stable identity;
+/// one transaction may hold several effects.
+pub type Effect: codec + key {
+    branch: u32,
+    version: u64,
+    slot: u32,
+    subject: Subject
+}
+
+/// A version range of effect rows the reader actually read, both ends inclusive.
+pub type Scan: codec {
+    branch: u32,
+    from: u64,
+    to: u64
+}
+
+/// A durable application counter read at a version: one atomic increment per successful
+/// application, starting at zero, never deleted, reset, reused or wrapped.
+pub type Count: codec {
+    branch: u32,
+    at: u64,
+    subject: Subject,
+    value: u64
+}
+
+/// The debited and credited accounts of an isolated transfer of `amount`, read at the
+/// interval's ends with no competing writes.
+pub type Balances: codec {
+    amount: u64,
+    debit_before: u64,
+    debit_after: u64,
+    credit_before: u64,
+    credit_after: u64
+}
+
+/// A success reply that names no effect identity.
+pub type Reply: codec {
+    stream_t: u64,
+    stream_n: u64,
+    position: u64
+}
+
+pub type Case: codec {
+    source: Source,
+    subject: Subject,
+    scans: List[Scan],
+    effects: List[Effect],
+    counts: List[Count],
+    balances: Option[Balances],
+    replies: List[Reply]
+}
+
+/// The question a test asks of a case.
+pub type Question {
+    namespace: String,
+    schema: u64,
+    subject: Subject,
+    after: u64
+}
+
+pub type Missing: key =
+    Rows(u32, u64, u64)
+    | Baseline(u64)
+    | FinalCount(u32, u64)
+    | EffectIdentity(u64)
+
+pub type Explanation: key =
+    Witnesses(Effect, Effect)
+    | Applied(u64)
+    | OneEffect(Effect)
+    | Zero
+    | Lacks(Missing)
+
+pub type Outcome: key = Held | Violated | Unexercised | Incomplete
+
+/// What the conclusion rests on: a durable count, effect rows, or neither.
+pub type Basis: key = Counted | Rows | Unknown
+
+pub type Report {
+    outcome: Outcome,
+    basis: Basis,
+    exercised: u64,
+    store_hi: u64,
+    store_lo: u64,
+    branch: u32,
+    scope: Interval,
+    explanation: Explanation
+}
+
+pub type Conflict: key =
+    SameEffect(u32, u64, u32)
+    | CountRead(u32, u64)
+    | CountRegressed(u64, u64)
+    | CountBelowRows(u64, u64)
+    | CountVsBalances(u64, u64)
+    | Balances
+
+pub type Refusal: key =
+    Unreadable
+    | TooLarge(u64)
+    | SchemaMismatch(u64)
+    | Undecodable
+    | TooManyRows(u64)
+    | WrongQuestion
+    | Ancestry
+    | ForeignBranch(u32)
+    | Conflicting(Conflict)
+
+pub fn case_codec() -> std.codec.Codec[Case] noalloc {
+    std.codec.of()
+}
+
+/// The schema word that heads every case file.
+pub fn case_schema() -> u64 {
+    result.unwrap(std.codec.schema_fingerprint(case_codec()))
+}
+
+pub fn encode(c: Case) -> Bytes {
+    let mut out: Bytes = list.new()
+    std.codec.put_u64(mut out, case_schema())
+    result.unwrap(std.codec.encode(case_codec(), mut out, c))
+    take out
+}
+
+/// Reads `name` below `d`, refusing a file over CASE_BYTES_MAX before allocating it.
+pub fn read(d: Dir, name: String) -> Result[Case, Refusal] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, name, CASE_BYTES_MAX) {
+        Ok(()) => (),
+        Error(TooLarge(n)) => return Error(TooLarge(n)),
+        Error(ReadError(_)) => return Error(Unreadable),
+    }
+    decode(raw)
+}
+
+pub fn decode(raw: Bytes) -> Result[Case, Refusal] {
+    if list.len(raw) > CASE_BYTES_MAX {
+        return Error(TooLarge(CASE_BYTES_MAX))
+    }
+    let mut at = 0u64
+    let Ok(word) = std.codec.take_u64(raw, mut at) else {
+        return Error(Undecodable)
+    }
+    if word != case_schema() {
+        return Error(SchemaMismatch(word))
+    }
+    let Ok(take c) = std.codec.decode_at(case_codec(), raw, at) else {
+        return Error(Undecodable)
+    }
+    if list.len(c.source.ancestry) > BRANCHES_MAX {
+        return Error(TooManyRows(list.len(c.source.ancestry)))
+    }
+    for n in [list.len(c.scans), list.len(c.effects), list.len(c.counts), list.len(c.replies)] {
+        if n > ROWS_MAX {
+            return Error(TooManyRows(n))
+        }
+    }
+    Ok(take c)
+}
+
+type Segment {
+    branch: u32,
+    lo: u64,
+    hi: u64
+}
+
+fn find_branch(ancestry: List[Branch], id: u32) -> Option[Branch] {
+    for b in ancestry {
+        if b.id == id {
+            return Some(clone(b))
+        }
+    }
+    None
+}
+
+// The selected branch's history as segments `lo < v <= hi`, newest first.
+fn lineage(s: Source) -> Result[List[Segment], Refusal] {
+    for i in 0u64 .. list.len(s.ancestry) {
+        for j in i + 1u64 .. list.len(s.ancestry) {
+            if s.ancestry[i].id == s.ancestry[j].id {
+                return Error(Ancestry)
+            }
+        }
+    }
+    let mut path: List[Segment] = list.new()
+    let mut at = s.branch
+    let mut hi = s.interval.cut
+    loop {
+        if list.len(path) >= list.len(s.ancestry) {
+            return Error(Ancestry)
+        }
+        let Some(b) = find_branch(s.ancestry, at) else {
+            return Error(Ancestry)
+        }
+        match b.parent {
+            Some(parent) => {
+                if b.fork > hi {
+                    return Error(Ancestry)
+                }
+                list.push(mut path, Segment(branch: b.id, lo: b.fork, hi: hi))
+                at = parent
+                hi = b.fork
+            },
+            None => {
+                list.push(mut path, Segment(branch: b.id, lo: 0u64, hi: hi))
+                return Ok(take path)
+            },
+        }
+    }
+}
+
+fn on_path(path: List[Segment], branch: u32, version: u64) -> bool {
+    for seg in path {
+        if seg.branch == branch && version > seg.lo && version <= seg.hi {
+            return true
+        }
+    }
+    false
+}
+
+fn in_scope(path: List[Segment], scope: Interval, branch: u32, version: u64) -> bool {
+    version > scope.after && version <= scope.cut && on_path(path, branch, version)
+}
+
+// The first version range of the interval on the selected lineage that no scan read.
+fn first_unread(path: List[Segment], scope: Interval, scans: List[Scan]) -> Option[Missing] {
+    let mut i = list.len(path)
+    while i > 0u64 {
+        i -= 1u64
+        let seg = path[i]
+        let lo = order.max(seg.lo, scope.after)
+        let mut next = lo + 1u64
+        while next <= seg.hi {
+            let mut reached = next
+            for s in scans {
+                if s.branch == seg.branch && s.from <= next && s.to >= next {
+                    reached = order.max(reached, order.min(s.to, seg.hi) + 1u64)
+                }
+            }
+            if reached == next {
+                let mut end = seg.hi
+                for s in scans {
+                    if s.branch == seg.branch && s.from > next && s.from - 1u64 < end {
+                        end = s.from - 1u64
+                    }
+                }
+                return Some(Rows(seg.branch, next, end))
+            }
+            next = reached
+        }
+    }
+    None
+}
+
+fn same_effect(a: Effect, b: Effect) -> bool {
+    a.branch == b.branch && a.version == b.version && a.slot == b.slot
+}
+
+fn subject_bytes(s: Subject) -> Bytes {
+    let mut out: Bytes = list.new()
+    std.codec.put_u64(mut out, s.key)
+    std.codec.put_u64(mut out, s.generation)
+    take out
+}
+
+fn count_at(
+    path: List[Segment],
+    counts: List[Count],
+    subject: Subject,
+    version: u64,
+) -> Option[u64] {
+    for c in counts {
+        if c.subject == subject && c.at == version && on_path(path, c.branch, c.at) {
+            return Some(c.value)
+        }
+    }
+    None
+}
+
+fn checked_counts(
+    path: List[Segment],
+    counts: List[Count],
+    subject: Subject,
+) -> Result[(), Refusal] {
+    for i in 0u64 .. list.len(counts) {
+        let a = counts[i]
+        if a.subject != subject || !on_path(path, a.branch, a.at) {
+            continue
+        }
+        for j in i + 1u64 .. list.len(counts) {
+            let b = counts[j]
+            if b.subject != subject || !on_path(path, b.branch, b.at) {
+                continue
+            }
+            if a.at == b.at && a.value != b.value {
+                return Error(Conflicting(CountRead(b.branch, b.at)))
+            }
+            if (a.at < b.at && a.value > b.value) || (b.at < a.at && b.value > a.value) {
+                return Error(Conflicting(CountRegressed(a.at, b.at)))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn balance_applications(b: Balances) -> Result[u64, Refusal] {
+    if b.amount == 0u64 || b.debit_after > b.debit_before || b.credit_after < b.credit_before {
+        return Error(Conflicting(Balances))
+    }
+    let debited = b.debit_before - b.debit_after
+    let credited = b.credit_after - b.credit_before
+    if debited != credited || debited % b.amount != 0u64 {
+        return Error(Conflicting(Balances))
+    }
+    Ok(debited / b.amount)
+}
+
+fn report(
+    c: Case,
+    outcome: Outcome,
+    basis: Basis,
+    exercised: u64,
+    take why: Explanation,
+) -> Report {
+    Report(
+        outcome: outcome,
+        basis: basis,
+        exercised: exercised,
+        store_hi: c.source.store_hi,
+        store_lo: c.source.store_lo,
+        branch: c.source.branch,
+        scope: c.source.interval,
+        explanation: take why,
+    )
+}
+
+/// Decides "the subject took effect at most once" for one case. Invalid or conflicting
+/// evidence is a refusal, never a verdict.
+pub fn inspect(q: Question, c: Case) -> Result[Report, Refusal] {
+    let scope = c.source.interval
+    if c.source.namespace != q.namespace
+        || c.source.schema != q.schema
+        || c.subject != q.subject
+        || scope.after != q.after
+        || scope.after > scope.cut {
+        return Error(WrongQuestion)
+    }
+    let path = lineage(c.source)?
+    for e in c.effects {
+        if !option.is_some(find_branch(c.source.ancestry, e.branch)) {
+            return Error(ForeignBranch(e.branch))
+        }
+    }
+    for x in c.counts {
+        if !option.is_some(find_branch(c.source.ancestry, x.branch)) {
+            return Error(ForeignBranch(x.branch))
+        }
+    }
+    for s in c.scans {
+        if !option.is_some(find_branch(c.source.ancestry, s.branch)) {
+            return Error(ForeignBranch(s.branch))
+        }
+    }
+    let mut distinct: List[Effect] = list.new()
+    for e in c.effects {
+        let mut seen = false
+        for d in distinct {
+            if same_effect(d, e) {
+                if d.subject != e.subject {
+                    return Error(Conflicting(SameEffect(e.branch, e.version, e.slot)))
+                }
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut distinct, clone(e))
+        }
+    }
+    let mut applied: List[Effect] = list.new()
+    let mut history = std.sim.history.new(0u64)
+    let mut witnesses: Option[(Effect, Effect)] = None
+    for e in distinct {
+        if e.subject != q.subject || !in_scope(path, scope, e.branch, e.version) {
+            continue
+        }
+        let committed = std.sim.history.committed(
+            mut history,
+            subject_bytes(e.subject),
+            e.version,
+            list.new(),
+        )
+        if let Error(_) = committed {
+            if option.is_none(witnesses) {
+                witnesses = Some((clone(applied[0u64]), clone(e)))
+            }
+        }
+        list.push(mut applied, clone(e))
+    }
+    let rows = list.len(applied)
+    let unread = first_unread(path, scope, c.scans)
+    checked_counts(path, c.counts, q.subject)?
+    let baseline = if scope.after == 0u64 {
+        Some(0u64)
+    } else {
+        count_at(path, c.counts, q.subject, scope.after)
+    }
+    let last = count_at(path, c.counts, q.subject, scope.cut)
+    let mut delta: Option[u64] = None
+    if let (Some(start), Some(end)) = (baseline, last) {
+        if end < start {
+            return Error(Conflicting(CountRegressed(scope.after, scope.cut)))
+        }
+        let d = end - start
+        if rows > d {
+            return Error(Conflicting(CountBelowRows(d, rows)))
+        }
+        if option.is_none(unread) && rows != d {
+            return Error(Conflicting(CountBelowRows(d, rows)))
+        }
+        if let Some(b) = c.balances {
+            let n = balance_applications(b)?
+            if n != d {
+                return Error(Conflicting(CountVsBalances(d, n)))
+            }
+        }
+        delta = Some(d)
+    }
+    if let Some((first, second)) = witnesses {
+        return Ok(report(c, Violated, Rows, rows, Witnesses(first, second)))
+    }
+    if let Some(d) = delta {
+        return Ok(
+            match d {
+                0u64 => report(c, Unexercised, Counted, 0u64, Zero),
+                1u64 => report(c, Held, Counted, 1u64, Applied(1u64)),
+                _ => report(c, Violated, Counted, d, Applied(d)),
+            },
+        )
+    }
+    if option.is_none(unread) {
+        return Ok(
+            match rows {
+                0u64 => report(c, Unexercised, Rows, 0u64, Zero),
+                _ => report(c, Held, Rows, 1u64, OneEffect(clone(applied[0u64]))),
+            },
+        )
+    }
+    let missing = match (baseline, last) {
+        (None, Some(_)) => Baseline(scope.after),
+        (Some(_), None) if list.len(c.counts) != 0u64 => FinalCount(c.source.branch, scope.cut),
+        _ => if list.len(c.scans) == 0u64 && list.len(c.replies) != 0u64 {
+            EffectIdentity(list.len(c.replies))
+        } else {
+            option.unwrap(unread)
+        },
+    }
+    Ok(report(c, Incomplete, Unknown, rows, Lacks(missing)))
+}
+
+/// One line naming the verdict, its scope and its single explanation.
+pub fn describe(r: Report) -> String {
+    let mut text = string.new()
+    string.push(
+        mut text,
+        match r.outcome {
+            Held => "held",
+            Violated => "violated",
+            Unexercised => "unexercised",
+            Incomplete => "incomplete",
+        },
+    )
+    string.push(
+        mut text, " store=\(r.store_hi:x):\(r.store_lo:x) branch=\(r.branch) after=\(r.scope.after) cut=\(r.scope.cut) exercised=\(r.exercised) ",
+    )
+    match r.explanation {
+        Witnesses(
+            a,
+            b,
+        ) => string.push(
+            mut text, "witnesses=(\(a.branch),\(a.version),\(a.slot))+(\(b.branch),\(b.version),\(b.slot))",
+        ),
+        Applied(n) => string.push(mut text, "durable count=\(n)"),
+        OneEffect(e) => string.push(mut text, "effect=(\(e.branch),\(e.version),\(e.slot))"),
+        Zero => string.push(mut text, "no application in scope"),
+        Lacks(
+            Rows(b, from, to),
+        ) => string.push(mut text, "missing rows branch \(b) versions \(from)..=\(to)"),
+        Lacks(Baseline(at)) => string.push(mut text, "missing count at interval start \(at)"),
+        Lacks(
+            FinalCount(b, at),
+        ) => string.push(mut text, "missing count at cut \(at) on branch \(b)"),
+        Lacks(EffectIdentity(n)) => string.push(mut text, "\(n) replies carry no effect identity"),
+    }
+    take text
+}
+
+pub fn refusal_text(why: Refusal) -> String {
+    let mut text = string.from("error ")
+    string.push(
+        mut text,
+        match why {
+            Unreadable => "unreadable case",
+            TooLarge(_) => "case over the byte bound",
+            SchemaMismatch(_) => "case written for another schema",
+            Undecodable => "undecodable case",
+            TooManyRows(_) => "case over the row bound",
+            WrongQuestion => "case bound to another question",
+            Ancestry => "inconsistent branch ancestry",
+            ForeignBranch(_) => "fact on a branch outside the ancestry",
+            Conflicting(_) => "conflicting evidence",
+        },
+    )
+    take text
+}
