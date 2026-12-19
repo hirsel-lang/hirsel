@@ -1,4 +1,4 @@
-use hirsel_code_admission::installation::registration_paths;
+use hirsel_code_admission::installation::{Installed as AdmissionInstalled, registration_paths};
 use hirsel_core_driver::{
     NativeStop,
     installation::{self, Installed, MissingInstalledLinkInput},
@@ -66,7 +66,10 @@ impl Refusal<'_> {
     }
 }
 
-fn observe_install(executable: &Path, installed: Option<&Installed>) -> io::Result<Install> {
+fn observe_install(
+    executable: &Path,
+    installed: Option<&AdmissionInstalled>,
+) -> io::Result<Install> {
     let metadata = hirsel_host_tools::compiler_executable_metadata(executable)?;
     Ok(Install::observe(
         &Identity {
@@ -83,7 +86,7 @@ fn observe_install(executable: &Path, installed: Option<&Installed>) -> io::Resu
 fn no_supplier(package: &hirsel_pkg::package_content::Id) -> String {
     let compiler = hirsel_host_tools::compiler_executable().ok();
     let executable = compiler.as_deref();
-    let installed = executable.and_then(|path| Installed::discover(path).ok().flatten());
+    let installed = executable.and_then(|path| AdmissionInstalled::discover(path).ok().flatten());
     let prefixes = match &installed {
         Some(found) => vec![found.root.display().to_string()],
         None => executable
@@ -389,7 +392,7 @@ fn present(path: &Path, missing: impl FnOnce() -> String) -> io::Result<()> {
     }
 }
 
-pub fn installed_link(installed: &Installed, target: &str) -> io::Result<Link> {
+pub fn installed_link(installed: &AdmissionInstalled, target: &str) -> io::Result<Link> {
     let recipe = installed.link(target).ok_or_else(|| {
         io::Error::other(
             Refusal::NoInstalledLink(target, installed.root.display().to_string()).render(),
@@ -442,7 +445,7 @@ pub(crate) fn check_registered_runtime(recording: bool) -> io::Result<()> {
 }
 
 pub fn installed_runtime(
-    installed: &Installed,
+    installed: &AdmissionInstalled,
     target: &str,
     flavour: Flavour,
 ) -> io::Result<PathBuf> {
