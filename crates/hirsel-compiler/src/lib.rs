@@ -20,7 +20,7 @@ use admission::{Grant, Seat};
 pub mod check_library;
 pub mod grant;
 mod grant_settings;
-pub use grant_settings::{GrantSettings, ImageCache};
+pub use grant_settings::GrantSettings;
 mod host;
 mod module_settings;
 mod pinned;

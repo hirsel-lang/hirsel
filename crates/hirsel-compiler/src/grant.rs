@@ -2,8 +2,8 @@
 //! wrapper owns the request bytes and constructs the public typed result.
 use crate::{
     AuthorityVerdict, CheckLibraryCaps, CheckLibraryRequest, CheckedBinding, CheckedLibrary,
-    EvaluateLimits, GrantSettings, HistoryRow, ImageCache, LibraryEntry, Limit, Refusal, Service,
-    parse_digest, read_source,
+    EvaluateLimits, GrantSettings, HistoryRow, LibraryEntry, Limit, Refusal, Service, parse_digest,
+    read_source,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::hirsel_version::HirselVersion;
@@ -35,7 +35,7 @@ pub struct Designation {
     source_pin: Option<ContentHash>,
     guest_pin: Option<ContentHash>,
     bounds: CheckLibraryCaps,
-    images: ImageCache,
+    image_bytes: u64,
     evaluate: EvaluateLimits,
     workers: usize,
     queue: usize,
@@ -61,7 +61,7 @@ impl Designation {
             source_pin: pin(source),
             guest_pin: pin(guest),
             bounds: settings.check,
-            images: settings.images,
+            image_bytes: settings.image_bytes,
             evaluate: settings.evaluate,
             workers: settings.workers,
             queue: settings.queue,
@@ -130,7 +130,7 @@ impl Designation {
                 crate::worker::guest::Producer::installed(
                     &compiler,
                     pin,
-                    self.images.byte_limit,
+                    self.image_bytes,
                     &bound.service,
                 )
                 .map_err(|error| format!("guest producer: {error}"))

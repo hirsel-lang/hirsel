@@ -2,19 +2,13 @@
 use crate::{CheckLibraryCaps, EvaluateLimits};
 use hirsel_config_schema::{launch, registry};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-
-/// Where a designation keeps package images, and the most bytes they hold.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ImageCache {
-    pub directory: Option<PathBuf>,
-    pub byte_limit: u64,
-}
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct GrantSettings {
     pub check: CheckLibraryCaps,
-    pub images: ImageCache,
+    /// The most bytes the designation's evaluated images hold.
+    pub image_bytes: u64,
     pub workers: usize,
     pub queue: usize,
     pub input_allowance: u64,
@@ -122,26 +116,13 @@ impl GrantSettings {
                 (isize::MAX as u64) - 128,
             )? as usize,
         };
-        let byte_limit = value(
+        let image_bytes = value(
             "host.registry.check.image_bytes",
             file_check.and_then(|c| c.image_bytes),
             registry::DEFAULT_CHECK_IMAGE_BYTES,
             0,
             u64::MAX,
         )?;
-        let directory = cli
-            .text(
-                "host.registry.check.images",
-                file_check.and_then(|c| c.images.as_deref()),
-            )?
-            .map(PathBuf::from);
-        if directory.as_ref().is_some_and(|path| !path.is_absolute()) {
-            return Err("host.registry.check.images: expected an absolute directory path".into());
-        }
-        let images = ImageCache {
-            directory,
-            byte_limit,
-        };
         let evaluate_steps = cli.number(launch::MODULE_EVALUATE_STEPS.key, None)?;
         let evaluate_bytes = cli.number(launch::MODULE_EVALUATE_BYTES.key, None)?;
         cli.finish()?;
@@ -180,7 +161,7 @@ impl GrantSettings {
         let input_allowance = memory - reserved as u64;
         Ok(Self {
             check,
-            images,
+            image_bytes,
             workers: workers as usize,
             queue: queue as usize,
             input_allowance,
@@ -214,20 +195,6 @@ impl<'a> Assignments<'a> {
                 .parse()
                 .map(Some)
                 .map_err(|_| format!("{key}: expected u64")),
-            (None, value) => Ok(value),
-        }
-    }
-
-    pub(super) fn text(
-        &mut self,
-        key: &str,
-        file: Option<&'a str>,
-    ) -> Result<Option<&'a str>, String> {
-        match (self.0.remove(key), file) {
-            (Some(_), Some(_)) => Err(format!(
-                "{key}: assigned on the command line and in the settings file"
-            )),
-            (Some(text), None) => Ok(Some(text)),
             (None, value) => Ok(value),
         }
     }
