@@ -821,6 +821,105 @@ def check_dev_token_and_launcher_run() -> None:
         assert lr_good_host.returncode == 0 and lr_good_host.stdout == "Hello, Hirsel!\n", lr_good_host
 
 
+def check_dev_cli() -> None:
+    def parse_dev_ndjson(raw: str) -> tuple[dict, dict]:
+        lines = [line for line in raw.splitlines() if line.strip()]
+        assert len(lines) == 2, f"expected 2 NDJSON lines, got {len(lines)}: {raw!r}"
+        r1, r2 = json.loads(lines[0]), json.loads(lines[1])
+        assert r1["v"] == 2 and r1["kind"] == "refusal" and r1["subject"] == {"kind": "dev"}, r1
+        assert r2["v"] == 2 and r2["kind"] == "end" and r2["subject"] == {"kind": "dev"}, r2
+        p2 = r2["payload"]
+        assert p2["v"] == 2 and p2["command"] == "dev" and p2["contract"] == "execute", p2
+        assert p2["result"] is None and p2["next"] == [], p2
+        return r1["payload"], p2
+
+    with tempfile.TemporaryDirectory(prefix="hirsel-cut1-dev-") as td:
+        tmp = Path(td)
+        subprocess.run([str(HIRSEL), "new", "demo"], cwd=tmp, check=True, capture_output=True, text=True)
+
+        # Validation refusals (text mode -> exit 1)
+        for args, needle in (
+            (["demo", "--record"], "does not support --record"),
+            (["demo", "--port", "99999"], "0 to 65535"),
+            (["demo", "--fresh", "--store", "st"], "cannot be combined with --store"),
+            (["demo", "--prepare", "--prepare-class", "hub/p"], "--prepare cannot be combined with --prepare-class"),
+            (["demo", "--prepare", "--fresh"], "preparation cannot be combined with --fresh"),
+            (["demo", "--grant", "Exec"], "Exec=FILE NAME"),
+            (["demo", "--set", "host.objects_cache_bytes=1024"], "objects-cache=0 invariant violated"),
+            (["demo", "--set", "host.unknown_setting=1"], "unknown dev setting"),
+            (["demo", "--", "--hirsel-install"], "dev chooses the store activation"),
+            (["demo", "--member", "api"], "--member selects an app.hirsel Place"),
+            (["demo", "--attach", "web/api=http://127.0.0.1:8080"], "bind the inputs of an App"),
+            (["demo", "--disconnected"], "bind the inputs of an App"),
+            (["demo", "--prepare"], "preparation requires an App"),
+            (["demo", "--recipe", "api=abc"], "pinned Place classes"),
+            (["demo", "--approve-classes", "deadbeef"], "approves the classes of an App"),
+        ):
+            r = subprocess.run([str(HIRSEL), "dev", *args], cwd=tmp, capture_output=True, text=True)
+            assert r.returncode == 1 and needle in r.stderr, (args, r)
+
+        # Validation refusal under --json -> exit 2 + 2-line NDJSON Invalid envelope
+        rj = subprocess.run([str(HIRSEL), "dev", "demo", "--record", "--json"], cwd=tmp, capture_output=True, text=True)
+        assert rj.returncode == 2 and rj.stderr == "", rj
+        ref1, end1 = parse_dev_ndjson(rj.stdout)
+        assert ref1["code"] == "invalid_input" and ref1["exit_class"] == "invalid", ref1
+        assert end1["exit"] == 2 and end1["outcome"] == {"kind": "Invalid", "effect": "none"}, end1
+        assert "does not support --record" in ref1["message"], ref1
+
+        # --settings host_v1.DevSession validation
+        good_dev_cfg = tmp / "dev_settings.hcfg"
+        good_dev_cfg.write_text("host_v1.DevSession(host: DevHost())\n")
+        bad_dev_cfg = tmp / "bad_dev_settings.hcfg"
+        bad_dev_cfg.write_text("not_a_schema()\n")
+        r_bad_cfg = subprocess.run(
+            [str(HIRSEL), "dev", "demo", "--settings", "bad_dev_settings.hcfg"],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert r_bad_cfg.returncode == 1, r_bad_cfg
+
+        # Valid ordinary package + valid --settings + valid --set -> fail-closed host-supervisor boundary
+        r_pkg_txt = subprocess.run(
+            [str(HIRSEL), "dev", "demo", "--settings", "dev_settings.hcfg", "--set", "place.n_place=16777216"],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert r_pkg_txt.returncode == 1 and "Net loopback proxy" in r_pkg_txt.stderr and "hirsel-runtime" in r_pkg_txt.stderr, r_pkg_txt
+
+        r_pkg_json = subprocess.run(
+            [str(HIRSEL), "dev", "demo", "--json"],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert r_pkg_json.returncode == 75 and r_pkg_json.stderr == "", r_pkg_json
+        ref_b, end_b = parse_dev_ndjson(r_pkg_json.stdout)
+        assert ref_b["code"] == "unavailable" and ref_b["exit_class"] == "blocked", ref_b
+        assert end_b["exit"] == 75 and end_b["outcome"] == {"kind": "Blocked", "effect": "none"}, end_b
+
+        # App (app.hirsel) validation + direct guest_eval (dev_session_plan + dev_classes) + fail-closed boundary
+        app_dir = tmp / "myapp"
+        app_dir.mkdir()
+        (app_dir / "app.hirsel").write_text("// minimal app marker\n")
+        for bad_app_args, needle in (
+            (["myapp", "--attach", "bad_format"], "CONSUMER/SLOT=ADDRESS"),
+            (["myapp", "--prepare-class", "bad_format"], "HUB_KEY/CLASS_PARAMETER"),
+            (["myapp", "--recipe", "bad_format"], "MEMBER=HASH"),
+        ):
+            ra = subprocess.run([str(HIRSEL), "dev", *bad_app_args], cwd=tmp, capture_output=True, text=True)
+            assert ra.returncode == 1 and needle in ra.stderr, (bad_app_args, ra)
+
+        r_app_ok = subprocess.run(
+            [
+                str(HIRSEL), "dev", "myapp",
+                "--member", "api",
+                "--attach", "web/api=http://127.0.0.1:8080",
+                "--approve-classes", "deadbeef",
+                "--json",
+            ],
+            cwd=tmp, capture_output=True, text=True,
+        )
+        assert r_app_ok.returncode == 75 and r_app_ok.stderr == "", r_app_ok
+        ref_a, end_a = parse_dev_ndjson(r_app_ok.stdout)
+        assert ref_a["code"] == "unavailable" and end_a["outcome"] == {"kind": "Blocked", "effect": "none"}
+
+
 def main() -> None:
     global HIRSEL
     HIRSEL = dev_entry.ensure_staged()
@@ -834,6 +933,7 @@ def main() -> None:
     check_standalone_boot_and_libexec()
     check_builtin_rules_and_build_describe()
     check_dev_token_and_launcher_run()
+    check_dev_cli()
     import pkg_archive_cli_laws
     pkg_archive_cli_laws.main()
     import secret_runner_cli_laws
@@ -844,7 +944,7 @@ def main() -> None:
     cache_discovery_registry_laws.main()
     import sdk_keygen_cli_laws
     sdk_keygen_cli_laws.main()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, builtin-rules, build-describe, dev token, launcher run, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, builtin-rules, build-describe, dev token, launcher run, dev, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
 
 
 if __name__ == "__main__":

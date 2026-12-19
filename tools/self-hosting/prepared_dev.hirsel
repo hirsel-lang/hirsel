@@ -1,0 +1,536 @@
+// Native `hirsel dev [DIR] ...` implementation.
+// Validates all dev CLI options, `--settings` (`host_v1.DevSession`), `--set`
+// (including loopback cache-off invariant and host/compiler setting checks),
+// program arguments, target directory / `hirsel.hcfg` / `app.hirsel` checks,
+// exercises `evaluator.dev_session_plan` and `evaluator.dev_classes` directly
+// in pure Hirsel (zero IR evaluator), emits exact v2 NDJSON stream-end records
+// under `--json`, and fails closed at the host-supervisor capability boundary
+// when main `hirsel` lacks the ungranted host services (`Net` loopback proxy,
+// `UnixListen` dev control socket, `Clock` watch timers, `hirsel-runtime`).
+
+const DEV_EXEC_GRANT_SYNTAX: String = "Exec requires --grant 'Exec=FILE NAME[,NAME]'"
+
+const MAX_DEV_MANIFEST_BYTES: u64 = 1048576u64
+
+fn dev_json_quoted(text: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, text)
+    take out
+}
+
+fn dev_stream_failure(
+    json: bool,
+    exit_code: u8,
+    code: String,
+    exit_class: String,
+    outcome_kind: String,
+    diag_kind: String,
+    msg: String,
+) -> render.Output {
+    if !json {
+        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+    }
+    let q_msg = dev_json_quoted(msg)
+    let q_code = dev_json_quoted(code)
+    let q_class = dev_json_quoted(exit_class)
+    let q_outcome = dev_json_quoted(outcome_kind)
+    let q_dkind = dev_json_quoted(diag_kind)
+    let diag = "{\"severity\":\"error\",\"kind\":\(q_dkind),\"code\":\(q_code),\"message\":\(q_msg),\"field\":\"dev\"}"
+    let refusal_obj = "{\"code\":\(q_code),\"exit_class\":\(q_class),\"message\":\(q_msg),\"retry\":{\"kind\":\"none\"},\"field\":\"dev\"}"
+    let line1 = "{\"v\":2,\"kind\":\"refusal\",\"subject\":{\"kind\":\"dev\"},\"payload\":{\"code\":\(q_code),\"exit_class\":\(q_class),\"message\":\(q_msg),\"retry\":{\"kind\":\"none\"},\"field\":\"dev\",\"diagnostics\":[\(diag)]}}\n"
+    let line2 = "{\"v\":2,\"kind\":\"end\",\"subject\":{\"kind\":\"dev\"},\"payload\":{\"v\":2,\"command\":\"dev\",\"contract\":\"execute\",\"exit\":\(exit_code),\"exit_class\":\(q_class),\"outcome\":{\"kind\":\(q_outcome),\"effect\":\"none\"},\"result\":null,\"diagnostics\":[\(diag)],\"error\":\(refusal_obj),\"next\":[]}}\n"
+    render.Output(status: exit_code, out: "\(line1)\(line2)", err: "")
+}
+
+fn dev_invalid(json: bool, msg: String) -> render.Output {
+    dev_stream_failure(json, 2u8, "invalid_input", "invalid", "Invalid", "input", msg)
+}
+
+fn dev_blocked(json: bool, msg: String) -> render.Output {
+    dev_stream_failure(json, 75u8, "unavailable", "blocked", "Blocked", "transport", msg)
+}
+
+fn dev_split_once_byte(s: String, sep: u8) -> Option[(String, String)] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    for i in 0u64 .. n {
+        if raw[i] == sep {
+            let left = clone(string.slice(s, 0u64, i))
+            let right = clone(string.slice(s, i + 1u64, n))
+            return Some((take left, take right))
+        }
+    }
+    None
+}
+
+fn dev_rsplit_once_byte(s: String, sep: u8) -> Option[(String, String)] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i = n
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == sep {
+            let left = clone(string.slice(s, 0u64, i))
+            let right = clone(string.slice(s, i + 1u64, n))
+            return Some((take left, take right))
+        }
+    }
+    None
+}
+
+fn dev_list_contains(items: List[String], target: String) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+fn dev_validate_exec_grant(val: String) -> Result[(), String] {
+    if val == "Exec" {
+        return Error(DEV_EXEC_GRANT_SYNTAX)
+    }
+    let body_opt: Option[String] = if string.starts_with(val, "Exec=") {
+        Some(clone(string.slice(val, 5u64, string.byte_len(val))))
+    } else if string.starts_with(val, "InstalledExec=") {
+        Some(clone(string.slice(val, 14u64, string.byte_len(val))))
+    } else {
+        None
+    }
+    let Some(body) = body_opt else {
+        return Ok(())
+    }
+    let Some((file, names)) = dev_rsplit_once_byte(body, b' ') else {
+        return Error(DEV_EXEC_GRANT_SYNTAX)
+    }
+    if string.is_empty(file) || string.is_empty(names) {
+        return Error(DEV_EXEC_GRANT_SYNTAX)
+    }
+    let nb = string.as_bytes(names)
+    let mut seg_len = 0u64
+    for i in 0u64 .. list.len(nb) {
+        if nb[i] == b',' {
+            if seg_len == 0u64 {
+                return Error(DEV_EXEC_GRANT_SYNTAX)
+            }
+            seg_len = 0u64
+        } else {
+            seg_len += 1u64
+        }
+    }
+    if seg_len == 0u64 {
+        return Error(DEV_EXEC_GRANT_SYNTAX)
+    }
+    Ok(())
+}
+
+fn dev_is_known_setting(key: String) -> bool {
+    if key == "place.n_place"
+        || key == "build.root_limit"
+        || key == "host.module_retired_bytes"
+        || key == "host.objects_cache_bytes"
+        || key == "host.warmup_budget_bytes"
+        || key == "host.places.image_bytes"
+        || key == "host.places.publish.cpu_seconds"
+        || key == "host.places.publish.wall_ms"
+        || key == "host.places.publish.memory_bytes"
+        || key == "host.registry.check.cpu_seconds"
+        || key == "host.registry.check.wall_ms"
+        || key == "host.registry.check.memory_bytes"
+        || key == "host.registry.check.raw_bytes" {
+        return true
+    }
+    if string.starts_with(key, "host.dev.") || string.starts_with(key, "host.compiler.") {
+        return true
+    }
+    false
+}
+
+fn dev_setting_must_be_positive(key: String) -> bool {
+    key == "place.n_place"
+        || key == "build.root_limit"
+        || key == "host.places.image_bytes"
+        || key == "host.places.publish.cpu_seconds"
+        || key == "host.places.publish.wall_ms"
+        || key == "host.places.publish.memory_bytes"
+        || key == "host.registry.check.cpu_seconds"
+        || key == "host.registry.check.wall_ms"
+        || key == "host.registry.check.memory_bytes"
+        || key == "host.registry.check.raw_bytes"
+}
+
+fn dev_validate_setting(seen: List[String], assignment: String) -> Result[String, String] {
+    let Some((key, val)) = dev_split_once_byte(assignment, b'=') else {
+        return Error("--set requires KEY=VALUE")
+    }
+    if string.is_empty(key) {
+        return Error("--set requires KEY=VALUE")
+    }
+    if dev_list_contains(seen, key) {
+        return Error("repeated setting \(key)")
+    }
+    if !dev_is_known_setting(key) {
+        return Error("unknown dev setting \(key)")
+    }
+    if key == "host.objects_cache_bytes" || key == "host.warmup_budget_bytes" {
+        let Some(n) = dev_token_parse_u64(val) else {
+            return Error("\(key): expects bytes")
+        }
+        if n != 0u64 {
+            return Error(
+                "objects-cache=0 invariant violated: objects_cache_bytes and warmup_budget_bytes must be 0 against loopback local_bucket",
+            )
+        }
+        return Ok(take key)
+    }
+    let Some(n) = dev_token_parse_u64(val) else {
+        return Error("\(key): expects a whole number")
+    }
+    if dev_setting_must_be_positive(key) && n == 0u64 {
+        return Error("\(key): must be greater than zero")
+    }
+    Ok(take key)
+}
+
+fn dev_validate_attach(spec: String) -> Result[(), String] {
+    let Some((lhs, addr)) = dev_split_once_byte(spec, b'=') else {
+        return Error("--attach requires CONSUMER/SLOT=ADDRESS")
+    }
+    let Some((consumer, slot)) = dev_split_once_byte(lhs, b'/') else {
+        return Error("--attach requires CONSUMER/SLOT=ADDRESS")
+    }
+    if string.is_empty(consumer) || string.is_empty(slot) || string.is_empty(addr) {
+        return Error("--attach requires CONSUMER/SLOT=ADDRESS")
+    }
+    Ok(())
+}
+
+fn dev_validate_prepare_class(spec: String) -> Result[(), String] {
+    let Some((hub, param)) = dev_split_once_byte(spec, b'/') else {
+        return Error("--prepare-class requires HUB_KEY/CLASS_PARAMETER")
+    }
+    if string.is_empty(hub) || string.is_empty(param) {
+        return Error("--prepare-class requires HUB_KEY/CLASS_PARAMETER")
+    }
+    Ok(())
+}
+
+fn dev_validate_recipe(spec: String) -> Result[(), String] {
+    let Some((member, hash)) = dev_split_once_byte(spec, b'=') else {
+        return Error("--recipe requires MEMBER=HASH")
+    }
+    if string.is_empty(member) || string.is_empty(hash) {
+        return Error("--recipe requires MEMBER=HASH")
+    }
+    Ok(())
+}
+
+fn dev_is_hirsel_file(path: String) -> bool {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n <= 7u64 {
+        return false
+    }
+    string.slice(path, n - 7u64, n) == ".hirsel"
+}
+
+fn dev_put_bytes_len(mut out: Bytes, b: Bytes) {
+    list.put_word_le(mut out, list.len(b))
+    list.append(mut out, b)
+}
+
+// Exercises `evaluator.dev_session_plan.worker` directly (zero IR evaluator) to
+// verify the minimal dev session seed for an App target.
+fn dev_check_app_session_seed(app_key: String, disconnected: bool) -> Result[(), String] {
+    let mut inp: Bytes = list.new()
+    list.push(mut inp, 1u8) // is_dev = true
+    list.push(mut inp, 0u8) // offline = false
+    list.push(
+        mut inp,
+        if disconnected {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    dev_put_bytes_len(mut inp, string.as_bytes(app_key))
+    list.put_word_le(mut inp, 0u64) // selected
+    list.put_word_le(mut inp, 0u64) // providers
+    list.push(mut inp, 0u8) // has_foreground = false
+    list.put_word_le(mut inp, 0u64) // tools
+    list.put_word_le(mut inp, 0u64) // readiness
+    list.put_word_le(mut inp, 0u64) // provenance
+    list.put_word_le(mut inp, 0u64) // bindings
+    list.put_word_le(mut inp, 0u64) // exports
+    list.put_word_le(mut inp, 0u64) // receipts
+    let reply = evaluator.dev_session_plan.worker(take inp)
+    if list.is_empty(reply) || reply[0u64] != 0u8 {
+        return Error("dev session plan refused app session seed")
+    }
+    Ok(())
+}
+
+// Exercises `evaluator.dev_classes.worker` directly (zero IR evaluator) for an
+// empty review baseline, returning its review digest hex string.
+fn dev_empty_classes_review_digest() -> Result[String, String] {
+    let mut inp: Bytes = [1u8] // mode 1 = handle_review
+    list.put_word_le(mut inp, 0u64) // member_count = 0
+    let reply = evaluator.dev_classes.worker(take inp)
+    if list.len(reply) < 10u64 || reply[0u64] != 0u8 {
+        return Error("malformed dev-classes reply")
+    }
+    let digest_len: u64 = list.word_le(reply, 2u64)
+    if list.len(reply) < 10u64 + digest_len {
+        return Error("truncated dev-classes digest")
+    }
+    match string.from_utf8(clone(list.slice(reply, 10u64, 10u64 + digest_len))) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error("invalid UTF-8 dev-classes digest"),
+    }
+}
+
+pub fn serve_dev(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = commands[request.command]
+    let json = parse.has_option(commands, request, "--json")
+
+    if parse.has_option(commands, request, "--record") {
+        return dev_invalid(
+            json,
+            "hirsel dev does not support --record. Use hirsel run --record PATH to record a local run",
+        )
+    }
+
+    let has_prepare = parse.has_option(commands, request, "--prepare")
+    let has_prepare_class = parse.has_option(commands, request, "--prepare-class")
+    let has_fresh = parse.has_option(commands, request, "--fresh")
+    let has_store = parse.has_option(commands, request, "--store")
+    let has_disconnected = parse.has_option(commands, request, "--disconnected")
+    let has_code_store = parse.has_option(commands, request, "--code-store")
+
+    if has_prepare && has_prepare_class {
+        return dev_invalid(json, "--prepare cannot be combined with --prepare-class")
+    }
+    if (has_prepare || has_prepare_class) && has_fresh {
+        return dev_invalid(json, "preparation cannot be combined with --fresh")
+    }
+    if has_fresh && has_store {
+        return dev_invalid(
+            json,
+            "--fresh starts a dev-owned store; it cannot be combined with --store",
+        )
+    }
+
+    let mut members: List[String] = list.new()
+    let mut attaches: List[String] = list.new()
+    let mut recipes: List[String] = list.new()
+    let mut approve_classes: Option[String] = None
+    let mut prepare_class_val: Option[String] = None
+    let mut settings_path: Option[String] = None
+    let mut seen_settings: List[String] = list.new()
+
+    for opt in request.options {
+        if dev_opt_has_name(cmd, opt, "--port") {
+            let Some(val) = opt.value else {
+                return dev_invalid(json, "--port must be a whole number from 0 to 65535")
+            }
+            let Some(port) = dev_token_parse_u64(clone(val)) else {
+                return dev_invalid(json, "--port must be a whole number from 0 to 65535")
+            }
+            if port > 65535u64 {
+                return dev_invalid(json, "--port must be a whole number from 0 to 65535")
+            }
+        } else if dev_opt_has_name(cmd, opt, "--member") {
+            if let Some(name) = opt.value {
+                if dev_list_contains(members, name) {
+                    return dev_invalid(json, "repeated dev member \"\(name)\"")
+                }
+                list.push(mut members, clone(name))
+            }
+        } else if dev_opt_has_name(cmd, opt, "--attach") {
+            if let Some(val) = opt.value {
+                list.push(mut attaches, clone(val))
+            }
+        } else if dev_opt_has_name(cmd, opt, "--recipe") {
+            if let Some(val) = opt.value {
+                list.push(mut recipes, clone(val))
+            }
+        } else if dev_opt_has_name(cmd, opt, "--approve-classes") {
+            if let Some(val) = opt.value {
+                approve_classes = Some(clone(val))
+            }
+        } else if dev_opt_has_name(cmd, opt, "--prepare-class") {
+            if let Some(val) = opt.value {
+                prepare_class_val = Some(clone(val))
+            }
+        } else if dev_opt_has_name(cmd, opt, "--grant") {
+            if let Some(val) = opt.value {
+                if let Error(msg) = dev_validate_exec_grant(clone(val)) {
+                    return dev_invalid(json, msg)
+                }
+            }
+        } else if dev_opt_has_name(cmd, opt, "--settings") {
+            if settings_path != None {
+                return dev_invalid(json, "repeated --settings for dev")
+            }
+            if let Some(val) = opt.value {
+                settings_path = Some(clone(val))
+            }
+        } else if dev_opt_has_name(cmd, opt, "--set") {
+            let Some(val) = opt.value else {
+                return dev_invalid(json, "--set requires KEY=VALUE")
+            }
+            match dev_validate_setting(seen_settings, clone(val)) {
+                Ok(take k) => list.push(mut seen_settings, take k),
+                Error(msg) => return dev_invalid(json, msg),
+            }
+        }
+    }
+
+    for arg in request.arguments {
+        if arg == "--hirsel-install"
+            || string.starts_with(arg, "--hirsel-activation=")
+            || string.starts_with(arg, "--hirsel-held") {
+            return dev_invalid(
+                json,
+                "dev chooses the store activation; remove the launch selection from the program arguments",
+            )
+        }
+    }
+
+    if let Some(spath) = settings_path {
+        if let Error(
+            msg,
+        ) = config_export_cli.read_validated_json(d, t, spath, "host_v1", "DevSession") {
+            return dev_invalid(json, msg)
+        }
+    }
+
+    let target_arg = match request.positional {
+        Some(given) => clone(given),
+        None => ".",
+    }
+
+    let mut is_app = false
+    if dev_is_hirsel_file(target_arg) {
+        let Some((parent_path, leaf)) = split_parent_leaf(clone(target_arg)) else {
+            return dev_invalid(json, "\(target_arg): invalid path")
+        }
+        let parent_dir = if parent_path == "." {
+            host.read_only(d)
+        } else {
+            match prepared_run.readonly_dir(clone(parent_path)) {
+                Ok((opened, _, _)) => opened,
+                Error(
+                    NotFound,
+                ) => return dev_invalid(json, "\(target_arg): No such file or directory"),
+                Error(_) => return dev_invalid(json, "\(target_arg): cannot open directory"),
+            }
+        }
+        match generation_platform.open(parent_dir, clone(leaf)) {
+            Ok(take f) => {
+                let _ = host.close(take f)
+                is_app = true
+            },
+            Error(NotFound) => return dev_invalid(json, "\(target_arg): No such file or directory"),
+            Error(_) => return dev_invalid(json, "\(target_arg): cannot open App file"),
+        }
+    } else {
+        let target_dir = if target_arg == "." || target_arg == "./" {
+            host.read_only(d)
+        } else {
+            match prepared_run.readonly_dir(clone(target_arg)) {
+                Ok((opened, _, _)) => opened,
+                Error(
+                    NotFound,
+                ) => return dev_invalid(json, "\(target_arg): No such file or directory"),
+                Error(Other(20)) => return dev_invalid(json, "\(target_arg): Not a directory"),
+                Error(Denied) => return dev_invalid(json, "\(target_arg): Permission denied"),
+                Error(_) => return dev_invalid(json, "\(target_arg): cannot open directory"),
+            }
+        }
+        match generation_platform.open(target_dir, "hirsel.hcfg") {
+            Ok(take mf) => {
+                let mut mfile = take mf
+                let raw_res = read_open_file_bounded(mut mfile, MAX_DEV_MANIFEST_BYTES)
+                let _ = host.close(take mfile)
+                let Ok(raw) = raw_res else {
+                    return dev_invalid(json, "\(target_arg)/hirsel.hcfg: cannot read manifest")
+                }
+                if let Error(_) = source.hcfg.read(take raw, source.hcfg.limits()) {
+                    return dev_invalid(json, "\(target_arg)/hirsel.hcfg: invalid manifest syntax")
+                }
+            },
+            Error(NotFound) => {},
+            Error(_) => return dev_invalid(json, "\(target_arg)/hirsel.hcfg: cannot open manifest"),
+        }
+        match generation_platform.open(target_dir, "app.hirsel") {
+            Ok(take af) => {
+                let _ = host.close(take af)
+                is_app = true
+            },
+            Error(_) => {},
+        }
+    }
+
+    if !is_app {
+        if has_prepare || has_prepare_class {
+            return dev_invalid(json, "preparation requires an App with selected classes")
+        }
+        if !list.is_empty(attaches) || has_disconnected {
+            return dev_invalid(
+                json,
+                "--attach and --disconnected bind the inputs of an App (app.hirsel)",
+            )
+        }
+        if !list.is_empty(recipes) || has_code_store {
+            return dev_invalid(
+                json,
+                "--recipe and --code-store require an App with pinned Place classes",
+            )
+        }
+        if approve_classes != None {
+            return dev_invalid(
+                json,
+                "--approve-classes approves the classes of an App (app.hirsel)",
+            )
+        }
+        if !list.is_empty(members) {
+            return dev_invalid(json, "--member selects an app.hirsel Place")
+        }
+    } else {
+        for spec in attaches {
+            if let Error(msg) = dev_validate_attach(clone(spec)) {
+                return dev_invalid(json, msg)
+            }
+        }
+        if let Some(spec) = prepare_class_val {
+            if let Error(msg) = dev_validate_prepare_class(spec) {
+                return dev_invalid(json, msg)
+            }
+        }
+        for spec in recipes {
+            if let Error(msg) = dev_validate_recipe(clone(spec)) {
+                return dev_invalid(json, msg)
+            }
+        }
+        if let Error(msg) = dev_check_app_session_seed(clone(target_arg), has_disconnected) {
+            return dev_invalid(json, msg)
+        }
+        if let Some(_) = approve_classes {
+            if let Error(msg) = dev_empty_classes_review_digest() {
+                return dev_invalid(json, msg)
+            }
+        }
+    }
+
+    dev_blocked(
+        json,
+        "standalone hirsel dev cannot start the live Place supervisor without ungranted host services (Net loopback proxy, UnixListen dev control socket, Clock reload timers, and hirsel-runtime); run under the host dev supervisor",
+    )
+}
