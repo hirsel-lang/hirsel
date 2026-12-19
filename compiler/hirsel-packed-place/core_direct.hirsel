@@ -16,6 +16,8 @@ type Reference = admission.publication.Reference
 
 type Shapes = List[admission.publication.TableRow]
 
+type Placements = List[Option[admission.publication.Placement]]
+
 // The names a translation adds to the body: fresh values, then blocks numbered from
 // `raw_blocks`, which `late` holds once each is complete.
 type Out {
@@ -25,21 +27,33 @@ type Out {
     fresh: u32,
     slot_address: u32,
     rows: Rows,
+    preludes: List[List[Piece]],
+    null_stop: Option[u32],
 }
+
+// What projecting an address does before its own place: an instruction, or a stop when
+// a pointer the walk leaves is null.
+type Piece = Emit(hcompiler.ir.Inst) | Stop(hcompiler.ir.ValueId)
+
+// Where a projection stands, as hirsel-llvm's storage walk names it: a value of a
+// declared shape, a pointer to a block-held shape, a box, a counted or pointer field,
+// a sequence, columns or map carrier and the storage its data word points to (each by
+// the position of its field type), a frozen byte string's words, an opaque place, or a
+// kind this translation refuses.
+type At = Declared(u32) | Pointer(u32) | Boxed(u32) | Counted(u32) | PtrVal(u32) | Carrier(u64) | Storage(u64)
+    | Words | Other | Beyond(String)
 
 // The import rows memory operations call.
 type Rows {
     alloc: u32,
     free: u32,
     zero: u32,
+    null_walk: u32,
 }
 
-// An allocation whose block continues only after zeroing `size` bytes at `block`
-// when it is not null.
-type Split {
-    block: hcompiler.ir.ValueId,
-    size: hcompiler.ir.ValueId,
-}
+// A block that continues only after zeroing `size` bytes at an allocated `block` when
+// it is not null, or a projection whose pieces stop on a null pointer.
+type Split = Zeroed(block: hcompiler.ir.ValueId, size: hcompiler.ir.ValueId) | Guarded(List[Piece])
 
 fn row_of(table: List[rows.Row], symbol: String) -> u32 {
     for i in 0u64 .. list.len(table) {
@@ -51,7 +65,7 @@ fn row_of(table: List[rows.Row], symbol: String) -> u32 {
 fn memory_rows() -> Rows {
     let table = rows.table()
     Rows(alloc: row_of(table, "hirsel_core_alloc"), free: row_of(table, "hirsel_core_free_value"),
-         zero: row_of(table, "bzero"))
+         zero: row_of(table, "bzero"), null_walk: row_of(table, "hirsel_core_null_walk"))
 }
 
 // The import row that refills a spent step window.
@@ -225,6 +239,30 @@ fn new_block(mut out: Out) -> u32 {
     count(out.raw_blocks + list.len(out.late) - 1)
 }
 
+// Block `id`, from instruction `start` on, complete: it branches to `side` when
+// `pointer` compares `op` to zero and to a new block, returned, otherwise.
+fn split_on(mut b: hcompiler.ir.Body, mut out: Out, id: u32, params: hcompiler.ir.Range, start: u64,
+            op: hcompiler.ir.CompareOp, pointer: hcompiler.ir.ValueId, side: u32) -> u32 {
+    let zero = constant(mut b, mut out, 0)
+    let test = fresh(mut out)
+    list.push(mut b.insts, hcompiler.ir.Compare(op: op, ty: hcompiler.ir.U64, result: test, left: pointer, right: zero))
+    let join = new_block(mut out)
+    let yes = edge_to(mut b, side)
+    let no = edge_to(mut b, join)
+    let head = hcompiler.ir.Block(params: params, insts: insts_from(b, start),
+                                  term: hcompiler.ir.Branch(condition: test, yes: yes, no: no))
+    finish(mut b, mut out, id, head)
+    join
+}
+
+// The block that stops the run on a null pointer, completed once the body is.
+fn null_stop(mut out: Out) -> u32 {
+    if let Some(id) = out.null_stop { return id }
+    let id = new_block(mut out)
+    out.null_stop = Some(id)
+    id
+}
+
 fn propagate(b: hcompiler.ir.Body, mut out: Out) -> Option[hcompiler.ir.BlockId] {
     if let Some(id) = out.propagate {
         return Some(hcompiler.ir.BlockId(id: id))
@@ -257,6 +295,204 @@ fn place_lane(raw: Bytes, at: u64) -> Option[u8] {
 
 fn word_lane(lane: u8) -> bool {
     lane == 5 || lane == 9 || lane == 11 || lane == 12
+}
+
+// The Direct step that reaches a place of `lane` `offset` bytes past its base: a
+// narrow lane is read at its width and extension, a word or layout place is the
+// address of its whole words.
+fn place_step(lane: Option[u8], offset: u64) -> Result[hcompiler.ir.Step, String] {
+    if offset > 2147483647 { return Error("place offset \(offset)") }
+    let word = match lane {
+        None => true,
+        Some(x) => word_lane(x),
+    }
+    if word {
+        if offset % 8 != 0 { return Error("word or layout place at byte offset \(offset)") }
+        return Ok(hcompiler.ir.Field(int.narrow(offset / 8)))
+    }
+    let Some(x) = lane else { return Error("layout place") }
+    let (width, signed) = match x {
+        0 | 6 => (1u8, false),
+        2 => (1u8, true),
+        3 => (2u8, true),
+        7 => (2u8, false),
+        4 => (4u8, true),
+        1 | 8 | 10 => (4u8, false),
+        _ => return Error("vector place"),
+    }
+    Ok(hcompiler.ir.Lane(offset: int.narrow(offset), width: width, signed: signed))
+}
+
+fn leb(raw: Bytes, mut at: u64) -> u64 {
+    let mut v = 0u64
+    let mut shift = 0u64
+    loop {
+        let x = raw[at]
+        at += 1
+        v = v | (int.widen(x & 127) << shift)
+        if x < 128 { return v }
+        shift += 7
+    }
+}
+
+fn kind_of(raw: Bytes, shapes: Shapes, t: u32) -> At {
+    let r = repr(raw, shapes[int.widen(t)])
+    if r == 1 || r == 2 { Pointer(t) } else { Declared(t) }
+}
+
+// The kind of a place whose type is encoded at `at`.
+fn place_kind(raw: Bytes, shapes: Shapes, at: u64) -> At {
+    let mut i = at + 2
+    if raw[at] == 0 {
+        return if raw[at + 1] == 1 { PtrVal(int.narrow(leb(raw, mut i))) } else { Other }
+    }
+    i = at + 1
+    kind_of(raw, shapes, int.narrow(leb(raw, mut i)))
+}
+
+// The kind a field of the type at `start` projects to. A view or mutable field is its
+// referent unless that is an inline compact shape.
+fn field_kind(raw: Bytes, shapes: Shapes, start: u64) -> At {
+    let mut at = start
+    if raw[at] == 11 || raw[at] == 30 {
+        let mut i = at + 2
+        if !(raw[at + 1] == 1 && repr(raw, shapes[leb(raw, mut i)]) == 3) { at += 1 }
+    }
+    let tag = raw[at]
+    let mut i = at + 1
+    match tag {
+        1 => kind_of(raw, shapes, int.narrow(leb(raw, mut i))),
+        2 => Boxed(int.narrow(leb(raw, mut i))),
+        4 | 5 | 21 => Counted(int.narrow(leb(raw, mut i))),
+        27 | 31 => PtrVal(int.narrow(leb(raw, mut i))),
+        7 => Beyond("an array"),
+        3 | 13 | 22 => Carrier(at),
+        20 => Words,
+        _ => Other,
+    }
+}
+
+// The kind of the place pointee `pt` names.
+fn pointee_kind(raw: Bytes, m: admission.publication.Module, pt: u32) -> At {
+    let shapes = view m.tables.shapes
+    let row = view m.tables.pointees[int.widen(pt)]
+    match raw[row.start] {
+        0 => place_kind(raw, shapes, row.place_at),
+        1 => match raw[row.start + 1] {
+            1 => Declared(row.refs[0].id),
+            2 => kind_of(raw, shapes, row.refs[0].id),
+            4 | 5 | 21 => Beyond("a counted node"),
+            _ => Other,
+        },
+        2 => Beyond("an environment"),
+        4 => Beyond("a static"),
+        _ => Other,
+    }
+}
+
+// The kind a pointer value gives an address based on it with `steps` steps and place
+// type at `place`: a storage pointer's place only when the address does not move.
+fn value_kind(raw: Bytes, m: admission.publication.Module, lb: Admission, v: u32, steps: u64, place: u64) -> At {
+    let i: u64 = int.widen(v)
+    if lb.lanes[i] != 12 { return Other }
+    let pt = lb.values[i].refs[0].id
+    if raw[m.tables.pointees[int.widen(pt)].start] != 3 { return pointee_kind(raw, m, pt) }
+    if steps == 0 && raw[place] != 0 { place_kind(raw, m.tables.shapes, place) } else { Other }
+}
+
+// A declared own or scoped record of one field stands for that field when dereferenced.
+fn unwrapped(raw: Bytes, shapes: Shapes, from: At) -> At {
+    let mut kind = clone(from)
+    while let Declared(t) = kind {
+        let row = view shapes[int.widen(t)]
+        let r = repr(raw, row)
+        if row.is_variant || (r != 0 && r != 4) || list.len(row.field_ranges) != 1 { break }
+        kind = field_kind(raw, shapes, row.field_ranges[0].start)
+    }
+    kind
+}
+
+fn kind_name(k: At) -> String {
+    match k {
+        Declared(t) => "t\(t)",
+        Pointer(_) => "a block pointer",
+        Boxed(_) => "a box",
+        Counted(_) => "a counted field",
+        PtrVal(_) => "a pointer",
+        Carrier(_) => "a carrier",
+        Storage(_) => "carrier storage",
+        Words => "frozen bytes",
+        Other => "an opaque place",
+        Beyond(why) => clone(why),
+    }
+}
+
+// The constant byte offsets `n` steps encoded from `start` move a place of kind `from`
+// between the pointers they load, whether each loaded pointer is a carrier's data word,
+// which is never null-checked, and the kind they reach, as hirsel-llvm projects them;
+// any other step is refused.
+fn walk(raw: Bytes, m: admission.publication.Module, placements: Placements, start: u64, n: u64, from: At)
+    -> Result[(List[u64], List[bool], At), String] {
+    let shapes = view m.tables.shapes
+    let mut at = start
+    let mut kind = clone(from)
+    let mut offset = 0u64
+    let mut segments: List[u64] = list.new()
+    let mut data: List[bool] = list.new()
+    for _ in 0u64 .. n {
+        let tag = raw[at]
+        at += 1
+        if tag == 0 {
+            list.push(mut segments, offset)
+            offset = 0
+            let inner = unwrapped(raw, shapes, kind)
+            list.push(mut data, match inner { Carrier(_) => true, _ => false })
+            kind = match inner {
+                Pointer(t) => Declared(t),
+                Boxed(t) => kind_of(raw, shapes, t),
+                Counted(t) => {
+                    offset = 8
+                    kind_of(raw, shapes, t)
+                },
+                PtrVal(pt) => pointee_kind(raw, m, pt),
+                Carrier(ft) => Storage(ft),
+                Beyond(why) => return Error("dereference of \(why)"),
+                _ => Other,
+            }
+            continue
+        }
+        if tag == 6 {
+            let w: u64 = int.widen(raw[at])
+            at += 1
+            offset += w * 8
+            kind = Other
+            continue
+        }
+        if tag != 1 && tag != 2 {
+            let names: List[String] = ["", "", "", "Index", "Element", "Byte"]
+            return Error("address \(names[int.widen(tag)]) step")
+        }
+        let case = if tag == 2 { leb(raw, mut at) } else { 0 }
+        let field = leb(raw, mut at)
+        match kind {
+            Declared(t) => {
+                let Some(p) = placements[int.widen(t)] else { return Error("projection into unplaced t\(t)") }
+                if case >= list.len(p.cases) || field >= list.len(p.cases[case]) {
+                    return Error("t\(t) has no field \(case).\(field)")
+                }
+                offset += p.cases[case][field]
+                let row = view shapes[int.widen(t)]
+                kind = field_kind(raw, shapes, row.field_ranges[row.cases[case].start + field].start)
+            },
+            Words if tag == 1 => {
+                offset += field * 8
+                kind = Other
+            },
+            k => return Error("projection into \(kind_name(k))"),
+        }
+    }
+    list.push(mut segments, offset)
+    Ok((take segments, take data, take kind))
 }
 
 fn binary(raw: Bytes, lb: Admission, refs: List[Reference], b: hcompiler.ir.Body, mut out: Out) -> Result[hcompiler.ir.Inst, String] {
@@ -402,7 +638,7 @@ fn alloc(raw: Bytes, shapes: Shapes, inst: admission.publication.Instruction, mu
     let requested = fresh(mut out)
     import_call(mut b, out.rows.alloc, true, true, [reserved, size, aligned, charge, flag, plain],
                 [value(refs[0]), requested, value(refs[1])])
-    Ok(Split(block: value(refs[0]), size: size))
+    Ok(Zeroed(block: value(refs[0]), size: size))
 }
 
 // The Direct instructions for Core instruction `inst`, appended to the body; an
@@ -430,13 +666,21 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, inst: admission.public
             out.fresh = next
             None
         },
-        11 => Some(hcompiler.ir.Place(address: address(refs[0]), fail: named_fail(refs))),
+        11 => {
+            let mut pieces = clone(out.preludes[int.widen(refs[0].id)])
+            list.push(mut pieces, Emit(hcompiler.ir.Place(address: address(refs[0]), fail: named_fail(refs))))
+            return Ok(Some(Guarded(take pieces)))
+        },
         12 => {
             let mode = raw[refs[1].end]
             if mode > 1 { return Error("Read mode \(mode)") }
+            if places[int.widen(refs[1].id)] == None { return Error("Read of a layout place") }
             Some(hcompiler.ir.Read(result: value(refs[0]), address: address(refs[1])))
         },
-        13 => Some(hcompiler.ir.Store(address: address(refs[0]), value: value(refs[1]))),
+        13 => {
+            if places[int.widen(refs[0].id)] == None { return Error("Store to a layout place") }
+            Some(hcompiler.ir.Store(address: address(refs[0]), value: value(refs[1])))
+        },
         14 => {
             let zero = fresh(mut out)
             let a = hcompiler.ir.AddressId(id: out.slot_address + refs[0].id)
@@ -446,8 +690,9 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, inst: admission.public
         },
         17 => Some(hcompiler.ir.Call(call: hcompiler.ir.CallId(id: refs[0].id))),
         18 => {
-            let Some(lane) = places[int.widen(refs[1].id)] else { return Error("Pointer to a layout place") }
-            if !word_lane(lane) { return Error("Pointer to a narrow place") }
+            if let Some(lane) = places[int.widen(refs[1].id)] {
+                if !word_lane(lane) { return Error("Pointer to a narrow place") }
+            }
             Some(hcompiler.ir.Locate(result: value(refs[0]), address: address(refs[1])))
         },
         19 => return Ok(Some(alloc(raw, shapes, inst, mut b, mut out)?)),
@@ -516,26 +761,79 @@ fn terminator(raw: Bytes, lb: Admission, term: admission.publication.Terminator,
     }
 }
 
-// The address rows, then one more per slot for zeroing it; the lane of each place.
-fn places(raw: Bytes, lb: Admission, mut b: hcompiler.ir.Body) -> Result[List[Option[u8]], String] {
+// The address rows, one more per slot for zeroing it, then one per pointer an address
+// loads; the lane of each place. An address is its base moved by the constant offsets
+// of its steps, loading a pointer at each dereference. A place based on another
+// address or, past it, on a slot is that place located into a fresh value when it is
+// projected. Each loaded pointer but a carrier's data word, and a base pointer that may
+// be null, stops the run when it is null, as hirsel-llvm's projection and
+// hirsel-core-ir's null guard say.
+fn places(raw: Bytes, m: admission.publication.Module, lb: Admission, placements: Placements, addressed: Bytes,
+          mut b: hcompiler.ir.Body, mut out: Out) -> Result[List[Option[u8]], String] {
+    let shapes = view m.tables.shapes
     let mut lanes: List[Option[u8]] = list.new()
+    let mut kinds: List[At] = list.new()
+    let mut loads: List[hcompiler.ir.AddressRow] = list.new()
+    let first_load = out.slot_address + count(list.len(lb.slots))
     for row in lb.addresses {
         let refs = view row.refs
-        let base = match raw[row.start] {
-            0 => hcompiler.ir.SlotBase(hcompiler.ir.SlotId(id: refs[0].id)),
-            1 => hcompiler.ir.ValueBase(value(refs[0])),
-            _ => hcompiler.ir.BaseAddress(address(refs[0])),
-        }
-        if raw[refs[0].end] != 0 { return Error("address steps") }
+        let mut at = refs[0].end
+        let n = leb(raw, mut at)
         let lane = place_lane(raw, row.place_at)
-        if raw[row.start] != 0 {
-            match lane {
-                Some(x) if word_lane(x) => {},
-                _ => return Error("narrow or layout place behind a pointer"),
-            }
+        let kind = match raw[row.start] {
+            0 => place_kind(raw, shapes, lb.slots[int.widen(refs[0].id)].place_at),
+            1 => value_kind(raw, m, lb, refs[0].id, n, row.place_at),
+            _ => {
+                let p: u64 = int.widen(refs[0].id)
+                if p >= list.len(kinds) { return Error("an address before its base") }
+                clone(kinds[p])
+            },
         }
+        let (segments, data, reached) = walk(raw, m, placements, at, n, kind)?
+        list.push(mut kinds, reached)
         list.push(mut lanes, lane)
-        list.push(mut b.addresses, hcompiler.ir.AddressRow(base: base, steps: hcompiler.ir.Range(start: 0, len: 0)))
+        let mut prelude: List[Piece] = list.new()
+        if raw[row.start] == 0 && n == 0 {
+            list.push(mut out.preludes, prelude)
+            list.push(mut b.addresses, hcompiler.ir.AddressRow(base: hcompiler.ir.SlotBase(hcompiler.ir.SlotId(id: refs[0].id)),
+                                                               steps: hcompiler.ir.Range(start: 0, len: 0)))
+            continue
+        }
+        let mut base = match raw[row.start] {
+            1 => {
+                let v = value(refs[0])
+                if addressed[int.widen(refs[0].id)] == 0 && guarded_origin(raw, m, lb, refs[0].id) {
+                    list.push(mut prelude, Stop(v))
+                }
+                v
+            },
+            kind => {
+                let v = fresh(mut out)
+                let parent = if kind == 0 { hcompiler.ir.AddressId(id: out.slot_address + refs[0].id) } else { address(refs[0]) }
+                if kind == 0 { list.push(mut prelude, Emit(hcompiler.ir.Place(address: parent, fail: None))) }
+                list.push(mut prelude, Emit(hcompiler.ir.Locate(result: v, address: parent)))
+                v
+            },
+        }
+        let last = list.len(segments) - 1
+        for i in 0u64 .. last {
+            if segments[i] % 8 != 0 { return Error("pointer at byte offset \(segments[i])") }
+            let a = hcompiler.ir.AddressId(id: first_load + count(list.len(loads)))
+            let step = count(list.len(b.steps))
+            list.push(mut b.steps, place_step(None, segments[i])?)
+            list.push(mut loads, hcompiler.ir.AddressRow(base: hcompiler.ir.ValueBase(base),
+                                                        steps: hcompiler.ir.Range(start: step, len: 1)))
+            let loaded = fresh(mut out)
+            list.push(mut prelude, Emit(hcompiler.ir.Place(address: a, fail: None)))
+            list.push(mut prelude, Emit(hcompiler.ir.Read(result: loaded, address: a)))
+            if !data[i] { list.push(mut prelude, Stop(loaded)) }
+            base = loaded
+        }
+        let step = count(list.len(b.steps))
+        list.push(mut b.steps, place_step(lane, segments[last])?)
+        list.push(mut out.preludes, prelude)
+        list.push(mut b.addresses, hcompiler.ir.AddressRow(base: hcompiler.ir.ValueBase(base),
+                                                           steps: hcompiler.ir.Range(start: step, len: 1)))
     }
     for s in 0u64 .. list.len(lb.slots) {
         let Some(lane) = place_lane(raw, lb.slots[s].place_at) else { return Error("layout slot") }
@@ -546,7 +844,39 @@ fn places(raw: Bytes, lb: Admission, mut b: hcompiler.ir.Body) -> Result[List[Op
             steps: hcompiler.ir.Range(start: 0, len: 0),
         ))
     }
+    for r in loads {
+        list.push(mut lanes, Some(12u8))
+        list.push(mut b.addresses, r)
+    }
     Ok(take lanes)
+}
+
+// Whether pointer value `v` points at a place, node, environment, static, descriptor or
+// pack, whose pointers may be null.
+fn guarded_origin(raw: Bytes, m: admission.publication.Module, lb: Admission, v: u32) -> bool {
+    let i: u64 = int.widen(v)
+    if lb.lanes[i] != 12 { return false }
+    let tag = raw[m.tables.pointees[int.widen(lb.values[i].refs[0].id)].start]
+    tag == 0 || tag == 1 || tag == 2 || tag == 4 || tag == 6 || tag == 7
+}
+
+// The values that are addresses and never null: the destination and address
+// parameters of the entry block, and every Pointer result.
+fn address_values(m: admission.publication.Module, f: admission.publication.Function, lb: Admission) -> Bytes {
+    let mut out = list.filled(list.len(lb.values), 0u8)
+    let sig = view m.tables.signatures[int.widen(f.signature)]
+    if !list.is_empty(lb.blocks) {
+        let entry = view lb.blocks[0].params.refs
+        let skip: u64 = if sig.dest != None { 1 } else { 0 }
+        if skip == 1 && !list.is_empty(entry) { out[int.widen(entry[0].id)] = 1 }
+        for i in 0u64 .. list.len(sig.params) {
+            if sig.params[i].mode == 1 && skip + i < list.len(entry) { out[int.widen(entry[skip + i].id)] = 1 }
+        }
+    }
+    for inst in lb.instructions {
+        if inst.opcode == 18 { out[int.widen(inst.operands.refs[0].id)] = 1 }
+    }
+    out
 }
 
 fn calls(raw: Bytes, lb: Admission, mut b: hcompiler.ir.Body) -> Result[(), String] {
@@ -593,7 +923,9 @@ fn insts_from(b: hcompiler.ir.Body, start: u64) -> hcompiler.ir.Range {
     hcompiler.ir.Range(start: count(start), len: count(list.len(b.insts) - start))
 }
 
-fn body(raw: Bytes, lb: Admission, shapes: Shapes) -> Result[hcompiler.ir.Body, String] {
+fn body(raw: Bytes, m: admission.publication.Module, f: admission.publication.Function, lb: Admission,
+        placements: Placements) -> Result[hcompiler.ir.Body, String] {
+    let shapes = view m.tables.shapes
     if !list.is_empty(lb.roots) { return Error("frame roots") }
     for lane in lb.lanes {
         if lane > 12 { return Error("vector value") }
@@ -601,8 +933,8 @@ fn body(raw: Bytes, lb: Admission, shapes: Shapes) -> Result[hcompiler.ir.Body, 
     let mut b = hcompiler.ir.empty()
     let mut out = Out(raw_blocks: list.len(lb.blocks), propagate: None, late: list.new(),
                       fresh: count(list.len(lb.values)), slot_address: count(list.len(lb.addresses)),
-                      rows: memory_rows())
-    let lanes = places(raw, lb, mut b)?
+                      rows: memory_rows(), preludes: list.new(), null_stop: None)
+    let lanes = places(raw, m, lb, placements, address_values(m, f, lb), mut b, mut out)?
     calls(raw, lb, mut b)?
     for e in lb.edges {
         let target = hcompiler.ir.BlockId(id: e.refs[0].id)
@@ -616,31 +948,46 @@ fn body(raw: Bytes, lb: Admission, shapes: Shapes) -> Result[hcompiler.ir.Body, 
         let mut start = list.len(b.insts)
         for k in blk.insts.start .. blk.insts.end {
             let Some(split) = instruction(raw, lb, shapes, lb.instructions[k], lanes, mut b, mut out)? else { continue }
-            let zero = constant(mut b, mut out, 0)
-            let held = fresh(mut out)
-            list.push(mut b.insts, hcompiler.ir.Compare(op: hcompiler.ir.Ne, ty: hcompiler.ir.U64, result: held,
-                                                        left: split.block, right: zero))
-            let fill = new_block(mut out)
-            let join = new_block(mut out)
-            let yes = edge_to(mut b, fill)
-            let no = edge_to(mut b, join)
-            let head = hcompiler.ir.Block(params: params, insts: insts_from(b, start),
-                                          term: hcompiler.ir.Branch(condition: held, yes: yes, no: no))
-            finish(mut b, mut out, id, head)
-            start = list.len(b.insts)
-            import_call(mut b, out.rows.zero, false, false, [split.block, split.size], [])
-            let done = edge_to(mut b, join)
-            let none = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
-            let zeroing = hcompiler.ir.Block(params: none, insts: insts_from(b, start), term: hcompiler.ir.Jump(done))
-            finish(mut b, mut out, fill, zeroing)
-            id = join
-            params = none
-            start = list.len(b.insts)
+            match split {
+                Zeroed(block: p, size: n) => {
+                    let fill = new_block(mut out)
+                    let join = split_on(mut b, mut out, id, params, start, hcompiler.ir.Ne, p, fill)
+                    start = list.len(b.insts)
+                    import_call(mut b, out.rows.zero, false, false, [p, n], [])
+                    let done = edge_to(mut b, join)
+                    let none = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
+                    let zeroing = hcompiler.ir.Block(params: none, insts: insts_from(b, start), term: hcompiler.ir.Jump(done))
+                    finish(mut b, mut out, fill, zeroing)
+                    id = join
+                    params = none
+                    start = list.len(b.insts)
+                },
+                Guarded(pieces) => {
+                    for piece in pieces {
+                        match piece {
+                            Emit(i) => list.push(mut b.insts, i),
+                            Stop(v) => {
+                                let stop = null_stop(mut out)
+                                id = split_on(mut b, mut out, id, params, start, hcompiler.ir.Eq, v, stop)
+                                params = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
+                                start = list.len(b.insts)
+                            },
+                        }
+                    }
+                },
+            }
         }
         let insts = insts_from(b, start)
         let term = terminator(raw, lb, blk.term, mut b)?
         let last = hcompiler.ir.Block(params: params, insts: insts, term: term)
         finish(mut b, mut out, id, last)
+    }
+    if let Some(stop) = out.null_stop {
+        let start = list.len(b.insts)
+        import_call(mut b, out.rows.null_walk, true, false, [], [])
+        let none = hcompiler.ir.Range(start: count(list.len(b.pool)), len: 0)
+        let blk = hcompiler.ir.Block(params: none, insts: insts_from(b, start), term: hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None))
+        finish(mut b, mut out, stop, blk)
     }
     for x in out.late {
         let Some(blk) = x else { fail("an added block was never completed") }
@@ -651,10 +998,12 @@ fn body(raw: Bytes, lb: Admission, shapes: Shapes) -> Result[hcompiler.ir.Body, 
 }
 
 // Function `function` of an admitted body as a Direct graph, or why it has none.
-pub fn translate(raw: Bytes, m: admission.publication.Module, function: u64) -> Result[hcompiler.ir.Body, String] {
+// `placements` are the module's `type_placements`.
+pub fn translate(raw: Bytes, m: admission.publication.Module, placements: Placements, function: u64) -> Result[hcompiler.ir.Body, String] {
     if function >= list.len(m.functions) { return Error("no function \(function)") }
-    let Some(lb) = m.functions[function].body else { return Error("f\(function) has no body") }
-    match body(raw, lb, m.tables.shapes) {
+    let f = view m.functions[function]
+    let Some(lb) = f.body else { return Error("f\(function) has no body") }
+    match body(raw, m, f, lb, placements) {
         Ok(take b) => Ok(take b),
         Error(why) => Error("f\(function): \(why)"),
     }
