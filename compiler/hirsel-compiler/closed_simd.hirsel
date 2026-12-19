@@ -1,0 +1,242 @@
+// Closed-machine lowering for SIMD vector values, lane loads, and packet operations.
+fn vector_tag(c: check.Checked, ty: u32) -> Option[u8] {
+    let Some((lane, count)) = types.simd_parts(c.tys, ty) else {
+        return None
+    }
+    let bits = types.lane_width(lane) * count
+    if lane == types.F32 {
+        return Some(
+            if bits == 128 {
+                16u8
+            } else {
+                17u8
+            },
+        )
+    }
+    if lane == types.F64 {
+        return Some(
+            if bits == 128 {
+                18u8
+            } else {
+                19u8
+            },
+        )
+    }
+    let base: u8 = match lane {
+        _ if lane == types.I8 => 0u8,
+        _ if lane == types.I16 => 1u8,
+        _ if lane == types.I32 => 2u8,
+        _ if lane == types.I64 => 3u8,
+        _ if lane == types.U8 => 4u8,
+        _ if lane == types.U16 => 5u8,
+        _ if lane == types.U32 => 6u8,
+        _ if lane == types.U64 => 7u8,
+        _ => return None,
+    }
+    Some(
+        if bits == 128 {
+            base
+        } else {
+            base + 8u8
+        },
+    )
+}
+
+fn vector_bytes(vt: u8) -> u64 {
+    if vt < 8 || vt == 16 || vt == 18 {
+        16u64
+    } else {
+        32u64
+    }
+}
+
+fn vec_register(c: check.Checked, mut w: Writer, ty: u32) -> Result[u32, Issue] {
+    let Some(vt) = vector_tag(c, ty) else {
+        return Error(Layout(ty))
+    }
+    let n = w.registers
+    w.registers += 1
+    list.append(mut w.values, [2u8, vt])
+    Ok(n)
+}
+
+fn value_register(c: check.Checked, mut w: Writer, ty: u32) -> Result[u32, Issue] {
+    if option.is_some(vector_tag(c, ty)) {
+        return vec_register(c, mut w, ty)
+    }
+    register(mut w, ty)
+}
+
+fn vec_slot(c: check.Checked, mut w: Writer, ty: u32) -> Result[u32, Issue] {
+    let Some(vt) = vector_tag(c, ty) else {
+        return Error(Layout(ty))
+    }
+    let n = w.places
+    w.places += 1
+    list.append(mut w.slots, [0u8, 2u8, vt])
+    w.held += vector_bytes(vt)
+    op(mut w, 14)
+    id(mut w, n)
+    let dst = path(mut w, 0, n, None)
+    list.append(mut w.addresses, [0u8, 2u8, vt])
+    Ok(dst)
+}
+
+fn vec_read(c: check.Checked, mut w: Writer, at: u32, ty: u32) -> Result[u32, Issue] {
+    let dst = vec_register(c, mut w, ty)?
+    op(mut w, 12)
+    id(mut w, dst)
+    id(mut w, at)
+    byte(mut w, 0)
+    Ok(dst)
+}
+
+fn simd_op(mut w: Writer, dst: u32, code: u8, first: u32, second: Option[u32]) {
+    op(mut w, 41)
+    id(mut w, dst)
+    byte(mut w, code)
+    id(mut w, first)
+    if let Some(s) = second {
+        byte(mut w, 1)
+        id(mut w, s)
+    } else {
+        byte(mut w, 0)
+    }
+    byte(mut w, 0)
+}
+
+fn vec_binary(
+    c: check.Checked,
+    mut w: Writer,
+    operator: u8,
+    ty: u32,
+    a: u32,
+    b: u32,
+) -> Result[u32, Issue] {
+    let code = match operator {
+        _ if operator == source.syntax.BIT_AND => 12u8,
+        _ if operator == source.syntax.BIT_OR => 13u8,
+        _ if operator == source.syntax.BIT_XOR => 14u8,
+        _ if operator == source.syntax.SHL => 16u8,
+        _ if operator == source.syntax.SHR => 17u8,
+        _ => return Error(Layout(ty)),
+    }
+    let dst = vec_register(c, mut w, ty)?
+    simd_op(mut w, dst, code, a, Some(b))
+    Ok(dst)
+}
+
+fn vec_not(c: check.Checked, mut w: Writer, ty: u32, a: u32) -> Result[u32, Issue] {
+    let dst = vec_register(c, mut w, ty)?
+    simd_op(mut w, dst, 15, a, None)
+    Ok(dst)
+}
+
+fn lanes_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    callee: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let source.syntax.Field(name: n, ..) = source.syntax.expr(m, callee) else {
+        return Error(Expression(x.index))
+    }
+    let op_name = check.token_text(m, n)
+    if op_name != "lanes" {
+        return Error(Expression(x.index))
+    }
+    let t = c.types[int.widen(x.index)]
+    let Some(vt) = vector_tag(c, t) else {
+        return Error(Layout(t))
+    }
+    let k = check.low(args)
+    let first = m.args[k].value
+    let second = m.args[k + 1].value
+    let src_ty = c.types[int.widen(first.index)]
+    if !octets(c, src_ty) {
+        return Error(Expression(x.index))
+    }
+    let ptr = expression(m, c, ids, mut w, first)?
+    let at = expression(m, c, ids, mut w, second)?
+    step(mut w)
+    let base = declared_place(mut w, 1, ptr, 0)
+    let len = header_word(mut w, base, 1)?
+    let width = literal(mut w, types.U64, vector_bytes(vt))?
+    let _ = range_end(mut w, at, width, len, true)?
+    let payload = declared_place(mut w, 1, ptr, 0)
+    let addr = word_at(mut w, payload, at, types.U8)?
+    let p = address_of(mut w, addr, 1)
+    let dst = vec_register(c, mut w, t)?
+    simd_op(mut w, dst, 18, p, None)
+    Ok(dst)
+}
+
+fn simd_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    callee: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let source.syntax.Field(name: n, ..) = source.syntax.expr(m, callee) else {
+        return Error(Expression(x.index))
+    }
+    let op_name = check.token_text(m, n)
+    let t = c.types[int.widen(x.index)]
+    let k = check.low(args)
+    let a = expression(m, c, ids, mut w, m.args[k].value)?
+    if op_name == "extract" {
+        let idx_expr = m.args[k + 1].value
+        let idx_i: u64 = int.widen(idx_expr.index)
+        if !c.constant[idx_i] {
+            return Error(Expression(x.index))
+        }
+        step(mut w)
+        let dst = register(mut w, t)?
+        op(mut w, 44)
+        id(mut w, dst)
+        id(mut w, a)
+        byte(mut w, int.narrow::[u64, u8](c.bits[idx_i]))
+        return Ok(dst)
+    }
+    let b: Option[u32] = if args.len >= 2 {
+        Some(expression(m, c, ids, mut w, m.args[k + 1].value)?)
+    } else {
+        None
+    }
+    step(mut w)
+    if op_name == "bitmask" {
+        let dst = register(mut w, types.U64)?
+        simd_op(mut w, dst, 11, a, None)
+        return Ok(dst)
+    }
+    if op_name == "any" {
+        let dst = register(mut w, types.BOOL)?
+        simd_op(mut w, dst, 10, a, None)
+        return Ok(dst)
+    }
+    let code: u8 = match op_name {
+        "wrapping_add" => 0u8,
+        "wrapping_sub" => 1u8,
+        "saturating_add" => 2u8,
+        "saturating_sub" => 3u8,
+        "eq" => 4u8,
+        "lt" => 5u8,
+        "splat" => 6u8,
+        "cast" | "from_bits" => 9u8,
+        "from" => 18u8,
+        "wrapping_mul" => 19u8,
+        "madd_i16" => 20u8,
+        "mulhi_i16" => 21u8,
+        "pack_saturating" => 22u8,
+        _ => return Error(Expression(x.index)),
+    }
+    let dst = vec_register(c, mut w, t)?
+    simd_op(mut w, dst, code, a, b)
+    Ok(dst)
+}

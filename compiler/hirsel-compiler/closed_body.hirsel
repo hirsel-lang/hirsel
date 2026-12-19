@@ -27,6 +27,7 @@ type Writer {
     returned_local: u32,
     source_steps: bool,
     move_flags: Map[u32, u32],
+    move_guards: Map[u32, u32],
     owned_rows: Map[u32, u32],
     byte_locals: Map[u32, u32],
     scalar_loans: Map[u32, bool],
@@ -327,6 +328,7 @@ fn writer(base: u32) -> Writer {
         returned_local: check.NONE,
         source_steps: true,
         move_flags: map.new(),
+        move_guards: map.new(),
         owned_rows: map.new(),
         byte_locals: map.new(),
         scalar_loans: map.new(),
@@ -343,6 +345,20 @@ fn writer(base: u32) -> Writer {
     )
 }
 
+fn clear_move_flag(mut w: Writer, key: u32) {
+    let at = match map.get(w.move_flags, key) {
+        Some(f) => clone(f),
+        None => return,
+    }
+    let zero = w.registers
+    w.registers += 1
+    list.append(mut w.values, [0u8, 0u8])
+    op(mut w, 0)
+    id(mut w, zero)
+    operand_bits(mut w, 0u64)
+    write(mut w, at, zero)
+}
+
 fn emit_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -353,7 +369,13 @@ fn emit_body(
     // The closed call ABI transfers its result. An anchored view would
     // instead have to keep the corresponding argument owner alive.
     if let Some(result) = m.functions[i].result {
-        if result.anchor != source.syntax.NO_TOKEN && !(ids.hook && (path_result(m, c, i) || c.signatures[i].result == types.STRING)) {
+        let res_ty = c.signatures[i].result
+        let view_opt = match c.tys[int.widen(res_ty)] {
+            types.OptionViewOf(..) => true,
+            _ => false,
+        }
+        if result.anchor != source.syntax.NO_TOKEN
+            && !(ids.hook && (path_result(m, c, i) || res_ty == types.STRING || view_opt)) {
             return Error(Expression(m.functions[i].body.index))
         }
     }
@@ -399,7 +421,7 @@ fn enter(
         } else if let Some(row) = code_row(ids, t) {
             pointer(mut w, row)
         } else {
-            register(mut w, t)?
+            value_register(c, mut w, t)?
         }
         list.push(mut w.locals, reg)
     }
@@ -613,8 +635,7 @@ fn call(
         let Some(sig) = map.get(ids.signatures, target) else {
             return Error(Layout(target))
         }
-        let addr = if environment_callable(c, target)
-            && c.kind[int.widen(x.index)] == check.FIELD {
+        let addr = if environment_callable(c, target) && c.kind[int.widen(x.index)] == check.FIELD {
             let Some(layout) = declared(c, ids, target) else {
                 return Error(Layout(target))
             }
@@ -687,7 +708,8 @@ fn apply_call(
         let v = if sig.modes[k - check.low(args)] == source.syntax.MUT && t != types.UNIT {
             let home = mutable_place(m, c, ids, mut w, x)?
             address_of(mut w, home, pointee(c, ids, t)?)
-        } else if sig.modes[k - check.low(args)] == source.syntax.TAKE && owned_callable(c, t)
+        } else if sig.modes[k - check.low(args)] == source.syntax.TAKE
+            && owned_callable(c, t)
             && c.kind[int.widen(x.index)] == check.LOCAL {
             move_callable(m, c, ids, mut w, x, check.NONE)?
         } else {
@@ -698,9 +720,12 @@ fn apply_call(
             map.insert(mut w.owned_rows, v, 0)
             list.push(mut w.owned_text, v)
         }
-        if owned_callable(c, t) && sig.modes[k - check.low(args)] == source.syntax.PLAIN
+        if owned_callable(c, t)
+            && sig.modes[k - check.low(args)] == source.syntax.PLAIN
             && (form == check.CLOSURE || form == check.FUNCTION || form == check.CALL_VALUE) {
-            let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
+            let Some(layout) = declared(c, ids, t) else {
+                return Error(Layout(t))
+            }
             map.insert(mut w.owned_rows, v, layout.row)
             list.push(mut w.owned_text, v)
         }
@@ -814,6 +839,7 @@ fn emit_call(
         n += 1
     }
     let returned = invoke(
+        c,
         mut w,
         kind,
         callee,
@@ -838,6 +864,7 @@ fn emit_call(
 }
 
 fn invoke(
+    c: check.Checked,
     mut w: Writer,
     kind: u8,
     callee: u32,
@@ -856,7 +883,7 @@ fn invoke(
         let mut results: List[u32] = []
         let mut value = check.NONE
         if !dest && ty != types.UNIT {
-            value = register(mut w, ty)?
+            value = value_register(c, mut w, ty)?
             list.push(mut results, value)
         }
         core_call(mut w, target, signature, n, operands, results, true)
@@ -872,7 +899,7 @@ fn invoke(
     if dest || ty == types.UNIT {
         id(mut w, 0)
     } else {
-        result = register(mut w, ty)?
+        result = value_register(c, mut w, ty)?
         id(mut w, 1)
         id(mut w, result)
     }
@@ -956,8 +983,14 @@ fn expression_to(
             return read(mut w, home, t)
         }
         if output != check.NONE && owned_callable(c, t) {
-            let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
-            let from = if c.local_mut[int.widen(key)] { home } else { declared_place(mut w, 1, home, layout.row) }
+            let Some(layout) = declared(c, ids, t) else {
+                return Error(Layout(t))
+            }
+            let from = if c.local_mut[int.widen(key)] {
+                home
+            } else {
+                declared_place(mut w, 1, home, layout.row)
+            }
             transfer(mut w, output, from)
             clear_callable(mut w, layout, from)
             return Ok(address_of(mut w, output, layout.row))
@@ -969,6 +1002,9 @@ fn expression_to(
                     return Ok(snapshot(mut w, layout, ptr))
                 }
                 return Ok(ptr)
+            }
+            if option.is_some(vector_tag(c, t)) {
+                return vec_read(c, mut w, home, t)
             }
             return read(mut w, home, t)
         }
@@ -982,10 +1018,97 @@ fn expression_to(
         ) if c.kind[i] == check.WORK_STEPS
             || c.kind[i] == check.CHAR_FROM
             || c.kind[i] == check.IS_ASCII_DIGIT
+            || c.kind[i] == check.ASCII_DIGIT
+            || c.kind[i] == check.ACCUMULATE_DIGIT
+            || c.kind[i] == check.WRAPPING_NEG
             || c.kind[i] == check.NARROW
+            || c.kind[i] == check.TRY_NARROW
             || c.kind[i] == check.LEADING_ZEROS
+            || c.kind[i] == check.TRAILING_ZEROS
+            || c.kind[i] == check.CHECKED
             || c.kind[i] == check.WRAPPING
             || c.kind[i] == check.SATURATING => integer_call(m, c, ids, mut w, x, args),
+        Call(args: args, ..) if c.kind[i] == check.TAG_IS => {
+            let v = operand(m, c, ids, mut w, m.args[check.low(args)].value)?
+            step(mut w)
+            let got = register(mut w, types.U32)?
+            op(mut w, 25)
+            id(mut w, got)
+            id(mut w, v)
+            let want = literal(mut w, types.U32, int.widen(c.target[i]))?
+            binary(mut w, source.syntax.EQ, types.U32, got, want)
+        },
+        Call(..) if c.kind[i] == check.STATIC_TEXT => {
+            let at = if output == check.NONE {
+                declared_slot(mut w, ids.text, 24)
+            } else {
+                output
+            }
+            op(mut w, 52)
+            id(mut w, at)
+            byte(mut w, 0)
+            Ok(address_of(mut w, at, ids.text))
+        },
+        Call(args: args, ..) if c.kind[i] == check.ASSERT => assert_call(m, c, ids, mut w, args),
+        Call(callee: f, args: args, ..) if c.kind[i] == check.SIMD_CALL => {
+            simd_call(m, c, ids, mut w, x, f, args)
+        },
+        Call(callee: f, args: args, ..) if c.kind[i] == check.LANES_CALL => {
+            lanes_call(m, c, ids, mut w, x, f, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.LIST_FIND_BYTE => {
+            list_find_byte(m, c, ids, mut w, x, args, output)
+        },
+        Call(args: args, ..) if c.kind[i] == check.LIST_STARTS_WITH_AT => {
+            starts_with_bytes(m, c, ids, mut w, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.STARTS_WITH => {
+            starts_with_string(m, c, ids, mut w, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.FIND_BYTE => {
+            find_byte(m, c, ids, mut w, x, args, output)
+        },
+        Call(args: args, ..) if c.kind[i] == check.SPLIT_BYTE => {
+            split_byte(m, c, ids, mut w, x, args, output)
+        },
+        Call(args: args, ..) if c.kind[i] == check.RSPLIT_BYTE => {
+            rsplit_byte(m, c, ids, mut w, x, args, output)
+        },
+        Call(args: args, ..) if c.kind[i] == check.MAKE_ASCII_CASE => {
+            make_ascii_case(m, c, ids, mut w, x, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.LIST_IS_EMPTY => {
+            list_is_empty(m, c, ids, mut w, x, args)
+        },
+        Call(args: args, ..) if c.kind[i] == check.MAP_GET => {
+            map_get(m, c, ids, mut w, x, args, output)
+        },
+        Call(args: args, ..) if c.kind[i] == check.MAP_INSERT => {
+            map_insert(m, c, ids, mut w, x, args)
+        },
+        Unary(
+            op: operator,
+            operand: v,
+            ..,
+        ) if (operator == source.syntax.INVERT || operator == source.syntax.NOT)
+            && option.is_some(vector_tag(c, t)) => {
+            let input = expression(m, c, ids, mut w, v)?
+            vec_not(c, mut w, t, input)
+        },
+        Unary(
+            op: operator,
+            operand: v,
+            ..,
+        ) if operator == source.syntax.INVERT && types.is_integer(t) => {
+            let input = expression(m, c, ids, mut w, v)?
+            let dst = register(mut w, t)?
+            op(mut w, 4)
+            id(mut w, dst)
+            byte(mut w, 2)
+            id(mut w, input)
+            byte(mut w, 0)
+            Ok(dst)
+        },
         Unary(
             op: operator,
             operand: v,
@@ -1014,27 +1137,53 @@ fn expression_to(
             release_text(mut w, mark)
             Ok(value)
         },
-        Elements(items: items, ..) if types.inline_parts(c.tys, t) == Some((types.U8, int.widen(items.len))) => {
-            let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
-            let dst = if output == check.NONE { declared_slot(mut w, layout.row, layout.size) } else { output }
+        Elements(
+            items: items,
+            ..,
+        ) if types.inline_parts(c.tys, t) == Some((types.U8, int.widen(items.len))) => {
+            let Some(layout) = declared(c, ids, t) else {
+                return Error(Layout(t))
+            }
+            let dst = if output == check.NONE {
+                declared_slot(mut w, layout.row, layout.size)
+            } else {
+                output
+            }
             let ptr = address_of(mut w, dst, layout.row)
             for k in check.low(items) .. check.high(items) {
                 let v = expression(m, c, ids, mut w, m.args[k].value)?
-                if w.terminated { return Ok(check.NONE) }
+                if w.terminated {
+                    return Ok(check.NONE)
+                }
                 let off = literal(mut w, types.U64, k - check.low(items))?
                 let addr = raw_byte(mut w, ptr, off, types.U8)?
                 write(mut w, addr, v)
             }
             Ok(ptr)
         },
-        Elements(items: items, ..) if !w.compact && option.is_some(types.inline_parts(c.tys, t)) => {
-            let Some((item, n)) = types.inline_parts(c.tys, t) else { return Error(Layout(t)) }
-            if n != int.widen(items.len) || !types.is_integer(item) { return Error(Expression(x.index)) }
-            let Some(layout) = declared(c, ids, t) else { return Error(Layout(t)) }
-            let dst = if output == check.NONE { declared_slot(mut w, layout.row, layout.size) } else { output }
+        Elements(
+            items: items,
+            ..,
+        ) if !w.compact && option.is_some(types.inline_parts(c.tys, t)) => {
+            let Some((item, n)) = types.inline_parts(c.tys, t) else {
+                return Error(Layout(t))
+            }
+            if n != int.widen(items.len) || !types.is_integer(item) {
+                return Error(Expression(x.index))
+            }
+            let Some(layout) = declared(c, ids, t) else {
+                return Error(Layout(t))
+            }
+            let dst = if output == check.NONE {
+                declared_slot(mut w, layout.row, layout.size)
+            } else {
+                output
+            }
             for k in check.low(items) .. check.high(items) {
                 let v = expression(m, c, ids, mut w, m.args[k].value)?
-                if w.terminated { return Ok(check.NONE) }
+                if w.terminated {
+                    return Ok(check.NONE)
+                }
                 let idx = literal(mut w, types.U64, k - check.low(items))?
                 let addr = element_at(mut w, dst, idx, item)?
                 write(mut w, addr, v)
@@ -1049,7 +1198,9 @@ fn expression_to(
         For(pattern: p, iter: r, body: b, ..) => interval(m, c, ids, mut w, p, r, b),
         Call(args: args, ..) if ids.hook && c.kind[i] == check.CLONE && t == types.STRING => {
             let input = m.args[check.low(args)].value
-            if c.types[int.widen(input.index)] != types.STRING { return Error(Expression(x.index)) }
+            if c.types[int.widen(input.index)] != types.STRING {
+                return Error(Expression(x.index))
+            }
             let ptr = expression(m, c, ids, mut w, input)?
             hook_text(mut w, ids, ptr, output)
         },
@@ -1065,7 +1216,11 @@ fn expression_to(
             }
             let v = expression(m, c, ids, mut w, m.args[check.low(args)].value)?
             step(mut w)
-            let mode: u8 = if kind == 12 || kind == 13 { 6u8 } else { 5u8 }
+            let mode: u8 = if kind == 12 || kind == 13 {
+                6u8
+            } else {
+                5u8
+            }
             convert_format_word(mut w, v, t, mode)
         },
         Call(args: args, ..) if c.kind[i] == check.TRUNCATE || c.kind[i] == check.SAME_WORDS => {
@@ -1190,7 +1345,7 @@ fn expression_to(
             failure_edge(mut w)
             Ok(check.NONE)
         },
-        Field(base: b, ..) if c.kind[i] == check.FIELD => {
+        Field(base: b, ..) if c.kind[i] == check.FIELD || c.kind[i] == check.VIEW_FIELD => {
             let from = operand(m, c, ids, mut w, b)?
             get_field(c, ids, mut w, from, 0, c.target[i], t)
         },
@@ -1216,23 +1371,37 @@ fn expression_to(
             Ok(v)
         },
         Ascribe(value: v, ..) => expression_to(m, c, ids, mut w, v, output),
+        Moved(operand: v, mode: mode, ..) if mode == source.syntax.TAKE => {
+            if owned_callable(c, t) && c.kind[int.widen(v.index)] == check.LOCAL {
+                return move_callable(m, c, ids, mut w, v, output)
+            }
+            if c.kind[int.widen(v.index)] == check.LOCAL {
+                clear_move_flag(mut w, c.target[int.widen(v.index)])
+            }
+            expression(m, c, ids, mut w, v)
+        },
         Moved(
             operand: v,
             mode: mode,
             ..,
-        ) if mode == source.syntax.TAKE => {
-            if owned_callable(c, t) && c.kind[int.widen(v.index)] == check.LOCAL {
-                return move_callable(m, c, ids, mut w, v, output)
-            }
-            expression(m, c, ids, mut w, v)
-        },
+        ) if mode == source.syntax.VIEW => expression_to(m, c, ids, mut w, v, output),
         Binary(op: operator, left: left, right: right, ..) => {
             if operator == source.syntax.OR || operator == source.syntax.AND {
                 return short_circuit(m, c, ids, mut w, operator, left, right)
             }
             let ty = c.types[int.widen(left.index)]
+            if option.is_some(vector_tag(c, ty)) {
+                let a = expression(m, c, ids, mut w, left)?
+                let b = expression(m, c, ids, mut w, right)?
+                return vec_binary(c, mut w, operator, ty, a, b)
+            }
             if (operator == source.syntax.EQ || operator == source.syntax.NE)
-                && (types.is_product(c.tys, ty) || types.tags(m, c.tys, ty) != 0) {
+                && (
+                    types.is_product(c.tys, ty)
+                        || types.tags(m, c.tys, ty) != 0
+                        || ty == types.STRING
+                        || octets(c, ty)
+                ) {
                 let a = key_operand(m, c, ids, mut w, left)?
                 let b = key_operand(m, c, ids, mut w, right)?
                 return key_equality(m, c, ids, mut w, operator, ty, a, b)
@@ -1242,12 +1411,17 @@ fn expression_to(
             binary(mut w, operator, ty, a, b)
         },
         Call(args: args, ..) if c.kind[i] == check.FUNCTION => {
-            if args.len == 2 && c.kind[int.widen(m.args[check.low(args) + 1].value.index)] == check.BUFFER_FORMAT {
+            if args.len == 2
+                && c.kind[int.widen(m.args[check.low(args) + 1].value.index)]
+                    == check.BUFFER_FORMAT {
                 return Error(Expression(x.index))
             }
-            if args.len == 2 && c.kind[int.widen(m.args[check.low(args) + 1].value.index)] == check.TAIL_FORMAT {
+            if args.len == 2
+                && c.kind[int.widen(m.args[check.low(args) + 1].value.index)] == check.TAIL_FORMAT {
                 let tail = expression(m, c, ids, mut w, m.args[check.low(args)].value)?
-                if w.terminated { return Ok(check.NONE) }
+                if w.terminated {
+                    return Ok(check.NONE)
+                }
                 let text = m.args[check.low(args) + 1].value
                 return formatted(m, c, ids, mut w, text, Some((tail, c.target[i])))
             }
@@ -1256,7 +1430,10 @@ fn expression_to(
         Call(args: args, ..) if c.kind[i] == check.COPY_TAIL || c.kind[i] == check.PUBLISH_TAIL => {
             tail_storage(m, c, ids, mut w, args, c.kind[i])
         },
-        Call(args: args, ..) if c.kind[i] == check.INLINE_VIEW || c.kind[i] == check.LIST_SLICE && octets(c, t) => {
+        Call(
+            args: args,
+            ..,
+        ) if c.kind[i] == check.INLINE_VIEW || c.kind[i] == check.LIST_SLICE && octets(c, t) => {
             byte_slice(m, c, ids, mut w, args)
         },
         Call(args: args, ..) if c.kind[i] == check.STRING_SLICE => {
@@ -1267,7 +1444,9 @@ fn expression_to(
         },
         Call(args: args, ..) if c.kind[i] == check.LIST_CAPACITY => {
             let input = m.args[check.low(args)].value
-            if !octets(c, c.types[int.widen(input.index)]) { return Error(Expression(x.index)) }
+            if !octets(c, c.types[int.widen(input.index)]) {
+                return Error(Expression(x.index))
+            }
             let ptr = expression(m, c, ids, mut w, input)?
             step(mut w)
             byte_capacity(mut w, ids, ptr)
@@ -1296,6 +1475,16 @@ fn expression_to(
             step(mut w)
             Ok(empty_bytes(mut w, output))
         },
+        Call(
+            args: args,
+            ..,
+        ) if c.kind[i] == check.LIST_NEW && types.map_parts(c.tys, t) != None => {
+            if args.len != 0 {
+                return Error(Expression(x.index))
+            }
+            step(mut w)
+            map_new(c, ids, mut w, t, output)
+        },
         Call(args: args, ..) if c.kind[i] == check.LIST_LEN => {
             let arg = m.args[check.low(args)].value
             let src = c.types[int.widen(arg.index)]
@@ -1303,7 +1492,8 @@ fn expression_to(
                 types.ListOf(_) => true,
                 _ => false,
             }
-            if src != types.STRING && !is_seq {
+            let is_map = types.map_parts(c.tys, src) != None
+            if src != types.STRING && !is_seq && !is_map {
                 return Error(Expression(x.index))
             }
             let mark = list.len(w.owned_text)
@@ -1314,8 +1504,12 @@ fn expression_to(
             step(mut w)
             let n = if src == types.STRING {
                 string_length(mut w, ids, ptr)?
+            } else if is_map {
+                map_len(c, ids, mut w, src, ptr)?
             } else {
-                let Some(layout) = declared(c, ids, src) else { return Error(Layout(src)) }
+                let Some(layout) = declared(c, ids, src) else {
+                    return Error(Layout(src))
+                }
                 let base = declared_place(mut w, 1, ptr, layout.row)
                 header_word(mut w, base, 1)?
             }

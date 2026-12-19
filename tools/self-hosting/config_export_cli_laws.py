@@ -115,11 +115,12 @@ def verify_all(compiler: str | None = None, base_env: dict[str, str] | None = No
         "relative to the current working directory",
     )
 
-    # Verify pkg_v1.Lock fails closed rather than skipping @validate(check_lock).
-    assert_v2_invalid(
+    # Verify pkg_v1.Lock validates natively through @validate(check_lock).
+    lock_res = assert_v2_ok(
         run_cli(binary, ["config", "export", "compiler/hirsel.lock", "--json"], ROOT, base_env),
-        "cannot compile validation hooks for pkg_v1.Lock",
+        "pkg_v1.Lock",
     )
+    assert isinstance(lock_res["value"]["packages"], list) and len(lock_res["value"]["packages"]) > 0, lock_res
 
     # 2. Moved Rust CLI envelope_schema_law local/s4 assertion + catalog valid/malformed/hook-invalid cases.
     with tempfile.TemporaryDirectory() as tmp:
@@ -213,10 +214,50 @@ def verify_all(compiler: str | None = None, base_env: dict[str, str] | None = No
                 "registry.Settings(host: Host(registry: Some(Registry(upload: Some(Upload(frame_bytes: Some(4096), total_bytes: Some(2048)))))))\n",
                 "host.registry.upload.frame_bytes exceeds host.registry.upload.total_bytes",
             ),
+            (
+                "lock_dup_id.hcfg",
+                'pkg_v1.Lock(packages: [("local/a@1", LockRow(kind: Member(version: "1.0.0", dir: ".", exact_root: None), edges: [])), ("local/a@+1", LockRow(kind: Member(version: "1.0.0", dir: ".", exact_root: None), edges: []))])\n',
+                "duplicate lock entry",
+            ),
+            (
+                "lock_dup_edge.hcfg",
+                'pkg_v1.Lock(packages: [("local/a@1", LockRow(kind: Member(version: "1.0.0", dir: ".", exact_root: None), edges: ["std@1", "std@+1"]))])\n',
+                "duplicate edge",
+            ),
+            (
+                "lock_bad_ver.hcfg",
+                'pkg_v1.Lock(packages: [("local/a@1", LockRow(kind: Member(version: "2.0.0", dir: ".", exact_root: None), edges: []))])\n',
+                "invalid version or version does not match package major",
+            ),
+            (
+                "lock_bad_origin.hcfg",
+                'pkg_v1.Lock(packages: [("example.com/p@1", LockRow(kind: Published(version: "1.0.0", root: "sha256:' + "a" * 64 + '", source: Registry("https://[127.0.0.1]:443"), tested: None), edges: []))])\n',
+                "invalid lock source",
+            ),
+            (
+                "lock_empty_tested.hcfg",
+                'pkg_v1.Lock(packages: [("example.com/p@1", LockRow(kind: Published(version: "1.0.0", root: "sha256:' + "a" * 64 + '", source: Store, tested: Some([])), edges: []))])\n',
+                "tested list must be omitted when empty",
+            ),
         ]
         for filename, text, expected_msg in hook_invalid_cases:
             (work / filename).write_text(text)
             assert_v2_invalid(run_cli(binary, ["config", "export", filename, "--json"], work, base_env), expected_msg)
+
+        # Rich valid pkg_v1.Lock exercising map growth (> 4 entries), IPv6 registry origin, and uppercase scheme folding.
+        rich_lock = (
+            'pkg_v1.Lock(packages: [\n'
+            '    ("std@1", LockRow(kind: Toolchain, edges: [])),\n'
+            '    ("local/a@1", LockRow(kind: Member(version: "1.0.0", dir: ".", exact_root: None), edges: ["std@1", "local/b@1"])),\n'
+            '    ("local/b@1", LockRow(kind: Member(version: "1.0.0", dir: "b", exact_root: None), edges: [])),\n'
+            '    ("local/c@1", LockRow(kind: Member(version: "1.0.0", dir: "c", exact_root: None), edges: [])),\n'
+            '    ("local/d@1", LockRow(kind: Member(version: "1.0.0", dir: "d", exact_root: None), edges: [])),\n'
+            '    ("example.com/p@1", LockRow(kind: Published(version: "1.0.0", root: "sha256:' + "a" * 64 + '", source: Registry("HTTPS://[2001:db8::1]:8443/"), tested: None), edges: ["std@1"])),\n'
+            '])\n'
+        )
+        (work / "rich.lock").write_text(rich_lock)
+        rich_res = assert_v2_ok(run_cli(binary, ["config", "export", "rich.lock", "--json"], work, base_env), "pkg_v1.Lock")
+        assert len(rich_res["value"]["packages"]) == 6, rich_res
 
         # Malformed & structural error cases across catalog roots.
         malformed_cases = [

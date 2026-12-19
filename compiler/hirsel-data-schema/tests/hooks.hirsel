@@ -374,3 +374,129 @@ fn compile_witness_builds_result_root_slot_for_decode() -> Result[(), ()] {
     assert(list.len(v.plan.hooks) == 1 && v.plan.hooks[0].value == cases[0].fields[0].node)
     check_orders(v)
 }
+
+@test
+fn map_operations_iteration_and_growth_in_hooks() -> Result[(), ()] {
+    let v = with_hook(
+        #|@validate(check_site)
+        #|type Site { entries: Map[String, u64] }
+        #|fn check_site(s: Site, mut c: std.data.Check[Site]) -> () {
+        #|    let mut seen: Map[(String, u64), u64] = map.new()
+        #|    assert(map.is_empty(seen) && map.len(seen) == 0)
+        #|    let mut ordinal: u64 = 0
+        #|    for (k, val) in s.entries {
+        #|        let mut lowered = string.from(k)
+        #|        string.make_ascii_lower(mut lowered)
+        #|        let key = (take lowered, val)
+        #|        match map.get(seen, key) {
+        #|            Some(prev) => {
+        #|                if prev != 0 {
+        #|                    std.data.issue(
+        #|                        mut c,
+        #|                        "site.dup",
+        #|                        "duplicate normalized entry",
+        #|                        std.data.path_at(s, "entries.[]", ordinal),
+        #|                        None,
+        #|                    )
+        #|                }
+        #|            },
+        #|            None => {},
+        #|        }
+        #|        map.insert(mut seen, take key, ordinal + 1)
+        #|        ordinal += 1
+        #|    }
+        #|    if !map.is_empty(s.entries) && map.len(seen) != map.len(s.entries) {
+        #|        std.data.issue(mut c, "site.count", "count mismatch", std.data.path(s, "entries"), None)
+        #|    }
+        #|}
+        #|
+        ,
+    )
+    // 6 distinct entries exercise map_grow past initial capacity 4.
+    let ok = run_hook(
+        v,
+        b"orders_v1.Site(entries: [(\"A\", 1), (\"b\", 2), (\"c\", 3), (\"d\", 4), (\"e\", 5), (\"f\", 6)])",
+    )
+    assert(ok.verdict == Valid && list.is_empty(ok.issues))
+    // "A" and "a" normalize to the same (String, u64) key, exercising map.get hit + overwrite.
+    let dup = run_hook(v, b"orders_v1.Site(entries: [(\"A\", 1), (\"a\", 1)])")
+    assert(
+        dup.verdict == Invalid
+            && list.len(dup.issues) == 2
+            && dup.issues[0].detail == Some(("site.dup", "duplicate normalized entry"))
+            && dup.issues[1].detail == Some(("site.count", "count mismatch")),
+    )
+    Ok(())
+}
+
+@test
+fn view_options_guards_nested_patterns_and_digits_in_hooks() -> Result[(), ()] {
+    let v = with_hook(
+        #|type Addr = V4(u8) | V6(u16, u16)
+        #|@validate(check_site)
+        #|type Site { text: String, mask: u64 }
+        #|const TABLE: Inline[u8, 4] = [10, 20, 30, 40]
+        #|fn next_part(s: String, at: u64) -> Option[(View[String], u64)] in s {
+        #|    let n = string.byte_len(s)
+        #|    if at > n { return None }
+        #|    let b = string.as_bytes(s)
+        #|    let mut i = at
+        #|    while i < n && b[i] != b':' { i += 1 }
+        #|    let next = if i < n { i + 1 } else { n + 1 }
+        #|    Some((string.slice(s, at, i), next))
+        #|}
+        #|fn parse_addr(s: String) -> Result[Addr, u64] {
+        #|    if s == "v6" { return Ok(V6(1, 2)) }
+        #|    if s == "v4" { return Ok(V4(4)) }
+        #|    Error(0)
+        #|}
+        #|fn trim_colon(s: String) -> Option[View[String]] in s {
+        #|    let b = string.as_bytes(s)
+        #|    if list.len(b) > 0 && b[0] == b':' {
+        #|        Some(string.slice(s, 1, list.len(b)))
+        #|    } else {
+        #|        None
+        #|    }
+        #|}
+        #|fn check_site(s: Site, mut c: std.data.Check[Site]) -> () {
+        #|    let body = match trim_colon(s.text) {
+        #|        Some(rest) => rest,
+        #|        None => view s.text,
+        #|    }
+        #|    let mut at: u64 = 0
+        #|    let mut count: u64 = 0
+        #|    while let Some((part, next)) = next_part(body, at) {
+        #|        if let Ok(V6(hi, lo)) = parse_addr(part) {
+        #|            let idx: u8 = int.truncate(hi + lo)
+        #|            let Some(sum) = int.checked_add(int.widen(TABLE[idx]), 0u64) else {
+        #|                fail("overflow")
+        #|            }
+        #|            if sum != 40 { fail("table") }
+        #|            count += 1
+        #|        }
+        #|        at = next
+        #|    }
+        #|    let tz: u64 = int.widen(int.trailing_zeros(s.mask))
+        #|    let inv = ~s.mask
+        #|    let parsed = match int.ascii_digit(b'a', 16) {
+        #|        Some(d) => int.accumulate_digit(1u64, 16, d, 255),
+        #|        None => None,
+        #|    }
+        #|    let ok_val = match parsed {
+        #|        Some(n) if n == 26 && inv != 0 && tz == 2 => true,
+        #|        _ => false,
+        #|    }
+        #|    if count == 0 || !ok_val {
+        #|        std.data.issue(mut c, "site.check", "failed hook check", std.data.path(s, "text"), None)
+        #|    }
+        #|}
+        #|
+        ,
+    )
+    assert(run_hook(v, b"orders_v1.Site(text: \":v4:v6\", mask: 4)").verdict == Valid)
+    let bad_addr = run_hook(v, b"orders_v1.Site(text: \"v4\", mask: 4)")
+    assert(bad_addr.verdict == Invalid && list.len(bad_addr.issues) == 1)
+    let bad_mask = run_hook(v, b"orders_v1.Site(text: \"v6\", mask: 2)")
+    assert(bad_mask.verdict == Invalid && list.len(bad_mask.issues) == 1)
+    Ok(())
+}

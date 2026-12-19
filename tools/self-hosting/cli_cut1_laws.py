@@ -584,30 +584,30 @@ def check_builtin_rules_and_build_describe() -> None:
         bad_escape = subprocess.run([str(HIRSEL), "builtin-rules", ".."], cwd=tmp, capture_output=True, text=True)
         assert bad_escape.returncode == 1 and "Dir=." in bad_escape.stderr, bad_escape
 
-        # Full repo (with pkg_v1.Lock hooked) fails closed cleanly naming missing closed*.hirsel Map/View ops
-        full = subprocess.run([str(HIRSEL), "builtin-rules", "repo"], cwd=tmp, capture_output=True, text=True)
-        assert full.returncode == 1 and "pkg_v1.Lock" in full.stderr and "closed*.hirsel" in full.stderr, full
-        assert not (fake_repo / "crates/hirsel-config-schema/rules").exists(), "fail-closed must write no partial files"
-
-        # With pkg_v1.Lock unhooked in the temp copy, Package, Workspace, and Settings emit
-        # sealed witnesses whose plans and slots match checked-in witnesses byte-for-byte.
-        ls = fake_repo / "core/std/lock-schema.hirsel"
-        ls.write_text(ls.read_text().replace("@validate(check_lock)", "// unhooked for 3-root test"))
+        # Full 4-root repo (Package, Workspace, Lock, Settings) emits sealed witnesses
+        # whose schema bindings, envelope headers/digests/slots, and PLAN bytes match checked-in witnesses byte-for-byte.
         gen = subprocess.run([str(HIRSEL), "builtin-rules", "repo"], cwd=tmp, capture_output=True, text=True)
         assert gen.returncode == 0 and gen.stderr == "", gen
         gen_dir = fake_repo / "crates/hirsel-config-schema/rules"
         orig_dir = ROOT / "crates/hirsel-config-schema/rules"
-        expected_names = ["pkg_v1.Package.witness", "pkg_v1.Workspace.witness", "registry.Settings.witness"]
+        expected_names = [
+            "pkg_v1.Lock.witness",
+            "pkg_v1.Package.witness",
+            "pkg_v1.Workspace.witness",
+            "registry.Settings.witness",
+        ]
         assert sorted(p.name for p in gen_dir.iterdir()) == expected_names
         for name in expected_names:
             gen_schema, gbody = verify_seal((gen_dir / name).read_bytes())
             orig_schema, obody = verify_seal((orig_dir / name).read_bytes())
+            assert gen_schema == orig_schema, f"{name}: schema binding hash mismatch"
             assert gbody[:56] == obody[:56], f"{name}: envelope header/digest/slot mismatch"
             glen = int.from_bytes(gbody[56:64], "little")
             olen = int.from_bytes(obody[56:64], "little")
             assert glen == olen and gbody[64:64 + glen] == obody[64:64 + olen], f"{name}: plan bytes differ"
-            if name == "registry.Settings.witness":
-                assert gen_schema == orig_schema, f"{name}: schema binding hash mismatch"
+            if name == "pkg_v1.Lock.witness":
+                slot = struct.unpack_from("<QQ", gbody, 40)
+                assert slot == (80, 8) and glen == 3892, (slot, glen)
 
         # --build-sdk-describe and build-describe emit working executables + DescribeLaunch JSON
         subprocess.run([str(HIRSEL), "new", "demo"], cwd=tmp, check=True, capture_output=True, text=True)

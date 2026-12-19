@@ -1,0 +1,688 @@
+// Closed-machine lowering for Map[K, V]: entry layout, creation, length,
+// iteration, lookup (OptionViewOf), and insert/growth with cleanup.
+type MapLayout: plain {
+    row: u32,
+    entry_row: u32,
+    entry_size: u64,
+    key_ty: u32,
+    val_ty: u32,
+    key_row: u32,
+    val_row: u32,
+    key_logical: u64,
+    val_logical: u64,
+}
+
+fn emit_map_entry(
+    c: check.Checked,
+    mut ids: Indices,
+    t: u32,
+    map_row: u32,
+    k: u32,
+    v: u32,
+    key_child: Fixed,
+    val_child: Fixed,
+    key_row: u32,
+    val_row: u32,
+) -> Result[(), Issue] {
+    let meta_fixed = Fixed(row: check.NONE, logical: 8, size: 8, align: 8, spare: empty_niche())
+    let mut entry = Case(
+        types: [types.U64, k, v],
+        measures: [meta_fixed, key_child, val_child],
+        offsets: [0, 0, 0],
+        size: 0,
+        spare: empty_niche(),
+    )
+    place_case(mut entry, 0, t)?
+    let mut align = 8u64
+    if key_child.align > align {
+        align = key_child.align
+    }
+    if val_child.align > align {
+        align = val_child.align
+    }
+    let entry_size = aligned(entry.size, align, t)?
+    let Some(l1) = int.checked_add(8u64, key_child.logical) else {
+        return Error(Layout(t))
+    }
+    let Some(entry_logical) = int.checked_add(l1, val_child.logical) else {
+        return Error(Layout(t))
+    }
+    let entry_row = ids.rows
+    ids.rows += 1
+    list.put_word_le(mut ids.tables, entry_size)
+    list.put_word_le(mut ids.tables, entry_size)
+    list.put_word_le(mut ids.tables, entry_logical)
+    list.put_word_le(mut ids.tables, align)
+    list.append(mut ids.tables, [0u8, 0u8])
+    list.put_word_le(mut ids.tables, 1u32)
+    list.put_word_le(mut ids.tables, 3u32)
+    for j in 0u64 .. 3 {
+        list.put_word_le(mut ids.tables, entry.offsets[j])
+        let child = entry.measures[j].row
+        if child == check.NONE {
+            list.append(mut ids.tables, [0u8, tag(entry.types[j])?])
+        } else {
+            list.push(mut ids.tables, 2u8)
+            list.put_word_le(mut ids.tables, child)
+        }
+    }
+    list.push(mut ids.tables, 0u8)
+    map.insert(
+        mut ids.map_entries,
+        t,
+        MapLayout(
+            row: map_row,
+            entry_row: entry_row,
+            entry_size: entry_size,
+            key_ty: k,
+            val_ty: v,
+            key_row: key_row,
+            val_row: val_row,
+            key_logical: key_child.logical,
+            val_logical: val_child.logical,
+        ),
+    )
+    Ok(())
+}
+
+fn map_entry_place(mut w: Writer, base: u32, idx: u32, entry_row: u32) -> u32 {
+    let dst = w.paths
+    w.paths += 1
+    list.push(mut w.addresses, 2u8)
+    list.put_word_le(mut w.addresses, base)
+    list.put_word_le(mut w.addresses, 3u32)
+    list.push(mut w.addresses, 0u8)
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, 0u32)
+    list.push(mut w.addresses, 3u8)
+    list.put_word_le(mut w.addresses, idx)
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, entry_row)
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    dst
+}
+
+fn map_live_place(mut w: Writer, base: u32) -> u32 {
+    let dst = w.paths
+    w.paths += 1
+    list.push(mut w.addresses, 2u8)
+    list.put_word_le(mut w.addresses, base)
+    list.put_word_le(mut w.addresses, 2u32)
+    list.push(mut w.addresses, 0u8)
+    list.push(mut w.addresses, 1u8)
+    list.put_word_le(mut w.addresses, 1u32)
+    list.append(mut w.addresses, [0u8, 0u8, 9u8])
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    dst
+}
+
+fn map_data_pointer(mut w: Writer, ids: Indices, base: u32) -> u32 {
+    let at = path(mut w, 2, base, Some(0))
+    list.append(mut w.addresses, [0u8, 1u8])
+    list.put_word_le(mut w.addresses, ids.storage)
+    let reg = pointer(mut w, ids.storage)
+    op(mut w, 12)
+    id(mut w, reg)
+    id(mut w, at)
+    byte(mut w, 0)
+    reg
+}
+
+fn map_new(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    op(mut w, 52)
+    id(mut w, dst)
+    byte(mut w, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn map_len(c: check.Checked, ids: Indices, mut w: Writer, t: u32, ptr: u32) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    let cap = header_word(mut w, base, 2)?
+    let zero = literal(mut w, types.U64, 0)?
+    let is_empty = binary(mut w, source.syntax.EQ, types.U64, cap, zero)?
+    let empty_b = block(mut w)
+    let live_b = block(mut w)
+    let mut j = Join(
+        block: block(mut w),
+        result: register(mut w, types.U64)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    split(mut w, is_empty, empty_b, live_b)
+    start(mut w, empty_b, 0)
+    leg(mut w, mut j, zero)?
+    start(mut w, live_b, 0)
+    let live_at = map_live_place(mut w, base)
+    let live = read(mut w, live_at, types.U64)?
+    leg(mut w, mut j, live)?
+    Ok(resume(mut w, j))
+}
+
+fn map_iteration(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    r: source.syntax.ExprId,
+    body: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let iter_ty = c.types[int.widen(r.index)]
+    let Some(ml) = map.get(ids.map_entries, iter_ty) else {
+        return Error(Layout(iter_ty))
+    }
+    let mark = list.len(w.owned_text)
+    let ptr = expression(m, c, ids, mut w, r)?
+    let base = declared_place(mut w, 1, ptr, ml.row)
+    let slots = header_word(mut w, base, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let head = block(mut w)
+    let check_slot = block(mut w)
+    let enter = block(mut w)
+    let step_next = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let idx = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, idx, slots)?
+    split(mut w, more, check_slot, done)
+    start(mut w, check_slot, 0)
+    let entry = map_entry_place(mut w, base, idx, ml.entry_row)
+    let meta_at = field_place(c, ids, mut w, entry, 0, 0, types.U64)?
+    let meta = read(mut w, meta_at, types.U64)?
+    let live = binary(mut w, source.syntax.NE, types.U64, meta, zero)?
+    split(mut w, live, enter, step_next)
+    start(mut w, enter, 0)
+    let pat_i: u64 = int.widen(p.index)
+    if c.pat_kind[pat_i] != patterns.P_WILD {
+        if let source.syntax.TuplePattern(items: fs, ..) = source.syntax.pattern_of(m, p) {
+            if fs.len == 2 {
+                let kp = m.pat_fields[check.low(fs)].pattern
+                let vp = m.pat_fields[check.low(fs) + 1].pattern
+                if c.pat_kind[int.widen(kp.index)] != patterns.P_WILD {
+                    let kv = get_field(c, ids, mut w, entry, 0, 1, ml.key_ty)?
+                    bind_parts(m, c, ids, mut w, kp, kv, r.index)?
+                }
+                if c.pat_kind[int.widen(vp.index)] != patterns.P_WILD {
+                    let vv = get_field(c, ids, mut w, entry, 0, 2, ml.val_ty)?
+                    bind_parts(m, c, ids, mut w, vp, vv, r.index)?
+                }
+            } else {
+                return Error(Expression(r.index))
+            }
+        } else {
+            let pair_ty = c.pat_ty[pat_i]
+            let Some(pair_layout) = declared(c, ids, pair_ty) else {
+                return Error(Layout(pair_ty))
+            }
+            let pair_slot = declared_slot(mut w, pair_layout.row, pair_layout.size)
+            if ml.key_ty != types.UNIT {
+                let f0 = field_place(c, ids, mut w, pair_slot, 0, 0, ml.key_ty)?
+                let src0 = field_place(c, ids, mut w, entry, 0, 1, ml.key_ty)?
+                if option.is_some(declared(c, ids, ml.key_ty)) {
+                    transfer(mut w, f0, src0)
+                } else {
+                    let sv = read(mut w, src0, ml.key_ty)?
+                    write(mut w, f0, sv)
+                }
+            }
+            if ml.val_ty != types.UNIT {
+                let f1 = field_place(c, ids, mut w, pair_slot, 0, 1, ml.val_ty)?
+                let src1 = field_place(c, ids, mut w, entry, 0, 2, ml.val_ty)?
+                if option.is_some(declared(c, ids, ml.val_ty)) {
+                    transfer(mut w, f1, src1)
+                } else {
+                    let sv = read(mut w, src1, ml.val_ty)?
+                    write(mut w, f1, sv)
+                }
+            }
+            let pair_ptr = address_of(mut w, pair_slot, pair_layout.row)
+            bind_parts(m, c, ids, mut w, p, pair_ptr, r.index)?
+        }
+    }
+    let outer = w.iteration
+    w.iteration = Some(Iteration(head: step_next, exit: done, mark: list.len(w.owned_text)))
+    let _ = expression(m, c, ids, mut w, body)?
+    w.iteration = outer
+    if !w.terminated {
+        end(mut w, 64)
+        edge(mut w, step_next)
+    }
+    start(mut w, step_next, 0)
+    step(mut w)
+    let cur = read(mut w, cursor, types.U64)?
+    let one = literal(mut w, types.U64, 1)?
+    let (next, _) = arithmetic(mut w, 0, cur, one, false)?
+    write(mut w, cursor, next)
+    end(mut w, 64)
+    edge(mut w, head)
+    start(mut w, done, 0)
+    release_text(mut w, mark)
+    Ok(check.NONE)
+}
+
+fn key_place_of(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    key_ty: u32,
+    key_val: u32,
+) -> Result[u32, Issue] {
+    if let Some(kl) = declared(c, ids, key_ty) {
+        return Ok(declared_place(mut w, 1, key_val, kl.row))
+    }
+    let s = slot(mut w, key_ty)?
+    write(mut w, s, key_val)
+    Ok(s)
+}
+
+fn keys_equal(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    key_ty: u32,
+    a: u32,
+    b: u32,
+) -> Result[u32, Issue] {
+    let mut j = Join(
+        block: block(mut w),
+        result: register(mut w, types.I8)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    walk_key(m, c, ids, mut w, key_ty, a, b, j.block)?
+    let same = literal(mut w, types.I8, 0)?
+    leg(mut w, mut j, same)?
+    let order = resume(mut w, j)
+    let zero = literal(mut w, types.I8, 0)?
+    binary(mut w, source.syntax.EQ, types.I8, order, zero)
+}
+
+fn map_get(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    let map_expr = m.args[k].value
+    let key_expr = m.args[k + 1].value
+    let map_ty = c.types[int.widen(map_expr.index)]
+    let Some(ml) = map.get(ids.map_entries, map_ty) else {
+        return Error(Layout(map_ty))
+    }
+    let out_ty = c.types[int.widen(x.index)]
+    let Some(out_layout) = declared(c, ids, out_ty) else {
+        return Error(Layout(out_ty))
+    }
+    let mark = list.len(w.owned_text)
+    let map_ptr = expression(m, c, ids, mut w, map_expr)?
+    let key_val = expression(m, c, ids, mut w, key_expr)?
+    if ml.key_ty == types.STRING {
+        lend_text(m, mut w, key_expr, key_val)
+    }
+    step(mut w)
+    let key_place = key_place_of(c, ids, mut w, ml.key_ty, key_val)?
+    let dst = if output == check.NONE {
+        declared_slot(mut w, out_layout.row, out_layout.size)
+    } else {
+        output
+    }
+    let base = declared_place(mut w, 1, map_ptr, ml.row)
+    let slots = header_word(mut w, base, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let head = block(mut w)
+    let check_slot = block(mut w)
+    let cmp_b = block(mut w)
+    let hit = block(mut w)
+    let step_next = block(mut w)
+    let not_found = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let idx = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, idx, slots)?
+    split(mut w, more, check_slot, not_found)
+    start(mut w, check_slot, 0)
+    let entry = map_entry_place(mut w, base, idx, ml.entry_row)
+    let meta_at = field_place(c, ids, mut w, entry, 0, 0, types.U64)?
+    let meta = read(mut w, meta_at, types.U64)?
+    let live = binary(mut w, source.syntax.NE, types.U64, meta, zero)?
+    split(mut w, live, cmp_b, step_next)
+    start(mut w, cmp_b, 0)
+    let entry_key = field_place(c, ids, mut w, entry, 0, 1, ml.key_ty)?
+    let matched = keys_equal(m, c, ids, mut w, ml.key_ty, entry_key, key_place)?
+    split(mut w, matched, hit, step_next)
+    start(mut w, hit, 0)
+    op(mut w, 27)
+    id(mut w, dst)
+    id(mut w, 1)
+    if ml.val_ty != types.UNIT {
+        let entry_val = field_place(c, ids, mut w, entry, 0, 2, ml.val_ty)?
+        let dst_val = field_place(c, ids, mut w, dst, 1, 0, ml.val_ty)?
+        if option.is_some(declared(c, ids, ml.val_ty)) {
+            transfer(mut w, dst_val, entry_val)
+        } else {
+            let sv = read(mut w, entry_val, ml.val_ty)?
+            write(mut w, dst_val, sv)
+        }
+    }
+    op(mut w, 27)
+    id(mut w, dst)
+    id(mut w, 1)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, step_next, 0)
+    step(mut w)
+    let one = literal(mut w, types.U64, 1)?
+    let (next, _) = arithmetic(mut w, 0, idx, one, false)?
+    write(mut w, cursor, next)
+    end(mut w, 64)
+    edge(mut w, head)
+    start(mut w, not_found, 0)
+    op(mut w, 27)
+    id(mut w, dst)
+    id(mut w, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    release_text(mut w, mark)
+    Ok(address_of(mut w, dst, out_layout.row))
+}
+
+fn allocate_map(
+    mut w: Writer,
+    ids: Indices,
+    ml: MapLayout,
+    cap: u32,
+    price: u32,
+    invalid: u32,
+) -> Result[(u32, u32), Issue] {
+    let data = pointer(mut w, ids.storage)
+    let available = register(mut w, types.U64)?
+    op(mut w, 19)
+    id(mut w, data)
+    id(mut w, available)
+    byte(mut w, 0)
+    byte(mut w, 0)
+    byte(mut w, 15)
+    id(mut w, ml.key_row)
+    id(mut w, ml.val_row)
+    byte(mut w, 0)
+    id(mut w, price)
+    if invalid == check.NONE {
+        byte(mut w, 0)
+    } else {
+        byte(mut w, 1)
+        id(mut w, invalid)
+    }
+    byte(mut w, 1)
+    id(mut w, cap)
+    operand_bits(mut w, 8u64)
+    Ok((data, available))
+}
+
+fn map_grow(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    ml: MapLayout,
+    slots: u32,
+    cap: u32,
+) -> Result[(), Issue] {
+    let zero = literal(mut w, types.U64, 0)?
+    let two = literal(mut w, types.U64, 2)?
+    let four = literal(mut w, types.U64, 4)?
+    let (double, large) = arithmetic(mut w, 2, cap, two, true)?
+    let new_cap = combine(mut w, 11, types.U64, four, double)?
+    let unit = literal(mut w, types.U64, ml.key_logical + ml.val_logical + 16)?
+    let (new_price, invalid) = price_bytes(mut w, new_cap, unit, true, large)?
+    let (new_data, available) = allocate_map(mut w, ids, ml, new_cap, new_price, invalid)?
+    let null = pointer(mut w, ids.storage)
+    op(mut w, 0)
+    id(mut w, null)
+    operand_bits(mut w, 0u64)
+    let got = binary(mut w, source.syntax.NE, types.U64, new_data, null)?
+    let ok = block(mut w)
+    let refused = block(mut w)
+    split(mut w, got, ok, refused)
+    start(mut w, refused, 0)
+    end(mut w, 69)
+    byte(mut w, 4)
+    id(mut w, new_price)
+    id(mut w, available)
+    failure_edge(mut w)
+    start(mut w, ok, 0)
+    let new_map = declared_slot(mut w, ml.row, 24)
+    op(mut w, 52)
+    id(mut w, new_map)
+    byte(mut w, 1)
+    id(mut w, new_data)
+    id(mut w, zero)
+    id(mut w, new_cap)
+    let had_old = binary(mut w, source.syntax.NE, types.U64, cap, zero)?
+    let copy_old = block(mut w)
+    let fresh_live = block(mut w)
+    let finish_grow = block(mut w)
+    split(mut w, had_old, copy_old, fresh_live)
+    start(mut w, fresh_live, 0)
+    let fresh_live_at = map_live_place(mut w, new_map)
+    write(mut w, fresh_live_at, zero)
+    end(mut w, 64)
+    edge(mut w, finish_grow)
+    start(mut w, copy_old, 0)
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let copied = slot(mut w, types.U64)?
+    write(mut w, copied, zero)
+    let c_head = block(mut w)
+    let c_body = block(mut w)
+    let c_push = block(mut w)
+    let c_next = block(mut w)
+    let c_done = block(mut w)
+    jump_to(mut w, c_head)
+    let idx = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, idx, slots)?
+    split(mut w, more, c_body, c_done)
+    start(mut w, c_body, 0)
+    let old_entry = map_entry_place(mut w, base, idx, ml.entry_row)
+    let meta_at = field_place(c, ids, mut w, old_entry, 0, 0, types.U64)?
+    let meta = read(mut w, meta_at, types.U64)?
+    let live = binary(mut w, source.syntax.NE, types.U64, meta, zero)?
+    split(mut w, live, c_push, c_next)
+    start(mut w, c_push, 0)
+    op(mut w, 53)
+    id(mut w, new_map)
+    id(mut w, old_entry)
+    let count_now = read(mut w, copied, types.U64)?
+    let one_c = literal(mut w, types.U64, 1)?
+    let (count_next, _) = arithmetic(mut w, 0, count_now, one_c, false)?
+    write(mut w, copied, count_next)
+    end(mut w, 64)
+    edge(mut w, c_next)
+    start(mut w, c_next, 0)
+    let one_i = literal(mut w, types.U64, 1)?
+    let (next_i, _) = arithmetic(mut w, 0, idx, one_i, false)?
+    write(mut w, cursor, next_i)
+    end(mut w, 64)
+    edge(mut w, c_head)
+    start(mut w, c_done, 0)
+    let final_live = read(mut w, copied, types.U64)?
+    let new_live_at = map_live_place(mut w, new_map)
+    write(mut w, new_live_at, final_live)
+    let old_data = map_data_pointer(mut w, ids, base)
+    let (old_price, _) = price_bytes(mut w, cap, unit, false, check.NONE)?
+    op(mut w, 20)
+    id(mut w, old_data)
+    id(mut w, old_price)
+    end(mut w, 64)
+    edge(mut w, finish_grow)
+    start(mut w, finish_grow, 0)
+    transfer(mut w, base, new_map)
+    Ok(())
+}
+
+fn map_insert(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    let map_expr = m.args[k].value
+    let key_expr = m.args[k + 1].value
+    let val_expr = m.args[k + 2].value
+    let map_ty = c.types[int.widen(map_expr.index)]
+    let Some(ml) = map.get(ids.map_entries, map_ty) else {
+        return Error(Layout(map_ty))
+    }
+    let base = mutable_place(m, c, ids, mut w, map_expr)?
+    let key_val = expression(m, c, ids, mut w, key_expr)?
+    if m.args[k + 1].mode == source.syntax.TAKE
+        && c.kind[int.widen(key_expr.index)] == check.LOCAL {
+        clear_move_flag(mut w, c.target[int.widen(key_expr.index)])
+    }
+    let val_val = if ml.val_ty == types.UNIT {
+        check.NONE
+    } else {
+        let v = expression(m, c, ids, mut w, val_expr)?
+        if m.args[k + 2].mode == source.syntax.TAKE
+            && c.kind[int.widen(val_expr.index)] == check.LOCAL {
+            clear_move_flag(mut w, c.target[int.widen(val_expr.index)])
+        }
+        v
+    }
+    step(mut w)
+    let key_place = key_place_of(c, ids, mut w, ml.key_ty, key_val)?
+    let slots = header_word(mut w, base, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let head = block(mut w)
+    let check_slot = block(mut w)
+    let cmp_b = block(mut w)
+    let replace_b = block(mut w)
+    let step_next = block(mut w)
+    let append_b = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let idx = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, idx, slots)?
+    split(mut w, more, check_slot, append_b)
+    start(mut w, check_slot, 0)
+    let entry = map_entry_place(mut w, base, idx, ml.entry_row)
+    let meta_at = field_place(c, ids, mut w, entry, 0, 0, types.U64)?
+    let meta = read(mut w, meta_at, types.U64)?
+    let live = binary(mut w, source.syntax.NE, types.U64, meta, zero)?
+    split(mut w, live, cmp_b, step_next)
+    start(mut w, cmp_b, 0)
+    let entry_key = field_place(c, ids, mut w, entry, 0, 1, ml.key_ty)?
+    let matched = keys_equal(m, c, ids, mut w, ml.key_ty, entry_key, key_place)?
+    split(mut w, matched, replace_b, step_next)
+    start(mut w, replace_b, 0)
+    if ml.val_ty != types.UNIT {
+        let entry_val = field_place(c, ids, mut w, entry, 0, 2, ml.val_ty)?
+        if types.owns(m, c.tys, c.field_ty, ml.val_ty, 0) {
+            op(mut w, 33)
+            id(mut w, entry_val)
+            id(mut w, ml.val_row)
+            byte(mut w, 0)
+        }
+        if let Some(vl) = declared(c, ids, ml.val_ty) {
+            let src_val = declared_place(mut w, 1, val_val, vl.row)
+            transfer(mut w, entry_val, src_val)
+        } else {
+            write(mut w, entry_val, val_val)
+        }
+    }
+    if types.owns(m, c.tys, c.field_ty, ml.key_ty, 0) {
+        op(mut w, 33)
+        id(mut w, key_place)
+        id(mut w, ml.key_row)
+        byte(mut w, 0)
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, step_next, 0)
+    step(mut w)
+    let one = literal(mut w, types.U64, 1)?
+    let (next, _) = arithmetic(mut w, 0, idx, one, false)?
+    write(mut w, cursor, next)
+    end(mut w, 64)
+    edge(mut w, head)
+    start(mut w, append_b, 0)
+    let cap = header_word(mut w, base, 2)?
+    let full = binary(mut w, source.syntax.EQ, types.U64, slots, cap)?
+    let do_grow = block(mut w)
+    let do_push = block(mut w)
+    split(mut w, full, do_grow, do_push)
+    start(mut w, do_grow, 0)
+    map_grow(c, ids, mut w, base, ml, slots, cap)?
+    end(mut w, 64)
+    edge(mut w, do_push)
+    start(mut w, do_push, 0)
+    let entry_slot = declared_slot(mut w, ml.entry_row, ml.entry_size)
+    let meta_dst = field_place(c, ids, mut w, entry_slot, 0, 0, types.U64)?
+    let one_m = literal(mut w, types.U64, 1)?
+    write(mut w, meta_dst, one_m)
+    let key_dst = field_place(c, ids, mut w, entry_slot, 0, 1, ml.key_ty)?
+    if option.is_some(declared(c, ids, ml.key_ty)) {
+        transfer(mut w, key_dst, key_place)
+    } else {
+        write(mut w, key_dst, key_val)
+    }
+    if ml.val_ty != types.UNIT {
+        let val_dst = field_place(c, ids, mut w, entry_slot, 0, 2, ml.val_ty)?
+        if let Some(vl) = declared(c, ids, ml.val_ty) {
+            let src_val = declared_place(mut w, 1, val_val, vl.row)
+            transfer(mut w, val_dst, src_val)
+        } else {
+            write(mut w, val_dst, val_val)
+        }
+    }
+    op(mut w, 53)
+    id(mut w, base)
+    id(mut w, entry_slot)
+    let live_at = map_live_place(mut w, base)
+    let old_live = read(mut w, live_at, types.U64)?
+    let (new_live, _) = arithmetic(mut w, 0, old_live, one_m, false)?
+    write(mut w, live_at, new_live)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(check.NONE)
+}
