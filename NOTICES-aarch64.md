@@ -51,6 +51,9 @@ Code Hirsel adapts into its own sources is listed in [third-party/NOTICES.md](th
 | `libexec/hirsel/prof` | the profiler `hirsel prof` runs, which alone reads and writes SQLite profiles | Hirsel; the Rust standard library; crates linked into `libexec/hirsel/prof`, below |
 | `libexec/hirsel/prof-image` | the Hirsel profile reader `hirsel prof export` runs, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/dev-control` | the Hirsel Direct dev control client | Hirsel |
+| `libexec/hirsel/hirsel-lsp` | the Hirsel Direct language server `hirsel lsp` runs | Hirsel |
+| `libexec/hirsel/std@1/*` | the pinned Hirsel standard library capture and read-only sources for installed helpers | Hirsel |
+| `libexec/hirsel/hcfg_schemas@1/*` | the pinned Hirsel configuration schema capture and read-only sources for installed helpers | Hirsel |
 | `libexec/hirsel/explain` | the Hirsel rule, guide and library explainer `hirsel explain` runs, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/.hirsel-debug/*.debug` | detached debug information for the platform executables | Hirsel |
 | `libexec/hirsel/darwin-foreign/*` | Hirsel's Darwin foreign archive scripts, input pins and link stubs | Hirsel |
@@ -3162,6 +3165,18 @@ LLVM compiler-rt and libunwind 23.1.5. The locked LLVM source archive supplies t
   {
    "contents": "the Hirsel Direct dev control client",
    "path": "libexec/hirsel/dev-control"
+  },
+  {
+   "contents": "the Hirsel Direct language server `hirsel lsp` runs",
+   "path": "libexec/hirsel/hirsel-lsp"
+  },
+  {
+   "contents": "the pinned Hirsel standard library capture and read-only sources for installed helpers",
+   "path": "libexec/hirsel/std@1/*"
+  },
+  {
+   "contents": "the pinned Hirsel configuration schema capture and read-only sources for installed helpers",
+   "path": "libexec/hirsel/hcfg_schemas@1/*"
   },
   {
    "contents": "the Hirsel rule, guide and library explainer `hirsel explain` runs, linked with the shipped runtime archive",

@@ -563,6 +563,79 @@ class HostProduct(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'not supported'):
                             host_inventory(product, target, files, reg, recipe)
 
+    def test_direct_hirsel_lsp_inventory_and_notices(self):
+        import notices
+        from product import (
+            DIRECT_HOST_INSTALLED_DIRS, direct_installed_paths, host_inventory,
+            load, runtime_flavour, runtime_slots,
+        )
+
+        product = load()
+        companions = direct_installed_paths(DIRECT_HOST_INSTALLED_DIRS['libexec/hirsel/hirsel-lsp'])
+        self.assertIn('libexec/hirsel/std@1/std@1.capture', companions)
+        self.assertIn('libexec/hirsel/std@1/src/hirsel.hcfg', companions)
+        self.assertIn('libexec/hirsel/hcfg_schemas@1/hcfg_schemas@1.capture', companions)
+        self.assertIn('libexec/hirsel/hcfg_schemas@1/src/pkg_v1.hirsel', companions)
+
+        for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin'):
+            link = f'link/{target}.json'
+            helper = f'runtime/{target}/fixture/hirsel-exec-helper'
+            rt_rows = [dict(target=target, observation=obs, record=rec, embedded=emb,
+                            path=f'runtime/{target}/{slot}.a')
+                       for slot, cfg in runtime_slots(product, target).items()
+                       for obs, rec, emb in (runtime_flavour(cfg),)]
+            reg = dict(links={target: link}, exec_helpers={target: helper}, runtimes=rt_rows)
+            base_files = {p: 0o755 for paths in product['host_payload'].values() for p in paths}
+            base_files.update({r['path']: 0o644 for r in rt_rows})
+            kit_file = f'link/kit/{target}/crt1.o'
+            base_files.update({link: 0o644, helper: 0o755, kit_file: 0o644,
+                               product['hosts'][target]['llvm_library']: 0o644})
+            recipe = dict(target=target, args=[kit_file], native_foreign=None, system={})
+
+            files = dict(base_files)
+            files['libexec/hirsel/hirsel-lsp'] = 0o555
+            for companion in companions:
+                files[companion] = 0o444
+
+            if target == 'aarch64-apple-darwin':
+                with self.assertRaisesRegex(ValueError, 'not supported'):
+                    host_inventory(product, target, files, reg, recipe)
+                continue
+
+            manifest = host_inventory(product, target, files, reg, recipe)
+            self.assertIn('libexec/hirsel/hirsel-lsp', manifest['roles']['assembly'])
+            # Companion data files are checked non-executable and stay out of assembly
+            # so hirsel-distribution does not demand execute bits under libexec/hirsel.
+            self.assertNotIn('libexec/hirsel/std@1/std@1.capture', manifest['roles']['assembly'])
+
+            bad_mode = dict(files, **{'libexec/hirsel/hirsel-lsp': 0o644})
+            with self.assertRaisesRegex(ValueError, 'not executable'):
+                host_inventory(product, target, bad_mode, reg, recipe)
+
+            exec_data = dict(files, **{'libexec/hirsel/std@1/std@1.capture': 0o555})
+            with self.assertRaisesRegex(ValueError, 'must not be executable'):
+                host_inventory(product, target, exec_data, reg, recipe)
+
+            missing_companion = dict(files)
+            del missing_companion['libexec/hirsel/hcfg_schemas@1/src/pkg_v1.hirsel']
+            with self.assertRaisesRegex(ValueError, 'missing installed directory file'):
+                host_inventory(product, target, missing_companion, reg, recipe)
+
+            extra_companion = dict(files, **{'libexec/hirsel/std@1/src/stray.hirsel': 0o444})
+            with self.assertRaisesRegex(ValueError, 'unexpected file'):
+                host_inventory(product, target, extra_companion, reg, recipe)
+
+            orphan_companion = dict(base_files, **{'libexec/hirsel/std@1/std@1.capture': 0o444})
+            with self.assertRaisesRegex(ValueError, 'without direct helper'):
+                host_inventory(product, target, orphan_companion, reg, recipe)
+
+            sources, _ = notices.notice_sources(target)
+            self.assertEqual(notices.classify('libexec/hirsel/hirsel-lsp', sources), 'libexec/hirsel/hirsel-lsp')
+            for companion in companions:
+                expected_class = ('libexec/hirsel/std@1/*' if companion.startswith('libexec/hirsel/std@1/')
+                                  else 'libexec/hirsel/hcfg_schemas@1/*')
+                self.assertEqual(notices.classify(companion, sources), expected_class)
+
 
 if __name__ == '__main__':
     unittest.main()

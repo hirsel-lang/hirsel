@@ -22,8 +22,11 @@ FIXTURE_ASSET = 'hirsel-fixtures-{tag}-{target}.tar.gz'
 WORKER_ASSET = 'hirsel-install-{target}'
 LAUNCHER_ASSET = 'hirsel-launcher-{target}'
 HOST_INVENTORY = 'hirsel-host.json'
-DIRECT_HOST_PAYLOAD = ('libexec/hirsel/dev-control',)
+DIRECT_HOST_PAYLOAD = ('libexec/hirsel/dev-control', 'libexec/hirsel/hirsel-lsp')
 DARWIN_VERIFIED_DIRECT_HOST_PAYLOAD = frozenset({'libexec/hirsel/dev-control'})
+DIRECT_HOST_INSTALLED_DIRS = {
+    'libexec/hirsel/hirsel-lsp': ('std@1', 'hcfg_schemas@1'),
+}
 DOCS_PREFIX = 'share/hirsel/docs'
 DOCS_MANIFEST = f'{DOCS_PREFIX}/manifest.v1'
 DOCS_MAX_ENTRY_BYTES = 16 * 1024 * 1024
@@ -94,6 +97,19 @@ def llvm_engine(host):
     return Path(host.get('llvm_engine_dir', library.parent)) / library.name
 
 
+def direct_installed_paths(dirs):
+    """Non-executable companion files staged beside a Direct helper's InstalledDir grants."""
+    import toolchain_programs
+    libraries = hcfg.ROOT / 'core'
+    paths = []
+    for directory in dirs:
+        paths.append(f'libexec/hirsel/{directory}/{directory}.capture')
+        paths.append(f'libexec/hirsel/{directory}/{directory}.sha256')
+        for rel in toolchain_programs._installed_src_paths(directory, libraries):
+            paths.append(f'libexec/hirsel/{directory}/src/{rel}')
+    return sorted(paths)
+
+
 def host_inventory(product, target, files, registration, recipe):
     """Resolve the target's declared roles against regular archive members and modes."""
     host = product['hosts'][target]
@@ -106,10 +122,26 @@ def host_inventory(product, target, files, registration, recipe):
     if packages.intersection(files):
         roles['certificates'].update(packages)
     for path in DIRECT_HOST_PAYLOAD:
+        companion_dirs = DIRECT_HOST_INSTALLED_DIRS.get(path, ())
+        companion_prefixes = tuple(f'libexec/hirsel/{d}/' for d in companion_dirs)
+        present_companions = [f for f in files if f.startswith(companion_prefixes)] if companion_prefixes else []
         if path in files:
             if 'linux_floor' not in host and path not in DARWIN_VERIFIED_DIRECT_HOST_PAYLOAD:
                 raise ValueError(f'{target}: direct helper {path} is not supported on this host')
             roles['assembly'].add(path)
+            if companion_dirs:
+                expected_companions = set(direct_installed_paths(companion_dirs))
+                missing = sorted(expected_companions - files.keys())
+                if missing:
+                    raise ValueError(f'{target}: {path} is missing installed directory file {missing[0]}')
+                extra = sorted(set(present_companions) - expected_companions)
+                if extra:
+                    raise ValueError(f'{target}: unexpected file under {path} installed directories: {extra[0]}')
+                for companion in sorted(expected_companions):
+                    if files[companion] & 0o111:
+                        raise ValueError(f'{target}: {companion} must not be executable')
+        elif present_companions:
+            raise ValueError(f'{target}: installed directories present without direct helper {path}')
     pack, = roles['serving-pack']
     rows = [row for row in registration['runtimes'] if row['target'] == target]
     runtimes = {row_flavour(row): row['path'] for row in rows}
