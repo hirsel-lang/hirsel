@@ -175,7 +175,6 @@ fn open_package_store(pkg_store: Option[String]) -> Result[Dir, render.Output] w
 
 fn round(
     d: Dir,
-    e: driver_call.Backend,
     member: String,
     tests: bool,
     execute: bool,
@@ -183,6 +182,7 @@ fn round(
     pkg_store: Option[String],
     mut capture: Bytes,
     head: String,
+    mut diagnostic: Option[driver_call.Diagnostic],
 ) -> Result[String, render.Output] waits {
     let mut words: List[String] = list.new()
     list.push(mut words, "capture-paths")
@@ -192,7 +192,7 @@ fn round(
     if tests { list.push(mut words, if execute { "--test-run" } else { "--test" }) }
     if check_mode { list.push(mut words, "--check") }
     if head == "sources" { list.push(mut words, "--sources") }
-    let answer = driver_call.call(e, words, capture)?
+    let answer = driver_call.plan_paths(words, capture, mut diagnostic)
     if answer.status != 0 { return Error(refused(take answer)) }
     let (got, wanted) = paths(take answer, head, check_mode || tests)?
     if got == "manifests" && list.is_empty(wanted) {
@@ -230,12 +230,12 @@ fn round(
 
 fn plan(
     d: Dir,
-    e: driver_call.Backend,
     member: String,
     tests: bool,
     execute: bool,
     check_mode: bool,
     pkg_store: Option[String],
+    mut diagnostic: Option[driver_call.Diagnostic],
 ) -> Result[Planned, render.Output] waits {
     let mut root: Bytes = list.new()
     if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
@@ -243,9 +243,9 @@ fn plan(
     }
     let mut capture: Bytes = list.new()
     record(mut capture, "hirsel.hcfg", root)
-    let manifests = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "manifests")?
+    let manifests = round(d, member, tests, execute, check_mode, pkg_store, mut capture, "manifests", mut diagnostic)?
     if manifests != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
-    let sources = round(d, e, member, tests, execute, check_mode, pkg_store, mut capture, "sources")?
+    let sources = round(d, member, tests, execute, check_mode, pkg_store, mut capture, "sources", mut diagnostic)?
     if sources == "sources" { return Ok(Planned(capture: take capture, standard: false)) }
     if sources == "sources std@1" { return Ok(Planned(capture: take capture, standard: true)) }
     Error(failed("the development driver planned an unreadable capture"))
@@ -932,15 +932,14 @@ fn compile(
         Tested(_, _, _, _, _, _, _, opts) => !opts.link_only && !opts.explain,
         _ => false,
     }
-    let planned = match plan(d, e, name, tests, execute, check_mode, pkg_store) {
+    let mut diagnostic: Option[driver_call.Diagnostic] = None
+    let planned = match plan(d, name, tests, execute, check_mode, pkg_store, mut diagnostic) {
         Ok(take p) => take p,
-        Error(take o) => return Shown(if test_json {
-            json_test_from_output(take o, test_contract)
-        } else if pkg_json {
-            json_from_output(pkg_cmd, pkg_contract, take o)
-        } else {
-            take o
-        }),
+        Error(take o) => {
+            if test_json { return Shown(json_plan_error("test", test_contract, take diagnostic, take o)) }
+            if pkg_json { return Shown(json_plan_error(pkg_cmd, pkg_contract, take diagnostic, take o)) }
+            return Shown(take o)
+        },
     }
     if let Main(arguments) = goal {
         return Handed(Handoff(member: clone(name), capture: clone(planned.capture), launched: Entry(clone(arguments))))
@@ -1068,14 +1067,24 @@ fn compile(
     }
 }
 
-fn members(d: Dir, e: driver_call.Backend) -> Result[List[String], render.Output] waits {
+fn json_plan_error(cmd: String, contract: String, take diagnostic: Option[driver_call.Diagnostic], take o: render.Output) -> render.Output {
+    if let Some(take problem) = take diagnostic {
+        let counts = driver_call.Counts(files: 0, checked_definitions: 0, source_bytes: 0, root: "")
+        let code = if cmd == "build" { "build_refused" } else { "check_refused" }
+        return json_compiler_refusal(cmd, contract, code, take counts, [take problem])
+    }
+    if cmd == "test" { return json_test_from_output(take o, contract) }
+    json_from_output(cmd, contract, take o)
+}
+
+fn members(d: Dir, mut diagnostic: Option[driver_call.Diagnostic]) -> Result[List[String], render.Output] waits {
     let mut root: Bytes = list.new()
     if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
         return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
     }
     let mut capture: Bytes = list.new()
     record(mut capture, "hirsel.hcfg", root)
-    let answer = driver_call.call(e, ["capture-paths", "--package", ".", hex(std.sha256.hash(capture))], capture)?
+    let answer = driver_call.plan_paths(["capture-paths", "--package", ".", hex(std.sha256.hash(capture))], capture, mut diagnostic)
     if answer.status != 0 { return Error(refused(take answer)) }
     let (head, listed) = paths(take answer, "manifests", false)?
     if head != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
@@ -1091,7 +1100,8 @@ fn members(d: Dir, e: driver_call.Backend) -> Result[List[String], render.Output
 }
 
 fn workspace(d: Dir, t: Dir, e: driver_call.Backend, pkg_store: Option[String]) -> render.Output waits {
-    let names = match members(d, e) {
+    let mut diagnostic: Option[driver_call.Diagnostic] = None
+    let names = match members(d, mut diagnostic) {
         Ok(take n) => take n,
         Error(take o) => return take o,
     }
@@ -1243,6 +1253,7 @@ pub fn serve(
         if !root_given { return Shown(render.unserved(name)) }
         return Shown(json_simple_refusal("check", "read", 2, "invalid", "Invalid", "invalid_input", "input", "null", Some("arguments"), "--workspace accepts --json only with test"))
     }
+    let mut diagnostic: Option[driver_call.Diagnostic] = None
     if root_given {
         let mut root_raw: Bytes = list.new()
         if let Ok(()) = std.file.read(d, mut root_raw, "hirsel.hcfg") {
@@ -1255,23 +1266,26 @@ pub fn serve(
                         }
                         return compile(ws_dir, t, e, ws_member, chosen, mut held)
                     },
-                    Ok(None) => (),
+                    Ok(None) => {
+                        if let Workspace(_, store) = view chosen { return Shown(workspace(d, t, e, clone(store))) }
+                        return compile(d, t, e, ".", chosen, mut held)
+                    },
                 }
             }
         }
         match view chosen {
             Check(true, _) => {
-                let names = match members(d, e) {
+                let names = match members(d, mut diagnostic) {
                     Ok(take n) => take n,
-                    Error(take o) => return Shown(json_from_output("check", "read", take o)),
+                    Error(take o) => return Shown(json_plan_error("check", "read", take diagnostic, take o)),
                 }
                 if list.is_empty(names) { return compile(d, t, e, ".", chosen, mut held) }
                 return Shown(json_workspace_root_refusal("check", "read", names))
             },
             Build(path, true) => {
-                let names = match members(d, e) {
+                let names = match members(d, mut diagnostic) {
                     Ok(take n) => take n,
-                    Error(take o) => return Shown(json_from_output("build", "execute", take o)),
+                    Error(take o) => return Shown(json_plan_error("build", "execute", take diagnostic, take o)),
                 }
                 if list.is_empty(names) { return compile(d, t, e, ".", Build(clone(path), true), mut held) }
                 return Shown(json_workspace_root_refusal("build", "execute", names))
@@ -1302,16 +1316,16 @@ pub fn serve(
                     Ok(Some(_)) => match view chosen {
                         Check(false, store) => return Shown(workspace(sub_dir, t, e, clone(store))),
                         Check(true, _) => {
-                            let names = match members(sub_dir, e) {
+                            let names = match members(sub_dir, mut diagnostic) {
                                 Ok(take n) => take n,
-                                Error(take o) => return Shown(json_from_output("check", "read", take o)),
+                                Error(take o) => return Shown(json_plan_error("check", "read", take diagnostic, take o)),
                             }
                             return Shown(json_workspace_root_refusal("check", "read", names))
                         },
                         Build(_, true) => {
-                            let names = match members(sub_dir, e) {
+                            let names = match members(sub_dir, mut diagnostic) {
                                 Ok(take n) => take n,
-                                Error(take o) => return Shown(json_from_output("build", "execute", take o)),
+                                Error(take o) => return Shown(json_plan_error("build", "execute", take diagnostic, take o)),
                             }
                             return Shown(json_workspace_root_refusal("build", "execute", names))
                         },
