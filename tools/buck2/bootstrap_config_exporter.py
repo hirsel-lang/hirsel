@@ -56,7 +56,8 @@ def _find_hirsel_seed():
             return cand
         raise ValueError(f'missing self-hosting hirsel seed: {cand}')
     cache = _cache_root()
-    for cand in (ROOT / 'target/self-host-stage/hirsel', cache / 'self-host/hirsel'):
+    for cand in (ROOT / 'tools/buck2/toolchains/hirsel-native/hirsel', ROOT / 'target/self-host-stage/hirsel',
+                 cache / 'self-host/hirsel'):
         if _has_self_host_seed(cand):
             return cand
     dev_cli = cache / 'development-cli'

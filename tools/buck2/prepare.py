@@ -109,16 +109,14 @@ def main(arguments=None, *, projection_output=None):
 
 
 def configure(state, lock_fd, local_execution, projection_output):
+    from tools.compiler_cycle import cache as cc_cache
+    if (ROOT / 'tools/self-hosting/prepared_cli.hirsel').is_file():
+        cc_cache.stage_native_cli(ROOT)
     exporter = bootstrap_config_exporter.prepare_exporter()
     if (ROOT / 'compiler/hirsel-core-diag').is_dir():
-        from tools.compiler_cycle import cache as cc_cache
         cc_cache.stage_diag_catalogue(ROOT)
     if (ROOT / 'compiler/hirsel-read-source').is_dir():
-        from tools.compiler_cycle import cache as cc_cache
         cc_cache.stage_source_tools(ROOT)
-    if (ROOT / 'tools/self-hosting/prepared_cli.hirsel').is_file():
-        from tools.compiler_cycle import cache as cc_cache
-        cc_cache.stage_native_cli(ROOT)
     full = projection_output is None
     env = rust_environment.environment(ROOT) if full else dict(os.environ)
     env.pop('HIRSEL_CONFIG_EXPORTER', None)

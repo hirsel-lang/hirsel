@@ -381,6 +381,12 @@ def main():
             stage_fma()
         except (OSError, Refused, ValueError) as error:
             sys.exit(f'buck2: {error}')
+        if (ROOT / 'tools/self-hosting/prepared_cli.hirsel').is_file():
+            from tools.compiler_cycle import cache as cc_cache
+            try:
+                cc_cache.stage_native_cli(ROOT)
+            except (OSError, Refused, ValueError, SystemExit) as error:
+                sys.exit(f'buck2: {error}')
         if (ROOT / 'compiler/hirsel-core-diag').is_dir():
             from tools.compiler_cycle import cache as cc_cache
             try:
@@ -391,12 +397,6 @@ def main():
             from tools.compiler_cycle import cache as cc_cache
             try:
                 cc_cache.stage_source_tools(ROOT)
-            except (OSError, Refused, ValueError, SystemExit) as error:
-                sys.exit(f'buck2: {error}')
-        if (ROOT / 'tools/self-hosting/prepared_cli.hirsel').is_file():
-            from tools.compiler_cycle import cache as cc_cache
-            try:
-                cc_cache.stage_native_cli(ROOT)
             except (OSError, Refused, ValueError, SystemExit) as error:
                 sys.exit(f'buck2: {error}')
         if (ROOT / 'crates/hirsel-config-schema/schemas').is_dir() and (ROOT / 'tools/buck2/bootstrap_config_exporter.py').is_file():

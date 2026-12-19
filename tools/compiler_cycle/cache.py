@@ -110,13 +110,19 @@ def _has_self_host_seed(binary: Path) -> bool:
     )
 
 
-def find_hirsel_seed(root: Path = ROOT) -> Path:
+def native_cli_dir(root: Path = ROOT) -> Path:
+    return root / "tools/buck2/toolchains/hirsel-native"
+
+
+def find_hirsel_seed(root: Path = ROOT, *, checkout_native: bool = True) -> Path:
     env_bin = os.environ.get("HIRSEL_BIN")
     if env_bin:
         cand = Path(env_bin)
         if _has_self_host_seed(cand):
             return cand
-    for cand in (staged_hirsel(root=root), cache_root() / "self-host/hirsel"):
+    # The checkout's own native CLI runs this source's `self-host` verbs; an older seed may stage fewer tools.
+    own = (native_cli_dir(root) / "hirsel",) if checkout_native else ()
+    for cand in (*own, staged_hirsel(root=root), cache_root() / "self-host/hirsel"):
         if _has_self_host_seed(cand):
             return cand
     dev_cli = cache_root() / "development-cli"
@@ -326,6 +332,7 @@ def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
             if path.is_symlink():
                 raise Refused(f"symlinked {name} artifact: {path}")
     full_repo = (root / "compiler/hirsel.hcfg").is_file() and (root / "core/std/hirsel.hcfg").is_file()
+    hirsel = None
     if full_repo:
         try:
             hirsel = find_hirsel_seed(root)
@@ -340,13 +347,13 @@ def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
             )
             if proc.returncode != 0:
                 raise Refused(proc.stderr.strip() or f"hirsel self-host stage-source-tools failed ({proc.returncode})")
-            return {name: pair[0] for name, pair in pairs.items()}
-    if not any(p.exists() for pair in pairs.values() for p in pair):
+    if hirsel is None and not any(p.exists() for pair in pairs.values() for p in pair):
         return None
     for name, (bpath, rpath) in pairs.items():
         for path in (bpath, rpath):
             if not path.exists():
-                raise Refused(f"missing {name} artifact: {path}")
+                cause = f"; {hirsel} predates this checkout's source tools" if hirsel is not None else ""
+                raise Refused(f"missing {name} artifact: {path}{cause}")
             if not path.is_file():
                 raise Refused(f"expected a regular {name} file: {path}")
         raw = _read_regular_nofollow(rpath, max_bytes=1024)
@@ -374,13 +381,13 @@ def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
 
 def stage_native_cli(root: Path = ROOT) -> Path | None:
     """Ensure tools/buck2/toolchains/hirsel-native holds the staged native CLI and toolchain/."""
-    dest = root / "tools/buck2/toolchains/hirsel-native"
+    dest = native_cli_dir(root)
     if dest.is_symlink():
         raise Refused(f"symlinked hirsel-native directory: {dest}")
     full_repo = (root / "tools/self-hosting/prepared_cli.hirsel").is_file() and (root / "core/std/hirsel.hcfg").is_file()
     if full_repo:
         try:
-            hirsel = find_hirsel_seed(root)
+            hirsel = find_hirsel_seed(root, checkout_native=False)
         except Refused:
             hirsel = None
         if hirsel is not None:
