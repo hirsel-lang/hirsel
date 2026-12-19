@@ -302,12 +302,10 @@ def wrapper(case, port=None, metering=False):
     call = call.replace('(granted, tasks)', '(native_granted,native_tasks)')
     parameters, _ = host_parameter(case)
     effect = ' waits' if case.waits else ''
-    if case.argv is not None:
-        call = call.replace('(args', '(native_args', 1).replace(', env', ', native_env', 1)
     if port is not None:
         address = f'Addr(ip: V4(127, 0, 0, 1), port: {port}u16)'
         call = call.replace('(https)', f'(native_net,native_clock,{address},token,native_out,native_err)')
-    if port is not None or case.argv is not None:
+    if port is not None:
         return f'\npub fn native_contract({parameters})->Result[(),Exit]{effect} {{\nif {call} == {case.expected} {{Ok(())}} else {{Error(Exit(status: 1))}}\n}}\n'
     if case.expected.startswith(('fail ', 'fault ', 'stop ')):
         body = f'let _ = {call}\nOk(())'
@@ -486,7 +484,7 @@ AGREE_BUILDS = (('cranelift', 'dev'), ('llvm', 'dev'), ('llvm', 'release'))
 
 
 def determined(case):
-    return (case.argv is None and not case.schedule and not network_case(case) and case.package != 'runner'
+    return (not case.schedule and not network_case(case) and case.package != 'runner'
             and not any(word in case.call for word in ('tasks', 'clock', '(https)', '(exec', '(unix', '(granted')))
 
 
@@ -677,7 +675,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     entry = f'{case.package}@1/{case.test_of or ("tests/" + case.file.stem)}/native_contract'
                 inputs = scratch / 'inputs.json'
                 inputs.write_text(json.dumps(source_rows))
-                operation = 'run' if https or case.argv is not None else 'test'
+                operation = 'run' if https else 'test'
                 setting_owner = 'build' if operation == 'run' else 'tests'
                 command = [str(compiler), operation, '--inputs', str(inputs), '--backend', engine,
                            '--runtime', str((record_runtime or runtime) if https or replay else runtime),
@@ -693,8 +691,6 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                                     '--grant', 'Secret:token=env:HIRSEL_TL10_TOKEN to alpha.test'])
                     environment = {**os.environ, 'SSL_CERT_FILE': str(roots), 'HIRSEL_TL10_TOKEN': token.decode()}
                     environment.pop('SSL_CERT_DIR', None)
-                elif case.argv is not None:
-                    command.extend(['--entry', entry])
                 else:
                     test_outputs = scratch / 'test-outputs'
                     command.extend(['--exact', entry, '--rerun', '--test-timeout', str(timeout), '--test-outputs', str(test_outputs)])
@@ -818,8 +814,6 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     command[command.index('--runtime') + 1] = str(Path(fault_runtime).resolve())
                 if cc and fault is None:
                     command.extend(['--cc', str(cc)])
-                if case.argv is not None:
-                    command.extend(['--', *case.argv])
                 if metering:
                     meter_out = scratch / 'meter.json'
                     environment = {**(os.environb if environment is None else environment),
@@ -849,8 +843,6 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
                     initial_meter = meter_out.read_text() if meter_out.exists() else None
                 if https:
                     row['ran'], row['cause'] = https_observation(case, result, guest_output, tape, raw, token, peer)
-                elif case.argv is not None:
-                    row['ran'], row['cause'] = entry_observation(case, result, guest_output)
                 else:
                     row['ran'], row['cause'] = test_observation(case, result, entry, test_outputs, engine=engine, replay=replay)
                     for name, value in case.run_env if row['cause'] is None else ():
@@ -943,7 +935,7 @@ def main():
     if args.replay:
         if args.backend in ('all', 'evaluator') or args.record_runtime is None or not args.filter:
             parser.error('--replay requires a native backend, --record-runtime and a filter')
-        if any('(https)' in case.call or case.schedule or case.argv is not None for case in contracts):
+        if any('(https)' in case.call or case.schedule for case in contracts):
             parser.error('--replay requires contracts that run through hirsel test without a scripted scheduler')
     rows = run(root, args.compiler.resolve() if args.compiler else None, args.runtime.resolve() if args.runtime else None, contracts, engines,
                args.report, owners, args.cc.resolve() if args.cc else None, args.timeout, args.evaluator.resolve() if args.evaluator else None, args.target,

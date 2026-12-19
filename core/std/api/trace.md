@@ -29,8 +29,8 @@ std.trace.log(mut lg, c, err, Info, telemetry.current(scope), "fetched", take fi
 - **Levels.** `Debug < Info < Warn < Error`, in increasing severity.
   `enabled(l, level)` checks whether the level meets the minimum. Below the minimum,
   `log` returns `Ok(())` without reading the clock or writing to stderr. Check `enabled`
-  before building expensive fields. The level usually comes from `config.log_level_or`
-  (config.md, Flags).
+  before building expensive fields. The level usually comes from a startup setting, such as
+  `cli.config.log_level_or` in [`hirsel.ai/cli`](https://github.com/hirsel-lang/cli).
 - **Time.** `logger(c, min)` reads `host.wall_ms(c)` and `host.mono_ns(c)` once. A later
   reading `m` of `host.mono_ns(c)` is Unix time `wall_ms * 10^6 + (m - mono_at_anchor)`
   nanoseconds, so lines get nanosecond resolution and never run backwards when the wall

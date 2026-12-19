@@ -52,12 +52,6 @@ def recipes():
 
 
 FRAGMENTS = {
-    "std.config.new": (
-        "fn start(address: String, port: u16, timeout: u64) {}\n"
-        "fn report(message: String) {}\n"
-        "fn recipe(e: Env, a: Args) {\n",
-        "\n}\n",
-    ),
     "std.file.replace": (
         "fn recipe(d: Dir, payload: Bytes) -> Result[(), std.file.ReplaceError] waits {\n",
         "\nOk(())\n}\n",
@@ -83,12 +77,6 @@ def recipe_fragment(document, source):
     return FRAGMENTS[contexts.pop()]
 
 
-def config_main_body(source):
-    opening = source.index("{")
-    closing = source.rfind("}")
-    return source[opening + 1:closing]
-
-
 def consumer_module(document, source):
     first = first_line(source)
     if document == "dir.md" and first.startswith("fn visit_sources("):
@@ -96,14 +84,6 @@ def consumer_module(document, source):
             "fn visit(e: std.dir.Entry) {}\n"
             "fn report(problem: std.dir.WalkError) {}\n"
             + source + "\n"
-        )
-    if document == "config.md" and first.startswith("fn main("):
-        return (
-            "fn run(port: u16, verbose: bool, tags: List[String], level: telemetry.Level, inputs: List[String]) -> Result[(), String] { Ok(()) }\n"
-            "fn recipe(e: Env, a: Args, err: Stderr) -> Result[(), String] waits {\n"
-            "    let _ = stderr.write(err, \"\")\n"
-            + config_main_body(source)
-            + "\n}\n"
         )
     fragment = recipe_fragment(document, source)
     if fragment is None:

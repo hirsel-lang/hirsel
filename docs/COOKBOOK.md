@@ -6,38 +6,43 @@ or `hirsel explain cookbook`. Use `hirsel inspect --std --interface` to check si
 
 ## 1. CLI configuration with `Args` and `Env`
 
-`std.config` reads flags from `Args` and environment variables from an optional `Env`
-grant in a single pass. Every key (`APP_PORT`) maps automatically to one CLI flag
-(`--app-port` <!-- doc-ref: external -->). `std.config.finish` collects errors up to the
-configured cap (collapsing further errors into `More(n)`) while including no environment
-values or flag values in diagnostics.
+`args.get` reads the program's arguments, which every `main` may take. `env.get` reads the
+variables an `Env` grant names, and reports `Denied` or `NotUtf8` instead of guessing. For
+flags, help, subcommands and one reader over flags and variables, add
+[`hirsel.ai/cli`](https://github.com/hirsel-lang/cli) and use `cli.config` or `cli.parse`.
 
 ```hirsel
 type Settings {
   host: String,
   port: u16,
-  verbose: bool,
   inputs: List[String]
 }
 
-fn load_settings(env: Env, argv: Args) -> Result[Settings, String] {
-  let mut r = std.config.new(Some(env), argv, 4)
-  let host = std.config.string_or(mut r, "APP_HOST", "127.0.0.1")
-  let port = std.config.port_or(mut r, "APP_PORT", 8080)
-  let verbose = std.config.bool_or(mut r, "APP_VERBOSE", false)
-  let inputs = std.config.positionals(mut r, 0, 8)
-  match std.config.finish(take r) {
-    Ok(()) => Ok(Settings(host: take host, port: port, verbose: verbose, inputs: take inputs)),
-    Error(errors) => {
-      let mut text = string.new()
-      std.config.push_errors(mut text, errors)
-      Error(take text)
-    },
+fn load_settings(e: Env, argv: Args) -> Result[Settings, String] {
+  let host = match env.get(e, "APP_HOST") {
+    Ok(Some(v)) => string.from(v),
+    Ok(None) => string.from("127.0.0.1"),
+    Error(_) => return Error("APP_HOST: not readable"),
   }
+  let port: u16 = match env.get(e, "APP_PORT") {
+    Ok(Some(v)) => match (int.parse(v) : Result[u16, ParseError]) {
+      Ok(n) => n,
+      Error(_) => return Error("APP_PORT: expected a decimal port in 0..65535"),
+    },
+    Ok(None) => 8080,
+    Error(_) => return Error("APP_PORT: not readable"),
+  }
+  let mut inputs: List[String] = list.new()
+  for i in 0 .. args.len(argv) {
+    if let Some(a) = args.get(argv, i) {
+      list.push(mut inputs, string.from(a))
+    }
+  }
+  Ok(Settings(host: take host, port, inputs: take inputs))
 }
 
-pub fn main(env: Env, argv: Args, out: Stdout) -> Result[(), String] waits {
-  let cfg = load_settings(env, argv)?
+pub fn main(e: Env, argv: Args, out: Stdout) -> Result[(), String] waits {
+  let cfg = load_settings(e, argv)?
   let line = "\(cfg.host):\(cfg.port)\n"
   let _ = stdout.write(out, line)
   Ok(())
@@ -47,7 +52,7 @@ pub fn main(env: Env, argv: Args, out: Stdout) -> Result[(), String] waits {
 Run with explicit grants for `Env` and `Stdout`:
 
 ```sh
-hirsel run --grant 'Env=APP_HOST,APP_PORT,APP_VERBOSE' --grant Stdout -- --app-port 9000 --app-verbose
+APP_PORT=9000 hirsel run --grant 'Env=APP_HOST,APP_PORT' --grant Stdout -- in.csv
 ```
 
 ## 2. Files, confined directories, and bounded reads

@@ -36,7 +36,6 @@ class Contract:
     env_fixture: tuple[tuple[str, bytes | None], ...] = ()
     native_only: NativeOnly | None = None
     net_grants: str | None = None
-    argv: tuple[str, ...] | None = None
     arc_releases_after_capacity: str | None = None
 
     dir_fixture: str | None = None
@@ -50,10 +49,8 @@ class Contract:
     @property
     def name(self):
         prefix = self.package + '.' if self.package != 'std' else ''
-        name, _, inputs = self.call.partition('(')
-        selector = re.search(r', (\d+)\)$', inputs) if self.argv is not None else None
-        suffix = ':' + selector[1] if selector else ''
-        return f'{prefix}{self.file.stem}:{name}{suffix}' + (':' + self.reviewed_id if self.reviewed_id is not None else '')
+        name = self.call.partition('(')[0]
+        return f'{prefix}{self.file.stem}:{name}' + (':' + self.reviewed_id if self.reviewed_id is not None else '')
 
 
 def masked_source(source):
@@ -172,13 +169,8 @@ def discover(root, filters):
         evaluator_instructions = 1_000_000_000
         native_only = None
         net_grants = []
-        argv = None
         arc_releases_after_capacity = None
         for line, text in enumerate(source.splitlines(), 1):
-            if text.startswith("// test-argv: "):
-                argv = json.loads(text.removeprefix("// test-argv: "))
-                if not isinstance(argv, list) or any(not isinstance(a, str) or '\0' in a for a in argv):
-                    raise ValueError(f'{file}:{line}: argv must be a list of strings without NUL')
             if text.startswith("// test-limit: "):
                 root_limit = int(text.removeprefix("// test-limit: "))
                 if not 0 < root_limit < 1 << 64:
@@ -232,10 +224,7 @@ def discover(root, filters):
                 continue
             reference, call, expected = match.groups()
             reference_reason = evaluator_only or ('Reference count under MEM-30' if reference else None)
-            takes_args = re.search(r'\(args(?:,|\))', call) is not None
-            if argv is not None and not takes_args:
-                raise ValueError(f'{file}:{line}: test-argv requires an Args entry')
-            if ('(env)' in call or '(args, env' in call) and not fixture:
+            if '(env)' in call and not fixture:
                 raise ValueError(f'{file}:{line}: Env law needs a fixture')
             if expected.startswith('fault ') and not reference_reason:
                 raise ValueError(f'{file}:{line}: fault oracle requires a reference-only run')
@@ -253,10 +242,8 @@ def discover(root, filters):
             package = 'runner' if file.parent == root / 'core/programs/runner/tests' else file.relative_to(root).parts[1]
             case = Contract(file, line, call, expected, bool(re.search(r'\bwaits\b', header[1])), stdout, stderr, first_write, test_of, host_op, package, reference_reason, engine_fact, schedule, root_limit, evaluator_instructions, run_env, fixture,
                             native_only=native_only, net_grants=';'.join(net_grants) or None,
-                            argv=tuple(argv or ()) if takes_args else None,
                             arc_releases_after_capacity=arc_releases_after_capacity, dir_fixture=dir_fixture)
             dir_fixture = None
-            argv = None
             arc_releases_after_capacity = None
             schedule = None
             root_limit = 64 << 20
@@ -275,8 +262,6 @@ def discover(root, filters):
 
 
 def host_parameter(case):
-    if case.argv is not None:
-        return 'native_args:Args' + (',native_env:Env' if '(args, env' in case.call else ''), ''
     for pattern, parameters in (
         ('(https)', 'native_net:Net,native_clock:Clock,token:Secret[Bytes],native_out:Stdout,native_err:Stderr'),
         ('(network)', 'native_net:Net,native_clock:Clock,native_tasks:Tasks'),
