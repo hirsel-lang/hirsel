@@ -172,12 +172,6 @@ def evaluator_packages(scratch_sh):
         scratch_sh = scratch_sh,
         sources = native.glob(common + std + ["core/programs/runner/dev-front.hirsel"], exclude = tests),
     )
-    _eval_package(
-        name = "post-release-package",
-        program = "post_release",
-        scratch_sh = scratch_sh,
-        sources = native.glob(common + std + ["crates/hirsel-prof/src/query/post_release/*.hirsel"], exclude = tests),
-    )
     lock_guest = [
         "compiler/hirsel-guest-eval/" + f + ".hirsel"
         for f in [

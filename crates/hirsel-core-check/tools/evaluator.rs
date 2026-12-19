@@ -118,22 +118,7 @@ fn main() -> io::Result<()> {
         PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
     ];
     let (worker, entry);
-    let (domain, roots): (Option<&str>, &[&str]) = if program == "post_release" {
-        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
-        packages.insert(
-            0,
-            modules(
-                &sources.join("crates/hirsel-prof/src/query/post_release"),
-                "hirsel.ai/prof",
-                &[("report", "post_release"), ("intervals", "post_release")],
-                &["core", "std"],
-            ),
-        );
-        (
-            Some("hirsel.post-release.v1"),
-            &["hirsel.ai/prof@1/post_release/worker"],
-        )
-    } else if program == "operator_wire" {
+    let (domain, roots): (Option<&str>, &[&str]) = if program == "operator_wire" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
             0,
