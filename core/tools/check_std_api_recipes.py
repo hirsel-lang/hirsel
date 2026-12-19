@@ -60,10 +60,6 @@ FRAGMENTS = {
         "fn recipe(n: Net, c: Clock, tasks: Tasks, token: Secret[Bytes]) -> Result[(), std.http_client.FetchError] waits {\n",
         "\nOk(())\n}\n",
     ),
-    "std.trace.logger": (
-        "fn recipe(c: Clock, err: Stderr, level: telemetry.Level, scope: telemetry.Scope, n: i64) -> Result[(), core.WriteError] waits {\n",
-        "\nOk(())\n}\n",
-    ),
 }
 
 

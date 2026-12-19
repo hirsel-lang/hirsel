@@ -33,7 +33,7 @@ DOMAINS = {
     ),
     "Tasks, processes, and Places": (
         "channel clock code exec flow foreign guest latest launch_grant log places posted process "
-        "rand retry runtime schedule task telemetry trace"
+        "rand retry runtime schedule task telemetry"
     ),
     "Simulation and testing": "bench check model prop provide refuse sim test",
 }
