@@ -46,6 +46,120 @@ fn shell_start(grant_bytes: u64) -> Bytes {
     code
 }
 
+// The x86-64 numbers of WORKER_SYSCALLS then ARCH_SYSCALLS in
+// crates/hirsel-compiler/src/host/linux.rs, whose final worker filter this repeats.
+fn seal_allowed() -> List[u32] {
+    [
+        0u32, 1, 19, 20, 17, 327, 18, 3, 8, 5, 262, 332, 257, 267, 217, 269, 72, 73, 16, 32,
+        292, 9, 10, 11, 25, 28, 12, 202, 218, 273, 334, 13, 14, 15, 131, 39, 186, 110, 102,
+        107, 104, 108, 228, 230, 35, 96, 318, 204, 24, 79, 63, 99, 98, 77, 91, 258, 263, 264,
+        316, 268, 74, 75, 60, 231, 271, 290, 2, 4, 6, 21, 89, 158, 7, 83, 84, 87, 82, 90, 97,
+        33,
+    ]
+}
+
+// One classic BPF instruction as its little-endian `sock_filter` word.
+fn bpf(op: u64, jt: u64, jf: u64, k: u64) -> u64 {
+    op | (jt << 16) | (jf << 24) | (k << 32)
+}
+
+// The final filter of a confined worker before its allowed list: kill a
+// foreign ABI, admit prlimit64 on pid 0, clone of a thread only, and fail
+// clone3 with ENOSYS. A pair per allowed number and a closing EPERM follow.
+fn seal_head() -> List[u64] {
+    [
+        bpf(0x20, 0, 0, 4), bpf(0x15, 1, 0, 0xC000003E), bpf(0x06, 0, 0, 0x80000000),
+        bpf(0x20, 0, 0, 0),
+        bpf(0x15, 0, 4, 302), bpf(0x20, 0, 0, 16), bpf(0x15, 1, 0, 0), bpf(0x06, 0, 0, SEAL_EPERM),
+        bpf(0x06, 0, 0, SEAL_ALLOW),
+        bpf(0x15, 0, 5, 56), bpf(0x20, 0, 0, 16), bpf(0x54, 0, 0, 0x7E87EF00),
+        bpf(0x15, 0, 1, 0x50F00), bpf(0x06, 0, 0, SEAL_ALLOW), bpf(0x06, 0, 0, SEAL_EPERM),
+        bpf(0x15, 0, 1, 435), bpf(0x06, 0, 0, 0x50026),
+    ]
+}
+
+const SEAL_ALLOW: u64 = 0x7FFF0000
+
+const SEAL_EPERM: u64 = 0x50001
+
+// rax = imm64; mov [rdx + at], rax.
+fn seal_store(mut code: Bytes, at: u64, word: u64) {
+    list.append(mut code, b"\x48\xb8")
+    list.put_word_le(mut code, word)
+    list.append(mut code, b"\x48\x89\x82")
+    list.put_word_le(mut code, int.narrow::[u64, u32](at))
+}
+
+/// When `HIRSEL_WORKER_SEAL` is in the environment, install the confined
+/// worker's final seccomp filter on every thread before the program starts,
+/// as a Rust runtime's `seal_when_confined` does. A refused seal ends the run
+/// not started (103). Keeps rdi, rsi, rbx, rsp and r12 for the shell start,
+/// and uses only encodings `direct_check.decode` admits.
+fn worker_seal() -> Bytes {
+    // r8 = rdi; rcx = argv; step rcx past argv's null to envp.
+    let mut code = b"\x49\x89\xf8\x48\x89\xf1\x48\x8b\x01\x48\x83\xc1\x08\x48\x85\xc0\x75\xf4"
+    // Each environment entry until the null: rdx = entry, rcx = next.
+    let scan = list.len(code)
+    list.append(mut code, b"\x48\x8b\x11\x48\x85\xd2\x0f\x84\x00\x00\x00\x00")
+    let to_done = list.len(code) - 4
+    list.append(mut code, b"\x48\x83\xc1\x08")
+    // movzx eax, byte [rdx+i]; cmp eax, c; jne scan. A mismatch stops at the
+    // entry's terminating null, so no read passes it.
+    let name = string.as_bytes("HIRSEL_WORKER_SEAL=")
+    for i in 0u64 .. list.len(name) {
+        list.append(mut code, b"\x0f\xb6\x42")
+        list.push(mut code, int.narrow::[u64, u8](i))
+        list.append(mut code, b"\x83\xf8")
+        list.push(mut code, name[i])
+        list.append(mut code, b"\x0f\x85")
+        let back = list.len(code) + 4 - scan
+        list.put_word_le(mut code, -int.narrow::[u64, i32](back))
+    }
+    // Below rsp: the sock_fprog (length, then filter address) and the filter.
+    let head = seal_head()
+    let allowed = seal_allowed()
+    let pairs = list.len(head) * 8 + 16
+    let count = list.len(head) + 2 * list.len(allowed) + 1
+    let frame = (16 + 8 * count + 15) / 16 * 16
+    list.append(mut code, b"\x48\x81\xec")
+    list.put_word_le(mut code, int.narrow::[u64, u32](frame))
+    list.append(mut code, b"\x48\x89\xe2\xb8")
+    list.put_word_le(mut code, int.narrow::[u64, u32](count))
+    list.append(mut code, b"\x48\x89\x02\x48\x8d\x42\x10\x48\x89\x42\x08")
+    for i in 0u64 .. list.len(head) {
+        seal_store(mut code, 16 + 8 * i, head[i])
+    }
+    // eax = JEQ +0,+1; rsi = RET ALLOW; rdi = first pair; ecx = pairs; fill each pair.
+    list.push(mut code, 0xB8)
+    list.put_word_le(mut code, int.narrow::[u64, u32](bpf(0x15, 0, 1, 0)))
+    list.append(mut code, b"\x48\xbe")
+    list.put_word_le(mut code, bpf(0x06, 0, 0, SEAL_ALLOW))
+    list.append(mut code, b"\x48\x8d\xba")
+    list.put_word_le(mut code, int.narrow::[u64, u32](pairs))
+    list.push(mut code, 0xB9)
+    list.put_word_le(mut code, int.narrow::[u64, u32](list.len(allowed)))
+    list.append(mut code, b"\x48\x89\x07\x48\x89\x77\x08\x48\x83\xc7\x10\x83\xe9\x01\x75\xf0")
+    // mov dword [rdx + k of each JEQ], number.
+    for i in 0u64 .. list.len(allowed) {
+        list.append(mut code, b"\xc7\x82")
+        list.put_word_le(mut code, int.narrow::[u64, u32](pairs + 16 * i + 4))
+        list.put_word_le(mut code, allowed[i])
+    }
+    seal_store(mut code, 16 + 8 * (count - 1), bpf(0x06, 0, 0, SEAL_EPERM))
+    // seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, rdx).
+    list.append(mut code, b"\xbf\x01\x00\x00\x00\xbe\x01\x00\x00\x00\xb8\x3d\x01\x00\x00\x0f\x05\x48\x81\xc4")
+    list.put_word_le(mut code, int.narrow::[u64, u32](frame))
+    list.append(mut code, b"\x48\x85\xc0\x0f\x85\x00\x00\x00\x00")
+    let to_fail = list.len(code) - 4
+    let done = list.len(code)
+    list.set_word_le(mut code, to_done, int.narrow::[u64, u32](done - to_done - 4))
+    // rdi = r8; rsi = r12 (argv); jump over the refusal.
+    list.append(mut code, b"\x4c\x89\xc7\x4c\x89\xe6\xe9\x0c\x00\x00\x00")
+    list.set_word_le(mut code, to_fail, int.narrow::[u64, u32](list.len(code) - to_fail - 4))
+    list.append(mut code, b"\xbf\x67\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05")
+    code
+}
+
 fn section(
     mut b: Bytes,
     name: u32,
