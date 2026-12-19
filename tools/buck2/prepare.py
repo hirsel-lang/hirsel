@@ -113,14 +113,9 @@ def configure(state, lock_fd, local_execution, projection_output):
     if (ROOT / 'compiler/hirsel-core-diag').is_dir():
         from tools.compiler_cycle import cache as cc_cache
         cc_cache.stage_diag_catalogue(ROOT)
-    if (ROOT / 'compiler/hirsel-read-source').is_dir() and (ROOT / 'tools/self-hosting/source_tools.py').is_file():
-        sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
-        try:
-            import source_tools
-
-            source_tools.stage(ROOT)
-        finally:
-            sys.path.pop(0)
+    if (ROOT / 'compiler/hirsel-read-source').is_dir():
+        from tools.compiler_cycle import cache as cc_cache
+        cc_cache.stage_source_tools(ROOT)
     full = projection_output is None
     env = rust_environment.environment(ROOT) if full else dict(os.environ)
     env.pop('HIRSEL_CONFIG_EXPORTER', None)

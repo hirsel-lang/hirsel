@@ -173,9 +173,6 @@ class BuckClient(ClientCheckout):
         self.assertTrue(self.called.exists())
 
     def test_source_tools_refuse_bogus_stale_and_symlinked_files(self):
-        sh = self.root / 'tools/self-hosting'
-        sh.mkdir(parents=True, exist_ok=True)
-        shutil.copy(SCRIPTS.parent / 'self-hosting/source_tools.py', sh / 'source_tools.py')
         (self.root / 'compiler/hirsel-read-source').mkdir(parents=True)
         (self.root / 'compiler/hirsel-read-source/main.hirsel').write_text('pub fn main() {}\n')
         (self.root / 'compiler/hirsel-pin-source').mkdir(parents=True)
@@ -187,16 +184,11 @@ class BuckClient(ClientCheckout):
         (self.root / 'core/std').mkdir(parents=True)
         (self.root / 'core/std/sha256.hirsel').write_text('pub fn hash() {}\n')
 
-        sys.path.insert(0, str(sh))
-        try:
-            import source_tools
-
-            reader_in = source_tools.inputs_fingerprint(self.root, source_tools.READER)
-            binder_in = source_tools.inputs_fingerprint(self.root, source_tools.BINDER)
-            codec_in = source_tools.inputs_fingerprint(self.root, source_tools.PACKAGE_CODEC)
-            cmd_laws_in = source_tools.inputs_fingerprint(self.root, source_tools.COMMAND_LAWS)
-        finally:
-            sys.path.pop(0)
+        from tools.compiler_cycle import cache as cc_cache
+        reader_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'hirsel-read-source')
+        binder_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'hirsel-pin-source')
+        codec_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'package-codec-law')
+        cmd_laws_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'command-laws-law')
 
         # Absent is allowed when the development producer is not installed (Buck refuses only if built).
         ok = self.run_client('build', '//:unrelated')

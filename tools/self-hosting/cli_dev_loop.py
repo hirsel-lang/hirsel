@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 from package_capture import capture, standard_library
 from package_shell_laws import FILES
 from registered_shell import standalone
-from source_tools import _read_regular_nofollow
+from tools.compiler_cycle.cache import _read_regular_nofollow
 from tools.compiler_cycle.cache import stage_config_export, stage_hirsel, staged_hirsel_dir
 from tools.compiler_cycle.session import isolated_command
 

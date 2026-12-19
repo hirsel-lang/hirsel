@@ -283,6 +283,95 @@ def stage_diag_catalogue(root: Path = ROOT) -> Path | None:
     return dest
 
 
+SOURCE_TOOLS = ("hirsel-read-source", "hirsel-pin-source", "package-codec-law", "command-laws-law")
+_SOURCE_TOOL_FIXTURES = {
+    "package-codec-law": ("tools/tests/fixtures/package-codec", "package-codec"),
+    "command-laws-law": ("tools/tests/fixtures/command-laws", "command-laws"),
+}
+
+
+def source_tool_inputs_fingerprint(root: Path = ROOT, tool: str = "hirsel-read-source") -> str:
+    if tool not in SOURCE_TOOLS:
+        raise Refused(f"unknown source tool: {tool}")
+    h = hashlib.sha256()
+    h.update(f"hirsel.source-tool.inputs.v1\0{tool}\0".encode("ascii"))
+    trees = [(root / "compiler", "compiler"), (root / "core/std", "std")]
+    if tool in _SOURCE_TOOL_FIXTURES:
+        rel_dir, label = _SOURCE_TOOL_FIXTURES[tool]
+        trees.append((root / rel_dir, label))
+    for base, label in trees:
+        if base.is_symlink():
+            raise Refused(f"symlinked {tool} source tree: {base}")
+        if not base.is_dir():
+            continue
+        paths: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
+            rel_dir = Path(dirpath).relative_to(base)
+            for fname in sorted(filenames):
+                if fname.endswith((".hirsel", ".hcfg", ".s", ".lock")):
+                    paths.append((rel_dir / fname).as_posix())
+        for rel in sorted(paths):
+            h.update(f"\0{label}:{rel}\0".encode("utf-8"))
+            h.update(_read_regular_nofollow(base / rel))
+    return h.hexdigest()
+
+
+def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
+    """Ensure tools/buck2/toolchains holds verified native source tools via `hirsel self-host stage-source-tools`."""
+    base = root / "tools/buck2/toolchains"
+    pairs = {name: (base / name, base / f"{name}.sha256") for name in SOURCE_TOOLS}
+    for name, (bpath, rpath) in pairs.items():
+        for path in (bpath, rpath):
+            if path.is_symlink():
+                raise Refused(f"symlinked {name} artifact: {path}")
+    full_repo = (root / "compiler/hirsel.hcfg").is_file() and (root / "core/std/hirsel.hcfg").is_file()
+    if full_repo:
+        try:
+            hirsel = find_hirsel_seed(root)
+        except Refused:
+            hirsel = None
+        if hirsel is not None:
+            proc = subprocess.run(
+                [str(hirsel), "self-host", "stage-source-tools"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise Refused(proc.stderr.strip() or f"hirsel self-host stage-source-tools failed ({proc.returncode})")
+            return {name: pair[0] for name, pair in pairs.items()}
+    if not any(p.exists() for pair in pairs.values() for p in pair):
+        return None
+    for name, (bpath, rpath) in pairs.items():
+        for path in (bpath, rpath):
+            if not path.exists():
+                raise Refused(f"missing {name} artifact: {path}")
+            if not path.is_file():
+                raise Refused(f"expected a regular {name} file: {path}")
+        raw = _read_regular_nofollow(rpath, max_bytes=1024)
+        try:
+            text = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise Refused("malformed source tool receipt: non-ASCII") from exc
+        lines = text[:-1].split("\n") if text.endswith("\n") else []
+        if len(lines) != 3 or lines[0] != "hirsel-source-tool-v1" or not lines[1].startswith("binary ") or not lines[2].startswith("inputs "):
+            raise Refused("malformed source tool receipt: invalid format")
+        binary_hex, inputs_hex = lines[1][7:], lines[2][7:]
+        if any(len(x) != 64 or not all(c in "0123456789abcdef" for c in x) for x in (binary_hex, inputs_hex)):
+            raise Refused("malformed source tool receipt: invalid digest")
+        expected_in = source_tool_inputs_fingerprint(root, name)
+        if inputs_hex != expected_in:
+            raise Refused(f"stale source tool receipt: inputs {inputs_hex} differ from current {expected_in}")
+        data = _read_regular_nofollow(bpath, max_bytes=16 << 20)
+        if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\x3e\x00":
+            raise Refused(f"malformed {name}: expected an x86-64 ELF executable")
+        digest = sha256_bytes(data)
+        if digest != binary_hex:
+            raise Refused(f"{name} digest {digest} differs from receipt {binary_hex}")
+    return {name: pair[0] for name, pair in pairs.items()}
+
+
 def fma_object(digest: str) -> Path:
     if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
         raise Refused("invalid baseline FMA pin")

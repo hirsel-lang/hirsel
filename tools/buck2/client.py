@@ -387,16 +387,12 @@ def main():
                 cc_cache.stage_diag_catalogue(ROOT)
             except (OSError, Refused, ValueError, SystemExit) as error:
                 sys.exit(f'buck2: {error}')
-        if (ROOT / 'compiler/hirsel-read-source').is_dir() and (ROOT / 'tools/self-hosting/source_tools.py').is_file():
-            sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
+        if (ROOT / 'compiler/hirsel-read-source').is_dir():
+            from tools.compiler_cycle import cache as cc_cache
             try:
-                import source_tools
-
-                source_tools.stage(ROOT)
+                cc_cache.stage_source_tools(ROOT)
             except (OSError, Refused, ValueError, SystemExit) as error:
                 sys.exit(f'buck2: {error}')
-            finally:
-                sys.path.pop(0)
         if (ROOT / 'crates/hirsel-config-schema/schemas').is_dir() and (ROOT / 'tools/buck2/bootstrap_config_exporter.py').is_file():
             try:
                 import bootstrap_config_exporter
