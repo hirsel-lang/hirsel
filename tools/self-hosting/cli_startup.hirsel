@@ -30,8 +30,9 @@ type Startup {
 }
 
 // The caller holds the generation lease through dispatch.
-// Only a parsed bare --version can inspect launch facts.
+// Bare --version, `version`, and `upgrade` inspect launch facts under that lease.
 fn startup_version(
+    commands: List[table.Command],
     action: parse.Action,
     image: PhysicalImage,
     named: Named,
@@ -40,8 +41,16 @@ fn startup_version(
     home: generation.Home,
     open: generation.Open,
 ) -> Option[render.Output] waits {
-    let ShowVersion() = action else {
-        return None
+    match action {
+        ShowVersion() => {},
+        Invoke(request) => {
+            return match commands[request.command].invocation {
+                Version() => Some(serve_version_cmd(commands, request, image, named, slot_reader, compiler, home, open)),
+                Upgrade() => Some(serve_upgrade_cmd(commands, request, image, named, slot_reader, home, open)),
+                _ => None,
+            }
+        },
+        _ => return None,
     }
     let installed = match discover(image, named, home, open) {
         Ok(take found) => take found,
@@ -68,6 +77,431 @@ fn startup_version(
         }
     }
     show_version(action, mut startup)
+}
+
+fn cli_opt_value(commands: List[table.Command], request: parse.Request, flag: String) -> Option[String] {
+    for option in request.options {
+        if commands[request.command].options[option.option].names[0] == flag {
+            return clone(option.value)
+        }
+    }
+    None
+}
+
+fn startup_json_quote(text: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, text)
+    take out
+}
+
+fn startup_json_opt(value: Option[String]) -> String {
+    match value {
+        Some(v) => startup_json_quote(v),
+        None => "null",
+    }
+}
+
+fn valid_hex_lower(text: String, want: u64) -> bool {
+    let b = string.as_bytes(text)
+    if list.len(b) != want {
+        return false
+    }
+    for c in b {
+        let digit = c >= b'0' && c <= b'9'
+        let hex = c >= b'a' && c <= b'f'
+        if !digit && !hex {
+            return false
+        }
+    }
+    true
+}
+
+fn build_commit(input: String) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(input)) else {
+            return None
+        }
+        let Ok(commit) = read_text(doc, "commit") else {
+            return None
+        }
+        if valid_hex_lower(commit, 40) {
+            return Some(clone(commit))
+        }
+        None
+    }
+}
+
+fn display_image_path(path: Bytes) -> String {
+    if let Some(s) = string.view_utf8(path) {
+        let mut clean = true
+        for b in path {
+            if b < 0x20 || b == 0x7f {
+                clean = false
+            }
+        }
+        if clean {
+            return clone(s)
+        }
+    }
+    record_path(path, "")
+}
+
+fn shell_quote_path(path: String) -> String {
+    let mut out = "'"
+    for b in string.as_bytes(path) {
+        if b == b'\'' {
+            string.push(mut out, "'\\''")
+        } else {
+            let mut single: Bytes = [b]
+            if let Ok(s) = string.from_utf8(take single) {
+                string.push(mut out, s)
+            }
+        }
+    }
+    string.push(mut out, "'")
+    take out
+}
+
+const INSTALL_RECEIPT: String = "hirsel-install-receipt.json"
+
+fn read_standalone_receipt(
+    open: generation.Open,
+    dir: Dir,
+    parent_dir: Bytes,
+    version: String,
+    target: String,
+) -> Option[(String, String, String)] waits {
+    let Ok(raw) = read_record(open, dir, INSTALL_RECEIPT) else {
+        return None
+    }
+    let Ok(input) = string.from_utf8(take raw) else {
+        return None
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(input)) else {
+            return None
+        }
+        let Ok(v) = read_unsigned(doc, "v") else { return None }
+        let Ok(product) = read_text(doc, "product") else { return None }
+        let Ok(method) = read_text(doc, "method") else { return None }
+        let Ok(rver) = read_text(doc, "version") else { return None }
+        let Ok(rtarget) = read_text(doc, "target") else { return None }
+        let Ok(prefix) = read_text(doc, "prefix") else { return None }
+        let Ok(archive_sha256) = read_text(doc, "archive_sha256") else { return None }
+        let Ok(installed_by) = read_text(doc, "installed_by") else { return None }
+        if v != 1 || product != "hirsel" || method != "standalone" || rver != version || rtarget != target {
+            return None
+        }
+        if !valid_hex_lower(archive_sha256, 64) || string.is_empty(prefix) {
+            return None
+        }
+        if installed_by != "install.sh" && installed_by != "hirsel upgrade" && installed_by != "hirsel toolchain" {
+            return None
+        }
+        let receipt_path = record_path(parent_dir, INSTALL_RECEIPT)
+        Some((clone(prefix), clone(archive_sha256), take receipt_path))
+    }
+}
+
+fn next_action_json(cmd: String) -> String {
+    let mut has_shell = false
+    for b in string.as_bytes(cmd) {
+        if b == b'|' || b == b'\'' {
+            has_shell = true
+        }
+    }
+    if has_shell {
+        return "{\"argv\":[\"sh\",\"-c\",\(startup_json_quote(cmd))]}"
+    }
+    let b = string.as_bytes(cmd)
+    let mut parts: List[String] = list.new()
+    let mut i = 0u64
+    let n = list.len(b)
+    while i < n {
+        while i < n && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1
+        }
+        let start = i
+        while i < n && b[i] != b' ' && b[i] != b'\t' {
+            i += 1
+        }
+        if i > start {
+            list.push(mut parts, clone(string.slice(cmd, start, i)))
+        }
+    }
+    let mut out = "{\"argv\":["
+    for k in 0u64 .. list.len(parts) {
+        if k > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, startup_json_quote(parts[k]))
+    }
+    string.push(mut out, "]}")
+    take out
+}
+
+fn install_failure_output(
+    command: String,
+    contract: String,
+    json: bool,
+    target_opt: Option[String],
+    code: String,
+    exit_class: String,
+    status: u8,
+    field_opt: Option[String],
+    detail: String,
+    next_cmds: List[String],
+) -> render.Output {
+    if !json {
+        let mut err = "hirsel: \(code): \(detail)\n"
+        for cmd in next_cmds {
+            string.push(mut err, "\(cmd)\n")
+        }
+        return render.Output(status: status, out: "", err: take err)
+    }
+    let outcome_kind = if exit_class == "invalid" {
+        "Invalid"
+    } else if exit_class == "blocked" {
+        "Blocked"
+    } else {
+        "Refused"
+    }
+    let diag_kind = if exit_class == "invalid" {
+        "input"
+    } else if exit_class == "blocked" {
+        "environment"
+    } else {
+        "contract"
+    }
+    let retry_kind = if exit_class == "blocked" { "read" } else { "none" }
+    let q_detail = startup_json_quote(detail)
+    let field_suffix = match field_opt {
+        Some(f) => ",\"field\":\(startup_json_quote(f))",
+        None => "",
+    }
+    let target_field = match target_opt {
+        Some(tgt) => ",\"target\":\(startup_json_quote(tgt))",
+        None => "",
+    }
+    let mut next_json = string.new()
+    for k in 0u64 .. list.len(next_cmds) {
+        if k > 0 {
+            string.push(mut next_json, ",")
+        }
+        string.push(mut next_json, next_action_json(next_cmds[k]))
+    }
+    let diag = "{\"severity\":\"error\",\"kind\":\"\(diag_kind)\",\"code\":\"\(code)\",\"message\":\(q_detail)\(field_suffix)}"
+    let err_obj = "{\"code\":\"\(code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(q_detail),\"retry\":{\"kind\":\"\(retry_kind)\"}\(field_suffix)}"
+    render.Output(
+        status: status,
+        out: "{\"v\":2,\"command\":\(startup_json_quote(command)),\"contract\":\"\(contract)\"\(target_field),\"exit\":\(status),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[\(diag)],\"error\":\(err_obj),\"next\":[\(next_json)]}\n",
+        err: "",
+    )
+}
+
+fn read_slot_bytes(slot_reader: ReadSlot) -> Bytes {
+    let slot = slot_reader()
+    let mut data: Bytes = list.with_capacity(128)
+    for b in slot {
+        list.push(mut data, b)
+    }
+    take data
+}
+
+fn observe_install_facts(
+    image: PhysicalImage,
+    named: Named,
+    slot_reader: ReadSlot,
+    home: generation.Home,
+    open: generation.Open,
+) -> Result[(String, Option[String], Option[(String, String, String)]), (String, String, u8, Option[String], String)] waits {
+    let is_named = match named(image.path) {
+        Ok(v) => v,
+        Error(e) => return Error(("filesystem", "blocked", 75, None, io_message(e))),
+    }
+    if !is_named {
+        return Error(("invalid_input", "invalid", 2, Some("installation"), "compiler was launched from an anonymous file with no install prefix"))
+    }
+    let roots = registration_roots(image.path)
+    if list.is_empty(roots) {
+        return Error(("invalid_input", "invalid", 2, Some("installation"), "compiler has no installation directory"))
+    }
+    let exe_parent_end = parent_end(image.path, list.len(image.path))
+    let mut reg_dir: Option[(Dir, u64)] = None
+    for end in roots {
+        let dir = match home(list.slice(image.path, 0, end)) {
+            Ok(d) => d,
+            Error(NotFound) => continue,
+            Error(e) => return Error(("filesystem", "blocked", 75, None, io_message(e))),
+        }
+        let raw = match read_record(open, dir, REGISTRATION) {
+            Ok(take data) => take data,
+            Error(NotFound) => continue,
+            Error(e) => return Error(("filesystem", "blocked", 75, None, io_message(e))),
+        }
+        let Ok(input) = string.from_utf8(take raw) else {
+            return Error(("integrity_failure", "negative", 1, None, BAD_SCHEMA))
+        }
+        if let Error(why) = registration(input, record_path(list.slice(image.path, 0, end), REGISTRATION)) {
+            return Error(("integrity_failure", "negative", 1, None, why))
+        }
+        reg_dir = Some((dir, end))
+        break
+    }
+    let slot_bytes = read_slot_bytes(slot_reader)
+    let Ok(stamp) = embedded_release(slot_bytes) else {
+        return Error(("integrity_failure", "negative", 1, None, "invalid embedded Hirsel release version"))
+    }
+    let mut commit: Option[String] = None
+    let mut build_rec: BuildRecord = Uninstalled
+    let mut build_path = ""
+    if let Some((dir, end)) = reg_dir {
+        build_path = record_path(list.slice(image.path, 0, end), BUILD_RECORD)
+        match read_record(open, dir, BUILD_RECORD) {
+            Ok(take braw) => {
+                if let Ok(btext) = string.from_utf8(take braw) {
+                    commit = build_commit(btext)
+                    build_rec = match build_version(btext) {
+                        Ok(take v) => Recorded(take v),
+                        Error(_) => BadRecord,
+                    }
+                } else {
+                    build_rec = BadRecord
+                }
+            },
+            Error(NotFound) => { build_rec = MissingRecord },
+            Error(e) => return Error(("filesystem", "blocked", 75, None, "\(build_path): \(io_message(e))")),
+        }
+    }
+    let release = match version_at(stamp, build_rec) {
+        Ok(take v) => take v,
+        Error(why) => {
+            let msg = match why {
+                InvalidStamp => "invalid embedded Hirsel release version",
+                RecordRequired => "\(build_path): \(io_message(NotFound))",
+                InvalidRecord => "\(build_path) does not stamp a version MAJOR.MINOR.PATCH[-PRE][+BUILD]",
+                Mismatch(s, r) => "embedded Hirsel version \(s) differs from \(build_path) version \(r)",
+            }
+            return Error(("integrity_failure", "negative", 1, None, msg))
+        },
+    }
+    let mut receipt_info: Option[(String, String, String)] = None
+    if let Some((dir, end)) = reg_dir {
+        if end == exe_parent_end {
+            receipt_info = read_standalone_receipt(open, dir, list.slice(image.path, 0, end), release, image.target)
+        }
+    }
+    Ok((take release, take commit, take receipt_info))
+}
+
+fn serve_version_cmd(
+    commands: List[table.Command],
+    request: parse.Request,
+    image: PhysicalImage,
+    named: Named,
+    slot_reader: ReadSlot,
+    compiler_reader: ReadCompiler,
+    home: generation.Home,
+    open: generation.Open,
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    let (release, commit, receipt_info) = match observe_install_facts(image, named, slot_reader, home, open) {
+        Ok(take facts) => take facts,
+        Error((take code, take cls, status, take field, take detail)) => {
+            return install_failure_output("version", "read", json, None, take code, take cls, status, take field, take detail, [])
+        },
+    }
+    let compiler = identity_text(compiler_reader())
+    let (method, prefix, digest, receipt) = match take receipt_info {
+        Some((take p, take d, take r)) => ("standalone", Some(take p), Some(take d), Some(take r)),
+        None => ("unknown", None, None, None),
+    }
+    if !json {
+        let c_str = option.unwrap_or(commit, "unknown")
+        let d_str = option.unwrap_or(digest, "unknown")
+        let p_str = option.unwrap_or(prefix, "unknown")
+        let r_str = option.unwrap_or(receipt, "none")
+        let out = "hirsel \(release)\ncommit \(c_str)\ncompiler \(compiler)\ntoolchain sha256 \(d_str)\ntarget \(image.target)\nprefix \(p_str)\ninstall \(method)\nreceipt \(r_str)\n"
+        return render.Output(status: 0, out: take out, err: "")
+    }
+    let result = "{\"version\":\(startup_json_quote(release)),\"commit\":\(startup_json_opt(commit)),\"compiler\":\(startup_json_quote(compiler)),\"toolchain_sha256\":\(startup_json_opt(digest)),\"target\":\(startup_json_quote(image.target)),\"install_prefix\":\(startup_json_opt(prefix)),\"install_method\":\(startup_json_quote(method)),\"receipt\":\(startup_json_opt(receipt))}"
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"version\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn serve_upgrade_cmd(
+    commands: List[table.Command],
+    request: parse.Request,
+    image: PhysicalImage,
+    named: Named,
+    slot_reader: ReadSlot,
+    home: generation.Home,
+    open: generation.Open,
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    let check = parse.has_option(commands, request, "--check")
+    let dry_run = parse.has_option(commands, request, "--dry-run")
+    let ver_opt = cli_opt_value(commands, request, "--version")
+    let chan_opt = cli_opt_value(commands, request, "--channel")
+    let contract = if check { "read" } else if dry_run { "plan" } else { "submit" }
+    if check && dry_run {
+        return install_failure_output(
+            "upgrade", contract, json, None, "invalid_input", "invalid", 2, Some("mode"),
+            "--check and --dry-run are mutually exclusive", [],
+        )
+    }
+    if option.is_some(ver_opt) && option.is_some(chan_opt) {
+        return install_failure_output(
+            "upgrade", contract, json, None, "invalid_input", "invalid", 2, Some("version"),
+            "--version and --channel are mutually exclusive", [],
+        )
+    }
+    if let Some(v) = ver_opt {
+        let stripped = match string.strip_prefix(v, "v") {
+            Some(rest) => clone(rest),
+            None => clone(v),
+        }
+        if !canonical_release(stripped) {
+            return install_failure_output(
+                "upgrade", contract, json, None, "invalid_input", "invalid", 2, Some("version"),
+                "--version requires an exact SemVer version", [],
+            )
+        }
+    }
+    if let Some(c) = chan_opt {
+        if c != "latest" && c != "canary" && c != "nightly" {
+            return install_failure_output(
+                "upgrade", contract, json, None, "invalid_input", "invalid", 2, Some("channel"),
+                "expected latest, canary or nightly", [],
+            )
+        }
+    }
+    let (_, _, receipt_info) = match observe_install_facts(image, named, slot_reader, home, open) {
+        Ok(take facts) => take facts,
+        Error((take code, take cls, status, take field, take detail)) => {
+            let tgt = if code == "invalid_input" { None } else { Some(clone(image.target)) }
+            return install_failure_output("upgrade", contract, json, tgt, take code, take cls, status, take field, take detail, [])
+        },
+    }
+    if let Some((prefix, _, _)) = receipt_info {
+        let public = "\(prefix)/bin/hirsel"
+        return install_failure_output(
+            "upgrade", contract, json, Some(clone(image.target)), "stale_install", "invalid", 2, None,
+            "upgrade the user default through the public launcher",
+            ["\(shell_quote_path(public)) upgrade"],
+        )
+    }
+    let detail = "\(display_image_path(image.path)): executable, registration and generation disagree"
+    install_failure_output(
+        "upgrade", contract, json, Some(clone(image.target)), "unowned_prefix", "negative", 1, None, detail,
+        [
+            "hirsel version --json",
+            "curl -fsSL https://hirsel.ai/install.sh | env HIRSEL_INSTALL_DIR=\"$HOME/.hirsel-standalone\" sh",
+        ],
+    )
 }
 
 fn parent_end(path: Bytes, end: u64) -> u64 {

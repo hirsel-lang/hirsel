@@ -297,13 +297,54 @@ def check_data_check() -> None:
         assert uenv["result"]["unresolved"]["code"] == "data.root.no_workspace", uenv
 
 
+def check_version_and_upgrade() -> None:
+    # `version` text output
+    rv = subprocess.run([str(HIRSEL), "version"], capture_output=True, text=True, timeout=30)
+    assert rv.returncode == 0 and rv.stderr == "", rv
+    assert rv.stdout.startswith("hirsel 0.0.0-dev\n") and "\ntarget x86_64-unknown-linux-gnu\n" in rv.stdout, rv.stdout
+    assert "\ninstall unknown\nreceipt none\n" in rv.stdout, rv.stdout
+
+    # `version --json` v2 read envelope
+    rvj = subprocess.run([str(HIRSEL), "version", "--json"], capture_output=True, text=True, timeout=30)
+    assert rvj.returncode == 0 and rvj.stderr == "", rvj
+    venv = json.loads(rvj.stdout)
+    assert venv["v"] == 2 and venv["command"] == "version" and venv["contract"] == "read" and venv["exit"] == 0, venv
+    assert venv["result"]["version"] == "0.0.0-dev" and venv["result"]["target"] == "x86_64-unknown-linux-gnu", venv
+    assert venv["result"]["install_method"] == "unknown" and len(venv["result"]["compiler"]) == 64, venv
+
+    # `upgrade` flag conflicts and validation
+    for args, contract, field, substr in (
+        (["upgrade", "--check", "--dry-run", "--json"], "read", "mode", "mutually exclusive"),
+        (["upgrade", "--version", "v0.4.4", "--channel", "latest", "--json"], "submit", "version", "mutually exclusive"),
+        (["upgrade", "--channel", "bogus", "--json"], "submit", "channel", "latest, canary or nightly"),
+        (["upgrade", "--version", "not-semver", "--json"], "submit", "version", "exact SemVer"),
+    ):
+        ru = subprocess.run([str(HIRSEL), *args], capture_output=True, text=True, timeout=30)
+        assert ru.returncode == 2 and ru.stderr == "", (args, ru)
+        uenv = json.loads(ru.stdout)
+        assert uenv["command"] == "upgrade" and uenv["contract"] == contract and uenv["exit"] == 2, (args, uenv)
+        assert uenv["error"]["code"] == "invalid_input" and uenv["error"]["field"] == field and substr in uenv["error"]["message"], (args, uenv)
+
+    # `upgrade` / `upgrade --check` / `upgrade --dry-run` on development launcher -> unowned_prefix (exit 1)
+    for extra, contract in (([], "submit"), (["--check"], "read"), (["--dry-run"], "plan")):
+        ru = subprocess.run([str(HIRSEL), "upgrade", *extra, "--json"], capture_output=True, text=True, timeout=30)
+        assert ru.returncode == 1 and ru.stderr == "", (extra, ru)
+        uenv = json.loads(ru.stdout)
+        assert uenv["command"] == "upgrade" and uenv["contract"] == contract and uenv["exit"] == 1, (extra, uenv)
+        assert uenv["target"] == "x86_64-unknown-linux-gnu", uenv
+        assert uenv["error"]["code"] == "unowned_prefix" and len(uenv["next"]) == 2, uenv
+    rut = subprocess.run([str(HIRSEL), "upgrade", "--check"], capture_output=True, text=True, timeout=30)
+    assert rut.returncode == 1 and rut.stdout == "" and "hirsel: unowned_prefix:" in rut.stderr, rut
+
+
 def main() -> None:
     check_settings_describe()
     check_simple_namespaces()
     check_manifest_show()
     check_config_vector_package()
     check_data_check()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, and data check passed")
+    check_version_and_upgrade()
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, and upgrade passed")
 
 
 if __name__ == "__main__":
