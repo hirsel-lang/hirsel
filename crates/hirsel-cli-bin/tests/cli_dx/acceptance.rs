@@ -445,6 +445,72 @@ fn check_watch_replaces_the_discovered_source_graph_and_ignores_trivia() {
 }
 
 #[test]
+fn native_watch_ends_with_its_stop_status_and_takes_the_native_cli_with_it() {
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::PermissionsExt,
+        process::{Child, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path();
+    fs::write(package.join("hirsel.lock"), "").unwrap();
+    let native = package.join("native");
+    // The native CLI holds the client's stdout until it exits, so end of
+    // output is its exit, whoever reaps it.
+    fs::write(
+        &native,
+        "#!/bin/sh\ntrap 'exit 130' INT TERM\necho started\nwhile :; do sleep 0.02; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+    let start = || -> (Child, mpsc::Receiver<()>) {
+        let mut watch = Command::new(hirsel_bin())
+            .current_dir(package)
+            .env("HIRSEL_NATIVE_CLI", &native)
+            .args(["check", "--watch", "--json"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = watch.stdout.take().unwrap();
+        let (started, closed) = (mpsc::channel(), mpsc::channel());
+        std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            let _ = stdout.read_exact(&mut byte);
+            let _ = started.0.send(());
+            let _ = stdout.read_to_end(&mut Vec::new());
+            let _ = closed.0.send(());
+        });
+        started
+            .1
+            .recv_timeout(Duration::from_secs(30))
+            .expect("native CLI never started");
+        (watch, closed.1)
+    };
+
+    let (mut watch, closed) = start();
+    // SAFETY: the live watch client this test started, alone and not its group.
+    unsafe { libc::kill(watch.id() as libc::pid_t, libc::SIGINT) };
+    assert_eq!(watch.wait().unwrap().code(), Some(130));
+    assert!(
+        closed.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "native CLI outlived its interrupted client"
+    );
+
+    let (mut watch, closed) = start();
+    // SAFETY: as above.
+    unsafe { libc::kill(watch.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = watch.wait();
+    assert!(
+        closed.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "native CLI outlived its killed client"
+    );
+}
+
+#[test]
 fn test_watch_runs_the_saved_revision_through_the_resident_compiler() {
     use std::{
         fs,

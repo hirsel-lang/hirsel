@@ -417,14 +417,23 @@ def _write_library(directory: Path, source: str, lock: bool) -> None:
     (directory / "main.hirsel").write_text(source)
 
 
+def _bytes_read(pid: int) -> int:
+    return int(re.search(r"^rchar: (\d+)$", Path(f"/proc/{pid}/io").read_text(), re.M)[1])
+
+
 def verify_live_check_watch() -> None:
-    """Every material edit yields a fresh-equal envelope under plain and driver-served
-    (`--offline`) watches; a comment-only save yields none and leaves the watch alive.
+    """Every material edit yields a fresh-equal envelope under plain and `--offline` watches;
+    a comment-only save yields none and leaves the watch alive.
 
     `rechecked` counts the distinct bodies each route entered. One-shot checks enter every
-    concrete body, including the one that refuses; the plain watch's resident session enters
-    only bodies it cannot replay. Generic instances count; templates, whose header walk runs
-    on every request, do not. A parse or manifest refusal enters none."""
+    concrete body, including the one that refuses; a watch's resident session, with or
+    without `--offline`, enters only bodies it cannot replay. Generic instances count;
+    templates, whose header walk runs on every request, do not. A parse or manifest refusal
+    enters none.
+
+    An idle watch polls every 40 ms but reads its unchanged inputs only on the reconciliation
+    every 25th poll: two quiet seconds read the watched bytes at most a few times, where
+    reading on every poll reads them about fifty times."""
     body = lambda expr: f"pub fn value() -> u64 {{ {expr} }}\n"
     generic = "fn id[T](take x: T) -> T { x }\n" + body("id(45u64)")
     many = generic + "".join(f"pub fn f{i}() -> u64 {{ {i}u64 }}\n" for i in range(40))
@@ -445,7 +454,6 @@ def verify_live_check_watch() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         for layout in ("package", "member"):
             for opts in ([], ["--offline"]):
-                resident = not opts
                 ws = Path(tmp) / f"{layout}{'-'.join([''] + [o.strip('-') for o in opts])}"
                 if layout == "package":
                     _write_library(ws, body("41u64"), True)
@@ -466,6 +474,13 @@ def verify_live_check_watch() -> None:
                     assert _watch_verdict(first) == _watch_verdict(want), (layout, opts, first, out)
                     assert first["exit"] == 0, (layout, opts, first)
                     assert want["result"]["rechecked"] == first["result"]["rechecked"] == 1, (layout, opts, want, first)
+                    watched = sum(f.stat().st_size for f in ws.rglob("*")
+                                  if f.is_file() and (f.suffix == ".hirsel" or f.name in ("hirsel.hcfg", "hirsel.lock")))
+                    time.sleep(0.5)
+                    before = _bytes_read(watch.proc.pid)
+                    time.sleep(2.0)
+                    idle = _bytes_read(watch.proc.pid) - before
+                    assert idle <= 4 * watched, (layout, opts, idle, watched)
                     for name, edit, one_shot, session in edits:
                         time.sleep(0.1)
                         edit(src)
@@ -479,7 +494,7 @@ def verify_live_check_watch() -> None:
                         assert rc == want["exit"] and _watch_verdict(got) == _watch_verdict(want), (layout, opts, name, got, want)
                         checked = lambda doc: doc["result"]["rechecked"] if isinstance(doc["result"], dict) else 0
                         assert checked(want) == one_shot, (layout, opts, name, want)
-                        assert checked(got) == (session if resident else one_shot), (layout, opts, name, got)
+                        assert checked(got) == session, (layout, opts, name, got)
                 finally:
                     watch.close()
 

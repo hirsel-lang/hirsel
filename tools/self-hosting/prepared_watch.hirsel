@@ -1,14 +1,45 @@
 // Native `hirsel check --watch` and `hirsel test --watch` loop.
 // Reuses a warm `check.Session` + `check.SourceReads` across check cycles,
-// reuses byte-equal source stamps without relexing, skips saves that preserve
-// `lexed_layout` token positions, cancels active
+// reads a watched file only when its metadata moved or on a periodic
+// reconciliation, reuses byte-equal source stamps without relexing, skips
+// saves that preserve `lexed_layout` token positions, cancels active
 // test runs on newer edits, and exits 130 on SIGINT/SIGTERM/SIGHUP/SIGQUIT.
+
+const POLL_MS: i64 = 40i64
+// A same-size rewrite within one mtime tick keeps the metadata, so every
+// RECONCILE_POLLS-th poll reads every file regardless.
+const RECONCILE_POLLS: u64 = 25u64
+
+type Meta {
+    size: u64,
+    modified_ns: i64,
+    inode: u64,
+}
 
 type FileStamp {
     path: String,
     is_source: bool,
     present: bool,
     stamp: watch_cli.Stamp,
+    meta: Option[Meta],
+}
+
+// Metadata taken before a read, so a write racing the read moves it again.
+// A symbolic link reports its own metadata, never its target's.
+fn file_meta(d: Dir, path: String) -> Option[Meta] waits {
+    match std.dir.stat(d, clone(path)) {
+        Ok(st) => match st.kind {
+            File => Some(Meta(size: st.size, modified_ns: st.modified_ns, inode: st.inode)),
+            _ => None,
+        },
+        Error(_) => None,
+    }
+}
+
+fn meta_equal(a: Option[Meta], b: Option[Meta]) -> bool {
+    let Some(x) = a else { return false }
+    let Some(y) = b else { return false }
+    x.size == y.size && x.modified_ns == y.modified_ns && x.inode == y.inode
 }
 
 type DirStamp {
@@ -31,10 +62,11 @@ fn emit_output(out: Stdout, err: Stderr, output: render.Output) waits {
 }
 
 fn stamp_file(d: Dir, path: String, is_source: bool) -> FileStamp waits {
+    let meta = file_meta(d, path)
     let mut data: Bytes = list.new()
     match std.file.read(d, mut data, clone(path)) {
-        Ok(()) => FileStamp(path: clone(path), is_source, present: true, stamp: watch_cli.stamp(take data, is_source)),
-        Error(_) => FileStamp(path: clone(path), is_source, present: false, stamp: watch_cli.stamp([], false)),
+        Ok(()) => FileStamp(path: clone(path), is_source, present: true, stamp: watch_cli.stamp(take data, is_source), meta),
+        Error(_) => FileStamp(path: clone(path), is_source, present: false, stamp: watch_cli.stamp([], false), meta: None),
     }
 }
 
@@ -275,8 +307,13 @@ fn build_snapshot(d: Dir, watched_files: List[String], watched_dirs: List[String
     Snapshot(files: take files, dirs: take dirs)
 }
 
-fn snapshot_changed(d: Dir, mut snap: Snapshot) -> bool waits {
+fn snapshot_changed(d: Dir, mut snap: Snapshot, reconcile: bool) -> bool waits {
     for i in 0u64 .. list.len(snap.files) {
+        let meta = file_meta(d, snap.files[i].path)
+        if !reconcile && snap.files[i].present && meta_equal(meta, snap.files[i].meta) {
+            continue
+        }
+        snap.files[i].meta = meta
         let mut data: Bytes = list.new()
         let present = match std.file.read(d, mut data, clone(snap.files[i].path)) {
             Ok(()) => true,
@@ -337,9 +374,9 @@ fn request_package_store(commands: List[table.Command], request: parse.Request) 
     None
 }
 
-// Records the inputs of a check that the driver serves itself (offline,
-// frozen, locked or an explicit package store): the same members and the
-// same `--check` capture plan, so source edits re-run it like a plain watch.
+// Records the inputs of a check that the driver serves itself (a setting, or
+// a member directory below a cwd without a manifest): the same members and
+// the same `--check` capture plan, so source edits re-run it.
 fn record_request_inputs(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -486,12 +523,13 @@ fn check_one_cached(
     launcher: prepared_run.Launcher,
     mut cache: driver_call.WatchCheckCache,
     member: String,
+    pkg_store: Option[String],
     json: bool,
     mut watched_files: List[String],
     mut watched_dirs: List[String],
 ) -> render.Output waits {
     let mut files: List[String] = list.new()
-    let planned = match plan_member_capture(d, launcher, clone(member), "", None, mut files) {
+    let planned = match plan_member_capture(d, launcher, clone(member), "--check", pkg_store, mut files) {
         Ok(take p) => take p,
         Error(take o) => {
             record_watched_paths("", files, mut watched_files, mut watched_dirs)
@@ -546,7 +584,13 @@ fn run_check_cycle(
 ) -> render.Output waits {
     let json = parse.has_option(commands, inner, "--json")
     let ws_flag = parse.has_option(commands, inner, "--workspace")
-    if !watch_cli.check_simple_flags(commands, inner) {
+    let pkg_store = request_package_store(commands, inner)
+    let mut cwd_manifest: Bytes = list.new()
+    let has_manifest = match std.file.read(d, mut cwd_manifest, "hirsel.hcfg") {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+    if !has_manifest || !watch_cli.check_cached_flags(commands, inner) {
         let mut fixtures: List[prepared_run.HeldFixture] = list.new()
         record_request_inputs(d, launcher, commands, inner, "", mut watched_files, mut watched_dirs)
         return match driver.serve(d, t, launcher, commands, clone(inner), mut fixtures) {
@@ -583,7 +627,7 @@ fn run_check_cycle(
             },
         }
         if list.is_empty(members) {
-            return check_one_cached(d, t, launcher, mut cache, ".", json, mut watched_files, mut watched_dirs)
+            return check_one_cached(d, t, launcher, mut cache, ".", pkg_store, json, mut watched_files, mut watched_dirs)
         }
         if json {
             let mut fixtures: List[prepared_run.HeldFixture] = list.new()
@@ -599,7 +643,7 @@ fn run_check_cycle(
         let mut err_text = string.new()
         for m in members {
             string.push(mut out_text, "== \(m)\n")
-            let one = check_one_cached(d, t, launcher, mut cache, m, false, mut watched_files, mut watched_dirs)
+            let one = check_one_cached(d, t, launcher, mut cache, m, clone(pkg_store), false, mut watched_files, mut watched_dirs)
             string.push(mut out_text, one.out)
             string.push(mut err_text, one.err)
             if one.status > status {
@@ -619,7 +663,7 @@ fn run_check_cycle(
             _ => render.Output(status: 1, out: "", err: "hirsel: package path \(given) escapes the workspace\n"),
         }
     }
-    check_one_cached(d, t, launcher, mut cache, member, json, mut watched_files, mut watched_dirs)
+    check_one_cached(d, t, launcher, mut cache, member, pkg_store, json, mut watched_files, mut watched_dirs)
 }
 
 fn discover_test_watch_paths(
@@ -715,7 +759,7 @@ pub fn serve(
                 },
                 driver.Handed(take handoff) => {
                     let cancel = scoped fn() -> bool waits {
-                        prepared_run.watch_stopped() || snapshot_changed(d, mut s)
+                        prepared_run.watch_stopped() || snapshot_changed(d, mut s, false)
                     }
                     match run_handoff(take handoff, take fixtures, clone(operand), cancel) {
                         Some(take output) => {
@@ -750,11 +794,13 @@ pub fn serve(
             }
             return main.emit(out, err, take failed)
         }
+        let mut polls = 0u64
         loop {
-            if prepared_run.watch_wait(40i64) {
+            if prepared_run.watch_wait(POLL_MS) {
                 return Error(Exit(status: 130))
             }
-            if snapshot_changed(d, mut snap) {
+            polls += 1
+            if snapshot_changed(d, mut snap, polls % RECONCILE_POLLS == 0) {
                 break
             }
         }

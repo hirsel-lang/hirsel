@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(target_arch = "aarch64")]
 const HOST_TARGET: &str = "aarch64-unknown-linux-gnu";
@@ -22,9 +23,11 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     let exe = hirsel_host_tools::compiler_executable()?;
     if let Some(installed) = hirsel_core_driver::installation::Installed::discover(&exe)? {
         let helper = crate::installed_helper(&installed, "hirsel-native", "native CLI")?;
-        let status = helper.command().args(args).status()?;
+        let mut command = helper.command();
+        command.args(args);
+        let status = supervise(command);
         drop(helper);
-        return Ok(exit_code(status));
+        return status;
     }
     let path = dev_native_cli(&exe).ok_or_else(|| {
         io::Error::new(
@@ -36,8 +39,81 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
         clippy::disallowed_methods,
         reason = "uninstalled development build dispatches directly to the staged native CLI"
     )]
-    let status = Command::new(&path).args(args).status()?;
-    Ok(exit_code(status))
+    let mut command = Command::new(&path);
+    command.args(args);
+    supervise(command)
+}
+
+static CHILD: AtomicI32 = AtomicI32::new(0);
+static PENDING: AtomicI32 = AtomicI32::new(0);
+const FORWARDED: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+// A terminal's signals already reach the child through its foreground process
+// group. A signal sent to this process alone would otherwise end it and leave
+// the native child running without a parent to report its status.
+extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: the kernel passes a valid siginfo to an SA_SIGINFO handler.
+    if unsafe { (*info).si_code } > 0 {
+        return;
+    }
+    match CHILD.load(Ordering::SeqCst) {
+        // SAFETY: kill is async-signal-safe and the pid is this process's unreaped child.
+        child if child > 0 => unsafe {
+            libc::kill(child, signal);
+        },
+        _ => PENDING.store(signal, Ordering::SeqCst),
+    }
+}
+
+/// Runs the native CLI as this process's only work: stop signals sent to this
+/// process are passed to it, it dies with this process, and its status is
+/// this process's status.
+fn supervise(mut command: Command) -> io::Result<i32> {
+    hirsel_host_tools::die_with_parent(&mut command, libc::SIGTERM);
+    for signal in FORWARDED {
+        // SAFETY: the handler only reads atomics and calls kill; the action
+        // is zero-initialised apart from the fields set here.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = forward as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    let mut child = command.spawn()?;
+    CHILD.store(child.id() as i32, Ordering::SeqCst);
+    let pending = PENDING.swap(0, Ordering::SeqCst);
+    if pending != 0 {
+        // SAFETY: the pid is this process's unreaped child.
+        unsafe { libc::kill(child.id() as libc::pid_t, pending) };
+    }
+    // Wait without reaping, so the forwarded pid cannot be reused before the
+    // handler stops using it.
+    loop {
+        // SAFETY: waitid writes only the zeroed siginfo it is given.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: as above; the pid is this process's child.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if waited == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    CHILD.store(0, Ordering::SeqCst);
+    Ok(exit_code(child.wait()?))
 }
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
