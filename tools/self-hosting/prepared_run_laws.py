@@ -182,6 +182,35 @@ def exercise(work):
     print("checked run, stale output, executable build, ordered suite, exact selection and input refusals passed")
 
 
+def bootstrap_both_ways(hirsel, work):
+    """A fresh run compares C2 with C3 even on a warm cache. Reuse then serves the same
+    image without claiming a comparison. The consumer runs on the compared driver."""
+    receipts = {}
+    for mode, flags in (("compared", ["--fresh"]), ("reused", [])):
+        rel = f"target/prepared-run-laws-{mode}/driver"
+        out = ROOT / rel
+        try:
+            r = subprocess.run(
+                [str(hirsel), "self-host", "bootstrap-driver", *flags, "--cache", "target/hirsel-cache", "--out", rel],
+                cwd=ROOT, capture_output=True, text=True, check=True,
+            )
+            doc = json.loads(r.stdout)
+            image = out.read_bytes()
+            if mode == "compared":
+                shutil.copy2(out, work / "driver")
+                (work / "driver").chmod(0o500)
+        finally:
+            shutil.rmtree(out.parent, ignore_errors=True)
+        assert doc["fixpoint"] == mode and sha256(image).hexdigest() == doc["digest"], doc
+        receipts[mode] = doc
+    compared, reused = receipts["compared"], receipts["reused"]
+    assert compared["c2_eq_c3"] is True and compared["c2_digest"] == compared["c3_digest"] == compared["digest"], compared
+    assert compared["cache"] in ("stored", "confirmed"), compared
+    assert "c2_eq_c3" not in reused and "c2_digest" not in reused and reused["digest"] == compared["digest"], reused
+    print("driver compared", compared["digest"], f"C2 == C3, cache {compared['cache']}; reuse serves it without a comparison")
+    return work / "driver"
+
+
 def main():
     built = stage_hirsel(refresh_units=False)
     print("private launcher", built["digest"], "hit" if built["hit"] else "built")
@@ -190,18 +219,7 @@ def main():
         work = Path(tmp)
         shutil.copytree(staged / "toolchain", work / "toolchain")
         shutil.copy2(staged / "hirsel", work / "hirsel")
-        driver_rel = "target/prepared-run-laws-driver"
-        driver_out = ROOT / driver_rel
-        try:
-            r = subprocess.run(
-                [str(staged / "hirsel"), "self-host", "bootstrap-driver", "--cache", "target/hirsel-cache", "--out", driver_rel],
-                cwd=ROOT, capture_output=True, text=True, check=True,
-            )
-            driver = work / "driver"
-            shutil.copy2(driver_out, driver)
-            driver.chmod(0o500)
-        finally:
-            driver_out.unlink(missing_ok=True)
+        driver = bootstrap_both_ways(staged / "hirsel", work)
         kit = ((work / "toolchain/shell").read_bytes(), development.DESCRIPTOR)
         check_contract_refusals(driver, kit)
         emit(driver, kit, work)

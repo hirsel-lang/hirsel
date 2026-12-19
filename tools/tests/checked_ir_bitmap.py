@@ -597,7 +597,7 @@ def main() -> int:
         assert proc.returncode == 0, f"verify --no-cache failed:\n{proc.stdout}\n{proc.stderr}"
         assert "PROVED liveness.bitmap (hirsel.claim.liveness.bitmap.v2)" in proc.stdout, proc.stdout
         assert f"image_sha256:    {c3_sha}" in proc.stdout, proc.stdout
-        assert "C2==C3=True, resident==C3=True" in proc.stdout, proc.stdout
+        assert "fixpoint=compared, resident==C3=True" in proc.stdout, proc.stdout
         print("PASS verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache --out", flush=True)
         offline = _check_offline_recheck(published, c3_sha, work)
 

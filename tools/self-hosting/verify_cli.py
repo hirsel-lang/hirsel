@@ -200,7 +200,6 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
     fp_dir = work / "fp"
     fp_dir.mkdir(parents=True, exist_ok=True)
     c3_path = fp_dir / "c3"
-    cache_hit = False
     stages: dict | None = None
 
     if not no_cache and pkg_dir.resolve() == (ROOT / "compiler/hirsel-compiler").resolve():
@@ -208,15 +207,14 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
             built = producer.cached_driver(cache, compiler_root, c3_path)
         c3_sha = built.digest
         c3_bytes = built.data
-        cache_hit = built.hit
-        c2_eq_c3 = True
+        fixpoint = "reused" if built.hit else "compared"
     else:
         c3_built, c3_sha, stages = producer._fixed_point(
             fp_dir, dev["path"], dev["record"]["producer_sha256"], dev["kit"], units
         )
         c3_path = c3_built
         c3_bytes = c3_path.read_bytes()
-        c2_eq_c3 = stages["c2"]["sha256"] == stages["c3"]["sha256"]
+        fixpoint = "compared"
 
     if read_sources(compiler_root) != (manifest, units):
         raise Refused("package sources changed during verification")
@@ -270,9 +268,8 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
         "evidence": evidence,
         "c3_sha256": c3_sha,
         "c3_bytes": len(c3_bytes),
-        "c2_eq_c3": c2_eq_c3,
+        "fixpoint": fixpoint,
         "resident_eq_c3": True,
-        "driver_cache_hit": cache_hit,
         "stages": stages,
         "shell_sha256": expected_shell_sha,
         "sources_sha256": expected_sources_sha,
@@ -795,9 +792,8 @@ def _verify_claims(pkg_doc: dict, claims: list, contracts: dict, pkg_dir: Path, 
                 "assumptions": claim.get("assumptions", []),
                 "allowed_axioms": sorted(consumer_cfg["allowed_axioms"]),
                 "build": {
-                    "c2_eq_c3": export["c2_eq_c3"],
+                    "fixpoint": export["fixpoint"],
                     "resident_eq_c3": export["resident_eq_c3"],
-                    "driver_cache_hit": export["driver_cache_hit"],
                     "image_sha256": export["c3_sha256"],
                     "image_bytes": export["c3_bytes"],
                     "shell_sha256": export["shell_sha256"],
@@ -837,7 +833,7 @@ def format_report(report: dict, *, explain: bool) -> str:
             lines.append(f"  evidence_format: {c['evidence_format']}")
             lines.append(f"  consumer:        {c['consumer']} ({c['toolchain']}, {c['contract_module']})")
             lines.append(f"  contract_sha256: {c['contract_sha256']}")
-            lines.append(f"  image_sha256:    {b['image_sha256']} ({b['image_bytes']} bytes, C2==C3={b['c2_eq_c3']}, resident==C3={b['resident_eq_c3']})")
+            lines.append(f"  image_sha256:    {b['image_sha256']} ({b['image_bytes']} bytes, fixpoint={b['fixpoint']}, resident==C3={b['resident_eq_c3']})")
             lines.append(f"  shell_sha256:    {b['shell_sha256']}")
             lines.append(f"  sources_sha256:  {b['sources_sha256']} ({b['unit_count']} units, relink={b['relink']})")
             lines.append(f"  obligations:     {', '.join(c['obligations'])}")

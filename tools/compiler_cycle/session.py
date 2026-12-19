@@ -564,6 +564,12 @@ def cached_driver(cache, compiler_root: Path, destination: Path):
                     if proc.returncode != 0:
                         raise Refused(proc.stderr.strip() or f"hirsel self-host bootstrap-driver failed ({proc.returncode})")
                     doc = json.loads(proc.stdout)
+                    # A seed staged before `fixpoint` existed reports only `hit`; its misses did compare.
+                    fixpoint = doc.get("fixpoint") or ("reused" if doc.get("hit") else "compared")
+                    if fixpoint == "compared" and doc.get("c2_eq_c3") is not True:
+                        raise Refused("compared driver receipt lacks C2 == C3")
+                    if fixpoint not in ("reused", "compared"):
+                        raise Refused(f"driver receipt has unknown fixpoint {fixpoint!r}")
                     data = tmp_path.read_bytes()
                     if sha256_bytes(data) != doc["digest"]:
                         raise Refused("bootstrapped driver digest differs from receipt")
@@ -576,7 +582,7 @@ def cached_driver(cache, compiler_root: Path, destination: Path):
                     key="",
                     digest=doc["digest"],
                     data=data,
-                    hit=bool(doc.get("hit")),
+                    hit=fixpoint == "reused",
                     pack_path=root_resolved / doc["pack"],
                     elapsed_ms=float(doc.get("elapsed_ms", 0.0)),
                 )
