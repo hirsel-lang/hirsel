@@ -1,7 +1,7 @@
 use super::Result;
 
 #[derive(Default)]
-pub(super) struct Output(pub Vec<u8>);
+pub struct Output(pub Vec<u8>);
 
 impl Output {
     pub fn fixed(&mut self, v: &[u8]) {
@@ -36,7 +36,7 @@ impl Output {
     }
 }
 
-pub(super) struct Input<'a>(pub &'a [u8]);
+pub struct Input<'a>(pub &'a [u8]);
 
 impl<'a> Input<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {

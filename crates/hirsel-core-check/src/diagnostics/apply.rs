@@ -152,7 +152,7 @@ pub struct Rejected {
 pub struct Granted {
     pub round: usize,
     #[serde(flatten)]
-    pub change: crate::grant_check::GrantChange,
+    pub change: hirsel_pkg::grant_lists::GrantChange,
 }
 
 /// What one run applied, and what its last round left unapplied.
@@ -232,7 +232,7 @@ impl Report {
             .collect::<Vec<_>>();
         let round = self.rounds;
         self.grants.extend(
-            crate::grant_check::grant_changes(before, after, &edits)
+            hirsel_pkg::grant_lists::grant_changes(before, after, &edits)
                 .into_iter()
                 .map(|change| Granted { round, change }),
         );

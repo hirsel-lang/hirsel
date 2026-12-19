@@ -3,7 +3,7 @@ use hirsel_config_schema::{
     Config, Limits,
     pkg_v1::{self as cfg, Grant},
 };
-use hirsel_core_ids::{ContentHash, DefPath};
+use hirsel_core_ids::DefPath;
 use hirsel_core_net::{AddressDirection, GrantRule};
 use hirsel_core_resolve::DriverProgramEntry;
 use hirsel_pkg::{
@@ -15,19 +15,7 @@ use hirsel_pkg::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub(super) fn digest(bytes: &[u8]) -> String {
-    ContentHash::of_bytes(bytes).to_string()
-}
-
-pub(super) fn identity(domain: &str, value: &impl serde::Serialize) -> String {
-    ContentHash::of_parts(
-        domain,
-        [serde_json::to_vec(value)
-            .expect("serializable app facts")
-            .as_slice()],
-    )
-    .to_string()
-}
+pub(super) use hirsel_code_admission::app::{digest, identity};
 
 /// A manifest grant as `requested_grants` and an `app.grants` ceiling spell it.
 pub fn grant_text(g: &Grant) -> String {

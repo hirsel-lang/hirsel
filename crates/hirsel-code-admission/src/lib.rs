@@ -1,3 +1,4 @@
+pub mod app;
 mod archives;
 mod closure;
 pub mod code_store;

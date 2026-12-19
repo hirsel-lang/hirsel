@@ -23,6 +23,37 @@ pub fn running_version() -> io::Result<&'static HirselVersion> {
         .map_err(|error| io::Error::other(error.clone()))
 }
 
+pub const DOCS_URL: &str = "https://hirsel.ai";
+const REPOSITORY_URL: &str = "https://github.com/hirsel-lang/hirsel";
+
+/// Full release or pre-release version of this toolchain (`running_version`).
+pub fn version() -> io::Result<&'static str> {
+    running_version().map(HirselVersion::as_str)
+}
+
+/// Canonical URL for a specification rule anchor matching this toolchain's release tag (or `main`).
+fn spec_url(spec_file: &str, anchor: &str) -> io::Result<String> {
+    Ok(spec_url_for(running_version()?, spec_file, anchor))
+}
+
+/// Canonical URL for a specification rule anchor, falling back to `main` when
+/// invoked outside a named `hirsel` binary (for example, library unit tests).
+pub fn spec_url_or_main(spec_file: &str, anchor: &str) -> String {
+    match spec_url(spec_file, anchor) {
+        Ok(url) => url,
+        Err(_) => format!("{REPOSITORY_URL}/blob/main/{spec_file}#{anchor}"),
+    }
+}
+
+fn spec_url_for(version: &HirselVersion, spec_file: &str, anchor: &str) -> String {
+    let git_ref = if version.is_local() {
+        "main".to_owned()
+    } else {
+        format!("v{version}")
+    };
+    format!("{REPOSITORY_URL}/blob/{git_ref}/{spec_file}#{anchor}")
+}
+
 fn stamped_version() -> io::Result<HirselVersion> {
     let executable = hirsel_host_tools::compiler_executable()?;
     hirsel_host_tools::require_named_compiler(&executable)?;

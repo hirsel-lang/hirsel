@@ -289,7 +289,7 @@ impl Evaluator {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let values = bindings.source();
+        let values = super::distribution::site_source(bindings);
         let wrapper = format!(
             "fn receive(_value: std.app.Projection) {{}}\npub fn evaluate() {{\n    let value: std.app.App = composition.compose()\n    receive(std.app.project_site(value, std.app.Selection(command: std.app.{:?}, members: [{members}], attached: [{attached}], disconnected: {}, offline: {}), [{values}]))\n}}\n",
             selection.command, selection.disconnected, selection.offline

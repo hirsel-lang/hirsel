@@ -9,6 +9,20 @@ use std::ops::Range;
 
 pub(crate) use parse::{parse_data, parse_data_file, parse_schema};
 
+/// The significant tokens of an HCFG data document as written, or `None` when it does not lex.
+pub fn data_tokens(text: &str) -> Option<Vec<(&str, Span)>> {
+    let lexed = lex::lex_data(text).ok()?.ok()?;
+    Some(
+        lexed
+            .significant
+            .iter()
+            .map(|&i| lexed.tokens[i])
+            .filter(|t| t.kind != TokenKind::Eof)
+            .map(|t| (&text[t.span.start as usize..t.span.end as usize], t.span))
+            .collect(),
+    )
+}
+
 pub(crate) const PARSER_NESTING_LIMIT: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 use super::Failure;
 use crate::operator::{SiteEnvironment, SiteReview};
-use hirsel_core_driver::app::CheckedPlan;
+use hirsel_code_admission::app::CheckedPlan;
 use hirsel_core_ids::{hex, launch::ClassFront};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

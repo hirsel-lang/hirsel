@@ -335,7 +335,7 @@ pub(super) fn submit(
             env.set_result(json!({"review_digest":parent.review_digest,"installation_decision":hex::encode(&decision), "install_id":hex::encode(&install.install_id), "previous":revision.previous.as_deref().map(hex::encode), "members":install.members,"app_key":revision.name,"desired_digest":desired}));
             return Ok(());
         }
-        let stage = hirsel_core_driver::app::distribution::review_digest(
+        let stage = hirsel_code_admission::app::distribution::review_digest(
             decision
                 .try_into()
                 .map_err(|_| Failure::damaged("StalePlan: invalid installation digest"))?,
@@ -782,7 +782,7 @@ pub(super) fn rollback(
         {
             let install = revision.installation.as_mut().unwrap();
             let bounds = target.bounds(authority, wait.map(Wait::observer))?;
-            let stage = hirsel_core_driver::app::distribution::review_digest(
+            let stage = hirsel_code_admission::app::distribution::review_digest(
                 decision
                     .as_slice()
                     .try_into()

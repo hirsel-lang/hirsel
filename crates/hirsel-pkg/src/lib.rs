@@ -16,6 +16,7 @@ macro_rules! eprintln {
 pub mod exec_binding;
 pub mod fs;
 pub mod grant;
+pub mod grant_lists;
 pub mod installed;
 pub mod origin;
 pub mod package_content;

@@ -239,8 +239,11 @@ fn declarations(
         row.fixed(digest);
         row.0
     }));
-    super::permissions::encode(&plan.release.permissions, &mut out);
-    super::publication::encode(publications, &mut out);
+    hirsel_code_admission::app::distribution::permissions::encode(
+        &plan.release.permissions,
+        &mut out,
+    );
+    hirsel_code_admission::app::distribution::publication::encode(publications, &mut out);
     DeclarationDigest(hash("hirsel.app-declaration.v1", &out.0))
 }
 

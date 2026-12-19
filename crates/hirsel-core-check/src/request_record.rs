@@ -575,7 +575,7 @@ impl Hit {
                     hirsel_core_diag::enrich_shape(
                         &mut diag,
                         r.shape.clone(),
-                        crate::install_info::spec_url_or_main,
+                        hirsel_pkg::installed::spec_url_or_main,
                     );
                     diag.primary = Some(self.site(&r.primary));
                     diag.secondary = r

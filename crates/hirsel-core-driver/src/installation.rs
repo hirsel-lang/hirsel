@@ -28,11 +28,10 @@
 //! A request finds all of it from the executable alone: no environment
 //! variable, no C driver and no checkout. Libraries the system provides
 //! (glibc, libstdc++, libgcc_s) stay the system's.
-pub use crate::install_info::{
-    DOCS_URL, REPOSITORY_URL, installed_packages, spec_url, spec_url_or_main, version,
-};
+pub use crate::install_info::installed_packages;
 use crate::prelude::*;
 pub use crate::tool_inputs::MissingInstalledLinkInput;
+pub use hirsel_pkg::installed::{DOCS_URL, version};
 #[path = "host/installed_linker.rs"]
 mod installed_linker;
 use crate::{CoreImage, Meter, PackageProduct};

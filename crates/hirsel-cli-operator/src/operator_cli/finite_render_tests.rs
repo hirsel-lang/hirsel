@@ -142,8 +142,9 @@ fn a_consent_refusal_names_its_rerun_as_the_same_command_line() {
 #[test]
 fn a_missing_grant_names_the_manifest_edit_then_the_rerun() {
     let manifest = b"pkg_v1.Package(program: Some(Program(grants: Some([Clock]))))\n";
-    let edit = hirsel_core_driver::grant_insertion(manifest, "program.grants", "Foreign(\"a/b\")")
-        .expect("a written program.grants");
+    let edit =
+        hirsel_pkg::grant_lists::grant_insertion(manifest, "program.grants", "Foreign(\"a/b\")")
+            .expect("a written program.grants");
     let edit = located_edit(
         manifest,
         hirsel_envelope::Edit {

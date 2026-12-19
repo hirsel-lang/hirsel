@@ -27,6 +27,7 @@ pub use declaration::SchemaLimits;
 pub use edit::{Edit, PathPart, quote};
 pub use read::{decode, decode_with_root, pre_read_strings, project_field, structure};
 pub use scalar::LiteralKind;
+pub use syntax::data_tokens;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {

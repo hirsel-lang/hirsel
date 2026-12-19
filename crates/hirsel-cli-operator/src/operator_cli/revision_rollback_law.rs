@@ -466,7 +466,7 @@ fn revision_rollback_end_to_end_without_manifest() {
         assert_ne!(install.decision, host);
         assert_eq!(
             install.decision,
-            hirsel_core_driver::app::distribution::review_digest(
+            hirsel_code_admission::app::distribution::review_digest(
                 host.try_into().unwrap(),
                 crate::TEST_COMPILER,
                 hirsel_code::TARGET.triple(),

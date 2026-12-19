@@ -9,8 +9,9 @@ use super::{
     receipt::Inputs,
     wait::Wait,
 };
+use hirsel_code_admission::app::{CheckedPlan, Diagnostic};
 use hirsel_code_admission::parse_root;
-use hirsel_core_driver::app::{CheckedPlan, Diagnostic, Evaluator};
+pub(super) use hirsel_core_driver::app::Evaluator;
 use std::collections::BTreeMap;
 use std::path::Path;
 

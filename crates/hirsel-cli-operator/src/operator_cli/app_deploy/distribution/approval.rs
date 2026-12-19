@@ -251,8 +251,9 @@ pub(in crate::operator_cli) fn reopen(
     ),
     Failure,
 > {
+    use super::super::Evaluator;
     use hirsel_cli_launcher::operator_cli::config;
-    use hirsel_core_driver::app::{Command, Evaluator, Selection, distribution::SiteBindings};
+    use hirsel_code_admission::app::{Command, Selection, distribution::SiteBindings};
     let frozen = load(&inputs.manifest.with_extension("json"))?;
     let report = &frozen.result["distribution"];
     let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
@@ -344,7 +345,9 @@ pub(super) fn check(
 
 #[test]
 fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
-    use hirsel_core_driver::app::{Command, Discovery, Evaluator, Selection, discover};
+    use super::super::Evaluator;
+    use hirsel_code_admission::app::{Command, Selection};
+    use hirsel_core_driver::app::{Discovery, discover};
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
 

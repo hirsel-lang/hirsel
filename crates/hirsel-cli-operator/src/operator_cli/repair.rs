@@ -31,10 +31,7 @@ pub(super) fn missing_grant(why: String, grant: &str, edit: Option<NextAction>) 
         why.clone(),
     );
     diag.rule = Some("CAP-4".into());
-    hirsel_core_diag::enrich(
-        &mut diag,
-        hirsel_core_driver::installation::spec_url_or_main,
-    );
+    hirsel_core_diag::enrich(&mut diag, hirsel_pkg::installed::spec_url_or_main);
     diag.field = Some("grants".into());
     diag.repair = Some(RepairFact::MissingGrant {
         capability: grant.to_owned(),
@@ -54,7 +51,8 @@ pub(super) fn missing_grant(why: String, grant: &str, edit: Option<NextAction>) 
 pub(super) fn unapproved(manifest: &Path, missing: super::Unapproved) -> Failure {
     let path = manifest.display().to_string();
     let edit = std::fs::read(manifest).ok().and_then(|bytes| {
-        let edit = hirsel_core_driver::grant_insertion(&bytes, "program.grants", &missing.entry)?;
+        let edit =
+            hirsel_pkg::grant_lists::grant_insertion(&bytes, "program.grants", &missing.entry)?;
         Some(NextAction::Edit {
             fix: hirsel_envelope::Fix {
                 verified: None,

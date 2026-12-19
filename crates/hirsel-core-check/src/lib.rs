@@ -90,7 +90,6 @@ pub mod body_pool;
 pub mod driver_inventory;
 pub mod grant_check;
 pub mod publication_proof;
-pub use grant_check::grant_insertion;
 use hirsel_code_admission::placement;
 pub mod dev_config;
 pub mod program_exports;

@@ -1,16 +1,17 @@
 use super::super::context::Target;
+use super::Evaluator;
 use super::{Bindings, Envelope, Failure, Inputs, bind, config, refusal};
 use crate::operator::{Answer, Ask, InstallPlan, InstallRelease, InstallationReceipt};
 use hirsel_cli_package::apps;
 use hirsel_cli_package::apps::{Floor, Previous};
-use hirsel_core_driver::app::distribution::ReleaseStatement;
-use hirsel_core_driver::app::{Command, Evaluator, Selection};
+use hirsel_code_admission::app::distribution::ReleaseStatement;
+use hirsel_code_admission::app::{Command, Selection};
 use hirsel_core_ids::{CompilerIdentity, hex};
 use serde_json::json;
 use std::path::Path;
 
 fn install_publications(
-    rows: &[hirsel_core_driver::app::distribution::Publication],
+    rows: &[hirsel_code_admission::app::distribution::Publication],
 ) -> Vec<crate::operator::InstallPublication> {
     rows.iter()
         .map(|row| crate::operator::InstallPublication {
@@ -380,7 +381,7 @@ impl Install<'_> {
                         .as_str()
                         .and_then(hex::decode_lower_32)
                         .ok_or_else(approval::stale)?;
-                    let stage = hirsel_core_driver::app::distribution::review_digest(
+                    let stage = hirsel_code_admission::app::distribution::review_digest(
                         digest,
                         compiler,
                         &bounds.target,
@@ -421,7 +422,7 @@ impl Install<'_> {
                     .and_then(hex::decode_lower_32)
                     .ok_or_else(|| Failure::damaged("missing host installation review"))?;
                 report["stage_digest"] =
-                    hex::encode(&hirsel_core_driver::app::distribution::review_digest(
+                    hex::encode(&hirsel_code_admission::app::distribution::review_digest(
                         digest,
                         compiler,
                         &bounds.target,

@@ -39,7 +39,7 @@ pub(super) enum Decision {
 
 pub(super) struct Projection {
     pub key: String,
-    pub sites: Vec<Option<(String, super::distribution::SiteKind)>>,
+    pub sites: Vec<Option<(String, hirsel_code_admission::app::distribution::SiteKind)>>,
     pub rows: Vec<(Fact, usize, Option<ClassFront>)>,
     pub selected: Vec<String>,
     pub choices: Vec<(usize, Decision)>,

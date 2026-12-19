@@ -10,7 +10,7 @@ use crate::operator::{
     HubAttachment, HubTarget, Phase, Precondition,
 };
 use crate::operator_cli::{finite::Effect, plan_render, revision};
-use hirsel_core_driver::app::distribution::{
+use hirsel_code_admission::app::distribution::{
     PermissionKind, PermissionOffer, PermissionRecovery, review_digest,
 };
 use serde_json::Value;
