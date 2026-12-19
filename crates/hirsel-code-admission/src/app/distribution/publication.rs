@@ -1,9 +1,9 @@
 use super::{BTreeMap, Hash, Output, PermissionOffer};
 use crate::app::ClassPolicy;
 use hirsel_core_ids::launch::ClassFront;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "code")]
 pub enum PublicationCeiling {
     Published {
@@ -15,7 +15,7 @@ pub enum PublicationCeiling {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Publication {
     pub hub: String,
     pub param: String,

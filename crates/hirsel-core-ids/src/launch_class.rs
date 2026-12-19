@@ -115,13 +115,13 @@ pub(super) fn field(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClassAdmission {
     ByHub(String),
     ChildManaged,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClassFront {
     WireOnly {
         surface: String,

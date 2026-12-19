@@ -27,7 +27,7 @@ impl SiteKind {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SiteSlot {
     pub kind: SiteKind,
     pub consumers: BTreeSet<String>,

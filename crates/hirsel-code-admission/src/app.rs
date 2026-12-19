@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Run,
     Dev,
@@ -30,14 +30,14 @@ pub enum Protocol {
 }
 
 /// An attachment describes the validated export. Private channel contents stay with the caller.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Attachment {
     pub key: String,
     pub slot: String,
     pub protocol: Protocol,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Selection {
     pub command: Command,
     pub members: Vec<String>,
@@ -46,7 +46,7 @@ pub struct Selection {
     pub offline: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Span {
     pub source: PathBuf,
     pub line: u32,
@@ -55,7 +55,7 @@ pub struct Span {
     pub end: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub category: String,
     pub message: String,
@@ -133,12 +133,12 @@ pub enum Retire {
     Delete,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ClassOrigin {
     Suffix(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NetAllowances {
     pub tcp_kernel_bytes: u64,
     pub udp_kernel_bytes: u64,
@@ -146,7 +146,7 @@ pub struct NetAllowances {
     pub hw_timestamps: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Delegation {
     pub rights: Vec<PlaceRight>,
     pub depth: u32,
@@ -168,7 +168,7 @@ pub enum PlaceRight {
     Delegate,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ClassPolicy {
     pub children: u64,
     pub memory: u64,
@@ -181,7 +181,7 @@ pub struct ClassPolicy {
     pub delegation: Option<Delegation>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Fact {
     pub address: String,
     pub program: bool,
@@ -200,7 +200,7 @@ pub struct Fact {
     pub class_policy: Option<ClassPolicy>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct File {
     pub owner: String,
     pub destination: String,
@@ -210,7 +210,7 @@ pub struct File {
     pub reason: Kind,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Ship {
     pub slots: Vec<Fact>,
     pub files: Vec<File>,
@@ -228,20 +228,20 @@ pub enum Binding {
     Contract,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Connect {
     pub bindings: Vec<EndpointValue>,
     pub exports: Vec<Fact>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum FrontDecision {
     Pending,
     Private,
     Approved(ClassFront),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct FrontPolicy {
     pub origin: String,
     pub ceiling: ClassFront,
@@ -251,7 +251,7 @@ pub struct FrontPolicy {
 // Manager and class parameter identify a class even when templates are shared.
 pub type ClassPolicies = BTreeMap<MemberKey, BTreeMap<String, FrontPolicy>>;
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Own {
     pub foreground: Option<String>,
     pub providers: Vec<String>,
@@ -259,11 +259,11 @@ pub struct Own {
     pub attached: Vec<String>,
     pub readiness: Vec<Fact>,
     pub configuration: Vec<Fact>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub class_fronts: ClassPolicies,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Release {
     pub permissions: BTreeMap<String, Vec<distribution::PermissionOffer>>,
     pub sites: BTreeMap<String, distribution::SiteSlot>,
@@ -271,7 +271,7 @@ pub struct Release {
     pub jobs: Vec<String>,
     pub templates: Vec<String>,
     pub configuration: Vec<Fact>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub class_fronts: ClassPolicies,
     /// Required attestation slots. None is missing local evidence.
     pub recipes: BTreeMap<String, Option<String>>,
@@ -280,17 +280,17 @@ pub struct Release {
 
 /// The package sources a plan was discovered with, which its revalidation reads again.
 /// Admission never reads them: the discovering driver stores its own handle and takes it back.
-#[derive(Clone)]
-pub struct StoredSources(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+#[derive(Clone, Default)]
+pub struct StoredSources(Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
 
 impl StoredSources {
     pub fn new<T: std::any::Any + Send + Sync>(sources: T) -> Self {
-        Self(std::sync::Arc::new(sources))
+        Self(Some(std::sync::Arc::new(sources)))
     }
 
     /// The handle stored by `new`, if it has type `T`.
     pub fn get<T: std::any::Any>(&self) -> Option<&T> {
-        self.0.downcast_ref()
+        self.0.as_ref()?.downcast_ref()
     }
 }
 
@@ -300,7 +300,7 @@ impl std::fmt::Debug for StoredSources {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CheckedPlan {
     pub selection: Selection,
     pub key: String,
@@ -341,7 +341,7 @@ impl Span {
 
 pub type MemberKey = String;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EndpointValue {
     pub consumer: MemberKey,
     pub argv_index: Option<u64>,
@@ -647,4 +647,45 @@ impl CheckedPlan {
     pub fn inspect_json(&self) -> serde_json::Result<serde_json::Value> {
         serde_json::to_value(self)
     }
+}
+
+#[test]
+fn native_deploy_plan_preserves_reviewed_facts_and_pending_front() {
+    let fact = serde_json::json!({
+        "address":"", "program":false, "kind":"Class", "key":"hub", "package":"server",
+        "slot":"rooms", "value":"", "peer":"child", "selector":"template", "protocol":"Http",
+        "required":true,"amount":0,"publications":0,
+        "class_policy":{"children":8,"memory":4096,"retire":"Keep","room":"Packed","fork":false,
+          "origin":{"Suffix":"example.test"},"asset_bytes":0,"net_allowances":null,"delegation":null}
+    });
+    let wire = serde_json::json!({
+        "selection":{"command":"Deploy","members":[],"attached":[],"disconnected":false,"offline":true},
+        "key":"demo","source":"app.hirsel","selected":["hub"],"workspace":".",
+        "ship":{"slots":[],"files":[],"input_digest":{},"artifact_digest":{}},
+        "connect":{"bindings":[],"exports":[]},
+        "own":{"foreground":null,"providers":[],"tools":[],"attached":[],"readiness":[],"configuration":[fact]},
+        "release":{"permissions":{},"sites":{"host":{"kind":"OneHost","consumers":["hub"]}},
+          "roots":["hub"],"jobs":[],"templates":["child"],"configuration":[fact],
+          "class_fronts":{"hub":{"rooms":{"origin":"example.test","ceiling":{"WireOnly":{
+              "surface":"chat","path":"/","origins":["https://example.test"],"wake":true,
+              "admission":{"ByHub":"rooms"}}},"decision":"Pending"}}},
+          "recipes":{"hub":null,"child":null},"packages":{"hub":"local/server@1"}},
+        "explicit":true,"capture_digest":"sha256:abc","desired_state_digest":"sha256:def",
+        "operator_decision_digest":null,"provenance":[[fact,{"source":"app.hirsel","line":3,"column":4,"start":5,"end":10}]],
+        "requested_grants":{"hub":["Clock"]},"class_ceilings":{"child":["Clock"]},
+        "effective_grants":{"hub":["Clock"]},"root_limits":{"hub":4096},
+        "unresolved":["missing required recipe hub"]
+    });
+    let plan: CheckedPlan = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(plan.selection.command, Command::Deploy);
+    assert_eq!(plan.provenance[0].1.line, 3);
+    assert_eq!(
+        plan.release.classes_for("hub").next().unwrap().selector,
+        "template"
+    );
+    assert!(plan.approved_class_front("hub", "rooms").is_err());
+    assert_eq!(plan.inspect_json().unwrap(), wire);
+    let mut invalid = wire;
+    invalid["release"]["class_fronts"]["hub"]["rooms"]["decision"] = "Automatic".into();
+    assert!(serde_json::from_value::<CheckedPlan>(invalid).is_err());
 }
