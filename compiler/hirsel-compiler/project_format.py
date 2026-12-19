@@ -30,7 +30,7 @@ def main():
         ("FORMAT_CHAR", [(core, "char", "utf8_len utf8_byte")]),
         ("FORMAT_BYTES", [(core, "bytebuf", "HEX_DIGITS hex_chunk")]),
         ("BYTEBUF_ULEB", [(core, "bytebuf", "encode_uleb append_uleb")]),
-        ("FORMAT_TAIL", [(core, "bytebuf", "Tail TailError within tail_fits put push append append_within write")]),
+        ("FORMAT_TAIL", [(core, "bytebuf", "Tail TailError within tail_fits put push append append_within write put_sleb")]),
         ("INTEGER_TAIL", [(core, "string", "integer_tail")]),
         ("FORMAT_POWER5", [(core, "core_ryu", "POW5_U64 integer_powers5 power5")]),
         ("FORMAT_DECIMAL", [(core, "core_decimal", """
