@@ -11,7 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from package_capture import capture, standard_library
-from package_shell_cases import dir_build_cases, ordered_key_case, suite_cases
+from package_shell_cases import dir_build_cases, ordered_key_case, prog3_error_and_default_entry_cases, suite_cases
 from tools.compiler_cycle.producer import load_producer
 from tools.compiler_cycle.session import SessionV1Client, isolated_command
 
@@ -403,6 +403,7 @@ def exercise(compiler, kit, standard=None):
         }
         request("check selected dir", capture(dir_checked), mode="check")
         dir_build_cases(request, FILES)
+        prog3_error_and_default_entry_cases(request, FILES)
         request("check undeclared dir refused", capture({
             **dir_checked, config: FILES[config].replace(b"grants: Some([])", b"grants: Some([Stdin, Stdout, Stderr])"),
         }), mode="check", refuse=b"do not match declared stream grants")

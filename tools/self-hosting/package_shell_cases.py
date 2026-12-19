@@ -300,3 +300,69 @@ def dir_build_cases(request, files_base):
         assert not (inst / "std@1" / "deny.txt").exists()
 
 
+def prog3_error_and_default_entry_cases(request, files_base):
+    config = "app/hirsel.hcfg"
+
+    def run_bin(image, close_stdout=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "prog"
+            exe.write_bytes(image)
+            exe.chmod(0o500)
+            if close_stdout:
+                p = subprocess.run(
+                    ["sh", "-c", f'exec "{exe}" 1>&-'],
+                    input=b"", capture_output=True,
+                )
+            else:
+                p = subprocess.run(isolated_command(exe), input=b"", capture_output=True)
+            return p.returncode, p.stdout, p.stderr
+
+    # PROG-3: Result[(), WriteError] succeeds with stdout bytes and fails on closed stdout
+    # with exact `error: WriteError(written: 0, error: Closed)\n` and status 1.
+    hello_files = {
+        **files_base,
+        config: files_base[config].replace(b"grants: Some([])", b"grants: Some([Stdout])"),
+        "app/entry.hirsel": (
+            b'pub fn run(out: Stdout) -> Result[(), WriteError] waits {\n'
+            b'    stdout.write(out, "Hello, Hirsel!\\n")\n'
+            b'}\n'
+        ),
+    }
+    hello_img = request("prog3 write_error build", capture(hello_files))["body"]
+    assert run_bin(hello_img) == (0, b"Hello, Hirsel!\n", b"")
+    rc, out, err = run_bin(hello_img, close_stdout=True)
+    assert (rc, out, err) == (1, b"", b"error: WriteError(written: 0, error: Closed)\n"), (rc, out, err)
+
+    # PROG-3: custom error sum with labelled/nested/quoted fields formats as Hirsel source text.
+    custom_src = (
+        b"type ServeError = Configuration | Bind(port: u16)\n"
+        b"type AppError = Serve(ServeError) | Config(file: String, line: u32)\n"
+        b'pub fn run() -> Result[(), AppError] { Error(Config(file: "app \\"a\\".conf", line: 3)) }\n'
+    )
+    custom_img = request("prog3 custom error config", capture({**files_base, "app/entry.hirsel": custom_src}))["body"]
+    assert run_bin(custom_img) == (1, b"", b'error: Config(file: "app \\"a\\".conf", line: 3)\n')
+    serve_img = request("prog3 custom error serve", capture({
+        **files_base,
+        "app/entry.hirsel": custom_src.replace(
+            b'Error(Config(file: "app \\"a\\".conf", line: 3))', b"Error(Serve(Configuration))",
+        ),
+    }))["body"]
+    assert run_bin(serve_img) == (1, b"", b"error: Serve(Configuration)\n")
+
+    # PROG-3: invalid return type refused, and omitted `program:` runs `main.main` with empty grants.
+    request("prog3 bad return", capture({
+        **files_base, "app/entry.hirsel": b"pub fn run() -> u8 { 0u8 }\n",
+    }), mode="check", refuse=b"Result[(), E]")
+    omitted_cfg = b"\n".join(
+        line for line in files_base[config].splitlines() if b"program:" not in line
+    ) + b"\n"
+    omitted_img = request("omitted program default main", capture({**files_base, config: omitted_cfg}))["body"]
+    assert run_bin(omitted_img) == (38, b"", b"")
+    request("omitted program ungranted stream refused", capture({
+        **files_base,
+        config: omitted_cfg,
+        "app/main.hirsel": b'pub fn main(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "x") }\n',
+    }), mode="check", refuse=b"do not match declared stream grants")
+
+
+

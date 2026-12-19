@@ -39,9 +39,15 @@ pub fn host_entry_with_shift(
     static_shift: u64,
 ) -> Result[ir.Body, String] {
     let sig = view c.signatures[int.widen(entry)]
+    let types.ResultOf(ok: ok_ty, err: err_ty) = c.tys[int.widen(sig.result)] else {
+        return Error("expected a process returning Result[(), E]")
+    }
+    if ok_ty != types.UNIT {
+        return Error("expected a process returning Result[(), E]")
+    }
     let mut prog = blank()
     prog.static_shift = static_shift
-    let mut l = fresh(c, sig.result, take prog)
+    let mut l = fresh(c, types.UNIT, take prog)
     let first = block(mut l, 1)
     l.cur = Some(first)
     let stack = params_of(l, first)[0]
@@ -98,10 +104,33 @@ pub fn host_entry_with_shift(
     if next != list.len(grants) { return Error("unused entry grant") }
     let mut indirect: List[bool] = list.new()
     list.fill(mut indirect, list.len(values), false)
+    let n = words(m, c, sig.result)
+    let base = direct_base(mut l, entry, n)
     let mut passed: List[ir.Arg] = list.new()
-    marshal(mut l, values, [], indirect, check.NONE, mut passed)?
-    let result = call(mut l, ir.Direct(entry), take passed, 2, true)
-    ret(m, c, mut l, result)
+    marshal(mut l, values, [], indirect, base, mut passed)?
+    let result = direct_result(mut l, entry, n, base, take passed)
+    if err_ty == types.EXIT {
+        ret(m, c, mut l, result)
+    } else {
+        let zero = constant(mut l, 0)
+        let one_v = constant(mut l, 1)
+        let failed = compare(mut l, ir.Ne, types.U64, result[0], zero)
+        let ok_bb = block(mut l, 0)
+        let err_bb = block(mut l, 0)
+        branch(mut l, failed, err_bb, ok_bb)
+        l.cur = Some(ok_bb)
+        ret(m, c, mut l, [zero, zero])
+        l.cur = Some(err_bb)
+        let buf = one(runtime(mut l, "list_new", list.new(), 1, true))
+        push_bytes_lit(mut l, buf, b"error: ")
+        let err_words = slice(result, 1, words(m, c, err_ty))
+        format_error_value(m, c, mut l, buf, err_ty, err_words, 0)
+        push_bytes_lit(mut l, buf, b"\n")
+        let fd = constant(mut l, 2)
+        let _ = runtime(mut l, "write_bytes", [buf, fd], 2, false)
+        let _ = runtime(mut l, "free_list", [buf], 0, false)
+        ret(m, c, mut l, [one_v, one_v])
+    }
     let mut p = blank()
     assemble(take l, mut p)
 }
@@ -632,4 +661,559 @@ fn stream_write(mut l: Lower, data: ir.ValueId, fd: u32) -> List[ir.ValueId] {
     jump(mut l, join, [zero, zero, zero, zero])
     l.cur = Some(join)
     params_of(l, join)
+}
+
+// PROG-3: format a non-Exit `Error(e)` returned by `main` as Hirsel source text.
+fn push_bytes_lit(mut l: Lower, buf: ir.ValueId, data: Bytes) {
+    if list.is_empty(data) { return }
+    let n = constant(mut l, list.len(data))
+    let dst = reserve(mut l, buf, packed_list(1), n)
+    write_literal(mut l, dst, data)
+}
+
+fn push_zeros(mut l: Lower, buf: ir.ValueId, count: ir.ValueId) {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let ch0 = constant(mut l, 48)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = params_of(l, head)[0]
+    let more = compare(mut l, ir.Lt, types.U64, i, count)
+    branch(mut l, more, body, done)
+    l.cur = Some(body)
+    let dst = reserve(mut l, buf, packed_list(1), one_v)
+    let a = byte_at(mut l, dst)
+    emit(mut l, ir.Store(address: a, value: ch0))
+    let next = wrap(mut l, ir.Add, i, one_v)
+    jump(mut l, head, [next])
+    l.cur = Some(done)
+}
+
+fn push_int_text(mut l: Lower, buf: ir.ValueId, x: ir.ValueId, signed: bool) {
+    let first = slots_for(mut l, 3)
+    let held = slot_address(mut l, first)
+    let base = value(mut l)
+    emit(mut l, ir.Locate(result: base, address: held))
+    let room = constant(mut l, 24)
+    let end = wrap(mut l, ir.Add, base, room)
+    let start = assert_number(mut l, end, x, constant(mut l, if signed { 1 } else { 0 }))
+    let len = wrap(mut l, ir.Sub, end, start)
+    let dst = reserve(mut l, buf, packed_list(1), len)
+    let _ = runtime(mut l, "move_bytes", [dst, start, len], 0, false)
+}
+
+fn push_hex_u32(mut l: Lower, buf: ir.ValueId, x: ir.ValueId) {
+    let first = slots_for(mut l, 2)
+    let held = slot_address(mut l, first)
+    let base = value(mut l)
+    emit(mut l, ir.Locate(result: base, address: held))
+    let room = constant(mut l, 16)
+    let end = wrap(mut l, ir.Add, base, room)
+    let one_v = constant(mut l, 1)
+    let four = constant(mut l, 4)
+    let mask = constant(mut l, 15)
+    let ten = constant(mut l, 10)
+    let d0 = constant(mut l, 48)
+    let a0 = constant(mut l, 87)
+    let head = block(mut l, 2)
+    let more = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [end, x])
+    l.cur = Some(head)
+    let p = params_of(l, head)
+    let at = wrap(mut l, ir.Sub, p[0], one_v)
+    let nib = wrap(mut l, ir.BitAnd, p[1], mask)
+    let is_dec = compare(mut l, ir.Lt, types.U64, nib, ten)
+    let off = select(mut l, is_dec, d0, a0)
+    let ch = wrap(mut l, ir.Add, nib, off)
+    let a = byte_at(mut l, at)
+    emit(mut l, ir.Store(address: a, value: ch))
+    let q = binary_op(mut l, ir.Shr, types.U64, p[1], four)
+    branch(mut l, q, more, done)
+    l.cur = Some(more)
+    jump(mut l, head, [at, q])
+    l.cur = Some(done)
+    let len = wrap(mut l, ir.Sub, end, at)
+    let dst = reserve(mut l, buf, packed_list(1), len)
+    let _ = runtime(mut l, "move_bytes", [dst, at, len], 0, false)
+}
+
+fn push_escaped_scalar(mut l: Lower, buf: ir.ValueId, ch: ir.ValueId, quote_byte: u64) {
+    let done = block(mut l, 0)
+    let cases: List[(u64, Bytes)] = [
+        (92, b"\\\\"),
+        (10, b"\\n"),
+        (13, b"\\r"),
+        (9, b"\\t"),
+        (0, b"\\0"),
+        (quote_byte, if quote_byte == 34 { b"\\\"" } else { b"\\'" }),
+    ]
+    for pair in cases {
+        let target = constant(mut l, pair.0)
+        let eq = compare(mut l, ir.Eq, types.U64, ch, target)
+        let hit = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, eq, hit, next)
+        l.cur = Some(hit)
+        push_bytes_lit(mut l, buf, pair.1)
+        jump(mut l, done, [])
+        l.cur = Some(next)
+    }
+    let c32 = constant(mut l, 32)
+    let c127 = constant(mut l, 127)
+    let c159 = constant(mut l, 159)
+    let low_ctrl = compare(mut l, ir.Lt, types.U64, ch, c32)
+    let ge_del = compare(mut l, ir.Ge, types.U64, ch, c127)
+    let le_c1 = compare(mut l, ir.Le, types.U64, ch, c159)
+    let hi_ctrl = wrap(mut l, ir.BitAnd, ge_del, le_c1)
+    let is_ctrl = wrap(mut l, ir.BitOr, low_ctrl, hi_ctrl)
+    let ctrl_bb = block(mut l, 0)
+    let plain_bb = block(mut l, 0)
+    branch(mut l, is_ctrl, ctrl_bb, plain_bb)
+    l.cur = Some(ctrl_bb)
+    push_bytes_lit(mut l, buf, b"\\u{")
+    push_hex_u32(mut l, buf, ch)
+    push_bytes_lit(mut l, buf, b"}")
+    jump(mut l, done, [])
+    l.cur = Some(plain_bb)
+    push_scalar(mut l, buf, ch)
+    jump(mut l, done, [])
+    l.cur = Some(done)
+}
+
+fn push_quoted_string(mut l: Lower, buf: ir.ValueId, str_ptr: ir.ValueId) {
+    push_bytes_lit(mut l, buf, b"\"")
+    let zero = constant(mut l, 0)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let at = params_of(l, head)[0]
+    let step = next_scalar(mut l, str_ptr, at)
+    branch(mut l, step[0], body, done)
+    l.cur = Some(body)
+    push_escaped_scalar(mut l, buf, step[1], 34)
+    jump(mut l, head, [step[2]])
+    l.cur = Some(done)
+    push_bytes_lit(mut l, buf, b"\"")
+}
+
+fn push_float_text(mut l: Lower, buf: ir.ValueId, bits: ir.ValueId, is_f32: bool) {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let sign_shift = constant(mut l, if is_f32 { 31 } else { 63 })
+    let exp_shift = constant(mut l, if is_f32 { 23 } else { 52 })
+    let exp_mask = constant(mut l, if is_f32 { 255 } else { 2047 })
+    let frac_mask = constant(mut l, if is_f32 { 0x7fffff } else { 0xfffffffffffff })
+    let neg = wrap(mut l, ir.BitAnd, binary_op(mut l, ir.Shr, types.U64, bits, sign_shift), one_v)
+    let exp = wrap(mut l, ir.BitAnd, binary_op(mut l, ir.Shr, types.U64, bits, exp_shift), exp_mask)
+    let frac = wrap(mut l, ir.BitAnd, bits, frac_mask)
+    let is_special = compare(mut l, ir.Eq, types.U64, exp, exp_mask)
+    let special_bb = block(mut l, 0)
+    let finite_bb = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, is_special, special_bb, finite_bb)
+    l.cur = Some(special_bb)
+    let is_nan = compare(mut l, ir.Ne, types.U64, frac, zero)
+    let nan_bb = block(mut l, 0)
+    let inf_bb = block(mut l, 0)
+    branch(mut l, is_nan, nan_bb, inf_bb)
+    l.cur = Some(nan_bb)
+    push_bytes_lit(mut l, buf, b"NaN")
+    jump(mut l, done, [])
+    l.cur = Some(inf_bb)
+    let ninf_bb = block(mut l, 0)
+    let pinf_bb = block(mut l, 0)
+    branch(mut l, neg, ninf_bb, pinf_bb)
+    l.cur = Some(ninf_bb)
+    push_bytes_lit(mut l, buf, b"-inf")
+    jump(mut l, done, [])
+    l.cur = Some(pinf_bb)
+    push_bytes_lit(mut l, buf, b"inf")
+    jump(mut l, done, [])
+    l.cur = Some(finite_bb)
+    let neg_bb = block(mut l, 0)
+    let after_sign = block(mut l, 0)
+    branch(mut l, neg, neg_bb, after_sign)
+    l.cur = Some(neg_bb)
+    push_bytes_lit(mut l, buf, b"-")
+    jump(mut l, after_sign, [])
+    l.cur = Some(after_sign)
+    let mag_bits = wrap(mut l, ir.BitOr, exp, frac)
+    let is_zero = compare(mut l, ir.Eq, types.U64, mag_bits, zero)
+    let zero_bb = block(mut l, 0)
+    let nonzero_bb = block(mut l, 0)
+    branch(mut l, is_zero, zero_bb, nonzero_bb)
+    l.cur = Some(zero_bb)
+    push_bytes_lit(mut l, buf, b"0.0")
+    jump(mut l, done, [])
+    l.cur = Some(nonzero_bb)
+    let ryu = runtime(
+        mut l,
+        if is_f32 { "core_ryu_shortest32" } else { "core_ryu_shortest64" },
+        [bits],
+        2,
+        false,
+    )
+    let first = slots_for(mut l, 3)
+    let held = slot_address(mut l, first)
+    let base = value(mut l)
+    emit(mut l, ir.Locate(result: base, address: held))
+    let room = constant(mut l, 24)
+    let end = wrap(mut l, ir.Add, base, room)
+    let start = assert_number(mut l, end, ryu[0], zero)
+    let n = wrap(mut l, ir.Sub, end, start)
+    let exp10 = ryu[1]
+    let dot_pos = wrap(mut l, ir.Add, n, exp10)
+    let lim_hi = constant(mut l, 16)
+    let lim_lo = wrap(mut l, ir.Sub, zero, constant(mut l, 3))
+    let nonneg_exp = compare(mut l, ir.Ge, types.I64, exp10, zero)
+    let small_hi = compare(mut l, ir.Le, types.I64, dot_pos, lim_hi)
+    let plain_int = wrap(mut l, ir.BitAnd, nonneg_exp, small_hi)
+    let plain_int_bb = block(mut l, 0)
+    let check_frac_bb = block(mut l, 0)
+    branch(mut l, plain_int, plain_int_bb, check_frac_bb)
+    l.cur = Some(plain_int_bb)
+    let dst_pi = reserve(mut l, buf, packed_list(1), n)
+    let _ = runtime(mut l, "move_bytes", [dst_pi, start, n], 0, false)
+    push_zeros(mut l, buf, exp10)
+    push_bytes_lit(mut l, buf, b".0")
+    jump(mut l, done, [])
+    l.cur = Some(check_frac_bb)
+    let neg_exp = compare(mut l, ir.Lt, types.I64, exp10, zero)
+    let pos_dot = compare(mut l, ir.Gt, types.I64, dot_pos, zero)
+    let mid_dot = wrap(mut l, ir.BitAnd, neg_exp, pos_dot)
+    let mid_dot_bb = block(mut l, 0)
+    let check_lead_bb = block(mut l, 0)
+    branch(mut l, mid_dot, mid_dot_bb, check_lead_bb)
+    l.cur = Some(mid_dot_bb)
+    let dst_l = reserve(mut l, buf, packed_list(1), dot_pos)
+    let _ = runtime(mut l, "move_bytes", [dst_l, start, dot_pos], 0, false)
+    push_bytes_lit(mut l, buf, b".")
+    let rem_n = wrap(mut l, ir.Sub, n, dot_pos)
+    let rem_src = wrap(mut l, ir.Add, start, dot_pos)
+    let dst_r = reserve(mut l, buf, packed_list(1), rem_n)
+    let _ = runtime(mut l, "move_bytes", [dst_r, rem_src, rem_n], 0, false)
+    jump(mut l, done, [])
+    l.cur = Some(check_lead_bb)
+    let small_lo = compare(mut l, ir.Ge, types.I64, dot_pos, lim_lo)
+    let lead_zero = wrap(mut l, ir.BitAnd, neg_exp, small_lo)
+    let lead_zero_bb = block(mut l, 0)
+    let sci_bb = block(mut l, 0)
+    branch(mut l, lead_zero, lead_zero_bb, sci_bb)
+    l.cur = Some(lead_zero_bb)
+    push_bytes_lit(mut l, buf, b"0.")
+    let zcount = wrap(mut l, ir.Sub, zero, dot_pos)
+    push_zeros(mut l, buf, zcount)
+    let dst_lz = reserve(mut l, buf, packed_list(1), n)
+    let _ = runtime(mut l, "move_bytes", [dst_lz, start, n], 0, false)
+    jump(mut l, done, [])
+    l.cur = Some(sci_bb)
+    let dst_s0 = reserve(mut l, buf, packed_list(1), one_v)
+    let _ = runtime(mut l, "move_bytes", [dst_s0, start, one_v], 0, false)
+    let more_d = compare(mut l, ir.Gt, types.U64, n, one_v)
+    let sci_dot_bb = block(mut l, 0)
+    let sci_exp_bb = block(mut l, 0)
+    branch(mut l, more_d, sci_dot_bb, sci_exp_bb)
+    l.cur = Some(sci_dot_bb)
+    push_bytes_lit(mut l, buf, b".")
+    let tail_n = wrap(mut l, ir.Sub, n, one_v)
+    let tail_src = wrap(mut l, ir.Add, start, one_v)
+    let dst_st = reserve(mut l, buf, packed_list(1), tail_n)
+    let _ = runtime(mut l, "move_bytes", [dst_st, tail_src, tail_n], 0, false)
+    jump(mut l, sci_exp_bb, [])
+    l.cur = Some(sci_exp_bb)
+    push_bytes_lit(mut l, buf, b"e")
+    let sci_exp = wrap(mut l, ir.Sub, dot_pos, one_v)
+    push_int_text(mut l, buf, sci_exp, true)
+    jump(mut l, done, [])
+    l.cur = Some(done)
+}
+
+fn format_error_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    buf: ir.ValueId,
+    ty: u32,
+    vals: List[ir.ValueId],
+    depth: u64,
+) {
+    if depth >= 8 {
+        push_bytes_lit(mut l, buf, b"...")
+        return
+    }
+    if ty == types.UNIT || ty == types.NEVER {
+        push_bytes_lit(mut l, buf, b"()")
+        return
+    }
+    if ty == types.BOOL {
+        let t_bb = block(mut l, 0)
+        let f_bb = block(mut l, 0)
+        let done = block(mut l, 0)
+        branch(mut l, vals[0], t_bb, f_bb)
+        l.cur = Some(t_bb)
+        push_bytes_lit(mut l, buf, b"true")
+        jump(mut l, done, [])
+        l.cur = Some(f_bb)
+        push_bytes_lit(mut l, buf, b"false")
+        jump(mut l, done, [])
+        l.cur = Some(done)
+        return
+    }
+    if ty == types.CHAR {
+        push_bytes_lit(mut l, buf, b"'")
+        push_escaped_scalar(mut l, buf, vals[0], 39)
+        push_bytes_lit(mut l, buf, b"'")
+        return
+    }
+    if ty == types.STRING {
+        push_quoted_string(mut l, buf, vals[0])
+        return
+    }
+    if ty == types.U8 || ty == types.U16 || ty == types.U32 || ty == types.U64 {
+        let v = if ty == types.U64 {
+            vals[0]
+        } else {
+            let mask: u64 = if ty == types.U8 { 0xff } else if ty == types.U16 { 0xffff } else { 0xffffffff }
+            wrap(mut l, ir.BitAnd, vals[0], constant(mut l, mask))
+        }
+        push_int_text(mut l, buf, v, false)
+        return
+    }
+    if ty == types.I8 || ty == types.I16 || ty == types.I32 || ty == types.I64 {
+        let v = if ty == types.I64 {
+            vals[0]
+        } else {
+            let sh = constant(mut l, if ty == types.I8 { 56 } else if ty == types.I16 { 48 } else { 32 })
+            let up = binary_op(mut l, ir.Shl, types.U64, vals[0], sh)
+            binary_op(mut l, ir.Shr, types.I64, up, sh)
+        }
+        push_int_text(mut l, buf, v, true)
+        return
+    }
+    if ty == types.F32 || ty == types.F64 {
+        push_float_text(mut l, buf, vals[0], ty == types.F32)
+        return
+    }
+    if ty == types.FLOAT_ERROR {
+        let t0 = block(mut l, 0)
+        let t1 = block(mut l, 0)
+        let done = block(mut l, 0)
+        branch(mut l, vals[0], t1, t0)
+        l.cur = Some(t0)
+        push_bytes_lit(mut l, buf, b"NaN")
+        jump(mut l, done, [])
+        l.cur = Some(t1)
+        push_bytes_lit(mut l, buf, b"OutOfRange")
+        jump(mut l, done, [])
+        l.cur = Some(done)
+        return
+    }
+    if ty == types.EXIT {
+        push_bytes_lit(mut l, buf, b"Exit(status: ")
+        let masked = wrap(mut l, ir.BitAnd, vals[0], constant(mut l, 0xff))
+        push_int_text(mut l, buf, masked, false)
+        push_bytes_lit(mut l, buf, b")")
+        return
+    }
+    if ty == types.CAPACITY {
+        push_bytes_lit(mut l, buf, b"Capacity(requested: ")
+        push_int_text(mut l, buf, vals[0], false)
+        push_bytes_lit(mut l, buf, b", available: ")
+        push_int_text(mut l, buf, vals[1], false)
+        push_bytes_lit(mut l, buf, b")")
+        return
+    }
+    if ty == types.CRED {
+        push_bytes_lit(mut l, buf, b"[secret]")
+        return
+    }
+    if int.widen(ty) < types.FIRST_COMPOSITE {
+        let name = types.type_text(m, c.tys, ty)
+        push_bytes_lit(mut l, buf, string.as_bytes("<\(name)>"))
+        return
+    }
+    match c.tys[int.widen(ty)] {
+        types.SecretOf(_) => push_bytes_lit(mut l, buf, b"[secret]"),
+        types.CallableOf(..) | types.StaticFnOf(_) => push_bytes_lit(mut l, buf, b"<fn>"),
+        types.ViewParamOf(inner) => format_error_value(m, c, mut l, buf, inner, vals, depth + 1),
+        types.BoxOf(inner) => {
+            let iw = words(m, c, inner)
+            let mut ivs: List[ir.ValueId] = list.new()
+            for j in 0u64 .. iw {
+                list.push(mut ivs, read_word(mut l, vals[0], int.narrow(j)))
+            }
+            format_error_value(m, c, mut l, buf, inner, take ivs, depth + 1)
+        },
+        types.OptionOf(inner) => {
+            let some_bb = block(mut l, 0)
+            let none_bb = block(mut l, 0)
+            let done = block(mut l, 0)
+            branch(mut l, vals[0], some_bb, none_bb)
+            l.cur = Some(none_bb)
+            push_bytes_lit(mut l, buf, b"None")
+            jump(mut l, done, [])
+            l.cur = Some(some_bb)
+            push_bytes_lit(mut l, buf, b"Some(")
+            format_error_value(m, c, mut l, buf, inner, slice(vals, 1, words(m, c, inner)), depth + 1)
+            push_bytes_lit(mut l, buf, b")")
+            jump(mut l, done, [])
+            l.cur = Some(done)
+        },
+        types.ResultOf(ok: ok_ty, err: err_ty) => {
+            let err_bb = block(mut l, 0)
+            let ok_bb = block(mut l, 0)
+            let done = block(mut l, 0)
+            branch(mut l, vals[0], err_bb, ok_bb)
+            l.cur = Some(ok_bb)
+            push_bytes_lit(mut l, buf, b"Ok(")
+            format_error_value(m, c, mut l, buf, ok_ty, slice(vals, 1, words(m, c, ok_ty)), depth + 1)
+            push_bytes_lit(mut l, buf, b")")
+            jump(mut l, done, [])
+            l.cur = Some(err_bb)
+            push_bytes_lit(mut l, buf, b"Error(")
+            format_error_value(m, c, mut l, buf, err_ty, slice(vals, 1, words(m, c, err_ty)), depth + 1)
+            push_bytes_lit(mut l, buf, b")")
+            jump(mut l, done, [])
+            l.cur = Some(done)
+        },
+        types.TupleOf(..) => {
+            let items = types.items(c.tys, ty)
+            push_bytes_lit(mut l, buf, b"(")
+            let mut off = 0u64
+            for i in 0u64 .. list.len(items) {
+                if i > 0 { push_bytes_lit(mut l, buf, b", ") }
+                let w = words(m, c, items[i])
+                format_error_value(m, c, mut l, buf, items[i], slice(vals, off, w), depth + 1)
+                off += w
+            }
+            push_bytes_lit(mut l, buf, b")")
+        },
+        types.InlineOf(element: el, count: count) => {
+            push_bytes_lit(mut l, buf, b"[")
+            let ew = words(m, c, el)
+            for i in 0u64 .. count {
+                if i > 0 { push_bytes_lit(mut l, buf, b", ") }
+                format_error_value(m, c, mut l, buf, el, slice(vals, i * ew, ew), depth + 1)
+            }
+            push_bytes_lit(mut l, buf, b"]")
+        },
+        types.ListOf(el) => {
+            push_bytes_lit(mut l, buf, b"[")
+            let data = read_word(mut l, vals[0], 0)
+            let count = read_word(mut l, vals[0], 1)
+            let zero = constant(mut l, 0)
+            let one_v = constant(mut l, 1)
+            let head = block(mut l, 1)
+            let body = block(mut l, 0)
+            let done = block(mut l, 0)
+            jump(mut l, head, [zero])
+            l.cur = Some(head)
+            let idx = params_of(l, head)[0]
+            let more = compare(mut l, ir.Lt, types.U64, idx, count)
+            branch(mut l, more, body, done)
+            l.cur = Some(body)
+            let sep_bb = block(mut l, 0)
+            let val_bb = block(mut l, 0)
+            let need_sep = compare(mut l, ir.Ne, types.U64, idx, zero)
+            branch(mut l, need_sep, sep_bb, val_bb)
+            l.cur = Some(sep_bb)
+            push_bytes_lit(mut l, buf, b", ")
+            jump(mut l, val_bb, [])
+            l.cur = Some(val_bb)
+            let mut evs: List[ir.ValueId] = list.new()
+            if el == types.U8 {
+                let a = address(mut l, ir.ValueBase(data), [ir.Byte(idx)])
+                list.push(mut evs, load(mut l, a))
+            } else {
+                let ew = words(m, c, el)
+                let stride = constant(mut l, 8 * ew)
+                let off_b = wrap(mut l, ir.Mul, idx, stride)
+                let ep = wrap(mut l, ir.Add, data, off_b)
+                for j in 0u64 .. ew {
+                    list.push(mut evs, read_word(mut l, ep, int.narrow(j)))
+                }
+            }
+            format_error_value(m, c, mut l, buf, el, take evs, depth + 1)
+            let next = wrap(mut l, ir.Add, idx, one_v)
+            jump(mut l, head, [next])
+            l.cur = Some(done)
+            push_bytes_lit(mut l, buf, b"]")
+        },
+        types.RecordOf(r) => {
+            let def = view m.records[int.widen(r)]
+            let name = check.token_text(m, def.name)
+            if def.sealed || def.is_resource || def.is_scoped || def.compact != source.syntax.NO_TOKEN {
+                push_bytes_lit(mut l, buf, string.as_bytes("<\(name)>"))
+                return
+            }
+            push_bytes_lit(mut l, buf, string.as_bytes("\(name)("))
+            let mut off = 0u64
+            let first = check.low(def.fields)
+            let last = check.high(def.fields)
+            for j in first .. last {
+                if j > first { push_bytes_lit(mut l, buf, b", ") }
+                let fname = check.token_text(m, m.fields[j].name)
+                push_bytes_lit(mut l, buf, string.as_bytes("\(fname): "))
+                let fty = c.field_ty[j]
+                let fw = words(m, c, fty)
+                format_error_value(m, c, mut l, buf, fty, slice(vals, off, fw), depth + 1)
+                off += fw
+            }
+            push_bytes_lit(mut l, buf, b")")
+        },
+        types.SumOf(x) => {
+            let def = view m.sums[int.widen(x)]
+            let name = check.token_text(m, def.name)
+            if def.sealed || def.is_scoped || def.compact != source.syntax.NO_TOKEN {
+                push_bytes_lit(mut l, buf, string.as_bytes("<\(name)>"))
+                return
+            }
+            let first = check.low(def.variants)
+            let last = check.high(def.variants)
+            let done = block(mut l, 0)
+            for vi in first .. last {
+                let v = view m.variants[vi]
+                let tag_v = constant(mut l, vi - first)
+                let eq = compare(mut l, ir.Eq, types.U64, vals[0], tag_v)
+                let hit = block(mut l, 0)
+                let next = block(mut l, 0)
+                branch(mut l, eq, hit, next)
+                l.cur = Some(hit)
+                let cname = check.token_text(m, v.name)
+                push_bytes_lit(mut l, buf, string.as_bytes(cname))
+                let f0 = check.low(v.fields)
+                let f1 = check.high(v.fields)
+                if f0 < f1 {
+                    push_bytes_lit(mut l, buf, b"(")
+                    let mut off = 1u64
+                    for fj in f0 .. f1 {
+                        if fj > f0 { push_bytes_lit(mut l, buf, b", ") }
+                        if m.fields[fj].name != source.syntax.NO_TOKEN {
+                            let fname = check.token_text(m, m.fields[fj].name)
+                            push_bytes_lit(mut l, buf, string.as_bytes("\(fname): "))
+                        }
+                        let fty = c.field_ty[fj]
+                        let fw = words(m, c, fty)
+                        format_error_value(m, c, mut l, buf, fty, slice(vals, off, fw), depth + 1)
+                        off += fw
+                    }
+                    push_bytes_lit(mut l, buf, b")")
+                }
+                jump(mut l, done, [])
+                l.cur = Some(next)
+            }
+            jump(mut l, done, [])
+            l.cur = Some(done)
+        },
+        _ => {
+            let name = types.type_text(m, c.tys, ty)
+            push_bytes_lit(mut l, buf, string.as_bytes("<\(name)>"))
+        },
+    }
 }
