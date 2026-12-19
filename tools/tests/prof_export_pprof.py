@@ -1,6 +1,8 @@
 """Byte-exact parity and refusal checks for the checked Hirsel `prof-image export-pprof` reader."""
 
 import argparse
+import json
+import os
 import pathlib
 import sqlite3
 import struct
@@ -12,7 +14,7 @@ import zlib
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from tools.compiler_cycle import prof_image
+from tools.compiler_cycle.cache import find_hirsel_seed
 
 MAGIC = b"HPROF\x00\x00\x01"
 SEC_RUN_META = 1
@@ -263,15 +265,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=pathlib.Path, help="pre-materialized prof-image executable")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="hirsel-pprof-parity-") as tmp:
+    staged_tmp = None
+    try:
+      with tempfile.TemporaryDirectory(prefix="hirsel-pprof-parity-") as tmp:
         d = pathlib.Path(tmp)
         if args.binary is not None:
-            binary = args.binary
+            binary = args.binary.resolve()
             digest = "provided"
         else:
-            binary = d / "prof-image"
-            built = prof_image.build(ROOT, materialize=binary)
-            digest = built.digest[:12]
+            rel_out = f"target/prof-image-pprof-{os.getpid()}"
+            staged_tmp = ROOT / rel_out
+            hirsel = find_hirsel_seed(ROOT)
+            built = subprocess.run(
+                [str(hirsel), "self-host", "prof-image", "--out", rel_out],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            binary = staged_tmp
+            digest = json.loads(built.stdout)["sha256"][:12]
         print(f"prof-image {digest}")
 
         # Case 1: exact pprof.rs unit test fixture (ordered inline frames sharing one Location)
@@ -357,6 +370,10 @@ def main() -> None:
         sub.mkdir()
         rt = subprocess.run([str(binary), "export-pprof", "../inline_pair.hprof"], cwd=sub, capture_output=True)
         assert rt.returncode == 2 and not rt.stdout, (rt.returncode, rt.stderr)
+
+    finally:
+        if staged_tmp is not None:
+            staged_tmp.unlink(missing_ok=True)
 
     print(f"PASS prof_export_pprof parity (inline_pair={len(exp1)}B, multi_event={len(exp2)}B) + 5 refusals")
 

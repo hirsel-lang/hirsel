@@ -43,7 +43,7 @@ using `hirsel self-host empty-shell`,
 then install the declared development compiler once with
 `python3 -B -m tools.compiler_cycle.development --inputs DIR --shell "$shell"`
 as described in [development.py](../compiler_cycle/development.py). Run
-`python3 -B -m tools.compiler_cycle.baseline_fma` outside Buck. The command
+`hirsel self-host baseline-fma` outside Buck. The command
 reopens the verified producer and uses the native build cache to authenticate
 the pack for the ordered source inputs, target and approved object digest.
 A cache hit skips compiling and running the FMA writer. An edit to the writer

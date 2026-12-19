@@ -1439,3 +1439,202 @@ fn es_build_in_scratch(
     string.push(mut out, "]}\n")
     render.Output(status: 0, out: take out, err: "")
 }
+
+fn sh_empty_ctx(
+    d: Dir, t: Dir, launcher: prepared_run.Launcher, cache_rel: String,
+) -> Result[(BuildCache, DriverBoot, Bytes, Bytes), String] waits {
+    let cache = cache_open(d, launcher, cache_rel, None, true)?
+    let boot = bootstrap_driver_cached(d, t, launcher, cache, "compiler")?
+    let (empty_shell, empty_desc) = match prepared_run.load_empty_shell(t) {
+        Ok(take p) => take p,
+        Error(_) => return Error("failed to load empty-shell"),
+    }
+    ce_check_empty_abi(empty_shell, "empty-shell")?
+    Ok((take cache, take boot, take empty_shell, take empty_desc))
+}
+
+fn run_baseline_fma(
+    d: Dir, t: Dir, launcher: prepared_run.Launcher, cache_rel: String, out_rel: String,
+) -> Result[String, String] waits {
+    let pin_raw = read_regular_bounded(d, "tools/buck2/toolchains/baseline-fma.sha256", 256)?
+    let pin_hex = match string.from_utf8(take pin_raw) {
+        Ok(take s) => drw_str_trim(s),
+        Error(_) => return Error("non-utf8 baseline-fma.sha256"),
+    }
+    let (take cache, take boot, take empty_shell, take empty_desc) = sh_empty_ctx(d, t, launcher, cache_rel)?
+    let snap = load_compiler_snapshot(d, "compiler")?
+    let mut units: List[(String, Bytes)] = list.new()
+    for u in snap.units {
+        if u.0 != "main" {
+            list.push(mut units, (clone(u.0), clone(u.1)))
+        }
+    }
+    list.push(mut units, ("native", read_regular_bounded(d, "tools/self-hosting/baseline_fma.hirsel", SOURCE_FILE_LIMIT_BYTES)?))
+    list.push(mut units, ("main", read_regular_bounded(d, "tools/self-hosting/fma_leaf.hirsel", SOURCE_FILE_LIMIT_BYTES)?))
+    let Some(pin_bytes) = hex_decode_32(clone(pin_hex)) else {
+        return Error("invalid sha256 in baseline-fma.sha256")
+    }
+    let Some((scope, key)) = cache_auth.derive_component_key(
+        boot.digest, boot.digest, empty_desc, empty_shell, "x86_64-unknown-linux-gnu",
+        "baseline-fma.x86-64-v2.sysv", list.new(), units,
+        [("approved-object", take pin_bytes)],
+    ) else { return Error("failed to derive baseline-fma cache key") }
+    let (take obj, hit) = match cache_lookup(cache, scope, key)? {
+        Some((take cached, _)) => (take cached, true),
+        None => {
+            let writer = compile_via_driver(
+                d, "baseline-fma", boot.image, empty_shell, hex_encode(empty_desc),
+                list.new(), units, SOURCE_TOOL_LIMIT_BYTES,
+            )?
+            ce_check_empty_abi(writer, "fused leaf writer")?
+            let (st, to, take out_b, take err_b) = match prepared_run.run_sealed_piped(
+                d, writer, ["fma-writer"], list.new(), STAGE_TIMEOUT_MS,
+            ) {
+                Ok(take r) => take r,
+                Error(_) => return Error("fused leaf writer sealed run failed"),
+            }
+            if to || st != 0u8 || !list.is_empty(err_b) { return Error("fused leaf writer refused") }
+            let _ = cache_store(cache, scope, key, out_b)?
+            (take out_b, false)
+        },
+    }
+    let got_hex = hex_encode(sha256_vec(obj))
+    if got_hex != pin_hex {
+        return Error("baseline FMA object differs from verified pin (got \(got_hex), expected \(pin_hex), \(list.len(obj)) bytes)")
+    }
+    write_staged_rel(d, clone(out_rel), obj, MODE_STAGE_DATA)?
+    let mut out = "{\"ok\":true,\"out\":"
+    std.json.push_quoted(mut out, out_rel)
+    string.push(mut out, ",\"sha256\":\"\(got_hex)\",\"bytes\":\(list.len(obj)),\"hit\":\(if hit { "true" } else { "false" })}\n")
+    Ok(take out)
+}
+
+pub fn serve_baseline_fma(
+    d: Dir, t: Dir, launcher: prepared_run.Launcher, words: List[String],
+) -> render.Output waits {
+    let mut cache_rel = "target/hirsel-cache"
+    let mut out_rel = "tools/buck2/toolchains/baseline-fma.o"
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" && i + 1 < list.len(words) { cache_rel = clone(words[i + 1]); i += 2 }
+        else if w == "--out" && i + 1 < list.len(words) { out_rel = clone(words[i + 1]); i += 2 }
+        else { return sh_err(2, "unknown option `\(w)` for self-host baseline-fma") }
+    }
+    match run_baseline_fma(d, t, launcher, cache_rel, out_rel) {
+        Ok(take s) => render.Output(status: 0, out: take s, err: ""),
+        Error(msg) => sh_err(1, msg),
+    }
+}
+
+fn run_protected_policy(
+    d: Dir, t: Dir, launcher: prepared_run.Launcher, cache_rel: String, do_write: bool,
+) -> Result[String, String] waits {
+    let (take cache, take boot, take empty_shell, take empty_desc) = sh_empty_ctx(d, t, launcher, cache_rel)?
+    let units: List[(String, Bytes)] = [
+        ("main", read_regular_bounded(d, "tools/self-hosting/protected_policy.hirsel", SOURCE_FILE_LIMIT_BYTES)?),
+    ]
+    let Some((scope, key)) = cache_auth.derive_component_key(
+        boot.digest, boot.digest, empty_desc, empty_shell, "x86_64-unknown-linux-gnu",
+        "protected-policy.v1", list.new(), units, list.new(),
+    ) else { return Error("failed to derive protected-policy cache key") }
+    let (take writer, hit) = match cache_lookup(cache, scope, key)? {
+        Some((take cached, _)) => (take cached, true),
+        None => {
+            let w = compile_via_driver(
+                d, "protected-policy", boot.image, empty_shell, hex_encode(empty_desc),
+                list.new(), units, SOURCE_TOOL_LIMIT_BYTES,
+            )?
+            ce_check_empty_abi(w, "protected policy")?
+            let _ = cache_store(cache, scope, key, w)?
+            (take w, false)
+        },
+    }
+    let (st, to, take stdout_b, take err_b) = match prepared_run.run_sealed_piped(
+        d, writer, ["policy"], list.new(), STAGE_TIMEOUT_MS,
+    ) {
+        Ok(take r) => take r,
+        Error(_) => return Error("protected policy run failed"),
+    }
+    if to || st != 0u8 || !list.is_empty(err_b) { return Error("policy laws failed") }
+    let mut split_at = list.len(stdout_b)
+    for k in 0u64 .. list.len(stdout_b) {
+        if k + 1 < list.len(stdout_b) && stdout_b[k] == 10u8 && stdout_b[k + 1] == 91u8 {
+            split_at = k; break
+        }
+    }
+    if split_at == list.len(stdout_b) { return Error("unexpected protected policy output format") }
+    let mut forms = clone(list.slice(stdout_b, 0, split_at))
+    list.push(mut forms, 10u8)
+    let derived = clone(list.slice(stdout_b, split_at + 1, list.len(stdout_b)))
+    let pairs: List[(String, Bytes)] = [
+        ("crates/hirsel-core-net/src/secret_grant/protected/forms.json", take forms),
+        ("crates/hirsel-core-net/src/secret_grant/protected/derived.json", take derived),
+    ]
+    for p in pairs {
+        if do_write { atomic_write_rel(d, clone(p.0), p.1)? }
+        else if read_regular_bounded(d, clone(p.0), SOURCE_FILE_LIMIT_BYTES)? != p.1 {
+            return Error("stale \(p.0), regenerate with --write")
+        }
+    }
+    Ok("{\"ok\":true,\"forms_sha256\":\"\(hex_encode(sha256_vec(pairs[0].1)))\",\"derived_sha256\":\"\(hex_encode(sha256_vec(pairs[1].1)))\",\"hit\":\(if hit { "true" } else { "false" })}\n")
+}
+
+pub fn serve_protected_policy(
+    d: Dir, t: Dir, launcher: prepared_run.Launcher, words: List[String],
+) -> render.Output waits {
+    let mut cache_rel = "target/hirsel-cache"
+    let mut do_write = false
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" && i + 1 < list.len(words) { cache_rel = clone(words[i + 1]); i += 2 }
+        else if w == "--write" { do_write = true; i += 1 }
+        else { return sh_err(2, "unknown option `\(w)` for self-host protected-policy") }
+    }
+    match run_protected_policy(d, t, launcher, cache_rel, do_write) {
+        Ok(take s) => render.Output(status: 0, out: take s, err: ""),
+        Error(msg) => sh_err(1, msg),
+    }
+}
+
+fn run_prof_image(
+    d: Dir, t: Dir, launcher: prepared_run.Launcher, cache_rel: String, out_rel: String,
+) -> Result[String, String] waits {
+    let cache = cache_open(d, launcher, cache_rel, None, true)?
+    let boot = bootstrap_driver_cached(d, t, launcher, cache, "compiler")?
+    let (shell, desc) = match prepared_run.load_shell(t) {
+        Ok(take p) => take p,
+        Error(_) => return Error("failed to load target shell"),
+    }
+    let (_, take std_entries) = capture_std_library(d)?
+    let snap = load_compiler_snapshot(d, "compiler")?
+    let inputs_hex = st_inputs_fingerprint(d, "compiler", "prof-image", "core/hosts/prof_image", "prof-image")?
+    let (take data, take digest, hit) = st_build_package(
+        d, cache, boot.image, boot.digest, snap.manifest_digest, shell, desc,
+        frame_capture(std_entries), "core/hosts/prof_image", ".", "prof-image", inputs_hex, false,
+    )?
+    write_staged_rel(d, clone(out_rel), data, MODE_STAGE_EXEC)?
+    let mut out = "{\"ok\":true,\"out\":"
+    std.json.push_quoted(mut out, out_rel)
+    string.push(mut out, ",\"sha256\":\"\(hex_encode(digest))\",\"bytes\":\(list.len(data)),\"hit\":\(if hit { "true" } else { "false" })}\n")
+    Ok(take out)
+}
+
+pub fn serve_prof_image(
+    d: Dir, t: Dir, launcher: prepared_run.Launcher, words: List[String],
+) -> render.Output waits {
+    let mut cache_rel = "target/hirsel-cache"
+    let mut out_rel = "target/prof-image"
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" && i + 1 < list.len(words) { cache_rel = clone(words[i + 1]); i += 2 }
+        else if w == "--out" && i + 1 < list.len(words) { out_rel = clone(words[i + 1]); i += 2 }
+        else { return sh_err(2, "unknown option `\(w)` for self-host prof-image") }
+    }
+    match run_prof_image(d, t, launcher, cache_rel, out_rel) {
+        Ok(take s) => render.Output(status: 0, out: take s, err: ""),
+        Error(msg) => sh_err(1, msg),
+    }
+}
