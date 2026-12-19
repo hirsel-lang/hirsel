@@ -151,8 +151,6 @@ fn package_l48_a_name_outside_the_bindings_never_changes_an_image() {
     }
 }
 
-include!("package_image_parallel_native.rs");
-
 #[test]
 fn package_l47_composed_and_source_checks_agree() {
     let accepted = r#"

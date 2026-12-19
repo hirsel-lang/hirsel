@@ -40,25 +40,6 @@ fn object_request(source: &str, dir: &Path, store: &str) -> CheckRequest {
     request
 }
 
-fn stored_objects(store: &Store) -> Vec<ContentHash> {
-    use object::{Object, ObjectKind, ObjectSection};
-    let code = |bytes: &[u8]| {
-        object::File::parse(bytes).is_ok_and(|file| {
-            file.kind() == ObjectKind::Relocatable
-                && file.sections().any(|s| {
-                    s.name()
-                        .is_ok_and(|name| name.starts_with(".text") || name == "__text")
-                        && s.file_range().is_some_and(|(_, size)| size > 0)
-                })
-        })
-    };
-    let blob = crate::store::kind::BLOB;
-    let names = store.blob_names().into_iter();
-    names
-        .filter(|&name| store.get_entry(blob, name).is_some_and(|b| code(&b)))
-        .collect()
-}
-
 include!("prof_native.rs");
 include!("prof_release_bundle.rs");
 include!("foreign_thunk_native.rs");

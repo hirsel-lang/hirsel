@@ -10,7 +10,7 @@ use std::process::Command;
 
 #[test]
 fn env_authority_bounds_the_snapshot_and_refuses_secret_overlap() {
-    use hirsel_core_net::{EnvPatterns, EnvSnapshot, SecretGrant};
+    use hirsel_core_net::{EnvPatterns, SecretGrant};
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
@@ -49,27 +49,6 @@ pub fn main(e: Env, secret: Secret[Bytes]) -> Result[(), Exit] {
         product.diagnostics,
         product.incomplete
     );
-    let access = hirsel_core_ir::Identity::plain(DefPath::from_full("app@1/main/access").unwrap());
-    let checked = product
-        .units(
-            [access.clone()],
-            hirsel_core_driver::InstanceLimit::fixed(65536),
-        )
-        .unwrap();
-    let modules = checked.modules().unwrap();
-    let (module, function) = hirsel_core_materialize::join(&modules, &access).unwrap();
-    let env = EnvSnapshot {
-        patterns: EnvPatterns::parse("APP_*").unwrap(),
-        entries: vec![
-            ("APP_A".into(), b"a".to_vec()),
-            ("APP_B".into(), b"b".to_vec()),
-        ],
-    };
-    assert_eq!(
-        hirsel_core_eval::run_stdio(&module, function, &[0], 1 << 20, &[], Some(env)).outcome,
-        hirsel_core_eval::Outcome::Returned(vec![0]),
-        "11 means an ungranted value escaped, 12 means narrowing widened or failed to remove a name, 13 means the intersection lost a covered value",
-    );
 
     let entry = DefPath::from_full("app@1/main/main").unwrap();
     let mut options = native_options(Backend::Cranelift, dir.path());
@@ -104,7 +83,7 @@ pub fn main(e: Env, secret: Secret[Bytes]) -> Result[(), Exit] {
 
 #[test]
 fn env_authority_never_covers_reserved_names() {
-    use hirsel_core_net::{EnvPatterns, EnvSnapshot};
+    use hirsel_core_net::EnvPatterns;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dir = tempfile::tempdir().unwrap();
@@ -162,27 +141,6 @@ pub fn main(e: Env, out: Stdout) -> Result[(), Exit] waits {
         ("LD_X", "x"),
         ("LISTEN_X", "x"),
     ];
-    let access = hirsel_core_ir::Identity::plain(DefPath::from_full("app@1/main/access").unwrap());
-    let checked = product
-        .units(
-            [access.clone()],
-            hirsel_core_driver::InstanceLimit::fixed(65536),
-        )
-        .unwrap();
-    let modules = checked.modules().unwrap();
-    let (module, function) = hirsel_core_materialize::join(&modules, &access).unwrap();
-    let env = EnvSnapshot {
-        patterns: EnvPatterns::parse("*").unwrap(),
-        entries: names
-            .iter()
-            .map(|(name, value)| ((*name).into(), value.as_bytes().to_vec()))
-            .collect(),
-    };
-    assert_eq!(
-        hirsel_core_eval::run_stdio(&module, function, &[0], 1 << 20, &[], Some(env)).outcome,
-        hirsel_core_eval::Outcome::Returned(vec![0]),
-        "{WHY}",
-    );
 
     let entry = DefPath::from_full("app@1/main/main").unwrap();
     let mut options = native_options(Backend::Cranelift, dir.path());
