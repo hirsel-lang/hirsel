@@ -1,0 +1,238 @@
+// Core's `IntArith` as Direct operations. Core computes the exact result, and a result
+// outside the lane's range overflows: wrapping keeps its low bits, saturating clamps it
+// and checked keeps the low bits with an overflow flag. Division is checked only, and a
+// zero divisor or `MIN / -1` gives 0 with the flag set.
+//
+// Direct keeps a narrow value as its sign- or zero-extended word. Each operation uses
+// three primitives: 64-bit wrapping `+ - *` (an I64 Binary without a failure block),
+// bitwise words and comparisons. A narrow sum, difference or product of at most 32 bits
+// is exact in a word, so it overflows when narrowing changes it. A word sum or difference
+// overflows by its carry or its sign. A word product overflows when dividing it back
+// does not give the other operand. Shifts and divisions take the failure block `fail`,
+// and no operand ever makes them fail: the divisor is never 0 or -1.
+
+type Emit {
+    insts: List[hcompiler.ir.Inst],
+    next: u32,
+    fail: Option[hcompiler.ir.BlockId],
+}
+
+const WRAPPING: u8 = 0
+const SATURATING: u8 = 1
+const CHECKED: u8 = 2
+const DIV: u8 = 3
+
+fn named(mut e: Emit, dst: Option[hcompiler.ir.ValueId]) -> hcompiler.ir.ValueId {
+    match dst {
+        Some(v) => v,
+        None => {
+            let v = hcompiler.ir.ValueId(id: e.next)
+            e.next += 1
+            v
+        },
+    }
+}
+
+fn word(mut e: Emit, bits: u64) -> hcompiler.ir.ValueId {
+    let v = named(mut e, None)
+    list.push(mut e.insts, hcompiler.ir.Const(result: v, bits: bits))
+    v
+}
+
+fn op(mut e: Emit, o: hcompiler.ir.BinaryOp, ty: hcompiler.ir.Int, l: hcompiler.ir.ValueId,
+      r: hcompiler.ir.ValueId, fail: Option[hcompiler.ir.BlockId],
+      dst: Option[hcompiler.ir.ValueId]) -> hcompiler.ir.ValueId {
+    let v = named(mut e, dst)
+    list.push(mut e.insts, hcompiler.ir.Binary(op: o, ty: ty, result: v, left: l, right: r, fail: fail))
+    v
+}
+
+// 64-bit wrapping `+ - *`.
+fn wrap(mut e: Emit, o: hcompiler.ir.BinaryOp, l: hcompiler.ir.ValueId, r: hcompiler.ir.ValueId,
+        dst: Option[hcompiler.ir.ValueId]) -> hcompiler.ir.ValueId {
+    op(mut e, o, hcompiler.ir.I64, l, r, None, dst)
+}
+
+fn bits(mut e: Emit, o: hcompiler.ir.BinaryOp, l: hcompiler.ir.ValueId, r: hcompiler.ir.ValueId,
+        dst: Option[hcompiler.ir.ValueId]) -> hcompiler.ir.ValueId {
+    op(mut e, o, hcompiler.ir.U64, l, r, None, dst)
+}
+
+fn cmp(mut e: Emit, o: hcompiler.ir.CompareOp, ty: hcompiler.ir.Int, l: hcompiler.ir.ValueId,
+       r: hcompiler.ir.ValueId, dst: Option[hcompiler.ir.ValueId]) -> hcompiler.ir.ValueId {
+    let v = named(mut e, dst)
+    list.push(mut e.insts, hcompiler.ir.Compare(op: o, ty: ty, result: v, left: l, right: r))
+    v
+}
+
+fn signed(ty: hcompiler.ir.Int) -> bool {
+    hcompiler.direct.signed(ty)
+}
+
+fn width(ty: hcompiler.ir.Int) -> u64 {
+    hcompiler.direct.width_of(ty)
+}
+
+// The largest value of `ty` and the smallest, as words.
+fn max_of(ty: hcompiler.ir.Int) -> u64 {
+    let w = width(ty)
+    if signed(ty) { (1u64 << (w - 1)) - 1 } else if w == 64 { 0xFFFFFFFFFFFFFFFFu64 } else { (1u64 << w) - 1 }
+}
+
+fn min_of(ty: hcompiler.ir.Int) -> u64 {
+    if signed(ty) { ~max_of(ty) } else { 0 }
+}
+
+// Word `v` as a value of narrow `ty`: its low bits, sign- or zero-extended.
+fn narrow(mut e: Emit, ty: hcompiler.ir.Int, v: hcompiler.ir.ValueId,
+          dst: Option[hcompiler.ir.ValueId]) -> hcompiler.ir.ValueId {
+    let w = width(ty)
+    if !signed(ty) {
+        let mask = word(mut e, max_of(ty))
+        return bits(mut e, hcompiler.ir.BitAnd, v, mask, dst)
+    }
+    let by = word(mut e, 64 - w)
+    let fail = e.fail
+    let up = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, v, by, fail, None)
+    op(mut e, hcompiler.ir.Shr, hcompiler.ir.I64, up, by, fail, dst)
+}
+
+// 0 - flag: every bit set when `flag` is 1, none when it is 0.
+fn spread(mut e: Emit, flag: hcompiler.ir.ValueId) -> hcompiler.ir.ValueId {
+    let zero = word(mut e, 0)
+    wrap(mut e, hcompiler.ir.Sub, zero, flag, None)
+}
+
+// `l / r` in `ty` with any divisor: 0 divides by 1 and a signed -1 divides by 1 and
+// negates, wrapping `MIN / -1` to MIN. Returns the quotient, whether `r` is 0 and
+// whether it is -1.
+fn quotient(mut e: Emit, ty: hcompiler.ir.Int, l: hcompiler.ir.ValueId, r: hcompiler.ir.ValueId,
+            zero: Option[hcompiler.ir.ValueId]) -> (hcompiler.ir.ValueId, hcompiler.ir.ValueId, hcompiler.ir.ValueId) {
+    let none = word(mut e, 0)
+    let z = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, r, none, zero)
+    let d = bits(mut e, hcompiler.ir.BitOr, r, z, None)
+    if !signed(ty) {
+        let fail = e.fail
+        return (op(mut e, hcompiler.ir.Div, ty, l, d, fail, None), z, none)
+    }
+    let all = word(mut e, 0xFFFFFFFFFFFFFFFFu64)
+    let m1 = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, r, all, None)
+    let neg = spread(mut e, m1)
+    let one = word(mut e, 1)
+    let flip = bits(mut e, hcompiler.ir.BitXor, d, one, None)
+    let unit = bits(mut e, hcompiler.ir.BitAnd, flip, neg, None)
+    let d1 = bits(mut e, hcompiler.ir.BitXor, d, unit, None)
+    let fail = e.fail
+    let q = op(mut e, hcompiler.ir.Div, ty, l, d1, fail, None)
+    let turned = bits(mut e, hcompiler.ir.BitXor, q, neg, None)
+    let q1 = wrap(mut e, hcompiler.ir.Sub, turned, neg, None)
+    let v = if width(ty) < 64 { narrow(mut e, ty, q1, None) } else { q1 }
+    (v, z, m1)
+}
+
+// The wrapped `l o r` of `+ - *` into `vd` and, when `need`, its overflow into `fd`.
+fn overflowing(mut e: Emit, o: hcompiler.ir.BinaryOp, ty: hcompiler.ir.Int, l: hcompiler.ir.ValueId,
+               r: hcompiler.ir.ValueId, need: bool, vd: Option[hcompiler.ir.ValueId],
+               fd: Option[hcompiler.ir.ValueId]) -> (hcompiler.ir.ValueId, Option[hcompiler.ir.ValueId]) {
+    if width(ty) < 64 {
+        let exact = wrap(mut e, o, l, r, None)
+        let v = narrow(mut e, ty, exact, vd)
+        if !need { return (v, None) }
+        return (v, Some(cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, exact, v, fd)))
+    }
+    let v = wrap(mut e, o, l, r, vd)
+    if !need { return (v, None) }
+    let zero = word(mut e, 0)
+    let f = if o == hcompiler.ir.Mul {
+        let (q, _, m1) = quotient(mut e, ty, v, l, None)
+        let other = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, q, r, None)
+        let some = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, l, zero, None)
+        let lost = bits(mut e, hcompiler.ir.BitAnd, other, some, None)
+        if signed(ty) {
+            let least = word(mut e, min_of(ty))
+            let at_least = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, r, least, None)
+            let edge = bits(mut e, hcompiler.ir.BitAnd, m1, at_least, None)
+            bits(mut e, hcompiler.ir.BitOr, lost, edge, fd)
+        } else {
+            bits(mut e, hcompiler.ir.BitAnd, other, some, fd)
+        }
+    } else if !signed(ty) {
+        if o == hcompiler.ir.Add { cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, v, l, fd) }
+        else { cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, l, r, fd) }
+    } else {
+        let a = if o == hcompiler.ir.Add { bits(mut e, hcompiler.ir.BitXor, l, v, None) }
+                else { bits(mut e, hcompiler.ir.BitXor, l, r, None) }
+        let c = if o == hcompiler.ir.Add { bits(mut e, hcompiler.ir.BitXor, r, v, None) }
+                else { bits(mut e, hcompiler.ir.BitXor, l, v, None) }
+        let both = bits(mut e, hcompiler.ir.BitAnd, a, c, None)
+        cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.I64, both, zero, fd)
+    }
+    (v, Some(f))
+}
+
+// The bound a saturating `l o r` clamps to when it overflows.
+fn bound(mut e: Emit, o: hcompiler.ir.BinaryOp, ty: hcompiler.ir.Int, l: hcompiler.ir.ValueId,
+         r: hcompiler.ir.ValueId) -> hcompiler.ir.ValueId {
+    if !signed(ty) { return word(mut e, if o == hcompiler.ir.Sub { 0 } else { max_of(ty) }) }
+    let zero = word(mut e, 0)
+    let low = match o {
+        hcompiler.ir.Add => cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.I64, r, zero, None),
+        hcompiler.ir.Sub => cmp(mut e, hcompiler.ir.Ge, hcompiler.ir.I64, r, zero, None),
+        _ => {
+            let sign = bits(mut e, hcompiler.ir.BitXor, l, r, None)
+            cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.I64, sign, zero, None)
+        },
+    }
+    let top = word(mut e, max_of(ty))
+    let mask = spread(mut e, low)
+    bits(mut e, hcompiler.ir.BitXor, top, mask, None)
+}
+
+fn done(take e: Emit) -> Result[(List[hcompiler.ir.Inst], u32), String] {
+    let Emit(insts, next, ..) = take e
+    Ok((take insts, next))
+}
+
+/// Whether `arith` of `ty` needs a failure block for its shifts and divisions.
+pkg fn arith_fails(o: u8, mode: u8, ty: hcompiler.ir.Int) -> bool {
+    o == DIV || (signed(ty) && width(ty) < 64) || (o == 2 && mode != WRAPPING && width(ty) == 64)
+}
+
+/// Core `IntArith` operation `o` (Add, Sub, Mul, Div) in `mode` (Wrapping, Saturating,
+/// Checked) of `ty` on `l` and `r`, into `result` and the overflow `flag` a checked
+/// operation has, as Direct instructions; new values are numbered from `next`.
+pkg fn arith(o: u8, mode: u8, ty: hcompiler.ir.Int, result: hcompiler.ir.ValueId,
+             flag: Option[hcompiler.ir.ValueId], l: hcompiler.ir.ValueId, r: hcompiler.ir.ValueId,
+             fail: Option[hcompiler.ir.BlockId], next: u32) -> Result[(List[hcompiler.ir.Inst], u32), String] {
+    if mode > CHECKED || o > DIV { return Error("IntArith op \(o) mode \(mode)") }
+    if (mode == CHECKED) != option.is_some(flag) { return Error("IntArith: a flag iff checked") }
+    if o == DIV && mode != CHECKED { return Error("IntArith: unchecked Div") }
+    if arith_fails(o, mode, ty) && fail == None { return Error("IntArith without a failure block") }
+    let mut e = Emit(insts: list.new(), next: next, fail: fail)
+    if o == DIV {
+        let (v, z, m1) = quotient(mut e, ty, l, r, if signed(ty) { None } else { flag })
+        let f = if signed(ty) {
+            let least = word(mut e, min_of(ty))
+            let edge = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, l, least, None)
+            let over = bits(mut e, hcompiler.ir.BitAnd, m1, edge, None)
+            bits(mut e, hcompiler.ir.BitOr, z, over, flag)
+        } else { z }
+        let one = word(mut e, 1)
+        let keep = wrap(mut e, hcompiler.ir.Sub, f, one, None)
+        let _ = bits(mut e, hcompiler.ir.BitAnd, v, keep, Some(result))
+        return done(take e)
+    }
+    let bo = match o { 0 => hcompiler.ir.Add, 1 => hcompiler.ir.Sub, _ => hcompiler.ir.Mul }
+    if mode != SATURATING {
+        let _ = overflowing(mut e, bo, ty, l, r, mode == CHECKED, Some(result), flag)
+        return done(take e)
+    }
+    let (v, f) = overflowing(mut e, bo, ty, l, r, true, None, None)
+    let Some(f) = f else { return Error("IntArith: saturating without overflow") }
+    let sat = bound(mut e, bo, ty, l, r)
+    let apart = bits(mut e, hcompiler.ir.BitXor, v, sat, None)
+    let mask = spread(mut e, f)
+    let pick = bits(mut e, hcompiler.ir.BitAnd, apart, mask, None)
+    let _ = bits(mut e, hcompiler.ir.BitXor, v, pick, Some(result))
+    done(take e)
+}
