@@ -138,13 +138,13 @@ BOUNDS["park_one"] = {**BOUNDS["stream"], "MaxSettle": "1", "MaxPark": "1"}
 # `horizon` lengthens the window (1 day, then 3) and `horizon_shorten` shortens it (3, then 1): a
 # base is promised one tick less than the cut that drops it waits, so a broken rule shows only
 # where the two windows differ by 2. `horizon_count` adds `retain` 2 beside the window.
-# `horizon_retire` removes the Place; `horizon_retire3` decides a longer revision and a shorter one
-# that no MANIFEST installs.
+# `horizon_retire` removes a cut-founded Place whose head records a pool home; `horizon_retire3`
+# decides a longer revision and a shorter one that no MANIFEST installs.
 BOUNDS["horizon"] = {"MaxTime": "4", "MaxCuts": "4", "MaxClaims": "1", "Revisions": "2", "D1": "1", "D2": "3",
-                     "D3": "0", "Retain": "1", "ChunkRows": "2", "Retire": "FALSE"}
+                     "D3": "0", "Retain": "1", "ChunkRows": "2", "Retire": "FALSE", "PoolHome": "FALSE"}
 BOUNDS["horizon_shorten"] = {**BOUNDS["horizon"], "D1": "3", "D2": "1"}
 BOUNDS["horizon_count"] = {**BOUNDS["horizon"], "Retain": "2"}
-BOUNDS["horizon_retire"] = {**BOUNDS["horizon"], "MaxCuts": "3", "D2": "2", "Retire": "TRUE"}
+BOUNDS["horizon_retire"] = {**BOUNDS["horizon"], "MaxCuts": "3", "D2": "2", "Retire": "TRUE", "PoolHome": "TRUE"}
 BOUNDS["horizon_retire3"] = {**BOUNDS["horizon"], "MaxCuts": "2", "Revisions": "3", "D3": "1", "Retire": "TRUE"}
 INVARIANTS = {
     "StoreRetention": ["RetainReachable", "SnapReadable", "ImageComplete", "AckedDurable",
@@ -167,7 +167,8 @@ INVARIANTS = {
     "StoreInPlace": ["SnapshotStable", "StampFunctional", "CutComplete", "CutSnapshotStable",
                      "PlanPinned", "PlanCrashRecovers", "TendRelieves"],
     "StoreHorizon": ["WindowKept", "RetainedMonotone", "HorizonMonotone", "RunConsecutive", "HeadClosure",
-                     "IndexComplete", "TombstoneHasReceipt", "NoEarlyErase", "RestoreExact"],
+                     "IndexComplete", "TombstoneHasReceipt", "NoEarlyErase", "RestoreExact",
+                     "TombstoneCustody"],
 }
 # Action properties a baseline also checks.
 PROPERTIES = {"StoreInPlace": ["CutPublishes"]}

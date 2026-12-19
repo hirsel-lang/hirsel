@@ -8,6 +8,8 @@
    revision r + 1 only over r; a cut counts Fleet time only from a proof naming a
    revision its MANIFEST has installed. A removal stores a receipt before the
    terminal CAS and erases only after Fleet time passes the end of every window.
+   A cut-founded child's head records its tenant pool as its pack home, and only a
+   seat holding custody of that pool installs its tombstone.
 
    The oracle is Fleet's own log (`decided`, `now`) and the true Fleet time of
    each cut (`cutAt`). It reads nothing a holder recorded or computed. `Expiry(b)`
@@ -25,6 +27,7 @@ CONSTANTS MaxTime,     \* the Fleet clock runs 1..MaxTime
           Retain,      \* the `retain` count k (the new base and k - 1 earlier ones)
           ChunkRows,   \* rows in one base-index chunk (32,768 in the format)
           Retire,      \* whether Fleet orders the Place removed
+          PoolHome,    \* the head records pool "p" as its pack home, not its own prefix
           Mutant
 
 VARIABLES now,        \* Fleet time
@@ -54,19 +57,22 @@ VARIABLES now,        \* Fleet time
           janitor,    \* a janitor entry for P exists
           erasedAt,   \* Fleet time of the sweep, 0 before it
           hadReceipt, \* ghost: the true receipt was stored when the sweep began
-          restored    \* the head a restore of the retired Place planned from
+          restored,   \* the head a restore of the retired Place planned from
+          tombBy      \* ghost: the pack home the terminal install took and the seat that ran it
 
 vars == <<now, decided, instVer, cutVer, head, view, alive, claims, stamp, cutAt, gone, goneChunk, pending,
           prevRet, byTime, late, signed, cand, pairs, receipts, tomb, casAt, pin, desig,
-          janitor, erasedAt, hadReceipt, restored>>
+          janitor, erasedAt, hadReceipt, restored, tombBy>>
 
 fleet == <<now, decided>>
 place == <<instVer, cutVer, head, view, alive, claims, stamp, cutAt, prevRet, byTime>>
 objects == <<gone, goneChunk, pending, late>>
 removal == <<signed, cand, pairs, receipts, tomb, casAt, pin, desig, janitor, erasedAt,
-             hadReceipt, restored>>
+             hadReceipt, restored, tombBy>>
 
 Holders == {"A", "B"}
+Pools == {"p", "q"}   \* a seat holds custody of one pool; "q" is another tenant's
+Home == IF PoolHome THEN "p" ELSE "own"
 Days == SubSeq(<<D1, D2, D3>>, 1, Revisions)
 Inf == 1000      \* a base still current has no end
 Max(a, b) == IF a > b THEN a ELSE b
@@ -220,7 +226,7 @@ Sign ==
     /\ Retire /\ signed.at = 0
     /\ signed' = [at |-> now, days |-> DaysOf(Len(decided))]
     /\ UNCHANGED <<fleet, place, objects, cand, pairs, receipts, tomb, casAt, pin, desig,
-                   janitor, erasedAt, hadReceipt, restored>>
+                   janitor, erasedAt, hadReceipt, restored, tombBy>>
 
 \* The eraser reads the head and draws a removal holder for it: one candidate.
 Observe ==
@@ -228,21 +234,28 @@ Observe ==
     /\ pairs' = pairs + 1
     /\ cand' = [pair |-> pairs + 1, obs |-> head]
     /\ UNCHANGED <<fleet, place, objects, signed, receipts, tomb, casAt, pin, desig, janitor,
-                   erasedAt, hadReceipt, restored>>
+                   erasedAt, hadReceipt, restored, tombBy>>
 
 \* The receipt for the candidate, create-only, named by its pair.
 WriteReceipt ==
     /\ cand.pair # 0 /\ erasedAt = 0 /\ cand \notin receipts
     /\ receipts' = receipts \cup {cand}
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, tomb, casAt, pin, desig, janitor,
-                   erasedAt, hadReceipt, restored>>
+                   erasedAt, hadReceipt, restored, tombBy>>
 
 \* The terminal CAS replaces exactly the head the candidate read, after its receipt.
-TerminalCAS ==
+\* The erase claim offers a pool or none, and the seat that runs it holds custody of
+\* one pool. The runner refuses an offered pool its seat does not hold, and the
+\* install admits a recorded pool only under that same offer; an own home stays own
+\* whatever is offered. A refusal is `Foreign` and changes nothing.
+TerminalCAS(offer, seat) ==
     /\ cand.pair # 0 /\ tomb = 0 /\ cand.obs = head
     /\ Mutant = "cas_before_receipt" \/ cand \in receipts
+    /\ offer = "none" \/ offer = seat
+    /\ Home = "own" \/ offer = Home
     /\ tomb' = cand.pair
     /\ casAt' = now
+    /\ tombBy' = [home |-> IF Home = "own" THEN "own" ELSE offer, seat |-> seat]
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, pin, desig, janitor,
                    erasedAt, hadReceipt, restored>>
 
@@ -252,7 +265,7 @@ Pin ==
     /\ pin' = now
     /\ janitor' = (Mutant = "janitor_at_tombstone")
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, tomb, casAt, desig,
-                   erasedAt, hadReceipt, restored>>
+                   erasedAt, hadReceipt, restored, tombBy>>
 
 \* The end of every window. Store derives its part from the receipt's bytes (the
 \* final head's MANIFEST record and the Retirement); Fleet derives its part from
@@ -271,7 +284,7 @@ Designate ==
     /\ pin # 0 /\ ~desig /\ now >= End
     /\ desig' = TRUE /\ janitor' = TRUE
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, tomb, casAt, pin,
-                   erasedAt, hadReceipt, restored>>
+                   erasedAt, hadReceipt, restored, tombBy>>
 
 \* The sweep of P: finish_erase under the designation, or the janitor's entry.
 Sweep ==
@@ -283,7 +296,7 @@ Sweep ==
     /\ receipts' = {}
     /\ pending' = {}
     /\ UNCHANGED <<fleet, place, goneChunk, late, signed, cand, pairs, tomb, casAt, pin, desig,
-                   janitor, restored>>
+                   janitor, restored, tombBy>>
 
 \* A restore of the retired Place plans from the receipt Fleet's row names: the one
 \* at the pinned tombstone's pair.
@@ -292,7 +305,7 @@ Restore(rc) ==
     /\ rc.pair = tomb \/ Mutant = "list_found_source"
     /\ restored' = rc.obs
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, tomb, casAt, pin,
-                   desig, janitor, erasedAt, hadReceipt>>
+                   desig, janitor, erasedAt, hadReceipt, tombBy>>
 
 (* ---- Spec ---- *)
 
@@ -309,12 +322,14 @@ Init ==
     /\ cand = [pair |-> 0, obs |-> NoHead] /\ pairs = 0 /\ receipts = {}
     /\ tomb = 0 /\ casAt = 0 /\ pin = 0 /\ desig = FALSE /\ janitor = FALSE
     /\ erasedAt = 0 /\ hadReceipt = FALSE /\ restored = NoHead
+    /\ tombBy = [home |-> "own", seat |-> "none"]
 
 Next ==
     \/ Tick \/ Decide
     \/ \E h \in Holders : Claim(h) \/ \E inst \in BOOLEAN, t \in 0..MaxTime : Cut(h, inst, t)
     \/ \E p \in pending : ApplyDelete(p)
-    \/ Sign \/ Observe \/ WriteReceipt \/ TerminalCAS \/ Pin \/ Designate \/ Sweep
+    \/ Sign \/ Observe \/ WriteReceipt \/ Pin \/ Designate \/ Sweep
+    \/ \E offer \in {"none"} \cup Pools, seat \in Pools : TerminalCAS(offer, seat)
     \/ \E rc \in receipts : Restore(rc)
 
 Spec == Init /\ [][Next]_vars
@@ -377,6 +392,10 @@ IndexComplete == erasedAt = 0 => \A b \in head.ret : Chunk(b) >= head.first /\ C
 
 \* A tombstone has the receipt its pair names, holding the head it replaced.
 TombstoneHasReceipt == (tomb # 0 /\ erasedAt = 0) => [pair |-> tomb, obs |-> head] \in receipts
+
+\* A tombstone keeps the head's recorded pack home, and over a pool it is installed
+\* only by a seat holding custody of that pool.
+TombstoneCustody == tomb # 0 => tombBy.home = Home /\ (Home = "own" \/ tombBy.seat = Home)
 
 \* No erase before the receipt and the end of every window.
 NoEarlyErase == erasedAt # 0 => hadReceipt /\ \A b \in 1..N : Expiry(b) <= erasedAt

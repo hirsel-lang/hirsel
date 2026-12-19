@@ -142,8 +142,8 @@ witnesses still hold, but their state counts predate it.
 | `StoreHorizon` lengthen (`horizon`: 4 ticks, 4 bases, 1 claim, revisions of 1 then 3 days, `retain` 1, 2 rows a chunk) | no error; 771,865 distinct states, depth 15, about 26 s on 2 workers |
 | `StoreHorizon` shorten (`horizon_shorten`: 3 then 1 days) | no error; 767,617 distinct states, depth 15, about 28 s |
 | `StoreHorizon` with `retain` 2 (`horizon_count`) | no error; 346,734 distinct states, depth 14, about 13 s |
-| `StoreHorizon` removal (`horizon_retire`: 3 bases, revisions of 1 then 2 days, a removal) | no error; 15,682,993 distinct states, depth 22, about 5 min on 2 workers |
-| `StoreHorizon` removal across three revisions (`horizon_retire3`: 2 bases, 1, 3 then 1 days) | no error; 1,170,496 distinct states, depth 20, about 20 s |
+| `StoreHorizon` removal (`horizon_retire`: 3 bases, revisions of 1 then 2 days, a removal, pool home) | no error; 15,682,993 distinct states, depth 22, about 6 min on 2 workers |
+| `StoreHorizon` removal across three revisions (`horizon_retire3`: 2 bases, 1, 3 then 1 days, own home) | no error; 1,865,098 distinct states, depth 20, about 32 s on 2 workers |
 | `StoreHorizon` mutants and witnesses | 14 of 14 caught, each in under 25 s, and 9 of 9 reached, each in under 3 s |
 | Mutants | 74 of 74 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 8 each `StoreStreamPark` and `StoreInPlace`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
 | Reachability witnesses | 69 of 69 reached with `Track = TRUE`, each in under 8 s: 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
@@ -208,7 +208,12 @@ window" and §15.3 "A retired Place as a source". Run it alone:
 may install the next revision, record a scoped time, date the row of the base it supersedes, select
 the run and trim the index; DELETEs that reach the service at any later time; and a removal: the
 signed `Retirement`, candidates and their receipts, the terminal CAS, the pin, the designation, the
-janitor entry, the sweep and a restore from a receipt.
+janitor entry, the sweep and a restore from a receipt. Under `PoolHome` the head records the tenant
+pool "p" as its pack home, as a cut-founded child's does. The terminal CAS runs on a seat that
+holds custody of one pool, "p" or another tenant's "q", under an erase claim that offers "p", "q"
+or no pool. The runner refuses an offered pool its seat does not hold (`erase_seat`,
+`seat_custody_owns`), and `terminal_install` admits a recorded pool only under that same offer
+(`history_admit_home`). Either refusal is `Foreign` and changes nothing.
 
 **The oracle reads nothing a holder recorded.** `Expiry(b)` is computed from Fleet's own revisions
 (`decided`), the true Fleet time of each cut (`cutAt`) and which head version first installed each
@@ -225,6 +230,7 @@ installed it, and for a later revision decided while s was still inside a window
 | `TombstoneHasReceipt` | An installed tombstone has the receipt its pair names, holding the head it replaced. |
 | `NoEarlyErase` | No erase before the receipt and the end of every window. |
 | `RestoreExact` | A restore of a retired Place plans from the head the tombstone replaced. |
+| `TombstoneCustody` | A tombstone keeps the head's recorded pack home, and over a pool only a seat holding custody of that pool installs it. Dropping the runner's custody check lets a seat of pool "q" install a tombstone over pool "p" at depth 5 (`horizon_retire`, checked red once, not kept as a mutant). |
 
 **What the model found in the text.** (1) The erase window counts from the pin's `retired_at_ms`.
 Counting from the `Retirement`'s `signed_at_ms` erases early, because the Place serves and cuts
