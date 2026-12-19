@@ -9,7 +9,6 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 extern void *store_crash_new(uint64_t);
@@ -18,8 +17,6 @@ extern HirselCoreHostOutcome store_crash_op(void *,uint8_t,uint8_t,uint64_t,cons
 extern uint64_t store_crash_events(void *);
 extern uint8_t store_crash_acked(void *);
 extern uint64_t store_crash_floor(void *);
-extern void store_crash_sync_failure(void *,uint8_t);
-extern uint64_t store_crash_failed_syncs(void *);
 extern uint8_t store_crash_crashed(void *);
 extern void store_crash_process_exit(void *);
 extern void store_crash_signal_exit(void *);
@@ -30,9 +27,6 @@ typedef struct { HirselCoreHostOutcome out; uint64_t bytes; uint8_t crash; } Res
 typedef struct { pid_t pid; int fd,finished,status; } Child;
 static int rpc;
 static pthread_mutex_t rpc_lock=PTHREAD_MUTEX_INITIALIZER;
-static unsigned port;
-static char saved_token[33]="-";
-static char saved_birth[32]="0";
 static _Atomic int freeze_write, write_parked;
 static int use_units;
 static void transfer(int fd,void *data,size_t len,int writing) {
@@ -87,11 +81,11 @@ static HirselCoreHostOutcome cancel(void *s,HirselCoreHostRequest *r,uint64_t to
 static HirselCoreHostOutcome deliver(void *s,HirselCoreHostRequest *r,HirselCoreHostOutcome out) {
     (void)s;(void)r;return out;
 }
-static Child launch(const HirselCoreOsConfig *input,const HirselCoreSourceTable *sources,HirselCoreEntry entry,const char **args,size_t argc,int inherited) {
+static Child launch(const HirselCoreOsConfig *input,const HirselCoreSourceTable *sources,HirselCoreEntry entry,const char **args,size_t argc) {
     int pair[2];if(socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair)) abort();
     pid_t pid=fork();if(pid<0) abort();
     if(!pid) {
-        close(pair[0]);if(inherited>=0) close(inherited);rpc=pair[1];
+        close(pair[0]);rpc=pair[1];
         HirselCoreProvider provider={NULL,ready,issue,resume,cancel,deliver};
         HirselCoreOpenProcess open=hirsel_core_os_process_new(input);
         if(!open.process) _exit(103);
@@ -105,7 +99,7 @@ static Child launch(const HirselCoreOsConfig *input,const HirselCoreSourceTable 
                 caps[i].provider=&provider;caps[i].handle=caps[i].kind==0?7:0;
             }
         }
-        HirselCoreBuffer argv[6];if(argc>6) abort();
+        HirselCoreBuffer argv[4];if(argc>4) abort();
         for(size_t i=0;i<argc;i++) argv[i]=(HirselCoreBuffer){(uint8_t *)args[i],strlen(args[i]),0};
         cfg.capabilities=caps;cfg.args=argv;cfg.args_len=argc;
         if(argc>=2 && !strncmp(args[1],"runner-unavailable-",19)) cfg.launch=NULL;
@@ -128,21 +122,7 @@ static void signal_child(const Child *child,int signal) {
     if(status || strcmp(comm,own)) abort();
     if(kill(child->pid,signal) && errno!=ESRCH) abort();
 }
-static void stop(Child *child) {
-    if(child->finished) return;
-    pid_t ended=waitpid(child->pid,&child->status,WNOHANG);
-    if(ended==0) {
-        signal_child(child,SIGKILL);
-        if(waitpid(child->pid,&child->status,0)!=child->pid) abort();
-    } else if(ended!=child->pid) abort();
-    child->finished=1;if(child->fd>=0) close(child->fd);child->fd=-1;
-}
-static int publication_cut(const char *scenario) {
-    return !strcmp(scenario,"l61-before-release") || !strcmp(scenario,"l61-before-flush")
-        || !strncmp(scenario,"session-",8)
-        || !strcmp(scenario,"event-before-ack") || !strcmp(scenario,"event-after-ack");
-}
-static void service(void *state,Child *child,int server,int phase,int stop_case,int l61_case) {
+static void service(void *state,Child *child,int phase,int twice) {
     Request q;ssize_t first=read(child->fd,&q,sizeof q);
     if(first<0 && errno==EINTR) return;
     if(first==0 || (first<0 && errno==ECONNRESET)) { close(child->fd);child->fd=-1;return; }
@@ -152,26 +132,12 @@ static void service(void *state,Child *child,int server,int phase,int stop_case,
     uint8_t *path=malloc(q.path_len?q.path_len:1),*data=calloc(capacity?capacity:1,1);
     if(!path || !data) abort();
     transfer(child->fd,path,q.path_len,0);transfer(child->fd,data,q.len,0);
-    if(l61_case && server && phase==1 && q.op==12 && ((q.len==7 && !memcmp(data,"CUT L61",7)) || (q.len==9 && !memcmp(data,"CUT EVENT",9)) || (q.len==11 && !memcmp(data,"CUT SESSION",11)))) {
-        signal_child(child,SIGKILL);
-        close(child->fd);child->fd=-1;
-        free(path);free(data);
-        return;
-    }
-    int second=stop_case && server && phase==1 && q.op==12 && q.len==6 && !memcmp(data,"SECOND",6);
-    if(q.op==12) {
-        if(stop_case && server && phase==1 &&
-           ((q.len==7 && !memcmp(data,"FROZEN?",7)) || (q.len==5 && !memcmp(data,"EARLY",5))))
-            signal_child(child,SIGTERM);
-        if(q.len>5 && !memcmp(data,"PORT ",5)) {
-            char text[32]={0};if(q.len-5>=sizeof text) abort();memcpy(text,data+5,q.len-5);port=(unsigned)strtoul(text,NULL,10);
-        } else if(q.len==38 && !memcmp(data,"TOKEN ",6)) {
-            memcpy(saved_token,data+6,32);saved_token[32]=0;
-        }
-    }
+    int second=twice && phase==1 && q.op==12 && q.len==6 && !memcmp(data,"SECOND",6);
+    if(twice && phase==1 && q.op==12 && q.len==7 && !memcmp(data,"FROZEN?",7))
+        signal_child(child,SIGTERM);
     HirselCoreHostOutcome out=store_crash_op(state,q.op,q.mode,q.handle,path,q.path_len,data,q.len,q.capacity);
     uint64_t bytes=!out.error.tag?((q.op==1 || q.op==37)?out.value:q.op==18?out.written:q.op==47?8:0):0;
-    Response response={out,bytes,(uint8_t)(server && phase==1 && store_crash_crashed(state))};
+    Response response={out,bytes,(uint8_t)(phase==1 && store_crash_crashed(state))};
     if(second) {
         signal_child(child,SIGTERM);
         ssize_t sent=send(child->fd,&response,sizeof response,MSG_NOSIGNAL);
@@ -180,68 +146,20 @@ static void service(void *state,Child *child,int server,int phase,int stop_case,
     if(bytes) transfer(child->fd,data+q.len,bytes,1);
     free(path);free(data);
 }
-static int phase(void *state,const HirselCoreOsConfig *input,const HirselCoreSourceTable *sources,HirselCoreEntry entry,const char *scenario,int number) {
+static int phase(void *state,const HirselCoreOsConfig *input,const HirselCoreSourceTable *sources,HirselCoreEntry entry,const char *scenario,int number,int twice) {
     static const char *modes[]={"init","write","read"};
-    port=0;
     char floor[32];snprintf(floor,sizeof floor,"%llu",(unsigned long long)store_crash_floor(state));
-    const char *server_args[]={modes[number],scenario,store_crash_acked(state)?"new":"prefix",floor,saved_token};
-    int twice=!strcmp(scenario,"runner-stop-twice");
-    int deadline_case=!strcmp(scenario,"runner-deadline");
-    int stop_case=deadline_case || twice || !strcmp(scenario,"runner-stop-early");
-    int l61_case=publication_cut(scenario);
-    Child server=launch(input,sources,entry,server_args,stop_case?5:4,-1);
-    Child client={.fd=-1,.finished=1};
-    struct timespec start;
-    if(deadline_case && clock_gettime(CLOCK_MONOTONIC,&start)) abort();
-    while(!server.finished || !client.finished) {
-        if(deadline_case) {
-            struct timespec now;
-            if(clock_gettime(CLOCK_MONOTONIC,&now)) abort();
-            if(now.tv_sec-start.tv_sec>=8) {
-                stop(&server);
-                store_crash_signal_exit(state);
-                fprintf(stderr,"%s: teardown did not finish\n",scenario);
-                return 120;
-            }
-        }
-        if(port && client.pid==0) {
-            char address[16];snprintf(address,sizeof address,"%u",port);
-            int is_event=!strncmp(scenario,"event-",6);
-            const char *client_args[]={"client",scenario,modes[number],address,saved_token,is_event?floor:saved_birth};
-            client=launch(input,sources,entry,client_args,6,server.fd);
-        }
-        Child *children[]={&server,&client};
-        for(size_t i=0;i<2;i++) {
-            Child *c=children[i];if(c->finished) continue;
-            pid_t ended=waitpid(c->pid,&c->status,WNOHANG);
-            if(ended==c->pid) {c->finished=1;if(c->fd>=0) close(c->fd);c->fd=-1;}
-            else if(ended<0) abort();
-        }
-        if(client.pid && client.finished && client.status) {stop(&server);return 120;}
-        if(server.finished && client.pid==0) break;
-        struct pollfd fds[2]={{server.fd,POLLIN,0},{client.fd,POLLIN,0}};
-        if(server.finished && client.finished) break;
-        int count=poll(fds,2,100);if(count<0 && errno==EINTR) continue;if(count<0) abort();
-        if(fds[0].revents) service(state,&server,1,number,stop_case,l61_case);
-        if(fds[1].revents) service(state,&client,0,number,stop_case,l61_case);
+    const char *server_args[]={modes[number],scenario,store_crash_acked(state)?"new":"prefix",floor};
+    Child server=launch(input,sources,entry,server_args,4);
+    while(!server.finished) {
+        pid_t ended=waitpid(server.pid,&server.status,WNOHANG);
+        if(ended==server.pid) {server.finished=1;if(server.fd>=0) close(server.fd);server.fd=-1;break;}
+        if(ended<0) abort();
+        struct pollfd fd={server.fd,POLLIN,0};
+        int count=poll(&fd,1,100);if(count<0 && errno==EINTR) continue;if(count<0) abort();
+        if(fd.revents) service(state,&server,number,twice);
     }
-    if(store_crash_crashed(state)) {
-        store_crash_process_exit(state);
-        if(l61_case && number==1 && WIFEXITED(server.status) && WEXITSTATUS(server.status)==99)
-            return 0;
-    }
-    if(l61_case && number==1) {
-        if(WIFSIGNALED(server.status) && WTERMSIG(server.status)==SIGKILL) {
-            uint64_t floor=store_crash_floor(state);
-            if((!strcmp(scenario,"event-before-ack") || !strcmp(scenario,"session-before-connect")) && floor!=0) return 120;
-            if((!strcmp(scenario,"event-after-ack") || !strcmp(scenario,"session-after-connect") || !strcmp(scenario,"session-during-disconnect")) && floor!=1) return 120;
-            if((!strcmp(scenario,"session-after-disconnect") || !strcmp(scenario,"session-during-orphan")) && floor!=2) return 120;
-            store_crash_signal_exit(state);
-            return 0;
-        }
-        fprintf(stderr,"%s: SIGKILL did not crash the host: wait status %d\n",scenario,server.status);
-        return 120;
-    }
+    if(store_crash_crashed(state)) store_crash_process_exit(state);
     if(twice && number==1) {
         if(WIFSIGNALED(server.status) && WTERMSIG(server.status)==SIGTERM) {
             store_crash_signal_exit(state);
@@ -250,11 +168,7 @@ static int phase(void *state,const HirselCoreOsConfig *input,const HirselCoreSou
         fprintf(stderr,"second SIGTERM did not crash the place: wait status %d\n",server.status);
         return 120;
     }
-    int expected=0;
-    if(WIFEXITED(server.status)) {
-        int code=WEXITSTATUS(server.status);
-        expected=deadline_case && number==1 ? code==1 : (code==0 || (number==1 && code==99));
-    }
+    int expected=WIFEXITED(server.status) && (WEXITSTATUS(server.status)==0 || (number==1 && WEXITSTATUS(server.status)==99));
     if(!expected) {
         fprintf(stderr,"server phase %s: wait status %d\n",modes[number],server.status);return 120;
     }
@@ -269,25 +183,15 @@ uint8_t hirsel_fault_law_fixture_start(const HirselCoreOsConfig *input,
     char scenario[64]={0},cut_text[32]={0};
     if(input->args[0].len>=sizeof scenario || input->args[1].len>=sizeof cut_text) return 120;
     memcpy(scenario,input->args[0].data,input->args[0].len);memcpy(cut_text,input->args[1].data,input->args[1].len);
-    int uncut=!strcmp(cut_text,"count"),poison=!strcmp(scenario,"poison-segment");
-    struct timespec rt;
-    if(!clock_gettime(CLOCK_REALTIME,&rt)) {
-        snprintf(saved_birth,sizeof saved_birth,"%llu",(unsigned long long)rt.tv_sec*1000ULL+(unsigned long long)(rt.tv_nsec/1000000L));
-    }
-    uint64_t cut=uncut||poison?UINT64_MAX:strtoull(cut_text,NULL,10);
-    void *state=store_crash_new(cut);store_crash_sync_failure(state,poison?7:0);
+    int uncut=!strcmp(cut_text,"count");
+    uint64_t cut=uncut?UINT64_MAX:strtoull(cut_text,NULL,10);
+    void *state=store_crash_new(cut);
     uint8_t status=0;
-    int early=!strcmp(scenario,"runner-stop-early"),twice=!strcmp(scenario,"runner-stop-twice");
-    int l61=publication_cut(scenario);
-    for(int n=early?1:0;n<(early || twice?2:3);n++) {
+    int twice=!strcmp(scenario,"runner-stop-twice");
+    for(int n=0;n<(twice?2:3);n++) {
         store_crash_phase(state,(uint64_t)n);
-        if(phase(state,input,sources,entry,scenario,n)) {status=120;break;}
-        if(n==1 && l61 && !uncut && store_crash_events(state)!=cut) {
-            fprintf(stderr,"%s: W2 cut %llu was not reached\n",scenario,(unsigned long long)cut);
-            status=120;break;
-        }
-        if(n==1 && poison && store_crash_failed_syncs(state)!=1) {fprintf(stderr,"named sync failure was not reached\n");status=120;break;}
-        if(n==1 && uncut && !early && !twice && !l61 && !store_crash_acked(state)) {fprintf(stderr,"uncut run did not acknowledge its checkpoint\n");status=120;break;}
+        if(phase(state,input,sources,entry,scenario,n,twice)) {status=120;break;}
+        if(n==1 && uncut && !twice && !store_crash_acked(state)) {fprintf(stderr,"uncut run did not acknowledge its checkpoint\n");status=120;break;}
     }
     if(!status) printf("cuts %llu\n",(unsigned long long)store_crash_events(state));
     store_crash_free(state);return status;

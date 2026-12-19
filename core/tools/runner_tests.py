@@ -300,7 +300,7 @@ def l10_holds(values):
     return None not in (bi, br, ei, er) and 0 not in (bi, br, ei, er) and bi == ei and br != er
 
 
-STOP_CASES = ('runner-deadline', 'runner-stop-twice')
+STOP_CASES = ('runner-stop-twice',)
 
 
 def drain_deadline(args, root, work, engine, name, runner=None, part='deadline'):

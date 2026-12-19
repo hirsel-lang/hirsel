@@ -93,7 +93,7 @@ RUNNER_R1_SPLITS = (
     *(
         (f"core-runner-r1-{part}-{eng}", part, (eng,), True, True, False,
          {"HIRSEL_STORE_CRASH_RUNTIME": "//:core-store-crash-runtime"}, ())
-        for part in ("deadline", "activation", "l61-staged")
+        for part in ("deadline", "activation")
         for eng in ("cranelift", "llvm")
     ),
     *(

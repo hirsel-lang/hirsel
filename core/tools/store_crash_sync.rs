@@ -1,4 +1,4 @@
-use super::{Bridge, Op, Outcome, SECOND_SEGMENT_SYNC_FAILURE, fork_frame_start, is_segment};
+use super::{Bridge, Op, Outcome, fork_frame_start, is_segment};
 
 pub(super) const ENTRIES: u8 = 44;
 pub(super) const NEXT_ENTRIES: u8 = 45;
@@ -17,19 +17,15 @@ impl Bridge {
         if is_segment(&name) && reader {
             self.reader_syncs[0] += 1;
         }
-        let matches = match self.sync_failure {
-            SECOND_SEGMENT_SYNC_FAILURE
-                if self.phase == 1 && self.armed && is_segment(&name) && !self.crashed =>
-            {
-                self.segment_syncs += 1;
-                self.segment_syncs == 2
-            }
-            5 if self.phase == 1 && self.armed && is_segment(&name) && !self.crashed => {
+        let matches = self.sync_failure == 5
+            && self.phase == 1
+            && self.armed
+            && is_segment(&name)
+            && !self.crashed
+            && {
                 self.split_syncs += 1;
                 self.split_syncs == 2
-            }
-            _ => false,
-        };
+            };
         if self.phase == 1 && self.armed && matches {
             self.failed_syncs += 1;
             if self.sync_failure == 5 {

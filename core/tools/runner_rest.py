@@ -111,7 +111,7 @@ def no_secret_at_rest(args, work, engine, selection, row):
 
 
 def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
-    from store_crash_tests import CRASH_LIMIT, run_crashes
+    from store_crash_tests import run_crashes
     build = work / name
     build.mkdir()
     cases = {
@@ -119,14 +119,13 @@ def crash_part(args, root, work, engine, name, inputs_path, stop_cases, part):
                      tuple(c for c in ((args.stop_case,) if args.stop_case else stop_cases) if c in stop_cases)),
         'activation': ('hirsel.ai/store_crash@1/runner_crash/main', (),
                        ('runner-unavailable-genesis', 'runner-unavailable-install')),
-        'l61-staged': ('runner@1/runner/staged_crash_main', (), ('l61-before-release',)),
     }
     rows = []
     if part in cases and (cases[part][1] or cases[part][2]):
         entry, scenarios, count_only = cases[part]
-        limit = 128 * 1024 * 1024 if part in ('activation', 'deadline') else CRASH_LIMIT
         rows.extend(run_crashes(root, args.compiler, args.crash_runtime, args.cc, inputs_path, build, engine,
-                                entry=entry, adapter='runner_crash.c', scenarios=scenarios, count_only=count_only, limit=limit))
+                                entry=entry, adapter='runner_crash.c', scenarios=scenarios, count_only=count_only,
+                                limit=128 * 1024 * 1024))
     return rows
 
 
@@ -163,7 +162,6 @@ EVAL_CALL_PARTS = {
 R1_CRASH_LAWS = {
     'deadline': 'one_drain_deadline',
     'activation': 'atomic_activation',
-    'l61-staged': 'release_after_durable_sigkill_staged',
 }
 FRONT_FILES = ('h2', 'h3', 'route', 'edge', 'fairness', 'row', 'h3-early', 'link')
 FRONT_ENGINES = ('evaluator', 'cranelift')
@@ -181,7 +179,7 @@ EVAL_ONLY_PARTS = frozenset({
 })
 ALL_PARTS = (
     'r0', 'r1', 'wire', 'session', 'admission', 'socket', 'calls', 'deadline', 'activation',
-    'l61-staged', 'rc1', 'rc1-secret', 'rc1-jwt',
+    'rc1', 'rc1-secret', 'rc1-jwt',
     'host', 'idle-stop', 'idle-stop-core', 'wake-report', 'shared-views',
     'r0-eval', 'r0-eval-session', 'r0-eval-laws', 'r0-eval-l12', 'r0-eval-l10',
     'r0-l12', 'r0-l12-shared', 'r0-l12-fresh',

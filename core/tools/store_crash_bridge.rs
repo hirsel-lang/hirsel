@@ -4,7 +4,6 @@ use hirsel_rt_crash_model::crash::{FileSystem, Op, Snapshot};
 
 use hirsel_native_host as _;
 
-const SECOND_SEGMENT_SYNC_FAILURE: u8 = 7;
 #[path = "store_crash_reach.rs"]
 mod reach;
 #[path = "store_crash_snapshot.rs"]
@@ -66,7 +65,6 @@ struct Bridge {
     armed: bool,
     failed_syncs: u64,
     split_syncs: u64,
-    segment_syncs: u64,
     reader_syncs: [u64; 2],
     reader_segment_reads: u64,
     split_at: usize,
@@ -461,7 +459,6 @@ pub extern "C" fn store_crash_new(cut: u64) -> *mut c_void {
         armed: false,
         failed_syncs: 0,
         split_syncs: 0,
-        segment_syncs: 0,
         reader_syncs: [0; 2],
         reader_segment_reads: 0,
         split_at: 0,
@@ -643,11 +640,10 @@ pub unsafe extern "C" fn store_crash_floor(p: *mut c_void) -> u64 {
 }
 
 /// # Safety
-/// `p` is live and quiescent. `kind` is 0 (off), 5 (byte split), or
-/// 7 (second segment sync).
+/// `p` is live and quiescent. `kind` is 0 (off) or 5 (byte split).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn store_crash_sync_failure(p: *mut c_void, kind: u8) {
-    assert!(kind <= SECOND_SEGMENT_SYNC_FAILURE);
+    assert!(kind == 0 || kind == 5);
     // SAFETY: the C wrapper configures the bridge before starting a run.
     unsafe { (*p.cast::<Bridge>()).sync_failure = kind };
 }

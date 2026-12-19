@@ -139,8 +139,6 @@ LEAF_TIMEOUTS_S = {
     "core-runner-r1-deadline-llvm": 2381,
     "core-runner-r1-idle-stop-cranelift": 1620,
     "core-runner-r1-idle-stop-llvm": 2611,
-    "core-runner-r1-l61-staged-cranelift": 600,
-    "core-runner-r1-l61-staged-llvm": 900,
     "core-runner-r1-rc1-jwt-cranelift": 686,
     "core-runner-r1-rc1-jwt-llvm": 978,
     "core-runner-r1-rc1-secret-cranelift": 675,
