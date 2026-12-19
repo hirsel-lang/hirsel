@@ -171,7 +171,6 @@ def emit_native_driver_and_llvm_gates(out: list[str], std_schema_vectors: str) -
          platform="//tools/buck2:checked-fault-laws")
     emit(out, "hirsel_core_driver_native_test", name="core-driver-native", harness="hirsel-driver-tests-test-native_laws", cwd="crates/hirsel-driver-tests",
          included=[":core-driver-record-native", ":core-driver-backend-native"],
-         included_pool=[":core-driver-runner-native"],
          data=Raw('glob(["core/programs/ffi_laws/**", "crates/hirsel-core-rt/include/**", "crates/hirsel-driver-tests/Cargo.toml", "core/core/**", "core/std/**", "core/front/runtime/**", "core/front/fixtures/recording/**", "core/programs/m1/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg"])'))
     emit(out, "hirsel_core_driver_native_test", name="cli-native", owner="hirsel-cli",
          data=Raw('glob(["core/programs/ffi_laws/**", "crates/hirsel-core-rt/include/**", "crates/hirsel-cli/Cargo.toml", "crates/hirsel-cli/src/testdata/**", "core/programs/runner/**", "core/programs/store/**", "core/programs/claim_rule/**", "core/core/**", "core/std/**", "core/front/runtime/**", "core/front/fixtures/recording/**", "core/programs/m1/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg"]) + ["core/programs/hirsel.hcfg"]'))

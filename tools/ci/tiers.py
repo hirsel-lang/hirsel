@@ -79,7 +79,7 @@ FIXED = (
     "//:core-sdk-recovery", "//:hirsel-cli-unittest", "//:hirsel-cli-launcher-unittest", "//:hirsel-cli-operator-unittest", "//:hirsel-pkg-unittest",
     "//:hirsel-pkg-registry-unittest",
     "//:hirsel-core-net-unittest", "//:hirsel-rt-reactor-unittest", "//:test-wasm32-compute-dx",
-    "//:test-compute-parity", "//:test-native-compute",
+    "//:test-native-compute",
     "//:core-wasm-parity-smoke",
 )
 DESCRIPTION = 140

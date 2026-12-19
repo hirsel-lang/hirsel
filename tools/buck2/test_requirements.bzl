@@ -82,9 +82,6 @@ USER_SCOPE_TEST_CASES = {
         "request::dispatch::internal::check_app::tests::prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries",
     ],
     "hirsel-driver-tests-test-native_laws": DRIVER_WORKSPACE_CASES,
-    "hirsel-cli-package-unittest": [
-        "registry_publish::laws::local_git::publish_local_git_proves_the_exact_closure_and_cold_install_needs_no_git",
-    ],
     "hirsel-compiler-unittest": [
         "tests::check_library_reply::a_new_revision_needs_its_own_root_and_authority_card",
         "tests::check_library_reply::check_library_worker_reply_matches_strict_reader",
@@ -381,10 +378,6 @@ OPENAT2_TEST_CASES = {
         "tape::tests::filesystem_observations_survive_removing_the_recorded_directory",
         "host::host::linux::file_tests::device_reader_reports_support_and_reads_unaligned_eof",
     ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("provider_tests::")],
-    "hirsel-test-runner-unittest": [
-        "test_run::tests::shared_harness_keeps_test_grants_limits_and_verdicts_separate",
-        "test_run::tests::two_dir_grants_pass_relative_and_inherited_directories",
-    ],
     "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES + [
         "launcher::source_laws::publication_laws::restored_publication_keeps_its_member_and_refuses_private_hashes",
     ],

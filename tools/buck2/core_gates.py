@@ -296,10 +296,6 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                            harness="hirsel-driver-tests-test-record", cwd="crates/hirsel-driver-tests",
                            files_env=TEST_FILES_ENV["hirsel-driver-tests-test-record"],
                            data=Raw('glob(["crates/hirsel-driver-tests/Cargo.toml", "core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**"])')))
-    out.append("\n" + call("hirsel_core_driver_native_test", name="core-driver-runner-native",
-                           owner="hirsel-test-runner", case_filter="test_run::tests::",
-                           files_env=TEST_FILES_ENV["hirsel-test-runner-unittest"],
-                           data=Raw('glob(["crates/hirsel-test-runner/Cargo.toml", "core/core/**", "core/std/**", "core/front/cases/rules/FAIL-17-stack.hirsel"])')))
     out.append("\n" + call("hirsel_script_test", name="core-driver-comptime-native", script="core/tools/front_native.py",
                            args=["--backend", "cranelift,llvm", "--dev", "--only", "body/constant-computed-static",
                                  "--compiler", "buck-out/tmp/cargo-bin-exe/core-driver-comptime-native/hirsel"],

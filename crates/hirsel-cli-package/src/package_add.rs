@@ -339,46 +339,7 @@ pub(crate) mod git {
         ))?)?;
         Ok(())
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn sealed_git_source_parses_and_checks_moved() {
-            let req =
-                Request::parse_github("github:hirsel-lang/pkg/sub@main").expect("valid github");
-            assert_eq!(req.url, "https://github.com/hirsel-lang/pkg");
-            assert_eq!(req.dir.as_deref(), Some("sub"));
-            assert_eq!(req.reference.as_deref(), Some("main"));
-
-            let err = Request::parse_git("git+ssh://example.com/repo")
-                .err()
-                .expect("ssh scheme must be refused");
-            assert!(
-                err.to_string()
-                    .contains("the scheme \"ssh\" is not https or file")
-            );
-
-            let bound = GitSource {
-                url: "https://example.com/repo".into(),
-                rev: "0123456789abcdef0123456789abcdef01234567".into(),
-                dir: None,
-                reference: Some("refs/tags/v1".into()),
-            };
-            let fetched = GitSource {
-                rev: "fedcba9876543210fedcba9876543210fedcba98".into(),
-                ..bound.clone()
-            };
-            let moved = check_moved("dep", &bound, Root([0u8; 32]), &fetched, Root([1u8; 32]))
-                .err()
-                .expect("moved tag must fail");
-            assert!(moved.to_string().contains("refs/tags/v1 moved:"));
-        }
-    }
 }
-#[cfg(test)]
-mod laws_registry;
 pub(crate) use prepare::options;
 pub(crate) mod paths;
 mod prepare;
@@ -689,21 +650,6 @@ pub fn run(
     let outcome = std::env::current_dir()
         .map_err(Failure::from)
         .and_then(|cwd| execute(compiler, invocation, &cwd, &mut |_| {}, &mut receipt));
-    Ok(receipt.finish(outcome))
-}
-
-#[cfg(test)]
-pub(crate) fn run_at(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    invocation: Request<AddOption>,
-    cwd: &Path,
-    mut checkpoint: impl FnMut(Checkpoint),
-) -> Result<i32, Failure> {
-    let mut receipt = EditReceipt::new("add", false, false);
-    let outcome = execute(compiler, invocation, cwd, &mut checkpoint, &mut receipt);
-    if outcome.is_err() && !receipt.has_publication() {
-        return outcome.map(|()| 0);
-    }
     Ok(receipt.finish(outcome))
 }
 

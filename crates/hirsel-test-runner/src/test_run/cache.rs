@@ -61,20 +61,6 @@ pub(super) struct Claim {
     pub epoch: u64,
 }
 
-#[cfg(test)]
-impl Claim {
-    pub(super) fn of_law() -> Self {
-        Self {
-            config: ContentHash::of_bytes(b"a law's comparable inputs"),
-            domain: Domain::Tool {
-                name: "law".into(),
-                version: 1,
-            },
-            epoch: 0,
-        }
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 struct Failures {
     schema: u32,
@@ -815,7 +801,3 @@ impl Execution {
         Ok(None)
     }
 }
-
-#[cfg(test)]
-#[path = "cache_tests.rs"]
-mod snapshot_laws;

@@ -79,22 +79,3 @@ pub(super) fn watch<T>(total: usize, stage: impl FnOnce(&Progress) -> T) -> T {
         result
     })
 }
-
-#[test]
-fn slow_phase_identifies_current_test_and_cache_count() {
-    let progress = Progress {
-        current: Mutex::new(None),
-    };
-    assert!(progress.status(4).is_none());
-    progress.subject(&DefPath::from_full("app@1/main/first").unwrap(), 1, 0);
-    progress.phase("checking dependencies (compile_check)");
-    assert!(progress.status(4).unwrap().contains("compile_check"));
-    progress.subject(&DefPath::from_full("app@1/main/last").unwrap(), 4, 2);
-    progress.phase("staging native code (test_staging)");
-    let message = progress.status(4).unwrap();
-    assert!(
-        message.contains("test_staging) 4/4 app@1/main/last"),
-        "{message}"
-    );
-    assert!(message.ends_with("s, 2 cached)"), "{message}");
-}

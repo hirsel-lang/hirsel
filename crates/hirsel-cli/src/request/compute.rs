@@ -626,15 +626,9 @@ fn build_wasm(
 
 #[path = "compute_native.rs"]
 mod native;
-#[path = "compute_parity_worker.rs"]
-mod parity;
-#[cfg(test)]
-#[path = "compute_parity_tests.rs"]
-mod parity_tests;
 #[cfg(test)]
 #[path = "compute_tests.rs"]
 mod tests;
-pub(super) use parity::parity;
 
 fn write_sdk(out: &Path, wasm: &[u8], package_name: Option<&str>) -> Result<(), Error> {
     let section = hirsel_core_contained::compile::compute_descriptor(wasm)?;

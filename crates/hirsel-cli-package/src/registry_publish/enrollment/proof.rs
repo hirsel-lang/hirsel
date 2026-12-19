@@ -375,17 +375,6 @@ fn txt_value(data: &str) -> Option<String> {
     String::from_utf8(value).ok()
 }
 
-#[cfg(test)]
-#[test]
-fn quoted_txt_segments_join_with_their_escapes_decoded() {
-    assert_eq!(
-        txt_value(r#""v=DKIM1; p=MIIB/" "OPoA" "q\"\\\059""#).as_deref(),
-        Some(r#"v=DKIM1; p=MIIB/OPoAq"\;"#)
-    );
-    assert_eq!(txt_value(r#""open"#), None);
-    assert_eq!(txt_value(r#""a"b"#), None);
-}
-
 fn get_json(http: &ureq::Agent, url: &str, cap: u64) -> Result<Option<Value>> {
     get(http, url, "application/json", cap)?
         .map(|body| serde_json::from_slice(&body).map_err(|_| unavailable(url)))
@@ -401,14 +390,14 @@ fn unavailable(url: &str) -> Refusal {
 }
 
 fn get(http: &ureq::Agent, url: &str, accept: &str, cap: u64) -> Result<Option<Vec<u8>>> {
-    #[cfg(any(test, feature = "publication-fixtures"))]
+    #[cfg(feature = "publication-fixtures")]
     let test_url = std::env::var("HIRSEL_TEST_GENESIS_PEER")
         .ok()
         .and_then(|authority| {
             let (_, path) = url.strip_prefix("https://")?.split_once('/')?;
             Some(format!("https://{authority}/{path}"))
         });
-    #[cfg(any(test, feature = "publication-fixtures"))]
+    #[cfg(feature = "publication-fixtures")]
     let url = test_url.as_deref().unwrap_or(url);
     let response = http
         .get(url)

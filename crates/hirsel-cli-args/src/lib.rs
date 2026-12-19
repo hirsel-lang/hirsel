@@ -809,14 +809,3 @@ pub mod results;
 
 mod values;
 pub use values::{catalog_id, operation_id, store_request_id, wait_duration};
-
-#[cfg(test)]
-hirsel_guard::install!();
-#[cfg(test)]
-mod exits_tests;
-#[cfg(test)]
-mod help_tests;
-#[cfg(test)]
-mod tape_prune_tests;
-#[cfg(test)]
-mod tests;

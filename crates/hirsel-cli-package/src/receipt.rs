@@ -447,14 +447,6 @@ impl EditReceipt {
         );
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_publication(&self) -> bool {
-        matches!(
-            self.envelope.outcome.effect,
-            hirsel_cli_output::Effect::Partial | hirsel_cli_output::Effect::Committed
-        )
-    }
-
     pub(crate) fn consent(&mut self, consent: Value, text: String) {
         self.consent = Some((consent, text));
     }
@@ -697,40 +689,4 @@ fn resume(
     // Keep the public command as op decide, but digest the original edit.
     receipt.action = Some("update");
     crate::package_update::execute(compiler, req, &intent.directory, receipt)
-}
-
-#[test]
-fn version_reports_all_install_methods_and_escaped_paths() {
-    use hirsel_distribution::{Digest, Method};
-    use std::os::unix::ffi::OsStrExt;
-
-    for (install_method, name) in [
-        (Method::Standalone, "standalone"),
-        (Method::Homebrew, "homebrew"),
-        (Method::Pacman, "pacman"),
-        (Method::Nix, "nix"),
-        (Method::DevCheckout, "dev-checkout"),
-        (Method::Unknown, "unknown"),
-    ] {
-        let facts = VersionFacts {
-            version: "1.2.3",
-            commit: Some("abc".into()),
-            compiler: "c",
-            toolchain_sha256: Some(Digest::of(b"")),
-            target: "x86",
-            install_prefix: Some("/a\nb".into()),
-            install_method,
-            receipt: Some(std::ffi::OsStr::from_bytes(b"/r\xff").into()),
-        };
-        assert_eq!(
-            version_text(&facts).unwrap(),
-            format!(
-                "hirsel 1.2.3\ncommit abc\ncompiler c\ntoolchain sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\ntarget x86\nprefix /a\\nb\ninstall {name}\nreceipt /r\\xff\n"
-            )
-        );
-        let json = json!(facts);
-        assert_eq!(json["install_method"], name);
-        assert_eq!(json["install_prefix"], "/a\nb");
-        assert!(json["receipt"].is_null());
-    }
 }

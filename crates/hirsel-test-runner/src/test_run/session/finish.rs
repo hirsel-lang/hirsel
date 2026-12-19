@@ -514,12 +514,6 @@ fn session_row<T: serde::de::DeserializeOwned>(facts: impl serde::Serialize) -> 
     hirsel_core_driver::test_inputs::test_session_row(facts).expect("sealed test session row")
 }
 
-#[cfg(test)]
-pub(super) fn of_outcome(outcome: &TestOutcome) -> serde_json::Value {
-    let raw: String = session_row((0u8, failure_facts(outcome)));
-    serde_json::from_str(&raw).expect("valid failure json")
-}
-
 impl Units {
     pub(super) fn report(
         &self,

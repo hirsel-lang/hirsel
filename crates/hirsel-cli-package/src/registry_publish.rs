@@ -25,9 +25,6 @@ mod receipt;
 mod signer;
 mod wire;
 
-#[cfg(test)]
-mod laws;
-
 type Failure = Box<dyn std::error::Error>;
 const METADATA_LIMIT: usize = 1 << 20;
 

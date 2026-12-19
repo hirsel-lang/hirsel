@@ -97,24 +97,6 @@ impl Refusal {
     pub(crate) fn code(&self) -> RefusalCode {
         self.code
     }
-
-    #[cfg(test)]
-    pub(crate) fn exit_class(&self) -> ExitClass {
-        self.exit
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retry_after(&self) -> Option<u64> {
-        match self.retry {
-            RetryPolicy::After { after_seconds } => Some(after_seconds),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fields(&self) -> &Map<String, Value> {
-        &self.fields
-    }
 }
 
 impl fmt::Display for Refusal {

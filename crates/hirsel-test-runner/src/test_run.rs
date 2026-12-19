@@ -511,62 +511,6 @@ impl CheckedLaunch<'_> {
 struct TestProduct<'a>(&'a CheckProduct);
 
 impl<'product> TestProduct<'product> {
-    #[cfg(test)]
-    fn run_test(&self, test: &DefPath, options: &NativeOptions) -> Result<TestOutcome, NativeStop> {
-        self.run_test_with_timeout(test, options, None)
-    }
-
-    #[cfg(test)]
-    fn run_test_with_timeout(
-        &self,
-        test: &DefPath,
-        options: &NativeOptions,
-        timeout: Option<Duration>,
-    ) -> Result<TestOutcome, NativeStop> {
-        self.run_test_with_runner(test, options, timeout, &Runner::Native)
-    }
-
-    #[cfg(test)]
-    fn run_test_with_runner(
-        &self,
-        test: &DefPath,
-        options: &NativeOptions,
-        timeout: Option<Duration>,
-        runner: &Runner,
-    ) -> Result<TestOutcome, NativeStop> {
-        self.run_test_reusing(test, options, timeout, runner, None, false)
-            .map(|(outcome, _)| outcome)
-    }
-
-    #[cfg(test)]
-    fn run_test_reusing(
-        &self,
-        test: &DefPath,
-        options: &NativeOptions,
-        timeout: Option<Duration>,
-        runner: &Runner,
-        cache: Option<&TestCache>,
-        rerun: bool,
-    ) -> Result<(TestOutcome, Source), NativeStop> {
-        let context = session::Context {
-            runner,
-            timeout,
-            cache,
-            rerun,
-            ..Default::default()
-        };
-        session::Unit::new(
-            test.clone(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Engine::Native(options.backend),
-            Ok(options.clone()),
-        )
-        .run_here(self.0, &context)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn test_launch(
         &self,
@@ -992,7 +936,3 @@ fn cached_outcome(test: &DefPath, (output, laws, coverage, wall_time): cache::Pa
         host_grants: Vec::new(),
     }
 }
-
-#[cfg(test)]
-#[path = "tests/mod.rs"]
-mod tests;

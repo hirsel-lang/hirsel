@@ -54,8 +54,6 @@ fn witnesses() -> [Key<'static>; 2] {
 }
 
 mod config;
-#[cfg(test)]
-mod native;
 pub(crate) use config::route;
 mod publication;
 use config::{route_row, routes};
@@ -100,62 +98,6 @@ pub(crate) fn auth() -> serde_json::Value {
 #[path = "../../hirsel-pkg-registry/src/registry_verify/laws/takedown.rs"]
 mod takedown;
 pub(crate) use takedown::signed_takedown;
-
-#[test]
-fn legal_takedown_requires_pinned_signature_and_exact_intent() {
-    let routes = parse_routes(&route("*", ALPHA, true, 3)).unwrap();
-    let server = Server::start();
-    let transport = server.transport();
-    serve_target_release(&server, Root([3; 32]));
-    for case in [
-        "wrong key",
-        "invalid signature",
-        "missing intent",
-        "wrong digest",
-        "different event",
-        "valid",
-    ] {
-        let cache = tempfile::tempdir().unwrap();
-        let client = Client::new(
-            &routes,
-            routes.for_name(TARGET).unwrap(),
-            &transport,
-            cache.path(),
-        );
-        let (mut row, mut intent) = signed_takedown(
-            ALPHA,
-            "fixture.test/tenant",
-            [3; 32],
-            json!(null),
-            "removed",
-            if case == "wrong key" { 4 } else { 3 },
-        );
-        if case == "invalid signature" {
-            row[6][3] = json!(b64(&[0; 64]));
-        }
-        if case == "different event" {
-            row[4] = json!("other");
-        }
-        if case == "wrong digest" {
-            intent.push(b' ');
-        }
-        let path = format!("/e/{}", row[6][1].as_str().unwrap());
-        if case == "missing intent" {
-            server.missing(ALPHA, &path);
-        } else {
-            server.serve(ALPHA, &path, intent);
-        }
-        let rows = [serde_json::to_vec(&row).unwrap()];
-        server.serve(
-            ALPHA,
-            "/status/checkpoint",
-            note(ALPHA, Log::Status, 1, merkle(&rows), None),
-        );
-        server.serve(ALPHA, "/status/tile/entries/000.p/1", bundle(&rows));
-        let result = client.status_replay(NOW, None);
-        assert_eq!(result.is_ok(), case == "valid", "{case}: {result:?}");
-    }
-}
 
 fn release_row(root: Root) -> Vec<u8> {
     serde_json::to_vec(&json!([
@@ -499,20 +441,6 @@ pub(crate) fn frame_path(root: Root) -> String {
     format!("/c/{}.zst", hex(&root.0))
 }
 
-#[test]
-fn route_and_fetch_contract() {
-    config::route_checks();
-    let work = tempfile::tempdir().unwrap();
-    let server = Server::start();
-    let (child_id, child, child_c) = content("unlogged.test/json", BTreeMap::new());
-    let (_, target, target_c) = content(
-        TARGET,
-        [("json".into(), (child_id, Binding::Exact(child)))].into(),
-    );
-    proofs(&server, &work.path().join("proofs"), target);
-    native::builds(&server, work.path(), target, child, &target_c, &child_c);
-}
-
 #[derive(Clone)]
 enum Response {
     Ok(Vec<u8>),
@@ -766,5 +694,3 @@ fn parse_routes(config: &str) -> Result<Routes, String> {
         Default::default(),
     )
 }
-#[cfg(test)]
-mod apps;

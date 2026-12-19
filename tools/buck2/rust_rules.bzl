@@ -263,7 +263,7 @@ _PACKAGE_PROGRAMS = {
     "crates/hirsel-core-driver/src/lib.rs": ["archive-object", "module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
     "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-add-options", "package-consent"],
     "crates/hirsel-cli-launcher/src/lib.rs": ["aws-endpoint", "dns-grant", "edge-policy", "fleet-settings", "net-allowances", "saved-plan", "sizing-evidence", "source-tree", "suggestions", "operator-preview", "tape-report", "tape-verdict"],
-    "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-front", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "dns-providers", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "fleet-cli", "lean-bindings", "lean-audit", "lean-syntax", "lean-stmt-emit", "lean-expr-emit", "lean-extract", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-fix", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compute-parity-plan", "compiler-flags-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
+    "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-front", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "dns-providers", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "fleet-cli", "lean-bindings", "lean-audit", "lean-syntax", "lean-stmt-emit", "lean-expr-emit", "lean-extract", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-fix", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compiler-flags-plan", "lsp-format", "mcp-schema", "place-url", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
     "crates/hirsel-cli/src/lsp/unit_tests.rs": ["lsp-format"],
     "crates/hirsel-worker/src/main.rs": ["submission", "registry", "lsp-format"],
 }
@@ -593,7 +593,7 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     _rust(
         native.rust_binary,
         name = harness,
-        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name in ["hirsel-cli", "hirsel-cli-launcher", "hirsel-cli-package", "hirsel-test-platform"] and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
+        incoming_transition = "root//tools/buck2:fault_law_test_transition" if package_name in ["hirsel-cli", "hirsel-cli-launcher", "hirsel-test-platform"] and name.endswith("-unittest") else "root//tools/buck2:test_tool_transition",
         crate = crate,
         crate_root = crate_root,
         srcs = srcs,

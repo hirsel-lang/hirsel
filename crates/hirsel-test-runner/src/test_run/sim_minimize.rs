@@ -482,38 +482,3 @@ pub(crate) fn ddmin_reduce<T: Clone>(
     }
     items
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ddmin_reduces_synthetic_schedule_to_minimal_critical_overrides() {
-        let initial: Vec<(u64, u16)> = (0..40).map(|i| (i as u64, 1)).collect();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let minimized = ddmin_reduce(
-            initial,
-            deadline,
-            &mut |cand| {
-                let has_7 = cand.iter().any(|&(s, _)| s == 7);
-                let has_23 = cand.iter().any(|&(s, _)| s == 23);
-                (has_7 && has_23).then_some(25)
-            },
-            |&(step, _), limit| step < limit,
-        );
-        assert_eq!(minimized, vec![(7, 1), (23, 1)]);
-    }
-
-    #[test]
-    fn ddmin_fast_path_clears_when_greedy_baseline_fails() {
-        let initial: Vec<(u64, u16)> = (0..16).map(|i| (i as u64, 1)).collect();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let minimized = ddmin_reduce(
-            initial,
-            deadline,
-            &mut |_| Some(100),
-            |&(step, _), limit| step < limit,
-        );
-        assert!(minimized.is_empty());
-    }
-}

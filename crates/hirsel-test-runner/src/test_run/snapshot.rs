@@ -186,16 +186,6 @@ impl Snapshot {
             .ok_or_else(|| io::Error::other("invalid test snapshot"))
     }
 
-    #[cfg(test)]
-    pub(super) fn only_claim(&self, compiler: CompilerIdentity) -> super::cache::Claim {
-        let inst = self.plans[self.rows[0].2].checked.as_ref().unwrap();
-        super::cache::Claim {
-            config: inst.inputs.unwrap(),
-            domain: Domain::host(compiler),
-            epoch: inst.epoch,
-        }
-    }
-
     pub(super) fn explain<'a>(
         &self,
         cache: Option<&TestCache>,

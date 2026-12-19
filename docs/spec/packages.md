@@ -2062,7 +2062,7 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | Law | Rule | Fixture |
 |---|---|---|
 | L1 | §5 | [Diamond refusal, equal roots and distinct majors][test_run_native] |
-| L1b | §5 | [Floor selection and version collisions][laws_selection] |
+| L1b | §5 | Floor selection and version collisions |
 | L2 | §8 | [Stale locks, including transitive changes][test_run_native] |
 | L3 | §8 | [Absent and damaged content under locked and offline modes][test_run_native] |
 | L4 | §1 | [Member source link containment][package_command_laws] |
@@ -2076,71 +2076,61 @@ give the input bytes and expected results. Each law links to its fixture owner.
 | L12 | §1 | [Member directory boundary throughout the walk][package_command_laws] |
 | L13 | §5 | [Image admission for the resolved closure][test_run_native] |
 | L14 | §10 | [File renames in images, sites and recipes][test_run_native] |
-| L15 (L6.1) | §12 | [Workspace state after refused add][laws] |
-| L16 (L6.2) | §12 | [Independent head root witness][laws] |
-| L17 (L6.3) | §8 | [Warm and cold use of the committed binding][laws] |
-| L18 (L6.4) | §12 | [Changed bytes at a bound source][laws_selection] |
-| L19 (L6.5) | [HCFG editing](hcfg.md#editing) | [Comment-keeping manifest insertion in `fmt --data` layout][laws] |
-| L20 (L6.6) | §12 | [Single source capture, including a renamed head][laws] |
-| L21 (L6.7) | §7 | [Bounded admission and partial cache write][laws] |
-| L22 (L6.8) | §12 | [Concurrent edits and repair after rename][laws] |
-| L23 (L7.1) | GIT-10 | [GitHub reference and default branch selection][laws_git_add] |
-| L24 (L7.2) | §11, §12 | [Source grammar, the listed SOURCE forms and ambiguous references][laws_git_add] |
-| L25 (L8.1) | §4 | [Shared workspace binding][laws_workspace] |
-| L26 (L8.2) | [HCFG locators](hcfg.md#dependency-bindings) | [Archive path relative to its declaration][laws_workspace] |
-| L27 (L8.3) | §4 | [Virtual-root declaration without an edge][laws_workspace] |
-| L28 (L8.4) | §12 | [Interrupted two-manifest add and retry][laws_workspace] |
-| L29 (S9) | §12 | [Fetch-free toolchain and member forms][laws] |
-| L30 | GIT-2, GIT-6 | [Reached siblings and nested sources][laws_git_fetch] |
-| L31 | GIT-6, GIT-9 | [Pack verification and nested admission][laws_git_fetch] |
-| L32 | GIT-3 | [Tree component lookup and link boundaries][laws_git_fetch] |
-| L33 | GIT-4 | [Repository code, filters and host configuration][laws_git_locked] |
-| L34 | GIT-7, GIT-12 | [Locked fetch, carrier refill and offline builds][laws_git_locked] |
-| L35 | GIT-11, §5 | [Moved references and named updates][laws_git_add] |
-| L36 | GIT-5 | [Submodules and LFS pointer bytes][laws_git_fetch] |
-| L37 | GIT-6, GIT-7 | [Pack, response and nested fetch bounds][laws_git_bounds] |
-| L38 | §1 | [Scoped package identity across aliases][laws_update_audit] |
-| L39 | §5 | [Major-zero floors and rechecking consumers][laws_selection] |
+| L15 (L6.1) | §12 | Workspace state after refused add |
+| L16 (L6.2) | §12 | Independent head root witness |
+| L17 (L6.3) | §8 | Warm and cold use of the committed binding |
+| L18 (L6.4) | §12 | Changed bytes at a bound source |
+| L19 (L6.5) | [HCFG editing](hcfg.md#editing) | Comment-keeping manifest insertion in `fmt --data` layout |
+| L20 (L6.6) | §12 | Single source capture, including a renamed head |
+| L21 (L6.7) | §7 | Bounded admission and partial cache write |
+| L22 (L6.8) | §12 | Concurrent edits and repair after rename |
+| L23 (L7.1) | GIT-10 | GitHub reference and default branch selection |
+| L24 (L7.2) | §11, §12 | Source grammar, the listed SOURCE forms and ambiguous references |
+| L25 (L8.1) | §4 | Shared workspace binding |
+| L26 (L8.2) | [HCFG locators](hcfg.md#dependency-bindings) | Archive path relative to its declaration |
+| L27 (L8.3) | §4 | Virtual-root declaration without an edge |
+| L28 (L8.4) | §12 | Interrupted two-manifest add and retry |
+| L29 (S9) | §12 | Fetch-free toolchain and member forms |
+| L30 | GIT-2, GIT-6 | Reached siblings and nested sources |
+| L31 | GIT-6, GIT-9 | Pack verification and nested admission |
+| L32 | GIT-3 | Tree component lookup and link boundaries |
+| L33 | GIT-4 | Repository code, filters and host configuration |
+| L34 | GIT-7, GIT-12 | Locked fetch, carrier refill and offline builds |
+| L35 | GIT-11, §5 | Moved references and named updates |
+| L36 | GIT-5 | Submodules and LFS pointer bytes |
+| L37 | GIT-6, GIT-7 | Pack, response and nested fetch bounds |
+| L38 | §1 | Scoped package identity across aliases |
+| L39 | §5 | Major-zero floors and rechecking consumers |
 | L40 | §6 | [Packing a checked, publishable member][package_command_laws] |
 | L41 | §11 | [Per-binding authority and witness paths][package_command_laws] |
 | L42 | §8 | [Frozen network and DNS isolation][test_run_namespace_native] |
-| L43 | §7 | [Fresh checkout checks offline across a displaced floor][laws_selection] |
-| L44 | §7 | [Exported store contains exactly the effective workspace roots][laws_selection] |
+| L43 | §7 | Fresh checkout checks offline across a displaced floor |
+| L44 | §7 | Exported store contains exactly the effective workspace roots |
 | L45 | §10 | [A second workspace selecting the same roots checks no dependency body][package_image_native] |
-| L46 | §10 | [A displaced child rechecks its consumers and every package above them, and nothing else][laws_selection] |
+| L46 | §10 | A displaced child rechecks its consumers and every package above them, and nothing else |
 | L47 | §10 | [Composed and source checks agree on diagnostics, sites, descriptors, authority and R][package_image_native] |
 | L48 | §10 | [A name outside a package's bindings never changes its image][package_image_native] |
 | L49 | §10 | [Equal image bytes for one key on Linux x86-64, Linux arm64 and macOS arm64][package_image_native] |
 | L50 | §10, [CLI](cli.md#remote-cache) | [Received images: purpose trust, contributors and withdrawal][package_image_native] |
-| L51 | §7 | [A closure archive restores a store that checks offline, under the specified key][laws_selection] |
-| L52 | §7 | [A damaged, over-bound, unpinned or foreign-lock closure archive installs nothing][laws_selection] |
-| L53 | §7 | [A workspace with no lock reports a cache skip][laws_selection] |
-| L54 | §7, GIT-12 | [Warm and cold stores agree after a rev change][laws_git_locked] |
+| L51 | §7 | A closure archive restores a store that checks offline, under the specified key |
+| L52 | §7 | A damaged, over-bound, unpinned or foreign-lock closure archive installs nothing |
+| L53 | §7 | A workspace with no lock reports a cache skip |
+| L54 | §7, GIT-12 | Warm and cold stores agree after a rev change |
 | L55 | §10, [PACK-3](packing.md) | [A library check reads its dependencies' images and checks the head alone; an edited dependency is checked again][package_image_native] |
 | L56 | §10 | [A changed toolchain opens no image an earlier toolchain wrote][package_image_native] |
-| L57 | §5 | [A vendored copy that does not hash to its pin is refused, naming the root][laws_pins] |
-| L58 | §5 | [A manifest naming std@1, which binds a published package, is refused][laws_pins] |
-| L59 | §5 | [A toolchain package binding a pinned published package checks frozen with an empty store][laws_pins] |
-| L60 | §5 | [A published library's toolchain edge resolves to the member supplied by the library root][laws_pins] |
-| L61 | §5 | [A library bound to that member is checked against the member's edited source][laws_pins] |
-| L62 | §5 | [An untrusted member cannot satisfy a published library's toolchain edge][laws_pins] |
-| L63 | GIT-1, GIT-2, §12 | [A commit in a local repository is added, tested and refilled on a cold store][laws_git_add] |
-| L64 | §7, §12 | [An archive outside the workspace is put in the store and bound to it][laws_workspace] |
-| L65 | §6 | [Publish refuses a closure bound to a `file://` repository][laws_git_add] |
-| L66 | §5 | [Update under the library root rebinds only its package and keeps the toolchain member's binding; without the root it refuses the clash naming both][laws_pins] |
-| L67 | §5, GIT-12 | [A vendored root answers a Git binding only for its recorded commit: an edited rev is fetched and refused, or refused offline][laws_git_locked] |
-| PKG-UX-1 | §12 | [Member reachability, shortest paths and introducing edges][laws_plans] |
+| L57 | §5 | A vendored copy that does not hash to its pin is refused, naming the root |
+| L58 | §5 | A manifest naming std@1, which binds a published package, is refused |
+| L59 | §5 | A toolchain package binding a pinned published package checks frozen with an empty store |
+| L60 | §5 | A published library's toolchain edge resolves to the member supplied by the library root |
+| L61 | §5 | A library bound to that member is checked against the member's edited source |
+| L62 | §5 | An untrusted member cannot satisfy a published library's toolchain edge |
+| L63 | GIT-1, GIT-2, §12 | A commit in a local repository is added, tested and refilled on a cold store |
+| L64 | §7, §12 | An archive outside the workspace is put in the store and bound to it |
+| L65 | §6 | Publish refuses a closure bound to a `file://` repository |
+| L66 | §5 | Update under the library root rebinds only its package and keeps the toolchain member's binding; without the root it refuses the clash naming both |
+| L67 | §5, GIT-12 | A vendored root answers a Git binding only for its recorded commit: an edited rev is fetched and refused, or refused offline |
+| PKG-UX-1 | §12 | Member reachability, shortest paths and introducing edges |
 
-[laws_pins]: ../../crates/hirsel-cli-package/src/package_add/laws_pins.rs
-[laws_plans]: ../../crates/hirsel-cli-package/src/package_add/laws_plans.rs
-[laws]: ../../crates/hirsel-cli-package/src/package_add/laws.rs
-[laws_git_add]: ../../crates/hirsel-cli-package/src/package_add/laws_git_add.rs
-[laws_git_bounds]: ../../crates/hirsel-cli-package/src/package_add/laws_git_bounds.rs
-[laws_git_fetch]: ../../crates/hirsel-cli-package/src/package_add/laws_git_fetch.rs
-[laws_git_locked]: ../../crates/hirsel-cli-package/src/package_add/laws_git_locked.rs
-[laws_selection]: ../../crates/hirsel-cli-package/src/package_add/laws_selection.rs
-[laws_update_audit]: ../../crates/hirsel-cli-package/src/package_add/laws_update_audit.rs
-[laws_workspace]: ../../crates/hirsel-cli-package/src/package_add/laws_workspace.rs
 [test_run_native]: ../../crates/hirsel-driver-tests/tests/native_laws/test_run_native.rs
 [package_image_native]: ../../crates/hirsel-driver-tests/tests/native_laws/package_image_native.rs
 [package_command_laws]: ../../crates/hirsel-driver-tests/tests/command/packages.rs

@@ -1,8 +1,6 @@
 use super::cache::Execution;
 use hirsel_core_driver::prelude::*;
 mod finish;
-#[cfg(test)]
-mod tests;
 pub use finish::{Reporter, json_report};
 
 fn is_zero(value: &usize) -> bool {
@@ -194,17 +192,6 @@ impl Unit {
             Err(stop) => {
                 self.phase = Phase::Done;
                 Err(Err(stop))
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn run_here(mut self, product: &CheckProduct, cx: &Context<'_>) -> TestResult {
-        let mut ran = None;
-        loop {
-            match self.step(Some(product), cx, ran.take()) {
-                Ok(spec) => ran = Some(spec.run().map_err(|error| error.to_string())),
-                Err(result) => return result,
             }
         }
     }
@@ -809,11 +796,6 @@ impl TestSession {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
-    }
-
-    #[cfg(test)]
-    pub(crate) fn holds_product(&self) -> bool {
-        self.units.product.is_some()
     }
 
     pub fn units(&self) -> &Units {

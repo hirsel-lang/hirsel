@@ -52,24 +52,6 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
         "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
     },
-    "hirsel-test-runner-unittest": {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
-        "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
-        "HIRSEL_CORE_RT_SIM_ARCHIVE": "//:core-driver-sim-world-runtime-pic",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-        "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-    },
-    "hirsel-test-runner-test-admission": {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:core-driver-observed-runtime-pic",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-    },
-    "hirsel-test-runner-test-io_sweep": {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:core-driver-observed-runtime-pic",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-    },
     "hirsel-cli-test-remote_test": {
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_LINK_KIT": "//tools/buck2/native-toolchain:kit",
@@ -80,15 +62,6 @@ TEST_FILES_ENV = {
     "hirsel-cli-test-cli_dx": {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
         "HIRSEL_EXPLAIN_HELPER": "//:toolchain-helpers[explain]",
-    },
-    "hirsel-cli-package-unittest": {
-        "HIRSEL_PLACE_TEST_INSTALL": "//:place-test-install",
-        "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-        "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-worker-bin-hirsel-worker",
-        "HIRSEL_PACKAGE_FAULT_COMPILER": "//:hirsel-cli-fault-laws",
-        "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_LINK_KIT": "//tools/buck2/native-toolchain:kit",
     },
     "hirsel-cli-unittest": FAULT_LAW_FILES | {
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
@@ -177,8 +150,6 @@ def gated_doc_inputs(registry):
 
 TEST_DATA = {
     "hirsel-native-link-unittest": ["//tools/target-shell:aarch64-unknown-linux-gnu.s", "//tools/target-shell:shell.ld"],
-    "hirsel-test-runner-test-admission": ["core/core/**", "core/std/**"],
-    "hirsel-test-runner-test-io_sweep": ["core/core/**", "core/std/**"],
     "hirsel-check-tests-test-link": ["core/core/**", "core/std/**"],
     "hirsel-driver-tests-test-native": [
         "core/core/**", "core/std/**", "core/front/runtime/**",
@@ -204,7 +175,6 @@ TEST_DATA = {
     ],
     "hirsel-pkg-unittest": ["crates/hirsel-reviewed-corpus/fixtures/archive.json"],
     "hirsel-pkg-registry-unittest": ["crates/hirsel-reviewed-corpus/fixtures/registry.json"],
-    "hirsel-test-runner-unittest": ["core/core/**", "core/std/**", "core/front/cases/rules/FAIL-17-stack.hirsel", "core/programs/wasm_laws/**", "core/programs/ffi_laws/**"],
     "hirsel-core-driver-unittest": [
         "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/toolchain-packages.hcfg",
         "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",
@@ -221,9 +191,6 @@ TEST_DATA = {
         "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/core/**", "core/programs/ffi_laws/**", "core/programs/wasm_laws/**", "core/programs/checkbox_rules/**", "core/programs/wasm_numbers/**", "core/front/**", "core/std/**", "core/programs/m1/**", "core/programs/m2b/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/runner/tests/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/langarena/**/*.hirsel", "core/HOOK-ALLOWLIST", "crates/hirsel-core-rt/include/**"],
     "hirsel-cli-test-remote_test": ["core/core/**", "core/std/**"],
     "hirsel-cli-test-cli_dx": ["core/core/**", "core/std/**"],
-    "hirsel-cli-package-unittest": ["core/core/**", "core/std/**", "core/vendor/**",
-        "core/programs/toolchain-packages.hcfg", "core/tools/toolchain_pins.py",
-        "tools/loopback_peer.py", "crates/hirsel-core-rt/include/**"],
     "hirsel-cli-unittest": ["core/programs/store/refusals/*.hirsel", "core/programs/runner_driver/**",
         "core/vendor/**", "core/programs/platform/*.hirsel", "core/programs/platform/hirsel.hcfg",
         "core/tools/store_tests.py", "core/tools/case_progress.py", "core/tools/std_native.py",

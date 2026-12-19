@@ -127,9 +127,11 @@ pub(super) fn run(
         super::rebind_worker::validate(request)?;
     }
     match invocation {
-        Invocation::ComputeParity(request) => {
-            conclude(Outcome::Exit(compute::parity(compiler, request)?))
-        }
+        Invocation::ComputeParity(request) => conclude(Outcome::Exit(hirsel_cli_output::invalid(
+            request.command.name,
+            "compute parity has been removed".into(),
+            json,
+        ))),
         Invocation::Version(request) => conclude(Outcome::Exit(
             hirsel_cli_package::receipt::version(compiler, request)?,
         )),

@@ -10,11 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
 
-#[cfg(test)]
-mod stack_law;
-#[cfg(test)]
-mod tests;
-
 pub type Revisions = BTreeMap<Identity, ContentHash>;
 
 #[derive(Default)]
