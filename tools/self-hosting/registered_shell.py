@@ -790,7 +790,7 @@ def check_process(compiler, kit, work):
         raise SystemExit("process parent exited before its stop signal")
     parent.send_signal(signal.SIGTERM)
     stdout, stderr = parent.communicate()
-    if (parent.returncode, stdout, stderr) != (23, b"", b""):
+    if (parent.returncode, stdout, stderr) != (101, b"", b"Capacity at main.hirsel:9:11\n") or runs.read_bytes() != b"argument":
         raise SystemExit(f"process parent did not stop cleanly: {parent.returncode} {stdout!r} {stderr!r}")
 
 

@@ -1,10 +1,11 @@
-"""Build compiler/hirsel-compiler for source-shell via the verified Hirsel development producer."""
+"""Build compiler/hirsel-compiler and the guest worker programs for source-shell."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -15,6 +16,7 @@ if str(ROOT) not in sys.path:
 
 from tools.compiler_cycle import development, session
 from tools.compiler_cycle.cache import NativeBuildCache
+from tools.compiler_cycle.seed import hcfg_list
 
 COMPILER_ROOT_LIMIT = 320 << 20
 COMPILER_IMAGE_LIMIT = 20 << 20
@@ -139,3 +141,137 @@ def build_compiler(work, *, root_limit=COMPILER_ROOT_LIMIT):
     os.rename(partial, compiler)
     development.check_image(loaded["kit"], compiler, "source-shell compiler")
     return compiler
+
+
+COMPILER_WORKERS = {
+    "archive_object": "compiler",
+    "diagnostic": "compiler",
+    "foreign_late_load": "code-admission",
+    "test_selection": "compiler",
+}
+
+WORKER_GROUPS = {
+    "workers": (
+        "app_image", "archive_object", "aws_endpoint", "compute_frame", "compute_map", "eval_replay",
+        "fleet_settings", "internal_route", "launch_config", "module_plan", "net_allowances",
+        "place_url", "release_partition", "resident_route", "sim_flags",
+        "std_record_select", "std_side_select", "submission",
+    ),
+    "reports": (
+        "compute_descriptor", "release_manifest", "package_report",
+        "doc_examples", "docs_library", "git_source", "diagnostic", "suggestions",
+        "foreign_header", "lean_bindings", "lsp_format", "sizing_evidence",
+    ),
+    "requests": (
+        "dev_history_desk", "remote_build_plan", "package_consent",
+        "dev_history_image", "environment_plan", "package_add_options", "elf_strip",
+    ),
+    "audits": ("lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package"),
+    "plans": ("dev_session_plan", "graph_delta", "rebind_plan", "dev_classes"),
+    "documents": ("ci_oidc", "mcp_schema", "show_settings"),
+    "runtime": (
+        "compute_operations", "compute_signature", "foreign_imports", "foreign_late_load",
+        "sim_boundary", "source_tree", "std_partition",
+    ),
+    "testing": (
+        "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan",
+        "request_fix", "tape_report", "test_selection", "test_session_row",
+    ),
+    "planning": (
+        "cache_cli", "compiler_flags_plan", "compute_parity_plan", "fleet_cli",
+        "recipe_grants", "request_output_plan",
+    ),
+    "lean_emit": ("lean_expr_emit", "lean_extract", "lean_stmt_emit"),
+    "preview": ("interface_view", "tape_verdict", "operator_preview", "saved_plan"),
+    "dns": ("dns_providers", "dns_grant"),
+    "operator": ("edge_policy", "operator_wire"),
+    "front": ("dev_front",),
+}
+
+
+def worker_units(work, root, check_inventory):
+    shell = (root / "tools/self-hosting/worker-shell/main.hirsel").read_text()
+    arm = re.compile(r'^        "(\w+)" => eval\.\1\.worker\(frame\),$', re.M)
+    arms = arm.findall(shell)
+    package = root / "compiler/hirsel-guest-eval"
+    manifest = (package / "hirsel.hcfg").read_text()
+    sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', hcfg_list(manifest, "sources"))
+    declared = {module for file, module in sources
+                if re.search(r"^pub fn worker\(", (package / f"{file}.hirsel").read_text(), re.M)}
+    declared.update(COMPILER_WORKERS)
+    check_inventory(declared, arms)
+    groups = {group: set(members) for group, members in WORKER_GROUPS.items()}
+    (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
+    floats = ["std.float float", "std.float float-ieee", "std.float float-math"]
+    graph = ["core.sha3 sha3", "std.sha256 sha256", *floats]
+    lock = ["std.data data", "std.net net", "std.int int", "std.lock lock-schema"]
+    hmac = ["std.sha1 sha1", "std.sha512 sha512", "std.sha384 sha384", "std.hmac hmac"]
+    strings = ["std.int int", "std.list list", "std.char char", "std.string string-find",
+               "std.string string-unicode", "std.string string"]
+    graph.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module not in declared)
+    (work / "graph.units").write_text("\n".join(graph) + "\n")
+    # The graph entry needs no registry, verifier or worker dispatch.
+    entry = shell[shell.index("pub fn main("):]
+    entry = entry[:entry.index("    let response =")] + "    let response = graph(frame)\n" + entry[entry.index("    stdout.write_bytes"):]
+    graph_shell = shell[:shell.index("fn evaluate(")] + shell[shell.index("fn admit("):shell.index("fn region_exit(")]
+    (work / "graph.hirsel").write_text(graph_shell + entry)
+    shell = shell[:shell.index("fn admit(")] + shell[shell.index("fn region_exit("):]
+    shell = shell.replace('        "graph" => graph(frame),', "")
+    for group, members in groups.items():
+        selected = members | {"meter", "exec", "guest", "ml_verify"}
+        units = ["core.sha3 sha3"]
+        if group == "documents":
+            units.extend([*floats, "std.base64 base64-decode", "std.hex hex"])
+        if group in ("requests", "preview", "dns"):
+            units.extend(floats)
+        if "dev_classes" in members or group in ("reports", "requests"):
+            units.append("std.sha256 sha256")
+        if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
+            units.append("std.cursor cursor")
+        units.extend(f"eval.{n} {p}/{n}" for n, p in COMPILER_WORKERS.items() if n in members)
+        if "release_manifest" in members:
+            units.extend(lock); selected |= {"hook_ops", "hook_kernel", "hook_blake", "hook_block", "validate", "plan", "decode"}
+        if "dns_providers" in members:
+            # DNS diagnostics use char.category and string.trim. Check all
+            # three string units together with their list and int dependencies.
+            units.extend(["std.sha256 sha256", *hmac, "std.net net", *strings])
+        if group == "operator":
+            units.extend([*strings, "std.utf8 utf8", "std.crc64avro crc64avro", "std.key_sink key_sink",
+                          "std.codec codec-evolve", "std.codec codec-key", "std.codec codec-schema", "std.codec codec",
+                          "std.codec_mismatch codec_mismatch", "std.codec_sink codec_sink",
+                          "std.codec_storage codec_storage"])
+        if group == "front":
+            units.extend([*strings, "std.http1 http1", "std.http1 http1_body", "std.http http-body",
+                          "std.http_connection_fields http_connection_fields",
+                          "std.http_connection_fields http_connection_fields_reserved",
+                          "std.http_connection_fields http_connection_fields_tail", "std.edge_claim edge_claim"])
+        if "docs_library" in members:
+            units.extend(unit for unit in floats if unit not in units)
+        units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
+        (work / f"{group}.units").write_text("\n".join(units) + "\n")
+        main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
+        if group != "documents":
+            main = main[:main.index("fn region_exit(")] + main[main.index("fn dispatch("):]
+            main = main.replace('        "regions" => regions(frame),', "")
+        (work / f"{group}.hirsel").write_text(main)
+    return {name: group for group, members in groups.items() for name in members}
+
+
+def worker_reference(driver, work):
+    root = work / "workers"
+    wrapper = root / "worker-shell"
+    wrapper.mkdir(parents=True)
+    (root / "hirsel.hcfg").write_text(
+        'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-registry-check", "hirsel-guest-eval", "worker-shell"])\n')
+    for package in ("hirsel-source", "hirsel-registry-check", "hirsel-guest-eval"):
+        shutil.copytree(Path("compiler") / package, root / package, copy_function=shutil.copyfile)
+    guest = root / "hirsel-guest-eval"
+    for n, p in COMPILER_WORKERS.items():
+        shutil.copyfile(f"compiler/hirsel-{p}/{n}.hirsel", guest / f"{n}.hirsel")
+    add = "".join(f'\n        ("{n}.hirsel", "{n}"),' for n in COMPILER_WORKERS)
+    (guest / "hirsel.hcfg").write_text((guest / "hirsel.hcfg").read_text().replace("sources: [", "sources: [" + add, 1))
+    source = Path("tools/self-hosting/worker-shell")
+    shutil.copyfile(source / "package.hcfg", wrapper / "hirsel.hcfg")
+    shutil.copyfile(source / "main.hirsel", wrapper / "main.hirsel")
+    subprocess.run([driver, "build", wrapper, "-o", work / "reference-workers"],
+                   env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)

@@ -6,7 +6,6 @@ import json
 import os
 import re
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 import sys
@@ -14,7 +13,7 @@ import tempfile
 import zlib
 
 sys.path[:0] = [str(Path(__file__).absolute().parent), str(Path(__file__).resolve().parents[2])]
-from tools.compiler_cycle.seed import hcfg_list
+from source_shell_producer import WORKER_GROUPS, build_compiler, worker_reference, worker_units
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
     check_reader_frames, check_uncaught, expect, expect_reader, paired_program, publish_workers, reader_frame,
@@ -25,49 +24,6 @@ _fields = lambda *values: b"".join(_words(len(value)) + value for value in value
 _str_list = lambda *values: _words(len(values)) + _fields(*values)
 _opt_field = lambda value: b"\0" if value is None else b"\1" + _fields(value)
 
-
-COMPILER_WORKERS = {
-    "archive_object": "compiler",
-    "diagnostic": "compiler",
-    "foreign_late_load": "code-admission",
-    "test_selection": "compiler",
-}
-
-WORKER_GROUPS = {
-    "workers": (
-        "app_image", "archive_object", "aws_endpoint", "compute_frame", "compute_map", "eval_replay",
-        "fleet_settings", "internal_route", "launch_config", "module_plan", "net_allowances",
-        "place_url", "release_partition", "resident_route", "sim_flags",
-        "std_record_select", "std_side_select", "submission",
-    ),
-    "reports": (
-        "compute_descriptor", "release_manifest", "package_report",
-        "doc_examples", "docs_library", "git_source", "diagnostic", "suggestions",
-        "foreign_header", "lean_bindings", "lsp_format", "sizing_evidence",
-    ),
-    "requests": (
-        "dev_history_desk", "remote_build_plan", "package_consent",
-        "dev_history_image", "environment_plan", "package_add_options", "elf_strip",
-    ),
-    "audits": ("lean_audit", "test_report", "lean_syntax", "request_envelope", "eval_desk_package"),
-    "plans": ("dev_session_plan", "graph_delta", "rebind_plan", "dev_classes"),
-    "documents": ("ci_oidc", "mcp_schema", "show_settings"),
-    "runtime": (
-        "compute_operations", "compute_signature", "foreign_imports", "foreign_late_load",
-        "sim_boundary", "source_tree", "std_partition",
-    ),
-    "testing": (
-        "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan",
-        "request_fix", "tape_report", "test_selection", "test_session_row",
-    ),
-    "planning": (
-        "cache_cli", "compiler_flags_plan", "compute_parity_plan", "fleet_cli",
-        "recipe_grants", "request_output_plan",
-    ),
-    "lean_emit": ("lean_expr_emit", "lean_extract", "lean_stmt_emit"),
-    "preview": ("interface_view", "tape_verdict", "operator_preview", "saved_plan"),
-    "dns": ("dns_providers",),
-}
 
 
 def _tags(*values):
@@ -115,7 +71,7 @@ def check_worker_inventory(declared, arms):
     grouped = set(group_list)
     if declared != grouped:
         errors.append(_format_drift(
-            "WORKER_GROUPS in tools/self-hosting/source-shell.py",
+            "WORKER_GROUPS in tools/self-hosting/source_shell_producer.py",
             sorted(declared - grouped),
             sorted(grouped - declared),
         ))
@@ -134,84 +90,6 @@ def check_worker_inventory(declared, arms):
         raise SystemExit("worker inventory drift:\n  " + "\n  ".join(errors))
 
 
-def worker_units(work, root):
-    shell = (root / "tools/self-hosting/worker-shell/main.hirsel").read_text()
-    arm = re.compile(r'^        "(\w+)" => eval\.\1\.worker\(frame\),$', re.M)
-    arms = arm.findall(shell)
-    package = root / "compiler/hirsel-guest-eval"
-    manifest = (package / "hirsel.hcfg").read_text()
-    sources = re.findall(r'\("([^"]+)\.hirsel", "(\w+)"\)', hcfg_list(manifest, "sources"))
-    declared = {module for file, module in sources
-                if re.search(r"^pub fn worker\(", (package / f"{file}.hirsel").read_text(), re.M)}
-    declared.update(COMPILER_WORKERS)
-    check_worker_inventory(declared, arms)
-    groups = {group: set(members) for group, members in WORKER_GROUPS.items()}
-    (work / "worker-groups").write_text("\n".join(groups) + "\ngraph\n")
-    floats = ["std.float float", "std.float float-ieee", "std.float float-math"]
-    graph = ["core.sha3 sha3", "std.sha256 sha256", *floats]
-    lock = ["std.data data", "std.net net", "std.int int", "std.lock lock-schema"]
-    hmac = ["std.sha1 sha1", "std.sha512 sha512", "std.sha384 sha384", "std.hmac hmac"]
-    graph.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module not in declared)
-    (work / "graph.units").write_text("\n".join(graph) + "\n")
-    # The graph entry needs no registry, verifier or worker dispatch.
-    entry = shell[shell.index("pub fn main("):]
-    entry = entry[:entry.index("    let response =")] + "    let response = graph(frame)\n" + entry[entry.index("    stdout.write_bytes"):]
-    graph_shell = shell[:shell.index("fn evaluate(")] + shell[shell.index("fn admit("):shell.index("fn region_exit(")]
-    (work / "graph.hirsel").write_text(graph_shell + entry)
-    shell = shell[:shell.index("fn admit(")] + shell[shell.index("fn region_exit("):]
-    shell = shell.replace('        "graph" => graph(frame),', "")
-    for group, members in groups.items():
-        selected = members | {"meter", "exec", "guest", "ml_verify"}
-        units = ["core.sha3 sha3"]
-        if group == "documents":
-            units.extend([*floats, "std.base64 base64-decode"])
-        if group in ("requests", "preview", "dns"):
-            units.extend(floats)
-        if "dev_classes" in members or group in ("reports", "requests"):
-            units.append("std.sha256 sha256")
-        if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
-            units.append("std.cursor cursor")
-        units.extend(f"eval.{n} {p}/{n}" for n, p in COMPILER_WORKERS.items() if n in members)
-        if "release_manifest" in members:
-            units.extend(lock); selected |= {"hook_ops", "hook_kernel", "hook_blake", "hook_block", "validate", "plan", "decode"}
-        if "dns_providers" in members:
-            # DNS diagnostics use char.category and string.trim. Check all
-            # three string units together with their list and int dependencies.
-            units.extend(["std.sha256 sha256", *hmac, "std.net net", "std.int int", "std.list list",
-                          "std.char char", "std.string string-find", "std.string string-unicode", "std.string string"])
-        if "docs_library" in members:
-            units.extend(unit for unit in floats if unit not in units)
-        units.extend(f"eval.{module} guest-eval/{file}" for file, module in sources if module in selected)
-        (work / f"{group}.units").write_text("\n".join(units) + "\n")
-        main = arm.sub(lambda match: match[0] if match[1] in members else "", shell)
-        if group != "documents":
-            main = main[:main.index("fn region_exit(")] + main[main.index("fn dispatch("):]
-            main = main.replace('        "regions" => regions(frame),', "")
-        (work / f"{group}.hirsel").write_text(main)
-    return {name: group for group, members in groups.items() for name in members}
-
-
-def worker_reference(driver, work):
-    root = work / "workers"
-    wrapper = root / "worker-shell"
-    wrapper.mkdir(parents=True)
-    (root / "hirsel.hcfg").write_text(
-        'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-registry-check", "hirsel-guest-eval", "worker-shell"])\n')
-    for package in ("hirsel-source", "hirsel-registry-check", "hirsel-guest-eval"):
-        shutil.copytree(Path("compiler") / package, root / package, copy_function=shutil.copyfile)
-    guest = root / "hirsel-guest-eval"
-    for n, p in COMPILER_WORKERS.items():
-        shutil.copyfile(f"compiler/hirsel-{p}/{n}.hirsel", guest / f"{n}.hirsel")
-    add = "".join(f'\n        ("{n}.hirsel", "{n}"),' for n in COMPILER_WORKERS)
-    (guest / "hirsel.hcfg").write_text((guest / "hirsel.hcfg").read_text().replace("sources: [", "sources: [" + add, 1))
-    source = Path("tools/self-hosting/worker-shell")
-    shutil.copyfile(source / "package.hcfg", wrapper / "hirsel.hcfg")
-    shutil.copyfile(source / "main.hirsel", wrapper / "main.hirsel")
-    subprocess.run([driver, "build", wrapper, "-o", work / "reference-workers"],
-                   env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
-
-
-# request/internal_route.rs encodes these six names before argc and argv[..min(argc, 6)].
 ROUTE_NAMES = (b"__build-module", b"--dev-build-worker", b"__compile-source-module",
                b"__restore-publication-module", b"--hirsel-check-app", b"--hirsel-plan-dependencies")
 
@@ -710,6 +588,52 @@ def exercise_workers(observe, compare):
             b"\0" + words(1) + tags(60) + b"\0", "dns_providers")
     observe(b"\7" + fields(b"svc.app.example.org") + b"\0" + zones + b"\0" + b"\1",
             b"\1Route 53 does not support --proxied", "dns_providers")
+    compare("dns_grant", b"\0" + tags(2) + words(7) + _cstr(b"app") + tags(0) + _cstr(b"zone-1")
+            + words(9) + _cstr(b"api") + tags(1) + _cstr(b"Z123"))
+    compare("dns_grant", b"\1" + _cstr(b"example.org") + words(3) + _cstr(b"edge") + tags(0) + _cstr(b"zone-1")
+            + tags(2) + words(1) + tags(2) + _cstr(b"203.0.113.10") + _cstr(b"2001:db8::1") + words(2) + tags(0))
+    observe(b"\2" + tags(0) + _cstr(b"") + b"\0" + _cstr(b"CF_TOKEN") + b"\0",
+            b"\1incomplete DNS provider coordinates", "dns_grant")
+    certs = (_cstr(b"cf") + tags(0) + _cstr(b"zone-1") + b"\0" + _cstr(b"CF_TOKEN") + b"\0"
+             + _cstr(b"r53") + tags(1) + _cstr(b"Z9") + _cstr(b"AKIA X") + b"\1" + _cstr(b"/run/key") + b"\0")
+    observe(b"\3" + tags(1) + _cstr(b"https://acme.example/dir") + tags(1) + _cstr(b"mailto:ops@example.org")
+            + tags(2) + certs, b"\1host.certs.dns: r53: Route 53 access key id contains whitespace", "dns_grant")
+    observe(b"\3" + tags(1) + _cstr("https://acme.example/\u3000dir".encode()) + tags(0) + tags(0),
+            b"\1host.certs.directory requires an HTTPS directory URL", "dns_grant")
+    observe(b"\4" + _cstr(b"AKIA\x7f"), b"\1access key id contains a control byte", "dns_grant")
+
+    policy = (b"\1" + fields(b"/api") + tags(1) + words(2) + fields(b"GET", b"POST") + b"\1"
+              + b"\1" + words(1) + fields(b"10.0.0.0/8", b"x-forwarded-for")
+              + b"\1" + words(100, 1000, 20, 4096) + b"\1" + words(64) + b"\0" + b"\1" + words(5000)
+              + words(1) + fields(b"x-frame-options", b"DENY") + b"\1")
+    compare("edge_policy", words(2) + policy + b"\0" + tags(0) + words(0) + bytes(6) + words(0) + b"\0")
+
+    sites = (tags(2) + _cstr(b"example.org") + _cstr(b"/") + _cstr(b"example.org") + _cstr(b"/api/")
+             + tags(1) + _cstr(b"example.org") + _cstr(b"/api/admin"))
+    for target, reply in ((b"/api/users?x=1", tags(0) + words(1)), (b"/apix", tags(0) + words(0)),
+                          (b"/api/admin/keys", tags(1) + struct.pack("<H", 404)),
+                          (b"/place/x", tags(1) + struct.pack("<H", 404))):
+        observe(b"\0" + sites + _cstr(b"Example.org:8080") + _cstr(target), reply, "dev_front")
+    observe(b"\0" + sites + _cstr(b"other.org") + _cstr(b"/"), tags(1) + struct.pack("<H", 421), "dev_front")
+    compare("dev_front", b"\1" + tags(1) + _cstr(b"localhost") + _cstr(b"/") + tags(0)
+            + _cstr(b"GET /index.html HTTP/1.1\r\nHost: localhost:3000\r\nContent-Length: 0\r\n\r\n"))
+    observe(b"\2" + _cstr(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"),
+            tags(1) + struct.pack("<H", 101), "dev_front")
+    observe(b"\3" + _cstr(b"1a;ext=1\r\n"), tags(1) + words(26), "dev_front")
+    observe(b"\3" + _cstr(b"0\r\n"), tags(1) + words(0), "dev_front")
+    ready = document({"channel": "hirsel.dev.ready.v1", "session": "s1", "generation": 3, "input": "main",
+                       "endpoint": "http://127.0.0.1:5173"}) + b"\n"
+    compare("dev_front", b"\4" + _cstr(ready))
+    observe(b"\4" + _cstr(ready.replace(b"127.0.0.1", b"10.0.0.1")),
+            tags(1) + _cstr(b"endpoint must be a loopback http:// or tcp:// listener"), "dev_front")
+    attempt = b"0123456789abcdef" * 2
+    compare("dev_front", b"\5\1" + words(1 << 20) + _cstr(
+        b"PUT /v1/build-attempts/" + attempt + b" HTTP/1.1\r\nHost: builder\r\nAuthorization: Bearer t\r\n"
+        b"Content-Type: application/vnd.hirsel.build.v1\r\nContent-Length: 42\r\nHirsel-Compiler: c1\r\n\r\n"))
+
+    for name, path in (("edge-policy-schema", "core/programs/runner/edge-policy-schema.hirsel"),
+                       ("http_origin", "core/std/http_origin.hirsel")):
+        compare("operator_wire", name.encode() + b"\n" + Path(path).read_bytes())
 
 
 def check_workers(work, workers):
@@ -969,7 +893,6 @@ def check_reader_protocol(reader):
 
 
 def run():
-    from source_shell_producer import build_compiler
 
     require_bwrap()
     with tempfile.TemporaryDirectory() as work:
@@ -977,7 +900,7 @@ def run():
         compiler = build_compiler(work)
         driver = Path(os.environ["HIRSEL_PREPARED_INSTALL"]).resolve() / "hirsel"
         worker_reference(driver, work)
-        workers = worker_units(work, Path.cwd())
+        workers = worker_units(work, Path.cwd(), check_worker_inventory)
         kit = registered_shell(work)
         check_source_map(compiler, kit, work)
         check_capabilities(compiler, kit, work)
