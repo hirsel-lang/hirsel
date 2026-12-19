@@ -156,6 +156,16 @@ NATIVE_EXEC_TEST_CASES = [
     "provider_tests::exec_provider_tests::exec_provider_runs_system_shells_and_origin_tools",
     "provider_tests::exec_provider_tests::exec_install_tests::exec_installed_helper_runs_after_the_installation_moves",
     "native::tests::exec_child_records_its_own_replayable_output",
+] + [
+    # `hirsel-native` runs each App composition from a sealed memfd, which bwrap's AppArmor profile refuses.
+    "operator_cli::config::lower_law::" + case
+    for case in [
+        "desired_state_excludes_the_host_environment",
+        "dev_class_lines_are_the_release_lines",
+        "manifest_only_ceiling_uses_the_revalidated_bytes",
+        "release_preserves_reviewed_files_and_empty_asset_roots",
+        "settings_name_declared_places_and_the_host_target",
+    ]
 ]
 
 DEV_FAULT_CASES = ["native::tests::dev_laws::" + case for case in [
@@ -285,7 +295,7 @@ OPENAT2_TEST_CASES = {
     ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("provider_tests::")],
     "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES + [
         "launcher::source_laws::publication_laws::restored_publication_keeps_its_member_and_refuses_private_hashes",
-    ],
+    ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("operator_cli::")],
     "hirsel-cli-operator-unittest": OPERATOR_COMMAND_ROOT_TEST_CASES,
     "hirsel-cli-unittest": DEV_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES + [
         "native::tests::exec_child_records_its_own_replayable_output",

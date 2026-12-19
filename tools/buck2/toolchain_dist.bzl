@@ -726,6 +726,10 @@ def _toolchain_bundle_impl(ctx):
                  'for helper in "$@"; do cp -R "$helper/." "$root/libexec/hirsel/"; done; ' +
                  'cp "$retain" "$root/libexec/hirsel/store_retain"; cp "$prof" "$root/libexec/hirsel/prof"; ' +
                  'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; cp -R "$guest/." "$root/libexec/hirsel/"; cp -R "$plans/." "$root/libexec/hirsel/"; cp -R "$os_worker/." "$root/libexec/hirsel/"; ' +
+                 # The native CLI and its companion toolchain/ beside it, as `hirsel-native` reads them.
+                 'if [ -n "${NATIVE_CLI:-}" ]; then cp "$NATIVE_CLI/hirsel-native" "$root/libexec/hirsel/hirsel-native"; ' +
+                 'cp -R "$NATIVE_CLI/toolchain" "$root/libexec/hirsel/toolchain"; ' +
+                 'chmod 0755 "$root/libexec/hirsel/hirsel-native"; chmod -R u+w,a+rX "$root/libexec/hirsel/toolchain"; fi; ' +
                  '"$objcopy" --add-section ".hirsel_host=$host" "$root/hirsel"', "sh",
                  images, bundle.as_output(),
                  cmd_args(ctx.attrs._clang[DefaultInfo].default_outputs[0], format = "{}/bin/llvm-objcopy"),
@@ -739,7 +743,8 @@ def _toolchain_bundle_impl(ctx):
                  ctx.actions.copied_dir("plans", plans_files(ctx.attrs.plans)),
                  ctx.actions.copied_dir("os_worker", os_worker_files(ctx.attrs.os_worker)),
                  [helpers[name][DefaultInfo].default_outputs[0] for name, embed in BUILT_HELPERS.items() if not embed]),
-        env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"},
+        env = {"HIRSEL_MEMORY_LIMIT": PRODUCT_MEMORY_LIMIT, "HIRSEL_JOBS": "1", "HIRSEL_NO_RESIDENT": "1"} |
+              ({"NATIVE_CLI": cmd_args(ctx.attrs.native_cli[DefaultInfo].default_outputs[0])} if ctx.attrs.native_cli else {}),
         category = "toolchain_bundle",
     )
     output = bundle
@@ -782,6 +787,7 @@ _toolchain_bundle = rule(
         "os_worker": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "retain_helper": attrs.dep(),
         "prof_helper": attrs.dep(),
+        "native_cli": attrs.option(attrs.dep(), default = None),
         "_clang": attrs.dep(default = "toolchains//:clang"),
         "fault_inputs": attrs.query(),
     },
@@ -805,6 +811,8 @@ def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
         fault_inputs = _arm_cross_value(_fault_inputs(helpers + ["//:hirsel-read-source-arm", "//:hirsel-plans-arm", "//:hirsel-os-worker-arm"]),
                                         _fault_inputs(helpers + [host_reader, host_plans, host_os_worker])),
         commit = read_root_config("hirsel", "commit", "") if name == "hirsel-toolchain" else "",
+        # `hirsel` dispatches displaced commands (`secret recovery-public`, ...) to it.
+        native_cli = "toolchains//:hirsel-native" if name == "hirsel-toolchain" and BUCK_HOST == "x86_64-unknown-linux-gnu" else None,
         **kwargs
     )
 

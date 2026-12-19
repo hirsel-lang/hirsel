@@ -37,9 +37,9 @@ pub fn native_cli() -> io::Result<Native> {
     let path = std::env::var_os("HIRSEL_NATIVE_CLI").map(std::path::PathBuf::from);
     #[cfg(any(test, feature = "host-test-fixtures"))]
     let path = path.or_else(|| {
-        std::path::absolute(std::env::var_os("HIRSEL_NATIVE_CLI_DIR")?)
-            .ok()
-            .map(|p| p.join("hirsel-native"))
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+        let dir = root.join(std::env::var_os("HIRSEL_NATIVE_CLI_DIR")?);
+        Some(std::path::absolute(dir).ok()?.join("hirsel-native"))
     });
     let path = path
         .filter(|p| p.is_absolute() && p.is_file())
