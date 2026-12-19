@@ -275,7 +275,11 @@ impl Output<'_> {
         let Some(sizing) = sizing.filter(|_| self.accepted) else {
             return;
         };
-        match crate::sizing::check(product, sizing, target, root_limit) {
+        let evidence = product
+            .sizing_evidence(sizing, target, root_limit)
+            .map_err(|problem| -> Box<dyn std::error::Error> { problem.into() })
+            .and_then(|raw| crate::sizing::read(&raw));
+        match evidence {
             Ok(evidence) => self.sizing = Some(evidence),
             Err(problem) => {
                 self.accepted = false;

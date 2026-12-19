@@ -1,13 +1,7 @@
 use crate::operator_cli::store_process;
 use hirsel_code_admission::AdmissionError;
 use hirsel_code_admission::AdmissionLimits;
-use hirsel_code_admission::ObjectKind;
-use hirsel_code_admission::code_store::CodeStore;
-use hirsel_core_driver::code_admission::send_candidate;
-use hirsel_core_driver::prelude::*;
-use hirsel_core_driver::{CheckProduct, native::NativeOptions};
-use hirsel_core_ids::{ContentHash, DefPath};
-use hirsel_core_ir::release_recipe::{Export, Role};
+use hirsel_core_ids::ContentHash;
 use hirsel_pkg::publication_closure::Key;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -66,39 +60,6 @@ impl OwnerPublications {
         })
     }
 
-    pub fn publish(
-        &self,
-        checked: &CheckProduct,
-        entry: &DefPath,
-        options: &NativeOptions,
-        limits: &AdmissionLimits,
-        create_store: bool,
-        authorized: impl FnOnce(ContentHash, &[&Export]) -> bool,
-    ) -> Result<RetainedPublication, Error> {
-        let scratch = tempfile::tempdir()?;
-        let code = CodeStore::new(scratch.path().join("code"));
-        let reached = checked.reachable_recipe(entry, options)?;
-        let publication = checked.publish_release(entry, &reached, options, &code, 0)?;
-        let root = publication.root();
-        let declared = publication
-            .recipe()
-            .exports
-            .iter()
-            .filter(|export| export.role == Role::Publish)
-            .collect::<Vec<_>>();
-        if !authorized(root, &declared) {
-            return Err("Publish authority denied".into());
-        }
-        let key = Key {
-            kind: ObjectKind::Recipe.code(),
-            digest: root.0,
-        };
-        let hold = self.retain(key, limits, create_store, |pipe| {
-            send_candidate(pipe, &code, &publication, limits)
-        })?;
-        Ok(RetainedPublication { recipe: root, hold })
-    }
-
     pub fn retain(
         &self,
         root: Key,
@@ -108,7 +69,7 @@ impl OwnerPublications {
     ) -> Result<Vec<u8>, Error> {
         let store = self.lock_store()?;
         let mut child = store_process::retain_command(&self.retain_tool, &store)?
-            .args(hirsel_core_driver::store_retain::protocol::arguments(
+            .args(hirsel_code_admission::publication::protocol::arguments(
                 self.compiler,
                 root,
                 self.room,
@@ -168,7 +129,7 @@ impl OwnerPublications {
         held: &RetainedPublication,
         limits: &AdmissionLimits,
     ) -> Result<Vec<u8>, Error> {
-        let max = hirsel_core_driver::code_admission::publication_bundle_limit(limits)?;
+        let max = hirsel_code_admission::publication::frame_limit(limits)?;
         self.export_hold(&held.hold, max)
     }
 

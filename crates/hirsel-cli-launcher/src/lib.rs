@@ -262,8 +262,7 @@ pub fn definition_refusal(
 }
 
 pub mod sizing {
-    use hirsel_core_driver::CheckProduct;
-    use hirsel_core_ids::{DefPath, encoding};
+    use hirsel_core_ids::encoding;
     use serde_json::Value;
 
     pub struct Evidence {
@@ -290,16 +289,6 @@ pub mod sizing {
             Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
             _ => Err("invalid sizing evidence result".into()),
         }
-    }
-
-    pub fn check(
-        product: &CheckProduct,
-        entry: &DefPath,
-        triple: &str,
-        root: Option<u64>,
-    ) -> Result<Evidence, Error> {
-        let raw = product.sizing_evidence(entry, triple, root)?;
-        read(&raw)
     }
 }
 

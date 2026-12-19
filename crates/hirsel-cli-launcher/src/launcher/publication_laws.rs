@@ -1,12 +1,17 @@
-use crate::owner_publications::OwnerPublications;
-use hirsel_code_admission::NativeSemantics;
+use crate::owner_publications::{OwnerPublications, RetainedPublication};
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::limits::control_limits as limits;
+use hirsel_code_admission::{AdmissionLimits, NativeSemantics, ObjectKind};
 use hirsel_compiler::{Caps, PublishRequest, Refusal};
-use hirsel_core_driver::code_admission::admit_bundle;
+use hirsel_core_driver::code_admission::{admit_bundle, send_candidate};
 use hirsel_core_driver::prelude::*;
 use hirsel_core_driver::test_fixtures::native_options;
-use hirsel_core_driver::{CheckRequest, Driver, LibraryInput, PackageProduct, native::Backend};
-use hirsel_core_ids::ContentHash;
+use hirsel_core_driver::{
+    CheckProduct, CheckRequest, Driver, LibraryInput, PackageProduct,
+    native::{Backend, NativeOptions},
+};
+use hirsel_core_ids::{ContentHash, DefPath};
+use hirsel_core_ir::release_recipe::{Export, Role};
 use hirsel_core_ir::{FuncId, address::Group};
 use hirsel_core_layout::OutputKind;
 use hirsel_core_resolve::CorpusManifest;
@@ -121,6 +126,39 @@ fn build_helper(
     tool
 }
 
+fn publish_checked(
+    publications: &OwnerPublications,
+    checked: &CheckProduct,
+    entry: &DefPath,
+    options: &NativeOptions,
+    limits: &AdmissionLimits,
+    create_store: bool,
+    authorized: impl FnOnce(ContentHash, &[&Export]) -> bool,
+) -> Result<RetainedPublication, Box<dyn std::error::Error>> {
+    let scratch = tempfile::tempdir()?;
+    let code = CodeStore::new(scratch.path().join("code"));
+    let reached = checked.reachable_recipe(entry, options)?;
+    let publication = checked.publish_release(entry, &reached, options, &code, 0)?;
+    let root = publication.root();
+    let declared = publication
+        .recipe()
+        .exports
+        .iter()
+        .filter(|export| export.role == Role::Publish)
+        .collect::<Vec<_>>();
+    if !authorized(root, &declared) {
+        return Err("Publish authority denied".into());
+    }
+    let key = Key {
+        kind: ObjectKind::Recipe.code(),
+        digest: root.0,
+    };
+    let hold = publications.retain(key, limits, create_store, |pipe| {
+        send_candidate(pipe, &code, &publication, limits)
+    })?;
+    Ok(RetainedPublication { recipe: root, hold })
+}
+
 #[test]
 fn restored_publication_keeps_its_member_and_refuses_private_hashes() {
     crate::openat2_required::require();
@@ -222,47 +260,47 @@ fn restored_publication_keeps_its_member_and_refuses_private_hashes() {
     let (new, new_entry, new_key, new_rows) = checked_source("new", 30);
     let publish = |checked, entry, create, expected: hirsel_pkg::publication_closure::Key| {
         let mut request = None;
-        let held = publications
-            .publish(
-                checked,
-                entry,
-                &options,
-                &limits,
-                create,
-                |root, exports| {
-                    assert_eq!(root.0, expected.digest);
-                    let [export] = exports else {
-                        panic!("expected one declared Publish export")
-                    };
-                    request = Some(PublishRequest {
-                        recipe: root,
-                        name: export.name.clone(),
-                        address: export.address,
-                        signature: export.signature,
-                    });
-                    true
-                },
-            )
-            .unwrap();
+        let held = publish_checked(
+            &publications,
+            checked,
+            entry,
+            &options,
+            &limits,
+            create,
+            |root, exports| {
+                assert_eq!(root.0, expected.digest);
+                let [export] = exports else {
+                    panic!("expected one declared Publish export")
+                };
+                request = Some(PublishRequest {
+                    recipe: root,
+                    name: export.name.clone(),
+                    address: export.address,
+                    signature: export.signature,
+                });
+                true
+            },
+        )
+        .unwrap();
         (held, request.unwrap())
     };
     let (old_hold, old_request) = publish(&old, &old_entry, true, old_key);
     let before = store_account(&desk, &store);
-    let denied = publications
-        .publish(
-            &new,
-            &new_entry,
-            &options,
-            &limits,
-            false,
-            |root, exports| {
-                assert_eq!(root.0, new_key.digest);
-                assert_eq!(exports.len(), 1);
-                assert_eq!(exports[0].name, "answer");
-                false
-            },
-        )
-        .unwrap_err();
+    let denied = publish_checked(
+        &publications,
+        &new,
+        &new_entry,
+        &options,
+        &limits,
+        false,
+        |root, exports| {
+            assert_eq!(root.0, new_key.digest);
+            assert_eq!(exports.len(), 1);
+            assert_eq!(exports[0].name, "answer");
+            false
+        },
+    )
+    .unwrap_err();
     assert_eq!(denied.to_string(), "Publish authority denied");
     assert_eq!(store_account(&desk, &store), before);
 

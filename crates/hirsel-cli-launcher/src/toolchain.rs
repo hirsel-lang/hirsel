@@ -245,12 +245,32 @@ fn check_template_product(
         {
             return Ok(false);
         }
-        hirsel_core_driver::module_placement::check_serving_pack7(&module)
-            .map_err(|why| why.to_string())?;
+        check_serving_pack7(&module)?;
         Ok(true)
     })();
     crate::packed_writer::release_process_memory();
     outcome
+}
+
+fn check_serving_pack7(module: &hirsel_mod::Module<'_>) -> Result<(), String> {
+    for row in module.imports() {
+        if !hirsel_mod::Mask::PROVIDER.admits_row(row, true) {
+            let (symbol, class) = hirsel_mod::ROWS[row as usize];
+            let class = match class {
+                hirsel_mod::Class::Pure => "pure",
+                hirsel_mod::Class::Metered => "metered",
+                hirsel_mod::Class::Task => "task",
+                hirsel_mod::Class::Provider => "provider",
+                hirsel_mod::Class::Foreign => "foreign",
+                hirsel_mod::Class::Exec => "exec",
+                hirsel_mod::Class::Launch => "launch",
+            };
+            return Err(format!(
+                "PACK-7: serving pool refuses import row {row} ({symbol}, class {class})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn native_target(target: &str) -> Result<Target, String> {
@@ -298,7 +318,8 @@ pub fn link(cc: Option<PathBuf>, installed: Option<&Installed>, target: &str) ->
 }
 
 fn link_driver(path: &Path) -> io::Result<Link> {
-    hirsel_core_driver::native::link_driver(path)
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    hirsel_host_tools::find_program(path, &search)
         .map(Link::Driver)
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
