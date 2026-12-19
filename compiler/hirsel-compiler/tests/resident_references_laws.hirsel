@@ -516,3 +516,131 @@ fn withholding_one_valid_body_hit_rechecks_only_that_body() -> Result[(), ()] {
     }
     Ok(())
 }
+
+// A frozen std with one module the member names, one only std reaches and one nobody uses.
+fn std_closure_capture() -> Bytes {
+    let mut cap: Bytes = list.new()
+    capture_record(mut cap, "demo.hirsel", "pub fn ok() -> u64 { more.two() }\n")
+    capture_record(mut cap, "hirsel.hcfg",
+        "pkg_v1.Package(name: \"std\", version: \"1.0.0\", charge: ChargeV1, sources: [(\"demo.hirsel\", \"demo\"), (\"idle.hirsel\", \"idle\"), (\"more.hirsel\", \"more\")], dependencies: [])\n")
+    capture_record(mut cap, "idle.hirsel", "pub fn idle() -> u64 { 0 }\n")
+    capture_record(mut cap, "more.hirsel", "pub fn two() -> u64 { 2 }\n")
+    cap
+}
+
+// One member `app` with a std edge; `srcs` are its units in manifest order.
+fn std_member_capture(srcs: List[(String, String)]) -> Bytes {
+    let mut cap: Bytes = list.new()
+    capture_record(mut cap, "hirsel.hcfg", "pkg_v1.Workspace(members: [\"app\"])\n")
+    capture_record(mut cap, "hirsel.lock",
+        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"local/app@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"app\",\n            ),\n            edges: [\"std@1\"],\n        )),\n        (\"std@1\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n    ],\n)\n")
+    let mut sources = string.new()
+    for i in 0u64 .. list.len(srcs) {
+        if i > 0 { string.push(mut sources, ", ") }
+        string.push(mut sources, "(\"\(srcs[i].0).hirsel\", \"\(srcs[i].0)\")")
+    }
+    capture_record(mut cap, "app/hirsel.hcfg",
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(sources)], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n")
+    for (name, src) in srcs { capture_record(mut cap, "app/\(name).hirsel", src) }
+    cap
+}
+
+// Build the member input and read it against `prior`, as one request does; the module must
+// equal a fresh read of a freshly built input.
+fn std_request(prior: check.SourceReads, srcs: List[(String, String)], keep: bool) -> check.SourceReads {
+    let cap = std_member_capture(srcs)
+    let mut next = check.source_reads(keep)
+    let Ok(take input) = check.member_request_input(prior, mut next, cap, "app", std_closure_capture(), false, true) else {
+        fail("request input refused")
+    }
+    let Ok(take m) = check.read_member(input, 1048576, prior, mut next) else { fail("request read refused") }
+    let Ok(take fresh_in) = check.member_check_input(cap, "app", std_closure_capture()) else { fail("fresh input refused") }
+    let mut fresh_next = check.source_reads(false)
+    let Ok(take fresh) = check.read_member(fresh_in, 1048576, check.source_reads(false), mut fresh_next) else {
+        fail("fresh read refused")
+    }
+    equal_read(m, fresh)
+    take next
+}
+
+fn assert_lexed(r: check.SourceReads, discovery: u64, reused: u64, handed: u64, read: u64) {
+    let w = check.lex_work(r)
+    assert(w.discovery == discovery && w.discovery_reused == reused && w.handed == handed && w.read == read)
+}
+
+@test
+fn std_discovery_and_the_read_lex_each_changed_original_once() -> Result[(), ()] {
+    let main = "pub fn f() -> u64 { std.demo.ok() }\n"
+    let lib = "pub fn g() -> u64 { 7 }\n"
+    let base: List[(String, String)] = [("main", clone(main)), ("lib", clone(lib))]
+    // Cold: discovery lexes both member units and the std closure demo -> more, never idle,
+    // and the read takes all four from it.
+    let mut prior = check.source_reads(true)
+    let cold = std_request(prior, base, true)
+    assert_lexed(cold, 4, 0, 4, 0)
+    check.commit_reads(mut prior, take cold)
+    let same = std_request(prior, base, true)
+    assert_lexed(same, 0, 4, 0, 0)
+    assert(check.read_work(same).scanned == 0 && check.read_work(same).parsed == 0)
+    check.commit_reads(mut prior, take same)
+    // An equal-length body edit, then a signature edit, are each lexed once, by discovery.
+    let body: List[(String, String)] = [("main", swap(main, "f()", "h()")), ("lib", clone(lib))]
+    let edited = std_request(prior, body, true)
+    assert_lexed(edited, 1, 3, 1, 0)
+    assert(check.read_work(edited).parsed == 1)
+    check.commit_reads(mut prior, take edited)
+    let sig: List[(String, String)] = [("main", clone(body[0].1)), ("lib", swap(lib, "g()", "g(x: u64)"))]
+    let signed = std_request(prior, sig, true)
+    assert_lexed(signed, 1, 3, 1, 0)
+    check.commit_reads(mut prior, take signed)
+    // Naming `more` directly drops `demo` from the closure. `more` keeps its bytes but moves
+    // to demo's slot: discovery reads it from the saved rows, the slot-keyed read lexes it.
+    let direct: List[(String, String)] = [("main", "pub fn f() -> u64 { std.more.two() }\n"), ("lib", clone(sig[1].1))]
+    let narrowed = std_request(prior, direct, true)
+    assert_lexed(narrowed, 1, 2, 1, 1)
+    check.commit_reads(mut prior, take narrowed)
+    Ok(())
+}
+
+@test
+fn a_lexical_fault_found_by_std_discovery_is_reported_in_source_order_then_repaired() -> Result[(), ()] {
+    let base: List[(String, String)] = [("main", "pub fn f() -> u64 { std.demo.ok() }\n"), ("lib", "pub fn g() -> u64 { 7 }\n")]
+    let mut prior = check.source_reads(true)
+    let cold = std_request(prior, base, true)
+    check.commit_reads(mut prior, take cold)
+    // A syntax error in the first unit still loses to the second unit's lexical fault, which
+    // discovery found first and the read reports without lexing either unit again.
+    let bad_main = "fn (\n"
+    let cap = std_member_capture([("main", clone(bad_main)), ("lib", "pub fn g() -> u64 { \"\n")])
+    let mut next = check.source_reads(true)
+    let Ok(take input) = check.member_request_input(prior, mut next, cap, "app", std_closure_capture(), false, true) else {
+        fail("faulty input refused before the read")
+    }
+    let Error(source.syntax.Lexical(r)) = check.read_member(input, 1048576, prior, mut next) else {
+        fail("expected a lexical fault")
+    }
+    assert(int.widen::[u32, u64](r.span.start) == list.len(string.as_bytes(bad_main)) + 20)
+    assert_lexed(next, 2, 0, 2, 0)
+    // The failed request committed nothing: the last good rows serve the repair.
+    let repaired = std_request(prior, base, true)
+    assert_lexed(repaired, 0, 4, 0, 0)
+    Ok(())
+}
+
+@test
+fn std_discovery_hands_its_units_to_parse_workers() -> Result[(), ()] {
+    let mut srcs: List[(String, String)] = [("main", "pub fn f() -> u64 { std.demo.ok() }\n")]
+    for i in 0u64 .. 15 { list.push(mut srcs, ("m\(i)", "pub fn f\(i)() -> u64 { \(i) }\n")) }
+    // Sixteen member units and two std units, read once: whether workers or the serial path
+    // parse them, nothing discovery lexed is lexed again.
+    let once = std_request(check.source_reads(false), srcs, false)
+    assert_lexed(once, 18, 0, 18, 0)
+    let workers = check.worker_units(once)
+    let w = check.read_work(once)
+    if workers > 0 {
+        assert(workers == 18 && w.scanned == 0 && w.parsed == 0 && check.parallel_fallbacks(once) == 0)
+    } else {
+        assert(w.scanned == 18 && w.parsed == 18 && check.parallel_fallbacks(once) <= 1)
+    }
+    Ok(())
+}

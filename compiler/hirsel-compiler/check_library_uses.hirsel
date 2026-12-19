@@ -14,12 +14,40 @@ pub opaque type SourceReads {
     rows: source.syntax.Reads,
     uses: List[LibraryUses],
     workers: u64,
-    fallbacks: u64
+    fallbacks: u64,
+    // Units std discovery lexed for this request, by unit, until the read takes them.
+    prepared: List[Option[Prepared]],
+    lex: LexWork
+}
+
+type Prepared {
+    name: String,
+    len: u64,
+    tokens: Result[List[source.lex.Token], source.lex.Refusal]
+}
+
+/// How often the last request ran the lexer over its original units. Discovery is the
+/// frozen std selection before the read; `handed` units are those the read took from it
+/// instead of lexing them again, serially or in workers.
+pub type LexWork: plain + key {
+    discovery: u64,
+    discovery_bytes: u64,
+    discovery_reused: u64,
+    handed: u64,
+    read: u64,
+    read_bytes: u64
 }
 
 pub fn source_reads(keep: bool) -> SourceReads {
-    SourceReads(keep: keep, rows: source.syntax.reads(keep), uses: list.new(), workers: 0, fallbacks: 0)
+    SourceReads(
+        keep: keep, rows: source.syntax.reads(keep), uses: list.new(), workers: 0, fallbacks: 0,
+        prepared: list.new(),
+        lex: LexWork(discovery: 0, discovery_bytes: 0, discovery_reused: 0, handed: 0, read: 0, read_bytes: 0),
+    )
 }
+
+/// The lexer runs of the last request, by phase.
+pub fn lex_work(r: SourceReads) -> LexWork { r.lex }
 
 pub fn reused_units(r: SourceReads) -> u64 { source.syntax.reused_units(r.rows) }
 
@@ -33,11 +61,68 @@ pub fn worker_units(r: SourceReads) -> u64 { r.workers }
 pub fn parallel_fallbacks(r: SourceReads) -> u64 { r.fallbacks }
 
 pub fn commit_reads(mut prior: SourceReads, take next: SourceReads) {
-    let SourceReads(keep: _, rows: take rows, uses: take uses, workers: workers, fallbacks: fallbacks) = take next
+    let SourceReads(keep: _, rows: take rows, uses: take uses, workers: workers, fallbacks: fallbacks, lex: lex, ..) = take next
     source.syntax.commit_reads(mut prior.rows, take rows)
     prior.uses = take uses
     prior.workers = workers
     prior.fallbacks = fallbacks
+    prior.lex = lex
+}
+
+// Reset what one read observes; discovery's own counts stay with the request.
+fn start_read(mut next: SourceReads) {
+    list.clear(mut next.uses)
+    next.workers = 0
+    next.fallbacks = 0
+    next.lex.handed = 0
+    next.lex.read = 0
+    next.lex.read_bytes = 0
+}
+
+// Hand the read what std discovery lexed for unit `u` of this request.
+fn hand(mut next: SourceReads, u: u64, name: String, data: Bytes, take tokens: Result[List[source.lex.Token], source.lex.Refusal]) {
+    while list.len(next.prepared) <= u { list.push(mut next.prepared, None) }
+    next.prepared[u] = Some(Prepared(name: clone(name), len: list.len(data), tokens: take tokens))
+}
+
+// Whether discovery already lexed unit `u` as `name` with these bytes. Discovery lexes up
+// to the unit's own length; a unit over the read's limit is refused by the read's own scan.
+fn handed(prepared: List[Option[Prepared]], u: u64, name: String, piece: Bytes, max_bytes: u64) -> bool {
+    if u >= list.len(prepared) || list.len(piece) > max_bytes { return false }
+    let Some(p) = view prepared[u] else { return false }
+    p.len == list.len(piece) && p.name == name
+}
+
+// The tokens of unit `u`: those discovery lexed, else a fresh scan.
+fn unit_tokens(mut prepared: List[Option[Prepared]], u: u64, name: String, piece: Bytes, max_bytes: u64)
+    -> Result[List[source.lex.Token], source.lex.Refusal] {
+    if handed(prepared, u, name, piece, max_bytes) {
+        let slot = list.set(mut prepared, u, None)
+        let Some(take p) = take slot else { fail("missing prepared unit") }
+        let Prepared(tokens: take tokens, ..) = take p
+        return take tokens
+    }
+    source.lex.scan_source(piece, max_bytes)
+}
+
+// The tokens of unit `u` for a parse worker, which reads `prepared` without taking from it.
+fn prepared_tokens(prepared: List[Option[Prepared]], u: u64, name: String, piece: Bytes, max_bytes: u64)
+    -> Result[List[source.lex.Token], source.lex.Refusal] {
+    if handed(prepared, u, name, piece, max_bytes) {
+        let Some(p) = view prepared[u] else { fail("missing prepared unit") }
+        return clone(p.tokens)
+    }
+    source.lex.scan_source(piece, max_bytes)
+}
+
+// Count one original the read lexed itself or took from discovery.
+fn count_read(mut next: SourceReads, u: u64, name: String, piece: Bytes, max_bytes: u64) {
+    if handed(next.prepared, u, name, piece, max_bytes) {
+        next.lex.handed += 1
+    } else {
+        next.lex.read += 1
+        next.lex.read_bytes += list.len(piece)
+    }
 }
 
 fn no_uses() -> LibraryUses {
@@ -63,7 +148,8 @@ fn library_uses(text: Bytes, names: List[String], ends: List[u64], max_bytes: u6
         let u = if source.syntax.reuse(mut rows, prior.rows, i, start) {
             prior.uses[i]
         } else {
-            match source.lex.scan_source(unit, max_bytes) {
+            count_read(mut next, i, names[i], unit, max_bytes)
+            match unit_tokens(mut next.prepared, i, names[i], unit, max_bytes) {
                 Ok(tokens) => {
                     let u = unit_uses(unit, tokens)
                     source.syntax.add_scanned(mut rows, unit, start, tokens)
