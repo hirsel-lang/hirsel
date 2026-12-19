@@ -1,0 +1,1723 @@
+// Standalone native `hirsel lock`, `hirsel fetch`, and `hirsel update` handlers
+// (in `dep_edit_cli`, compiled into `owner_units` only — zero bytes in C1/C2 driver).
+
+fn ops_bytes_eq(a: Bytes, b: Bytes) -> bool {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn ops_ensure_dir(d: Dir, rel: String) -> Result[(), String] waits {
+    if string.is_empty(rel) {
+        return Ok(())
+    }
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    let mut cur = string.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(rel, start, i)
+            if !string.is_empty(part) {
+                cur = dep_join_rel(cur, clone(part))
+                match host.mkdir(d, clone(cur)) {
+                    Ok(()) => {},
+                    Error(Exists) => {},
+                    Error(e) => return Error("\(cur): \(dep_io_msg(e))"),
+                }
+            }
+            start = i + 1
+        }
+    }
+    Ok(())
+}
+
+fn ops_discover_at(
+    d: Dir,
+    overrides: Map[String, Bytes],
+    target_rel: String,
+    include_tests: bool,
+) -> Result[DepWorkspace, String] waits {
+    if string.is_empty(target_rel) {
+        return dep_discover_workspace(d, overrides, include_tests)
+    }
+    let syntax = dep_hcfg_limits()
+    // Check whether cwd is an enclosing workspace that lists `target_rel`.
+    if let Ok(Some(take root_raw)) = dep_read_optional(d, overrides, "hirsel.hcfg", syntax.bytes) {
+        if let Ok(take root_doc) = source.hcfg.read(take root_raw, syntax) {
+            if dep_manifest_root_kind(root_doc) == 2u8 {
+                if let Ok(take ws) = dep_load_workspace_doc(
+                    d,
+                    overrides,
+                    "",
+                    root_doc,
+                    Some(clone(target_rel)),
+                    include_tests,
+                ) {
+                    if option.is_some(map.get(ws.by_dir, target_rel)) {
+                        return Ok(take ws)
+                    }
+                }
+            }
+        }
+    }
+    let manifest_rel = dep_join_rel(target_rel, "hirsel.hcfg")
+    let Some(take raw) = dep_read_optional(d, overrides, clone(manifest_rel), syntax.bytes)? else {
+        return Error("\(target_rel) has no workspace manifest")
+    }
+    let doc = match source.hcfg.read(take raw, syntax) {
+        Ok(take parsed) => take parsed,
+        Error(_) => return Error("\(manifest_rel): invalid HCFG manifest"),
+    }
+    let kind = dep_manifest_root_kind(doc)
+    if kind == 2u8 {
+        return dep_load_workspace_doc(d, overrides, target_rel, doc, None, include_tests)
+    }
+    if kind != 1u8 {
+        return Error("expected pkg_v1.Package or pkg_v1.Workspace in \(manifest_rel)")
+    }
+    let empty_deps: List[DepEntry] = list.new()
+    let pkg = dep_parse_member(
+        doc,
+        source.hcfg.root(),
+        clone(target_rel),
+        clone(manifest_rel),
+        empty_deps,
+        clone(target_rel),
+    )?
+    let mut members: List[DepMember] = list.new()
+    let mut by_id: Map[String, u64] = map.new()
+    let mut by_dir: Map[String, u64] = map.new()
+    map.insert(mut by_id, clone(pkg.id), 0)
+    map.insert(mut by_dir, clone(pkg.dir_rel), 0)
+    list.push(mut members, take pkg)
+    let mut cursor = 0u64
+    while cursor < list.len(members) {
+        let cur_dir = clone(members[cursor].dir_rel)
+        let mut all_deps = clone(members[cursor].deps)
+        if cursor == 0 && include_tests {
+            for td in members[cursor].test_deps {
+                list.push(mut all_deps, clone(td))
+            }
+        }
+        for dep in all_deps {
+            if dep.kind != DEP_KIND_PATH {
+                continue
+            }
+            let Some(dep_dir) = dep_resolve_rel_from(cur_dir, dep.path) else {
+                return Error(
+                    "path dependency \(dep.path) escapes the current working directory (Dir=.)",
+                )
+            }
+            if option.is_some(map.get(by_dir, dep_dir)) {
+                continue
+            }
+            let mrel = dep_join_rel(dep_dir, "hirsel.hcfg")
+            let mraw = dep_read_regular(d, overrides, clone(mrel), syntax.bytes)?
+            let mdoc = match source.hcfg.read(take mraw, syntax) {
+                Ok(take p) => take p,
+                Error(_) => return Error("invalid manifest \(mrel)"),
+            }
+            let mpkg = dep_parse_member(
+                mdoc,
+                source.hcfg.root(),
+                clone(dep_dir),
+                take mrel,
+                list.new(),
+                clone(target_rel),
+            )?
+            let idx = list.len(members)
+            map.insert(mut by_id, clone(mpkg.id), idx)
+            map.insert(mut by_dir, clone(mpkg.dir_rel), idx)
+            list.push(mut members, take mpkg)
+        }
+        cursor += 1
+    }
+    Ok(DepWorkspace(
+        is_workspace: false,
+        has_root_package: true,
+        root_rel: clone(target_rel),
+        root_manifest_rel: take manifest_rel,
+        selected_idx: Some(0u64),
+        workspace_deps: list.new(),
+        members: take members,
+        by_id: take by_id,
+        by_dir: take by_dir,
+    ))
+}
+
+fn ops_workspace_has_test_deps(ws: DepWorkspace) -> bool {
+    for m in ws.members {
+        if !list.is_empty(m.test_deps) {
+            return true
+        }
+    }
+    false
+}
+
+fn ops_load_store_content(
+    store_dir: Dir,
+    root: Inline[u8, 32],
+) -> Result[Option[pkg_archive.DecodedContent], String] waits {
+    let hex = pkg_archive.hex_digest(root)
+    let entry_rel = "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+    let mut raw: Bytes = list.new()
+    match std.file.read(store_dir, mut raw, entry_rel) {
+        Ok(()) => {
+            let dec = pkg_archive.decode_store_entry_bytes(take raw, root)?
+            Ok(Some(take dec))
+        },
+        Error(Io(NotFound)) => Ok(None),
+        Error(Io(e)) => Error("package store \(hex): \(dep_io_msg(e))"),
+        Error(NotUtf8) => Error("package store \(hex): read error"),
+    }
+}
+
+type ResolvedPublished {
+    rows: List[pkg_archive.ParsedLockRow],
+    pool: Map[String, pkg_archive.DecodedContent],
+    pool_roots: List[Inline[u8, 32]],
+}
+
+fn ops_resolve_published(
+    d: Dir,
+    ws: DepWorkspace,
+    store_dir_opt: Option[Dir],
+    include_tests: bool,
+) -> Result[ResolvedPublished, String] waits {
+    let mut pool: Map[String, pkg_archive.DecodedContent] = map.new()
+    let mut pool_roots: List[Inline[u8, 32]] = list.new()
+    let mut row_by_id: Map[String, pkg_archive.ParsedLockRow] = map.new()
+    let mut row_ids: List[String] = list.new()
+    // Queue items: (dep_id, root, source_kind, source_arg, source_display)
+    let mut queue: List[(String, Inline[u8, 32], String, String, String)] = list.new()
+
+    for m in ws.members {
+        let mut deps = clone(m.deps)
+        if include_tests {
+            for td in m.test_deps {
+                list.push(mut deps, clone(td))
+            }
+        }
+        for dep in deps {
+            if dep.kind != DEP_KIND_PUBLISHED {
+                continue
+            }
+            let dep_id = "\(dep.package_name)@\(dep.major)"
+            let Some(root) = dep.root else {
+                return Error("\(m.id): published dependency \(dep_id) has no pinned root")
+            }
+            let mut src_kind = clone(dep.locator_kind)
+            let mut src_arg = clone(dep.locator_arg)
+            let mut src_disp = clone(dep.locator_display)
+            if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
+                let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, dep.locator_arg) else {
+                    return Error("\(m.id): archive \(dep.locator_arg) escapes the workspace")
+                }
+                let raw = dep_read_regular(d, map.new(), clone(arc_rel), DEP_ARCHIVE_LIMIT)?
+                let arc = pkg_archive.verify_package_archive(
+                    take raw,
+                    DEP_ARCHIVE_LIMIT,
+                    DEP_PACKAGE_LIMIT,
+                )?
+                if !pkg_archive.digests_equal(arc.head, root) {
+                    return Error(
+                        "\(m.id): archive \(dep.locator_arg) root \(pkg_archive.format_root_hex(arc.head)) does not match pinned \(pkg_archive.format_root_hex(root))",
+                    )
+                }
+                for item in arc.entries {
+                    let (eroot, econtent) = view item
+                    let ehex = pkg_archive.hex_digest(eroot)
+                    if option.is_none(map.get(pool, ehex)) {
+                        map.insert(mut pool, take ehex, clone(econtent))
+                        list.push(mut pool_roots, eroot)
+                    }
+                }
+                // Lockfile stores archive path relative to workspace root.
+                src_kind = "archive"
+                src_arg = dep_relative_path(ws.root_rel, arc_rel)
+                src_disp = "archive:\(src_arg)"
+            }
+            list.push(mut queue, (take dep_id, root, take src_kind, take src_arg, take src_disp))
+        }
+    }
+
+    let mut needs_std_toolchain = false
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let (dep_id, root, src_kind, src_arg, src_disp) = clone(queue[head])
+        head += 1
+        if option.is_some(map.get(row_by_id, dep_id)) {
+            continue
+        }
+        let rhex = pkg_archive.hex_digest(root)
+        let content = match map.get(pool, rhex) {
+            Some(c) => clone(c),
+            None => match store_dir_opt {
+                Some(sdir) => match ops_load_store_content(sdir, root)? {
+                    Some(take dec) => {
+                        map.insert(mut pool, clone(rhex), clone(dec))
+                        list.push(mut pool_roots, root)
+                        take dec
+                    },
+                    None => {
+                        if src_kind == "registry" || src_kind == "url" || src_kind == "git" {
+                            return Error(
+                                "cannot fetch \(dep_id) from remote \(src_disp) offline: standalone hirsel has no network grant (Net)",
+                            )
+                        }
+                        return Error(
+                            "\(dep_id) \(pkg_archive.format_root_hex(root)) is missing from the local package store",
+                        )
+                    },
+                },
+                None => {
+                    if src_kind == "registry" || src_kind == "url" || src_kind == "git" {
+                        return Error(
+                            "cannot fetch \(dep_id) from remote \(src_disp) offline: standalone hirsel has no network grant (Net)",
+                        )
+                    }
+                    return Error(
+                        "\(dep_id) \(pkg_archive.format_root_hex(root)) is missing from local archives and package store; pass --package-store DIR",
+                    )
+                },
+            },
+        }
+        if content.id != dep_id {
+            return Error("\(dep_id): \(pkg_archive.format_root_hex(root)) is \(content.id)")
+        }
+        let mut edges: List[String] = list.new()
+        for b in content.bindings {
+            list.push(mut edges, clone(b.id))
+            if b.id == "std@1" && option.is_none(b.root) {
+                needs_std_toolchain = true
+            }
+            if let Some(child_root) = b.root {
+                list.push(
+                    mut queue,
+                    (clone(b.id), child_root, clone(src_kind), clone(src_arg), clone(src_disp)),
+                )
+            }
+        }
+        dep_sort_ids_by_name(mut edges)
+        let clean_edges = dep_dedup_sorted(take edges)
+        list.push(mut row_ids, clone(dep_id))
+        map.insert(
+            mut row_by_id,
+            clone(dep_id),
+            pkg_archive.ParsedLockRow(
+                id: take dep_id,
+                kind: pkg_archive.BRIDGE_LOCK_PUBLISHED,
+                version: clone(content.version),
+                dir: "",
+                root: Some(root),
+                source_kind: take src_kind,
+                source_arg: take src_arg,
+                source_display: take src_disp,
+                edges: take clean_edges,
+            ),
+        )
+    }
+
+    let mut rows: List[pkg_archive.ParsedLockRow] = list.new()
+    if needs_std_toolchain {
+        let no_root: Option[Inline[u8, 32]] = None
+        list.push(
+            mut rows,
+            pkg_archive.ParsedLockRow(
+                id: "std@1",
+                kind: pkg_archive.BRIDGE_LOCK_TOOLCHAIN,
+                version: "",
+                dir: "",
+                root: no_root,
+                source_kind: "",
+                source_arg: "",
+                source_display: "",
+                edges: list.new(),
+            ),
+        )
+    }
+    for rid in row_ids {
+        if let Some(row) = map.get(row_by_id, rid) {
+            list.push(mut rows, clone(row))
+        }
+    }
+    Ok(ResolvedPublished(rows: take rows, pool: take pool, pool_roots: take pool_roots))
+}
+
+fn ops_verify_or_commit_lock(
+    d: Dir,
+    lock_rel: String,
+    expected_bytes: Bytes,
+    locked: bool,
+    frozen: bool,
+) -> Result[bool, String] waits {
+    let existing_opt = dep_read_optional(d, map.new(), clone(lock_rel), dep_hcfg_limits().bytes)?
+    let unchanged = match view existing_opt {
+        Some(existing) => ops_bytes_eq(existing, expected_bytes),
+        None => false,
+    }
+    if locked {
+        let flag = if frozen {
+            "--frozen"
+        } else {
+            "--locked"
+        }
+        match existing_opt {
+            None => return Error("\(lock_rel) is missing under \(flag)"),
+            Some(_) => if !unchanged {
+                return Error("\(lock_rel) is out of date under \(flag)")
+            },
+        }
+        return Ok(false)
+    }
+    if unchanged {
+        return Ok(false)
+    }
+    dep_atomic_write(d, lock_rel, expected_bytes)?
+    Ok(true)
+}
+
+fn ops_install_pool_to_rel_store(
+    d: Dir,
+    store_rel: String,
+    resolved: ResolvedPublished,
+) -> Result[(), String] waits {
+    if list.is_empty(resolved.pool_roots) {
+        return Ok(())
+    }
+    ops_ensure_dir(d, clone(store_rel))?
+    for root in resolved.pool_roots {
+        let hex = pkg_archive.hex_digest(root)
+        let Some(content) = map.get(resolved.pool, hex) else {
+            continue
+        }
+        let shard_rel = dep_join_rel(store_rel, clone(string.slice(hex, 0, 2)))
+        ops_ensure_dir(d, clone(shard_rel))?
+        let entry_rel = dep_join_rel(shard_rel, clone(string.slice(hex, 2, 64)))
+        let existing = dep_read_optional(d, map.new(), clone(entry_rel), 67108864u64)?
+        let already_ok = match existing {
+            Some(raw) => ops_bytes_eq(raw, content.raw),
+            None => false,
+        }
+        if !already_ok {
+            dep_atomic_write(d, entry_rel, clone(content.raw))?
+        }
+    }
+    Ok(())
+}
+
+fn ops_run_lock_or_fetch(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    is_fetch: bool,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let mut store_opt: Option[String] = None
+    let mut locked = false
+    let mut frozen = false
+
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if dep_opt_has(names, "--package-store") {
+            store_opt = clone(opt.value)
+        } else if dep_opt_has(names, "--locked") {
+            locked = true
+        } else if dep_opt_has(names, "--frozen") {
+            frozen = true
+        }
+    }
+    if frozen {
+        locked = true
+    }
+
+    let given = match request.positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    let Some(target_rel) = dep_norm_dir_rel(clone(given)) else {
+        return render.Output(
+            status: 1u8,
+            out: "",
+            err: "hirsel: \(given): path must be relative to the current working directory (Dir=.)\n",
+        )
+    }
+
+    let ws = match ops_discover_at(d, map.new(), target_rel, true) {
+        Ok(take w) => take w,
+        Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+    }
+
+    let store_dir_opt = match view store_opt {
+        Some(path) => match dep_open_store(Some(clone(path))) {
+            Ok(take s) => take s,
+            Error(take msg) => {
+                if is_fetch && option.is_some(dep_norm_dir_rel(clone(path))) {
+                    None
+                } else {
+                    return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+                }
+            },
+        },
+        None => match dep_open_store(None) {
+            Ok(take s) => take s,
+            Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+        },
+    }
+
+    let resolved_main = match ops_resolve_published(d, ws, store_dir_opt, false) {
+        Ok(take r) => take r,
+        Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+    }
+
+    let (lock_bytes, _, _) = match dep_build_lock_bytes(
+        ws,
+        resolved_main.rows,
+        "hirsel.lock",
+        false,
+    ) {
+        Ok(take triple) => take triple,
+        Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+    }
+
+    let lock_rel = dep_join_rel(ws.root_rel, "hirsel.lock")
+    if let Error(take msg) = ops_verify_or_commit_lock(d, lock_rel, lock_bytes, locked, frozen) {
+        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+    }
+
+    let has_test_deps = ops_workspace_has_test_deps(ws)
+    let mut resolved_test_opt: Option[ResolvedPublished] = None
+    if has_test_deps {
+        let resolved_test = match ops_resolve_published(d, ws, store_dir_opt, true) {
+            Ok(take r) => take r,
+            Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+        }
+        let (tlock_bytes, _, _) = match dep_build_lock_bytes(
+            ws,
+            resolved_test.rows,
+            "hirsel.test.lock",
+            true,
+        ) {
+            Ok(take triple) => take triple,
+            Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+        }
+        let tlock_rel = dep_join_rel(ws.root_rel, "hirsel.test.lock")
+        if let Error(
+            take msg,
+        ) = ops_verify_or_commit_lock(d, tlock_rel, tlock_bytes, locked, frozen) {
+            return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+        }
+        resolved_test_opt = Some(take resolved_test)
+    }
+
+    if is_fetch {
+        if let Some(store_given) = store_opt {
+            if let Some(store_rel) = dep_norm_dir_rel(clone(store_given)) {
+                if let Error(
+                    take msg,
+                ) = ops_install_pool_to_rel_store(d, clone(store_rel), resolved_main) {
+                    return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+                }
+                if let Some(take rt) = take resolved_test_opt {
+                    if let Error(
+                        take msg,
+                    ) = ops_install_pool_to_rel_store(d, store_rel, rt) {
+                        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+                    }
+                }
+            }
+        }
+    }
+
+    render.Output(status: 0u8, out: "", err: "")
+}
+
+pub fn compute_lock_for_dir(
+    d: Dir,
+    dir_rel: String,
+    store_opt: Option[String],
+) -> Result[(String, Bytes), String] waits {
+    let ws = ops_discover_at(d, map.new(), dir_rel, false)?
+    let store_dir_opt = dep_open_store(store_opt)?
+    let resolved = ops_resolve_published(d, ws, store_dir_opt, false)?
+    let (lock_data, _, _) = dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
+    Ok((dep_join_rel(ws.root_rel, "hirsel.lock"), take lock_data))
+}
+
+pub fn serve_lock(
+    d: Dir,
+    _t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    ops_run_lock_or_fetch(d, commands, request, false)
+}
+
+pub fn serve_fetch(
+    d: Dir,
+    _t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    ops_run_lock_or_fetch(d, commands, request, true)
+}
+
+// =========================================================================
+// `hirsel update` target parsing, local archive refresh, trial check & commit
+// =========================================================================
+
+type UpdateTarget =
+    TargetAll()
+    | TargetAlias(String)
+    | TargetAliasVersion(String, String)
+    | TargetIdentity(String)
+    | TargetVersion(String, String)
+
+fn ops_parse_update_target(spec_opt: Option[String]) -> Result[UpdateTarget, String] {
+    let Some(spec) = spec_opt else {
+        return Ok(TargetAll())
+    }
+    let s = dep_trim_ascii(spec)
+    if string.is_empty(s) {
+        return Error("empty update target")
+    }
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut has_slash = false
+    let mut at_pos = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            has_slash = true
+        }
+        if b[i] == b'@' && at_pos == n {
+            at_pos = i
+        }
+    }
+    if has_slash {
+        if at_pos == n || at_pos == 0 || at_pos + 1 >= n {
+            return Error("update target \(s) must be ALIAS, ALIAS@VERSION, ID, or ID@VERSION")
+        }
+        let name = clone(string.slice(s, 0, at_pos))
+        let rest = clone(string.slice(s, at_pos + 1, n))
+        let mut has_dot = false
+        for c in string.as_bytes(rest) {
+            if c == b'.' {
+                has_dot = true
+            }
+        }
+        if has_dot {
+            let Some(major) = dep_parse_semver_major(clone(rest)) else {
+                return Error("invalid version \(rest) in update target \(s)")
+            }
+            return Ok(TargetVersion("\(name)@\(major)", take rest))
+        }
+        let Ok(_) = int.parse_decimal_span(string.as_bytes(rest), 0, string.byte_len(rest), 4294967295) else {
+            return Error("invalid major version \(rest) in update target \(s)")
+        }
+        return Ok(TargetIdentity("\(name)@\(rest)"))
+    }
+    if at_pos < n {
+        let alias = clone(string.slice(s, 0, at_pos))
+        let ver = clone(string.slice(s, at_pos + 1, n))
+        if string.is_empty(alias) || string.is_empty(ver) {
+            return Error("invalid update target \(s)")
+        }
+        if option.is_none(dep_parse_semver_major(clone(ver))) {
+            return Error("invalid version \(ver) in update target \(s)")
+        }
+        return Ok(TargetAliasVersion(take alias, take ver))
+    }
+    Ok(TargetAlias(clone(s)))
+}
+
+fn ops_target_matches(target: UpdateTarget, dep: DepEntry) -> bool {
+    let dep_id = "\(dep.package_name)@\(dep.major)"
+    match target {
+        TargetAll() => true,
+        TargetAlias(alias) => dep.alias == alias,
+        TargetAliasVersion(alias, _) => dep.alias == alias,
+        TargetIdentity(id) => dep_id == id,
+        TargetVersion(id, _) => dep_id == id,
+    }
+}
+
+fn ops_target_requested_version(target: UpdateTarget) -> Option[String] {
+    match target {
+        TargetAliasVersion(_, v) => Some(clone(v)),
+        TargetVersion(_, v) => Some(clone(v)),
+        _ => None,
+    }
+}
+
+fn format_published_archive_dep_literal(
+    pkg_name: String,
+    major: u32,
+    root_hex: String,
+    archive_rel: String,
+    mask: u32,
+) -> String {
+    "Published(package: \(dep_quote_hcfg(pkg_name)), major: \(major), root: \(dep_quote_hcfg(root_hex)), locator: Archive(\(dep_quote_hcfg(archive_rel))), authority: \(format_authority_list(mask)))"
+}
+
+type UpdateRebound {
+    row: String,
+    old_root: String,
+    new_root: String,
+}
+
+fn ops_trial_check_with_published(
+    d: Dir,
+    t: Dir,
+    ws: DepWorkspace,
+    resolved: ResolvedPublished,
+) -> Result[List[check.AuditViolationInfo], String] waits {
+    // Load std@1 capture once.
+    let mut std_bytes: Bytes = list.new()
+    let _ = std.file.read(t, mut std_bytes, "std@1.capture")
+
+    let mut all_violations: List[check.AuditViolationInfo] = list.new()
+    for root_idx in 0u64 .. list.len(ws.members) {
+        let root_m = view ws.members[root_idx]
+        let mut packages = check.audit_toolchain_packages()
+        let mut sources: List[check.AuditSourceInput] = list.new()
+        let mut ceilings: List[check.AuditCeilingInput] = list.new()
+        let mut report_pkgs: List[u32] = list.new()
+        let mut pkg_slot: Map[String, u32] = map.new()
+        let mut member_queue: List[u64] = [root_idx]
+        let mut pub_queue: List[(String, Inline[u8, 32])] = list.new()
+        let mut seen_member: Map[String, bool] = map.new()
+        map.insert(mut seen_member, clone(root_m.id), true)
+
+        // Pass 1: discover reachable workspace members + published closures.
+        let mut mi = 0u64
+        while mi < list.len(member_queue) {
+            let idx = member_queue[mi]
+            mi += 1
+            let m = view ws.members[idx]
+            let slot: u32 = int.narrow(list.len(packages))
+            map.insert(mut pkg_slot, clone(m.id), slot)
+            list.push(mut report_pkgs, slot)
+            list.push(
+                mut packages,
+                source.syntax.Package(id: clone(m.id), root: "", aliases: list.new()),
+            )
+            for dep in m.deps {
+                if dep.kind == DEP_KIND_PATH {
+                    let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
+                        return Error("path dependency \(dep.path) escapes cwd")
+                    }
+                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                        return Error("unknown path dependency \(dep.path)")
+                    }
+                    let cid = clone(ws.members[didx].id)
+                    if option.is_none(map.get(seen_member, cid)) {
+                        map.insert(mut seen_member, take cid, true)
+                        list.push(mut member_queue, didx)
+                    }
+                } else if dep.kind == DEP_KIND_PUBLISHED {
+                    let pid = "\(dep.package_name)@\(dep.major)"
+                    if let Some(r) = dep.root {
+                        list.push(mut pub_queue, (take pid, r))
+                    }
+                }
+            }
+        }
+
+        let mut seen_pub: Map[String, u32] = map.new()
+        let mut ordered_pub: List[(u32, Inline[u8, 32])] = list.new()
+        let mut pi = 0u64
+        while pi < list.len(pub_queue) {
+            let (_, proot) = clone(pub_queue[pi])
+            pi += 1
+            let phex = pkg_archive.hex_digest(proot)
+            if option.is_some(map.get(seen_pub, phex)) {
+                continue
+            }
+            let Some(content) = map.get(resolved.pool, phex) else {
+                continue
+            }
+            let slot: u32 = int.narrow(list.len(packages))
+            map.insert(mut seen_pub, clone(phex), slot)
+            map.insert(mut pkg_slot, clone(content.id), slot)
+            list.push(mut report_pkgs, slot)
+            list.push(mut ordered_pub, (slot, proot))
+            list.push(
+                mut packages,
+                source.syntax.Package(
+                    id: clone(content.id),
+                    root: pkg_archive.format_root_hex(proot),
+                    aliases: list.new(),
+                ),
+            )
+            for b in content.bindings {
+                if let Some(croot) = b.root {
+                    list.push(mut pub_queue, (clone(b.id), croot))
+                }
+            }
+        }
+
+        // Pass 2: wire aliases, ceilings, and source files for workspace members.
+        for idx in member_queue {
+            let m = view ws.members[idx]
+            let Some(slot) = option.copied(map.get(pkg_slot, m.id)) else {
+                continue
+            }
+            let mut aliases: List[source.syntax.Binding] = list.new()
+            let mut seen_alias: Map[String, bool] = map.new()
+            for dep in m.deps {
+                if dep.kind == DEP_KIND_TOOLCHAIN {
+                    if dep.package_name == "std" && dep.major == 1 {
+                        if option.is_none(map.get(seen_alias, dep.alias)) {
+                            map.insert(mut seen_alias, clone(dep.alias), true)
+                            list.push(
+                                mut aliases,
+                                source.syntax.Binding(
+                                    alias: clone(dep.alias),
+                                    package: check.STD_PACKAGE,
+                                ),
+                            )
+                        }
+                    }
+                } else if dep.kind == DEP_KIND_PATH {
+                    let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
+                        continue
+                    }
+                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                        continue
+                    }
+                    let Some(cslot) = option.copied(map.get(pkg_slot, ws.members[didx].id)) else {
+                        continue
+                    }
+                    if option.is_none(map.get(seen_alias, dep.alias)) {
+                        map.insert(mut seen_alias, clone(dep.alias), true)
+                        list.push(
+                            mut aliases,
+                            source.syntax.Binding(alias: clone(dep.alias), package: cslot),
+                        )
+                    }
+                    list.push(
+                        mut ceilings,
+                        check.AuditCeilingInput(
+                            manifest: clone(m.manifest_rel),
+                            field: "dependencies",
+                            alias: clone(dep.alias),
+                            target: cslot,
+                            allowed_mask: dep.authority_mask,
+                        ),
+                    )
+                } else if dep.kind == DEP_KIND_PUBLISHED {
+                    let Some(r) = dep.root else {
+                        continue
+                    }
+                    let rhex = pkg_archive.hex_digest(r)
+                    let Some(cslot) = option.copied(map.get(seen_pub, rhex)) else {
+                        continue
+                    }
+                    if option.is_none(map.get(seen_alias, dep.alias)) {
+                        map.insert(mut seen_alias, clone(dep.alias), true)
+                        list.push(
+                            mut aliases,
+                            source.syntax.Binding(alias: clone(dep.alias), package: cslot),
+                        )
+                    }
+                    list.push(
+                        mut ceilings,
+                        check.AuditCeilingInput(
+                            manifest: clone(m.manifest_rel),
+                            field: "dependencies",
+                            alias: clone(dep.alias),
+                            target: cslot,
+                            allowed_mask: dep.authority_mask,
+                        ),
+                    )
+                }
+            }
+            packages[int.widen(slot)].aliases = take aliases
+            for src in m.sources {
+                let (srel, smod) = view src
+                let full_rel = dep_join_rel(m.dir_rel, srel)
+                let raw = dep_read_regular(d, map.new(), clone(full_rel), 67108864u64)?
+                list.push(
+                    mut sources,
+                    check.AuditSourceInput(
+                        name: take full_rel,
+                        package: slot,
+                        module: clone(smod),
+                        data: take raw,
+                    ),
+                )
+            }
+        }
+
+        // Pass 3: wire aliases and decoded sources for published packages.
+        for item in ordered_pub {
+            let (slot, proot) = item
+            let phex = pkg_archive.hex_digest(proot)
+            let Some(content) = map.get(resolved.pool, phex) else {
+                continue
+            }
+            let mut aliases: List[source.syntax.Binding] = list.new()
+            let mut seen_alias: Map[String, bool] = map.new()
+            for b in content.bindings {
+                if option.is_some(map.get(seen_alias, b.alias)) {
+                    continue
+                }
+                match b.root {
+                    None => if b.id == "std@1" {
+                        map.insert(mut seen_alias, clone(b.alias), true)
+                        list.push(
+                            mut aliases,
+                            source.syntax.Binding(
+                                alias: clone(b.alias),
+                                package: check.STD_PACKAGE,
+                            ),
+                        )
+                    },
+                    Some(croot) => {
+                        let chex = pkg_archive.hex_digest(croot)
+                        if let Some(cslot) = option.copied(map.get(seen_pub, chex)) {
+                            map.insert(mut seen_alias, clone(b.alias), true)
+                            list.push(
+                                mut aliases,
+                                source.syntax.Binding(alias: clone(b.alias), package: cslot),
+                            )
+                        }
+                    },
+                }
+            }
+            packages[int.widen(slot)].aliases = take aliases
+            let decoded_srcs = pkg_archive.content_sources(content.raw)?
+            for ds in decoded_srcs {
+                list.push(
+                    mut sources,
+                    check.AuditSourceInput(
+                        name: "\(content.id)/\(ds.path)",
+                        package: slot,
+                        module: clone(ds.module),
+                        data: clone(ds.body),
+                    ),
+                )
+            }
+        }
+
+        let res = check.audit_member_graph(
+            take packages,
+            sources,
+            std_bytes,
+            ceilings,
+            report_pkgs,
+        )?
+        for v in res.violations {
+            list.push(mut all_violations, clone(v))
+        }
+    }
+    Ok(take all_violations)
+}
+
+fn ops_update_needs_allow(
+    plan_mode: bool,
+    violations: List[check.AuditViolationInfo],
+    json: bool,
+) -> render.Output {
+    let mut combined_msg = string.new()
+    for i in 0u64 .. list.len(violations) {
+        if i > 0 {
+            string.push_char(mut combined_msg, '\n')
+        }
+        string.push(mut combined_msg, violations[i].message)
+    }
+    if !json {
+        let mut err = string.new()
+        for v in violations {
+            string.push(mut err, "hirsel: \(v.message)\n")
+        }
+        return render.Output(status: 4u8, out: "", err: take err)
+    }
+    let contract = if plan_mode {
+        "plan"
+    } else {
+        "submit"
+    }
+    let mut out = string.from("{\"v\":2,\"command\":\"update\",\"contract\":")
+    std.json.push_quoted(mut out, contract)
+    string.push(
+        mut out,
+        ",\"exit\":4,\"exit_class\":\"needs_flag\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"authority\",\"code\":\"authority_denied\",\"message\":",
+    )
+    std.json.push_quoted(mut out, combined_msg)
+    string.push(
+        mut out,
+        "}],\"error\":{\"code\":\"authority_denied\",\"exit_class\":\"needs_flag\",\"message\":",
+    )
+    std.json.push_quoted(mut out, combined_msg)
+    string.push(mut out, ",\"retry\":\"none\"},\"next\":[]}\n")
+    render.Output(status: 4u8, out: take out, err: "")
+}
+
+pub fn serve_update(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let mut is_app_instance = false
+    let mut plan_mode = false
+    let mut json = false
+    let mut store_opt: Option[String] = None
+
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if dep_opt_has(names, "--instance") {
+            is_app_instance = true
+        } else if dep_opt_has(names, "--plan") {
+            plan_mode = true
+        } else if dep_opt_has(names, "--json") {
+            json = true
+        } else if dep_opt_has(names, "--package-store") {
+            store_opt = clone(opt.value)
+        }
+    }
+
+    if is_app_instance {
+        return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "refused",
+            "app_update_ungranted",
+            "App deployment update (--instance) requires ungranted host operator and network transport",
+            None,
+            json,
+        )
+    }
+
+    let mut operands: List[String] = list.new()
+    if let Some(p) = request.positional {
+        list.push(mut operands, clone(p))
+    }
+
+    let target = match ops_parse_update_target(clone(request.positional)) {
+        Ok(take tgt) => take tgt,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            2u8,
+            "invalid",
+            "invalid_input",
+            take msg,
+            Some("target"),
+            json,
+        ),
+    }
+
+    let ws = match dep_discover_workspace(d, map.new(), true) {
+        Ok(take w) => take w,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "negative",
+            "no_manifest",
+            take msg,
+            None,
+            json,
+        ),
+    }
+
+    let syntax = dep_hcfg_limits()
+    let mut manifest_before: Map[String, Bytes] = map.new()
+    let mut manifest_after: Map[String, Bytes] = map.new()
+    let mut manifest_order: List[String] = list.new()
+    let mut rebounds: List[UpdateRebound] = list.new()
+    let mut matched_any = false
+    let req_ver = ops_target_requested_version(clone(target))
+
+    // Helper closure-free loop: inspect workspace.dependencies first, then each member's deps & test_deps.
+    if ws.is_workspace && !list.is_empty(ws.workspace_deps) {
+        let root_mrel = clone(ws.root_manifest_rel)
+        let raw0 = match dep_read_regular(d, map.new(), clone(root_mrel), syntax.bytes) {
+            Ok(take r) => take r,
+            Error(take msg) => return dep_error_output(
+                "update",
+                plan_mode,
+                1u8,
+                "negative",
+                "io_error",
+                take msg,
+                None,
+                json,
+            ),
+        }
+        map.insert(mut manifest_before, clone(root_mrel), clone(raw0))
+        map.insert(mut manifest_after, clone(root_mrel), take raw0)
+        list.push(mut manifest_order, clone(root_mrel))
+
+        for dep in ws.workspace_deps {
+            if !ops_target_matches(clone(target), dep) {
+                continue
+            }
+            matched_any = true
+            if dep.kind != DEP_KIND_PUBLISHED {
+                continue
+            }
+            let dep_id = "\(dep.package_name)@\(dep.major)"
+            if dep.locator_kind == "registry" || dep.locator_kind == "url" || dep.locator_kind == "git" {
+                return dep_error_output(
+                    "update",
+                    plan_mode,
+                    1u8,
+                    "refused",
+                    "offline_refused",
+                    "cannot update \(dep.alias) (\(dep_id)) from remote \(dep.locator_display) offline: standalone hirsel has no network grant (Net)",
+                    None,
+                    json,
+                )
+            }
+            if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
+                let Some(arc_rel) = dep_resolve_rel_from(ws.root_rel, dep.locator_arg) else {
+                    return dep_error_output(
+                        "update",
+                        plan_mode,
+                        1u8,
+                        "negative",
+                        "invalid_path",
+                        "archive \(dep.locator_arg) escapes the workspace",
+                        None,
+                        json,
+                    )
+                }
+                let arc_raw = match dep_read_regular(d, map.new(), clone(arc_rel), DEP_ARCHIVE_LIMIT) {
+                    Ok(take r) => take r,
+                    Error(take msg) => return dep_error_output(
+                        "update",
+                        plan_mode,
+                        1u8,
+                        "negative",
+                        "io_error",
+                        take msg,
+                        None,
+                        json,
+                    ),
+                }
+                let arc = match pkg_archive.verify_package_archive(
+                    take arc_raw,
+                    DEP_ARCHIVE_LIMIT,
+                    DEP_PACKAGE_LIMIT,
+                ) {
+                    Ok(take a) => take a,
+                    Error(take msg) => return dep_error_output(
+                        "update",
+                        plan_mode,
+                        1u8,
+                        "negative",
+                        "archive_invalid",
+                        "\(dep.locator_arg): \(msg)",
+                        None,
+                        json,
+                    ),
+                }
+                let mut head_content_opt: Option[pkg_archive.DecodedContent] = None
+                for entry in arc.entries {
+                    let (er, ec) = view entry
+                    if pkg_archive.digests_equal(er, arc.head) {
+                        head_content_opt = Some(clone(ec))
+                        break
+                    }
+                }
+                let Some(head_content) = head_content_opt else {
+                    return dep_error_output(
+                        "update",
+                        plan_mode,
+                        1u8,
+                        "negative",
+                        "archive_invalid",
+                        "\(dep.locator_arg): missing head entry",
+                        None,
+                        json,
+                    )
+                }
+                if head_content.id != dep_id {
+                    return dep_error_output(
+                        "update",
+                        plan_mode,
+                        1u8,
+                        "negative",
+                        "identity_mismatch",
+                        "\(dep.locator_arg): contains \(head_content.id), expected \(dep_id)",
+                        None,
+                        json,
+                    )
+                }
+                if let Some(want_ver) = view req_ver {
+                    if head_content.version != want_ver {
+                        return dep_error_output(
+                            "update",
+                            plan_mode,
+                            1u8,
+                            "negative",
+                            "version_mismatch",
+                            "\(dep.locator_arg): version \(head_content.version) does not match requested \(want_ver)",
+                            None,
+                            json,
+                        )
+                    }
+                }
+                let Some(old_root) = dep.root else {
+                    continue
+                }
+                if !pkg_archive.digests_equal(old_root, arc.head) {
+                    let new_hex = pkg_archive.format_root_hex(arc.head)
+                    let old_hex = pkg_archive.format_root_hex(old_root)
+                    let lit = format_published_archive_dep_literal(
+                        dep.package_name,
+                        dep.major,
+                        clone(new_hex),
+                        dep.locator_arg,
+                        dep.authority_mask,
+                    )
+                    let mut cur_copy: Bytes = list.new()
+                    let mut has_cur = false
+                    if let Some(cur_raw) = map.get(manifest_after, root_mrel) {
+                        cur_copy = clone(cur_raw)
+                        has_cur = true
+                    }
+                    if !has_cur {
+                        continue
+                    }
+                    let edited = match hcfg_edit_set_binding(
+                        take cur_copy,
+                        TABLE_WORKSPACE,
+                        dep.alias,
+                        lit,
+                    ) {
+                        Ok(take e) => take e,
+                        Error(take msg) => return dep_error_output(
+                            "update",
+                            plan_mode,
+                            1u8,
+                            "negative",
+                            "edit_failed",
+                            take msg,
+                            None,
+                            json,
+                        ),
+                    }
+                    map.insert(mut manifest_after, clone(root_mrel), take edited)
+                    list.push(
+                        mut rebounds,
+                        UpdateRebound(
+                            row: "\(root_mrel): workspace.dependencies.\(dep.alias)",
+                            old_root: take old_hex,
+                            new_root: take new_hex,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    for m in ws.members {
+        let mrel = clone(m.manifest_rel)
+        if option.is_none(map.get(manifest_before, mrel)) {
+            let raw0 = match dep_read_regular(d, map.new(), clone(mrel), syntax.bytes) {
+                Ok(take r) => take r,
+                Error(take msg) => return dep_error_output(
+                    "update",
+                    plan_mode,
+                    1u8,
+                    "negative",
+                    "io_error",
+                    take msg,
+                    None,
+                    json,
+                ),
+            }
+            map.insert(mut manifest_before, clone(mrel), clone(raw0))
+            map.insert(mut manifest_after, clone(mrel), take raw0)
+            list.push(mut manifest_order, clone(mrel))
+        }
+        // Check member package dependencies (non-inherited) and test dependencies.
+        for pass in 0u64 .. 2 {
+            let dep_list = if pass == 0 {
+                clone(m.deps)
+            } else {
+                clone(m.test_deps)
+            }
+            let tbl = if pass == 0 {
+                TABLE_PACKAGE
+            } else {
+                TABLE_TESTS
+            }
+            let sect_label = if pass == 0 {
+                "dependencies"
+            } else {
+                "tests.dependencies"
+            }
+            for dep in dep_list {
+                if dep.inherited {
+                    continue
+                }
+                if !ops_target_matches(clone(target), dep) {
+                    continue
+                }
+                matched_any = true
+                if dep.kind != DEP_KIND_PUBLISHED {
+                    continue
+                }
+                let dep_id = "\(dep.package_name)@\(dep.major)"
+                if dep.locator_kind == "registry"
+                    || dep.locator_kind == "url"
+                    || dep.locator_kind == "git" {
+                    return dep_error_output(
+                        "update",
+                        plan_mode,
+                        1u8,
+                        "refused",
+                        "offline_refused",
+                        "cannot update \(dep.alias) (\(dep_id)) from remote \(dep.locator_display) offline: standalone hirsel has no network grant (Net)",
+                        None,
+                        json,
+                    )
+                }
+                if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
+                    let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, dep.locator_arg) else {
+                        return dep_error_output(
+                            "update",
+                            plan_mode,
+                            1u8,
+                            "negative",
+                            "invalid_path",
+                            "archive \(dep.locator_arg) escapes the workspace",
+                            None,
+                            json,
+                        )
+                    }
+                    let arc_raw = match dep_read_regular(d, map.new(), clone(arc_rel), DEP_ARCHIVE_LIMIT) {
+                        Ok(take r) => take r,
+                        Error(take msg) => return dep_error_output(
+                            "update",
+                            plan_mode,
+                            1u8,
+                            "negative",
+                            "io_error",
+                            take msg,
+                            None,
+                            json,
+                        ),
+                    }
+                    let arc = match pkg_archive.verify_package_archive(
+                        take arc_raw,
+                        DEP_ARCHIVE_LIMIT,
+                        DEP_PACKAGE_LIMIT,
+                    ) {
+                        Ok(take a) => take a,
+                        Error(take msg) => return dep_error_output(
+                            "update",
+                            plan_mode,
+                            1u8,
+                            "negative",
+                            "archive_invalid",
+                            "\(dep.locator_arg): \(msg)",
+                            None,
+                            json,
+                        ),
+                    }
+                    let mut head_content_opt: Option[pkg_archive.DecodedContent] = None
+                    for entry in arc.entries {
+                        let (er, ec) = view entry
+                        if pkg_archive.digests_equal(er, arc.head) {
+                            head_content_opt = Some(clone(ec))
+                            break
+                        }
+                    }
+                    let Some(head_content) = head_content_opt else {
+                        return dep_error_output(
+                            "update",
+                            plan_mode,
+                            1u8,
+                            "negative",
+                            "archive_invalid",
+                            "\(dep.locator_arg): missing head entry",
+                            None,
+                            json,
+                        )
+                    }
+                    if head_content.id != dep_id {
+                        return dep_error_output(
+                            "update",
+                            plan_mode,
+                            1u8,
+                            "negative",
+                            "identity_mismatch",
+                            "\(dep.locator_arg): contains \(head_content.id), expected \(dep_id)",
+                            None,
+                            json,
+                        )
+                    }
+                    if let Some(want_ver) = view req_ver {
+                        if head_content.version != want_ver {
+                            return dep_error_output(
+                                "update",
+                                plan_mode,
+                                1u8,
+                                "negative",
+                                "version_mismatch",
+                                "\(dep.locator_arg): version \(head_content.version) does not match requested \(want_ver)",
+                                None,
+                                json,
+                            )
+                        }
+                    }
+                    let Some(old_root) = dep.root else {
+                        continue
+                    }
+                    if !pkg_archive.digests_equal(old_root, arc.head) {
+                        let new_hex = pkg_archive.format_root_hex(arc.head)
+                        let old_hex = pkg_archive.format_root_hex(old_root)
+                        let lit = format_published_archive_dep_literal(
+                            dep.package_name,
+                            dep.major,
+                            clone(new_hex),
+                            dep.locator_arg,
+                            dep.authority_mask,
+                        )
+                        let mut cur_copy: Bytes = list.new()
+                        let mut has_cur = false
+                        if let Some(cur_raw) = map.get(manifest_after, mrel) {
+                            cur_copy = clone(cur_raw)
+                            has_cur = true
+                        }
+                        if !has_cur {
+                            continue
+                        }
+                        let edited = match hcfg_edit_set_binding(
+                            take cur_copy,
+                            tbl,
+                            dep.alias,
+                            lit,
+                        ) {
+                            Ok(take e) => take e,
+                            Error(take msg) => return dep_error_output(
+                                "update",
+                                plan_mode,
+                                1u8,
+                                "negative",
+                                "edit_failed",
+                                take msg,
+                                None,
+                                json,
+                            ),
+                        }
+                        map.insert(mut manifest_after, clone(mrel), take edited)
+                        list.push(
+                            mut rebounds,
+                            UpdateRebound(
+                                row: "\(mrel): \(sect_label).\(dep.alias)",
+                                old_root: take old_hex,
+                                new_root: take new_hex,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(given_target) = request.positional {
+        if !matched_any {
+            return dep_error_output(
+                "update",
+                plan_mode,
+                1u8,
+                "negative",
+                "unknown_dependency",
+                "no dependency matches \(given_target)",
+                None,
+                json,
+            )
+        }
+    }
+
+    let mut changed_manifests: List[String] = list.new()
+    for mrel in manifest_order {
+        if let Some(before) = map.get(manifest_before, mrel) {
+            if let Some(after) = map.get(manifest_after, mrel) {
+                if !ops_bytes_eq(before, after) {
+                    list.push(mut changed_manifests, clone(mrel))
+                }
+            }
+        }
+    }
+
+    // Reload trial workspace with in-memory manifest edits and resolve published closure.
+    let trial_ws = match dep_discover_workspace(d, manifest_after, true) {
+        Ok(take w) => take w,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "negative",
+            "invalid_manifest",
+            take msg,
+            None,
+            json,
+        ),
+    }
+
+    let store_dir_opt = match dep_open_store(clone(store_opt)) {
+        Ok(take s) => take s,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "negative",
+            "store_error",
+            take msg,
+            None,
+            json,
+        ),
+    }
+
+    let resolved_main = match ops_resolve_published(d, trial_ws, store_dir_opt, false) {
+        Ok(take r) => take r,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "negative",
+            "resolve_failed",
+            take msg,
+            None,
+            json,
+        ),
+    }
+
+    // Run full in-process typecheck + CAP-10 authority check on the trial graph.
+    let violations = match ops_trial_check_with_published(d, t, trial_ws, resolved_main) {
+        Ok(take vs) => take vs,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "negative",
+            "check_failed",
+            take msg,
+            None,
+            json,
+        ),
+    }
+    if !list.is_empty(violations) {
+        return ops_update_needs_allow(plan_mode, take violations, json)
+    }
+
+    // Recompute canonical hirsel.lock (and hirsel.test.lock if test deps exist).
+    let (new_lock_bytes, _, _) = match dep_build_lock_bytes(
+        trial_ws,
+        resolved_main.rows,
+        "hirsel.lock",
+        false,
+    ) {
+        Ok(take triple) => take triple,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "negative",
+            "lock_failed",
+            take msg,
+            None,
+            json,
+        ),
+    }
+    let lock_rel = dep_join_rel(trial_ws.root_rel, "hirsel.lock")
+    let old_lock_opt = match dep_read_optional(d, map.new(), clone(lock_rel), syntax.bytes) {
+        Ok(take opt) => take opt,
+        Error(take msg) => return dep_error_output(
+            "update",
+            plan_mode,
+            1u8,
+            "negative",
+            "io_error",
+            take msg,
+            None,
+            json,
+        ),
+    }
+    let lock_changed = match old_lock_opt {
+        Some(old) => !ops_bytes_eq(old, new_lock_bytes),
+        None => true,
+    }
+
+    let has_test_deps = ops_workspace_has_test_deps(trial_ws)
+    let mut tlock_rel = string.new()
+    let mut new_tlock_bytes: Bytes = list.new()
+    let mut tlock_changed = false
+    if has_test_deps {
+        let resolved_test = match ops_resolve_published(d, trial_ws, store_dir_opt, true) {
+            Ok(take r) => take r,
+            Error(take msg) => return dep_error_output(
+                "update",
+                plan_mode,
+                1u8,
+                "negative",
+                "resolve_failed",
+                take msg,
+                None,
+                json,
+            ),
+        }
+        let (tb, _, _) = match dep_build_lock_bytes(
+            trial_ws,
+            resolved_test.rows,
+            "hirsel.test.lock",
+            true,
+        ) {
+            Ok(take triple) => take triple,
+            Error(take msg) => return dep_error_output(
+                "update",
+                plan_mode,
+                1u8,
+                "negative",
+                "lock_failed",
+                take msg,
+                None,
+                json,
+            ),
+        }
+        tlock_rel = dep_join_rel(trial_ws.root_rel, "hirsel.test.lock")
+        let old_tlock = match dep_read_optional(d, map.new(), clone(tlock_rel), syntax.bytes) {
+            Ok(take opt) => take opt,
+            Error(take msg) => return dep_error_output(
+                "update",
+                plan_mode,
+                1u8,
+                "negative",
+                "io_error",
+                take msg,
+                None,
+                json,
+            ),
+        }
+        tlock_changed = match old_tlock {
+            Some(old) => !ops_bytes_eq(old, tb),
+            None => true,
+        }
+        new_tlock_bytes = take tb
+    }
+
+    let mut committed: List[String] = list.new()
+    if !plan_mode {
+        for mrel in changed_manifests {
+            if let Some(after) = map.get(manifest_after, mrel) {
+                if let Error(take msg) = dep_atomic_write(d, clone(mrel), clone(after)) {
+                    return dep_error_output(
+                        "update",
+                        plan_mode,
+                        1u8,
+                        "negative",
+                        "io_error",
+                        take msg,
+                        None,
+                        json,
+                    )
+                }
+                list.push(mut committed, clone(mrel))
+            }
+        }
+        if lock_changed {
+            if let Error(take msg) = dep_atomic_write(d, clone(lock_rel), new_lock_bytes) {
+                return dep_error_output(
+                    "update",
+                    plan_mode,
+                    1u8,
+                    "negative",
+                    "io_error",
+                    take msg,
+                    None,
+                    json,
+                )
+            }
+            list.push(mut committed, clone(lock_rel))
+        }
+        if has_test_deps && tlock_changed {
+            if let Error(take msg) = dep_atomic_write(d, clone(tlock_rel), new_tlock_bytes) {
+                return dep_error_output(
+                    "update",
+                    plan_mode,
+                    1u8,
+                    "negative",
+                    "io_error",
+                    take msg,
+                    None,
+                    json,
+                )
+            }
+            list.push(mut committed, clone(tlock_rel))
+        }
+    }
+
+    let any_change = !list.is_empty(changed_manifests) || lock_changed || tlock_changed
+    let change = if any_change {
+        "updated"
+    } else {
+        "unchanged"
+    }
+
+    if json {
+        let plan_json = dep_plan_json(changed_manifests, lock_rel, lock_changed)
+        let mut rebounds_json = "["
+        for i in 0u64 .. list.len(rebounds) {
+            if i > 0 {
+                string.push_char(mut rebounds_json, ',')
+            }
+            string.push(mut rebounds_json, "{\"row\":")
+            std.json.push_quoted(mut rebounds_json, rebounds[i].row)
+            string.push(mut rebounds_json, ",\"old\":")
+            std.json.push_quoted(mut rebounds_json, rebounds[i].old_root)
+            string.push(mut rebounds_json, ",\"new\":")
+            std.json.push_quoted(mut rebounds_json, rebounds[i].new_root)
+            string.push_char(mut rebounds_json, '}')
+        }
+        string.push_char(mut rebounds_json, ']')
+        let evidence_json = "{\"rebound\":\(rebounds_json)}"
+        return dep_emit_package_edit_json(
+            "update",
+            plan_mode,
+            change,
+            plan_json,
+            operands,
+            committed,
+            evidence_json,
+        )
+    }
+
+    let mut out = string.new()
+    if !any_change {
+        string.push(mut out, "hirsel: unchanged\n")
+    } else {
+        let verb = if plan_mode {
+            "would update"
+        } else {
+            "updated"
+        }
+        for r in rebounds {
+            string.push(mut out, "hirsel: \(verb) \(r.row): \(r.old_root) -> \(r.new_root)\n")
+        }
+        if lock_changed {
+            string.push(mut out, "hirsel: \(verb) \(lock_rel)\n")
+        }
+        if has_test_deps && tlock_changed {
+            string.push(mut out, "hirsel: \(verb) \(tlock_rel)\n")
+        }
+    }
+    render.Output(status: 0u8, out: take out, err: "")
+}

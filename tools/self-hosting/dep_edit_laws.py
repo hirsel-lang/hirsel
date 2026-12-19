@@ -417,6 +417,133 @@ def law_remove_plan_commit_prune_and_check_guard(hirsel: Path) -> None:
         assert run_hirsel(hirsel, root, "audit", "--frozen").returncode == 0
 
 
+def law_pack_lock_fetch_update(hirsel: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write(
+            root,
+            "libpkg/hirsel.hcfg",
+            """pkg_v1.Package(
+    name: "example.test/mathlib",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("lib.hirsel", "lib")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+)
+""",
+        )
+        write(root, "libpkg/lib.hirsel", "pub fn answer() -> u64 { 42 }\n")
+
+        # 1. pack requires -o, checks before writing, and emits canonical .hpkg accepted by prepare-closure.
+        assert run_hirsel(hirsel, root, "pack", "libpkg").returncode == 2
+        packed = run_hirsel(hirsel, root, "pack", "libpkg", "-o", "libs/mathlib.hpkg")
+        assert packed.returncode == 0, packed
+        parts = packed.stdout.strip().split()
+        assert parts[0] == "example.test/mathlib@1" and parts[1] == "1.0.0" and parts[2].startswith("sha256:")
+        root_v1 = parts[2]
+        assert run_hirsel(
+            hirsel, root, "prepare-closure", "libs/mathlib.hpkg", "-o", "libs/verified.hpkg",
+            "--max-bytes", "1048576", "--max-packages", "16",
+        ).returncode == 0
+
+        # 2. Consumer with Archive dep: lock --frozen fails missing, lock writes canonical lock, fetch hydrates store.
+        app = root / "app"
+        (app / "libs").mkdir(parents=True)
+        (app / "libs/mathlib.hpkg").write_bytes((root / "libs/mathlib.hpkg").read_bytes())
+        write(
+            app,
+            "hirsel.hcfg",
+            f"""pkg_v1.Package(
+    name: "example.test/app",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("mathlib", Published(package: "example.test/mathlib", major: 1, root: "{root_v1}", locator: Archive("libs/mathlib.hpkg"), authority: [])),
+    ],
+    program: Some(Program(module: Some("main"), grants: Some([]))),
+)
+""",
+        )
+        write(app, "main.hirsel", "pub fn main() -> Result[(), Exit] waits { Ok(()) }\n")
+        assert run_hirsel(hirsel, app, "lock", "--frozen").returncode == 1
+        assert not (app / "hirsel.lock").exists()
+        assert run_hirsel(hirsel, app, "lock").returncode == 0
+        assert run_hirsel(hirsel, app, "lock", "--frozen").returncode == 0
+        assert run_hirsel(hirsel, app, "fetch", "--package-store", "pkgstore").returncode == 0
+        hex_v1 = root_v1.removeprefix("sha256:")
+        assert (app / "pkgstore" / hex_v1[:2] / hex_v1[2:]).exists()
+        assert run_hirsel(hirsel, app, "audit", "--frozen", "--package-store", "pkgstore").returncode == 0
+
+        # 3. update unchanged -> exit 0 Unchanged.
+        unch = run_hirsel(hirsel, app, "update", "--json")
+        assert unch.returncode == 0 and json.loads(unch.stdout)["outcome"]["kind"] == "Unchanged", unch
+
+        # 4. Bump libpkg -> update --plan (no writes) + update submit + CAP-10 refusal.
+        write(root, "libpkg/lib.hirsel", "pub fn answer() -> u64 { 43 }\n")
+        packed2 = run_hirsel(hirsel, root, "pack", "libpkg", "-o", "libs/mathlib_v2.hpkg")
+        assert packed2.returncode == 0, packed2
+        root_v2 = packed2.stdout.strip().split()[2]
+        assert root_v2 != root_v1
+        (app / "libs/mathlib.hpkg").write_bytes((root / "libs/mathlib_v2.hpkg").read_bytes())
+
+        before_hcfg = (app / "hirsel.hcfg").read_text(encoding="utf-8")
+        plan = run_hirsel(hirsel, app, "update", "mathlib", "--plan", "--json")
+        assert plan.returncode == 0, plan
+        penv = json.loads(plan.stdout)
+        assert penv["contract"] == "plan" and penv["outcome"]["kind"] == "Planned"
+        assert len(penv["result"]["evidence"]["rebound"]) == 1
+        assert (app / "hirsel.hcfg").read_text(encoding="utf-8") == before_hcfg
+
+        applied = run_hirsel(hirsel, app, "update", "mathlib", "--json")
+        assert applied.returncode == 0, applied
+        assert json.loads(applied.stdout)["outcome"]["kind"] == "Applied"
+        assert root_v2 in (app / "hirsel.hcfg").read_text(encoding="utf-8")
+        assert root_v2 in (app / "hirsel.lock").read_text(encoding="utf-8")
+        assert run_hirsel(hirsel, app, "lock", "--frozen").returncode == 0
+
+        # CAP-10 refusal when updated archive reaches Stdout beyond authority: [].
+        write(root, "libpkg/lib.hirsel", 'pub fn say(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi") }\n')
+        packed3 = run_hirsel(hirsel, root, "pack", "libpkg", "-o", "libs/mathlib_v3.hpkg")
+        assert packed3.returncode == 0, packed3
+        (app / "libs/mathlib.hpkg").write_bytes((root / "libs/mathlib_v3.hpkg").read_bytes())
+        before_v2 = (app / "hirsel.hcfg").read_text(encoding="utf-8")
+        refused = run_hirsel(hirsel, app, "update", "mathlib", "--json")
+        assert refused.returncode == 4, refused
+        assert json.loads(refused.stdout)["exit_class"] == "needs_flag"
+        assert (app / "hirsel.hcfg").read_text(encoding="utf-8") == before_v2
+
+        # App --instance refusal and remote Registry offline refusal.
+        inst = run_hirsel(hirsel, app, "update", "--instance", "prod", "v2", "--json")
+        assert inst.returncode == 1 and json.loads(inst.stdout)["error"]["code"] == "app_update_ungranted"
+        rem = root / "remote"
+        write(
+            rem,
+            "hirsel.hcfg",
+            f"""pkg_v1.Package(
+    name: "example.test/rem",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("ext", Published(package: "example.test/ext", major: 1, root: "{root_v1}", locator: Registry("https://registry.example.test"), authority: [])),
+    ],
+)
+""",
+        )
+        write(rem, "main.hirsel", "pub fn f() -> u64 { 1 }\n")
+        rem_upd = run_hirsel(hirsel, rem, "update", "--json")
+        assert rem_upd.returncode == 1 and json.loads(rem_upd.stdout)["error"]["code"] == "offline_refused"
+        assert run_hirsel(hirsel, rem, "fetch").returncode == 1
+
+
 def main() -> int:
     hirsel = staged_hirsel()
     laws = [
@@ -426,6 +553,7 @@ def main() -> int:
         law_add_workspace_and_inherit,
         law_add_fail_closed_network_and_invalid,
         law_remove_plan_commit_prune_and_check_guard,
+        law_pack_lock_fetch_update,
     ]
     for law in laws:
         law(hirsel)

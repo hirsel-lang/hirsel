@@ -1,0 +1,580 @@
+// Standalone native `hirsel pack` command handler and canonical library `.hpkg` encoder
+// (in `pkg_archive`, compiled into `owner_units` only — zero bytes in C1/C2 driver).
+
+pub fn encode_library_archive(
+    head: Inline[u8, 32],
+    entries: List[(Inline[u8, 32], Bytes)],
+) -> Result[Bytes, String] {
+    let n = list.len(entries)
+    if n == 0 {
+        return Error("no packages")
+    }
+    if n > PACKAGE_LIMIT {
+        return Error("over the limit of \(PACKAGE_LIMIT) packages")
+    }
+    let mut sorted = clone(entries)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && digest_lt(sorted[j].0, sorted[j - 1].0) {
+            let a = clone(sorted[j - 1])
+            let b = clone(sorted[j])
+            sorted[j - 1] = take b
+            sorted[j] = take a
+            j -= 1
+        }
+    }
+    for i in 1u64 .. n {
+        if digest_eq(sorted[i].0, sorted[i - 1].0) {
+            return Error("duplicate package root in archive")
+        }
+    }
+    let mut out: Bytes = list.new()
+    list.append(mut out, b"HIRSCLOS")
+    list.push(mut out, HPKG_VERSION)
+    list.push(mut out, KIND_LIBRARY)
+    write_digest(mut out, head)
+    write_uleb(mut out, n)
+    for item in sorted {
+        let (root, encoded) = view item
+        let frame = zstd_raw_frame(encoded)
+        list.push(mut out, KIND_LIBRARY)
+        write_digest(mut out, root)
+        write_frame(mut out, take frame)
+        if list.len(out) > ARCHIVE_LIMIT {
+            return Error("over the limit of \(ARCHIVE_LIMIT) bytes")
+        }
+    }
+    let _ = verify_package_archive(clone(out), ARCHIVE_LIMIT, PACKAGE_LIMIT)?
+    Ok(take out)
+}
+
+fn pack_ensure_dir(d: Dir, rel: String) -> Result[(), String] waits {
+    if string.is_empty(rel) {
+        return Ok(())
+    }
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    let mut cur = string.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(rel, start, i)
+            if !string.is_empty(part) {
+                cur = join_rel(cur, clone(part))
+                match host.mkdir(d, clone(cur)) {
+                    Ok(()) => {},
+                    Error(Exists) => {},
+                    Error(e) => return Error("\(cur): \(io_err_msg(e))"),
+                }
+            }
+            start = i + 1
+        }
+    }
+    Ok(())
+}
+
+fn pack_open_store_readonly(store_opt: Option[String]) -> Result[Option[Dir], String] waits {
+    match view store_opt {
+        Some(path) => match driver_call.open_readonly_dir(clone(path)) {
+            Ok((dir, _, _)) => Ok(Some(dir)),
+            Error(_) => if option.is_some(norm_dir_rel(clone(path))) {
+                Ok(None)
+            } else {
+                Error("cannot open package store \(path)")
+            },
+        },
+        None => match driver_call.open_default_store() {
+            Ok(dir) => Ok(Some(dir)),
+            Error(_) => Ok(None),
+        },
+    }
+}
+
+fn pack_load_store_by_dir(
+    store_dir: Dir,
+    root: Inline[u8, 32],
+) -> Result[Option[DecodedContent], String] waits {
+    let hex = hex_of(root)
+    let entry_rel = "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+    let mut raw: Bytes = list.new()
+    match std.file.read(store_dir, mut raw, entry_rel) {
+        Ok(()) => {
+            if list.len(raw) > CONTENT_LIMIT {
+                return Error("store entry \(hex) exceeds content limit")
+            }
+            let dec = decode_content(take raw, root)?
+            Ok(Some(take dec))
+        },
+        Error(Io(NotFound)) => Ok(None),
+        Error(Io(e)) => Error("package store \(hex): \(io_err_msg(e))"),
+        Error(NotUtf8) => Error("package store \(hex): read error"),
+    }
+}
+
+fn pack_collect_published_closure(
+    d: Dir,
+    ws: LoadedWorkspace,
+    order: List[u64],
+    lock_roots: Map[String, Inline[u8, 32]],
+    store_opt: Option[String],
+    libraries_rel: Option[String],
+    mut entries: List[(Inline[u8, 32], Bytes)],
+    mut entry_meta: List[(String, String, Inline[u8, 32])],
+    mut seen_hex: Map[String, bool],
+) -> Result[(), String] waits {
+    let mut pool_list: List[(Inline[u8, 32], DecodedContent)] = list.new()
+    let mut pool_idx: Map[String, u64] = map.new()
+    let mut queue: List[(String, Inline[u8, 32])] = list.new()
+
+    for idx in order {
+        let m = view ws.members[idx]
+        for dep in m.deps {
+            if dep.kind != DEP_PUBLISHED {
+                continue
+            }
+            let dep_id = "\(dep.package_name)@\(dep.major)"
+            let dep_root = match dep.root {
+                Some(r) => r,
+                None => match map.get(lock_roots, dep_id) {
+                    Some(r) => r,
+                    None => return Error(
+                        "\(m.id): published dependency \(dep_id) has no pinned root",
+                    ),
+                },
+            }
+            if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
+                let _ = admit_archive_into_pool(
+                    d,
+                    m.dir_rel,
+                    clone(libraries_rel),
+                    dep.locator_arg,
+                    mut pool_list,
+                    mut pool_idx,
+                )?
+            }
+            list.push(mut queue, (take dep_id, dep_root))
+        }
+    }
+
+    if list.is_empty(queue) {
+        return Ok(())
+    }
+
+    let store_dir_opt = pack_open_store_readonly(store_opt)?
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let (dep_id, root) = clone(queue[head])
+        head += 1
+        let rhex = hex_of(root)
+        if option.is_some(map.get(seen_hex, rhex)) {
+            continue
+        }
+        let content = match option.copied(map.get(pool_idx, rhex)) {
+            Some(pi) => clone(pool_list[pi].1),
+            None => match store_dir_opt {
+                Some(sdir) => match pack_load_store_by_dir(sdir, root)? {
+                    Some(take dec) => take dec,
+                    None => return Error(
+                        "\(dep_id) \(root_display(root)) is missing from local archives and package store",
+                    ),
+                },
+                None => return Error(
+                    "\(dep_id) \(root_display(root)) is missing from local archives; pass --package-store DIR",
+                ),
+            },
+        }
+        if content.id != dep_id {
+            return Error("\(dep_id): \(root_display(root)) is \(content.id)")
+        }
+        map.insert(mut seen_hex, take rhex, true)
+        for b in content.bindings {
+            if let Some(child_root) = b.root {
+                list.push(mut queue, (clone(b.id), child_root))
+            }
+        }
+        list.push(mut entry_meta, (clone(content.id), clone(content.version), root))
+        list.push(mut entries, (root, clone(content.raw)))
+    }
+    Ok(())
+}
+
+fn pack_install_store_rel(
+    d: Dir,
+    store_rel: String,
+    entries: List[(Inline[u8, 32], Bytes)],
+) -> Result[(), String] waits {
+    pack_ensure_dir(d, clone(store_rel))?
+    for item in entries {
+        let (root, encoded) = view item
+        let hex = hex_of(root)
+        let shard = clone(string.slice(hex, 0, 2))
+        let leaf = clone(string.slice(hex, 2, 64))
+        let shard_rel = join_rel(store_rel, shard)
+        pack_ensure_dir(d, clone(shard_rel))?
+        atomic_write_rel(d, shard_rel, leaf, clone(encoded))?
+    }
+    Ok(())
+}
+
+fn pack_error(status: u8, exit_class: String, code: String, message: String, json: bool) -> render.Output {
+    if !json {
+        return render.Output(status: status, out: "", err: "hirsel: \(message)\n")
+    }
+    let out = "{\"v\":2,\"command\":\"pack\",\"contract\":\"execute\",\"exit\":\(status),\"exit_class\":\(json_quoted_local(exit_class)),\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"package\",\"code\":\(json_quoted_local(code)),\"message\":\(json_quoted_local(message))}],\"error\":{\"code\":\(json_quoted_local(code)),\"exit_class\":\(json_quoted_local(exit_class)),\"message\":\(json_quoted_local(message)),\"retry\":\"none\"},\"next\":[]}\n"
+    render.Output(status: status, out: take out, err: "")
+}
+
+pub fn serve_pack(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    compute_lock: scoped fn(Dir, String, Option[String]) -> Result[(String, Bytes), String] waits,
+    check_member: scoped fn(Dir, String, Option[String]) -> Result[(), String] waits,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let mut output_opt: Option[String] = None
+    let mut package_store_opt: Option[String] = None
+    let mut libraries_opt: Option[String] = None
+    let mut closed_example_opt: Option[String] = None
+    let mut app_name_opt: Option[String] = None
+    let mut app_version_opt: Option[String] = None
+    let mut signer_key_opt: Option[String] = None
+    let mut signer_agent_key_opt: Option[String] = None
+    let mut locked = false
+    let mut frozen = false
+    let mut json = false
+
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if opt_has_name(names, "--output") {
+            output_opt = clone(opt.value)
+        } else if opt_has_name(names, "--package-store") {
+            package_store_opt = clone(opt.value)
+        } else if opt_has_name(names, "--libraries") {
+            libraries_opt = clone(opt.value)
+        } else if opt_has_name(names, "--closed-example") {
+            closed_example_opt = clone(opt.value)
+        } else if opt_has_name(names, "--app-name") {
+            app_name_opt = clone(opt.value)
+        } else if opt_has_name(names, "--app-version") {
+            app_version_opt = clone(opt.value)
+        } else if opt_has_name(names, "--signer-key") {
+            signer_key_opt = clone(opt.value)
+        } else if opt_has_name(names, "--signer-agent-key") {
+            signer_agent_key_opt = clone(opt.value)
+        } else if opt_has_name(names, "--locked") {
+            locked = true
+        } else if opt_has_name(names, "--frozen") {
+            frozen = true
+        } else if opt_has_name(names, "--json") {
+            json = true
+        }
+    }
+    if frozen {
+        locked = true
+    }
+
+    let Some(output_given) = output_opt else {
+        return pack_error(2u8, "invalid", "invalid_input", "pack requires --output FILE", json)
+    }
+
+    let given = match request.positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+
+    if string.ends_with(given, ".hirsel")
+        || app_name_opt != None
+        || app_version_opt != None
+        || signer_key_opt != None
+        || signer_agent_key_opt != None {
+        return pack_error(
+            1u8,
+            "refused",
+            "app_pack_ungranted",
+            "App archive (.happ) packing/signing requires ungranted host signing key / SSH agent authority",
+            json,
+        )
+    }
+
+    let Some((out_parent, out_leaf)) = split_rel_file(clone(output_given)) else {
+        return pack_error(
+            1u8,
+            "negative",
+            "invalid_path",
+            "\(output_given): path must be relative to the current working directory (Dir=.)",
+            json,
+        )
+    }
+
+    let libraries_rel = match libraries_opt {
+        Some(lpath) => match norm_dir_rel(clone(lpath)) {
+            Some(take r) => Some(take r),
+            None => return pack_error(
+                1u8,
+                "negative",
+                "invalid_path",
+                "--libraries \(lpath): path must be relative to the current working directory (Dir=.)",
+                json,
+            ),
+        },
+        None => None,
+    }
+
+    let (ws, ws_root_rel) = match pub_load_workspace_and_selection(d, clone(given), false) {
+        Ok(take pair) => take pair,
+        Error(take msg) => {
+            if msg == "NO_MANIFEST" {
+                return pack_error(
+                    1u8,
+                    "negative",
+                    "no_manifest",
+                    "\(given) has no workspace manifest",
+                    json,
+                )
+            }
+            return pack_error(1u8, "negative", "invalid_manifest", take msg, json)
+        },
+    }
+
+    let Some(sel_idx) = ws.selected_idx else {
+        return pack_error(
+            1u8,
+            "negative",
+            "no_selected_package",
+            "\(given) selects no package member to pack",
+            json,
+        )
+    }
+    let sel_pkg = view ws.members[sel_idx]
+    if sel_pkg.has_driver && closed_example_opt == None {
+        return pack_error(
+            1u8,
+            "negative",
+            "driver_closed_example_required",
+            "pack: \(sel_pkg.id) is a driver; pass --closed-example DIR, its author's closed example client",
+            json,
+        )
+    }
+
+    let order = match pub_topological_order(ws, false) {
+        Ok(take ord) => take ord,
+        Error(take msg) => return pack_error(1u8, "negative", "dependency_cycle", take msg, json),
+    }
+
+    for idx in order {
+        let m = view ws.members[idx]
+        let mpath = join_rel(m.dir_rel, "hirsel.hcfg")
+        if let Error(take why) = check.check_minimum_hirsel(m.min_hirsel, false) {
+            return pack_error(1u8, "negative", "min_hirsel", "\(mpath): \(why)", json)
+        }
+    }
+
+    let mut lock_roots: Map[String, Inline[u8, 32]] = map.new()
+    let (lock_rel, expected_lock) = match compute_lock(
+        d,
+        clone(ws_root_rel),
+        clone(package_store_opt),
+    ) {
+        Ok(take pair) => take pair,
+        Error(take why) => return pack_error(1u8, "negative", "lock_failed", take why, json),
+    }
+    let old_lock_opt = match read_optional_regular(d, clone(lock_rel), source.hcfg.limits().bytes) {
+        Ok(take opt) => take opt,
+        Error(take why) => return pack_error(1u8, "negative", "io_error", "\(lock_rel): \(why)", json),
+    }
+    let lock_matches = match view old_lock_opt {
+        Some(old_raw) => list.len(old_raw) == list.len(expected_lock)
+            && old_raw == expected_lock,
+        None => false,
+    }
+    if locked && !lock_matches {
+        let flag = if frozen {
+            "--frozen"
+        } else {
+            "--locked"
+        }
+        let reason = match old_lock_opt {
+            None => "\(lock_rel) is missing under \(flag); nothing was written",
+            Some(_) => "\(lock_rel) is out of date under \(flag); nothing was written",
+        }
+        return pack_error(1u8, "negative", "lock_mismatch", reason, json)
+    }
+    if let Ok(take rows) = parse_lock_rows(clone(expected_lock)) {
+        for row in rows {
+            if let Some(r) = row.root {
+                map.insert(mut lock_roots, clone(row.id), r)
+            }
+        }
+    }
+    let mut staged_lock_written = false
+    if !lock_matches {
+        if let Some((lparent, lleaf)) = split_rel_file(clone(lock_rel)) {
+            if let Error(take why) = atomic_write_rel(d, lparent, lleaf, clone(expected_lock)) {
+                return pack_error(1u8, "negative", "io_error", "\(lock_rel): \(why)", json)
+            }
+            staged_lock_written = true
+        }
+    }
+
+    let ws_dir = if string.is_empty(ws_root_rel) {
+        d
+    } else {
+        match host.open_dir(d, clone(ws_root_rel)) {
+            Ok(sub) => sub,
+            Error(e) => return pack_error(
+                1u8,
+                "negative",
+                "io_error",
+                "\(ws_root_rel): \(io_err_msg(e))",
+                json,
+            ),
+        }
+    }
+
+    let check_target = match closed_example_opt {
+        Some(ex) => clone(ex),
+        None => if string.is_empty(ws_root_rel) {
+            if string.is_empty(sel_pkg.dir_rel) {
+                "."
+            } else {
+                clone(sel_pkg.dir_rel)
+            }
+        } else if sel_pkg.dir_rel == ws_root_rel {
+            "."
+        } else {
+            let prefix = "\(ws_root_rel)/"
+            match string.strip_prefix(sel_pkg.dir_rel, prefix) {
+                Some(rest) => clone(rest),
+                None => clone(sel_pkg.dir_rel),
+            }
+        },
+    }
+
+    let check_dir = match closed_example_opt {
+        Some(_) => d,
+        None => ws_dir,
+    }
+    if let Error(take diag) = check_member(check_dir, check_target, clone(package_store_opt)) {
+        if staged_lock_written {
+            match old_lock_opt {
+                Some(take prev) => {
+                    if let Some((lparent, lleaf)) = split_rel_file(clone(lock_rel)) {
+                        let _ = atomic_write_rel(d, lparent, lleaf, take prev)
+                    }
+                },
+                None => {
+                    let _ = host.remove(d, clone(lock_rel))
+                },
+            }
+        }
+        let mpath = join_rel(sel_pkg.dir_rel, "hirsel.hcfg")
+        return pack_error(
+            1u8,
+            "negative",
+            "check_failed",
+            "pack: \(mpath) does not check; nothing was written\n\(diag)",
+            json,
+        )
+    }
+
+    let mut staged: Map[String, StagedMember] = map.new()
+    let mut entries: List[(Inline[u8, 32], Bytes)] = list.new()
+    let mut entry_meta: List[(String, String, Inline[u8, 32])] = list.new()
+    let mut seen_hex: Map[String, bool] = map.new()
+
+    if let Error(take why) = pack_collect_published_closure(
+        d,
+        ws,
+        order,
+        lock_roots,
+        clone(package_store_opt),
+        libraries_rel,
+        mut entries,
+        mut entry_meta,
+        mut seen_hex,
+    ) {
+        return pack_error(1u8, "negative", "closure_error", take why, json)
+    }
+
+    let mut head_root: Inline[u8, 32] = [0u8; 32]
+    let mut head_id = string.new()
+    let mut head_version = string.new()
+    for idx in order {
+        let m = view ws.members[idx]
+        let (encoded, root) = match pub_encode_v7_content(d, ws, clone(m), staged, lock_roots, false) {
+            Ok(take pair) => take pair,
+            Error(take why) => return pack_error(1u8, "negative", "encode_failed", take why, json),
+        }
+        map.insert(
+            mut staged,
+            clone(m.id),
+            StagedMember(
+                id: clone(m.id),
+                version_str: clone(m.version_str),
+                minor: m.minor,
+                patch: m.patch,
+                root: root,
+            ),
+        )
+        let rhex = hex_of(root)
+        if option.is_none(map.get(seen_hex, rhex)) {
+            map.insert(mut seen_hex, take rhex, true)
+            list.push(mut entries, (root, take encoded))
+            list.push(mut entry_meta, (clone(m.id), clone(m.version_str), root))
+        }
+        if idx == sel_idx {
+            head_root = root
+            head_id = clone(m.id)
+            head_version = clone(m.version_str)
+        }
+    }
+
+    let archive_bytes = match encode_library_archive(head_root, entries) {
+        Ok(take data) => take data,
+        Error(take why) => return pack_error(1u8, "negative", "archive_failed", take why, json),
+    }
+
+    if let Error(take why) = pack_ensure_dir(d, clone(out_parent)) {
+        return pack_error(1u8, "negative", "io_error", "\(output_given): \(why)", json)
+    }
+    if let Error(take why) = atomic_write_rel(d, out_parent, out_leaf, clone(archive_bytes)) {
+        return pack_error(1u8, "negative", "io_error", "\(output_given): \(why)", json)
+    }
+
+    if let Some(store_given) = package_store_opt {
+        if let Some(store_rel) = norm_dir_rel(clone(store_given)) {
+            let _ = pack_install_store_rel(d, store_rel, entries)
+        }
+    }
+
+    let head_root_str = root_display(head_root)
+    if !json {
+        let mut out = "\(head_id) \(head_version) \(head_root_str)\n"
+        for meta in entry_meta {
+            let (eid, ever, eroot) = view meta
+            if !digest_eq(eroot, head_root) {
+                string.push(mut out, "\(eid) \(ever) \(root_display(eroot))\n")
+            }
+        }
+        return render.Output(status: 0u8, out: take out, err: "")
+    }
+
+    let mut entries_json = "["
+    let mut first = true
+    for meta in entry_meta {
+        let (eid, ever, eroot) = view meta
+        if !first {
+            string.push_char(mut entries_json, ',')
+        }
+        first = false
+        string.push(
+            mut entries_json,
+            "{\"id\":\(json_quoted_local(eid)),\"version\":\(json_quoted_local(ever)),\"root\":\(json_quoted_local(root_display(eroot)))}",
+        )
+    }
+    string.push_char(mut entries_json, ']')
+    let res_json = "{\"output\":\(json_quoted_local(output_given)),\"bytes\":\(list.len(archive_bytes)),\"head\":{\"id\":\(json_quoted_local(head_id)),\"version\":\(json_quoted_local(head_version)),\"root\":\(json_quoted_local(head_root_str))},\"entries\":\(entries_json)}"
+    let out = "{\"v\":2,\"command\":\"pack\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Applied\",\"effect\":\"local\"},\"result\":\(res_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+    render.Output(status: 0u8, out: take out, err: "")
+}

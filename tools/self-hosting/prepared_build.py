@@ -124,7 +124,7 @@ def owner_units(
           for name in ("zstd_encode", "zstd_encode-literals", "zstd_encode-parse")],
     ]
     pkg_archive_units = [("pkg_archive", (HERE / f"prepared_pkg_{name}.hirsel").read_bytes())
-                         for name in ("codec", "archive", "lock", "vendor", "assets", "publish", "bridge",
+                         for name in ("codec", "archive", "lock", "vendor", "assets", "publish", "pack", "bridge",
                                       "cache", "discovery", "registry_admin")]
     data_schema_units = [
         ("data_schema.schema", (ROOT / "compiler/hirsel-data-schema" / f"{name}.hirsel").read_bytes())
@@ -179,6 +179,7 @@ def owner_units(
         ("audit_cli", (HERE / "prepared_audit.hirsel").read_bytes()),
         ("dep_edit_cli", (HERE / "prepared_dep_edit_hcfg.hirsel").read_bytes()),
         ("dep_edit_cli", (HERE / "prepared_dep_edit.hirsel").read_bytes()),
+        ("dep_edit_cli", (HERE / "prepared_pkg_ops.hirsel").read_bytes()),
         ("sdk_protocol_data", sdk_protocol_data.unit_bytes(ROOT)),
         ("sdk_cli", (HERE / "prepared_sdk.hirsel").read_bytes()),
         ("pinned", pinned),
