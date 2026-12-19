@@ -1,7 +1,7 @@
 /* Private Linux x86-64 Direct law. In bash from the repository root:
    tmp=$(mktemp -d)
-   python3 -B -m tools.compiler_cycle.git_inspector "$tmp/inspect.o" --probe "$tmp/caller.o"
-   cc -Wl,--wrap=checker_stat tools/tests/git-inspector{.c,-probe.s} "$tmp/"{inspect,caller}.o \
+   hirsel self-host git-inspector target/inspect.o --probe target/caller.o
+   cc -Wl,--wrap=checker_stat tools/tests/git-inspector{.c,-probe.s} target/{inspect,caller}.o \
       tools/self-hosting/{git-direct,git-credential,checker-stat,checker-files}-x86_64.s -o "$tmp/law"
    (cd "$tmp" && ./law </dev/null)
 */
