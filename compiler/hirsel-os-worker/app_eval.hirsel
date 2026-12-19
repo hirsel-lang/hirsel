@@ -1,0 +1,835 @@
+// Pure-Hirsel `app.hirsel` source rewriter, compiler-checked AST evaluator,
+// and native `std.app.project_site` projection.
+//
+// Pipeline (100% grant-free, zero Exec/Dir/waits):
+//   1. Parse `app.hirsel` via `source.syntax.read`, validate `pub fn compose() -> app.App`.
+//   2. Rewrite DSL shorthands + wrap declaration calls in `std.app.located(..., site_idx)`
+//      matching `crates/hirsel-core-driver/src/app/eval.rs::composition`.
+//   3. Typecheck with `hcompiler.check` (`member_check_input_with_published` + `read_member`
+//      + `member_entry` + `check_entry`) against bundled `std@1` (plus any root helpers).
+//   4. Evaluate `compose()` over the checked AST with a bounded step/depth budget,
+//      dispatching `std.app.*`, `std.http.*`, `std.stream.*`, `std.turn.*` directly to
+//      the native `std` linked into `hirsel-os-worker`.
+//   5. Project the resulting native `std.app.App` via `std.app.project_site`.
+
+const APP_EVAL_MAX_SOURCE: u64 = 4194304u64
+const APP_EVAL_MAX_STEPS: u64 = 4194304u64
+const APP_EVAL_MAX_DEPTH: u64 = 64u64
+
+pub type AppSite {
+    source: String,
+    line: u64,
+    column: u64,
+    span_start: u64,
+    span_end: u64,
+}
+
+pub type AppProjectionRow {
+    kind: u8,
+    key: String,
+    package: String,
+    slot: String,
+    value: String,
+    peer: String,
+    selector: String,
+    protocol: u8,
+    required: bool,
+    address: String,
+    program: bool,
+    amount: u64,
+    publications: u64,
+    origin: u64,
+    site_slot: Option[std.app.SiteSlot],
+    class_policy: Option[std.app.ClassPolicy],
+    class_front: Option[std.app.ClassFront],
+}
+
+pub type AppChoice {
+    index: u64,
+    decision: u8,
+}
+
+pub type AppEvalOutcome =
+    AppEvalError(
+        category: String,
+        message: String,
+        key: String,
+        slot: String,
+        sites: List[AppSite],
+    )
+    | AppEvalOk(
+        key: String,
+        rows: List[AppProjectionRow],
+        selected: List[String],
+        choices: List[AppChoice],
+        sites: List[AppSite],
+        referenced_roots: List[String],
+    )
+
+type AppEdit {
+    pos: u64,
+    prio: u8,
+    text: String,
+}
+
+fn app_line_col(raw: Bytes, offset: u64) -> (u64, u64) {
+    let mut line = 1u64
+    let mut col = 1u64
+    let limit = if offset < list.len(raw) {
+        offset
+    } else {
+        list.len(raw)
+    }
+    for i in 0u64 .. limit {
+        if raw[i] == b'\n' {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 1u64
+        }
+    }
+    (line, col)
+}
+
+fn app_site_at(source_path: String, raw: Bytes, start: u64, end: u64) -> AppSite {
+    let (line, col) = app_line_col(raw, start)
+    AppSite(
+        source: clone(source_path),
+        line: line,
+        column: col,
+        span_start: start,
+        span_end: end,
+    )
+}
+
+fn app_slice_str(raw: Bytes, start: u64, end: u64) -> String {
+    if start >= end || end > list.len(raw) {
+        return ""
+    }
+    match string.view_utf8(list.slice(raw, start, end)) {
+        Some(s) => clone(s),
+        None => "",
+    }
+}
+
+fn app_is_located_dsl(name: String) -> bool {
+    name == "app.entry"
+        || name == "app.host"
+        || name == "app.local"
+        || name == "app.default"
+        || name == "app.job"
+        || name == "app.bundle"
+        || name == "app.assets"
+        || name == "app.optional"
+        || name == "app.require"
+        || name == "app.expose"
+        || name == "app.argument"
+        || name == "app.sdk"
+        || name == "app.workdir"
+        || name == "app.tool"
+        || name == "app.class"
+        || name == "app.wire_class"
+        || name == "app.browser_class"
+        || name == "app.placement"
+        || name == "app.limits"
+        || name == "app.grants"
+        || name == "app.program_grants"
+        || name == "app.root_limit"
+        || name == "app.program_root_limit"
+        || name == "app.template_root_limit"
+        || name == "app.policy"
+        || name == "app.retention"
+        || name == "app.readiness"
+        || name == "app.place_assets"
+        || name == "app.private_env"
+        || name == "app.template_sdk"
+        || name == "app.template_sdk_from"
+        || name == "app.sdk_protocol"
+        || name == "app.local_program"
+        || name == "app.route_tool"
+        || name == "app.program_argument"
+        || name == "app.program_input"
+        || name == "app.publication"
+        || name == "http.publish"
+        || name == "http.private_path"
+        || name == "stream.publish"
+        || name == "turn.publish"
+}
+
+fn app_is_dsl_root(root: String) -> bool {
+    root == "app" || root == "http" || root == "stream" || root == "turn"
+}
+
+fn app_expr_span(m: source.syntax.Module, expr_id: source.syntax.ExprId) -> (u64, u64) {
+    match source.syntax.expr(m, expr_id) {
+        source.syntax.Literal(token: t)
+        | source.syntax.Name(token: t)
+        | Unit(token: t) => {
+            let sp = source.syntax.token(m, t).span
+            (int.widen(sp.start), source.lex.end(sp))
+        },
+        source.syntax.Field(base: b, name: nt) => {
+            let (bs, _) = app_expr_span(m, b)
+            let nsp = source.syntax.token(m, nt).span
+            (bs, source.lex.end(nsp))
+        },
+        source.syntax.Call(callee: c, args: ar, token: t) => {
+            let (cs, _) = app_expr_span(m, c)
+            let mut end_pos = source.lex.end(source.syntax.token(m, t).span)
+            let low: u64 = int.widen(ar.start)
+            let high: u64 = low + int.widen(ar.len)
+            if high > low {
+                let (_, last_end) = app_expr_span(m, m.args[high - 1u64].value)
+                if last_end > end_pos {
+                    end_pos = last_end
+                }
+            }
+            let src = view m.source
+            let mut scan = end_pos
+            let mut depth = 1u64
+            while scan < list.len(src) && depth > 0u64 {
+                let ch = src[scan]
+                if ch == b'(' {
+                    depth += 1u64
+                } else if ch == b')' {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        return (cs, scan + 1u64)
+                    }
+                } else if ch == b'"' {
+                    scan += 1u64
+                    while scan < list.len(src) {
+                        if src[scan] == b'\\' {
+                            scan += 2u64
+                            continue
+                        }
+                        if src[scan] == b'"' {
+                            break
+                        }
+                        scan += 1u64
+                    }
+                }
+                scan += 1u64
+            }
+            (cs, end_pos)
+        },
+        _ => (0u64, 0u64),
+    }
+}
+
+fn app_callee_name(m: source.syntax.Module, callee: source.syntax.ExprId) -> (String, u64) {
+    match source.syntax.expr(m, callee) {
+        source.syntax.Field(base: b, name: nt) => match source.syntax.expr(m, b) {
+            source.syntax.Name(token: bt) => {
+                let bsp = source.syntax.token(m, bt).span
+                let nsp = source.syntax.token(m, nt).span
+                let bstr = app_slice_str(m.source, int.widen(bsp.start), source.lex.end(bsp))
+                let nstr = app_slice_str(m.source, int.widen(nsp.start), source.lex.end(nsp))
+                ("\(bstr).\(nstr)", int.widen(bsp.start))
+            },
+            _ => ("", 0u64),
+        },
+        _ => ("", 0u64),
+    }
+}
+
+fn app_dot_offset(s: String) -> Option[u64] {
+    let b = string.as_bytes(s)
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'.' {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn app_collect_dsl_edits(
+    m: source.syntax.Module,
+    source_path: String,
+    mut sites: List[AppSite],
+    mut edits: List[AppEdit],
+) {
+    let n_expr = source.syntax.expr_count(m)
+    for i in 0u64 .. n_expr {
+        let eid = source.syntax.ExprId(index: int.narrow(i))
+        let source.syntax.Call(callee: cal, args: ar, token: _) = source.syntax.expr(m, eid) else {
+            continue
+        }
+        let (name, head_start) = app_callee_name(m, cal)
+        if string.is_empty(name) {
+            continue
+        }
+        if name == "app.region" {
+            list.push(mut edits, AppEdit(pos: head_start + 4u64, prio: 1u8, text: "site_"))
+        }
+        let arg_idx_opt: Option[u64] = if name == "http.site"
+            || name == "http.site_path"
+            || name == "http.private_path"
+            || name == "turn.site"
+            || name == "app.Suffix" {
+            Some(0u64)
+        } else if name == "app.placement" {
+            Some(1u64)
+        } else {
+            None
+        }
+        if let Some(aidx) = arg_idx_opt {
+            if aidx < int.widen(ar.len) {
+                let arg_e = m.args[int.widen(ar.start) + aidx].value
+                if let source.syntax.Call(callee: act, ..) = source.syntax.expr(m, arg_e) {
+                    let (spelling, _) = app_callee_name(m, act)
+                    let prefix_opt: Option[String] = if (name == "http.site"
+                        || name == "http.site_path"
+                        || name == "http.private_path"
+                        || name == "turn.site") && spelling == "app.origin" {
+                        Some("origin_")
+                    } else if (name == "http.site" || name == "http.site_path")
+                        && spelling == "app.suffix" {
+                        Some("suffix_")
+                    } else if name == "app.placement" && spelling == "app.region" {
+                        Some("region_")
+                    } else if name == "app.Suffix" && spelling == "app.suffix" {
+                        Some("Named")
+                    } else {
+                        None
+                    }
+                    if let Some(take pfx) = prefix_opt {
+                        if let Some(dot_off) = app_dot_offset(name) {
+                            list.push(
+                                mut edits,
+                                AppEdit(pos: head_start + dot_off + 1u64, prio: 1u8, text: take pfx),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if !app_is_located_dsl(name) {
+            continue
+        }
+        let (call_start, call_end) = app_expr_span(m, eid)
+        if call_end > call_start {
+            let site_idx = list.len(sites)
+            list.push(
+                mut edits,
+                AppEdit(pos: call_start, prio: 0u8, text: "std.app.located("),
+            )
+            list.push(
+                mut edits,
+                AppEdit(pos: call_end, prio: 2u8, text: ", \(site_idx)u64)"),
+            )
+            list.push(
+                mut sites,
+                app_site_at(clone(source_path), m.source, call_start, call_end),
+            )
+        }
+    }
+}
+
+fn app_collect_std_qualify_edits(
+    m: source.syntax.Module,
+    mut edits: List[AppEdit],
+    mut referenced_roots: List[String],
+) {
+    let mut seen_pos: Map[u64, bool] = map.new()
+    let mut seen_roots: Map[String, bool] = map.new()
+    let n_tok = list.len(m.tokens)
+    for i in 0u64 .. n_tok {
+        let tok = m.tokens[i]
+        if tok.kind != source.lex.IDENT {
+            continue
+        }
+        let sp = tok.span
+        if i + 1u64 >= n_tok || m.tokens[i + 1u64].kind != source.lex.DOT {
+            continue
+        }
+        if i > 0u64 {
+            let prev = m.tokens[i - 1u64]
+            if prev.kind == source.lex.DOT {
+                continue
+            }
+            if prev.kind == source.lex.KEYWORD {
+                let psp = prev.span
+                let ptxt = app_slice_str(m.source, int.widen(psp.start), source.lex.end(psp))
+                if ptxt == "fn" || ptxt == "let" || ptxt == "type" {
+                    continue
+                }
+            }
+        }
+        let name = app_slice_str(m.source, int.widen(sp.start), source.lex.end(sp))
+        let pos: u64 = int.widen(sp.start)
+        if app_is_dsl_root(name) {
+            if option.is_none(map.get(seen_pos, pos)) {
+                map.insert(mut seen_pos, pos, true)
+                list.push(mut edits, AppEdit(pos: pos, prio: 1u8, text: "std."))
+            }
+        } else if name != "std" && name != "core" && option.is_none(map.get(seen_roots, name)) {
+            map.insert(mut seen_roots, clone(name), true)
+            list.push(mut referenced_roots, take name)
+        }
+    }
+}
+
+fn sort_app_edits(mut edits: List[AppEdit]) {
+    let n = list.len(edits)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0u64 {
+            let a_pos = edits[j - 1u64].pos
+            let a_prio = edits[j - 1u64].prio
+            let b_pos = edits[j].pos
+            let b_prio = edits[j].prio
+            let swap = b_pos < a_pos || (b_pos == a_pos && b_prio < a_prio)
+            if !swap {
+                break
+            }
+            list.swap(mut edits, j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+fn apply_app_edits(raw: Bytes, edits: List[AppEdit]) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    let src_len = list.len(raw)
+    for e in edits {
+        let p = if e.pos <= src_len {
+            e.pos
+        } else {
+            src_len
+        }
+        if p > at {
+            string.push(mut out, app_slice_str(raw, at, p))
+            at = p
+        }
+        string.push(mut out, e.text)
+    }
+    if at < src_len {
+        string.push(mut out, app_slice_str(raw, at, src_len))
+    }
+    take out
+}
+
+// ---------------------------------------------------------------------------
+// Standalone check capture (with optional root-package helper modules)
+// ---------------------------------------------------------------------------
+
+fn root_helper_sources(files_map: Map[String, Bytes]) -> List[(String, String, Bytes)] {
+    let mut out: List[(String, String, Bytes)] = list.new()
+    let Some(root_raw) = map.get(files_map, "hirsel.hcfg") else {
+        return take out
+    }
+    let Ok(doc) = source.hcfg.read(clone(root_raw), hcfg_edit.hcfg_limits()) else {
+        return take out
+    }
+    let rkind = hcfg_edit.manifest_root_kind(doc)
+    let pkg_node = if rkind == hcfg_edit.TABLE_PACKAGE {
+        source.hcfg.root()
+    } else if rkind == hcfg_edit.TABLE_WORKSPACE {
+        let Ok(Some(rpn)) = source.hcfg.field(doc, source.hcfg.root(), "root_package") else {
+            return take out
+        }
+        let Some(inner) = hcfg_edit.cfg_some(doc, rpn) else {
+            return take out
+        }
+        inner
+    } else {
+        return take out
+    }
+    let Ok(Some(sn)) = source.hcfg.field(doc, pkg_node, "sources") else {
+        return take out
+    }
+    let ln = source.hcfg.node(doc, sn)
+    if ln.kind != source.hcfg.LIST {
+        return take out
+    }
+    for i in 0u32 .. ln.count {
+        let pair = source.hcfg.child(doc, sn, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind == source.hcfg.TUPLE && pn.count == 2u32 {
+            if let Some(take fp) = hcfg_edit.cfg_text(doc, source.hcfg.child(doc, pair, 0u32)) {
+                if let Some(take mn) = hcfg_edit.cfg_text(doc, source.hcfg.child(doc, pair, 1u32)) {
+                    if mn != "__hirsel_eval" && fp != "app.hirsel" {
+                        if let Some(raw) = map.get(files_map, fp) {
+                            list.push(mut out, (take fp, take mn, clone(raw)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn pack_standalone_eval_capture(
+    full_src: String,
+    helpers: List[(String, String, Bytes)],
+) -> Bytes {
+    let ws = "pkg_v1.Workspace(members: [\"app\"])\n"
+    let lock = "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"local/app_eval@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"app\",\n            ),\n            edges: [\"std@1\"],\n        )),\n        (\"std@1\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n    ],\n)\n"
+    let mut src_list = "(\"__hirsel_eval.hirsel\", \"__hirsel_eval\")"
+    for h in helpers {
+        string.push(mut src_list, ", (\"\(h.0)\", \"\(h.1)\")")
+    }
+    let manifest = "pkg_v1.Package(\n    name: \"local/app_eval\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [\(src_list)],\n    dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],\n)\n"
+    let mut files: List[(String, Bytes)] = [
+        ("app/__hirsel_eval.hirsel", clone(string.as_bytes(full_src))),
+        ("app/hirsel.hcfg", clone(string.as_bytes(manifest))),
+        ("hirsel.hcfg", clone(string.as_bytes(ws))),
+        ("hirsel.lock", clone(string.as_bytes(lock))),
+    ]
+    for h in helpers {
+        list.push(mut files, ("app/\(h.0)", clone(h.2)))
+    }
+    let mut out: Bytes = list.new()
+    for (p, data) in files {
+        let pb = string.as_bytes(p)
+        let plen: u32 = int.narrow(list.len(pb))
+        let dlen: u32 = int.narrow(list.len(data))
+        list.put_word_le(mut out, plen)
+        list.append(mut out, pb)
+        list.put_word_le(mut out, dlen)
+        list.append(mut out, data)
+    }
+    take out
+}
+
+
+// ---------------------------------------------------------------------------
+// Native `std.app.Projection` conversion
+// ---------------------------------------------------------------------------
+
+fn kind_to_u8(k: std.app.Kind) -> u8 {
+    match k {
+        std.app.Entry => 0u8,
+        std.app.Host => 1u8,
+        std.app.Local => 2u8,
+        std.app.Default => 3u8,
+        std.app.Assets => 4u8,
+        std.app.Bundle => 5u8,
+        std.app.Publish => 6u8,
+        std.app.Link => 7u8,
+        std.app.Export => 8u8,
+        std.app.Argument => 9u8,
+        std.app.Sdk => 10u8,
+        std.app.Workdir => 11u8,
+        std.app.Tool => 12u8,
+        std.app.Job => 13u8,
+        std.app.Class => 14u8,
+        std.app.Placement => 15u8,
+        std.app.Limits => 16u8,
+        std.app.Retention => 17u8,
+        std.app.Readiness => 18u8,
+        std.app.Policy => 19u8,
+        std.app.PlaceAssets => 20u8,
+        std.app.PrivateEnv => 21u8,
+        std.app.TemplateSdk => 22u8,
+        std.app.ProtocolSdk => 23u8,
+        std.app.ProgramInput => 24u8,
+        std.app.ProgramExport => 25u8,
+        std.app.RouteTool => 26u8,
+        std.app.LocalProgram => 27u8,
+        std.app.Grants => 28u8,
+        std.app.RootLimit => 29u8,
+        std.app.Publication => 30u8,
+    }
+}
+
+fn proto_to_u8(p: std.app.Protocol) -> u8 {
+    match p {
+        std.app.Http => 0u8,
+        std.app.Stream => 1u8,
+        std.app.Datagram => 2u8,
+        std.app.Runner => 3u8,
+        std.app.Turn => 4u8,
+    }
+}
+
+fn decision_to_u8(d: std.app.Decision) -> u8 {
+    match d {
+        std.app.Ship => 0u8,
+        std.app.Absent => 1u8,
+        std.app.External => 2u8,
+        std.app.Session => 3u8,
+        std.app.Contract => 4u8,
+        std.app.Foreground => 5u8,
+        std.app.Provider => 6u8,
+        std.app.DeveloperTool => 7u8,
+        std.app.Attached => 8u8,
+        std.app.Ready => 9u8,
+        std.app.Hosted => 10u8,
+        std.app.Recipe => 11u8,
+        std.app.OptionalRecipe => 12u8,
+        std.app.Configuration => 13u8,
+        std.app.Route => 14u8,
+    }
+}
+
+fn find_eval_fn(m: source.syntax.Module, pkg: u32, name: String) -> Option[u32] {
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if m.units[int.widen(f.unit)].package == pkg
+            && hcompiler.check.spelled(m, f.name, name) {
+            return Some(int.narrow(i))
+        }
+    }
+    None
+}
+
+pub fn eval_app_in_process(
+    source_path: String,
+    source_bytes: Bytes,
+    files_map: Map[String, Bytes],
+) -> AppEvalOutcome {
+    let parsed = match source.syntax.read(clone(source_bytes), APP_EVAL_MAX_SOURCE) {
+        Ok(take m) => take m,
+        Error(fault) => {
+            let (fspan, fmsg) = match fault {
+                source.syntax.Lexical(lr) => (lr.span, "lexical error in App composition"),
+                source.syntax.Syntax(code: _, span: sp) => (sp, "syntax error in App composition"),
+            }
+            let at = app_site_at(
+                clone(source_path),
+                source_bytes,
+                int.widen(fspan.start),
+                source.lex.end(fspan),
+            )
+            return AppEvalError(
+                category: "APP-CHECK",
+                message: fmsg,
+                key: "",
+                slot: "",
+                sites: [take at],
+            )
+        },
+    }
+
+    let mut compose_count = 0u64
+    let mut compose_idx = 0u64
+    for i in 0u64 .. list.len(parsed.functions) {
+        let f = view parsed.functions[i]
+        let nsp = source.syntax.token(parsed, f.name).span
+        let fname = app_slice_str(parsed.source, int.widen(nsp.start), source.lex.end(nsp))
+        if fname == "compose" {
+            compose_count += 1u64
+            compose_idx = i
+        }
+    }
+    if compose_count == 0u64 {
+        let at = app_site_at(clone(source_path), source_bytes, 0u64, 0u64)
+        return AppEvalError(
+            category: "APP-ENTRY",
+            message: "expected pub fn compose() -> app.App",
+            key: "",
+            slot: "",
+            sites: [take at],
+        )
+    }
+    let cf = view parsed.functions[compose_idx]
+    let cf_sp = source.syntax.token(parsed, cf.name).span
+    let entry_site = app_site_at(
+        clone(source_path),
+        source_bytes,
+        int.widen(cf_sp.start),
+        source.lex.end(cf_sp),
+    )
+    if compose_count > 1u64
+        || cf.visibility != source.syntax.PUBLIC
+        || cf.params.len > 0u32
+        || cf.waits
+        || cf.generics.len > 0u32 {
+        return AppEvalError(
+            category: "APP-ENTRY",
+            message: "expected one non-waiting pub fn compose() -> app.App",
+            key: "",
+            slot: "",
+            sites: [take entry_site],
+        )
+    }
+
+    let mut sites: List[AppSite] = [clone(entry_site)]
+    let mut edits: List[AppEdit] = list.new()
+    let mut referenced_roots: List[String] = list.new()
+    app_collect_dsl_edits(parsed, clone(source_path), mut sites, mut edits)
+    app_collect_std_qualify_edits(parsed, mut edits, mut referenced_roots)
+    sort_app_edits(mut edits)
+    let mut full_src = apply_app_edits(source_bytes, edits)
+    string.push(mut full_src, "\npub fn main() -> Result[(), ()] {\n    let _: std.app.App = compose()\n    Ok(())\n}\n")
+
+    let helpers = root_helper_sources(files_map)
+    let cap = pack_standalone_eval_capture(full_src, helpers)
+    let std_cap = bundled_std.app_std_capture()
+    let input = match hcompiler.check.member_check_input_with_published(
+        cap,
+        "app",
+        std_cap,
+        list.new(),
+    ) {
+        Ok(take x) => take x,
+        Error(take why) => {
+            return AppEvalError(
+                category: "APP-CHECK",
+                message: take why,
+                key: "",
+                slot: "",
+                sites: [take entry_site],
+            )
+        },
+    }
+    let mut next_reads = hcompiler.check.source_reads(false)
+    let mut m = match hcompiler.check.read_member(
+        input,
+        APP_EVAL_MAX_SOURCE,
+        hcompiler.check.source_reads(false),
+        mut next_reads,
+    ) {
+        Ok(take parsed_m) => take parsed_m,
+        Error(_) => {
+            return AppEvalError(
+                category: "APP-CHECK",
+                message: "failed to parse App composition",
+                key: "",
+                slot: "",
+                sites: [take entry_site],
+            )
+        },
+    }
+    let entry = match hcompiler.check.member_entry(input, m, true) {
+        Ok(take e) => take e,
+        Error(take why) => {
+            return AppEvalError(
+                category: "APP-CHECK",
+                message: take why,
+                key: "",
+                slot: "",
+                sites: [take entry_site],
+            )
+        },
+    }
+    let checked = match hcompiler.check.check_entry(mut m, Some(take entry)) {
+        Ok(take c) => take c,
+        Error(r) => {
+            return AppEvalError(
+                category: "APP-CHECK",
+                message: clone(r.message),
+                key: "",
+                slot: "",
+                sites: [take entry_site],
+            )
+        },
+    }
+    let Some(fn_idx) = find_eval_fn(m, input.selected, "compose") else {
+        return AppEvalError(
+            category: "APP-EVAL",
+            message: "missing compose entry",
+            key: "",
+            slot: "",
+            sites: [take entry_site],
+        )
+    }
+    let app_val = match app_interp.eval_compose(m, checked, fn_idx) {
+        Ok(take a) => take a,
+        Error(take why) => {
+            return AppEvalError(
+                category: "APP-EVAL",
+                message: take why,
+                key: "",
+                slot: "",
+                sites: [take entry_site],
+            )
+        },
+    }
+    let proj = std.app.project_site(
+        take app_val,
+        std.app.Selection(
+            command: std.app.Inspect,
+            members: [],
+            attached: [],
+            disconnected: false,
+            offline: false,
+        ),
+        [],
+    )
+    let mut rows: List[AppProjectionRow] = list.with_capacity(list.len(proj.rows))
+    for r in proj.rows {
+        list.push(
+            mut rows,
+            AppProjectionRow(
+                kind: kind_to_u8(r.kind),
+                key: clone(r.key),
+                package: clone(r.package),
+                slot: clone(r.slot),
+                value: clone(r.value),
+                peer: clone(r.peer),
+                selector: clone(r.selector),
+                protocol: proto_to_u8(r.protocol),
+                required: r.required,
+                address: clone(r.address),
+                program: r.program,
+                amount: r.amount,
+                publications: r.publications,
+                origin: r.origin,
+                site_slot: clone(r.site_slot),
+                class_policy: clone(r.class_policy),
+                class_front: clone(r.class_front),
+            ),
+        )
+    }
+    if !string.is_empty(proj.error) {
+        let mut msg = clone(proj.error)
+        if !list.is_empty(proj.selected) {
+            string.push(mut msg, " (")
+            for i in 0u64 .. list.len(proj.selected) {
+                if i > 0u64 {
+                    string.push(mut msg, ", ")
+                }
+                string.push(mut msg, proj.selected[i])
+            }
+            string.push(mut msg, ")")
+        }
+        let mut err_sites: List[AppSite] = list.new()
+        let mut err_key = string.new()
+        let mut err_slot = string.new()
+        for idx in [proj.first, proj.second] {
+            if idx < list.len(rows) {
+                let r = view rows[idx]
+                if list.is_empty(err_sites) {
+                    err_key = clone(r.key)
+                    err_slot = clone(r.slot)
+                }
+                let s = if r.origin < list.len(sites) {
+                    clone(sites[r.origin])
+                } else {
+                    clone(sites[0u64])
+                }
+                list.push(mut err_sites, take s)
+            }
+        }
+        if list.is_empty(err_sites) && !list.is_empty(sites) {
+            list.push(mut err_sites, clone(sites[0u64]))
+        }
+        return AppEvalError(
+            category: "APP-RESOLVE",
+            message: take msg,
+            key: take err_key,
+            slot: take err_slot,
+            sites: take err_sites,
+        )
+    }
+    let mut choices: List[AppChoice] = list.with_capacity(list.len(proj.choices))
+    for ch in proj.choices {
+        list.push(
+            mut choices,
+            AppChoice(index: ch.index, decision: decision_to_u8(ch.decision)),
+        )
+    }
+    AppEvalOk(
+        key: clone(proj.key),
+        rows: take rows,
+        selected: clone(proj.selected),
+        choices: take choices,
+        sites: take sites,
+        referenced_roots: take referenced_roots,
+    )
+}

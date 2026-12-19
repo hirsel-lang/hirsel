@@ -528,7 +528,7 @@ fn dependency_worker_seals_before_reading_a_request() {
 #[test]
 fn check_app_worker_seals_before_reading_a_request() {
     if super::host::seccomp_filters(std::process::id()).is_some() {
-        worker_seals_before_reading_a_request(&real_worker_path(), grant::app::WORKER_ARG);
+        worker_seals_before_reading_a_request(&super::os_worker_path(), grant::app::WORKER_ARG);
     }
 }
 

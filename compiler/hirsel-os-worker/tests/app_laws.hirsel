@@ -1,0 +1,179 @@
+fn make_framed_request(bounds: wire.Bounds, frame: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(40u64 + list.len(frame))
+    list.put_word_le(mut out, bounds.raw)
+    list.put_word_le(mut out, bounds.total)
+    list.put_word_le(mut out, bounds.packages)
+    list.put_word_le(mut out, bounds.output)
+    list.put_word_le(mut out, list.len(frame))
+    list.append(mut out, frame)
+    take out
+}
+
+fn put_u64_bytes(mut out: Bytes, b: Bytes) {
+    list.put_word_le(mut out, list.len(b))
+    list.append(mut out, b)
+}
+
+fn make_sources_frame(
+    files: List[(String, Bytes)],
+    libs: List[(String, Bytes)],
+    review: Option[String],
+) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, b"HIRSELAS")
+    list.put_word_le(mut out, list.len(files))
+    for (p, c) in files {
+        put_u64_bytes(mut out, string.as_bytes(p))
+        put_u64_bytes(mut out, c)
+    }
+    list.put_word_le(mut out, list.len(libs))
+    for (d, c) in libs {
+        put_u64_bytes(mut out, string.as_bytes(d))
+        put_u64_bytes(mut out, c)
+    }
+    match review {
+        None => list.push(mut out, 0u8),
+        Some(r) => {
+            list.push(mut out, 1u8)
+            put_u64_bytes(mut out, string.as_bytes(r))
+        },
+    }
+    take out
+}
+
+fn read_u32_field(buf: Bytes, mut at: u64) -> Bytes {
+    let n: u32 = list.word_le(buf, at)
+    at += 4u64
+    let len: u64 = int.widen(n)
+    let out = clone(list.slice(buf, at, at + len))
+    at += len
+    take out
+}
+
+fn default_bounds() -> wire.Bounds {
+    wire.Bounds(
+        raw: 16777216u64,
+        total: 67108864u64,
+        packages: 64u64,
+        output: 16777216u64,
+    )
+}
+
+@test
+fn app_eval_in_process_projects_simple_app() {
+    let src = b"pub fn compose() -> app.App {\n    let a = app.place(\"api\", \"api\")\n    app.new(\"notes\", [app.host(a), app.place_assets(a, \"static\", \"assets\")])\n}\n"
+    match app_eval.eval_app_in_process("app.hirsel", src, map.new()) {
+        app_eval.AppEvalOk(key: k, rows: rs, ..) => {
+            assert(k == "notes")
+            assert(list.len(rs) >= 2u64)
+        },
+        app_eval.AppEvalError(category: c, message: m, ..) => {
+            fail("\(c): \(m)")
+        },
+    }
+}
+
+@test
+fn prepare_app_and_check_app_roundtrip_and_refusals() {
+    let ws_hcfg = b"pkg_v1.Workspace(members: [\"api\"])\n"
+    let api_hcfg = b"pkg_v1.Package(\n    name: \"local/api\",\n    version: \"0.1.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"main.hirsel\", \"main\")],\n    dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],\n    program: Some(Program(grants: Some([ReadOnlyDir(\"static\")]))),\n)\n"
+    let api_main = b"pub fn main(static: Dir) -> Result[(), Exit] {\n    Ok(())\n}\n"
+    let app_src = b"pub fn compose() -> app.App {\n    let a = app.place(\"api\", \"api\")\n    app.new(\"notes\", [app.host(a), app.place_assets(a, \"static\", \"assets\")])\n}\n"
+    let asset_bytes = b"hello world\n"
+
+    let files: List[(String, Bytes)] = [
+        ("hirsel.hcfg", clone(ws_hcfg)),
+        ("app.hirsel", clone(app_src)),
+        ("api/hirsel.hcfg", clone(api_hcfg)),
+        ("api/main.hirsel", clone(api_main)),
+        ("assets/index.txt", clone(asset_bytes)),
+    ]
+
+    let bounds = default_bounds()
+    let prep_req = make_framed_request(bounds, make_sources_frame(clone(files), list.new(), None))
+    let Ok(take prep_reply) = main.serve_framed(app_serve.CHECK_APP_ARG, prep_req) else {
+        fail("serve_framed failed")
+    }
+    if prep_reply[0u64] != 0u8 {
+        let err_msg = match string.view_utf8(list.slice(prep_reply, 1u64, list.len(prep_reply))) {
+            Some(s) => clone(s),
+            None => "<non-utf8>",
+        }
+        assert(err_msg == "OK")
+    }
+    let mut at = 1u64
+    let root_bytes = read_u32_field(prep_reply, mut at)
+    let decl_bytes = read_u32_field(prep_reply, mut at)
+    let reqs_bytes = read_u32_field(prep_reply, mut at)
+    let lib_count: u32 = list.word_le(prep_reply, at)
+    at += 4u64
+    assert(lib_count == 0u32)
+    let archive_bytes = read_u32_field(prep_reply, mut at)
+    assert(at == list.len(prep_reply))
+    assert(list.len(root_bytes) == 64u64)
+    assert(list.len(decl_bytes) == 64u64)
+    assert(!list.is_empty(reqs_bytes))
+    assert(!list.is_empty(archive_bytes))
+
+    // Roundtrip check_app on the prepared archive
+    let check_req = make_framed_request(bounds, clone(archive_bytes))
+    let Ok(take check_reply) = main.serve_framed(app_serve.CHECK_APP_ARG, check_req) else {
+        fail("check_app failed")
+    }
+    assert(check_reply[0u64] == 0u8)
+    let mut cat = 1u64
+    let c_root = read_u32_field(check_reply, mut cat)
+    let c_decl = read_u32_field(check_reply, mut cat)
+    let c_reqs = read_u32_field(check_reply, mut cat)
+    let c_libs: u32 = list.word_le(check_reply, cat)
+    cat += 4u64
+    assert(cat == list.len(check_reply))
+    assert(app_codec.bytes_eq(c_root, root_bytes))
+    assert(app_codec.bytes_eq(c_decl, decl_bytes))
+    assert(app_codec.bytes_eq(c_reqs, reqs_bytes))
+    assert(c_libs == 0u32)
+
+    // Review mismatch refusal
+    let wrong_root = "0000000000000000000000000000000000000000000000000000000000000000"
+    let rev_req = make_framed_request(
+        bounds,
+        make_sources_frame(clone(files), list.new(), Some(clone(wrong_root))),
+    )
+    let Ok(take rev_reply) = main.serve_framed(app_serve.CHECK_APP_ARG, rev_req) else {
+        fail("review mismatch serve failed")
+    }
+    assert(rev_reply[0u64] == 1u8)
+    let Ok(take rev_msg) = string.from_utf8(clone(list.slice(rev_reply, 1u64, list.len(rev_reply)))) else {
+        fail("non-utf8 error")
+    }
+    assert(string.contains(rev_msg, "App differs from its review"))
+
+    // Wire corruption refusal
+    let mut corrupt = clone(archive_bytes)
+    let last = list.len(corrupt) - 1u64
+    corrupt[last] = corrupt[last] ^ 1u8
+    let bad_req = make_framed_request(bounds, corrupt)
+    let Ok(take bad_reply) = main.serve_framed(app_serve.CHECK_APP_ARG, bad_req) else {
+        fail("corrupt serve failed")
+    }
+    assert(bad_reply[0u64] == 1u8)
+    let Ok(take bad_msg) = string.from_utf8(clone(list.slice(bad_reply, 1u64, list.len(bad_reply)))) else {
+        fail("non-utf8 error")
+    }
+    assert(string.contains(bad_msg, "App wire digest mismatch"))
+
+    // Forged library refusal
+    let bad_libs: List[(String, Bytes)] = [(wrong_root, b"not-a-library")]
+    let forge_req = make_framed_request(
+        bounds,
+        make_sources_frame(clone(files), bad_libs, None),
+    )
+    let Ok(take forge_reply) = main.serve_framed(app_serve.CHECK_APP_ARG, forge_req) else {
+        fail("forged lib serve failed")
+    }
+    assert(forge_reply[0u64] == 1u8)
+    let Ok(take forge_msg) = string.from_utf8(clone(list.slice(forge_reply, 1u64, list.len(forge_reply)))) else {
+        fail("non-utf8 error")
+    }
+    assert(string.contains(forge_msg, "library content does not match"))
+}

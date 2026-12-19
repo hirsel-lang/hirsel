@@ -1,7 +1,7 @@
 //! The grant-free OS compiler worker (`libexec/hirsel/hirsel-os-worker`):
-//! serves framed `HIRSELDP` (`--hirsel-plan-dependencies`) and later `HIRSELAP`
-//! / `HIRSELAS` requests under the supervisor's rlimits, memory run stop, wall
-//! deadline, and pin verification.
+//! serves framed `HIRSELDP` (`--hirsel-plan-dependencies`) and `HIRSELAP` /
+//! `HIRSELAS` (`--hirsel-check-app`) requests under the supervisor's rlimits,
+//! memory run stop, wall deadline, and pin verification.
 use crate::{PinnedWorker, Refusal, grant::Designation};
 use hirsel_config_schema::install_layout::{LIBEXEC, installed_toolchain_root};
 use hirsel_core_ids::ContentHash;
@@ -87,7 +87,9 @@ fn build(
 ) -> Result<(u64, Vec<u8>), Refusal> {
     let service = grant.service().map_err(crate::unavailable)?;
     let caps = grant.bounds;
-    let std_capture = capture_std_if_present();
+    let std_capture = (arg != crate::grant::app::WORKER_ARG)
+        .then(capture_std_if_present)
+        .flatten();
     let reply = crate::worker::run(
         &service.service,
         arg,

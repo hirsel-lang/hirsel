@@ -19,7 +19,6 @@ pub mod app;
 pub mod dependencies;
 pub mod module;
 mod prepared;
-mod workspace;
 
 pub(crate) struct Bound {
     admitted_bytes: Mutex<u64>,

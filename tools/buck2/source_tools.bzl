@@ -22,6 +22,47 @@ def _source_tool_impl(ctx):
             category = "source_tool_manifest",
         )
         files["compiler/hirsel-compiler/hirsel.hcfg"] = manifest
+    if ctx.attrs.program == "hirsel-os-worker":
+        bundled_core = ctx.actions.copied_dir(
+            "bundled_core",
+            {k: v for k, v in files.items() if k.startswith("core/")},
+        )
+        bundled_std = ctx.actions.declare_output("bundled_std.hirsel")
+        ctx.actions.run(
+            cmd_args(
+                "python3",
+                "-c",
+                "import base64, hashlib, pathlib, re, struct, sys, zlib; " +
+                "root = pathlib.Path(sys.argv[1]); core_dir = root / 'core/core'; std_dir = root / 'core/std'; " +
+                "u64 = lambda n: struct.pack('<Q', n); u32 = lambda n: struct.pack('<I', n); " +
+                "ci = sorted(((p.relative_to(core_dir).as_posix(), p.relative_to(core_dir).as_posix()[:-7], p.read_bytes()) for p in core_dir.rglob('*.hirsel') if p.relative_to(core_dir).parts[0] != 'tests'), key=lambda x: x[1]); " +
+                "hc = hashlib.sha256(b'hirsel.bundled-library.v2SOURCES'); " +
+                "[hc.update(u64(len(b)) + b) for f, m, s in ci for b in (f.encode(), m.encode(), s)]; " +
+                "hcfg = (std_dir / 'hirsel.hcfg').read_text(); m = re.search(r'sources:\\s*\\[([^\\]]*)\\]', hcfg, re.S); " +
+                "si = sorted(((fs, mn.replace('.', '/'), (std_dir / fs).read_bytes()) for fs, mn in re.findall(r'\\(\\s*\"([^\"]+)\"\\s*,\\s*\"([^\"]+)\"\\s*\\)', m.group(1))), key=lambda x: (x[0], x[1])); " +
+                "hs = hashlib.sha256(b'hirsel.bundled-library.v2STD_SOURCES'); " +
+                "[hs.update(u64(len(b)) + b) for f, ms, s in si for b in (f.encode(), ms.encode(), s)]; " +
+                "hp = hashlib.sha256(); " +
+                "[hp.update(u64(len(p)) + p) for p in (b'hirsel.comptime-envelope.v1', b'mem30-mem24-mem34.v1', u64(1<<24), u64(1<<26), u32(4096), u64(1<<25))]; " +
+                "hd = hashlib.sha256(b'hirsel.bundled-core-std.v2' + hp.digest() + hc.digest() + hs.digest()).hexdigest(); " +
+                "cap_hcfg = re.sub(r'\\s*\\(\\s*\"wire\\.hirsel\"\\s*,\\s*\"wire\"\\s*\\),?', '', hcfg); " +
+                "cv = ['verify_hash.hirsel','verify_field.hirsel','verify_ecdsa.hirsel','p256.hirsel','p384.hirsel','verify_ed.hirsel','ed25519.hirsel','verify_rsa.hirsel','rsa.hirsel']; " +
+                "ent = [('hirsel.hcfg', cap_hcfg.encode())] + [(f, s) for f, _, s in si if f != 'wire.hirsel'] + [(f'core@1/{n}', (core_dir / n).read_bytes()) for n in cv]; " +
+                "buf = b''.join(struct.pack('<I', len(p.encode())) + p.encode() + struct.pack('<I', len(d)) + d for p, d in ent); " +
+                "co = zlib.compressobj(9, zlib.DEFLATED, -15); b64 = base64.b64encode(co.compress(buf) + co.flush()).decode('ascii'); " +
+                "ch = [b64[i:i+32768] for i in range(0, len(b64), 32768)]; " +
+                "lines = ['// Generated from core/core and core/std.', 'pub fn bundled_std_digest_hex() -> String {', f'    \"{hd}\"', '}', '', 'pub fn bundled_std_digest() -> Bytes {', '    let mut out: Bytes = list.new()', '    let _ = std.hex.decode(mut out, string.as_bytes(bundled_std_digest_hex()))', '    take out', '}', ''] + " +
+                "[s for i, c in enumerate(ch) for s in (f'fn app_std_chunk_{i}() -> String {{', f'    \"{c}\"', '}', '')] + " +
+                "['pub fn app_std_capture() -> Bytes {', '    let mut b64: Bytes = list.new()'] + " +
+                "[f'    list.append(mut b64, string.as_bytes(app_std_chunk_{i}()))' for i in range(len(ch))] + " +
+                "['    let mut comp: Bytes = list.new()', '    let _ = std.base64.decode(mut comp, b64)', '    let mut out: Bytes = list.new()', f'    let _ = std.flate.decode(mut out, std.flate.Raw, comp, {len(buf)+1024}u64)', '    take out', '}', '']; " +
+                "pathlib.Path(sys.argv[2]).write_text('\\n'.join(lines))",
+                bundled_core,
+                bundled_std.as_output(),
+            ),
+            category = "bundled_std_generate",
+        )
+        files["compiler/hirsel-os-worker/bundled_std.hirsel"] = bundled_std
     if ctx.attrs.members:
         files["compiler/hirsel.hcfg"] = ctx.actions.write("hirsel.hcfg", "pkg_v1.Workspace(\n    members: [\n" +
             "".join(['        "{}",\n'.format(m) for m in ctx.attrs.members]) + "    ],\n)\n")

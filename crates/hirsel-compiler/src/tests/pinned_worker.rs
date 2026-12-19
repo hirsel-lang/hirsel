@@ -58,6 +58,7 @@ fn the_program_pin_controls_the_installed_compiler_grant() {
     std::fs::create_dir_all(&helper).unwrap();
     let worker = helper.join(read_source::WORKER_NAME);
     std::fs::copy(read_source_worker_path(), &worker).unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
     let digest = worker_digest(&worker).unwrap();
     let settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
     let grant =

@@ -1,0 +1,1948 @@
+// Pure bounded checked-AST evaluator for `app.hirsel` composition, dispatching
+// `std.app.*`, `std.http.*`, `std.stream.*`, and `std.turn.*` to native `std`.
+// Values live in a flat `u32`-indexed arena (`EvalState.pool`) so `EvalVal` is
+// non-recursive and `env` / `EvalFlow` carry compact `u32` handles.
+
+const APP_EVAL_MAX_SOURCE: u64 = 4194304u64
+const APP_EVAL_MAX_STEPS: u64 = 4194304u64
+const APP_EVAL_MAX_DEPTH: u64 = 64u64
+
+type EvalVal =
+    VUnit
+    | VBool(bool)
+    | VInt(u64)
+    | VChar(char)
+    | VStr(String)
+    | VBytes(Bytes)
+    | VList(List[u32])
+    | VTuple(List[u32])
+    | VRecord(List[u32])
+    | VVariant(tag: u32, fields: List[u32])
+    | VApp(std.app.App)
+    | VDecl(std.app.Decl)
+    | VPlace(std.app.PlaceRef)
+    | VProgram(std.app.ProgramRef)
+    | VEndpoint(std.app.Endpoint)
+    | VSite(std.app.SiteRef)
+    | VTurnSite(std.turn.SiteRef)
+    | VTemplate(std.app.TemplateRef)
+    | VCode(std.app.Code)
+    | VOrigin(std.app.Origin)
+    | VSuffix(std.app.SuffixSlot)
+    | VRegion(std.app.Region)
+
+type EvalFlow =
+    FlowVal(u32)
+    | FlowReturn(u32)
+    | FlowBreak
+    | FlowContinue
+    | FlowErr(String)
+
+type EvalState {
+    steps: u64,
+    depth: u64,
+    env: Map[u32, u32],
+    pool: List[EvalVal],
+}
+
+fn step_budget(mut st: EvalState) -> Result[(), String] {
+    st.steps += 1u64
+    if st.steps > APP_EVAL_MAX_STEPS {
+        return Error("compose exceeded its step limit")
+    }
+    Ok(())
+}
+
+fn alloc_val(mut st: EvalState, take v: EvalVal) -> u32 {
+    let id: u32 = int.narrow(list.len(st.pool))
+    list.push(mut st.pool, take v)
+    id
+}
+
+fn val_list_eq(pool: List[EvalVal], xs: List[u32], ys: List[u32]) -> bool {
+    if list.len(xs) != list.len(ys) {
+        return false
+    }
+    for i in 0u64 .. list.len(xs) {
+        if !val_eq(pool, xs[i], ys[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn val_eq(pool: List[EvalVal], a: u32, b: u32) -> bool {
+    match (clone(pool[int.widen(a)]), clone(pool[int.widen(b)])) {
+        (VUnit, VUnit) => true,
+        (VBool(x), VBool(y)) => x == y,
+        (VInt(x), VInt(y)) => x == y,
+        (VChar(x), VChar(y)) => x == y,
+        (VStr(x), VStr(y)) => x == y,
+        (VBytes(x), VBytes(y)) => x == y,
+        (VList(xs), VList(ys)) => val_list_eq(pool, xs, ys),
+        (VTuple(xs), VTuple(ys)) => val_list_eq(pool, xs, ys),
+        (VRecord(xs), VRecord(ys)) => val_list_eq(pool, xs, ys),
+        (VVariant(tag: t1, fields: f1), VVariant(tag: t2, fields: f2)) => {
+            t1 == t2 && val_list_eq(pool, f1, f2)
+        },
+        _ => false,
+    }
+}
+
+fn expect_str(pool: List[EvalVal], id: u32) -> Result[String, String] {
+    match pool[int.widen(id)] { VStr(s) => Ok(clone(s)), _ => Error("expected String in App composition") }
+}
+fn expect_u64(pool: List[EvalVal], id: u32) -> Result[u64, String] {
+    match pool[int.widen(id)] { VInt(n) => Ok(n), _ => Error("expected integer in App composition") }
+}
+fn expect_bool(pool: List[EvalVal], id: u32) -> Result[bool, String] {
+    match pool[int.widen(id)] { VBool(b) => Ok(b), _ => Error("expected bool in App composition") }
+}
+fn expect_place(pool: List[EvalVal], id: u32) -> Result[std.app.PlaceRef, String] {
+    match pool[int.widen(id)] { VPlace(p) => Ok(clone(p)), _ => Error("expected PlaceRef in App composition") }
+}
+fn expect_program(pool: List[EvalVal], id: u32) -> Result[std.app.ProgramRef, String] {
+    match pool[int.widen(id)] { VProgram(p) => Ok(clone(p)), _ => Error("expected ProgramRef in App composition") }
+}
+fn expect_endpoint(pool: List[EvalVal], id: u32) -> Result[std.app.Endpoint, String] {
+    match pool[int.widen(id)] { VEndpoint(e) => Ok(clone(e)), _ => Error("expected Endpoint in App composition") }
+}
+fn expect_site(pool: List[EvalVal], id: u32) -> Result[std.app.SiteRef, String] {
+    match pool[int.widen(id)] { VSite(s) => Ok(clone(s)), _ => Error("expected SiteRef in App composition") }
+}
+fn expect_turn_site(pool: List[EvalVal], id: u32) -> Result[std.turn.SiteRef, String] {
+    match pool[int.widen(id)] { VTurnSite(s) => Ok(clone(s)), _ => Error("expected turn.SiteRef in App composition") }
+}
+fn expect_template(pool: List[EvalVal], id: u32) -> Result[std.app.TemplateRef, String] {
+    match pool[int.widen(id)] { VTemplate(t) => Ok(clone(t)), _ => Error("expected TemplateRef in App composition") }
+}
+fn expect_code(pool: List[EvalVal], id: u32) -> Result[std.app.Code, String] {
+    match pool[int.widen(id)] { VCode(c) => Ok(clone(c)), _ => Error("expected Code in App composition") }
+}
+fn expect_origin(pool: List[EvalVal], id: u32) -> Result[std.app.Origin, String] {
+    match pool[int.widen(id)] { VOrigin(o) => Ok(clone(o)), _ => Error("expected Origin in App composition") }
+}
+fn expect_suffix(pool: List[EvalVal], id: u32) -> Result[std.app.SuffixSlot, String] {
+    match pool[int.widen(id)] { VSuffix(s) => Ok(clone(s)), _ => Error("expected SuffixSlot in App composition") }
+}
+fn expect_region(pool: List[EvalVal], id: u32) -> Result[std.app.Region, String] {
+    match pool[int.widen(id)] { VRegion(r) => Ok(clone(r)), _ => Error("expected Region in App composition") }
+}
+fn expect_decl(pool: List[EvalVal], id: u32) -> Result[std.app.Decl, String] {
+    match pool[int.widen(id)] { VDecl(d) => Ok(clone(d)), _ => Error("expected Decl in App composition") }
+}
+
+fn expect_str_list(pool: List[EvalVal], id: u32) -> Result[List[String], String] {
+    let VList(items) = pool[int.widen(id)] else {
+        return Error("expected List[String] in App composition")
+    }
+    let mut out: List[String] = list.with_capacity(list.len(items))
+    for it in items {
+        list.push(mut out, expect_str(pool, it)?)
+    }
+    Ok(take out)
+}
+
+fn expect_decl_list(pool: List[EvalVal], id: u32) -> Result[List[std.app.Decl], String] {
+    let VList(items) = pool[int.widen(id)] else {
+        return Error("expected List[Decl] in App composition")
+    }
+    let mut out: List[std.app.Decl] = list.with_capacity(list.len(items))
+    for it in items {
+        list.push(mut out, expect_decl(pool, it)?)
+    }
+    Ok(take out)
+}
+
+fn decode_protocol(pool: List[EvalVal], id: u32) -> Result[std.app.Protocol, String] {
+    let VVariant(tag: t, ..) = pool[int.widen(id)] else {
+        return Error("expected Protocol in App composition")
+    }
+    match t {
+        0u32 => Ok(std.app.Http),
+        1u32 => Ok(std.app.Stream),
+        2u32 => Ok(std.app.Datagram),
+        3u32 => Ok(std.app.Runner),
+        4u32 => Ok(std.app.Turn),
+        _ => Error("unknown Protocol variant"),
+    }
+}
+
+fn decode_predicate(pool: List[EvalVal], id: u32) -> Result[std.app.Predicate, String] {
+    let VVariant(tag: t, ..) = pool[int.widen(id)] else {
+        return Error("expected Predicate in App composition")
+    }
+    match t {
+        0u32 => Ok(std.app.Started),
+        1u32 => Ok(std.app.Healthy),
+        2u32 => Ok(std.app.CompletedJob),
+        _ => Error("unknown Predicate variant"),
+    }
+}
+
+fn decode_room(pool: List[EvalVal], id: u32) -> Result[std.app.Room, String] {
+    let VVariant(tag: t, ..) = pool[int.widen(id)] else {
+        return Error("expected Room in App composition")
+    }
+    match t {
+        0u32 => Ok(std.app.Process),
+        1u32 => Ok(std.app.Packed),
+        _ => Error("unknown Room variant"),
+    }
+}
+
+fn decode_retire(pool: List[EvalVal], id: u32) -> Result[std.app.Retire, String] {
+    let VVariant(tag: t, ..) = pool[int.widen(id)] else {
+        return Error("expected Retire in App composition")
+    }
+    match t {
+        0u32 => Ok(std.app.Keep),
+        1u32 => Ok(std.app.Delete),
+        _ => Error("unknown Retire variant"),
+    }
+}
+
+fn decode_place_right(pool: List[EvalVal], id: u32) -> Result[std.app.PlaceRight, String] {
+    let VVariant(tag: t, ..) = pool[int.widen(id)] else {
+        return Error("expected PlaceRight in App composition")
+    }
+    match t {
+        0u32 => Ok(std.app.Ensure),
+        1u32 => Ok(std.app.List),
+        2u32 => Ok(std.app.Fork),
+        3u32 => Ok(std.app.Remove),
+        4u32 => Ok(std.app.Stage),
+        5u32 => Ok(std.app.Publish),
+        6u32 => Ok(std.app.Upgrade),
+        7u32 => Ok(std.app.Delegate),
+        _ => Error("unknown PlaceRight variant"),
+    }
+}
+
+fn decode_class_admission(pool: List[EvalVal], id: u32) -> Result[std.app.ClassAdmission, String] {
+    let VVariant(tag: t, fields: fs) = pool[int.widen(id)] else {
+        return Error("expected ClassAdmission in App composition")
+    }
+    match t {
+        0u32 => {
+            if list.is_empty(fs) {
+                return Error("missing ByHub field")
+            }
+            Ok(std.app.ByHub(expect_str(pool, fs[0u64])?))
+        },
+        1u32 => Ok(std.app.ChildManaged),
+        _ => Error("unknown ClassAdmission variant"),
+    }
+}
+
+fn decode_class_origin(pool: List[EvalVal], id: u32) -> Result[std.app.ClassOrigin, String] {
+    let VVariant(tag: t, fields: fs) = pool[int.widen(id)] else {
+        return Error("expected ClassOrigin in App composition")
+    }
+    match t {
+        0u32 => {
+            if list.is_empty(fs) {
+                return Error("missing Suffix field")
+            }
+            Ok(std.app.Suffix(expect_str(pool, fs[0u64])?))
+        },
+        1u32 => {
+            if list.is_empty(fs) {
+                return Error("missing NamedSuffix field")
+            }
+            Ok(std.app.NamedSuffix(expect_suffix(pool, fs[0u64])?))
+        },
+        _ => Error("unknown ClassOrigin variant"),
+    }
+}
+
+fn decode_net_allowances(pool: List[EvalVal], id: u32) -> Result[std.app.NetAllowances, String] {
+    let VRecord(fs) = pool[int.widen(id)] else {
+        return Error("expected NetAllowances record")
+    }
+    if list.len(fs) < 4u64 {
+        return Error("truncated NetAllowances")
+    }
+    Ok(std.app.NetAllowances(
+        tcp_kernel_bytes: expect_u64(pool, fs[0u64])?,
+        udp_kernel_bytes: expect_u64(pool, fs[1u64])?,
+        busy_poll_us: int.narrow(expect_u64(pool, fs[2u64])?),
+        hw_timestamps: expect_bool(pool, fs[3u64])?,
+    ))
+}
+
+fn decode_delegation(pool: List[EvalVal], id: u32) -> Result[std.app.Delegation, String] {
+    let VRecord(fs) = pool[int.widen(id)] else {
+        return Error("expected Delegation record")
+    }
+    if list.len(fs) < 6u64 {
+        return Error("truncated Delegation")
+    }
+    let VList(ritems) = pool[int.widen(fs[0u64])] else {
+        return Error("expected Delegation.rights list")
+    }
+    let mut rights: List[std.app.PlaceRight] = list.with_capacity(list.len(ritems))
+    for r in ritems {
+        list.push(mut rights, decode_place_right(pool, r)?)
+    }
+    Ok(std.app.Delegation(
+        rights: take rights,
+        depth: int.narrow(expect_u64(pool, fs[1u64])?),
+        births: int.narrow(expect_u64(pool, fs[2u64])?),
+        retained_bytes: expect_u64(pool, fs[3u64])?,
+        templates: int.narrow(expect_u64(pool, fs[4u64])?),
+        builds: int.narrow(expect_u64(pool, fs[5u64])?),
+    ))
+}
+
+fn decode_class_policy(pool: List[EvalVal], id: u32) -> Result[std.app.ClassPolicy, String] {
+    let VRecord(fs) = pool[int.widen(id)] else {
+        return Error("expected ClassPolicy record")
+    }
+    if list.len(fs) < 9u64 {
+        return Error("truncated ClassPolicy")
+    }
+    let origin = match pool[int.widen(fs[5u64])] {
+        VVariant(tag: 1u32, fields: ofs) => {
+            if list.is_empty(ofs) {
+                return Error("missing ClassPolicy.origin payload")
+            }
+            Some(decode_class_origin(pool, ofs[0u64])?)
+        },
+        _ => None,
+    }
+    let net_allowances = match pool[int.widen(fs[7u64])] {
+        VVariant(tag: 1u32, fields: nfs) => {
+            if list.is_empty(nfs) {
+                return Error("missing ClassPolicy.net_allowances payload")
+            }
+            Some(decode_net_allowances(pool, nfs[0u64])?)
+        },
+        _ => None,
+    }
+    let delegation = match pool[int.widen(fs[8u64])] {
+        VVariant(tag: 1u32, fields: dfs) => {
+            if list.is_empty(dfs) {
+                return Error("missing ClassPolicy.delegation payload")
+            }
+            Some(decode_delegation(pool, dfs[0u64])?)
+        },
+        _ => None,
+    }
+    Ok(std.app.ClassPolicy(
+        children: expect_u64(pool, fs[0u64])?,
+        memory: expect_u64(pool, fs[1u64])?,
+        retire: decode_retire(pool, fs[2u64])?,
+        room: decode_room(pool, fs[3u64])?,
+        fork: expect_bool(pool, fs[4u64])?,
+        origin: take origin,
+        asset_bytes: expect_u64(pool, fs[6u64])?,
+        net_allowances: take net_allowances,
+        delegation: take delegation,
+    ))
+}
+
+fn decode_wire_only(pool: List[EvalVal], id: u32) -> Result[std.app.WireOnly, String] {
+    let VRecord(fs) = pool[int.widen(id)] else {
+        return Error("expected WireOnly record")
+    }
+    if list.len(fs) < 5u64 {
+        return Error("truncated WireOnly")
+    }
+    Ok(std.app.WireOnly(
+        surface: expect_str(pool, fs[0u64])?,
+        path: expect_str(pool, fs[1u64])?,
+        origins: expect_str_list(pool, fs[2u64])?,
+        wake: expect_bool(pool, fs[3u64])?,
+        admission: decode_class_admission(pool, fs[4u64])?,
+    ))
+}
+
+fn decode_browser_assets(pool: List[EvalVal], id: u32) -> Result[std.app.BrowserAssets, String] {
+    let VRecord(fs) = pool[int.widen(id)] else {
+        return Error("expected BrowserAssets record")
+    }
+    if list.len(fs) < 5u64 {
+        return Error("truncated BrowserAssets")
+    }
+    Ok(std.app.BrowserAssets(
+        surface: expect_str(pool, fs[0u64])?,
+        path: expect_str(pool, fs[1u64])?,
+        origins: expect_str_list(pool, fs[2u64])?,
+        wake: expect_bool(pool, fs[3u64])?,
+        admission: decode_class_admission(pool, fs[4u64])?,
+    ))
+}
+
+fn dispatch_std_app_core(
+    mut st: EvalState,
+    name: String,
+    args: List[u32],
+) -> Result[Option[u32], String] {
+    if name == "origin" {
+        let v = VOrigin(std.app.origin(expect_str(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "suffix" {
+        let v = VSuffix(std.app.suffix(expect_str(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "site_region" {
+        let v = VRegion(std.app.site_region(expect_str(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "program" {
+        let v = VProgram(std.app.program(
+            expect_str(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "program_entry" {
+        let v = VProgram(std.app.program_entry(
+            expect_str(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "place" {
+        let v = VPlace(std.app.place(
+            expect_str(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "place_entry" {
+        let v = VPlace(std.app.place_entry(
+            expect_str(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "entry" {
+        let v = VDecl(std.app.entry(expect_program(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "default" {
+        let v = VDecl(std.app.default(expect_program(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "host" {
+        let v = VDecl(std.app.host(expect_place(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "local" {
+        let v = VDecl(std.app.local(expect_place(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "job" {
+        let v = VDecl(std.app.job(expect_place(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "assets" {
+        let v = VDecl(std.app.assets(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "bundle" {
+        let v = VDecl(std.app.bundle(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "optional" {
+        let v = VDecl(std.app.optional(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_site(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "require" {
+        let v = VDecl(std.app.require(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_site(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    Ok(None)
+}
+
+fn dispatch_std_app_net(
+    mut st: EvalState,
+    name: String,
+    args: List[u32],
+) -> Result[Option[u32], String] {
+    if name == "endpoint" {
+        let v = VEndpoint(std.app.endpoint(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            decode_protocol(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "local_program" {
+        let v = VDecl(std.app.local_program(expect_program(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "program_endpoint" {
+        let v = VEndpoint(std.app.program_endpoint(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            decode_protocol(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "fixed" {
+        let v = VEndpoint(std.app.fixed(
+            expect_endpoint(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "program_input" {
+        let v = VDecl(std.app.program_input(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_endpoint(st.pool, args[2u64])?,
+            expect_bool(st.pool, args[3u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "expose" {
+        let v = VDecl(std.app.expose(expect_endpoint(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "argument" {
+        let v = VDecl(std.app.argument(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_endpoint(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "program_argument" {
+        let v = VDecl(std.app.program_argument(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_endpoint(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "sdk" {
+        let v = VDecl(std.app.sdk(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "workdir" {
+        let v = VDecl(std.app.workdir(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "tool" {
+        let v = VDecl(std.app.tool(
+            expect_program(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_program(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "route_tool" {
+        let v = VDecl(std.app.route_tool(
+            expect_site(st.pool, args[0u64])?,
+            expect_program(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "template" {
+        let v = VTemplate(std.app.template(
+            expect_str(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "pinned" {
+        let v = VCode(std.app.pinned(expect_template(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "published" {
+        let v = VCode(std.app.published(
+            expect_template(st.pool, args[0u64])?,
+            expect_u64(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    Ok(None)
+}
+
+fn dispatch_std_app_class(
+    mut st: EvalState,
+    name: String,
+    args: List[u32],
+) -> Result[Option[u32], String] {
+    if name == "class" {
+        let v = VDecl(std.app.class(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_code(st.pool, args[2u64])?,
+            decode_class_policy(st.pool, args[3u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "publication" {
+        let v = VDecl(std.app.publication(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_place(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "wire_class" {
+        let v = VDecl(std.app.wire_class(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_code(st.pool, args[2u64])?,
+            decode_class_policy(st.pool, args[3u64])?,
+            decode_wire_only(st.pool, args[4u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "browser_class" {
+        let v = VDecl(std.app.browser_class(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_code(st.pool, args[2u64])?,
+            decode_class_policy(st.pool, args[3u64])?,
+            decode_browser_assets(st.pool, args[4u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "place_assets" {
+        let v = VDecl(std.app.place_assets(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "private_env" {
+        let v = VDecl(std.app.private_env(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_endpoint(st.pool, args[2u64])?,
+            expect_bool(st.pool, args[3u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "template_sdk" {
+        let v = VDecl(std.app.template_sdk(
+            expect_template(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "template_sdk_from" {
+        let v = VDecl(std.app.template_sdk_from(
+            expect_template(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_str(st.pool, args[2u64])?,
+            expect_str(st.pool, args[3u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "sdk_protocol" {
+        let v = VDecl(std.app.sdk_protocol(expect_str(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "placement" {
+        let v = VDecl(std.app.placement(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "region_placement" {
+        let v = VDecl(std.app.region_placement(
+            expect_place(st.pool, args[0u64])?,
+            expect_region(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    Ok(None)
+}
+
+fn dispatch_std_app_policy(
+    mut st: EvalState,
+    name: String,
+    args: List[u32],
+) -> Result[Option[u32], String] {
+    if name == "limits" {
+        let v = VDecl(std.app.limits(
+            expect_place(st.pool, args[0u64])?,
+            expect_u64(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "grants" {
+        let v = VDecl(std.app.grants(
+            expect_place(st.pool, args[0u64])?,
+            expect_str_list(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "program_grants" {
+        let v = VDecl(std.app.program_grants(
+            expect_program(st.pool, args[0u64])?,
+            expect_str_list(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "root_limit" {
+        let v = VDecl(std.app.root_limit(
+            expect_place(st.pool, args[0u64])?,
+            expect_u64(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "program_root_limit" {
+        let v = VDecl(std.app.program_root_limit(
+            expect_program(st.pool, args[0u64])?,
+            expect_u64(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "template_root_limit" {
+        let v = VDecl(std.app.template_root_limit(
+            expect_template(st.pool, args[0u64])?,
+            expect_u64(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "retention" {
+        let v = VDecl(std.app.retention(
+            expect_place(st.pool, args[0u64])?,
+            expect_u64(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "policy" {
+        let v = VDecl(std.app.policy(
+            expect_place(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_bool(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "readiness" {
+        let v = VDecl(std.app.readiness(
+            expect_place(st.pool, args[0u64])?,
+            expect_place(st.pool, args[1u64])?,
+            decode_predicate(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "group" {
+        let v = VDecl(std.app.group(expect_decl_list(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "new" {
+        let v = VApp(std.app.new(
+            expect_str(st.pool, args[0u64])?,
+            expect_decl_list(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "located" {
+        let v = VDecl(std.app.located(
+            expect_decl(st.pool, args[0u64])?,
+            expect_u64(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    Ok(None)
+}
+
+fn dispatch_std_app(
+    mut st: EvalState,
+    name: String,
+    args: List[u32],
+) -> Result[Option[u32], String] {
+    if let Some(id) = dispatch_std_app_core(mut st, clone(name), clone(args))? {
+        return Ok(Some(id))
+    }
+    if let Some(id) = dispatch_std_app_net(mut st, clone(name), clone(args))? {
+        return Ok(Some(id))
+    }
+    if let Some(id) = dispatch_std_app_class(mut st, clone(name), clone(args))? {
+        return Ok(Some(id))
+    }
+    dispatch_std_app_policy(mut st, name, args)
+}
+
+fn dispatch_std_http(
+    mut st: EvalState,
+    name: String,
+    args: List[u32],
+) -> Result[Option[u32], String] {
+    if name == "site" {
+        let v = VSite(std.http.site(
+            expect_str(st.pool, args[0u64])?,
+            expect_place(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "site_path" {
+        let v = VSite(std.http.site_path(
+            expect_str(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_place(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "publish" {
+        let v = VDecl(std.http.publish(expect_site(st.pool, args[0u64])?))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "private_path" {
+        let v = VDecl(std.http.private_path(
+            expect_str(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_place(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "origin_site" {
+        let v = VSite(std.http.origin_site(
+            expect_origin(st.pool, args[0u64])?,
+            expect_place(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "suffix_site" {
+        let v = VSite(std.http.suffix_site(
+            expect_suffix(st.pool, args[0u64])?,
+            expect_place(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "origin_site_path" {
+        let v = VSite(std.http.origin_site_path(
+            expect_origin(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_place(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "suffix_site_path" {
+        let v = VSite(std.http.suffix_site_path(
+            expect_suffix(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_place(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if name == "origin_private_path" {
+        let v = VDecl(std.http.origin_private_path(
+            expect_origin(st.pool, args[0u64])?,
+            expect_str(st.pool, args[1u64])?,
+            expect_place(st.pool, args[2u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    Ok(None)
+}
+
+fn dispatch_std_dsl(
+    mut st: EvalState,
+    module: List[String],
+    name: String,
+    args: List[u32],
+) -> Result[Option[u32], String] {
+    if list.len(module) != 1u64 {
+        return Ok(None)
+    }
+    let mname = module[0u64]
+    if mname == "app" {
+        return dispatch_std_app(mut st, name, args)
+    }
+    if mname == "http" {
+        return dispatch_std_http(mut st, name, args)
+    }
+    if mname == "stream" && name == "publish" {
+        let v = VDecl(std.stream.publish(
+            expect_str(st.pool, args[0u64])?,
+            expect_place(st.pool, args[1u64])?,
+        ))
+        return Ok(Some(alloc_val(mut st, take v)))
+    }
+    if mname == "turn" {
+        if name == "site" {
+            let v = VTurnSite(std.turn.site(
+                expect_str(st.pool, args[0u64])?,
+                expect_place(st.pool, args[1u64])?,
+                expect_u64(st.pool, args[2u64])?,
+            ))
+            return Ok(Some(alloc_val(mut st, take v)))
+        }
+        if name == "origin_site" {
+            let v = VTurnSite(std.turn.origin_site(
+                expect_origin(st.pool, args[0u64])?,
+                expect_place(st.pool, args[1u64])?,
+                expect_u64(st.pool, args[2u64])?,
+            ))
+            return Ok(Some(alloc_val(mut st, take v)))
+        }
+        if name == "publish" {
+            let v = VDecl(std.turn.publish(expect_turn_site(st.pool, args[0u64])?))
+            return Ok(Some(alloc_val(mut st, take v)))
+        }
+    }
+    Ok(None)
+}
+
+fn eval_pattern_match(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    pool: List[EvalVal],
+    pat: source.syntax.PatId,
+    val_id: u32,
+    mut bindings: List[(u32, u32)],
+) -> bool {
+    let at: u64 = int.widen(pat.index)
+    let pk = c.pat_kind[at]
+    if pk == hcompiler.patterns.P_WILD {
+        return true
+    }
+    if pk == hcompiler.patterns.P_BIND {
+        list.push(mut bindings, (c.pat_target[at], val_id))
+        return true
+    }
+    if pk == hcompiler.patterns.P_VALUE {
+        let want = c.pat_bits[at]
+        return match pool[int.widen(val_id)] {
+            VInt(n) => n == want,
+            VBool(b) => (if b { 1u64 } else { 0u64 }) == want,
+            VChar(ch) => int.widen(char.to_u32(ch)) == want,
+            _ => false,
+        }
+    }
+    if pk == hcompiler.patterns.P_RANGE {
+        let lo = c.pat_bits[at]
+        let hi = c.pat_high[at]
+        return match pool[int.widen(val_id)] {
+            VInt(n) => n >= lo && n <= hi,
+            VChar(ch) => {
+                let code: u64 = int.widen(char.to_u32(ch))
+                code >= lo && code <= hi
+            },
+            _ => false,
+        }
+    }
+    match source.syntax.pattern_of(m, pat) {
+        source.syntax.Alt(items: r) => {
+            let lo: u64 = int.widen(r.start)
+            let hi: u64 = lo + int.widen(r.len)
+            for k in lo .. hi {
+                let mut sub: List[(u32, u32)] = list.new()
+                if eval_pattern_match(m, c, pool, m.pat_fields[k].pattern, val_id, mut sub) {
+                    for b in sub {
+                        list.push(mut bindings, b)
+                    }
+                    return true
+                }
+            }
+            false
+        },
+        source.syntax.TuplePattern(items: r, ..) => {
+            let VTuple(vals) = pool[int.widen(val_id)] else {
+                return false
+            }
+            let lo: u64 = int.widen(r.start)
+            let n: u64 = int.widen(r.len)
+            if list.len(vals) != n {
+                return false
+            }
+            for k in 0u64 .. n {
+                if !eval_pattern_match(m, c, pool, m.pat_fields[lo + k].pattern, vals[k], mut bindings) {
+                    return false
+                }
+            }
+            true
+        },
+        source.syntax.Ctor(fields: r, ..) => {
+            if pk == hcompiler.patterns.P_TAG {
+                let VVariant(tag: t, fields: fs) = pool[int.widen(val_id)] else {
+                    return false
+                }
+                if t != c.pat_target[at] {
+                    return false
+                }
+                let lo: u64 = int.widen(r.start)
+                let hi: u64 = lo + int.widen(r.len)
+                for k in lo .. hi {
+                    let fidx: u64 = if c.pat_field[k] == hcompiler.check.NONE {
+                        k - lo
+                    } else {
+                        int.widen(c.pat_field[k])
+                    }
+                    if fidx >= list.len(fs) {
+                        return false
+                    }
+                    if !eval_pattern_match(m, c, pool, m.pat_fields[k].pattern, fs[fidx], mut bindings) {
+                        return false
+                    }
+                }
+                return true
+            }
+            if pk == hcompiler.patterns.P_RECORD {
+                let VRecord(fs) = pool[int.widen(val_id)] else {
+                    return false
+                }
+                let lo: u64 = int.widen(r.start)
+                let hi: u64 = lo + int.widen(r.len)
+                for k in lo .. hi {
+                    let fidx: u64 = if c.pat_field[k] == hcompiler.check.NONE {
+                        k - lo
+                    } else {
+                        int.widen(c.pat_field[k])
+                    }
+                    if fidx >= list.len(fs) {
+                        return false
+                    }
+                    if !eval_pattern_match(m, c, pool, m.pat_fields[k].pattern, fs[fidx], mut bindings) {
+                        return false
+                    }
+                }
+                return true
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn eval_local_of(m: source.syntax.Module, c: hcompiler.check.Checked, x: source.syntax.ExprId) -> Option[u32] {
+    let i: u64 = int.widen(x.index)
+    if c.kind[i] == hcompiler.check.LOCAL {
+        return Some(c.target[i])
+    }
+    match source.syntax.expr(m, x) {
+        source.syntax.Moved(operand: inner, ..) => eval_local_of(m, c, inner),
+        _ => None,
+    }
+}
+
+fn eval_apply_assign_op(
+    mut st: EvalState,
+    op: u8,
+    cur: u32,
+    rhs: u32,
+) -> Result[u32, String] {
+    if op == source.syntax.SET {
+        return Ok(rhs)
+    }
+    let a = expect_u64(st.pool, cur)?
+    let b = expect_u64(st.pool, rhs)?
+    if op == source.syntax.ADD {
+        return Ok(alloc_val(mut st, VInt(int.wrapping_add(a, b))))
+    }
+    if op == source.syntax.SUB {
+        return Ok(alloc_val(mut st, VInt(int.wrapping_sub(a, b))))
+    }
+    if op == source.syntax.MUL {
+        return Ok(alloc_val(mut st, VInt(int.wrapping_mul(a, b))))
+    }
+    Error("unsupported assignment operator in App composition")
+}
+
+fn eval_format_val(pool: List[EvalVal], id: u32) -> String {
+    match pool[int.widen(id)] {
+        VStr(s) => clone(s),
+        VInt(n) => "\(n)",
+        VBool(b) => if b { "true" } else { "false" },
+        VChar(ch) => {
+            let mut s = string.new()
+            string.push_char(mut s, ch)
+            take s
+        },
+        _ => "",
+    }
+}
+
+fn eval_function(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    fn_idx: u32,
+    args: List[u32],
+) -> Result[u32, String] {
+    step_budget(mut st)?
+    let i: u64 = int.widen(fn_idx)
+    let f = view m.functions[i]
+    let u = view m.units[int.widen(f.unit)]
+    if u.package == hcompiler.check.STD_PACKAGE {
+        let fname = hcompiler.check.token_text(m, f.name)
+        if let Some(native_id) = dispatch_std_dsl(mut st, u.module, clone(fname), clone(args))? {
+            return Ok(native_id)
+        }
+        if list.len(u.module) == 1u64 && u.module[0u64] == "string" && fname == "from" {
+            let s = expect_str(st.pool, args[0u64])?
+            return Ok(alloc_val(mut st, VStr(take s)))
+        }
+    }
+    if st.depth >= APP_EVAL_MAX_DEPTH {
+        return Error("compose exceeded its call depth limit")
+    }
+    let saved_env = clone(st.env)
+    st.depth += 1u64
+    let base = c.local_base[i]
+    let n_params: u64 = int.widen(f.params.len)
+    for k in 0u64 .. n_params {
+        if k < list.len(args) {
+            map.insert(mut st.env, base + int.narrow(k), args[k])
+        }
+    }
+    let flow = eval_expr(m, c, mut st, f.body)
+    st.depth -= 1u64
+    st.env = take saved_env
+    match flow {
+        FlowVal(v) | FlowReturn(v) => Ok(v),
+        FlowErr(take e) => Error(take e),
+        FlowBreak | FlowContinue => Error("unexpected loop control in App composition"),
+    }
+}
+
+fn eval_call_args(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    ar: source.syntax.Range,
+) -> Result[List[u32], String] {
+    let lo: u64 = int.widen(ar.start)
+    let hi: u64 = lo + int.widen(ar.len)
+    let mut vals: List[u32] = list.with_capacity(int.widen(ar.len))
+    for k in lo .. hi {
+        match eval_expr(m, c, mut st, m.args[k].value) {
+            FlowVal(v) => list.push(mut vals, v),
+            FlowErr(take e) => return Error(take e),
+            _ => return Error("unexpected control flow in call argument"),
+        }
+    }
+    Ok(take vals)
+}
+
+fn eval_construct_fields(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    ty: u32,
+    arm: u32,
+    ar: source.syntax.Range,
+) -> Result[List[u32], String] {
+    let ftypes = hcompiler.types.payload(m, c.tys, c.field_ty, ty, arm)
+    let n = list.len(ftypes)
+    let unit_id = alloc_val(mut st, VUnit)
+    let mut out: List[u32] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, unit_id)
+    }
+    let lo: u64 = int.widen(ar.start)
+    let hi: u64 = lo + int.widen(ar.len)
+    for k in lo .. hi {
+        let idx: u64 = if c.arg_field[k] == hcompiler.check.NONE {
+            k - lo
+        } else {
+            int.widen(c.arg_field[k])
+        }
+        let v = match eval_expr(m, c, mut st, m.args[k].value) {
+            FlowVal(x) => x,
+            FlowErr(take e) => return Error(take e),
+            _ => return Error("unexpected control flow in constructor"),
+        }
+        if idx < n {
+            out[idx] = v
+        }
+    }
+    Ok(take out)
+}
+
+fn eval_expr_core_kind(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    x: source.syntax.ExprId,
+    i: u64,
+    kind: u8,
+    ty: u32,
+) -> Option[EvalFlow] {
+    if kind == hcompiler.check.STATIC_TEXT {
+        return Some(FlowVal(alloc_val(mut st, VStr(""))))
+    }
+    if kind == hcompiler.check.LOCAL {
+        let Some(v) = option.copied(map.get(st.env, c.target[i])) else {
+            return Some(FlowErr("unbound local in App composition"))
+        }
+        return Some(FlowVal(v))
+    }
+    if kind == hcompiler.check.CONSTANT {
+        if c.constant[i] {
+            if ty == hcompiler.types.BOOL {
+                return Some(FlowVal(alloc_val(mut st, VBool(c.bits[i] != 0u64))))
+            }
+            return Some(FlowVal(alloc_val(mut st, VInt(c.bits[i]))))
+        }
+        let cid: u64 = int.widen(c.target[i])
+        if cid < list.len(m.constants) {
+            return Some(eval_expr(m, c, mut st, m.constants[cid].value))
+        }
+    }
+    if kind == hcompiler.check.VARIANT {
+        let arm = c.target[i]
+        let ar = match source.syntax.expr(m, x) {
+            source.syntax.Call(args: a, ..) => a,
+            _ => source.syntax.Range(start: 0u32, len: 0u32),
+        }
+        let Ok(take fs) = eval_construct_fields(m, c, mut st, ty, arm, ar) else {
+            return Some(FlowErr("failed to construct variant in App composition"))
+        }
+        return Some(FlowVal(alloc_val(mut st, VVariant(tag: arm, fields: take fs))))
+    }
+    if kind == hcompiler.check.RECORD {
+        let ar = match source.syntax.expr(m, x) {
+            source.syntax.Call(args: a, ..) => a,
+            _ => source.syntax.Range(start: 0u32, len: 0u32),
+        }
+        let Ok(take fs) = eval_construct_fields(m, c, mut st, ty, 0u32, ar) else {
+            return Some(FlowErr("failed to construct record in App composition"))
+        }
+        return Some(FlowVal(alloc_val(mut st, VRecord(take fs))))
+    }
+    if kind == hcompiler.check.FUNCTION {
+        let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) else {
+            return Some(FlowErr("unexpected function expression in App composition"))
+        }
+        let Ok(take argv) = eval_call_args(m, c, mut st, ar) else {
+            return Some(FlowErr("failed to evaluate call arguments"))
+        }
+        return Some(match eval_function(m, c, mut st, c.target[i], argv) {
+            Ok(v) => FlowVal(v),
+            Error(take e) => FlowErr(take e),
+        })
+    }
+    if kind == hcompiler.check.FIELD {
+        let source.syntax.Field(base: b, ..) = source.syntax.expr(m, x) else {
+            return Some(FlowErr("invalid field access"))
+        }
+        let bv = match eval_expr(m, c, mut st, b) {
+            FlowVal(v) => v,
+            other => return Some(take other),
+        }
+        let idx: u64 = int.widen(c.target[i])
+        return Some(match st.pool[int.widen(bv)] {
+            VRecord(fs) | VTuple(fs) => {
+                if idx < list.len(fs) {
+                    FlowVal(fs[idx])
+                } else {
+                    FlowErr("field index out of bounds")
+                }
+            },
+            _ => FlowErr("field access on non-record"),
+        })
+    }
+    None
+}
+
+fn eval_expr_intrinsic_kind(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    x: source.syntax.ExprId,
+    i: u64,
+    kind: u8,
+    ty: u32,
+) -> Option[EvalFlow] {
+    if kind == hcompiler.check.CLONE || kind == hcompiler.check.SAME_WORDS {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let v = match eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            if kind == hcompiler.check.SAME_WORDS
+                && hcompiler.types.element(c.tys, ty) == Some(hcompiler.types.U8) {
+                let bs_opt: Option[Bytes] = match st.pool[int.widen(v)] {
+                    VStr(s) => Some(clone(string.as_bytes(s))),
+                    _ => None,
+                }
+                if let Some(take bs) = bs_opt {
+                    return Some(FlowVal(alloc_val(mut st, VBytes(take bs))))
+                }
+            }
+            return Some(FlowVal(v))
+        }
+    }
+    if kind == hcompiler.check.LIST_NEW {
+        return Some(FlowVal(alloc_val(mut st, VList(list.new()))))
+    }
+    if kind == hcompiler.check.LIST_PUSH {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let lo: u64 = int.widen(ar.start)
+            let Some(lid) = eval_local_of(m, c, m.args[lo].value) else {
+                return Some(FlowErr("list.push requires local place in App composition"))
+            }
+            let item = match eval_expr(m, c, mut st, m.args[lo + 1u64].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            if let Some(cur_id) = option.copied(map.get(st.env, lid)) {
+                let cur = clone(st.pool[int.widen(cur_id)])
+                match cur {
+                    VList(take xs0) => {
+                        let mut xs = take xs0
+                        list.push(mut xs, item)
+                        let nid = alloc_val(mut st, VList(take xs))
+                        map.insert(mut st.env, lid, nid)
+                        return Some(FlowVal(alloc_val(mut st, VUnit)))
+                    },
+                    VStr(take s0) => {
+                        let add_opt: Option[String] = match st.pool[int.widen(item)] {
+                            VStr(add) => Some(clone(add)),
+                            _ => None,
+                        }
+                        if let Some(take add) = add_opt {
+                            let mut s = take s0
+                            string.push(mut s, add)
+                            let nid = alloc_val(mut st, VStr(take s))
+                            map.insert(mut st.env, lid, nid)
+                            return Some(FlowVal(alloc_val(mut st, VUnit)))
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return Some(FlowErr("list.push target mismatch"))
+        }
+    }
+    if kind == hcompiler.check.LIST_APPEND {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let lo: u64 = int.widen(ar.start)
+            let Some(lid) = eval_local_of(m, c, m.args[lo].value) else {
+                return Some(FlowErr("list.append requires local place in App composition"))
+            }
+            let rhs = match eval_expr(m, c, mut st, m.args[lo + 1u64].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            if let Some(cur_id) = option.copied(map.get(st.env, lid)) {
+                let cur = clone(st.pool[int.widen(cur_id)])
+                let rhs_v = clone(st.pool[int.widen(rhs)])
+                if let (VList(take xs0), VList(ys)) = (cur, rhs_v) {
+                    let mut xs = take xs0
+                    for y in ys {
+                        list.push(mut xs, y)
+                    }
+                    let nid = alloc_val(mut st, VList(take xs))
+                    map.insert(mut st.env, lid, nid)
+                    return Some(FlowVal(alloc_val(mut st, VUnit)))
+                }
+            }
+            return Some(FlowErr("list.append target mismatch"))
+        }
+    }
+    if kind == hcompiler.check.LIST_LEN {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let v = match eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            let n_opt: Option[u64] = match st.pool[int.widen(v)] {
+                VList(xs) => Some(list.len(xs)),
+                VBytes(bs) => Some(list.len(bs)),
+                VStr(s) => Some(string.byte_len(s)),
+                _ => None,
+            }
+            return Some(match n_opt {
+                Some(n) => FlowVal(alloc_val(mut st, VInt(n))),
+                None => FlowErr("len on non-sequence"),
+            })
+        }
+    }
+    if kind == hcompiler.check.LIST_IS_EMPTY {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let v = match eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            let b_opt: Option[bool] = match st.pool[int.widen(v)] {
+                VList(xs) => Some(list.is_empty(xs)),
+                VBytes(bs) => Some(list.is_empty(bs)),
+                VStr(s) => Some(string.is_empty(s)),
+                _ => None,
+            }
+            return Some(match b_opt {
+                Some(b) => FlowVal(alloc_val(mut st, VBool(b))),
+                None => FlowErr("is_empty on non-sequence"),
+            })
+        }
+    }
+    if kind == hcompiler.check.NARROW || kind == hcompiler.check.TRUNCATE {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            return Some(eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value))
+        }
+    }
+    eval_expr_tag_kind(m, c, mut st, x, i, kind)
+}
+
+fn eval_expr_tag_kind(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    x: source.syntax.ExprId,
+    i: u64,
+    kind: u8,
+) -> Option[EvalFlow] {
+    if kind == hcompiler.check.TAG_IS {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let v = match eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            let b_opt: Option[bool] = match st.pool[int.widen(v)] {
+                VVariant(tag: t, ..) => Some(t == c.target[i]),
+                _ => None,
+            }
+            return Some(match b_opt {
+                Some(b) => FlowVal(alloc_val(mut st, VBool(b))),
+                None => FlowErr("tag check on non-variant"),
+            })
+        }
+    }
+    if kind == hcompiler.check.UNWRAP {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let v = match eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            return Some(match st.pool[int.widen(v)] {
+                VVariant(tag: t, fields: fs) if t == c.target[i] && !list.is_empty(fs) => FlowVal(fs[0u64]),
+                _ => FlowErr("unwrap failed in App composition"),
+            })
+        }
+    }
+    if kind == hcompiler.check.UNWRAP_OR {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let lo: u64 = int.widen(ar.start)
+            let v = match eval_expr(m, c, mut st, m.args[lo].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            let d = match eval_expr(m, c, mut st, m.args[lo + 1u64].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            return Some(match st.pool[int.widen(v)] {
+                VVariant(tag: t, fields: fs) if t == c.target[i] && !list.is_empty(fs) => FlowVal(fs[0u64]),
+                _ => FlowVal(d),
+            })
+        }
+    }
+    if kind == hcompiler.check.ASSERT {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let v = match eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            return Some(match st.pool[int.widen(v)] {
+                VBool(true) => FlowVal(alloc_val(mut st, VUnit)),
+                _ => FlowErr("assert"),
+            })
+        }
+    }
+    if kind == hcompiler.check.FAIL {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let v = match eval_expr(m, c, mut st, m.args[int.widen(ar.start)].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            return Some(match st.pool[int.widen(v)] {
+                VStr(s) => FlowErr(clone(s)),
+                _ => FlowErr("fail"),
+            })
+        }
+    }
+    if kind == hcompiler.check.STARTS_WITH {
+        if let source.syntax.Call(args: ar, ..) = source.syntax.expr(m, x) {
+            let lo: u64 = int.widen(ar.start)
+            let a = match eval_expr(m, c, mut st, m.args[lo].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            let b = match eval_expr(m, c, mut st, m.args[lo + 1u64].value) {
+                FlowVal(v) => v,
+                other => return Some(take other),
+            }
+            if let (Ok(sa), Ok(sb)) = (expect_str(st.pool, a), expect_str(st.pool, b)) {
+                return Some(FlowVal(alloc_val(mut st, VBool(string.starts_with(sa, sb)))))
+            }
+        }
+    }
+    None
+}
+
+fn eval_binary(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    op: u8,
+    l: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+) -> EvalFlow {
+    let lv = match eval_expr(m, c, mut st, l) {
+        FlowVal(x) => x,
+        other => return take other,
+    }
+    if op == source.syntax.AND {
+        let Ok(b) = expect_bool(st.pool, lv) else { return FlowErr("expected bool") }
+        if !b {
+            return FlowVal(alloc_val(mut st, VBool(false)))
+        }
+        return eval_expr(m, c, mut st, r)
+    }
+    if op == source.syntax.OR {
+        let Ok(b) = expect_bool(st.pool, lv) else { return FlowErr("expected bool") }
+        if b {
+            return FlowVal(alloc_val(mut st, VBool(true)))
+        }
+        return eval_expr(m, c, mut st, r)
+    }
+    let rv = match eval_expr(m, c, mut st, r) {
+        FlowVal(x) => x,
+        other => return take other,
+    }
+    if op == source.syntax.EQ {
+        let eq = val_eq(st.pool, lv, rv)
+        return FlowVal(alloc_val(mut st, VBool(eq)))
+    }
+    if op == source.syntax.NE {
+        let ne = !val_eq(st.pool, lv, rv)
+        return FlowVal(alloc_val(mut st, VBool(ne)))
+    }
+    let (Ok(a), Ok(b)) = (expect_u64(st.pool, lv), expect_u64(st.pool, rv)) else {
+        return FlowErr("unsupported binary op in App composition")
+    }
+    if op == source.syntax.ADD { return FlowVal(alloc_val(mut st, VInt(int.wrapping_add(a, b)))) }
+    if op == source.syntax.SUB { return FlowVal(alloc_val(mut st, VInt(int.wrapping_sub(a, b)))) }
+    if op == source.syntax.MUL { return FlowVal(alloc_val(mut st, VInt(int.wrapping_mul(a, b)))) }
+    if op == source.syntax.DIV {
+        if b == 0u64 { return FlowErr("division by zero") }
+        return FlowVal(alloc_val(mut st, VInt(a / b)))
+    }
+    if op == source.syntax.REM {
+        if b == 0u64 { return FlowErr("remainder by zero") }
+        return FlowVal(alloc_val(mut st, VInt(a % b)))
+    }
+    if op == source.syntax.LT { return FlowVal(alloc_val(mut st, VBool(a < b))) }
+    if op == source.syntax.LE { return FlowVal(alloc_val(mut st, VBool(a <= b))) }
+    if op == source.syntax.GT { return FlowVal(alloc_val(mut st, VBool(a > b))) }
+    if op == source.syntax.GE { return FlowVal(alloc_val(mut st, VBool(a >= b))) }
+    if op == source.syntax.BIT_AND { return FlowVal(alloc_val(mut st, VInt(a & b))) }
+    if op == source.syntax.BIT_OR { return FlowVal(alloc_val(mut st, VInt(a | b))) }
+    if op == source.syntax.BIT_XOR { return FlowVal(alloc_val(mut st, VInt(a ^ b))) }
+    if op == source.syntax.SHL { return FlowVal(alloc_val(mut st, VInt(a << b))) }
+    if op == source.syntax.SHR { return FlowVal(alloc_val(mut st, VInt(a >> b))) }
+    FlowErr("unsupported binary op in App composition")
+}
+
+fn eval_block(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    sr: source.syntax.Range,
+    tail_opt: Option[source.syntax.ExprId],
+) -> EvalFlow {
+    let lo: u64 = int.widen(sr.start)
+    let hi: u64 = lo + int.widen(sr.len)
+    for s in lo .. hi {
+        match m.stmts[s] {
+            source.syntax.Let(value: v, ..) => {
+                let val = match eval_expr(m, c, mut st, v) {
+                    FlowVal(x) => x,
+                    other => return take other,
+                }
+                map.insert(mut st.env, c.binds[s], val)
+            },
+            source.syntax.Eval(e) => {
+                match eval_expr(m, c, mut st, e) {
+                    FlowVal(_) => {},
+                    other => return take other,
+                }
+            },
+            source.syntax.Assign(op: op, target: tgt, value: v, ..) => {
+                let rhs = match eval_expr(m, c, mut st, v) {
+                    FlowVal(x) => x,
+                    other => return take other,
+                }
+                let Some(lid) = eval_local_of(m, c, tgt) else {
+                    return FlowErr("unsupported assignment target in App composition")
+                }
+                let cur = match option.copied(map.get(st.env, lid)) {
+                    Some(x) => x,
+                    None => alloc_val(mut st, VUnit),
+                }
+                match eval_apply_assign_op(mut st, op, cur, rhs) {
+                    Ok(next) => {
+                        map.insert(mut st.env, lid, next)
+                    },
+                    Error(take e) => return FlowErr(take e),
+                }
+            },
+        }
+    }
+    match tail_opt {
+        Some(t) => eval_expr(m, c, mut st, t),
+        None => FlowVal(alloc_val(mut st, VUnit)),
+    }
+}
+
+fn eval_match(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    subj: source.syntax.ExprId,
+    ar: source.syntax.Range,
+) -> EvalFlow {
+    let sv = match eval_expr(m, c, mut st, subj) {
+        FlowVal(x) => x,
+        other => return take other,
+    }
+    let lo: u64 = int.widen(ar.start)
+    let hi: u64 = lo + int.widen(ar.len)
+    for k in lo .. hi {
+        let arm = view m.arms[k]
+        let mut binds: List[(u32, u32)] = list.new()
+        if !eval_pattern_match(m, c, st.pool, arm.pattern, sv, mut binds) {
+            continue
+        }
+        let saved = clone(st.env)
+        for (lid, val) in binds {
+            map.insert(mut st.env, lid, val)
+        }
+        let mut guard_ok = true
+        if let Some(g) = arm.guard {
+            match eval_expr(m, c, mut st, g) {
+                FlowVal(gv) => {
+                    guard_ok = match expect_bool(st.pool, gv) {
+                        Ok(b) => b,
+                        Error(_) => false,
+                    }
+                },
+                FlowErr(take e) => {
+                    st.env = take saved
+                    return FlowErr(take e)
+                },
+                _ => { guard_ok = false },
+            }
+        }
+        if !guard_ok {
+            st.env = take saved
+            continue
+        }
+        let res = eval_expr(m, c, mut st, arm.body)
+        return take res
+    }
+    FlowErr("non-exhaustive match in App composition")
+}
+
+fn eval_for(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    pat: source.syntax.PatId,
+    it: source.syntax.ExprId,
+    b: source.syntax.ExprId,
+) -> EvalFlow {
+    if let source.syntax.Interval(low: lo_e, high: hi_e, inclusive: inc, ..) = source.syntax.expr(m, it) {
+        let lv = match eval_expr(m, c, mut st, lo_e) {
+            FlowVal(x) => x,
+            other => return take other,
+        }
+        let hv = match eval_expr(m, c, mut st, hi_e) {
+            FlowVal(x) => x,
+            other => return take other,
+        }
+        let (Ok(cur0), Ok(end)) = (expect_u64(st.pool, lv), expect_u64(st.pool, hv)) else {
+            return FlowErr("expected integer range in App composition")
+        }
+        let mut cur = cur0
+        loop {
+            let cont = if inc { cur <= end } else { cur < end }
+            if !cont {
+                break
+            }
+            let cur_id = alloc_val(mut st, VInt(cur))
+            let mut binds: List[(u32, u32)] = list.new()
+            let _ = eval_pattern_match(m, c, st.pool, pat, cur_id, mut binds)
+            for (lid, val) in binds {
+                map.insert(mut st.env, lid, val)
+            }
+            match eval_expr(m, c, mut st, b) {
+                FlowVal(_) | FlowContinue => {},
+                FlowBreak => break,
+                other => return take other,
+            }
+            cur += 1u64
+        }
+        return FlowVal(alloc_val(mut st, VUnit))
+    }
+    let iv = match eval_expr(m, c, mut st, it) {
+        FlowVal(x) => x,
+        other => return take other,
+    }
+    let items: List[u32] = match st.pool[int.widen(iv)] {
+        VList(xs) => clone(xs),
+        _ => return FlowErr("expected List in for loop in App composition"),
+    }
+    for el in items {
+        let mut binds: List[(u32, u32)] = list.new()
+        let _ = eval_pattern_match(m, c, st.pool, pat, el, mut binds)
+        for (lid, val) in binds {
+            map.insert(mut st.env, lid, val)
+        }
+        match eval_expr(m, c, mut st, b) {
+            FlowVal(_) | FlowContinue => {},
+            FlowBreak => break,
+            other => return take other,
+        }
+    }
+    FlowVal(alloc_val(mut st, VUnit))
+}
+
+fn eval_expr_seq(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    r: source.syntax.Range,
+    is_tuple: bool,
+) -> EvalFlow {
+    let lo: u64 = int.widen(r.start)
+    let hi: u64 = lo + int.widen(r.len)
+    let mut vals: List[u32] = list.with_capacity(int.widen(r.len))
+    for k in lo .. hi {
+        match eval_expr(m, c, mut st, m.args[k].value) {
+            FlowVal(v) => list.push(mut vals, v),
+            other => return take other,
+        }
+    }
+    let v = if is_tuple { VTuple(take vals) } else { VList(take vals) }
+    FlowVal(alloc_val(mut st, take v))
+}
+
+fn eval_expr_format(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    x: source.syntax.ExprId,
+) -> EvalFlow {
+    let mut out = string.new()
+    if let Some(plan) = map.get(c.formats, x.index) {
+        for piece in plan.pieces {
+            match piece {
+                hcompiler.check.FormatLiteral(data) => {
+                    if let Ok(piece_str) = string.from_utf8(clone(data)) {
+                        string.push(mut out, piece_str)
+                    }
+                },
+                hcompiler.check.FormatField(value: v_expr, ..) => {
+                    let v = match eval_expr(m, c, mut st, v_expr) {
+                        FlowVal(v) => v,
+                        other => return take other,
+                    }
+                    string.push(mut out, eval_format_val(st.pool, v))
+                },
+            }
+        }
+    }
+    FlowVal(alloc_val(mut st, VStr(take out)))
+}
+
+fn eval_expr(
+    m: source.syntax.Module,
+    c: hcompiler.check.Checked,
+    mut st: EvalState,
+    x: source.syntax.ExprId,
+) -> EvalFlow {
+    if let Error(take e) = step_budget(mut st) {
+        return FlowErr(take e)
+    }
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    let ty = c.types[i]
+    if let Some(take res) = eval_expr_core_kind(m, c, mut st, x, i, kind, ty) {
+        return take res
+    }
+    if let Some(take res) = eval_expr_intrinsic_kind(m, c, mut st, x, i, kind, ty) {
+        return take res
+    }
+
+    match source.syntax.expr(m, x) {
+        Unit(..) => FlowVal(alloc_val(mut st, VUnit)),
+        source.syntax.Moved(operand: inner, ..) | source.syntax.Ascribe(value: inner, ..) => {
+            eval_expr(m, c, mut st, inner)
+        },
+        source.syntax.Literal(token: tok) => {
+            if c.constant[i] {
+                if ty == hcompiler.types.BOOL {
+                    return FlowVal(alloc_val(mut st, VBool(c.bits[i] != 0u64)))
+                }
+                if ty == hcompiler.types.CHAR {
+                    return match char.from_u32(int.narrow(c.bits[i])) {
+                        Some(ch) => FlowVal(alloc_val(mut st, VChar(ch))),
+                        None => FlowErr("invalid char literal"),
+                    }
+                }
+                return FlowVal(alloc_val(mut st, VInt(c.bits[i])))
+            }
+            let mut decoded: Bytes = list.new()
+            let t = source.syntax.token(m, tok)
+            if !source.lex.decode(m.source, t, mut decoded, APP_EVAL_MAX_SOURCE) {
+                return FlowErr("invalid literal in App composition")
+            }
+            if ty == hcompiler.types.STRING {
+                return match string.from_utf8(take decoded) {
+                    Ok(take s) => FlowVal(alloc_val(mut st, VStr(take s))),
+                    Error(_) => FlowErr("invalid UTF-8 literal"),
+                }
+            }
+            FlowVal(alloc_val(mut st, VBytes(take decoded)))
+        },
+        source.syntax.Elements(items: r, ..) => eval_expr_seq(m, c, mut st, r, false),
+        source.syntax.Tuple(items: r, ..) => eval_expr_seq(m, c, mut st, r, true),
+        source.syntax.Format(..) => eval_expr_format(m, c, mut st, x),
+        source.syntax.Unary(op: op, operand: v, ..) => {
+            let inner = match eval_expr(m, c, mut st, v) {
+                FlowVal(x) => x,
+                other => return take other,
+            }
+            if op == source.syntax.NOT {
+                return match expect_bool(st.pool, inner) {
+                    Ok(b) => FlowVal(alloc_val(mut st, VBool(!b))),
+                    Error(_) => FlowErr("invalid ! operand"),
+                }
+            }
+            if op == source.syntax.NEG {
+                return match expect_u64(st.pool, inner) {
+                    Ok(n) => FlowVal(alloc_val(mut st, VInt(int.wrapping_sub(0u64, n)))),
+                    Error(_) => FlowErr("invalid unary - operand"),
+                }
+            }
+            FlowErr("unsupported unary op in App composition")
+        },
+        source.syntax.Binary(op: op, left: l, right: r, ..) => eval_binary(m, c, mut st, op, l, r),
+        source.syntax.Index(base: b, index: idx, ..) => {
+            let bv = match eval_expr(m, c, mut st, b) {
+                FlowVal(x) => x,
+                other => return take other,
+            }
+            let iv = match eval_expr(m, c, mut st, idx) {
+                FlowVal(x) => x,
+                other => return take other,
+            }
+            let Ok(at) = expect_u64(st.pool, iv) else { return FlowErr("invalid index") }
+            let idx_res: Result[(bool, u64), String] = match st.pool[int.widen(bv)] {
+                VList(xs) => {
+                    if at < list.len(xs) { Ok((true, int.widen(xs[at]))) } else { Error("index out of bounds") }
+                },
+                VBytes(bs) => {
+                    if at < list.len(bs) { Ok((false, int.widen(bs[at]))) } else { Error("index out of bounds") }
+                },
+                _ => Error("index on non-sequence"),
+            }
+            match idx_res {
+                Ok((true, id)) => FlowVal(int.narrow(id)),
+                Ok((false, bval)) => FlowVal(alloc_val(mut st, VInt(bval))),
+                Error(take e) => FlowErr(take e),
+            }
+        },
+        source.syntax.Block(stmts: sr, tail: tail_opt, ..) => eval_block(m, c, mut st, sr, tail_opt),
+        source.syntax.If(condition: cond, yes: y, no: n_opt, ..) => {
+            let cv = match eval_expr(m, c, mut st, cond) {
+                FlowVal(x) => x,
+                other => return take other,
+            }
+            let Ok(b) = expect_bool(st.pool, cv) else { return FlowErr("non-bool if condition") }
+            if b {
+                eval_expr(m, c, mut st, y)
+            } else if let Some(no_e) = n_opt {
+                eval_expr(m, c, mut st, no_e)
+            } else {
+                FlowVal(alloc_val(mut st, VUnit))
+            }
+        },
+        source.syntax.Match(subject: subj, arms: ar, ..) => eval_match(m, c, mut st, subj, ar),
+        source.syntax.For(pattern: pat, iter: it, body: b, ..) => eval_for(m, c, mut st, pat, it, b),
+        source.syntax.While(condition: cond, body: b, ..) => {
+            loop {
+                let cv = match eval_expr(m, c, mut st, cond) {
+                    FlowVal(x) => x,
+                    other => return take other,
+                }
+                let Ok(ok) = expect_bool(st.pool, cv) else { return FlowErr("non-bool while condition") }
+                if !ok {
+                    break
+                }
+                match eval_expr(m, c, mut st, b) {
+                    FlowVal(_) | FlowContinue => {},
+                    FlowBreak => break,
+                    other => return take other,
+                }
+            }
+            FlowVal(alloc_val(mut st, VUnit))
+        },
+        source.syntax.Loop(body: b, ..) => {
+            loop {
+                match eval_expr(m, c, mut st, b) {
+                    FlowVal(_) | FlowContinue => {},
+                    FlowBreak => break,
+                    other => return take other,
+                }
+            }
+            FlowVal(alloc_val(mut st, VUnit))
+        },
+        source.syntax.Return(value: v_opt, ..) => match v_opt {
+            Some(v) => match eval_expr(m, c, mut st, v) {
+                FlowVal(x) => FlowReturn(x),
+                other => take other,
+            },
+            None => FlowReturn(alloc_val(mut st, VUnit)),
+        },
+        source.syntax.Break(..) => FlowBreak,
+        source.syntax.Continue(..) => FlowContinue,
+        _ => FlowErr("unsupported expression in App composition"),
+    }
+}
+
+pub fn eval_compose(
+    m: source.syntax.Module,
+    checked: hcompiler.check.Checked,
+    fn_idx: u32,
+) -> Result[std.app.App, String] {
+    let mut st = EvalState(steps: 0u64, depth: 0u64, env: map.new(), pool: list.new())
+    let vid = eval_function(m, checked, mut st, fn_idx, list.new())?
+    match st.pool[int.widen(vid)] {
+        VApp(a) => Ok(clone(a)),
+        _ => Error("compose did not return app.App"),
+    }
+}

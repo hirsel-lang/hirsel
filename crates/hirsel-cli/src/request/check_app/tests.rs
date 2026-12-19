@@ -13,6 +13,19 @@ use hirsel_pkg::{
 use hirsel_pkg_registry::package_sources::PackageSources;
 use std::{collections::BTreeMap, fs, path::Path};
 
+fn driver_path() -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
+    if path.is_absolute() {
+        path
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path)
+            .canonicalize()
+            .unwrap()
+    }
+}
+
 fn id(name: &str) -> Id {
     Id {
         name: format!("acme.dev/{name}"),
@@ -110,9 +123,7 @@ fn check_app_reopens_two_places_with_tested_and_selected_libraries() {
     drop(capture);
     drop(evaluator);
     drop(dir);
-    let worker = std::env::current_dir()
-        .unwrap()
-        .join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
+    let worker = driver_path();
     let mut settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
     let service = Designation::new(worker.clone(), settings.clone());
     let mut input = [MAGIC, &archive].concat();
@@ -286,9 +297,7 @@ fn prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries()
         let a = app.place("api", "api")
         app.new("notes", [app.host(a), app.host(app.place("worker", "worker")), app.place_assets(a, "static", "assets")])
     }"#.into());
-    let driver = std::env::current_dir()
-        .unwrap()
-        .join(std::env::var_os("HIRSEL_DEV_TEST_DRIVER").unwrap());
+    let driver = driver_path();
     let packed = dir.path().join("cli.happ");
     let out = std::process::Command::new(&driver)
         .env("XDG_CACHE_HOME", dir.path().join("cache"))
@@ -322,16 +331,77 @@ fn prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries()
     let mut fields = Reader(&reply);
     let root = fields.text().unwrap().to_owned();
     assert_eq!(root, hirsel_core_ids::hex::encode(&cli[10..42]));
-    fields.text().unwrap();
-    fields.bytes().unwrap();
+    let declarations = fields.text().unwrap().to_owned();
+    let requirements = fields.bytes().unwrap().to_vec();
     let mut roots = production.map(|(root, _)| ContentHash(root.0).to_string());
     roots.sort();
     assert_eq!(fields.count().unwrap(), roots.len());
     for expected in &roots {
         assert_eq!(fields.text().unwrap(), expected);
     }
-    assert_eq!(fields.bytes().unwrap(), cli);
+    let prepared = fields.bytes().unwrap().to_vec();
     fields.finish().unwrap();
+    hirsel_core_eval::validate::install();
+    let compiler = CompilerIdentity::new(ContentHash([1; 32]));
+    let mut evaluator = Evaluator::new(compiler, dir.path()).unwrap();
+    let prepared_reopened = evaluator
+        .reopen(&prepared, None, &Selection::default(), |_, _, _| {
+            Err("unexpected signed App".into())
+        })
+        .unwrap();
+    let cli_reopened = evaluator
+        .reopen(&cli, None, &Selection::default(), |_, _, _| {
+            Err("unexpected signed App".into())
+        })
+        .unwrap();
+    assert_eq!(
+        prepared_reopened.content.root(),
+        cli_reopened.content.root()
+    );
+    assert_eq!(
+        ContentHash(prepared_reopened.content.root().0).to_string(),
+        root
+    );
+    assert_eq!(
+        prepared_reopened.content.declarations(),
+        cli_reopened.content.declarations()
+    );
+    assert_eq!(
+        ContentHash(prepared_reopened.content.declarations().0).to_string(),
+        declarations
+    );
+    assert_eq!(
+        prepared_reopened.content.requirements().encode(),
+        cli_reopened.content.requirements().encode()
+    );
+    assert_eq!(
+        prepared_reopened.content.requirements().encode(),
+        requirements
+    );
+    assert_eq!(
+        prepared_reopened.content.libraries().collect::<Vec<_>>(),
+        cli_reopened.content.libraries().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        prepared_reopened.content.members(),
+        cli_reopened.content.members()
+    );
+    assert_eq!(
+        prepared_reopened.content.paths().collect::<Vec<_>>(),
+        cli_reopened.content.paths().collect::<Vec<_>>()
+    );
+    assert_eq!(prepared_reopened.content.archive(None).unwrap(), cli);
+    let (check_tag, check_reply) = service.check(&[MAGIC, prepared.as_slice()].concat());
+    assert_eq!(check_tag, 0, "{}", String::from_utf8_lossy(&check_reply));
+    let mut check_fields = Reader(&check_reply);
+    assert_eq!(check_fields.text().unwrap(), root);
+    assert_eq!(check_fields.text().unwrap(), declarations);
+    assert_eq!(check_fields.bytes().unwrap(), requirements);
+    assert_eq!(check_fields.count().unwrap(), roots.len());
+    for expected in &roots {
+        assert_eq!(check_fields.text().unwrap(), expected);
+    }
+    check_fields.finish().unwrap();
     let supplied = [&tested, &selected, &reader, &probe];
     let (tag, again) = service.check(&frame(&files, &supplied, Some(&root)));
     assert_eq!((tag, again), (0, reply));

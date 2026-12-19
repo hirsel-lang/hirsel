@@ -1,0 +1,1042 @@
+// Canonical App archive codec (`HIRSCLOS` v1 kind=12), schema-ordered `pkg_v1`
+// manifest normalization, `DeclarationDigest`, `Requirements`, and `Portable`
+// record packing/unpacking for `hirsel-os-worker --hirsel-check-app`.
+
+pub const ARCHIVE_VERSION: u8 = 1u8
+pub const KIND_LIBRARY: u8 = 6u8
+pub const KIND_APP: u8 = 12u8
+pub const KIND_BLOB: u8 = 13u8
+
+pub const HEADER_LIMIT: u64 = 8388608u64
+pub const ARCHIVE_LIMIT: u64 = 536870912u64
+pub const CONTENT_LIMIT: u64 = 67108864u64
+pub const PAYLOAD_LIMIT: u64 = 65536u64
+pub const PACKAGE_LIMIT: u64 = 4096u64
+pub const MAX_MANIFEST_BYTES: u64 = 4194304u64
+
+pub type SiteSlot {
+    key: String,
+    kind: u8,
+    consumers: List[String],
+}
+
+pub type DepSpec {
+    alias: String,
+    kind: u8, // 0=Toolchain, 1=Path, 2=Published
+    package_name: String,
+    major: u64,
+    path: String,
+    root: Option[Inline[u8, 32]],
+}
+
+pub type PkgMeta {
+    selector: String,
+    name: String,
+    version: String,
+    major: u64,
+    id: String,
+    min_hirsel: (u64, u64, u64),
+    deps: List[DepSpec],
+    sources: List[(String, String)],
+    assets: List[String],
+    foreign_files: List[String],
+    raw_manifest: Bytes,
+    program_module: String,
+    program_fn: String,
+    has_driver: bool,
+    // Dir-class grants in declaration order: (kind, path)
+    // kind: 0=Dir, 1=ReadOnlyDir, 2=InstalledDir, 3=DirView, 4=ScopedDir
+    dir_grants: List[(u8, String)],
+    exec_profiles: List[String],
+    env_vars: List[String],
+}
+
+pub type FileEntry {
+    path: String,
+    is_file: bool,
+    len: u64,
+    digest: Inline[u8, 32],
+}
+
+pub type PathTreeNode {
+    spelling: String,
+    first: String,
+    is_file: bool,
+}
+
+pub type Portable {
+    root: Inline[u8, 32],
+    declarations: Inline[u8, 32],
+    requirements: Bytes,
+    record: Bytes,
+    files: List[FileEntry],
+    blobs: List[(Inline[u8, 32], Bytes)],
+    libraries: List[(Inline[u8, 32], Bytes)],
+    members: List[(String, Option[Inline[u8, 32]])],
+    lib_roots_hex: List[String],
+}
+
+// ---------------------------------------------------------------------------
+// Wire primitives & low-level helpers
+// ---------------------------------------------------------------------------
+
+pub fn bytes_eq(a: Bytes, b: Bytes) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bytes_lt(a: Bytes, b: Bytes) -> bool {
+    list.compare_bytes(a, b) == Less
+}
+
+pub fn digest_lt(a: Inline[u8, 32], b: Inline[u8, 32]) -> bool {
+    for i in 0u64 .. 32u64 {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    false
+}
+
+pub fn key_lt(ak: u8, ad: Inline[u8, 32], bk: u8, bd: Inline[u8, 32]) -> bool {
+    if ak != bk {
+        return ak < bk
+    }
+    digest_lt(ad, bd)
+}
+
+pub fn domain_hash(domain: Bytes, payload: Bytes) -> Inline[u8, 32] {
+    let mut buf: Bytes = list.with_capacity(16u64 + list.len(domain) + list.len(payload))
+    list.put_word_le(mut buf, list.len(domain))
+    list.append(mut buf, domain)
+    list.put_word_le(mut buf, list.len(payload))
+    list.append(mut buf, payload)
+    std.sha256.hash(buf)
+}
+
+pub fn bundled_std_digest_inline() -> Inline[u8, 32] {
+    let raw = bundled_std.bundled_std_digest()
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    if list.len(raw) == 32u64 {
+        for i in 0u64 .. 32u64 {
+            out[i] = raw[i]
+        }
+    }
+    out
+}
+
+pub fn put_uleb(mut out: Bytes, val: u64) {
+    let mut n = val
+    while n >= 128u64 {
+        let low: u8 = int.truncate(n & 127u64)
+        list.push(mut out, low | 128u8)
+        n = n >> 7u64
+    }
+    list.push(mut out, int.truncate(n))
+}
+
+pub fn put_bytes(mut out: Bytes, data: Bytes) {
+    put_uleb(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+pub fn put_text(mut out: Bytes, s: String) {
+    put_bytes(mut out, string.as_bytes(s))
+}
+
+pub fn put_digest(mut out: Bytes, d: Inline[u8, 32]) {
+    for i in 0u64 .. 32u64 {
+        list.push(mut out, d[i])
+    }
+}
+
+pub fn encoded_string(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    put_text(mut out, s)
+    take out
+}
+
+pub fn sort_byte_rows(mut rows: List[Bytes]) {
+    let n = list.len(rows)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0u64 && bytes_lt(rows[j], rows[j - 1u64]) {
+            list.swap(mut rows, j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+pub fn put_sorted(mut out: Bytes, rows: List[Bytes]) {
+    let mut sorted = clone(rows)
+    sort_byte_rows(mut sorted)
+    put_uleb(mut out, list.len(sorted))
+    for r in sorted {
+        list.append(mut out, r)
+    }
+}
+
+pub fn sort_strings(mut xs: List[String]) {
+    let n = list.len(xs)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0u64 && wire.str_lt(xs[j], xs[j - 1u64]) {
+            list.swap(mut xs, j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+pub fn dedup_sorted(xs: List[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for s in xs {
+        let n = list.len(out)
+        if n == 0u64 || out[n - 1u64] != s {
+            list.push(mut out, clone(s))
+        }
+    }
+    take out
+}
+
+pub fn list_contains(xs: List[String], target: String) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn read_uleb(data: Bytes, mut at: u64) -> Result[u64, String] {
+    let mut n = 0u64
+    let mut shift = 0u64
+    while shift < 64u64 {
+        if at >= list.len(data) {
+            return Error("truncated App record")
+        }
+        let b = data[at]
+        at += 1u64
+        if (shift == 63u64 && b > 1u8) || (shift != 0u64 && b == 0u8) {
+            return Error("noncanonical App integer")
+        }
+        let part: u64 = int.widen(b & 127u8)
+        n = n | (part << shift)
+        if b < 128u8 {
+            return Ok(n)
+        }
+        shift += 7u64
+    }
+    Error("overflowing App integer")
+}
+
+pub fn read_count(data: Bytes, mut at: u64, max: u64) -> Result[u64, String] {
+    let n = read_uleb(data, mut at)?
+    if n > max {
+        return Error("App limit \(max) exceeded")
+    }
+    Ok(n)
+}
+
+pub fn read_take(data: Bytes, mut at: u64, n: u64) -> Result[Bytes, String] {
+    if n > list.len(data) - at {
+        return Error("truncated App record")
+    }
+    let out = clone(list.slice(data, at, at + n))
+    at += n
+    Ok(take out)
+}
+
+pub fn read_digest(data: Bytes, mut at: u64) -> Result[Inline[u8, 32], String] {
+    if 32u64 > list.len(data) - at {
+        return Error("truncated App record")
+    }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        out[i] = data[at + i]
+    }
+    at += 32u64
+    Ok(out)
+}
+
+pub fn read_bytes(data: Bytes, mut at: u64, max: u64) -> Result[Bytes, String] {
+    let n = read_count(data, mut at, max)?
+    read_take(data, mut at, n)
+}
+
+pub fn read_text(data: Bytes, mut at: u64) -> Result[String, String] {
+    let raw = read_bytes(data, mut at, 65536u64)?
+    match string.from_utf8(take raw) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error("invalid App text"),
+    }
+}
+
+pub fn parse_u64_dec(s: String) -> Option[u64] {
+    let b = string.as_bytes(s)
+    if list.is_empty(b) {
+        return None
+    }
+    let mut acc = 0u64
+    for c in b {
+        if c < b'0' || c > b'9' {
+            return None
+        }
+        let d: u64 = int.widen(c - b'0')
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            return None
+        }
+        acc = acc * 10u64 + d
+    }
+    Some(acc)
+}
+
+pub fn parse_core_ver(s: String) -> Option[(u64, u64, u64)] {
+    let Some((maj_s, rest)) = string.split_once(s, ".") else {
+        return None
+    }
+    let Some((min_s, pat_s)) = string.split_once(rest, ".") else {
+        return None
+    }
+    let Some(maj) = parse_u64_dec(clone(maj_s)) else {
+        return None
+    }
+    let Some(min) = parse_u64_dec(clone(min_s)) else {
+        return None
+    }
+    let Some(pat) = parse_u64_dec(clone(pat_s)) else {
+        return None
+    }
+    Some((maj, min, pat))
+}
+
+pub fn core_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 {
+        return a.0 > b.0
+    }
+    if a.1 != b.1 {
+        return a.1 > b.1
+    }
+    a.2 > b.2
+}
+
+pub fn core_str(v: (u64, u64, u64)) -> String {
+    "\(v.0).\(v.1).\(v.2)"
+}
+
+// Exact `hirsel_data::quote` parity (`crates/hirsel-data/src/edit.rs:373-392`)
+pub fn quote_hirsel_data(s: String) -> String {
+    let mut out = "\""
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(s, at) {
+        let code = char.to_u32(ch)
+        if code == 0x22u32 {
+            string.push(mut out, "\\\"")
+        } else if code == 0x5cu32 {
+            string.push(mut out, "\\\\")
+        } else if code < 0x20u32
+            || (code >= 0x7fu32 && code <= 0x9fu32)
+            || code == 0x061cu32
+            || (code >= 0x200eu32 && code <= 0x200fu32)
+            || (code >= 0x202au32 && code <= 0x202eu32)
+            || (code >= 0x2066u32 && code <= 0x2069u32) {
+            string.push(mut out, "\\u{")
+            string.push(mut out, u32_lower_hex(code))
+            string.push(mut out, "}")
+        } else {
+            string.push_char(mut out, ch)
+        }
+        at = next
+    }
+    string.push(mut out, "\"")
+    take out
+}
+
+fn u32_lower_hex(v: u32) -> String {
+    if v == 0u32 {
+        return "0"
+    }
+    let hex = b"0123456789abcdef"
+    let mut rev: Bytes = list.new()
+    let mut n = v
+    while n > 0u32 {
+        let d: u64 = int.widen(n & 15u32)
+        list.push(mut rev, hex[d])
+        n = n >> 4u32
+    }
+    let mut out: Bytes = list.with_capacity(list.len(rev))
+    let mut k = list.len(rev)
+    while k > 0u64 {
+        k -= 1u64
+        list.push(mut out, rev[k])
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => "0",
+    }
+}
+
+pub fn ascii_lower(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out: Bytes = list.with_capacity(list.len(b))
+    for c in b {
+        if c >= b'A' && c <= b'Z' {
+            list.push(mut out, c + 32u8)
+        } else {
+            list.push(mut out, c)
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take low) => take low,
+        Error(_) => clone(s),
+    }
+}
+
+pub fn asset_path_rule(path: String) -> Result[(), String] {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n == 0u64 || n > 1024u64 {
+        return Error("path over 1024 bytes")
+    }
+    if b[0u64] == b'/' || b[n - 1u64] == b'/' {
+        return Error("bad asset path \(path)")
+    }
+    for c in b {
+        if c == 0u8 || c == b'\\' {
+            return Error("bad asset path \(path)")
+        }
+    }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1u64 {
+        if i == n || b[i] == b'/' {
+            let len = i - start
+            if len == 0u64 || len > 255u64 {
+                return Error("component over 255 bytes")
+            }
+            let first_idx = if b[start] == b'.' { start + 1u64 } else { start }
+            if first_idx >= i {
+                return Error("bad component")
+            }
+            let c0 = b[first_idx]
+            let ok0 = (c0 >= b'a' && c0 <= b'z')
+                || (c0 >= b'A' && c0 <= b'Z')
+                || (c0 >= b'0' && c0 <= b'9')
+                || c0 == b'_'
+                || c0 == b'+'
+            if !ok0 {
+                return Error("bad component")
+            }
+            for k in first_idx + 1u64 .. i {
+                let c = b[k]
+                let ok = (c >= b'a' && c <= b'z')
+                    || (c >= b'A' && c <= b'Z')
+                    || (c >= b'0' && c <= b'9')
+                    || c == b'_'
+                    || c == b'+'
+                    || c == b'.'
+                    || c == b'-'
+                if !ok {
+                    return Error("bad component")
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    Ok(())
+}
+
+pub fn path_tree_insert(
+    mut tree: Map[String, PathTreeNode],
+    path: String,
+) -> Result[(), String] {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    let mut prefix = string.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1u64 {
+        if i == n || b[i] == b'/' {
+            let comp = clone(string.slice(path, start, i))
+            let is_file = i == n
+            if !string.is_empty(prefix) {
+                string.push_char(mut prefix, '/')
+            }
+            string.push(mut prefix, ascii_lower(comp))
+            if let Some(prev) = map.get(tree, prefix) {
+                if prev.is_file && is_file {
+                    if path == prev.first {
+                        return Error("duplicate App destination")
+                    }
+                    return Error("case-colliding App path \(path)")
+                }
+                if prev.is_file != is_file {
+                    return Error("conflicting App file/directory path \(path)")
+                }
+                if !is_file && prev.spelling != comp {
+                    return Error("conflicting App directory spelling \(path)")
+                }
+            } else {
+                map.insert(
+                    mut tree,
+                    clone(prefix),
+                    PathTreeNode(spelling: take comp, first: clone(path), is_file: is_file),
+                )
+            }
+            start = i + 1u64
+        }
+    }
+    Ok(())
+}
+
+pub fn is_prefix_overlap(a: String, b: String) -> bool {
+    if a == b {
+        return true
+    }
+    string.starts_with(b, "\(a)/") || string.starts_with(a, "\(b)/")
+}
+
+pub fn norm_rel(path: String) -> Option[String] {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1u64 {
+        if i == n || b[i] == b'/' {
+            let seg = string.slice(path, start, i)
+            if seg == "." || string.is_empty(seg) {
+                // skip
+            } else if seg == ".." {
+                if list.is_empty(parts) {
+                    return None
+                }
+                let _ = list.pop(mut parts)
+            } else {
+                list.push(mut parts, clone(seg))
+            }
+            start = i + 1u64
+        }
+    }
+    if list.is_empty(parts) {
+        return Some(".")
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0u64 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+pub fn join_sel(sel: String, rel: String) -> String {
+    if sel == "." || string.is_empty(sel) {
+        clone(rel)
+    } else {
+        "\(sel)/\(rel)"
+    }
+}
+
+pub fn resolve_member_rel(base_sel: String, rel: String) -> Option[String] {
+    norm_rel(join_sel(base_sel, rel))
+}
+
+pub fn is_local_name(name: String) -> bool {
+    string.starts_with(name, "local/")
+}
+
+
+// ---------------------------------------------------------------------------
+// Sites, DeclarationDigest, Requirements, Archive Encode/Decode
+// ---------------------------------------------------------------------------
+
+fn valid_site_key(key: String) -> bool {
+    let b = string.as_bytes(key)
+    let n = list.len(b)
+    if n == 0u64 || n > 58u64 || b[n - 1u64] == b'-' {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn site_kind_to_u8(k: std.app.SiteKind) -> u8 {
+    match k {
+        std.app.OneHost => 0u8,
+        std.app.Wildcard => 1u8,
+        std.app.Location => 2u8,
+    }
+}
+
+pub fn collect_sites(rows: List[app_eval.AppProjectionRow]) -> Result[List[SiteSlot], String] {
+    let mut keys: List[String] = list.new()
+    let mut kinds: Map[String, u8] = map.new()
+    let mut consumers: Map[String, List[String]] = map.new()
+    for r in rows {
+        let Some(slot) = view r.site_slot else {
+            continue
+        }
+        let sk = slot.key
+        let skind = site_kind_to_u8(slot.kind)
+        if !valid_site_key(clone(sk)) {
+            return Error("invalid site key")
+        }
+        if let Some(existing) = option.copied(map.get(kinds, sk)) {
+            if existing != skind {
+                return Error("conflicting site kinds for \(sk)")
+            }
+        } else {
+            list.push(mut keys, clone(sk))
+            map.insert(mut kinds, clone(sk), skind)
+        }
+        let mut cs = match map.get(consumers, sk) {
+            Some(prev) => clone(prev),
+            None => list.new(),
+        }
+        if !list_contains(cs, r.key) {
+            list.push(mut cs, clone(r.key))
+        }
+        map.insert(mut consumers, clone(sk), take cs)
+    }
+    sort_strings(mut keys)
+    let mut out: List[SiteSlot] = list.with_capacity(list.len(keys))
+    for k in keys {
+        let kind = option.unwrap_or(option.copied(map.get(kinds, k)), 0u8)
+        let mut cs = match map.get(consumers, k) {
+            Some(xs) => clone(xs),
+            None => list.new(),
+        }
+        sort_strings(mut cs)
+        list.push(mut out, SiteSlot(key: clone(k), kind: kind, consumers: take cs))
+    }
+    Ok(take out)
+}
+
+fn retire_to_u64(r: std.app.Retire) -> u64 {
+    match r {
+        std.app.Keep => 0u64,
+        std.app.Delete => 1u64,
+    }
+}
+
+fn room_to_u64(r: std.app.Room) -> u64 {
+    match r {
+        std.app.Process => 0u64,
+        std.app.Packed => 1u64,
+    }
+}
+
+fn place_right_to_u8(r: std.app.PlaceRight) -> u8 {
+    match r {
+        std.app.Ensure => 0u8,
+        std.app.List => 1u8,
+        std.app.Fork => 2u8,
+        std.app.Remove => 3u8,
+        std.app.Stage => 4u8,
+        std.app.Publish => 5u8,
+        std.app.Upgrade => 6u8,
+        std.app.Delegate => 7u8,
+    }
+}
+
+fn encode_class_policy_and_front(
+    mut row: Bytes,
+    policy_opt: Option[std.app.ClassPolicy],
+    front_opt: Option[std.app.ClassFront],
+) {
+    let Some(c) = view policy_opt else {
+        put_uleb(mut row, 0u64)
+        return
+    }
+    put_uleb(mut row, 1u64)
+    put_uleb(mut row, c.children)
+    put_uleb(mut row, c.memory)
+    put_uleb(mut row, retire_to_u64(c.retire))
+    put_uleb(mut row, room_to_u64(c.room))
+    put_uleb(mut row, if c.fork { 1u64 } else { 0u64 })
+    put_uleb(mut row, c.asset_bytes)
+    match view c.origin {
+        Some(std.app.Suffix(s)) => {
+            put_uleb(mut row, 1u64)
+            put_text(mut row, s)
+        },
+        Some(_) => {
+            put_uleb(mut row, 1u64)
+        },
+        None => put_uleb(mut row, 0u64),
+    }
+    match view c.net_allowances {
+        Some(a) => {
+            put_uleb(mut row, 1u64)
+            put_uleb(mut row, a.tcp_kernel_bytes)
+            put_uleb(mut row, a.udp_kernel_bytes)
+            put_uleb(mut row, int.widen(a.busy_poll_us))
+            put_uleb(mut row, if a.hw_timestamps { 1u64 } else { 0u64 })
+        },
+        None => put_uleb(mut row, 0u64),
+    }
+    match view c.delegation {
+        Some(d) => {
+            put_uleb(mut row, 1u64)
+            let mut rights: List[Bytes] = list.with_capacity(list.len(d.rights))
+            for rt in d.rights {
+                let b: Bytes = [place_right_to_u8(rt)]
+                list.push(mut rights, take b)
+            }
+            put_sorted(mut row, rights)
+            put_uleb(mut row, int.widen(d.depth))
+            put_uleb(mut row, int.widen(d.births))
+            put_uleb(mut row, d.retained_bytes)
+            put_uleb(mut row, int.widen(d.templates))
+            put_uleb(mut row, int.widen(d.builds))
+        },
+        None => put_uleb(mut row, 0u64),
+    }
+    match view front_opt {
+        Some(std.app.WireCeiling(w)) => {
+            put_uleb(mut row, 1u64)
+            put_text(mut row, w.surface)
+            put_text(mut row, w.path)
+            let mut origs: List[Bytes] = list.with_capacity(list.len(w.origins))
+            for o in w.origins {
+                list.push(mut origs, encoded_string(o))
+            }
+            put_sorted(mut row, origs)
+            put_uleb(mut row, if w.wake { 1u64 } else { 0u64 })
+            match view w.admission {
+                std.app.ByHub(h) => {
+                    put_uleb(mut row, 0u64)
+                    put_text(mut row, h)
+                },
+                std.app.ChildManaged => put_uleb(mut row, 1u64),
+            }
+        },
+        Some(std.app.BrowserCeiling(b)) => {
+            put_uleb(mut row, 2u64)
+            put_text(mut row, b.surface)
+            put_text(mut row, b.path)
+            let mut origs: List[Bytes] = list.with_capacity(list.len(b.origins))
+            for o in b.origins {
+                list.push(mut origs, encoded_string(o))
+            }
+            put_sorted(mut row, origs)
+            put_uleb(mut row, if b.wake { 1u64 } else { 0u64 })
+            match view b.admission {
+                std.app.ByHub(h) => {
+                    put_uleb(mut row, 0u64)
+                    put_text(mut row, h)
+                },
+                std.app.ChildManaged => put_uleb(mut row, 1u64),
+            }
+        },
+        None => put_uleb(mut row, 0u64),
+    }
+}
+
+pub fn encode_declarations(
+    app_key: String,
+    rows: List[app_eval.AppProjectionRow],
+    sites: List[SiteSlot],
+    manifests: List[(String, Inline[u8, 32])],
+    perm_members: List[String],
+) -> Inline[u8, 32] {
+    let mut out: Bytes = list.new()
+    put_text(mut out, app_key)
+
+    let mut site_rows: List[Bytes] = list.with_capacity(list.len(sites))
+    for s in sites {
+        let mut row: Bytes = list.new()
+        put_text(mut row, s.key)
+        put_uleb(mut row, int.widen(s.kind))
+        let mut cs: List[Bytes] = list.with_capacity(list.len(s.consumers))
+        for c in s.consumers {
+            list.push(mut cs, encoded_string(clone(c)))
+        }
+        put_sorted(mut row, cs)
+        list.push(mut site_rows, take row)
+    }
+    put_sorted(mut out, site_rows)
+
+    let mut prov_rows: List[Bytes] = list.with_capacity(list.len(rows))
+    for r in rows {
+        let mut row: Bytes = list.new()
+        put_uleb(mut row, int.widen(r.kind))
+        put_text(mut row, r.key)
+        put_text(mut row, r.package)
+        put_text(mut row, r.slot)
+        put_text(mut row, r.value)
+        put_text(mut row, r.peer)
+        put_text(mut row, r.selector)
+        put_text(mut row, r.address)
+        put_uleb(mut row, int.widen(r.protocol))
+        put_uleb(mut row, if r.required { 1u64 } else { 0u64 })
+        put_uleb(mut row, if r.program { 1u64 } else { 0u64 })
+        put_uleb(mut row, r.amount)
+        put_uleb(mut row, r.publications)
+        encode_class_policy_and_front(mut row, r.class_policy, r.class_front)
+        list.push(mut prov_rows, take row)
+    }
+    put_sorted(mut out, prov_rows)
+
+    let mut man_rows: List[Bytes] = list.with_capacity(list.len(manifests))
+    for item in manifests {
+        let mut row: Bytes = list.new()
+        put_text(mut row, item.0)
+        put_digest(mut row, item.1)
+        list.push(mut man_rows, take row)
+    }
+    put_sorted(mut out, man_rows)
+
+    // Permissions: one entry per Host/Job/Local member key (0 offers when none declared)
+    let mut perm_rows: List[Bytes] = list.with_capacity(list.len(perm_members))
+    for mkey in perm_members {
+        let mut row: Bytes = list.new()
+        put_text(mut row, mkey)
+        put_uleb(mut row, 0u64)
+        list.push(mut perm_rows, take row)
+    }
+    put_sorted(mut out, perm_rows)
+
+    // Publications (0 entries when none declared)
+    put_uleb(mut out, 0u64)
+
+    domain_hash(b"hirsel.app-declaration.v1", out)
+}
+
+pub fn encode_requirements(min_ver: (u64, u64, u64)) -> Bytes {
+    let mut out: Bytes = list.new()
+    let ver_s = core_str(min_ver)
+    put_text(mut out, clone(ver_s))
+    put_text(mut out, ver_s)
+    put_digest(mut out, bundled_std_digest_inline())
+    // Toolchain packages beyond std (empty)
+    put_uleb(mut out, 0u64)
+    // Protocols: ["app@1"]
+    let protos: List[Bytes] = [encoded_string("app@1")]
+    put_sorted(mut out, protos)
+    take out
+}
+
+fn encode_payload_entry(
+    mut inv: Bytes,
+    mut body: Bytes,
+    mut left: u64,
+    kind: u8,
+    digest: Inline[u8, 32],
+    expanded: u64,
+    stored_bytes: Bytes,
+) -> Result[(), String] {
+    if expanded > left {
+        return Error("App exceeds 512 MiB")
+    }
+    left -= expanded
+    let slen = list.len(stored_bytes)
+    if slen > ARCHIVE_LIMIT || list.len(body) > ARCHIVE_LIMIT - slen {
+        return Error("stored App exceeds 512 MiB")
+    }
+    let wire_digest = std.sha256.hash(stored_bytes)
+    list.push(mut inv, kind)
+    put_digest(mut inv, digest)
+    put_uleb(mut inv, if kind == KIND_LIBRARY { 1u64 } else { 0u64 })
+    put_uleb(mut inv, slen)
+    put_digest(mut inv, wire_digest)
+    put_uleb(mut inv, expanded)
+    list.append(mut body, stored_bytes)
+    Ok(())
+}
+
+pub fn encode_archive(p: Portable) -> Result[Bytes, String] {
+    let count = list.len(p.libraries) + 1u64 + list.len(p.blobs)
+    if count > PAYLOAD_LIMIT {
+        return Error("too many App payloads")
+    }
+    let mut inv: Bytes = list.new()
+    put_uleb(mut inv, count)
+    let mut body: Bytes = list.new()
+    let mut left = ARCHIVE_LIMIT
+    let level = option.unwrap(std.zstd.checked_level(3u8))
+
+    for lib in p.libraries {
+        let mut frame: Bytes = list.new()
+        std.zstd.encode(mut frame, lib.1, level)
+        encode_payload_entry(
+            mut inv,
+            mut body,
+            mut left,
+            KIND_LIBRARY,
+            lib.0,
+            list.len(lib.1),
+            frame,
+        )?
+    }
+    encode_payload_entry(
+        mut inv,
+        mut body,
+        mut left,
+        KIND_APP,
+        p.root,
+        list.len(p.record),
+        clone(p.record),
+    )?
+    for blob in p.blobs {
+        encode_payload_entry(
+            mut inv,
+            mut body,
+            mut left,
+            KIND_BLOB,
+            blob.0,
+            list.len(blob.1),
+            clone(blob.1),
+        )?
+    }
+
+    let mut header: Bytes = list.new()
+    put_uleb(mut header, 0u64) // unsigned
+    list.append(mut header, inv)
+
+    let mut out: Bytes = list.new()
+    list.append(mut out, b"HIRSCLOS")
+    list.push(mut out, ARCHIVE_VERSION)
+    list.push(mut out, KIND_APP)
+    put_digest(mut out, p.root)
+    put_bytes(mut out, header)
+    if list.len(out) > HEADER_LIMIT || list.len(out) + list.len(body) > ARCHIVE_LIMIT {
+        return Error("App header or file over limit")
+    }
+    list.append(mut out, body)
+    Ok(take out)
+}
+
+pub fn is_app_prefix(raw: Bytes) -> bool {
+    if list.len(raw) < 10u64 {
+        return false
+    }
+    let magic = b"HIRSCLOS"
+    for i in 0u64 .. 8u64 {
+        if raw[i] != magic[i] {
+            return false
+        }
+    }
+    raw[8u64] == ARCHIVE_VERSION && raw[9u64] == KIND_APP
+}
+
+pub fn read_requirements(data: Bytes, mut at: u64) -> Result[(), String] {
+    let lang = read_text(data, mut at)?
+    if option.is_none(parse_core_ver(lang)) {
+        return Error("invalid language minimum")
+    }
+    let comp = read_text(data, mut at)?
+    if option.is_none(parse_core_ver(comp)) {
+        return Error("invalid compiler minimum")
+    }
+    let _ = read_digest(data, mut at)?
+    let pkg_n = read_count(data, mut at, PACKAGE_LIMIT)?
+    let mut seen_pkg: Map[String, bool] = map.new()
+    for _ in 0u64 .. pkg_n {
+        let name = read_text(data, mut at)?
+        if string.is_empty(name) || option.is_some(map.get(seen_pkg, name)) {
+            return Error("invalid toolchain requirement")
+        }
+        map.insert(mut seen_pkg, take name, true)
+        let _ = read_digest(data, mut at)?
+    }
+    let proto_n = read_count(data, mut at, PACKAGE_LIMIT)?
+    let mut seen_proto: Map[String, bool] = map.new()
+    for _ in 0u64 .. proto_n {
+        let name = read_text(data, mut at)?
+        if string.is_empty(name) || option.is_some(map.get(seen_proto, name)) {
+            return Error("invalid protocol requirement")
+        }
+        map.insert(mut seen_proto, take name, true)
+    }
+    Ok(())
+}
+
+pub fn unpack_record(
+    record: Bytes,
+    blobs_by_hex: Map[String, Bytes],
+    total_blobs: u64,
+) -> Result[(Map[String, Bytes], Map[String, bool]), String] {
+    let mut at = 0u64
+    if read_uleb(record, mut at)? != 1u64 {
+        return Error("unsupported App version")
+    }
+    read_requirements(record, mut at)?
+    if read_text(record, mut at)? != "app.hirsel" {
+        return Error("invalid App entry")
+    }
+    let mem_n = read_count(record, mut at, PACKAGE_LIMIT)?
+    for _ in 0u64 .. mem_n {
+        let _ = read_text(record, mut at)?
+        if read_count(record, mut at, 1u64)? == 1u64 {
+            let _ = read_digest(record, mut at)?
+        }
+    }
+    let edge_n = read_count(record, mut at, PAYLOAD_LIMIT)?
+    for _ in 0u64 .. edge_n {
+        let _ = read_text(record, mut at)?
+        let _ = read_text(record, mut at)?
+        let ek = read_count(record, mut at, 3u64)?
+        if ek == 2u64 {
+            let _ = read_digest(record, mut at)?
+            if read_count(record, mut at, 1u64)? == 1u64 {
+                let _ = read_digest(record, mut at)?
+            }
+        }
+    }
+    let mut path_tree: Map[String, PathTreeNode] = map.new()
+    let mut used_blobs: Map[String, bool] = map.new()
+    let mut used_count = 0u64
+    let mut left = ARCHIVE_LIMIT
+    let mut has_prev = false
+    let mut prev_order: Bytes = list.new()
+    let mut files_map: Map[String, Bytes] = map.new()
+    let mut dirs_map: Map[String, bool] = map.new()
+
+    let file_n = read_count(record, mut at, PAYLOAD_LIMIT)?
+    for _ in 0u64 .. file_n {
+        let name = read_text(record, mut at)?
+        asset_path_rule(clone(name))?
+        let order = encoded_string(clone(name))
+        if has_prev && !bytes_lt(prev_order, order) {
+            return Error("duplicate or unordered App file")
+        }
+        has_prev = true
+        prev_order = take order
+        if read_count(record, mut at, 1u64)? == 0u64 {
+            map.insert(mut dirs_map, take name, true)
+            continue
+        }
+        path_tree_insert(mut path_tree, clone(name))?
+        let size = read_count(record, mut at, left)?
+        left -= size
+        let digest = read_digest(record, mut at)?
+        let dhex = hcfg_edit.hex_of(digest)
+        let Some(blob) = map.get(blobs_by_hex, dhex) else {
+            return Error("missing App blob")
+        }
+        if list.len(blob) != size {
+            return Error("App file length mismatch")
+        }
+        if option.is_none(map.get(used_blobs, dhex)) {
+            map.insert(mut used_blobs, take dhex, true)
+            used_count += 1u64
+        }
+        map.insert(mut files_map, take name, clone(blob))
+    }
+    let _ = read_digest(record, mut at)?
+    if at != list.len(record) || used_count != total_blobs {
+        return Error("excess App bytes")
+    }
+    Ok((take files_map, take dirs_map))
+}

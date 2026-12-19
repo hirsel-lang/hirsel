@@ -1,4 +1,4 @@
-use super::{Designation, refusal, workspace};
+use super::{Designation, refusal};
 use crate::{CheckLibraryCaps, Limit, Refusal, parse_digest, workspace::Reader};
 use hirsel_core_ids::ContentHash;
 use std::collections::BTreeSet;
@@ -104,7 +104,7 @@ pub(super) fn run_sources(
     if let Err(error) = admit_sources(input, grant.bounds) {
         return refusal(error);
     }
-    let (tag, bytes) = workspace::run_worker(grant, WORKER_ARG, input, cancelled);
+    let (tag, bytes) = crate::os_worker::run_framed(grant, WORKER_ARG, input, cancelled);
     if tag == 0 && validate_prepared(&bytes, grant.bounds.max_packages).is_none() {
         return refusal(Refusal::Internal("invalid prepare_app worker reply".into()));
     }
@@ -125,7 +125,7 @@ pub(super) fn run(grant: &Designation, archive: &[u8], cancelled: &AtomicBool) -
     if let Err(error) = admit(archive, grant.bounds) {
         return refusal(error);
     }
-    let (tag, bytes) = workspace::run_worker(grant, WORKER_ARG, archive, cancelled);
+    let (tag, bytes) = crate::os_worker::run_framed(grant, WORKER_ARG, archive, cancelled);
     if tag == 0 && validate_reply(&bytes, grant.bounds.max_packages).is_none() {
         return refusal(Refusal::Internal("invalid check_app worker reply".into()));
     }

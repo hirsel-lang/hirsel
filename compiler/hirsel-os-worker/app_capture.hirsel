@@ -1,0 +1,1100 @@
+// Pure in-memory App portable closure collection (`collect_portable`) and
+// `HIRSCLOS` v1 kind=12 archive reopening (`reopen_archive`) for `hirsel-os-worker`.
+
+type RawPayload {
+    kind: u8,
+    digest: Inline[u8, 32],
+    expanded: u64,
+    stored: u64,
+    wire_digest: Inline[u8, 32],
+    bytes: Bytes,
+}
+
+pub type ReopenResult =
+    ReopenOk(app_codec.Portable)
+    | ReopenLimitInput
+    | ReopenErr(String)
+
+type FileTable {
+    entries_map: Map[String, app_codec.FileEntry],
+    entries_order: List[String],
+    blobs_map: Map[String, (Inline[u8, 32], Bytes)],
+    blob_hexes: List[String],
+    path_tree: Map[String, app_codec.PathTreeNode],
+    total_size: u64,
+}
+
+fn file_table_new() -> FileTable {
+    FileTable(
+        entries_map: map.new(),
+        entries_order: list.new(),
+        blobs_map: map.new(),
+        blob_hexes: list.new(),
+        path_tree: map.new(),
+        total_size: 0u64,
+    )
+}
+
+fn add_file(
+    mut ft: FileTable,
+    path: String,
+    data: Option[Bytes],
+) -> Result[(), String] {
+    app_codec.asset_path_rule(clone(path))?
+    if list.len(ft.entries_order) >= app_codec.PAYLOAD_LIMIT {
+        return Error("App file count exceeds 65536")
+    }
+    if option.is_some(map.get(ft.entries_map, path)) {
+        return Error("duplicate App destination")
+    }
+    match data {
+        Some(raw_data) => {
+            app_codec.path_tree_insert(mut ft.path_tree, clone(path))?
+            let sz = list.len(raw_data)
+            if sz > app_codec.ARCHIVE_LIMIT || ft.total_size > app_codec.ARCHIVE_LIMIT - sz {
+                return Error("App logical size exceeds 512 MiB")
+            }
+            ft.total_size += sz
+            let digest = std.sha256.hash(raw_data)
+            let dhex = hcfg_edit.hex_of(digest)
+            if option.is_none(map.get(ft.blobs_map, dhex)) {
+                map.insert(mut ft.blobs_map, clone(dhex), (digest, clone(raw_data)))
+                list.push(mut ft.blob_hexes, take dhex)
+            }
+            map.insert(
+                mut ft.entries_map,
+                clone(path),
+                app_codec.FileEntry(path: clone(path), is_file: true, len: sz, digest: digest),
+            )
+            list.push(mut ft.entries_order, clone(path))
+        },
+        None => {
+            let zero: Inline[u8, 32] = [0u8; 32]
+            map.insert(
+                mut ft.entries_map,
+                clone(path),
+                app_codec.FileEntry(path: clone(path), is_file: false, len: 0u64, digest: zero),
+            )
+            list.push(mut ft.entries_order, clone(path))
+        },
+    }
+    Ok(())
+}
+
+fn check_bundle_cycles(edges: Map[String, List[String]], nodes: List[String]) -> Result[(), String] {
+    let mut state: Map[String, u8] = map.new()
+    for start in nodes {
+        if option.unwrap_or(option.copied(map.get(state, start)), 0u8) != 0u8 {
+            continue
+        }
+        visit_bundle(start, edges, mut state)?
+    }
+    Ok(())
+}
+
+fn visit_bundle(
+    node: String,
+    edges: Map[String, List[String]],
+    mut state: Map[String, u8],
+) -> Result[(), String] {
+    map.insert(mut state, clone(node), 1u8)
+    if let Some(targets) = map.get(edges, node) {
+        let copy_targets = clone(targets)
+        for target in copy_targets {
+            let st = option.unwrap_or(option.copied(map.get(state, target)), 0u8)
+            if st == 1u8 {
+                return Error("circular bundle package: \(node) -> \(target)")
+            }
+            if st == 0u8 {
+                visit_bundle(clone(target), edges, mut state)?
+            }
+        }
+    }
+    map.insert(mut state, clone(node), 2u8)
+    Ok(())
+}
+
+fn check_asset_dir_grant(
+    owner: app_codec.PkgMeta,
+    files_map: Map[String, Bytes],
+    entry_override: String,
+    slot: String,
+) -> Result[(), String] {
+    if owner.has_driver {
+        return Ok(())
+    }
+    let (want_mod, want_fn) = if !string.is_empty(entry_override) {
+        match string.split_once(entry_override, ".") {
+            Some((m, f)) => (clone(m), clone(f)),
+            None => (clone(owner.program_module), clone(entry_override)),
+        }
+    } else {
+        (clone(owner.program_module), clone(owner.program_fn))
+    }
+    let mut found_src = false
+    let mut src_bytes: Bytes = list.new()
+    for (spath, smod) in owner.sources {
+        if smod == want_mod {
+            let full = app_codec.join_sel(owner.selector, spath)
+            if let Some(raw) = map.get(files_map, full) {
+                found_src = true
+                src_bytes = clone(raw)
+                break
+            }
+        }
+    }
+    if !found_src {
+        return Error("missing public entry")
+    }
+    let Ok(take parsed) = source.syntax.read(take src_bytes, 4194304u64) else {
+        return Error("missing public entry")
+    }
+    let mut found_fn = false
+    let mut dir_idx = 0u64
+    let mut found_slot = false
+    for i in 0u64 .. list.len(parsed.functions) {
+        let f = view parsed.functions[i]
+        if f.visibility != source.syntax.PUBLIC {
+            continue
+        }
+        let nsp = source.syntax.token(parsed, f.name).span
+        let fname = match string.view_utf8(
+            list.slice(parsed.source, int.widen(nsp.start), source.lex.end(nsp)),
+        ) {
+            Some(s) => clone(s),
+            None => "",
+        }
+        if fname != want_fn {
+            continue
+        }
+        found_fn = true
+        let lo: u64 = int.widen(f.params.start)
+        let hi: u64 = lo + int.widen(f.params.len)
+        for k in lo .. hi {
+            let param = view parsed.params[k]
+            let psp = source.syntax.token(parsed, param.name).span
+            let pname = match string.view_utf8(
+                list.slice(parsed.source, int.widen(psp.start), source.lex.end(psp)),
+            ) {
+                Some(s) => clone(s),
+                None => "",
+            }
+            let is_dir = match source.syntax.type_expr_of(parsed, param.ty) {
+                source.syntax.Named(name: ttok, ..) => {
+                    let tsp = source.syntax.token(parsed, ttok).span
+                    source.lex.spelled(parsed.source, tsp, "Dir")
+                },
+                _ => false,
+            }
+            if is_dir {
+                if pname == slot {
+                    found_slot = true
+                    break
+                }
+                dir_idx += 1u64
+            }
+        }
+        break
+    }
+    if !found_fn {
+        return Error("missing public entry")
+    }
+    if !found_slot {
+        return Error("missing Dir parameter")
+    }
+    if dir_idx >= list.len(owner.dir_grants) {
+        return Error("asset needs a read-only Dir grant")
+    }
+    let gkind = owner.dir_grants[dir_idx].0
+    if gkind != 1u8 && gkind != 2u8 {
+        return Error("asset needs a read-only Dir grant")
+    }
+    Ok(())
+}
+
+fn dir_exists_in_files(
+    files_map: Map[String, Bytes],
+    dirs_map: Map[String, bool],
+    dir_path: String,
+) -> bool {
+    if option.is_some(map.get(dirs_map, dir_path)) {
+        return true
+    }
+    let prefix = "\(dir_path)/"
+    for (k, _) in files_map {
+        if string.starts_with(k, prefix) {
+            return true
+        }
+    }
+    false
+}
+
+fn sort_libs_by_digest(mut xs: List[(Inline[u8, 32], Bytes)]) {
+    let n = list.len(xs)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0u64 && app_codec.digest_lt(xs[j].0, xs[j - 1u64].0) {
+            list.swap(mut xs, j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+type WorkspaceIndex {
+    pkg_by_sel: Map[String, app_codec.PkgMeta],
+    sel_by_id: Map[String, String],
+}
+
+fn discover_workspace_index(
+    root_manifest: Bytes,
+    files_map: Map[String, Bytes],
+    ws_deps: Map[String, app_codec.DepSpec],
+) -> Result[WorkspaceIndex, String] {
+    let root_doc = match source.hcfg.read(clone(root_manifest), hcfg_edit.hcfg_limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid root manifest"),
+    }
+    let root_kind = hcfg_edit.manifest_root_kind(root_doc)
+    let mut member_sels: List[String] = list.new()
+    if root_kind == 1u8 {
+        list.push(mut member_sels, ".")
+    } else if root_kind == 2u8 {
+        if let Ok(Some(mn)) = source.hcfg.field(root_doc, source.hcfg.root(), "members") {
+            let ln = source.hcfg.node(root_doc, mn)
+            if ln.kind == source.hcfg.LIST {
+                for i in 0u32 .. ln.count {
+                    if let Some(take ms) = hcfg_edit.cfg_text(root_doc, source.hcfg.child(root_doc, mn, i)) {
+                        list.push(mut member_sels, take ms)
+                    }
+                }
+            }
+        }
+        if let Ok(Some(rpn)) = source.hcfg.field(root_doc, source.hcfg.root(), "root_package") {
+            if option.is_some(hcfg_edit.cfg_some(root_doc, rpn)) {
+                list.push(mut member_sels, ".")
+            }
+        }
+    } else {
+        return Error("expected Package or Workspace manifest")
+    }
+
+    let mut pkg_by_sel: Map[String, app_codec.PkgMeta] = map.new()
+    let mut sel_by_id: Map[String, String] = map.new()
+    for sel in member_sels {
+        let mbytes = if sel == "." {
+            clone(root_manifest)
+        } else {
+            let mpath = "\(sel)/hirsel.hcfg"
+            let Some(raw) = map.get(files_map, mpath) else {
+                return Error("missing member manifest \(mpath)")
+            }
+            clone(raw)
+        }
+        let meta = app_manifest.parse_pkg_meta(clone(sel), mbytes, sel == ".", ws_deps)?
+        map.insert(mut sel_by_id, clone(meta.id), clone(sel))
+        map.insert(mut pkg_by_sel, clone(sel), take meta)
+    }
+    Ok(WorkspaceIndex(pkg_by_sel: take pkg_by_sel, sel_by_id: take sel_by_id))
+}
+
+type RowScan {
+    selectors: List[String],
+    assets_dirs: List[String],
+    sdks_dirs: List[String],
+    workdirs: List[String],
+    ceiling_sels: List[String],
+    perm_members: List[String],
+}
+
+fn scan_app_rows(
+    rows: List[app_eval.AppProjectionRow],
+    referenced_roots: List[String],
+    pkg_by_sel: Map[String, app_codec.PkgMeta],
+    files_map: Map[String, Bytes],
+    dirs_map: Map[String, bool],
+) -> Result[RowScan, String] {
+    let mut selectors: List[String] = list.new()
+    let mut assets_dirs: List[String] = list.new()
+    let mut sdks_dirs: List[String] = list.new()
+    let mut workdirs: List[String] = list.new()
+    let mut ceiling_sels: List[String] = list.new()
+    let mut perm_members: List[String] = list.new()
+    let mut bundle_edges: Map[String, List[String]] = map.new()
+    let mut bundle_nodes: List[String] = list.new()
+    let mut place_fns: Map[String, String] = map.new()
+    for r in rows {
+        if r.kind == 0u8 || r.kind == 1u8 || r.kind == 2u8 || r.kind == 13u8 || r.kind == 27u8 {
+            map.insert(mut place_fns, clone(r.key), clone(r.value))
+        }
+    }
+
+    for r in rows {
+        if !string.is_empty(r.package) {
+            if !app_codec.list_contains(selectors, r.package) {
+                list.push(mut selectors, clone(r.package))
+            }
+        }
+        if r.kind == 1u8 || r.kind == 2u8 || r.kind == 13u8 {
+            if !app_codec.list_contains(perm_members, r.key) {
+                list.push(mut perm_members, clone(r.key))
+            }
+        }
+        if r.kind == 4u8 || r.kind == 20u8 {
+            if !app_codec.list_contains(assets_dirs, r.value) {
+                list.push(mut assets_dirs, clone(r.value))
+            }
+            let Some(owner) = map.get(pkg_by_sel, r.package) else {
+                return Error("unknown member package")
+            }
+            let fn_ov = match map.get(place_fns, r.key) {
+                Some(s) => clone(s),
+                None => "",
+            }
+            check_asset_dir_grant(clone(owner), files_map, fn_ov, clone(r.slot))?
+        } else if r.kind == 5u8 {
+            if option.is_none(map.get(pkg_by_sel, r.value)) || r.package == r.value {
+                return Error("unknown or circular bundle package")
+            }
+            if !app_codec.list_contains(selectors, r.value) {
+                list.push(mut selectors, clone(r.value))
+            }
+            let mut outgoing = match map.get(bundle_edges, r.package) {
+                Some(xs) => clone(xs),
+                None => {
+                    list.push(mut bundle_nodes, clone(r.package))
+                    list.new()
+                },
+            }
+            list.push(mut outgoing, clone(r.value))
+            map.insert(mut bundle_edges, clone(r.package), take outgoing)
+            if let Some(owner) = map.get(pkg_by_sel, r.package) {
+                if !app_codec.list_contains(owner.exec_profiles, r.slot) {
+                    return Error("missing Exec profile")
+                }
+            }
+        } else if r.kind == 12u8 || r.kind == 14u8 || r.kind == 26u8 {
+            if r.kind == 14u8 && !r.required && option.is_none(map.get(pkg_by_sel, r.selector)) {
+                if !app_codec.list_contains(ceiling_sels, r.selector) {
+                    list.push(mut ceiling_sels, clone(r.selector))
+                }
+            } else {
+                if option.is_none(map.get(pkg_by_sel, r.selector)) {
+                    return Error("missing runnable template or tool package")
+                }
+                if !app_codec.list_contains(selectors, r.selector) {
+                    list.push(mut selectors, clone(r.selector))
+                }
+            }
+        } else if r.kind == 10u8 || r.kind == 22u8 || r.kind == 23u8 {
+            if !string.is_empty(r.selector) && !app_codec.list_contains(selectors, r.selector) {
+                list.push(mut selectors, clone(r.selector))
+            }
+            if !app_codec.list_contains(sdks_dirs, r.value) {
+                list.push(mut sdks_dirs, clone(r.value))
+            }
+        } else if r.kind == 11u8 {
+            if !dir_exists_in_files(files_map, dirs_map, clone(r.value)) {
+                return Error("missing workdir")
+            }
+            if !app_codec.list_contains(workdirs, r.value) {
+                list.push(mut workdirs, clone(r.value))
+            }
+        }
+        if r.kind != 14u8 && r.kind != 22u8 && r.kind != 23u8 && r.kind != 29u8 {
+            if !string.is_empty(r.package) && option.is_none(map.get(pkg_by_sel, r.package)) {
+                return Error("unknown member package")
+            }
+        }
+    }
+    check_bundle_cycles(bundle_edges, bundle_nodes)?
+
+    if let Some(root_pkg) = map.get(pkg_by_sel, ".") {
+        for (_, mod_name) in root_pkg.sources {
+            if app_codec.list_contains(referenced_roots, mod_name) {
+                if !app_codec.list_contains(selectors, ".") {
+                    list.push(mut selectors, ".")
+                }
+                break
+            }
+        }
+    }
+    Ok(RowScan(
+        selectors: take selectors,
+        assets_dirs: take assets_dirs,
+        sdks_dirs: take sdks_dirs,
+        workdirs: take workdirs,
+        ceiling_sels: take ceiling_sels,
+        perm_members: take perm_members,
+    ))
+}
+
+type BfsMembers {
+    reached_sels: List[String],
+    minimum: (u64, u64, u64),
+    edge_rows: List[Bytes],
+    seen_edges: Map[String, bool],
+    pending: List[(String, Inline[u8, 32])],
+    reached_selections: List[String],
+}
+
+fn bfs_workspace_members(
+    selectors: List[String],
+    ws: WorkspaceIndex,
+    published_sel: Map[String, Inline[u8, 32]],
+) -> Result[BfsMembers, String] {
+    let mut needed: List[String] = list.new()
+    for sel in selectors {
+        if option.is_some(map.get(ws.pkg_by_sel, sel)) {
+            list.push(mut needed, clone(sel))
+        }
+    }
+    let mut reached_map: Map[String, bool] = map.new()
+    let mut reached_sels: List[String] = list.new()
+    let mut minimum: (u64, u64, u64) = (0u64, 4u64, 4u64)
+    let mut edge_rows: List[Bytes] = list.new()
+    let mut seen_edges: Map[String, bool] = map.new()
+    let mut pending: List[(String, Inline[u8, 32])] = list.new()
+    let mut reached_selections: List[String] = list.new()
+
+    while !list.is_empty(needed) {
+        let Some(take sel) = list.pop(mut needed) else { break }
+        if option.is_some(map.get(reached_map, sel)) {
+            continue
+        }
+        map.insert(mut reached_map, clone(sel), true)
+        list.push(mut reached_sels, clone(sel))
+        let Some(meta) = map.get(ws.pkg_by_sel, sel) else {
+            return Error("unknown member package")
+        }
+        let m_copy = clone(meta)
+        if app_codec.core_gt(m_copy.min_hirsel, minimum) {
+            minimum = m_copy.min_hirsel
+        }
+        for dep in m_copy.deps {
+            let mut row: Bytes = list.new()
+            app_codec.put_text(mut row, sel)
+            if dep.kind == 0u8 {
+                let dep_id = "\(dep.package_name)@\(dep.major)"
+                app_codec.put_text(mut row, dep_id)
+                app_codec.put_uleb(mut row, 0u64)
+            } else if dep.kind == 1u8 {
+                let Some(target_sel) = app_codec.resolve_member_rel(clone(sel), clone(dep.path)) else {
+                    return Error("invalid path dependency \(dep.path)")
+                }
+                let Some(target_pkg) = map.get(ws.pkg_by_sel, target_sel) else {
+                    return Error("missing path dependency \(target_sel)")
+                }
+                app_codec.put_text(mut row, target_pkg.id)
+                app_codec.put_uleb(mut row, 1u64)
+                list.push(mut needed, clone(target_sel))
+            } else if dep.kind == 2u8 {
+                let dep_id = "\(dep.package_name)@\(dep.major)"
+                let Some(tested) = dep.root else {
+                    return Error("invalid published root for \(dep_id)")
+                }
+                app_codec.put_text(mut row, dep_id)
+                app_codec.put_uleb(mut row, 2u64)
+                app_codec.put_digest(mut row, tested)
+                list.push(mut pending, (clone(dep_id), tested))
+                if let Some(ws_sel) = map.get(ws.sel_by_id, dep_id) {
+                    app_codec.put_uleb(mut row, 0u64)
+                    list.push(mut needed, clone(ws_sel))
+                } else {
+                    let actual = match map.get(published_sel, dep_id) {
+                        Some(d) => clone(d),
+                        None => tested,
+                    }
+                    app_codec.put_uleb(mut row, 1u64)
+                    app_codec.put_digest(mut row, actual)
+                    list.push(mut pending, (clone(dep_id), actual))
+                    if !app_codec.list_contains(reached_selections, dep_id) {
+                        list.push(mut reached_selections, take dep_id)
+                    }
+                }
+            }
+            let ehex = hcfg_edit.hex_of(std.sha256.hash(row))
+            if option.is_none(map.get(seen_edges, ehex)) {
+                map.insert(mut seen_edges, take ehex, true)
+                list.push(mut edge_rows, take row)
+            }
+        }
+    }
+    Ok(BfsMembers(
+        reached_sels: take reached_sels,
+        minimum: minimum,
+        edge_rows: take edge_rows,
+        seen_edges: take seen_edges,
+        pending: take pending,
+        reached_selections: take reached_selections,
+    ))
+}
+
+fn collect_ceilings_and_libs(
+    ceiling_sels: List[String],
+    files_map: Map[String, Bytes],
+    libs_map: Map[String, Bytes],
+    ws_deps: Map[String, app_codec.DepSpec],
+    published_sel: Map[String, Inline[u8, 32]],
+    inherited: Map[String, String],
+    mut bfs: BfsMembers,
+    mut ft: FileTable,
+    mut manifests_list: List[(String, Inline[u8, 32])],
+) -> Result[List[(Inline[u8, 32], Bytes)], String] {
+    for csel in ceiling_sels {
+        let cpath = "\(csel)/hirsel.hcfg"
+        let Some(craw) = map.get(files_map, cpath) else {
+            return Error("missing ceiling manifest \(cpath)")
+        }
+        let cmeta = app_manifest.parse_pkg_meta(clone(csel), clone(craw), false, ws_deps)?
+        if !list.is_empty(cmeta.sources) || !list.is_empty(cmeta.foreign_files) {
+            return Error("expected a manifest-only template")
+        }
+        for dep in cmeta.deps {
+            if dep.kind == 2u8 {
+                let dep_id = "\(dep.package_name)@\(dep.major)"
+                let Some(rt) = dep.root else {
+                    return Error("invalid ceiling root")
+                }
+                list.push(mut bfs.pending, (take dep_id, rt))
+            } else if dep.kind != 0u8 {
+                return Error("invalid template dependency")
+            }
+        }
+        let norm_c = app_manifest.normalize_manifest(
+            clone(craw),
+            bfs.reached_sels,
+            bfs.reached_selections,
+            inherited,
+        )?
+        list.push(mut manifests_list, (clone(csel), std.sha256.hash(norm_c)))
+        add_file(mut ft, cpath, Some(take norm_c))?
+        let mut row: Bytes = list.new()
+        app_codec.put_text(mut row, csel)
+        app_codec.put_text(mut row, "\(cmeta.name)@\(cmeta.version)")
+        app_codec.put_uleb(mut row, 3u64)
+        let ehex = hcfg_edit.hex_of(std.sha256.hash(row))
+        if option.is_none(map.get(bfs.seen_edges, ehex)) {
+            map.insert(mut bfs.seen_edges, take ehex, true)
+            list.push(mut bfs.edge_rows, take row)
+        }
+    }
+
+    let policy = reader.content.policy(reader.content.Release(major: 0, minor: 0, patch: 0))
+    let mut libs_seen: Map[String, bool] = map.new()
+    let mut libs_out: List[(Inline[u8, 32], Bytes)] = list.new()
+    while !list.is_empty(bfs.pending) {
+        let Some((take expected_id, root)) = list.pop(mut bfs.pending) else { break }
+        let hex = hcfg_edit.hex_of(root)
+        if option.is_some(map.get(libs_seen, hex)) {
+            continue
+        }
+        if list.len(bfs.reached_sels) + list.len(ceiling_sels) + list.len(libs_out)
+            >= app_codec.PACKAGE_LIMIT {
+            return Error("App package count exceeds 4096")
+        }
+        let Some(raw_lib) = map.get(libs_map, hex) else {
+            return Error("missing App library sha256:\(hex)")
+        }
+        let actual_root = hcfg_edit.library_root_digest(raw_lib)
+        if !hcfg_edit.digest_eq(actual_root, root) {
+            return Error("wrong App library identity")
+        }
+        let dec = match reader.content.decode_verified(clone(raw_lib), policy, "") {
+            Ok(take a) => take a,
+            Error(take why) => return Error(take why),
+        }
+        let dec_id = "\(dec.name)@\(dec.major)"
+        if dec_id != expected_id {
+            return Error("wrong App library identity")
+        }
+        for b in dec.bindings {
+            if b.tag != 0u64 {
+                let dep_id = "\(b.name)@\(b.major)"
+                let mut pin: Inline[u8, 32] = [0u8; 32]
+                for k in 0u64 .. 32u64 {
+                    pin[k] = raw_lib[b.pin + k]
+                }
+                list.push(mut bfs.pending, (clone(dep_id), pin))
+                if let Some(actual) = map.get(published_sel, dep_id) {
+                    if !app_codec.list_contains(bfs.reached_selections, dep_id) {
+                        list.push(mut bfs.reached_selections, clone(dep_id))
+                    }
+                    list.push(mut bfs.pending, (take dep_id, clone(actual)))
+                }
+            }
+        }
+        map.insert(mut libs_seen, take hex, true)
+        list.push(mut libs_out, (root, clone(raw_lib)))
+    }
+    Ok(take libs_out)
+}
+
+fn collect_member_and_asset_files(
+    root_manifest: Bytes,
+    files_map: Map[String, Bytes],
+    dirs_map: Map[String, bool],
+    pkg_by_sel: Map[String, app_codec.PkgMeta],
+    inherited: Map[String, String],
+    mut reached_sels: List[String],
+    reached_selections: List[String],
+    mut assets_dirs: List[String],
+    sdks_dirs: List[String],
+    mut ft: FileTable,
+    mut manifests_list: List[(String, Inline[u8, 32])],
+) -> Result[List[(String, Option[Inline[u8, 32]])], String] {
+    let root_bytes = app_manifest.normalize_manifest(
+        clone(root_manifest),
+        reached_sels,
+        reached_selections,
+        inherited,
+    )?
+    let root_man_hash = std.sha256.hash(root_bytes)
+    add_file(mut ft, "hirsel.hcfg", Some(take root_bytes))?
+
+    app_codec.sort_strings(mut reached_sels)
+    let mut members_out: List[(String, Option[Inline[u8, 32]])] = list.new()
+    for sel in reached_sels {
+        let Some(meta) = map.get(pkg_by_sel, sel) else {
+            return Error("missing reached member")
+        }
+        let m_copy = clone(meta)
+        if sel != "." {
+            let mpath = "\(sel)/hirsel.hcfg"
+            let norm_m = app_manifest.normalize_manifest(
+                clone(m_copy.raw_manifest),
+                reached_sels,
+                reached_selections,
+                inherited,
+            )?
+            list.push(mut manifests_list, (clone(sel), std.sha256.hash(norm_m)))
+            add_file(mut ft, mpath, Some(take norm_m))?
+        } else {
+            list.push(mut manifests_list, (".", root_man_hash))
+        }
+        for (spath, _) in m_copy.sources {
+            let full = app_codec.join_sel(sel, spath)
+            let Some(raw) = map.get(files_map, full) else {
+                return Error("missing App source file \(full)")
+            }
+            add_file(mut ft, full, Some(clone(raw)))?
+        }
+        for apath in m_copy.assets {
+            let full = app_codec.join_sel(sel, apath)
+            let Some(raw) = map.get(files_map, full) else {
+                return Error("missing App package asset \(full)")
+            }
+            add_file(mut ft, full, Some(clone(raw)))?
+        }
+        for fpath in m_copy.foreign_files {
+            let full = app_codec.join_sel(sel, fpath)
+            let Some(raw) = map.get(files_map, full) else {
+                return Error("missing App foreign file \(full)")
+            }
+            add_file(mut ft, full, Some(clone(raw)))?
+        }
+        let mroot_opt: Option[Inline[u8, 32]] = if app_codec.is_local_name(m_copy.name) {
+            None
+        } else {
+            return Error("non-local workspace member root calculation unsupported in worker")
+        }
+        list.push(mut members_out, (clone(sel), mroot_opt))
+    }
+
+    app_codec.sort_strings(mut assets_dirs)
+    for adir in assets_dirs {
+        for sdir in sdks_dirs {
+            if app_codec.is_prefix_overlap(clone(adir), clone(sdir)) {
+                return Error("SDK output overlaps App assets")
+            }
+        }
+        let prefix = "\(adir)/"
+        let mut matched_files: List[String] = list.new()
+        for (k, _) in files_map {
+            if string.starts_with(k, prefix) {
+                list.push(mut matched_files, clone(k))
+            }
+        }
+        if list.is_empty(matched_files) && option.is_none(map.get(dirs_map, adir)) {
+            return Error("missing asset directory \(adir)")
+        }
+        if option.is_none(map.get(ft.entries_map, adir)) {
+            add_file(mut ft, clone(adir), None)?
+        }
+        app_codec.sort_strings(mut matched_files)
+        for mf in matched_files {
+            if let Some(raw) = map.get(files_map, mf) {
+                add_file(mut ft, clone(mf), Some(clone(raw)))?
+            }
+        }
+    }
+    Ok(take members_out)
+}
+
+fn assemble_portable(
+    app_key: String,
+    rows: List[app_eval.AppProjectionRow],
+    sites: List[app_codec.SiteSlot],
+    manifests_list: List[(String, Inline[u8, 32])],
+    perm_members: List[String],
+    minimum: (u64, u64, u64),
+    members_out: List[(String, Option[Inline[u8, 32]])],
+    edge_rows: List[Bytes],
+    ft: FileTable,
+    mut libs_out: List[(Inline[u8, 32], Bytes)],
+) -> app_codec.Portable {
+    let requirements = app_codec.encode_requirements(minimum)
+    let declarations = app_codec.encode_declarations(
+        app_key,
+        rows,
+        sites,
+        manifests_list,
+        perm_members,
+    )
+
+    let mut rec: Bytes = list.new()
+    app_codec.put_uleb(mut rec, 1u64)
+    list.append(mut rec, requirements)
+    app_codec.put_text(mut rec, "app.hirsel")
+
+    let mut mem_rows: List[Bytes] = list.with_capacity(list.len(members_out))
+    for item in members_out {
+        let mut row: Bytes = list.new()
+        app_codec.put_text(mut row, item.0)
+        match item.1 {
+            Some(d) => {
+                app_codec.put_uleb(mut row, 1u64)
+                app_codec.put_digest(mut row, d)
+            },
+            None => app_codec.put_uleb(mut row, 0u64),
+        }
+        list.push(mut mem_rows, take row)
+    }
+    app_codec.put_sorted(mut rec, mem_rows)
+    app_codec.put_sorted(mut rec, edge_rows)
+
+    let mut file_rows: List[Bytes] = list.with_capacity(list.len(ft.entries_order))
+    let mut files_out: List[app_codec.FileEntry] = list.with_capacity(list.len(ft.entries_order))
+    for ep in ft.entries_order {
+        if let Some(fe) = map.get(ft.entries_map, ep) {
+            let mut row: Bytes = list.new()
+            app_codec.put_text(mut row, fe.path)
+            app_codec.put_uleb(mut row, if fe.is_file { 1u64 } else { 0u64 })
+            if fe.is_file {
+                app_codec.put_uleb(mut row, fe.len)
+                app_codec.put_digest(mut row, fe.digest)
+            }
+            list.push(mut file_rows, take row)
+            list.push(mut files_out, clone(fe))
+        }
+    }
+    app_codec.put_sorted(mut rec, file_rows)
+    app_codec.put_digest(mut rec, declarations)
+
+    let root = app_codec.domain_hash(b"hirsel.app-root.v1", rec)
+
+    sort_libs_by_digest(mut libs_out)
+    let mut lib_roots_hex: List[String] = list.with_capacity(list.len(libs_out))
+    for lib in libs_out {
+        list.push(mut lib_roots_hex, hcfg_edit.hex_of(lib.0))
+    }
+
+    let mut blobs_out: List[(Inline[u8, 32], Bytes)] = list.with_capacity(list.len(ft.blob_hexes))
+    for bh in ft.blob_hexes {
+        if let Some(pair) = map.get(ft.blobs_map, bh) {
+            list.push(mut blobs_out, clone(pair))
+        }
+    }
+    sort_libs_by_digest(mut blobs_out)
+
+    app_codec.Portable(
+        root: root,
+        declarations: declarations,
+        requirements: take requirements,
+        record: take rec,
+        files: take files_out,
+        blobs: take blobs_out,
+        libraries: clone(libs_out),
+        members: clone(members_out),
+        lib_roots_hex: take lib_roots_hex,
+    )
+}
+
+pub fn collect_portable(
+    files_map: Map[String, Bytes],
+    dirs_map: Map[String, bool],
+    libs_map: Map[String, Bytes],
+) -> Result[app_codec.Portable, String] {
+    let Some(app_src) = map.get(files_map, "app.hirsel") else {
+        return Error("missing app.hirsel")
+    }
+    let Some(root_manifest) = map.get(files_map, "hirsel.hcfg") else {
+        return Error("missing hirsel.hcfg")
+    }
+
+    let (app_key, rows, referenced_roots) = match app_eval.eval_app_in_process(
+        "app.hirsel",
+        clone(app_src),
+        files_map,
+    ) {
+        app_eval.AppEvalOk(key: take k, rows: take rs, referenced_roots: take rr, ..) => (
+            take k,
+            take rs,
+            take rr,
+        ),
+        app_eval.AppEvalError(category: take c, message: take m, ..) => {
+            return Error("\(c): \(m)")
+        },
+    }
+
+    let sites = app_codec.collect_sites(rows)?
+    let inherited = app_manifest.extract_workspace_inherited(clone(root_manifest))?
+    let ws_deps = app_manifest.parse_workspace_deps(clone(root_manifest))?
+    let lock_opt = match map.get(files_map, "hirsel.lock") {
+        Some(b) => Some(clone(b)),
+        None => None,
+    }
+    let published_sel = app_manifest.parse_selections(clone(root_manifest), lock_opt)?
+    let ws = discover_workspace_index(clone(root_manifest), files_map, ws_deps)?
+    let scan = scan_app_rows(rows, referenced_roots, ws.pkg_by_sel, files_map, dirs_map)?
+    let mut bfs = bfs_workspace_members(scan.selectors, ws, published_sel)?
+    if list.len(bfs.reached_sels) + list.len(scan.ceiling_sels) > app_codec.PACKAGE_LIMIT {
+        return Error("App package count exceeds 4096")
+    }
+
+    let mut ft = file_table_new()
+    let mut manifests_list: List[(String, Inline[u8, 32])] = list.new()
+    add_file(mut ft, "app.hirsel", Some(clone(app_src)))?
+    for wd in scan.workdirs {
+        if option.is_none(map.get(ft.entries_map, wd)) {
+            add_file(mut ft, clone(wd), None)?
+        }
+    }
+
+    let mut libs_out = collect_ceilings_and_libs(
+        scan.ceiling_sels,
+        files_map,
+        libs_map,
+        ws_deps,
+        published_sel,
+        inherited,
+        mut bfs,
+        mut ft,
+        mut manifests_list,
+    )?
+    let mut reached_sels = clone(bfs.reached_sels)
+    let mut assets_dirs = clone(scan.assets_dirs)
+    let members_out = collect_member_and_asset_files(
+        clone(root_manifest),
+        files_map,
+        dirs_map,
+        ws.pkg_by_sel,
+        inherited,
+        mut reached_sels,
+        bfs.reached_selections,
+        mut assets_dirs,
+        scan.sdks_dirs,
+        mut ft,
+        mut manifests_list,
+    )?
+
+    Ok(assemble_portable(
+        take app_key,
+        rows,
+        sites,
+        manifests_list,
+        scan.perm_members,
+        bfs.minimum,
+        members_out,
+        bfs.edge_rows,
+        ft,
+        mut libs_out,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// In-memory `HIRSCLOS` v1 kind=12 archive reopener
+// ---------------------------------------------------------------------------
+
+pub fn reopen_archive(archive_bytes: Bytes, max_packages: u64) -> ReopenResult {
+    if list.is_empty(archive_bytes) {
+        return ReopenErr("empty App archive")
+    }
+    if list.len(archive_bytes) > app_codec.ARCHIVE_LIMIT
+        || !app_codec.is_app_prefix(archive_bytes) {
+        return ReopenErr("unsupported or oversized App archive")
+    }
+    let mut body_at = 10u64
+    let root = match app_codec.read_digest(archive_bytes, mut body_at) {
+        Ok(d) => d,
+        Error(take e) => return ReopenErr(take e),
+    }
+    let header = match app_codec.read_bytes(archive_bytes, mut body_at, app_codec.HEADER_LIMIT) {
+        Ok(take h) => take h,
+        Error(take e) => return ReopenErr(take e),
+    }
+    if body_at > app_codec.HEADER_LIMIT {
+        return ReopenErr("App header exceeds 8 MiB")
+    }
+    let mut hdr_at = 0u64
+    let signed_flag = match app_codec.read_count(header, mut hdr_at, 1u64) {
+        Ok(v) => v,
+        Error(take e) => return ReopenErr(take e),
+    }
+    if signed_flag == 1u64 {
+        return ReopenErr("embedded App signatures require wire proof verification")
+    }
+    let payload_count = match app_codec.read_count(header, mut hdr_at, app_codec.PAYLOAD_LIMIT) {
+        Ok(v) => v,
+        Error(take e) => return ReopenErr(take e),
+    }
+    let mut payloads: List[RawPayload] = list.with_capacity(payload_count)
+    let mut has_prev = false
+    let mut prev_kind = 0u8
+    let mut prev_digest: Inline[u8, 32] = [0u8; 32]
+    let mut left = app_codec.ARCHIVE_LIMIT
+    let mut packages = 0u64
+
+    for _ in 0u64 .. payload_count {
+        let kind_slice = match app_codec.read_take(header, mut hdr_at, 1u64) {
+            Ok(take s) => take s,
+            Error(take e) => return ReopenErr(take e),
+        }
+        let kind = kind_slice[0u64]
+        let key_digest = match app_codec.read_digest(header, mut hdr_at) {
+            Ok(d) => d,
+            Error(take e) => return ReopenErr(take e),
+        }
+        let is_lib = kind == app_codec.KIND_LIBRARY
+        let valid_kind = is_lib || kind == app_codec.KIND_APP || kind == app_codec.KIND_BLOB
+        let comp_flag = match app_codec.read_uleb(header, mut hdr_at) {
+            Ok(v) => v,
+            Error(take e) => return ReopenErr(take e),
+        }
+        if !valid_kind || comp_flag != (if is_lib { 1u64 } else { 0u64 }) {
+            return ReopenErr("unsupported App payload")
+        }
+        let stored = match app_codec.read_count(header, mut hdr_at, app_codec.ARCHIVE_LIMIT) {
+            Ok(v) => v,
+            Error(take e) => return ReopenErr(take e),
+        }
+        let wire_digest = match app_codec.read_digest(header, mut hdr_at) {
+            Ok(d) => d,
+            Error(take e) => return ReopenErr(take e),
+        }
+        let exp_limit = if is_lib { app_codec.CONTENT_LIMIT } else { app_codec.ARCHIVE_LIMIT }
+        let expanded = match app_codec.read_count(header, mut hdr_at, exp_limit) {
+            Ok(v) => v,
+            Error(take e) => return ReopenErr(take e),
+        }
+        if !is_lib && stored != expanded {
+            return ReopenErr("wrong raw App length")
+        }
+        if has_prev && !app_codec.key_lt(prev_kind, prev_digest, kind, key_digest) {
+            return ReopenErr("duplicate or unordered App payload")
+        }
+        has_prev = true
+        prev_kind = kind
+        prev_digest = key_digest
+        if expanded > left {
+            return ReopenErr("App exceeds 512 MiB")
+        }
+        left -= expanded
+        if is_lib {
+            if packages >= max_packages {
+                return ReopenLimitInput
+            }
+            packages += 1u64
+            if packages > app_codec.PACKAGE_LIMIT {
+                return ReopenErr("too many App libraries")
+            }
+        }
+        let payload_bytes = match app_codec.read_take(archive_bytes, mut body_at, stored) {
+            Ok(take b) => take b,
+            Error(take e) => return ReopenErr(take e),
+        }
+        if !hcfg_edit.digest_eq(std.sha256.hash(payload_bytes), wire_digest) {
+            return ReopenErr("App wire digest mismatch")
+        }
+        list.push(
+            mut payloads,
+            RawPayload(
+                kind: kind,
+                digest: key_digest,
+                expanded: expanded,
+                stored: stored,
+                wire_digest: wire_digest,
+                bytes: take payload_bytes,
+            ),
+        )
+    }
+    if hdr_at != list.len(header) || body_at != list.len(archive_bytes) {
+        return ReopenErr("trailing App archive bytes")
+    }
+
+    let policy = reader.content.policy(reader.content.Release(major: 0, minor: 0, patch: 0))
+    let mut blobs_by_hex: Map[String, Bytes] = map.new()
+    let mut total_blobs = 0u64
+    let mut record_opt: Option[Bytes] = None
+    let mut libs_map: Map[String, Bytes] = map.new()
+    let mut archive_lib_hexes: List[String] = list.new()
+
+    for p in payloads {
+        if p.kind == app_codec.KIND_APP {
+            if !hcfg_edit.digest_eq(p.digest, root)
+                || !hcfg_edit.digest_eq(app_codec.domain_hash(b"hirsel.app-root.v1", p.bytes), root) {
+                return ReopenErr("invalid App payload digest")
+            }
+            record_opt = Some(clone(p.bytes))
+        } else if p.kind == app_codec.KIND_BLOB {
+            if !hcfg_edit.digest_eq(p.digest, p.wire_digest) {
+                return ReopenErr("invalid App payload digest")
+            }
+            let bhex = hcfg_edit.hex_of(p.digest)
+            map.insert(mut blobs_by_hex, take bhex, clone(p.bytes))
+            total_blobs += 1u64
+        } else if p.kind == app_codec.KIND_LIBRARY {
+            let mut decoded: Bytes = list.new()
+            if let Error(_) = std.zstd.decode(mut decoded, p.bytes, app_codec.CONTENT_LIMIT, 8388608u64) {
+                return ReopenErr("invalid compressed App library")
+            }
+            if list.len(decoded) != p.expanded {
+                return ReopenErr("App library size mismatch")
+            }
+            let actual_root = hcfg_edit.library_root_digest(decoded)
+            if !hcfg_edit.digest_eq(actual_root, p.digest) {
+                return ReopenErr("invalid App library digest")
+            }
+            if let Error(take why) = reader.content.decode_verified(clone(decoded), policy, "") {
+                return ReopenErr(take why)
+            }
+            let lhex = hcfg_edit.hex_of(p.digest)
+            map.insert(mut libs_map, clone(lhex), take decoded)
+            list.push(mut archive_lib_hexes, take lhex)
+        } else {
+            return ReopenErr("invalid App payload digest")
+        }
+    }
+
+    let Some(take record) = record_opt else {
+        return ReopenErr("missing App root record")
+    }
+    let (files_map, dirs_map) = match app_codec.unpack_record(clone(record), blobs_by_hex, total_blobs) {
+        Ok((take fm, take dm)) => (take fm, take dm),
+        Error(take e) => return ReopenErr(take e),
+    }
+    let content = match collect_portable(files_map, dirs_map, libs_map) {
+        Ok(take c) => take c,
+        Error(take e) => return ReopenErr(take e),
+    }
+    if !app_codec.bytes_eq(content.record, record)
+        || list.len(content.lib_roots_hex) != list.len(archive_lib_hexes) {
+        return ReopenErr("App closure or declaration mismatch")
+    }
+    app_codec.sort_strings(mut archive_lib_hexes)
+    for i in 0u64 .. list.len(archive_lib_hexes) {
+        if content.lib_roots_hex[i] != archive_lib_hexes[i] {
+            return ReopenErr("App closure or declaration mismatch")
+        }
+    }
+    ReopenOk(take content)
+}

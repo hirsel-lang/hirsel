@@ -277,8 +277,9 @@ impl Service {
         self
     }
 
-    /// Serve OS compiler worker commands (`--hirsel-plan-dependencies`) with
-    /// the pinned `worker`, verifying it before every run.
+    /// Serve OS compiler worker commands (`--hirsel-plan-dependencies`,
+    /// `--hirsel-check-app`) with the pinned `worker`, verifying it before every
+    /// run.
     pub fn with_os_worker(mut self, worker: PinnedWorker) -> Self {
         self.os_worker = Ok(pinned::Pinned::new(os_worker::WORKER_NAME, worker));
         self
@@ -300,7 +301,7 @@ impl Service {
                 Ok((pinned, _)) => pinned.verify(),
                 Err(why) => Err(unavailable(why)),
             },
-            grant::dependencies::WORKER_ARG => match &self.os_worker {
+            grant::dependencies::WORKER_ARG | grant::app::WORKER_ARG => match &self.os_worker {
                 Ok(pinned) => pinned.verify(),
                 Err(why) => Err(unavailable(why)),
             },
