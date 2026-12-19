@@ -331,3 +331,116 @@ fn resident_references_preserve_arm_and_scale_across_shifted_members() -> Result
     }
     Ok(())
 }
+
+fn unit_bytes(units: List[(String, String)], at: u64) -> u64 { list.len(string.as_bytes(units[at].1)) }
+
+// Read `units` once against `prior` and commit; the read must match a fresh read.
+fn observed_read(mut prior: check.SourceReads, units: List[(String, String)], keep: bool) -> check.SourceReads {
+    let mut names: List[String] = list.new()
+    let mut ends: List[u64] = list.new()
+    let mut raw: Bytes = list.new()
+    for u in units {
+        list.push(mut names, clone(u.0))
+        list.append(mut raw, string.as_bytes(u.1))
+        list.push(mut ends, list.len(raw))
+    }
+    let mut next = check.source_reads(keep)
+    let Ok(take m) = check.read_resident(take raw, names, ends, 1048576, false, prior, mut next) else {
+        fail("read refused")
+    }
+    equal_read(m, inc_read_units(units))
+    take next
+}
+
+fn assert_work(r: check.SourceReads, scanned: u64, size: u64, parsed: u64) {
+    let w = check.read_work(r)
+    assert(w.scanned == scanned && w.scanned_bytes == size && w.parsed == parsed)
+    assert(check.worker_units(r) == 0 && check.parallel_fallbacks(r) == 0)
+}
+
+@test
+fn one_read_lexes_and_parses_each_changed_original_once() -> Result[(), ()] {
+    let a = "pub fn first() -> u64 { 7 }\n"
+    let b = "// string.join\npub fn second(v: u64) -> u64 { v + 1 }\n"
+    let c = "type P { x: u64 }\nfn shape() -> P { P(x: 1) }\n"
+    let base: List[(String, String)] = [("a", clone(a)), ("b", clone(b)), ("c", clone(c))]
+    let total = unit_bytes(base, 0) + unit_bytes(base, 1) + unit_bytes(base, 2)
+    let mut prior = check.source_reads(true)
+    let cold = observed_read(mut prior, base, true)
+    assert_work(cold, 3, total, 3)
+    check.commit_reads(mut prior, take cold)
+    let same = observed_read(mut prior, base, true)
+    assert_work(same, 0, 0, 0)
+    assert(check.read_work(same).tail_scanned == 0 && check.read_work(same).tail_parsed == 0)
+    check.commit_reads(mut prior, take same)
+    // An equal-length body edit, then a signature edit, each touch only their own unit.
+    let body: List[(String, String)] = [("a", swap(a, "7", "8")), ("b", clone(b)), ("c", clone(c))]
+    let edited = observed_read(mut prior, body, true)
+    assert_work(edited, 1, unit_bytes(body, 0), 1)
+    check.commit_reads(mut prior, take edited)
+    let sig: List[(String, String)] = [("a", swap(a, "7", "8")), ("b", swap(b, "v: u64", "v: u32")), ("c", clone(c))]
+    let signed = observed_read(mut prior, sig, true)
+    assert_work(signed, 1, unit_bytes(sig, 1), 1)
+    check.commit_reads(mut prior, take signed)
+    // A library use the request never had adds a generated unit, lexed after the originals.
+    let uses: List[(String, String)] = [("a", swap(a, "7", "8")), ("b", clone(sig[1].1)),
+        ("c", "type P { x: u64 }\nfn shape() -> P { let s = string.join([], \"\")\n P(x: 1) }\n")]
+    let widened = observed_read(mut prior, uses, true)
+    assert_work(widened, 1, unit_bytes(uses, 2), 1)
+    assert(check.read_work(widened).tail_scanned > 0)
+    check.commit_reads(mut prior, take widened)
+    // A codec use reads its originals once on the serial path as well.
+    let codecs: List[(String, String)] = [("a", swap(a, "7", "8")), ("b", clone(sig[1].1)),
+        ("c", "type P { x: u64 }\nfn shape() -> u64 { let k: codec.Codec[P] = codec.of()\n 1 }\n")]
+    let derived = observed_read(mut prior, codecs, true)
+    assert_work(derived, 1, unit_bytes(codecs, 2), 1)
+    check.commit_reads(mut prior, take derived)
+    Ok(())
+}
+
+@test
+fn a_lexical_fault_ends_the_shared_scan_and_keeps_the_last_good_rows() -> Result[(), ()] {
+    let a = "pub fn first() -> u64 { 7 }\n"
+    let b = "pub fn second() -> u64 { 8 }\n"
+    let base: List[(String, String)] = [("a", clone(a)), ("b", clone(b))]
+    let mut prior = check.source_reads(true)
+    let cold = observed_read(mut prior, base, true)
+    check.commit_reads(mut prior, take cold)
+    // A syntax error in the first unit still loses to the second unit's lexical fault.
+    let bad_a = "fn (\n"
+    let bad_b = "fn f() { \"\n"
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(bad_a))
+    list.append(mut raw, string.as_bytes(bad_b))
+    let ends: List[u64] = [list.len(string.as_bytes(bad_a)), list.len(raw)]
+    let mut next = check.source_reads(true)
+    let Error(source.syntax.Lexical(r)) = check.read_resident(take raw, ["a", "b"], ends, 1048576, false, prior, mut next) else {
+        fail("expected a lexical fault")
+    }
+    assert(int.widen::[u32, u64](r.span.start) == list.len(string.as_bytes(bad_a)) + 9)
+    let repaired = observed_read(mut prior, base, true)
+    assert_work(repaired, 0, 0, 0)
+    Ok(())
+}
+
+@test
+fn sixteen_originals_parse_in_workers_or_once_serially_never_both() -> Result[(), ()] {
+    for n in [15u64, 16u64] {
+        let mut units: List[(String, String)] = list.new()
+        for i in 0u64 .. n {
+            list.push(mut units, ("m\(i)", "pub fn f\(i)() -> u64 { \(i) }\n"))
+        }
+        let mut empty = check.source_reads(false)
+        let once = observed_read(mut empty, units, false)
+        let w = check.read_work(once)
+        let workers = check.worker_units(once)
+        if n == 15 {
+            assert(workers == 0 && check.parallel_fallbacks(once) == 0 && w.scanned == 15 && w.parsed == 15)
+        } else if workers > 0 {
+            assert(workers == 16 && w.scanned == 0 && w.parsed == 0 && check.parallel_fallbacks(once) == 0)
+        } else {
+            assert(w.scanned == 16 && w.parsed == 16 && check.parallel_fallbacks(once) <= 1)
+        }
+    }
+    Ok(())
+}

@@ -12,19 +12,32 @@ type LibraryUses {
 pub opaque type SourceReads {
     keep: bool,
     rows: source.syntax.Reads,
-    uses: List[LibraryUses]
+    uses: List[LibraryUses],
+    workers: u64,
+    fallbacks: u64
 }
 
 pub fn source_reads(keep: bool) -> SourceReads {
-    SourceReads(keep: keep, rows: source.syntax.reads(keep), uses: list.new())
+    SourceReads(keep: keep, rows: source.syntax.reads(keep), uses: list.new(), workers: 0, fallbacks: 0)
 }
 
 pub fn reused_units(r: SourceReads) -> u64 { source.syntax.reused_units(r.rows) }
 
+/// The serial scan and parse work of the last read.
+pub fn read_work(r: SourceReads) -> source.syntax.ReadWork { source.syntax.read_work(r.rows) }
+
+/// Original units the last read parsed in worker processes.
+pub fn worker_units(r: SourceReads) -> u64 { r.workers }
+
+/// Parallel parses the last read abandoned for the serial path.
+pub fn parallel_fallbacks(r: SourceReads) -> u64 { r.fallbacks }
+
 pub fn commit_reads(mut prior: SourceReads, take next: SourceReads) {
-    let SourceReads(keep: _, rows: take rows, uses: take uses) = take next
+    let SourceReads(keep: _, rows: take rows, uses: take uses, workers: workers, fallbacks: fallbacks) = take next
     source.syntax.commit_reads(mut prior.rows, take rows)
     prior.uses = take uses
+    prior.workers = workers
+    prior.fallbacks = fallbacks
 }
 
 fn no_uses() -> LibraryUses {
@@ -38,71 +51,35 @@ fn no_uses() -> LibraryUses {
     )
 }
 
+// One read of the original units serves both discovery and parsing: a unit reuses its saved
+// rows and uses, or is lexed once here and its tokens go on to the parser.
 fn library_uses(text: Bytes, names: List[String], ends: List[u64], max_bytes: u64,
-    staged: List[bool], prior: SourceReads, mut next: SourceReads) -> LibraryUses {
-    let mut all = no_uses()
+    staged: List[bool], prior: SourceReads, mut next: SourceReads) -> (LibraryUses, source.syntax.Scan) {
+    let mut rows = source.syntax.scan(prior.rows, list.len(prior.uses), names, text, ends, max_bytes, staged)
+    let mut all = 0u64
     let mut start = 0u64
     for i in 0u64 .. list.len(ends) {
         let unit = list.slice(text, start, ends[i])
-        let u = if i < list.len(prior.uses) && source.syntax.unchanged(prior.rows, i, names[i], unit, max_bytes, staged[i]) {
+        let u = if source.syntax.reuse(mut rows, prior.rows, i, start) {
             prior.uses[i]
         } else {
-            let Ok(tokens) = source.lex.scan_source(unit, max_bytes) else { break }
-            unit_uses(unit, tokens)
+            match source.lex.scan_source(unit, max_bytes) {
+                Ok(tokens) => {
+                    let u = unit_uses(unit, tokens)
+                    source.syntax.add_scanned(mut rows, unit, start, tokens)
+                    u
+                }
+                Error(r) => {
+                    source.syntax.add_fault(mut rows, unit, start, r)
+                    break
+                }
+            }
         }
         list.push(mut next.uses, u)
-        all = LibraryUses(
-            target: all.target || u.target,
-            hashbank: all.hashbank || u.hashbank,
-            deque_ring: all.deque_ring || u.deque_ring,
-            places_fns: all.places_fns || u.places_fns,
-            heap_fns: all.heap_fns || u.heap_fns,
-            prof: all.prof || u.prof,
-            site_word: all.site_word || u.site_word,
-            charges: all.charges || u.charges,
-            cell: all.cell || u.cell,
-            sha3: all.sha3 || u.sha3,
-            sha384: all.sha384 || u.sha384,
-            xxh3: all.xxh3 || u.xxh3,
-            zstd: all.zstd || u.zstd,
-            codec: all.codec || u.codec,
-            key_codec: all.key_codec || u.key_codec,
-            world_plan: all.world_plan || u.world_plan,
-            network: all.network || u.network,
-            net_class: all.net_class || u.net_class,
-            net_readback: all.net_readback || u.net_readback,
-            net_errors: all.net_errors || u.net_errors,
-            net_join: all.net_join || u.net_join,
-            net_split_value: all.net_split_value || u.net_split_value,
-            index: all.index || u.index,
-            request: all.request || u.request,
-            response: all.response || u.response,
-            outcome: all.outcome || u.outcome,
-            text: all.text || u.text,
-            typed_errors: all.typed_errors || u.typed_errors,
-            format: all.format || u.format,
-            format_hex: all.format_hex || u.format_hex,
-            format_tail: all.format_tail || u.format_tail,
-            uleb: all.uleb || u.uleb,
-            format_align: all.format_align || u.format_align,
-            field_byte: all.field_byte || u.field_byte,
-            document: all.document || u.document,
-            object_index: all.object_index || u.object_index,
-            parse_json: all.parse_json || u.parse_json,
-            plan: all.plan || u.plan,
-            fill: all.fill || u.fill,
-            push_uint: all.push_uint || u.push_uint,
-            utf8: all.utf8 || u.utf8,
-            utf8_tail: all.utf8_tail || u.utf8_tail,
-            whitespace: all.whitespace || u.whitespace,
-            lists: all.lists || u.lists,
-            maps: all.maps || u.maps,
-            quoted: all.quoted || u.quoted,
-            hex: all.hex || u.hex,
-        )
+        all = all | pack_uses(u)
         start = ends[i]
     }
-    all
+    (unpack_uses(all), take rows)
 }
 
 fn unit_uses(unit: Bytes, tokens: List[source.lex.Token]) -> LibraryUses {

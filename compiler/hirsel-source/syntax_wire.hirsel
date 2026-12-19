@@ -633,23 +633,7 @@ pub fn parse_unit_wire(
 ) -> bool {
     let mut toks: List[lex.Token] = list.with_capacity(list.len(all_tokens))
     let mut first: List[bool] = list.with_capacity(list.len(all_tokens))
-    let mut last = 0u64
-    let mut fresh = true
-    for t in all_tokens {
-        if t.kind == lex.COMMENT || t.kind == lex.DOC {
-            continue
-        }
-        let start: u64 = int.widen(t.span.start)
-        for i in last .. start {
-            if piece[i] == b'\n' {
-                fresh = true
-            }
-        }
-        list.push(mut toks, t)
-        list.push(mut first, fresh)
-        fresh = t.kind == lex.EOF
-        last = start + int.widen(t.span.len)
-    }
+    push_unit_tokens(piece, all_tokens, 0, mut toks, mut first)
     let mut p = Parser(
         document: false,
         details: list.new(),
@@ -1506,29 +1490,7 @@ pub fn assemble_parallel_units(
                     span: lex.Span(start: r.span.start + base, len: r.span.len),
                 ))),
             }
-            let mut last = start
-            let mut fresh = true
-            for t in all {
-                if t.kind == lex.COMMENT || t.kind == lex.DOC {
-                    continue
-                }
-                let tstart: u64 = int.widen(t.span.start) + start
-                for i in last .. tstart {
-                    if p.src[i] == b'\n' {
-                        fresh = true
-                    }
-                }
-                list.push(
-                    mut p.toks,
-                    lex.Token(
-                        kind: t.kind,
-                        span: lex.Span(start: t.span.start + base, len: t.span.len),
-                    ),
-                )
-                list.push(mut p.first, fresh)
-                fresh = t.kind == lex.EOF
-                last = tstart + int.widen(t.span.len)
-            }
+            push_unit_tokens(piece, all, base, mut p.toks, mut p.first)
         }
         p.at = pre_toks
         for u in pre_count .. total_units {
@@ -1596,4 +1558,99 @@ pub fn assemble_parallel_units(
     )
     index_items(mut m)
     Ok(take m)
+}
+
+/// The original units of one request, read once for both library discovery and parsing.
+/// Each slot either reuses its saved rows or adds its freshly lexed tokens, in source order;
+/// the first lexical refusal ends the scan.
+pub opaque type Scan {
+    hits: List[bool],
+    toks: List[lex.Token],
+    first: List[bool],
+    fault: Option[lex.Refusal],
+    scanned: u64,
+    scanned_bytes: u64
+}
+
+/// Decide once whether each unit reuses its saved rows, and reserve the token rows. Only the
+/// first `reusable` units may reuse; the caller holds its own facts for no others.
+pub fn scan(
+    prior: Reads,
+    reusable: u64,
+    names: List[String],
+    source: Bytes,
+    ends: List[u64],
+    max_bytes: u64,
+    signatures: List[bool],
+) -> Scan {
+    let mut hits: List[bool] = list.with_capacity(list.len(ends))
+    let mut rows = 0u64
+    let mut begin = 0u64
+    for u in 0u64 .. list.len(ends) {
+        let piece = list.slice(source, begin, ends[u])
+        let staged = u < list.len(signatures) && signatures[u]
+        let hit = u < reusable && unchanged(prior, u, names[u], piece, max_bytes, staged)
+        list.push(mut hits, hit)
+        if hit {
+            if let Some(saved) = view prior.units[u] { rows += list.len(saved.tokens) }
+        } else {
+            rows += (ends[u] - begin) / 4 + 16
+        }
+        begin = ends[u]
+    }
+    Scan(hits: take hits, toks: list.with_capacity(rows), first: list.with_capacity(rows), fault: None, scanned: 0, scanned_bytes: 0)
+}
+
+/// Whether unit `u`, which starts at `start`, reuses its saved rows. A reused unit's
+/// tokens join the scan.
+pub fn reuse(mut s: Scan, prior: Reads, u: u64, start: u64) -> bool {
+    if !s.hits[u] { return false }
+    let Some(saved) = view prior.units[u] else { fail("missing parse") }
+    append_saved(mut s.toks, mut s.first, saved, int.narrow(start))
+    true
+}
+
+/// Add the lexed tokens of the unit `piece`, which starts at `start`.
+pub fn add_scanned(mut s: Scan, piece: Bytes, start: u64, all: List[lex.Token]) {
+    push_unit_tokens(piece, all, int.narrow(start), mut s.toks, mut s.first)
+    s.scanned += 1
+    s.scanned_bytes += list.len(piece)
+}
+
+/// Record the refusal of the unit `piece`, which starts at `start`. Parsing reports it
+/// ahead of every syntax error.
+pub fn add_fault(mut s: Scan, piece: Bytes, start: u64, r: lex.Refusal) {
+    let base: u32 = int.narrow(start)
+    s.scanned += 1
+    s.scanned_bytes += list.len(piece)
+    s.fault = Some(lex.Refusal(code: r.code, span: lex.Span(start: r.span.start + base, len: r.span.len)))
+}
+
+fn append_saved(mut toks: List[lex.Token], mut first: List[bool], saved: ParsedUnit, base: u32) {
+    let at = list.len(toks)
+    list.append(mut toks, saved.tokens)
+    if base != saved.start {
+        for i in at .. list.len(toks) {
+            toks[i].span.start = toks[i].span.start - saved.start + base
+        }
+    }
+    list.append(mut first, saved.first)
+}
+
+/// Append one unit's tokens without comments, rebased by `base`, marking each that starts
+/// a line. Serial, worker and generated units all pass through here.
+fn push_unit_tokens(piece: Bytes, all: List[lex.Token], base: u32, mut toks: List[lex.Token], mut first: List[bool]) {
+    let mut last = 0u64
+    let mut fresh = true
+    for t in all {
+        if t.kind == lex.COMMENT || t.kind == lex.DOC { continue }
+        let start: u64 = int.widen(t.span.start)
+        for i in last .. start {
+            if piece[i] == b'\n' { fresh = true }
+        }
+        list.push(mut toks, lex.Token(kind: t.kind, span: lex.Span(start: t.span.start + base, len: t.span.len)))
+        list.push(mut first, fresh)
+        fresh = t.kind == lex.EOF
+        last = start + int.widen(t.span.len)
+    }
 }

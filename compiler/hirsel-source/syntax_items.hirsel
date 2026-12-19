@@ -711,7 +711,7 @@ pub fn read_staged_units(
     signatures: List[bool],
 ) -> Result[Module, Fault] {
     let mut next = reads(false)
-    read_cached(take source, names, owners, ends, take packages, max_bytes, signatures, reads(false), mut next)
+    read_cached(take source, names, owners, ends, take packages, max_bytes, signatures, reads(false), mut next, None)
 }
 
 pub fn read_cached(
@@ -724,9 +724,10 @@ pub fn read_cached(
     signatures: List[bool],
     prior: Reads,
     mut next: Reads,
+    take scan: Option[Scan],
 ) -> Result[Module, Fault] {
     let Program(take result) = parse_units(
-        take source, names, owners, ends, take packages, max_bytes, signatures, prior, mut next, None,
+        take source, names, owners, ends, take packages, max_bytes, signatures, prior, mut next, None, take scan,
     )? else {
         fail("expected compiler module")
     }
@@ -744,14 +745,31 @@ fn parse_units(
     prior: Reads,
     mut next: Reads,
     mode: Option[DocumentMode],
+    take scan: Option[Scan],
 ) -> Result[Parsed, Fault] {
     next = reads(next.keep)
-    // Count the token rows first and reserve them once, so the token table never grows by
-    // copying itself. A unit that fails to lex is refused by the second pass.
+    // Units a shared scan already decided and lexed lead the token table; the rest are
+    // decided here. Count their rows first and reserve them once, so the token table
+    // never grows by copying itself. A unit that fails to lex is refused by the second pass.
     let mut hits: List[bool] = list.new()
+    let mut toks: List[lex.Token] = list.new()
+    let mut first: List[bool] = list.new()
+    let mut prepared = 0u64
+    let mut originals = list.len(ends)
+    if let Some(take s) = take scan {
+        let Scan(hits: take h, toks: take t, first: take f, fault: take fault, scanned: n, scanned_bytes: b) = take s
+        if let Some(r) = fault { return Error(Lexical(r)) }
+        hits = take h
+        toks = take t
+        first = take f
+        prepared = list.len(hits)
+        originals = prepared
+        next.work.scanned = n
+        next.work.scanned_bytes = b
+    }
     let mut rows = 0u64
-    let mut begin = 0u64
-    for u in 0u64 .. list.len(ends) {
+    let mut begin = if prepared == 0 { 0u64 } else { ends[prepared - 1] }
+    for u in prepared .. list.len(ends) {
         let piece = list.slice(source, begin, ends[u])
         let hit = unchanged(prior, u, names[u], piece, max_bytes, u < list.len(signatures) && signatures[u])
         list.push(mut hits, hit)
@@ -762,25 +780,18 @@ fn parse_units(
         }
         begin = ends[u]
     }
-    let mut toks: List[lex.Token] = list.with_capacity(rows)
-    let mut first: List[bool] = list.with_capacity(rows)
+    list.reserve(mut toks, rows)
+    list.reserve(mut first, rows)
     let mut units: List[Unit] = list.new()
     begin = 0
     for u in 0u64 .. list.len(ends) {
         let stop = ends[u]
         let base: u32 = int.narrow(begin)
         let piece = list.slice(source, begin, stop)
-        if hits[u] {
+        if u >= prepared && hits[u] {
             let Some(saved) = view prior.units[u] else { fail("missing parse") }
-            let at = list.len(toks)
-            list.append(mut toks, saved.tokens)
-            if base != saved.start {
-                for i in at .. list.len(toks) {
-                    toks[i].span.start = toks[i].span.start - saved.start + base
-                }
-            }
-            list.append(mut first, saved.first)
-        } else {
+            append_saved(mut toks, mut first, saved, base)
+        } else if u >= prepared {
             let all = match lex.scan_source(piece, max_bytes) {
                 Ok(t) => t,
                 Error(
@@ -790,28 +801,12 @@ fn parse_units(
                     span: lex.Span(start: r.span.start + base, len: r.span.len),
                 ))),
             }
-            let mut last = begin
-            let mut fresh = true
-            for t in all {
-                if t.kind == lex.COMMENT || t.kind == lex.DOC {
-                    continue
-                }
-                let start: u64 = int.widen(t.span.start) + begin
-                for i in last .. start {
-                    if source[i] == b'\n' {
-                        fresh = true
-                    }
-                }
-                list.push(
-                    mut toks,
-                    lex.Token(
-                        kind: t.kind,
-                        span: lex.Span(start: t.span.start + base, len: t.span.len),
-                    ),
-                )
-                list.push(mut first, fresh)
-                fresh = t.kind == lex.EOF
-                last = start + int.widen(t.span.len)
+            push_unit_tokens(piece, all, base, mut toks, mut first)
+            if u < originals {
+                next.work.scanned += 1
+                next.work.scanned_bytes += list.len(piece)
+            } else {
+                next.work.tail_scanned += 1
             }
         }
         let owner = view owners[u]
@@ -863,6 +858,7 @@ fn parse_units(
             // the first empty type argument list when that table started at zero.
             if saved.base.type_args != 0 || before.type_args == 0 {
                 replay(saved, before, unit, int.narrow(units[u].start), mut p, mut functions, mut clones, mut constants, mut items)
+                next.work.replayed += 1
                 if next.keep {
                     list.push(mut next.units, None)
                     next.reused += 1
@@ -872,6 +868,7 @@ fn parse_units(
         }
         parse_unit_items(mut p, unit, staged, mode, mut functions, mut clones, mut constants, mut items)?
         p.at += 1
+        if u < originals { next.work.parsed += 1 } else { next.work.tail_parsed += 1 }
         if next.keep {
             let row = save_unit(units[u], staged, max_bytes, before, p, functions, clones, constants, items)
             list.push(mut next.units, Some(take row))
@@ -1318,16 +1315,35 @@ fn type_with(
 pub opaque type Reads {
     keep: bool,
     units: List[Option[ParsedUnit]],
-    reused: u64
+    reused: u64,
+    work: ReadWork
+}
+
+/// The work of one read. Original units come from the request; tail units are the
+/// libraries generated after them. A replayed unit reuses its saved rows.
+pub type ReadWork: plain + key {
+    scanned: u64,
+    scanned_bytes: u64,
+    parsed: u64,
+    replayed: u64,
+    tail_scanned: u64,
+    tail_parsed: u64
 }
 
 pub fn reads(keep: bool) -> Reads {
-    Reads(keep: keep, units: list.new(), reused: 0)
+    Reads(
+        keep: keep,
+        units: list.new(),
+        reused: 0,
+        work: ReadWork(scanned: 0, scanned_bytes: 0, parsed: 0, replayed: 0, tail_scanned: 0, tail_parsed: 0),
+    )
 }
 
 pub fn reused_units(r: Reads) -> u64 { r.reused }
 
-pub fn unchanged(r: Reads, u: u64, name: String, piece: Bytes, limit: u64, staged: bool) -> bool {
+pub fn read_work(r: Reads) -> ReadWork { r.work }
+
+fn unchanged(r: Reads, u: u64, name: String, piece: Bytes, limit: u64, staged: bool) -> bool {
     if u >= list.len(r.units) { return false }
     let Some(old) = view r.units[u] else { return false }
     old.limit == limit && old.staged == staged && old.name == name && old.text == piece
