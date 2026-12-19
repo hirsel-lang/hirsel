@@ -117,6 +117,18 @@ class HotFiles(unittest.TestCase):
         self.assertIn('crates/example/tests/it/alpha.rs', command)
         self.assertNotIn('crates/example/tests/it/modules.rs', command)
 
+    def test_nested_package_lists_take_both_lanes_entries(self):
+        package = self.root / 'compiler/example/hirsel.hcfg'
+        package.parent.mkdir(parents=True)
+        package.write_text('P(\n    sources: [\n        ("a.hirsel", "a"),\n    ],\n)\n')
+        self.commit('package')
+        for name in ('alpha', 'beta'):
+            self.git('checkout', '-qb', f'{name}-package', 'main')
+            package.write_text(package.read_text().replace('    ],', f'        ("{name}.hirsel", "{name}"),\n    ],'))
+            self.commit(name)
+        self.git('rebase', 'alpha-package')
+        self.assertEqual(package.read_text().count('.hirsel"'), 3)
+
     def test_attributes_cannot_enter_an_independent_registry(self):
         self.registry.write_text('#[cfg(unix)]\nmod first;\n')
         self.assertIn('expected one independent mod declaration', '\n'.join(CHECK(self.root)))
