@@ -268,17 +268,36 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
         assert has_repo_wasm, f"missing {repo_wasm_laws / 'box.wasm'}"
 
     # Real compiler/hirsel-code-admission refuses unbound fixture at wasm_box.hirsel:148;
-    # when core/programs/wasm_laws is supplied via absolute or cwd-relative path, it opens cleanly
-    # and advances past signature checking to the Tasks member capability gate.
+    # when core/programs/wasm_laws is supplied via absolute or cwd-relative path, all 28 tests
+    # check and list cleanly, the 25 pure compute_join tests execute on Direct, and the
+    # (Dir, Tasks) tests fail closed at Direct emission until Tasks runtime/shell support lands.
     rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json"], compiler)
     assert rc == 1 and err == "", (rc, out, err)
     assert "wasm_box.hirsel:148" in json.loads(out)["error"]["message"], out
     if has_repo_wasm:
         for ext in (f"wasm_laws={repo_wasm_laws}", "wasm_laws=../core/programs/wasm_laws"):
             rc, out, err = _run(["test", "hirsel-code-admission", "--list", "--json", "--fixture", ext], compiler)
-            assert rc == 1 and err == "", (ext, rc, out, err)
-            msg = json.loads(out)["error"]["message"]
-            assert "wasm_box.hirsel:148" in msg and "member capability unsupported" in msg, (ext, msg)
+            assert rc == 0 and err == "", (ext, rc, out, err)
+            doc = json.loads(out)
+            assert_envelope(doc, command="test", contract="read", exit_code=0)
+            listed = [row["definition"] for row in doc["result"]["tests"]]
+            assert len(listed) == 28, (ext, len(listed))
+            assert "local/hirsel_code_admission@0/publication/pinned_box" in listed, listed
+        rc, out, err = _run(["test", "hirsel-code-admission", "--filter", "compute_", "--json", "--rerun",
+                             "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
+        assert rc == 0 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert_envelope(doc, command="test", contract="execute", exit_code=0)
+        assert doc["result"]["passed"] is True and doc["result"]["summary"]["passed"] == 25, doc
+        assert doc["result"]["summary"]["cached"] == 0, doc
+        rc, out, err = _run(["test", "hirsel-code-admission", "--exact",
+                             "local/hirsel_code_admission@0/publication/pinned_box",
+                             "--json", "--rerun", "--fixture", f"wasm_laws={repo_wasm_laws}"], compiler)
+        assert rc == 70 and err == "", (rc, out, err)
+        doc = json.loads(out)
+        assert doc["v"] == 2 and doc["command"] == "test" and doc["contract"] == "execute" and doc["exit"] == 70, doc
+        assert doc["exit_class"] == "forwarded" and doc["outcome"] == {"kind": "Refused", "effect": "none"}, doc
+        assert doc["result"] is None and doc["error"]["message"] == "unsupported entry capability", doc
 
     # End-to-end Direct @test(wasm_laws: Dir) from an unrelated /tmp project directory:
     # absolute + cwd-relative --fixture, real box.wasm byte/SHA-256 verification,
@@ -487,11 +506,26 @@ def verify_test_fixtures(*, require_repo_wasm_laws: bool = False) -> None:
         (ws / "app/tests/laws.hirsel").write_bytes(
             base_laws + b"\n@test\nfn sneaky() { let opt: Option[Dir] = None; if let Some(d) = opt { let _ = d } }\n")
         rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
-        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"]
+        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"], (rc, out, err)
         (ws / "app/tests/laws.hirsel").write_bytes(base_laws)
         (ws / "lib/lib.hirsel").write_bytes(files["lib/lib.hirsel"] + b"\npub fn dep_dir(d: Dir) { let _ = d }\n")
         rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
-        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"]
+        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"], (rc, out, err)
+        # Dependency using task.* without authority: [Tasks] stays refused even when app tests declare grants: [Tasks].
+        (ws / "lib/lib.hirsel").write_bytes(
+            files["lib/lib.hirsel"] + b"\npub fn dep_task_call() waits { let opt: Option[Task[()]] = None; if let Some(take h) = take opt { let _ = task.join(take h) } }\n")
+        rc, out, err = _run(["test", "app", "--list", "--json", "--fixture", "wasm_laws=fixtures/wasm_laws"], ws)
+        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"], (rc, out, err)
+        (ws / "lib/lib.hirsel").write_bytes(files["lib/lib.hirsel"])
+        # Tests using task.* or Tasks parameter without grants: [Tasks] stay refused.
+        (ws / "app/hirsel.hcfg").write_bytes(files["app/hirsel.hcfg"].replace(b"grants: [Tasks],", b"grants: [],"))
+        (ws / "app/tests/laws.hirsel").write_bytes(
+            b"@test\nfn ungranted_task_call() waits { let opt: Option[Task[()]] = None; if let Some(take h) = take opt { let _ = task.join(take h) } }\n")
+        rc, out, err = _run(["test", "app", "--list", "--json"], ws)
+        assert rc == 1 and "member capability unsupported" in json.loads(out)["error"]["message"], (rc, out, err)
+        (ws / "app/tests/laws.hirsel").write_bytes(b"@test\nfn ungranted_task_param(t: Tasks) { let _ = t }\n")
+        rc, out, err = _run(["test", "app", "--list", "--json"], ws)
+        assert rc == 1 and "test parameters exceed declared test stream grants" in json.loads(out)["error"]["message"], (rc, out, err)
 
 
 def verify_test_rerun(*, require_repo_wasm_laws: bool = False) -> None:
@@ -575,11 +609,15 @@ def verify_test_rerun(*, require_repo_wasm_laws: bool = False) -> None:
             capture_output=True,
             text=True,
         )
-        assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+        assert proc.returncode == 0 and proc.stderr == "", (proc.returncode, proc.stdout, proc.stderr)
         doc = json.loads(proc.stdout)
-        assert_envelope(doc, command="test", contract="execute", exit_code=1)
-        assert doc["error"]["code"] == "check_refused", doc
-        assert doc["error"]["message"] == "hirsel-code-admission/tests/wasm_box.hirsel:148:4: member capability unsupported", doc
+        assert_envelope(doc, command="test", contract="execute", exit_code=0)
+        assert doc["result"]["passed"] is True and doc["result"]["summary"] == {
+            "passed": 1, "failed": 0, "timed_out": 0, "cached": 0, "not_run": 0,
+        }, doc
+        row = doc["result"]["tests"][0]
+        assert row["definition"] == "local/hirsel_code_admission@0/net_host/admission_checks_the_issued_root_before_activation", row
+        assert row["passed"] is True and row["source"] == "executed" and row["engine"] == "direct", row
 
 
 def verify_all(workspace_member: str = "hirsel-source", *, require_repo_wasm_laws: bool = False) -> None:
