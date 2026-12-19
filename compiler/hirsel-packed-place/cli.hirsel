@@ -1,0 +1,363 @@
+// `hirsel-packed-place <verb>`: one std codec value request on stdin, one std codec value
+// reply on stdout, exit 0. A malformed request or an unknown verb exits 2 with a line on
+// stderr and no reply.
+
+type Hash = Inline[u8, 32]
+
+pub type Limits: codec {
+    recipe_bytes: u64,
+    closure_objects: u64,
+    object_bytes: u64,
+    decoded_bytes: u64,
+    members: u64,
+    edges: u64,
+    nesting: u64,
+}
+
+pub type Root: codec {
+    definition: String,
+    identity: Hash,
+    signature: Hash,
+    role: u32,
+}
+
+// The host computes `toolchain` (the packed assembly toolchain digest) and `decoded_bytes`
+// (the admission's decode debit) and sends the admitted body objects the roots reach.
+pub type PackedRequest: codec {
+    recipe: Hash,
+    recipe_len: u64,
+    decoded_bytes: u64,
+    toolchain: Hash,
+    policy: u64,
+    compiler: Hash,
+    coreir: Hash,
+    limits: Limits,
+    bodies: List[Bytes],
+    roots: List[Root],
+}
+
+pub type PackedReply: codec =
+    Assembled(toolchain: Hash, key: Hash, module: Hash, record: Bytes, record_identity: Hash, hmod: Bytes)
+    | Unassembled(toolchain: Hash, why: String)
+
+pub type Installed: codec {
+    target: String,
+    pin: String,
+    record: Bytes,
+}
+
+pub type Check: codec {
+    kind: launch_grant.GrantKind,
+    name: String,
+    values: List[String],
+}
+
+// The host's answer to a `Check`: None admits it, Some names the refusal.
+pub type Verdict: codec {
+    check: Check,
+    refusal: Option[String],
+}
+
+pub type ServingRequest: codec {
+    frame: Bytes,
+    root: Hash,
+    limits: Limits,
+    packed: bool,
+    installed: List[Installed],
+    verdicts: List[Verdict],
+}
+
+// `Needs` asks for the request again with these installed records and verdicts added.
+pub type Stop: codec =
+    Needs(records: List[(String, String)], checks: List[Check])
+    | Refused(String)
+
+pub type ServingReply: codec = Plan(admit_serving.LaunchPlan) | Unplanned(Stop)
+
+// The packed assembly the host installed for the release in `release`.
+pub type DescribeRequest: codec {
+    release: ServingRequest,
+    image: Bytes,
+    digest: Hash,
+    n_place: u64,
+}
+
+pub type DescribeReply: codec = Described(describe_packed.Evaluated) | Undescribed(Stop)
+
+// `frame` is the recipe's closure bundle, admitted under `root`.
+pub type DedicatedRequest: codec {
+    root: Hash,
+    frame: Bytes,
+    limits: Limits,
+    options: assemble_dedicated.DedicatedOptions,
+}
+
+pub type DedicatedReply: codec = Executable(assemble_dedicated.AssembledExecutable) | Unexecutable(String)
+
+fn limits(l: Limits) -> admission.publication.Limits {
+    admission.publication.Limits(recipe_bytes: l.recipe_bytes, closure_objects: l.closure_objects,
+                                 object_bytes: l.object_bytes, decoded_bytes: l.decoded_bytes,
+                                 members: l.members, edges: l.edges, nesting: l.nesting)
+}
+
+fn hex(b: Bytes) -> String {
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. list.len(b) {
+        let (hi, lo) = std.hex.encode_byte(b[i], false)
+        list.push(mut out, hi)
+        list.push(mut out, lo)
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn hash_hex(h: Hash) -> String {
+    let mut b: Bytes = list.new()
+    for i in 0u64 .. 32 { list.push(mut b, h[i]) }
+    hex(b)
+}
+
+fn fault_text(f: admission.publication.AdmissionError) -> String {
+    match f {
+        admission.publication.Malformed(why) => "malformed: \(why)",
+        admission.publication.Unsupported(why) => "unsupported: \(why)",
+        admission.publication.Binding(why) => "binding: \(why)",
+        admission.publication.Refused(why) => "refused: \(why)",
+        admission.publication.InvalidCoreIr(why) => "invalid Core IR: \(why)",
+        admission.publication.Conflict(id) => "conflict: \(id.definition)",
+        admission.publication.IndexIo(why) => "prepared index: \(why)",
+        admission.publication.Provider(_) => "provider refusal",
+        admission.publication.Hash(h) => "hash: \(hash_hex(h))",
+        admission.publication.Missing(h) => "missing: \(hash_hex(h))",
+        admission.publication.Extra(h) => "extra: \(hash_hex(h))",
+        admission.publication.Io(_) => "input",
+        admission.publication.Limit(..) => "limit",
+    }
+}
+
+fn admitted(bodies: List[Bytes], l: Limits, recipe: Hash) -> Result[List[place_project.Admitted], String] {
+    let mut d = admission.publication.debit(limits(l), recipe)
+    let mut out: List[place_project.Admitted] = list.new()
+    for raw in bodies {
+        let decoded = admission.publication.decode_body(raw, mut d) ?=> |f| fault_text(f)
+        list.push(mut out, place_project.Admitted(raw: clone(raw), module: clone(decoded.module)))
+    }
+    Ok(take out)
+}
+
+fn assembled(r: PackedRequest) -> Result[PackedReply, String] {
+    let bodies = admitted(r.bodies, r.limits, r.recipe)?
+    let mut roots: List[place_project.Root] = list.new()
+    for x in r.roots {
+        list.push(mut roots, place_project.Root(definition: clone(x.definition), identity: x.identity,
+                                                signature: x.signature, role: x.role))
+    }
+    let t = place_project.Toolchain(policy: r.policy, compiler: r.compiler, coreir: r.coreir)
+    let image = place_project.project(bodies, roots, t)?
+    let written = hirsel_mod.encode(image)?
+    let record = hirsel_mod.packed_record(r.recipe, r.recipe_len, r.toolchain, r.decoded_bytes, written.digest)?
+    Ok(Assembled(toolchain: r.toolchain, key: hirsel_mod.build_key(r.recipe, r.toolchain), module: written.digest,
+                 record: clone(record.raw), record_identity: record.identity, hmod: clone(written.raw)))
+}
+
+// The packed module of the request's roots, or why it is not assembled.
+pub fn assemble_packed(r: PackedRequest) -> PackedReply {
+    match assembled(r) {
+        Ok(take reply) => take reply,
+        Error(why) => Unassembled(toolchain: r.toolchain, why: take why),
+    }
+}
+
+const ASKED: String = "\x00check "
+
+fn same(a: Check, kind: launch_grant.GrantKind, name: String, values: List[String]) -> bool {
+    if a.kind != kind || a.name != name || list.len(a.values) != list.len(values) { return false }
+    for i in 0u64 .. list.len(values) {
+        if a.values[i] != values[i] { return false }
+    }
+    true
+}
+
+// The verdict on a check; a check with none stops admission with ASKED and the check's
+// codec bytes in hex, so the reply can ask the host for it.
+pub fn answered(kind: launch_grant.GrantKind, name: String, values: List[String], verdicts: List[Verdict]) -> Result[(), String] {
+    for v in verdicts {
+        if same(v.check, kind, name, values) {
+            return match view v.refusal {
+                Some(why) => Error(clone(why)),
+                None => Ok(()),
+            }
+        }
+    }
+    let c: std.codec.Codec[Check] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    let Ok(()) = std.codec.encode(c, mut raw, Check(kind: kind, name: clone(name), values: clone(values))) else {
+        return Error("an unencodable check")
+    }
+    Error("\(ASKED)\(hex(raw))")
+}
+
+// The check an `answered` refusal asks the host for, if `why` is one.
+pub fn asked_check(why: String) -> Option[Check] {
+    if !std.string.starts_with(why, ASKED) { return None }
+    let mut raw: Bytes = list.new()
+    let text = string.as_bytes(why)
+    if !std.hex.decode(mut raw, list.slice(text, string.byte_len(ASKED), list.len(text))) { return None }
+    let c: std.codec.Codec[Check] = std.codec.of()
+    match std.codec.decode(c, raw) {
+        Ok(take check) => Some(take check),
+        Error(_) => None,
+    }
+}
+
+// The installed records the recipe in `frame` names that the request does not carry.
+fn missing(r: ServingRequest) -> Result[List[(String, String)], admission.publication.AdmissionError] {
+    let mut d = admission.publication.debit(limits(r.limits), r.root)
+    let c = admission.publication.decode_recipe_bundle(clone(r.frame), mut d)?
+    let mut out: List[(String, String)] = list.new()
+    for pin in c.recipe.prepared {
+        let p = hash_hex(pin)
+        let mut found = false
+        for x in r.installed {
+            if x.target == c.recipe.launch.target && x.pin == p { found = true }
+        }
+        if !found { list.push(mut out, (clone(c.recipe.launch.target), take p)) }
+    }
+    Ok(take out)
+}
+
+fn record(target: String, pin: String, installed: List[Installed]) -> Result[Bytes, compiler.PreparedIndexError] {
+    for x in installed {
+        if x.target == target && x.pin == pin { return Ok(clone(x.record)) }
+    }
+    Error(compiler.PreparedIo("the request carries no record \(pin) for \(target)"))
+}
+
+fn needs_check(take check: Check) -> Stop {
+    let mut checks: List[Check] = list.new()
+    list.push(mut checks, take check)
+    Needs(records: list.new(), checks: take checks)
+}
+
+// The release the request admits, or the installed records and the policy checks the
+// host must add to the request before it can be admitted.
+fn released(r: ServingRequest) -> Result[admit_serving.Release, Stop] waits {
+    for v in r.verdicts {
+        if let Some(why) = view v.refusal {
+            if std.string.starts_with(why, ASKED) { return Error(Refused("a verdict reads as an unanswered check")) }
+        }
+    }
+    let records = missing(r) ?=> |f| Refused(fault_text(f))
+    if !list.is_empty(records) { return Error(Needs(records: take records, checks: list.new())) }
+    let installed = scoped fn(target: String, pin: String, _: u64, _: u64) -> Result[Bytes, compiler.PreparedIndexError] waits {
+        record(target, pin, r.installed)
+    }
+    let validate = scoped fn(kind: launch_grant.GrantKind, name: String, values: List[String]) -> Result[(), String] {
+        answered(kind, name, values, r.verdicts)
+    }
+    let got = if r.packed {
+        admit_serving.admit_packed(clone(r.frame), r.root, limits(r.limits), installed, validate)
+    } else {
+        admit_serving.admit_local_serving(clone(r.frame), r.root, limits(r.limits), installed, validate)
+    }
+    match got {
+        Ok(take release) => Ok(take release),
+        Error(admission.publication.Binding(why)) => match asked_check(why) {
+            Some(take check) => Error(needs_check(take check)),
+            None => Error(Refused("binding: \(why)")),
+        },
+        Error(f) => Error(Refused(fault_text(f))),
+    }
+}
+
+// The launch plan of the request's release.
+pub fn admit(r: ServingRequest) -> ServingReply waits {
+    match released(r) {
+        Ok(release) => Plan(clone(release.plan)),
+        Error(take stop) => Unplanned(take stop),
+    }
+}
+
+// The Describe output of the request's packed release, run from its installed assembly.
+pub fn describe(r: DescribeRequest) -> DescribeReply waits {
+    let release = match released(r.release) {
+        Ok(take release) => take release,
+        Error(take stop) => return Undescribed(take stop),
+    }
+    match describe_packed.describe_packed(release, r.image, r.digest, r.n_place, limits(r.release.limits)) {
+        Ok(take evaluated) => Described(take evaluated),
+        Error(f) => Undescribed(Refused(fault_text(f))),
+    }
+}
+
+// The dedicated executable of the request's recipe and its assembly key.
+pub fn dedicated(r: DedicatedRequest) -> DedicatedReply {
+    let mut d = admission.publication.debit(limits(r.limits), r.root)
+    let candidate = match admission.publication.decode_recipe_bundle(clone(r.frame), mut d) {
+        Ok(take c) => take c,
+        Error(f) => return Unexecutable(fault_text(f)),
+    }
+    match assemble_dedicated.assemble_candidate(r.root, candidate, r.options, limits(r.limits)) {
+        Ok(take executable) => Executable(take executable),
+        Error(e) => Unexecutable(assemble_dedicated.error_text(e)),
+    }
+}
+
+fn read_all(input: Stdin) -> Result[Bytes, Exit] waits {
+    let mut data: Bytes = list.new()
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let n = stdin.read(input, mut chunk, Never) ?=> |_| Exit(status: 2)
+        if n == 0 {
+            return Ok(take data)
+        }
+        list.append(mut data, list.slice(chunk, 0, n))
+    }
+}
+
+fn refuse(err: Stderr, why: String) -> Result[(), Exit] waits {
+    let _ = stderr.write(err, "hirsel-packed-place: \(why)\n")
+    Error(Exit(status: 2))
+}
+
+fn reply(verb: String, take request: Bytes) -> Result[Bytes, String] waits {
+    let mut out: Bytes = list.new()
+    if verb == "assemble-packed" {
+        let c: std.codec.Codec[PackedRequest] = std.codec.of()
+        let r = std.codec.decode(c, request) ?=> |_| "malformed assemble-packed request"
+        let o: std.codec.Codec[PackedReply] = std.codec.of()
+        std.codec.encode(o, mut out, assemble_packed(r)) ?=> |_| "unencodable assemble-packed reply"
+    } else if verb == "admit-serving" {
+        let c: std.codec.Codec[ServingRequest] = std.codec.of()
+        let r = std.codec.decode(c, request) ?=> |_| "malformed admit-serving request"
+        let o: std.codec.Codec[ServingReply] = std.codec.of()
+        std.codec.encode(o, mut out, admit(r)) ?=> |_| "unencodable admit-serving reply"
+    } else if verb == "describe-packed" {
+        let c: std.codec.Codec[DescribeRequest] = std.codec.of()
+        let r = std.codec.decode(c, request) ?=> |_| "malformed describe-packed request"
+        let o: std.codec.Codec[DescribeReply] = std.codec.of()
+        std.codec.encode(o, mut out, describe(r)) ?=> |_| "unencodable describe-packed reply"
+    } else if verb == "assemble-dedicated" {
+        let c: std.codec.Codec[DedicatedRequest] = std.codec.of()
+        let r = std.codec.decode(c, request) ?=> |_| "malformed assemble-dedicated request"
+        let o: std.codec.Codec[DedicatedReply] = std.codec.of()
+        std.codec.encode(o, mut out, dedicated(r)) ?=> |_| "unencodable assemble-dedicated reply"
+    } else {
+        return Error("unknown verb `\(verb)`")
+    }
+    Ok(take out)
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    if args.len(argv) != 1 {
+        return refuse(err, "expected the single argument <assemble-packed|admit-serving|describe-packed|assemble-dedicated>")
+    }
+    let Some(verb) = args.get(argv, 0) else { return refuse(err, "expected a verb") }
+    let request = read_all(input)?
+    match reply(verb, take request) {
+        Ok(raw) => {
+            stdout.write_bytes(out, raw) ?=> |_| Exit(status: 2)
+            Ok(())
+        },
+        Error(why) => refuse(err, why),
+    }
+}

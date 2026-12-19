@@ -187,6 +187,8 @@ class BuckClient(ClientCheckout):
         from tools.compiler_cycle import cache as cc_cache
         reader_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'hirsel-read-source')
         binder_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'hirsel-pin-source')
+        plans_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'hirsel-plans')
+        packed_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'hirsel-packed-place')
         codec_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'package-codec-law')
         cmd_laws_in = cc_cache.source_tool_inputs_fingerprint(self.root, 'command-laws-law')
 
@@ -221,8 +223,16 @@ class BuckClient(ClientCheckout):
         self.assertIn('missing hirsel-pin-source artifact', refused.stderr)
         self.assertFalse(self.called.exists())
 
-        # Half-staged (missing package-codec-law) is refused.
+        # Half-staged (missing hirsel-packed-place) is refused.
         write_pair('hirsel-pin-source', elf, binder_in)
+        write_pair('hirsel-plans', elf, plans_in)
+        refused = self.run_client('build', '//:hirsel-packed-place')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('missing hirsel-packed-place artifact', refused.stderr)
+        self.assertFalse(self.called.exists())
+
+        # Half-staged (missing package-codec-law) is refused.
+        write_pair('hirsel-packed-place', elf, packed_in)
         refused = self.run_client('build', '//:core-package-codec')
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('missing package-codec-law artifact', refused.stderr)

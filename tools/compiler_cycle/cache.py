@@ -283,7 +283,7 @@ def stage_diag_catalogue(root: Path = ROOT) -> Path | None:
     return dest
 
 
-SOURCE_TOOLS = ("hirsel-read-source", "hirsel-pin-source", "hirsel-plans", "package-codec-law", "command-laws-law")
+SOURCE_TOOLS = ("hirsel-read-source", "hirsel-pin-source", "hirsel-plans", "hirsel-packed-place", "package-codec-law", "command-laws-law")
 _SOURCE_TOOL_FIXTURES = {
     "package-codec-law": ("tools/tests/fixtures/package-codec", "package-codec"),
     "command-laws-law": ("tools/tests/fixtures/command-laws", "command-laws"),
