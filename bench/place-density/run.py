@@ -35,6 +35,9 @@ from timing_shield import BOARD, REGIMES, RESERVED, cgroup, hold, in_timing_slic
 PLACES = 64
 SETTLE_SECONDS = 5
 QUIET_SECONDS = 20
+# The post-load sample is separate from the board's silent window above.
+POST_LOAD_SECONDS = 60
+PROBE_SECONDS = 10
 HOST_IDLE_MS = 120_000
 GENESIS_IDLE_MS = 1_000
 CHURN_IDLE_MS = 50
@@ -605,6 +608,126 @@ def sample(compiler, state, addresses, digest, scratch, *, idle=True):
     return evidence
 
 
+def status_round(addresses, digest):
+    latencies = []
+    for port in addresses.values():
+        started, ended, served = ready(port)
+        if served != digest:
+            raise RuntimeError("a Place served a different image during the post-load sample")
+        latencies.append((ended - started) / 1e6)
+    return latencies
+
+
+def schedstat(pids):
+    """Sum each live task's on-CPU nanoseconds and run slices; no perf privileges needed."""
+    tasks = {}
+    for pid in pids:
+        for task in Path(f"/proc/{pid}/task").iterdir():
+            try:
+                on_cpu, _, slices = map(int, (task / "schedstat").read_text().split())
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            tasks[(pid, task.name)] = (on_cpu, slices)
+    return tasks
+
+
+def task_switches(pids):
+    total = 0
+    for pid in pids:
+        for task in Path(f"/proc/{pid}/task").iterdir():
+            try:
+                status = (task / "status").read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            total += sum(int(value) for value in re.findall(
+                r"^(?:non)?voluntary_ctxt_switches:\s+(\d+)$", status, re.M))
+    return total
+
+
+def cohort_window(pids, rounds):
+    """Run one POST_LOAD_SECONDS window, firing `rounds` at each probe deadline."""
+    before = schedstat(pids)
+    started = time.monotonic_ns()
+    fired = []
+    for offset in range(PROBE_SECONDS, POST_LOAD_SECONDS, PROBE_SECONDS) if rounds else ():
+        time.sleep(max(0.0, started / 1e9 + offset - time.monotonic()))
+        fired.append(rounds())
+    time.sleep(max(0.0, started / 1e9 + POST_LOAD_SECONDS - time.monotonic()))
+    after = schedstat(pids)
+    elapsed = time.monotonic_ns() - started
+    # A task that started or exited inside the window counts only its observed part.
+    on_cpu = sum(after[task][0] - before.get(task, (0, 0))[0] for task in after)
+    slices = sum(after[task][1] - before.get(task, (0, 0))[1] for task in after)
+    return {"elapsed_ns": elapsed, "on_cpu_ns": on_cpu, "run_slices": slices,
+            "tasks_before": len(before), "tasks_after": len(after)}, fired
+
+
+def post_load_arm(compiler, state, addresses, digest, scratch, cpus, *, probe):
+    """One post-load window: wake every Place, settle, then sample with or without status probes."""
+    places = len(addresses)
+    name = "probe" if probe else "control"
+    with host(compiler, state, scratch / f"post-load-{name}.log", measured=True, places=places) as launcher:
+        status_round(addresses, digest)
+        time.sleep(SETTLE_SECONDS)
+        pids = [launcher, *live_children(launcher)]
+        before = {pid: proc_values(pid) for pid in pids[1:]}
+        switches = task_switches(pids)
+        ticks = cpu_ticks(cpus)
+        counters, rounds = cohort_window(pids, (lambda: status_round(addresses, digest)) if probe else None)
+        busy = busy_percent(ticks, cpu_ticks(cpus))
+        switches = task_switches(pids) - switches
+        after = {pid: proc_values(pid) for pid in pids[1:]}
+        if [launcher, *live_children(launcher)] != pids:
+            raise RuntimeError(f"the host cohort changed during the post-load {name} window")
+        # The next request after the window measures the response a client sees after this idle pattern.
+        following = status_round(addresses, digest)
+    in_window = [latency for observed in rounds for latency in observed]
+
+    def pss(sample):
+        return sum(values["pss_kib"] for values in sample.values())
+
+    def spread(values):
+        ordered = sorted(values)
+        return {"p50_ms": statistics.median(ordered), "p90_ms": ordered[math.ceil(len(ordered) * 0.9) - 1],
+                "max_ms": ordered[-1]} if ordered else None
+
+    seconds = counters["elapsed_ns"] / 1e9
+    return {
+        "arm": name,
+        "probe_interval_seconds": PROBE_SECONDS if probe else None,
+        "window_seconds": seconds,
+        "cohort_processes": len(pids),
+        "cohort_tasks": [counters["tasks_before"], counters["tasks_after"]],
+        "requests_in_window": len(in_window),
+        "requests_total": len(in_window) + len(following),
+        "cohort_cpu_ms": counters["on_cpu_ns"] / 1e6,
+        "cohort_cpu_percent": counters["on_cpu_ns"] / counters["elapsed_ns"] * 100,
+        "cohort_run_slices": counters["run_slices"],
+        "cohort_wakeups_per_second": counters["run_slices"] / seconds,
+        "proc_ctxt_switches": switches,
+        "measurement_cpu_busy_percent": busy,
+        "pss_kib_before": pss(before),
+        "pss_kib_after": pss(after),
+        "pss_kib_per_place_after": pss(after) / places,
+        "in_window_latency": spread(in_window),
+        "next_response_latency": spread(following),
+    }
+
+
+def measure_post_load(compiler, scratch, prepared, cpus, source_commit):
+    os.sched_setaffinity(0, cpus)
+    if os.sched_getaffinity(0) != set(cpus):
+        raise RuntimeError(f"could not pin the measurement to CPUs {cpus}")
+    observed = set(cpus) | set(sibling_cpus(cpus))
+    idle = check_idle(observed)
+    addresses, digest = prepared
+    arms = [post_load_arm(compiler, scratch / "host", addresses, digest, scratch, observed, probe=probe)
+            for probe in (False, True)]
+    return {"places": len(addresses), "image": digest, "arms": arms, "cpus": list(cpus),
+            "preflight_busy_percent": idle, "settle_seconds": SETTLE_SECONDS,
+            "post_load_seconds": POST_LOAD_SECONDS, "source_commit": source_commit}
+
+
 def check_idle(cpus):
     before = cpu_ticks(cpus)
     time.sleep(1)
@@ -686,6 +809,8 @@ def main():
     parser.add_argument("--sample", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--source-commit", help="commit of the dispatcher-staged source tree")
     parser.add_argument("--churn", action="store_true", help="run 1,000 unshielded wake/refuse cycles")
+    parser.add_argument("--post-load", action="store_true",
+                        help="after load, compare status requests every 10 s with a no-request control")
     parser.add_argument("--prepare", action="store_true", help="pin the Place sources and recipe")
     parser.add_argument("--canary", choices=["density", "churn"])
     parser.add_argument("--prepared", type=Path, help="sources and recipe produced by --prepare")
@@ -703,7 +828,8 @@ def main():
             parser.error("source commit must be a full Git SHA")
         addresses, digest = json.load(sys.stdin)
         prepared = {Path(work): port for work, port in addresses}, digest
-        result = measure(compiler, args.sample, prepared, args.cpus, source_commit)
+        result = (measure_post_load if args.post_load else measure)(
+            compiler, args.sample, prepared, args.cpus, source_commit)
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         return 0
 
