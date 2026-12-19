@@ -1,0 +1,102 @@
+// Native Hirsel @test laws covering enclosing-workspace member discovery and
+// verified `Published(locator: Store)` v7 archive capture & tamper refusal
+// — migrated from `tools/self-hosting/package_store_cli_laws.py`.
+
+fn ws_contains_member(members: List[String], target: String) -> bool {
+    for m in members {
+        if m == target {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn enclosing_workspace_member_discovery_and_unlisted_refusal() -> Result[(), ()] {
+    let ws_hcfg = b"pkg_v1.Workspace(members: [\"app\", \"lib\"])\n"
+    let Ok(Some(members)) = check.root_workspace_members(ws_hcfg) else {
+        fail("expected workspace member list")
+    }
+    assert(ws_contains_member(members, "app") && ws_contains_member(members, "lib"))
+    assert(!ws_contains_member(members, "stray"))
+
+    let empty_ws = b"pkg_v1.Workspace(members: [])\n"
+    assert(check.root_workspace_members(empty_ws) == Ok(Some([])))
+
+    let solo_pkg = b"pkg_v1.Package(name: \"local/stray\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    assert(check.root_workspace_members(solo_pkg) == Ok(None))
+
+    let Error(_) = check.root_workspace_members(b"pkg_v1.Workspace(members: [123])\n") else {
+        fail("expected malformed workspace manifest to refuse")
+    }
+    Ok(())
+}
+
+@test
+fn published_store_direct_archive_accepts_valid_and_refuses_missing_or_tampered() -> Result[(), ()] {
+    let ext_blob = store_test_encode_v7(
+        "fixture.test/ext",
+        "ext",
+        None,
+        "pub fn answer() -> u64 { 42u64 }\n",
+    )
+    let ext_hex = store_test_root_hex(ext_blob)
+    assert(string.byte_len(ext_hex) == 64u64)
+
+    // Store content-addressed shard path layout: <hex[0..2]>/<hex[2..64]>.
+    let shard = "\(string.slice(ext_hex, 0, 2))/\(string.slice(ext_hex, 2, 64))"
+    assert(string.byte_len(shard) == 65u64)
+
+    let ws_hcfg = "pkg_v1.Workspace(members: [\"app\"])\n"
+    let app_hcfg = "pkg_v1.Package(name: \"fixture.test/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"app\")], dependencies: [(\"ext\", Published(package: \"fixture.test/ext\", major: 1, root: \"sha256:\(ext_hex)\", locator: Store, authority: []))])\n"
+    let lock_txt = "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"fixture.test/app@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"app\",\n            ),\n            edges: [\"fixture.test/ext@1\"],\n        )),\n        (\"fixture.test/ext@1\", LockRow(\n            kind: Published(\n                version: \"1.0.0\",\n                root: \"sha256:\(ext_hex)\",\n                source: Store,\n            ),\n            edges: [],\n        )),\n    ],\n)\n"
+
+    let mut mcap: Bytes = list.new()
+    capture_record(mut mcap, "hirsel.hcfg", clone(ws_hcfg))
+    capture_record(mut mcap, "app/hirsel.hcfg", clone(app_hcfg))
+    capture_record(mut mcap, "hirsel.lock", clone(lock_txt))
+
+    let Ok(plan_text) = check.capture_paths_for_check(clone(mcap), "app") else {
+        fail("capture_paths_for_check must plan Published(Store) archive")
+    }
+    assert(string.contains(plan_text, "@store/\(ext_hex)\n"))
+    assert(string.contains(plan_text, "app/main.hirsel\n"))
+
+    let mut full = clone(mcap)
+    capture_record(mut full, "app/main.hirsel", "pub fn run() -> u64 { ext.answer() }\n")
+
+    // Verified store entry passes read_member + check_entry.
+    let mut with_blob = clone(full)
+    store_test_capture_bytes(mut with_blob, "@store/\(ext_hex)", clone(ext_blob))
+    let Ok(take ok_in) = check.member_check_input(with_blob, "app", b"") else {
+        fail("member_check_input must accept verified Published(Store) archive")
+    }
+    let mut r = check.source_reads(false)
+    let Ok(mut m) = check.read_member(ok_in, 1048576, check.source_reads(false), mut r) else {
+        fail("read_member store")
+    }
+    let Ok(take e) = check.member_entry(ok_in, m, true) else { fail("member_entry store") }
+    let Ok(_) = check.check_entry(mut m, Some(e)) else { fail("check_entry store") }
+
+    // Missing store entry fails closed both via direct check input and explicit published input.
+    let Error(miss_direct) = check.member_check_input(clone(full), "app", b"") else {
+        fail("missing store entry must refuse")
+    }
+    assert(string.contains(miss_direct, "expected Path or Toolchain binding"))
+    let Error(miss_pub) = check.member_check_input_with_published(clone(full), "app", b"", list.new()) else {
+        fail("missing verified archive must refuse")
+    }
+    assert(string.contains(miss_pub, "missing verified published archive fixture.test/ext@1"))
+
+    // Damaged store entry (1-bit flip) fails closed on Root::of verification.
+    let mut bad_blob = clone(ext_blob)
+    let last = list.len(bad_blob) - 1
+    bad_blob[last] = bad_blob[last] ^ 1u8
+    let mut tampered = take full
+    store_test_capture_bytes(mut tampered, "@store/\(ext_hex)", take bad_blob)
+    let Error(tamper_err) = check.member_check_input(tampered, "app", b"") else {
+        fail("tampered store entry must refuse")
+    }
+    assert(string.contains(tamper_err, "root mismatch"))
+    Ok(())
+}

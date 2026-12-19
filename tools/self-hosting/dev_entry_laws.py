@@ -18,7 +18,6 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import check_build_json_laws
 import cli_dev_loop
-import package_store_cli_laws
 from tools.compiler_cycle.cache import stage_hirsel, staged_hirsel, staged_hirsel_dir
 from tools.compiler_cycle.errors import Refused
 
@@ -429,8 +428,6 @@ def main():
             assert st == 1 and out == b"" and b"escapes the workspace" in err, (esc, st, out, err)
         st, out, err = invoke("test", "..", "--json")
         assert st == 1 and err == b"" and json.loads(out)["error"]["code"] == "invalid_input", (st, out, err)
-        # Enclosing-workspace discovery (packages.md §3) and verified Published(Store) CLI laws.
-        package_store_cli_laws.verify_enclosing_and_store(staged_hirsel(), entry, project, Path(tmp))
 
         # Empty workspace must refuse rather than returning zero-work success.
         empty_ws = Path(tmp) / "empty-ws"

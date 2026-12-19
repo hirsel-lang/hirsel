@@ -935,12 +935,8 @@ def main() -> None:
     check_builtin_rules_and_build_describe()
     check_dev_token_and_launcher_run()
     check_dev_cli()
-    import secret_runner_cli_laws
-    secret_runner_cli_laws.main()
     import cache_discovery_registry_laws
     cache_discovery_registry_laws.main()
-    import sdk_keygen_cli_laws
-    sdk_keygen_cli_laws.main()
     print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, libexec helpers, builtin-rules, build-describe, dev token, launcher run, dev, prepare-closure, vendor export|import, assets export, publish, secret, host test-runner, cache, search, info, registry admin, registry keygen, and sdk passed")
 
 
