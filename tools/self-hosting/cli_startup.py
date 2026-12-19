@@ -79,6 +79,8 @@ def cli_args_units(data):
             "discovery_cli_core.hirsel",
             "registry_admin_core.hirsel",
             "dir_view_parse.hirsel",
+            "startup_cmds.hirsel",
+            "config_cut1_cli.hirsel",
         )
     )
     return units
@@ -91,7 +93,7 @@ def startup_spec(startup):
                  for name in ("docs_library", "environment_plan"))
     table = ("types", "commands", "flags", "tool_flags", "operate_commands", "profile_commands")
     units.extend(("table" if name in table else name, ROOT / "compiler/hirsel-cli-args" / (name + ".hirsel"))
-                 for name in (*table, "parse", "render"))
+                 for name in (*table, "parse", "render", "startup_cmds"))
     units.append(("generation", HERE / "cli_generation.hirsel"))
     units.append(("main", startup))
     units.extend(("main", HERE / f"cli_{name}.hirsel")

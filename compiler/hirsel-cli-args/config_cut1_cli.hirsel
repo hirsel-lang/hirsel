@@ -1,0 +1,607 @@
+// Pure `config vector-package`, `data check` reporting/lexical-root, and `vendor info`
+// workspace-key logic shared by `prepared_config_export.hirsel` and native Hirsel @test laws.
+
+fn json_quoted(text: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, text)
+    take out
+}
+
+fn json_opt_str(value: Option[String]) -> String {
+    match value {
+        Some(v) => json_quoted(v),
+        None => "null",
+    }
+}
+
+pub fn sha256_hex(data: Bytes) -> String {
+    let digest = std.sha256.hash(data)
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(64)
+    for i in 0u64 .. 32 {
+        let b = digest[i]
+        let hi: u64 = int.widen(b >> 4)
+        let lo: u64 = int.widen(b & 15u8)
+        string.push(mut out, string.slice(digits, hi, hi + 1))
+        string.push(mut out, string.slice(digits, lo, lo + 1))
+    }
+    take out
+}
+
+fn token_text(doc: source.hcfg.Document, id: source.lex.TokenId) -> String {
+    let sp = source.hcfg.token(doc, id).span
+    let raw = list.slice(doc.source, int.widen(sp.start), source.lex.end(sp))
+    match string.from_utf8(clone(raw)) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+fn line_text(row: Bytes) -> String {
+    let mut at = 0u64
+    let mut out: Bytes = list.new()
+    while at < list.len(row) {
+        let rest = list.slice(row, at, list.len(row))
+        match source.lex.utf8_error(rest) {
+            None => {
+                list.append(mut out, rest)
+                break
+            },
+            Some(e) => {
+                list.append(mut out, list.slice(rest, 0, int.widen(e.start)))
+                list.append(mut out, [239u8, 191u8, 189u8])
+                at += source.lex.end(e)
+            },
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+pub fn str_less(a: String, b: String) -> bool {
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    let n = order.min(list.len(ab), list.len(bb))
+    for i in 0u64 .. n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    list.len(ab) < list.len(bb)
+}
+
+pub fn path_basename(path: String) -> Option[String] {
+    let b = string.as_bytes(path)
+    let mut end = list.len(b)
+    while end > 0 && b[end - 1] == b'/' {
+        end -= 1
+    }
+    if end == 0 {
+        return None
+    }
+    let mut start = end
+    while start > 0 && b[start - 1] != b'/' {
+        start -= 1
+    }
+    let name = clone(string.slice(path, start, end))
+    if string.is_empty(name) || name == "." || name == ".." {
+        return None
+    }
+    Some(take name)
+}
+
+pub fn find_labelled_child(
+    doc: source.hcfg.Document,
+    parent: source.hcfg.NodeId,
+    name: String,
+) -> Option[source.hcfg.NodeId] {
+    let n = source.hcfg.node(doc, parent)
+    for k in 0u32 .. n.count {
+        let cid = source.hcfg.child(doc, parent, k)
+        let c = source.hcfg.node(doc, cid)
+        if c.kind == source.hcfg.LABELLED && token_text(doc, c.token) == name && c.count == 1 {
+            return Some(source.hcfg.child(doc, cid, 0))
+        }
+    }
+    None
+}
+
+pub fn decode_str(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let Some(read) = evaluator.validate.literal(doc, id, evaluator.validate.Str) else {
+        return None
+    }
+    let evaluator.validate.Read(bytes: take maybe_raw, ..) = take read
+    let Some(take raw) = take maybe_raw else {
+        return None
+    }
+    let Ok(s) = string.from_utf8(take raw) else {
+        return None
+    }
+    Some(take s)
+}
+
+fn has_comment_between(doc: source.hcfg.Document, start: u64, end: u64) -> bool {
+    for tok in doc.tokens {
+        if (tok.kind == source.lex.COMMENT || tok.kind == source.lex.DOC)
+            && int.widen::[u32, u64](tok.span.start) >= start
+            && source.lex.end(tok.span) <= end {
+            return true
+        }
+    }
+    false
+}
+
+fn splice_str(text: String, start: u64, end: u64, replacement: String) -> String {
+    let mut out = string.with_capacity(string.byte_len(text) + string.byte_len(replacement))
+    string.push(mut out, string.slice(text, 0, start))
+    string.push(mut out, replacement)
+    string.push(mut out, string.slice(text, end, string.byte_len(text)))
+    take out
+}
+
+fn line_indent_at(text: String, pos: u64) -> Option[String] {
+    let b = string.as_bytes(text)
+    let mut start = pos
+    while start > 0 && b[start - 1] != b'\n' {
+        start -= 1
+    }
+    for i in start .. pos {
+        if b[i] != b' ' && b[i] != b'\t' {
+            return None
+        }
+    }
+    Some(clone(string.slice(text, start, pos)))
+}
+
+fn insert_entry(
+    text: String,
+    doc: source.hcfg.Document,
+    container: source.hcfg.NodeId,
+    index: u64,
+    entry: String,
+) -> Result[String, String] {
+    let b = string.as_bytes(text)
+    let cnode = source.hcfg.node(doc, container)
+    let end_pos = source.lex.end(cnode.span)
+    if end_pos == 0 {
+        return Error("malformed manifest container")
+    }
+    let close_pos = end_pos - 1
+    let count: u64 = int.widen(cnode.count)
+    if count == 0 {
+        let mut open_pos: u64 = int.widen(cnode.span.start)
+        let target_open = if cnode.kind == source.hcfg.LIST { b'[' } else { b'(' }
+        while open_pos < close_pos && b[open_pos] != target_open {
+            open_pos += 1
+        }
+        if has_comment_between(doc, open_pos, close_pos) {
+            return Error("manifest comments block inserting into empty container")
+        }
+        return Ok(splice_str(text, open_pos + 1, close_pos, entry))
+    }
+    let first_id = source.hcfg.child(doc, container, 0)
+    let first_span = source.hcfg.node(doc, first_id).span
+    let first_start: u64 = int.widen(first_span.start)
+    let first_indent = line_indent_at(text, first_start)
+    if index < count {
+        let target_id = source.hcfg.child(doc, container, int.narrow(index))
+        let target_start: u64 = int.widen(source.hcfg.node(doc, target_id).span.start)
+        let insertion = match line_indent_at(text, target_start) {
+            Some(indent) => "\(entry),\n\(indent)",
+            None => "\(entry), ",
+        }
+        return Ok(splice_str(text, target_start, target_start, take insertion))
+    }
+    let last_id = source.hcfg.child(doc, container, cnode.count - 1)
+    let last_end = source.lex.end(source.hcfg.node(doc, last_id).span)
+    let mut comma_pos: Option[u64] = None
+    for i in last_end .. close_pos {
+        if b[i] == b',' {
+            comma_pos = Some(i)
+            break
+        }
+    }
+    let at = match comma_pos {
+        Some(c) => c + 1,
+        None => last_end,
+    }
+    let mut nl_after_first = false
+    for i in first_start .. close_pos {
+        if b[i] == b'\n' {
+            nl_after_first = true
+            break
+        }
+    }
+    let prefix = if option.is_some(comma_pos) { "" } else { "," }
+    let insertion = match first_indent {
+        Some(indent) => if nl_after_first {
+            let suffix = if option.is_some(comma_pos) { "," } else { "" }
+            "\(prefix)\n\(indent)\(entry)\(suffix)"
+        } else {
+            "\(prefix) \(entry)"
+        },
+        None => "\(prefix) \(entry)",
+    }
+    Ok(splice_str(text, at, at, take insertion))
+}
+
+pub fn compose_vector_package_text(
+    pkg_text: String,
+    vec_text: String,
+    dir_arg: String,
+    validate_vec: scoped fn(String) -> Result[source.hcfg.Document, String],
+    validate_pkg: scoped fn(String) -> Result[source.hcfg.Document, String],
+    project_vec_dep: scoped fn(source.hcfg.Document, source.hcfg.NodeId) -> String,
+    project_pkg_dep: scoped fn(source.hcfg.Document, source.hcfg.NodeId) -> String,
+) -> Result[String, String] {
+    let db = string.as_bytes(dir_arg)
+    if list.is_empty(db) || db[0] != b'/' {
+        return Error("expected an absolute vector directory")
+    }
+    let Some(dir_base) = path_basename(dir_arg) else {
+        return Error("expected an absolute vector directory")
+    }
+    let mut base = clone(pkg_text)
+    let mut spec = clone(vec_text)
+    let spec_doc = validate_vec(clone(spec))?
+    let Some(tests_id) = find_labelled_child(spec_doc, source.hcfg.root(), "tests") else {
+        return Error("missing vector tests")
+    }
+    let mut grant_edits: List[(u64, u64)] = list.new()
+    if let Some(grants_id) = find_labelled_child(spec_doc, tests_id, "grants") {
+        let gnode = source.hcfg.node(spec_doc, grants_id)
+        for k in 0u32 .. gnode.count {
+            let gid = source.hcfg.child(spec_doc, grants_id, k)
+            let g = source.hcfg.node(spec_doc, gid)
+            if g.kind == source.hcfg.CALL {
+                let cname = token_text(spec_doc, g.token)
+                if cname == "DirView" {
+                    return Error("vector directories cannot carry DirView rights")
+                }
+                if (cname == "Dir" || cname == "ReadOnlyDir") && g.count >= 1 {
+                    let arg0 = source.hcfg.child(spec_doc, gid, 0)
+                    let Some(gpath) = decode_str(spec_doc, arg0) else {
+                        return Error("expected string vector directory")
+                    }
+                    if gpath != dir_base {
+                        return Error("unexpected vector directory \(json_quoted(gpath))")
+                    }
+                    let aspan = source.hcfg.node(spec_doc, arg0).span
+                    list.push(mut grant_edits, (int.widen(aspan.start), source.lex.end(aspan)))
+                }
+            }
+        }
+    }
+    let dir_quoted = json_quoted(dir_arg)
+    let mut idx = list.len(grant_edits)
+    while idx > 0 {
+        idx -= 1
+        let (s, e) = grant_edits[idx]
+        spec = splice_str(spec, s, e, dir_quoted)
+    }
+    let spec_doc2 = validate_vec(clone(spec))?
+    let Some(tests_id2) = find_labelled_child(spec_doc2, source.hcfg.root(), "tests") else {
+        return Error("missing vector tests")
+    }
+    let tspan = source.hcfg.node(spec_doc2, tests_id2).span
+    let tests_lit = clone(string.slice(spec, int.widen(tspan.start), source.lex.end(tspan)))
+    let mut vec_deps: List[(String, String, String)] = list.new()
+    if let Some(vdeps_id) = find_labelled_child(spec_doc2, source.hcfg.root(), "dependencies") {
+        let vd = source.hcfg.node(spec_doc2, vdeps_id)
+        for k in 0u32 .. vd.count {
+            let pid = source.hcfg.child(spec_doc2, vdeps_id, k)
+            let pair = source.hcfg.node(spec_doc2, pid)
+            if pair.count == 2 {
+                let kid = source.hcfg.child(spec_doc2, pid, 0)
+                let vid = source.hcfg.child(spec_doc2, pid, 1)
+                let Some(alias) = decode_str(spec_doc2, kid) else {
+                    return Error("missing vector dependency")
+                }
+                let vspan = source.hcfg.node(spec_doc2, vid).span
+                let vlit = clone(string.slice(spec, int.widen(vspan.start), source.lex.end(vspan)))
+                let vproj = project_vec_dep(spec_doc2, vid)
+                list.push(mut vec_deps, (take alias, take vlit, take vproj))
+            }
+        }
+    }
+    let base_doc = validate_pkg(clone(base))?
+    if let Some(existing_tests) = find_labelled_child(base_doc, source.hcfg.root(), "tests") {
+        let espan = source.hcfg.node(base_doc, existing_tests).span
+        base = splice_str(base, int.widen(espan.start), source.lex.end(espan), "Some(\(tests_lit))")
+    } else {
+        let rnode = source.hcfg.node(base_doc, source.hcfg.root())
+        base = insert_entry(base, base_doc, source.hcfg.root(), int.widen(rnode.count), "tests: Some(\(tests_lit))")?
+    }
+    for (alias, vlit, vproj) in vec_deps {
+        let cur_doc = validate_pkg(clone(base))?
+        let Some(bdeps_id) = find_labelled_child(cur_doc, source.hcfg.root(), "dependencies") else {
+            return Error("missing dependencies in package manifest")
+        }
+        let bd = source.hcfg.node(cur_doc, bdeps_id)
+        let mut keys: List[String] = list.new()
+        let mut found_same = false
+        for k in 0u32 .. bd.count {
+            let pid = source.hcfg.child(cur_doc, bdeps_id, k)
+            let pair = source.hcfg.node(cur_doc, pid)
+            if pair.count == 2 {
+                let kid = source.hcfg.child(cur_doc, pid, 0)
+                let vid = source.hcfg.child(cur_doc, pid, 1)
+                if let Some(kstr) = decode_str(cur_doc, kid) {
+                    if kstr == alias {
+                        let existing_proj = project_pkg_dep(cur_doc, vid)
+                        if existing_proj != vproj {
+                            return Error("vector dependency conflicts with the package")
+                        }
+                        found_same = true
+                    }
+                    list.push(mut keys, take kstr)
+                }
+            }
+        }
+        if !found_same {
+            let mut sorted = true
+            for i in 1u64 .. list.len(keys) {
+                if str_less(keys[i], keys[i - 1]) {
+                    sorted = false
+                }
+            }
+            let mut pos = list.len(keys)
+            if sorted {
+                pos = 0
+                while pos < list.len(keys) && str_less(keys[pos], alias) {
+                    pos += 1
+                }
+            }
+            let entry = "(\(json_quoted(alias)), \(vlit))"
+            base = insert_entry(base, cur_doc, bdeps_id, pos, entry)?
+        }
+    }
+    let _ = validate_pkg(clone(base))?
+    Ok(take base)
+}
+
+pub fn line_col_of(raw: Bytes, offset: u64) -> (u64, u64) {
+    let at = order.min(offset, list.len(raw))
+    let mut line = 1u64
+    let mut col = 1u64
+    for i in 0u64 .. at {
+        if raw[i] == 10 {
+            line += 1
+            col = 1
+        } else if raw[i] & 192 != 128 {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+fn source_line_at(raw: Bytes, offset: u64) -> String {
+    let at = order.min(offset, list.len(raw))
+    let mut start = at
+    while start > 0 && raw[start - 1] != 10 {
+        start -= 1
+    }
+    let mut end = at
+    while end < list.len(raw) && raw[end] != 10 {
+        end += 1
+    }
+    if end < list.len(raw) && end > start && raw[end - 1] == 13 {
+        end -= 1
+    }
+    line_text(list.slice(raw, start, end))
+}
+
+fn span_json(raw: Bytes, span: source.lex.Span, role_name: Option[String]) -> String {
+    let start: u64 = int.widen(span.start)
+    let end = source.lex.end(span)
+    let (line, col) = line_col_of(raw, start)
+    let mut out = "{\"start\":\(start),\"end\":\(end),\"line\":\(line),\"column\":\(col)"
+    if let Some(r) = role_name {
+        string.push(mut out, ",\"role\":\(json_quoted(r))")
+    }
+    string.push(mut out, "}")
+    take out
+}
+
+fn source_site_json(file: String, raw: Bytes, span: source.lex.Span) -> String {
+    let start: u64 = int.widen(span.start)
+    let end = source.lex.end(span)
+    let (line, col) = line_col_of(raw, start)
+    let (end_line, end_col) = line_col_of(raw, end)
+    let row = source_line_at(raw, start)
+    "{\"module\":\(json_quoted(file)),\"span\":{\"start\":\(start),\"end\":\(end)},\"line\":\(line),\"column\":\(col),\"end_line\":\(end_line),\"end_column\":\(end_col),\"line_text\":\(json_quoted(row))}"
+}
+
+pub fn lexical_root(raw: Bytes) -> Option[(String, String, source.lex.Span)] {
+    if list.len(raw) > 1048576 {
+        return None
+    }
+    let Ok(tokens) = source.lex.scan(raw, 1048576) else {
+        return None
+    }
+    let mut sig: List[source.lex.Token] = list.new()
+    for tok in tokens {
+        if tok.kind != source.lex.COMMENT && tok.kind != source.lex.DOC {
+            list.push(mut sig, tok)
+            if list.len(sig) == 3 {
+                break
+            }
+        }
+    }
+    if list.len(sig) < 3 {
+        return None
+    }
+    if sig[0].kind != source.lex.IDENT || sig[1].kind != source.lex.DOT || sig[2].kind != source.lex.IDENT {
+        return None
+    }
+    let a_raw = list.slice(raw, int.widen(sig[0].span.start), source.lex.end(sig[0].span))
+    let t_raw = list.slice(raw, int.widen(sig[2].span.start), source.lex.end(sig[2].span))
+    let Ok(alias) = string.from_utf8(clone(a_raw)) else {
+        return None
+    }
+    let Ok(ty) = string.from_utf8(clone(t_raw)) else {
+        return None
+    }
+    let span = source.lex.span(int.widen(sig[0].span.start), source.lex.end(sig[2].span))
+    Some((take alias, take ty, span))
+}
+
+pub fn data_check_invalid(message: String, json: bool) -> render.Output {
+    if !json {
+        return supplied.refusal(message)
+    }
+    let q = json_quoted(message)
+    render.Output(
+        status: 2,
+        out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Invalid\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"invalid_input\",\"message\":\(q),\"field\":\"arguments\"}],\"error\":{\"code\":\"invalid_input\",\"exit_class\":\"invalid\",\"message\":\(q),\"retry\":{\"kind\":\"none\"},\"field\":\"arguments\"},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+pub fn data_check_unresolved(
+    file: String,
+    raw: Bytes,
+    root_name: Option[String],
+    root_span: Option[source.lex.Span],
+    rule_code: String,
+    message: String,
+    json: bool,
+) -> render.Output {
+    if !json {
+        let prefix = match root_span {
+            Some(sp) => {
+                let (line, col) = line_col_of(raw, int.widen(sp.start))
+                "\(file):\(line):\(col)"
+            },
+            None => clone(file),
+        }
+        return render.Output(status: 4, out: "\(prefix): \(rule_code): \(message)\n", err: "")
+    }
+    let rjson = match root_name {
+        Some(r) => json_quoted(r),
+        None => "null",
+    }
+    let result = "{\"file\":\(json_quoted(file)),\"root\":\(rjson),\"schema\":null,\"verdict\":\"unresolved\",\"unresolved\":{\"code\":\(json_quoted(rule_code)),\"message\":\(json_quoted(message))}}"
+    let mut diag = "{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"data_root_unresolved\",\"message\":\(json_quoted(message)),\"rule\":\(json_quoted(rule_code))"
+    if let Some(sp) = root_span {
+        string.push(mut diag, ",\"primary\":\(source_site_json(file, raw, sp))")
+    }
+    string.push(mut diag, "}")
+    let q = json_quoted(message)
+    render.Output(
+        status: 4,
+        out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":4,\"exit_class\":\"needs_flag\",\"outcome\":{\"kind\":\"NeedsFlag\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[\(diag)],\"error\":{\"code\":\"data_root_unresolved\",\"exit_class\":\"needs_flag\",\"message\":\(q),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+pub fn data_check_unavailable(
+    file: String,
+    root_name: Option[String],
+    schema_json: String,
+    why: String,
+    json: bool,
+) -> render.Output {
+    if !json {
+        return render.Output(status: 5, out: "\(file): validation unavailable: \(why)\n", err: "")
+    }
+    let rjson = match root_name {
+        Some(r) => json_quoted(r),
+        None => "null",
+    }
+    let q = json_quoted(why)
+    let result = "{\"file\":\(json_quoted(file)),\"root\":\(rjson),\"schema\":\(schema_json),\"verdict\":\"unavailable\",\"unavailable\":\(q)}"
+    let diag = "{\"severity\":\"error\",\"kind\":\"internal\",\"code\":\"data_schema_unavailable\",\"message\":\(q)}"
+    render.Output(
+        status: 5,
+        out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":5,\"exit_class\":\"transient\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[\(diag)],\"error\":{\"code\":\"data_schema_unavailable\",\"exit_class\":\"transient\",\"message\":\(q),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+pub fn version_major_str(ver: String) -> Option[u32] {
+    let b = string.as_bytes(ver)
+    let mut i = 0u64
+    while i < list.len(b) && b[i] >= b'0' && b[i] <= b'9' {
+        i += 1
+    }
+    if i == 0 || i >= list.len(b) || b[i] != b'.' {
+        return None
+    }
+    let Ok(n) = int.parse_decimal_span(b, 0, i, 4294967295) else {
+        return None
+    }
+    Some(int.narrow(n))
+}
+
+pub fn parse_package_id(doc: source.hcfg.Document, pkg_node: source.hcfg.NodeId) -> Option[(String, u32)] {
+    let Some(name_id) = find_labelled_child(doc, pkg_node, "name") else { return None }
+    let Some(ver_id) = find_labelled_child(doc, pkg_node, "version") else { return None }
+    let Some(name) = decode_str(doc, name_id) else { return None }
+    let Some(ver) = decode_str(doc, ver_id) else { return None }
+    let Some(major) = version_major_str(ver) else { return None }
+    Some((take name, major))
+}
+
+pub fn vendor_info_invalid(message: String) -> render.Output {
+    let q = json_quoted(message)
+    render.Output(
+        status: 2,
+        out: "{\"v\":2,\"command\":\"vendor info\",\"contract\":\"read\",\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Invalid\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"invalid_input\",\"message\":\(q),\"field\":\"arguments\"}],\"error\":{\"code\":\"invalid_input\",\"exit_class\":\"invalid\",\"message\":\(q),\"retry\":{\"kind\":\"none\"},\"field\":\"arguments\"},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+pub fn vendor_info_ok(
+    key: Option[String],
+    skip: Option[String],
+    ws: Option[String],
+    lock_hash: Option[String],
+) -> render.Output {
+    let result = "{\"schema\":1,\"key\":\(json_opt_str(key)),\"skip\":\(json_opt_str(skip)),\"release_record_sha256\":null,\"workspace\":\(json_opt_str(ws)),\"lock_sha256\":\(json_opt_str(lock_hash))}"
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"vendor info\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn member_id_less(a: (String, u32), b: (String, u32)) -> bool {
+    if a.0 != b.0 {
+        return str_less(a.0, b.0)
+    }
+    a.1 < b.1
+}
+
+pub fn vendor_info_from_ids(take ids_in: List[(String, u32)], lock_opt: Option[Bytes]) -> render.Output {
+    let mut ids = take ids_in
+    let n = list.len(ids)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && member_id_less(ids[j], ids[j - 1]) {
+            let a = clone(ids[j - 1])
+            let b = clone(ids[j])
+            ids[j - 1] = take b
+            ids[j] = take a
+            j -= 1
+        }
+    }
+    let mut joined = string.new()
+    for i in 0u64 .. list.len(ids) {
+        if i > 0 {
+            string.push_char(mut joined, '\n')
+        }
+        let (name, major) = view ids[i]
+        string.push(mut joined, "\(name)@\(major)")
+    }
+    let ws_hash = sha256_hex(clone(string.as_bytes(joined)))
+    let Some(lock_bytes) = lock_opt else {
+        return vendor_info_ok(None, Some("no-lock"), Some(ws_hash), None)
+    }
+    let lock_hash = sha256_hex(lock_bytes)
+    let preimage = "{\"schema\":1,\"release_record_sha256\":null,\"workspace\":\(json_quoted(ws_hash)),\"lock_sha256\":\(json_quoted(lock_hash))}"
+    let key_hash = sha256_hex(clone(string.as_bytes(preimage)))
+    vendor_info_ok(Some(key_hash), None, Some(ws_hash), Some(lock_hash))
+}
