@@ -1,0 +1,129 @@
+fn packet_size(lane: u8) -> Result[u64, String] {
+    match lane {
+        13 | 17 => Ok(16),
+        21 | 25 => Ok(32),
+        _ => Error("vector lane \(lane)"),
+    }
+}
+
+fn byte_at(mut b: hcompiler.ir.Body, mut out: Out, p: hcompiler.ir.ValueId, i: u64) -> hcompiler.ir.ValueId {
+    let a = memory_at(mut b, p, count(i), 1)
+    let v = fresh(mut out)
+    list.push(mut b.insts, hcompiler.ir.Read(result: v, address: a))
+    v
+}
+
+fn vector_test(mut b: hcompiler.ir.Body, mut out: Out, op: hcompiler.ir.CompareOp, x: hcompiler.ir.ValueId,
+               y: hcompiler.ir.ValueId) -> hcompiler.ir.ValueId {
+    let v = fresh(mut out)
+    list.push(mut b.insts, hcompiler.ir.Compare(op: op, ty: hcompiler.ir.U64, result: v, left: x, right: y))
+    v
+}
+
+fn reduce_bytes(mut b: hcompiler.ir.Body, mut out: Out, p: hcompiler.ir.ValueId,
+                n: u64, any: bool, result: hcompiler.ir.ValueId) {
+    let zero = constant(mut b, mut out, 0)
+    let top = constant(mut b, mut out, 128)
+    let mut total = zero
+    for i in 0u64 .. n {
+        let v = byte_at(mut b, mut out, p, i)
+        let bit = if any { v } else {
+            let set = vector_test(mut b, mut out, hcompiler.ir.Ge, v, top)
+            let place = constant(mut b, mut out, 1u64 << i)
+            wrapping(mut b, mut out, hcompiler.ir.Mul, set, place)
+        }
+        total = wrapping(mut b, mut out, hcompiler.ir.BitOr, total, bit)
+    }
+    if any {
+        list.push(mut b.insts, hcompiler.ir.Compare(op: hcompiler.ir.Ne, ty: hcompiler.ir.U64, result: result, left: total, right: zero))
+    } else {
+        list.push(mut b.insts, hcompiler.ir.Binary(op: hcompiler.ir.Add, ty: hcompiler.ir.I64, result: result,
+                                                   left: total, right: zero, fail: None))
+    }
+}
+
+fn packet_byte(mut b: hcompiler.ir.Body, mut out: Out, op: u8, signed: bool, x: hcompiler.ir.ValueId,
+               y: hcompiler.ir.ValueId, fail: Option[hcompiler.ir.BlockId]) -> Result[hcompiler.ir.ValueId, String] {
+    if op == 4 || op == 5 {
+        let sign = constant(mut b, mut out, if signed { 128 } else { 0 })
+        let left = wrapping(mut b, mut out, hcompiler.ir.BitXor, x, sign)
+        let right = wrapping(mut b, mut out, hcompiler.ir.BitXor, y, sign)
+        let hit = vector_test(mut b, mut out, if op == 4 { hcompiler.ir.Eq } else { hcompiler.ir.Lt }, left, right)
+        let zero = constant(mut b, mut out, 0)
+        return Ok(wrapping(mut b, mut out, hcompiler.ir.Sub, zero, hit))
+    }
+    if op == 3 && !signed {
+        let ok = vector_test(mut b, mut out, hcompiler.ir.Ge, x, y)
+        let difference = wrapping(mut b, mut out, hcompiler.ir.Sub, x, y)
+        return Ok(wrapping(mut b, mut out, hcompiler.ir.Mul, ok, difference))
+    }
+    if op == 17 && !signed {
+        let v = fresh(mut out)
+        list.push(mut b.insts, hcompiler.ir.Binary(op: hcompiler.ir.Shr, ty: hcompiler.ir.U8, result: v, left: x, right: y, fail: fail))
+        return Ok(v)
+    }
+    let binary = match op {
+        0 => hcompiler.ir.Add,
+        1 => hcompiler.ir.Sub,
+        12 => hcompiler.ir.BitAnd,
+        13 => hcompiler.ir.BitOr,
+        14 => hcompiler.ir.BitXor,
+        19 => hcompiler.ir.Mul,
+        _ => return Error("unsupported byte vector operation \(op)"),
+    }
+    Ok(wrapping(mut b, mut out, binary, x, y))
+}
+
+fn vector(raw: Bytes, lb: Admission, inst: admission.publication.Instruction,
+          mut b: hcompiler.ir.Body, mut out: Out) -> Result[(), String] {
+    let refs = view inst.operands.refs
+    if inst.opcode == 42 {
+        let p = locate(mut b, mut out, address(refs[0]))
+        import_call(mut b, out.rows.memmove, false, false, [p, value(refs[1]), value(refs[2])], [])
+        return Ok(())
+    }
+    let lane = lane_of(lb, refs[0])
+    let op = if inst.opcode == 52 { 50u8 } else { raw[refs[0].end] }
+    let dst = value(refs[0])
+    let first = value(refs[1])
+    if op == 10 || op == 11 {
+        reduce_bytes(mut b, mut out, first, packet_size(lane_of(lb, refs[1]))?, op == 10, dst)
+        return Ok(())
+    }
+    let n = packet_size(lane)?
+    let slot = temporary(mut b, list.len(lb.slots), n)?
+    symbol(mut b, hcompiler.ir.SlotBase(slot), dst)
+    if op == 7 || op == 9 || op == 18 {
+        let width = constant(mut b, mut out, n)
+        import_call(mut b, out.rows.memmove, false, false, [dst, first, width], [])
+        return Ok(())
+    }
+    let mut fail = named_fail(refs)
+    if op == 17 && fail == None { fail = propagate(b, mut out) }
+    for i in 0u64 .. n {
+        let v = if op == 6 { first }
+        else if op == 50 {
+            let index: u64 = int.widen(raw[inst.operands.end - n + i])
+            let width = packet_size(lane_of(lb, refs[1]))?
+            if index < width { byte_at(mut b, mut out, first, index) }
+            else { byte_at(mut b, mut out, value(refs[2]), index - width) }
+        } else if op == 8 {
+            let width = packet_size(lane_of(lb, refs[1]))?
+            let index = byte_at(mut b, mut out, value(refs[2]), i)
+            let limit = constant(mut b, mut out, width)
+            let inside = vector_test(mut b, mut out, hcompiler.ir.Lt, index, limit)
+            let safe = wrapping(mut b, mut out, hcompiler.ir.Mul, index, inside)
+            let ptr = wrapping(mut b, mut out, hcompiler.ir.Add, first, safe)
+            let selected = byte_at(mut b, mut out, ptr, 0)
+            wrapping(mut b, mut out, hcompiler.ir.Mul, selected, inside)
+        } else {
+            if list.len(refs) < 3 || is_block(refs[2]) { return Error("unary byte vector operation \(op)") }
+            let x = byte_at(mut b, mut out, first, i)
+            let y = if op == 17 { value(refs[2]) } else { byte_at(mut b, mut out, value(refs[2]), i) }
+            packet_byte(mut b, mut out, op, lane == 13 || lane == 21, x, y, fail)?
+        }
+        let at = memory_at(mut b, dst, count(i), 1)
+        list.push(mut b.insts, hcompiler.ir.Store(address: at, value: v))
+    }
+    Ok(())
+}
