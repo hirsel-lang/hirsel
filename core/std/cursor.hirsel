@@ -4,7 +4,11 @@ pub opaque scoped type Cursor {
     pos: u64,
 }
 
-pub type Error: key = Short | Bounds | Width | Overflow | NonCanonical | Invalid | Trailing
+pub type Error: key = Short | Bounds | Width | Overflow | NonCanonical | Invalid | Trailing | Limit
+
+/// The encoding of a length prefix: shortest-form unsigned LEB128, or an unsigned
+/// fixed-width integer in the named byte order.
+pub type Prefix: key = Uleb | U16Le | U16Be | U32Le | U32Be | U64Le | U64Be
 
 /// Reads the entire input, starting at its first byte.
 pub fn new(input: Bytes) -> Cursor in input noalloc {
@@ -72,6 +76,49 @@ pub fn take_be_n(mut c: Cursor, width: u64) -> Result[u64, Error] noalloc {
     Ok(value)
 }
 
+/// Reads one byte as a strict boolean: 0 is false, 1 is true and any other byte is Invalid.
+pub fn take_bool(mut c: Cursor) -> Result[bool, Error] noalloc {
+    if remaining(c) == 0 {
+        return Error(Short)
+    }
+    let byte = c.input[c.pos]
+    if byte > 1 {
+        return Error(Invalid)
+    }
+    c.pos += 1
+    Ok(byte == 1)
+}
+
+/// Copies the next 32 bytes, such as a SHA-256 digest.
+pub fn take_fixed32(mut c: Cursor) -> Result[Inline[u8, 32], Error] noalloc {
+    if 32 > remaining(c) {
+        return Error(Short)
+    }
+    let mut value: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        value[i] = c.input[c.pos + i]
+    }
+    c.pos += 32
+    Ok(value)
+}
+
+/// Consumes magic when the input continues with it. A differing available byte is
+/// Invalid; a matching but incomplete prefix is Short.
+pub fn expect_magic(mut c: Cursor, magic: Bytes) -> Result[(), Error] noalloc {
+    let n = list.len(magic)
+    let have = order.min(n, remaining(c))
+    for i in 0u64 .. have {
+        if c.input[c.pos + i] != magic[i] {
+            return Error(Invalid)
+        }
+    }
+    if have < n {
+        return Error(Short)
+    }
+    c.pos += n
+    Ok(())
+}
+
 /// Borrows the next n bytes and advances the cursor by n.
 pub fn take_bytes(mut c: Cursor, n: u64) -> Result[View[Bytes], Error] in c noalloc {
     if n > remaining(c) {
@@ -92,6 +139,92 @@ pub fn sub(mut c: Cursor, width: u64) -> Result[Cursor, Error] in c noalloc {
     let start = c.pos + width
     c.pos = start + n
     Ok(Cursor(input: list.slice(c.input, start, c.pos), pos: 0))
+}
+
+/// Reads a length prefix in encoding p. A length above max is Limit, checked before any
+/// payload, so a reader never waits for or admits more than max bytes.
+pub fn take_len(mut c: Cursor, p: Prefix, max: u64) -> Result[u64, Error] noalloc {
+    let start = c.pos
+    let n: u64 = match p {
+        Uleb => uleb(mut c)?,
+        U16Le => {
+            let word: u16 = take_le(mut c)?
+            int.widen(word)
+        },
+        U16Be => {
+            let word: u16 = take_be(mut c)?
+            int.widen(word)
+        },
+        U32Le => {
+            let word: u32 = take_le(mut c)?
+            int.widen(word)
+        },
+        U32Be => {
+            let word: u32 = take_be(mut c)?
+            int.widen(word)
+        },
+        U64Le => take_le(mut c)?,
+        U64Be => take_be(mut c)?,
+    }
+    if n > max {
+        c.pos = start
+        return Error(Limit)
+    }
+    Ok(n)
+}
+
+// Reads a length prefix and steps over its payload, returning the payload span.
+fn frame_span(mut c: Cursor, p: Prefix, max: u64) -> Result[(u64, u64), Error] noalloc {
+    let start = c.pos
+    let n = take_len(mut c, p, max)?
+    if n > remaining(c) {
+        c.pos = start
+        return Error(Short)
+    }
+    let lo = c.pos
+    c.pos += n
+    Ok((lo, c.pos))
+}
+
+/// Reads a length prefix in encoding p and borrows that many following bytes.
+/// A length above max is Limit and a payload past the end is Short.
+pub fn take_frame(mut c: Cursor, p: Prefix, max: u64) -> Result[View[Bytes], Error] in c noalloc {
+    let (lo, hi) = frame_span(mut c, p, max)?
+    Ok(list.slice(c.input, lo, hi))
+}
+
+/// Like take_frame, then borrows the payload as text. Invalid UTF-8 is Invalid.
+pub fn take_text(mut c: Cursor, p: Prefix, max: u64) -> Result[View[String], Error] in c noalloc {
+    let start = c.pos
+    let (lo, hi) = frame_span(mut c, p, max)?
+    let Some(text) = string.view_utf8(list.slice(c.input, lo, hi)) else {
+        c.pos = start
+        return Error(Invalid)
+    }
+    Ok(text)
+}
+
+/// Borrows the bytes before the next NUL and advances past the NUL. More than max
+/// bytes before it is Limit; no NUL before the end of a shorter input is Short.
+pub fn take_cstring(mut c: Cursor, max: u64) -> Result[View[Bytes], Error] in c noalloc {
+    let left = remaining(c)
+    let scan = if max < left {
+        max + 1
+    } else {
+        left
+    }
+    let Some(nul) = list.find_byte(c.input, c.pos, c.pos + scan, 0) else {
+        return Error(
+            if max < left {
+                Limit
+            } else {
+                Short
+            },
+        )
+    }
+    let lo = c.pos
+    c.pos = nul + 1
+    Ok(list.slice(c.input, lo, nul))
 }
 
 fn leb(mut c: Cursor, signed: bool) -> Result[u64, Error] noalloc {

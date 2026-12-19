@@ -1,0 +1,221 @@
+// Bounded binary writer and length-prefixed framing: the write half of std.cursor.
+
+/// An owned byte buffer that never grows past its maximum length.
+pub opaque type Writer {
+    out: Bytes,
+    max: u64,
+}
+
+/// Full: the write would take the writer past its maximum length.
+/// Limit: a length is above the caller's maximum or does not fit its prefix.
+pub type Error: key = Full | Limit
+
+/// Starts an empty writer that holds at most max bytes. Alloc: none.
+pub fn new(max: u64) -> Writer noalloc {
+    Writer(out: list.new(), max)
+}
+
+/// The number of bytes written so far.
+pub fn len(w: Writer) -> u64 noalloc {
+    list.len(w.out)
+}
+
+/// Transfers the written bytes to the caller.
+pub fn finish(take w: Writer) -> Bytes noalloc {
+    let Writer(out: take out, max: _) = take w
+    take out
+}
+
+// Reserves n more bytes, or returns Full with the writer unchanged.
+fn room(mut w: Writer, n: u64) -> Result[(), Error] {
+    if n > w.max - list.len(w.out) {
+        return Error(Full)
+    }
+    list.reserve(mut w.out, n)
+    Ok(())
+}
+
+/// Appends data unchanged.
+pub fn put_raw(mut w: Writer, data: Bytes) -> Result[(), Error] {
+    room(mut w, list.len(data))?
+    list.append(mut w.out, data)
+    Ok(())
+}
+
+fn put_word[T: integer](mut w: Writer, x: T, little: bool) -> Result[(), Error] {
+    room(mut w, bytes[T])?
+    for i in 0u64 .. bytes[T] {
+        let shift = if little {
+            i
+        } else {
+            bytes[T] - 1 - i
+        }
+        list.push(mut w.out, int.truncate(int.rotate_right(x, int.narrow(8 * shift))))
+    }
+    Ok(())
+}
+
+/// Appends an integer in little-endian order, a signed one in two's complement.
+pub fn put_le[T: integer](mut w: Writer, x: T) -> Result[(), Error] {
+    put_word(mut w, x, true)
+}
+
+/// Appends an integer in big-endian order, a signed one in two's complement.
+pub fn put_be[T: integer](mut w: Writer, x: T) -> Result[(), Error] {
+    put_word(mut w, x, false)
+}
+
+/// Appends one byte, 1 for true and 0 for false.
+pub fn put_bool(mut w: Writer, b: bool) -> Result[(), Error] {
+    room(mut w, 1)?
+    list.push(
+        mut w.out,
+        if b {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    Ok(())
+}
+
+/// Appends 32 fixed bytes, such as a SHA-256 digest.
+pub fn put_fixed32(mut w: Writer, data: Inline[u8, 32]) -> Result[(), Error] {
+    room(mut w, 32)?
+    list.append(mut w.out, bytebuf.view_inline(data, 0, 32))
+    Ok(())
+}
+
+fn uleb_len(value: u64) -> u64 noalloc {
+    let bits: u64 = int.widen(64 - int.leading_zeros(value | 1))
+    (bits + 6) / 7
+}
+
+/// Appends a shortest-form unsigned LEB128 integer.
+pub fn put_uleb(mut w: Writer, value: u64) -> Result[(), Error] {
+    room(mut w, uleb_len(value))?
+    bytebuf.append_uleb(mut w.out, value)
+    Ok(())
+}
+
+/// Appends a shortest-form signed LEB128 integer.
+pub fn put_sleb(mut w: Writer, value: i64) -> Result[(), Error] {
+    let magnitude: u64 = int.truncate(
+        if value < 0 {
+            ~value
+        } else {
+            value
+        },
+    )
+    let bits: u64 = int.widen(65 - int.leading_zeros(magnitude))
+    let n = (bits + 6) / 7
+    room(mut w, n)?
+    let written = bytebuf.within(
+        mut w.out,
+        n,
+        scoped fn(mut t: bytebuf.Tail) -> Result[bool, ()] noalloc {
+            Ok(bytebuf.put_sleb(t, value))
+        },
+    )
+    let Ok(true) = written else {
+        fail("sleb length")
+    }
+    Ok(())
+}
+
+// The encoded width of a length prefix for n, or Limit when n does not fit it.
+fn prefix_len(p: cursor.Prefix, n: u64) -> Result[u64, Error] noalloc {
+    match p {
+        Uleb => Ok(uleb_len(n)),
+        U16Le | U16Be if n <= 0xffff => Ok(2),
+        U32Le | U32Be if n <= 0xffffffff => Ok(4),
+        U64Le | U64Be => Ok(8),
+        _ => Error(Limit),
+    }
+}
+
+// Writes a prefix whose width room has already reserved.
+fn put_prefix(mut out: Bytes, p: cursor.Prefix, n: u64) {
+    match p {
+        Uleb => bytebuf.append_uleb(mut out, n),
+        U16Le => {
+            let word: u16 = int.truncate(n)
+            list.put_word_le(mut out, word)
+        },
+        U16Be => {
+            let word: u16 = int.truncate(n)
+            list.put_word_be(mut out, word)
+        },
+        U32Le => {
+            let word: u32 = int.truncate(n)
+            list.put_word_le(mut out, word)
+        },
+        U32Be => {
+            let word: u32 = int.truncate(n)
+            list.put_word_be(mut out, word)
+        },
+        U64Le => list.put_word_le(mut out, n),
+        U64Be => list.put_word_be(mut out, n),
+    }
+}
+
+/// Appends n as a length prefix in encoding p. Above max, or too wide for p, is Limit.
+pub fn put_len(mut w: Writer, p: cursor.Prefix, n: u64, max: u64) -> Result[(), Error] {
+    if n > max {
+        return Error(Limit)
+    }
+    let width = prefix_len(p, n)?
+    room(mut w, width)?
+    put_prefix(mut w.out, p, n)
+    Ok(())
+}
+
+/// Appends data behind its length in encoding p, the frame std.cursor.take_frame reads.
+/// A length above max, or too wide for p, is Limit. Either refusal writes nothing.
+pub fn put_frame(mut w: Writer, p: cursor.Prefix, data: Bytes, max: u64) -> Result[(), Error] {
+    let n = list.len(data)
+    if n > max {
+        return Error(Limit)
+    }
+    let width = prefix_len(p, n)?
+    if width > w.max - list.len(w.out) || n > w.max - list.len(w.out) - width {
+        return Error(Full)
+    }
+    list.reserve(mut w.out, width + n)
+    put_prefix(mut w.out, p, n)
+    list.append(mut w.out, data)
+    Ok(())
+}
+
+/// Appends text as a frame of its UTF-8 bytes, the frame std.cursor.take_text reads.
+pub fn put_text(mut w: Writer, p: cursor.Prefix, text: String, max: u64) -> Result[(), Error] {
+    put_frame(mut w, p, string.as_bytes(text), max)
+}
+
+/// The number of buffered bytes that complete the first frame of input, prefix
+/// included. A result above list.len(input) is a lower bound on what to read next:
+/// the whole frame once its prefix is complete, otherwise enough to finish the prefix.
+/// A length above max is Limit before its payload arrives. A malformed LEB128 prefix
+/// is Overflow or NonCanonical. Alloc: none.
+pub fn frame_need(input: Bytes, p: cursor.Prefix, max: u64) -> Result[u64, cursor.Error] noalloc {
+    let mut c = cursor.new(input)
+    let n = match cursor.take_len(mut c, p, max) {
+        Ok(n) => n,
+        Error(Short) => {
+            return Ok(
+                match p {
+                    Uleb => list.len(input) + 1,
+                    U16Le | U16Be => 2,
+                    U32Le | U32Be => 4,
+                    U64Le | U64Be => 8,
+                },
+            )
+        },
+        Error(e) => return Error(e),
+    }
+    let width = list.len(input) - cursor.remaining(c)
+    if n > int.U64_MAX - width {
+        return Error(Limit)
+    }
+    Ok(width + n)
+}
