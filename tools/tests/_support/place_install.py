@@ -1,7 +1,9 @@
 """Buck graph probes and executable fixtures for the Place installation tests."""
 import json
 from pathlib import Path
+import platform
 import subprocess
+import sys
 
 
 def assert_image_requests(case, root, profile):
@@ -40,8 +42,9 @@ def target_hashes(root, targets, *modified):
 def assert_inputs(case, profile, name, prefix, helpers):
     root = f'deps("//:{name}", 1)'
     actions = case.actions(profile, f'{root} + deps(attrfilter(category, place_assemble, {root}), 1)')
+    native_dirs = ['symlinked_dir'] if sys.platform == 'linux' and platform.machine() == 'x86_64' else []
     case.assertCountEqual([row['category'] for row in actions.values() if 'category' in row],
-                          ['symlinked_dir', 'place_assemble', 'place_images', 'rustc'] +
+                          ['symlinked_dir', *native_dirs, 'place_assemble', 'place_images', 'rustc'] +
                           ['toolchain_helper'] * (len(helpers) - 1))
     assembly, = [v['cmd'] for v in actions.values() if v.get('category') == 'place_assemble']
     case.assertIn(f'__{prefix}-images__', assembly)

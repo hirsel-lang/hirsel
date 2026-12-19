@@ -424,13 +424,13 @@ _place_products = rule(
 
 PlaceImagesInfo = provider(fields = ["prefix", "objects"])
 
-def _place_prefix(ctx, name, prefix, objects):
+def _place_prefix(ctx, name, prefix, objects, extras = None):
     # One RE Tree for all prepared objects exceeds the cache's 10 MiB decode
     # limit. Buck merges the individual trees without another upload.
     return ctx.actions.copied_dir(name, {"": prefix} | {
         "core-packages/prepared/objects/" + family: directory
         for family, directory in objects.items()
-    })
+    } | (extras or {}))
 
 def _place_images_impl(ctx):
     prefix = ctx.actions.declare_output("prefix", dir = True)
@@ -473,7 +473,12 @@ def _place_test_install_impl(ctx):
                  images.prefix, prefix.as_output(), helpers),
         category = "place_assemble",
     )
-    install = _place_prefix(ctx, "install", prefix, images.objects)
+    extras = {}
+    if ctx.attrs.native_cli:
+        native_cli = ctx.attrs.native_cli[DefaultInfo].default_outputs[0]
+        extras["libexec/hirsel/hirsel-native"] = native_cli.project("hirsel-native")
+        extras["libexec/hirsel/toolchain"] = native_cli.project("toolchain")
+    install = _place_prefix(ctx, "install", prefix, images.objects, extras)
     views = {}
     if "platform_main" in ctx.attrs.helpers:
         views["platform-host"] = [DefaultInfo(default_output = install.project("libexec/hirsel"))]
@@ -486,18 +491,21 @@ _place_test_install = rule(
         "images": attrs.dep(providers = [PlaceImagesInfo]),
         "pack_host": attrs.dep(),
         "helpers": attrs.dict(attrs.string(), attrs.dep()),
+        "native_cli": attrs.option(attrs.dep(), default = None),
     },
 )
 
 def hirsel_place_test_install(name, hirsel, runtime, packages, pack_host, installs):
     products = name + "-products"
     images = name + "-images"
+    native_cli = "toolchains//:hirsel-native" if BUCK_HOST == "x86_64-unknown-linux-gnu" else None
     _product_rule(_place_products, "place_test_install", name = products, hirsel = hirsel, runtime = runtime)
     _product_rule(_place_images, "toolchain_images", name = images, hirsel = hirsel,
                   products = ":" + products, packages = packages)
     for target, helpers in installs.items():
         _place_test_install(name = target, images = ":" + images, pack_host = pack_host,
                             helpers = {h: "//:toolchain-helpers[" + h + "]" for h in helpers},
+                            native_cli = native_cli,
                             visibility = ["PUBLIC"])
 
 def _darwin_foreign_kit_impl(ctx):

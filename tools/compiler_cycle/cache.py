@@ -372,6 +372,29 @@ def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
     return {name: pair[0] for name, pair in pairs.items()}
 
 
+def stage_native_cli(root: Path = ROOT) -> Path | None:
+    """Ensure tools/buck2/toolchains/hirsel-native holds the staged native CLI and toolchain/."""
+    dest = root / "tools/buck2/toolchains/hirsel-native"
+    if dest.is_symlink():
+        raise Refused(f"symlinked hirsel-native directory: {dest}")
+    full_repo = (root / "tools/self-hosting/prepared_cli.hirsel").is_file() and (root / "core/std/hirsel.hcfg").is_file()
+    if full_repo:
+        try:
+            hirsel = find_hirsel_seed(root)
+        except Refused:
+            hirsel = None
+        if hirsel is not None:
+            stage_hirsel(dest, root=root, refresh_units=False)
+            return dest
+    if not dest.exists():
+        return None
+    if not dest.is_dir():
+        raise Refused(f"expected a hirsel-native directory: {dest}")
+    if not (dest / "hirsel").is_file() or not (dest / "toolchain/shell").is_file():
+        raise Refused(f"incomplete hirsel-native stage: {dest}")
+    return dest
+
+
 def fma_object(digest: str) -> Path:
     if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
         raise Refused("invalid baseline FMA pin")
