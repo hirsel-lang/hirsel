@@ -1,5 +1,5 @@
 use crate::tape_run;
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 pub const RL7_UNITS: &str = r#"
 type Draw: cross {

@@ -20,13 +20,6 @@ pub fn record_runtime(workspace: &Path) -> PathBuf {
         .expect("recording runtime archive")
 }
 
-/// The contained twin of the recording runtime archive.
-pub fn contained_record_runtime(workspace: &Path) -> PathBuf {
-    archive(workspace, "HIRSEL_CORE_RT_CONTAINED_RECORD_ARCHIVE")
-        .canonicalize()
-        .expect("contained recording runtime archive")
-}
-
 /// The contained twin of a test's base runtime archive variable, when the
 /// test declares one: `HIRSEL_CORE_RT_ARCHIVE` pairs with
 /// `HIRSEL_CORE_RT_CONTAINED_ARCHIVE`.
