@@ -544,6 +544,183 @@ def law_pack_lock_fetch_update(hirsel: Path) -> None:
         assert run_hirsel(hirsel, rem, "fetch").returncode == 1
 
 
+def law_fix_end_to_end(hirsel: Path) -> None:
+    """Native `hirsel fix`: CAP-4 program/tests grants, multi-round OWN-2/OWN-7/OWN-1/EFFECT-1, --dry-run, --maybe, --frozen, --json."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        # 1. Clean package under --frozen --json.
+        clean = root / "clean"
+        write(
+            clean,
+            "hirsel.hcfg",
+            """pkg_v1.Package(
+    name: "local/clean",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [],
+    program: Some(Program(grants: Some([Stdout]))),
+)
+""",
+        )
+        write(
+            clean,
+            "main.hirsel",
+            'pub fn main(out: Stdout) -> Result[(), Exit] waits {\n    let _ = stdout.write(out, "ok\\n")\n    Ok(())\n}\n',
+        )
+        assert run_hirsel(hirsel, clean, "lock").returncode == 0
+        c_res = run_hirsel(hirsel, clean, "fix", "--frozen", "--json")
+        assert c_res.returncode == 0, c_res.stdout + c_res.stderr
+        cj = json.loads(c_res.stdout)
+        assert cj["result"]["check"]["accepted"] is True and cj["result"]["fix"]["rounds"] == 0
+
+        # 2. Multi-grant CAP-4 (Stdout + Stderr) with --dry-run zero writes, then commit + hirsel check.
+        cap4 = root / "cap4"
+        cap4_hcfg = """pkg_v1.Package(
+    name: "local/cap4",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [],
+    program: Some(Program(grants: Some([]))),
+)
+"""
+        write(cap4, "hirsel.hcfg", cap4_hcfg)
+        write(
+            cap4,
+            "main.hirsel",
+            'pub fn main(out: Stdout, err: Stderr) -> Result[(), Exit] waits {\n    let _ = stdout.write(out, "hi\\n")\n    let _ = stderr.write(err, "lo\\n")\n    Ok(())\n}\n',
+        )
+        assert run_hirsel(hirsel, cap4, "lock").returncode == 0
+        dry = run_hirsel(hirsel, cap4, "fix", "--dry-run")
+        assert dry.returncode == 0, dry.stdout + dry.stderr
+        assert "dry run: no file was written" in dry.stdout
+        assert "granted in hirsel.hcfg program.grants: [] -> [Stdout] (round 1)" in dry.stdout
+        assert "granted in hirsel.hcfg program.grants: [Stdout] -> [Stdout, Stderr] (round 2)" in dry.stdout
+        assert (cap4 / "hirsel.hcfg").read_text() == cap4_hcfg
+
+        dry_j = run_hirsel(hirsel, cap4, "fix", "--dry-run", "--json")
+        assert dry_j.returncode == 0
+        dj = json.loads(dry_j.stdout)
+        assert dj["contract"] == "plan" and dj["outcome"]["kind"] == "Planned"
+        assert dj["result"]["fix"]["rounds"] == 2
+        assert dj["result"]["fix"]["grants"][-1]["after"] == ["Stdout", "Stderr"]
+
+        commit = run_hirsel(hirsel, cap4, "fix")
+        assert commit.returncode == 0, commit.stdout + commit.stderr
+        assert "Some([Stdout, Stderr])" in (cap4 / "hirsel.hcfg").read_text()
+        assert run_hirsel(hirsel, cap4, "check").returncode == 0
+
+        # 3. Missing tests.grants CAP-4 + hirsel test passes.
+        tpkg = root / "testcap4"
+        write(
+            tpkg,
+            "hirsel.hcfg",
+            """pkg_v1.Package(
+    name: "local/testcap4",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("lib.hirsel", "lib")],
+    dependencies: [],
+    tests: Some(Tests(sources: [("t.hirsel", "t")], root_limit: Some(2147483648), grants: [], runs: [])),
+)
+""",
+        )
+        write(tpkg, "lib.hirsel", "pub fn one() -> i64 { 1 }\n")
+        write(tpkg, "t.hirsel", '@test\npub fn writes(out: Stdout) waits {\n    let _ = stdout.write(out, "ok\\n")\n}\n')
+        assert run_hirsel(hirsel, tpkg, "lock").returncode == 0
+        tr = run_hirsel(hirsel, tpkg, "fix")
+        assert tr.returncode == 0 and "granted in hirsel.hcfg tests.grants: [] -> [Stdout] (round 1)" in tr.stdout
+        assert run_hirsel(hirsel, tpkg, "test").returncode == 0
+
+        # 4. Multi-round OWN-2 + CAP-4.
+        multi = root / "multi"
+        write(
+            multi,
+            "hirsel.hcfg",
+            """pkg_v1.Package(
+    name: "local/multi",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [],
+    program: Some(Program(grants: Some([]))),
+)
+""",
+        )
+        write(
+            multi,
+            "main.hirsel",
+            'fn bump(mut x: i64) { x += 1 }\npub fn main(out: Stdout) -> Result[(), Exit] waits {\n    let mut n: i64 = 1\n    bump(n)\n    let _ = stdout.write(out, "ok\\n")\n    Ok(())\n}\n',
+        )
+        assert run_hirsel(hirsel, multi, "lock").returncode == 0
+        mr = run_hirsel(hirsel, multi, "fix")
+        assert mr.returncode == 0
+        assert "fixed OWN-2 in main.hirsel (round 1)" in mr.stdout
+        assert "granted in hirsel.hcfg program.grants: [] -> [Stdout] (round 2)" in mr.stdout
+        assert run_hirsel(hirsel, multi, "check").returncode == 0
+
+        # 5. OWN-7 (Safe) + OWN-1 & EFFECT-1 (--maybe gating).
+        own = root / "own"
+        write(
+            own,
+            "hirsel.hcfg",
+            """pkg_v1.Package(
+    name: "local/own",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [],
+    program: Some(Program(grants: Some([Stdout]))),
+)
+""",
+        )
+        write(
+            own,
+            "main.hirsel",
+            'fn consume(take s: String) -> u64 { string.byte_len(s) }\nfn read_only(x: i64) -> i64 { x }\npub fn main(out: Stdout) -> Result[(), Exit] waits {\n    let mut n: i64 = 1\n    let _ = read_only(mut n)\n    let s = string.from("hi")\n    let _ = consume(s)\n    say(out)\n    Ok(())\n}\nfn say(out: Stdout) { let _ = stdout.write(out, "hi\\n") }\n',
+        )
+        assert run_hirsel(hirsel, own, "lock").returncode == 0
+        o1 = run_hirsel(hirsel, own, "fix")
+        assert o1.returncode == 1
+        assert "fixed OWN-7 in main.hirsel (round 1)" in o1.stdout
+        assert "needs --maybe or --placeholder" in o1.stdout
+        o2 = run_hirsel(hirsel, own, "fix", "--maybe")
+        assert o2.returncode == 0, o2.stdout + o2.stderr
+        assert "fixed EFFECT-1 in main.hirsel" in o2.stdout
+        assert "fixed OWN-1 in main.hirsel" in o2.stdout
+        assert run_hirsel(hirsel, own, "check").returncode == 0
+
+        # 6. Unfixable type error + --frozen missing lockfile refusal.
+        bad = root / "bad"
+        write(
+            bad,
+            "hirsel.hcfg",
+            """pkg_v1.Package(
+    name: "local/bad",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [],
+)
+""",
+        )
+        write(bad, "main.hirsel", 'pub fn bad() -> i64 { "nope" }\n')
+        br = run_hirsel(hirsel, bad, "fix", "--json")
+        assert br.returncode == 1
+        bj = json.loads(br.stdout)
+        assert bj["result"]["check"]["accepted"] is False and len(bj["diagnostics"]) == 1
+        fr = run_hirsel(hirsel, bad, "fix", "--frozen", "--json")
+        assert fr.returncode == 1 and "missing under --locked/--frozen" in json.loads(fr.stdout)["error"]["message"]
+
+
 def main() -> int:
     hirsel = staged_hirsel()
     laws = [
@@ -554,6 +731,7 @@ def main() -> int:
         law_add_fail_closed_network_and_invalid,
         law_remove_plan_commit_prune_and_check_guard,
         law_pack_lock_fetch_update,
+        law_fix_end_to_end,
     ]
     for law in laws:
         law(hirsel)

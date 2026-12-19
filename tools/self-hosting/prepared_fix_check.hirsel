@@ -1,0 +1,872 @@
+// In-process check and diagnostic fix synthesis for `hirsel fix`
+// (compiled into `check` in `owner_units` only — zero bytes in C1/C2 driver).
+
+pub const FIX_APP_SAFE: u8 = 0u8
+pub const FIX_APP_MAYBE: u8 = 1u8
+pub const FIX_APP_PLACEHOLDER: u8 = 2u8
+
+pub type FixEdit {
+    module: String,
+    start: u32,
+    end: u32,
+    old: String,
+    text: String,
+}
+
+pub type FixCandidate {
+    applicability: u8,
+    edits: List[FixEdit],
+}
+
+pub type FixDiagnostic {
+    rule: String,
+    module: String,
+    start: u32,
+    end: u32,
+    message: String,
+    declared: Option[String],
+    required: Option[String],
+    fixes: List[FixCandidate],
+}
+
+pub type FixCheckInput {
+    packages: List[source.syntax.Package],
+    sources: List[AuditSourceInput],
+    std_bytes: Bytes,
+    target_package: u32,
+    manifest_rel: String,
+    manifest_bytes: Bytes,
+    has_program_grants: bool,
+    program_entry_mod: List[String],
+    program_entry_fn: String,
+    program_grants: List[String],
+    has_tests: bool,
+    test_grants: List[String],
+    test_fixture_names: List[String],
+}
+
+pub type FixCheckResult {
+    accepted: bool,
+    checked_defs: u64,
+    diagnostics: List[FixDiagnostic],
+}
+
+pub type FixGrantListSpan {
+    start: u32,
+    end: u32,
+    has_items: bool,
+}
+
+type HcfgTok {
+    text: String,
+    start: u32,
+    end: u32,
+}
+
+fn fix_is_ident_start(ch: u8) -> bool {
+    (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || ch == b'_'
+}
+
+fn fix_is_ident_cont(ch: u8) -> bool {
+    fix_is_ident_start(ch) || (ch >= b'0' && ch <= b'9')
+}
+
+fn fix_tokenize_hcfg(data: Bytes) -> List[HcfgTok] {
+    let mut out: List[HcfgTok] = list.new()
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let ch = data[i]
+        if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
+            i += 1
+            continue
+        }
+        if ch == b'/' && i + 1 < n && data[i + 1] == b'/' {
+            i += 2
+            while i < n && data[i] != b'\n' {
+                i += 1
+            }
+            continue
+        }
+        if ch == b'"' {
+            let start = i
+            i += 1
+            while i < n {
+                if data[i] == b'\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if data[i] == b'"' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            let s = match string.view_utf8(list.slice(data, start, i)) {
+                Some(v) => clone(v),
+                None => "",
+            }
+            list.push(mut out, HcfgTok(text: take s, start: int.narrow(start), end: int.narrow(i)))
+            continue
+        }
+        if fix_is_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && fix_is_ident_cont(data[i]) {
+                i += 1
+            }
+            let s = match string.view_utf8(list.slice(data, start, i)) {
+                Some(v) => clone(v),
+                None => "",
+            }
+            list.push(mut out, HcfgTok(text: take s, start: int.narrow(start), end: int.narrow(i)))
+            continue
+        }
+        if ch >= b'0' && ch <= b'9' {
+            let start = i
+            i += 1
+            while i < n && (fix_is_ident_cont(data[i]) || data[i] == b'.') {
+                i += 1
+            }
+            let s = match string.view_utf8(list.slice(data, start, i)) {
+                Some(v) => clone(v),
+                None => "",
+            }
+            list.push(mut out, HcfgTok(text: take s, start: int.narrow(start), end: int.narrow(i)))
+            continue
+        }
+        let start = i
+        i += 1
+        let s = match string.view_utf8(list.slice(data, start, i)) {
+            Some(v) => clone(v),
+            None => "",
+        }
+        list.push(mut out, HcfgTok(text: take s, start: int.narrow(start), end: int.narrow(i)))
+    }
+    take out
+}
+
+fn fix_match_close(toks: List[HcfgTok], open: u64, open_ch: String, close_ch: String) -> Option[u64] {
+    let mut depth = 0u64
+    for i in open .. list.len(toks) {
+        if toks[i].text == open_ch {
+            depth += 1
+        } else if toks[i].text == close_ch {
+            if depth == 0 {
+                return None
+            }
+            depth -= 1
+            if depth == 0 {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+fn fix_find_top_call_parens(toks: List[HcfgTok]) -> Option[(u64, u64)] {
+    for i in 0u64 .. list.len(toks) {
+        if toks[i].text == "(" {
+            let Some(close) = fix_match_close(toks, i, "(", ")") else {
+                return None
+            }
+            return Some((i + 1, close))
+        }
+    }
+    None
+}
+
+fn fix_find_field_value(toks: List[HcfgTok], rstart: u64, rend: u64, field: String) -> Option[(u64, u64)] {
+    let mut depth = 0u64
+    let mut i = rstart
+    while i < rend {
+        let t = view toks[i].text
+        if t == "(" || t == "[" || t == "{" {
+            depth += 1
+        } else if t == ")" || t == "]" || t == "}" {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && t == field && i + 1 < rend && toks[i + 1].text == ":" {
+            let start = i + 2
+            let mut end = start
+            let mut d = 0u64
+            while end < rend {
+                let u = view toks[end].text
+                if u == "(" || u == "[" || u == "{" {
+                    d += 1
+                } else if u == ")" || u == "]" || u == "}" {
+                    if d > 0 {
+                        d -= 1
+                    }
+                } else if d == 0 && u == "," {
+                    break
+                }
+                end += 1
+            }
+            return Some((start, end))
+        }
+        i += 1
+    }
+    None
+}
+
+fn fix_find_inner_parens(toks: List[HcfgTok], rstart: u64, rend: u64, ctor: String) -> Option[(u64, u64)] {
+    for i in rstart .. rend {
+        if toks[i].text == ctor && i + 1 < rend && toks[i + 1].text == "(" {
+            let Some(close) = fix_match_close(toks, i + 1, "(", ")") else {
+                return None
+            }
+            return Some((i + 2, close))
+        }
+    }
+    None
+}
+
+fn fix_bracket_span(toks: List[HcfgTok], rstart: u64, rend: u64) -> Option[FixGrantListSpan] {
+    for i in rstart .. rend {
+        if toks[i].text == "[" {
+            let Some(close) = fix_match_close(toks, i, "[", "]") else {
+                return None
+            }
+            let has_items = close > i + 1
+            return Some(FixGrantListSpan(
+                start: toks[i].start,
+                end: toks[close].end,
+                has_items: has_items,
+            ))
+        }
+    }
+    None
+}
+
+pub fn fix_find_grants_list(manifest_bytes: Bytes, manifest_key: String) -> Option[FixGrantListSpan] {
+    let toks = fix_tokenize_hcfg(manifest_bytes)
+    let Some((top_s, top_e)) = fix_find_top_call_parens(toks) else {
+        return None
+    }
+    if manifest_key == "tests.grants" {
+        let Some((ts, te)) = fix_find_field_value(toks, top_s, top_e, "tests") else {
+            return None
+        }
+        let Some((is, ie)) = fix_find_inner_parens(toks, ts, te, "Tests") else {
+            return None
+        }
+        let Some((gs, ge)) = fix_find_field_value(toks, is, ie, "grants") else {
+            return None
+        }
+        if let Some((ss, se)) = fix_find_inner_parens(toks, gs, ge, "Some") {
+            return fix_bracket_span(toks, ss, se)
+        }
+        return fix_bracket_span(toks, gs, ge)
+    }
+    if manifest_key == "program.grants" {
+        let Some((ps, pe)) = fix_find_field_value(toks, top_s, top_e, "program") else {
+            return None
+        }
+        let Some((is, ie)) = fix_find_inner_parens(toks, ps, pe, "Program") else {
+            return None
+        }
+        let Some((gs, ge)) = fix_find_field_value(toks, is, ie, "grants") else {
+            return None
+        }
+        if let Some((ss, se)) = fix_find_inner_parens(toks, gs, ge, "Some") {
+            return fix_bracket_span(toks, ss, se)
+        }
+        return fix_bracket_span(toks, gs, ge)
+    }
+    None
+}
+
+pub fn fix_grant_list_items(manifest_bytes: Bytes, span: FixGrantListSpan) -> List[String] {
+    let mut out: List[String] = list.new()
+    let s: u64 = int.widen(span.start)
+    let e: u64 = int.widen(span.end)
+    if e <= s + 1 || e > list.len(manifest_bytes) {
+        return take out
+    }
+    let inner_start = s + 1
+    let inner_end = e - 1
+    let mut depth = 0u64
+    let mut cur = inner_start
+    for i in inner_start .. inner_end {
+        let ch = manifest_bytes[i]
+        if ch == b'(' || ch == b'[' || ch == b'{' {
+            depth += 1
+        } else if ch == b')' || ch == b']' || ch == b'}' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if ch == b',' && depth == 0 {
+            if let Some(raw) = string.view_utf8(list.slice(manifest_bytes, cur, i)) {
+                let trimmed = clone(string.trim(raw))
+                if !string.is_empty(trimmed) {
+                    list.push(mut out, take trimmed)
+                }
+            }
+            cur = i + 1
+        }
+    }
+    if let Some(raw) = string.view_utf8(list.slice(manifest_bytes, cur, inner_end)) {
+        let trimmed = clone(string.trim(raw))
+        if !string.is_empty(trimmed) {
+            list.push(mut out, take trimmed)
+        }
+    }
+    take out
+}
+
+fn fix_grant_insertion(
+    manifest_rel: String,
+    manifest_bytes: Bytes,
+    manifest_key: String,
+    literal: String,
+) -> Option[FixEdit] {
+    let Some(span) = fix_find_grants_list(manifest_bytes, manifest_key) else {
+        return None
+    }
+    if span.end <= span.start + 1 {
+        return None
+    }
+    let insert_at = span.end - 1
+    let text = if span.has_items {
+        ", \(literal)"
+    } else {
+        clone(literal)
+    }
+    Some(FixEdit(
+        module: clone(manifest_rel),
+        start: insert_at,
+        end: insert_at,
+        old: "",
+        text: take text,
+    ))
+}
+
+fn fix_cap_name_of_type(ty: u32) -> Option[String] {
+    if ty == types.STDIN { return Some("Stdin") }
+    if ty == types.STDOUT { return Some("Stdout") }
+    if ty == types.STDERR { return Some("Stderr") }
+    if ty == types.CLOCK { return Some("Clock") }
+    if ty == types.RANDOM { return Some("Random") }
+    if ty == types.TASKS { return Some("Tasks") }
+    if ty == types.NET { return Some("Net") }
+    if ty == types.DIR { return Some("Dir") }
+    if ty == types.ENV { return Some("Env") }
+    if ty == types.PROCESS { return Some("Process") }
+    if ty == types.COMPILER { return Some("Compiler") }
+    if ty == types.HANDOVER { return Some("Handover") }
+    if ty == types.TELEMETRY { return Some("Telemetry") }
+    if ty == types.CORES { return Some("Cores") }
+    None
+}
+
+fn fix_is_auto_grantable(cap: String) -> bool {
+    cap == "Clock"
+        || cap == "Random"
+        || cap == "Stdout"
+        || cap == "Stderr"
+        || cap == "Stdin"
+        || cap == "Process"
+        || cap == "Tasks"
+        || cap == "Handover"
+        || cap == "Compiler"
+        || cap == "Telemetry"
+}
+
+fn fix_list_has(items: List[String], target: String) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+fn fix_mod_eq(a: List[String], b: List[String]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn fix_locate_span(
+    units: List[source.syntax.Unit],
+    sp: source.lex.Span,
+) -> Option[(u64, String, u32, u32)] {
+    let gstart: u64 = int.widen(sp.start)
+    let glen: u64 = int.widen(sp.len)
+    for i in 0u64 .. list.len(units) {
+        let u = view units[i]
+        let uend = u.start + u.len
+        if gstart >= u.start && (gstart < uend || (gstart == uend && u.len == 0)) {
+            let lstart: u32 = int.narrow(gstart - u.start)
+            let mut end_off = gstart + glen
+            if end_off > uend {
+                end_off = uend
+            }
+            let lend: u32 = int.narrow(end_off - u.start)
+            return Some((i, clone(u.name), lstart, lend))
+        }
+    }
+    None
+}
+
+fn fix_find_mut_before(unit_bytes: Bytes, local_start: u32) -> Option[(u32, u32, String)] {
+    let mut pos: u64 = int.widen(local_start)
+    if pos > list.len(unit_bytes) {
+        return None
+    }
+    while pos > 0 && (unit_bytes[pos - 1] == b' ' || unit_bytes[pos - 1] == b'\t') {
+        pos -= 1
+    }
+    if pos < 3 {
+        return None
+    }
+    if unit_bytes[pos - 3] == b'm' && unit_bytes[pos - 2] == b'u' && unit_bytes[pos - 1] == b't' {
+        let kw_start = pos - 3
+        if kw_start > 0 && fix_is_ident_cont(unit_bytes[kw_start - 1]) {
+            return None
+        }
+        let end_u64: u64 = int.widen(local_start)
+        let Some(old_v) = string.view_utf8(list.slice(unit_bytes, kw_start, end_u64)) else {
+            return None
+        }
+        return Some((int.narrow(kw_start), local_start, clone(old_v)))
+    }
+    None
+}
+
+fn fix_find_fn_open_brace(unit_bytes: Bytes, after_name: u64) -> Option[u32] {
+    let n = list.len(unit_bytes)
+    let mut i = after_name
+    let mut paren = 0u64
+    let mut bracket = 0u64
+    while i < n {
+        let ch = unit_bytes[i]
+        if ch == b'/' && i + 1 < n && unit_bytes[i + 1] == b'/' {
+            i += 2
+            while i < n && unit_bytes[i] != b'\n' {
+                i += 1
+            }
+            continue
+        }
+        if ch == b'"' {
+            i += 1
+            while i < n {
+                if unit_bytes[i] == b'\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if unit_bytes[i] == b'"' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if ch == b'(' {
+            paren += 1
+        } else if ch == b')' {
+            if paren > 0 {
+                paren -= 1
+            }
+        } else if ch == b'[' {
+            bracket += 1
+        } else if ch == b']' {
+            if bracket > 0 {
+                bracket -= 1
+            }
+        } else if ch == b'{' && paren == 0 && bracket == 0 {
+            return Some(int.narrow(i))
+        }
+        i += 1
+    }
+    None
+}
+
+fn fix_waits_candidate(
+    m: source.syntax.Module,
+    unit_idx: u64,
+    unit_name: String,
+    err_global_start: u32,
+) -> Option[FixCandidate] {
+    let mut best_fn: Option[u64] = None
+    let mut best_start = 0u32
+    for fi in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[fi]
+        if int.widen(f.unit) != unit_idx {
+            continue
+        }
+        let nsp = source.syntax.token(m, f.name).span
+        if nsp.start <= err_global_start {
+            let take_it = match best_fn {
+                None => true,
+                Some(_) => nsp.start >= best_start,
+            }
+            if take_it {
+                best_fn = Some(fi)
+                best_start = nsp.start
+            }
+        }
+    }
+    let Some(fi) = best_fn else {
+        return None
+    }
+    let f = view m.functions[fi]
+    if f.waits {
+        return None
+    }
+    let u = view m.units[unit_idx]
+    let ubytes = list.slice(m.source, u.start, u.start + u.len)
+    let mut ucopy: Bytes = list.new()
+    list.append(mut ucopy, ubytes)
+    let nsp = source.syntax.token(m, f.name).span
+    let local_after = int.widen(nsp.start) + int.widen(nsp.len) - u.start
+    let Some(brace_pos) = fix_find_fn_open_brace(ucopy, local_after) else {
+        return None
+    }
+    let insert_text = if brace_pos > 0 && ucopy[int.widen(brace_pos) - 1] == b' ' {
+        "waits "
+    } else {
+        " waits "
+    }
+    Some(FixCandidate(
+        applicability: FIX_APP_MAYBE,
+        edits: [FixEdit(
+            module: clone(unit_name),
+            start: brace_pos,
+            end: brace_pos,
+            old: "",
+            text: take insert_text,
+        )],
+    ))
+}
+
+fn fix_refusal_to_diag(
+    m: source.syntax.Module,
+    target_package: u32,
+    r: Refusal,
+) -> FixDiagnostic {
+    let mut rule = "CHECK"
+    let mut msg = clone(r.message)
+    let mut declared: Option[String] = None
+    let mut required: Option[String] = None
+    let mut span = r.span
+    if let Some(f) = finding(r) {
+        rule = clone(f.rule)
+        msg = clone(f.message)
+        declared = clone(f.declared)
+        required = clone(f.required)
+        span = f.at
+    } else if msg == "expected a `mut` argument" {
+        rule = "OWN-2"
+    } else if msg == "unexpected `mut`" {
+        rule = "OWN-7"
+    } else if msg == "a moving place requires `take`" {
+        rule = "OWN-1"
+    } else if msg == "a waiting call requires `waits`" {
+        rule = "EFFECT-1"
+    }
+    let mut mod_name = ""
+    let mut lstart = 0u32
+    let mut lend = 0u32
+    let mut fixes: List[FixCandidate] = list.new()
+    if let Some((uidx, uname, ls, le)) = fix_locate_span(m.units, span) {
+        mod_name = clone(uname)
+        lstart = ls
+        lend = le
+        if m.units[uidx].package == target_package {
+            if msg == "expected a `mut` argument" {
+                list.push(
+                    mut fixes,
+                    FixCandidate(
+                        applicability: FIX_APP_SAFE,
+                        edits: [FixEdit(
+                            module: clone(uname),
+                            start: ls,
+                            end: ls,
+                            old: "",
+                            text: "mut ",
+                        )],
+                    ),
+                )
+            } else if msg == "unexpected `mut`" {
+                let u = view m.units[uidx]
+                let mut ucopy: Bytes = list.new()
+                list.append(mut ucopy, list.slice(m.source, u.start, u.start + u.len))
+                if let Some((ks, ke, take kold)) = fix_find_mut_before(ucopy, ls) {
+                    list.push(
+                        mut fixes,
+                        FixCandidate(
+                            applicability: FIX_APP_SAFE,
+                            edits: [FixEdit(
+                                module: clone(uname),
+                                start: ks,
+                                end: ke,
+                                old: take kold,
+                                text: "",
+                            )],
+                        ),
+                    )
+                }
+            } else if msg == "a moving place requires `take`" {
+                list.push(
+                    mut fixes,
+                    FixCandidate(
+                        applicability: FIX_APP_MAYBE,
+                        edits: [FixEdit(
+                            module: clone(uname),
+                            start: ls,
+                            end: ls,
+                            old: "",
+                            text: "take ",
+                        )],
+                    ),
+                )
+            } else if msg == "a waiting call requires `waits`" {
+                if let Some(take cand) = fix_waits_candidate(m, uidx, clone(uname), span.start) {
+                    list.push(mut fixes, take cand)
+                }
+            }
+        }
+    }
+    FixDiagnostic(
+        rule: take rule,
+        module: take mod_name,
+        start: lstart,
+        end: lend,
+        message: take msg,
+        declared: take declared,
+        required: take required,
+        fixes: take fixes,
+    )
+}
+
+fn fix_check_entry_grants(
+    m: source.syntax.Module,
+    checked: Checked,
+    fi: u64,
+    declared_grants: List[String],
+    manifest_key: String,
+    manifest_rel: String,
+    manifest_bytes: Bytes,
+    is_test: bool,
+    fixture_names: List[String],
+    mut out: List[FixDiagnostic],
+) {
+    let f = view m.functions[fi]
+    let sig = view checked.signatures[fi]
+    for j in 0u64 .. list.len(sig.params) {
+        let pt = sig.params[j]
+        let Some(take cap) = fix_cap_name_of_type(pt) else {
+            continue
+        }
+        let ptok = m.params[low(f.params) + j].name
+        let pname = token_text(m, ptok)
+        if is_test && cap == "Dir" && fix_list_has(fixture_names, pname) {
+            continue
+        }
+        if fix_list_has(declared_grants, cap) {
+            continue
+        }
+        let psp = source.syntax.token(m, ptok).span
+        let (mod_name, ls, le) = match fix_locate_span(m.units, psp) {
+            Some((_, take u, s, e)) => (take u, s, e),
+            None => ("", 0u32, 0u32),
+        }
+        let remedy = if cap == "Dir" {
+            if is_test {
+                "pass `--fixture \(pname)=<dir>` to `hirsel test`, or add a directory grant to `\(manifest_key)` in `hirsel.hcfg`"
+            } else {
+                "add `Dir(\"<dir>\")` to `\(manifest_key)` in `hirsel.hcfg`"
+            }
+        } else if cap == "Cores" {
+            "add `Cores=<N>` to `\(manifest_key)` in `hirsel.hcfg`"
+        } else {
+            "add `\(cap)` to `\(manifest_key)` in `hirsel.hcfg`"
+        }
+        let msg = "grant `\(cap)` for parameter `\(pname)` is not in the run's configuration; \(remedy)"
+        let mut fixes: List[FixCandidate] = list.new()
+        if fix_is_auto_grantable(cap) {
+            if let Some(take edit) = fix_grant_insertion(manifest_rel, manifest_bytes, manifest_key, cap) {
+                list.push(mut fixes, FixCandidate(applicability: FIX_APP_SAFE, edits: [take edit]))
+            }
+        }
+        list.push(
+            mut out,
+            FixDiagnostic(
+                rule: "CAP-4",
+                module: take mod_name,
+                start: ls,
+                end: le,
+                message: take msg,
+                declared: None,
+                required: Some(take cap),
+                fixes: take fixes,
+            ),
+        )
+    }
+}
+
+pub fn fix_check_package(take input: FixCheckInput) -> Result[FixCheckResult, String] {
+    let mut text: Bytes = list.new()
+    let mut units: List[source.syntax.Unit] = list.new()
+    for s in input.sources {
+        list.push(
+            mut units,
+            source.syntax.Unit(
+                name: clone(s.name),
+                package: s.package,
+                module: clone(s.module),
+                start: list.len(text),
+                len: list.len(s.data),
+            ),
+        )
+        list.append(mut text, s.data)
+    }
+    let mut uses_std = false
+    for i in 2u64 .. list.len(input.packages) {
+        for b in input.packages[i].aliases {
+            if b.package == STD_PACKAGE {
+                uses_std = true
+                break
+            }
+        }
+        if uses_std {
+            break
+        }
+    }
+    if uses_std && !list.is_empty(input.std_bytes) {
+        standard_units(input.std_bytes, input.packages, mut units, mut text)?
+    }
+    let mut names: List[String] = list.with_capacity(list.len(units))
+    let mut owners: List[source.syntax.Owner] = list.with_capacity(list.len(units))
+    let mut ends: List[u64] = list.with_capacity(list.len(units))
+    for u in units {
+        list.push(mut names, clone(u.name))
+        list.push(mut owners, source.syntax.Owner(package: u.package, module: clone(u.module)))
+        list.push(mut ends, u.start + u.len)
+    }
+    let mut next = source_reads(false)
+    let mut m = match read_sources(
+        clone(text),
+        names,
+        owners,
+        ends,
+        clone(input.packages),
+        67108864,
+        list.new(),
+        true,
+        true,
+        source_reads(false),
+        mut next,
+    ) {
+        Ok(take parsed) => take parsed,
+        Error(fault) => {
+            let (msg, sp) = match fault {
+                source.syntax.Lexical(r) => ("lexical refusal \(r.code)", r.span),
+                source.syntax.Syntax(code: code, span: s) => (source.syntax.fault_text(code), s),
+            }
+            let (mod_name, ls, le) = match fix_locate_span(units, sp) {
+                Some((_, take u, s, e)) => (take u, s, e),
+                None => ("", 0u32, 0u32),
+            }
+            return Ok(FixCheckResult(
+                accepted: false,
+                checked_defs: 0u64,
+                diagnostics: [FixDiagnostic(
+                    rule: "SYNTAX",
+                    module: take mod_name,
+                    start: ls,
+                    end: le,
+                    message: take msg,
+                    declared: None,
+                    required: None,
+                    fixes: list.new(),
+                )],
+            ))
+        },
+    }
+    let checked = match check_entry(mut m, None) {
+        Ok(take c) => take c,
+        Error(r) => {
+            let diag = fix_refusal_to_diag(m, input.target_package, r)
+            return Ok(FixCheckResult(
+                accepted: false,
+                checked_defs: 0u64,
+                diagnostics: [take diag],
+            ))
+        },
+    }
+    let mut diags: List[FixDiagnostic] = list.new()
+    if input.has_program_grants {
+        for fi in 0u64 .. list.len(m.functions) {
+            let f = view m.functions[fi]
+            let u = view m.units[int.widen(f.unit)]
+            if u.package != input.target_package {
+                continue
+            }
+            if !fix_mod_eq(u.module, input.program_entry_mod) {
+                continue
+            }
+            if token_text(m, f.name) != input.program_entry_fn {
+                continue
+            }
+            fix_check_entry_grants(
+                m,
+                checked,
+                fi,
+                input.program_grants,
+                "program.grants",
+                input.manifest_rel,
+                input.manifest_bytes,
+                false,
+                list.new(),
+                mut diags,
+            )
+            break
+        }
+    }
+    if input.has_tests {
+        for fi in 0u64 .. list.len(m.functions) {
+            let f = view m.functions[fi]
+            if !f.test {
+                continue
+            }
+            let u = view m.units[int.widen(f.unit)]
+            if u.package != input.target_package {
+                continue
+            }
+            fix_check_entry_grants(
+                m,
+                checked,
+                fi,
+                input.test_grants,
+                "tests.grants",
+                input.manifest_rel,
+                input.manifest_bytes,
+                true,
+                input.test_fixture_names,
+                mut diags,
+            )
+        }
+    }
+    let mut own_defs = 0u64
+    for fi in 0u64 .. list.len(m.functions) {
+        if m.units[int.widen(m.functions[fi].unit)].package == input.target_package {
+            own_defs += 1
+        }
+    }
+    Ok(FixCheckResult(
+        accepted: list.is_empty(diags),
+        checked_defs: own_defs,
+        diagnostics: take diags,
+    ))
+}

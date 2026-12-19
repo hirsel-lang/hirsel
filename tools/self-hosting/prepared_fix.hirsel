@@ -1,0 +1,1508 @@
+// Standalone native `hirsel fix` handler using direct in-process `check.fix_check_package`
+// and direct native `evaluator.request_fix.worker` (zero IR evaluator, zero bytes in C1/C2 driver).
+
+const FIX_MAX_ROUNDS: u64 = 5u64
+
+const FIX_REASON_APPLICABILITY: u32 = 0u32
+const FIX_REASON_CANDIDATES: u32 = 1u32
+const FIX_REASON_UNAVAILABLE: u32 = 2u32
+const FIX_REASON_STALE: u32 = 3u32
+const FIX_REASON_OVERLAP: u32 = 4u32
+const FIX_REASON_INTRODUCED: u32 = 5u32
+const FIX_REASON_INCONCLUSIVE: u32 = 6u32
+const FIX_REASON_ROUNDS: u32 = 7u32
+
+type FixApplied {
+    round: u64,
+    rule: String,
+    module: String,
+    start: u32,
+    end: u32,
+    applicability: u8,
+    edits: List[check.FixEdit],
+}
+
+type FixRefused {
+    rule: String,
+    module: String,
+    start: u32,
+    end: u32,
+    reason: u32,
+}
+
+type FixCandidateFile {
+    module: String,
+    sha256: String,
+}
+
+type FixIntroduced {
+    module: Option[String],
+    span: Option[(u32, u32)],
+    rule: Option[String],
+    message: String,
+}
+
+type FixRejected {
+    round: u64,
+    reason: u32,
+    introduced: Option[FixIntroduced],
+    fixes: List[FixApplied],
+    candidates: List[FixCandidateFile],
+}
+
+type FixGranted {
+    round: u64,
+    declaration: String,
+    variant: Option[String],
+    before: List[String],
+    after: List[String],
+}
+
+type FixReport {
+    rounds: u64,
+    converged: bool,
+    applied: List[FixApplied],
+    refused: List[FixRefused],
+    grants: List[FixGranted],
+    rejected: Option[FixRejected],
+}
+
+type FixManifestGrants {
+    has_program_grants: bool,
+    program_entry_mod: List[String],
+    program_entry_fn: String,
+    program_grants: List[String],
+    has_tests: bool,
+    test_grants: List[String],
+}
+
+fn fix_put_u8(mut out: Bytes, v: u8) {
+    list.push(mut out, v)
+}
+
+fn fix_put_bool(mut out: Bytes, v: bool) {
+    list.push(mut out, if v { 1u8 } else { 0u8 })
+}
+
+fn fix_put_u32(mut out: Bytes, v: u32) {
+    list.push(mut out, int.truncate(v))
+    list.push(mut out, int.truncate(v >> 8u32))
+    list.push(mut out, int.truncate(v >> 16u32))
+    list.push(mut out, int.truncate(v >> 24u32))
+}
+
+fn fix_put_u64(mut out: Bytes, v: u64) {
+    list.put_word_le(mut out, v)
+}
+
+fn fix_put_text(mut out: Bytes, s: String) {
+    let raw = string.as_bytes(s)
+    fix_put_u64(mut out, list.len(raw))
+    list.append(mut out, raw)
+}
+
+fn fix_put_opt_text(mut out: Bytes, s: Option[String]) {
+    match s {
+        Some(v) => {
+            fix_put_bool(mut out, true)
+            fix_put_text(mut out, v)
+        },
+        None => fix_put_bool(mut out, false),
+    }
+}
+
+fn fix_put_text_list(mut out: Bytes, items: List[String]) {
+    fix_put_u64(mut out, list.len(items))
+    for item in items {
+        fix_put_text(mut out, item)
+    }
+}
+
+fn fix_render_text_via_worker(dry_run: bool, manifest_name: String, report: FixReport) -> String {
+    let mut payload: Bytes = list.new()
+    fix_put_u8(mut payload, 0u8)
+    fix_put_bool(mut payload, dry_run)
+    fix_put_text(mut payload, manifest_name)
+
+    fix_put_u64(mut payload, list.len(report.applied))
+    for a in report.applied {
+        fix_put_u64(mut payload, a.round)
+        fix_put_text(mut payload, a.rule)
+        fix_put_text(mut payload, a.module)
+    }
+
+    fix_put_u64(mut payload, list.len(report.grants))
+    for g in report.grants {
+        fix_put_u64(mut payload, g.round)
+        fix_put_text(mut payload, g.declaration)
+        fix_put_opt_text(mut payload, g.variant)
+        fix_put_text_list(mut payload, g.before)
+        fix_put_text_list(mut payload, g.after)
+    }
+
+    match view report.rejected {
+        None => fix_put_bool(mut payload, false),
+        Some(rej) => {
+            fix_put_bool(mut payload, true)
+            fix_put_u64(mut payload, rej.round)
+            fix_put_u32(mut payload, rej.reason)
+            match view rej.introduced {
+                None => fix_put_bool(mut payload, false),
+                Some(intro) => {
+                    fix_put_bool(mut payload, true)
+                    fix_put_opt_text(mut payload, clone(intro.module))
+                    match intro.span {
+                        None => fix_put_bool(mut payload, false),
+                        Some((s, e)) => {
+                            fix_put_bool(mut payload, true)
+                            fix_put_u32(mut payload, s)
+                            fix_put_u32(mut payload, e)
+                        },
+                    }
+                    fix_put_opt_text(mut payload, clone(intro.rule))
+                    fix_put_text(mut payload, clone(intro.message))
+                },
+            }
+            fix_put_u64(mut payload, list.len(rej.fixes))
+            for f in rej.fixes {
+                fix_put_text(mut payload, f.rule)
+                fix_put_text(mut payload, f.module)
+                fix_put_u64(mut payload, list.len(f.edits))
+                for e in f.edits {
+                    fix_put_text(mut payload, e.module)
+                    fix_put_u32(mut payload, e.start)
+                    fix_put_u32(mut payload, e.end)
+                }
+            }
+            fix_put_u64(mut payload, list.len(rej.candidates))
+            for c in rej.candidates {
+                fix_put_text(mut payload, c.module)
+                fix_put_text(mut payload, c.sha256)
+            }
+        },
+    }
+
+    fix_put_u64(mut payload, list.len(report.refused))
+    for r in report.refused {
+        fix_put_text(mut payload, r.rule)
+        fix_put_text(mut payload, r.module)
+        fix_put_u32(mut payload, r.reason)
+    }
+
+    let reply = evaluator.request_fix.worker(take payload)
+    if list.len(reply) < 8 {
+        return ""
+    }
+    let body_len: u64 = list.word_le(reply, 0u64)
+    if 8u64 + body_len > list.len(reply) {
+        return ""
+    }
+    match string.view_utf8(list.slice(reply, 8u64, 8u64 + body_len)) {
+        Some(s) => clone(s),
+        None => "",
+    }
+}
+
+fn fix_extract_grant_names(doc: source.hcfg.Document, list_node: source.hcfg.NodeId) -> List[String] {
+    let mut out: List[String] = list.new()
+    let lnode = source.hcfg.node(doc, list_node)
+    if lnode.kind != source.hcfg.LIST {
+        return take out
+    }
+    for i in 0u32 .. lnode.count {
+        let item = source.hcfg.child(doc, list_node, i)
+        let n = source.hcfg.node(doc, item)
+        if n.kind == source.hcfg.NAME {
+            if let Some(take name) = dep_cfg_name(doc, item) {
+                list.push(mut out, take name)
+            }
+        } else if n.kind == source.hcfg.CALL && n.token.index != source.hcfg.NONE {
+            let sp = source.hcfg.token(doc, n.token).span
+            let raw = list.slice(doc.source, int.widen(sp.start), int.widen(source.lex.end(sp)))
+            if let Ok(take ctor) = string.from_utf8(clone(raw)) {
+                if !string.is_empty(ctor) {
+                    list.push(mut out, take ctor)
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn fix_parse_manifest_grants(manifest_bytes: Bytes) -> Result[FixManifestGrants, String] {
+    let syntax = dep_hcfg_limits()
+    let doc = match source.hcfg.read(clone(manifest_bytes), syntax) {
+        Ok(take parsed) => take parsed,
+        Error(_) => return Error("invalid HCFG manifest"),
+    }
+    let root = source.hcfg.root()
+    let mut has_program_grants = false
+    let mut program_entry_mod: List[String] = ["main"]
+    let mut program_entry_fn = "main"
+    let mut program_grants: List[String] = list.new()
+    if let Ok(Some(pn)) = source.hcfg.field(doc, root, "program") {
+        if let Some(pinner) = dep_cfg_some(doc, pn) {
+            if let Ok(Some(mn)) = source.hcfg.field(doc, pinner, "module") {
+                if let Some(minner) = dep_cfg_some(doc, mn) {
+                    if let Some(mstr) = dep_cfg_text(doc, minner) {
+                        if let Some(take parts) = dep_split_dot_module(mstr) {
+                            program_entry_mod = take parts
+                        }
+                    }
+                } else if let Some(mstr) = dep_cfg_text(doc, mn) {
+                    if let Some(take parts) = dep_split_dot_module(mstr) {
+                        program_entry_mod = take parts
+                    }
+                }
+            }
+            if let Ok(Some(fn_node)) = source.hcfg.field(doc, pinner, "function") {
+                if let Some(finner) = dep_cfg_some(doc, fn_node) {
+                    if let Some(take fstr) = dep_cfg_text(doc, finner) {
+                        program_entry_fn = take fstr
+                    }
+                } else if let Some(take fstr) = dep_cfg_text(doc, fn_node) {
+                    program_entry_fn = take fstr
+                }
+            }
+            if let Ok(Some(gn)) = source.hcfg.field(doc, pinner, "grants") {
+                if let Some(glist) = dep_cfg_some(doc, gn) {
+                    has_program_grants = true
+                    program_grants = fix_extract_grant_names(doc, glist)
+                } else if source.hcfg.node(doc, gn).kind == source.hcfg.LIST {
+                    has_program_grants = true
+                    program_grants = fix_extract_grant_names(doc, gn)
+                }
+            }
+        }
+    }
+    let mut has_tests = false
+    let mut test_grants: List[String] = list.new()
+    if let Ok(Some(tn)) = source.hcfg.field(doc, root, "tests") {
+        if let Some(tinner) = dep_cfg_some(doc, tn) {
+            has_tests = true
+            if let Ok(Some(gn)) = source.hcfg.field(doc, tinner, "grants") {
+                let glist = option.unwrap_or(dep_cfg_some(doc, gn), gn)
+                test_grants = fix_extract_grant_names(doc, glist)
+            }
+        }
+    }
+    Ok(FixManifestGrants(
+        has_program_grants: has_program_grants,
+        program_entry_mod: take program_entry_mod,
+        program_entry_fn: take program_entry_fn,
+        program_grants: take program_grants,
+        has_tests: has_tests,
+        test_grants: take test_grants,
+    ))
+}
+
+fn fix_admits(app: u8, maybe: bool, placeholder: bool) -> bool {
+    if app == check.FIX_APP_SAFE {
+        return true
+    }
+    if app == check.FIX_APP_MAYBE {
+        return maybe
+    }
+    if app == check.FIX_APP_PLACEHOLDER {
+        return placeholder
+    }
+    false
+}
+
+fn fix_spans_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start == b_start || (a_start < b_end && b_start < a_end)
+}
+
+fn fix_slice_matches(data: Bytes, start: u32, end: u32, old: String) -> bool {
+    let s: u64 = int.widen(start)
+    let e: u64 = int.widen(end)
+    if s > e || e > list.len(data) {
+        return false
+    }
+    let expected = string.as_bytes(old)
+    if e - s != list.len(expected) {
+        return false
+    }
+    for i in 0u64 .. list.len(expected) {
+        if data[s + i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn fix_splice_file(data: Bytes, edits: List[check.FixEdit]) -> Bytes {
+    let mut sorted = clone(edits)
+    list.sort_stable(
+        mut sorted,
+        scoped fn(a: check.FixEdit, b: check.FixEdit) -> Order {
+            if a.start < b.start {
+                return Less
+            }
+            if a.start > b.start {
+                return Greater
+            }
+            if a.end < b.end {
+                return Less
+            }
+            if a.end > b.end {
+                return Greater
+            }
+            Equal
+        },
+    )
+    let mut out: Bytes = list.new()
+    let mut cursor = 0u64
+    for e in sorted {
+        let s: u64 = int.widen(e.start)
+        let en: u64 = int.widen(e.end)
+        if s > cursor {
+            list.append(mut out, list.slice(data, cursor, s))
+        }
+        list.append(mut out, string.as_bytes(e.text))
+        cursor = en
+    }
+    if cursor < list.len(data) {
+        list.append(mut out, list.slice(data, cursor, list.len(data)))
+    }
+    take out
+}
+
+fn fix_shift_pos(pos: u32, module: String, edits: List[check.FixEdit]) -> u32 {
+    let mut added = 0u64
+    let mut removed = 0u64
+    for e in edits {
+        if e.module != module {
+            continue
+        }
+        if e.end <= pos {
+            let old_len: u64 = int.widen(e.end) - int.widen(e.start)
+            let new_len = string.byte_len(e.text)
+            added += new_len
+            removed += old_len
+        }
+    }
+    let total = int.widen(pos) + added
+    if total <= removed {
+        return 0u32
+    }
+    int.narrow(total - removed)
+}
+
+fn fix_diag_matches_before(
+    after: check.FixDiagnostic,
+    before: List[check.FixDiagnostic],
+    round_edits: List[check.FixEdit],
+) -> bool {
+    for b in before {
+        if b.rule != after.rule || b.module != after.module || b.message != after.message {
+            continue
+        }
+        let shifted_start = fix_shift_pos(b.start, b.module, round_edits)
+        let shifted_end = fix_shift_pos(b.end, b.module, round_edits)
+        if shifted_start == after.start && shifted_end == after.end {
+            return true
+        }
+    }
+    false
+}
+
+fn fix_before_passed_typecheck(before: List[check.FixDiagnostic]) -> bool {
+    for b in before {
+        if b.rule != "CAP-4" {
+            return false
+        }
+    }
+    true
+}
+
+fn fix_touches_edit(after: check.FixDiagnostic, round_edits: List[check.FixEdit]) -> bool {
+    for e in round_edits {
+        if e.module != after.module {
+            continue
+        }
+        let shifted_start = fix_shift_pos(e.start, e.module, round_edits)
+        let new_len: u32 = int.narrow(string.byte_len(e.text))
+        let edited_end = shifted_start + new_len
+        if after.start <= edited_end && after.end >= shifted_start {
+            return true
+        }
+    }
+    false
+}
+
+fn fix_first_introduced(
+    before: List[check.FixDiagnostic],
+    after: List[check.FixDiagnostic],
+    round_edits: List[check.FixEdit],
+) -> Option[FixIntroduced] {
+    let had_full_check = fix_before_passed_typecheck(before)
+    for a in after {
+        if fix_diag_matches_before(a, before, round_edits) {
+            continue
+        }
+        let is_introduced = if had_full_check {
+            true
+        } else if a.rule == "SYNTAX" {
+            true
+        } else if a.rule == "CAP-4" {
+            false
+        } else {
+            fix_touches_edit(a, round_edits)
+        }
+        if is_introduced {
+            let mod_opt = if string.is_empty(a.module) {
+                None
+            } else {
+                Some(clone(a.module))
+            }
+            let span_opt = if string.is_empty(a.module) {
+                None
+            } else {
+                Some((a.start, a.end))
+            }
+            let rule_opt = if string.is_empty(a.rule) {
+                None
+            } else {
+                Some(clone(a.rule))
+            }
+            return Some(FixIntroduced(
+                module: take mod_opt,
+                span: span_opt,
+                rule: take rule_opt,
+                message: clone(a.message),
+            ))
+        }
+    }
+    None
+}
+
+fn fix_collect_grant_changes(
+    round: u64,
+    before: Bytes,
+    after: Bytes,
+    manifest_rel: String,
+    edits: List[check.FixEdit],
+) -> List[FixGranted] {
+    let mut out: List[FixGranted] = list.new()
+    let keys: List[String] = ["program.grants", "tests.grants"]
+    for key in keys {
+        let Some(bspan) = check.fix_find_grants_list(before, key) else {
+            continue
+        }
+        let mut touched = false
+        for e in edits {
+            if e.module == manifest_rel && e.start >= bspan.start && e.end < bspan.end {
+                touched = true
+                break
+            }
+        }
+        if !touched {
+            continue
+        }
+        let Some(aspan) = check.fix_find_grants_list(after, key) else {
+            continue
+        }
+        let before_items = check.fix_grant_list_items(before, bspan)
+        let after_items = check.fix_grant_list_items(after, aspan)
+        list.push(
+            mut out,
+            FixGranted(
+                round: round,
+                declaration: clone(key),
+                variant: None,
+                before: take before_items,
+                after: take after_items,
+            ),
+        )
+    }
+    take out
+}
+
+fn fix_run_check_snapshot(
+    d: Dir,
+    std_bytes: Bytes,
+    ws: DepWorkspace,
+    target_idx: u64,
+    resolved: ResolvedPublished,
+    files: Map[String, Bytes],
+) -> Result[check.FixCheckResult, String] waits {
+    let target_m = view ws.members[target_idx]
+    let manifest_bytes = match map.get(files, target_m.manifest_rel) {
+        Some(v) => clone(v),
+        None => dep_read_regular(d, map.new(), clone(target_m.manifest_rel), dep_hcfg_limits().bytes)?,
+    }
+    let mgrants = fix_parse_manifest_grants(manifest_bytes)?
+
+    let mut packages = check.audit_toolchain_packages()
+    let mut sources: List[check.AuditSourceInput] = list.new()
+    let mut pkg_slot: Map[String, u32] = map.new()
+    let mut member_queue: List[u64] = [target_idx]
+    let mut pub_queue: List[(String, Inline[u8, 32])] = list.new()
+    let mut seen_member: Map[String, bool] = map.new()
+    map.insert(mut seen_member, clone(target_m.id), true)
+
+    let mut mi = 0u64
+    while mi < list.len(member_queue) {
+        let idx = member_queue[mi]
+        mi += 1
+        let m = view ws.members[idx]
+        let slot: u32 = int.narrow(list.len(packages))
+        map.insert(mut pkg_slot, clone(m.id), slot)
+        list.push(
+            mut packages,
+            source.syntax.Package(id: clone(m.id), root: "", aliases: list.new()),
+        )
+        let mut all_deps = clone(m.deps)
+        if idx == target_idx {
+            for td in m.test_deps {
+                list.push(mut all_deps, clone(td))
+            }
+        }
+        for dep in all_deps {
+            if dep.kind == DEP_KIND_PATH {
+                let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
+                    return Error("path dependency \(dep.path) escapes cwd")
+                }
+                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                    return Error("unknown path dependency \(dep.path)")
+                }
+                let cid = clone(ws.members[didx].id)
+                if option.is_none(map.get(seen_member, cid)) {
+                    map.insert(mut seen_member, take cid, true)
+                    list.push(mut member_queue, didx)
+                }
+            } else if dep.kind == DEP_KIND_PUBLISHED {
+                let pid = "\(dep.package_name)@\(dep.major)"
+                if let Some(r) = dep.root {
+                    list.push(mut pub_queue, (take pid, r))
+                }
+            }
+        }
+    }
+
+    let mut seen_pub: Map[String, u32] = map.new()
+    let mut ordered_pub: List[(u32, Inline[u8, 32])] = list.new()
+    let mut pi = 0u64
+    while pi < list.len(pub_queue) {
+        let (_, proot) = clone(pub_queue[pi])
+        pi += 1
+        let phex = pkg_archive.hex_digest(proot)
+        if option.is_some(map.get(seen_pub, phex)) {
+            continue
+        }
+        let Some(content) = map.get(resolved.pool, phex) else {
+            continue
+        }
+        let slot: u32 = int.narrow(list.len(packages))
+        map.insert(mut seen_pub, clone(phex), slot)
+        map.insert(mut pkg_slot, clone(content.id), slot)
+        list.push(mut ordered_pub, (slot, proot))
+        list.push(
+            mut packages,
+            source.syntax.Package(
+                id: clone(content.id),
+                root: pkg_archive.format_root_hex(proot),
+                aliases: list.new(),
+            ),
+        )
+        for b in content.bindings {
+            if let Some(croot) = b.root {
+                list.push(mut pub_queue, (clone(b.id), croot))
+            }
+        }
+    }
+
+    for idx in member_queue {
+        let m = view ws.members[idx]
+        let Some(slot) = option.copied(map.get(pkg_slot, m.id)) else {
+            continue
+        }
+        let mut aliases: List[source.syntax.Binding] = list.new()
+        let mut seen_alias: Map[String, bool] = map.new()
+        let mut all_deps = clone(m.deps)
+        if idx == target_idx {
+            for td in m.test_deps {
+                list.push(mut all_deps, clone(td))
+            }
+        }
+        for dep in all_deps {
+            if dep.kind == DEP_KIND_TOOLCHAIN {
+                if dep.package_name == "std" && dep.major == 1 {
+                    if option.is_none(map.get(seen_alias, dep.alias)) {
+                        map.insert(mut seen_alias, clone(dep.alias), true)
+                        list.push(
+                            mut aliases,
+                            source.syntax.Binding(
+                                alias: clone(dep.alias),
+                                package: check.STD_PACKAGE,
+                            ),
+                        )
+                    }
+                }
+            } else if dep.kind == DEP_KIND_PATH {
+                let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
+                    continue
+                }
+                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
+                    continue
+                }
+                let Some(cslot) = option.copied(map.get(pkg_slot, ws.members[didx].id)) else {
+                    continue
+                }
+                if option.is_none(map.get(seen_alias, dep.alias)) {
+                    map.insert(mut seen_alias, clone(dep.alias), true)
+                    list.push(
+                        mut aliases,
+                        source.syntax.Binding(alias: clone(dep.alias), package: cslot),
+                    )
+                }
+            } else if dep.kind == DEP_KIND_PUBLISHED {
+                let Some(r) = dep.root else {
+                    continue
+                }
+                let rhex = pkg_archive.hex_digest(r)
+                let Some(cslot) = option.copied(map.get(seen_pub, rhex)) else {
+                    continue
+                }
+                if option.is_none(map.get(seen_alias, dep.alias)) {
+                    map.insert(mut seen_alias, clone(dep.alias), true)
+                    list.push(
+                        mut aliases,
+                        source.syntax.Binding(alias: clone(dep.alias), package: cslot),
+                    )
+                }
+            }
+        }
+        packages[int.widen(slot)].aliases = take aliases
+        let mut all_srcs = clone(m.sources)
+        if idx == target_idx {
+            for ts in m.test_sources {
+                list.push(mut all_srcs, clone(ts))
+            }
+        }
+        for src in all_srcs {
+            let (srel, smod) = view src
+            let full_rel = dep_join_rel(m.dir_rel, srel)
+            let raw = match map.get(files, full_rel) {
+                Some(v) => clone(v),
+                None => dep_read_regular(d, map.new(), clone(full_rel), 67108864u64)?,
+            }
+            list.push(
+                mut sources,
+                check.AuditSourceInput(
+                    name: take full_rel,
+                    package: slot,
+                    module: clone(smod),
+                    data: take raw,
+                ),
+            )
+        }
+    }
+
+    for item in ordered_pub {
+        let (slot, proot) = item
+        let phex = pkg_archive.hex_digest(proot)
+        let Some(content) = map.get(resolved.pool, phex) else {
+            continue
+        }
+        let mut aliases: List[source.syntax.Binding] = list.new()
+        let mut seen_alias: Map[String, bool] = map.new()
+        for b in content.bindings {
+            if option.is_some(map.get(seen_alias, b.alias)) {
+                continue
+            }
+            if b.id == "std@1" {
+                map.insert(mut seen_alias, clone(b.alias), true)
+                list.push(
+                    mut aliases,
+                    source.syntax.Binding(alias: clone(b.alias), package: check.STD_PACKAGE),
+                )
+            } else if let Some(croot) = b.root {
+                let chex = pkg_archive.hex_digest(croot)
+                if let Some(cslot) = option.copied(map.get(seen_pub, chex)) {
+                    map.insert(mut seen_alias, clone(b.alias), true)
+                    list.push(
+                        mut aliases,
+                        source.syntax.Binding(alias: clone(b.alias), package: cslot),
+                    )
+                }
+            }
+        }
+        packages[int.widen(slot)].aliases = take aliases
+        let decoded_srcs = pkg_archive.content_sources(content.raw)?
+        for ds in decoded_srcs {
+            list.push(
+                mut sources,
+                check.AuditSourceInput(
+                    name: "\(content.id)/\(ds.path)",
+                    package: slot,
+                    module: clone(ds.module),
+                    data: clone(ds.body),
+                ),
+            )
+        }
+    }
+
+    let Some(target_slot) = option.copied(map.get(pkg_slot, target_m.id)) else {
+        return Error("internal: target package slot missing")
+    }
+    check.fix_check_package(check.FixCheckInput(
+        packages: take packages,
+        sources: take sources,
+        std_bytes: clone(std_bytes),
+        target_package: target_slot,
+        manifest_rel: clone(target_m.manifest_rel),
+        manifest_bytes: take manifest_bytes,
+        has_program_grants: mgrants.has_program_grants,
+        program_entry_mod: clone(mgrants.program_entry_mod),
+        program_entry_fn: clone(mgrants.program_entry_fn),
+        program_grants: clone(mgrants.program_grants),
+        has_tests: mgrants.has_tests,
+        test_grants: clone(mgrants.test_grants),
+        test_fixture_names: list.new(),
+    ))
+}
+
+fn fix_reason_name(code: u32) -> String {
+    match code {
+        0u32 => "applicability",
+        1u32 => "candidates",
+        2u32 => "unavailable",
+        3u32 => "stale",
+        4u32 => "overlap",
+        5u32 => "introduced",
+        6u32 => "inconclusive",
+        7u32 => "rounds",
+        _ => "unknown",
+    }
+}
+
+fn fix_applicability_name(app: u8) -> String {
+    if app == check.FIX_APP_SAFE {
+        return "safe"
+    }
+    if app == check.FIX_APP_MAYBE {
+        return "maybe"
+    }
+    "placeholder"
+}
+
+fn fix_push_edit_json(mut out: String, e: check.FixEdit) {
+    string.push(mut out, "{\"module\":")
+    std.json.push_quoted(mut out, e.module)
+    string.push(mut out, ",\"span\":{\"start\":\(e.start),\"end\":\(e.end)},\"old\":")
+    std.json.push_quoted(mut out, e.old)
+    string.push(mut out, ",\"text\":")
+    std.json.push_quoted(mut out, e.text)
+    string.push_char(mut out, '}')
+}
+
+fn fix_push_applied_json(mut out: String, a: FixApplied) {
+    string.push(mut out, "{\"round\":\(a.round),\"rule\":")
+    std.json.push_quoted(mut out, a.rule)
+    string.push(mut out, ",\"module\":")
+    std.json.push_quoted(mut out, a.module)
+    string.push(mut out, ",\"span\":{\"start\":\(a.start),\"end\":\(a.end)},\"applicability\":")
+    std.json.push_quoted(mut out, fix_applicability_name(a.applicability))
+    string.push(mut out, ",\"edits\":[")
+    for i in 0u64 .. list.len(a.edits) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        fix_push_edit_json(mut out, a.edits[i])
+    }
+    string.push(mut out, "]}")
+}
+
+fn fix_push_report_json(mut out: String, report: FixReport) {
+    string.push(mut out, "{\"rounds\":\(report.rounds),\"converged\":")
+    string.push(mut out, if report.converged { "true" } else { "false" })
+    string.push(mut out, ",\"applied\":[")
+    for i in 0u64 .. list.len(report.applied) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        fix_push_applied_json(mut out, report.applied[i])
+    }
+    string.push(mut out, "],\"refused\":[")
+    for i in 0u64 .. list.len(report.refused) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        let r = view report.refused[i]
+        string.push(mut out, "{\"rule\":")
+        std.json.push_quoted(mut out, r.rule)
+        string.push(mut out, ",\"module\":")
+        std.json.push_quoted(mut out, r.module)
+        string.push(mut out, ",\"span\":{\"start\":\(r.start),\"end\":\(r.end)},\"reason\":")
+        std.json.push_quoted(mut out, fix_reason_name(r.reason))
+        string.push_char(mut out, '}')
+    }
+    string.push(mut out, "],\"grants\":[")
+    for i in 0u64 .. list.len(report.grants) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        let g = view report.grants[i]
+        string.push(mut out, "{\"round\":\(g.round),\"declaration\":")
+        std.json.push_quoted(mut out, g.declaration)
+        string.push(mut out, ",\"before\":[")
+        for j in 0u64 .. list.len(g.before) {
+            if j > 0 {
+                string.push_char(mut out, ',')
+            }
+            std.json.push_quoted(mut out, g.before[j])
+        }
+        string.push(mut out, "],\"after\":[")
+        for j in 0u64 .. list.len(g.after) {
+            if j > 0 {
+                string.push_char(mut out, ',')
+            }
+            std.json.push_quoted(mut out, g.after[j])
+        }
+        string.push(mut out, "]}")
+    }
+    string.push(mut out, "],\"rejected\":")
+    match view report.rejected {
+        None => string.push(mut out, "null"),
+        Some(rej) => {
+            string.push(mut out, "{\"round\":\(rej.round),\"reason\":")
+            std.json.push_quoted(mut out, fix_reason_name(rej.reason))
+            if let Some(intro) = view rej.introduced {
+                string.push(mut out, ",\"introduced\":{\"rule\":")
+                match view intro.rule {
+                    Some(r) => std.json.push_quoted(mut out, r),
+                    None => string.push(mut out, "null"),
+                }
+                string.push(mut out, ",\"message\":")
+                std.json.push_quoted(mut out, intro.message)
+                string.push(mut out, ",\"module\":")
+                match view intro.module {
+                    Some(m) => std.json.push_quoted(mut out, m),
+                    None => string.push(mut out, "null"),
+                }
+                string.push(mut out, ",\"span\":")
+                match intro.span {
+                    Some((s, e)) => string.push(mut out, "{\"start\":\(s),\"end\":\(e)}"),
+                    None => string.push(mut out, "null"),
+                }
+                string.push_char(mut out, '}')
+            }
+            string.push(mut out, ",\"fixes\":[")
+            for i in 0u64 .. list.len(rej.fixes) {
+                if i > 0 {
+                    string.push_char(mut out, ',')
+                }
+                fix_push_applied_json(mut out, rej.fixes[i])
+            }
+            string.push(mut out, "],\"candidates\":[")
+            for i in 0u64 .. list.len(rej.candidates) {
+                if i > 0 {
+                    string.push_char(mut out, ',')
+                }
+                string.push(mut out, "{\"module\":")
+                std.json.push_quoted(mut out, rej.candidates[i].module)
+                string.push(mut out, ",\"sha256\":")
+                std.json.push_quoted(mut out, rej.candidates[i].sha256)
+                string.push_char(mut out, '}')
+            }
+            string.push(mut out, "]}")
+        },
+    }
+    string.push_char(mut out, '}')
+}
+
+fn fix_push_diags_json(mut out: String, diags: List[check.FixDiagnostic]) {
+    string.push_char(mut out, '[')
+    for i in 0u64 .. list.len(diags) {
+        if i > 0 {
+            string.push_char(mut out, ',')
+        }
+        let dg = view diags[i]
+        string.push(mut out, "{\"severity\":\"error\",\"rule\":")
+        std.json.push_quoted(mut out, dg.rule)
+        string.push(mut out, ",\"message\":")
+        std.json.push_quoted(mut out, dg.message)
+        if !string.is_empty(dg.module) {
+            string.push(mut out, ",\"primary\":{\"module\":")
+            std.json.push_quoted(mut out, dg.module)
+            string.push(mut out, ",\"span\":{\"start\":\(dg.start),\"end\":\(dg.end)}}")
+        }
+        string.push(mut out, ",\"fixes\":[")
+        for fi in 0u64 .. list.len(dg.fixes) {
+            if fi > 0 {
+                string.push_char(mut out, ',')
+            }
+            let cand = view dg.fixes[fi]
+            string.push(mut out, "{\"applicability\":")
+            std.json.push_quoted(mut out, fix_applicability_name(cand.applicability))
+            string.push(mut out, ",\"edits\":[")
+            for ei in 0u64 .. list.len(cand.edits) {
+                if ei > 0 {
+                    string.push_char(mut out, ',')
+                }
+                fix_push_edit_json(mut out, cand.edits[ei])
+            }
+            string.push(mut out, "]}")
+        }
+        string.push(mut out, "]}")
+    }
+    string.push_char(mut out, ']')
+}
+
+fn fix_format_diags_err(diags: List[check.FixDiagnostic]) -> String {
+    let mut err = string.new()
+    for dg in diags {
+        if !string.is_empty(dg.module) {
+            string.push(mut err, "\(dg.module): \(dg.rule): \(dg.message)\n")
+        } else {
+            string.push(mut err, "\(dg.rule): \(dg.message)\n")
+        }
+    }
+    take err
+}
+
+fn fix_publish_writes(
+    d: Dir,
+    writes: List[(String, Bytes, Bytes)],
+) -> Result[bool, String] waits {
+    // Check on-disk freshness first.
+    for item in writes {
+        let (path, before, _) = view item
+        let on_disk = match dep_read_optional(d, map.new(), clone(path), 67108864u64)? {
+            Some(take raw) => take raw,
+            None => return Ok(false),
+        }
+        if !ops_bytes_eq(on_disk, before) {
+            return Ok(false)
+        }
+    }
+    let mut done: List[(String, Bytes)] = list.new()
+    for item in writes {
+        let (path, before, after) = view item
+        match dep_atomic_write(d, clone(path), clone(after)) {
+            Ok(()) => list.push(mut done, (clone(path), clone(before))),
+            Error(take why) => {
+                // Roll back earlier writes in reverse order.
+                let mut i = list.len(done)
+                while i > 0 {
+                    i -= 1
+                    let _ = dep_atomic_write(d, clone(done[i].0), clone(done[i].1))
+                }
+                return Error(take why)
+            },
+        }
+    }
+    Ok(true)
+}
+
+fn fix_error_output(
+    command: String,
+    dry_run: bool,
+    json: bool,
+    status: u8,
+    message: String,
+) -> render.Output {
+    if !json {
+        return render.Output(status: status, out: "", err: "hirsel: \(message)\n")
+    }
+    let contract = if dry_run { "plan" } else { "execute" }
+    let mut out = string.from("{\"v\":2,\"command\":")
+    std.json.push_quoted(mut out, command)
+    string.push(mut out, ",\"contract\":")
+    std.json.push_quoted(mut out, contract)
+    string.push(
+        mut out,
+        ",\"exit\":\(status),\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"package\",\"message\":",
+    )
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "}],\"error\":{\"code\":\"refused\",\"exit_class\":\"negative\",\"message\":")
+    std.json.push_quoted(mut out, message)
+    string.push(mut out, "},\"next\":[]}\n")
+    render.Output(status: status, out: take out, err: "")
+}
+
+pub fn serve_fix(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd_name = clone(commands[request.command].name)
+    let cmd = view commands[request.command]
+    let mut json = false
+    let mut dry_run = false
+    let mut admit_maybe = false
+    let mut admit_placeholder = false
+    let mut locked = false
+    let mut frozen = false
+    let mut pkg_store: Option[String] = None
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if dep_opt_has(names, "--json") {
+            json = true
+        } else if dep_opt_has(names, "--dry-run") {
+            dry_run = true
+        } else if dep_opt_has(names, "--maybe") {
+            admit_maybe = true
+        } else if dep_opt_has(names, "--placeholder") {
+            admit_placeholder = true
+        } else if dep_opt_has(names, "--locked") {
+            locked = true
+        } else if dep_opt_has(names, "--frozen") {
+            frozen = true
+        } else if dep_opt_has(names, "--package-store") {
+            if let Some(v) = view opt.value {
+                pkg_store = Some(clone(v))
+            }
+        }
+    }
+
+    let target_rel = match view request.positional {
+        None => "",
+        Some(raw_dir) => {
+            let Some(take clean) = dep_norm_dir_rel(clone(raw_dir)) else {
+                return fix_error_output(
+                    cmd_name,
+                    dry_run,
+                    json,
+                    1u8,
+                    "package path \(raw_dir) escapes the workspace",
+                )
+            }
+            take clean
+        },
+    }
+
+    let ws = match ops_discover_at(d, map.new(), clone(target_rel), true) {
+        Ok(take w) => take w,
+        Error(take why) => {
+            return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+        },
+    }
+    let Some(target_idx) = ws.selected_idx else {
+        return fix_error_output(
+            cmd_name,
+            dry_run,
+            json,
+            1u8,
+            "hirsel.hcfg:1: missing selected member",
+        )
+    }
+
+    if locked || frozen {
+        let (lock_rel, expected_lock) = match compute_lock_for_dir(d, clone(target_rel), clone(pkg_store)) {
+            Ok((take lr, take eb)) => (take lr, take eb),
+            Error(take why) => {
+                return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+            },
+        }
+        match dep_read_optional(d, map.new(), clone(lock_rel), 16777216u64) {
+            Ok(Some(existing)) => {
+                if !ops_bytes_eq(existing, expected_lock) {
+                    return fix_error_output(
+                        cmd_name,
+                        dry_run,
+                        json,
+                        1u8,
+                        "\(lock_rel) is out of date under --locked/--frozen",
+                    )
+                }
+            },
+            Ok(None) => {
+                return fix_error_output(
+                    cmd_name,
+                    dry_run,
+                    json,
+                    1u8,
+                    "\(lock_rel) is missing under --locked/--frozen",
+                )
+            },
+            Error(take why) => {
+                return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+            },
+        }
+    }
+
+    let store_dir_opt = match dep_open_store(clone(pkg_store)) {
+        Ok(s) => s,
+        Error(take why) => {
+            return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+        },
+    }
+    let resolved = match ops_resolve_published(d, ws, store_dir_opt, true) {
+        Ok(take r) => take r,
+        Error(take why) => {
+            return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+        },
+    }
+
+    let mut std_bytes: Bytes = list.new()
+    let _ = std.file.read(t, mut std_bytes, "std@1.capture")
+
+    // Load all editable files of the target package (manifest + sources + test_sources).
+    let target_m = view ws.members[target_idx]
+    let mut files: Map[String, Bytes] = map.new()
+    let mut disk: Map[String, Bytes] = map.new()
+    let manifest_rel = clone(target_m.manifest_rel)
+    let mraw = match dep_read_regular(d, map.new(), clone(manifest_rel), dep_hcfg_limits().bytes) {
+        Ok(take raw) => take raw,
+        Error(take why) => {
+            return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+        },
+    }
+    map.insert(mut files, clone(manifest_rel), clone(mraw))
+    map.insert(mut disk, clone(manifest_rel), take mraw)
+    let mut all_srcs = clone(target_m.sources)
+    for ts in target_m.test_sources {
+        list.push(mut all_srcs, clone(ts))
+    }
+    for src in all_srcs {
+        let (srel, _) = view src
+        let full_rel = dep_join_rel(target_m.dir_rel, srel)
+        let sraw = match dep_read_regular(d, map.new(), clone(full_rel), 67108864u64) {
+            Ok(take raw) => take raw,
+            Error(take why) => {
+                return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+            },
+        }
+        map.insert(mut files, clone(full_rel), clone(sraw))
+        map.insert(mut disk, take full_rel, take sraw)
+    }
+
+    let mut current = match fix_run_check_snapshot(d, std_bytes, ws, target_idx, resolved, files) {
+        Ok(take res) => take res,
+        Error(take why) => {
+            return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+        },
+    }
+
+    let mut report = FixReport(
+        rounds: 0u64,
+        converged: true,
+        applied: list.new(),
+        refused: list.new(),
+        grants: list.new(),
+        rejected: None,
+    )
+
+    // Bounded apply-and-recheck settle loop (up to FIX_MAX_ROUNDS rounds).
+    loop {
+        report.refused = list.new()
+        let next_round = report.rounds + 1
+        let mut accepted_edits: Map[String, List[check.FixEdit]] = map.new()
+        let mut accepted_files: List[String] = list.new()
+        let mut round_applied: List[FixApplied] = list.new()
+        let mut round_all_edits: List[check.FixEdit] = list.new()
+
+        for dg in current.diagnostics {
+            if list.is_empty(dg.fixes) {
+                continue
+            }
+            let picked: Result[check.FixCandidate, u32] = if list.len(dg.fixes) == 1 {
+                if fix_admits(dg.fixes[0].applicability, admit_maybe, admit_placeholder) {
+                    Ok(clone(dg.fixes[0]))
+                } else {
+                    Error(FIX_REASON_APPLICABILITY)
+                }
+            } else {
+                Error(FIX_REASON_CANDIDATES)
+            }
+            match picked {
+                Error(reason) => {
+                    list.push(
+                        mut report.refused,
+                        FixRefused(
+                            rule: clone(dg.rule),
+                            module: clone(dg.module),
+                            start: dg.start,
+                            end: dg.end,
+                            reason: reason,
+                        ),
+                    )
+                },
+                Ok(cand) => {
+                    let mut refusal: Option[u32] = None
+                    if report.rounds >= FIX_MAX_ROUNDS {
+                        refusal = Some(FIX_REASON_ROUNDS)
+                    } else {
+                        // Validate availability, staleness, and non-overlap.
+                        for e in cand.edits {
+                            let Some(cur_bytes) = map.get(files, e.module) else {
+                                refusal = Some(FIX_REASON_UNAVAILABLE)
+                                break
+                            }
+                            if !fix_slice_matches(cur_bytes, e.start, e.end, e.old) {
+                                refusal = Some(FIX_REASON_STALE)
+                                break
+                            }
+                            if let Some(taken) = map.get(accepted_edits, e.module) {
+                                for prev in taken {
+                                    if fix_spans_overlap(e.start, e.end, prev.start, prev.end) {
+                                        refusal = Some(FIX_REASON_OVERLAP)
+                                        break
+                                    }
+                                }
+                            }
+                            if option.is_some(refusal) {
+                                break
+                            }
+                        }
+                        // Check internal overlap among cand.edits on same file.
+                        if option.is_none(refusal) {
+                            for i in 0u64 .. list.len(cand.edits) {
+                                for j in i + 1 .. list.len(cand.edits) {
+                                    if cand.edits[i].module == cand.edits[j].module
+                                        && fix_spans_overlap(
+                                            cand.edits[i].start,
+                                            cand.edits[i].end,
+                                            cand.edits[j].start,
+                                            cand.edits[j].end,
+                                        ) {
+                                        refusal = Some(FIX_REASON_OVERLAP)
+                                        break
+                                    }
+                                }
+                                if option.is_some(refusal) {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    match refusal {
+                        Some(r) => {
+                            list.push(
+                                mut report.refused,
+                                FixRefused(
+                                    rule: clone(dg.rule),
+                                    module: clone(dg.module),
+                                    start: dg.start,
+                                    end: dg.end,
+                                    reason: r,
+                                ),
+                            )
+                        },
+                        None => {
+                            for e in cand.edits {
+                                let mut cur_list: List[check.FixEdit] = match map.get(accepted_edits, e.module) {
+                                    Some(existing) => clone(existing),
+                                    None => {
+                                        list.push(mut accepted_files, clone(e.module))
+                                        list.new()
+                                    },
+                                }
+                                list.push(mut cur_list, clone(e))
+                                map.insert(mut accepted_edits, clone(e.module), take cur_list)
+                                list.push(mut round_all_edits, clone(e))
+                            }
+                            list.push(
+                                mut round_applied,
+                                FixApplied(
+                                    round: next_round,
+                                    rule: clone(dg.rule),
+                                    module: clone(dg.module),
+                                    start: dg.start,
+                                    end: dg.end,
+                                    applicability: cand.applicability,
+                                    edits: clone(cand.edits),
+                                ),
+                            )
+                        },
+                    }
+                },
+            }
+        }
+
+        if list.is_empty(round_applied) {
+            if report.rounds >= FIX_MAX_ROUNDS && !list.is_empty(report.refused) {
+                report.converged = false
+            }
+            break
+        }
+
+        // Build candidate in-memory files for this round.
+        let mut cand_files = clone(files)
+        let mut changed_list: List[(String, Bytes, Bytes)] = list.new()
+        let mut candidates_meta: List[FixCandidateFile] = list.new()
+        for fpath in accepted_files {
+            let Some(orig_v) = map.get(files, fpath) else {
+                continue
+            }
+            let orig = clone(orig_v)
+            let Some(edits_v) = map.get(accepted_edits, fpath) else {
+                continue
+            }
+            let edited = fix_splice_file(orig, edits_v)
+            let digest = pkg_archive.format_root_hex(std.sha256.hash(edited))
+            list.push(mut candidates_meta, FixCandidateFile(module: clone(fpath), sha256: take digest))
+            list.push(mut changed_list, (clone(fpath), take orig, clone(edited)))
+            map.insert(mut cand_files, clone(fpath), take edited)
+        }
+
+        // Probe the candidate files BEFORE writing anything to disk.
+        let next_check = match fix_run_check_snapshot(d, std_bytes, ws, target_idx, resolved, cand_files) {
+            Ok(take res) => take res,
+            Error(_) => {
+                for a in round_applied {
+                    list.push(
+                        mut report.refused,
+                        FixRefused(
+                            rule: clone(a.rule),
+                            module: clone(a.module),
+                            start: a.start,
+                            end: a.end,
+                            reason: FIX_REASON_INCONCLUSIVE,
+                        ),
+                    )
+                }
+                report.rejected = Some(FixRejected(
+                    round: next_round,
+                    reason: FIX_REASON_INCONCLUSIVE,
+                    introduced: None,
+                    fixes: take round_applied,
+                    candidates: take candidates_meta,
+                ))
+                report.converged = false
+                break
+            },
+        }
+
+        if let Some(take intro) = fix_first_introduced(current.diagnostics, next_check.diagnostics, round_all_edits) {
+            for a in round_applied {
+                list.push(
+                    mut report.refused,
+                    FixRefused(
+                        rule: clone(a.rule),
+                        module: clone(a.module),
+                        start: a.start,
+                        end: a.end,
+                        reason: FIX_REASON_INTRODUCED,
+                    ),
+                )
+            }
+            report.rejected = Some(FixRejected(
+                round: next_round,
+                reason: FIX_REASON_INTRODUCED,
+                introduced: Some(take intro),
+                fixes: take round_applied,
+                candidates: take candidates_meta,
+            ))
+            report.converged = false
+            break
+        }
+
+        // Publish to disk if not --dry-run.
+        if !dry_run {
+            let mut writes: List[(String, Bytes, Bytes)] = list.new()
+            for item in changed_list {
+                let (fpath, _, after) = view item
+                let before_disk = match map.get(disk, fpath) {
+                    Some(v) => clone(v),
+                    None => list.new(),
+                }
+                list.push(mut writes, (clone(fpath), take before_disk, clone(after)))
+            }
+            match fix_publish_writes(d, writes) {
+                Ok(true) => {
+                    for item in changed_list {
+                        let (fpath, _, after) = view item
+                        map.insert(mut disk, clone(fpath), clone(after))
+                    }
+                },
+                Ok(false) => {
+                    for a in round_applied {
+                        list.push(
+                            mut report.refused,
+                            FixRefused(
+                                rule: clone(a.rule),
+                                module: clone(a.module),
+                                start: a.start,
+                                end: a.end,
+                                reason: FIX_REASON_STALE,
+                            ),
+                        )
+                    }
+                    report.rejected = Some(FixRejected(
+                        round: next_round,
+                        reason: FIX_REASON_STALE,
+                        introduced: None,
+                        fixes: take round_applied,
+                        candidates: take candidates_meta,
+                    ))
+                    report.converged = false
+                    break
+                },
+                Error(take why) => {
+                    return fix_error_output(cmd_name, dry_run, json, 1u8, take why)
+                },
+            }
+        }
+
+        // Record grant changes if manifest changed.
+        for item in changed_list {
+            let (fpath, before, after) = view item
+            if fpath == manifest_rel {
+                let gchanges = fix_collect_grant_changes(
+                    next_round,
+                    before,
+                    after,
+                    manifest_rel,
+                    round_all_edits,
+                )
+                for g in gchanges {
+                    list.push(mut report.grants, clone(g))
+                }
+            }
+        }
+
+        report.rounds = next_round
+        for a in round_applied {
+            list.push(mut report.applied, clone(a))
+        }
+        files = take cand_files
+        current = take next_check
+    }
+
+    let accepted = current.accepted
+    if json {
+        let contract = if dry_run { "plan" } else { "execute" }
+        let exit_code: u8 = if accepted { 0u8 } else { 1u8 }
+        let exit_class = if accepted { "ok" } else { "negative" }
+        let outcome_kind = if dry_run {
+            "Planned"
+        } else if accepted {
+            "Fixed"
+        } else {
+            "Refused"
+        }
+        let outcome_effect = if dry_run || report.rounds == 0 {
+            "none"
+        } else {
+            "local"
+        }
+        let mut out = string.from("{\"v\":2,\"command\":\"fix\",\"contract\":")
+        std.json.push_quoted(mut out, contract)
+        string.push(mut out, ",\"exit\":\(exit_code),\"exit_class\":")
+        std.json.push_quoted(mut out, exit_class)
+        string.push(mut out, ",\"outcome\":{\"kind\":")
+        std.json.push_quoted(mut out, outcome_kind)
+        string.push(mut out, ",\"effect\":")
+        std.json.push_quoted(mut out, outcome_effect)
+        string.push(mut out, "},\"result\":{\"check\":{\"accepted\":")
+        string.push(mut out, if accepted { "true" } else { "false" })
+        string.push(mut out, "},\"fix\":")
+        fix_push_report_json(mut out, report)
+        string.push(mut out, "},\"diagnostics\":")
+        fix_push_diags_json(mut out, current.diagnostics)
+        string.push(mut out, ",\"error\":null,\"next\":[]}\n")
+        return render.Output(status: exit_code, out: take out, err: "")
+    }
+
+    let text_out = fix_render_text_via_worker(dry_run, "hirsel.hcfg", report)
+    if accepted {
+        return render.Output(status: 0u8, out: take text_out, err: "")
+    }
+    let err_out = fix_format_diags_err(current.diagnostics)
+    render.Output(status: 1u8, out: take text_out, err: take err_out)
+}
