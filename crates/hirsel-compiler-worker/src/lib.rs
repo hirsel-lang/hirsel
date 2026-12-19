@@ -1,4 +1,4 @@
-//! The Compiler capability workers that link no code-generation engine.
+//! The Compiler capability worker helpers shared by `hirsel-cli` internal routes.
 use hirsel_compiler::check_library::wire::TOOLCHAIN_ENV;
 use hirsel_core_check::install_info::InstalledCheck;
 use hirsel_pkg::installed::PackageRefusal;
@@ -7,26 +7,6 @@ use std::path::PathBuf;
 
 pub mod module;
 pub mod workspace;
-
-/// Dispatch the engine-free worker with the programs pinned by its executable.
-pub fn serve(compiler: hirsel_core_ids::CompilerIdentity, format: module::Program) -> i32 {
-    hirsel_core_ids::ice::install();
-    hirsel_core_check::working_sets::configure_allocator();
-    hirsel_core_eval::validate::install();
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match args.as_slice() {
-        [arg] if arg == hirsel_compiler::grant::workspace::WORKER_ARG => {
-            workspace::serve(compiler, format)
-        }
-        _ => {
-            let _ = io::Write::write_all(
-                &mut hirsel_guard::output::stderr().lock(),
-                b"hirsel-worker: unknown worker\n",
-            );
-            2
-        }
-    }
-}
 
 /// A directory the supervisor named for this worker; never the current directory.
 fn worker_dir(name: &str) -> io::Result<PathBuf> {

@@ -22,15 +22,14 @@ def plans_files(plans):
     }
 
 def _compiler_pair_impl(ctx):
-    # A Buck-built hirsel finds its engine-free worker beside its canonical
-    # path, and its source worker in libexec/hirsel, as an installation holds
-    # them. Content-based paths would put each output in its own directory;
-    # configured paths keep them in one, at the depth of a binary's own output,
-    # where hirsel's $ORIGIN LLVM rpath resolves.
+    # A Buck-built hirsel finds its source, guest, and plans workers in
+    # libexec/hirsel, as an installation holds them. Content-based paths would
+    # put each output in its own directory; configured paths keep them in one,
+    # at the depth of a binary's own output, where hirsel's $ORIGIN LLVM rpath
+    # resolves.
     outputs = {}
     for name, path, dep in [
         ("hirsel", "hirsel", ctx.attrs.hirsel),
-        ("hirsel-worker", "hirsel-worker", ctx.attrs.worker),
         ("hirsel-read-source", "libexec/hirsel/hirsel-read-source", ctx.attrs.read_source),
     ]:
         out = ctx.actions.declare_output(path, has_content_based_path = False)
@@ -59,7 +58,6 @@ hirsel_compiler_pair = rule(
         "hirsel": attrs.dep(),
         "read_source": attrs.dep(),
         "plans": attrs.dep(),
-        "worker": attrs.dep(),
         "guest": attrs.option(attrs.dep(), default = None),
     },
 )

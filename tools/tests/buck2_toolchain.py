@@ -90,21 +90,6 @@ class ToolchainActions(unittest.TestCase):
             [buck, 'aquery', '--target-platforms', f'//tools/buck2:{profile}', query,
              '--json', '-a', '^category$|^cmd$'], cwd=sync.ROOT))
 
-    def test_engine_free_worker_builds_without_the_linking_compiler(self):
-        buck = sync.ROOT / '.buck2/bin/buck2'
-        worker = 'root//:hirsel-worker-bin-hirsel-worker'
-        for profile in ('checked', 'release', 'dist-aarch64'):
-            with self.subTest(profile=profile):
-                graph = subprocess.check_output([
-                    buck, 'cquery', '--target-platforms', f'//tools/buck2:{profile}', f'deps({worker})',
-                ], cwd=sync.ROOT, text=True)
-                labels = {row.split()[0] for row in graph.splitlines()}
-                self.assertTrue({'root//:compiler-identity', 'root//:submission-package'} <= labels)
-                forbidden = ('root//:hirsel-cli-bin-', 'root//:hirsel-core-driver',
-                             'root//:compiler-x86-closure', 'root//:foreign-x86-closure',
-                             'root//:hirsel-data-decode-component')
-                self.assertEqual(sorted(label for label in labels if label.startswith(forbidden)), [])
-
     def test_decode_producer_shares_checked_libraries_except_compiler_identity(self):
         buck = sync.ROOT / '.buck2/bin/buck2'
         cli = 'root//:hirsel-cli-bin-hirsel'
@@ -305,7 +290,6 @@ class ToolchainActions(unittest.TestCase):
                 self.assertNotIn('toolchain-images', bundle)
                 self.assertIn('__toolchain-helpers__', bundle)
                 self.assertIn('.hirsel_host=', bundle)
-                self.assertIn('__hirsel-worker-bin-hirsel-worker__', bundle)
 
 
 if __name__ == '__main__':

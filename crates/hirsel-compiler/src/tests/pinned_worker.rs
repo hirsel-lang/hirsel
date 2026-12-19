@@ -24,8 +24,7 @@ fn script(path: &Path, body: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A service whose engine-free worker and `hirsel` are absent, so only the
-/// pinned binding can serve a read.
+/// A service whose `hirsel` is absent, so only the pinned binding can serve a read.
 fn pinned_service(dir: &Path, worker: PinnedWorker) -> Service {
     Service::new(
         dir.join("no-hirsel"),
@@ -35,7 +34,6 @@ fn pinned_service(dir: &Path, worker: PinnedWorker) -> Service {
         0,
         u64::MAX,
     )
-    .with_engine_free(dir.join("no-engine-free"))
     .with_read_source(worker, Core::LOCAL)
 }
 
@@ -230,9 +228,8 @@ fn the_read_source_binding_serves_that_argv_alone() {
     let pinned = dir.path().join("hirsel-read-source");
     script(&pinned, "exit 0");
     let digest = worker_digest(&pinned).unwrap();
-    let (hirsel, engine_free) = (dir.path().join("hirsel"), dir.path().join("engine-free"));
+    let hirsel = dir.path().join("hirsel");
     let service = Service::new(hirsel.clone(), dir.path().join("s"), caps(), 1, 0, 0)
-        .with_engine_free(engine_free.clone())
         .with_read_source(
             PinnedWorker {
                 path: pinned.clone(),
@@ -245,6 +242,5 @@ fn the_read_source_binding_serves_that_argv_alone() {
         served(read_source::WORKER_ARG),
         std::fs::canonicalize(&pinned).unwrap()
     );
-    assert_eq!(served(crate::grant::workspace::WORKER_ARG), engine_free);
     assert_eq!(served(hirsel_core_ids::module_build::WORKER), hirsel);
 }

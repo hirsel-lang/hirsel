@@ -796,10 +796,10 @@ def _toolchain_bundle_impl(ctx):
         cmd_args("/bin/sh", "-c",
                  'set -eu; root="$2"; mkdir -p "$root"; cp -RPp "$1/." "$root/"; ' +
                  'chmod u+w "$root" "$root/hirsel"; mkdir -p "$root/libexec/hirsel"; chmod u+w "$root/libexec/hirsel"; ' +
-                 'objcopy="$3"; retain="$4"; prof="$5"; host="$6"; pack="$7"; worker="$8"; reader="$9"; shift 9; pin="$1"; guest="$2"; plans="$3"; shift 3; ' +
+                 'objcopy="$3"; retain="$4"; prof="$5"; host="$6"; pack="$7"; reader="$8"; shift 8; pin="$1"; guest="$2"; plans="$3"; shift 3; ' +
                  'for helper in "$@"; do cp -R "$helper/." "$root/libexec/hirsel/"; done; ' +
                  'cp "$retain" "$root/libexec/hirsel/store_retain"; cp "$prof" "$root/libexec/hirsel/prof"; ' +
-                 'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$worker" "$root/hirsel-worker"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; cp -R "$guest/." "$root/libexec/hirsel/"; cp -R "$plans/." "$root/libexec/hirsel/"; ' +
+                 'cp "$pack" "$root/libexec/hirsel/pack_host"; cp "$reader" "$root/libexec/hirsel/hirsel-read-source"; cp "$pin" "$root/libexec/hirsel/"; cp -R "$guest/." "$root/libexec/hirsel/"; cp -R "$plans/." "$root/libexec/hirsel/"; ' +
                  '"$objcopy" --add-section ".hirsel_host=$host" "$root/hirsel"', "sh",
                  images, bundle.as_output(),
                  cmd_args(ctx.attrs._clang[DefaultInfo].default_outputs[0], format = "{}/bin/llvm-objcopy"),
@@ -807,7 +807,6 @@ def _toolchain_bundle_impl(ctx):
                  ctx.attrs.prof_helper[DefaultInfo].default_outputs[0],
                  cmd_args(embedded[0], format = "{}/" + [name for name, embed in BUILT_HELPERS.items() if embed][0]),
                  ctx.attrs.pack_host[DefaultInfo].default_outputs[0],
-                 ctx.attrs.compiler_worker[DefaultInfo].default_outputs[0],
                  ctx.attrs.reader[DefaultInfo].default_outputs[0],
                  ctx.attrs.reader[DefaultInfo].sub_targets["pin"][DefaultInfo].default_outputs[0],
                  ctx.actions.copied_dir("guest", guest_files(ctx.attrs.guest, ctx.attrs.guest_target)),
@@ -849,7 +848,6 @@ _toolchain_bundle = rule(
         "commit": attrs.string(default = ""),
         "helpers": attrs.dep(),
         "pack_host": attrs.dep(),
-        "compiler_worker": attrs.dep(),
         "reader": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "guest": attrs.one_of(attrs.configured_dep(), attrs.dep()),
         "guest_target": attrs.string(),
@@ -864,7 +862,7 @@ _toolchain_bundle = rule(
 def hirsel_toolchain_bundle(name, base, toolchain_packages, **kwargs):
     images = name + "-package-images"
     hirsel_toolchain_images(images, base, toolchain_packages)
-    helpers = [kwargs[key] for key in ["helpers", "pack_host", "compiler_worker", "retain_helper", "prof_helper"]]
+    helpers = [kwargs[key] for key in ["helpers", "pack_host", "retain_helper", "prof_helper"]]
     host_reader = "//:hirsel-read-source-dist" if name.endswith("-dist") and BUCK_HOST == "x86_64-unknown-linux-gnu" else "//:hirsel-read-source"
     host_plans = "//:hirsel-plans-dist" if name.endswith("-dist") and BUCK_HOST == "x86_64-unknown-linux-gnu" else "//:hirsel-plans"
     _toolchain_bundle(

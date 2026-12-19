@@ -73,12 +73,10 @@ TEST_FILES_ENV = {
     },
     "hirsel-core-rt-test-compiler_input": {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
-        "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-compiler-pair[hirsel-worker]",
     },
     "hirsel-compiler-unittest": {
         "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
-        "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-compiler-pair[hirsel-worker]",
         "HIRSEL_READ_SOURCE_WORKER": "//:hirsel-read-source",
         # The guest producer beside HIRSEL_COMPILER_WORKER, as an installation holds it.
         "HIRSEL_GUEST_WORKER": "//:hirsel-compiler-pair[hirsel-guest]",

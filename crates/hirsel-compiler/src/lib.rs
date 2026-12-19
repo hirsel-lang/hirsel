@@ -33,9 +33,6 @@ mod supervise;
 mod worker;
 pub mod workspace;
 
-/// The worker that links no code-generation engine, beside the `hirsel` it
-/// serves.
-pub const ENGINE_FREE_WORKER: &str = "hirsel-worker";
 pub use hirsel_core_ids::module_build::{
     ExportSelection, PUBLICATION_UNSUPPORTED_EXIT, PUBLICATION_WORKER, PublishRequest,
 };
@@ -167,9 +164,6 @@ pub enum Refusal {
 
 pub struct Service {
     pub(crate) worker: PathBuf,
-    /// The installed worker that links no code-generation engine, for the
-    /// workers that need none.
-    engine_free: Option<PathBuf>,
     /// The pinned executable that serves `__read-source` and the release its
     /// archives are read under, or why this service has none.
     pub(crate) read_source: Result<(pinned::Pinned, hirsel_core_ids::hirsel_version::Core), String>,
@@ -247,7 +241,6 @@ impl Service {
     ) -> Self {
         Self {
             worker,
-            engine_free: None,
             read_source: Err(read_source::UNBOUND.into()),
             plans: None,
             scratch,
@@ -255,12 +248,6 @@ impl Service {
             grant: Grant::new(workers, queue, input_allowance),
             jobs: AtomicU64::new(0),
         }
-    }
-
-    /// Run the workers that generate no code with the engine-free worker at `path`.
-    pub fn with_engine_free(mut self, path: PathBuf) -> Self {
-        self.engine_free = Some(path);
-        self
     }
 
     /// Serve `__read-source`, and only that argv, with the pinned `worker`,
@@ -296,11 +283,6 @@ impl Service {
                 Ok((pinned, _)) => pinned.verify(),
                 Err(why) => Err(unavailable(why)),
             },
-            grant::workspace::WORKER_ARG => self.engine_free.clone().ok_or_else(|| {
-                unavailable(format!(
-                    "{ENGINE_FREE_WORKER} is not installed beside hirsel"
-                ))
-            }),
             _ => Ok(self.worker.clone()),
         }
     }

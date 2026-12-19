@@ -100,7 +100,6 @@ pub(super) const CRATES: &[(&str, Class)] = &[
     ("hirsel-test-runner", Class::Wiring),
     ("hirsel-core-driver", Class::Wiring),
     ("hirsel-core-check", Class::Wiring),
-    ("hirsel-worker", Class::Wiring),
     ("hirsel-compiler-worker", Class::Wiring),
     ("hirsel-exec-helper", Class::Wiring),
     ("hirsel-pack", Class::Wiring),

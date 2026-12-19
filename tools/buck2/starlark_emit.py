@@ -273,13 +273,12 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                                       "SOURCE_PIN": "//:hirsel-read-source[pin]"})
     emit(out, "hirsel_compiler_pair",
          name="hirsel-compiler-pair", hirsel="//:hirsel-cli-bin-hirsel",
-         worker="//:hirsel-worker-bin-hirsel-worker", read_source="//:hirsel-read-source",
+         read_source="//:hirsel-read-source",
          plans="//:hirsel-plans", guest="//:hirsel-guest-check", visibility=["PUBLIC"])
     emit(out, "hirsel_compiler_pair", name="hirsel-compiler-pair-arm", hirsel="//:hirsel-cli-bin-hirsel",
-         worker="//:aarch64-std-worker", read_source="//:hirsel-read-source-arm",
+         read_source="//:hirsel-read-source-arm",
          plans="//:hirsel-plans-arm")
     compiler_bins = {"pin": "//:hirsel-compiler-pair[pin]", "hirsel": "//:hirsel-compiler-pair[hirsel]",
-                     "hirsel-worker": "//:hirsel-compiler-pair[hirsel-worker]",
                      "hirsel-read-source": "//:hirsel-compiler-pair[hirsel-read-source]"}
     emit(out, "hirsel_script_test", name="core-sdk-package", script="core/tools/sdk_package.py",
          production=True, native_tools=True,

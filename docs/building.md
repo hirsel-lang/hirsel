@@ -22,7 +22,7 @@ prefix. Use your package manager for an installation that it owns. The shipped
 macOS binaries carry ad-hoc signatures. macOS may enforce quarantine and
 Gatekeeper policy on files acquired through a browser.
 
-An installation is a relocatable prefix containing `hirsel`, `hirsel-worker` (keep it beside `hirsel` on `main`/v0.6+ builds), the published `core` and `std`
+An installation is a relocatable prefix containing `hirsel`, the published `core` and `std`
 images (including prebuilt release standard-library objects), the toolchain packages, target
 runtime archives, the bundled native link kit (`link/kit/`), `bin/ld.lld`, `libexec/hirsel/`,
 and the LLVM libraries shipped with the compiler. Installed toolchains use the bundled link

@@ -7,7 +7,6 @@ mod rename_tests;
 mod shadow_tests;
 mod stdio_client;
 mod stdio_fixture;
-mod workspace_tests;
 
 use file_uri::file_uri;
 use serde_json::{Value, json};

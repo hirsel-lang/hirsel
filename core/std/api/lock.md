@@ -16,7 +16,7 @@ package has a `Some(name@major)` identity. A coalesced member retains its
 identity reachable from any member without passing through a toolchain row,
 in lock order. Both kinds of digest use 64 lowercase hex digits. Obtain
 canonical content separately and supply it with the root as a
-`compiler.LibraryEntry` for verification by `compiler.open_workspace`.
+`compiler.LibraryEntry`.
 
 `std.lock.publication_pins(input, limits)` runs the same `pkg_v1.Lock` decoding
 and full-graph validation as `inventory`, returning

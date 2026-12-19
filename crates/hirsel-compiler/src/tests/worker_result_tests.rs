@@ -1,7 +1,6 @@
 use super::{
-    Caps, ContentHash, Limit, PublishRequest, Refusal, Service, assert_scratch_empty, caps,
-    engine_free_worker_path, grant, read_source, read_source_worker_path, real_worker_path,
-    refusal, service, worker,
+    Caps, ContentHash, Limit, PublishRequest, Refusal, Service, assert_scratch_empty, caps, grant,
+    read_source, read_source_worker_path, real_worker_path, refusal, service, worker,
 };
 
 #[test]
@@ -507,7 +506,6 @@ fn guest_evaluate_worker_seals_before_reading_a_request() {
     if super::host::seccomp_filters(std::process::id()).is_none() {
         return;
     }
-    worker_seals_before_reading_a_request(&engine_free_worker_path(), grant::workspace::WORKER_ARG);
     for arg in [
         grant::module::EVALUATE_WORKER,
         crate::check_library::WORKER_ARG,
@@ -567,26 +565,6 @@ fn worker_seals_before_reading_a_request(executable: &std::path::Path, arg: &str
 }
 
 #[test]
-fn workspace_queries_from_hirsel() {
-    let (pin, content) = super::encode_c_v7(
-        "fixture.test/pinned",
-        (1, 0, 0),
-        "",
-        &[],
-        &[(
-            "api.hirsel",
-            &["api"],
-            b"pub fn now(c: Clock) -> u64 { host.mono_ns(c) }\n",
-        )],
-    );
-    let bytes: String = content.iter().map(|b| format!("\\x{b:02x}")).collect();
-    let source = include_str!("workspace.hirsel")
-        .replace("PIN_ROOT", &pin.to_string())
-        .replace("PIN_BYTES", &bytes);
-    run_workspace_program(&source, "[]");
-}
-
-#[test]
 fn prepare_app_from_hirsel() {
     run_workspace_program(include_str!("prepare_app.hirsel"), "[]");
 }
@@ -634,11 +612,11 @@ fn run_workspace_program(source: &str, dependencies: &str) {
 }
 
 #[test]
-fn workspace_child_runs_with_designated_resources() {
-    use crate::{ENGINE_FREE_WORKER, GrantSettings};
+fn framed_child_runs_with_designated_resources() {
+    use crate::GrantSettings;
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let worker = dir.path().join(ENGINE_FREE_WORKER);
+    let worker = dir.path().join("hirsel");
     let bind = |values: &[&str]| {
         grant::Designation::new(
             worker.clone(),
@@ -651,12 +629,12 @@ fn workspace_child_runs_with_designated_resources() {
 import os, resource, sys
 sys.stdin.buffer.read()
 cpu = resource.getrlimit(resource.RLIMIT_CPU)[0]
-sys.stdout.buffer.write(b"\0" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".encode())
+sys.stdout.buffer.write(b"\x01" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".encode())
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let request = b"HIRSELWS\x00\x00";
+    let request = b"HIRSELDP\x00\x00";
     if let Some(reason) = super::host::missing_confinement() {
         assert!(std::env::var_os("HIRSEL_TEST_DELEGATED_CGROUP").is_none());
         assert_eq!(bind(&[]).check(request), (9, reason.as_bytes().to_vec()));
@@ -669,7 +647,7 @@ sys.stdout.buffer.write(b"\0" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".enc
         ]);
         assert_eq!(
             grant.check(request),
-            (0, format!("{cpu} {memory}").into_bytes())
+            (1, format!("{cpu} {memory}").into_bytes())
         );
     }
     let grant = bind(&[]);
@@ -677,7 +655,7 @@ sys.stdout.buffer.write(b"\0" + f"{cpu} {os.environ['HIRSEL_MEMORY_LIMIT']}".enc
     assert_eq!(
         grant.check(request),
         (
-            0,
+            1,
             format!("{} {}", d.cpu_seconds, d.memory_bytes).into_bytes()
         )
     );

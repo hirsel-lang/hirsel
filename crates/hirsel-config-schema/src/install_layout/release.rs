@@ -169,7 +169,7 @@ fn workers_and_compiler_use_the_nearest_registered_build() {
         .unwrap();
     };
     register(root.path(), "0.6.1");
-    for name in ["bin/hirsel", "libexec/hirsel/hirsel-worker"] {
+    for name in ["bin/hirsel", "libexec/hirsel/hirsel-read-source"] {
         let path = root.path().join(name);
         let dir = path.parent().unwrap();
         std::fs::create_dir_all(dir).unwrap();

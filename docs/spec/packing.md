@@ -328,73 +328,14 @@ reports a cap, the queue or the host is never cached:
 [`std.lock.inventory(input, limits)`](../../core/std/api/lock.md) lists the
 local directories and published pins required by a supplied lock even when
 the compiler is unavailable. Supply the actual files and canonical pin bytes
-separately. `std.lock.require_coverage` compares a query's member results
-with that inventory and refuses masked, incomplete or mismatched evidence.
-
-`compiler.open_workspace(c, workspace)` returns an owned `compiler.Snapshot`.
-The supplied `compiler.Workspace` names member directories, each member's
-relative file paths and exact bytes, pinned library entries, a target and
-whether to include tests. Use `host` or the host target triple. The answer
-names the resolved triple. Supply a package or workspace `hirsel.hcfg` in
-each directory. For example, a workspace in `ws` listing `app` needs a
-second member in `ws/app` with that package's manifest and source files.
-A workspace without a root package has a coverage row with an empty package
-identity. The nearest supplied workspace defines membership, `WorkspaceCharge`
-and `Inherit`. Inherited paths start at that root. Direct paths start at the
-declaring package.
-Paths use slash-separated nonempty components without dot, dot-dot, NUL or
-backslash. The `@` prefix names pinned content. Its root is verified against
-the supplied canonical library bytes. Pin source sites use
-`@<64 lowercase hex digits>/sources/<path>`. Local dependency paths resolve within
-the inventory. Published imports require the matching pin. The checker uses
-bundled core and std and resolves other `Toolchain` edges, including those
-in pins, through the supervisor's registered installation and the compiler's
-vendored bindings. It never follows a locator or opens an input by
-ambient filename. Inputs confer no program, publication or project authority.
-
-`compiler.edit_workspace(base, edits)` derives a snapshot atomically.
-`Put(directory, file)` supplies an entire file, including an empty one, and
-may introduce a member. `Delete(directory, path)` removes one existing file.
-Removing a manifest leaves an unavailable member in scope. Duplicate member
-identities, duplicate paths, repeated edits, invalid requests and limit
-failures refuse the operation. Invalid source and broken or missing manifests
-produce member diagnostics. Edits leave the base unchanged. The last owner
-dropping a snapshot releases its bytes. The revision digest covers compiler
-identity, target, test selection, members, paths, bytes, pins and the selected
-toolchain archive digests in canonical order. It grants no access. Member facts are reusable only with
-unchanged inputs throughout the member's selected dependency closure.
-Every query searches the new inventory, including newly present files.
-
-`compiler.query_workspace(snapshot, query, max_rows)` returns a
-`WorkspaceAnswer` for exactly that revision. `WorkspaceDiagnostics` supplies
-a `Report` per member, including related spans and fixes. `Definition` takes
-a workspace-relative path and a UTF-8 byte boundary. `References` returns
-uses excluding the declaration. `Dependents` returns direct readers or the
-transitive reverse closure, excluding the subject. `Authority` returns
-available export evidence, keeping carried and reached grants distinct and
-including witness paths. An absent card is `None`, never evidence of purity.
-`Completions` takes the same path and byte boundary as `Definition` and
-returns the language server's candidates for that position, in its order,
-each with the half-open byte range it replaces. A member that cannot be
-checked yields no candidates and its coverage row gives the reason.
-Name queries accept a resolved identity or an unambiguous suffix. Site
-ranges are half-open byte offsets. A name or position can be `Unresolved`
-or `Ambiguous`. Only `Resolved` with every member `Complete` supports a
-negative conclusion. `Partial` and `UnavailableMember` carry the reason.
-Unsupported inputs, including missing toolchain packages, cannot silently
-shrink the search.
-
-The grant bounds input, retained state, worker CPU and wall time, memory and
-output. `max_rows` limits diagnostic, site, evidence or completion rows. Limits refuse
-the operation without a truncated answer. Cancellation returns `Cancelled`
-and an incompatible handle returns `Evicted`. Recording refuses the private
-Compiler check operation before dispatch. Open, edit and completion run in a
-confined worker. Other queries read the immutable facts held by the caller.
+separately. `std.lock.require_coverage` compares member results with that
+inventory and refuses masked, incomplete or mismatched evidence.
 
 `hirsel inspect DIR --dependents NAME` searches the selected workspace,
 including tests. An unchecked member fails the command before any names
-are printed. The language server returns a request failure for incomplete
-reference scope and refuses semantic renames without complete coverage.
+are printed. The language server (`hirsel-lsp`) runs workspace checks in
+process, returns a request failure for incomplete reference scope and refuses
+semantic renames without complete coverage.
 
 ### Offline dependency proposals
 
@@ -403,8 +344,9 @@ Supply a `compiler.DependencyRequest` with these fields.
 
 - `files` contains workspace-relative `WorkspaceFile` bytes for the root
   and member manifests, their sources, tests, assets and foreign inputs,
-  and any prior `hirsel.lock` and `hirsel.test.lock`. Use the same path
-  components as Compiler workspaces. Set `member` to the edited package's
+  and any prior `hirsel.lock` and `hirsel.test.lock`. Paths use
+  slash-separated nonempty components without dot, dot-dot, NUL or
+  backslash. Set `member` to the edited package's
   directory, or `"."` for the root package.
 - `pins` contains canonical `LibraryEntry` bytes and bare lowercase hex
   roots for both graphs, including transitive dependencies. The planner

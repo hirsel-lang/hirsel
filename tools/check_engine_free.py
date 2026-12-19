@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Keep code-generation engines out of the engine-free Compiler workers' link closure.
+"""Keep code-generation engines out of the engine-free Compiler worker library's link closure.
 
-`hirsel-worker` serves source reads, guest evaluation and library checks. Its link closure, the
+`hirsel-compiler-worker` holds the engine-free compiler worker helpers. Its link closure, the
 normal and target dependencies of every crate it reaches, holds no engine, native linker,
 driver, runtime or `hirsel` crate, so a worker that reads untrusted input carries none of them.
 Build and dev dependencies do not link. Optional dependencies count: a feature can enable them.
@@ -13,7 +13,7 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ROOTS = ('hirsel-worker',)
+ROOTS = ('hirsel-compiler-worker',)
 ENGINES = {
     'hirsel-cli', 'hirsel-core-contained', 'hirsel-core-driver', 'hirsel-core-rt', 'hirsel-cranelift',
     'hirsel-llvm', 'hirsel-llvm-lazy', 'hirsel-native-link', 'hirsel-rt-contained', 'regalloc2', 'wasmtime',

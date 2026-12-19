@@ -331,17 +331,6 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-intern"
                 )
         }
-        _ if from == "hirsel-worker" => {
-            kind == Kind::Production
-                && matches!(
-                    to,
-                    "hirsel-compiler-id"
-                        | "hirsel-compiler-worker"
-                        | "hirsel-guard"
-                        | "hirsel-host-tools"
-                        | "hirsel-pkg"
-                )
-        }
         _ if from == "hirsel-compiler-worker" => {
             kind == Kind::Production
                 && matches!(

@@ -50,15 +50,7 @@ fn service(dir: &Path, script: &str, caps: Caps, workers: usize, queue: usize) -
     let worker = dir.join("worker");
     std::fs::write(&worker, format!("#!/bin/sh\n{script}\n")).unwrap();
     std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Service::new(
-        worker.clone(),
-        dir.join("scratch"),
-        caps,
-        workers,
-        queue,
-        u64::MAX,
-    )
-    .with_engine_free(worker)
+    Service::new(worker, dir.join("scratch"), caps, workers, queue, u64::MAX)
 }
 
 fn refusal(script: &str, caps: Caps) -> Refusal {
@@ -259,10 +251,6 @@ fn test_executable(name: &str) -> PathBuf {
 
 fn real_worker_path() -> PathBuf {
     test_executable("HIRSEL_COMPILER_WORKER")
-}
-
-fn engine_free_worker_path() -> PathBuf {
-    test_executable("HIRSEL_ENGINE_FREE_WORKER")
 }
 
 fn read_source_worker_path() -> PathBuf {

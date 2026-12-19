@@ -19,7 +19,7 @@ pub mod app;
 pub mod dependencies;
 pub mod module;
 mod prepared;
-pub mod workspace;
+mod workspace;
 
 struct Bound {
     admitted_bytes: Mutex<u64>,
@@ -99,7 +99,6 @@ impl Designation {
             u64::MAX,
         );
         let compiler = crate::host::canonicalize(&self.worker)?;
-        let service = service.with_engine_free(compiler.with_file_name(crate::ENGINE_FREE_WORKER));
         let service = match self
             .source_pin
             .map(|pin| read_source::binding(&compiler, pin))
@@ -161,9 +160,6 @@ impl Designation {
         }
         if let Some(frame) = input.strip_prefix(dependencies::MAGIC) {
             return dependencies::admit(frame, self.bounds).map_err(refusal);
-        }
-        if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
-            return workspace::admit(frame, input.len(), self.bounds).map_err(refusal);
         }
         admit(Input(input), self.bounds, false)
             .map(|_| ())
@@ -254,9 +250,6 @@ impl Designation {
         }
         if let Some(frame) = input.strip_prefix(dependencies::MAGIC) {
             return dependencies::run(self, frame, cancelled);
-        }
-        if let Some(frame) = input.strip_prefix(workspace::MAGIC) {
-            return workspace::run(self, frame, input, cancelled);
         }
         let checked = self
             .service()

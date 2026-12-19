@@ -310,14 +310,14 @@ fn stopped_generation_retires_workspace_query(config: &Config, binding: u64, run
         process::MainResult,
         run_stop::{EndReason, Execution, run_contained_worker},
     };
-    // Empty state yields Evicted if delivered. Keep the sole helper busy so
-    // this request can disappear only by cancellation or Unit teardown.
+    // Keep the sole helper busy so this request can disappear only by
+    // cancellation or Unit teardown.
     const QUERY: &[u8] = &{
         let mut frame = [0; 9 + 8 + 1 + 8 + 8 + 8];
         frame
             .first_chunk_mut::<9>()
             .unwrap()
-            .copy_from_slice(b"HIRSELWS\x02");
+            .copy_from_slice(b"HIRSELAP\x00");
         frame
     };
     unsafe extern "C" fn entry(ctx: *mut Context, _: *const Config, _: *mut MainResult) -> u8 {

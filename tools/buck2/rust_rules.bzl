@@ -259,7 +259,6 @@ _PACKAGE_PROGRAMS = {
     "crates/hirsel-core-driver/src/lib.rs": ["archive-object", "module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
     "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-add-options", "package-consent"],
     "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-front", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-fix", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compiler-flags-plan", "lsp-format", "resident-route", "show-settings", "sim-flags", "release-manifest", "test-report"],
-    "crates/hirsel-worker/src/main.rs": ["lsp-format"],
 }
 
 _COMPILER_ID_MAPPED_SRCS = {
@@ -513,7 +512,7 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
     link_flags = DIST_COMPILER_LINK_FLAGS if name == "hirsel-cli-bin-hirsel" else []
     if bin_name == "hirsel-pack-host" or package_name == "hirsel-pack":
         link_flags = link_flags + _DECODE_LINK
-    rpath = [] if package_name == "hirsel-distribution" or bin_name in ("hirsel-pack-host", "hirsel-worker") else LLVM_RPATH
+    rpath = [] if package_name == "hirsel-distribution" or bin_name == "hirsel-pack-host" else LLVM_RPATH
     env = selects.apply(
         _compile_env(package_name, crate, version, build_script),
         lambda env: env | {"CARGO_BIN_NAME": bin_name},
@@ -526,8 +525,6 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
         # the archive that the shipped compiler links and includes in its identity.
         component = {"deps": _check_identity_deps(deps), "rustc_flags": flags}
         flags = flags + ["--cfg=hirsel_native_settings"] + _DECODE_LINK
-    elif bin_name == "hirsel-worker":
-        deps = _check_identity_deps(deps)
     _rust(
         native.rust_binary,
         name = name,

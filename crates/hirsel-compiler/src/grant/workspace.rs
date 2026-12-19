@@ -1,48 +1,8 @@
-//! Workspace requests share the private check row. Its library form starts
-//! with a little-endian digest length, which cannot equal this prefix.
+//! Framed worker dispatch shared by check_app and plan_dependencies.
 use super::Designation;
-use crate::{CheckLibraryCaps, Limit, Refusal};
+use crate::Refusal;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-pub const WORKER_ARG: &str = "--hirsel-workspace";
-pub(super) const MAGIC: &[u8] = b"HIRSELWS";
-
-pub(super) fn admit(frame: &[u8], len: usize, caps: CheckLibraryCaps) -> Result<(), Refusal> {
-    let ceiling = match frame {
-        [0, 0 | 1, ..] => caps.max_total_content_bytes,
-        [1, ..] => caps
-            .output_bytes
-            .saturating_add(caps.max_total_content_bytes),
-        [2 | 3, ..] => caps.output_bytes.saturating_add(caps.max_raw_content_bytes),
-        _ => return Err(crate::workspace::invalid()),
-    };
-    if len as u64 > ceiling {
-        return Err(Refusal::Limit(Limit::Input));
-    }
-    Ok(())
-}
-
-pub(super) fn run(
-    grant: &Designation,
-    frame: &[u8],
-    input: &[u8],
-    cancelled: &AtomicBool,
-) -> (u64, Vec<u8>) {
-    if let Err(error) = admit(frame, input.len(), grant.bounds) {
-        return super::refusal(error);
-    }
-    if cancelled.load(Ordering::Acquire) {
-        return (15, Vec::new());
-    }
-    match frame[0] {
-        2 => crate::workspace::query(input, grant.bounds, cancelled),
-        3 => crate::workspace::complete(input, grant.bounds, cancelled, || {
-            run_worker(grant, WORKER_ARG, input, cancelled)
-        }),
-        _ => run_worker(grant, WORKER_ARG, input, cancelled),
-    }
-}
 
 pub(super) fn run_worker(
     grant: &Designation,
@@ -106,6 +66,3 @@ fn decode(mut bytes: Vec<u8>) -> Result<(u64, Vec<u8>), Refusal> {
     bytes.remove(0);
     Ok((u64::from(tag), bytes))
 }
-
-#[cfg(test)]
-mod tests;

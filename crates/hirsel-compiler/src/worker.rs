@@ -133,10 +133,7 @@ fn run_with(
         .process_group(0);
     if matches!(
         arg,
-        MODULE_WORKER
-            | crate::grant::dependencies::WORKER_ARG
-            | crate::grant::workspace::WORKER_ARG
-            | crate::grant::app::WORKER_ARG
+        MODULE_WORKER | crate::grant::dependencies::WORKER_ARG | crate::grant::app::WORKER_ARG
     ) {
         use crate::check_library::wire::{STORE_ENV, TOOLCHAIN_ENV};
         command.env(STORE_ENV, job.0.join("store"));
@@ -160,7 +157,6 @@ fn run_with(
         _ if service.plans.is_some() => "plan",
         crate::grant::dependencies::WORKER_ARG => "plan-dependencies",
         crate::grant::app::WORKER_ARG => "check-app",
-        crate::grant::workspace::WORKER_ARG => "workspace",
         crate::read_source::WORKER_ARG => "read-source",
         crate::check_library::WORKER_ARG => "check-library",
         EVALUATE_WORKER => "evaluate",
