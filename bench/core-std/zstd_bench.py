@@ -6,9 +6,14 @@ import json
 import math
 from pathlib import Path
 import statistics
+import sys
 import tempfile
 
-import core_std_bench as core
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'structures'))
+import structures_bench  # noqa: E402
+
+ARMS = {'hirsel': 'core-std-hirsel', 'sota': 'core-std-sota'}
+FILL = structures_bench.FILL
 
 # level, window log, frame checksum
 PROFILES = {
@@ -31,6 +36,41 @@ CONTROLS = {
                 'package', ('warm', 'stream'), 8192,
                 41246, '6f868b4545184a222c9956c312f8957253debc6d9d8bdc3cd49b9d42f2df6a31'),
 }
+
+
+
+def child(kit, arm, case, iters, gate, dump=False):
+    gate_arg = gate if arm == 'hirsel' else str(kit / gate)
+    return [kit / ARMS[arm], case, iters, gate_arg, *(['dump'] if dump else [])]
+
+
+def done_regions(stdout):
+    """(region count, summed ns) of the DONE lines in an ungated child's `stdout`."""
+    ns = [int(line.split()[1]) for line in stdout.splitlines() if line.startswith('DONE ')]
+    return len(ns), sum(ns)
+
+
+def dump_of(stdout):
+    rows = [line.split()[1] if len(line.split()) > 1 else '' for line in stdout.splitlines()
+            if line.startswith('DUMP')]
+    if not rows:
+        raise RuntimeError('no DUMP line')
+    return bytes.fromhex(rows[-1])
+
+
+def require_pair(case, iters, results, regions, ns):
+    """Refuse a timed pair: each arm times one positive region of `iters` iterations and both do equal work."""
+    for arm in ARMS:
+        if regions[arm] != 1:
+            raise ValueError(f"{case['id']} {arm} timed {regions[arm]} regions, expected exactly one")
+        if ns[arm] <= 0:
+            raise ValueError(f"{case['id']} {arm} timed region is not positive ({ns[arm]} ns)")
+        if len(results[arm]) != 4 or min(results[arm]) < 0:
+            raise ValueError(f"{case['id']} {arm} RESULT {results[arm]} is not <iters> <bytes> <checksum> <extra>")
+        if results[arm][0] != iters:
+            raise ValueError(f"{case['id']} {arm} ran {results[arm][0]} iterations, configured {iters}")
+    if results['hirsel'][1] != results['sota'][1]:
+        raise ValueError(f"{case['id']} arms did unequal work: bytes {results['hirsel'][1]} vs {results['sota'][1]}")
 
 
 def sha(data):
@@ -81,33 +121,33 @@ def checked(work, op, settings, src, plain, budget):
     results = {}
     ns = {}
     regions = {}
-    for arm in core.ARMS:
+    for arm in ARMS:
         if arm == 'hirsel' and budget:
             prepare(work, [*settings[:-1], budget], src)
-        cmd = core.child(work, arm, 'zstd-bench-' + op, 1, core.FILL, True)
-        out = core.run(cmd, cwd=work, capture_output=True, text=True).stdout
+        cmd = child(work, arm, 'zstd-bench-' + op, 1, FILL, True)
+        out = structures_bench.run(cmd, cwd=work, capture_output=True, text=True).stdout
         if arm == 'hirsel' and budget:
-            best, loops = core.structures_bench.last(out, 'BEST')
+            best, loops = structures_bench.last(out, 'BEST')
             if best < min(budget, 1000) * 500000 or loops <= 0:
                 raise ValueError('invalid calibration')
             print(json.dumps(dict(operation=op, calibration_ns=best, loops=loops)), flush=True)
             prepare(work, settings, src)
-        results[arm] = list(core.structures_bench.last(out, 'RESULT'))
-        regions[arm], ns[arm] = core.done_regions(out)
-        data = core.dump_of(out)
+        results[arm] = list(structures_bench.last(out, 'RESULT'))
+        regions[arm], ns[arm] = done_regions(out)
+        data = dump_of(out)
         if not data or results[arm] != expected(data, len(plain), 1):
             raise ValueError(f'{arm} {op} wrong result or empty output')
         if op == 'decode' and data != plain:
             raise ValueError(f'{arm} decoded bytes differ from input')
         outputs[arm] = data
-    core.require_pair(dict(id=op), 1, results, regions, ns)
+    require_pair(dict(id=op), 1, results, regions, ns)
     return outputs
 
 
 def time_pairs(args, work, settings, op, src, plain, outputs, label, publication=False):
     prepare(work, settings, src)
     case = dict(id='zstd-bench-' + op)
-    variants = {arm: (arm, case['id']) for arm in core.ARMS}
+    variants = {arm: (arm, case['id']) for arm in ARMS}
     if publication:
         variants = {'reused': ('hirsel', case['id']), 'direct': ('hirsel', 'zstd-publication')}
     wanted = {arm: expected(data, len(plain), args.iters) for arm, data in outputs.items()}
@@ -118,8 +158,8 @@ def time_pairs(args, work, settings, op, src, plain, outputs, label, publication
         for arm in order:
             rss = work / 'peak'
             image, ident = variants[arm]
-            cmd = core.child(work, image, ident, args.iters, 'gate')
-            row = core.structures_bench.gated(
+            cmd = child(work, image, ident, args.iters, 'gate')
+            row = structures_bench.gated(
                 work, ['/usr/bin/time', '-o', rss, '-f', '%M', *cmd], args.perf, work / arm,
                 count_cycles=bool(args.perf))
             row['peak_kib'] = int(rss.read_text())
@@ -127,9 +167,9 @@ def time_pairs(args, work, settings, op, src, plain, outputs, label, publication
                 raise ValueError(f'{arm} timed result differs from preflight or missing RSS')
             pair[arm] = row
         ordered = {arm: pair[arm] for arm in variants}
-        fields = [{arm: row[key] for arm, row in zip(core.ARMS, ordered.values(), strict=True)}
+        fields = [{arm: row[key] for arm, row in zip(ARMS, ordered.values(), strict=True)}
                   for key in ('result', 'regions', 'op_ns')]
-        core.require_pair(case, args.iters, *fields)
+        require_pair(case, args.iters, *fields)
         pairs.append(ordered)
         first, second = ordered.values()
         ratio = Fraction(first['op_ns'], second['op_ns'])
@@ -153,13 +193,13 @@ def exercise(args, work, plain, mode):
                                   for k, v in frames.items()})), flush=True)
     if args.compare_publication:
         prepare(work, settings, plain)
-        cmd = core.child(work, 'hirsel', 'zstd-publication', 1, core.FILL, True)
-        out = core.run(cmd, cwd=work, capture_output=True, text=True).stdout
-        direct = core.dump_of(out)
-        regions, ns = core.done_regions(out)
+        cmd = child(work, 'hirsel', 'zstd-publication', 1, FILL, True)
+        out = structures_bench.run(cmd, cwd=work, capture_output=True, text=True).stdout
+        direct = dump_of(out)
+        regions, ns = done_regions(out)
         if regions != 1 or ns <= 0:
             raise ValueError('missing or invalid publication region')
-        if direct != encoded['hirsel'] or core.structures_bench.last(out, 'RESULT') != expected(direct, len(plain), 1):
+        if direct != encoded['hirsel'] or structures_bench.last(out, 'RESULT') != expected(direct, len(plain), 1):
             raise ValueError('publication bytes differ between direct and reused encoders')
         print(json.dumps(dict(publication_sha256=sha(direct), size=len(direct))), flush=True)
         if args.samples:
@@ -176,7 +216,7 @@ def control(name, frames):
     """Every mode must give one frame per arm, and the peer frame must be the pinned one."""
     digest, _, _, _, peer_len, peer_sha = CONTROLS[name]
     wire = {}
-    for arm in core.ARMS:
+    for arm in ARMS:
         found = {mode: encoded[arm] for mode, encoded in frames.items()}
         if len(set(found.values())) != 1:
             raise ValueError(f'{arm} frames differ between modes {sorted(found)}')
@@ -229,9 +269,9 @@ def main():
         parser.error('empty input')
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        for binary in core.ARMS.values():
+        for binary in ARMS.values():
             (work / binary).symlink_to((args.arms / binary).resolve(strict=True))
-        (work / core.FILL).write_bytes(bytes(2))
+        (work / FILL).write_bytes(bytes(2))
         seen = {}
         frames = {}
         for mode in args.mode:

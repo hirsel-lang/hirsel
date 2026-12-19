@@ -85,7 +85,7 @@ CRATES = {
         "pool-ports/rust/linked_small.rs": "2a7fcb05edbc62d4865e9c0b84c5e2400b3e9c0ac460d5808936f56ac41b7544",
         "pool-ports/rust/trees_pool.rs": "315949c0b1b7d52b9041a335843080dbf52855bf3052f4103a6efa1a9b30c71d",
     }),
-    # Frozen core-std SOTA Rust comparator crate (bench/core-std/core_std_bench.py).
+    # Frozen core-std SOTA Rust comparator crate (bench/perf-canary/board_kits.py core_std_arms).
     "core-std": ("bench/core-std/rust", {
         "Cargo.lock": "67fcb261dc4f5a2f5eb8a667fb04b3a52fed1ed2250660ee4898426fe02b70ae",
         "Cargo.toml": "3de5f05c1f96ab0acb0fe8686c538b55486ec19c3cb5c391f83d5022d683cce6",

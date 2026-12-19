@@ -2,7 +2,7 @@
 
 Every file is a pure function of this module and fixtures/crypto.json, so a kit built
 anywhere carries the same bytes. text.zst is written by the Rust arm (libzstd level 3)
-after it is built; see core_std_bench.prepare."""
+after it is built; see board_kits.core_std_kit."""
 import gzip
 import json
 from pathlib import Path

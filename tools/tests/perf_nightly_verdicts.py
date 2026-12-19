@@ -414,7 +414,7 @@ class KitAgreementTest(unittest.TestCase):
         self.assertEqual(result["rows"], accepted["rows"])
         self.assertEqual(result["missing_base"], {
             **dict.fromkeys(perf_pair.cross_place_bench.ROWS, "recipes or their sources are not locked"),
-            **dict.fromkeys(perf_pair.core_std_bench.ROWS, "foreign core-std method")})
+            **dict.fromkeys(perf_pair.CoreStd.ROWS, "foreign core-std method")})
         self.assertNotEqual(result["kits"]["base"], accepted["kits"]["base"])
 
     def test_foreign_methods_are_incomparable_only_on_the_parent(self):

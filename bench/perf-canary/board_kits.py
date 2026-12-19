@@ -1,6 +1,7 @@
 """Build the inputs of a scheduled suite inside its Buck action."""
 
 from argparse import Namespace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -115,6 +116,98 @@ def checkbox_kit(kit, work, source, artifacts, cargo, inputs):
     return {"images": images, "loader": "wire-load", "wants": "wants.bin", "pins": pins}
 
 
+CORE_STD_ARMS = {"hirsel": "core-std-hirsel", "sota": "core-std-sota"}
+CORE_STD_RUNNER = "core-std-bench"
+CORE_STD_POLICY = "exec.hcfg"
+# The approval the kit's runner takes: its installed policy beside it, naming both arms.
+CORE_STD_APPROVAL = f"--hirsel-exec={CORE_STD_POLICY} hirsel,sota"
+CORE_STD_METHOD = ("core-std/2: native core-std-bench, median of 5 alternating pairs after one warmup, "
+                   "Hirsel/SOTA wall ratio, parity checked at kit build")
+DEBUG_SIDECARS = (".build-id", ".hirsel-debug")
+
+
+def core_std_policy(arms):
+    """The installed Exec policy that lets the runner beside `arms`' images launch each arm in its kit."""
+    pins = {arm: hashlib.sha256((arms / image).read_bytes()).hexdigest() for arm, image in CORE_STD_ARMS.items()}
+    files = "".join(f'        ("{CORE_STD_ARMS[arm]}", "{pin}"),\n' for arm, pin in pins.items())
+    profiles = "".join(
+        f'        ("{arm}", Profile(image: "{image}", sha256: "{pins[arm]}", argv0: "{image}", args: [[Rest]], '
+        f'env: [], dirs: [("kit", ".")], installed: true)),\n'
+        for arm, image in CORE_STD_ARMS.items())
+    return ('exec_v1.Policy(\n    install: Some(Install(target: "x86_64-unknown-linux-gnu", files: [\n'
+            f"{files}    ])),\n    profiles: [\n{profiles}    ],\n)\n")
+
+
+def core_std_arms(arms, sota, source, identity, cc, work):
+    """Build the core-std arms into `arms`: the SOTA image, the Hirsel image with its line tables and
+    detached DWARF, and the native runner bound to an installed policy that pins both."""
+    from std_native import library_sources
+    from library_root import library_root
+
+    arms.mkdir()
+    shutil.copy2(sota, arms / CORE_STD_ARMS["sota"])
+    out = work / "core-std-hirsel"
+    out.mkdir()
+    core, std, app = [dict(name=n, version="1") for n in ("core", "std", "corestd")]
+
+    def library(package, signatures):
+        return dict(package=package, dependencies=[] if package == core else [core],
+                    sources=library_sources(source / "core" / package["name"], signatures))
+    sources = [dict(file=str(f), modules=[f.stem], signatures=False)
+               for f in sorted((source / "bench/core-std/hirsel").glob("*.hirsel"))]
+    manifest = out / "inputs.json"
+    manifest.write_text(json.dumps(dict(core=core, packages=[
+        library(core, True), library(std, False),
+        dict(package=app, dependencies=[core, std], sources=sources)])))
+    native = ["--backend", "llvm", "--release", "--runtime", identity["runtime"], "--cc", cc, "--no-debug-bundle"]
+    subprocess.run([identity["compiler"], "build", "--inputs", manifest, "--entry", "corestd@1/main/main", *native,
+                    "--debug-lines", "on", "--grant", "Stdout", "--grant", "Clock", "--grant", "Random",
+                    "--dir", ".", "--set", f"build.root_limit={2 << 30}", "--store", out / "store",
+                    "-o", out / CORE_STD_ARMS["hirsel"]], cwd=source, check=True)
+    shutil.copy2(out / CORE_STD_ARMS["hirsel"], arms / CORE_STD_ARMS["hirsel"])
+    for sidecar in DEBUG_SIDECARS:
+        if (out / sidecar).is_dir():
+            shutil.copytree(out / sidecar, arms / sidecar)
+    (arms / CORE_STD_POLICY).write_text(core_std_policy(arms))
+    libraries = library_root(work / "core-std-libraries", ("bench_stats", "core_std_bench"), {})
+    subprocess.run([identity["compiler"], "build", libraries / "programs/core_std_bench", "--libraries", libraries,
+                    "--source-core", "--store", work / "core-std-bench-store", *native,
+                    "--dir", ".", "--grant", "Stdout", "--grant", "Stderr", "--grant", "Tasks",
+                    "--grant", f"InstalledExec={CORE_STD_POLICY} hirsel,sota", "-o", arms / CORE_STD_RUNNER],
+                   cwd=arms, check=True)
+
+
+def core_std_kit(kit, arms, source):
+    """Lay out the core-std kit from its built arms: corpora, gate fill and cases, parity-checked by its runner."""
+    from perf_board import wire
+    sys.path.insert(0, str(source / "bench/core-std"))
+    import corpora
+    import unicode_bench
+
+    kit.mkdir()
+    for image in (*CORE_STD_ARMS.values(), CORE_STD_RUNNER, CORE_STD_POLICY):
+        shutil.copyfile(arms / image, kit / image)
+        (kit / image).chmod(0o444 if image == CORE_STD_POLICY else 0o555)
+    for sidecar in DEBUG_SIDECARS:
+        if (arms / sidecar).is_dir():
+            shutil.copytree(arms / sidecar, kit / sidecar)
+    shutil.copyfile(source / "bench/core-std/cases.json", kit / "cases.json")
+    corpora.write(kit)
+    unicode_bench.write(kit)
+    subprocess.run([kit / CORE_STD_ARMS["sota"], "zstd-frame", "text.bin", "text.zst"], cwd=kit, check=True,
+                   capture_output=True)
+    (kit / "fill").write_bytes(bytes(4096))
+    check = subprocess.run([kit / CORE_STD_RUNNER, CORE_STD_APPROVAL, "check", "."], cwd=kit,
+                           capture_output=True, text=True)
+    bad = unicode_bench.check(kit, unicode_bench.regression())
+    if check.returncode or bad:
+        raise RuntimeError(f"core-std parity failed:\n{check.stdout}{check.stderr}{bad}")
+    files = [p for p in sorted(kit.iterdir()) if p.is_file()] + sorted(kit.glob("paired/*/mixed.txt"))
+    (kit / "kit.json").write_bytes(wire.canonical(dict(
+        suite="core-std", peers={}, identities=CORE_STD_METHOD,
+        files={str(p.relative_to(kit)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})))
+
+
 def build_kit(name, inputs, kit, work):
     source = work / "source"
     shutil.copytree(inputs / "source", source)
@@ -151,22 +244,18 @@ def build_kit(name, inputs, kit, work):
     elif name == "checkbox":
         data = checkbox_kit(kit, work, source, identity, cargo, inputs)
     elif name == "core-std":
-        sys.path.insert(0, str(source / "bench/core-std"))
-        from core_std_bench import prepare_kit
-        prepare_kit(kit, inputs / "arms")
+        core_std_kit(kit, inputs / "arms", source)
         return
     elif name == "core-std-arms":
-        sys.path.insert(0, str(source / "bench/core-std"))
-        from core_std_bench import build_arms
+        sys.path.insert(0, str(source))
+        from bench.http import controls
 
-        def cargo_build(project, target):
-            vendor(project, inputs)
-            subprocess.run([cargo, "build", "--offline", "--release", "--locked", "--target-dir", target, "-j2"],
-                           cwd=project, check=True)
-            return target / "release/core-std-sota"
-
-        build_arms(source, identity, kit, work, cargo_build, clang / "hirsel-clang",
-                   control=inputs / "core-std-control")
+        project = controls.stage(inputs / "core-std-control", "core-std", work / "core-std-ctrl")
+        vendor(project, inputs)
+        target = work / "core-std-target"
+        subprocess.run([cargo, "build", "--offline", "--release", "--locked", "--target-dir", target, "-j2"],
+                       cwd=project, check=True)
+        core_std_arms(kit, target / "release" / CORE_STD_ARMS["sota"], source, identity, clang / "hirsel-clang", work)
         return
     elif name == "frames":
         from pair_frames import prepare

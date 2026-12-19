@@ -2,10 +2,12 @@
 
 import argparse
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import socket
 import stat
+import subprocess
 import sys
 
 import awfy_measure
@@ -17,8 +19,8 @@ import receipt
 sys.path.insert(0, str(build.ROOT / "tools"))
 sys.path.insert(0, str(build.ROOT / "bench/cross-place"))
 import cross_place_bench
-sys.path.insert(0, str(build.ROOT / "bench/core-std"))
-import core_std_bench
+sys.path.insert(0, str(build.ROOT / "bench/perf-canary"))
+from board_kits import CORE_STD_APPROVAL, CORE_STD_ARMS, CORE_STD_METHOD, CORE_STD_POLICY, CORE_STD_RUNNER
 from perf_board import wire
 from perf_board.nightly import IncompatibleMethod, KITS, PAIR_SCHEMA, i9_host, kit_inventory, verify_metric_contract
 from perf_board_guest import calibrate
@@ -26,7 +28,46 @@ from perf_producer import digest
 import pair_frames
 
 
-FAMILIES = {"frames": pair_frames, "cross-place": cross_place_bench, "core-std": core_std_bench}
+
+
+class CoreStd:
+    """The core-std family: the kit's native `core-std-bench` times every case of the kit's cases.json."""
+
+    ROWS = tuple(f"core-std/{case['id']}" for case in json.loads((build.ROOT / "bench/core-std/cases.json").read_text()))
+
+    @staticmethod
+    def inputs(kit, locked):
+        """Validate a locked core-std kit before the lease starts; {row: (contract, None)}."""
+        wire.object_fields(locked, {"suite", "peers", "files", "identities"})
+        wire.require(locked["suite"] == "core-std" and locked["peers"] == {}, "foreign core-std kit")
+        if locked["identities"] != CORE_STD_METHOD:
+            raise IncompatibleMethod("foreign core-std method")
+        for image in (*CORE_STD_ARMS.values(), CORE_STD_RUNNER):
+            wire.require(os.access(kit / image, os.X_OK) and image in locked["files"], f"missing {image}")
+        for name in (CORE_STD_POLICY, "cases.json"):
+            wire.require(name in locked["files"], f"missing {name}")
+        cases = json.loads((kit / "cases.json").read_text())
+        return {f"core-std/{case['id']}": (digest((f"core-std/{case['id']}", CORE_STD_METHOD)), None) for case in cases}
+
+    @staticmethod
+    def observe(kit, output):
+        """Measure every case in place; {row: board sample}. A failed case fails its row only."""
+        output.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run([kit / CORE_STD_RUNNER, CORE_STD_APPROVAL, "measure", ".", "--json"],
+                                cwd=kit, capture_output=True, text=True)
+        (output / "measure.json").write_text(result.stdout)
+        (output / "measure.err").write_text(result.stderr)
+        try:
+            rows = json.loads(result.stdout)["rows"]
+        except (ValueError, KeyError, TypeError):
+            reason = f"core-std-bench exited {result.returncode}: {' '.join(result.stderr.split())[-400:]}"
+            rows = {}
+        else:
+            reason = "not measured"
+        return {row: rows.get(row, {"outcome": "invalid-oracle", "reason": reason}) for row in CoreStd.ROWS}
+
+
+FAMILIES = {"frames": pair_frames, "cross-place": cross_place_bench, "core-std": CoreStd}
 
 
 def tree_digest(kit):
@@ -205,7 +246,7 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
             if case in cross_place_bench.ROWS:
                 cross_place[case] = contract
                 continue
-            if case in core_std_bench.ROWS:
+            if case in CoreStd.ROWS:
                 core_std[case] = contract
                 continue
             samples[case] = {"contract": contract} | observe_compute(case, identity, output / f"{index:03d}", env, siblings)
@@ -222,7 +263,7 @@ def acquire(plan, destination, *, preflight=False, started_at=None, expected_pla
                 activity=lambda arm: smt_activity(cross_siblings, f"cross-place/{arm}"))
             samples |= {row: {"contract": contract} | observed[row] for row, contract in cross_place.items()}
         if core_std:
-            observed = core_std_bench.observe(request_kit(plan, request["arms"][name], "core-std"), output / "core-std")
+            observed = CoreStd.observe(request_kit(plan, request["arms"][name], "core-std"), output / "core-std")
             samples |= {row: {"contract": contract} | observed[row] for row, contract in core_std.items()}
         arms[name] = {"kit_sha256": kit_id, "release_platform": "//tools/buck2:release", "samples": samples}
     result = {"schema": PAIR_SCHEMA, "lease": request["lease"], "base": base, "head": head,

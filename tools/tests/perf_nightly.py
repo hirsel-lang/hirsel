@@ -31,7 +31,7 @@ import awfy_measure  # noqa: E402
 from perf_board import nightly  # noqa: E402
 from perf_language import PINS, cases_for  # noqa: E402
 import perf_pair  # noqa: E402
-from perf_pair import core_std_bench, cross_place_bench  # noqa: E402
+from perf_pair import CoreStd, cross_place_bench  # noqa: E402
 from perf_board import controller, planner, render, wire  # noqa: E402
 
 loader = SourceFileLoader("perf_i9_lease", str(ROOT / "tools/perf-i9-lease"))
@@ -125,11 +125,12 @@ def cross_place_kit(kit, commit):
 
 
 def core_std_kit(kit, commit):
-    images = [kit / image for image in core_std_bench.ARMS.values()]
-    for image in images:
-        executable(image, commit)
-    manifest = {"suite": "core-std", "peers": {}, "identities": core_std_bench.METHOD,
-                "files": {p.relative_to(kit).as_posix(): digest_file(p) for p in images}}
+    files = [kit / name for name in (*perf_pair.CORE_STD_ARMS.values(), perf_pair.CORE_STD_RUNNER, perf_pair.CORE_STD_POLICY)]
+    for path in files:
+        executable(path, commit)
+    shutil.copyfile(ROOT / "bench/core-std/cases.json", kit / "cases.json")
+    manifest = {"suite": "core-std", "peers": {}, "identities": perf_pair.CORE_STD_METHOD,
+                "files": {p.relative_to(kit).as_posix(): digest_file(p) for p in [*files, kit / "cases.json"]}}
     (kit / "kit.json").write_text(json.dumps(manifest))
 
 
@@ -834,7 +835,7 @@ class PlannerTest(unittest.TestCase):
         plan.produce(HEAD, night.root / "evidence/head-build")
         path, = planner.write_plans(night.state / "plans", plan.store, RESERVATION, BASE, HEAD, [["base", "head"]])
         preflight = perf_pair.acquire(path, None, preflight=True)
-        self.assertEqual(set(preflight["missing_base"]), set(cross_place_bench.ROWS) | set(core_std_bench.ROWS))
+        self.assertEqual(set(preflight["missing_base"]), set(cross_place_bench.ROWS) | set(CoreStd.ROWS))
         self.assertGreater(preflight["workloads"], len(preflight["missing_base"]))
         arms = json.loads(path.read_text())["arms"]
         self.assertEqual(set(arms["base"]["kits"]), set(pins))

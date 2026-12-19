@@ -4,8 +4,8 @@
 crate already in the root `Cargo.lock`. Each case runs as a child process per arm, with the
 same corpus and the same fold over the outputs:
 
-- `hirsel/`: the Hirsel arm (`core-std-hirsel`), built `--backend llvm --release` by the pinned
-  compiler.
+- `hirsel/`: the Hirsel arm (`core-std-hirsel`), built `--backend llvm --release --debug-lines on`
+  by the pinned compiler, with its detached DWARF in the kit's `.hirsel-debug/`.
 - The SOTA Rust arm (`core-std-sota`) is a frozen offline control at
   `1163d25ed7fd1151459fc48aa21dac0392a6eb7f` (pinned in `control.json` and
   `bench/http/controls.py`), built with cargo from vendored crates. CRC32C and the
@@ -26,25 +26,45 @@ Before a pair is parity-checked or scored, each arm must time exactly one positi
 region, print all four RESULT fields, and run the configured `iters`, and both arms must report the
 same RESULT bytes. A pair that fails invalidates its own row only.
 
-The kit build (`root//bench/perf-canary:board-core-std`) refuses a kit whose arms disagree.
-Checksum cases must match exactly. A case whose output bytes differ by design is checked against
-an independent decoder:
+The kit's runner is `core-std-bench`, the native `core/programs/core_std_bench` package, built
+into the kit beside an installed `exec.hcfg` that pins both arms. The kit build
+(`root//bench/perf-canary:board-core-std`) runs its `check` and refuses a kit whose arms
+disagree. Checksum cases must match exactly. A case whose output bytes differ by design is
+checked against an independent decoder:
 
-- zstd and gzip output must decode with libzstd or Python `gzip` back to the corpus.
-- JSON writer output must be `json.loads`-equal.
+- zstd and gzip output must decode with `std.zstd` or `std.flate` back to the corpus.
+- JSON writer output must be value-equal under `std.json`.
 - WebSocket frames must be equal byte for byte.
-- Float text must round-trip through Python `float`.
+- Float text must round-trip through `std.float.parse64`.
 
-The nightly perf board times both arms in each pair. It reports Hirsel/SOTA as `wall` and
+The nightly perf board runs the kit's `measure`: one warmup run of each arm, then five
+alternating AB/BA pairs, scoring each arm's median wall. It reports Hirsel/SOTA as `wall` and
 renders the head ratios on PERF.md under "Core & Stdlib vs SOTA Baselines".
 
-To run locally against a built kit:
+From a kit directory:
 
-    python3 bench/core-std/core_std_bench.py check KIT
-    python3 bench/core-std/core_std_bench.py measure KIT --out WORK --samples 5
+    ./core-std-bench '--hirsel-exec=exec.hcfg hirsel,sota' check .
+    ./core-std-bench '--hirsel-exec=exec.hcfg hirsel,sota' measure . [--samples 5] [--warmup 1] [--json]
 
-Both take `--only ID...`; an empty, unknown or partly unknown list is refused. `check` and `measure`
-print the executed count and every invalid row, and exit nonzero when any row is invalid.
+Both take `--only ID,ID`; an unknown id is refused. Both print every invalid row and exit 1
+when any row is invalid. `measure --json` prints the board rows and each arm's median, IQR
+and MAD.
+
+### Compare two builds
+
+`compare BASE HEAD` times the Hirsel arm of two kits in alternating pairs through
+`/usr/bin/time -f %M` for peak RSS. `--counter callgrind` adds Callgrind `Ir` and
+`--counter perf` adds `instructions:u` and `cycles:u`. It exits 1 when the median paired change
+exceeds a budget: instructions +1.5% (`--instructions-budget-pct`), wall +100%
+(`--wall-budget-pct`) and RSS +10% and 2 MiB (`--rss-budget-pct`), or when the builds did
+different work. Grant it a host policy whose `time` profile runs `/usr/bin/time` with
+`-f %M` and the rest of the arguments, and whose `base` and `head` labels name the kits:
+
+    hirsel run core/programs/core_std_bench --dir WORK --grant Stdout --grant Stderr \
+      --grant Tasks --grant 'Exec=POLICY time' -- compare base-kit head-kit --counter callgrind \
+      --samples 3 --only utf8-validate,zstd-decode
+
+`.github/workflows/perf-budget.yml` runs this gate on pull requests.
 
 ## Focused Zstandard comparisons
 

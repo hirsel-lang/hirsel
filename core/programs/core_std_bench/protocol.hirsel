@@ -1,0 +1,226 @@
+// The core-std child protocol and the tool output around it. A child prints READY, then
+// `DONE <ns>` for its timed region, then `RESULT <iters> <bytes> <checksum> <extra>`, and
+// `DUMP <hex>` when asked to dump its output.
+
+pub type Run {
+    /// DONE lines seen.
+    regions: u64,
+    /// Summed DONE nanoseconds.
+    ns: u64,
+    /// The last RESULT line's fields, as printed.
+    result: List[String],
+    /// The last DUMP payload, when one was printed.
+    dump: Option[Bytes],
+}
+
+fn space(c: u8) -> bool noalloc {
+    c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
+}
+
+/// The ASCII-whitespace-separated words of `s`.
+pub fn words(s: String) -> List[String] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut out: List[String] = list.new()
+    let mut i = 0u64
+    while i < n {
+        while i < n && space(raw[i]) {
+            i += 1
+        }
+        let start = i
+        while i < n && !space(raw[i]) {
+            i += 1
+        }
+        if i > start {
+            list.push(mut out, clone(string.slice(s, start, i)))
+        }
+    }
+    take out
+}
+
+fn number(s: String) -> Option[u64] {
+    let parsed: Result[u64, ParseError] = int.parse(s)
+    match parsed {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+/// Reads a child's stdout.
+pub fn parse_run(stdout: String) -> Result[Run, String] {
+    let mut run = Run(regions: 0, ns: 0, result: list.new(), dump: None)
+    let mut at = 0u64
+    while true {
+        let Some((line, next)) = std.string.next_line(stdout, at) else {
+            break
+        }
+        at = next
+        let w = words(line)
+        if list.len(w) == 0 {
+            continue
+        }
+        if w[0] == "DONE" {
+            let ns = if list.len(w) == 2 {
+                number(w[1])
+            } else {
+                None
+            }
+            let Some(n) = ns else {
+                return Error("malformed DONE line: \(line)")
+            }
+            run.regions += 1
+            run.ns = int.saturating_add(run.ns, n)
+        } else if w[0] == "RESULT" {
+            let mut fields: List[String] = list.new()
+            for i in 1u64 .. list.len(w) {
+                list.push(mut fields, clone(w[i]))
+            }
+            run.result = take fields
+        } else if w[0] == "DUMP" {
+            let mut payload: Bytes = list.new()
+            if list.len(w) > 1 && !std.hex.decode(mut payload, string.as_bytes(w[1])) {
+                return Error("malformed DUMP line")
+            }
+            run.dump = Some(take payload)
+        }
+    }
+    Ok(take run)
+}
+
+fn push_fields(mut s: String, fields: List[String]) {
+    string.push_char(mut s, '[')
+    string.join(mut s, fields, " ")
+    string.push_char(mut s, ']')
+}
+
+/// The RESULT fields as numbers, when there are exactly four.
+pub fn result_numbers(r: Run) -> Option[List[u64]] {
+    if list.len(r.result) != 4 {
+        return None
+    }
+    let mut out: List[u64] = list.new()
+    for f in r.result {
+        list.push(mut out, number(f)?)
+    }
+    Some(take out)
+}
+
+/// Refuses an arm's run before its numbers are used: it timed exactly one positive region,
+/// printed four RESULT fields, and ran the configured iterations.
+pub fn require_arm(id: String, arm: String, r: Run, iters: u64) -> Result[List[u64], String] {
+    if r.regions != 1 {
+        return Error("\(id) \(arm) timed \(r.regions) regions, expected exactly one")
+    }
+    if r.ns == 0 {
+        return Error("\(id) \(arm) timed region is not positive (0 ns)")
+    }
+    let Some(result) = result_numbers(r) else {
+        let mut msg = "\(id) \(arm) RESULT "
+        push_fields(mut msg, r.result)
+        string.push(mut msg, " is not <iters> <bytes> <checksum> <extra>")
+        return Error(take msg)
+    }
+    if result[0] != iters {
+        return Error("\(id) \(arm) ran \(result[0]) iterations, configured \(iters)")
+    }
+    Ok(take result)
+}
+
+/// Refuses a pair whose arms did unequal work: the RESULT byte counts differ.
+pub fn require_equal_work(id: String, a: List[u64], b: List[u64]) -> Result[(), String] {
+    if a[1] != b[1] {
+        return Error("\(id) arms did unequal work: bytes \(a[1]) vs \(b[1])")
+    }
+    Ok(())
+}
+
+/// Peak resident set in KiB from `/usr/bin/time -f %M`, which writes it as the last line of
+/// stderr.
+pub fn max_rss_kib(stderr: String) -> Option[u64] {
+    let mut last: Option[List[String]] = None
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(stderr, at) {
+        let w = words(line)
+        if list.len(w) > 0 {
+            last = Some(take w)
+        }
+        at = next
+    }
+    let Some(w) = last else {
+        return None
+    }
+    if list.len(w) != 1 {
+        return None
+    }
+    number(w[0])
+}
+
+/// The non-empty pieces of s between occurrences of sep.
+pub fn pieces(s: String, sep: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((piece, next)) = std.string.next_split(s, at, sep) {
+        if string.byte_len(piece) > 0 {
+            list.push(mut out, clone(piece))
+        }
+        at = next
+    }
+    take out
+}
+
+fn digits_only(s: String) -> String {
+    let mut out = string.new()
+    for piece in pieces(s, ",") {
+        string.push(mut out, piece)
+    }
+    take out
+}
+
+/// Instructions retired from Callgrind's stderr summary, `==PID== Collected : N`.
+pub fn callgrind_ir(stderr: String) -> Option[u64] {
+    let mut found: Option[u64] = None
+    let mut at = 0u64
+    while true {
+        let Some((line, next)) = std.string.next_line(stderr, at) else {
+            break
+        }
+        at = next
+        let Some(i) = std.string.find(line, 0, "Collected :") else {
+            continue
+        }
+        let rest = std.string.trim(string.slice(line, i + 11, string.byte_len(line)))
+        found = number(digits_only(rest))
+    }
+    found
+}
+
+/// `instructions:u` and `cycles:u` from `perf stat -x,` on stderr; None unless both counted.
+pub fn perf_counts(stderr: String) -> Option[(u64, u64)] {
+    let mut instructions: Option[u64] = None
+    let mut cycles: Option[u64] = None
+    let mut at = 0u64
+    while true {
+        let Some((line, next)) = std.string.next_line(stderr, at) else {
+            break
+        }
+        at = next
+        let mut fields: List[String] = list.new()
+        let mut from = 0u64
+        while true {
+            let Some((field, after)) = std.string.next_split(line, from, ",") else {
+                break
+            }
+            list.push(mut fields, clone(field))
+            from = after
+        }
+        if list.len(fields) < 3 {
+            continue
+        }
+        if std.string.starts_with(fields[2], "instructions") {
+            instructions = number(fields[0])
+        } else if std.string.starts_with(fields[2], "cycles") {
+            cycles = number(fields[0])
+        }
+    }
+    Some((instructions?, cycles?))
+}

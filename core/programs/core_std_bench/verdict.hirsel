@@ -1,0 +1,311 @@
+// Verdicts over the runs of one case: the board row of a Hirsel and SOTA pair, and the
+// regression gate between a base and a head build of the Hirsel arm.
+
+/// One timed run of one arm, already checked by `protocol.require_arm`.
+pub type Sample {
+    ns: u64,
+    /// RESULT `<iters> <bytes> <checksum> <extra>`.
+    result: List[u64],
+    rss_kib: Option[u64],
+    /// Instructions retired: `instructions:u` under perf or Callgrind's Ir.
+    instructions: Option[u64],
+    cycles: Option[u64],
+}
+
+/// Budgets in basis points; None leaves a metric reported but unchecked.
+pub type Budgets {
+    instructions: Option[u64],
+    wall: Option[u64],
+    rss: Option[u64],
+}
+
+/// One metric of one case, base against head.
+pub type Check {
+    metric: String,
+    base: bench_stats.sample.Summary,
+    head: bench_stats.sample.Summary,
+    /// The median paired change, rounded up.
+    change: i64,
+    budget: Option[u64],
+    failed: bool,
+}
+
+pub type Judged {
+    id: String,
+    checks: List[Check],
+    base_result: List[u64],
+    head_result: List[u64],
+}
+
+/// The board row of a measured case.
+pub type Score {
+    hirsel_ns: u64,
+    sota_ns: u64,
+    hirsel: List[Sample],
+    sota: List[Sample],
+}
+
+fn stable(id: String, arm: String, runs: List[Sample]) -> Result[(), String] {
+    for r in runs {
+        if r.result != runs[0].result {
+            return Error("\(id) \(arm) result changed between samples")
+        }
+    }
+    Ok(())
+}
+
+fn series(runs: List[Sample], pick: scoped fn(Sample) -> Option[u64]) -> Option[List[u64]] {
+    let mut out: List[u64] = list.new()
+    for r in runs {
+        list.push(mut out, pick(r)?)
+    }
+    Some(take out)
+}
+
+fn wall_of(s: Sample) -> Option[u64] {
+    Some(s.ns)
+}
+
+fn rss_of(s: Sample) -> Option[u64] {
+    s.rss_kib
+}
+
+fn instructions_of(s: Sample) -> Option[u64] {
+    s.instructions
+}
+
+fn cycles_of(s: Sample) -> Option[u64] {
+    s.cycles
+}
+
+/// Peak RSS of one run moves by a few hundred KiB between identical builds, so RSS fails
+/// only when the head's median also exceeds the base's by more than this.
+pub const RSS_SLACK_KIB: u64 = 2048
+
+fn check(metric: String, base: List[u64], head: List[u64], budget: Option[u64], slack: u64) -> Option[Check] {
+    let b = bench_stats.sample.summarize(base)?
+    let h = bench_stats.sample.summarize(head)?
+    let change = bench_stats.sample.median_signed(bench_stats.sample.pair_changes(base, head))?
+    let failed = match budget {
+        Some(bp) => change > int.narrow(bp) && h.median > int.saturating_add(b.median, slack),
+        None => false,
+    }
+    Some(Check(metric: clone(metric), base: b, head: h, change: change, budget: budget, failed: failed))
+}
+
+fn add_check(mut out: List[Check], metric: String, base: List[Sample], head: List[Sample], pick: scoped fn(Sample) -> Option[u64], budget: Option[u64], slack: u64) {
+    let Some(b) = series(base, pick) else {
+        return
+    }
+    let Some(h) = series(head, pick) else {
+        return
+    }
+    if let Some(c) = check(metric, b, h, budget, slack) {
+        list.push(mut out, take c)
+    }
+}
+
+/// Judges the paired base and head runs of one case: pair i of each list ran back to back.
+/// Refuses runs whose RESULT changed between samples or whose builds did different work.
+pub fn judge(id: String, base: List[Sample], head: List[Sample], budgets: Budgets) -> Result[Judged, String] {
+    if list.len(base) == 0 || list.len(base) != list.len(head) {
+        return Error("\(id) has \(list.len(base)) base and \(list.len(head)) head samples")
+    }
+    stable(id, "base", base)?
+    stable(id, "head", head)?
+    let b = base[0].result
+    let h = head[0].result
+    if b[0] != h[0] || b[1] != h[1] {
+        return Error("\(id) base and head did different work: RESULT \(b[0]) \(b[1]) vs \(h[0]) \(h[1])")
+    }
+    let mut checks: List[Check] = list.new()
+    add_check(mut checks, "wall_ns", base, head, wall_of, budgets.wall, 0)
+    add_check(mut checks, "instructions", base, head, instructions_of, budgets.instructions, 0)
+    add_check(mut checks, "cycles", base, head, cycles_of, None, 0)
+    add_check(mut checks, "rss_kib", base, head, rss_of, budgets.rss, RSS_SLACK_KIB)
+    Ok(Judged(id: clone(id), checks: take checks, base_result: clone(b), head_result: clone(h)))
+}
+
+fn walls(samples: List[Sample]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for s in samples {
+        list.push(mut out, s.ns)
+    }
+    take out
+}
+
+/// Whether any check of a judged case failed.
+pub fn failed(j: Judged) -> bool {
+    for c in j.checks {
+        if c.failed {
+            return true
+        }
+    }
+    false
+}
+
+/// Scores a measured Hirsel and SOTA pair: each arm's median wall time. Refuses runs whose
+/// RESULT changed between samples, arms that did unequal work, and checksum cases whose
+/// arms disagree.
+pub fn score(id: String, checksum: bool, hirsel: List[Sample], sota: List[Sample]) -> Result[Score, String] {
+    if list.len(hirsel) == 0 || list.len(sota) == 0 {
+        return Error("\(id) has no samples")
+    }
+    stable(id, "hirsel", hirsel)?
+    stable(id, "sota", sota)?
+    let h = hirsel[0].result
+    let s = sota[0].result
+    protocol.require_equal_work(id, h, s)?
+    if checksum && h[2] != s[2] {
+        return Error("\(id) checksums differ: hirsel \(h[2]) sota \(s[2])")
+    }
+    let Some(hn) = bench_stats.sample.median(walls(hirsel)) else {
+        return Error("\(id) has no samples")
+    }
+    let Some(sn) = bench_stats.sample.median(walls(sota)) else {
+        return Error("\(id) has no samples")
+    }
+    Ok(Score(hirsel_ns: hn, sota_ns: sn, hirsel: clone(hirsel), sota: clone(sota)))
+}
+
+/// Appends `hirsel / sota` with three decimals, rounded to nearest: `1.500x`.
+pub fn push_ratio(mut s: String, hirsel: u64, sota: u64) {
+    if sota == 0 {
+        string.push(mut s, "n/a")
+        return
+    }
+    let milli = (int.saturating_mul(hirsel, 2000) / sota + 1) / 2
+    string.push_uint(mut s, milli / 1000, 10, 0, '0')
+    string.push_char(mut s, '.')
+    string.push_uint(mut s, milli % 1000, 10, 3, '0')
+    string.push_char(mut s, 'x')
+}
+
+fn push_check(mut text: String, c: Check) {
+    string.push(mut text, "  ")
+    string.push(mut text, c.metric)
+    string.push(mut text, "  base ")
+    bench_stats.sample.push_summary(mut text, c.base)
+    string.push(mut text, "  head ")
+    bench_stats.sample.push_summary(mut text, c.head)
+    string.push(mut text, "  ")
+    bench_stats.budget.push_change(mut text, c.change)
+    match c.budget {
+        Some(bp) => {
+            string.push(mut text, if c.failed {
+                "  FAIL exceeds +"
+            } else {
+                "  ok within +"
+            })
+            bench_stats.budget.push_basis_points(mut text, bp)
+        },
+        None => (),
+    }
+    string.push_char(mut text, '\n')
+}
+
+/// Appends the human report of a judged case.
+pub fn push_judged(mut text: String, j: Judged) {
+    string.push(mut text, if failed(j) {
+        "FAIL core-std/"
+    } else {
+        "ok   core-std/"
+    })
+    string.push(mut text, j.id)
+    string.push(mut text, "  RESULT extra base \(j.base_result[3]) head \(j.head_result[3])\n")
+    for c in j.checks {
+        push_check(mut text, c)
+    }
+}
+
+fn write_u64s(mut b: std.json.Builder, xs: List[u64]) {
+    std.json.begin_array(mut b)
+    for x in xs {
+        std.json.builder_u64(mut b, x)
+    }
+    std.json.end_array(mut b)
+}
+
+/// Writes a judged case as one JSON object.
+pub fn write_judged(mut b: std.json.Builder, j: Judged) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "id", j.id)
+    std.json.builder_key(mut b, "base_result")
+    write_u64s(mut b, j.base_result)
+    std.json.builder_key(mut b, "head_result")
+    write_u64s(mut b, j.head_result)
+    std.json.builder_key(mut b, "checks")
+    std.json.begin_array(mut b)
+    for c in j.checks {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "metric", c.metric)
+        std.json.builder_key(mut b, "base")
+        bench_stats.sample.write_summary(mut b, c.base)
+        std.json.builder_key(mut b, "head")
+        bench_stats.sample.write_summary(mut b, c.head)
+        std.json.builder_field_i64(mut b, "change_basis_points", c.change)
+        std.json.builder_key(mut b, "budget_basis_points")
+        std.json.builder_opt_u64(mut b, c.budget)
+        std.json.builder_field_bool(mut b, "failed", c.failed)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_bool(mut b, "failed", failed(j))
+    std.json.end_object(mut b)
+}
+
+fn write_arm(mut b: std.json.Builder, runs: List[Sample]) {
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "result")
+    write_u64s(mut b, runs[0].result)
+    let pairs: List[(String, Option[List[u64]])] = [
+        ("wall_ns", series(runs, wall_of)),
+        ("instructions", series(runs, instructions_of)),
+        ("cycles", series(runs, cycles_of)),
+        ("rss_kib", series(runs, rss_of)),
+    ]
+    for p in pairs {
+        let Some(xs) = p.1 else {
+            continue
+        }
+        let Some(s) = bench_stats.sample.summarize(xs) else {
+            continue
+        }
+        std.json.builder_key(mut b, p.0)
+        bench_stats.sample.write_summary(mut b, s)
+    }
+    std.json.end_object(mut b)
+}
+
+/// Writes the board row of a case: `{"outcome": "ok", "metrics": {...}}` or an invalid one
+/// with its reason.
+pub fn write_row(mut b: std.json.Builder, scored: Result[Score, String]) {
+    std.json.begin_object(mut b)
+    match scored {
+        Ok(s) => {
+            std.json.builder_field_str(mut b, "outcome", "ok")
+            std.json.builder_key(mut b, "metrics")
+            std.json.begin_object(mut b)
+            let ratio: f64 = float.from_int(s.hirsel_ns) / float.from_int(s.sota_ns)
+            std.json.builder_field_f64(mut b, "wall", ratio)
+            std.json.builder_field_u64(mut b, "hirsel_ns", s.hirsel_ns)
+            std.json.builder_field_u64(mut b, "sota_ns", s.sota_ns)
+            std.json.end_object(mut b)
+        },
+        Error(reason) => {
+            std.json.builder_field_str(mut b, "outcome", "invalid-oracle")
+            std.json.builder_field_str(mut b, "reason", reason)
+        },
+    }
+    std.json.end_object(mut b)
+}
+
+/// Writes the per-arm detail of a scored case: each arm's RESULT and metric summaries.
+pub fn write_detail(mut b: std.json.Builder, s: Score) {
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "hirsel")
+    write_arm(mut b, s.hirsel)
+    std.json.builder_key(mut b, "sota")
+    write_arm(mut b, s.sota)
+    std.json.end_object(mut b)
+}

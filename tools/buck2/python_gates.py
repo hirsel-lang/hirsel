@@ -153,6 +153,7 @@ def python_gates(out, reads, root):
                                     "core/programs/store/refusals/*.hirsel", "core/programs/claim_rule/*.hirsel",
                                     "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/**/*.hirsel",
                                     "core/programs/runner/hirsel.hcfg", "core/programs/runner/fixtures/**",
+                                    "core/programs/bench_stats/*", "core/programs/core_std_bench/*",
                                     "core/programs/runner/tests/**", "core/programs/runner/frame-vectors.json", "core/vendor/**", "crates/hirsel-client/src/**",
                                     "crates/hirsel-sdk/client/**", "tools/perf_board/*.py",
                                     # The core-std kit's Unicode `source` group: each compiler module.
@@ -262,8 +263,7 @@ def python_gates(out, reads, root):
         + [f"core/tools/{name}.py" for name in (
             "bench_cpus", "case_progress", "contract_exec", "frame_timing", "langarena", "measure",
             "measurement_artifacts", "scratch_xdg", "std_contracts", "std_native", "timing_shield")]
-        + ["bench/core-std/core_std_bench.py", "bench/core-std/corpora.py", "bench/core-std/cases.json",
-           "bench/core-std/unicode_bench.py", "bench/core-std/unicode_corpora.py",
+        + ["bench/core-std/cases.json", "//bench/perf-canary:board_kits.py",
            "bench/cross-place/cross_place_bench.py", "bench/structures/structures_bench.py",
            "bench/wire/load_driver.py", "bench/sampling/launch.py",
            "tools/perf_board/controller.py", "tools/perf_board/flows.py", "tools/perf_board/nightly.py",
