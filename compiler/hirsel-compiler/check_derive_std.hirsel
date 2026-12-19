@@ -1,6 +1,7 @@
 // SEM-10's derived codecs against a program's own std.codec, as the Rust front end
 // derives them: each codec-declaring record and sum without generics that does not reach
-// itself gets an encoder, decoder, schema and maker. of[T] refuses every other declaration.
+// itself, or reaches itself as a `frame_group`, gets an encoder, decoder, schema and maker.
+// of[T] refuses every other declaration.
 
 // How Rust's derivation reads a field type.
 type Shape =
@@ -446,7 +447,8 @@ fn record_key_codec(m: source.syntax.Module, mut out: String, r: u64, name: Stri
 }
 
 // Appends the codec of record `r`, named `name` with schema path `path` and package `pkg`.
-fn record_codec(m: source.syntax.Module, mut out: String, r: u64, name: String, path: String, pkg: String) {
+// A `frames` record reaches itself and decodes through `frame_decode`.
+fn record_codec(m: source.syntax.Module, mut out: String, r: u64, name: String, path: String, pkg: String, frames: bool) {
     let rec = m.records[r]
     let key = rec.name
     let Some(parts) = parts_of(m, rec.fields, true) else { return }
@@ -459,11 +461,17 @@ fn record_codec(m: source.syntax.Module, mut out: String, r: u64, name: String, 
     string.push(mut body, "    Ok(())\n")
     emit_function(mut out, mut l,
         "fn codec_encode_\(key)(d_x: \(name), d_out: std.codec.Sink) -> Result[(), std.codec.EncodeError]", body)
-    let mut body = "    Ok(\(name)(\n"
-    for p in parts {
-        string.push(mut body, "        \(p.label): \(take_part(mut l, p.shape)),\n")
+    let body = if frames {
+        let whole = Case(name: clone(name), wire: string.new(), previous: string.new(), removed: false, parts: clone(parts))
+        frame_decode(mut l, name, [whole], false)
+    } else {
+        let mut body = "    Ok(\(name)(\n"
+        for p in parts {
+            string.push(mut body, "        \(p.label): \(take_part(mut l, p.shape)),\n")
+        }
+        string.push(mut body, "    ))\n")
+        body
     }
-    string.push(mut body, "    ))\n")
     emit_function(mut out, mut l,
         "fn codec_decode_\(key)(d_b: Bytes, mut d_at: u64) -> Result[\(name), std.codec.DecodeError]", body)
     let total = list.len(parts) + list.len(removed)
@@ -533,8 +541,58 @@ fn maker_call(key: u32, least: String, make: String) -> String {
     "std.codec.\(make)(codec_encode_\(key), codec_decode_\(key), codec_schema_\(key), \(least), "
 }
 
+// The decoder body of a sum with `cases`, each branch reading its payload in order.
+fn sum_decode(mut l: Lets, cases: List[Case]) -> String {
+    let count = list.len(cases)
+    let mut empties: List[Option[String]] = list.new()
+    let mut any = false
+    for c in cases {
+        if c.removed {
+            any = true
+            list.push(mut empties, None)
+            continue
+        }
+        let test = empty_parts(mut l, c.parts)
+        if test != None { any = true }
+        list.push(mut empties, take test)
+    }
+    let mut body = if any { "    let d_start = d_at\n" } else { string.new() }
+    string.push(mut body, "    let d_tag = std.codec.take_tag(d_b, mut d_at, \(count))?\n")
+    for tag in 0u64 .. count {
+        let value = if cases[tag].removed {
+            "Error(std.codec.invalid_at(d_start))"
+        } else {
+            let parts = view cases[tag].parts
+            let mut v = if list.is_empty(parts) { "Ok(\(cases[tag].name))" } else { "Ok(\(cases[tag].name)(" }
+            for i in 0u64 .. list.len(parts) {
+                if i > 0 { string.push(mut v, ", ") }
+                if !string.is_empty(parts[i].label) { string.push(mut v, "\(parts[i].label): ") }
+                string.push(mut v, take_part(mut l, parts[i].shape))
+            }
+            if !list.is_empty(parts) { string.push(mut v, "))") }
+            take v
+        }
+        let guard = match empties[tag] {
+            Some(test) => "if \(test) { return Error(std.codec.invalid_at(d_start)) }\n",
+            None => string.new(),
+        }
+        let last = tag + 1 == count
+        if tag == 0 && last {
+            string.push(mut body, "    \(guard)\(value)\n")
+        } else if tag == 0 {
+            string.push(mut body, "    if d_tag == 0 {\n        \(guard)\(value)\n")
+        } else if !last {
+            string.push(mut body, "    } else if d_tag == \(tag) {\n        \(guard)\(value)\n")
+        } else {
+            string.push(mut body, "    } else {\n        \(guard)\(value)\n    }\n")
+        }
+    }
+    body
+}
+
 // Appends the codec of sum `s`, named `name` with schema path `path` and package `pkg`.
-fn sum_codec(m: source.syntax.Module, mut out: String, s: u64, name: String, path: String, pkg: String) {
+// A `frames` sum reaches itself and decodes through `frame_decode`.
+fn sum_codec(m: source.syntax.Module, mut out: String, s: u64, name: String, path: String, pkg: String, frames: bool) {
     let sum = m.sums[s]
     let key = sum.name
     let mut cases: List[Case] = list.new()
@@ -570,50 +628,8 @@ fn sum_codec(m: source.syntax.Module, mut out: String, s: u64, name: String, pat
     string.push(mut body, "    }\n")
     emit_function(mut out, mut l,
         "fn codec_encode_\(key)(d_x: \(name), d_out: std.codec.Sink) -> Result[(), std.codec.EncodeError]", body)
-    let mut empties: List[Option[String]] = list.new()
-    let mut any = false
-    for c in cases {
-        if c.removed {
-            any = true
-            list.push(mut empties, None)
-            continue
-        }
-        let test = empty_parts(mut l, c.parts)
-        if test != None { any = true }
-        list.push(mut empties, take test)
-    }
-    let mut body = if any { "    let d_start = d_at\n" } else { string.new() }
     let count = list.len(cases)
-    string.push(mut body, "    let d_tag = std.codec.take_tag(d_b, mut d_at, \(count))?\n")
-    for tag in 0u64 .. count {
-        let value = if cases[tag].removed {
-            "Error(std.codec.invalid_at(d_start))"
-        } else {
-            let parts = view cases[tag].parts
-            let mut v = if list.is_empty(parts) { "Ok(\(cases[tag].name))" } else { "Ok(\(cases[tag].name)(" }
-            for i in 0u64 .. list.len(parts) {
-                if i > 0 { string.push(mut v, ", ") }
-                if !string.is_empty(parts[i].label) { string.push(mut v, "\(parts[i].label): ") }
-                string.push(mut v, take_part(mut l, parts[i].shape))
-            }
-            if !list.is_empty(parts) { string.push(mut v, "))") }
-            take v
-        }
-        let guard = match empties[tag] {
-            Some(test) => "if \(test) { return Error(std.codec.invalid_at(d_start)) }\n",
-            None => string.new(),
-        }
-        let last = tag + 1 == count
-        if tag == 0 && last {
-            string.push(mut body, "    \(guard)\(value)\n")
-        } else if tag == 0 {
-            string.push(mut body, "    if d_tag == 0 {\n        \(guard)\(value)\n")
-        } else if !last {
-            string.push(mut body, "    } else if d_tag == \(tag) {\n        \(guard)\(value)\n")
-        } else {
-            string.push(mut body, "    } else {\n        \(guard)\(value)\n    }\n")
-        }
-    }
+    let body = if frames { frame_decode(mut l, name, cases, true) } else { sum_decode(mut l, cases) }
     emit_function(mut out, mut l,
         "fn codec_decode_\(key)(d_b: Bytes, mut d_at: u64) -> Result[\(name), std.codec.DecodeError]", body)
     let mut body = "    std.codec.define(mut d_s, \"\(path)\", 0)?\n"
@@ -689,6 +705,200 @@ fn sum_codec(m: source.syntax.Module, mut out: String, s: u64, name: String, pat
     emit_function(mut out, mut l, maker_header(key, name), "\(lets)    \(maker_call(key, least, "storage_make"))\(empty))\n")
 }
 
+// Whether `name`, which reaches itself, is a one-member recursive group whose `ranges`
+// fields name it only as `List[name]`, the group `frame_decode` reads. A field naming it
+// directly or as `Option[name]` is refused as a type containing itself.
+fn frame_group(m: source.syntax.Module, graph: List[(String, List[String])], name: String, ranges: List[source.syntax.Range]) -> bool {
+    for r in ranges {
+        for i in low(r) .. high(r) {
+            let ty = m.fields[i].ty
+            let Some(s) = shape_of(m, ty) else { return false }
+            if frame_edge(s, name) { continue }
+            let mut named: List[String] = list.new()
+            codec_mentions(m, ty, mut named)
+            for n in named { if n == name { return false } }
+        }
+    }
+    let mut others: List[(String, List[String])] = list.new()
+    for node in graph {
+        let mut next: List[String] = list.new()
+        for n in node.1 { if node.0 != name || n != name { list.push(mut next, clone(n)) } }
+        list.push(mut others, (clone(node.0), take next))
+    }
+    !reaches_itself(others, name)
+}
+
+// Whether a part of shape `s` is a list of its own declaration `name`.
+fn frame_edge(s: Shape, name: String) -> bool {
+    match s {
+        Seq(item: e) => e == name,
+        _ => false,
+    }
+}
+
+// A lower bound on the encoding of `cases` known without codecs, as Rust's group least.
+fn frame_least(cases: List[Case], sum: bool) -> Option[u64] {
+    let mut least: Option[u64] = None
+    for c in cases {
+        if c.removed { continue }
+        let mut n = 0u64
+        for p in c.parts {
+            match p.shape {
+                Scalar(width: w, ..) => { n += w }
+                Array(item: e, count: k) => {
+                    let w = match e { "bool" | "u8" | "i8" => 1u64, "u16" | "i16" => 2u64, "u32" | "i32" => 4u64, _ => 8u64 }
+                    n += k * w
+                }
+                With(..) => return None,
+                _ => { n += 4 }
+            }
+        }
+        least = Some(match least { Some(x) if x < n => x, _ => n })
+    }
+    if sum { Some(4u64 + option.unwrap_or(least, 0u64)) } else { least }
+}
+
+fn frame_tuple(xs: List[String]) -> String {
+    let mut t = "("
+    for i in 0u64 .. list.len(xs) {
+        if i > 0 { string.push(mut t, ", ") }
+        string.push(mut t, xs[i])
+    }
+    string.push(mut t, ")")
+    t
+}
+
+// The values of parts `0 .. k` read under prefix `pre`, moved.
+fn frame_saved(pre: String, k: u64) -> List[String] {
+    let mut xs: List[String] = list.new()
+    for j in 0u64 .. k { list.push(mut xs, "take d_\(pre)\(j)") }
+    xs
+}
+
+// Pushes resume `r`'s frame `values` and its tag, then `jump`s.
+fn frame_push(r: u64, values: List[String], jump: String) -> String {
+    "list.push(mut d_r\(r), \(frame_tuple(values)))\nlist.push(mut d_ts, \(r)u64)\n\(jump)\n"
+}
+
+// Reads parts `from ..` of case `v` under prefix `pre`. A nested value of the declaration
+// pushes the parts read so far and `jump`s to read it. Returns the code and the case value.
+fn frame_seg(
+    mut l: Lets, name: String, cases: List[Case], sum: bool, resumes: List[(u64, u64)],
+    v: u64, from: u64, pre: String, jump: String,
+) -> (String, String) {
+    let parts = view cases[v].parts
+    let mut s = string.new()
+    for k in from .. list.len(parts) {
+        let p = view parts[k]
+        if !frame_edge(p.shape, name) {
+            string.push(mut s, "let d_\(pre)\(k) = \(take_part(mut l, p.shape))\n")
+            continue
+        }
+        let mut r = 0u64
+        while resumes[r].0 != v || resumes[r].1 != k { r += 1 }
+        let least = match frame_least(cases, sum) {
+            Some(n) => "\(n)",
+            None => "std.codec.least(\(codec_let(mut l, name)))",
+        }
+        let mut values = frame_saved(pre, k)
+        list.push(mut values, "take d_\(pre)k\(k)")
+        list.push(mut values, "d_\(pre)n\(k)")
+        string.push(mut s, "let d_\(pre)n\(k) = std.codec.take_count(d_b, mut d_at, \(least))?\nif d_\(pre)n\(k) > 0 {\n")
+        string.push(mut s, "let d_\(pre)k\(k): \(p.text) = std.codec.room(d_\(pre)n\(k))\n\(frame_push(r, values, jump))}\n")
+        string.push(mut s, "let d_\(pre)\(k): \(p.text) = list.new()\n")
+    }
+    let mut value = clone(cases[v].name)
+    if !sum || !list.is_empty(parts) {
+        string.push(mut value, "(")
+        for k in 0u64 .. list.len(parts) {
+            if k > 0 { string.push(mut value, ", ") }
+            if !string.is_empty(parts[k].label) { string.push(mut value, "\(parts[k].label): ") }
+            string.push(mut value, "take d_\(pre)\(k)")
+        }
+        string.push(mut value, ")")
+    }
+    (s, value)
+}
+
+// The decoder body of `name`, a `frame_group` with `cases`, as Rust's recursive group
+// derivation reads a one-member group: a nested value pushes its parent's parts read so far
+// to a heap stack and the loop reads the child, so hostile nesting never deepens the call
+// stack. Each resume is a part naming the declaration; `d_ts` holds the open resumes.
+fn frame_decode(mut l: Lets, name: String, cases: List[Case], sum: bool) -> String {
+    let mut resumes: List[(u64, u64)] = list.new()
+    for v in 0u64 .. list.len(cases) {
+        if cases[v].removed { continue }
+        for k in 0u64 .. list.len(cases[v].parts) {
+            if frame_edge(cases[v].parts[k].shape, name) { list.push(mut resumes, (v, k)) }
+        }
+    }
+    let mut s = "let mut d_ts: List[u64] = list.new()\n"
+    for r in 0u64 .. list.len(resumes) {
+        let (v, k) = resumes[r]
+        let mut types: List[String] = list.new()
+        for j in 0u64 .. k { list.push(mut types, clone(cases[v].parts[j].text)) }
+        list.push(mut types, clone(cases[v].parts[k].text))
+        list.push(mut types, "u64")
+        string.push(mut s, "let mut d_r\(r): List[\(frame_tuple(types))] = list.new()\n")
+    }
+    string.push(mut s, "loop {\n")
+    if sum {
+        let mut empties: List[Option[String]] = list.new()
+        let mut any = false
+        for c in cases {
+            let test = if c.removed { None } else { empty_parts(mut l, c.parts) }
+            if c.removed || test != None { any = true }
+            list.push(mut empties, take test)
+        }
+        if any { string.push(mut s, "let d_start = d_at\n") }
+        let count = list.len(cases)
+        string.push(mut s, "let d_tag = std.codec.take_tag(d_b, mut d_at, \(count))?\nlet mut d_done: \(name) = ")
+        for v in 0u64 .. count {
+            let branch = if cases[v].removed {
+                "return Error(std.codec.invalid_at(d_start))\n"
+            } else {
+                let guard = match empties[v] {
+                    Some(test) => "if \(test) { return Error(std.codec.invalid_at(d_start)) }\n",
+                    None => string.new(),
+                }
+                let (code, value) = frame_seg(mut l, name, cases, true, resumes, v, 0, "a", "continue")
+                "\(guard)\(code)\(value)\n"
+            }
+            if count == 1 { string.push(mut s, "{\n\(branch)}\n"); break }
+            if v == 0 { string.push(mut s, "if d_tag == 0 {\n") }
+            else if v + 1 == count { string.push(mut s, "} else {\n") }
+            else { string.push(mut s, "} else if d_tag == \(v) {\n") }
+            string.push(mut s, branch)
+            if v + 1 == count { string.push(mut s, "}\n") }
+        }
+    } else {
+        let (code, value) = frame_seg(mut l, name, cases, false, resumes, 0, 0, "a", "continue")
+        string.push(mut s, "\(code)let mut d_done: \(name) = \(value)\n")
+    }
+    string.push(mut s, "loop {\nlet d_t = match list.pop(mut d_ts) {\nSome(d_y) => d_y,\nNone => return Ok(take d_done),\n}\n")
+    for r in 0u64 .. list.len(resumes) {
+        let (v, k) = resumes[r]
+        let last = r + 1 == list.len(resumes)
+        if r == 0 && !last { string.push(mut s, "if d_t == 0 {\n") }
+        else if r > 0 && last { string.push(mut s, "} else {\n") }
+        else if r > 0 { string.push(mut s, "} else if d_t == \(r) {\n") }
+        let mut names: List[String] = list.new()
+        for j in 0u64 .. k { list.push(mut names, "d_b\(j)") }
+        list.push(mut names, "d_bk")
+        list.push(mut names, "d_bl")
+        string.push(mut s, "let \(frame_tuple(names)) = match list.pop(mut d_r\(r)) {\nSome(d_f) => take d_f,\nNone => return Error(std.codec.invalid_at(d_at)),\n}\n")
+        let mut values = frame_saved("b", k)
+        list.push(mut values, "take d_bx")
+        list.push(mut values, "d_bl - 1")
+        string.push(mut s, "let mut d_bx = take d_bk\nlist.push(mut d_bx, take d_done)\nif d_bl > 1 {\n\(frame_push(r, values, "break"))}\nlet d_b\(k) = take d_bx\n")
+        let (code, value) = frame_seg(mut l, name, cases, sum, resumes, v, k + 1, "b", "break")
+        string.push(mut s, "\(code)d_done = \(value)\n")
+        if r > 0 && last { string.push(mut s, "}\n") }
+    }
+    string.push(mut s, "}\n}\n")
+    s
+}
+
 // The names other codec declarations of unit `u` that a type mentions.
 fn codec_mentions(m: source.syntax.Module, id: source.syntax.TypeId, mut into: List[String]) {
     match source.syntax.type_expr_of(m, id) {
@@ -725,8 +935,9 @@ fn codec_graph(m: source.syntax.Module, u: u32) -> List[(String, List[String])] 
     graph
 }
 
-// Whether declaration `name` reaches itself through the declarations `graph` names: Rust
-// derives such a group through a machine this derivation does not build.
+// Whether declaration `name` reaches itself through the declarations `graph` names: such a
+// declaration decodes through `frame_decode` when `frame_group` admits it, and has no codec
+// otherwise.
 fn reaches_itself(graph: List[(String, List[String])], name: String) -> bool {
     let mut seen: List[String] = list.new()
     let mut work: List[String] = [clone(name)]
@@ -801,9 +1012,12 @@ fn standard_codecs(m: source.syntax.Module, u: u32, reached: Map[String, bool]) 
                 if !core || option.is_some(map.get(reached, name)) {
                     via_codec(m, mut out, rec.name, name, definition_path(m, u, name), v, q)
                 }
-            } else if !(std_pkg || core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name)) {
-                let path = definition_path(m, u, name)
-                record_codec(m, mut out, r, name, path, package_of(m, u))
+            } else if !(std_pkg || core && option.is_none(map.get(reached, name))) {
+                let frames = reaches_itself(graph, name)
+                if !frames || frame_group(m, graph, name, [rec.fields]) {
+                    let path = definition_path(m, u, name)
+                    record_codec(m, mut out, r, name, path, package_of(m, u), frames)
+                }
             }
         }
         if declares(m, rec.bounds, "key") && !std_pkg
@@ -823,9 +1037,13 @@ fn standard_codecs(m: source.syntax.Module, u: u32, reached: Map[String, bool]) 
             via_codec(m, mut out, sum.name, name, definition_path(m, u, name), v, q)
             continue
         }
-        if std_pkg || core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name) { continue }
+        if std_pkg || core && option.is_none(map.get(reached, name)) { continue }
+        let frames = reaches_itself(graph, name)
+        let mut ranges: List[source.syntax.Range] = list.new()
+        for k in low(sum.variants) .. high(sum.variants) { list.push(mut ranges, m.variants[k].fields) }
+        if frames && !frame_group(m, graph, name, ranges) { continue }
         let path = definition_path(m, u, name)
-        sum_codec(m, mut out, s, name, path, package_of(m, u))
+        sum_codec(m, mut out, s, name, path, package_of(m, u), frames)
     }
     out
 }
