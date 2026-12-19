@@ -6,15 +6,14 @@
 //   `place.n_place`, `build.place_timeout_ms`, `build.stack_reserve` refusal),
 //   `ws://`/`wss://` URLs, 32-hex `--stream`/`--request-id`, and
 //   `PLACE@BIRTH` `--hosted-caller`.
-// - Serves local JSON Place catalog listing (`hirsel call CATALOG.json [--list]`)
-//   and per-entry help (`hirsel call CATALOG.json -- MODULE/ENTRY --help`)
-//   directly via `evaluator.mcp_schema.worker` (modes 2 & 3), plus schema
-//   projection and argument unwrapping helpers (modes 1 & 4).
+// - Describes a v2 Place manifest file (`hirsel call MANIFEST.json --list
+//   [--json] [-- CATEGORY [NAME]]`) and per-entry help (`-- MODULE/ENTRY --help`)
+//   through `evaluator.mcp_schema`'s typed manifest decode, plus schema
+//   projection and argument unwrapping helpers (`evaluator.mcp_schema` modes 1 & 4).
 // - Fails closed cleanly at the ungranted host-service boundary (`Net`
 //   WebSocket Place client, `Env` credential lookup, operator context socket)
 //   for live remote calls and live MCP serving.
 
-const MAX_CATALOG_BYTES: u64 = 16777216u64
 
 fn mcp_err(status: u8, message: String) -> render.Output {
     render.Output(status: status, out: "", err: "hirsel: \(message)\n")
@@ -219,28 +218,6 @@ pub fn run_schema_raw(mode: u8, payload: String) -> Result[String, String] {
     Error("malformed mcp-schema reply")
 }
 
-fn mcp_unquote_json_string(raw: String) -> Result[String, String] {
-    region r {
-        let Ok(doc) = std.json.parse(r, clone(raw)) else {
-            return Error("malformed mcp-schema reply")
-        }
-        let Some(text) = std.json.as_text(doc) else {
-            return Error("malformed mcp-schema reply")
-        }
-        Ok(clone(text))
-    }
-}
-
-pub fn render_listing(catalog_doc: String) -> Result[String, String] {
-    let body = run_schema_raw(2u8, catalog_doc)?
-    mcp_unquote_json_string(body)
-}
-
-pub fn render_entry_help(entry_doc: String) -> Result[String, String] {
-    let body = run_schema_raw(3u8, entry_doc)?
-    mcp_unquote_json_string(body)
-}
-
 pub fn project_tool(entry_doc: String) -> Result[(String, String), String] {
     let body = run_schema_raw(4u8, entry_doc)?
     region r {
@@ -300,8 +277,8 @@ fn mcp_read_file(d: Dir, raw_path: String) -> Result[Bytes, String] waits {
     let mut out: Bytes = list.new()
     let mut failed = false
     loop {
-        if list.len(out) > MAX_CATALOG_BYTES {
-            failed = true
+        // A longer file is kept just past the cap, so its decode refuses the size.
+        if list.len(out) > evaluator.mcp_schema.MANIFEST_LIMIT_BYTES {
             break
         }
         let mut chunk: Bytes = list.with_capacity(65536u64)
@@ -319,87 +296,6 @@ fn mcp_read_file(d: Dir, raw_path: String) -> Result[Bytes, String] waits {
         return Error("cannot read \(raw_path)")
     }
     Ok(take out)
-}
-
-fn mcp_json_field(x: std.json.Json, name: String) -> Option[View[std.json.Json]] in x {
-    let Obj(ms) = x else {
-        return None
-    }
-    std.json.find(ms, name)
-}
-
-fn mcp_serialize_json(x: std.json.Json) -> String {
-    let mut out = string.new()
-    std.json.push_json(mut out, x)
-    take out
-}
-
-fn mcp_normalize_catalog_doc(raw_json: String) -> Result[String, String] {
-    region r {
-        let Ok(doc) = std.json.parse(r, clone(raw_json)) else {
-            return Error("invalid JSON catalog")
-        }
-        let Some(entries_node) = mcp_json_field(doc, "entries") else {
-            return Error("catalog missing `entries`")
-        }
-        let Arr(_) = entries_node else {
-            return Error("catalog `entries` must be an array")
-        }
-        if option.is_some(mcp_json_field(doc, "target")) {
-            return Ok(clone(raw_json))
-        }
-        let Some(launch) = mcp_json_field(doc, "launch") else {
-            return Error("catalog missing `target` or `launch`")
-        }
-        let Some(target_node) = mcp_json_field(launch, "target") else {
-            return Error("catalog launch missing `target`")
-        }
-        let Some(n_place_node) = mcp_json_field(launch, "n_place") else {
-            return Error("catalog launch missing `n_place`")
-        }
-        let mut out = string.new()
-        string.push(mut out, "{\"target\":")
-        std.json.push_json(mut out, target_node)
-        string.push(mut out, ",\"n_place\":")
-        std.json.push_json(mut out, n_place_node)
-        string.push(mut out, ",\"entries\":")
-        std.json.push_json(mut out, entries_node)
-        string.push(mut out, "}")
-        Ok(take out)
-    }
-}
-
-fn mcp_select_entry_json(
-    raw_json: String,
-    wanted_path: String,
-) -> Result[(String, String), String] {
-    region r {
-        let Ok(doc) = std.json.parse(r, clone(raw_json)) else {
-            return Error("invalid JSON catalog")
-        }
-        let Some(Arr(entries)) = mcp_json_field(doc, "entries") else {
-            return Error("catalog missing `entries`")
-        }
-        for entry in entries {
-            let Some(p_node) = mcp_json_field(entry, "path") else {
-                continue
-            }
-            let Some(p_text) = std.json.as_text(p_node) else {
-                continue
-            }
-            if p_text == wanted_path {
-                let kind_text = match mcp_json_field(entry, "kind") {
-                    Some(k_node) => match std.json.as_text(k_node) {
-                        Some(s) => clone(s),
-                        None => "",
-                    },
-                    None => "",
-                }
-                return Ok((mcp_serialize_json(entry), take kind_text))
-            }
-        }
-        Error("unknown entry `\(wanted_path)`")
-    }
 }
 
 fn mcp_starts_with_json_object(raw: Bytes) -> bool {
@@ -519,11 +415,14 @@ pub fn serve_call(
     let mut each_opt: Option[String] = None
     let mut cred_env_opt: Option[String] = None
     let mut list_only = false
+    let mut json = false
     let mut follow = false
     let mut settings: List[String] = list.new()
 
     for opt in request.options {
-        if mcp_opt_has(cmd, opt, "--instance") {
+        if mcp_opt_has(cmd, opt, "--json") {
+            json = true
+        } else if mcp_opt_has(cmd, opt, "--instance") {
             instance_opt = clone(opt.value)
         } else if mcp_opt_has(cmd, opt, "--tenant") {
             tenant_opt = clone(opt.value)
@@ -556,16 +455,20 @@ pub fn serve_call(
         }
     }
 
+    if json && !list_only {
+        return mcp_err(2u8, "--json describes the Place with --list")
+    }
     if let Some(_) = instance_opt {
         if option.is_some(url_opt)
             || option.is_some(cred_env_opt)
             || option.is_some(stream_opt)
             || option.is_some(each_opt)
             || follow
+            || json
             || !list.is_empty(settings) {
             return mcp_err(
                 2u8,
-                "installed App call does not accept --url, --credential-env, --stream, --each, --follow, or --set",
+                "installed App call does not accept --url, --credential-env, --stream, --each, --follow, --json, or --set",
             )
         }
         if option.is_none(tenant_opt) {
@@ -621,8 +524,9 @@ pub fn serve_call(
     if let Error(msg) = mcp_validate_settings(settings, true) {
         return mcp_err(2u8, msg)
     }
-    if list_only && !list.is_empty(request.arguments) {
-        return mcp_err(2u8, "--list cannot select an entry")
+    if list_only
+        && (option.is_some(stream_opt) || option.is_some(each_opt) || follow || option.is_some(cred_env_opt)) {
+        return mcp_err(2u8, "--list reads the Place manifest and takes no call options")
     }
     if let Some(url_raw) = url_opt {
         if let Error(msg) = mcp_validate_ws_url(url_raw) {
@@ -635,79 +539,1046 @@ pub fn serve_call(
             Ok(take b) => b,
             Error(msg) => return mcp_err(1u8, msg),
         }
-        if mcp_starts_with_json_object(raw_bytes) {
-            let Some(raw_text) = string.view_utf8(raw_bytes) else {
-                return mcp_err(1u8, "\(server_path): catalog is not UTF-8")
-            }
-            let catalog_doc = match mcp_normalize_catalog_doc(clone(raw_text)) {
-                Ok(take doc) => doc,
-                Error(msg) => return mcp_err(1u8, msg),
-            }
-            if list.is_empty(request.arguments)
-                || request.arguments[0] == "--help"
-                || request.arguments[0] == "-h" {
-                match render_listing(catalog_doc) {
-                    Ok(shown) => return render.Output(status: 0u8, out: shown, err: ""),
-                    Error(msg) => return mcp_err(1u8, msg),
-                }
-            }
-            let entry_name = clone(request.arguments[0])
-            let (
-                entry_doc,
-                entry_kind,
-            ) = match mcp_select_entry_json(clone(catalog_doc), clone(entry_name)) {
-                Ok(pair) => pair,
-                Error(msg) => return mcp_err(1u8, msg),
-            }
-            let mut want_help = false
-            for i in 1u64 .. list.len(request.arguments) {
-                if request.arguments[i] == "--help" || request.arguments[i] == "-h" {
-                    want_help = true
-                    break
-                }
-            }
-            if want_help {
-                match render_entry_help(entry_doc) {
-                    Ok(shown) => return render.Output(status: 0u8, out: shown, err: ""),
-                    Error(msg) => return mcp_err(1u8, msg),
-                }
-            }
-            if entry_kind == "room" || entry_kind == "event" {
-                return mcp_err(1u8, "`\(entry_name)` is a \(entry_kind) entry (unsupported)")
-            }
-            if follow && entry_kind != "query" {
-                return mcp_err(1u8, "--follow requires a query")
-            }
-            if option.is_some(each_opt) {
-                if entry_kind == "query" {
-                    return mcp_err(1u8, "--each is unavailable for a query")
-                }
-                if list.len(request.arguments) > 1u64 {
-                    return mcp_err(1u8, "--each takes each call's flags from its file")
-                }
-                if option.is_none(stream_opt) {
-                    return mcp_err(1u8, "--each requires --stream")
-                }
-            }
-            if option.is_none(url_opt) {
-                return mcp_err(2u8, "call requires --url with a ws:// or wss:// Place address")
-            }
+        if !mcp_starts_with_json_object(raw_bytes) {
             return mcp_err(
                 75u8,
-                "standalone hirsel call cannot invoke a live Place without ungranted Net WebSocket services",
+                "standalone hirsel call cannot describe or dial a compiled Place binary without ungranted host execution and Net WebSocket services; pass a Place manifest to inspect entries offline",
             )
+        }
+        let manifest = match evaluator.mcp_schema.decode_manifest(raw_bytes) {
+            Ok(take m) => m,
+            Error(why) => return described_output(manifest_refusal(why), json),
+        }
+        if list_only {
+            return described_output(describe(manifest, request.arguments), json)
+        }
+        if list.is_empty(request.arguments)
+            || request.arguments[0] == "--help"
+            || request.arguments[0] == "-h" {
+            return render.Output(status: 0u8, out: text_listing(manifest), err: "")
+        }
+        let entry_name = clone(request.arguments[0])
+        let Some(at) = entry_index(manifest, entry_name) else {
+            return mcp_err(1u8, "the Place has no entry `\(evaluator.mcp_schema.safe_text(entry_name))`; use --list")
+        }
+        let entry = view manifest.entries[at]
+        let mut want_help = false
+        for i in 1u64 .. list.len(request.arguments) {
+            if request.arguments[i] == "--help" || request.arguments[i] == "-h" {
+                want_help = true
+                break
+            }
+        }
+        if want_help {
+            return render.Output(status: 0u8, out: text_entry_help(entry), err: "")
+        }
+        let entry_kind = entry.kind
+        if entry_kind == "room" || entry_kind == "event" {
+            return mcp_err(1u8, "`\(entry_name)` is a \(entry_kind) entry (unsupported)")
+        }
+        if follow && entry_kind != "query" {
+            return mcp_err(1u8, "--follow requires a query")
+        }
+        if option.is_some(each_opt) {
+            if entry_kind == "query" {
+                return mcp_err(1u8, "--each is unavailable for a query")
+            }
+            if list.len(request.arguments) > 1u64 {
+                return mcp_err(1u8, "--each takes each call's flags from its file")
+            }
+            if option.is_none(stream_opt) {
+                return mcp_err(1u8, "--each requires --stream")
+            }
+        }
+        if option.is_none(url_opt) {
+            return mcp_err(2u8, "call requires --url with a ws:// or wss:// Place address")
         }
         return mcp_err(
             75u8,
-            "standalone hirsel call cannot describe or dial a compiled Place binary without ungranted host execution and Net WebSocket services; pass a JSON Place catalog to inspect entries offline",
+            "standalone hirsel call cannot invoke a live Place without ungranted Net WebSocket services",
         )
     }
 
     if option.is_none(url_opt) {
         return mcp_err(2u8, "call requires --url")
     }
-    mcp_err(
-        75u8,
-        "standalone hirsel call cannot fetch a remote catalog without ungranted Net WebSocket services",
+    described_output(
+        pd_refused(
+            75u8,
+            "unavailable",
+            "standalone hirsel call cannot fetch a remote catalog without ungranted Net WebSocket services",
+        ),
+        json,
     )
+}
+
+// ---- terminal text --------------------------------------------------------------
+
+fn pd_short_name(name: String) -> String {
+    let mut start = 0u64
+    for sep in ["/", "."] {
+        if let Some(i) = std.string.rfind(name, sep) {
+            if i + 1u64 > start {
+                start = i + 1u64
+            }
+        }
+    }
+    evaluator.mcp_schema.safe_text(string.slice(name, start, string.byte_len(name)))
+}
+
+fn pd_show_parts(mut out: String, c: evaluator.mcp_schema.Codec, parts: List[u64]) {
+    string.push(mut out, "(")
+    for i in 0u64 .. list.len(parts) {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        pd_show_type(mut out, c, parts[i])
+    }
+    string.push(mut out, ")")
+}
+
+fn pd_show_type(mut out: String, c: evaluator.mcp_schema.Codec, at: u64) {
+    let node = view c.nodes[at]
+    let op = node.op
+    match op {
+        0 => string.push(mut out, "()"),
+        1 => string.push(mut out, "bool"),
+        2 => string.push(mut out, "char"),
+        3 => string.push(mut out, "u8"),
+        4 => string.push(mut out, "u16"),
+        5 => string.push(mut out, "u32"),
+        6 => string.push(mut out, "u64"),
+        7 => string.push(mut out, "i8"),
+        8 => string.push(mut out, "i16"),
+        9 => string.push(mut out, "i32"),
+        10 => string.push(mut out, "i64"),
+        11 => string.push(mut out, "f32"),
+        12 => string.push(mut out, "f64"),
+        13 => string.push(mut out, "String"),
+        14 | 15 | 16 | 17 | 21 => {
+            if op == 14u64 && c.nodes[node.kids[0]].op == 3u64 {
+                string.push(mut out, "Bytes")
+                return
+            }
+            string.push(mut out, match op {
+                14 => "List[",
+                15 => "Map[",
+                16 => "Option[",
+                17 => "Result[",
+                _ => "std.codec.Desc[",
+            })
+            if list.is_empty(node.kids) {
+                string.push(mut out, "?")
+            }
+            for i in 0u64 .. list.len(node.kids) {
+                if i > 0u64 {
+                    string.push(mut out, ", ")
+                }
+                pd_show_type(mut out, c, node.kids[i])
+            }
+            string.push(mut out, "]")
+        },
+        18 => pd_show_parts(mut out, c, node.kids),
+        20 => string.push(mut out, "Never"),
+        _ => string.push(mut out, pd_short_name(c.defs[node.kids[0]].name)),
+    }
+}
+
+fn pd_show_body(mut out: String, c: evaluator.mcp_schema.Codec, d: evaluator.mcp_schema.CodecDef) {
+    let record = d.kind == 0u64
+    if d.kind == 2u64 {
+        string.push(mut out, "via ")
+        pd_show_type(mut out, c, d.via)
+        return
+    }
+    if record {
+        string.push(mut out, "{ ")
+    }
+    let mut first = true
+    for m in d.members {
+        if m.removed {
+            continue
+        }
+        if !first {
+            string.push(mut out, if record { ", " } else { " | " })
+        }
+        first = false
+        evaluator.mcp_schema.push_safe_text(mut out, m.name)
+        if record {
+            string.push(mut out, ": ")
+            pd_show_type(mut out, c, m.types[0])
+        } else if !list.is_empty(m.types) {
+            pd_show_parts(mut out, c, m.types)
+        }
+    }
+    if record {
+        string.push(mut out, " }")
+    }
+}
+
+fn pd_show_definitions(mut out: String, c: evaluator.mcp_schema.Codec) {
+    for d in c.defs {
+        string.push(mut out, "  \(pd_short_name(d.name)) = ")
+        pd_show_body(mut out, c, d)
+        string.push(mut out, "\n")
+    }
+}
+
+fn pd_is_unit(c: evaluator.mcp_schema.Codec, at: u64) -> bool {
+    c.nodes[at].op == 0u64
+}
+
+fn pd_show_flags(mut out: String, c: evaluator.mcp_schema.Codec, help: bool) {
+    let prefix = if help { "  --" } else { "--" }
+    let suffix = if help { "\n" } else { " " }
+    let before = string.byte_len(out)
+    let root = view c.nodes[c.root]
+    if root.op == 19u64 && c.defs[root.kids[0]].kind == 0u64 {
+        for f in c.defs[root.kids[0]].members {
+            if f.removed || pd_is_unit(c, f.types[0]) {
+                continue
+            }
+            string.push(mut out, prefix)
+            evaluator.mcp_schema.push_safe_text(mut out, f.name)
+            string.push(mut out, " ")
+            pd_show_type(mut out, c, f.types[0])
+            string.push(mut out, suffix)
+        }
+    } else if !pd_is_unit(c, c.root) {
+        string.push(mut out, "\(prefix)arg ")
+        pd_show_type(mut out, c, c.root)
+        string.push(mut out, suffix)
+    }
+    if help && string.byte_len(out) == before {
+        string.push(mut out, "  (no flags)\n")
+    }
+}
+
+fn pd_show_schema(mut out: String, mut details: String, c: evaluator.mcp_schema.Codec, help: bool) {
+    pd_show_type(mut out, c, c.root)
+    if help {
+        pd_show_definitions(mut details, c)
+    }
+}
+
+fn pd_show_result(mut out: String, e: evaluator.mcp_schema.PlaceEntry, help: bool) {
+    let mut details = string.new()
+    pd_show_schema(mut out, mut details, e.result, help)
+    for s in e.slots {
+        string.push(mut out, ", ")
+        evaluator.mcp_schema.push_safe_text(mut out, s.name)
+        string.push(mut out, ": rows[")
+        pd_show_schema(mut out, mut details, s.key, help)
+        string.push(mut out, ", ")
+        pd_show_schema(mut out, mut details, s.value, help)
+        string.push(mut out, "]")
+    }
+    if let Some(r) = e.room {
+        string.push(mut out, ", state: ")
+        pd_show_schema(mut out, mut details, r.state, help)
+        string.push(mut out, ", message: ")
+        pd_show_schema(mut out, mut details, r.message, help)
+    }
+    if let Some(p) = e.event {
+        string.push(mut out, ", event: ")
+        pd_show_schema(mut out, mut details, p, help)
+    }
+    if help {
+        string.push(mut out, "\n")
+        pd_show_definitions(mut out, e.args)
+        string.push(mut out, details)
+    }
+}
+
+fn pd_show_entry(mut out: String, e: evaluator.mcp_schema.PlaceEntry, help: bool) {
+    if !help {
+        string.push(mut out, "  ")
+    }
+    evaluator.mcp_schema.push_safe_text(mut out, e.path)
+    string.push(mut out, " (\(e.kind))")
+    string.push(mut out, if help { "\n" } else { " " })
+    pd_show_flags(mut out, e.args, help)
+    string.push(mut out, if help { "returns " } else { "-> " })
+    pd_show_result(mut out, e, help)
+    if help {
+        string.push(
+            mut out,
+            "Composite values are JSON; see docs/spec/sdk.md, \"Calling an entry from the terminal\".\n",
+        )
+    } else {
+        string.push(mut out, "\n")
+    }
+}
+
+// `call --list`: every entry with its flags and result.
+pub fn text_listing(m: evaluator.mcp_schema.PlaceManifest) -> String {
+    let mut out = "Entries (target \(evaluator.mcp_schema.safe_text(m.target)), n_place \(m.n_place)):\n"
+    for e in m.entries {
+        pd_show_entry(mut out, e, false)
+    }
+    string.push(mut out, "\nUse -- MODULE/NAME --help for one entry's flags and types.\n")
+    out
+}
+
+// `call -- ENTRY --help`: one entry's flags and types.
+pub fn text_entry_help(e: evaluator.mcp_schema.PlaceEntry) -> String {
+    let mut out = string.new()
+    pd_show_entry(mut out, e, true)
+    out
+}
+
+fn pd_table_name(m: evaluator.mcp_schema.PlaceManifest, id: u64) -> String {
+    for t in m.tables {
+        if t.id == id {
+            return evaluator.mcp_schema.safe_text(t.name)
+        }
+    }
+    "#\(id)"
+}
+
+fn pd_show_table(mut out: String, m: evaluator.mcp_schema.PlaceManifest, t: evaluator.mcp_schema.PlaceTable) {
+    string.push(mut out, "  ")
+    evaluator.mcp_schema.push_safe_text(mut out, t.name)
+    if t.kind == "index" {
+        string.push(mut out, " (index on \(pd_table_name(m, t.owner)), id \(t.id))\n")
+    } else {
+        string.push(mut out, " (\(t.kind), id \(t.id))\n")
+    }
+}
+
+fn pd_show_view(mut out: String, e: evaluator.mcp_schema.PlaceEntry, s: evaluator.mcp_schema.PlaceSlot) {
+    string.push(mut out, "  ")
+    evaluator.mcp_schema.push_safe_text(mut out, e.path)
+    string.push(mut out, " ")
+    evaluator.mcp_schema.push_safe_text(mut out, s.name)
+    string.push(mut out, " (\(s.kind), \(s.disclosure)): key ")
+    pd_show_type(mut out, s.key, s.key.root)
+    string.push(mut out, ", value ")
+    pd_show_type(mut out, s.value, s.value.root)
+    string.push(mut out, "\n")
+}
+
+fn pd_show_room(mut out: String, e: evaluator.mcp_schema.PlaceEntry, r: evaluator.mcp_schema.PlaceRoom) {
+    string.push(mut out, "  ")
+    evaluator.mcp_schema.push_safe_text(mut out, e.path)
+    string.push(mut out, ": state ")
+    pd_show_type(mut out, r.state, r.state.root)
+    string.push(mut out, " (at most \(r.state_max) bytes), message ")
+    pd_show_type(mut out, r.message, r.message.root)
+    string.push(mut out, " (at most \(r.message_max) bytes), peers \(r.peers), spokes \(r.spokes)\n")
+}
+
+fn pd_show_event(mut out: String, e: evaluator.mcp_schema.PlaceEntry, p: evaluator.mcp_schema.Codec) {
+    string.push(mut out, "  ")
+    evaluator.mcp_schema.push_safe_text(mut out, e.path)
+    string.push(mut out, ": payload ")
+    pd_show_type(mut out, p, p.root)
+    string.push(mut out, "\n")
+}
+
+fn pd_show_hook(mut out: String, h: evaluator.mcp_schema.PlaceHook) {
+    string.push(mut out, "  \(h.role) \(evaluator.mcp_schema.identity_text(h.identity))\n")
+    string.push(mut out, "    revision \(std.hex.encode(h.revision)), at most \(h.step_limit) steps and \(h.byte_limit) bytes\n")
+}
+
+// One named type: a definition with its full name and the codec it belongs to.
+type NamedType {
+    shown: String,
+    entry: u64,
+    codec: evaluator.mcp_schema.Codec,
+    def: u64,
+}
+
+fn pd_full_name(c: evaluator.mcp_schema.Codec, d: evaluator.mcp_schema.CodecDef) -> String {
+    let mut out = evaluator.mcp_schema.safe_text(d.name)
+    if !list.is_empty(d.arguments) {
+        string.push(mut out, "[")
+        for i in 0u64 .. list.len(d.arguments) {
+            if i > 0u64 {
+                string.push(mut out, ", ")
+            }
+            pd_show_type(mut out, c, d.arguments[i])
+        }
+        string.push(mut out, "]")
+    }
+    out
+}
+
+fn pd_type_line(c: evaluator.mcp_schema.Codec, d: evaluator.mcp_schema.CodecDef) -> String {
+    let mut out = "  \(pd_full_name(c, d)) = "
+    pd_show_body(mut out, c, d)
+    string.push(mut out, "\n")
+    out
+}
+
+fn pd_collect_codec(mut found: List[NamedType], entry: u64, c: evaluator.mcp_schema.Codec) {
+    for i in 0u64 .. list.len(c.defs) {
+        let shown = pd_type_line(c, c.defs[i])
+        let mut seen = false
+        for f in found {
+            if f.shown == shown {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut found, NamedType(shown: take shown, entry: entry, codec: clone(c), def: i))
+        }
+    }
+}
+
+// Every named type the manifest's codecs define, once per distinct definition,
+// in entry order.
+fn pd_named_types(m: evaluator.mcp_schema.PlaceManifest) -> List[NamedType] {
+    let mut found: List[NamedType] = list.new()
+    for i in 0u64 .. list.len(m.entries) {
+        let e = view m.entries[i]
+        pd_collect_codec(mut found, i, e.args)
+        pd_collect_codec(mut found, i, e.result)
+        for s in e.slots {
+            pd_collect_codec(mut found, i, s.key)
+            pd_collect_codec(mut found, i, s.value)
+        }
+        if let Some(r) = e.room {
+            pd_collect_codec(mut found, i, r.state)
+            pd_collect_codec(mut found, i, r.message)
+        }
+        if let Some(p) = e.event {
+            pd_collect_codec(mut found, i, p)
+        }
+    }
+    found
+}
+
+fn pd_count_views(m: evaluator.mcp_schema.PlaceManifest) -> u64 {
+    let mut n = 0u64
+    for e in m.entries {
+        n += list.len(e.slots)
+    }
+    n
+}
+
+fn pd_text_category(mut out: String, m: evaluator.mcp_schema.PlaceManifest, category: String) {
+    let start = string.byte_len(out)
+    pd_text_category_rows(mut out, m, category)
+    if string.byte_len(out) == start + string.byte_len(category) + 2u64 {
+        string.push(mut out, "  (none)\n")
+    }
+}
+
+fn pd_text_category_rows(mut out: String, m: evaluator.mcp_schema.PlaceManifest, category: String) {
+    if category == "entries" {
+        string.push(mut out, "Entries:\n")
+        for e in m.entries {
+            pd_show_entry(mut out, e, false)
+        }
+    } else if category == "tables" {
+        string.push(mut out, "Tables:\n")
+        for t in m.tables {
+            pd_show_table(mut out, m, t)
+        }
+    } else if category == "views" {
+        string.push(mut out, "Views:\n")
+        for e in m.entries {
+            for s in e.slots {
+                pd_show_view(mut out, e, s)
+            }
+        }
+    } else if category == "rooms" {
+        string.push(mut out, "Rooms:\n")
+        for e in m.entries {
+            if let Some(r) = e.room {
+                pd_show_room(mut out, e, r)
+            }
+        }
+    } else if category == "events" {
+        string.push(mut out, "Events:\n")
+        for e in m.entries {
+            if let Some(p) = e.event {
+                pd_show_event(mut out, e, p)
+            }
+        }
+    } else if category == "types" {
+        string.push(mut out, "Types:\n")
+        for t in pd_named_types(m) {
+            string.push(mut out, t.shown)
+        }
+    } else if category == "hooks" {
+        string.push(mut out, "Hooks:\n")
+        for h in m.hooks {
+            pd_show_hook(mut out, h)
+        }
+    }
+}
+
+fn pd_text_header(mut out: String, m: evaluator.mcp_schema.PlaceManifest) {
+    string.push(mut out, "Place (target \(evaluator.mcp_schema.safe_text(m.target)), n_place \(m.n_place))\n")
+    string.push(mut out, "  digest \(std.hex.encode(m.digest))\n")
+    string.push(mut out, "  revision \(std.hex.encode(m.revision))\n")
+    string.push(
+        mut out,
+        "  \(list.len(m.entries)) entries, \(list.len(m.tables)) tables, \(pd_count_views(m)) views, \(list.len(m.hooks)) hooks\n",
+    )
+}
+
+fn pd_text_entry_detail(mut out: String, e: evaluator.mcp_schema.PlaceEntry) {
+    pd_show_entry(mut out, e, true)
+    string.push(mut out, "identity \(evaluator.mcp_schema.identity_text(e.identity))\n")
+    string.push(mut out, "revision \(std.hex.encode(e.revision))\n")
+    let recovery = match e.recovery {
+        Some(r) => clone(r),
+        None => "none",
+    }
+    string.push(mut out, "recovery \(recovery), replies at most \(e.reply_max) bytes")
+    if e.cached {
+        string.push(mut out, ", retention cached")
+    }
+    string.push(mut out, "\nfingerprints args \(e.args_fp), result \(e.result_fp)\n")
+}
+
+// ---- --json ------------------------------------------------------------------
+
+fn pd_json_bytes(mut out: String, b: Bytes) {
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(b) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(b[i])")
+    }
+    string.push(mut out, "]")
+}
+
+fn pd_json_type(mut out: String, c: evaluator.mcp_schema.Codec, at: u64) {
+    let node = view c.nodes[at]
+    string.push(mut out, "[\(node.op)")
+    if node.op == 18u64 {
+        string.push(mut out, ",[")
+        for i in 0u64 .. list.len(node.kids) {
+            if i > 0u64 {
+                string.push(mut out, ",")
+            }
+            pd_json_type(mut out, c, node.kids[i])
+        }
+        string.push(mut out, "]")
+    } else if node.op == 19u64 {
+        string.push(mut out, ",\(node.kids[0])")
+    } else {
+        for k in node.kids {
+            string.push(mut out, ",")
+            pd_json_type(mut out, c, k)
+        }
+    }
+    string.push(mut out, "]")
+}
+
+fn pd_json_types(mut out: String, c: evaluator.mcp_schema.Codec, ts: List[u64]) {
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(ts) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        pd_json_type(mut out, c, ts[i])
+    }
+    string.push(mut out, "]")
+}
+
+fn pd_json_def(mut out: String, c: evaluator.mcp_schema.Codec, d: evaluator.mcp_schema.CodecDef) {
+    string.push(mut out, "{\"arguments\":")
+    pd_json_types(mut out, c, d.arguments)
+    string.push(mut out, ",\"body\":")
+    if d.kind == 2u64 {
+        pd_json_type(mut out, c, d.via)
+    } else {
+        string.push(mut out, "[")
+        for i in 0u64 .. list.len(d.members) {
+            let m = view d.members[i]
+            if i > 0u64 {
+                string.push(mut out, ",")
+            }
+            if d.kind == 0u64 {
+                string.push(mut out, "{\"name\":")
+                evaluator.mcp_schema.push_json_text(mut out, m.name)
+                string.push(mut out, ",\"removed\":\(evaluator.mcp_schema.bool_text(m.removed)),\"type\":")
+                pd_json_type(mut out, c, m.types[0])
+                string.push(mut out, "}")
+            } else {
+                string.push(mut out, "{\"fields\":")
+                pd_json_types(mut out, c, m.types)
+                string.push(mut out, ",\"name\":")
+                evaluator.mcp_schema.push_json_text(mut out, m.name)
+                string.push(mut out, ",\"removed\":\(evaluator.mcp_schema.bool_text(m.removed))}")
+            }
+        }
+        string.push(mut out, "]")
+    }
+    string.push(mut out, ",\"kind\":\(d.kind),\"name\":")
+    evaluator.mcp_schema.push_json_text(mut out, d.name)
+    string.push(mut out, "}")
+}
+
+fn pd_json_codec_root(mut out: String, c: evaluator.mcp_schema.Codec, root: Option[u64]) {
+    string.push(mut out, "{\"definitions\":[")
+    for i in 0u64 .. list.len(c.defs) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        pd_json_def(mut out, c, c.defs[i])
+    }
+    string.push(mut out, "],\"key\":\(evaluator.mcp_schema.bool_text(c.key)),\"root\":")
+    match root {
+        Some(i) => string.push(mut out, "[19,\(i)]"),
+        None => pd_json_type(mut out, c, c.root),
+    }
+    string.push(mut out, "}")
+}
+
+fn pd_json_codec(mut out: String, c: evaluator.mcp_schema.Codec) {
+    pd_json_codec_root(mut out, c, None)
+}
+
+fn pd_json_slot(mut out: String, s: evaluator.mcp_schema.PlaceSlot) {
+    string.push(mut out, "{\"disclosure\":\"\(s.disclosure)\",\"key\":")
+    pd_json_codec(mut out, s.key)
+    string.push(mut out, ",\"key_json\":")
+    pd_json_codec(mut out, s.key_json)
+    string.push(mut out, ",\"kind\":\"\(s.kind)\",\"name\":")
+    evaluator.mcp_schema.push_json_text(mut out, s.name)
+    string.push(mut out, ",\"value\":")
+    pd_json_codec(mut out, s.value)
+    string.push(mut out, "}")
+}
+
+fn pd_json_room(mut out: String, r: evaluator.mcp_schema.PlaceRoom) {
+    string.push(mut out, "{\"message\":")
+    pd_json_codec(mut out, r.message)
+    string.push(mut out, ",\"message_max\":\(r.message_max),\"peers\":\(r.peers),\"spokes\":\(r.spokes),\"state\":")
+    pd_json_codec(mut out, r.state)
+    string.push(mut out, ",\"state_max\":\(r.state_max)}")
+}
+
+// One entry in the manifest's own v2 entry shape.
+fn pd_json_entry(mut out: String, e: evaluator.mcp_schema.PlaceEntry) {
+    string.push(mut out, "{\"args\":")
+    pd_json_codec(mut out, e.args)
+    string.push(mut out, ",\"args_fp\":\"\(e.args_fp)\"")
+    if let Some(p) = e.event {
+        string.push(mut out, ",\"event\":{\"payload\":")
+        pd_json_codec(mut out, p)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, ",\"identity\":")
+    pd_json_bytes(mut out, e.identity)
+    string.push(mut out, ",\"kind\":\"\(e.kind)\",\"module\":[")
+    for i in 0u64 .. list.len(e.module) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        evaluator.mcp_schema.push_json_text(mut out, e.module[i])
+    }
+    string.push(mut out, "],\"name\":")
+    evaluator.mcp_schema.push_json_text(mut out, e.name)
+    string.push(mut out, ",\"recovery\":")
+    match e.recovery {
+        Some(r) => string.push(mut out, "\"\(r)\""),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, ",\"reply_max\":\"\(e.reply_max)\",\"result\":")
+    pd_json_codec(mut out, e.result)
+    string.push(mut out, ",\"result_fp\":\"\(e.result_fp)\"")
+    if e.cached {
+        string.push(mut out, ",\"retention\":{\"tag\":\"cached\"}")
+    }
+    string.push(mut out, ",\"revision\":")
+    pd_json_bytes(mut out, e.revision)
+    if let Some(r) = e.room {
+        string.push(mut out, ",\"room\":")
+        pd_json_room(mut out, r)
+    }
+    string.push(mut out, ",\"slots\":[")
+    for i in 0u64 .. list.len(e.slots) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        pd_json_slot(mut out, e.slots[i])
+    }
+    string.push(mut out, "]}")
+}
+
+fn pd_json_table(mut out: String, t: evaluator.mcp_schema.PlaceTable) {
+    string.push(mut out, "{\"id\":\(t.id),\"kind\":\"\(t.kind)\",\"name\":")
+    evaluator.mcp_schema.push_json_text(mut out, t.name)
+    string.push(mut out, ",\"owner\":\(t.owner)}")
+}
+
+fn pd_json_hook(mut out: String, h: evaluator.mcp_schema.PlaceHook) {
+    string.push(mut out, "{\"byte_limit\":\"\(h.byte_limit)\",\"identity\":")
+    pd_json_bytes(mut out, h.identity)
+    string.push(mut out, ",\"revision\":")
+    pd_json_bytes(mut out, h.revision)
+    string.push(mut out, ",\"role\":\"\(h.role)\",\"step_limit\":\"\(h.step_limit)\"}")
+}
+
+fn pd_json_launch(mut out: String, m: evaluator.mcp_schema.PlaceManifest) {
+    string.push(mut out, "{\"digest\":")
+    pd_json_bytes(mut out, m.digest)
+    string.push(mut out, ",\"n_place\":\"\(m.n_place)\",\"revision\":")
+    pd_json_bytes(mut out, m.revision)
+    string.push(mut out, ",\"target\":")
+    evaluator.mcp_schema.push_json_text(mut out, m.target)
+    string.push(mut out, "}")
+}
+
+// The whole manifest in its v2 shape, rebuilt from the decoded records.
+fn pd_json_manifest(mut out: String, m: evaluator.mcp_schema.PlaceManifest) {
+    string.push(mut out, "{\"entries\":[")
+    for i in 0u64 .. list.len(m.entries) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        pd_json_entry(mut out, m.entries[i])
+    }
+    string.push(mut out, "]")
+    if !list.is_empty(m.hooks) {
+        string.push(mut out, ",\"hooks\":[")
+        for i in 0u64 .. list.len(m.hooks) {
+            if i > 0u64 {
+                string.push(mut out, ",")
+            }
+            pd_json_hook(mut out, m.hooks[i])
+        }
+        string.push(mut out, "]")
+    }
+    string.push(mut out, ",\"launch\":")
+    pd_json_launch(mut out, m)
+    string.push(mut out, ",\"tables\":[")
+    for i in 0u64 .. list.len(m.tables) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        pd_json_table(mut out, m.tables[i])
+    }
+    string.push(mut out, "],\"version\":2}")
+}
+
+fn pd_json_path(mut out: String, e: evaluator.mcp_schema.PlaceEntry) {
+    string.push(mut out, "\"entry\":")
+    evaluator.mcp_schema.push_json_text(mut out, e.path)
+}
+
+fn pd_json_named_type(mut out: String, t: NamedType, m: evaluator.mcp_schema.PlaceManifest) {
+    let d = view t.codec.defs[t.def]
+    string.push(mut out, "{\"codec\":")
+    pd_json_codec_root(mut out, t.codec, Some(t.def))
+    string.push(mut out, ",")
+    pd_json_path(mut out, m.entries[t.entry])
+    string.push(mut out, ",\"name\":")
+    evaluator.mcp_schema.push_json_text(mut out, d.name)
+    string.push(mut out, "}")
+}
+
+fn pd_json_category(mut out: String, m: evaluator.mcp_schema.PlaceManifest, category: String) {
+    string.push(mut out, "{\"\(category)\":[")
+    let mut first = true
+    if category == "entries" {
+        for e in m.entries {
+            if !first { string.push(mut out, ",") }
+            first = false
+            pd_json_entry(mut out, e)
+        }
+    } else if category == "tables" {
+        for t in m.tables {
+            if !first { string.push(mut out, ",") }
+            first = false
+            pd_json_table(mut out, t)
+        }
+    } else if category == "views" {
+        for e in m.entries {
+            for s in e.slots {
+                if !first { string.push(mut out, ",") }
+                first = false
+                string.push(mut out, "{")
+                pd_json_path(mut out, e)
+                string.push(mut out, ",\"slot\":")
+                pd_json_slot(mut out, s)
+                string.push(mut out, "}")
+            }
+        }
+    } else if category == "rooms" {
+        for e in m.entries {
+            if let Some(r) = e.room {
+                if !first { string.push(mut out, ",") }
+                first = false
+                string.push(mut out, "{")
+                pd_json_path(mut out, e)
+                string.push(mut out, ",\"room\":")
+                pd_json_room(mut out, r)
+                string.push(mut out, "}")
+            }
+        }
+    } else if category == "events" {
+        for e in m.entries {
+            if let Some(p) = e.event {
+                if !first { string.push(mut out, ",") }
+                first = false
+                string.push(mut out, "{")
+                pd_json_path(mut out, e)
+                string.push(mut out, ",\"payload\":")
+                pd_json_codec(mut out, p)
+                string.push(mut out, "}")
+            }
+        }
+    } else if category == "types" {
+        for t in pd_named_types(m) {
+            if !first { string.push(mut out, ",") }
+            first = false
+            pd_json_named_type(mut out, t, m)
+        }
+    } else if category == "hooks" {
+        for h in m.hooks {
+            if !first { string.push(mut out, ",") }
+            first = false
+            pd_json_hook(mut out, h)
+        }
+    }
+    string.push(mut out, "]}")
+}
+
+// ---- selection -------------------------------------------------------------------
+
+const PD_CATEGORIES: String = "all, entries, tables, views, rooms, events, types or hooks"
+
+fn pd_is_category(word: String) -> bool {
+    word == "all"
+        || word == "entries"
+        || word == "tables"
+        || word == "views"
+        || word == "rooms"
+        || word == "events"
+        || word == "types"
+        || word == "hooks"
+}
+
+pub type Described {
+    status: u8,
+    code: String,
+    text: String,
+    json: String,
+}
+
+fn pd_found(take text: String, take json: String) -> Described {
+    Described(status: 0u8, code: "", text: take text, json: take json)
+}
+
+fn pd_refused(status: u8, take code: String, take message: String) -> Described {
+    Described(status: status, code: take code, text: take message, json: "")
+}
+
+pub fn entry_index(m: evaluator.mcp_schema.PlaceManifest, name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(m.entries) {
+        if m.entries[i].path == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn pd_missing(kind: String, name: String) -> Described {
+    pd_refused(1u8, "invalid_name", "the Place has no \(kind) `\(evaluator.mcp_schema.safe_text(name))`; use --list")
+}
+
+// `call --list [-- CATEGORY [NAME]]` on a decoded manifest: the whole Place,
+// one category, or one named entry, table, view, room, event, type or hook.
+pub fn describe(m: evaluator.mcp_schema.PlaceManifest, selector: List[String]) -> Described {
+    let n = list.len(selector)
+    if n == 0u64 {
+        let mut json = string.new()
+        pd_json_manifest(mut json, m)
+        return pd_found(text_listing(m), take json)
+    }
+    let category = selector[0]
+    if !pd_is_category(category) || n > 2u64 {
+        return pd_refused(
+            2u8,
+            "invalid_input",
+            "--list takes -- CATEGORY [NAME], where CATEGORY is \(PD_CATEGORIES)",
+        )
+    }
+    if category == "all" {
+        if n > 1u64 {
+            return pd_refused(2u8, "invalid_input", "--list -- all takes no NAME")
+        }
+        let mut text = string.new()
+        pd_text_header(mut text, m)
+        for c in ["entries", "tables", "views", "rooms", "events", "types", "hooks"] {
+            string.push(mut text, "\n")
+            pd_text_category(mut text, m, c)
+        }
+        let mut json = string.new()
+        pd_json_manifest(mut json, m)
+        return pd_found(take text, take json)
+    }
+    if n == 1u64 {
+        let mut text = string.new()
+        pd_text_category(mut text, m, category)
+        let mut json = string.new()
+        pd_json_category(mut json, m, category)
+        return pd_found(take text, take json)
+    }
+    let name = selector[1]
+    let mut text = string.new()
+    let mut json = string.new()
+    if category == "entries" {
+        let Some(i) = entry_index(m, name) else {
+            return pd_missing("entry", name)
+        }
+        pd_text_entry_detail(mut text, m.entries[i])
+        pd_json_entry(mut json, m.entries[i])
+        return pd_found(take text, take json)
+    }
+    if category == "tables" {
+        for t in m.tables {
+            if t.name == name {
+                pd_show_table(mut text, m, t)
+                pd_json_table(mut json, t)
+                return pd_found(take text, take json)
+            }
+        }
+        return pd_missing("table", name)
+    }
+    if category == "types" {
+        // Distinct definitions may share a full name (two versions of one package),
+        // so a type selection is the list of every definition with that name.
+        string.push(mut json, "{\"types\":[")
+        for t in pd_named_types(m) {
+            let d = view t.codec.defs[t.def]
+            if d.name == name {
+                if !string.is_empty(text) {
+                    string.push(mut json, ",")
+                }
+                string.push(mut text, t.shown)
+                pd_json_named_type(mut json, t, m)
+            }
+        }
+        if string.is_empty(text) {
+            return pd_missing("type", name)
+        }
+        string.push(mut json, "]}")
+        return pd_found(take text, take json)
+    }
+    if category == "hooks" {
+        for h in m.hooks {
+            if h.role == name {
+                pd_show_hook(mut text, h)
+                pd_json_hook(mut json, h)
+                return pd_found(take text, take json)
+            }
+        }
+        return pd_missing("hook", name)
+    }
+    // views, rooms and events are named by their entry.
+    let Some(i) = entry_index(m, name) else {
+        return pd_missing("entry", name)
+    }
+    let e = view m.entries[i]
+    if category == "views" {
+        if list.is_empty(e.slots) {
+            return pd_missing("view on entry", name)
+        }
+        string.push(mut json, "{")
+        pd_json_path(mut json, e)
+        string.push(mut json, ",\"slots\":[")
+        for j in 0u64 .. list.len(e.slots) {
+            pd_show_view(mut text, e, e.slots[j])
+            if j > 0u64 {
+                string.push(mut json, ",")
+            }
+            pd_json_slot(mut json, e.slots[j])
+        }
+        string.push(mut json, "]}")
+        return pd_found(take text, take json)
+    }
+    if category == "rooms" {
+        let Some(r) = e.room else {
+            return pd_missing("room", name)
+        }
+        pd_show_room(mut text, e, r)
+        string.push(mut json, "{")
+        pd_json_path(mut json, e)
+        string.push(mut json, ",\"room\":")
+        pd_json_room(mut json, r)
+        string.push(mut json, "}")
+        return pd_found(take text, take json)
+    }
+    let Some(p) = e.event else {
+        return pd_missing("event", name)
+    }
+    pd_show_event(mut text, e, p)
+    string.push(mut json, "{")
+    pd_json_path(mut json, e)
+    string.push(mut json, ",\"payload\":")
+    pd_json_codec(mut json, p)
+    string.push(mut json, "}")
+    pd_found(take text, take json)
+}
+
+// ---- output -------------------------------------------------------------------
+
+fn pd_exit_class(status: u8) -> String {
+    match status {
+        0 => "ok",
+        1 => "negative",
+        2 => "invalid",
+        _ => "blocked",
+    }
+}
+
+fn pd_outcome(status: u8) -> String {
+    match status {
+        0 => "Observed",
+        1 => "Refused",
+        2 => "Invalid",
+        _ => "Blocked",
+    }
+}
+
+// The command's output: text, or the v2 envelope with `--json`.
+pub fn described_output(d: Described, json: bool) -> render.Output {
+    if !json {
+        if d.status == 0u8 {
+            return render.Output(status: 0u8, out: clone(d.text), err: "")
+        }
+        return render.Output(status: d.status, out: "", err: "hirsel: \(d.text)\n")
+    }
+    let class = pd_exit_class(d.status)
+    let mut out = "{\"v\":2,\"command\":\"call\",\"contract\":\"read\",\"exit\":\(d.status),\"exit_class\":\"\(class)\",\"outcome\":{\"kind\":\"\(pd_outcome(d.status))\",\"effect\":\"none\"},\"result\":"
+    if d.status == 0u8 {
+        string.push(mut out, d.json)
+        string.push(mut out, ",\"diagnostics\":[],\"error\":null,\"next\":[]}\n")
+    } else {
+        let kind = if d.status == 2u8 { "input" } else { "place" }
+        string.push(mut out, "null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(kind)\",\"code\":\"\(d.code)\",\"message\":")
+        evaluator.mcp_schema.push_json_text(mut out, d.text)
+        string.push(mut out, "}],\"error\":{\"code\":\"\(d.code)\",\"exit_class\":\"\(class)\",\"message\":")
+        evaluator.mcp_schema.push_json_text(mut out, d.text)
+        string.push(mut out, ",\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n")
+    }
+    render.Output(status: d.status, out: take out, err: "")
+}
+
+// A manifest that cannot be described: too large, not readable, or malformed.
+pub fn manifest_refusal(message: String) -> Described {
+    let code = if string.starts_with(message, "Place manifest exceeds") {
+        "frame_too_large"
+    } else {
+        "invalid_reply"
+    }
+    pd_refused(1u8, take code, clone(message))
+}
+
+// Bytes in, the command's output out: the single decode, then the selection.
+pub fn describe_bytes(raw: Bytes, selector: List[String], json: bool) -> render.Output {
+    match evaluator.mcp_schema.decode_manifest(raw) {
+        Ok(m) => described_output(describe(m, selector), json),
+        Error(why) => described_output(manifest_refusal(why), json),
+    }
 }

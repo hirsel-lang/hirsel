@@ -114,6 +114,23 @@ session. Select an entry by its listed `MODULE/NAME` key, for example `a/b` or
 `a.b/c`. The key escapes literal `%`, `.` and `/` in each component as `%25`,
 `%2E` and `%2F`.
 
+`hirsel call [SERVER] --url URL --list -- CATEGORY [NAME]` describes the
+Place's public manifest. CATEGORY is `all`, `entries`, `tables`, `views`,
+`rooms`, `events`, `types` or `hooks`, and NAME selects one of them: an entry,
+view, room or event by its `MODULE/NAME` key, a table by name, a type by its
+full name, or a hook by role. `all` adds the launch digest, revision and
+counts. An entry's description adds its identity, revision, recovery, reply
+bound, retention and fingerprints. Tables are the collections the Place
+declares, with each index's owning table. Views are query and room slots with
+the key and value codecs the Place discloses. The description reads only the
+public manifest. It never reads or infers physical storage. Use the operator
+surface for private metadata. `--json` prints the same selection as a `call`
+result: the whole manifest without `-- CATEGORY`. Untrusted manifest text is
+escaped: controls and bidirectional overrides print as `\u{..}` in text and
+`\uXXXX` in JSON. A manifest over 16 MiB is refused with `frame_too_large` and
+a malformed one with `invalid_reply`. An unknown NAME exits 1 with
+`invalid_name`. SERVER may also be a manifest file, which is described offline.
+
 `--credential-env VAR` passes the hex-encoded credential in VAR to the
 Place's existing credential binding. A query prints its complete image and
 exits. With `--follow` before `--`, it keeps the subscription open and prints

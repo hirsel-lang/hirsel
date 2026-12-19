@@ -709,3 +709,878 @@ pub fn worker(input: Bytes) -> Bytes {
         }
     }
 }
+
+// Public Place description for `hirsel call --list`: one bounded decode of a v2
+// Place manifest (docs/spec/sdk.md) into typed records, then the terminal text and
+// the `--json` result are both rendered from those records. Nothing from the input
+// reaches the output except through a decoded field, so unknown members are dropped
+// and every manifest string is escaped before it reaches a terminal.
+//
+// The manifest is the public projection a serving Place publishes. Tables are the
+// declared collections it names; views are query and room slots with the key and
+// value codecs the Place discloses. Nothing here reads or infers physical storage.
+
+// The largest Place manifest a client reads, as `hirsel call` has always bounded it.
+pub const MANIFEST_LIMIT_BYTES: u64 = 16777216u64
+
+// A codec type node. `kids` are node indices, except for a reference (op 19) whose
+// one kid is a definition index.
+pub type TyNode {
+    op: u64,
+    kids: List[u64],
+}
+
+// A record field (one type) or a sum variant (its field types).
+pub type CodecMember {
+    name: String,
+    removed: bool,
+    types: List[u64],
+}
+
+// kind 0 record, 1 sum, 2 via `via`.
+pub type CodecDef {
+    name: String,
+    kind: u64,
+    arguments: List[u64],
+    members: List[CodecMember],
+    via: u64,
+}
+
+pub type Codec {
+    key: bool,
+    root: u64,
+    defs: List[CodecDef],
+    nodes: List[TyNode],
+}
+
+pub type PlaceSlot {
+    name: String,
+    kind: String,
+    disclosure: String,
+    key: Codec,
+    key_json: Codec,
+    value: Codec,
+}
+
+pub type PlaceRoom {
+    state: Codec,
+    message: Codec,
+    peers: u64,
+    spokes: u64,
+    state_max: u64,
+    message_max: u64,
+}
+
+pub type PlaceEntry {
+    module: List[String],
+    name: String,
+    path: String,
+    kind: String,
+    identity: Bytes,
+    revision: Bytes,
+    args: Codec,
+    args_fp: String,
+    result: Codec,
+    result_fp: String,
+    recovery: Option[String],
+    reply_max: String,
+    cached: bool,
+    slots: List[PlaceSlot],
+    room: Option[PlaceRoom],
+    event: Option[Codec],
+}
+
+pub type PlaceTable {
+    id: u64,
+    kind: String,
+    name: String,
+    owner: u64,
+}
+
+pub type PlaceHook {
+    role: String,
+    identity: Bytes,
+    revision: Bytes,
+    byte_limit: String,
+    step_limit: String,
+}
+
+pub type PlaceManifest {
+    digest: Bytes,
+    n_place: String,
+    revision: Bytes,
+    target: String,
+    tables: List[PlaceTable],
+    hooks: List[PlaceHook],
+    entries: List[PlaceEntry],
+}
+
+// ---- decode -------------------------------------------------------------------
+
+fn pd_bad(what: String) -> String {
+    "malformed Place manifest: \(what)"
+}
+
+fn pd_object(x: std.json.Json, what: String) -> Result[(), String] {
+    let Obj(_) = x else {
+        return Error(pd_bad("\(what) is not an object"))
+    }
+    Ok(())
+}
+
+// Whether the object has a member named `key`. A key read twice would leave its value
+// ambiguous, so a repeat is refused; members the decode never reads are dropped.
+fn pd_once(x: std.json.Json, key: String, what: String) -> Result[bool, String] {
+    let Obj(ms) = x else {
+        return Error(pd_bad("\(what) is not an object"))
+    }
+    let mut seen = false
+    for m in ms {
+        if text.as_string(m.key) == key {
+            if seen {
+                return Error(pd_bad("\(what) repeats `\(key)`"))
+            }
+            seen = true
+        }
+    }
+    Ok(seen)
+}
+
+fn pd_need(x: std.json.Json, key: String, what: String) -> Result[(), String] {
+    if !pd_once(x, key, what)? {
+        return Error(pd_bad("\(what) has no `\(key)`"))
+    }
+    Ok(())
+}
+
+fn pd_find(x: std.json.Json, key: String) -> Option[View[std.json.Json]] in x {
+    let Obj(ms) = x else {
+        return None
+    }
+    std.json.find(ms, key)
+}
+
+fn pd_text(x: std.json.Json, key: String, what: String) -> Result[String, String] {
+    pd_need(x, key, what)?
+    let Some(v) = pd_find(x, key) else {
+        return Error(pd_bad("missing member"))
+    }
+    match std.json.as_text(v) {
+        Some(s) => Ok(clone(s)),
+        None => Error(pd_bad("\(what) `\(key)` is not a string")),
+    }
+}
+
+fn pd_u64(x: std.json.Json, key: String, what: String) -> Result[u64, String] {
+    pd_need(x, key, what)?
+    let Some(v) = pd_find(x, key) else {
+        return Error(pd_bad("missing member"))
+    }
+    match std.json.as_u64(v) {
+        Some(n) => Ok(n),
+        None => Error(pd_bad("\(what) `\(key)` is not a whole number")),
+    }
+}
+
+fn pd_bool(x: std.json.Json, key: String, what: String) -> Result[bool, String] {
+    pd_need(x, key, what)?
+    let Some(v) = pd_find(x, key) else {
+        return Error(pd_bad("missing member"))
+    }
+    match v {
+        True => Ok(true),
+        False => Ok(false),
+        _ => Error(pd_bad("\(what) `\(key)` is not a boolean")),
+    }
+}
+
+// A decimal count the manifest spells as a string: canonical digits within u64.
+fn pd_is_count(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.is_empty(b) || (list.len(b) > 1u64 && b[0] == b'0') || list.len(b) > 20u64 {
+        return false
+    }
+    for c in b {
+        if c < b'0' || c > b'9' {
+            return false
+        }
+    }
+    let parsed: Result[u64, ParseError] = int.parse(s)
+    if let Error(_) = parsed {
+        return false
+    }
+    true
+}
+
+fn pd_count_text(x: std.json.Json, key: String, what: String) -> Result[String, String] {
+    let s = pd_text(x, key, what)?
+    if !pd_is_count(s) {
+        return Error(pd_bad("\(what) `\(key)` is not a decimal count"))
+    }
+    Ok(take s)
+}
+
+fn pd_bytes(x: std.json.Json, key: String, what: String) -> Result[Bytes, String] {
+    pd_need(x, key, what)?
+    let Some(v) = pd_find(x, key) else {
+        return Error(pd_bad("missing member"))
+    }
+    let Arr(xs) = v else {
+        return Error(pd_bad("\(what) `\(key)` is not a byte array"))
+    }
+    let mut out: Bytes = list.with_capacity(seq.len(xs))
+    for b in xs {
+        match std.json.as_u64(b) {
+            Some(n) => if n <= 255u64 {
+                let byte: u8 = int.narrow(n)
+                list.push(mut out, byte)
+            } else {
+                return Error(pd_bad("\(what) `\(key)` is not a byte array"))
+            },
+            None => return Error(pd_bad("\(what) `\(key)` is not a byte array")),
+        }
+    }
+    Ok(take out)
+}
+
+fn pd_strings(x: std.json.Json, key: String, what: String) -> Result[List[String], String] {
+    pd_need(x, key, what)?
+    let Some(v) = pd_find(x, key) else {
+        return Error(pd_bad("missing member"))
+    }
+    let Arr(xs) = v else {
+        return Error(pd_bad("\(what) `\(key)` is not a list of strings"))
+    }
+    let mut out: List[String] = list.with_capacity(seq.len(xs))
+    for item in xs {
+        match std.json.as_text(item) {
+            Some(s) => list.push(mut out, clone(s)),
+            None => return Error(pd_bad("\(what) `\(key)` is not a list of strings")),
+        }
+    }
+    Ok(take out)
+}
+
+fn pd_one_of(x: std.json.Json, key: String, what: String, allowed: List[String]) -> Result[String, String] {
+    let s = pd_text(x, key, what)?
+    for a in allowed {
+        if a == s {
+            return Ok(take s)
+        }
+    }
+    Error(pd_bad("\(what) `\(key)` is not a known value"))
+}
+
+fn pd_type(
+    t: std.json.Json,
+    key: bool,
+    def_count: u64,
+    mut nodes: List[TyNode],
+    what: String,
+) -> Result[u64, String] {
+    let Arr(xs) = t else {
+        return Error(pd_bad("\(what) has a type that is not an array"))
+    }
+    let n = seq.len(xs)
+    let Some(op_node) = indexed.get(xs, 0u64) else {
+        return Error(pd_bad("\(what) has an empty type"))
+    }
+    let Some(op) = std.json.as_u64(op_node) else {
+        return Error(pd_bad("\(what) has a type without an opcode"))
+    }
+    let mut kids: List[u64] = list.new()
+    let arity = if op <= 13u64 || op == 20u64 || (op == 21u64 && !key) {
+        0u64
+    } else if op == 14u64 || op == 16u64 || op == 21u64 {
+        1u64
+    } else if op == 15u64 || op == 17u64 {
+        2u64
+    } else if op == 18u64 || op == 19u64 {
+        1u64
+    } else {
+        return Error(pd_bad("\(what) has unknown type opcode \(op)"))
+    }
+    if n != arity + 1u64 {
+        return Error(pd_bad("\(what) has a type with the wrong arity"))
+    }
+    if op == 18u64 {
+        let Some(Arr(parts)) = indexed.get(xs, 1u64) else {
+            return Error(pd_bad("\(what) has a tuple without parts"))
+        }
+        for p in parts {
+            let k = pd_type(p, key, def_count, mut nodes, what)?
+            list.push(mut kids, k)
+        }
+    } else if op == 19u64 {
+        let Some(i_node) = indexed.get(xs, 1u64) else {
+            return Error(pd_bad("\(what) has a reference without an index"))
+        }
+        let Some(i) = std.json.as_u64(i_node) else {
+            return Error(pd_bad("\(what) has a reference without an index"))
+        }
+        if i >= def_count {
+            return Error(pd_bad("\(what) refers past its definitions"))
+        }
+        list.push(mut kids, i)
+    } else {
+        for j in 1u64 .. n {
+            let Some(child) = indexed.get(xs, j) else {
+                return Error(pd_bad("\(what) has a missing type"))
+            }
+            let k = pd_type(child, key, def_count, mut nodes, what)?
+            list.push(mut kids, k)
+        }
+    }
+    let at = list.len(nodes)
+    list.push(mut nodes, TyNode(op: op, kids: take kids))
+    Ok(at)
+}
+
+fn pd_types(
+    x: std.json.Json,
+    field_name: String,
+    key: bool,
+    def_count: u64,
+    mut nodes: List[TyNode],
+    what: String,
+) -> Result[List[u64], String] {
+    pd_need(x, field_name, what)?
+    let Some(v) = pd_find(x, field_name) else {
+        return Error(pd_bad("missing member"))
+    }
+    let Arr(xs) = v else {
+        return Error(pd_bad("\(what) `\(field_name)` is not an array"))
+    }
+    let mut out: List[u64] = list.new()
+    for t in xs {
+        let k = pd_type(t, key, def_count, mut nodes, what)?
+        list.push(mut out, k)
+    }
+    Ok(take out)
+}
+
+fn pd_codec(x: std.json.Json, what: String) -> Result[Codec, String] {
+    pd_object(x, what)?
+    let key = pd_bool(x, "key", what)?
+    pd_need(x, "definitions", what)?
+    let Some(defs_node) = pd_find(x, "definitions") else {
+        return Error(pd_bad("missing member"))
+    }
+    let Arr(def_items) = defs_node else {
+        return Error(pd_bad("\(what) `definitions` is not an array"))
+    }
+    let def_count = seq.len(def_items)
+    let mut nodes: List[TyNode] = list.new()
+    let mut defs: List[CodecDef] = list.new()
+    for d in def_items {
+        pd_object(d, what)?
+        let name = pd_text(d, "name", what)?
+        let kind = pd_u64(d, "kind", what)?
+        let arguments = pd_types(d, "arguments", key, def_count, mut nodes, what)?
+        pd_need(d, "body", what)?
+        let Some(body) = pd_find(d, "body") else {
+            return Error(pd_bad("missing member"))
+        }
+        let mut members: List[CodecMember] = list.new()
+        let mut via = 0u64
+        if kind == 0u64 || kind == 1u64 {
+            let Arr(items) = body else {
+                return Error(pd_bad("\(what) definition `\(name)` body is not an array"))
+            }
+            for m in items {
+                pd_object(m, what)?
+                let m_name = pd_text(m, "name", what)?
+                let removed = pd_bool(m, "removed", what)?
+                let types = if kind == 0u64 {
+                    pd_need(m, "type", what)?
+                    let Some(t) = pd_find(m, "type") else {
+                        return Error(pd_bad("missing member"))
+                    }
+                    let mut one: List[u64] = list.new()
+                    list.push(mut one, pd_type(t, key, def_count, mut nodes, what)?)
+                    take one
+                } else {
+                    pd_types(m, "fields", key, def_count, mut nodes, what)?
+                }
+                list.push(mut members, CodecMember(name: take m_name, removed: removed, types: take types))
+            }
+        } else if kind == 2u64 {
+            via = pd_type(body, key, def_count, mut nodes, what)?
+        } else {
+            return Error(pd_bad("\(what) definition `\(name)` has unknown kind \(kind)"))
+        }
+        list.push(
+            mut defs,
+            CodecDef(name: take name, kind: kind, arguments: take arguments, members: take members, via: via),
+        )
+    }
+    pd_need(x, "root", what)?
+    let Some(root_node) = pd_find(x, "root") else {
+        return Error(pd_bad("missing member"))
+    }
+    let root = pd_type(root_node, key, def_count, mut nodes, what)?
+    Ok(Codec(key: key, root: root, defs: take defs, nodes: take nodes))
+}
+
+fn pd_codec_field(x: std.json.Json, key: String, what: String) -> Result[Codec, String] {
+    pd_need(x, key, what)?
+    let Some(v) = pd_find(x, key) else {
+        return Error(pd_bad("missing member"))
+    }
+    pd_codec(v, "\(what) `\(key)`")
+}
+
+fn pd_hex_digit(c: u8) -> Option[u8] {
+    if c >= b'0' && c <= b'9' {
+        return Some(c - b'0')
+    }
+    if c >= b'a' && c <= b'f' {
+        return Some(c - b'a' + 10u8)
+    }
+    if c >= b'A' && c <= b'F' {
+        return Some(c - b'A' + 10u8)
+    }
+    None
+}
+
+// The export key components of an entry identity: version byte 3, then
+// `PACKAGE/C1/.../NAME` up to the signature, each component percent-escaped.
+fn pd_identity_path(identity: Bytes) -> Result[List[String], String] {
+    let n = list.len(identity)
+    if n == 0u64 || identity[0] != 3u8 {
+        return Error(pd_bad("entry identity version"))
+    }
+    let mut end = 1u64
+    while end < n && identity[end] != b'[' && identity[end] != b'(' {
+        end += 1u64
+    }
+    if end == n {
+        return Error(pd_bad("entry identity has no signature"))
+    }
+    let mut path: List[String] = list.new()
+    let mut component: Bytes = list.new()
+    let mut package = true
+    let mut i = 1u64
+    while i <= end {
+        if i == end || identity[i] == b'/' {
+            if package {
+                if list.is_empty(component) {
+                    return Error(pd_bad("entry identity has no package"))
+                }
+            } else {
+                let Ok(text) = string.from_utf8(replace(mut component, list.new())) else {
+                    return Error(pd_bad("entry identity is not UTF-8"))
+                }
+                if string.is_empty(text) {
+                    return Error(pd_bad("entry identity has an empty component"))
+                }
+                list.push(mut path, take text)
+            }
+            package = false
+            list.clear(mut component)
+        } else if identity[i] == b'%' {
+            if i + 2u64 >= end {
+                return Error(pd_bad("entry identity percent escape"))
+            }
+            let Some(hi) = pd_hex_digit(identity[i + 1u64]) else {
+                return Error(pd_bad("entry identity percent escape"))
+            }
+            let Some(lo) = pd_hex_digit(identity[i + 2u64]) else {
+                return Error(pd_bad("entry identity percent escape"))
+            }
+            list.push(mut component, hi * 16u8 + lo)
+            i += 2u64
+        } else {
+            list.push(mut component, identity[i])
+        }
+        i += 1u64
+    }
+    if list.len(path) < 2u64 {
+        return Error(pd_bad("entry identity names no module"))
+    }
+    Ok(take path)
+}
+
+fn pd_push_component(mut out: String, value: String) {
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(value, at) {
+        if c == '%' {
+            string.push(mut out, "%25")
+        } else if c == '.' {
+            string.push(mut out, "%2E")
+        } else if c == '/' {
+            string.push(mut out, "%2F")
+        } else {
+            string.push_char(mut out, c)
+        }
+        at = next
+    }
+}
+
+fn pd_same_strings(a: List[String], b: List[String]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bool_text(b: bool) -> String {
+    if b { "true" } else { "false" }
+}
+
+// The canonical `MODULE/NAME` export key.
+fn pd_export_key(module: List[String], name: String) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(module) {
+        if i > 0u64 {
+            string.push(mut out, ".")
+        }
+        pd_push_component(mut out, module[i])
+    }
+    string.push(mut out, "/")
+    pd_push_component(mut out, name)
+    take out
+}
+
+fn pd_slot(x: std.json.Json, what: String) -> Result[PlaceSlot, String] {
+    pd_object(x, what)?
+    let name = pd_text(x, "name", what)?
+    let kind = pd_one_of(x, "kind", what, ["table", "cell", "log", "groups", "seqtable"])?
+    let disclosure = pd_one_of(x, "disclosure", what, ["disclosed", "opaque"])?
+    let key = pd_codec_field(x, "key", what)?
+    let key_json = pd_codec_field(x, "key_json", what)?
+    let value = pd_codec_field(x, "value", what)?
+    Ok(PlaceSlot(
+        name: take name,
+        kind: take kind,
+        disclosure: take disclosure,
+        key: take key,
+        key_json: take key_json,
+        value: take value,
+    ))
+}
+
+fn pd_slots(x: std.json.Json, what: String) -> Result[List[PlaceSlot], String] {
+    pd_need(x, "slots", what)?
+    let Some(v) = pd_find(x, "slots") else {
+        return Error(pd_bad("missing member"))
+    }
+    let Arr(xs) = v else {
+        return Error(pd_bad("\(what) `slots` is not an array"))
+    }
+    let mut out: List[PlaceSlot] = list.new()
+    for item in xs {
+        let slot = pd_slot(item, "\(what) slot")?
+        for earlier in out {
+            if earlier.name == slot.name {
+                return Error(pd_bad("\(what) repeats slot \(safe_text(slot.name))"))
+            }
+        }
+        list.push(mut out, take slot)
+    }
+    Ok(take out)
+}
+
+fn pd_entry(x: std.json.Json) -> Result[PlaceEntry, String] {
+    let what = "entry"
+    pd_object(x, what)?
+    let identity = pd_bytes(x, "identity", what)?
+    let mut path = pd_identity_path(identity)?
+    let Some(id_name) = list.pop(mut path) else {
+        return Error(pd_bad("entry identity names no entry"))
+    }
+    let name = pd_text(x, "name", what)?
+    let module = pd_strings(x, "module", what)?
+    let key = pd_export_key(module, name)
+    if name != id_name || !pd_same_strings(module, path) {
+        return Error(pd_bad("manifest key \(safe_text(key)) does not match its entry identity"))
+    }
+    let kind = pd_one_of(x, "kind", what, ["compute", "transact", "query", "granted", "room", "event"])?
+    let what_key = "entry \(safe_text(key))"
+    let revision = pd_bytes(x, "revision", what_key)?
+    let args = pd_codec_field(x, "args", what_key)?
+    let result = pd_codec_field(x, "result", what_key)?
+    let args_fp = pd_count_text(x, "args_fp", what_key)?
+    let result_fp = pd_count_text(x, "result_fp", what_key)?
+    let reply_max = pd_count_text(x, "reply_max", what_key)?
+    pd_need(x, "recovery", what_key)?
+    let recovery = match pd_find(x, "recovery") {
+        Some(Null) => None,
+        _ => Some(pd_one_of(x, "recovery", what_key, ["recovered", "unrecovered", "participating"])?),
+    }
+    let projected = kind == "query" || kind == "room" || kind == "event"
+    pd_once(x, "retention", what_key)?
+    let cached = match pd_find(x, "retention") {
+        None => false,
+        Some(r) => {
+            pd_object(r, "\(what_key) `retention`")?
+            if pd_text(r, "tag", "\(what_key) `retention`")? != "cached" {
+                return Error(pd_bad("\(what_key) `retention` is not cached"))
+            }
+            true
+        },
+    }
+    if cached != projected {
+        return Error(pd_bad("\(what_key) retention does not match its kind"))
+    }
+    let slots = pd_slots(x, what_key)?
+    if !projected && !list.is_empty(slots) {
+        return Error(pd_bad("\(what_key) has slots but is not a query, room or event"))
+    }
+    pd_once(x, "room", what_key)?
+    let room = match pd_find(x, "room") {
+        None => None,
+        Some(r) => {
+            let rw = "\(what_key) `room`"
+            pd_object(r, rw)?
+            Some(PlaceRoom(
+                state: pd_codec_field(r, "state", rw)?,
+                message: pd_codec_field(r, "message", rw)?,
+                peers: pd_u64(r, "peers", rw)?,
+                spokes: pd_u64(r, "spokes", rw)?,
+                state_max: pd_u64(r, "state_max", rw)?,
+                message_max: pd_u64(r, "message_max", rw)?,
+            ))
+        },
+    }
+    if option.is_some(room) != (kind == "room") {
+        return Error(pd_bad("\(what_key) `room` does not match its kind"))
+    }
+    pd_once(x, "event", what_key)?
+    let event = match pd_find(x, "event") {
+        None => None,
+        Some(e) => {
+            let ew = "\(what_key) `event`"
+            pd_object(e, ew)?
+            Some(pd_codec_field(e, "payload", ew)?)
+        },
+    }
+    if option.is_some(event) && kind != "event" {
+        return Error(pd_bad("\(what_key) has an event payload but is not an event"))
+    }
+    Ok(PlaceEntry(
+        module: take module,
+        name: take name,
+        path: take key,
+        kind: take kind,
+        identity: take identity,
+        revision: take revision,
+        args: take args,
+        args_fp: take args_fp,
+        result: take result,
+        result_fp: take result_fp,
+        recovery: take recovery,
+        reply_max: take reply_max,
+        cached: cached,
+        slots: take slots,
+        room: take room,
+        event: take event,
+    ))
+}
+
+fn pd_table(x: std.json.Json) -> Result[PlaceTable, String] {
+    let what = "table"
+    pd_object(x, what)?
+    Ok(PlaceTable(
+        id: pd_u64(x, "id", what)?,
+        kind: pd_one_of(x, "kind", what, ["table", "index", "cell", "log", "blobs", "seqtable"])?,
+        name: pd_text(x, "name", what)?,
+        owner: pd_u64(x, "owner", what)?,
+    ))
+}
+
+fn pd_hook(x: std.json.Json) -> Result[PlaceHook, String] {
+    let what = "hook"
+    pd_object(x, what)?
+    let identity = pd_bytes(x, "identity", what)?
+    if list.is_empty(identity) || identity[0] != 3u8 {
+        return Error(pd_bad("hook identity version"))
+    }
+    Ok(PlaceHook(
+        role: pd_one_of(x, "role", what, ["connect", "disconnect"])?,
+        identity: take identity,
+        revision: pd_bytes(x, "revision", what)?,
+        byte_limit: pd_count_text(x, "byte_limit", what)?,
+        step_limit: pd_count_text(x, "step_limit", what)?,
+    ))
+}
+
+// The one decode at the edge: bounded bytes in, validated records out.
+pub fn decode_manifest(raw: Bytes) -> Result[PlaceManifest, String] {
+    if list.len(raw) > MANIFEST_LIMIT_BYTES {
+        return Error("Place manifest exceeds \(MANIFEST_LIMIT_BYTES) bytes")
+    }
+    let Some(text) = string.view_utf8(raw) else {
+        return Error(pd_bad("not UTF-8"))
+    }
+    region r {
+        let doc = match std.json.parse(r, text) {
+            Ok(d) => d,
+            Error(_) => return Error(pd_bad("not JSON")),
+        }
+        pd_object(doc, "manifest")?
+        let version = pd_u64(doc, "version", "manifest")?
+        if version != 2u64 {
+            return Error("unsupported Place manifest version \(version)")
+        }
+        pd_need(doc, "launch", "manifest")?
+        let Some(launch) = pd_find(doc, "launch") else {
+            return Error(pd_bad("missing member"))
+        }
+        pd_object(launch, "launch")?
+        let digest = pd_bytes(launch, "digest", "launch")?
+        let n_place = pd_count_text(launch, "n_place", "launch")?
+        let revision = pd_bytes(launch, "revision", "launch")?
+        let target = pd_text(launch, "target", "launch")?
+        pd_need(doc, "tables", "manifest")?
+        let Some(Arr(table_items)) = pd_find(doc, "tables") else {
+            return Error(pd_bad("`tables` is not an array"))
+        }
+        let mut tables: List[PlaceTable] = list.new()
+        for t in table_items {
+            let table = pd_table(t)?
+            for earlier in tables {
+                if earlier.id == table.id || earlier.name == table.name {
+                    return Error(pd_bad("table \(safe_text(table.name)) is declared twice"))
+                }
+            }
+            list.push(mut tables, take table)
+        }
+        for t in tables {
+            if t.kind == "index" {
+                let mut owned = false
+                for o in tables {
+                    if o.id == t.owner && o.kind != "index" {
+                        owned = true
+                    }
+                }
+                if !owned {
+                    return Error(pd_bad("index \(safe_text(t.name)) names no owning table"))
+                }
+            }
+        }
+        let mut hooks: List[PlaceHook] = list.new()
+        pd_once(doc, "hooks", "manifest")?
+        if let Some(h) = pd_find(doc, "hooks") {
+            let Arr(hook_items) = h else {
+                return Error(pd_bad("`hooks` is not an array"))
+            }
+            for item in hook_items {
+                let hook = pd_hook(item)?
+                list.push(mut hooks, take hook)
+            }
+        }
+        pd_need(doc, "entries", "manifest")?
+        let Some(Arr(entry_items)) = pd_find(doc, "entries") else {
+            return Error(pd_bad("`entries` is not an array"))
+        }
+        let mut entries: List[PlaceEntry] = list.new()
+        for e in entry_items {
+            let entry = pd_entry(e)?
+            for earlier in entries {
+                if earlier.path == entry.path {
+                    return Error(pd_bad("entry \(safe_text(entry.path)) is declared twice"))
+                }
+            }
+            list.push(mut entries, take entry)
+        }
+        Ok(PlaceManifest(
+            digest: take digest,
+            n_place: take n_place,
+            revision: take revision,
+            target: take target,
+            tables: take tables,
+            hooks: take hooks,
+            entries: take entries,
+        ))
+    }
+}
+
+// ---- terminal safety ----------------------------------------------------------
+
+// A scalar a terminal could act on, or one that reorders the text around it:
+// C0 and C1 controls, DEL, and the bidirectional embedding, override and
+// isolate controls.
+fn pd_unsafe_scalar(code: u32) -> bool {
+    code < 32u32
+        || (code >= 127u32 && code < 160u32)
+        || (code >= 8234u32 && code <= 8238u32)
+        || (code >= 8294u32 && code <= 8297u32)
+}
+
+fn pd_push_hex(mut out: String, code: u32, width: u64) {
+    let hex = "0123456789abcdef"
+    let mut shift = width * 4u64
+    while shift > 0u64 {
+        shift -= 4u64
+        let digit: u64 = int.widen((code >> int.narrow(shift)) & 15u32)
+        string.push(mut out, string.slice(hex, digit, digit + 1u64))
+    }
+}
+
+// Manifest text for a terminal: unsafe scalars and the backslash become
+// `\u{..}` and `\\`, so the shown text is unambiguous and inert.
+pub fn push_safe_text(mut out: String, text: String) {
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        let code = char.to_u32(c)
+        if c == '\\' {
+            string.push(mut out, "\\\\")
+        } else if pd_unsafe_scalar(code) {
+            string.push(mut out, "\\u{")
+            pd_push_hex(mut out, code, if code < 256u32 { 2u64 } else { 4u64 })
+            string.push(mut out, "}")
+        } else {
+            string.push_char(mut out, c)
+        }
+        at = next
+    }
+}
+
+pub fn safe_text(text: String) -> String {
+    let mut out = string.new()
+    push_safe_text(mut out, text)
+    take out
+}
+
+// A JSON string with the same unsafe scalars escaped as `\uXXXX`, so `--json`
+// output is also inert on a terminal.
+pub fn push_json_text(mut out: String, text: String) {
+    string.push_char(mut out, '"')
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        let code = char.to_u32(c)
+        if c == '"' {
+            string.push(mut out, "\\\"")
+        } else if c == '\\' {
+            string.push(mut out, "\\\\")
+        } else if c == '\n' {
+            string.push(mut out, "\\n")
+        } else if c == '\t' {
+            string.push(mut out, "\\t")
+        } else if c == '\r' {
+            string.push(mut out, "\\r")
+        } else if pd_unsafe_scalar(code) {
+            string.push(mut out, "\\u")
+            pd_push_hex(mut out, code, 4u64)
+        } else {
+            string.push_char(mut out, c)
+        }
+        at = next
+    }
+    string.push_char(mut out, '"')
+}
+
+// An identity for a terminal: its text after the version byte.
+pub fn identity_text(identity: Bytes) -> String {
+    let body = list.slice(identity, 1u64, list.len(identity))
+    match string.view_utf8(body) {
+        Some(s) => safe_text(s),
+        None => std.hex.encode(identity),
+    }
+}

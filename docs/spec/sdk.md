@@ -1282,7 +1282,7 @@ each Place its own context key.
 
 ## Calling an entry from the terminal
 
-`hirsel call [SERVER] --url URL [options] [--list | -- ENTRY [--FLAG VALUE...]]`
+`hirsel call [SERVER] --url URL [options] [--list [--json] [-- CATEGORY [NAME]] | -- ENTRY [--FLAG VALUE...]]`
 lists a running Place's entries, calls one of them or reads a query. SERVER is
 the optional built executable the Place runs. Without ENTRY, or with `-- --help`, the
 command prints every entry with its kind, flags and result type. `-- ENTRY
@@ -1292,6 +1292,9 @@ command prints every entry with its kind, flags and result type. `-- ENTRY
 canonical export key in `MODULE/NAME` form (section 4): `main/fn`, `a.b/fn`, or
 `a%2Eb/fn` for a literal dot. There is no bare-name or dotted alias. The listing
 prints each key in Describe order, and selection parses that same spelling.
+`--list -- CATEGORY [NAME]` describes the public manifest's tables, views,
+rooms, events, named types and hooks, and `--json` prints the selection as a
+`call` result ([CLI](cli.md#calling-place-entries)).
 
 **Transport.** The call opens a client session on the server's ingress. The
 Rust client kernel and its frame driver run the session, the same kernel
