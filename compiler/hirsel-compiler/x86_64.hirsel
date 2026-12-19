@@ -733,6 +733,386 @@ fn failure_key(p: machine.Plan, block: machine.MBlock) -> Option[(u64, u32)] {
     Some(((to << 32) | code, site))
 }
 
+// One side of a word copy through rax: a frame slot, or the word at `offset` from the
+// address in `base`.
+type Side: key = InSlot(u64) | InField(base: u8, offset: u64)
+
+// The operations of one copied word end before `end`, leaving r10's tracked slot `held`.
+type Word {
+    end: u64,
+    src: Side,
+    dst: Side,
+    held: Option[u64],
+    bytes: u64
+}
+
+// `n` adjacent words, each side stepping by `src_step` or `dst_step` from the first.
+type CopyRun {
+    end: u64,
+    n: u64,
+    src: Side,
+    dst: Side,
+    src_step: i64,
+    dst_step: i64,
+    held: Option[u64],
+    bytes: u64
+}
+
+const ALL_REGS: u64 = 65535
+
+fn reg_bit(r: u8) -> u64 {
+    1u64 << int.widen(r)
+}
+
+fn side_bytes(s: Side) -> u64 {
+    match s {
+        InSlot(off) => if off <= 120 { 4 } else { 7 },
+        InField(base: b, offset: off) => {
+            let sib: u64 = if b & 7 == 4 { 1 } else { 0 }
+            sib + if off == 0 && b & 7 != 5 { 3 } else if off <= 127 { 4 } else { 7 }
+        }
+    }
+}
+
+// The word copy the encoder emits from op `j`: a load into rax from a frame slot or a
+// field, then its store to the other kind or to another slot, with only reloads of r10
+// it elides and pseudo-operations between.
+fn copy_word(p: machine.Plan, ops: List[machine.Op], j: u64, held: Option[u64]) -> Option[Word] {
+    let rax = machine.RAX
+    let mut k = j
+    let mut h = held
+    let mut pend: Option[Side] = None
+    let mut src: Option[Side] = None
+    while k < list.len(ops) {
+        let o = ops[k]
+        k += 1
+        match o {
+            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => continue,
+            machine.Move(dst: machine.Reg(d), src: machine.Slot(off)) if d == machine.R10 && h == Some(off) && pend == None => continue,
+            _ => {}
+        }
+        let frame = match pend {
+            Some(InSlot(off)) => Some(off),
+            _ => None,
+        }
+        h = r10_after(h, o, frame, p.status)
+        match o {
+            machine.Field(base: b, offset: off) if pend == None && b != rax && off <= 2147483647 => {
+                pend = Some(InField(base: b, offset: int.widen(off)))
+            }
+            machine.Lea(dst: d, slot: off) if d == machine.R10 && pend == None => { pend = Some(InSlot(off)) }
+            machine.Load(dst: d) if d == rax && src == None => {
+                src = Some(pend?)
+                pend = None
+            }
+            machine.Move(dst: machine.Reg(d), src: machine.Slot(off)) if d == rax && src == None => {
+                src = Some(InSlot(off))
+            }
+            machine.Store(src: r) if r == rax => {
+                let s = src?
+                let t = pend?
+                return Some(Word(end: k, src: s, dst: t, held: h, bytes: side_bytes(s) + side_bytes(t)))
+            }
+            machine.Move(dst: machine.Slot(off), src: machine.Reg(r)) if r == rax && pend == None => {
+                let s = src?
+                let t = InSlot(off)
+                return Some(Word(end: k, src: s, dst: t, held: h, bytes: side_bytes(s) + side_bytes(t)))
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// The step from `a` to the next word `b` of the same slots or the same base.
+fn stride(a: Side, b: Side) -> Option[i64] {
+    let (x, y) = match (a, b) {
+        (InSlot(x), InSlot(y)) => (x, y),
+        (InField(base: p, offset: x), InField(base: q, offset: y)) if p == q => (x, y),
+        _ => return None,
+    }
+    if y == x + 8 { return Some(8) }
+    if x == y + 8 { return Some(-8) }
+    None
+}
+
+// The longest run of word copies from op `j` whose sides step evenly, or the op from
+// which a run may next start.
+fn copy_run(p: machine.Plan, ops: List[machine.Op], j: u64, held: Option[u64]) -> Result[CopyRun, u64] {
+    let Some(w0) = copy_word(p, ops, j, held) else { return Error(j + 1) }
+    let Some(w1) = copy_word(p, ops, w0.end, w0.held) else { return Error(w0.end) }
+    let Some(ss) = stride(w0.src, w1.src) else { return Error(w0.end) }
+    let Some(ds) = stride(w0.dst, w1.dst) else { return Error(w0.end) }
+    if let (InField(..), InField(..)) = (w0.src, w0.dst) { return Error(w0.end) }
+    let mut run = CopyRun(
+        end: w1.end,
+        n: 2,
+        src: w0.src,
+        dst: w0.dst,
+        src_step: ss,
+        dst_step: ds,
+        held: w1.held,
+        bytes: w0.bytes + w1.bytes,
+    )
+    let mut last = w1
+    while let Some(w) = copy_word(p, ops, run.end, run.held) {
+        if stride(last.src, w.src) != Some(ss) || stride(last.dst, w.dst) != Some(ds) { break }
+        run.end = w.end
+        run.n += 1
+        run.held = w.held
+        run.bytes += w.bytes
+        last = w
+    }
+    Ok(run)
+}
+
+// Whether the load or store at `j` takes the address a field or frame access left
+// pending before it.
+fn folded(ops: List[machine.Op], j: u64) -> bool {
+    let mut k = j
+    while k > 0 {
+        k -= 1
+        match ops[k] {
+            machine.Field(..) => return true,
+            machine.Lea(dst: d, ..) if d == machine.R10 => return true,
+            machine.Load(..) | machine.Store(..) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn loc_bit(l: machine.Loc) -> u64 {
+    match l {
+        machine.Reg(r) => reg_bit(r),
+        _ => 0,
+    }
+}
+
+// The registers op `j` reads and writes as encoded, other than through a transfer.
+fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
+    let rax = reg_bit(machine.RAX)
+    let rdx = reg_bit(machine.RDX)
+    let r10 = reg_bit(machine.R10)
+    let r11 = reg_bit(machine.R11)
+    match ops[j] {
+        machine.Enter(..) => (0, r11),
+        machine.Move(dst: d, src: s) => (loc_bit(s), loc_bit(d)),
+        machine.Imm(dst: d, ..) => (0, reg_bit(d)),
+        machine.KeepStatus => (rdx | r10, r10),
+        machine.Site(_) => {
+            let mut used = 0u64
+            if j > 0 {
+                match ops[j - 1] {
+                    machine.Move(dst: machine.Slot(off), src: machine.Reg(r)) if off == p.status => { used = reg_bit(r) }
+                    machine.KeepStatus => { used = r10 }
+                    _ => {}
+                }
+            }
+            (used, rax)
+        }
+        machine.TaskSite(_) => (0, rax),
+        machine.Lea(dst: d, ..) => (0, if d == machine.R10 { 0 } else { reg_bit(d) }),
+        machine.Field(base: b, ..) => (reg_bit(b), 0),
+        machine.Arith(dst: d, src: s, ..) => (reg_bit(d) | reg_bit(s), reg_bit(d)),
+        machine.Wide(..) => (rax | rdx | r10, rax | rdx),
+        machine.Shift(dst: d, ..) => (reg_bit(d) | reg_bit(machine.RCX), reg_bit(d)),
+        machine.Cmp(left: l, right: r) => (reg_bit(l) | reg_bit(r), 0),
+        machine.CmpKey(..) => (rax, 0),
+        machine.Test(r) => (reg_bit(r), 0),
+        machine.Select(dst: d, src: s, ..) => (reg_bit(d) | reg_bit(s), reg_bit(d)),
+        machine.Load(dst: d) => (if folded(ops, j) { 0 } else { r10 }, reg_bit(d)),
+        machine.Store(src: s) => (reg_bit(s) | (if folded(ops, j) { 0 } else { r10 }), 0),
+        machine.LoadByte(dst: d) => (r10, reg_bit(d)),
+        machine.StoreByte(src: s) => (reg_bit(s) | r10, 0),
+        machine.StepOut(..) => (reg_bit(machine.R15), rax | rdx | r10 | r11),
+        machine.Call(..) | machine.TaskEntry(..) => (ALL_REGS & ~(r10 | r11), ALL_REGS),
+        _ => (0, 0),
+    }
+}
+
+// The registers live before op `k` of block `i`, given each block's live-in set.
+fn live_at(p: machine.Plan, ins: List[u64], i: u64, k: u64) -> u64 {
+    let ops = view p.blocks[i].ops
+    let mut live = ALL_REGS
+    let mut j = list.len(ops)
+    while j > k {
+        j -= 1
+        match ops[j] {
+            machine.Jump(to: t) => { live = if t < list.len(ins) { ins[t] } else { ALL_REGS } }
+            machine.Branch(to: t, ..) => { live = live | (if t < list.len(ins) { ins[t] } else { ALL_REGS }) }
+            machine.Ret => { live = ALL_REGS }
+            machine.Trap => { live = 0 }
+            _ => {
+                let (used, defs) = reg_effect(p, ops, j)
+                live = (live & ~defs) | used
+            }
+        }
+    }
+    live
+}
+
+fn live_ins(p: machine.Plan) -> List[u64] {
+    let n = list.len(p.blocks)
+    let mut ins: List[u64] = list.with_capacity(n)
+    for _ in 0u64 .. n { list.push(mut ins, 0u64) }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut i = n
+        while i > 0 {
+            i -= 1
+            let v = live_at(p, ins, i, 0)
+            if v != ins[i] {
+                ins[i] = v
+                changed = true
+            }
+        }
+    }
+    ins
+}
+
+// `op reg, [rbp + index + d]`.
+fn indexed_op(mut a: Asm, opcode: u8, reg: u8, index: u8, d: i64) -> Result[(), EncodeFault] {
+    let short = d >= -128 && d <= 127
+    start(mut a)
+    byte(mut a, 0x48 | ((reg >> 3) << 2) | ((index >> 3) << 1))?
+    byte(mut a, opcode)?
+    byte(mut a, modrm(if short { 1 } else { 2 }, reg, 4))?
+    byte(mut a, ((index & 7) << 3) | machine.RBP)?
+    if short {
+        let b: i8 = int.narrow(d)
+        return byte(mut a, int.truncate(b))
+    }
+    let Some(bits) = rel32(d) else { return Error(Full) }
+    le32(mut a, bits)
+}
+
+// `add` (group 0) or `sub` (group 5) of `amount` to register `r`.
+fn adjust(mut a: Asm, r: u8, group: u8, amount: u32) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, rex(true, 0, r))?
+    byte(mut a, if amount <= 127 { 0x83 } else { 0x81 })?
+    byte(mut a, modrm(3, group, r))?
+    if amount <= 127 { byte(mut a, int.narrow(amount)) } else { le32(mut a, amount) }
+}
+
+// Whether the address of side `s` rises from word to word.
+fn rises(s: Side, step: i64) -> bool {
+    match s {
+        InSlot(_) => step < 0,
+        InField(..) => step > 0,
+    }
+}
+
+// The first register of the scratch candidates outside `avoid`.
+fn free_reg(avoid: u64) -> Option[u8] {
+    let regs: Inline[u8, 8] = [
+        machine.R11, machine.R10, machine.RDX, machine.RCX,
+        machine.RSI, machine.RDI, machine.R8, machine.R9,
+    ]
+    for i in 0u64 .. 8 {
+        if avoid & reg_bit(regs[i]) == 0 { return Some(regs[i]) }
+    }
+    None
+}
+
+fn side_access(mut a: Asm, opcode: u8, s: Side, rise: bool, up: u8, down: u8, span: i64) -> Result[bool, EncodeFault] {
+    match s {
+        InSlot(off) => {
+            let Some(o): Option[i64] = int.try_narrow(off) else { return Ok(false) }
+            let d = if rise { -8 - o + span } else { -8 - o - span }
+            if rel32(d) == None { return Ok(false) }
+            indexed_op(mut a, opcode, machine.RAX, if rise { up } else { down }, d)?
+        }
+        InField(base: b, offset: off) => field_op(mut a, opcode, machine.RAX, b, int.narrow(off))?,
+    }
+    Ok(true)
+}
+
+// Whether a copied word may begin at `o`.
+fn run_start(o: machine.Op) -> bool {
+    match o {
+        machine.Field(..) => true,
+        machine.Lea(dst: d, ..) => d == machine.R10,
+        machine.Move(dst: machine.Reg(d), src: machine.Slot(_)) => d == machine.RAX,
+        _ => false,
+    }
+}
+
+fn is_slot(s: Side) -> bool {
+    match s {
+        InSlot(_) => true,
+        InField(..) => false,
+    }
+}
+
+// Emit `run` as a counted loop when that is shorter than its unrolled words. Each frame
+// side indexes rbp with a counter that reaches zero after the last word, a field side
+// steps its base and restores it after, and rax ends holding the last word as unrolled.
+// Returns whether it emitted the loop and whether r10 still holds what it held.
+fn copy_loop(mut a: Asm, run: CopyRun, live: u64) -> Result[Option[bool], EncodeFault] {
+    let Some(span): Option[i64] = int.try_narrow(run.n * 8) else { return Ok(None) }
+    if span > 2147483647 { return Ok(None) }
+    let src_up = rises(run.src, run.src_step)
+    let dst_up = rises(run.dst, run.dst_step)
+    let mut avoid = live | reg_bit(machine.RAX)
+    let mut base: Option[(u8, bool)] = None
+    if let InField(base: b, ..) = run.src { base = Some((b, src_up)) }
+    if let InField(base: b, ..) = run.dst { base = Some((b, dst_up)) }
+    if let Some((b, _)) = base { avoid = avoid | reg_bit(b) }
+    let need_up = is_slot(run.src) && src_up || is_slot(run.dst) && dst_up
+    let need_down = is_slot(run.src) && !src_up || is_slot(run.dst) && !dst_up
+    let mut up = machine.RAX
+    let mut down = machine.RAX
+    if need_up {
+        let Some(r) = free_reg(avoid) else { return Ok(None) }
+        up = r
+        avoid = avoid | reg_bit(r)
+    }
+    if need_down {
+        let Some(r) = free_reg(avoid) else { return Ok(None) }
+        down = r
+    }
+    let mark = list.len(a.bytes)
+    let marked = list.len(a.insns)
+    let amount: u32 = int.narrow(span)
+    if need_up {
+        start(mut a)
+        byte(mut a, rex(true, 0, up))?
+        byte(mut a, 0xC7)?
+        byte(mut a, modrm(3, 0, up))?
+        let Some(bits) = rel32(-span) else { return Error(Full) }
+        le32(mut a, bits)?
+    }
+    if need_down {
+        start(mut a)
+        if down >= 8 { byte(mut a, rex(false, 0, down))? }
+        byte(mut a, 0xB8 + (down & 7))?
+        le32(mut a, amount)?
+    }
+    let top = list.len(a.bytes)
+    let fits = side_access(mut a, 0x8B, run.src, src_up, up, down, span)?
+        && side_access(mut a, 0x89, run.dst, dst_up, up, down, span)?
+    if fits {
+        if let Some((b, rise)) = base { adjust(mut a, b, if rise { 0 } else { 5 }, 8)? }
+        if need_up { adjust(mut a, up, 0, 8)? }
+        if need_down { adjust(mut a, down, 5, 8)? }
+        start(mut a)
+        byte(mut a, 0x75)?
+        let back: i64 = int.narrow(top) - int.narrow(list.len(a.bytes) + 1)
+        let b: i8 = int.narrow(back)
+        byte(mut a, int.truncate(b))?
+        if let Some((b, rise)) = base { adjust(mut a, b, if rise { 5 } else { 0 }, amount)? }
+    }
+    if !fits || list.len(a.bytes) - mark >= run.bytes {
+        list.truncate(mut a.bytes, mark)
+        list.truncate(mut a.insns, marked)
+        return Ok(None)
+    }
+    Ok(Some(!(need_up && up == machine.R10 || need_down && down == machine.R10)))
+}
+
 // The member of function `id` at body revision `revision`.
 pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFault] {
     let mut a = Asm(
@@ -748,6 +1128,8 @@ pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, 
         fails: list.new(),
     )
     let mut starts: List[u64] = list.new()
+    // Each block's live-in registers, computed once a copy run needs them.
+    let mut ins: List[u64] = list.new()
     let mut stubs: Map[(u64, u32), u64] = map.new()
     let mut prefix_max: List[u64] = list.with_capacity(list.len(p.blocks) + 1)
     let mut running_max = 0u64
@@ -773,8 +1155,28 @@ pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, 
         let mut field: Option[(u8, u32)] = None
         let mut held: Option[u64] = None
         let mut rem_max = prefix_max[i + 1] - prefix_max[i]
+        let mut resume = 0u64
+        let mut retry = 0u64
         for j in 0u64 .. list.len(blk.ops) {
             rem_max -= op_max_bytes(blk.ops[j])
+            if j < resume { continue }
+            if j >= retry && frame == None && field == None && run_start(blk.ops[j]) {
+                match copy_run(p, blk.ops, j, held) {
+                    Ok(run) => {
+                        retry = run.end
+                        if flags_dead(blk.ops, run.end - 1) {
+                            if list.is_empty(ins) { ins = live_ins(p) }
+                            if let Some(keeps) = copy_loop(mut a, run, live_at(p, ins, i, run.end))? {
+                                held = if keeps { run.held } else { None }
+                                copied = None
+                                resume = run.end
+                                continue
+                            }
+                        }
+                    }
+                    Error(k) => { retry = k }
+                }
+            }
             if let machine.Move(dst: machine.Reg(d), src: machine.Slot(off)) = blk.ops[j] {
                 if d == machine.R10 && held == Some(off) && frame == None && field == None { continue }
             }
