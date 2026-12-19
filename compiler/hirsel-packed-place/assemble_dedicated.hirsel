@@ -1,0 +1,780 @@
+// Dedicated native executable assembly from an admitted Core IR release recipe.
+//
+// Resolves the reachable function closure from the recipe's Serve (or Place
+// factory) export, translates each Core IR function through `core_direct`,
+// remaps direct call targets to global Direct function IDs, selects and checks
+// machine plans, encodes x86-64 members, links them with a Linux `_start`
+// entry through `hcompiler.layout`, and emits a static x86-64 ELF64 image.
+
+pub type RecipeObjects {
+    bodies: Map[Inline[u8, 32], Bytes],
+    groups: Map[Inline[u8, 32], Bytes],
+    packs: Map[Inline[u8, 32], Bytes],
+}
+
+pub type AssembledExecutable {
+    key: DedicatedKey,
+    entry_function: u32,
+    function_count: u64,
+    code_bytes: u64,
+    image: Bytes,
+    image_digest: Inline[u8, 32],
+}
+
+pub type CachedOrAssembled[
+    T,
+] = CacheHit(key: DedicatedKey, value: T) | Assembled(AssembledExecutable)
+
+pub fn empty_objects() -> RecipeObjects {
+    RecipeObjects(bodies: map.new(), groups: map.new(), packs: map.new())
+}
+
+pub fn body_object_hash(raw: Bytes) -> Inline[u8, 32] {
+    hash_single("hirsel.code-body.v13", raw)
+}
+
+pub fn group_object_hash(raw: Bytes) -> Inline[u8, 32] {
+    hash_single("hirsel.code-group.v2", raw)
+}
+
+pub fn member_address(group_hash: Inline[u8, 32], ordinal: u32) -> Inline[u8, 32] {
+    let mut data: Bytes = list.with_capacity(36)
+    put_hash(mut data, group_hash)
+    put_u32(mut data, ordinal)
+    hash_single("hirsel.code-address.v1", data)
+}
+
+fn admission_error_text(err: admission.publication.AdmissionError) -> String {
+    match err {
+        admission.publication.Malformed(msg) => "malformed: \(msg)",
+        admission.publication.Unsupported(msg) => "unsupported: \(msg)",
+        admission.publication.Binding(msg) => "binding: \(msg)",
+        admission.publication.Refused(msg) => "refused: \(msg)",
+        admission.publication.InvalidCoreIr(msg) => "invalid Core IR: \(msg)",
+        admission.publication.Conflict(id) => "conflict: \(id.definition)",
+        admission.publication.IndexIo(msg) => "index I/O: \(msg)",
+        admission.publication.Provider(_) => "provider refusal",
+        admission.publication.Hash(_) => "content hash mismatch",
+        admission.publication.Missing(_) => "missing closure object",
+        admission.publication.Extra(_) => "unexpected extra closure object",
+        admission.publication.Io(_) => "stream I/O error",
+        admission.publication.Limit(..) => "admission limit exceeded",
+    }
+}
+
+// Extract verified loose groups, bodies, and packs from an admitted bundle candidate.
+pub fn objects_from_candidate(
+    c: admission.publication.Candidate,
+    mut d: admission.publication.Debit,
+) -> Result[RecipeObjects, DedicatedError] {
+    let mut objects = empty_objects()
+    let r = view c.recipe
+    for i in 0u64 .. list.len(r.groups) {
+        let obj = view r.groups[i]
+        let raw = match admission.publication.member(c, 2, obj) {
+            Ok(data) => clone(data),
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        map.insert(mut objects.groups, obj.hash, take raw)
+    }
+    for i in 0u64 .. list.len(r.packs) {
+        let obj = view r.packs[i]
+        let raw = match admission.publication.member(c, 0, obj) {
+            Ok(data) => clone(data),
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        map.insert(mut objects.packs, obj.hash, take raw)
+    }
+    for i in 0u64 .. list.len(r.bodies) {
+        let pair = view r.bodies[i]
+        if pair.pack == 0 {
+            let raw = match admission.publication.member(c, 0, pair.body) {
+                Ok(data) => clone(data),
+                Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+            }
+            map.insert(mut objects.bodies, pair.body.hash, take raw)
+        }
+    }
+    let _ = d.decoded
+    Ok(take objects)
+}
+
+type ResolvedGroup {
+    hash: Inline[u8, 32],
+    items: List[admission.publication.GroupMember],
+}
+
+type MemberUnit {
+    group: u64,
+    ordinal: u64,
+    raw: Bytes,
+    decoded: admission.publication.DecodedBody,
+    local_ids: List[Option[u32]],
+}
+
+fn load_groups(
+    recipe: admission.publication.Recipe,
+    objects: RecipeObjects,
+    mut d: admission.publication.Debit,
+) -> Result[(List[ResolvedGroup], Map[Inline[u8, 32], (u64, u64)]), DedicatedError] {
+    let total = list.len(recipe.groups) + list.len(recipe.inline_groups)
+    let mut groups: List[ResolvedGroup] = list.with_capacity(total)
+    for i in 0u64 .. list.len(recipe.groups) {
+        let obj = view recipe.groups[i]
+        let Some(raw) = map.get(objects.groups, obj.hash) else {
+            return Error(MissingObject(obj.hash))
+        }
+        if list.len(raw) != obj.len || group_object_hash(raw) != obj.hash {
+            return Error(AdmissionFailed("group object hash or length mismatch"))
+        }
+        let items = match admission.publication.decode_group(raw, mut d) {
+            Ok(take rows) => take rows,
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        list.push(mut groups, ResolvedGroup(hash: obj.hash, items: take items))
+    }
+    for i in 0u64 .. list.len(recipe.inline_groups) {
+        let (pin, item) = view recipe.inline_groups[i]
+        let mut items: List[admission.publication.GroupMember] = list.with_capacity(1)
+        list.push(mut items, clone(item))
+        list.push(mut groups, ResolvedGroup(hash: pin, items: take items))
+    }
+    let mut addr_to_loc: Map[Inline[u8, 32], (u64, u64)] = map.new()
+    for g in 0u64 .. list.len(groups) {
+        let items = view groups[g].items
+        for ord in 0u64 .. list.len(items) {
+            if ord > 0xffffffffu64 {
+                return Error(InvalidRecipe("group ordinal exceeds u32"))
+            }
+            let addr = member_address(groups[g].hash, int.truncate(ord))
+            if option.is_some(map.get(addr_to_loc, addr)) {
+                return Error(InvalidRecipe("duplicate member address in recipe"))
+            }
+            map.insert(mut addr_to_loc, addr, (g, ord))
+        }
+    }
+    Ok((take groups, take addr_to_loc))
+}
+
+fn load_body_bytes(
+    recipe: admission.publication.Recipe,
+    body_refs: Map[Inline[u8, 32], u64],
+    objects: RecipeObjects,
+    mut packs: Map[u64, admission.publication.Pack],
+    body_hash: Inline[u8, 32],
+    mut d: admission.publication.Debit,
+) -> Result[Bytes, DedicatedError] {
+    let Some(ref_idx) = option.copied(map.get(body_refs, body_hash)) else {
+        return Error(MissingObject(body_hash))
+    }
+    let pair = view recipe.bodies[ref_idx]
+    if pair.pack == 0 {
+        let Some(raw) = map.get(objects.bodies, pair.body.hash) else {
+            return Error(MissingObject(pair.body.hash))
+        }
+        if list.len(raw) != pair.body.len || body_object_hash(raw) != pair.body.hash {
+            return Error(AdmissionFailed("body object hash or length mismatch"))
+        }
+        return Ok(clone(raw))
+    }
+    let pack_idx = pair.pack - 1
+    if pack_idx >= list.len(recipe.packs) {
+        return Error(InvalidRecipe("body pack index out of range"))
+    }
+    if option.is_none(map.get(packs, pack_idx)) {
+        let pack_ref = view recipe.packs[pack_idx]
+        let Some(encoded) = map.get(objects.packs, pack_ref.hash) else {
+            return Error(MissingObject(pack_ref.hash))
+        }
+        if list.len(encoded) != pack_ref.len {
+            return Error(AdmissionFailed("pack length mismatch"))
+        }
+        let inflated = match admission.publication.inflate_pack(encoded, pack_ref.hash, mut d) {
+            Ok(take data) => take data,
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        let decoded_pack = match admission.publication.decode_pack(take inflated, mut d) {
+            Ok(take p) => take p,
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        map.insert(mut packs, pack_idx, take decoded_pack)
+    }
+    let Some(pack) = map.get(packs, pack_idx) else {
+        return Error(InvalidRecipe("decoded pack missing from cache"))
+    }
+    let entry_idx = match admission.publication.pack_entry(pack, pair.body.hash) {
+        Ok(idx) => idx,
+        Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+    }
+    match admission.publication.unpack_body(pack, entry_idx, pair.body, mut d) {
+        Ok(take raw) => Ok(take raw),
+        Error(e) => Error(AdmissionFailed(admission_error_text(e))),
+    }
+}
+
+fn resolve_slot_target(
+    group_idx: u64,
+    group_len: u64,
+    slot: admission.publication.Binding,
+    addr_to_loc: Map[Inline[u8, 32], (u64, u64)],
+) -> Result[(u64, u64), DedicatedError] {
+    match slot {
+        admission.publication.Internal(idx) => {
+            let ord: u64 = int.widen(idx)
+            if ord >= group_len {
+                return Error(InvalidRecipe("internal slot ordinal out of range"))
+            }
+            Ok((group_idx, ord))
+        },
+        admission.publication.External(addr) => {
+            let Some(loc) = option.copied(map.get(addr_to_loc, addr)) else {
+                return Error(InvalidRecipe("unresolved external slot address"))
+            }
+            Ok(loc)
+        },
+        admission.publication.Builtin(
+            _,
+        ) => Error(UnsupportedConstruct(
+            "builtin slot binding is outside Direct dedicated assembly",
+        )),
+        admission.publication.Value(
+            _,
+        ) => Error(UnsupportedConstruct("value constant binding in callable function slot")),
+    }
+}
+
+fn function_label(decoded: admission.publication.DecodedBody, local_idx: u64) -> String {
+    let f = view decoded.module.functions[local_idx]
+    let inst_idx: u64 = int.widen(f.instance)
+    if inst_idx < list.len(decoded.module.tables.instances) {
+        if let Some(id) = view decoded.module.tables.instances[inst_idx].identity {
+            return string.from(id.definition)
+        }
+    }
+    "f\(local_idx)"
+}
+
+fn remap_calls(
+    take ir_body: hcompiler.ir.Body,
+    local_to_global: Map[u32, u32],
+    label: String,
+) -> Result[hcompiler.ir.Body, DedicatedError] {
+    let mut body = take ir_body
+    for i in 0u64 .. list.len(body.calls) {
+        let row = body.calls[i]
+        match row.callee {
+            hcompiler.ir.Direct(local_id) => {
+                let Some(global_id) = option.copied(map.get(local_to_global, local_id)) else {
+                    return Error(InvalidRecipe(
+                        "unresolved direct call target f\(local_id) in \(label)",
+                    ))
+                }
+                body.calls[
+                    i
+                ] = hcompiler.ir.CallRow(
+                    callee: hcompiler.ir.Direct(global_id),
+                    args: row.args,
+                    results: row.results,
+                    fail: row.fail,
+                )
+            },
+            hcompiler.ir.Runtime(_) => {
+                return Error(UnsupportedConstruct("runtime call in \(label)"))
+            },
+            hcompiler.ir.TaskEntry(_) => {
+                return Error(UnsupportedConstruct("task entry call in \(label)"))
+            },
+            _ => {
+                return Error(UnsupportedConstruct("non-direct call target in \(label)"))
+            },
+        }
+    }
+    Ok(take body)
+}
+
+fn build_start_member(
+    entry_id: u32,
+    unit_entry: bool,
+    exit_status: bool,
+) -> Result[hcompiler.member.Member, DedicatedError] {
+    // 1. Initialize r14 to unlimited step budget (0xffffffffffffffff) so Direct `Tick`
+    //    instructions (`sub r14, 1; jb fail`) do not immediately trap.
+    let mut code: Bytes = b"\x49\xbe\xff\xff\xff\xff\xff\xff\xff\xff"
+    // 2. Ignore SIGPIPE via rt_sigaction(13, SIG_IGN) matching `hcompiler.native.start`.
+    list.append(
+        mut code,
+        b"\x48\x83\xec\x20\x31\xc0\x48\x89\x44\x24\x08\x48\x89\x44\x24\x10\x48\x89\x44\x24\x18\xff\xc0\x48\x89\x04\x24\xbf\x0d\x00\x00\x00\x48\x89\xe6\x31\xd2\x41\xba\x08\x00\x00\x00\xb8\x0d\x00\x00\x00\x0f\x05\x48\x83\xc4\x20",
+    )
+    // 3. Call the Serve entry function; its rel32 displacement is patched by `hcompiler.layout`.
+    let call_at = list.len(code)
+    list.append(mut code, b"\xe8\x00\x00\x00\x00")
+    // 4. Test status register rdx; on non-zero failure status jump to uncaught exit (101).
+    let normal: Bytes = if unit_entry {
+        // xor edi, edi; mov eax, 231 (exit_group); syscall
+        b"\x31\xff\xb8\xe7\x00\x00\x00\x0f\x05"
+    } else if exit_status {
+        // Result[(), Exit]: tag in rax, status in r11.
+        b"\x48\x85\xc0\x0f\x85\x09\x00\x00\x00\x31\xff\xb8\xe7\x00\x00\x00\x0f\x05\x4c\x89\xdf\xb8\xe7\x00\x00\x00\x0f\x05"
+    } else {
+        // Scalar return in rax -> exit_group(rax).
+        b"\x48\x89\xc7\xb8\xe7\x00\x00\x00\x0f\x05"
+    }
+    list.append(mut code, b"\x48\x85\xd2\x0f\x85")
+    list.put_word_le(mut code, int.narrow::[u64, u32](list.len(normal)))
+    list.append(mut code, normal)
+    // Uncaught failure exit: mov edi, 101; mov eax, 231 (exit_group); syscall.
+    list.append(mut code, b"\xbf\x65\x00\x00\x00\xb8\xe7\x00\x00\x00\x0f\x05")
+    let decoded = match hcompiler.direct_check.decode(code) {
+        Ok(take insns) => take insns,
+        Error(f) => {
+            let empty: List[hcompiler.member.Reference] = list.new()
+            return Error(LinkFailed(
+                "start member decode failed: \(hcompiler.direct_error.ref_fault_text(empty, f))",
+            ))
+        },
+    }
+    let mut insns: List[u64] = list.with_capacity(list.len(decoded))
+    for i in 0u64 .. list.len(decoded) {
+        list.push(mut insns, decoded[i].at)
+    }
+    let len = list.len(code)
+    let start_member = hcompiler.member.Member(
+        header: hcompiler.member.Header(
+            schema: hcompiler.member.SCHEMA,
+            target: hcompiler.member.X86_64Linux,
+            backend: hcompiler.member.DIRECT,
+            origin: hcompiler.member.Runtime(hcompiler.native.START),
+            revision: 0,
+            sections: 1,
+            limit: 4096,
+        ),
+        bytes: take code,
+        sections: [
+            hcompiler.member.Section(
+                role: hcompiler.member.Code,
+                align: 16,
+                start: 0,
+                len: len,
+                zero: 0,
+            ),
+        ],
+        defs: [
+            hcompiler.member.Def(
+                symbol: hcompiler.member.Runtime(hcompiler.native.START),
+                revision: 0,
+                visibility: hcompiler.member.Exported,
+                section: 0,
+                offset: 0,
+                extent: len,
+                role: hcompiler.member.Code,
+            ),
+        ],
+        refs: [
+            hcompiler.member.Reference(
+                kind: hcompiler.member.CallRel32,
+                section: 0,
+                insn: call_at,
+                field: call_at + 1,
+                width: 4,
+                addend: -4,
+                pc: hcompiler.member.FieldStart,
+                target: hcompiler.member.Function(entry_id),
+            ),
+        ],
+        exec: hcompiler.member.Exec(
+            entry: 0,
+            frame: 0,
+            status: 0,
+            insns: take insns,
+            calls: [call_at],
+            returns: [],
+            fails: [],
+        ),
+    )
+    match hcompiler.member.validate(start_member) {
+        Ok(()) => Ok(take start_member),
+        Error(
+            f,
+        ) => Error(LinkFailed(
+            "start member invalid: \(hcompiler.direct_error.member_fault_text(f))",
+        )),
+    }
+}
+
+fn elf_segment(
+    mut out: Bytes,
+    flags: u32,
+    offset: u64,
+    address: u64,
+    file_size: u64,
+    mem_size: u64,
+) {
+    list.put_word_le(
+        mut out,
+        if flags == 0 {
+            0u32
+        } else {
+            1u32
+        },
+    )
+    list.put_word_le(mut out, flags)
+    list.put_word_le(mut out, offset)
+    list.put_word_le(mut out, address)
+    list.put_word_le(mut out, address)
+    list.put_word_le(mut out, file_size)
+    list.put_word_le(mut out, mem_size)
+    list.put_word_le(mut out, 4096u64)
+}
+
+// Wrap a linked x86-64 code image in a static Linux ELF64 executable matching
+// `hcompiler.native.elf`'s segment layout (`BASE = 4194304`, `HEADER = 232`,
+// `STATE = 4190208`, entry `BASE + HEADER`).
+fn emit_elf64(code_image: Bytes) -> Result[Bytes, DedicatedError] {
+    let size = hcompiler.native.HEADER + list.len(code_image)
+    if size > hcompiler.layout.LIMIT {
+        return Error(ImageLimitExceeded(size))
+    }
+    let mut out: Bytes = list.with_capacity(size)
+    let ident: List[u8] = [0x7Fu8, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    list.append(mut out, ident)
+    // e_type = ET_EXEC (2), e_machine = EM_X86_64 (0x3E), e_version = 1
+    list.put_word_le(mut out, 2u16)
+    list.put_word_le(mut out, 0x3Eu16)
+    list.put_word_le(mut out, 1u32)
+    // e_entry, e_phoff, e_shoff, e_flags
+    list.put_word_le(mut out, hcompiler.native.BASE + hcompiler.native.HEADER)
+    list.put_word_le(mut out, 64u64)
+    list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, 0u32)
+    // e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx
+    list.put_word_le(mut out, 64u16)
+    list.put_word_le(mut out, 56u16)
+    list.put_word_le(mut out, 3u16)
+    list.put_word_le(mut out, 64u16)
+    list.put_word_le(mut out, 0u16)
+    list.put_word_le(mut out, 0u16)
+    // Segment 0: unused read-only statics slot (PT_NULL).
+    elf_segment(mut out, 0u32, 0, 0, 0, 0)
+    // Segment 1: zero-filled RW runtime state page at STATE.
+    elf_segment(mut out, 6u32, 0, hcompiler.native.STATE, 0, 4096)
+    // Segment 2: R+X code image mapped at BASE (entry at BASE + HEADER).
+    elf_segment(mut out, 5u32, 0, hcompiler.native.BASE, size, size)
+    while list.len(out) < hcompiler.native.HEADER {
+        list.push(mut out, 0u8)
+    }
+    list.append(mut out, code_image)
+    Ok(take out)
+}
+
+fn assemble_with_key(
+    key: DedicatedKey,
+    recipe: admission.publication.Recipe,
+    objects: RecipeObjects,
+    options: DedicatedOptions,
+    limits: admission.publication.Limits,
+) -> Result[AssembledExecutable, DedicatedError] {
+    if options.output_kind != Executable {
+        return Error(UnsupportedConstruct(
+            "dedicated executable assembly requires OutputKind::Executable",
+        ))
+    }
+    if options.backend != Direct {
+        return Error(UnsupportedBackend(backend_name(options.backend)))
+    }
+    if options.target != "x86_64-unknown-linux-gnu" {
+        return Error(UnsupportedTarget(string.from(options.target)))
+    }
+    if !list.is_empty(recipe.foreign_modules) || !list.is_empty(recipe.archives) {
+        return Error(UnsupportedConstruct(
+            "foreign modules and archives require the foreign linker",
+        ))
+    }
+    if !list.is_empty(recipe.prepared) {
+        return Error(UnsupportedConstruct(
+            "prepared library inputs are not supported by Direct dedicated assembly",
+        ))
+    }
+    if !list.is_empty(recipe.launch.grants) {
+        return Error(UnsupportedConstruct(
+            "entry launch grants are not supported by Direct dedicated assembly",
+        ))
+    }
+    let serve_idx = find_serve_export(recipe)?
+    let entry_address = match options.entry_mode {
+        Serve => recipe.exports[serve_idx].target.address,
+        PackedInstall => match view recipe.exports[serve_idx].role {
+            admission.publication.Place(links) => {
+                if list.is_empty(links) {
+                    return Error(InvalidRecipe("Place export lacks factory binding"))
+                }
+                links[0].address
+            },
+            _ => return Error(InvalidOptions("packed install requires a Place")),
+        },
+    }
+    let mut d = admission.publication.debit(limits, key.recipe_root)
+    let (groups, addr_to_loc) = load_groups(recipe, objects, mut d)?
+    let Some(entry_loc) = option.copied(map.get(addr_to_loc, entry_address)) else {
+        return Error(InvalidRecipe("Serve entry address not found in recipe groups"))
+    }
+    let mut body_refs: Map[Inline[u8, 32], u64] = map.new()
+    for i in 0u64 .. list.len(recipe.bodies) {
+        map.insert(mut body_refs, recipe.bodies[i].body.hash, i)
+    }
+    let mut decoded_packs: Map[u64, admission.publication.Pack] = map.new()
+    // BFS over reachable `(group_idx, ordinal)` members in deterministic order.
+    let mut loc_to_unit: Map[(u64, u64), u64] = map.new()
+    let mut queue: List[(u64, u64)] = list.new()
+    map.insert(mut loc_to_unit, entry_loc, 0u64)
+    list.push(mut queue, entry_loc)
+    let mut units: List[MemberUnit] = list.new()
+    let mut member_root_id: Map[(u64, u64), u32] = map.new()
+    let mut next_fn_id = 0u64
+    let mut cursor = 0u64
+    while cursor < list.len(queue) {
+        let loc = queue[cursor]
+        cursor += 1
+        let (g_idx, ord) = loc
+        let grp = view groups[g_idx]
+        let item = view grp.items[ord]
+        let raw = load_body_bytes(recipe, body_refs, objects, mut decoded_packs, item.body, mut d)?
+        let decoded = match admission.publication.decode_body(raw, mut d) {
+            Ok(take body) => take body,
+            Error(e) => return Error(AdmissionFailed(admission_error_text(e))),
+        }
+        if !list.is_empty(decoded.builtins) {
+            return Error(UnsupportedConstruct(
+                "builtin call \(decoded.builtins[0]) is outside Direct dedicated assembly",
+            ))
+        }
+        if !list.is_empty(decoded.constants) {
+            return Error(UnsupportedConstruct(
+                "value constant objects are outside Direct dedicated assembly",
+            ))
+        }
+        if list.len(item.slots) < list.len(decoded.external) {
+            return Error(InvalidRecipe(
+                "group binding slot count smaller than body external declarations",
+            ))
+        }
+        if list.is_empty(decoded.module.functions)
+            || option.is_none(decoded.module.functions[0].body) {
+            return Error(InvalidRecipe("body root function f0 lacks a LocalBody"))
+        }
+        if cursor == 1 {
+            let entry_sig_idx: u64 = int.widen(decoded.module.functions[0].signature)
+            let entry_sig = view decoded.module.tables.signatures[entry_sig_idx]
+            if !list.is_empty(entry_sig.params) {
+                return Error(UnsupportedConstruct(
+                    "dedicated Direct entry function must take zero parameters",
+                ))
+            }
+        }
+        let mut local_ids: List[
+            Option[u32],
+        ] = list.with_capacity(list.len(decoded.module.functions))
+        for f_idx in 0u64 .. list.len(decoded.module.functions) {
+            if option.is_some(decoded.module.functions[f_idx].body) {
+                if next_fn_id >= 0xfffffffeu64 {
+                    return Error(LinkFailed("function ID space exhausted"))
+                }
+                let gid: u32 = int.truncate(next_fn_id)
+                next_fn_id += 1
+                if f_idx == 0 {
+                    map.insert(mut member_root_id, loc, gid)
+                }
+                list.push(mut local_ids, Some(gid))
+            } else {
+                list.push(mut local_ids, None)
+            }
+        }
+        for s in 0u64 .. list.len(decoded.external) {
+            let target_loc = resolve_slot_target(
+                g_idx,
+                list.len(grp.items),
+                item.slots[s],
+                addr_to_loc,
+            )?
+            if option.is_none(map.get(loc_to_unit, target_loc)) {
+                map.insert(mut loc_to_unit, target_loc, list.len(queue))
+                list.push(mut queue, target_loc)
+            }
+        }
+        list.push(
+            mut units,
+            MemberUnit(
+                group: g_idx,
+                ordinal: ord,
+                raw: take raw,
+                decoded: take decoded,
+                local_ids: take local_ids,
+            ),
+        )
+    }
+    let Some(entry_fn_id) = option.copied(map.get(member_root_id, entry_loc)) else {
+        return Error(InvalidRecipe("entry function global ID missing"))
+    }
+    // Translate, remap direct call IDs, select, check, and encode every reachable function.
+    let mut ir_bodies: List[hcompiler.ir.Body] = list.with_capacity(next_fn_id)
+    let mut compiled: List[hcompiler.member.Member] = list.with_capacity(next_fn_id)
+    for u_idx in 0u64 .. list.len(units) {
+        let u = view units[u_idx]
+        let grp = view groups[u.group]
+        let item = view grp.items[u.ordinal]
+        let mut local_to_global: Map[u32, u32] = map.new()
+        for f_idx in 0u64 .. list.len(u.local_ids) {
+            if let Some(gid) = u.local_ids[f_idx] {
+                map.insert(mut local_to_global, int.truncate(f_idx), gid)
+            }
+        }
+        for s in 0u64 .. list.len(u.decoded.external) {
+            let ext_local = u.decoded.external[s]
+            let target_loc = resolve_slot_target(
+                u.group,
+                list.len(grp.items),
+                item.slots[s],
+                addr_to_loc,
+            )?
+            let Some(target_gid) = option.copied(map.get(member_root_id, target_loc)) else {
+                return Error(InvalidRecipe("resolved external target missing global ID"))
+            }
+            map.insert(mut local_to_global, ext_local, target_gid)
+        }
+        for f_idx in 0u64 .. list.len(u.local_ids) {
+            let Some(gid) = u.local_ids[f_idx] else {
+                continue
+            }
+            let label = function_label(u.decoded, f_idx)
+            let translated = match core_direct.translate(u.raw, u.decoded.module, f_idx) {
+                Ok(take b) => take b,
+                Error(
+                    why,
+                ) => return Error(CoreTranslateFailed(function: take label, message: take why)),
+            }
+            let remapped = remap_calls(take translated, local_to_global, label)?
+            let plan = match hcompiler.direct.select(remapped) {
+                Ok(take p) => take p,
+                Error(
+                    e,
+                ) => return Error(DirectSelectFailed(
+                    function: take label,
+                    message: hcompiler.direct_error.select_error_text(
+                        e,
+                        hcompiler.ir.names(remapped),
+                    ),
+                )),
+            }
+            if let Error(f) = hcompiler.direct_check.plan(remapped, plan) {
+                return Error(DirectCheckFailed(
+                    function: take label,
+                    message: hcompiler.direct_error.check_fault_text(f),
+                ))
+            }
+            let encoded = match hcompiler.x86_64.encode(plan, gid, 0) {
+                Ok(take m) => take m,
+                Error(
+                    f,
+                ) => return Error(EncodeFailed(
+                    function: take label,
+                    message: hcompiler.direct_error.x86_encode_text(f),
+                )),
+            }
+            for r_idx in 0u64 .. list.len(encoded.refs) {
+                match encoded.refs[r_idx].target {
+                    hcompiler.member.Function(_) => {},
+                    sym => return Error(UnsupportedConstruct(
+                        "unresolved symbol \(hcompiler.direct_error.symbol_text(sym)) in \(label)",
+                    )),
+                }
+            }
+            list.push(mut ir_bodies, take remapped)
+            list.push(mut compiled, take encoded)
+        }
+    }
+    // Independently verify all decoded instruction boundaries and call references.
+    match hcompiler.direct_check.object_references(ir_bodies, compiled) {
+        Ok(imports) => {
+            if imports != 0 {
+                return Error(UnsupportedConstruct("unresolved runtime imports in compiled members"))
+            }
+        },
+        Error(
+            (idx, fault),
+        ) => return Error(LinkFailed(hcompiler.direct_error.member_ref_error(
+            "member \(idx)",
+            compiled,
+            idx,
+            fault,
+        ))),
+    }
+    let start_member = build_start_member(
+        entry_fn_id,
+        recipe.launch.unit,
+        recipe.launch.exit_status,
+    )?
+    let mut members: List[hcompiler.member.Member] = list.with_capacity(list.len(compiled) + 1)
+    list.push(mut members, take start_member)
+    for i in 0u64 .. list.len(compiled) {
+        list.push(mut members, clone(compiled[i]))
+    }
+    let linked = match hcompiler.layout.link(
+        hcompiler.layout.Plan(cell: 16, fill: 0xCC),
+        take members,
+    ) {
+        Ok(take l) => take l,
+        Error(fault) => return Error(LinkFailed(hcompiler.direct_error.link_fault_text(fault))),
+    }
+    let code_bytes = list.len(linked.image)
+    let elf = emit_elf64(linked.image)?
+    let image_digest = std.sha256.hash(elf)
+    Ok(AssembledExecutable(
+        key: key,
+        entry_function: entry_fn_id,
+        function_count: next_fn_id,
+        code_bytes: code_bytes,
+        image: take elf,
+        image_digest: image_digest,
+    ))
+}
+
+// Assemble a dedicated native x86-64 Linux ELF64 executable from an admitted Core IR recipe.
+pub fn assemble_dedicated(
+    recipe_root: Inline[u8, 32],
+    recipe: admission.publication.Recipe,
+    objects: RecipeObjects,
+    options: DedicatedOptions,
+    limits: admission.publication.Limits,
+) -> Result[AssembledExecutable, DedicatedError] {
+    let key = dedicated_assembly_key(recipe_root, recipe, options)?
+    assemble_with_key(key, recipe, objects, options, limits)
+}
+
+// Compute the exact Dedicated cache key, check `lookup(key)`, and return a cache hit
+// without compiling or linking; on a miss, assemble the executable and return `Assembled`.
+pub fn assemble_image_or_cached[T](
+    recipe_root: Inline[u8, 32],
+    recipe: admission.publication.Recipe,
+    objects: RecipeObjects,
+    options: DedicatedOptions,
+    limits: admission.publication.Limits,
+    lookup: scoped fn(DedicatedKey) -> Result[Option[T], DedicatedError],
+) -> Result[CachedOrAssembled[T], DedicatedError] {
+    let key = dedicated_assembly_key(recipe_root, recipe, options)?
+    if let Some(take hit) = lookup(key)? {
+        return Ok(CacheHit(key: key, value: take hit))
+    }
+    let assembled = assemble_with_key(key, recipe, objects, options, limits)?
+    Ok(Assembled(take assembled))
+}
+
+// Assemble directly from a decoded `HIRSCLOS` closure bundle candidate.
+pub fn assemble_candidate(
+    recipe_root: Inline[u8, 32],
+    candidate: admission.publication.Candidate,
+    options: DedicatedOptions,
+    limits: admission.publication.Limits,
+) -> Result[AssembledExecutable, DedicatedError] {
+    let mut d = admission.publication.debit(limits, recipe_root)
+    let objects = objects_from_candidate(candidate, mut d)?
+    assemble_dedicated(recipe_root, candidate.recipe, objects, options, limits)
+}
