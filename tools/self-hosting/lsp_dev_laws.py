@@ -286,16 +286,8 @@ def verify_lsp(hirsel: Path | None = None, staged: Path | None = None) -> None:
             for fd in pipes:
                 os.close(fd)
 
-        # 3. Command table parity on `lsp`.
-        for args, want_rc, needle in (
-            (["help", "lsp"], 0, b"Usage: hirsel lsp"),
-            (["lsp", "--help"], 0, b"Usage: hirsel lsp"),
-            (["lsp", "--bogus"], 2, b"unknown option `--bogus`"),
-            (["lsp", "--json"], 2, b'"code":"invalid_input"'),
-            (["lsp", "extra"], 2, b"unexpected argument `extra` for lsp"),
-        ):
-            r = subprocess.run([str(hirsel), *args], cwd=project, env=clean_env, capture_output=True, timeout=30)
-            assert r.returncode == want_rc and needle in (r.stdout + r.stderr), (args, r.returncode, r.stdout, r.stderr)
+        # 3. `lsp` command-table parity is covered natively by
+        #    compiler/hirsel-cli-args/cli_contract_laws.hirsel (lsp_and_prepared_run_cli_contract_parity).
 
         # 4. Relocated staged dir self-boots directly with empty env and resolves current installed paths dynamically.
         reloc = base / "relocated"
