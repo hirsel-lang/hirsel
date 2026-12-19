@@ -1,0 +1,395 @@
+// Native @test laws for Slice 1 of local/hirsel_workspace_analysis.
+
+fn find_offset(haystack: Bytes, needle: Bytes) -> u64 {
+    let hn = list.len(haystack)
+    let nn = list.len(needle)
+    if nn == 0 || nn > hn {
+        return 0
+    }
+    for i in 0u64 .. hn - nn + 1 {
+        let mut ok = true
+        for j in 0u64 .. nn {
+            if haystack[i + j] != needle[j] {
+                ok = false;
+                break
+            }
+        }
+        if ok {
+            return i
+        }
+    }
+    fail("needle not found in test fixture")
+}
+
+fn minimal_std_capture() -> Bytes {
+    let std_manifest =
+        b"pkg_v1.Package(name: \"std\", version: \"1.0.0\", charge: ChargeV1, sources: [(\"util.hirsel\", \"util\")], dependencies: [])\n"
+    let std_util = b"pub fn inc(x: u64) -> u64 { x + 1u64 }\n"
+    let mut cap: Bytes = list.new()
+    workspace.record_capture_file(mut cap, "hirsel.hcfg", std_manifest)
+    workspace.record_capture_file(mut cap, "util.hirsel", std_util)
+    take cap
+}
+
+@test
+fn single_root_open_edit_and_diagnostics_projection() -> Result[(), ()] {
+    let manifest =
+        b"pkg_v1.Package(name: \"local/fixture\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    let bad_src = b"pub fn answer() -> u64 {\n    missing_symbol\n}\n"
+    let snap = workspace.WorkspaceSnapshot(
+        members: [
+            workspace.WorkspaceMember(
+                directory: clone(workspace.ROOT_MEMBER),
+                files: [
+                    workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                    workspace.WorkspaceFile(path: "main.hirsel", content: clone(bad_src)),
+                ],
+            ),
+        ],
+        root_manifest: None,
+        root_lock: None,
+        root_test_lock: None,
+        include_tests: false,
+    )
+
+    let mut ws = workspace.new()
+    workspace.open(mut ws, take snap)
+    let d1 = workspace.diagnostics(ws)
+    assert(list.len(d1.members) == 1)
+    assert(list.len(d1.members[0].rows) == 1)
+    assert(d1.members[0].rows[0].rule == "LANG-7")
+    assert(d1.members[0].rows[0].message == "name `missing_symbol` was not found")
+    assert(d1.members[0].rows[0].at.file == "__root__/main.hirsel")
+    assert(d1.members[0].rows[0].at.line == 2)
+    assert(d1.members[0].rows[0].at.column == 5)
+    assert(option.is_some(view d1.members[0].rows[0].facts_json))
+    let rev1 = clone(d1.revision)
+
+    let clean_src = b"pub fn answer() -> u64 {\n    42u64\n}\n"
+    workspace.edit(
+        mut ws,
+        [
+            workspace.PutFile(
+                directory: clone(workspace.ROOT_MEMBER),
+                file: workspace.WorkspaceFile(path: "main.hirsel", content: clone(clean_src)),
+            ),
+        ],
+    )
+    let d2 = workspace.diagnostics(ws)
+    assert(d2.revision != rev1)
+    assert(list.is_empty(d2.members[0].rows))
+    assert(workspace.source_bytes(ws, "main.hirsel") == Some(clone(clean_src)))
+
+    let type_err = b"pub fn answer() -> u64 {\n    true\n}\n"
+    workspace.edit(
+        mut ws,
+        [
+            workspace.PutFile(
+                directory: clone(workspace.ROOT_MEMBER),
+                file: workspace.WorkspaceFile(path: "main.hirsel", content: clone(type_err)),
+            ),
+        ],
+    )
+    let d3 = workspace.diagnostics(ws)
+    assert(list.len(d3.members[0].rows) == 1)
+    assert(d3.members[0].rows[0].rule == "LANG-11")
+    assert(d3.members[0].rows[0].declared == Some("bool"))
+    assert(d3.members[0].rows[0].required == Some("u64"))
+
+    let own7_src =
+        b"fn bump(mut x: u64) { x += 1u64 }\npub fn caller() -> u64 {\n    let mut n = 1u64\n    bump(n)\n    n\n}\n"
+    workspace.edit(
+        mut ws,
+        [
+            workspace.PutFile(
+                directory: clone(workspace.ROOT_MEMBER),
+                file: workspace.WorkspaceFile(path: "main.hirsel", content: take own7_src),
+            ),
+        ],
+    )
+    let d4 = workspace.diagnostics(ws)
+    assert(list.len(d4.members[0].rows) == 1)
+    assert(d4.members[0].rows[0].rule == "OWN-7")
+    assert(list.len(d4.members[0].rows[0].fixes) == 1)
+    assert(d4.members[0].rows[0].fixes[0].applicability == workspace.SafeFix)
+    assert(d4.members[0].rows[0].fixes[0].edits[0].new_text == "mut ")
+    Ok(())
+}
+
+@test
+fn multi_member_open_visibility_edit_and_incremental_body_cache() -> Result[(), ()] {
+    let root_manifest = b"pkg_v1.Workspace(members: [\"app\", \"lib\"])\n"
+    let lib_manifest =
+        b"pkg_v1.Package(name: \"local/lib\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"lib.hirsel\", \"lib\")], dependencies: [])\n"
+    let app_manifest =
+        b"pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))])\n"
+    let lib_priv = b"fn secret_val() -> u64 { 7u64 }\n"
+    let app_src =
+        b"pub fn main_val() -> u64 {\n    lib.secret_val()\n}\npub fn untouched() -> u64 {\n    99u64\n}\n"
+
+    let snap = workspace.WorkspaceSnapshot(
+        members: [
+            workspace.WorkspaceMember(
+                directory: "app",
+                files: [
+                    workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(app_manifest)),
+                    workspace.WorkspaceFile(path: "main.hirsel", content: clone(app_src)),
+                ],
+            ),
+            workspace.WorkspaceMember(
+                directory: "lib",
+                files: [
+                    workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(lib_manifest)),
+                    workspace.WorkspaceFile(path: "lib.hirsel", content: clone(lib_priv)),
+                ],
+            ),
+        ],
+        root_manifest: Some(clone(root_manifest)),
+        root_lock: None,
+        root_test_lock: None,
+        include_tests: false,
+    )
+
+    let mut ws = workspace.new()
+    workspace.open(mut ws, take snap)
+    let d1 = workspace.diagnostics(ws)
+    assert(list.len(d1.members) == 2)
+    assert(!list.is_empty(d1.members[0].rows))
+    assert(list.is_empty(d1.members[1].rows))
+
+    let lib_pub = b"pub fn secret_val() -> u64 { 7u64 }\n"
+    workspace.edit(
+        mut ws,
+        [
+            workspace.PutFile(
+                directory: "lib",
+                file: workspace.WorkspaceFile(path: "lib.hirsel", content: take lib_pub),
+            ),
+        ],
+    )
+    let d2 = workspace.diagnostics(ws)
+    assert(list.is_empty(d2.members[0].rows))
+    assert(list.is_empty(d2.members[1].rows))
+
+    let app_src2 =
+        b"pub fn main_val() -> u64 {\n    lib.secret_val() + 1u64\n}\npub fn untouched() -> u64 {\n    99u64\n}\n"
+    workspace.edit(
+        mut ws,
+        [
+            workspace.PutFile(
+                directory: "app",
+                file: workspace.WorkspaceFile(path: "main.hirsel", content: take app_src2),
+            ),
+        ],
+    )
+    let d3 = workspace.diagnostics(ws)
+    assert(list.is_empty(d3.members[0].rows))
+    let stats = workspace.work_stats(ws)
+    assert(stats.body_hits > 0)
+    Ok(())
+}
+
+@test
+fn include_tests_toggles_test_sources_diagnostics_and_symbols() -> Result[(), ()] {
+    let manifest =
+        b"pkg_v1.Package(name: \"local/tested\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"tests/unit.hirsel\", \"unit\")], grants: [], runs: [])))\n"
+    let main_src = b"pub fn base() -> u64 { 10u64 }\n"
+    let bad_test =
+        b"fn test_only_helper() -> u64 { 9u64 }\n@test\nfn broken() -> Result[(), ()] {\n    let _ = missing_in_test\n    Ok(())\n}\n"
+
+    let snap = workspace.WorkspaceSnapshot(
+        members: [
+            workspace.WorkspaceMember(
+                directory: clone(workspace.ROOT_MEMBER),
+                files: [
+                    workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                    workspace.WorkspaceFile(path: "main.hirsel", content: clone(main_src)),
+                    workspace.WorkspaceFile(path: "tests/unit.hirsel", content: clone(bad_test)),
+                ],
+            ),
+        ],
+        root_manifest: None,
+        root_lock: None,
+        root_test_lock: None,
+        include_tests: false,
+    )
+
+    let mut ws = workspace.new()
+    workspace.open(mut ws, take snap)
+    assert(!workspace.include_tests(ws))
+    let d_off = workspace.diagnostics(ws)
+    assert(list.is_empty(d_off.members[0].rows))
+    assert(workspace.definition_by_name(ws, "test_only_helper").resolution == workspace.NotFound)
+
+    workspace.edit(mut ws, [workspace.SetIncludeTests(true)])
+    assert(workspace.include_tests(ws))
+    let d_on = workspace.diagnostics(ws)
+    assert(list.len(d_on.members[0].rows) == 1)
+    assert(d_on.members[0].rows[0].rule == "LANG-7")
+    assert(d_on.members[0].rows[0].at.file == "__root__/tests/unit.hirsel")
+
+    let fixed_test =
+        b"fn test_only_helper() -> u64 { main.base() + 1u64 }\n@test\nfn works() -> Result[(), ()] {\n    assert(test_only_helper() == 11u64)\n    Ok(())\n}\n"
+    workspace.edit(
+        mut ws,
+        [
+            workspace.PutFile(
+                directory: clone(workspace.ROOT_MEMBER),
+                file: workspace.WorkspaceFile(path: "tests/unit.hirsel", content: take fixed_test),
+            ),
+        ],
+    )
+    let d_fixed = workspace.diagnostics(ws)
+    assert(list.is_empty(d_fixed.members[0].rows))
+    let def = workspace.definition_by_name(ws, "test_only_helper")
+    assert(def.resolution == workspace.Resolved)
+    assert(def.symbol == Some("local/tested@0/unit/test_only_helper"))
+    assert(list.len(def.sites) == 1)
+    assert(def.sites[0].path == "__root__/tests/unit.hirsel")
+    Ok(())
+}
+
+@test
+fn in_memory_std_capture_and_verified_published_pin_work() -> Result[(), ()] {
+    let pin_root = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    let manifest =
+        b"pkg_v1.Package(name: \"local/consumer\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: [])), (\"ext\", Published(package: \"pkg.example/ext\", major: 1, root: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\", locator: Store, authority: []))])\n"
+    let main_src = b"pub fn run() -> u64 {\n    std.util.inc(ext.ext_val())\n}\n"
+    let ext_pin = hcompiler.check.VerifiedArchive(
+        id: "pkg.example/ext@1",
+        root: clone(pin_root),
+        root_module: "ext",
+        aliases: list.new(),
+        units: [
+            hcompiler.check.VerifiedArchiveUnit(
+                name: "published@pkg.example/ext@1/ext.hirsel",
+                module: ["ext"],
+                content: b"pub fn ext_val() -> u64 { 100u64 }\n",
+            ),
+        ],
+        comptime: hcompiler.check.Comptime(
+            steps: 1000000,
+            bytes: 1048576,
+            activations: 64,
+            package_steps: 10000000,
+        ),
+    )
+
+    let mut ws = workspace.new()
+    workspace.set_std(mut ws, Ok(minimal_std_capture()))
+    workspace.set_published(mut ws, [take ext_pin])
+    workspace.open(
+        mut ws,
+        workspace.WorkspaceSnapshot(
+            members: [
+                workspace.WorkspaceMember(
+                    directory: clone(workspace.ROOT_MEMBER),
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                        workspace.WorkspaceFile(path: "main.hirsel", content: clone(main_src)),
+                    ],
+                ),
+            ],
+            root_manifest: None,
+            root_lock: None,
+            root_test_lock: None,
+            include_tests: false,
+        ),
+    )
+    let d1 = workspace.diagnostics(ws)
+    assert(d1.members[0].coverage == workspace.CoverageComplete)
+    assert(list.is_empty(d1.members[0].rows))
+
+    let ext_def = workspace.definition_by_name(ws, "ext_val")
+    assert(ext_def.resolution == workspace.Resolved)
+    assert(ext_def.symbol == Some("pkg.example/ext@1/ext/ext_val"))
+    assert(list.len(ext_def.sites) == 1)
+    assert(ext_def.sites[0].path == "published@pkg.example/ext@1/ext.hirsel")
+
+    workspace.set_published(mut ws, list.new())
+    workspace.edit(mut ws, list.new())
+    let d2 = workspace.diagnostics(ws)
+    assert(list.len(d2.members[0].rows) == 1)
+    Ok(())
+}
+
+@test
+fn definition_cursor_and_symbol_name_resolution_laws() -> Result[(), ()] {
+    let root_manifest = b"pkg_v1.Workspace(members: [\"app\", \"lib\"])\n"
+    let lib_manifest =
+        b"pkg_v1.Package(name: \"local/lib\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"lib.hirsel\", \"lib\")], dependencies: [])\n"
+    let app_manifest =
+        b"pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))])\n"
+    let lib_src = b"pub fn compute(x: u64) -> u64 { x + 1u64 }\npub fn shared() -> u64 { 1u64 }\n"
+    let app_src =
+        b"pub fn shared() -> u64 { 2u64 }\npub fn use_it(val: u64) -> u64 {\n    let doubled = val + val\n    lib.compute(doubled)\n}\n"
+
+    let mut ws = workspace.new()
+    workspace.open(
+        mut ws,
+        workspace.WorkspaceSnapshot(
+            members: [
+                workspace.WorkspaceMember(
+                    directory: "app",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(app_manifest)),
+                        workspace.WorkspaceFile(path: "main.hirsel", content: clone(app_src)),
+                    ],
+                ),
+                workspace.WorkspaceMember(
+                    directory: "lib",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(lib_manifest)),
+                        workspace.WorkspaceFile(path: "lib.hirsel", content: clone(lib_src)),
+                    ],
+                ),
+            ],
+            root_manifest: Some(clone(root_manifest)),
+            root_lock: None,
+            root_test_lock: None,
+            include_tests: false,
+        ),
+    )
+    let diag = workspace.diagnostics(ws)
+    assert(list.is_empty(diag.members[0].rows))
+    assert(list.is_empty(diag.members[1].rows))
+
+    let call_off = find_offset(app_src, b"compute")
+    let def_cur = workspace.definition_at(ws, "app/main.hirsel", call_off)
+    assert(def_cur.resolution == workspace.Resolved)
+    assert(def_cur.symbol == Some("local/lib@0/lib/compute"))
+    assert(def_cur.kind == Some(workspace.FnSymbol))
+    assert(list.len(def_cur.sites) == 1)
+    assert(def_cur.sites[0].path == "lib/lib.hirsel")
+    assert(def_cur.sites[0].line == 1)
+
+    let local_use = find_offset(app_src, b"doubled)")
+    let def_loc = workspace.definition_at(ws, "app/main.hirsel", local_use)
+    assert(def_loc.resolution == workspace.Resolved)
+    assert(def_loc.kind == Some(workspace.LocalSymbol))
+    assert(def_loc.sites[0].path == "app/main.hirsel")
+    assert(def_loc.sites[0].line == 3)
+
+    let by_short = workspace.definition_by_name(ws, "compute")
+    assert(by_short.resolution == workspace.Resolved)
+    assert(by_short.symbol == Some("local/lib@0/lib/compute"))
+
+    let by_full = workspace.definition_by_name(ws, "local/lib@0/lib/compute")
+    assert(by_full.resolution == workspace.Resolved)
+    assert(by_full.symbol == Some("local/lib@0/lib/compute"))
+
+    let amb = workspace.definition_by_name(ws, "shared")
+    assert(
+        amb.resolution
+            == workspace.Ambiguous(["local/app@0/main/shared", "local/lib@0/lib/shared"]),
+    )
+    assert(amb.symbol == None)
+
+    let disamb = workspace.definition_by_name(ws, "lib/shared")
+    assert(disamb.resolution == workspace.Resolved)
+    assert(disamb.symbol == Some("local/lib@0/lib/shared"))
+
+    let miss = workspace.definition_by_name(ws, "does_not_exist")
+    assert(miss.resolution == workspace.NotFound)
+    Ok(())
+}

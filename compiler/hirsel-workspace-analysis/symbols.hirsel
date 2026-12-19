@@ -1,0 +1,714 @@
+// Symbol indexing, canonical identity resolution, and Definition queries (cursor & symbol-name).
+
+type TargetKey: key =
+    FnKey(u32)
+    | ConstKey(u32)
+    | RecordKey(u32)
+    | SumKey(u32)
+    | VariantKey(sum: u32, tag: u32)
+    | FieldKey(record: u32, field: u32)
+    | LocalKey(u32)
+
+fn range_lo(r: source.syntax.Range) -> u64 {
+    int.widen(r.start)
+}
+
+fn range_hi(r: source.syntax.Range) -> u64 {
+    int.widen(r.start) + int.widen(r.len)
+}
+
+fn tok_text_sym(m: source.syntax.Module, t: u32) -> String {
+    if t == source.syntax.NO_TOKEN {
+        return ""
+    }
+    let sp = source.syntax.token(m, t).span
+    let s: u64 = int.widen(sp.start)
+    let e = s + int.widen(sp.len)
+    if e > list.len(m.source) {
+        return ""
+    }
+    match string.from_utf8(clone(list.slice(m.source, s, e))) {
+        Ok(take out) => out,
+        Error(_) => "",
+    }
+}
+
+fn tok_span_sym(m: source.syntax.Module, t: u32) -> (u64, u64) {
+    let sp = source.syntax.token(m, t).span
+    let s: u64 = int.widen(sp.start)
+    (s, s + int.widen(sp.len))
+}
+
+fn span_contains_sym(start: u64, end: u64, offset: u64) -> bool {
+    offset >= start && offset <= end
+}
+
+fn str_contains_byte(s: String, needle: u8) -> bool {
+    let b = string.as_bytes(s)
+    for i in 0u64 .. list.len(b) {
+        if b[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn selector_matches(identity: String, selector: String) -> bool {
+    if string.is_empty(selector) {
+        return false
+    }
+    if identity == selector {
+        return true
+    }
+    if !str_contains_byte(selector, b'@') {
+        return std.string.ends_with(identity, "/\(selector)")
+    }
+    false
+}
+
+fn unit_pkg_prefix(m: source.syntax.Module, unit_idx: u32) -> String {
+    let uid: u64 = int.widen(unit_idx)
+    if uid >= list.len(m.units) {
+        return ""
+    }
+    let u = view m.units[uid]
+    let pid: u64 = int.widen(u.package)
+    let mut out = if pid < list.len(m.packages) {
+        clone(m.packages[pid].id)
+    } else {
+        string.new()
+    }
+    for seg in u.module {
+        if !string.is_empty(out) {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, seg)
+    }
+    take out
+}
+
+fn unit_is_builtin(m: source.syntax.Module, unit_idx: u32) -> bool {
+    let uid: u64 = int.widen(unit_idx)
+    if uid >= list.len(m.units) {
+        return true
+    }
+    let pid: u64 = int.widen(m.units[uid].package)
+    if pid >= list.len(m.packages) {
+        return true
+    }
+    let id = view m.packages[pid].id
+    id == "core" || id == "std@1" || string.is_empty(id)
+}
+
+fn decl_identity(m: source.syntax.Module, unit_idx: u32, name: String) -> String {
+    let prefix = unit_pkg_prefix(m, unit_idx)
+    if string.is_empty(prefix) {
+        clone(name)
+    } else {
+        "\(prefix)/\(name)"
+    }
+}
+
+fn fn_identity(m: source.syntax.Module, fi: u64) -> String {
+    let f = view m.functions[fi]
+    decl_identity(m, f.unit, tok_text_sym(m, f.name))
+}
+
+fn const_identity(m: source.syntax.Module, ci: u64) -> String {
+    let c = view m.constants[ci]
+    decl_identity(m, c.unit, tok_text_sym(m, c.name))
+}
+
+fn record_identity(m: source.syntax.Module, ri: u64) -> String {
+    let r = view m.records[ri]
+    decl_identity(m, r.unit, tok_text_sym(m, r.name))
+}
+
+fn sum_identity(m: source.syntax.Module, si: u64) -> String {
+    let s = view m.sums[si]
+    decl_identity(m, s.unit, tok_text_sym(m, s.name))
+}
+
+fn variant_identity(m: source.syntax.Module, si: u64, tag: u64) -> String {
+    let s = view m.sums[si]
+    let v = view m.variants[range_lo(s.variants) + tag]
+    "\(sum_identity(m, si))/\(tok_text_sym(m, v.name))"
+}
+
+fn field_identity(m: source.syntax.Module, ri: u64, fi: u64) -> String {
+    let fld = view m.fields[fi]
+    if ri < list.len(m.records) {
+        return "\(record_identity(m, ri))/\(tok_text_sym(m, fld.name))"
+    }
+    tok_text_sym(m, fld.name)
+}
+
+fn find_record_for_field(m: source.syntax.Module, field_idx: u32) -> Option[u32] {
+    let fi: u64 = int.widen(field_idx)
+    for ri in 0u64 .. list.len(m.records) {
+        let r = view m.records[ri]
+        let lo = range_lo(r.fields)
+        let hi = range_hi(r.fields)
+        if fi >= lo && fi < hi {
+            return Some(int.narrow(ri))
+        }
+    }
+    None
+}
+
+fn raw_span_to_site(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    raw_start: u64,
+    raw_end: u64,
+    sel_start: u64,
+    sel_end: u64,
+    declaration: bool,
+) -> Option[Site] {
+    for i in 0u64 .. list.len(m.units) {
+        let u = view m.units[i]
+        if sel_start >= u.start && sel_start <= u.start + u.len {
+            if sel_start < u.start + u.len || u.len == 0 || i + 1 == list.len(m.units) {
+                let unit_bytes = list.slice(m.source, u.start, u.start + u.len)
+                let rs = if raw_start >= u.start {
+                    raw_start - u.start
+                } else {
+                    0u64
+                }
+                let re_raw = if raw_end >= u.start {
+                    raw_end - u.start
+                } else {
+                    rs
+                }
+                let re = if re_raw > u.len {
+                    u.len
+                } else {
+                    re_raw
+                }
+                let ss = if sel_start >= u.start {
+                    sel_start - u.start
+                } else {
+                    0u64
+                }
+                let se_raw = if sel_end >= u.start {
+                    sel_end - u.start
+                } else {
+                    ss
+                }
+                let se = if se_raw > u.len {
+                    u.len
+                } else {
+                    se_raw
+                }
+                let (line, col) = line_col_1based(unit_bytes, ss)
+                let (end_line, end_col) = line_col_1based(unit_bytes, se)
+                return Some(Site(
+                    path: snapshot_unit_path(u.name, is_single_root),
+                    start: rs,
+                    end: re,
+                    selection_start: ss,
+                    selection_end: se,
+                    line: line,
+                    column: col,
+                    end_line: end_line,
+                    end_column: end_col,
+                    declaration: declaration,
+                ))
+            }
+        }
+    }
+    None
+}
+
+fn tok_to_site(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    tok: u32,
+    declaration: bool,
+) -> Option[Site] {
+    if tok == source.syntax.NO_TOKEN {
+        return None
+    }
+    let (ns, ne) = tok_span_sym(m, tok)
+    raw_span_to_site(m, is_single_root, ns, ne, ns, ne, declaration)
+}
+
+fn fn_decl_site(m: source.syntax.Module, is_single_root: bool, fi: u64) -> Option[Site] {
+    let f = view m.functions[fi]
+    let (ns, ne) = tok_span_sym(m, f.name)
+    let mut de = ne
+    if f.body.index != source.syntax.NO_BODY {
+        let bsp = source.syntax.expr_span(m, f.body)
+        let be: u64 = int.widen(bsp.start) + int.widen(bsp.len)
+        if be > de {
+            de = be
+        }
+    }
+    raw_span_to_site(m, is_single_root, ns, de, ns, ne, true)
+}
+
+fn sort_sites(mut sites: List[Site]) {
+    let n = list.len(sites)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 {
+            let cmp = order.compare(sites[j - 1].path, sites[j].path)
+            let swap = match cmp {
+                Greater => true,
+                Equal => {
+                    sites[j - 1].selection_start > sites[j].selection_start
+                        || (
+                            sites[j - 1].selection_start == sites[j].selection_start
+                                && sites[j - 1].selection_end > sites[j].selection_end
+                        )
+                },
+                Less => false,
+            }
+            if !swap {
+                break
+            }
+            let tmp = clone(sites[j - 1])
+            sites[j - 1] = clone(sites[j])
+            sites[j] = take tmp
+            j -= 1
+        }
+    }
+}
+
+fn push_site_unique(mut sites: List[Site], site: Site) {
+    for i in 0u64 .. list.len(sites) {
+        if sites[i].path == site.path
+            && sites[i].selection_start == site.selection_start
+            && sites[i].selection_end == site.selection_end {
+            if site.declaration {
+                sites[i].declaration = true
+            }
+            return
+        }
+    }
+    list.push(mut sites, clone(site))
+}
+
+fn normalize_query_path(path: String, is_single_root: bool) -> String {
+    if is_single_root {
+        if !string.starts_with(path, "\(ROOT_MEMBER)/")
+            && !string.starts_with(path, "std@1/")
+            && !string.starts_with(path, "published@")
+            && !string.starts_with(path, "core.") {
+            return "\(ROOT_MEMBER)/\(path)"
+        }
+    }
+    clone(path)
+}
+
+fn find_unit_for_path(m: source.syntax.Module, is_single_root: bool, path: String) -> Option[u64] {
+    let norm = normalize_query_path(path, is_single_root)
+    for i in 0u64 .. list.len(m.units) {
+        if snapshot_unit_path(m.units[i].name, is_single_root) == norm {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn local_decl_info(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    local_id: u32,
+) -> Option[(u32, String)] {
+    let lid: u64 = int.widen(local_id)
+    for fi in 0u64 .. list.len(chk.local_base) {
+        let base: u64 = int.widen(chk.local_base[fi])
+        let f = view m.functions[fi]
+        let pcount: u64 = int.widen(f.params.len)
+        if lid >= base && lid < base + pcount {
+            let tok = m.params[range_lo(f.params) + (lid - base)].name
+            return Some((tok, "\(fn_identity(m, fi))#\(tok_text_sym(m, tok))"))
+        }
+    }
+    for si in 0u64 .. list.len(chk.binds) {
+        if chk.binds[si] == local_id {
+            if let Let(name: n, ..) = m.stmts[si] {
+                return Some((n, tok_text_sym(m, n)))
+            }
+        }
+    }
+    for pi in 0u64 .. list.len(chk.pat_kind) {
+        if chk.pat_kind[pi] == hcompiler.patterns.P_BIND && chk.pat_target[pi] == local_id {
+            if let Bind(name: n, ..) = m.patterns[pi] {
+                return Some((n, tok_text_sym(m, n)))
+            }
+        }
+    }
+    None
+}
+
+fn expr_target_key(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    eid: u64,
+) -> Option[TargetKey] {
+    if eid >= list.len(chk.kind) {
+        return None
+    }
+    let k = chk.kind[eid]
+    let t = chk.target[eid]
+    if k == hcompiler.check.LOCAL {
+        Some(LocalKey(t))
+    } else if k == hcompiler.check.FUNCTION || k == hcompiler.check.FUNCTION_VALUE {
+        Some(FnKey(t))
+    } else if k == hcompiler.check.CONSTANT {
+        Some(ConstKey(t))
+    } else if k == hcompiler.check.RECORD {
+        Some(RecordKey(t))
+    } else if k == hcompiler.check.FIELD {
+        let rec = option.unwrap_or(find_record_for_field(m, t), 0u32)
+        Some(FieldKey(record: rec, field: t))
+    } else {
+        None
+    }
+}
+
+fn expr_name_token(m: source.syntax.Module, eid: source.syntax.ExprId) -> Option[u32] {
+    match source.syntax.expr(m, eid) {
+        Name(token: t) => Some(t),
+        Field(name: t, ..) => Some(t),
+        Call(callee: c, ..) => expr_name_token(m, c),
+        _ => None,
+    }
+}
+
+fn find_key_at(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    raw_offset: u64,
+) -> Option[TargetKey] {
+    for i in 0u64 .. list.len(m.functions) {
+        let (ns, ne) = tok_span_sym(m, m.functions[i].name)
+        if span_contains_sym(ns, ne, raw_offset) {
+            return Some(FnKey(int.narrow(i)))
+        }
+        let base: u64 = if i < list.len(chk.local_base) {
+            int.widen(chk.local_base[i])
+        } else {
+            continue
+        }
+        let ps = m.functions[i].params
+        for k in 0u64 .. int.widen(ps.len) {
+            let (pns, pne) = tok_span_sym(m, m.params[range_lo(ps) + k].name)
+            if span_contains_sym(pns, pne, raw_offset) {
+                return Some(LocalKey(int.narrow(base + k)))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(m.constants) {
+        let (ns, ne) = tok_span_sym(m, m.constants[i].name)
+        if span_contains_sym(ns, ne, raw_offset) {
+            return Some(ConstKey(int.narrow(i)))
+        }
+    }
+    for i in 0u64 .. list.len(m.records) {
+        let (ns, ne) = tok_span_sym(m, m.records[i].name)
+        if span_contains_sym(ns, ne, raw_offset) {
+            return Some(RecordKey(int.narrow(i)))
+        }
+        for k in range_lo(m.records[i].fields) .. range_hi(m.records[i].fields) {
+            let (fs, fe) = tok_span_sym(m, m.fields[k].name)
+            if span_contains_sym(fs, fe, raw_offset) {
+                return Some(FieldKey(record: int.narrow(i), field: int.narrow(k)))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(m.sums) {
+        let (ns, ne) = tok_span_sym(m, m.sums[i].name)
+        if span_contains_sym(ns, ne, raw_offset) {
+            return Some(SumKey(int.narrow(i)))
+        }
+        let vs = m.sums[i].variants
+        for k in 0u64 .. int.widen(vs.len) {
+            let (vs0, ve0) = tok_span_sym(m, m.variants[range_lo(vs) + k].name)
+            if span_contains_sym(vs0, ve0, raw_offset) {
+                return Some(VariantKey(sum: int.narrow(i), tag: int.narrow(k)))
+            }
+        }
+    }
+    for si in 0u64 .. list.len(chk.binds) {
+        let lid = chk.binds[si]
+        if lid == hcompiler.check.NONE {
+            continue
+        }
+        if let Let(name: n, ..) = m.stmts[si] {
+            let (ns, ne) = tok_span_sym(m, n)
+            if span_contains_sym(ns, ne, raw_offset) {
+                return Some(LocalKey(lid))
+            }
+        }
+    }
+    let mut best_len = 0xffffffffffffffffu64
+    let mut best: Option[TargetKey] = None
+    let expr_count = source.syntax.expr_count(m)
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let Some(t) = expr_name_token(m, eid) else {
+            continue
+        }
+        let (ts, te) = tok_span_sym(m, t)
+        if !span_contains_sym(ts, te, raw_offset) {
+            continue
+        }
+        let Some(key) = expr_target_key(m, chk, ei) else {
+            continue
+        }
+        let len = te - ts
+        if len < best_len {
+            best_len = len
+            best = Some(key)
+        }
+    }
+    best
+}
+
+fn describe_key(
+    m: source.syntax.Module,
+    chk: hcompiler.check.Checked,
+    is_single_root: bool,
+    key: TargetKey,
+) -> Option[(String, SymbolKind, Site)] {
+    match key {
+        FnKey(i) => {
+            let idx: u64 = int.widen(i)
+            let site = fn_decl_site(m, is_single_root, idx)?
+            Some((fn_identity(m, idx), FnSymbol, take site))
+        },
+        ConstKey(i) => {
+            let idx: u64 = int.widen(i)
+            let site = tok_to_site(m, is_single_root, m.constants[idx].name, true)?
+            Some((const_identity(m, idx), ConstSymbol, take site))
+        },
+        RecordKey(i) => {
+            let idx: u64 = int.widen(i)
+            let site = tok_to_site(m, is_single_root, m.records[idx].name, true)?
+            Some((record_identity(m, idx), RecordSymbol, take site))
+        },
+        SumKey(i) => {
+            let idx: u64 = int.widen(i)
+            let site = tok_to_site(m, is_single_root, m.sums[idx].name, true)?
+            Some((sum_identity(m, idx), SumSymbol, take site))
+        },
+        VariantKey(sum: si, tag: ti) => {
+            let s = view m.sums[int.widen(si)]
+            let v = view m.variants[range_lo(s.variants) + int.widen(ti)]
+            let site = tok_to_site(m, is_single_root, v.name, true)?
+            Some((variant_identity(m, int.widen(si), int.widen(ti)), VariantSymbol, take site))
+        },
+        FieldKey(record: ri, field: fi) => {
+            let site = tok_to_site(m, is_single_root, m.fields[int.widen(fi)].name, true)?
+            Some((field_identity(m, int.widen(ri), int.widen(fi)), FieldSymbol, take site))
+        },
+        LocalKey(lid) => {
+            let (tok, id) = local_decl_info(m, chk, lid)?
+            let site = tok_to_site(m, is_single_root, tok, true)?
+            Some((take id, LocalSymbol, take site))
+        },
+    }
+}
+
+pub fn definition_at(ws: Workspace, path: String, byte_offset: u64) -> DefinitionResult {
+    for item in ws.cached {
+        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+            let Some(uid) = find_unit_for_path(m, item.is_single_root, path) else {
+                continue
+            }
+            let raw = m.units[uid].start + byte_offset
+            let Some(key) = find_key_at(m, chk, raw) else {
+                continue
+            }
+            if let Some(
+                (take sym, kind, take site),
+            ) = describe_key(m, chk, item.is_single_root, key) {
+                return DefinitionResult(
+                    revision: clone(ws.revision),
+                    resolution: Resolved,
+                    symbol: Some(take sym),
+                    kind: Some(kind),
+                    sites: [take site],
+                )
+            }
+        }
+    }
+    DefinitionResult(
+        revision: clone(ws.revision),
+        resolution: NotFound,
+        symbol: None,
+        kind: None,
+        sites: list.new(),
+    )
+}
+
+type MatchedDecl {
+    identity: String,
+    kind: SymbolKind,
+    site: Site,
+    builtin: bool
+}
+
+fn collect_matching_decls_in_module(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    selector: String,
+    mut out: List[MatchedDecl],
+) {
+    for i in 0u64 .. list.len(m.functions) {
+        let id = fn_identity(m, i)
+        if !selector_matches(id, selector) {
+            continue
+        }
+        let Some(take site) = fn_decl_site(m, is_single_root, i) else {
+            continue
+        }
+        list.push(
+            mut out,
+            MatchedDecl(
+                identity: take id,
+                kind: FnSymbol,
+                site: take site,
+                builtin: unit_is_builtin(m, m.functions[i].unit),
+            ),
+        )
+    }
+    for i in 0u64 .. list.len(m.constants) {
+        let id = const_identity(m, i)
+        if !selector_matches(id, selector) {
+            continue
+        }
+        let Some(take site) = tok_to_site(m, is_single_root, m.constants[i].name, true) else {
+            continue
+        }
+        list.push(
+            mut out,
+            MatchedDecl(
+                identity: take id,
+                kind: ConstSymbol,
+                site: take site,
+                builtin: unit_is_builtin(m, m.constants[i].unit),
+            ),
+        )
+    }
+    for i in 0u64 .. list.len(m.records) {
+        let id = record_identity(m, i)
+        if !selector_matches(id, selector) {
+            continue
+        }
+        let Some(take site) = tok_to_site(m, is_single_root, m.records[i].name, true) else {
+            continue
+        }
+        list.push(
+            mut out,
+            MatchedDecl(
+                identity: take id,
+                kind: RecordSymbol,
+                site: take site,
+                builtin: unit_is_builtin(m, m.records[i].unit),
+            ),
+        )
+    }
+    for i in 0u64 .. list.len(m.sums) {
+        let id = sum_identity(m, i)
+        if selector_matches(id, selector) {
+            if let Some(take site) = tok_to_site(m, is_single_root, m.sums[i].name, true) {
+                list.push(
+                    mut out,
+                    MatchedDecl(
+                        identity: take id,
+                        kind: SumSymbol,
+                        site: take site,
+                        builtin: unit_is_builtin(m, m.sums[i].unit),
+                    ),
+                )
+            }
+        }
+        let vs = m.sums[i].variants
+        for k in 0u64 .. int.widen(vs.len) {
+            let vid = variant_identity(m, i, k)
+            if !selector_matches(vid, selector) {
+                continue
+            }
+            let Some(
+                take site,
+            ) = tok_to_site(m, is_single_root, m.variants[range_lo(vs) + k].name, true) else {
+                continue
+            }
+            list.push(
+                mut out,
+                MatchedDecl(
+                    identity: take vid,
+                    kind: VariantSymbol,
+                    site: take site,
+                    builtin: unit_is_builtin(m, m.sums[i].unit),
+                ),
+            )
+        }
+    }
+}
+
+fn resolve_named_symbol(
+    ws: Workspace,
+    selector: String,
+) -> (Resolution, Option[String], Option[SymbolKind], List[Site]) {
+    let mut matches: List[MatchedDecl] = list.new()
+    for item in ws.cached {
+        if let Some(m) = view item.module {
+            collect_matching_decls_in_module(m, item.is_single_root, selector, mut matches)
+        }
+    }
+    let mut has_user = false
+    for md in matches {
+        if !md.builtin {
+            has_user = true;
+            break
+        }
+    }
+    let mut unique_ids: List[String] = list.new()
+    let mut seen_ids: Map[String, bool] = map.new()
+    for md in matches {
+        if has_user && md.builtin {
+            continue
+        }
+        if option.is_none(map.get(seen_ids, md.identity)) {
+            map.insert(mut seen_ids, clone(md.identity), true)
+            list.push(mut unique_ids, clone(md.identity))
+        }
+    }
+    list.sort_ordered(mut unique_ids)
+    if list.is_empty(unique_ids) {
+        return (NotFound, None, None, list.new())
+    }
+    if list.len(unique_ids) > 1 {
+        return (Ambiguous(take unique_ids), None, None, list.new())
+    }
+    let chosen = clone(unique_ids[0])
+    let mut chosen_kind: Option[SymbolKind] = None
+    let mut sites: List[Site] = list.new()
+    for md in matches {
+        if md.identity != chosen {
+            continue
+        }
+        if option.is_none(chosen_kind) {
+            chosen_kind = Some(md.kind)
+        }
+        push_site_unique(mut sites, clone(md.site))
+    }
+    sort_sites(mut sites)
+    (Resolved, Some(take chosen), chosen_kind, take sites)
+}
+
+pub fn definition_by_name(ws: Workspace, name: String) -> DefinitionResult {
+    let (take res, take sym, kind, take sites) = resolve_named_symbol(ws, name)
+    DefinitionResult(
+        revision: clone(ws.revision),
+        resolution: take res,
+        symbol: take sym,
+        kind: kind,
+        sites: take sites,
+    )
+}
