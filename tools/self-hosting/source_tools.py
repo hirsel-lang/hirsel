@@ -273,7 +273,6 @@ def _build_binder(
     expected_inputs: str,
 ) -> bytes:
     _ensure_paths()
-    import diag_catalogue
     from tools.compiler_cycle import producer
     from tools.compiler_cycle.errors import Refused
 
@@ -282,7 +281,10 @@ def _build_binder(
     if _PIN_MANIFEST_SOURCES not in manifest:
         raise Refused(f"unexpected {BINDER} manifest sources")
     _read_regular_nofollow(folder / "hirsel.lock")
-    units = diag_catalogue.std_units(root) + [("main", _read_regular_nofollow(folder / "main.hirsel"))]
+    std_stems = ("string-find", "string-unicode", "string", "char", "list", "int",
+                 "path_pattern", "path", "file", "dir", "io", "sha256")
+    units = [(f"std.{s.partition('-')[0]}", _read_regular_nofollow(root / f"core/std/{s}.hirsel")) for s in std_stems]
+    units.append(("main", _read_regular_nofollow(folder / "main.hirsel")))
     dest = work / BINDER
     res = producer.fresh_layout(driver, kit, units, dest, expected_sha256=driver_digest)
     if res["rc"] != 0:
@@ -298,18 +300,20 @@ def _build_binder(
 
 def _stage_generated_units(root: Path, cache) -> dict[Path, str]:
     """Ensure the three generated compiler units exist and are verified before fingerprinting."""
+    del cache
     _ensure_paths()
-    import diag_catalogue
     from tools.compiler_cycle.cache import gen_units
     from tools.compiler_cycle.errors import Refused
 
     witness_src = root / "crates/hirsel-config-schema/rules/pkg_v1.Lock.witness"
+    diag_rel = Path("compiler/hirsel-cli-args/diag_data.hirsel")
+    links_rel = Path("compiler/hirsel-lsp/rule_links.hirsel")
     witness_rel = Path("compiler/hirsel-cli-args/lock_witness_data.hirsel")
     if witness_src.is_symlink() or not witness_src.is_file():
         raise Refused(f"missing or non-regular lock witness input: {witness_src}")
     for rel, label in (
-        (diag_catalogue.UNIT_STAGED_REL, "diagnostic unit"),
-        (diag_catalogue.LINKS_STAGED_REL, "rule links unit"),
+        (diag_rel, "diagnostic unit"),
+        (links_rel, "rule links unit"),
         (witness_rel, "lock witness unit"),
     ):
         dest = root / rel
@@ -318,15 +322,13 @@ def _stage_generated_units(root: Path, cache) -> dict[Path, str]:
         if dest.exists() and not dest.is_file():
             raise Refused(f"expected a regular {label} file: {dest}")
     try:
-        diag_sha, links_sha = diag_catalogue.stage_units(root, cache=cache)
-        witness_sha = gen_units(root, write=True)["lock_witness_data"]
-        witness_dest = root / witness_rel
+        doc = gen_units(root, write=True)
     except (OSError, ValueError, SystemExit) as exc:
         raise Refused(str(exc)) from exc
     staged = {
-        root / diag_catalogue.UNIT_STAGED_REL: diag_sha,
-        root / diag_catalogue.LINKS_STAGED_REL: links_sha,
-        witness_dest: witness_sha,
+        root / diag_rel: doc["diag_data"],
+        root / links_rel: doc["rule_links"],
+        root / witness_rel: doc["lock_witness_data"],
     }
     for path, expected in staged.items():
         if _sha256_bytes(_read_regular_nofollow(path)) != expected:

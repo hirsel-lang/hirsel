@@ -170,6 +170,47 @@ def gen_units(root: Path = ROOT, *, write: bool = True) -> dict:
     return json.loads(proc.stdout)
 
 
+def diag_inputs_fingerprint(root: Path = ROOT) -> str:
+    """Deterministic SHA-256 of docs/spec/*.md and core/front/cases/**/*.hirsel."""
+    h = hashlib.sha256(b"hirsel.core-diag.inputs.v1\0")
+    spec_root = root / "docs/spec"
+    for name in sorted(p.name for p in spec_root.iterdir() if p.is_file() and p.name.endswith(".md")):
+        h.update(b"\0spec:" + name.encode("utf-8") + b"\0" + (spec_root / name).read_bytes())
+    cases_root = root / "core/front/cases"
+    for rel in sorted(p.relative_to(cases_root).as_posix() for p in cases_root.rglob("*.hirsel") if p.is_file()):
+        h.update(b"\0case:" + rel.encode("utf-8") + b"\0" + (cases_root / rel).read_bytes())
+    return h.hexdigest()
+
+
+def stage_diag_catalogue(root: Path = ROOT) -> Path | None:
+    """Ensure tools/buck2/toolchains/core-diag-catalogue.dat is valid, staging via `hirsel self-host gen-units`."""
+    dest = root / "tools/buck2/toolchains/core-diag-catalogue.dat"
+    if dest.is_symlink():
+        raise Refused(f"symlinked diagnostic catalogue: {dest}")
+    full_repo = (root / "docs/spec/language.md").is_file() and (root / "docs/index.md").is_file() and (root / "core/std/hirsel.hcfg").is_file()
+    if full_repo:
+        try:
+            gen_units(root, write=True)
+            if dest.is_file():
+                return dest
+        except Refused:
+            pass
+    if not dest.exists():
+        return None
+    if not dest.is_file():
+        raise Refused(f"expected a regular diagnostic catalogue file: {dest}")
+    raw = dest.read_bytes()
+    lines = raw.split(b"\n", 2)
+    if len(lines) < 3 or lines[0] != b"hirsel-diag-v1" or not lines[1].startswith(b"inputs "):
+        raise Refused(f"malformed diagnostic catalogue: {dest}")
+    inputs_hex = lines[1][7:].decode("ascii", errors="replace")
+    if len(inputs_hex) != 64 or not all(c in "0123456789abcdef" for c in inputs_hex):
+        raise Refused(f"malformed diagnostic catalogue inputs digest: {dest}")
+    if inputs_hex != diag_inputs_fingerprint(root):
+        raise Refused(f"stale diagnostic catalogue: {dest}")
+    return dest
+
+
 def fma_object(digest: str) -> Path:
     if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
         raise Refused("invalid baseline FMA pin")

@@ -247,7 +247,6 @@ def python_gates(out, reads, root):
                            files_env=exporter, data=["tools/tests/llvm_projection_fixture.py",
                                  "tools/compiler_cycle/__init__.py",
                                  "tools/compiler_cycle/cache.py", "tools/compiler_cycle/errors.py",
-                                 "tools/self-hosting/diag_catalogue.py",
                                  "tools/self-hosting/source_tools.py",
                                  "//tools/buck2:bootstrap_client.py", "//tools/buck2:bootstrap_config_exporter.py",
                                  "//tools/buck2:bootstrap_store.py", "//tools/buck2:bootstrap_llvm.py",

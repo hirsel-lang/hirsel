@@ -381,16 +381,12 @@ def main():
             stage_fma()
         except (OSError, Refused, ValueError) as error:
             sys.exit(f'buck2: {error}')
-        if (ROOT / 'compiler/hirsel-core-diag').is_dir() and (ROOT / 'tools/self-hosting/diag_catalogue.py').is_file():
-            sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
+        if (ROOT / 'compiler/hirsel-core-diag').is_dir():
+            from tools.compiler_cycle import cache as cc_cache
             try:
-                import diag_catalogue
-
-                diag_catalogue.stage(ROOT)
+                cc_cache.stage_diag_catalogue(ROOT)
             except (OSError, Refused, ValueError, SystemExit) as error:
                 sys.exit(f'buck2: {error}')
-            finally:
-                sys.path.pop(0)
         if (ROOT / 'compiler/hirsel-read-source').is_dir() and (ROOT / 'tools/self-hosting/source_tools.py').is_file():
             sys.path.insert(0, str(ROOT / 'tools/self-hosting'))
             try:

@@ -764,16 +764,12 @@ def _hirsel_lsp_layout(root, driver, shell_bytes, descriptor):
     driver, as tools/self-hosting/prepared_build.py builds the checkout's."""
     if str(root / 'tools/self-hosting') not in sys.path:
         sys.path.insert(0, str(root / 'tools/self-hosting'))
-    import diag_catalogue, package_capture
+    import package_capture
     from tools.compiler_cycle import cache as cc_cache, session
-    with tempfile.TemporaryDirectory(prefix='hirsel-lsp-generator-') as tmp:
-        generator = diag_catalogue.build_generator(str(driver), (shell_bytes, descriptor), Path(tmp) / 'generator', root)
-        diag_data = diag_catalogue.run_generator(generator, repo=root)
-    diag_catalogue.validate_unit_data(diag_data)
     cc_cache.gen_units(root, write=True)
     generated = {
-        'hirsel-cli-args/diag_data.hirsel': diag_data,
-        'hirsel-lsp/rule_links.hirsel': diag_catalogue.rule_links_unit(diag_data),
+        'hirsel-cli-args/diag_data.hirsel': (root / 'compiler/hirsel-cli-args/diag_data.hirsel').read_bytes(),
+        'hirsel-lsp/rule_links.hirsel': (root / 'compiler/hirsel-lsp/rule_links.hirsel').read_bytes(),
         'hirsel-cli-args/lock_witness_data.hirsel': (root / 'compiler/hirsel-cli-args/lock_witness_data.hirsel').read_bytes(),
         'hirsel-cli-args/settings_data.hirsel': (root / 'compiler/hirsel-cli-args/settings_data.hirsel').read_bytes(),
     }

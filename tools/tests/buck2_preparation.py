@@ -224,6 +224,7 @@ class Preparation(unittest.TestCase):
 
     def test_prepare_stages_diag_unit_before_source_tools(self):
         import prepare
+        from tools.compiler_cycle import cache as cc_cache
 
         class StopAfterStaging(Exception):
             pass
@@ -232,18 +233,15 @@ class Preparation(unittest.TestCase):
         for rel in ('compiler/hirsel-core-diag', 'compiler/hirsel-cli-args',
                     'compiler/hirsel-read-source', 'tools/self-hosting'):
             (root / rel).mkdir(parents=True)
-        (root / 'tools/self-hosting/diag_catalogue.py').write_text(
-            'from pathlib import Path\n'
-            'def stage(r):\n'
-            '    out = Path(r) / "tools/buck2/toolchains/core-diag-catalogue.dat"\n'
-            '    out.parent.mkdir(parents=True, exist_ok=True)\n'
-            '    out.write_bytes(b"cat")\n'
-            '    return out\n'
-            'def stage_unit(r):\n'
-            '    out = Path(r) / "compiler/hirsel-cli-args/diag_data.hirsel"\n'
-            '    out.write_bytes(b"pub fn data() -> u64 { 1 }\\n")\n'
-            '    return out, "0" * 64\n'
-        )
+
+        def fake_stage_diag(r):
+            cat = Path(r) / 'tools/buck2/toolchains/core-diag-catalogue.dat'
+            cat.parent.mkdir(parents=True, exist_ok=True)
+            cat.write_bytes(b'cat')
+            unit = Path(r) / 'compiler/hirsel-cli-args/diag_data.hirsel'
+            unit.write_bytes(b'pub fn data() -> u64 { 1 }\n')
+            return cat
+
         (root / 'tools/self-hosting/source_tools.py').write_text(
             'from pathlib import Path\n'
             'def stage(r):\n'
@@ -255,16 +253,16 @@ class Preparation(unittest.TestCase):
         )
         diag_unit = root / 'compiler/hirsel-cli-args/diag_data.hirsel'
         self.assertFalse(diag_unit.exists())
-        saved = {name: sys.modules.pop(name) for name in ('diag_catalogue', 'source_tools') if name in sys.modules}
+        saved = {name: sys.modules.pop(name) for name in ('source_tools',) if name in sys.modules}
         try:
             with patch.object(prepare, 'ROOT', root), \
+                 patch.object(cc_cache, 'stage_diag_catalogue', side_effect=fake_stage_diag), \
                  patch.object(prepare.bootstrap_config_exporter, 'prepare_exporter', return_value=root / 'exp'), \
                  patch.object(prepare.bootstrap, 'prepare_client', side_effect=StopAfterStaging):
                 with self.assertRaises(StopAfterStaging):
                     prepare.configure(root / '.buck2', -1, True, root / 'projections.json')
         finally:
-            for name in ('diag_catalogue', 'source_tools'):
-                sys.modules.pop(name, None)
+            sys.modules.pop('source_tools', None)
             sys.modules.update(saved)
         self.assertTrue(diag_unit.is_file())
         self.assertEqual((root / 'staged.ok').read_bytes(), diag_unit.read_bytes())

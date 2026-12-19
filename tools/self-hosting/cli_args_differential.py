@@ -1,15 +1,8 @@
 """Compare the Hirsel command line against the installed `hirsel` on help, refusals, supplied fmt input and fmt over private file trees."""
 from concurrent.futures import ThreadPoolExecutor
-import json
-import os
+import json, os, re, shutil, subprocess, tempfile, threading
 from pathlib import Path, PurePosixPath
-import re
-import subprocess
-import tempfile
-import threading
-
 from bootstrap import BWRAP, package_units
-from diag_catalogue import add_explain_cases, build_generator, diag_units, run_generator, stage_installed_driver
 import place_starter_laws
 from registered_shell import standalone
 from tools.compiler_cycle.cache import ensure_staged_hirsel, gen_units
@@ -79,50 +72,46 @@ STD = ("string-find", "string-unicode", "string", "char", "list", "int", "net",
        "sha256")
 
 
-def explain_data(compiler, kit, work):
-    """The diag_data unit the checked catalogue generator emits from this checkout."""
-    return run_generator(build_generator(compiler, kit, work / "diag-generator"))
-
-
+def diag_units():
+    return [("diag", (Path("compiler/hirsel-core-diag") / n).read_bytes()) for n in ("types.hirsel", "spec.hirsel", "cases.hirsel", "codec.hirsel", "explain.hirsel")]
+def explain_data(_compiler=None, _kit=None, _work=None):
+    gen_units(write=True)
+    return (PACKAGE / "diag_data.hirsel").read_bytes()
+def stage_installed_driver(driver_root, work):
+    explain_dir = os.environ.get("HIRSEL_EXPLAIN_HELPER")
+    if not explain_dir: return driver_root / "hirsel"
+    staged_install = work / "prepared-install"
+    shutil.copytree(driver_root, staged_install, symlinks=True)
+    src = Path(explain_dir).resolve()
+    libexec = staged_install / "libexec/hirsel"
+    libexec.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src / "explain" if src.is_dir() else src, libexec / "explain")
+    return staged_install / "hirsel"
+EXPLAIN_CASES = (("LANG-7",), ("OWN-7", "--shape", "unmarked | mut"), ("OWN-7", "--shape", "view | take"), ("LANG-17", "--shape", "missing_pattern"),
+                 ("LANG-11", "--shape", "call.arity"), ("LANG-11", "--shape", "call.shared_type"), ("LANG-11", "--shape", "call.waits"),
+                 ("LANG-11", "--shape", "call.parameter_mode"), ("LANG-21", "--shape", "core@1/core/String | u64"), ("--list",), ("index",),
+                 ("primer",), ("first-day",), ("cookbook",), ("debug-lines",), ("clock",), ("std.string",), ("Bytes",), ("net",), ("Args",),
+                 ("json",), (), ("--list", "LANG-7"), ("--shape", "x", "--list"), ("--shape", "x", "index"), ("LANG4",), ("OWN7",), ("LAN-7",),
+                 ("LNAG-7",), ("net.listen",), ("not-a-rule",), ("UNKNOWN-999",))
+def add_explain_cases(compared):
+    for row in EXPLAIN_CASES:
+        for argv in (("explain", *row), ("explain", *row, "--json"), ("--json", "explain", *row)): compared[argv, b"", False] = None
 LOCK_GUEST_UNITS = (
     ("release_manifest", ("release_manifest", "lock_inspect")),
-    ("hook_ops", ("crypto", "digests", "hook_ops", "signatures", "storage", "machine",
-                  "guest_image", "cleanup", "packed", "stream", "maps", "scalar", "vectors", "sink")),
-    ("ml_verify", ("ml_verify",)),
-    ("hook_kernel", ("argon2_kernel",)),
-    ("hook_blake", ("argon2_blake",)),
-    ("hook_block", ("argon2_block",)),
-    ("meter", ("meter",)),
-    ("exec", ("exec",)),
-    ("guest", ("guest",)),
-    ("validate", ("origins", "validate")),
-    ("plan", ("plan",)),
-    ("witness", ("witness",)),
-    ("decode", ("decode",)),
+    ("hook_ops", ("crypto", "digests", "hook_ops", "signatures", "storage", "machine", "guest_image", "cleanup", "packed", "stream", "maps", "scalar", "vectors", "sink")),
+    ("ml_verify", ("ml_verify",)), ("hook_kernel", ("argon2_kernel",)), ("hook_blake", ("argon2_blake",)), ("hook_block", ("argon2_block",)),
+    ("meter", ("meter",)), ("exec", ("exec",)), ("guest", ("guest",)), ("validate", ("origins", "validate")), ("plan", ("plan",)), ("witness", ("witness",)), ("decode", ("decode",)),
 )
-
-
 def units(data):
-    """The (module, source) units of the command line package and everything it uses, with the generated
-    diag_data unit `data`, entry module last."""
-    units = [("core.sha3", Path("core/core/sha3.hirsel").read_bytes())]
-    units.extend((f"std.{stem.partition('-')[0]}", Path(f"core/std/{stem}.hirsel").read_bytes()) for stem in STD)
-    units.append(("std.data", Path("core/std/data.hirsel").read_bytes()))
-    units.append(("std.lock", Path("core/std/lock-schema.hirsel").read_bytes()))
-    for module in ("docs_library", "environment_plan"):
-        units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{module}.hirsel").read_bytes()))
-    for module, files in LOCK_GUEST_UNITS:
-        for stem in files:
-            units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{stem}.hirsel").read_bytes()))
-    units.extend((unit, path.read_bytes()) for path, unit in package_units(Path("compiler/hirsel-format")))
+    units = [("core.sha3", Path("core/core/sha3.hirsel").read_bytes()), *((f"std.{s.partition('-')[0]}", Path(f"core/std/{s}.hirsel").read_bytes()) for s in STD),
+             ("std.data", Path("core/std/data.hirsel").read_bytes()), ("std.lock", Path("core/std/lock-schema.hirsel").read_bytes()),
+             *((f"evaluator.{m}", Path(f"compiler/hirsel-guest-eval/{m}.hirsel").read_bytes()) for m in ("docs_library", "environment_plan")),
+             *((f"evaluator.{m}", Path(f"compiler/hirsel-guest-eval/{s}.hirsel").read_bytes()) for m, fs in LOCK_GUEST_UNITS for s in fs),
+             *((u, p.read_bytes()) for p, u in package_units(Path("compiler/hirsel-format")))]
     gen_units()
-    units.extend([*diag_units(), ("diag_data", data),
-                  ("lock_witness_data", (PACKAGE / "lock_witness_data.hirsel").read_bytes()),
-                  ("settings_data", (PACKAGE / "settings_data.hirsel").read_bytes())])
+    units.extend([*diag_units(), ("diag_data", data), ("lock_witness_data", (PACKAGE / "lock_witness_data.hirsel").read_bytes()), ("settings_data", (PACKAGE / "settings_data.hirsel").read_bytes())])
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
-    units.extend((module, (PACKAGE / file).read_bytes())
-                 for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest)
-                 if file not in ("diag_data.hirsel", "lock_witness_data.hirsel", "settings_data.hirsel"))
+    units.extend((m, (PACKAGE / f).read_bytes()) for f, m in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest) if f not in ("diag_data.hirsel", "lock_witness_data.hirsel", "settings_data.hirsel"))
     return units
 
 

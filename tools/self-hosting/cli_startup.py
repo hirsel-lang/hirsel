@@ -5,8 +5,7 @@ import subprocess
 import tempfile
 
 import cli_args_differential
-import diag_catalogue
-from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache, gen_units
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import _standalone_args
@@ -84,14 +83,11 @@ def check_build(root, program):
     path.write_bytes(data)
     fixture = startup_spec(path)
     cold = NativeBuildCache.open(cache)
-    generator = ComponentSpec("cli-startup-diag", (*diag_catalogue.std_units(), *diag_catalogue.diag_units(),
-                              ("main", diag_catalogue.DIAG_DIR / "generator.hirsel")), flags=FLAGS)
-    catalogue = root / "generator"
-    generated = build(generator, cold, materialize=catalogue)
-    renderer = version_spec(diag_catalogue.run_generator(catalogue))
+    gen_units(ROOT, write=True)
+    renderer = version_spec((ROOT / "compiler/hirsel-cli-args/diag_data.hirsel").read_bytes())
     first = build(fixture, cold)
     control = build(renderer, cold)
-    assert not first.hit and not control.hit and not generated.hit
+    assert not first.hit and not control.hit
     warm = NativeBuildCache.open(cache, create=False)
     again = build(fixture, warm, materialize=program)
     assert again.hit and again.key == first.key and program.read_bytes() == first.data == again.data
@@ -100,7 +96,6 @@ def check_build(root, program):
     path.write_bytes(data.replace(old, b"changed release diagnostic"))
     edited = build(fixture, warm)
     independent = build(renderer, warm)
-    assert build(generator, warm).hit
     assert not edited.hit and edited.key != first.key and edited.data != first.data
     assert independent.hit and independent.data == control.data
     path.unlink()

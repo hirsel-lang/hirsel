@@ -131,9 +131,6 @@ class BuckClient(ClientCheckout):
         self.assertFalse(self.called.exists())
 
     def test_diag_catalogue_refuses_bogus_stale_and_symlinked_data(self):
-        sh = self.root / 'tools/self-hosting'
-        sh.mkdir(parents=True, exist_ok=True)
-        shutil.copy(SCRIPTS.parent / 'self-hosting/diag_catalogue.py', sh / 'diag_catalogue.py')
         (self.root / 'compiler/hirsel-core-diag').mkdir(parents=True)
         (self.root / 'docs/spec').mkdir(parents=True)
         (self.root / 'docs/spec/example.md').write_text('### TEST-1: Example\n\nStatement.\n')
@@ -141,13 +138,8 @@ class BuckClient(ClientCheckout):
         (self.root / 'core/front/cases/example.hirsel').write_text('// expect: refuse TEST-1 at 1:1\n')
         staged = self.root / 'tools/buck2/toolchains/core-diag-catalogue.dat'
 
-        sys.path.insert(0, str(sh))
-        try:
-            import diag_catalogue
-
-            inputs_hex = diag_catalogue.inputs_fingerprint(self.root)
-        finally:
-            sys.path.pop(0)
+        from tools.compiler_cycle import cache as cc_cache
+        inputs_hex = cc_cache.diag_inputs_fingerprint(self.root)
 
         staged.write_bytes(b'bogus\n')
         refused = self.run_client('build', '//:hirsel-core-diag')
