@@ -255,3 +255,116 @@ fn check_build_test_fixture_and_capability_policy_refusals() -> Result[(), ()] {
     ))
     Ok(())
 }
+
+fn cbp_check_single(cfg: String, src: String) -> Result[(), String] {
+    let mut cap: Bytes = list.new()
+    capture_record(mut cap, "hirsel.hcfg", cfg)
+    capture_record(
+        mut cap,
+        "hirsel.lock",
+        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"local/demo@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \".\",\n            ),\n            edges: [],\n        )),\n    ],\n)\n",
+    )
+    capture_record(mut cap, "main.hirsel", src)
+    let input = match check.member_check_input(cap, ".", b"") {
+        Ok(take v) => v,
+        Error(msg) => return Error(msg),
+    }
+    let mut next = check.source_reads(false)
+    let parsed = match check.read_member(input, 1048576, check.source_reads(false), mut next) {
+        Ok(take m) => m,
+        Error(_) => return Error("read failed"),
+    }
+    let entry = match check.member_entry(input, parsed, true) {
+        Ok(take e) => e,
+        Error(msg) => return Error(msg),
+    }
+    let mut m = take parsed
+    match check.check_entry(mut m, Some(entry)) {
+        Ok(_) => Ok(()),
+        Error(r) => Error(clone(r.message)),
+    }
+}
+
+@test
+fn non_host_handles_need_no_grant_while_blocking_conn_and_entry_causes_are_refused() -> Result[(), ()] {
+    let empty_cfg =
+        "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(module: Some(\"main\"), grants: Some([]))))\n"
+    // Pure memory / isolate handles require no host grant.
+    for src in [
+        "pub fn main() -> Result[(), Exit] { let _ = isolate(fn() { fail(\"x\") }); if let Ok(Error(cs)) = isolate(fn() { fail(\"y\") }) { let _ = take cs }; Ok(()) }\n",
+        "pub fn main() -> Result[(), Exit] { let a = arc.new(41u64); let b = arc.share(a); drop(take a); drop(take b); Ok(()) }\n",
+        "pub fn main() -> Result[(), Exit] { let (take tx, take rx): (Sender[u64], Receiver[u64]) = channel.new(1); let tx2 = channel.sender(tx); let _ = channel.try_send(tx, 1u64); let _ = channel.try_receive(rx); drop(take tx2); Ok(()) }\n",
+        "pub fn main() -> Result[(), Exit] { let Ok((take tx, take rx)): Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 64) else { return Error(Exit(status: 1)) }; let _ = conn.try_send(tx, 1u32); let _ = conn.try_receive(rx); Ok(()) }\n",
+    ] {
+        match cbp_check_single(clone(empty_cfg), src) {
+            Ok(()) => (),
+            Error(msg) => fail("non-host handle refused: \(msg)"),
+        }
+    }
+    // Entry Causes parameter and blocking conn.send / conn.receive stay refused.
+    let Error(causes_err) = cbp_check_single(
+        clone(empty_cfg),
+        "pub fn main(c: Causes) -> Result[(), Exit] { let _ = view c; Ok(()) }\n",
+    ) else { fail("entry Causes param accepted") }
+    assert(string.contains(causes_err, "unsupported or repeated entry capability"))
+    for blocking in [
+        "pub fn main() -> Result[(), Exit] waits { let Ok((take tx, take rx)): Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 64) else { return Error(Exit(status: 1)) }; let _ = conn.send(tx, 1u32); drop(take rx); Ok(()) }\n",
+        "pub fn main() -> Result[(), Exit] waits { let Ok((take tx, take rx)): Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 64) else { return Error(Exit(status: 1)) }; let _ = conn.receive(rx); drop(take tx); Ok(()) }\n",
+    ] {
+        let Error(err) = cbp_check_single(clone(empty_cfg), blocking) else {
+            fail("blocking conn without Tasks accepted")
+        }
+        assert(string.contains(err, "member capability unsupported"))
+    }
+    Ok(())
+}
+
+@test
+fn root_limit_entry_charge_dir_grant_conflicts_and_single_package_capture_paths() -> Result[(), ()] {
+    let ok_src = "pub fn main() -> Result[(), Exit] { Ok(()) }\n"
+    // MEM-24 startup charge: 287 is refused, 352 is accepted.
+    let low_cfg =
+        "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], build: Some(Build(root_limit: Some(287))), program: Some(Program(module: Some(\"main\"), grants: Some([]))))\n"
+    let Error(low_err) = cbp_check_single(low_cfg, clone(ok_src)) else {
+        fail("root_limit 287 accepted")
+    }
+    assert(string.contains(low_err, "below entry charge"))
+    let enough_cfg =
+        "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], build: Some(Build(root_limit: Some(352))), program: Some(Program(module: Some(\"main\"), grants: Some([]))))\n"
+    match cbp_check_single(enough_cfg, clone(ok_src)) {
+        Ok(()) => (),
+        Error(msg) => fail("root_limit 352 refused: \(msg)"),
+    }
+    // Duplicate and conflated Dir / ReadOnlyDir / InstalledDir grants are refused.
+    for dup in [
+        "Dir(\".\"), Dir(\".\")",
+        "InstalledDir(\"std@1\"), InstalledDir(\"std@1\")",
+        "Dir(\".\"), InstalledDir(\".\")",
+        "Dir(\".\"), ReadOnlyDir(\".\")",
+        "ReadOnlyDir(\"std@1\"), InstalledDir(\"std@1\")",
+    ] {
+        let dup_cfg =
+            "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(module: Some(\"main\"), grants: Some([\(dup)]))))\n"
+        let Error(err) = cbp_check_single(dup_cfg, clone(ok_src)) else {
+            fail("duplicate/conflated dir grant accepted: \(dup)")
+        }
+        assert(string.contains(err, "duplicate directory grant"))
+    }
+    // Single-package root capture_paths with member `.`.
+    let pkg_cfg =
+        "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    let pkg_lock =
+        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"local/demo@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \".\",\n            ),\n            edges: [],\n        )),\n    ],\n)\n"
+    let mut root_only: Bytes = list.new()
+    capture_record(mut root_only, "hirsel.hcfg", clone(pkg_cfg))
+    assert(check.capture_paths(root_only, ".", false) == Ok("manifests\nhirsel.lock\n"))
+    let mut with_lock: Bytes = list.new()
+    capture_record(mut with_lock, "hirsel.hcfg", clone(pkg_cfg))
+    capture_record(mut with_lock, "hirsel.lock", clone(pkg_lock))
+    assert(check.capture_paths(clone(with_lock), ".", false) == Ok("sources\nmain.hirsel\n"))
+    assert(check.capture_paths(clone(with_lock), "other", false) == Error("hirsel.hcfg:1: missing selected member"))
+    let mut unclaimed = take with_lock
+    capture_record(mut unclaimed, "./hirsel.hcfg", clone(pkg_cfg))
+    assert(check.capture_paths(unclaimed, ".", false) == Error("unclaimed captured file"))
+    Ok(())
+}
