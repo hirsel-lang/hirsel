@@ -88,18 +88,85 @@ fn slot_anchors(m: source.syntax.Module, c: Ctx, tt: source.syntax.TypeId, last:
     Ok(())
 }
 
-// OWN-19: a slot's initialiser reads only the anchors written on it.
+// Whether `root` is one of the locals the anchors `tt.anchor ..= last` name.
+fn written_anchor(m: source.syntax.Module, c: Ctx, tt: source.syntax.TypeId, last: u32, root: u32) -> bool {
+    let mut t = tt.anchor
+    while t <= last {
+        if local_of(m, c, t) == Some(root) { return true }
+        t += 2
+    }
+    false
+}
+
+// OWN-19: a value initialising or replacing a slot with written anchors reads only those. A
+// scoped local it takes or views reads what its own anchors or initialiser read.
 fn slot_reads(
     m: source.syntax.Module, c: Ctx, tt: source.syntax.TypeId, last: u32, v: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
-    let Some(place) = anchor(m, c, v) else { return Ok(()) }
+    let place = match source.syntax.expr(m, v) {
+        Moved(mode: md, operand: y, ..) if md == source.syntax.TAKE => Some(y),
+        _ => anchor(m, c, v),
+    }
+    let Some(place) = place else { return Ok(()) }
     let Some(root) = root_local(m, c, place) else { return Ok(()) }
+    if written_anchor(m, c, tt, last, root) { return Ok(()) }
+    let at = token_of(m, place)
+    if scoped_reader(m, c, c.local_ty[int.widen(root)]) {
+        for s in 0u64 .. list.len(m.stmts) {
+            let Let(name: n, ty: ty, last_anchor: a, value: x, ..) = m.stmts[s] else { continue }
+            if c.binds[s] != root || !same_name(m, n, at) { continue }
+            let Some(own) = ty else { return slot_reads(m, c, tt, last, x) }
+            if own.anchor == source.syntax.NO_TOKEN { return slot_reads(m, c, tt, last, x) }
+            let end = if a == source.syntax.NO_TOKEN { own.anchor } else { a }
+            let mut t = own.anchor
+            while t <= end && written_anchor(m, c, tt, last, option.unwrap_or(local_of(m, c, t), NONE)) { t += 2 }
+            if t > end { return Ok(()) }
+            break
+        }
+    }
+    Error(refuse_rule(m, at, "OWN-19", "a scoped slot may read only its declared anchors"))
+}
+
+// OWN-19: each anchor written on a slot stays frozen while the slot is in scope.
+fn freeze_written(m: source.syntax.Module, mut c: Ctx, tt: source.syntax.TypeId, last: u32, v: source.syntax.ExprId) {
     let mut t = tt.anchor
     while t <= last {
-        if local_of(m, c, t) == Some(root) { return Ok(()) }
+        if let Some(l) = local_of(m, c, t) { list.push(mut c.frozen, Frozen(local: l, place: v, name: t)) }
         t += 2
     }
-    Error(refuse_rule(m, token_of(m, place), "OWN-19", "the value reads a place that is not an anchor of this slot"))
+}
+
+// The written type of the scoped record slot `x` names, when it writes its anchors, and the
+// last of them.
+fn written_slot(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> Option[(source.syntax.TypeId, u32)] {
+    let at: u64 = int.widen(x.index)
+    let Name(..) = source.syntax.expr(m, x) else { return None }
+    if c.kind[at] != LOCAL { return None }
+    for s in 0u64 .. list.len(m.stmts) {
+        let Let(name: n, ty: Some(tt), last_anchor: a, ..) = m.stmts[s] else { continue }
+        if c.binds[s] != c.target[at] || !same_name(m, n, token_of(m, x)) { continue }
+        if tt.anchor == source.syntax.NO_TOKEN || scoped_record(m, c.unit, tt) == None { return None }
+        return Some((tt, if a == source.syntax.NO_TOKEN { tt.anchor } else { a }))
+    }
+    None
+}
+
+// OWN-19: a slot with written anchors may be replaced by a value that reads only those.
+fn rewritable(m: source.syntax.Module, c: Ctx, op: u8, x: source.syntax.ExprId) -> bool {
+    op == source.syntax.SET && written_slot(m, c, x) != None
+}
+
+// The value `x = v` stores: a slot with written anchors takes a scoped record whole from a
+// local, its anchors moving with it.
+fn slot_value(
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, op: u8, x: source.syntax.ExprId, v: source.syntax.ExprId,
+) -> Result[bool, Refusal] {
+    if !rewritable(m, c, op, x) { return walk(m, mut c, mut w, v, op == source.syntax.SET) }
+    let Moved(mode: md, operand: y, ..) = source.syntax.expr(m, v) else { return walk(m, mut c, mut w, v, false) }
+    if md != source.syntax.TAKE || c.kind[int.widen(y.index)] != LOCAL { return walk(m, mut c, mut w, v, false) }
+    let alive = walk(m, mut c, mut w, y, false)?
+    explicit_mode(m, c, mut w, y, md)?
+    Ok(alive)
 }
 
 fn block(
@@ -190,7 +257,10 @@ fn block(
                     return Error(refuse(m, n, "a binding needs a value"))
                 }
                 if let Some(tt) = ty {
-                    if held { slot_reads(m, c, tt, last, v)? }
+                    if held {
+                        slot_reads(m, c, tt, last, v)?
+                        freeze_written(m, mut c, tt, last, v)
+                    }
                 }
                 // A call returning a direct `View[T]` binds a view, as Rust types the local `View[T]`.
                 // `let mut` copies a plain payload into its own slot, as Rust's let_ does.
@@ -272,6 +342,9 @@ fn block(
                 c.arg = outer
                 let got = got?
                 expect(m, c, v, got, rhs)?
+                if let Some((tt, last)) = if op == source.syntax.SET { written_slot(m, c, x) } else { None } {
+                    slot_reads(m, c, tt, last, v)?
+                }
                 if reader_borrow(m, c, x) && !(op == source.syntax.SET && preserves_reader_anchor(m, c, x, v)) {
                     return Error(refuse(m, token_of(m, x), "cannot replace a scoped borrow"))
                 }
