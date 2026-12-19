@@ -8,6 +8,7 @@ fn offline_fixture(
     root: &std::path::Path,
     store: &hirsel_code_admission::code_store::CodeStore,
 ) -> String {
+    hirsel_core_eval::validate::install();
     use hirsel_code_admission::ObjectKind;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
@@ -79,6 +80,7 @@ fn write_standalone(root: &std::path::Path) {
 }
 
 fn offline_deploy(args: &[&str]) -> Result<Envelope, Failure> {
+    hirsel_core_eval::validate::install();
     use hirsel_cli_args::{Action, Invocation, parse};
     let Action::Invoke(Invocation::Deploy(req)) = parse(
         ["deploy", "--plan", "--offline"]

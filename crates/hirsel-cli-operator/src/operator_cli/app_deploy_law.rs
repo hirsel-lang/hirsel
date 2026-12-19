@@ -18,6 +18,8 @@ fn write(root: &Path, file: &str, text: &str) {
 }
 
 pub(super) fn project() -> tempfile::TempDir {
+    // The CLI installs the settings engine at startup; in-process laws install it here.
+    hirsel_core_eval::validate::install();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(

@@ -199,6 +199,8 @@ pub fn pin_library(
     member: &str,
     store: &Path,
 ) -> hirsel_pkg::package_content::Root {
+    // Reading and locking the workspace validates its settings; the process owns the engine.
+    hirsel_core_eval::validate::install();
     use hirsel_pkg::{
         package_content::{Content, Id, Source},
         package_lock::Mode,
