@@ -135,7 +135,7 @@ class SpeedTestPage(unittest.TestCase):
         self.assertIn("SpeedTest · measured 2026-12-16T12:00:00Z", page)
         self.assertIn("4daebb56d36606e16f4969b088f144f420bd98e6", page)
         self.assertIn("Host · timed-box · Fixture CPU · 32 CPUs · 128.0 GiB", page)
-        primary = between(page, "### Primary: Benchmarks Game (10 tasks)", "### Separate")
+        primary = between(page, "### Primary: Benchmarks Game (10 tasks)", "### Fastest external program")
         separate = between(page, "### Separate: benchLANG (7 tasks)")
         # 100 / 125 against Rust, 100 / 80 against Vx, 150 / 125 and 150 / 80 for Cranelift.
         ratios = "| 100.0 ms | 150.0 ms | 125.0 ms | 80.0 ms | 0.80x | 1.25x | 1.20x | 1.88x |"
@@ -311,6 +311,38 @@ class SpeedTestPage(unittest.TestCase):
         self.assertIn("SpeedTest · partly refused", page)
         self.assertIn("| `nbody` | 100.0 ms | unavailable | 125.0 ms | 80.0 ms | 0.80x | 1.25x | n/a | n/a |", page)
         self.assertIn("LLVM / Rust 0.80x · LLVM / Vx 1.25x · Cranelift / Rust withheld (0 of 10 tasks)", page)
+
+
+SUITE = Path(__file__).resolve().parent / "fixtures/speedtest-contract"
+_harness_spec = importlib.util.spec_from_file_location("speedtest_contract_harness", SUITE / "harness.py")
+harness = importlib.util.module_from_spec(_harness_spec)
+_harness_spec.loader.exec_module(harness)
+
+
+class SpeedTestContractSuite(unittest.TestCase):
+    """The fixture suite shared with hirsel-benchmarks, through this board's validator."""
+
+    def test_cases_through_the_board_validator(self):
+        harness.check_cases(self, lambda doc: speedtest.check(doc, frozenset(SHARED)))
+
+    def test_the_page_scores_only_a_complete_competition(self):
+        pages = {}
+        for name in ("valid-8peer.json", "historical-2peer.json"):
+            board = Board(self)
+            board.write("speedtest/results.json", (SUITE / name).read_bytes())
+            pages[name] = between(speedtest.section(board.state), "### Fastest external program")
+        valid, historical = pages["valid-8peer.json"], pages["historical-2peer.json"]
+        # DESIGN in hirsel-benchmarks tools/speedtest_contract_fixtures.py: LLVM's ten H/P ratios
+        # multiply to 1, Cranelift's are all 1.1.
+        self.assertIn("### Fastest external program per task (complete)", valid)
+        self.assertIn("Fastest-peer score (geometric mean of H/P over all 10 tasks) · 1.000x",
+                      between(valid, "#### Hirsel LLVM"))
+        self.assertIn("Fastest-peer score (geometric mean of H/P over all 10 tasks) · 1.100x",
+                      between(valid, "#### Hirsel Cranelift", "#### Hirsel LLVM"))
+        self.assertIn("### Fastest external program per task (partial)", historical)
+        self.assertNotIn("Fastest-peer score (geometric", historical)
+        self.assertNotIn("| loss |", historical)
+        self.assertNotIn("| win |", historical)
 
 
 CLIENT = {"hostname": "client-vm", "cpu_model": "Fixture CPU", "cpus": 4, "memory_bytes": 2**34, "kernel": "Linux 7"}
@@ -634,6 +666,35 @@ class SharedValidator(unittest.TestCase):
                 ours, theirs = self.verdicts(doc)
                 self.assertEqual(ours[0], reported)
                 self.assertEqual(ours, theirs)
+
+
+@unittest.skipUnless((BENCHMARKS / "speedtest_contract.py").is_file(),
+                     "HIRSEL_BENCHMARKS names no hirsel-benchmarks checkout")
+class SharedSpeedTestContract(unittest.TestCase):
+    """perf_board.speedtest and hirsel-benchmarks tools/speedtest.py run one contract on one suite."""
+
+    def test_one_contract_one_suite_one_verdict(self):
+        here = Path(__file__).resolve().parents[1]
+        self.assertEqual((here / "perf_board/speedtest_contract.py").read_bytes(),
+                         (BENCHMARKS / "speedtest_contract.py").read_bytes())
+        theirs_suite = BENCHMARKS / "fixtures/speedtest-contract"
+        self.assertEqual(sorted(p.name for p in SUITE.iterdir() if p.is_file()),
+                         sorted(p.name for p in theirs_suite.iterdir() if p.is_file()))
+        for path in SUITE.iterdir():
+            if path.is_file():
+                self.assertEqual(path.read_bytes(), (theirs_suite / path.name).read_bytes(), path.name)
+        sys.path.insert(0, str(BENCHMARKS))
+        self.addCleanup(sys.path.remove, str(BENCHMARKS))
+        self.addCleanup(lambda: [sys.modules.pop(n, None) for n in ("bench_speedtest", "speedtest_contract")])
+        bench = load("bench_speedtest", BENCHMARKS / "speedtest.py")
+        fixtures = {}
+        for case in json.loads((SUITE / "cases.json").read_text())["cases"]:
+            with self.subTest(case["name"]):
+                name = case["fixture"]
+                fixtures.setdefault(name, json.loads((SUITE / name).read_text()))
+                doc = harness.mutate(fixtures[name], case["mutations"])
+                self.assertEqual(harness.canonical(speedtest.check(doc, frozenset(SHARED))),
+                                 harness.canonical(bench.check(doc)))
 
 
 if __name__ == "__main__":

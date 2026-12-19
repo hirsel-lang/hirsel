@@ -204,6 +204,7 @@ def python_gates(out, reads, root):
         "tools/tests/perf_board_fixture.py",
         "tools/perf_board/output.py", "tools/perf_board/render.py", "tools/perf_board/nightly.py",
         "tools/perf_board/live.py", "tools/perf_board/vopr_status.py", "tools/perf_board/speedtest.py",
+        "tools/perf_board/speedtest_contract.py",
         "tools/perf_board/kyber.py", "tools/perf_schedule.py", "tools/perf_build.py", "bench/core-std/cases.json",
     ] + check_jobs
     perf_scheduler = [
@@ -268,7 +269,7 @@ def python_gates(out, reads, root):
            "tools/perf_board/output.py",
            "tools/perf_board/render.py", "tools/perf_board/planner.py", "tools/perf_board/wire.py",
            "tools/perf_board/vopr_status.py", "tools/perf_board/speedtest.py", "tools/perf_board/kyber.py",
-           "tools/perf_board/README.md", "tools/perf-nightly",
+           "tools/perf_board/speedtest_contract.py", "tools/perf_board/README.md", "tools/perf-nightly",
            tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"],
            "tools/loopback_peer.py", "tools/perf_producer.py", "tools/perf_board_guest.py",
            "tools/perf_core_lease.py", "tools/perf-i9-lease"])
@@ -326,7 +327,10 @@ def python_gates(out, reads, root):
           "tools/tests/deploy_e2e_golden_manifest.py",
           tools_lib_map["tools/lib/__init__.py"], tools_lib_map["tools/lib/atomic.py"]]),
         ("test-perf-board-suites", "tools/tests/perf_board_suites.py",
-         ["tools/perf_board/speedtest.py", "tools/perf_board/kyber.py", "tools/perf_board/wire.py"]),
+         ["tools/perf_board/speedtest.py", "tools/perf_board/speedtest_contract.py", "tools/perf_board/kyber.py",
+          "tools/perf_board/wire.py"]
+         + [f"tools/tests/fixtures/speedtest-contract/{name}"
+            for name in ("cases.json", "harness.py", "valid-8peer.json", "historical-2peer.json")]),
         ("test-perf-nightly-verdicts", "tools/tests/perf_nightly_verdicts.py",
          nightly_inputs + ["tools/tests/perf_nightly.py"]),
         ("test-perf-shadow", "tools/tests/perf_shadow.py", nightly_inputs + ["tools/tests/perf_nightly.py"]),

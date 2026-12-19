@@ -216,7 +216,8 @@ class NightlyCommandTest(unittest.TestCase):
         self.git(self.root, "init", "-q", "--template=", "-b", "main", remote)
         for name in ("perf-nightly", "perf_board/planner.py", "perf_board/nightly.py", "perf_board/controller.py",
                      "perf_board/output.py", "perf_board/wire.py", "perf_board/flows.py", "perf_board/render.py",
-                     "perf_board/kyber.py", "perf_board/speedtest.py", "perf_board/vopr_status.py",
+                     "perf_board/kyber.py", "perf_board/speedtest.py", "perf_board/speedtest_contract.py",
+                     "perf_board/vopr_status.py",
                      "lib/__init__.py", "lib/atomic.py"):
             target = remote / "tools" / name
             target.parent.mkdir(parents=True, exist_ok=True)
