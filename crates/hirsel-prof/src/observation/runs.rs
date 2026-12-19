@@ -153,20 +153,6 @@ pub(super) enum SortedRuns {
 }
 
 impl SortedRuns {
-    #[cfg(test)]
-    pub(super) fn spill_stats(&self) -> (usize, usize) {
-        match self {
-            Self::Memory {
-                peak_buffer_bytes, ..
-            } => (0, *peak_buffer_bytes),
-            Self::Spilled {
-                spilled_runs,
-                peak_buffer_bytes,
-                ..
-            } => (*spilled_runs, *peak_buffer_bytes),
-        }
-    }
-
     pub(super) fn for_each_raw(
         &self,
         mut visit: impl FnMut(&[u8; HEADER_BYTES], &[u8]) -> Result<()>,

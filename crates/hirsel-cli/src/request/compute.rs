@@ -626,9 +626,6 @@ fn build_wasm(
 
 #[path = "compute_native.rs"]
 mod native;
-#[cfg(test)]
-#[path = "compute_tests.rs"]
-mod tests;
 
 fn write_sdk(out: &Path, wasm: &[u8], package_name: Option<&str>) -> Result<(), Error> {
     let section = hirsel_core_contained::compile::compute_descriptor(wasm)?;

@@ -123,7 +123,7 @@ fn reopen_packed(fixture: &Fixture, label: &str, value: u64) {
     let code = CodeStore::new(fixture.law.path("runner/.hirsel-dev/code"));
     let bytes = fs::read(code.path(ObjectKind::Recipe, module.coreir)).unwrap();
     assert_eq!(Recipe::hash(&bytes), module.coreir);
-    let recipe = Recipe::decode(&bytes, &DecodeBudget::fixture().debit()).unwrap();
+    let recipe = Recipe::decode(&bytes, &DecodeBudget::listed(1 << 26).debit()).unwrap();
     let Role::Serve(Serve::Place(placement)) = &recipe.serve().unwrap().role else {
         panic!("expected a packed Place");
     };

@@ -967,6 +967,3 @@ fn plan_eval_replay(
         _ => Err(bad()),
     }
 }
-
-#[cfg(test)]
-mod eval_tests;

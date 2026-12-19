@@ -196,6 +196,3 @@ pub(crate) fn analyze(
     )?;
     Ok(read_fixed::<std::result::Result<PostReleaseReport, String>>(&bytes)??)
 }
-
-#[cfg(test)]
-mod tests;

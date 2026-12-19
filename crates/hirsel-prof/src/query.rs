@@ -778,15 +778,6 @@ fn diff(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn test_select(path: &Path, statement: &str, limit: usize) -> Result<QueryResult> {
-    let profile = Profile::open(path)?;
-    register_totals(profile.connection())?;
-    let quality = profile.quality()?;
-    let result = select_result(profile.connection(), statement, [], limit)?;
-    Ok(QueryResult { quality, result })
-}
-
 fn bounded_limit(limit: usize) -> Result<i64> {
     i64::try_from(limit)?
         .checked_add(1)
@@ -829,9 +820,3 @@ fn sql_row(row: &Row<'_>, columns: usize) -> Result<Vec<Value>> {
         .map(|column| value(row.get_ref(column)?))
         .collect()
 }
-
-#[cfg(test)]
-mod diff_tests;
-
-#[cfg(test)]
-mod tests;

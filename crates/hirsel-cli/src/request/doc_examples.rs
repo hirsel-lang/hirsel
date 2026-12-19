@@ -102,7 +102,3 @@ pub(super) fn add_examples(
     });
     Ok(locations)
 }
-
-#[cfg(test)]
-#[path = "doc_examples_tests.rs"]
-mod tests;

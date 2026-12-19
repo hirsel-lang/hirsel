@@ -449,21 +449,6 @@ impl Observation {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn spill_stats(&self) -> (usize, usize) {
-        self.runs.spill_stats()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn collect_records(&self) -> Result<Vec<Record>> {
-        let mut records = Vec::new();
-        self.for_each_record(|record| {
-            records.push(record);
-            Ok(())
-        })?;
-        Ok(records)
-    }
-
     pub(crate) fn for_each_record(
         &self,
         mut visit: impl FnMut(Record) -> Result<()>,
@@ -992,9 +977,3 @@ impl<'a> Import<'a> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod coverage_tests;

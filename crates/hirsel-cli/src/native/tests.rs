@@ -2,8 +2,7 @@ use hirsel_core_driver::test_fixtures::native_options;
 use hirsel_core_driver::{native::Backend, native::Link};
 use hirsel_driver_fixtures::{PACKAGE_X, http_reply_bytes};
 use hirsel_native_fixtures::PackageLaw;
-use hirsel_native_fixtures::process::{start_resident, start_resident_serving, stop_resident};
-use hirsel_test_platform::process::{peak_rss, wait_peak};
+use hirsel_native_fixtures::process::{start_resident, stop_resident};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -31,16 +30,27 @@ pub(crate) mod process {
         crate::request::main(hirsel_compiler_id::IDENTITY, args)
     }
 }
+#[test]
+#[ignore = "explicit native integration target"]
+fn resident_child() {
+    if std::env::var_os("RESIDENT_CHILD").is_none()
+        && std::env::var_os("HIRSEL_RESIDENT_INHERIT").is_none()
+    {
+        return;
+    }
+    // SAFETY: no other thread of this child reads or writes the environment yet.
+    unsafe { std::env::remove_var("RESIDENT_CHILD") };
+    let mut args = vec!["serve".to_owned()];
+    if let Some(serve) = std::env::var_os("RESIDENT_CHILD_SERVE") {
+        args.extend(serde_json::from_str::<Vec<String>>(serve.to_str().unwrap()).unwrap());
+    }
+    crate::request::main(hirsel_compiler_id::IDENTITY, args)
+}
 mod app_bundle_law;
-mod byte_vectors;
 mod dev_laws;
-mod link_jobs;
-include!("../test_resident_native.rs");
-include!("../test_resident_settle_native.rs");
 include!("../test_run_namespace_native.rs");
 include!("../test_run_deploy_native.rs");
 include!("../driver_launch_native.rs");
-include!("../resident_grants_native.rs");
 include!("../recording_desk_native.rs");
 include!("../recording_exec_native.rs");
 

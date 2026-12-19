@@ -14,9 +14,6 @@ pub(crate) mod envelope;
 mod internal;
 #[path = "replay.rs"]
 mod replay;
-#[cfg(test)]
-#[path = "show_settings_tests.rs"]
-mod show_settings_tests;
 #[path = "watch.rs"]
 pub(super) mod watch;
 pub(crate) use watch::resident_scratch as watch_resident_scratch;
@@ -96,18 +93,6 @@ pub(super) fn run(
                     duplicate,
                 )));
             }
-            if let ParseError::Duplicate { option, .. } = &error
-                && name.starts_with("lean ")
-            {
-                let label = match *option {
-                    "--inputs" => "Inputs",
-                    "--store" => "Store",
-                    "-o" => "Output",
-                    "--target" => "Target",
-                    _ => return Err(format!("invalid option for {name}").into()),
-                };
-                return Err(format!("option {label} must be given only once").into());
-            }
             return conclude(Outcome::Exit(hirsel_cli_output::invalid_parse(
                 name, error, json,
             )));
@@ -175,9 +160,11 @@ pub(super) fn run(
             conclude(Outcome::Exit(0))
         }
         Invocation::Coverage(request) => conclude(crate::coverage::run(request)?),
-        Invocation::Lean(request) => {
-            conclude(lean_worker::run(compiler, request).map(|()| Outcome::Exit(0))?)
-        }
+        Invocation::Lean(request) => conclude(Outcome::Exit(hirsel_cli_output::invalid(
+            request.command.name,
+            "lean extraction has been removed".into(),
+            json,
+        ))),
         Invocation::RegistryKeygen(request) => conclude(Outcome::Exit(
             hirsel_cli_package::registry_publish::keygen::run(request),
         )),

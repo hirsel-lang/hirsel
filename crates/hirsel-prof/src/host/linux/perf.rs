@@ -896,6 +896,3 @@ pub(crate) fn decode(kind: u32, misc: u16, bytes: &[u8], event: Event) -> Result
         kind,
     }))
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

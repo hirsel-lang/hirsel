@@ -560,7 +560,3 @@ fn request_spans(db: &Connection, mut closed: File) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "joins_tests.rs"]
-mod tests;

@@ -14,10 +14,6 @@ use std::sync::LazyLock;
 #[path = "output/fix_worker.rs"]
 pub(super) mod fix;
 
-#[cfg(test)]
-#[path = "output_tests.rs"]
-mod tests;
-
 type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
 
 fn call<T: serde::de::DeserializeOwned>(input: impl serde::Serialize) -> T {

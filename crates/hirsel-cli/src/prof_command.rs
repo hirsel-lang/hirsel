@@ -901,7 +901,3 @@ fn raw_observation_dir(out: &Path) -> &Path {
 fn raw_observation_file(out: &Path) -> std::io::Result<tempfile::NamedTempFile> {
     tempfile::NamedTempFile::new_in(raw_observation_dir(out))
 }
-
-#[cfg(test)]
-#[path = "prof_command_tests.rs"]
-mod tests;

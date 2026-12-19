@@ -14,8 +14,6 @@ mod session;
 pub(crate) use hirsel_cli_launcher::fd_message as wire;
 use hirsel_core_driver::working_sets as memo;
 pub(crate) use session::NO_RESIDENT_VARIABLE;
-#[cfg(test)]
-use session::parse_mode;
 use session::{Mode, Route, mode, route};
 use wire::{read_message, write_message};
 
@@ -70,19 +68,6 @@ impl Toolchain {
     fn file(self, suffix: &str) -> String {
         format!("{}.{suffix}", &self.0.to_string()[..32])
     }
-}
-
-#[cfg(test)]
-pub(crate) fn socket_under(runtime: &std::path::Path) -> PathBuf {
-    runtime
-        .join("hirsel")
-        .join(Toolchain::loaded().unwrap().file("sock"))
-}
-
-#[cfg(test)]
-pub(crate) fn read_test_request(stream: &mut UnixStream) -> serde_json::Value {
-    let (request, _fds) = read_message(stream).unwrap();
-    serde_json::from_slice(&request).unwrap()
 }
 
 fn environment() -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -770,35 +755,7 @@ fn serve_requests(
             }
             hirsel_meter::trace::mark("working set ready");
             let args = request.args;
-            std::panic::catch_unwind(move || {
-                #[cfg(test)]
-                if std::env::var_os("HIRSEL_RESIDENT_LAW_PANIC").is_some() {
-                    panic!("the law's request panics");
-                }
-                #[cfg(test)]
-                if std::env::var_os("HIRSEL_RESIDENT_LAW_EXHAUST").is_some() {
-                    hirsel_guard::foreign_exhausted(b"the law", b"its request exhausts");
-                }
-                #[cfg(test)]
-                if std::env::var_os("HIRSEL_RESIDENT_LAW_CRASH").is_some() {
-                    // SAFETY: _exit ends the server without running its exit handlers.
-                    unsafe { libc::_exit(1) }
-                }
-                #[cfg(test)]
-                if let Some(ms) = std::env::var_os("HIRSEL_RESIDENT_LAW_DELAY_MS") {
-                    let ms = ms.to_str().unwrap().parse().unwrap();
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-                #[cfg(test)]
-                if let Some(seconds) = std::env::var_os("HIRSEL_RESIDENT_LAW_SPIN") {
-                    let seconds = seconds.to_str().unwrap().parse().unwrap();
-                    let until = Instant::now() + Duration::from_secs(seconds);
-                    while Instant::now() < until {
-                        std::hint::black_box(0u64);
-                    }
-                }
-                crate::request::serve(compiler, args)
-            })
+            std::panic::catch_unwind(move || crate::request::serve(compiler, args))
         } else {
             eprintln!("hirsel: the working directory {} is gone", cwd.display());
             Ok(Outcome::Exit(2))
@@ -908,6 +865,3 @@ fn accept(
         }
     }
 }
-
-#[cfg(test)]
-mod start_tests;

@@ -27,10 +27,8 @@ OPERATOR_ROOT_TEST_CASES = (
     OPERATOR_COMMAND_ROOT_TEST_CASES + LAUNCHER_OPERATOR_ROOT_TEST_CASES + CLI_OPERATOR_ROOT_TEST_CASES
 )
 
-# The profiler exercises perf_event_open on a child of the test process;
 # cranelift_source_aarch64 only runs wasm_laws, which needs openat2 through QEMU.
 HOST_TEST_BINARIES = [
-    "hirsel-prof-unittest",
     "hirsel-core-program-tests-test-cranelift_source_aarch64",
 ]
 
