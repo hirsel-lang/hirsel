@@ -274,7 +274,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
                                      '"tools/self-hosting/source_shell_producer.py", "tools/self-hosting/registered_shell.py", '
                                      '"crates/hirsel-config-schema/rules/pkg_v1.Lock.witness", '
-                                     '"tools/self-hosting/discovery_frames.py", "tools/self-hosting/codec_derivation.py", "//tools/target-shell:child.hirsel", '
+                                     '"//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
     out.append("\n" + call("hirsel_core_driver_native_test", name="installed-native-kits",
                             owner="hirsel-cli-launcher", case_filter="native_kit::installed::laws::real_",

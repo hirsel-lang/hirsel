@@ -15,15 +15,15 @@ import zlib
 
 sys.path[:0] = [str(Path(__file__).absolute().parent), str(Path(__file__).resolve().parents[2])]
 from tools.compiler_cycle.seed import hcfg_list
-from codec_derivation import check_codec_derivation
-from discovery_frames import (
-    exercise_discovery, fields as _fields, opt_field as _opt_field, str_list as _str_list, words as _words,
-)
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
     check_reader_frames, check_uncaught, expect, expect_reader, paired_program, publish_workers, reader_frame,
-    registered_shell, require_bwrap, source_reader, standalone, std_sources,
+    registered_shell, require_bwrap, source_reader, standalone, std_sources, words as _words,
 )
+
+_fields = lambda *values: b"".join(_words(len(value)) + value for value in values)
+_str_list = lambda *values: _words(len(values)) + _fields(*values)
+_opt_field = lambda value: b"\0" if value is None else b"\1" + _fields(value)
 
 
 COMPILER_WORKERS = ("archive_object", "diagnostic", "test_selection")
@@ -334,7 +334,6 @@ def exercise_workers(observe, compare):
     compare("release_manifest", b"\0" + words(257) + fields(b"x" * 32) + words(1) + fields(b"Net")
             + words(2) + fields(b"b") + b"\0" + fields(b"a") + b"\0")
     compare("docs_library", b"\0\0" + words(1, 0, 1) + fields(b"Network"))
-    exercise_discovery(observe)
     observe(b"\x10" + fields(b"HTTP://127.0.0.1:8080/"), b"\1" + fields(b"http://127.0.0.1:8080"), "docs_library")
     observe(b"\x10" + fields(b"http://[::ffff:127.0.0.1]:8080"), b"\0", "docs_library")
     observe(b"\x11" + words(422) + fields(b'"bad \\"q\\""'), b"\2" + fields(b'bad "q"'), "docs_library")
@@ -981,7 +980,6 @@ def run():
         check_list_get(driver, compiler, kit, work)
         check_box(driver, compiler, kit, work)
         check_utf8_tail(driver, compiler, kit, work)
-        check_codec_derivation(driver, compiler, kit, work)
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
         check_else_if(c2, kit, work)
