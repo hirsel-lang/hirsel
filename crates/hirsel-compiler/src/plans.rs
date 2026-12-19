@@ -12,6 +12,11 @@ use std::sync::atomic::AtomicBool;
 pub const WORKER_NAME: &str = "hirsel-plans";
 /// The file beside it that pins its bytes under [`crate::WORKER_DIGEST_DOMAIN`].
 pub const PIN_NAME: &str = "hirsel-plans.pin";
+/// The packed Place tool beside the plans: `hirsel-packed-place <verb>` answers one
+/// std codec request on standard input with one reply on standard output.
+pub const PACKED_PLACE_NAME: &str = "hirsel-packed-place";
+/// The file beside it that pins its bytes.
+pub const PACKED_PLACE_PIN_NAME: &str = "hirsel-packed-place.pin";
 
 const CAPS: Caps = Caps {
     cpu_seconds: 120,
@@ -23,6 +28,7 @@ const CAPS: Caps = Caps {
 };
 
 pub struct Plans {
+    name: &'static str,
     service: Service,
     _scratch: tempfile::TempDir,
 }
@@ -31,8 +37,12 @@ impl Plans {
     /// The pinned plans at `worker`. Each run verifies the executable against
     /// its pin before it sends a byte, and refuses a missing or substituted one.
     pub fn new(worker: PinnedWorker) -> io::Result<Self> {
+        Self::named(WORKER_NAME, worker)
+    }
+
+    fn named(name: &'static str, worker: PinnedWorker) -> io::Result<Self> {
         let scratch = tempfile::Builder::new()
-            .prefix("hirsel-plans-")
+            .prefix(&format!("{name}-"))
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()?;
         let mut service = Service::new(
@@ -43,8 +53,9 @@ impl Plans {
             0,
             u64::MAX,
         );
-        service.plans = Some(Pinned::new(WORKER_NAME, worker));
+        service.plans = Some(Pinned::new(name, worker));
         Ok(Self {
+            name,
             service,
             _scratch: scratch,
         })
@@ -53,14 +64,27 @@ impl Plans {
     /// The plans installed with the `hirsel` at `compiler`: in `libexec/hirsel`
     /// of its toolchain root, or of its own directory when it is not installed.
     pub fn installed(compiler: &Path) -> io::Result<Self> {
+        Self::installed_as(compiler, WORKER_NAME, PIN_NAME)
+    }
+
+    /// The packed Place tool installed with the `hirsel` at `compiler`, found as
+    /// [`Plans::installed`] finds the plans.
+    pub fn packed_place(compiler: &Path) -> io::Result<Self> {
+        Self::installed_as(compiler, PACKED_PLACE_NAME, PACKED_PLACE_PIN_NAME)
+    }
+
+    fn installed_as(compiler: &Path, name: &'static str, pin: &str) -> io::Result<Self> {
         let root = installed_toolchain_root(compiler)?
             .or_else(|| compiler.parent())
             .ok_or_else(|| io::Error::other("hirsel has no directory"))?
             .join(LIBEXEC);
-        Self::new(PinnedWorker {
-            digest: read_pin(&root.join(PIN_NAME))?,
-            path: root.join(WORKER_NAME),
-        })
+        Self::named(
+            name,
+            PinnedWorker {
+                digest: read_pin(&root.join(pin))?,
+                path: root.join(name),
+            },
+        )
     }
 
     /// The reply of `plan` to `input`.
@@ -74,10 +98,11 @@ impl Plans {
             CAPS.diagnostics_bytes,
             move |out| std::io::Write::write_all(out, &input),
         )
-        .map_err(|refusal| format!("{plan} plan: {refusal:?}"))?;
+        .map_err(|refusal| format!("{} {plan}: {refusal:?}", self.name))?;
         if !reply.status.success() {
             return Err(format!(
-                "{plan} plan ended with {}: {}",
+                "{} {plan} ended with {}: {}",
+                self.name,
                 reply.status,
                 String::from_utf8_lossy(&reply.diagnostics)
             ));
@@ -114,4 +139,24 @@ pub fn run(plan: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
         .as_ref()
         .map_err(Clone::clone)?
         .run(plan, input)
+}
+
+static PACKED_PLACE: OnceLock<Result<Plans, String>> = OnceLock::new();
+
+/// Serve [`packed_place`] with `tool`, unless a run already resolved it.
+pub fn install_packed_place(tool: Plans) {
+    let _ = PACKED_PLACE.set(Ok(tool));
+}
+
+/// The reply of `hirsel-packed-place <verb>` to `input`, from the tool installed
+/// with this `hirsel`.
+pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    PACKED_PLACE
+        .get_or_init(|| {
+            let compiler = std::env::current_exe().map_err(|error| error.to_string())?;
+            Plans::packed_place(&compiler).map_err(|error| format!("{PACKED_PLACE_NAME}: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?
+        .run(verb, input)
 }
