@@ -2,8 +2,8 @@
 
 [API overview](../API.md). [Operations and contracts](../base64.hirsel).
 
-Every operation appends to a caller-owned buffer under the
-[output-buffer rule](../API.md#output-buffers) and reserves its whole output before
+The sink operations append to a caller-owned buffer under the
+[output-buffer rule](../API.md#output-buffers) and reserve their whole output before
 the first write.
 
 `encode(mut out, bytes)` appends RFC 4648's standard alphabet and padding to a
@@ -29,3 +29,13 @@ detection of malformed input.
 and omits the trailing padding. `decode_unpadded(mut out, text)` rejects
 padding, whitespace, the URL alphabet and nonzero unused bits. Invalid
 input leaves the output at its entry length.
+
+`encode_url_unpadded(mut out, input)` and `decode_url_unpadded(mut out, input)`
+select the unpadded URL alphabet. They have the same reservation and refusal
+rules as `encode_url` and `decode_url` with `padded` set to `false`.
+
+For owned results, `encode_string(input)` returns a standard padded string.
+`decode_to_bytes(text)` returns its decoded bytes or a `DecodeError`.
+It reports `InvalidLength` when the byte length is not divisible by four,
+then `InvalidBase64` for invalid characters, padding or trailing bits.
+Both allocate only the result buffer and can raise Capacity.

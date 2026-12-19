@@ -17,3 +17,7 @@ nothing.
 The core compression uses SHA instructions on x86-64 and ARMv8 when available,
 with a bit-identical portable implementation. The call takes one step in either
 case. Set `HIRSEL_SHA1=portable` to exercise the portable implementation.
+
+`hex(bytes)` returns SHA-1 as 40 lowercase hexadecimal digits.
+`hex_of(value)` formats an existing `Inline[u8, 20]` without hashing it again.
+Both allocate the result string and can raise Capacity.

@@ -122,3 +122,7 @@ For streaming, use `start_sha384` or `start_sha512`, then the corresponding
 return the current tag without changing the state. Both algorithms use a
 128-byte key block. Keys longer than the block are hashed first. The
 one-shot and streaming operations declare `noalloc`.
+
+`hex(key, data)` returns HMAC-SHA-256 as 64 lowercase hexadecimal digits.
+`hex_of(value)` formats an existing `Inline[u8, 32]` without hashing it again.
+Both allocate the result string and can raise Capacity.

@@ -26,7 +26,7 @@ DOMAINS = {
     "Networking and HTTP": "conn dns doh host http1 https media_type net packet proxy router sse stream stream_watch tls tls12 tls_aead tls_handshake tls_record upgrade uri websocket wsock",
     "Cryptography and credentials": (
         "argon2 argon2_blake argon2_block argon2_kernel crc32 crc32c crc64avro crc64nvme "
-        "cred ct ed25519 hashbank hmac hse1 jwt key_prefix key_sink mldsa65 mlkem mlkem_codec "
+        "cred ct digest ed25519 hashbank hmac hse1 jwt key_prefix key_sink mldsa65 mlkem mlkem_codec "
         "mlkem_encrypt mlkem_engine mlkem_hash mlkem_pke mlkem_poly mlkem_sample p256 p384 pem "
         "rotate rsa secret sha1 sha256 sha3 sha384 sha512 verify_ecdsa verify_ed verify_field "
         "verify_hash verify_rsa x509_build x509_key"

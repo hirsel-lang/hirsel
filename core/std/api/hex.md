@@ -23,3 +23,30 @@ index order by a scoped callback. It reserves all output space before calling
 `read`, so a caller that encodes a fixed-size digest into `out` with enough spare
 capacity admits nothing. Use a `:016x` field to write a `u64` with sixteen
 lowercase digits, including leading zeros.
+
+## Owned values and strings
+
+`encode(input)` and `encode_upper(input)` return lowercase and uppercase
+strings respectively. `encode_slice(input, lo, hi)` encodes the checked
+half-open byte range in lowercase. `encode_to(mut out, input)` and
+`encode_upper_to(mut out, input)` reserve two bytes per input byte before
+appending. Capacity leaves the prefix intact.
+
+`decode_string(text)` returns owned bytes. `decode_fixed32(text)` returns
+an inline 32-byte value without allocation. Both accept mixed case, check
+length first and reject whitespace. `DecodeError` distinguishes
+`InvalidLength` (odd byte count or a fixed input other than 64 bytes)
+from `InvalidDigit`.
+
+`encode_u64_padded(value, width)` prints at least one lowercase digit and
+pads to a minimum width with leading zeros. It never truncates.
+`parse_u64(text)` accepts unsigned digits without a prefix or separators
+and reports `Empty`, `Invalid(byte_offset)` or `OutOfRange` as
+`int.parse_uint(text, 16)` does.
+
+```hirsel
+fn normalize(text: String) -> Result[String, std.hex.DecodeError] {
+    let raw = std.hex.decode_string(text)?
+    Ok(std.hex.encode_upper(raw))
+}
+```

@@ -20,3 +20,7 @@ the implementation on the first nonempty call and reuse it for the process: x86-
 VPCLMULQDQ/AVX2 or PCLMULQDQ, AArch64 folds with PMULL/AES (or uses CRC instructions when
 present), and other CPUs use a slicing-by-8 portable table. Set `HIRSEL_CRC=portable` before
 starting a native program to force the portable update implementation.
+
+`hex(bytes)` returns IEEE CRC-32 as 8 lowercase hexadecimal digits.
+`hex_of(value)` formats an existing `u32` without hashing it again.
+Both allocate the result string and can raise Capacity.

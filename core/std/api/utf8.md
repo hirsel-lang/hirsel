@@ -11,3 +11,15 @@ the suffix at `valid_up_to` and resume validation with the next fragment.
 
 The scalar ranges come from [RFC 3629 §4](https://www.rfc-editor.org/rfc/rfc3629#section-4).
 The error fields follow [Rust's `Utf8Error`](https://doc.rust-lang.org/std/str/struct.Utf8Error.html).
+
+`std.utf8.lossy(input)` returns an owned string. Valid scalars are copied
+unchanged, including U+FEFF. Each maximal subpart of an ill-formed sequence
+becomes one U+FFFD, following Unicode §3.9 and the WHATWG UTF-8 decoder.
+For example, truncated `E2 82` becomes one replacement. In `E2 82 41` the
+same replacement precedes the intact `A`. The surrogate encoding `ED A0 80`
+produces three replacements because `A0` cannot follow `ED`.
+
+`lossy_range(input, lo, hi)` treats the checked byte range `[lo, hi)` as a
+complete input. Bytes outside the range never complete a partial scalar.
+Both operations take linear time, produce at most three bytes per input
+byte and can raise Capacity.
