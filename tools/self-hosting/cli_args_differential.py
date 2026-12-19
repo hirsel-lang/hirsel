@@ -14,6 +14,7 @@ import lock_witness
 import place_starter
 import place_starter_laws
 from registered_shell import standalone
+import settings_data
 
 UNSERVED = 70
 HEX = "0123456789abcdef" * 2
@@ -114,11 +115,12 @@ def units(data):
         for stem in files:
             units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{stem}.hirsel").read_bytes()))
     units.extend((unit, path.read_bytes()) for path, unit in package_units(Path("compiler/hirsel-format")))
-    units.extend([*diag_units(), ("diag_data", data), ("lock_witness_data", lock_witness.unit_bytes())])
+    units.extend([*diag_units(), ("diag_data", data), ("lock_witness_data", lock_witness.unit_bytes()),
+                  ("settings_data", settings_data.unit_bytes())])
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
                  for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest)
-                 if file not in ("diag_data.hirsel", "lock_witness_data.hirsel"))
+                 if file not in ("diag_data.hirsel", "lock_witness_data.hirsel", "settings_data.hirsel"))
     return units
 
 
