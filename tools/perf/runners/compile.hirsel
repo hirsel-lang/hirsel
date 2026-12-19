@@ -1,0 +1,144 @@
+// Compile: LangArena and packed SDK cold/edit builds, and the self-hosted compiler's own cold and
+// edit builds at one and four jobs. A phase the build cannot attribute stays unknown, never zero.
+
+pub const ROUTE: String = "runners/compile"
+
+pub type Mode: key = Cold | Edit
+
+pub fn mode_name(m: Mode) -> String {
+    match m {
+        Cold => string.from("cold"),
+        Edit => string.from("edit"),
+    }
+}
+
+/// The phases a build may attribute, in report order.
+pub fn phases() -> List[String] {
+    ["parse", "check", "lower", "codegen", "link"]
+}
+
+pub fn family() -> decl.Family {
+    decl.Family(
+        route: ROUTE,
+        shard: "compile",
+        cadence: Nightly,
+        owner: "compiler",
+        host_class: "i9",
+        requires: ["pmu"],
+        budget: model.catalog.Budget(wall_s: 3600u64, rss_bytes: 17179869184u64, cpus: 4u64),
+    )
+}
+
+fn work_metrics() -> List[model.wire.MetricDecl] {
+    let mut ms: List[
+        model.wire.MetricDecl,
+    ] = [
+        decl.wall_ns("wall_ns"),
+        decl.peak_rss(),
+        decl.tally("checked"),
+        decl.tally("reused"),
+        decl.tally("relinked"),
+        decl.tally("charged"),
+    ]
+    for p in phases() {
+        list.push(mut ms, decl.optional(decl.wall_ns("phase_\(p)_ns")))
+    }
+    ms
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let f = family()
+    let mut out: List[model.catalog.Row] = list.new()
+    for m in [Cold, Edit] {
+        let name = mode_name(m)
+        list.push(mut out, decl.row(f, "compile/langarena/\(name)", work_metrics()))
+        list.push(mut out, decl.row(f, "compile/sdk/packed/\(name)", work_metrics()))
+        for jobs in [1u64, 4u64] {
+            list.push(mut out, decl.row(f, "compile/self-host/\(name)/j\(jobs)", work_metrics()))
+        }
+    }
+    out
+}
+
+/// What one build reports. `cold_parts` counts parts compiled from source in this build;
+/// `std_prelowered` says std came lowered from a cache rather than from this build.
+pub type Build: key {
+    mode: Mode,
+    jobs: u64,
+    cold_parts: u64,
+    std_prelowered: bool,
+    checked: u64,
+    reused: u64,
+    relinked: u64,
+    charged: u64,
+    peak_rss_bytes: u64,
+    wall_ns: u64,
+    phases: List[(String, Option[u64])]
+}
+
+/// The claim a build supports. A cold claim needs cold parts and std lowered in this build; an
+/// edit claim needs reuse and a recheck. Phases are only the declared ones, each at most once.
+pub fn verify(b: Build) -> Result[(), String] {
+    match b.mode {
+        Cold => {
+            if b.cold_parts == 0u64 {
+                return Error(string.from("cold claim with zero cold parts"))
+            }
+            if b.std_prelowered {
+                return Error(string.from("cold claim over a prelowered std"))
+            }
+        },
+        Edit => {
+            if b.reused == 0u64 {
+                return Error(string.from("edit claim reused nothing"))
+            }
+            if b.checked == 0u64 {
+                return Error(string.from("edit claim checked nothing"))
+            }
+        },
+    }
+    if b.wall_ns == 0u64 || b.peak_rss_bytes == 0u64 {
+        return Error(string.from("build reported no wall time or peak memory"))
+    }
+    let mut seen: List[String] = list.new()
+    for (name, _) in b.phases {
+        if !list.contains(phases(), name) || list.contains(seen, name) {
+            return Error("phase \(name) is undeclared or repeated")
+        }
+        list.push(mut seen, clone(name))
+    }
+    Ok(())
+}
+
+/// A verified build as a Sample. Unavailable phases are evidence `compile.phase.<name>=unknown`.
+pub fn observe(
+    c: decl.Context,
+    r: model.catalog.Row,
+    b: Build,
+) -> Result[model.wire.Sample, String] {
+    verify(b)?
+    let mut ms: List[
+        model.wire.Metric,
+    ] = [
+        decl.whole("wall_ns", b.wall_ns),
+        decl.whole("peak_rss_bytes", b.peak_rss_bytes),
+        decl.whole("checked", b.checked),
+        decl.whole("reused", b.reused),
+        decl.whole("relinked", b.relinked),
+        decl.whole("charged", b.charged),
+    ]
+    let mut ev: List[model.wire.Evidence] = [decl.note("compile.jobs", "\(b.jobs)")]
+    for p in phases() {
+        let mut found: Option[u64] = None
+        for (name, v) in b.phases {
+            if name == p {
+                found = v
+            }
+        }
+        match found {
+            Some(ns) => list.push(mut ms, decl.whole("phase_\(p)_ns", ns)),
+            None => list.push(mut ev, decl.note("compile.phase.\(p)", "unknown")),
+        }
+    }
+    decl.measured(c, r, 1u64, take ms, take ev)
+}

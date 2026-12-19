@@ -1,0 +1,351 @@
+// Peer evidence the suite does not produce itself: the VOPR nightly receipts, the frozen SpeedTest
+// comparison and the Kyber transport tiers. Each ingest keeps the raw input it was given and, when
+// it refuses, the reason, so a refused import is still inspectable.
+
+pub const ROUTE: String = "suites/peers"
+
+pub const SPEEDTEST_PIN: String = "4daebb56d36606e16f4969b088f144f420bd98e6"
+
+pub const KYBER_PIN: String = "57afb854e19bf804e16a1bd00e59c75474cf68cb"
+
+pub const SPEEDTEST_ROUNDS: u64 = 3
+
+pub fn speedtest_groups() -> List[(String, List[String])] {
+    [
+        (
+            "benchmarks_game",
+            [
+                "binarytrees",
+                "fannkuch-redux",
+                "fasta",
+                "knucleotide",
+                "mandelbrot",
+                "nbody",
+                "pidigits",
+                "regex-redux",
+                "revcomp",
+                "spectralnorm",
+            ],
+        ),
+        (
+            "benchlang",
+            [
+                "coro-prime-sieve",
+                "edigits",
+                "helloworld",
+                "json-serde",
+                "lru",
+                "merkletrees",
+                "nsieve",
+            ],
+        ),
+    ]
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let mut out: List[model.catalog.Row] = list.new()
+    let checks = runners.decl.Family(
+        route: ROUTE,
+        shard: "vopr",
+        cadence: Nightly,
+        owner: "vopr",
+        host_class: "controller",
+        requires: list.new(),
+        budget: model.catalog.Budget(wall_s: 600u64, rss_bytes: 1073741824u64, cpus: 1u64),
+    )
+    list.push(mut out, runners.decl.check_row(checks, "peers/vopr/nightly"))
+    let st = runners.decl.Family(
+        route: ROUTE,
+        shard: "speedtest",
+        cadence: Weekly,
+        owner: "peers",
+        host_class: "i9",
+        requires: ["pmu", "reserved-cores"],
+        budget: model.catalog.Budget(wall_s: 14400u64, rss_bytes: 17179869184u64, cpus: 4u64),
+    )
+    for (group, _) in speedtest_groups() {
+        let ms: List[model.wire.MetricDecl] = [runners.decl.ratio("geomean_vs_rust")]
+        list.push(mut out, runners.decl.row(st, "peers/speedtest/\(group)", take ms))
+    }
+    let ky = runners.decl.Family(
+        route: ROUTE,
+        shard: "kyber",
+        cadence: Weekly,
+        owner: "peers",
+        host_class: "boat",
+        requires: ["net-pair"],
+        budget: model.catalog.Budget(wall_s: 7200u64, rss_bytes: 8589934592u64, cpus: 4u64),
+    )
+    let tiers: List[Tier] = [Hosted, SelfHostedPaired, LocalFunctional]
+    for t in tiers {
+        let ms: List[
+            model.wire.MetricDecl,
+        ] = [runners.decl.wall_ns("p50_ns"), runners.decl.wall_ns("p99_ns")]
+        list.push(mut out, runners.decl.row(ky, "peers/kyber/\(tier_name(t))", take ms))
+    }
+    out
+}
+
+/// What every ingest returns: the input exactly as received and its verdict.
+pub type Ingest[T]: key {
+    raw: String,
+    verdict: Result[T, String]
+}
+
+fn keep[T](raw: String, take verdict: Result[T, String]) -> Ingest[T] {
+    Ingest(raw: clone(raw), verdict: take verdict)
+}
+
+// ---- VOPR ----------------------------------------------------------------------------------
+
+/// The newest complete nightly receipt from the VOPR owner's appended NDJSON.
+pub type Vopr: key {
+    night: String,
+    commit: String,
+    seeds: u64,
+    failed: bool,
+    complete: bool,
+    etag: String
+}
+
+fn text_at(doc: std.json.Json, k: String) -> Option[String] {
+    match std.json.field(doc, k) {
+        Some(v) => match std.json.as_text(v) {
+            Some(s) => Some(string.from(s)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn u64_at(doc: std.json.Json, k: String) -> Option[u64] {
+    match std.json.field(doc, k) {
+        Some(v) => std.json.as_u64(v),
+        None => None,
+    }
+}
+
+fn receipt(line: String, etag: String) -> Result[Option[Vopr], String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, line) else {
+            return Error(string.from("a receipt is not JSON"))
+        }
+        let Some(scope) = text_at(doc, "scope") else {
+            return Error(string.from("a receipt has no scope"))
+        }
+        if scope != "full" {
+            return Ok(None)
+        }
+        let (
+            Some(night),
+            Some(commit),
+            Some(seeds),
+            Some(status),
+        ) = (
+            text_at(doc, "night"),
+            text_at(doc, "commit"),
+            u64_at(doc, "seeds_executed"),
+            u64_at(doc, "status"),
+        ) else {
+            return Error(string.from(
+                "a full receipt lacks night, commit, seeds_executed or status",
+            ))
+        }
+        let sweep = match std.json.field(doc, "full_sweep") {
+            Some(v) => std.json.as_bool(v) == Some(true),
+            None => false,
+        }
+        let complete = seeds > 0u64 && sweep
+        Ok(Some(Vopr(
+            night: night,
+            commit: commit,
+            seeds: seeds,
+            failed: status != 0u64,
+            complete: complete,
+            etag: clone(etag),
+        )))
+    }
+}
+
+/// Ingest the receipts file fetched from the VOPR release. `etag` is the ETag the fetch returned
+/// and `release_etag` the one the release listing advertises: a mismatch means the body is not
+/// the published one. Every line must be complete JSON; the newest full-scope receipt must be a
+/// complete sweep (older partial nights are history, not the current state).
+pub fn vopr(body: String, etag: String, release_etag: String) -> Ingest[Vopr] {
+    keep(body, vopr_verdict(body, etag, release_etag))
+}
+
+fn vopr_verdict(body: String, etag: String, release_etag: String) -> Result[Vopr, String] {
+    if string.byte_len(etag) == 0u64 || etag != release_etag {
+        return Error(string.from("the receipts body is not the release's published ETag"))
+    }
+    if string.byte_len(body) == 0u64 || !string.ends_with(body, "\n") {
+        return Error(string.from("torn receipts: the last line has no newline"))
+    }
+    let mut newest: Option[Vopr] = None
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(body, at) {
+        at = next
+        let row = match receipt(string.from(line), etag) {
+            Ok(r) => r,
+            Error(why) => return Error(why),
+        }
+        if let Some(v) = row {
+            newest = Some(clone(v))
+        }
+    }
+    match newest {
+        Some(v) => if v.complete {
+            Ok(clone(v))
+        } else {
+            Error("the newest night \(v.night) is not a complete sweep")
+        },
+        None => Error(string.from("no full-scope receipt")),
+    }
+}
+
+// ---- SpeedTest -----------------------------------------------------------------------------
+
+/// One task's per-engine medians in nanoseconds over its rounds.
+pub type Task: key {
+    group: String,
+    task: String,
+    host: String,
+    rounds: u64,
+    hirsel_ns: u64,
+    rust_ns: u64,
+    vx_ns: u64
+}
+
+pub type SpeedTest: key {
+    upstream: String,
+    tasks: List[Task]
+}
+
+/// The geometric mean of hirsel/rust over one group's tasks, as a decimal with six digits. A
+/// partial group, a moved pin, short rounds, a missing control or mixed hosts never yields one.
+pub fn speedtest(raw: String, run: SpeedTest, group: String) -> Ingest[String] {
+    keep(raw, speedtest_verdict(run, group))
+}
+
+fn speedtest_verdict(run: SpeedTest, group: String) -> Result[String, String] {
+    if run.upstream != SPEEDTEST_PIN {
+        return Error("upstream \(run.upstream) is not the frozen pin")
+    }
+    let mut want: Option[List[String]] = None
+    for (g, tasks) in speedtest_groups() {
+        if g == group {
+            want = Some(clone(tasks))
+        }
+    }
+    let Some(names) = want else {
+        return Error("unknown group \(group)")
+    }
+    let mut host: Option[String] = None
+    let mut seen: List[String] = list.new()
+    let mut log_sum: f64 = 0.0
+    for t in run.tasks {
+        if t.group != group {
+            continue
+        }
+        if !list.contains(names, t.task) || list.contains(seen, t.task) {
+            return Error("task \(t.task) is unknown or repeated")
+        }
+        match host {
+            Some(h) => if h != t.host {
+                return Error(string.from("tasks ran on mixed hosts"))
+            },
+            None => {
+                host = Some(clone(t.host))
+            },
+        }
+        if t.rounds < SPEEDTEST_ROUNDS {
+            return Error("\(t.task) ran \(t.rounds) rounds")
+        }
+        if t.hirsel_ns == 0u64 || t.rust_ns == 0u64 || t.vx_ns == 0u64 {
+            return Error("\(t.task) lacks a control result")
+        }
+        let h: f64 = float.from_int(t.hirsel_ns)
+        let r: f64 = float.from_int(t.rust_ns)
+        log_sum += std.float.ln(h) - std.float.ln(r)
+        list.push(mut seen, clone(t.task))
+    }
+    if list.len(seen) != list.len(names) {
+        return Error("partial group: \(list.len(seen)) of \(list.len(names)) tasks")
+    }
+    geomean(log_sum, list.len(names))
+}
+
+/// e^(sum / n) spelled with six decimals, rounded to the nearest millionth.
+fn geomean(log_sum: f64, n: u64) -> Result[String, String] {
+    let count: f64 = float.from_int(n)
+    let scaled: Result[
+        u64,
+        FloatError,
+    ] = float.to_int(std.float.exp(log_sum / count) * 1000000.0 + 0.5)
+    match scaled {
+        Ok(micros) => Ok(runners.decl.fraction(micros, 1000000u64, 6u64)),
+        Error(_) => Error(string.from("the geometric mean is out of range")),
+    }
+}
+
+// ---- Kyber ---------------------------------------------------------------------------------
+
+pub type Tier: key = Hosted | SelfHostedPaired | LocalFunctional
+
+pub fn tier_name(t: Tier) -> String {
+    match t {
+        Hosted => string.from("hosted"),
+        SelfHostedPaired => string.from("self-hosted-paired"),
+        LocalFunctional => string.from("local-functional"),
+    }
+}
+
+/// Only these tiers' numbers may be reported publicly.
+pub fn public(t: Tier) -> bool {
+    t != LocalFunctional
+}
+
+/// One Kyber case run. Latencies are signed as the upstream harness reports them: a negative one
+/// is a clock fault, never a fast result.
+pub type Case: key {
+    upstream: String,
+    tier: Tier,
+    workload: String,
+    rounds: u64,
+    client_host: String,
+    server_host: String,
+    loopback: bool,
+    tls: bool,
+    p50_ns: i64,
+    p99_ns: i64
+}
+
+pub fn kyber(raw: String, c: Case) -> Ingest[List[model.wire.Metric]] {
+    keep(raw, kyber_verdict(c))
+}
+
+fn kyber_verdict(c: Case) -> Result[List[model.wire.Metric], String] {
+    if c.upstream != KYBER_PIN {
+        return Error("upstream \(c.upstream) is not the frozen pin")
+    }
+    if c.rounds < 3u64 {
+        return Error("\(c.workload) ran \(c.rounds) rounds")
+    }
+    if c.p50_ns <= 0i64 || c.p99_ns <= 0i64 {
+        return Error(string.from("a non-positive latency is a clock fault"))
+    }
+    if c.p99_ns < c.p50_ns {
+        return Error(string.from("p99 below p50"))
+    }
+    if public(c.tier) && (c.loopback || c.client_host == c.server_host) {
+        return Error("a \(tier_name(c.tier)) case ran client and server on one host")
+    }
+    if c.tier == Hosted && !c.tls {
+        return Error(string.from("a hosted case ran without TLS"))
+    }
+    Ok([
+        runners.decl.whole("p50_ns", int.unsigned_abs(c.p50_ns)),
+        runners.decl.whole("p99_ns", int.unsigned_abs(c.p99_ns)),
+    ])
+}

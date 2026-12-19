@@ -1,0 +1,520 @@
+// Check receipts from `hirsel test --json` streams. A stream is the streamed rows (selection,
+// task events, phase begins and ends) followed by exactly one terminal v2 result; after it only
+// the ends of phases that enclose the report may appear. Cached, stopped, checked-only, zero-body
+// and torn reports prove no execution. A complete failure is a fresh result.
+
+pub const ROUTE: String = "suites/checks"
+
+/// The subjects whose executed body count must be exact.
+pub fn s4_subjects() -> List[String] {
+    ["transfer/body", "sdk/steady/one", "durable/retry"]
+}
+
+/// Check jobs and their wall budgets in seconds.
+pub fn jobs() -> List[(String, u64)] {
+    [
+        ("fresh-bootstrap", 1800u64),
+        ("launcher-cgroup", 3600u64),
+        ("laws", 7200u64),
+        ("store-retention-trace", 2700u64),
+        ("runner-gate-trace", 2700u64),
+        ("s4-counts", 3600u64),
+        ("containment", 7200u64),
+        ("ownership", 3600u64),
+        ("media-vectors", 900u64),
+        ("unicode-conformance", 1800u64),
+        ("store-disk-bench", 1800u64),
+        ("w2-damage", 3600u64),
+        ("n1-browser-room", 3600u64),
+        ("decoder-discovery", 3600u64),
+        ("counter-place-churn", 1800u64),
+        ("build-diagnostics", 600u64),
+    ]
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let mut out: List[model.catalog.Row] = list.new()
+    for (job, seconds) in jobs() {
+        let f = runners.decl.Family(
+            route: ROUTE,
+            shard: clone(job),
+            cadence: if job == "build-diagnostics" {
+                PerTick
+            } else {
+                Nightly
+            },
+            owner: "laws",
+            host_class: if job == "laws" || job == "store-disk-bench" {
+                "boat"
+            } else {
+                "controller"
+            },
+            requires: list.new(),
+            budget: model.catalog.Budget(wall_s: seconds, rss_bytes: 17179869184u64, cpus: 4u64),
+        )
+        list.push(mut out, runners.decl.check_row(f, "checks/\(job)"))
+    }
+    out
+}
+
+pub type Source: key = Executed | Cached | Checked
+
+/// How one result row ended, in the summary's precedence order.
+pub type Terminal: key = NotRun | TimedOut | Incomplete | Stopped | Failed | CachedPass | Passed
+
+pub type TestRow: key {
+    definition: String,
+    engine: String,
+    seed: Option[u64],
+    source: Option[Source],
+    terminal: Terminal,
+    wall_ms: Option[String]
+}
+
+/// A completed phase as the stream reported it.
+pub type Phase: key {
+    name: String,
+    pid: u64,
+    start_ns: u64,
+    end_ns: u64
+}
+
+pub type Counters: key {
+    passed: u64,
+    failed: u64,
+    timed_out: u64,
+    cached: u64,
+    not_run: u64
+}
+
+pub type Report: key {
+    member: String,
+    exit: u64,
+    rows: List[TestRow],
+    summary: Counters,
+    phases: List[Phase],
+    executed: u64,
+    repeats: u64,
+    first_failure: Option[String]
+}
+
+pub type Refusal: key =
+    Torn
+    | Malformed(u64, String)
+    | NoResult
+    | AfterResult(u64)
+    | OpenPhase(String)
+    | CachedRow(String)
+    | StoppedRow(String)
+    | Unfinished(String)
+    | CheckedOnly
+    | ZeroBody
+    | Miscounted
+
+pub fn refusal_text(r: Refusal) -> String {
+    match r {
+        Torn => string.from("torn report: the last line has no newline"),
+        Malformed(n, why) => "line \(n): \(why)",
+        NoResult => string.from("no terminal v2 result"),
+        AfterResult(n) => "line \(n): data after the terminal result",
+        OpenPhase(name) => "phase \(name) never ended",
+        CachedRow(d) => "\(d) is a cached pass, not an execution",
+        StoppedRow(d) => "\(d) stopped before its body ran",
+        Unfinished(d) => "\(d) did not finish",
+        CheckedOnly => string.from("only refusal cases were checked; no body ran"),
+        ZeroBody => string.from("zero executed law bodies"),
+        Miscounted => string.from("the summary does not count the rows"),
+    }
+}
+
+type Line = Final(Envelope) | Begin(String, u64, u64) | End(Phase) | Stream
+
+type Envelope {
+    exit: u64,
+    rows: List[TestRow],
+    summary: Counters
+}
+
+fn text_at(doc: std.json.Json, k: String) -> Option[String] {
+    match std.json.field(doc, k) {
+        Some(v) => match std.json.as_text(v) {
+            Some(s) => Some(string.from(s)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn u64_at(doc: std.json.Json, k: String) -> Option[u64] {
+    match std.json.field(doc, k) {
+        Some(v) => std.json.as_u64(v),
+        None => None,
+    }
+}
+
+fn bool_at(doc: std.json.Json, k: String) -> Option[bool] {
+    match std.json.field(doc, k) {
+        Some(v) => std.json.as_bool(v),
+        None => None,
+    }
+}
+
+fn has(doc: std.json.Json, k: String) -> bool {
+    match std.json.field(doc, k) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn spelling(doc: std.json.Json, k: String) -> Result[Option[String], String] {
+    match std.json.field(doc, k) {
+        None => Ok(None),
+        Some(v) => match v {
+            Null => Ok(None),
+            Num(t) => Ok(Some(string.from(text.as_string(t)))),
+            _ => Error("\(k) is not a number"),
+        },
+    }
+}
+
+fn counters(doc: std.json.Json) -> Result[Counters, String] {
+    let Some(s) = std.json.field(doc, "summary") else {
+        return Error(string.from("result without summary"))
+    }
+    let (
+        Some(p),
+        Some(f),
+        Some(t),
+        Some(c),
+        Some(n),
+    ) = (
+        u64_at(s, "passed"),
+        u64_at(s, "failed"),
+        u64_at(s, "timed_out"),
+        u64_at(s, "cached"),
+        u64_at(s, "not_run"),
+    ) else {
+        return Error(string.from("summary lacks a count"))
+    }
+    Ok(Counters(passed: p, failed: f, timed_out: t, cached: c, not_run: n))
+}
+
+/// Classify one `result.tests` row exactly as the summary buckets it.
+fn test_row(row: std.json.Json) -> Result[TestRow, String] {
+    let Some(definition) = text_at(row, "definition") else {
+        return Error(string.from("test row without a definition"))
+    }
+    let engine = match text_at(row, "engine") {
+        Some(e) => e,
+        None => string.new(),
+    }
+    let seed = u64_at(row, "seed")
+    if bool_at(row, "not_run") == Some(true) {
+        if bool_at(row, "passed") != Some(false) || has(row, "source") {
+            return Error("not_run row \(definition) has a verdict")
+        }
+        return Ok(TestRow(
+            definition: definition,
+            engine: engine,
+            seed: seed,
+            source: None,
+            terminal: NotRun,
+            wall_ms: None,
+        ))
+    }
+    let source = match text_at(row, "source") {
+        Some(s) => match s {
+            "executed" => Executed,
+            "cached" => Cached,
+            "checked" => Checked,
+            _ => return Error("\(definition) has source \(s)"),
+        },
+        None => return Error("\(definition) has no source"),
+    }
+    let Some(passed) = bool_at(row, "passed") else {
+        return Error("\(definition) has no passed verdict")
+    }
+    let wall = spelling(row, "wall_ms")?
+    let terminal = if bool_at(row, "timed_out") == Some(true) {
+        TimedOut
+    } else if bool_at(row, "incomplete") == Some(true) {
+        Incomplete
+    } else if source == Executed && wall == None {
+        if passed {
+            return Error("executed pass \(definition) has no wall time")
+        }
+        Stopped
+    } else if !passed {
+        Failed
+    } else if source == Cached {
+        CachedPass
+    } else {
+        Passed
+    }
+    Ok(TestRow(
+        definition: definition,
+        engine: engine,
+        seed: seed,
+        source: Some(source),
+        terminal: terminal,
+        wall_ms: wall,
+    ))
+}
+
+fn classify(doc: std.json.Json) -> Result[Line, String] {
+    if let Some(result) = std.json.field(doc, "result") {
+        if u64_at(doc, "v") == Some(2u64) {
+            if let Some(tests) = std.json.field(result, "tests") {
+                let Some(n) = std.json.array_len(tests) else {
+                    return Error(string.from("result.tests is not an array"))
+                }
+                let mut rows: List[TestRow] = list.new()
+                for i in 0u64 .. n {
+                    let Some(t) = std.json.array_get(tests, i) else {
+                        return Error(string.from("short tests array"))
+                    }
+                    list.push(mut rows, test_row(t)?)
+                }
+                let Some(exit) = u64_at(doc, "exit") else {
+                    return Error(string.from("result without exit"))
+                }
+                return Ok(Final(Envelope(exit: exit, rows: rows, summary: counters(result)?)))
+            }
+        }
+    }
+    if has(doc, "scheduled") || has(doc, "event") {
+        return Ok(Stream)
+    }
+    let begins = has(doc, "begin")
+    let name = match text_at(doc, "begin") {
+        Some(b) => b,
+        None => match text_at(doc, "phase") {
+            Some(p) => p,
+            None => return Error(string.from("unknown test report record")),
+        },
+    }
+    let (Some(pid), Some(start)) = (u64_at(doc, "pid"), u64_at(doc, "start_ns")) else {
+        return Error("phase \(name) without pid or start")
+    }
+    if begins {
+        return Ok(Begin(name, pid, start))
+    }
+    let Some(end) = u64_at(doc, "end_ns") else {
+        return Error("phase \(name) without end")
+    }
+    if end < start {
+        return Error("phase \(name) ends before it starts")
+    }
+    Ok(End(Phase(name: name, pid: pid, start_ns: start, end_ns: end)))
+}
+
+fn line_of(line: String) -> Result[Line, String] {
+    region r {
+        match std.json.parse(r, line) {
+            Ok(doc) => classify(doc),
+            Error(_) => Error(string.from("not JSON")),
+        }
+    }
+}
+
+/// Parse one member's complete stdout stream into a report, or name why it proves nothing.
+pub fn parse(member: String, stream: String) -> Result[Report, Refusal] {
+    if string.byte_len(stream) == 0u64 || !string.ends_with(stream, "\n") {
+        return Error(Torn)
+    }
+    let mut env: Option[Envelope] = None
+    let mut open: List[(String, u64, u64)] = list.new()
+    let mut phases: List[Phase] = list.new()
+    let mut at = 0u64
+    let mut n = 0u64
+    while let Some((line, next)) = string.next_line(stream, at) {
+        at = next
+        n += 1u64
+        let parsed = match line_of(string.from(line)) {
+            Ok(l) => l,
+            Error(why) => return Error(Malformed(n, why)),
+        }
+        let after = option.is_some(env)
+        match parsed {
+            Final(e) => {
+                if after {
+                    return Error(AfterResult(n))
+                }
+                env = Some(clone(e))
+            },
+            Stream => if after {
+                return Error(AfterResult(n))
+            },
+            Begin(name, pid, start) => {
+                if after {
+                    return Error(AfterResult(n))
+                }
+                if list.contains(open, (clone(name), pid, start)) {
+                    return Error(Malformed(n, "duplicate phase start \(name)"))
+                }
+                list.push(mut open, (clone(name), pid, start))
+            },
+            End(p) => {
+                let key = (clone(p.name), p.pid, p.start_ns)
+                let mut kept: List[(String, u64, u64)] = list.new()
+                let mut found = false
+                for o in open {
+                    if !found && o == key {
+                        found = true
+                    } else {
+                        list.push(mut kept, clone(o))
+                    }
+                }
+                if after && !found {
+                    return Error(AfterResult(n))
+                }
+                open = kept
+                list.push(mut phases, clone(p))
+            },
+        }
+    }
+    let Some(e) = env else {
+        return Error(NoResult)
+    }
+    if list.len(open) != 0u64 {
+        let (name, _, _) = open[0]
+        return Error(OpenPhase(clone(name)))
+    }
+    let mut c = Counters(passed: 0u64, failed: 0u64, timed_out: 0u64, cached: 0u64, not_run: 0u64)
+    let mut executed = 0u64
+    let mut checked_only = true
+    let mut first: Option[String] = None
+    let mut seen: List[(String, Option[u64], String)] = list.new()
+    let mut repeats = 0u64
+    for t in e.rows {
+        let key = (clone(t.definition), t.seed, clone(t.engine))
+        if list.contains(seen, key) {
+            repeats += 1u64
+        }
+        list.push(mut seen, take key)
+        if t.source != Some(Checked) {
+            checked_only = false
+        }
+        match t.terminal {
+            NotRun => return Error(Unfinished(clone(t.definition))),
+            TimedOut => return Error(Unfinished(clone(t.definition))),
+            Incomplete => return Error(Unfinished(clone(t.definition))),
+            Stopped => return Error(StoppedRow(clone(t.definition))),
+            CachedPass => return Error(CachedRow(clone(t.definition))),
+            Failed => {
+                c.failed += 1u64
+                if t.source == Some(Executed) {
+                    executed += 1u64
+                }
+                if first == None {
+                    first = Some(clone(t.definition))
+                }
+            },
+            Passed => {
+                c.passed += 1u64
+                if t.source == Some(Executed) {
+                    executed += 1u64
+                }
+            },
+        }
+    }
+    if c.passed != e.summary.passed || c.failed != e.summary.failed || e.summary.cached != 0u64 {
+        return Error(Miscounted)
+    }
+    if !list.is_empty(e.rows) && checked_only {
+        return Error(CheckedOnly)
+    }
+    if executed == 0u64 {
+        return Error(ZeroBody)
+    }
+    Ok(Report(
+        member: clone(member),
+        exit: e.exit,
+        rows: clone(e.rows),
+        summary: e.summary,
+        phases: phases,
+        executed: executed,
+        repeats: repeats,
+        first_failure: first,
+    ))
+}
+
+/// The receipt for one subject. `expected` is the exact executed-body count the subject must
+/// show (S4 subjects), or None to accept any nonzero count. `pins` names the pin-set members the
+/// subject covered.
+pub fn receipt(
+    subject: String,
+    observed_at: String,
+    prior_completed_at: Option[String],
+    expected: Option[u64],
+    pins: List[String],
+    parsed: Result[Report, Refusal],
+) -> model.wire.Check {
+    let mut ev: List[model.wire.Evidence] = list.new()
+    for p in pins {
+        list.push(mut ev, runners.decl.note("checks.pin", p))
+    }
+    match parsed {
+        Error(
+            r,
+        ) => model.wire.Check(
+            subject: clone(subject),
+            observed_at: clone(observed_at),
+            prior_completed_at: clone(prior_completed_at),
+            expected: match expected {
+                Some(x) => x,
+                None => 0u64,
+            },
+            checked: 0u64,
+            first_error: Some(refusal_text(r)),
+            complete: false,
+            evidence: ev,
+        ),
+        Ok(rep) => {
+            list.push(mut ev, runners.decl.note("checks.member", rep.member))
+            list.push(mut ev, runners.decl.note("checks.repeats", "\(rep.repeats)"))
+            list.push(mut ev, runners.decl.note("checks.cache_hits", "\(rep.summary.cached)"))
+            let mut engines: List[String] = list.new()
+            for t in rep.rows {
+                if !list.contains(engines, t.engine) {
+                    list.push(mut engines, clone(t.engine))
+                }
+                if let Some(s) = t.seed {
+                    list.push(mut ev, runners.decl.note("checks.seed", "\(t.definition)@\(s)"))
+                }
+            }
+            for e in engines {
+                list.push(mut ev, runners.decl.note("checks.engine", e))
+            }
+            for p in rep.phases {
+                list.push(
+                    mut ev,
+                    runners.decl.note("checks.phase", "\(p.name)=\(p.end_ns - p.start_ns)"),
+                )
+            }
+            let want = match expected {
+                Some(x) => x,
+                None => rep.executed,
+            }
+            let exact = want == rep.executed
+            let first = match rep.first_failure {
+                Some(d) => Some("failed: \(d)"),
+                None => if exact {
+                    None
+                } else {
+                    Some("executed \(rep.executed) bodies, expected \(want)")
+                },
+            }
+            model.wire.Check(
+                subject: clone(subject),
+                observed_at: clone(observed_at),
+                prior_completed_at: clone(prior_completed_at),
+                expected: want,
+                checked: rep.executed,
+                first_error: first,
+                complete: exact,
+                evidence: ev,
+            )
+        },
+    }
+}

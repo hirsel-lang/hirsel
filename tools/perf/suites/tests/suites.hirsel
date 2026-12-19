@@ -1,0 +1,198 @@
+fn tick(at_s: u64, rss: u64) -> http.Tick {
+    http.Tick(
+        at_ms: at_s * 1000u64,
+        requests: 100u64,
+        sent_bytes: 0u64,
+        rss_bytes: rss,
+        client_permille: 300u64,
+    )
+}
+
+fn soak(rss_at: scoped fn(u64) -> u64) -> http.Run {
+    let mut ticks: List[http.Tick] = list.new()
+    // One reading a second for 5 s of warmup (at a misleadingly low RSS) plus the 900 s soak.
+    for s in 0u64 .. 906u64 {
+        list.push(
+            mut ticks,
+            tick(
+                s,
+                if s < 5u64 {
+                    1000u64
+                } else {
+                    rss_at(s)
+                },
+            ),
+        )
+    }
+    let mut lat: List[u64] = list.new()
+    for i in 0u64 .. 5000u64 {
+        list.push(mut lat, 1000u64 + i)
+    }
+    http.Run(
+        kind: EarlySoak,
+        body_size: 0u64,
+        ticks: ticks,
+        steps: list.new(),
+        latencies_ns: lat,
+        counter_acked: 0u64,
+        counter_reopened: 0u64,
+    )
+}
+
+@test
+fn an_early_soak_fails_on_sustained_rss_growth_above_five_percent() -> Result[(), String] {
+    // Baseline 100 MB. Growth to 106 MB held over the last tenth fails; a single 150 MB spike in
+    // the last tenth, or 104 MB held, does not.
+    let grows = soak(
+        fn(s: u64) -> u64 {
+            if s > 600u64 {
+                106000000u64
+            } else {
+                100000000u64
+            }
+        },
+    )
+    match http.verify("http/soak/15m", grows) {
+        Ok(_) => return Error(string.from("6% sustained growth passed")),
+        Error(_) => (),
+    }
+    let spike = soak(
+        fn(s: u64) -> u64 {
+            if s == 900u64 {
+                150000000u64
+            } else {
+                100000000u64
+            }
+        },
+    )
+    http.verify("http/soak/15m", spike)?
+    let small = soak(
+        fn(s: u64) -> u64 {
+            if s > 600u64 {
+                104000000u64
+            } else {
+                100000000u64
+            }
+        },
+    )
+    let ms = http.verify("http/soak/15m", small)?
+    if ms[0] != model.wire.Metric(name: "rss_growth", value: Dec("0.040000")) {
+        return Error(string.from("4% growth is not reported as 0.04"))
+    }
+    Ok(())
+}
+
+fn place_run(
+    storage: density.Storage,
+    mount: String,
+    restored: bool,
+    take reservation: Option[density.Reservation],
+) -> density.Run {
+    let mut events: List[u64] = list.new()
+    for i in 1u64 .. 101u64 {
+        list.push(mut events, i * 10u64)
+    }
+    let mut idle: List[density.Idle] = list.new()
+    for _ in 0u64 .. 6u64 {
+        list.push(mut idle, density.Idle(seconds: 10u64, instructions: 5000u64))
+    }
+    density.Run(
+        host: "boat-1",
+        storage: storage,
+        mount_kind: clone(mount),
+        places: 1000u64,
+        rss_bytes: 2000000000u64,
+        ready_ns: clone(events),
+        wake_ns: events,
+        idle: idle,
+        started_ns: 100u64,
+        finished_ns: 200u64,
+        restored: restored,
+        reservation: take reservation,
+    )
+}
+
+fn holds(row: String, r: density.Run) -> bool {
+    match density.verify(row, "perf", r) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+@test
+fn density_labels_its_storage_and_restores_only_under_a_valid_reservation() -> Result[(), String] {
+    let ms = density.verify("density/places/tmpfs", "perf", place_run(Tmpfs, "tmpfs", false, None))?
+    // 100 events 10..1000: the nearest-rank p99 is the 99th, 990. 30,000 idle instructions over 60 s.
+    if ms[1] != model.wire.Metric(name: "ready_p99_ns", value: Int(990u64))
+        || ms[0] != model.wire.Metric(name: "idle_instructions_per_second", value: Dec("500.000")) {
+        return Error(string.from("p99 or idle rate misderived"))
+    }
+    if holds("density/places/disk", place_run(Disk, "tmpfs", false, None)) {
+        return Error(string.from("a tmpfs mount was labeled disk"))
+    }
+    let late = density.Reservation(
+        holder: "perf",
+        host: "boat-1",
+        cpus: [2u64],
+        granted_ns: 150u64,
+        released_ns: None,
+    )
+    let early = density.Reservation(
+        holder: "perf",
+        host: "boat-1",
+        cpus: [2u64],
+        granted_ns: 50u64,
+        released_ns: Some(150u64),
+    )
+    let good = density.Reservation(
+        holder: "perf",
+        host: "boat-1",
+        cpus: [2u64],
+        granted_ns: 50u64,
+        released_ns: Some(250u64),
+    )
+    if holds("density/places/disk", place_run(Disk, "ext4", true, None))
+        || holds("density/places/disk", place_run(Disk, "ext4", true, Some(take late)))
+        || holds("density/places/disk", place_run(Disk, "ext4", true, Some(take early))) {
+        return Error(string.from("a restore counted without a reservation covering the run"))
+    }
+    if !holds("density/places/disk", place_run(Disk, "ext4", true, Some(take good))) {
+        return Error(string.from("a restore under a valid reservation was refused"))
+    }
+    Ok(())
+}
+
+@test
+fn every_runner_and_suite_row_composes_into_one_catalog() -> Result[(), String] {
+    let c = model.catalog.Catalog(
+        routes: roster.all_routes(),
+        hosts: [
+            model.catalog.HostDecl(
+                id: "bench-1",
+                class: "i9",
+                cpus: [],
+                provides: ["pmu", "reserved-cores"],
+                enabled: true,
+            ),
+            model.catalog.HostDecl(
+                id: "boat-1",
+                class: "boat",
+                cpus: [],
+                provides: ["disk", "net-pair", "node", "pmu", "reserved-cores"],
+                enabled: true,
+            ),
+            model.catalog.HostDecl(
+                id: "ctl-1",
+                class: "controller",
+                cpus: [],
+                provides: [],
+                enabled: true,
+            ),
+        ],
+        rows: roster.all_rows(),
+    )
+    match model.catalog.check(c) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(string.from("the unified rows do not form a catalog")),
+    }
+}

@@ -1,0 +1,172 @@
+// Place density: how many idle places a host holds, what one costs while idle, and how fast it
+// becomes ready and wakes. Tmpfs and disk runs are separate rows and a run's label must match the
+// mount it measured. A run that restored saved places counts only under a validated reservation.
+
+pub const ROUTE: String = "suites/density"
+
+/// Idle sampling must be sustained: at least this many consecutive windows...
+pub const IDLE_WINDOWS: u64 = 6
+
+/// ...each at least this long.
+pub const IDLE_WINDOW_S: u64 = 10
+
+/// Readiness and wake percentiles need at least this many observations each.
+pub const MIN_EVENTS: u64 = 100
+
+pub type Storage: key = Tmpfs | Disk
+
+pub fn label(s: Storage) -> String {
+    match s {
+        Tmpfs => string.from("tmpfs"),
+        Disk => string.from("disk"),
+    }
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let mut out: List[model.catalog.Row] = list.new()
+    let storages: List[Storage] = [Tmpfs, Disk]
+    for s in storages {
+        let requires: List[String] = match s {
+            Tmpfs => ["pmu", "reserved-cores"],
+            Disk => ["disk", "pmu", "reserved-cores"],
+        }
+        let f = runners.decl.Family(
+            route: ROUTE,
+            shard: "density",
+            cadence: Nightly,
+            owner: "place",
+            host_class: "boat",
+            requires: requires,
+            budget: model.catalog.Budget(wall_s: 2700u64, rss_bytes: 34359738368u64, cpus: 4u64),
+        )
+        let ms: List[
+            model.wire.MetricDecl,
+        ] = [
+            runners.decl.ratio("idle_instructions_per_second"),
+            runners.decl.wall_ns("ready_p99_ns"),
+            runners.decl.wall_ns("wake_p99_ns"),
+            runners.decl.size("rss_per_place_bytes"),
+            runners.decl.rate("places"),
+        ]
+        list.push(mut out, runners.decl.row(f, "density/places/\(label(s))", take ms))
+    }
+    out
+}
+
+/// The CPU reservation a density run measured under, as the reservation owner granted it.
+pub type Reservation: key {
+    holder: String,
+    host: String,
+    cpus: List[u64],
+    granted_ns: u64,
+    released_ns: Option[u64]
+}
+
+/// One sustained idle window: instructions the idle places retired across `seconds`.
+pub type Idle: key {
+    seconds: u64,
+    instructions: u64
+}
+
+pub type Run: key {
+    host: String,
+    storage: Storage,
+    mount_kind: String,
+    places: u64,
+    rss_bytes: u64,
+    ready_ns: List[u64],
+    wake_ns: List[u64],
+    idle: List[Idle],
+    started_ns: u64,
+    finished_ns: u64,
+    restored: bool,
+    reservation: Option[Reservation]
+}
+
+/// True when the reservation was granted to `holder` on this host before the run started, covers
+/// at least one CPU and was not released before the run finished.
+pub fn reservation_valid(r: Reservation, holder: String, run: Run) -> bool {
+    r.holder == holder
+        && r.host == run.host
+        && !list.is_empty(r.cpus)
+        && r.granted_ns <= run.started_ns
+        && match r.released_ns {
+            Some(at) => at >= run.finished_ns,
+            None => true,
+        }
+}
+
+fn ordered(xs: List[u64]) -> List[u64] {
+    let mut v = clone(xs)
+    let n = list.len(v)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0u64 && v[j - 1u64] > v[j] {
+            let t = v[j]
+            v[j] = v[j - 1u64]
+            v[j - 1u64] = t
+            j -= 1u64
+        }
+    }
+    v
+}
+
+/// The nearest-rank p99 of at least MIN_EVENTS nonzero observations.
+pub fn p99(xs: List[u64]) -> Result[u64, String] {
+    let n = list.len(xs)
+    if n < MIN_EVENTS {
+        return Error("\(n) observations; p99 needs \(MIN_EVENTS)")
+    }
+    let v = ordered(xs)
+    if v[0] == 0u64 {
+        return Error(string.from("a zero latency observation"))
+    }
+    Ok(v[(n * 99u64 + 99u64) / 100u64 - 1u64])
+}
+
+/// Metrics for one density run, or why it does not count.
+pub fn verify(row: String, holder: String, run: Run) -> Result[List[model.wire.Metric], String] {
+    if row != "density/places/\(label(run.storage))" {
+        return Error("\(row) does not measure \(label(run.storage))")
+    }
+    let tmpfs = run.mount_kind == "tmpfs"
+    if tmpfs != (run.storage == Tmpfs) {
+        return Error("a \(label(run.storage)) run measured a \(run.mount_kind) mount")
+    }
+    if run.places == 0u64 || run.rss_bytes == 0u64 || run.finished_ns <= run.started_ns {
+        return Error(string.from("no places held"))
+    }
+    if run.restored {
+        let ok = match run.reservation {
+            Some(r) => reservation_valid(r, holder, run),
+            None => false,
+        }
+        if !ok {
+            return Error(string.from("restored places without a validated reservation"))
+        }
+    }
+    if list.len(run.idle) < IDLE_WINDOWS {
+        return Error("\(list.len(run.idle)) idle windows; sustained sampling needs \(IDLE_WINDOWS)")
+    }
+    let mut seconds = 0u64
+    let mut instructions = 0u64
+    for w in run.idle {
+        if w.seconds < IDLE_WINDOW_S {
+            return Error(string.from("an idle window shorter than the sustained minimum"))
+        }
+        seconds += w.seconds
+        instructions += w.instructions
+    }
+    let ready = p99(run.ready_ns)?
+    let wake = p99(run.wake_ns)?
+    Ok([
+        runners.decl.dec(
+            "idle_instructions_per_second",
+            runners.decl.fraction(instructions, seconds, 3u64),
+        ),
+        runners.decl.whole("ready_p99_ns", ready),
+        runners.decl.whole("wake_p99_ns", wake),
+        runners.decl.whole("rss_per_place_bytes", run.rss_bytes / run.places),
+        runners.decl.dec("places", "\(run.places)"),
+    ])
+}
