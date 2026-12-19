@@ -1,0 +1,370 @@
+type DropGuards {
+    names: DropNames,
+    borrows: List[DropBorrow],
+    local_owned: Bytes,
+    flags: List[u64],
+    pairs: List[List[u64]],
+    bindings: List[List[u64]],
+    read_idx: List[Option[u64]],
+    read_flag: List[u64],
+    bool_consts: Bytes,
+    flag_slots: Bytes,
+}
+
+fn has_node(nodes: List[u64], node: u64) -> bool {
+    for k in nodes { if k == node { return true } }
+    false
+}
+
+fn flag_slot(n: DropNames, id: u64, slots: Bytes) -> Option[u64] {
+    if list.len(n.words.names[id]) != 1 { return None }
+    let root = view n.words.paths[n.words.names[id][0]]
+    if root.tag != 255 || root.x != 0 || slots[root.parent] == 0 { return None }
+    Some(root.parent)
+}
+
+fn note_slots(n: DropNames, id: u64, mut slots: Bytes, value: u8) {
+    for x in n.words.names[id] {
+        let root = drop_root(n.words, x)
+        if root.x == 0 { slots[root.parent] = value }
+    }
+}
+
+fn add_pair(mut dg: DropGuards, q: u64, flag: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    for p in dg.pairs[q] { if dg.flags[p] == flag { return Ok(()) } }
+    row(mut d, list.len(dg.pairs[q]), 8)?
+    row(mut d, list.len(dg.flags), 8)?
+    list.push(mut dg.pairs[q], list.len(dg.flags))
+    list.push(mut dg.flags, flag)
+    Ok(())
+}
+
+fn build_drop_guards(raw: Bytes, m: Module, b: LocalBody, sig: TableRow, take names: DropNames, mut d: Debit) -> Result[DropGuards, AdmissionError] {
+    let slots = list.len(b.slots)
+    let values = list.len(b.values)
+    let count = list.len(names.tracked)
+    charge(mut d, slots*2 + values*33 + count*48)?
+    let borrows = drop_borrows(raw, m, b, names, mut d)?
+    let mut dg = DropGuards(names: take names, borrows: take borrows, local_owned: filled(slots, if has_result_anchors(sig) { 0u8 } else { 1u8 }),
+        flags: list.new(), pairs: adjacency(count), bindings: adjacency(count), read_idx: absent_ids(values),
+        read_flag: list.new(), bool_consts: filled(values, 0), flag_slots: filled(slots, 0))
+    for q in 0u64 .. count { add_pair(mut dg, q, slots, mut d)? }
+    for i in 0u64 .. slots {
+        if storage_type(raw, b.slots[i].place_at)? == Word(0) { dg.flag_slots[i] = 1 }
+    }
+    let mut candidates = absent_ids(values)
+    for inst in b.instructions {
+        let t = inst.opcode
+        let r = view inst.operands.refs
+        if t == 0 {
+            dg.bool_consts[int.widen(r[0].id)] = if const_bits(raw, inst) == 0 { 1u8 } else { 2u8 }
+        } else if t == 12 {
+            candidates[int.widen(r[0].id)] = flag_slot(dg.names, local_id(b, r[1]), dg.flag_slots)
+        } else if t == 13 {
+            note_slots(dg.names, local_id(b, r[1]), mut dg.flag_slots, 0)
+        } else if t == 31 {
+            note_slots(dg.names, local_id(b, r[0]), mut dg.local_owned, 1)
+        } else if t == 17 {
+            let c = view b.calls[int.widen(r[0].id)]
+            let csig = call_sig(m, c)
+            for k in c.args .. c.results.start {
+                let arg = view c.row.refs[k]
+                if arg.kind == ValueRef { note_slots(dg.names, local_id(b, arg), mut dg.flag_slots, 0) }
+            }
+            if option.is_some(csig.dest) && !has_result_anchors(csig) {
+                note_slots(dg.names, local_id(b, c.row.refs[c.args]), mut dg.local_owned, 1)
+            }
+        }
+    }
+    for block in b.blocks {
+        let term = view block.term
+        if term.opcode != 1 { continue }
+        let cond: u64 = int.widen(term.row.refs[0].id)
+        let Some(f) = candidates[cond] else { continue }
+        if dg.flag_slots[f] == 0 { continue }
+        if option.is_none(dg.read_idx[cond]) {
+            let ri = list.len(dg.read_flag)
+            row(mut d, ri, 8)?
+            list.push(mut dg.read_flag, f)
+            dg.read_idx[cond] = Some(ri)
+        }
+        let edge_id: u64 = int.widen(term.row.refs[1].id)
+        let mut at: u64 = int.widen(b.edges[edge_id].refs[0].id)
+        for _ in 0u64 .. 4 {
+            let blk = view b.blocks[at]
+            for ii in blk.insts.start .. blk.insts.end {
+                let inst = view b.instructions[ii]
+                if inst.opcode != 31 { continue }
+                let id = local_id(b, inst.operands.refs[0])
+                for q in 0u64 .. count {
+                    if has_node(dg.names.hits[id], q) || has_node(dg.names.words.names[id], dg.names.tracked[q]) {
+                        add_pair(mut dg, q, f, mut d)?
+                    }
+                }
+            }
+            if blk.term.opcode != 0 { break }
+            at = int.widen(b.edges[int.widen(blk.term.row.refs[0].id)].refs[0].id)
+        }
+    }
+    // One binding bit in each flag half records whether the join can
+    // denote this concrete place in that half.
+    for q in 0u64 .. count {
+        for _ in dg.names.shadow[q] {
+            row(mut d, list.len(dg.bindings[q]), 8)?
+            list.push(mut dg.bindings[q], list.len(dg.flags))
+            for p in dg.pairs[q] {
+                row(mut d, list.len(dg.flags), 8)?
+                let flag = dg.flags[p]
+                list.push(mut dg.flags, flag)
+            }
+        }
+    }
+    d.decoded -= values*16
+    Ok(take dg)
+}
+
+fn guard_write_flag(dg: DropGuards, mut now: Flow, f: u64, val: Option[bool]) {
+    for pi in 0u64 .. list.len(dg.flags) {
+        if dg.flags[pi] == f { now.guards[pi] = guard_flag(now.guards[pi], val) }
+    }
+    for ri in 0u64 .. list.len(dg.read_flag) {
+        if dg.read_flag[ri] == f { now.stale_reads[ri] = 1 }
+    }
+}
+
+fn binding(dg: DropGuards, q: u64, t: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(dg.names.shadow[q]) {
+        if dg.names.shadow[q][i] == t { return Some(dg.bindings[q][i]) }
+    }
+    None
+}
+
+fn may_bind(dg: DropGuards, now: Flow, q: u64, t: u64) -> bool {
+    let Some(base) = binding(dg, q, t) else { return true }
+    for i in 0u64 .. list.len(dg.pairs[q]) {
+        if (now.guards[base+i] & 12) == 0 { return false }
+    }
+    true
+}
+
+fn may_drop(dg: DropGuards, now: Flow, q: u64) -> bool {
+    for p in dg.pairs[q] { if (now.guards[p] & 12) == 0 { return false } }
+    true
+}
+
+fn mark_place(dg: DropGuards, mut now: Flow, q: u64, dropping: bool, strong: bool) {
+    for p in dg.pairs[q] {
+        let old = now.guards[p]
+        let value = if dropping { guard_dropped(old, true) } else { guard_begun(old) }
+        now.guards[p] = if strong { value } else { value | old }
+    }
+}
+
+fn reset_place(dg: DropGuards, mut now: Flow, q: u64, dead: bool) {
+    for i in 0u64 .. list.len(dg.borrows) {
+        let targets = view dg.borrows[i].targets
+        if list.len(targets) == 1 && targets[0] == q { now.active[i] = 0 }
+    }
+    now.derived[q] = 0
+    mark_place(dg, mut now, q, dead, true)
+    for t in dg.names.shadow[q] { mark_place(dg, mut now, t, dead, false) }
+}
+
+fn reset_slot(dg: DropGuards, mut now: Flow, slot: u64, dead: bool) {
+    invalidate_borrows(dg, mut now, None, Some(slot))
+    for q in 0u64 .. list.len(dg.names.tracked) {
+        let root = drop_root(dg.names.words, dg.names.tracked[q])
+        if root.x == 0 && root.parent == slot { reset_place(dg, mut now, q, dead) }
+    }
+    if dg.flag_slots[slot] != 0 { guard_write_flag(dg, mut now, slot, None) }
+}
+
+fn masked(dg: DropGuards, now: Flow, p: u64, flag: Option[u64], mask: u8) -> u8 {
+    if flag == Some(dg.flags[p]) { now.guards[p] & mask } else { now.guards[p] }
+}
+
+fn transfer_places(dg: DropGuards, now: Flow, mut next: Flow, edge: u64, flag: Option[u64], mask: u8) {
+    let n = view dg.names
+    if let Some(f) = flag {
+        for p in 0u64 .. list.len(dg.flags) {
+            if dg.flags[p] == f { next.guards[p] = now.guards[p] & mask }
+        }
+    }
+    for move in n.transfers[edge] {
+        let t = move.target
+        let mut value = 0u8
+        let mut derived = 0u8
+        for x in move.sources {
+            for q in 0u64 .. list.len(n.tracked) {
+                if !overlaps(n.words, x, n.tracked[q]) { continue }
+                let mut dropped = true
+                for p in dg.pairs[q] {
+                    let s = masked(dg, now, p, flag, mask)
+                    if (s & 12) == 0 { dropped = false }
+                    if (s & 3) != 0 { value = value | 3 }
+                }
+                if dropped { value = value | 12 }
+                derived = derived | now.derived[q]
+            }
+        }
+        for p in dg.pairs[t] { next.guards[p] = if (value & 12) == 0 { 3u8 } else { value } }
+        next.derived[t] = derived
+        for q in 0u64 .. list.len(n.tracked) {
+            let Some(base) = binding(dg, q, t) else { continue }
+            for i in 0u64 .. list.len(dg.pairs[q]) {
+                let old = masked(dg, now, base+i, flag, mask)
+                let mut v = 0u8
+                for x in move.sources {
+                    let mut source: Option[u64] = None
+                    let mut under = overlaps(n.words, x, n.tracked[q])
+                    if drop_root(n.words, x).x == 3 {
+                        for u in n.shadow[q] {
+                            if n.tracked[u] == x { source = binding(dg, q, u); break }
+                            if n.tracked[u] == uncut(n.words, x) { under = true }
+                        }
+                    }
+                    if let Some(src) = source {
+                        v = v | masked(dg, now, src+i, flag, mask)
+                    } else {
+                        v = v | if under { guard_dropped(old, true) } else { guard_begun(old) }
+                    }
+                }
+                next.guards[base+i] = if v == 0 { guard_begun(old) } else { v }
+            }
+        }
+    }
+}
+
+fn shadow_target(dg: DropGuards, now: Flow, q: u64, t: u64, via: Option[u64], bound: bool) -> bool {
+    if let Some(own) = via {
+        if overlaps(dg.names.words, dg.names.tracked[own], dg.names.tracked[t]) { return false }
+    }
+    bound || may_bind(dg, now, q, t)
+}
+
+// Prefer the most precise alias covering the drop. Marking its parent
+// too would make an untouched sibling unreadable.
+fn finer_shadow(dg: DropGuards, now: Flow, q: u64, t: u64, via: Option[u64], bound: bool) -> bool {
+    let n = view dg.names
+    for u in n.shadow[q] {
+        if u == t || !word_under(n.words, n.tracked[t], n.tracked[u]) { continue }
+        if !shadow_target(dg, now, q, u, via, bound) { continue }
+        let mut covers = true
+        for k in 0u64 .. list.len(n.expanded[t]) {
+            let at = n.expanded[t][k]
+            if n.words.paths[at].tag == 8 { continue }
+            if overlaps(n.words, at, n.tracked[q]) && !word_under(n.words, n.expanded[u][k], n.tracked[q]) {
+                covers = false
+                break
+            }
+        }
+        if covers { return true }
+    }
+    false
+}
+
+fn bound_drop(dg: DropGuards, now: Flow, q: u64, base: u64, i: u64) -> u8 {
+    guard_dropped(now.guards[dg.pairs[q][i]], true) & now.guards[base+i] & 12
+}
+
+fn drop_under(dg: DropGuards, mut now: Flow, q: u64, via: Option[u64], strong: bool) {
+    let mut bound: Option[u64] = None
+    if let Some(t) = via { bound = binding(dg, q, t) }
+    let mut any = false
+    if let Some(base) = bound {
+        for i in 0u64 .. list.len(dg.pairs[q]) {
+            let p = dg.pairs[q][i]
+            let bits = bound_drop(dg, now, q, base, i)
+            any = any || bits != 0
+            now.guards[p] = now.guards[p] | bits
+        }
+    } else {
+        mark_place(dg, mut now, q, true, strong)
+        any = true
+    }
+    if any { invalidate_borrows(dg, mut now, Some(dg.names.tracked[q]), None) }
+    let root = view dg.names.words.paths[dg.names.tracked[q]]
+    if any && root.tag == 255 && root.x == 0 { invalidate_anchors(mut now, root.parent) }
+    for t in dg.names.shadow[q] {
+        if !shadow_target(dg, now, q, t, via, option.is_some(bound)) { continue }
+        if finer_shadow(dg, now, q, t, via, option.is_some(bound)) { continue }
+        if let Some(base) = bound {
+            for pt in dg.pairs[t] {
+                let mut bits = guard_dropped(now.guards[pt], true)
+                for i in 1u64 .. list.len(dg.pairs[q]) {
+                    if dg.flags[dg.pairs[q][i]] == dg.flags[pt] {
+                        bits = bits & bound_drop(dg, now, q, base, i)
+                        break
+                    }
+                }
+                now.guards[pt] = now.guards[pt] | bits
+            }
+        } else {
+            mark_place(dg, mut now, t, true, false)
+        }
+    }
+}
+
+fn drop_address(dg: DropGuards, mut now: Flow, id: u64) {
+    let n = view dg.names
+    let mut via: Option[u64] = None
+    let routed = !list.is_empty(n.words.names[n.bank+id])
+    if routed {
+        for t in n.hits[id] {
+            let x = n.tracked[t]
+            if n.words.paths[x].tag == 8 || !has_node(n.words.names[n.bank+id], x) { continue }
+            mark_place(dg, mut now, t, true, true)
+            via = Some(t)
+        }
+    }
+    for q in 0u64 .. list.len(n.tracked) {
+        let x = n.tracked[q]
+        if n.words.paths[x].tag == 8 || !has_node(n.words.names[id], x) { continue }
+        drop_under(dg, mut now, q, via, !routed && list.len(n.words.names[id]) == 1)
+    }
+}
+
+fn viewed(n: DropNames, id: u64) -> bool {
+    for node in n.words.names[id] {
+        if drop_root(n.words, node).x == 2 { return true }
+    }
+    false
+}
+
+fn derive_place(dg: DropGuards, mut now: Flow, to: u64, from: u64) {
+    let n = view dg.names
+    let mut derived = viewed(n, from)
+    for q in n.hits[from] { if now.derived[q] != 0 { derived = true } }
+    if !derived { return }
+    for q in 0u64 .. list.len(n.tracked) {
+        let node = n.tracked[q]
+        if !has_node(n.hits[to], q) && !has_node(n.words.names[to], node) { continue }
+        for index in [to, n.bank+to] {
+            for x in n.words.names[index] {
+                if n.words.paths[x].tag == 8 || !word_under(n.words, x, node) { continue }
+                now.derived[q] = 1
+                for t in n.shadow[q] { now.derived[t] = 1 }
+            }
+        }
+    }
+}
+
+fn check_drop_hits(dg: DropGuards, now: Flow, id: u64, a: u32, f: u64, bi: u64, dropping: bool) -> Result[(), AdmissionError] {
+    let n = view dg.names
+    if dropping {
+        if viewed(n, id) { return Error(invalid_block(f, bi, "a\(a): drops a view parameter's place")) }
+        for q in n.hits[id] {
+            if now.derived[q] != 0 {
+                let name = show_drop(n.words, n.tracked[q])
+                return Error(invalid_block(f, bi, "a\(a): drops a view-derived place \(name)"))
+            }
+        }
+    }
+    for q in n.hits[id] {
+        if !may_drop(dg, now, q) { continue }
+        let name = show_drop(n.words, n.tracked[q])
+        if dropping { return Error(invalid_block(f, bi, "a\(a): drops \(name) where it may be dropped already")) }
+        return Error(invalid_block(f, bi, "a\(a): \(name) is used where it may be dropped"))
+    }
+    Ok(())
+}

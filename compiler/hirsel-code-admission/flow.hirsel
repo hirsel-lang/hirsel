@@ -9,21 +9,12 @@ type Flow {
     rows: LoanRows,
     missing: Bytes,
     slots: Bytes,
-    dropped: Bytes,
+    derived: Bytes,
+    active: Bytes,
     consumed: Bytes,
     anchors: List[u64],
     guards: Bytes,
     stale_reads: Bytes,
-}
-
-type DropGuards {
-    local_owned: Bytes,
-    pair_flags: List[u64],
-    pair_nodes: List[u64],
-    read_idx: List[Option[u64]],
-    read_flag: List[u64],
-    bool_consts: Bytes,
-    flag_slots: Bytes,
 }
 
 fn guard_dropped(s: u8, strong: bool) -> u8 {
@@ -51,138 +42,6 @@ fn has_result_anchors(sig: TableRow) -> bool {
         if a.held == 0 && a.source == 0 { return true }
     }
     false
-}
-
-fn build_drop_guards(raw: Bytes, m: Module, b: LocalBody, p: Places, sig: TableRow, mut d: Debit) -> Result[DropGuards, AdmissionError] {
-    let slots = list.len(b.slots)
-    let values = list.len(b.values)
-    charge(mut d, slots*2 + values*10)?
-    let mut local_owned = filled(slots, if has_result_anchors(sig) { 0u8 } else { 1u8 })
-    let mut flag_slots = filled(slots, 0)
-    for i in 0u64 .. slots {
-        if storage_type(raw, b.slots[i].place_at)? == Word(0) { flag_slots[i] = 1 }
-    }
-    let mut bool_consts = filled(values, 0)
-    let mut cand_flags = absent_ids(values)
-    for inst in b.instructions {
-        let t = inst.opcode
-        let r = view inst.operands.refs
-        if t == 0 {
-            bool_consts[int.widen(r[0].id)] = if const_bits(raw, inst) == 0 { 1u8 } else { 2u8 }
-        } else if t == 12 {
-            let a = view p.addresses[int.widen(r[1].id)]
-            if let Some(s) = a.node {
-                if a.flag && s < slots && flag_slots[s] != 0 { cand_flags[int.widen(r[0].id)] = Some(s) }
-            }
-        } else if t == 18 {
-            if let Some(node) = p.addresses[int.widen(r[1].id)].node {
-                let s = p.roots[node]
-                if s < slots { flag_slots[s] = 0 }
-            }
-        } else if t == 31 {
-            if let Some(node) = p.addresses[int.widen(r[0].id)].node {
-                let s = p.roots[node]
-                if s < slots { local_owned[s] = 1 }
-            }
-        } else if t == 17 {
-            let c = view b.calls[int.widen(r[0].id)]
-            let csig = call_sig(m, c)
-            for k in c.args .. c.results.start {
-                let arg = view c.row.refs[k]
-                if arg.kind == AddressRef {
-                    if let Some(node) = p.addresses[int.widen(arg.id)].node {
-                        let s = p.roots[node]
-                        if s < slots { flag_slots[s] = 0 }
-                    }
-                }
-            }
-            if option.is_some(csig.dest) && !has_result_anchors(csig) {
-                let dest_arg = view c.row.refs[c.args]
-                if dest_arg.kind == AddressRef {
-                    if let Some(node) = p.addresses[int.widen(dest_arg.id)].node {
-                        let s = p.roots[node]
-                        if s < slots { local_owned[s] = 1 }
-                    }
-                }
-            }
-        }
-    }
-    let mut read_idx = absent_ids(values)
-    let mut read_flag: List[u64] = list.new()
-    let mut pair_flags: List[u64] = list.new()
-    let mut pair_nodes: List[u64] = list.new()
-    for bi in 0u64 .. list.len(b.blocks) {
-        let term = view b.blocks[bi].term
-        if term.opcode != 1 { continue }
-        let cond: u64 = int.widen(term.row.refs[0].id)
-        let Some(f) = cand_flags[cond] else { continue }
-        if flag_slots[f] == 0 { continue }
-        if option.is_none(read_idx[cond]) {
-            let ri = list.len(read_flag)
-            row(mut d, ri, 8)?
-            list.push(mut read_flag, f)
-            read_idx[cond] = Some(ri)
-        }
-        for arm in 1u64 .. 3u64 {
-            let edge_id: u64 = int.widen(term.row.refs[arm].id)
-            let mut at: u64 = int.widen(b.edges[edge_id].refs[0].id)
-            for _ in 0u64 .. 4 {
-                let blk = view b.blocks[at]
-                for ii in blk.insts.start .. blk.insts.end {
-                    let inst = view b.instructions[ii]
-                    if inst.opcode != 31 { continue }
-                    let Some(node) = p.addresses[int.widen(inst.operands.refs[0].id)].drop_node else { continue }
-                    let mut seen = false
-                    for pi in 0u64 .. list.len(pair_flags) {
-                        if pair_flags[pi] == f && pair_nodes[pi] == node { seen = true; break }
-                    }
-                    if !seen {
-                        row(mut d, list.len(pair_flags), 16)?
-                        list.push(mut pair_flags, f)
-                        list.push(mut pair_nodes, node)
-                    }
-                }
-                if blk.term.opcode == 0 {
-                    at = int.widen(b.edges[int.widen(blk.term.row.refs[0].id)].refs[0].id)
-                } else { break }
-            }
-        }
-    }
-    Ok(DropGuards(local_owned: take local_owned, pair_flags: take pair_flags, pair_nodes: take pair_nodes,
-        read_idx: take read_idx, read_flag: take read_flag, bool_consts: take bool_consts, flag_slots: take flag_slots))
-}
-
-fn guard_proves_live(p: Places, dg: DropGuards, now: Flow, target: u64) -> bool {
-    for pi in 0u64 .. list.len(dg.pair_nodes) {
-        if place_contains(p, dg.pair_nodes[pi], target) && (now.guards[pi] & 12) == 0 { return true }
-    }
-    false
-}
-
-fn guard_write_flag(dg: DropGuards, mut now: Flow, f: u64, val: Option[bool]) {
-    for pi in 0u64 .. list.len(dg.pair_flags) {
-        if dg.pair_flags[pi] == f { now.guards[pi] = guard_flag(now.guards[pi], val) }
-    }
-    for ri in 0u64 .. list.len(dg.read_flag) {
-        if dg.read_flag[ri] == f { now.stale_reads[ri] = 1 }
-    }
-}
-
-fn guard_begin_place(p: Places, dg: DropGuards, mut now: Flow, node: u64) {
-    for pi in 0u64 .. list.len(dg.pair_nodes) {
-        if place_contains(p, node, dg.pair_nodes[pi]) { now.guards[pi] = guard_begun(now.guards[pi]) }
-    }
-}
-
-fn guard_drop_place(p: Places, dg: DropGuards, mut now: Flow, node: u64, strong: bool) {
-    for pi in 0u64 .. list.len(dg.pair_nodes) {
-        let q = dg.pair_nodes[pi]
-        if place_contains(p, node, q) {
-            now.guards[pi] = guard_dropped(now.guards[pi], strong)
-        } else if place_contains(p, q, node) {
-            now.guards[pi] = guard_dropped(now.guards[pi], false)
-        }
-    }
 }
 
 // Blocks settle one strongly connected component at a time, in
@@ -232,7 +91,7 @@ fn union_bits(mut a: Bytes, other: Bytes) -> bool {
 
 // A copy of a state without the row table.
 fn copy_flow(state: Flow) -> Flow {
-    Flow(access: clone(state.access), loans: clone(state.loans), rows: no_rows(), missing: clone(state.missing), slots: clone(state.slots), dropped: clone(state.dropped), consumed: clone(state.consumed), anchors: clone(state.anchors), guards: clone(state.guards), stale_reads: clone(state.stale_reads))
+    Flow(access: clone(state.access), loans: clone(state.loans), rows: no_rows(), missing: clone(state.missing), slots: clone(state.slots), derived: clone(state.derived), active: clone(state.active), consumed: clone(state.consumed), anchors: clone(state.anchors), guards: clone(state.guards), stale_reads: clone(state.stale_reads))
 }
 
 // A copy that borrows the row table until it is handed back.
@@ -252,7 +111,8 @@ fn send_flow(mut work: Worklist, target: u64, mut state: Flow, mut d: Debit) -> 
         let a = union_bits(mut acc.missing, state.missing)
         let b = union_bits(mut acc.slots, state.slots)
         let d = union_words(mut acc.anchors, state.anchors)
-        let e = union_bits(mut acc.dropped, state.dropped)
+        let e = union_bits(mut acc.derived, state.derived)
+        let active = union_bits(mut acc.active, state.active)
         let used = union_bits(mut acc.consumed, state.consumed)
         let mut loans = false
         for i in 0u64 .. list.len(acc.loans) {
@@ -265,7 +125,7 @@ fn send_flow(mut work: Worklist, target: u64, mut state: Flow, mut d: Debit) -> 
         let access = union_bits(mut acc.access, state.access)
         let guards = union_bits(mut acc.guards, state.guards)
         let stale = union_bits(mut acc.stale_reads, state.stale_reads)
-        changed = a || b || d || e || used || loans || access || guards || stale
+        changed = a || b || d || e || active || used || loans || access || guards || stale
         work.incoming[target] = Some(take acc)
     } else {
         charge(mut d, work.cost)?
@@ -506,67 +366,53 @@ fn make_address(b: LocalBody, mut now: Flow, r: Reference, f: u64, bi: u64) -> R
     Ok(())
 }
 
-fn check_place(p: Places, dg: DropGuards, b: LocalBody, now: Flow, o: List[u64], r: Reference, f: u64, bi: u64, dropping: bool) -> Result[(), AdmissionError] {
+fn check_place(dg: DropGuards, b: LocalBody, now: Flow, o: List[u64], r: Reference, f: u64, bi: u64, dropping: bool) -> Result[(), AdmissionError] {
     let n = list.len(now.slots)
-    let pos = local_id(b, r)*row_bits(n)
+    let id = local_id(b, r)
+    let pos = id*row_bits(n)
     for s in 0u64 .. n-1 {
         if !contains_slot(o, pos, s) { continue }
-        let status = now.slots[s]
-        if (status & 2) != 0 { return Error(invalid_block(f, bi, "s\(s) is used after its storage ends")) }
-        let place = view p.addresses[int.widen(r.id)]
-        let node = option.unwrap_or(place.drop_node, s)
-        for k in list.len(b.slots) .. list.len(now.dropped) {
-            if now.dropped[k] == 0 || p.roots[k] != s { continue }
-            if !place_contains(p, node, k) && !place_contains(p, k, node) { continue }
-            if guard_proves_live(p, dg, now, k) { continue }
-            let name = show_place(p, k)
-            if dropping { return Error(invalid_block(f, bi, "a\(r.id): drops \(name) where it may be dropped already")) }
-            return Error(invalid_block(f, bi, "a\(r.id): \(name) is used where it may be dropped"))
-        }
-        if (status & 1) != 0 && !guard_proves_live(p, dg, now, node) {
-            if dropping { return Error(invalid_block(f, bi, "a\(r.id): drops s\(s) where it may be dropped already")) }
-            return Error(invalid_block(f, bi, "a\(r.id): s\(s) is used where it may be dropped"))
-        }
+        if (now.slots[s] & 2) != 0 { return Error(invalid_block(f, bi, "s\(s) is used after its storage ends")) }
     }
+    check_drop_hits(dg, now, id, r.id, f, bi, dropping)?
+    if !dropping { check_drop_hits(dg, now, id+list.len(b.addresses), r.id, f, bi, false)? }
     Ok(())
 }
 
-fn end_place(mut now: Flow, slot: u64, mask: u8) {
+fn invalidate_anchors(mut now: Flow, slot: u64) {
     let n = list.len(now.slots)
-    now.slots[slot] = now.slots[slot] | mask
     for s in 0u64 .. n {
-        if contains_slot(now.anchors, s*row_bits(n), slot) { now.slots[s] = now.slots[s] | 1 }
+        if !contains_slot(now.anchors, s*row_bits(n), slot) { continue }
+        now.slots[s] = now.slots[s] | 1
     }
 }
 
-fn write_place(p: Places, dg: DropGuards, b: LocalBody, mut now: Flow, o: List[u64], r: Reference, flag_val: Option[bool]) {
+fn write_place(dg: DropGuards, b: LocalBody, mut now: Flow, o: List[u64], r: Reference, flag_val: Option[bool]) {
     let n = list.len(now.slots)
-    let pos = local_id(b, r)*row_bits(n)
-    let mut hits = 0u64
-    let mut slot = 0u64
-    for k in 0u64 .. n {
-        if contains_slot(o, pos, k) {
-            hits += 1
-            slot = k
+    let id = local_id(b, r)
+    let pos = id*row_bits(n)
+    let names = view dg.names
+    for x in names.words.names[id] { invalidate_borrows(dg, mut now, Some(x), None) }
+    let index = routed_index(names, id)
+    if list.len(names.words.names[index]) == 1 {
+        let node = names.words.names[index][0]
+        if names.words.paths[node].tag != 8 {
+            for q in names.hits[id] {
+                if word_under(names.words, node, names.tracked[q]) { reset_place(dg, mut now, q, false) }
+            }
         }
     }
-    if hits == 1 {
-        let place = view p.addresses[int.widen(r.id)]
-        let node = option.unwrap_or(place.drop_node, slot)
-        guard_begin_place(p, dg, mut now, node)
+    let flag = flag_slot(names, id, dg.flag_slots)
+    for slot in 0u64 .. n {
+        if !contains_slot(o, pos, slot) { continue }
         if slot < list.len(b.slots) && dg.flag_slots[slot] != 0 {
-            guard_write_flag(dg, mut now, slot, if place.flag { flag_val } else { None })
+            guard_write_flag(dg, mut now, slot, if flag == Some(slot) { flag_val } else { None })
         }
-        for k in list.len(b.slots) .. list.len(now.dropped) {
-            if p.roots[k] == slot && place_contains(p, node, k) { now.dropped[k] = 0 }
-        }
-        if node != slot { return }
+        if index != id || list.len(names.words.names[id]) != 1 { continue }
+        let root = view names.words.paths[names.words.names[id][0]]
+        if root.tag != 255 { continue }
         now.slots[slot] = now.slots[slot] & 2
         clear_slots(mut now.anchors, slot*row_bits(n), row_bits(n))
-    } else {
-        for k in 0u64 .. list.len(b.slots) {
-            if contains_slot(o, pos, k) && dg.flag_slots[k] != 0 { guard_write_flag(dg, mut now, k, None) }
-        }
     }
 }
 
@@ -593,15 +439,15 @@ fn keep_from(b: LocalBody, mut now: Flow, o: List[u64], dest: Reference, source:
     }
 }
 
-fn call_effect(p: Places, dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, o: List[u64], c: Call, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn call_effect(dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flow, o: List[u64], c: Call, f: u64, bi: u64) -> Result[(), AdmissionError] {
     let sig = call_sig(m, c)
     let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
     let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
     let args = list.slice(c.row.refs, c.args, c.results.start)
     for i in dest .. list.len(args) {
-        if args[i].kind == AddressRef { check_place(p, dg, b, now, o, args[i], f, bi, false)? }
+        if args[i].kind == AddressRef { check_place(dg, b, now, o, args[i], f, bi, false)? }
     }
-    if dest != 0 { write_place(p, dg, b, mut now, o, args[0], None) }
+    if dest != 0 { write_place(dg, b, mut now, o, args[0], None) }
     for a in sig.anchors {
         if a.held == 2 || a.source != 0 { continue }
         let src: u64 = int.widen(a.param)
@@ -625,6 +471,15 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
         else if t == 45 || t == 46 { 1u64 } else { 0u64 }
     let results = result_refs(b, i)
     owner_step(p, modes, raw, m, b, inst, mut now, f, bi)?
+    if packet_read(raw, inst) {
+        let v = refs[1].id
+        for q in dg.names.hits[int.widen(v)] {
+            if may_drop(dg, now, q) {
+                let name = show_drop(dg.names.words, dg.names.tracked[q])
+                return Error(invalid_block(f, bi, "v\(v): packet reads \(name) where it may be dropped"))
+            }
+        }
+    }
     for j in 0u64 .. list.len(operands) {
         let link = view operands[j]
         if link.kind == BlockRef && t != 31 {
@@ -652,8 +507,8 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
                 }
             }
         }
-        if link.kind == AddressRef && t != 17 && !((t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55) && j == 0) {
-            check_place(p, dg, b, now, o, link, f, bi, t == 31)?
+        if link.kind == AddressRef && t != 17 && t != 18 && !((t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55) && j == 0) {
+            check_place(dg, b, now, o, link, f, bi, t == 31)?
             if t == 12 {
                 if let Some(node) = p.addresses[int.widen(link.id)].node {
                     if loan_expired(p, now, list.len(b.values)+node) {
@@ -676,47 +531,43 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
     }
     if t == 11 {
         make_address(b, mut now, refs[0], f, bi)?
+        check_drop_hits(dg, now, local_id(b, refs[0])+list.len(b.addresses), refs[0].id, f, bi, false)?
     } else if t == 14 {
         let k: u64 = int.widen(refs[0].id)
         now.slots[k] = 0
-        guard_begin_place(p, dg, mut now, k)
-        if dg.flag_slots[k] != 0 { guard_write_flag(dg, mut now, k, None) }
-        for path in list.len(b.slots) .. list.len(now.dropped) {
-            if p.roots[path] == k { now.dropped[path] = 0 }
-        }
+        reset_slot(dg, mut now, k, false)
         clear_slots(mut now.anchors, k*row_bits(n), row_bits(n))
     } else if t == 15 {
         let k: u64 = int.widen(refs[0].id)
-        end_place(mut now, k, 2)
-        guard_drop_place(p, dg, mut now, k, true)
-        if dg.flag_slots[k] != 0 { guard_write_flag(dg, mut now, k, None) }
+        now.slots[k] = now.slots[k] | 2
+        invalidate_anchors(mut now, k)
+        reset_slot(dg, mut now, k, true)
     } else if t == 17 {
         if p.carries { carrier_call(p, m, b, refs[0].id, false, mut now, f, bi)? }
-        call_effect(p, dg, raw, m, b, mut now, o, b.calls[int.widen(refs[0].id)], f, bi)?
+        call_effect(dg, raw, m, b, mut now, o, b.calls[int.widen(refs[0].id)], f, bi)?
+        let call: u64 = int.widen(refs[0].id)
+        lend_result(dg, mut now, call, option.is_none(call_sig(m, b.calls[call]).dest))
     } else if t == 13 || t == 22 || t == 25 || t == 42 || t == 44 || t == 54 || t == 55 {
         let fv: Option[bool] = if t == 13 {
             let c = dg.bool_consts[int.widen(refs[1].id)]
             if c == 1 { Some(false) } else if c == 2 { Some(true) } else { None }
         } else { None }
-        write_place(p, dg, b, mut now, o, refs[0], fv)
-    } else if t == 31 || (t == 12 && raw[refs[1].end] == 1) {
-        let address = if t == 31 { view refs[0] } else { view refs[1] }
-        let place = view p.addresses[int.widen(address.id)]
-        if let Some(node) = place.drop_node {
-            if node >= list.len(b.slots) { now.dropped[node] = 1 }
-            else { end_place(mut now, node, 1) }
-            guard_drop_place(p, dg, mut now, node, true)
-        } else {
-            let from = local_id(b, address)*row_bits(n)
-            let mut hits = 0u64
-            for k in 0u64 .. n { if contains_slot(o, from, k) { hits += 1 } }
-            for k in 0u64 .. n {
-                if contains_slot(o, from, k) {
-                    end_place(mut now, k, 1)
-                    if k < list.len(b.slots) { guard_drop_place(p, dg, mut now, k, hits == 1) }
-                }
+        let copying = t == 22 || t == 44
+        if t == 22 && raw[inst.operands.end-1] == 1 {
+            let src: u64 = int.widen(refs[1].id)
+            if dg.names.cleans[src] != 0 || p.addresses[src].holder {
+                check_drop_hits(dg, now, local_id(b, refs[1]), refs[1].id, f, bi, true)?
+                drop_address(dg, mut now, local_id(b, refs[1]))
             }
         }
+        write_place(dg, b, mut now, o, refs[0], fv)
+        if copying && (dg.names.cleans[int.widen(refs[0].id)] != 0 || dg.names.cleans[int.widen(refs[1].id)] != 0) {
+            derive_place(dg, mut now, local_id(b, refs[0]), local_id(b, refs[1]))
+        }
+    } else if t == 31 || (t == 12 && raw[refs[1].end] == 1) {
+        let address = if t == 31 { view refs[0] } else { view refs[1] }
+        if t == 12 { check_drop_hits(dg, now, local_id(b, address), address.id, f, bi, true)? }
+        drop_address(dg, mut now, local_id(b, address))
         // A failing finalizer has consumed the place on the cleanup edge too.
         if let Some(target) = fail_target(b, inst) { send_flow(mut work, target, mut now, mut d)? }
     }
@@ -729,7 +580,7 @@ fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGu
     for r in term.row.refs {
         available(b, now, r, f, bi)?
         if r.kind == AddressRef {
-            check_place(p, dg, b, now, o, r, f, bi, false)?
+            check_place(dg, b, now, o, r, f, bi, false)?
         } else if r.kind == BlockRef {
             send_flow(mut work, int.widen(r.id), mut now, mut d)?
         } else if r.kind == EdgeRef {
@@ -744,17 +595,14 @@ fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGu
             }
             for i in 0u64 .. list.len(params) { available(b, now, e[i+1], f, bi)? }
             let mut next = fork(mut now)
+            let mut flag: Option[u64] = None
             if term.opcode == 1 {
                 if let Some(ri) = dg.read_idx[int.widen(term.row.refs[0].id)] {
-                    if now.stale_reads[ri] == 0 {
-                        let flag_slot = dg.read_flag[ri]
-                        let mask: u8 = if term.row.refs[1].id == r.id { 5u8 } else { 10u8 }
-                        for pi in 0u64 .. list.len(dg.pair_flags) {
-                            if dg.pair_flags[pi] == flag_slot { next.guards[pi] = next.guards[pi] & mask }
-                        }
-                    }
+                    if now.stale_reads[ri] == 0 { flag = Some(dg.read_flag[ri]) }
                 }
             }
+            let mask = if term.opcode == 1 && term.row.refs[1].id == r.id { 5u8 } else { 10u8 }
+            transfer_places(dg, now, mut next, int.widen(r.id), flag, mask)
             if let Error(take why) = owner_edge(modes, mut next, e, params, f, bi) {
                 now.rows = replace(mut next.rows, no_rows())
                 return Error(take why)
@@ -783,26 +631,35 @@ fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGu
         for k in 0u64 .. n-1 {
             if dg.local_owned[k] != 0 && contains_slot(now.anchors, (n-1)*row_bits(n), k) { return Error(invalid_block(f, bi, "returns a view anchored on a local slot")) }
         }
+        if option.is_some(sig.dest) {
+            for q in 0u64 .. list.len(dg.names.tracked) {
+                let root = drop_root(dg.names.words, dg.names.tracked[q])
+                if root.x == 1 && root.parent == 0 && may_drop(dg, now, q) {
+                    return Error(invalid_block(f, bi, "returns a dest view whose anchor may be dropped"))
+                }
+            }
+        }
         if (now.slots[n-1] & 1) != 0 { return Error(invalid_block(f, bi, "returns a dest view whose anchor may be dropped")) }
     }
     Ok(())
 }
 
-fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, recipes: Bytes, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let held = d.decoded
     let modes = owner_modes(p, raw, m, b, sig, f, mut d)?
-    let dg = build_drop_guards(raw, m, b, p, sig, mut d)?
+    let names = drop_names(raw, m, b, p, sig, recipes, mut d)?
+    let dg = build_drop_guards(raw, m, b, sig, take names, mut d)?
     let count = list.len(b.blocks)
     let width = list.len(b.values)+list.len(b.addresses)
     let n = list.len(b.slots)+1
     let access = initial_access(raw, m, b, sig, mut d)?
     let handle_bytes = int.saturating_mul(p.loan_count, 4)
-    let guard_bytes = list.len(dg.pair_flags) + list.len(dg.read_flag)
+    let guard_bytes = list.len(dg.flags) + list.len(dg.read_flag)
     // Charge the original logical byte per fact even for packed sets:
     // definedness per value and address, status and anchors per slot.
     // Loan rows are charged per cell once, when the row table stores them.
     let state_bytes = int.saturating_add(int.saturating_add(width, int.saturating_mul(n, n+1)), int.saturating_add(handle_bytes, guard_bytes))
-    let fixed = 240+list.len(p.paths)+list.len(b.values)
+    let fixed = 264+list.len(dg.borrows)+list.len(dg.names.tracked)+list.len(b.values)
     let cost = int.saturating_add(int.saturating_add(state_bytes, fixed), list.len(access))
     // The entry state, the active state and an edge copy. Each further
     // incoming state is charged when it is created and refunded once
@@ -813,7 +670,7 @@ fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f: u64, m
     let mut rows = if p.loan_count == 0 { no_rows() } else { new_rows(p.cols+1, mut d)? }
     let mut handles: List[u32] = list.with_capacity(p.loan_count)
     list.fill(mut handles, p.loan_count, 0u32)
-    let mut initial = Flow(access: take access, loans: take handles, rows: no_rows(), consumed: filled(list.len(b.values), 0), missing: filled(width, 1), slots: filled(n, 0), dropped: filled(list.len(p.paths), 0), anchors: zeros((n*row_bits(n)+63)/64), guards: filled(list.len(dg.pair_flags), 3), stale_reads: filled(list.len(dg.read_flag), 0))
+    let mut initial = Flow(access: take access, loans: take handles, rows: no_rows(), consumed: filled(list.len(b.values), 0), missing: filled(width, 1), slots: filled(n, 0), derived: filled(list.len(dg.names.tracked), 0), active: filled(list.len(dg.borrows), 0), anchors: zeros((n*row_bits(n)+63)/64), guards: filled(list.len(dg.flags), 3), stale_reads: filled(list.len(dg.read_flag), 1))
     if p.carries {
         initial.rows = replace(mut rows, no_rows())
         settle_rows(mut initial.rows, mut d)?
