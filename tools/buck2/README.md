@@ -157,6 +157,10 @@ and release archive builds in that mode.
 
 `prepare.py` writes `.buck2/config-projections.json`. The source checks read the
 worktree manifest bytes and the hook reads the exact bytes in the Git index.
+When that file is missing or lacks the bytes being read, `tools/lib/hcfg.py`
+regenerates it once with the native config exporter, so a fresh worktree needs
+no preparation step for these checks. CI and `HIRSEL_CONFIG_PROJECTIONS` files
+are read as given.
 The pre-commit hook checks package boundaries when a package or its checker
 changes. When a manifest is missing from the projections, development lint
 and build-file regeneration announce and run the projection step using the
