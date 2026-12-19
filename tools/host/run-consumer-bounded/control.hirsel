@@ -1,0 +1,503 @@
+// The control side of run-consumer-bounded, which runs as the caller. `plan` validates the
+// arguments and writes the unit's request and its systemd-run arguments; the script starts
+// systemd-run with them (through sudo for --timing), and `finish` prints the exit status
+// for what the unit left behind. `stop-post` is the unit's ExecStopPost: it runs inside the
+// unit's cgroup after the worker has gone and before systemd removes the group, so it can
+// read memory.peak and the OOM kill count there. This program holds no Exec authority.
+
+const SYNOPSIS: String =
+    #|usage: run-consumer-bounded [--tasks-max N] [--memory-max N[K|M|G|T]] [--timeout N[s]]
+    #|                            [--buck-session] [--timing] [--stats] -- COMMAND [ARG...]
+    #|
+
+const HELP: String =
+    #|
+    #|Run a command, or with --buck-session a ':::'-separated sequence of Buck commands, in
+    #|one transient systemd service. The whole batch shares one deadline.
+    #|
+    #|  run-consumer-bounded -- my-command arg
+    #|  run-consumer-bounded --buck-session -- .buck2/bin/buck2 build //:x ::: cquery //:x
+    #|  run-consumer-bounded --timing -- python3 probe.py
+    #|
+    #|Defaults and hard maxima are 4 GiB, 128 tasks and 300 seconds; swap is disabled.
+    #|CONSUMER_MEMORY_MAX, CONSUMER_TASKS_MAX and CONSUMER_TIMEOUT set the defaults.
+    #|--timing starts the unit in the system manager's hirsel_timing.slice (via sudo -n, as
+    #|your uid) instead of under user.slice, whose shared memory.max throttles every unit
+    #|below it at reclaim. Use it for timed probes. --stats prints the unit's memory.peak
+    #|and OOM kill count, read inside the unit before teardown; they are printed anyway
+    #|after a timeout, a kill or an OOM kill.
+    #|
+    #|Commands get no stdin, and their output is relayed through pipes, not a terminal.
+    #|A nonzero command exit stops the batch. Exit 124 is a timeout, 137 a command or unit
+    #|killed (systemctl stop, or the OOM killer, which takes the largest process), 125 a
+    #|setup failure or a full slot pool, 128+N a wrapper stopped by signal N, 127 a command
+    #|that was not found, 2 invalid usage.
+    #|
+    #|Do not nest wrappers: the service isolates the session bus, so a nested wrapper can
+    #|fail admission (125). Run from inside one checkout. Buck slots bounded-0 through
+    #|bounded-7 belong to this wrapper; the lowest free one is reused so each warms its own
+    #|cache once. This is a resource bound, not a same-uid sandbox.
+    #|
+
+const PAGE: u64 = 4096
+
+/// Plan arguments: 0 is the mode, 1 the uid, 2 the gid, 3 the physical cwd, 4 the
+/// directory holding both programs; the caller's own arguments follow.
+const FIRST_ARG: u64 = 5
+
+type Fail = Usage(String) | Help() | Setup(String)
+
+type Plan {
+    batch: bool,
+    timing: bool,
+    stats: bool,
+    request: unit.Request
+}
+
+pub fn main(a: Args, out: Stdout, err: Stderr, e: Env, r: Random, root: Dir, run: Dir) -> Result[(), Exit] waits {
+    let mode = match args.get(a, 0) {
+        Some(m) => clone(m),
+        None => string.new(),
+    }
+    let status: u8 = if mode == "plan" {
+        plan_main(a, out, err, e, r, run)
+    } else if mode == "finish" {
+        // A Hirsel program cannot exit above 100, so the script exits with this status.
+        let status = finish(a, err, run)
+        let _ = stdout.write(out, "\(status)\n")
+        0
+    } else if mode == "stop-post" {
+        stop_post(a, e, root, run)
+    } else {
+        unit.say(err, "start it through the run-consumer-bounded script")
+        2
+    }
+    if status == 0 { Ok(()) } else { Error(Exit(status: status)) }
+}
+
+fn digits(s: String, hi: u64, most: u64) -> bool {
+    let b = string.as_bytes(s)
+    if hi == 0 || hi > most || b[0] == b'0' { return false }
+    for i in 0u64 .. hi {
+        if b[i] < b'0' || b[i] > b'9' { return false }
+    }
+    true
+}
+
+fn parse_memory(s: String) -> Option[u64] {
+    let n = string.byte_len(s)
+    if n == 0 { return None }
+    let last = string.as_bytes(s)[n - 1]
+    let (end, scale): (u64, u64) = if last == b'K' {
+        (n - 1, 1024)
+    } else if last == b'M' {
+        (n - 1, 1048576)
+    } else if last == b'G' {
+        (n - 1, 1073741824)
+    } else if last == b'T' {
+        (n - 1, 1099511627776)
+    } else {
+        (n, 1)
+    }
+    if !digits(s, end, 10) { return None }
+    match int.parse_uint(string.slice(s, 0, end), 10) {
+        Ok(value) => int.checked_mul(value, scale),
+        Error(_) => None,
+    }
+}
+
+fn parse_small(s: String) -> Option[u64] {
+    if !digits(s, string.byte_len(s), 3) { return None }
+    match int.parse_uint(s, 10) {
+        Ok(v) => Some(v),
+        Error(_) => None,
+    }
+}
+
+fn env_or(e: Env, name: String, fallback: String) -> String {
+    match env.get(e, name) {
+        Ok(Some(v)) => if string.is_empty(v) { clone(fallback) } else { clone(v) },
+        _ => clone(fallback),
+    }
+}
+
+fn is_buck(path: String) -> bool {
+    match string.rsplit_once(path, "/") {
+        Some((_, tail)) => tail == "buck2",
+        None => path == "buck2",
+    }
+}
+
+fn is_subcommand(w: String) -> bool {
+    w == "build" || w == "test" || w == "cquery" || w == "uquery" || w == "targets"
+}
+
+/// A flag's value, inline as `--flag=v` or as the next argument; `used` is how many
+/// arguments the flag consumed.
+fn flag_value(a: Args, i: u64, flag: String, w: String) -> Result[(String, u64), Fail] {
+    let inline = "\(flag)="
+    if let Some(v) = string.strip_prefix(w, inline) { return Ok((clone(v), 1)) }
+    if w != flag { return Error(Usage("unrecognized argument: \(w)")) }
+    match args.get(a, i + 1) {
+        Some(v) => Ok((clone(v), 2)),
+        None => Error(Usage("argument \(flag): expected one argument")),
+    }
+}
+
+fn parse(a: Args, e: Env, take cwd: String) -> Result[Plan, Fail] {
+    let mut tasks_text = env_or(e, "CONSUMER_TASKS_MAX", "128")
+    let mut memory_text = env_or(e, "CONSUMER_MEMORY_MAX", "4G")
+    let mut timeout_text = env_or(e, "CONSUMER_TIMEOUT", "300")
+    let mut batch = false
+    let mut timing = false
+    let mut stats = false
+    let n = args.len(a)
+    let mut i: u64 = FIRST_ARG
+    let mut split: u64 = 0
+    while i < n {
+        let w = clone(option.unwrap(args.get(a, i)))
+        if w == "--" {
+            split = i + 1
+            break
+        }
+        if w == "-h" || w == "--help" {
+            return Error(Help())
+        } else if w == "--buck-session" {
+            batch = true
+            i += 1
+        } else if w == "--timing" {
+            timing = true
+            i += 1
+        } else if w == "--stats" {
+            stats = true
+            i += 1
+        } else if string.starts_with(w, "--tasks-max") {
+            let (v, used) = flag_value(a, i, "--tasks-max", w)?
+            tasks_text = v
+            i += used
+        } else if string.starts_with(w, "--memory-max") {
+            let (v, used) = flag_value(a, i, "--memory-max", w)?
+            memory_text = v
+            i += used
+        } else if string.starts_with(w, "--timeout") {
+            let (v, used) = flag_value(a, i, "--timeout", w)?
+            timeout_text = v
+            i += used
+        } else {
+            return Error(Usage("unrecognized argument: \(w)"))
+        }
+    }
+    if split == 0 { return Error(Usage("expected -- COMMAND")) }
+    let mut cmd: List[String] = list.new()
+    for j in split .. n { list.push(mut cmd, clone(option.unwrap(args.get(a, j)))) }
+    if list.is_empty(cmd) || string.is_empty(cmd[0]) { return Error(Usage("missing command")) }
+    if string.contains(cmd[0], "=") { return Error(Usage("a command name may not contain '='")) }
+
+    let seconds_text = match string.strip_suffix(timeout_text, "s") {
+        Some(t) => clone(t),
+        None => clone(timeout_text),
+    }
+    let shape = "expected positive integer limits, memory in bytes or N[K|M|G|T]"
+    let Some(raw_memory) = parse_memory(memory_text) else { return Error(Usage(shape)) }
+    let Some(seconds) = parse_small(seconds_text) else { return Error(Usage(shape)) }
+    let Some(tasks) = parse_small(tasks_text) else { return Error(Usage(shape)) }
+    if raw_memory > unit.MAX_MEMORY || seconds > unit.MAX_SECONDS || tasks > unit.MAX_TASKS {
+        return Error(Usage("limits must fit 4 GiB, 300 seconds and 128 tasks"))
+    }
+    let memory = raw_memory - raw_memory % PAGE
+    if memory == 0 { return Error(Usage("memory limit below one page")) }
+
+    if batch || is_buck(cmd[0]) {
+        for j in 1u64 .. list.len(cmd) {
+            let w = view cmd[j]
+            if string.starts_with(w, "--isolation-dir") || string.starts_with(w, "--flagfile") || string.starts_with(w, "@") {
+                return Error(Usage("bounded Buck owns isolation, no argument files"))
+            }
+        }
+    }
+    let mut commands: List[List[String]] = list.new()
+    if batch {
+        let mut current: List[String] = [clone(cmd[0])]
+        for j in 1u64 .. list.len(cmd) {
+            if cmd[j] == ":::" {
+                list.push(mut commands, take current)
+                current = [clone(cmd[0])]
+            } else {
+                list.push(mut current, clone(cmd[j]))
+            }
+        }
+        list.push(mut commands, take current)
+        for c in commands {
+            if list.len(c) < 2 || !is_subcommand(c[1]) {
+                return Error(Usage("expected build, test, cquery, uquery or targets after executable or :::"))
+            }
+        }
+    } else {
+        list.push(mut commands, take cmd)
+    }
+    let request = unit.Request(
+        memory: memory,
+        tasks: tasks,
+        seconds: seconds,
+        cwd: take cwd,
+        commands: take commands,
+        env: environment(e),
+    )
+    Ok(Plan(batch: batch, timing: timing, stats: stats, request: take request))
+}
+
+/// The caller's environment for the commands. Under --timing the launcher runs through
+/// `sudo -E`, so sudo's own variables are dropped and the caller's identity restored.
+
+/// The caller's environment, for the commands.
+fn environment(e: Env) -> List[(String, String)] {
+    let mut vars: List[(String, String)] = list.new()
+    for i in 0u64 .. env.len(e) {
+        let Some(found) = env.name(e, i) else { continue }
+        let name = clone(found)
+        let value = match env.get(e, name) {
+            Ok(Some(v)) => clone(v),
+            _ => continue,
+        }
+        list.push(mut vars, (take name, take value))
+    }
+    vars
+}
+
+// ---------------------------------------------------------------- plan
+
+fn unit_stem(r: Random) -> String {
+    let mut b: Bytes = list.filled(12, 0u8)
+    host.random(r, mut b)
+    "hirsel-consumer-\(std.hex.encode(b))"
+}
+
+fn quoted(s: String) -> String {
+    let mut q = string.from("\"")
+    string.push_replaced(mut q, s, "\"", "\\\"")
+    string.push(mut q, "\"")
+    q
+}
+
+fn push_word(mut b: Bytes, s: String) {
+    list.append(mut b, string.as_bytes(s))
+    list.push(mut b, 0u8)
+}
+
+/// The script's systemd-run arguments, NUL-terminated, after the manager: `user`, or
+/// `system` for the system manager through sudo.
+fn systemd_run_args(p: Plan, uid: u64, gid: u64, dir: String, stem: String) -> Bytes {
+    let q = view p.request
+    let mut b: Bytes = list.new()
+    if p.timing {
+        push_word(mut b, "system")
+        push_word(mut b, "--uid=\(uid)")
+        push_word(mut b, "--gid=\(gid)")
+        push_word(mut b, "--slice=hirsel_timing.slice")
+    } else {
+        push_word(mut b, "user")
+        push_word(mut b, "--user")
+    }
+    // No --collect: a failed unit stays loaded until the script's reset-failed, and the
+    // stop step reads its cgroup before systemd removes it either way.
+    let options: List[String] = ["--quiet", "--wait", "--pipe", "--same-dir", "--expand-environment=no", "--service-type=exec", "--unit=\(stem).service"]
+    for o in options { push_word(mut b, o) }
+    let control = "\(dir)/control"
+    // OOMPolicy=continue: the kernel kills the largest process and the worker records its
+    // status. Under OOMPolicy=kill systemd handles the OOM event again once the stop step
+    // has started and kills that too, so the unit's numbers are lost.
+    let properties: List[String] = [
+        "MemoryMax=\(q.memory)",
+        "MemorySwapMax=0",
+        "TasksMax=\(q.tasks)",
+        "RuntimeMaxSec=\(q.seconds)",
+        "OOMPolicy=continue",
+        "KillMode=control-group",
+        "KillSignal=SIGKILL",
+        "RuntimeDirectory=\(stem)",
+        "RuntimeDirectoryMode=0700",
+        "ExecStopPost=\(quoted(control)) stop-post \(stem).service",
+    ]
+    for property in properties {
+        push_word(mut b, "-p")
+        push_word(mut b, property)
+    }
+    push_word(mut b, "--")
+    push_word(mut b, "\(dir)/worker")
+    push_word(mut b, "--hirsel-exec=exec.hcfg env")
+    push_word(mut b, "\(stem).service")
+    b
+}
+
+fn arg_number(a: Args, i: u64) -> Option[u64] {
+    match args.get(a, i) {
+        Some(s) => unit.decimal(s),
+        None => None,
+    }
+}
+
+fn plan_main(a: Args, out: Stdout, err: Stderr, e: Env, r: Random, run: Dir) -> u8 waits {
+    let (Some(uid), Some(gid)) = (arg_number(a, 1), arg_number(a, 2)) else {
+        unit.say(err, "start it through the run-consumer-bounded script")
+        return 2
+    }
+    let (Some(cwd), Some(dir)) = (args.get(a, 3), args.get(a, 4)) else {
+        unit.say(err, "start it through the run-consumer-bounded script")
+        return 2
+    }
+    let dir = clone(dir)
+    let p = match parse(a, e, clone(cwd)) {
+        Ok(take p) => take p,
+        Error(Help()) => {
+            let _ = stdout.write(out, SYNOPSIS)
+            let _ = stdout.write(out, HELP)
+            return 0
+        }
+        Error(Usage(m)) => {
+            let _ = stderr.write(err, SYNOPSIS)
+            unit.say(err, "error: \(m)")
+            return 2
+        }
+        Error(Setup(m)) => {
+            unit.say(err, m)
+            return 125
+        }
+    }
+    let stem = unit_stem(r)
+    let Ok(state) = std.dir.create_dir_all(run, unit.state_path(uid, stem)) else {
+        unit.say(err, "cannot create the unit state under /run/user/\(uid)")
+        return 125
+    }
+    let meta = "\(p.request.seconds) \(if p.stats { 1u8 } else { 0u8 })\n"
+    let written = match (
+        std.file.write(state, "request", unit.encode(p.request)),
+        std.file.write(state, "meta", unit.word(meta)),
+        std.file.write(state, "argv", systemd_run_args(p, uid, gid, dir, stem)),
+    ) {
+        (Ok(()), Ok(()), Ok(())) => true,
+        _ => false,
+    }
+    if !written {
+        let _ = std.dir.remove_all(run, unit.state_path(uid, stem))
+        unit.say(err, "cannot write the unit state under /run/user/\(uid)")
+        return 125
+    }
+    if p.batch {
+        let stop = if p.timing { "sudo systemctl stop" } else { "systemctl --user stop" }
+        unit.say(err, "stop with \(stop) \(stem).service")
+    }
+    let _ = stdout.write(out, "\(stem)\n")
+    0
+}
+
+// ---------------------------------------------------------------- finish
+
+/// The run's exit status from what the unit left in its state directory: `admitted` once
+/// the worker held its slot, `done` with the commands' status, `stats` from the stop step.
+fn finish(a: Args, err: Stderr, run: Dir) -> u8 waits {
+    let (Some(uid), Some(systemd_run), Some(signal)) = (arg_number(a, 1), arg_number(a, 3), arg_number(a, 4)) else {
+        unit.say(err, "start it through the run-consumer-bounded script")
+        return 2
+    }
+    let Some(found) = args.get(a, 2) else { return 2 }
+    let stem = clone(found)
+    if !unit.valid_stem(stem) { return 2 }
+    let name = "\(stem).service"
+    let path = unit.state_path(uid, stem)
+    let Ok(state) = std.dir.narrow(run, path) else {
+        unit.say(err, "\(name) left no state")
+        return 125
+    }
+    let meta = option.unwrap_or(unit.read_text(state, "meta"), string.new())
+    let (seconds, always) = match string.split_once(string.trim(meta), " ") {
+        Some((s, flag)) => (option.unwrap_or(unit.decimal(s), 0), flag == "1"),
+        None => (0u64, false),
+    }
+    let admitted = match unit.read_text(state, "admitted") {
+        Some(_) => true,
+        None => false,
+    }
+    let done = match unit.read_text(state, "done") {
+        Some(t) => unit.decimal(string.trim(t)),
+        None => None,
+    }
+    let stats = unit.read_text(state, "stats")
+    let _ = std.dir.remove_all(run, path)
+
+    let result = match stats {
+        Some(line) => match string.rsplit_once(string.trim(line), " ") {
+            Some((_, r)) => clone(r),
+            None => string.new(),
+        },
+        None => string.new(),
+    }
+    if signal > 0 { return option.unwrap(int.try_narrow(128 + signal)) }
+    if !admitted {
+        unit.say(err, "\(name) failed admission (systemd-run exit \(systemd_run))")
+        report(err, name, stats, false)
+        return 125
+    }
+    let status: u8 = match done {
+        Some(124) => {
+            unit.say(err, "timed out after \(seconds)s")
+            124
+        }
+        Some(rc) => option.unwrap_or(int.try_narrow(rc), 125),
+        None => {
+            if result == "timeout" {
+                unit.say(err, "timed out after \(seconds)s")
+                124
+            } else {
+                unit.say(err, "\(name) was killed before it finished")
+                137
+            }
+        }
+    }
+    report(err, name, stats, always || status == 124 || status == 137)
+    status
+}
+
+/// Prints the stop step's numbers when asked, after a timeout or a kill, and whenever the
+/// OOM killer ran in the unit.
+fn report(err: Stderr, name: String, stats: Option[String], always: bool) waits {
+    let Some(line) = stats else {
+        if always { unit.say(err, "\(name): no memory stats (its stop step did not report)") }
+        return
+    }
+    let mut fields: List[String] = list.new()
+    let mut at: u64 = 0
+    let text = string.trim(line)
+    while let Some((w, next)) = string.next_split(text, at, " ") {
+        list.push(mut fields, clone(w))
+        at = next
+    }
+    if list.len(fields) != 4 { return }
+    let peak = option.unwrap_or(unit.decimal(fields[0]), 0)
+    let oom_kill = option.unwrap_or(unit.decimal(fields[2]), 0)
+    if always || oom_kill > 0 {
+        unit.say(err, "\(name) memory.peak=\(peak) (\(peak / 1048576) MiB) oom=\(fields[1]) oom_kill=\(oom_kill) result=\(fields[3])")
+    }
+}
+
+// ---------------------------------------------------------------- stop-post
+
+/// Writes `PEAK OOM OOM_KILL RESULT` to the unit's state. It runs as the unit's user and
+/// always exits 0, so it never changes the unit's own result.
+fn stop_post(a: Args, e: Env, root: Dir, run: Dir) -> u8 waits {
+    let Some(name) = args.get(a, 1) else { return 0 }
+    let Some(stem) = unit.stem_of(name) else { return 0 }
+    let Some(pid) = unit.unit_pid(e) else { return 0 }
+    let Ok(proc) = std.dir.narrow(root, "proc") else { return 0 }
+    let Ok(groups) = std.dir.narrow(root, "sys/fs/cgroup") else { return 0 }
+    let Ok(path) = cgroup.path_of(proc, pid) else { return 0 }
+    if !string.ends_with(path, "/\(name)") { return 0 }
+    let Ok(uid) = cgroup.uid_of(proc, pid) else { return 0 }
+    let Ok(m) = cgroup.memory(groups, path) else { return 0 }
+    let result = match env.get(e, "SERVICE_RESULT") {
+        Ok(Some(v)) => clone(v),
+        _ => "unknown",
+    }
+    let Ok(state) = std.dir.narrow(run, unit.state_path(uid, stem)) else { return 0 }
+    let _ = std.file.write(state, "stats", unit.word("\(m.peak) \(m.oom) \(m.oom_kill) \(result)\n"))
+    0
+}

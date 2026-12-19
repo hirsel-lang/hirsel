@@ -1,0 +1,148 @@
+// What the control program and the worker share: limits, the per-unit state directory,
+// and the request that carries the commands and the caller's environment into the unit.
+//
+// Each run keeps its state under /run/user/UID/hirsel-bounded/units/STEM, where the unit
+// is STEM.service. `plan` writes `request`, `meta` and `argv`. The worker reads and removes
+// `request`, then writes `admitted` and, once its commands end, `done`. The stop step writes
+// `stats`. `finish` reads them all and removes the directory.
+
+pub const MAX_MEMORY: u64 = 4294967296
+pub const MAX_SECONDS: u64 = 300
+pub const MAX_TASKS: u64 = 128
+pub const SLOTS: u64 = 8
+pub const SECOND_NS: u64 = 1000000000
+
+pub type Request {
+    memory: u64,
+    tasks: u64,
+    seconds: u64,
+    cwd: String,
+    commands: List[List[String]],
+    env: List[(String, String)]
+}
+
+pub fn say(err: Stderr, message: String) waits {
+    let _ = stderr.write(err, "run-consumer-bounded: \(message)\n")
+}
+
+pub fn word(s: String) -> Bytes {
+    string.into_bytes(clone(s))
+}
+
+pub fn decimal(s: String) -> Option[u64] {
+    let b = string.as_bytes(s)
+    if list.is_empty(b) || list.len(b) > 19 { return None }
+    for c in b {
+        if c < b'0' || c > b'9' { return None }
+    }
+    match int.parse_uint(s, 10) {
+        Ok(v) => Some(v),
+        Error(_) => None,
+    }
+}
+
+/// `hirsel-consumer-` and 24 lowercase hex digits, the only units this tool starts.
+pub fn valid_stem(stem: String) -> bool {
+    let Some(hex) = string.strip_prefix(stem, "hirsel-consumer-") else { return false }
+    let b = string.as_bytes(hex)
+    if list.len(b) != 24 { return false }
+    for c in b {
+        if !((c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')) { return false }
+    }
+    true
+}
+
+/// The stem of a `STEM.service` unit name, when it is one of ours.
+pub fn stem_of(unit: String) -> Option[String] {
+    let Some(stem) = string.strip_suffix(unit, ".service") else { return None }
+    if valid_stem(stem) { Some(clone(stem)) } else { None }
+}
+
+/// The unit's state directory beneath the /run/user grant.
+pub fn state_path(uid: u64, stem: String) -> String {
+    "\(uid)/hirsel-bounded/units/\(stem)"
+}
+
+/// The pid systemd gives each process it starts for the unit: the worker, or the stop step.
+pub fn unit_pid(e: Env) -> Option[u64] {
+    match env.get(e, "SYSTEMD_EXEC_PID") {
+        Ok(Some(v)) => decimal(v),
+        _ => None,
+    }
+}
+
+pub fn read_text(d: Dir, name: String) -> Option[String] waits {
+    let mut text = string.new()
+    match std.file.read_string(d, mut text, name) {
+        Ok(()) => Some(take text),
+        Error(_) => None,
+    }
+}
+
+fn put_field(mut b: Bytes, s: String) {
+    list.append(mut b, string.as_bytes(s))
+    list.push(mut b, 0u8)
+}
+
+/// NUL-terminated fields: version, limits, cwd, the commands as counted word lists, and
+/// the environment as a counted list of name and value.
+pub fn encode(q: Request) -> Bytes {
+    let mut b: Bytes = list.new()
+    put_field(mut b, "rcb1")
+    put_field(mut b, "\(q.memory)")
+    put_field(mut b, "\(q.tasks)")
+    put_field(mut b, "\(q.seconds)")
+    put_field(mut b, q.cwd)
+    put_field(mut b, "\(list.len(q.commands))")
+    for c in q.commands {
+        put_field(mut b, "\(list.len(c))")
+        for w in c { put_field(mut b, w) }
+    }
+    put_field(mut b, "\(list.len(q.env))")
+    for (k, v) in q.env {
+        put_field(mut b, k)
+        put_field(mut b, v)
+    }
+    b
+}
+
+fn field(data: Bytes, mut at: u64) -> Option[String] {
+    let Some(end) = list.find_byte(data, at, list.len(data), 0u8) else { return None }
+    let s = string.lossy_utf8_range(data, at, end)
+    at = end + 1
+    Some(s)
+}
+
+fn number(data: Bytes, mut at: u64) -> Option[u64] {
+    let Some(s) = field(data, mut at) else { return None }
+    decimal(s)
+}
+
+pub fn decode(data: Bytes) -> Option[Request] {
+    let mut at: u64 = 0
+    let Some(version) = field(data, mut at) else { return None }
+    if version != "rcb1" { return None }
+    let Some(memory) = number(data, mut at) else { return None }
+    let Some(tasks) = number(data, mut at) else { return None }
+    let Some(seconds) = number(data, mut at) else { return None }
+    let Some(cwd) = field(data, mut at) else { return None }
+    let Some(count) = number(data, mut at) else { return None }
+    let mut commands: List[List[String]] = list.new()
+    for _ in 0u64 .. count {
+        let Some(words) = number(data, mut at) else { return None }
+        let mut c: List[String] = list.new()
+        for _ in 0u64 .. words {
+            let Some(w) = field(data, mut at) else { return None }
+            list.push(mut c, take w)
+        }
+        list.push(mut commands, take c)
+    }
+    let Some(vars) = number(data, mut at) else { return None }
+    let mut env: List[(String, String)] = list.new()
+    for _ in 0u64 .. vars {
+        let Some(k) = field(data, mut at) else { return None }
+        let Some(v) = field(data, mut at) else { return None }
+        list.push(mut env, (take k, take v))
+    }
+    Some(Request(memory: memory, tasks: tasks, seconds: seconds, cwd: take cwd, commands: take commands, env: take env))
+}

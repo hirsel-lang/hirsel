@@ -1,0 +1,335 @@
+// The unit's main process. It checks that systemd applied the caps it was asked for, claims
+// a Buck slot for the checkout, and runs the commands in order under one deadline through
+// the pinned `env`, relaying their output to the unit's stdout and stderr, which systemd-run
+// --pipe connects to the caller's, and records the status in the state directory. Its only
+// Exec authority is `env -i`.
+
+const FRAME: u64 = 16384
+const POLL_NS: u64 = 50000000
+const DRAIN_NS: u64 = 250000000
+
+const OUT: u8 = b'o'
+const ERR: u8 = b'e'
+
+type Fail = Setup(String)
+
+/// One pipe's bytes on their way to the main task, which alone holds the streams. An
+/// empty chunk marks the pipe's end.
+type Reader: send { pipe: ReadHalf, kind: u8, tx: Sender[(u8, Bytes)] }
+
+pub fn main(
+    a: Args,
+    out: Stdout,
+    err: Stderr,
+    e: Env,
+    tasks: Tasks,
+    clock: Clock,
+    root: Dir,
+    run: Dir,
+    x: Exec,
+) -> Result[(), Exit] waits {
+    let Some(found) = args.get(a, 0) else { return Error(Exit(status: 1)) }
+    let name = clone(found)
+    let Some(stem) = unit.stem_of(name) else {
+        unit.say(err, "invalid service name")
+        return Error(Exit(status: 1))
+    }
+    let Some(pid) = unit.unit_pid(e) else {
+        unit.say(err, "not started by systemd (no SYSTEMD_EXEC_PID)")
+        return Error(Exit(status: 1))
+    }
+    let proc = std.dir.narrow(root, "proc") ?=> |_| Exit(status: 1)
+    let uid = match cgroup.uid_of(proc, pid) {
+        Ok(u) => u,
+        Error(_) => return Error(Exit(status: 1)),
+    }
+    let Ok(state) = std.dir.narrow(run, unit.state_path(uid, stem)) else {
+        unit.say(err, "\(name) has no state under /run/user/\(uid)")
+        return Error(Exit(status: 1))
+    }
+    let rc = match admit(err, e, root, run, state, proc, pid, uid, name) {
+        Ok(take admitted) => {
+            let (q, slot_file, words) = take admitted
+            let rc = run_all(tasks, clock, x, out, err, q, words)
+            let _ = std.file.write(state, "done", unit.word("\(rc)\n"))
+            drop(take slot_file)
+            rc
+        }
+        Error(Setup(m)) => {
+            unit.say(err, m)
+            125
+        }
+    }
+    // The real status is in `done`; a Hirsel exit cannot carry statuses above 100.
+    if rc == 0 { Ok(()) } else { Error(Exit(status: 1)) }
+}
+
+/// Reads the request, checks the caps, claims a slot and marks the unit admitted.
+fn admit(
+    err: Stderr,
+    e: Env,
+    root: Dir,
+    run: Dir,
+    state: Dir,
+    proc: Dir,
+    pid: u64,
+    uid: u64,
+    name: String,
+) -> Result[(unit.Request, HostFile, List[Bytes]), Fail] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(state, mut data, "request") ?=> |_| Setup("\(name) has no request")
+    // The request holds the caller's environment; it lives only until the worker reads it.
+    let _ = std.file.remove(state, "request")
+    let Some(q) = unit.decode(data) else { return Error(Setup("malformed request")) }
+    let fits = q.memory > 0 && q.memory <= unit.MAX_MEMORY && q.tasks > 0 && q.tasks <= unit.MAX_TASKS && q.seconds > 0 && q.seconds <= unit.MAX_SECONDS && !list.is_empty(q.commands)
+    if !fits { return Error(Setup("invalid service limits")) }
+    let groups = std.dir.narrow(root, "sys/fs/cgroup") ?=> |_| Setup("cannot open /sys/fs/cgroup")
+    check_caps(proc, groups, pid, name, q)?
+    let runtime = match env.get(e, "RUNTIME_DIRECTORY") {
+        Ok(Some(v)) => clone(v),
+        _ => return Error(Setup("no RUNTIME_DIRECTORY")),
+    }
+    // The slot's lock lives in the returned file through every command of the unit.
+    let (slot_file, slot) = claim_slot(root, run, uid, q.cwd, runtime)?
+    let words = child_env(q, runtime, slot)
+    std.file.write(state, "admitted", list.new()) ?=> |_| Setup("cannot mark \(name) admitted")
+    Ok((take q, take slot_file, take words))
+}
+
+fn cgroup_fail(take e: cgroup.Error) -> Fail {
+    match e {
+        Unreadable(path) => Setup("cannot read \(path)"),
+        Malformed(path) => Setup("malformed \(path)"),
+    }
+}
+
+fn check_caps(proc: Dir, groups: Dir, pid: u64, name: String, q: unit.Request) -> Result[(), Fail] waits {
+    let path = cgroup.path_of(proc, pid) ?=> cgroup_fail
+    if !string.ends_with(path, "/\(name)") { return Error(Setup("unexpected cgroup \(path) for \(name)")) }
+    let checks: List[(String, u64)] = [("pids.max", q.tasks), ("memory.max", q.memory), ("memory.swap.max", 0)]
+    for (file, want) in checks {
+        let found = cgroup.limit(groups, path, file) ?=> cgroup_fail
+        let ok = match found {
+            Value(v) => v == want,
+            Unlimited => false,
+        }
+        if !ok { return Error(Setup("\(name) \(file) does not hold \(want)")) }
+    }
+    Ok(())
+}
+
+/// An absolute path as a path beneath the `/` grant.
+fn beneath_root(absolute: String) -> String {
+    let inner = match string.strip_prefix(absolute, "/") {
+        Some(rest) => clone(rest),
+        None => clone(absolute),
+    }
+    if string.is_empty(inner) { "." } else { inner }
+}
+
+/// The outermost ancestor of cwd holding a .buckconfig file, or cwd itself.
+fn buck_root(root: Dir, cwd: String) -> String waits {
+    let mut prefix = string.new()
+    let mut at: u64 = 1
+    loop {
+        let probe = if string.is_empty(prefix) { ".buckconfig" } else { "\(prefix)/.buckconfig" }
+        let file = match std.dir.stat(root, probe) {
+            Ok(st) => match st.kind {
+                File => true,
+                _ => false,
+            },
+            Error(_) => false,
+        }
+        if file { return "/\(prefix)" }
+        let Some((part, next)) = string.next_split(cwd, at, "/") else { break }
+        if string.is_empty(part) || next == at { break }
+        if string.is_empty(prefix) { prefix = clone(part) } else { string.push(mut prefix, "/\(part)") }
+        at = next
+    }
+    clone(cwd)
+}
+
+/// Claims the lowest free slot of this checkout's pool and records the unit's runtime
+/// directory in it. The returned file holds the slot's lock until it is dropped.
+fn claim_slot(root: Dir, run: Dir, uid: u64, cwd: String, runtime: String) -> Result[(HostFile, String), Fail] waits {
+    let key = std.sha256.hex(unit.word(buck_root(root, cwd)))
+    let pool = std.dir.create_dir_all(run, "\(uid)/hirsel-bounded/\(key)") ?=> |_| Setup("cannot create the slot pool under /run/user/\(uid)")
+    for i in 0u64 .. unit.SLOTS {
+        let slot = "bounded-\(i)"
+        let mut f = std.file.open(pool, slot, ReadWrite) ?=> |_| Setup("cannot open slot \(slot)")
+        let locked = match host.try_lock(mut f) {
+            Ok(held) => held,
+            Error(_) => false,
+        }
+        if !locked { continue }
+        // A dying worker drops its lock before systemd kills the rest of its cgroup, so a
+        // slot whose last holder's runtime directory still exists is not free yet.
+        let mut held: Bytes = list.filled(4096, 0u8)
+        let got = match std.file.read_at(mut f, 0, mut held) {
+            Ok(n) => n,
+            Error(_) => 0,
+        }
+        let end = match list.find_byte(held, 0, got, b'\n') {
+            Some(nl) => nl,
+            None => got,
+        }
+        let previous = string.lossy_utf8_range(held, 0, end)
+        if !string.is_empty(previous) {
+            let alive = match std.dir.stat(root, beneath_root(previous)) {
+                Ok(_) => true,
+                Error(_) => false,
+            }
+            if alive { continue }
+        }
+        let mut record = unit.word("\(runtime)\n")
+        let pad = if got > list.len(record) { got - list.len(record) } else { 0 }
+        for _ in 0u64 .. pad { list.push(mut record, b'\n') }
+        std.file.write_at(mut f, 0, record) ?=> |_| Setup("cannot record slot \(slot)")
+        return Ok((take f, slot))
+    }
+    Error(Setup("all 8 bounded Buck slots are busy in this checkout"))
+}
+
+fn is_override(name: String) -> bool {
+    name == "XDG_RUNTIME_DIR" || name == "BUCK_ISOLATION_DIR" || name == "BUCK2_RUNTIME_THREADS" || name == "BUCK2_IO_THREADS" || name == "BUCK2_MAX_BLOCKING_THREADS" || name == "BUCK2_IO_SEMAPHORE" || name == "BUCK2_TEST_DISABLE_DAEMON_CGROUP"
+}
+
+/// `env -i -- NAME=VALUE...` assignments for every command of the unit.
+fn child_env(q: unit.Request, runtime: String, slot: String) -> List[Bytes] {
+    let mut words: List[Bytes] = list.new()
+    for (k, v) in q.env {
+        // Buck could otherwise ask the session bus for a sibling scope outside these caps.
+        if k == "DBUS_SESSION_BUS_ADDRESS" || is_override(k) { continue }
+        list.push(mut words, unit.word("\(k)=\(v)"))
+    }
+    list.push(mut words, unit.word("XDG_RUNTIME_DIR=\(runtime)"))
+    list.push(mut words, unit.word("BUCK_ISOLATION_DIR=\(slot)"))
+    list.push(mut words, unit.word("BUCK2_RUNTIME_THREADS=4"))
+    list.push(mut words, unit.word("BUCK2_IO_THREADS=2"))
+    list.push(mut words, unit.word("BUCK2_MAX_BLOCKING_THREADS=8"))
+    list.push(mut words, unit.word("BUCK2_IO_SEMAPHORE=8"))
+    list.push(mut words, unit.word("BUCK2_TEST_DISABLE_DAEMON_CGROUP=1"))
+    words
+}
+
+/// Runs the commands in order until one fails, the deadline passes, or none are left.
+fn run_all(tasks: Tasks, clock: Clock, x: Exec, out: Stdout, err: Stderr, q: unit.Request, words: List[Bytes]) -> u8 waits {
+    let deadline = host.mono_ns(clock) + q.seconds * unit.SECOND_NS
+    for command in q.commands {
+        if host.mono_ns(clock) >= deadline { return 124 }
+        let rc = match run_one(tasks, clock, x, out, err, words, command, q.cwd, deadline) {
+            Ok(rc) => rc,
+            Error(Setup(m)) => {
+                unit.say(err, m)
+                125
+            }
+        }
+        if rc != 0 { return rc }
+    }
+    0
+}
+
+fn forward(take job: Reader) -> bool waits {
+    let Reader(pipe: take half, kind: kind, tx: take tx) = take job
+    let mut pipe = take half
+    loop {
+        let mut buf: Bytes = list.with_capacity(FRAME)
+        let got = match host.recv_bounded(mut pipe, mut buf, FRAME, Never) {
+            Ok(n) => n,
+            Error(_) => 0,
+        }
+        if got == 0 { list.clear(mut buf) }
+        let sent = match channel.send(tx, (kind, take buf)) {
+            Ok(()) => true,
+            Error(_) => false,
+        }
+        if got == 0 || !sent { return sent }
+    }
+}
+
+/// Relays one chunk of command output; returns how many pipes ended.
+fn relay(rx: Receiver[(u8, Bytes)], out: Stdout, err: Stderr, until: Until) -> u64 waits {
+    match channel.receive_until(rx, until) {
+        Ok((kind, chunk)) => {
+            if list.is_empty(chunk) { return 1 }
+            if kind == OUT {
+                let _ = stdout.write_bytes(out, chunk)
+            } else {
+                let _ = stderr.write_bytes(err, chunk)
+            }
+            0
+        }
+        Error(Closed) => 2,
+        Error(_) => 0,
+    }
+}
+
+fn run_one(
+    tasks: Tasks,
+    clock: Clock,
+    x: Exec,
+    out: Stdout,
+    err: Stderr,
+    env_words: List[Bytes],
+    command: List[String],
+    cwd: String,
+    deadline: u64,
+) -> Result[u8, Fail] waits {
+    let mut argv: List[Bytes] = [unit.word("-i"), unit.word("--")]
+    for w in env_words { list.push(mut argv, clone(w)) }
+    for w in command { list.push(mut argv, unit.word(w)) }
+    let launch = Launch(
+        program: "env",
+        args: take argv,
+        env: list.new(),
+        dir: "root",
+        path: beneath_root(cwd),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let spawned = exec.spawn(x, launch) ?=> |_| Setup("cannot start \(command[0])")
+    let Spawned(take child, _, take o, take e) = take spawned
+    let mut proc = take child
+    let Some(ow) = take o else { return Error(Setup("command started without stdout")) }
+    let Some(ew) = take e else { return Error(Setup("command started without stderr")) }
+    let (tx, rx): (Sender[(u8, Bytes)], Receiver[(u8, Bytes)]) = channel.new(16)
+    let out_job = task.spawn(tasks, bytes 65536, Reader(pipe: take ow, kind: OUT, tx: channel.sender(tx)), forward)
+    let err_job = task.spawn(tasks, bytes 65536, Reader(pipe: take ew, kind: ERR, tx: take tx), forward)
+    let mut open: u64 = 2
+    let mut rc: u8 = 0
+    loop {
+        let now = host.mono_ns(clock)
+        let slice = if now + POLL_NS < deadline { now + POLL_NS } else { deadline }
+        if open > 0 {
+            open = int.saturating_sub(open, relay(rx, out, err, At(clock, slice)))
+        }
+        // While output flows, only peek at the command; once its pipes close, wait on it.
+        let until = if open > 0 { host.mono_ns(clock) } else { slice }
+        match exec.wait(mut proc, At(clock, until)) {
+            Ok(Exited(c)) => {
+                rc = c
+                break
+            }
+            Ok(Signalled(sig)) => {
+                rc = 128 + sig
+                break
+            }
+            Error(TimedOut) => {
+                if host.mono_ns(clock) >= deadline {
+                    rc = 124
+                    break
+                }
+            }
+            Error(_) => return Error(Setup("lost \(command[0])")),
+        }
+    }
+    // Releasing the Proc kills what is left of the command's process group, which closes
+    // its pipes unless a descendant left the group; the drain bounds that case.
+    drop(take proc)
+    let drain = host.mono_ns(clock) + DRAIN_NS
+    while open > 0 && host.mono_ns(clock) < drain {
+        open = int.saturating_sub(open, relay(rx, out, err, At(clock, drain)))
+    }
+    let _ = task.cancel_join(take out_job)
+    let _ = task.cancel_join(take err_job)
+    Ok(rc)
+}
