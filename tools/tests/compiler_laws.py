@@ -5,9 +5,10 @@
     compiler_laws.py --compiler COMPILER [MEMBER...]
 
 On Linux x86-64 (default, no --compiler), runs each member through the checkout's
-checked `tools/hirsel test MEMBER --json` entry and reads package manifests via
-the verified config exporter or projections, with no Rust CLI, runtime archive, or
-Buck build dependency. On other hosts, --compiler preserves the dev-compiler path.
+staged standalone native `hirsel test MEMBER --json` binary and reads package manifests via
+the verified config exporter or projections, with no Rust CLI, runtime archive, Python
+runtime wrapper, or Buck build dependency. On other hosts, --compiler preserves the
+dev-compiler path.
 
 The gate fails unless every @test its test sources declare was executed once and
 passed, refusing missing, duplicate, unexpected, not-executed, or failed laws.
@@ -126,23 +127,22 @@ def check_report(member, expected, stdout, returncode, stderr=''):
 
 
 def ensure_native_entry():
-    """Ensure the checkout's verified development launcher is staged and fresh."""
+    """Ensure the checkout's verified standalone native launcher is staged and fresh."""
     import dev_entry
-    from tools.compiler_cycle.errors import Refused
 
-    try:
-        dev_entry.launcher_image(dev_entry.staged_dir())
-    except Refused:
-        dev_entry.stage()
+    return dev_entry.ensure_staged()
 
 
-def run_native_checked(member):
+def run_native_checked(member, hirsel=None):
+    import dev_entry
+
     expected, dup_declared = declared(member)
     if dup_declared:
         return [f'{member}: duplicate @test declaration {name}' for name in dup_declared], 0
     if not expected:
         return [f'{member}: its test sources declare no @test'], 0
-    command = [str(ROOT / 'tools/hirsel'), 'test', member, '--json']
+    binary = dev_entry.staged_binary() if hirsel is None else Path(hirsel)
+    command = [str(binary), 'test', member, '--json']
     result = subprocess.run(command, cwd=WORKSPACE, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     problems, passed = check_report(member, expected, result.stdout, result.returncode, result.stderr)
@@ -151,8 +151,8 @@ def run_native_checked(member):
     return problems, passed
 
 
-def run_native(member):
-    problems, _ = run_native_checked(member)
+def run_native(member, hirsel=None):
+    problems, _ = run_native_checked(member, hirsel=hirsel)
     return problems
 
 
@@ -193,13 +193,14 @@ def main(argv=None):
             print('compiler_laws: native checkout entry requires Linux x86-64; pass --compiler on other hosts',
                   file=sys.stderr)
             return 2
-        if not args.no_stage:
-            ensure_native_entry()
+        import dev_entry
+
+        hirsel = dev_entry.staged_binary() if args.no_stage else ensure_native_entry()
         for member in args.members:
-            problems += run_native(member)
+            problems += run_native(member, hirsel=hirsel)
         if not problems and args.members == list(DEFAULT_MEMBERS):
             import check_build_json_laws
-            check_build_json_laws.verify_all("hirsel-source")
+            check_build_json_laws.verify_all("hirsel-source", hirsel=hirsel)
             print('check/build --json and Unicode LANG-11 consumer laws passed')
     for problem in problems:
         print(problem, file=sys.stderr)

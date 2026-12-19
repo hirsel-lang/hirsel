@@ -391,41 +391,43 @@ def check_differential(starter: Path, oracle: Path | None, fmt_candidate: Path |
 
 
 def check_staged_entry() -> None:
-    """Verify `tools/hirsel` routes only `new --place` to `place-starter`, refuses tampered binary, and passes fmt."""
+    """Verify standalone native `hirsel` routes `new --place` to `place-starter`, refuses tampered binary, and passes fmt."""
     import dev_entry
 
     staged = dev_entry.staged_dir()
+    hirsel = staged / "hirsel"
     starter_bin = staged / "toolchain/libexec/hirsel/place-starter"
-    assert starter_bin.is_file(), f"missing staged place-starter at {starter_bin}"
+    assert hirsel.is_file() and starter_bin.is_file(), f"missing staged binaries under {staged}"
     raw = starter_bin.read_bytes()
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
         cwd = home / "work"
         cwd.mkdir()
-        # End-to-end tools/hirsel new --place + tools/hirsel fmt --check.
-        r = subprocess.run([str(ROOT / "tools/hirsel"), "new", "acme.dev/notes", "--place"],
-                           cwd=cwd, capture_output=True, timeout=60)
+        # End-to-end standalone native `hirsel new --place` + `hirsel fmt --check`.
+        r = subprocess.run([str(hirsel), "new", "acme.dev/notes", "--place"],
+                           cwd=cwd, env=clean_env, capture_output=True, timeout=60)
         assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
         doc, _, seed = _parse_and_verify_jwk(cwd / "notes")
         _assert_no_secret_leak(cwd / "notes", home, doc, seed, r.stdout, r.stderr)
         fmt_r = subprocess.run(
-            [str(ROOT / "tools/hirsel"), "fmt", "--check",
+            [str(hirsel), "fmt", "--check",
              "hirsel.hcfg", "app.hirsel", "main.hirsel", "auth.hirsel", "tests.hirsel"],
-            cwd=cwd / "notes", capture_output=True, timeout=60,
+            cwd=cwd / "notes", env=clean_env, capture_output=True, timeout=60,
         )
         assert fmt_r.returncode == 0, (fmt_r.returncode, fmt_r.stdout, fmt_r.stderr)
 
         # Tampered or wrong-mode staged place-starter binary must be refused before exec.
         try:
             starter_bin.chmod(0o700)
-            bad = subprocess.run([str(ROOT / "tools/hirsel"), "new", "tampered", "--place"],
-                                 cwd=cwd, capture_output=True, timeout=60)
+            bad = subprocess.run([str(hirsel), "new", "tampered", "--place"],
+                                 cwd=cwd, env=clean_env, capture_output=True, timeout=60)
             assert bad.returncode == dev_entry.UNAVAILABLE and b"image is invalid" in bad.stderr, bad
             starter_bin.chmod(0o600)
             starter_bin.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
             starter_bin.chmod(0o500)
-            bad2 = subprocess.run([str(ROOT / "tools/hirsel"), "new", "tampered2", "--place"],
-                                  cwd=cwd, capture_output=True, timeout=60)
+            bad2 = subprocess.run([str(hirsel), "new", "tampered2", "--place"],
+                                  cwd=cwd, env=clean_env, capture_output=True, timeout=60)
             assert bad2.returncode == dev_entry.UNAVAILABLE and b"image is invalid" in bad2.stderr, bad2
         finally:
             starter_bin.chmod(0o600)
@@ -448,4 +450,4 @@ if __name__ == "__main__":
     oracle = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     check_all(staged / "toolchain/libexec/hirsel/place-starter", oracle, staged / "hirsel")
     check_staged_entry()
-    print("place_starter_laws: staged tools/hirsel integration and tamper refusal passed")
+    print("place_starter_laws: standalone native hirsel integration and tamper refusal passed")

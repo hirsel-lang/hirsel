@@ -1,4 +1,4 @@
-"""Focused native CLI laws for Domino 4 Cut 1 wired arms in `tools/hirsel`."""
+"""Focused native CLI laws for Domino 4 Cut 1 wired arms in standalone native `hirsel`."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,11 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-HIRSEL = ROOT / "tools/hirsel"
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import dev_entry
+
+HIRSEL = dev_entry.staged_binary()
 
 
 def _put_bytes(b: bytes) -> bytes:
@@ -454,7 +458,7 @@ def check_standalone_boot_and_libexec() -> None:
         )
         assert rf.returncode == 0, rf
 
-        # 3. All 6 `dev-control` commands via BOTH direct native `hirsel` AND `tools/hirsel` with live UnixServer.
+        # 3. All 6 `dev-control` commands via standalone native `hirsel` with live UnixServer.
         xdg = work / "run"
         xdg.mkdir(mode=0o700)
         runtime_dir = xdg / "hirsel"
@@ -468,7 +472,6 @@ def check_standalone_boot_and_libexec() -> None:
         canonical = os.fsencode(proj.resolve())
         sock_path = runtime_dir / dc_laws.expected_socket_name(canonical, st.st_dev, st.st_ino)
         dc_env = {**clean_env, "XDG_RUNTIME_DIR": str(xdg)}
-        wrapper_env = {**os.environ, "XDG_RUNTIME_DIR": str(xdg)}
 
         def reply(req: bytes, _idx: int) -> bytes:
             text = req.decode("utf-8", errors="replace")
@@ -477,13 +480,13 @@ def check_standalone_boot_and_libexec() -> None:
             return json.dumps({"session": "s1", "state": text}).encode()
 
         with dc_laws.UnixServer(sock_path, reply) as srv:
-            # Explicit, default, and symlinked directories through direct native `hirsel` AND `tools/hirsel`
+            # Explicit, default, and symlinked directories through standalone native `hirsel`.
             cases = [
                 (native_bin, ["dev", "link", "hold", "in", "--json"], proj, dc_env, "dev link hold", b"link hold in"),
                 (native_bin, ["dev", "link", "open", str(link_proj), "--json"], work, dc_env, "dev link open", b"link open"),
-                (HIRSEL, ["dev", "link", "cut", "proj", "--json"], work, wrapper_env, "dev link cut", b"link cut"),
+                (native_bin, ["dev", "link", "cut", "proj", "--json"], work, dc_env, "dev link cut", b"link cut"),
                 (native_bin, ["dev", "checkpoint", "snap1", str(proj), "--json"], work, dc_env, "dev checkpoint", b"checkpoint snap1"),
-                (HIRSEL, ["dev", "restore", "snap1", "--json"], proj, wrapper_env, "dev restore", b"restore snap1"),
+                (native_bin, ["dev", "restore", "snap1", "--json"], proj, dc_env, "dev restore", b"restore snap1"),
             ]
             for exe, args, cwd_dir, run_env, cmd_name, want_wire in cases:
                 before = srv.count()
@@ -538,6 +541,8 @@ def check_standalone_boot_and_libexec() -> None:
 
 
 def main() -> None:
+    global HIRSEL
+    HIRSEL = dev_entry.ensure_staged()
     check_settings_describe()
     check_simple_namespaces()
     check_manifest_show()

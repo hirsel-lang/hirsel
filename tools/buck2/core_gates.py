@@ -215,7 +215,7 @@ def core_gates(out, call, Raw, reads, fixture_deps, test_sizes, special_requests
                                          '"docs/*.md", "docs/spec/**", "tools/self-hosting/*.py", '
                                          '"tools/self-hosting/*.hirsel", "tools/self-hosting/*.s", '
                                          '"tools/self-hosting/config-export/*.hirsel", "tools/compiler_cycle/*.py"]) + '
-                                         '["tools/hirsel", "//tools/lib:deb_unpack.py", '
+                                         '["//tools/lib:deb_unpack.py", '
                                          '"crates/hirsel-distribution/src/tree/host-inventory-v1.hcfg"]')))
     else:
         out.append("\n" + call("hirsel_script_test", name="compiler-source-laws", script="tools/tests/compiler_laws.py",

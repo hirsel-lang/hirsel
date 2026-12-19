@@ -21,9 +21,18 @@ ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import cli_dev_loop
+import dev_entry
 import lsp_dev_laws
 
-HIRSEL = ROOT / "tools/hirsel"
+_ACTIVE_HIRSEL: Path | None = None
+
+
+def _hirsel_path(hirsel: Path | None = None) -> Path:
+    if hirsel is not None:
+        return Path(hirsel)
+    if _ACTIVE_HIRSEL is not None:
+        return _ACTIVE_HIRSEL
+    return dev_entry.staged_binary()
 
 ENVELOPE_KEYS = frozenset((
     "v", "command", "contract", "exit", "exit_class", "outcome", "result", "diagnostics", "error", "next",
@@ -61,7 +70,7 @@ PACKAGE_LOCK = (
 
 
 def _run(args, cwd):
-    r = subprocess.run([str(HIRSEL), *args], cwd=cwd, stdin=subprocess.DEVNULL,
+    r = subprocess.run([str(_hirsel_path()), *args], cwd=cwd, stdin=subprocess.DEVNULL,
                        capture_output=True, text=True, timeout=240)
     return r.returncode, r.stdout, r.stderr
 
@@ -607,7 +616,7 @@ def verify_test_rerun(*, require_repo_wasm_laws: bool = False) -> None:
         assert has_issued, "missing issued_admission repo inputs"
     if has_issued:
         proc = subprocess.run(
-            [sys.executable, "-B", "-m", "tools.tests.issued_admission", str(HIRSEL), "--json"],
+            [sys.executable, "-B", "-m", "tools.tests.issued_admission", str(_hirsel_path()), "--json"],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -767,15 +776,31 @@ def verify_test_parallel() -> None:
             assert rc_t == 2 and err_t != "", (bad_flags, rc_t, out_t, err_t)
 
 
-def verify_all(workspace_member: str = "hirsel-source", *, require_repo_wasm_laws: bool = False) -> None:
-    verify_compiler_workspace(workspace_member)
-    verify_acceptance_cases()
-    verify_test_fixtures(require_repo_wasm_laws=require_repo_wasm_laws)
-    verify_test_rerun(require_repo_wasm_laws=require_repo_wasm_laws)
-    verify_test_parallel()
-    lsp_dev_laws.verify_lsp(HIRSEL)
+def verify_all(
+    workspace_member: str = "hirsel-source",
+    *,
+    require_repo_wasm_laws: bool = False,
+    hirsel: Path | None = None,
+) -> None:
+    global _ACTIVE_HIRSEL
+    prior = _ACTIVE_HIRSEL
+    resolved = _hirsel_path(hirsel)
+    _ACTIVE_HIRSEL = resolved
+    try:
+        verify_compiler_workspace(workspace_member)
+        verify_acceptance_cases()
+        verify_test_fixtures(require_repo_wasm_laws=require_repo_wasm_laws)
+        verify_test_rerun(require_repo_wasm_laws=require_repo_wasm_laws)
+        verify_test_parallel()
+        lsp_dev_laws.verify_lsp(resolved)
+    finally:
+        _ACTIVE_HIRSEL = prior
 
 
 if __name__ == "__main__":
-    verify_all(sys.argv[1] if len(sys.argv) > 1 else "hirsel-cli-args", require_repo_wasm_laws=True)
+    verify_all(
+        sys.argv[1] if len(sys.argv) > 1 else "hirsel-cli-args",
+        require_repo_wasm_laws=True,
+        hirsel=dev_entry.ensure_staged(),
+    )
     print("check_build_json_laws passed")

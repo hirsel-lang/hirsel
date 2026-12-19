@@ -24,9 +24,11 @@ prepared_initial_envp:
 .section .text.libexec_helper,"ax",@progbits
 # Called once from _start before .Lmain (non-publication launcher only):
 # 1. Save initial envp pointer for XDG_RUNTIME_DIR lookup in dev-control only.
-# 2. If fd 3 is not already open, open sibling <exe_dir>/toolchain (or <exe_dir>
-#    for managed generations) onto fd 3 so native `hirsel` runs directly without
-#    a Python wrapper.
+# 2. Bind sibling <exe_dir>/toolchain onto fd 3 FIRST (even if the caller passed
+#    an unrelated inherited fd 3, such as an open pipe during FD collision).
+#    Only when <exe_dir>/toolchain does not exist (ENOENT) do we preserve an
+#    already-open verified owned directory on fd 3, or fall back to <exe_dir>
+#    for managed generations whose toolchain files sit beside the binary.
 # rdi = argc, rsi = argv.
 .globl prepared_boot_toolchain
 .hidden prepared_boot_toolchain
@@ -41,14 +43,7 @@ prepared_boot_toolchain:
     # 1. Save envp = &argv[argc + 1].
     lea rax, [rsi + rdi * 8 + 8]
     mov [rip + prepared_initial_envp], rax
-    # 2. If fd 3 is already open, preserve it untouched.
-    mov edi, 3
-    mov esi, 1                           # F_GETFD
-    mov eax, 72                          # fcntl
-    syscall
-    test rax, rax
-    jns .Lbt_done
-    # 3. Resolve /proc/self/exe to find sibling toolchain directory.
+    # 2. Resolve /proc/self/exe to find sibling toolchain directory.
     lea rdi, [rip + .Lboot_self_exe]
     mov rsi, rsp
     mov edx, 4096
@@ -66,11 +61,11 @@ prepared_boot_toolchain:
     jz .Lbt_done
     cmp byte ptr [rsp + r12], '/'
     jne .Lbt_find_slash
-    # Try <exe_dir>/toolchain first, then fall back to <exe_dir> on ENOENT.
+    # 3. Try <exe_dir>/toolchain first (overriding any unrelated inherited fd 3).
     mov r13, -1
     lea rax, [r12 + 11]
     cmp rax, 4096
-    ja .Lbt_try_exe_dir
+    ja .Lbt_check_existing_fd3
     lea rdi, [rsp + r12]
     lea rsi, [rip + .Lboot_toolchain]
     mov ecx, 11
@@ -88,7 +83,25 @@ prepared_boot_toolchain:
     jns .Lbt_opened
     cmp rax, -2                          # ENOENT
     jne .Lbt_done
+.Lbt_check_existing_fd3:
+    # 4. No sibling toolchain/ dir: preserve fd 3 if already a verified owned directory.
+    mov edi, 3
+    lea rsi, [rsp + 4120]
+    call checker_stat
+    test rax, rax
+    jnz .Lbt_try_exe_dir
+    mov eax, dword ptr [rsp + 4120 + 24]
+    mov edx, eax
+    and edx, 0xf000
+    cmp edx, 0x4000                      # S_IFDIR
+    jne .Lbt_try_exe_dir
+    test eax, 0022                       # no group/other write
+    jnz .Lbt_try_exe_dir
+    mov rax, [rsp + 4120 + 32]
+    cmp rax, [rsp + 4120 + 40]           # uid == euid
+    je .Lbt_done
 .Lbt_try_exe_dir:
+    # 5. Fallback for managed generations where toolchain files live beside the binary.
     mov byte ptr [rsp + r12], 0
     lea rdx, [rsp + 4096]
     mov qword ptr [rdx], 0x90000

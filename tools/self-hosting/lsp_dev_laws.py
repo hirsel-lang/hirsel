@@ -1,11 +1,11 @@
-"""Live Linux development CLI consumer laws for `tools/hirsel lsp`.
+"""Live Linux standalone native CLI consumer laws for `hirsel lsp`.
 
-Verifies ordinary `tools/hirsel lsp` from an unrelated project (matching
+Verifies direct standalone `<staged>/hirsel lsp` from an unrelated project (matching
 liveEditorSession.py: open, hover, UTF-16 split refusal, LANG-7, stale edit
 refusal, repair, std@1 go-to-definition, shutdown/exit, untouched project and
 installation), command-table parity, FD-collision isolation, dynamic relocated
-installed-source path resolution, and missing/tampered/mode/hardlink/symlink/
-swap refusals with zero unintended execution.
+installed-source path resolution with empty env, and missing/tampered/mode/
+hardlink/symlink/swap refusals with zero unintended execution.
 """
 
 from hashlib import sha256
@@ -28,16 +28,6 @@ for extra in (ROOT, ROOT / "tools/lib", ROOT / "tools/toolchain-dist"):
         sys.path.insert(0, str(extra))
 import dev_entry
 import toolchain_programs
-
-HIRSEL = ROOT / "tools/hirsel"
-
-_RELOC_EXEC = (
-    "import os, sys; tc=int(sys.argv[1]); "
-    "os.dup2(tc, 3) if tc != 3 else None; "
-    "os.close(tc) if tc != 3 else None; "
-    "os.set_inheritable(3, True); "
-    "os.execve(sys.argv[2], ['hirsel', 'lsp'], {})"
-)
 
 
 def _digest(path: Path) -> str:
@@ -105,6 +95,7 @@ def run_editor_session(
     expected_schema_uri: str,
     pass_fds: tuple[int, ...] = (),
     watch_roots: tuple[Path, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> None:
     target = project / "lib.hirsel"
     uri = target.as_uri()
@@ -118,7 +109,7 @@ def run_editor_session(
     child = subprocess.Popen(
         cmd,
         cwd=project,
-        env=dict(os.environ),
+        env=dict(os.environ) if env is None else dict(env),
         pass_fds=pass_fds,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -241,14 +232,16 @@ def run_editor_session(
     assert _inventory(project, *watch_roots) == prior
 
 
-def verify_lsp(hirsel: Path = HIRSEL, staged: Path | None = None) -> None:
+def verify_lsp(hirsel: Path | None = None, staged: Path | None = None) -> None:
     staged = dev_entry.staged_dir() if staged is None else staged
+    hirsel = (staged / "hirsel") if hirsel is None else Path(hirsel)
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
     with tempfile.TemporaryDirectory(prefix="lsp-dev-laws-") as tmp:
         base = Path(tmp)
         project = base / "demo"
         _stage_project(project)
 
-        checked = subprocess.run([str(hirsel), "check"], cwd=project, capture_output=True, timeout=60)
+        checked = subprocess.run([str(hirsel), "check"], cwd=project, env=clean_env, capture_output=True, timeout=60)
         assert checked.returncode == 0 and checked.stdout.startswith(b"accepted: "), checked
 
         # 0. Staged hcfg_schemas@1 matches toolchain_programs.HCFG_SCHEMA_FILES exactly (no forked list).
@@ -261,7 +254,7 @@ def verify_lsp(hirsel: Path = HIRSEL, staged: Path | None = None) -> None:
         }
         assert actual_parts == expected_parts, (actual_parts, expected_parts)
 
-        # 1. Ordinary `tools/hirsel lsp` from an unrelated project + decoy std@1 & hcfg_schemas@1 ignored.
+        # 1. Direct standalone `hirsel lsp` with HOME-free env + decoy std@1 & hcfg_schemas@1 ignored.
         staged_std = (staged / "toolchain/lsp/std@1/src/sha256.hirsel").as_uri()
         staged_schema = (staged / "toolchain/lsp/hcfg_schemas@1/src/pkg_v1.hirsel").as_uri()
         run_editor_session(
@@ -270,6 +263,7 @@ def verify_lsp(hirsel: Path = HIRSEL, staged: Path | None = None) -> None:
             expected_std_uri=staged_std,
             expected_schema_uri=staged_schema,
             watch_roots=(staged / "toolchain/lsp",),
+            env=clean_env,
         )
 
         # 2. FD collision: caller passes open inheritable fds including fd 3, 4, 5, 8.
@@ -286,6 +280,7 @@ def verify_lsp(hirsel: Path = HIRSEL, staged: Path | None = None) -> None:
                 expected_std_uri=staged_std,
                 expected_schema_uri=staged_schema,
                 pass_fds=tuple(pipes),
+                env=clean_env,
             )
         finally:
             for fd in pipes:
@@ -299,42 +294,35 @@ def verify_lsp(hirsel: Path = HIRSEL, staged: Path | None = None) -> None:
             (["lsp", "--json"], 2, b'"code":"invalid_input"'),
             (["lsp", "extra"], 2, b"unexpected argument `extra` for lsp"),
         ):
-            r = subprocess.run([str(hirsel), *args], cwd=project, capture_output=True, timeout=30)
+            r = subprocess.run([str(hirsel), *args], cwd=project, env=clean_env, capture_output=True, timeout=30)
             assert r.returncode == want_rc and needle in (r.stdout + r.stderr), (args, r.returncode, r.stdout, r.stderr)
 
-        # 4. Relocated staged dir resolves current installed source paths dynamically.
+        # 4. Relocated staged dir self-boots directly with empty env and resolves current installed paths dynamically.
         reloc = base / "relocated"
         shutil.copytree(staged, reloc)
         reloc_std = (reloc / "toolchain/lsp/std@1/src/sha256.hirsel").as_uri()
         reloc_schema = (reloc / "toolchain/lsp/hcfg_schemas@1/src/pkg_v1.hirsel").as_uri()
 
         def run_reloc_session(extra_fds=()):
-            tfd = os.open(reloc / "toolchain", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                run_editor_session(
-                    [sys.executable, "-c", _RELOC_EXEC, str(tfd), str(reloc / "hirsel")],
-                    project,
-                    expected_std_uri=reloc_std,
-                    expected_schema_uri=reloc_schema,
-                    pass_fds=(tfd, *extra_fds),
-                    watch_roots=(reloc / "toolchain/lsp",),
-                )
-            finally:
-                os.close(tfd)
+            run_editor_session(
+                [str(reloc / "hirsel"), "lsp"],
+                project,
+                expected_std_uri=reloc_std,
+                expected_schema_uri=reloc_schema,
+                pass_fds=extra_fds,
+                watch_roots=(reloc / "toolchain/lsp",),
+                env={},
+            )
 
         def assert_refused(label: str):
-            tfd = os.open(reloc / "toolchain", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                r = subprocess.run(
-                    [sys.executable, "-c", _RELOC_EXEC, str(tfd), str(reloc / "hirsel")],
-                    cwd=project,
-                    input=b"",
-                    pass_fds=(tfd,),
-                    capture_output=True,
-                    timeout=30,
-                )
-            finally:
-                os.close(tfd)
+            r = subprocess.run(
+                [str(reloc / "hirsel"), "lsp"],
+                cwd=project,
+                env={},
+                input=b"",
+                capture_output=True,
+                timeout=30,
+            )
             assert r.returncode == 1 and r.stdout == b"" and b"the launcher refused lsp" in r.stderr, (
                 label, r.returncode, r.stdout, r.stderr
             )
@@ -466,5 +454,5 @@ def verify_lsp(hirsel: Path = HIRSEL, staged: Path | None = None) -> None:
 
 
 if __name__ == "__main__":
-    verify_lsp()
+    verify_lsp(dev_entry.ensure_staged())
     print("lsp_dev_laws passed")

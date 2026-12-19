@@ -37,6 +37,21 @@ def staged_dir() -> Path:
     return cache_root() / "development-cli" / sha256(str(ROOT).encode()).hexdigest()[:32]
 
 
+def staged_binary(dest: Path | None = None) -> Path:
+    return (staged_dir() if dest is None else dest) / "hirsel"
+
+
+def ensure_staged(dest: Path | None = None) -> Path:
+    dest = staged_dir() if dest is None else dest
+    try:
+        image = launcher_image(dest)
+        fd = verified_executable(dest, image)
+        os.close(fd)
+    except (Refused, OSError, ValueError, KeyError):
+        stage(dest)
+    return dest / "hirsel"
+
+
 INPUTS = (
     "compiler/**/*.hirsel", "compiler/**/hirsel.hcfg", "compiler/**/hirsel.lock",
     "core/core/**/*.hirsel", "core/core/**/*.hcfg", "core/std/**", "core/front/cases/**",

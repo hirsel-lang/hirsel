@@ -461,14 +461,14 @@ def stage(root: Path = ROOT) -> Path | None:
 
 
 def run_laws(root: Path = ROOT) -> dict:
-    """Run compiler/hirsel-core-diag package laws through compiler_laws and tools/hirsel --json."""
+    """Run compiler/hirsel-core-diag package laws through compiler_laws and native hirsel --json."""
     tests_dir = str(root / "tools/tests")
     if tests_dir not in sys.path:
         sys.path.insert(0, tests_dir)
     import compiler_laws
 
-    compiler_laws.ensure_native_entry()
-    problems, passed = compiler_laws.run_native_checked("hirsel-core-diag")
+    hirsel = compiler_laws.ensure_native_entry()
+    problems, passed = compiler_laws.run_native_checked("hirsel-core-diag", hirsel=hirsel)
     if problems or not passed:
         raise SystemExit(f"diag package laws failed: {problems!r}")
     return {"passed": passed}
@@ -656,7 +656,7 @@ def main() -> None:
             import dev_entry
 
             staged = dev_entry.stage()
-            explain_info = verify_live_explain(ROOT / "tools/hirsel", work)
+            explain_info = verify_live_explain(dev_entry.staged_binary(), work)
             receipt["launcher_digest"] = staged["digest"]
             receipt["diag_data_staged_sha256"] = staged["diag_data_sha256"]
             receipt["explain"] = explain_info
