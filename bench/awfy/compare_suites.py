@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure and render manually selected comparisons."""
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, time as time_of_day
 import json
@@ -18,7 +19,6 @@ import time
 import arena
 import awfy_measure
 from bench_cpus import add_cpu_sets, sibling_cpus, smt_activity, validate_cpu_sets
-import board_size
 import build
 from langarena import rust_control
 from checkbox_gate import CHECKBOX_CLIENTS, process_rss_bytes, session_rss_sample
@@ -37,6 +37,38 @@ from timing_shield import BOARD as LOCK, REGIMES, hold, measurement_affinity
 ROOT = build.ROOT
 CAP = ROOT / "tools/capped"
 CHECKBOX_METRICS = {"memory-subscribed": "server_rss_bytes", "memory-unsubscribed": "server_rss_bytes"}
+# Checkbox release text plus the larger of 1 KiB and 0.5% per module.
+STORE_TEXT_BUDGETS = {
+    "capture": 14_140,
+    "catalog": 34_745,
+    "format": 162_119,
+    "head_directory": 83_336,
+    "history": 202_733,
+    "host_stream": 71_974,
+    "indexes": 68_660,
+    "journal": 105_533,
+    "main": 1_024,
+    "maintenance": 68_082,
+    "manifest": 652_204,
+    "object_writer": 413_689,
+    "page_descriptor": 4_895,
+    "page_inline": 26_236,
+    "page_layout": 588_598,
+    "page_walk": 28_019,
+    "pager": 609_228,
+    "pages": 123_841,
+    "read": 340_753,
+    "status": 1_024,
+    "store": 2_490_365,
+    "transfer": 228_238,
+    "txn": 509_227,
+    "types": 12_944,
+}
+DWARF_LINKAGE = re.compile(
+    r"DW_AT_name\s+: \(indirect string, offset: [^)]+\): ([^\n]+)\n"
+    r"[^\n]+DW_AT_linkage_name: \(indirect string, offset: [^)]+\): ([^\n]+)"
+)
+TEXT_SYMBOL = re.compile(r"([0-9a-f]+) ([0-9a-f]+) [tT] (.+)")
 
 
 class ComparisonSamples:
@@ -264,6 +296,55 @@ def measure_comparison_compile(evidence, out, recipe, prepared, args, modes):
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
                 samples[side] = samples.get(side, meta) | {"status": str(error)}
 
+def source_text_bytes(symbols, dwarf, package):
+    """Count each linked text address once, using its DWARF definition name."""
+    prefix = package + "/"
+    names = {symbol: definition for definition, symbol in DWARF_LINKAGE.findall(dwarf)
+             if definition.startswith(prefix)}
+    modules = Counter()
+    seen = set()
+    for row in symbols:
+        if match := TEXT_SYMBOL.fullmatch(row.rstrip("\n")):
+            address, size, symbol = match.groups()
+            if address in seen or symbol not in names:
+                continue
+            seen.add(address)
+            module, _, _ = names[symbol].removeprefix(prefix).split("[", 1)[0].rpartition("/")
+            modules[module.replace("/", ".")] += int(size, 16)
+    if not modules:
+        raise ValueError(f"no linked text in DWARF for {package}")
+    return dict(sorted(modules.items()))
+
+
+def check_store_text_budgets(modules, declared_modules):
+    budgets = STORE_TEXT_BUDGETS
+    missing = (declared_modules | modules.keys()) - budgets.keys()
+    violations = [f"{name}: missing budget" for name in sorted(missing)]
+    violations += [f"{name}: {size:,} B exceeds {budgets[name]:,} B"
+                   for name, size in modules.items() if name in budgets and size > budgets[name]]
+    if violations:
+        raise ValueError("Checkbox Store linked text budgets\n" + "\n".join(violations))
+
+
+def build_checkbox(checkbox, compiler, out, *, prefix, flags, env):
+    with (out / "build.json").open("wb") as log:
+        binary = checkbox.build(compiler, out, prefix=prefix, flags=flags, env=env, stdout=log)
+    debug_files = sorted((binary.parent / ".hirsel-debug").glob("*.debug"))
+    if len(debug_files) != 1:
+        raise ValueError(f"{binary}: expected one detached debug file, got {len(debug_files)}")
+    dwarf = subprocess.check_output(["readelf", "--debug-dump=info", debug_files[0]], text=True)
+    with subprocess.Popen(["nm", "-S", "-n", binary], stdout=subprocess.PIPE, text=True) as symbols:
+        modules = source_text_bytes(symbols.stdout, dwarf, "store@1")
+        if symbols.wait():
+            raise ValueError(f"{binary}: nm failed")
+    binary.with_name("store-text-by-module.json").write_text(json.dumps(modules, indent=2) + "\n")
+    manifest = ROOT / "core/programs/store/hirsel.hcfg"
+    package = json.loads(subprocess.check_output(
+        [compiler, "config", "export", manifest, "--json"], env=env))["value"]
+    check_store_text_budgets(modules, {module for _, module in package["sources"]})
+    return binary
+
+
 def prepare_checkbox(out, artifacts, env, *, rust_control, wire_tools=None, jobs=2):
     checkbox = load("checkbox_qualify", ROOT / "core/programs/checkbox/qualify.py")
     out.mkdir()
@@ -286,8 +367,8 @@ def prepare_checkbox(out, artifacts, env, *, rust_control, wire_tools=None, jobs
     if port == 7700:
         raise ValueError("refusing the public checkbox port")
     address = f"127.0.0.1:{port}"
-    executable = board_size.build_checkbox(checkbox, artifacts["compiler"], out, prefix=(CAP,),
-                                           flags=release_flags(artifacts), env=env)
+    executable = build_checkbox(checkbox, artifacts["compiler"], out, prefix=(CAP,),
+                                flags=release_flags(artifacts), env=env)
     sdk = checkbox.generate(artifacts["compiler"], executable, out, env=env)
     wants = out / "wants.bin"
     checkbox.write_wants(sdk, wants, prefix=(CAP,), env=env)

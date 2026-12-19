@@ -90,7 +90,6 @@ def declared_rows(metadata, document):
 
 def stage(directory, upstream, target, selected, *, instructions_only):
     import awfy_measure
-    from elf_census import strip_image
 
     metadata = directory / "screen.json"
     document = json.loads(metadata.read_text())
@@ -114,7 +113,7 @@ def stage(directory, upstream, target, selected, *, instructions_only):
         report = linked_image(binary)
         shipped = target / binary.name
         if not shipped.exists():
-            strip_image(binary, shipped)
+            awfy_measure.strip_image(binary, shipped)
             shipped.chmod(0o755)
         if suite != "arena":
             controlled.add(shipped)

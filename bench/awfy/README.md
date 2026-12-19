@@ -334,10 +334,21 @@ disassembly and DWARF inline frames when available.
 
 ### Compare ELF size
 
-Pass two unstripped images to `receipt.py elf-census BASELINE CANDIDATE`.
-It emits JSON with section file bytes, sized symbols and their sections,
-relocation and unwind bytes, and the bytes outside sections. It creates its own
-temporary GNU-stripped copies for the shipping-size comparison.
+`core/programs/elf_census` reads two ELF64 images and prints the file,
+section, relocation and unwind bytes, the bytes outside sections, and the
+largest section and sized-symbol deltas. Paths are relative to the working
+directory:
+
+```sh
+hirsel run core/programs/elf_census -- diff BASELINE CANDIDATE \
+  --text-budget-pct 2 --file-budget-pct 0 --max-bytes 514720 [--json]
+```
+
+It exits 1 when `.text` grows past its budget, the file grows past its budget
+or the candidate exceeds `--max-bytes`. Pass unstripped images for symbol
+deltas, or `strip --strip-all -R .comment` copies for the shipping size.
+`elf-census census IMAGE` prints one image's census and its `.build-id`
+debug-sidecar path.
 
 ### Profile a cold compile
 

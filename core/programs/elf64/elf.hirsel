@@ -1,0 +1,467 @@
+// Little-endian ELF64 reader: header, section headers and names, the static (or else dynamic)
+// symbol table, relocation records by type, and the GNU build ID. Pure and bounds-checked: every
+// offset is validated against the image before it is read.
+
+pub type Section {
+    index: u64,
+    name: String,
+    kind: u64,
+    flags: u64,
+    addr: u64,
+    offset: u64,
+    size: u64,
+    link: u64,
+    info: u64,
+    entsize: u64,
+}
+
+pub type Symbol {
+    name: String,
+    kind: u64,
+    bind: u64,
+    section: u64,
+    value: u64,
+    size: u64,
+}
+
+pub type Elf {
+    machine: u64,
+    object_type: u64,
+    file_bytes: u64,
+    sections: List[Section],
+    symbols: List[Symbol],
+    build_id: Option[Bytes],
+}
+
+pub const SHT_SYMTAB: u64 = 2
+pub const SHT_RELA: u64 = 4
+pub const SHT_NOTE: u64 = 7
+pub const SHT_NOBITS: u64 = 8
+pub const SHT_REL: u64 = 9
+pub const SHT_DYNSYM: u64 = 11
+pub const SHT_RELR: u64 = 19
+
+pub const EM_X86_64: u64 = 62
+pub const EM_AARCH64: u64 = 183
+
+const SHN_LORESERVE: u64 = 0xff00
+
+fn word(raw: Bytes, at: u64, width: u64) -> Option[u64] noalloc {
+    let end = int.checked_add(at, width)?
+    if end > list.len(raw) {
+        return None
+    }
+    let mut value = 0u64
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | int.widen(raw[at + i])
+    }
+    Some(value)
+}
+
+fn need(raw: Bytes, at: u64, width: u64, what: String) -> Result[u64, String] {
+    match word(raw, at, width) {
+        Some(v) => Ok(v),
+        None => {
+            let mut msg = string.from("truncated ELF ")
+            string.push(mut msg, what)
+            Error(take msg)
+        },
+    }
+}
+
+fn c_string(raw: Bytes, start: u64, limit: u64) -> String {
+    if start >= limit || limit > list.len(raw) {
+        return string.new()
+    }
+    let mut end = start
+    while end < limit && raw[end] != 0 {
+        end += 1
+    }
+    std.utf8.lossy(list.slice(raw, start, end))
+}
+
+/// The bytes a section occupies in the file: zero for SHT_NOBITS.
+pub fn file_bytes(s: Section) -> u64 noalloc {
+    if s.kind == SHT_NOBITS {
+        0
+    } else {
+        s.size
+    }
+}
+
+/// Whether the section holds relocation records (REL, RELA or RELR).
+pub fn is_relocation(s: Section) -> bool noalloc {
+    s.kind == SHT_REL || s.kind == SHT_RELA || s.kind == SHT_RELR
+}
+
+/// The section's file bytes, refusing a range that leaves the image.
+pub fn section_bytes(raw: Bytes, s: Section) -> Result[View[Bytes], String] in raw {
+    let n = file_bytes(s)
+    let Some(end) = int.checked_add(s.offset, n) else {
+        return Error("ELF section range overflows")
+    }
+    if end > list.len(raw) {
+        let mut msg = string.from("ELF section extends past the file: ")
+        string.push(mut msg, s.name)
+        return Error(take msg)
+    }
+    Ok(list.slice(raw, s.offset, end))
+}
+
+fn gnu_build_id(raw: Bytes, start: u64, end: u64) -> Option[Bytes] {
+    let mut pos = start
+    while pos < end && end - pos >= 12 {
+        let namesz = word(raw, pos, 4)?
+        let descsz = word(raw, pos + 4, 4)?
+        let ntype = word(raw, pos + 8, 4)?
+        pos += 12
+        let name_room = (namesz + 3) / 4 * 4
+        let desc_room = (descsz + 3) / 4 * 4
+        if name_room > end - pos {
+            return None
+        }
+        let name_at = pos
+        pos += name_room
+        if desc_room > end - pos {
+            return None
+        }
+        let desc_at = pos
+        pos += desc_room
+        if ntype == 3 && namesz == 4 && list.compare_bytes(list.slice(raw, name_at, name_at + 4), b"GNU\0") == Equal {
+            return Some(clone(list.slice(raw, desc_at, desc_at + descsz)))
+        }
+    }
+    None
+}
+
+fn read_symbols(raw: Bytes, sections: List[Section], table: Section, mut out: List[Symbol]) -> Result[(), String] {
+    if table.link >= list.len(sections) {
+        return Error("ELF symbol table names no string table")
+    }
+    let strings = view sections[table.link]
+    let Some(str_end) = int.checked_add(strings.offset, file_bytes(strings)) else {
+        return Error("ELF string table overflows")
+    }
+    if str_end > list.len(raw) {
+        return Error("ELF string table extends past the file")
+    }
+    let entsize = if table.entsize >= 24 {
+        table.entsize
+    } else {
+        24u64
+    }
+    let Some(end) = int.checked_add(table.offset, table.size) else {
+        return Error("ELF symbol table overflows")
+    }
+    if end > list.len(raw) {
+        return Error("ELF symbol table extends past the file")
+    }
+    let mut pos = table.offset
+    while end - pos >= entsize {
+        let name_off = need(raw, pos, 4, "symbol")?
+        let info: u64 = int.widen(raw[pos + 4])
+        let shndx = need(raw, pos + 6, 2, "symbol")?
+        let value = need(raw, pos + 8, 8, "symbol")?
+        let size = need(raw, pos + 16, 8, "symbol")?
+        pos += entsize
+        let name = if name_off < str_end - strings.offset {
+            c_string(raw, strings.offset + name_off, str_end)
+        } else {
+            string.new()
+        }
+        list.push(
+            mut out,
+            Symbol(name: take name, kind: info & 0xf, bind: info >> 4, section: shndx, value: value, size: size),
+        )
+    }
+    Ok(())
+}
+
+/// Parses a little-endian ELF64 image. Refuses any other class or byte order, a header or
+/// section table that leaves the image, and a symbol table whose strings leave it.
+pub fn parse(raw: Bytes) -> Result[Elf, String] {
+    let n = list.len(raw)
+    if n < 64 || list.compare_bytes(list.slice(raw, 0, 4), b"\x7fELF") != Equal {
+        return Error("not an ELF image")
+    }
+    if raw[4] != 2 || raw[5] != 1 {
+        return Error("not a little-endian ELF64 image")
+    }
+    let object_type = need(raw, 16, 2, "header")?
+    let machine = need(raw, 18, 2, "header")?
+    let shoff = need(raw, 40, 8, "header")?
+    let shentsize = need(raw, 58, 2, "header")?
+    let mut shnum = need(raw, 60, 2, "header")?
+    let mut shstrndx = need(raw, 62, 2, "header")?
+    let mut sections: List[Section] = list.new()
+    if shoff != 0 {
+        if shentsize < 64 {
+            return Error("invalid ELF section header size")
+        }
+        if shnum == 0 {
+            shnum = need(raw, shoff + 32, 8, "section 0")?
+        }
+        if shstrndx == 0xffff {
+            shstrndx = need(raw, shoff + 40, 4, "section 0")?
+        }
+        let Some(table) = int.checked_mul(shnum, shentsize) else {
+            return Error("ELF section header table overflows")
+        }
+        let Some(table_end) = int.checked_add(shoff, table) else {
+            return Error("ELF section header table overflows")
+        }
+        if table_end > n {
+            return Error("ELF section header table extends past the file")
+        }
+        let mut names_at = 0u64
+        let mut names_end = 0u64
+        if shstrndx < shnum {
+            let at = shoff + shstrndx * shentsize
+            let so = need(raw, at + 24, 8, "section names")?
+            let ss = need(raw, at + 32, 8, "section names")?
+            let Some(se) = int.checked_add(so, ss) else {
+                return Error("ELF section name table overflows")
+            }
+            if se > n {
+                return Error("ELF section name table extends past the file")
+            }
+            names_at = so
+            names_end = se
+        }
+        for i in 0u64 .. shnum {
+            let at = shoff + i * shentsize
+            let name_off = need(raw, at, 4, "section header")?
+            let name = if names_end > names_at && name_off < names_end - names_at {
+                c_string(raw, names_at + name_off, names_end)
+            } else {
+                string.new()
+            }
+            list.push(
+                mut sections,
+                Section(
+                    index: i,
+                    name: take name,
+                    kind: need(raw, at + 4, 4, "section header")?,
+                    flags: need(raw, at + 8, 8, "section header")?,
+                    addr: need(raw, at + 16, 8, "section header")?,
+                    offset: need(raw, at + 24, 8, "section header")?,
+                    size: need(raw, at + 32, 8, "section header")?,
+                    link: need(raw, at + 40, 4, "section header")?,
+                    info: need(raw, at + 44, 4, "section header")?,
+                    entsize: need(raw, at + 56, 8, "section header")?,
+                ),
+            )
+        }
+    }
+    let mut build_id: Option[Bytes] = None
+    let mut symtab: Option[u64] = None
+    let mut dynsym: Option[u64] = None
+    for s in sections {
+        if s.index == 0 {
+            continue
+        }
+        if s.kind != SHT_NOBITS {
+            let Some(end) = int.checked_add(s.offset, s.size) else {
+                return Error("ELF section range overflows")
+            }
+            if end > n {
+                let mut msg = string.from("ELF section extends past the file: ")
+                string.push(mut msg, s.name)
+                return Error(take msg)
+            }
+            if s.kind == SHT_NOTE && option.is_none(build_id) {
+                build_id = gnu_build_id(raw, s.offset, end)
+            }
+        }
+        if s.kind == SHT_SYMTAB && option.is_none(symtab) {
+            symtab = Some(s.index)
+        } else if s.kind == SHT_DYNSYM && option.is_none(dynsym) {
+            dynsym = Some(s.index)
+        }
+    }
+    let mut symbols: List[Symbol] = list.new()
+    let table = match symtab {
+        Some(i) => Some(i),
+        None => dynsym,
+    }
+    if let Some(i) = table {
+        read_symbols(raw, sections, sections[i], mut symbols)?
+    }
+    Ok(Elf(
+        machine: machine,
+        object_type: object_type,
+        file_bytes: n,
+        sections: take sections,
+        symbols: take symbols,
+        build_id: take build_id,
+    ))
+}
+
+/// The lowercase hex GNU build ID, if the image carries one.
+pub fn build_id_hex(e: Elf) -> Option[String] {
+    match e.build_id {
+        Some(id) => Some(std.hex.encode(id)),
+        None => None,
+    }
+}
+
+/// The conventional detached-debug path for a build ID beneath a `.build-id` directory:
+/// `ab/cdef….debug`. None for an ID shorter than two bytes.
+pub fn build_id_debug_path(id_hex: String) -> Option[String] {
+    if string.byte_len(id_hex) < 4 {
+        return None
+    }
+    let mut p = clone(string.slice(id_hex, 0, 2))
+    string.push_char(mut p, '/')
+    string.push(mut p, string.slice(id_hex, 2, string.byte_len(id_hex)))
+    string.push(mut p, ".debug")
+    Some(take p)
+}
+
+/// The section with this name, if any.
+pub fn section_named(e: Elf, name: String) -> Option[u64] noalloc {
+    for s in e.sections {
+        if s.name == name {
+            return Some(s.index)
+        }
+    }
+    None
+}
+
+/// The symbol type name (`func`, `object`, ...) for an `st_info` type nibble.
+pub fn symbol_kind_name(kind: u64) -> String {
+    match kind {
+        0 => "notype",
+        1 => "object",
+        2 => "func",
+        3 => "section",
+        4 => "file",
+        5 => "common",
+        6 => "tls",
+        10 => "ifunc",
+        _ => "other",
+    }
+}
+
+fn x86_64_relocation(kind: u64) -> Option[String] {
+    match kind {
+        1 => Some("R_X86_64_64"),
+        2 => Some("R_X86_64_PC32"),
+        5 => Some("R_X86_64_COPY"),
+        6 => Some("R_X86_64_GLOB_DAT"),
+        7 => Some("R_X86_64_JUMP_SLOT"),
+        8 => Some("R_X86_64_RELATIVE"),
+        16 => Some("R_X86_64_DTPMOD64"),
+        17 => Some("R_X86_64_DTPOFF64"),
+        18 => Some("R_X86_64_TPOFF64"),
+        37 => Some("R_X86_64_IRELATIVE"),
+        _ => None,
+    }
+}
+
+fn aarch64_relocation(kind: u64) -> Option[String] {
+    match kind {
+        257 => Some("R_AARCH64_ABS64"),
+        1024 => Some("R_AARCH64_COPY"),
+        1025 => Some("R_AARCH64_GLOB_DAT"),
+        1026 => Some("R_AARCH64_JUMP_SLOT"),
+        1027 => Some("R_AARCH64_RELATIVE"),
+        1028 => Some("R_AARCH64_TLS_DTPMOD64"),
+        1029 => Some("R_AARCH64_TLS_DTPREL64"),
+        1030 => Some("R_AARCH64_TLS_TPREL64"),
+        1031 => Some("R_AARCH64_TLSDESC"),
+        1032 => Some("R_AARCH64_IRELATIVE"),
+        _ => None,
+    }
+}
+
+/// The relocation type's name on this machine, or `type-N`.
+pub fn relocation_name(machine: u64, kind: u64) -> String {
+    let named = if machine == EM_X86_64 {
+        x86_64_relocation(kind)
+    } else if machine == EM_AARCH64 {
+        aarch64_relocation(kind)
+    } else {
+        None
+    }
+    match named {
+        Some(name) => clone(name),
+        None => {
+            let mut s = string.from("type-")
+            string.push_uint(mut s, kind, 10, 0, '0')
+            take s
+        },
+    }
+}
+
+fn relative_kind(machine: u64) -> u64 noalloc {
+    if machine == EM_AARCH64 {
+        1027
+    } else {
+        8
+    }
+}
+
+fn add_count(mut counts: List[(String, u64)], name: String, n: u64) {
+    for i in 0u64 .. list.len(counts) {
+        if counts[i].0 == name {
+            counts[i].1 += n
+            return
+        }
+    }
+    list.push(mut counts, (clone(name), n))
+}
+
+/// Relocation records by type name, sorted by name. A RELR word is one relative relocation
+/// when even and one per set bit above bit 0 when odd.
+pub fn relocation_counts(raw: Bytes, e: Elf) -> Result[List[(String, u64)], String] {
+    let mut counts: List[(String, u64)] = list.new()
+    for s in e.sections {
+        if !is_relocation(s) {
+            continue
+        }
+        let body = section_bytes(raw, s)?
+        if s.kind == SHT_RELR {
+            let mut relative = 0u64
+            let mut at = 0u64
+            while list.len(body) - at >= 8 {
+                let w = need(body, at, 8, "RELR entry")?
+                at += 8
+                relative += if w & 1 == 0 {
+                    1u64
+                } else {
+                    int.widen(int.count_ones(w >> 1))
+                }
+            }
+            if relative > 0 {
+                add_count(mut counts, relocation_name(e.machine, relative_kind(e.machine)), relative)
+            }
+            continue
+        }
+        let width = if s.kind == SHT_RELA {
+            24u64
+        } else {
+            16u64
+        }
+        let entsize = if s.entsize >= width {
+            s.entsize
+        } else {
+            width
+        }
+        let mut at = 0u64
+        while list.len(body) - at >= entsize {
+            let info = need(body, at + 8, 8, "relocation")?
+            at += entsize
+            add_count(mut counts, relocation_name(e.machine, info & 0xffffffff), 1)
+        }
+    }
+    list.sort_stable(mut counts, fn(a: (String, u64), b: (String, u64)) -> Order { order.compare(a.0, b.0) })
+    Ok(take counts)
+}
+
+/// Whether a symbol is linked into a section of the image (not undefined, absolute or common).
+pub fn symbol_in_section(s: Symbol) -> bool noalloc {
+    s.section != 0 && s.section < SHN_LORESERVE
+}

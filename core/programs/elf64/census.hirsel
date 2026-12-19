@@ -1,0 +1,301 @@
+// File-byte census of one ELF64 image, the byte deltas between two, and the growth budget a
+// size gate checks. Section bytes are file bytes: SHT_NOBITS sections count zero.
+
+pub type Census {
+    file_bytes: u64,
+    section_file_bytes: u64,
+    headers_and_padding_bytes: u64,
+    relocation_bytes: u64,
+    unwind_bytes: u64,
+    /// File bytes per section name, merged across same-named sections, sorted by name.
+    sections: List[(String, u64)],
+    /// Relocation records per type name, sorted by name.
+    relocations: List[(String, u64)],
+    build_id: Option[String],
+}
+
+/// One named quantity in two images.
+pub type Delta {
+    name: String,
+    before: u64,
+    after: u64,
+}
+
+fn unwind_section(name: String) -> bool noalloc {
+    std.string.starts_with(name, ".eh_frame")
+        || std.string.starts_with(name, ".gcc_except_table")
+        || std.string.starts_with(name, ".debug_frame")
+        || std.string.starts_with(name, ".ARM.exidx")
+        || std.string.starts_with(name, ".ARM.extab")
+}
+
+/// Bytes covered by the union of half-open ranges.
+pub fn covered_bytes(take ranges: List[(u64, u64)]) -> u64 {
+    let mut sorted = take ranges
+    list.sort_stable(mut sorted, fn(a: (u64, u64), b: (u64, u64)) -> Order { order.compare(a.0, b.0) })
+    let mut end = 0u64
+    let mut total = 0u64
+    for r in sorted {
+        if r.1 > end {
+            let first = if r.0 > end {
+                r.0
+            } else {
+                end
+            }
+            total += r.1 - first
+            end = r.1
+        }
+    }
+    total
+}
+
+fn add_named(mut rows: List[(String, u64)], name: String, n: u64) {
+    for i in 0u64 .. list.len(rows) {
+        if rows[i].0 == name {
+            rows[i].1 += n
+            return
+        }
+    }
+    list.push(mut rows, (clone(name), n))
+}
+
+fn by_name(mut rows: List[(String, u64)]) {
+    list.sort_stable(mut rows, fn(a: (String, u64), b: (String, u64)) -> Order { order.compare(a.0, b.0) })
+}
+
+/// The census of a parsed image. `raw` must be the bytes `e` was parsed from.
+pub fn census(raw: Bytes, e: elf.Elf) -> Result[Census, String] {
+    let mut ranges: List[(u64, u64)] = list.new()
+    let mut sections: List[(String, u64)] = list.new()
+    let mut relocation_bytes = 0u64
+    let mut unwind_bytes = 0u64
+    for s in e.sections {
+        if s.index == 0 {
+            continue
+        }
+        let n = elf.file_bytes(s)
+        add_named(mut sections, s.name, n)
+        if n > 0 {
+            list.push(mut ranges, (s.offset, s.offset + n))
+        }
+        if elf.is_relocation(s) {
+            relocation_bytes += n
+        }
+        if unwind_section(s.name) {
+            unwind_bytes += n
+        }
+    }
+    by_name(mut sections)
+    let covered = covered_bytes(take ranges)
+    Ok(Census(
+        file_bytes: e.file_bytes,
+        section_file_bytes: covered,
+        headers_and_padding_bytes: e.file_bytes - covered,
+        relocation_bytes: relocation_bytes,
+        unwind_bytes: unwind_bytes,
+        sections: take sections,
+        relocations: elf.relocation_counts(raw, e)?,
+        build_id: elf.build_id_hex(e),
+    ))
+}
+
+/// The file bytes of the sections with this name; zero when the image has none.
+pub fn section_size(c: Census, name: String) -> u64 noalloc {
+    for row in c.sections {
+        if row.0 == name {
+            return row.1
+        }
+    }
+    0
+}
+
+/// `after - before` as a signed byte count.
+pub fn change(d: Delta) -> i64 noalloc {
+    if d.after >= d.before {
+        int.narrow(d.after - d.before)
+    } else {
+        -int.narrow(d.before - d.after)
+    }
+}
+
+fn magnitude(d: Delta) -> u64 noalloc {
+    if d.after >= d.before {
+        d.after - d.before
+    } else {
+        d.before - d.after
+    }
+}
+
+/// Joins two name-sorted tables into one delta per name present in either.
+pub fn join(before: List[(String, u64)], after: List[(String, u64)]) -> List[Delta] {
+    let mut out: List[Delta] = list.new()
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(before) || j < list.len(after) {
+        let side = if i == list.len(before) {
+            Greater
+        } else if j == list.len(after) {
+            Less
+        } else {
+            order.compare(before[i].0, after[j].0)
+        }
+        match side {
+            Less => {
+                list.push(mut out, Delta(name: clone(before[i].0), before: before[i].1, after: 0))
+                i += 1
+            },
+            Greater => {
+                list.push(mut out, Delta(name: clone(after[j].0), before: 0, after: after[j].1))
+                j += 1
+            },
+            Equal => {
+                list.push(mut out, Delta(name: clone(before[i].0), before: before[i].1, after: after[j].1))
+                i += 1
+                j += 1
+            },
+        }
+    }
+    out
+}
+
+/// Per-section deltas, one per section name in either image, sorted by name.
+pub fn section_deltas(before: Census, after: Census) -> List[Delta] {
+    join(before.sections, after.sections)
+}
+
+/// The `limit` changed rows with the largest absolute change, ties by name.
+pub fn largest(rows: List[Delta], limit: u64) -> List[Delta] {
+    let mut changed: List[Delta] = list.new()
+    for d in rows {
+        if d.before != d.after {
+            list.push(mut changed, clone(d))
+        }
+    }
+    list.sort_stable(mut changed, fn(a: Delta, b: Delta) -> Order {
+        match order.compare(magnitude(b), magnitude(a)) {
+            Equal => order.compare(a.name, b.name),
+            other => other,
+        }
+    })
+    if list.len(changed) > limit {
+        list.truncate(mut changed, limit)
+    }
+    changed
+}
+
+/// Symbol sizes keyed `section symbol (type)`, merged and sorted by key. Only symbols with a
+/// size inside a section that occupies file bytes count.
+pub fn symbol_owners(e: elf.Elf) -> List[(String, u64)] {
+    let mut rows: List[(String, u64)] = list.new()
+    for sym in e.symbols {
+        if sym.size == 0 || !elf.symbol_in_section(sym) || sym.section >= list.len(e.sections) {
+            continue
+        }
+        let s = view e.sections[sym.section]
+        if elf.file_bytes(s) == 0 {
+            continue
+        }
+        let mut key = clone(s.name)
+        string.push_char(mut key, ' ')
+        string.push(mut key, sym.name)
+        string.push(mut key, " (")
+        string.push(mut key, elf.symbol_kind_name(sym.kind))
+        string.push_char(mut key, ')')
+        list.push(mut rows, (take key, sym.size))
+    }
+    by_name(mut rows)
+    let mut merged: List[(String, u64)] = list.new()
+    for row in rows {
+        let n = list.len(merged)
+        if n > 0 && merged[n - 1].0 == row.0 {
+            merged[n - 1].1 += row.1
+        } else {
+            list.push(mut merged, clone(row))
+        }
+    }
+    merged
+}
+
+/// Whether `after` exceeds `before` by more than `basis_points` hundredths of a percent.
+/// Any growth from zero exceeds every budget.
+pub fn grows_past(before: u64, after: u64, basis_points: u64) -> bool noalloc {
+    if after <= before {
+        return false
+    }
+    let allowed = int.mul_wide(before, 10000 + basis_points)
+    let asked = int.mul_wide(after, 10000)
+    asked.0 > allowed.0 || (asked.0 == allowed.0 && asked.1 > allowed.1)
+}
+
+/// Appends a signed byte count change as hundredths of a percent of `before`: `+1.25%`.
+/// A change from zero prints `new`.
+pub fn push_percent(mut s: String, d: Delta) {
+    if d.before == 0 {
+        string.push(mut s, if d.after == 0 {
+            "+0.00%"
+        } else {
+            "new"
+        })
+        return
+    }
+    let bp = int.saturating_mul(magnitude(d), 10000) / d.before
+    string.push_char(mut s, if d.after >= d.before {
+        '+'
+    } else {
+        '-'
+    })
+    string.push_uint(mut s, bp / 100, 10, 0, '0')
+    string.push_char(mut s, '.')
+    string.push_uint(mut s, bp % 100, 10, 2, '0')
+    string.push_char(mut s, '%')
+}
+
+/// Writes a census as one JSON object.
+pub fn write_census(mut b: std.json.Builder, c: Census) {
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "file_bytes")
+    std.json.builder_u64(mut b, c.file_bytes)
+    std.json.builder_key(mut b, "section_file_bytes")
+    std.json.builder_u64(mut b, c.section_file_bytes)
+    std.json.builder_key(mut b, "headers_and_padding_bytes")
+    std.json.builder_u64(mut b, c.headers_and_padding_bytes)
+    std.json.builder_key(mut b, "relocation_bytes")
+    std.json.builder_u64(mut b, c.relocation_bytes)
+    std.json.builder_key(mut b, "unwind_bytes")
+    std.json.builder_u64(mut b, c.unwind_bytes)
+    std.json.builder_key(mut b, "build_id")
+    std.json.builder_opt_str(mut b, c.build_id)
+    std.json.builder_key(mut b, "sections")
+    write_table(mut b, c.sections)
+    std.json.builder_key(mut b, "relocations")
+    write_table(mut b, c.relocations)
+    std.json.end_object(mut b)
+}
+
+/// Writes a name-to-count table as a JSON object in table order.
+pub fn write_table(mut b: std.json.Builder, rows: List[(String, u64)]) {
+    std.json.begin_object(mut b)
+    for row in rows {
+        std.json.builder_key(mut b, row.0)
+        std.json.builder_u64(mut b, row.1)
+    }
+    std.json.end_object(mut b)
+}
+
+/// Writes deltas as a JSON array of `{name, before, after, change}` objects.
+pub fn write_deltas(mut b: std.json.Builder, rows: List[Delta]) {
+    std.json.begin_array(mut b)
+    for d in rows {
+        std.json.begin_object(mut b)
+        std.json.builder_key(mut b, "name")
+        std.json.builder_string(mut b, d.name)
+        std.json.builder_key(mut b, "before")
+        std.json.builder_u64(mut b, d.before)
+        std.json.builder_key(mut b, "after")
+        std.json.builder_u64(mut b, d.after)
+        std.json.builder_key(mut b, "change")
+        std.json.builder_i64(mut b, change(d))
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}

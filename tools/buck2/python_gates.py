@@ -257,7 +257,7 @@ def python_gates(out, reads, root):
                                  "//tools/buck2:pins.json", "tools/native-toolchain/llvm-23.lock", "tools/native-toolchain/llvm_lock.py", *product]))
     nightly_inputs = (
         [f"bench/awfy/{name}.py" for name in (
-            "arena", "awfy_measure", "build", "elf_census", "pair_frames", "perf_language", "perf_pair",
+            "arena", "awfy_measure", "build", "pair_frames", "perf_language", "perf_pair",
             "profile_diff", "profile_peer", "receipt", "receipt_identity")]
         + [f"core/tools/{name}.py" for name in (
             "bench_cpus", "case_progress", "contract_exec", "frame_timing", "langarena", "measure",

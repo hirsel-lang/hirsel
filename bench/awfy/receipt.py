@@ -18,7 +18,6 @@ import tempfile
 import awfy_measure
 import build
 from build import sha256
-import elf_census
 import profile_diff
 import profile_peer
 from bench_cpus import positive_int, sibling_cpus, smt_activity
@@ -962,9 +961,6 @@ def main():
     profiling.add_argument("out", type=Path)
     profiling.add_argument("--lock", type=Path, required=True)
     profile_peer.add_parser(commands)
-    census = commands.add_parser("elf-census", help="compare file bytes and symbol owners in two ELF images")
-    census.add_argument("baseline", type=Path)
-    census.add_argument("candidate", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "sample":
@@ -985,9 +981,6 @@ def main():
             return profile_peer_row(args)
         if args.action == "cycle-pairs":
             return cycle_pairs(args)
-        if args.action == "elf-census":
-            print(json.dumps(elf_census.census(args.baseline, args.candidate), indent=2))
-            return 0
         from receipt_aa import compare_command
         return compare_command(args)
     except (KeyError, OSError, ValueError, TypeError, AttributeError, re.error, subprocess.SubprocessError) as error:

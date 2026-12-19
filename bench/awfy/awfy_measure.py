@@ -16,9 +16,9 @@ import time
 from arena import MOVED, group, root_mib
 from build import ROOT, fixture, sha256
 from bench_cpus import add_cpu_sets, sibling_cpus, smt_activity, validate_cpu_sets
-from elf_census import STRIP_FLAGS, strip_image
 
 
+STRIP_FLAGS = ("--strip-all", "-R", ".comment")
 SIDES = ("hirsel", "rust", "goose")
 MATMUL_WORKERS = {"Matmul::T4": 4, "Matmul::T8": 8, "Matmul::T16": 16}
 SUITES = {"awfy": "AWFY original", "pool": "AWFY pool/index", "arena": "LangArena", "compile": "Compile"}
@@ -59,6 +59,10 @@ CORE_MEASURE = importlib.util.spec_from_file_location("core_measure", ROOT / "co
 core_measure = importlib.util.module_from_spec(CORE_MEASURE)
 CORE_MEASURE.loader.exec_module(core_measure)
 
+
+
+def strip_image(source, target, *, timeout=None, strip="strip"):
+    subprocess.run([strip, *STRIP_FLAGS, "-o", target, source], check=True, timeout=timeout)
 
 def row_label(name):
     return f"{name} (single CPU)" if name in MATMUL_WORKERS else name
