@@ -113,27 +113,18 @@ fn h2_build_http1_request(f: h2.hpack.Fields, end_stream: bool) -> Result[MuxPar
 fn h2_response_fields(
     raw: Bytes,
     head: std.http1.Head,
-    mode: FrontEncoding,
+    reply: FrontReply,
     alt_svc: Option[Bytes],
 ) -> Result[h2.hpack.Fields, Capacity] {
-    let extra = if mode == Unchanged {
-        0u64
-    } else {
-        1u64
-    }
-    let alt_extra = if head.status >= 200u16 && option.is_some(alt_svc) {
-        1u64
-    } else {
-        0u64
-    }
-    let mut fields = h2.hpack.fields(head.end + 128u64, head.count + 2u64 + extra + alt_extra)?
+    let extra = front_mux_extra_fields(head, reply, alt_svc)
+    let mut fields = h2.hpack.fields(head.end + 128u64, head.count + 2u64 + extra)?
     let mut status_bytes: Bytes = list.with_capacity(4u64)
     front_mux_append_u16_decimal(mut status_bytes, head.status)
     h2.hpack.push(mut fields, b":status", status_bytes, false)
     front_mux_emit_response_fields(
         raw,
         head,
-        mode,
+        reply,
         alt_svc,
         scoped fn(name: Bytes, value: Bytes, sensitive: bool) {
             h2.hpack.push(mut fields, name, value, sensitive)
@@ -205,7 +196,8 @@ type H2Stream {
     is_head: bool,
     chunked_req: bool,
     req_ended: bool,
-    gzip_wanted: bool,
+    // The reply's dynamic coding facts (HTTP-19); the Place's declaration raises its secrecy.
+    coding: FrontCoding,
     place_done: bool,
     own_target: bool,
     inert: bool,
@@ -695,7 +687,7 @@ fn h2_new_stream(
     leg_id: LegId,
     take port: Option[Sender[FrontEvent]],
     take opening: Option[FrontHead],
-    gzip_wanted: bool,
+    take coding: FrontCoding,
     place_done: bool,
 ) -> Box[H2Stream] {
     let req = if state == StreamDirect {
@@ -720,7 +712,7 @@ fn h2_new_stream(
         is_head,
         chunked_req,
         req_ended,
-        gzip_wanted,
+        coding: take coding,
         place_done,
         own_target: false,
         inert: false,
@@ -808,7 +800,7 @@ fn h2_open_stream(
         accept_events,
         priority_header: take priority_header,
         has_content_length,
-        gzip,
+        coding: take coding,
         http1_head: take http1_head,
     ) = take req
     let from_header = match priority_header {
@@ -848,7 +840,7 @@ fn h2_open_stream(
                 (0u64, conn.connection_id, serial),
                 None,
                 None,
-                false,
+                front_coding(std.http1.dynamic_request(), false),
                 true,
             )
             h2_insert_stream(mut conn, take dummy)
@@ -881,7 +873,7 @@ fn h2_open_stream(
                 (0u64, conn.connection_id, serial),
                 None,
                 None,
-                false,
+                front_coding(std.http1.dynamic_request(), false),
                 true,
             )
             h2_insert_stream(mut conn, take dummy)
@@ -910,7 +902,7 @@ fn h2_open_stream(
                 leg_id,
                 Some(channel.sender(group_events)),
                 None,
-                gzip,
+                take coding,
                 false,
             )
             s.own_target = true
@@ -955,7 +947,7 @@ fn h2_open_stream(
                 leg_id,
                 None,
                 Some(take opening),
-                gzip,
+                take coding,
                 false,
             )
             s.inert = inert
@@ -1279,7 +1271,7 @@ fn h2_consume_place_response(
     let outcome = front_mux_consume_response(
         mut s.resp,
         s.is_head,
-        s.gzip_wanted,
+        s.coding,
         resp_policy,
         s.inert,
         mut o.resp_buf,
@@ -1287,13 +1279,13 @@ fn h2_consume_place_response(
         mut active_gzip,
         mut o.send_buf,
         data,
-        scoped fn(raw: Bytes, head: std.http1.Head, mode: FrontEncoding, empty_body: bool) -> bool {
+        scoped fn(raw: Bytes, head: std.http1.Head, reply: FrontReply, empty_body: bool) -> bool {
             let use_alt: Option[Bytes] = if head.status >= 200u16 {
                 clone(alt)
             } else {
                 None
             }
-            let Ok(fields) = h2_response_fields(raw, head, mode, use_alt) else {
+            let Ok(fields) = h2_response_fields(raw, head, reply, use_alt) else {
                 return false
             }
             match h2.engine.send_headers(
@@ -2098,6 +2090,13 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
         },
         H2WriteOrder(sid, take ord) => {
             match take ord {
+                DeclareSecretFree => {
+                    if let Some(take s_held) = map.remove(mut conn.streams, sid) {
+                        let mut s = box.unbox(take s_held)
+                        s.coding.secrecy = std.http1.SecretFree
+                        map.insert(mut conn.streams, sid, box.new(take s))
+                    }
+                },
                 WriteFrame(session, take data) => {
                     if let Some(take s_held) = map.remove(mut conn.streams, sid) {
                         let mut s = box.unbox(take s_held)

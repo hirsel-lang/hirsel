@@ -1,20 +1,44 @@
-fn front_accepts_gzip(raw: Bytes, head: std.http1.Head) -> bool noalloc {
-    let mut weights = std.http1.encoding_weights()
-    for i in 0 .. head.count {
-        let f = head.fields[i]
-        if std.http1.equal_ascii(
-            list.slice(raw, f.name.start, f.name.end),
-            string.as_bytes("accept-encoding"),
-        ) {
-            std.http1.accept_encoding(mut weights, list.slice(raw, f.value.start, f.value.end))
-        }
-    }
-    std.http1.wants_gzip(weights)
+// The request facts a reply's dynamic content coding reads (HTTP-19, B-14).
+// `gzip` is whether the transport frames a gzip body. `secrecy` starts
+// Undeclared; only the Place's DeclaredSecretFree frame for this exchange
+// raises it, never a request or response field.
+type FrontCoding: send {
+    request: std.http1.DynamicRequest,
+    gzip: bool,
+    secrecy: std.http1.Secrecy,
 }
 
-// GzipNotModified is a 304 whose 200 would be gzip: it carries that reply's
-// Vary and weak ETag (RFC 9110 15.4.5) but no body or content coding.
-type FrontEncoding: key = Unchanged | VaryEncoding | GzipEncoding | GzipNotModified
+fn front_coding(request: std.http1.DynamicRequest, gzip: bool) -> FrontCoding noalloc {
+    FrontCoding(request, gzip, secrecy: std.http1.Undeclared)
+}
+
+fn front_request_coding(raw: Bytes, head: std.http1.Head) -> FrontCoding noalloc {
+    let mut request = std.http1.dynamic_request()
+    for i in 0 .. head.count {
+        let f = head.fields[i]
+        std.http1.dynamic_request_field(
+            mut request,
+            list.slice(raw, f.name.start, f.name.end),
+            list.slice(raw, f.value.start, f.value.end),
+        )
+    }
+    front_coding(request, head.version == 1u8)
+}
+
+// The coding a front applies to one reply head, and whether it adds
+// `Vary: Accept-Encoding`.
+type FrontReply: key {
+    coding: std.http1.DynamicCoding,
+    vary: bool,
+}
+
+fn front_reply_pass() -> FrontReply noalloc {
+    FrontReply(coding: std.http1.Pass, vary: false)
+}
+
+fn front_reply_encodes(reply: FrontReply) -> bool noalloc {
+    reply.coding == std.http1.Encode(std.http1.Gzip)
+}
 
 fn front_media_compressible(value: Bytes) -> bool noalloc {
     let mut end = 0u64
@@ -33,63 +57,74 @@ fn front_media_compressible(value: Bytes) -> bool noalloc {
         || std.http1.equal_ascii(media, string.as_bytes("application/wasm"))
 }
 
-fn front_encoding(
-    raw: Bytes,
-    head: std.http1.Head,
-    framing: std.http.Framing,
-    gzip: bool,
-) -> FrontEncoding noalloc {
-    let not_modified = head.status == 304u16
-    if !not_modified {
-        match framing {
-            Empty => return Unchanged,
-            ContentLength(n) if n < 512u64 => return Unchanged,
-            _ => {},
-        }
-    }
-    if head.status == 206u16 {
-        return Unchanged
-    }
+// B-14's media and size policy: one compressible Content-Type and no
+// Content-Length below 512. A 304 carries no body, so it may omit
+// Content-Type and still revalidate the encoded representation.
+fn front_eligible(raw: Bytes, head: std.http1.Head) -> bool noalloc {
     let mut content_type = false
     for i in 0 .. head.count {
         let field = head.fields[i]
         let name = list.slice(raw, field.name.start, field.name.end)
         let value = list.slice(raw, field.value.start, field.value.end)
-        if std.http1.equal_ascii(name, string.as_bytes("content-encoding"))
-            || std.http1.equal_ascii(name, string.as_bytes("content-range"))
-            || std.http1.equal_ascii(name, string.as_bytes("trailer"))
-            || (
-                std.http1.equal_ascii(name, string.as_bytes("accept-ranges"))
-                    && std.http1.equal_ascii(value, string.as_bytes("bytes"))
-            )
-            || (
-                std.http1.equal_ascii(name, string.as_bytes("cache-control"))
-                    && std.http1.contains(value, string.as_bytes("no-transform"))
-            ) {
-            return Unchanged
-        }
         if std.http1.equal_ascii(name, string.as_bytes("content-type")) {
             if content_type || !front_media_compressible(value) {
-                return Unchanged
+                return false
             }
             content_type = true
-        }
-        if not_modified
-            && std.http1.equal_ascii(name, string.as_bytes("content-length"))
+        } else if std.http1.equal_ascii(name, string.as_bytes("content-length"))
             && front_decimal_below(value, 512u64) {
-            return Unchanged
+            return false
         }
     }
-    if !content_type {
-        return Unchanged
+    content_type || head.status == 304u16
+}
+
+fn front_dynamic_response(raw: Bytes, head: std.http1.Head) -> std.http1.DynamicResponse noalloc {
+    let mut r = std.http1.dynamic_response(head.status)
+    for i in 0 .. head.count {
+        let f = head.fields[i]
+        std.http1.dynamic_response_field(
+            mut r,
+            list.slice(raw, f.name.start, f.name.end),
+            list.slice(raw, f.value.start, f.value.end),
+        )
     }
-    if !gzip {
-        VaryEncoding
-    } else if not_modified {
-        GzipNotModified
-    } else {
-        GzipEncoding
-    }
+    r
+}
+
+// The coding of a reply over the origin head as received and the head as the
+// front rewrote it. A veto in either holds, so an edge policy that replaces the
+// origin's Cache-Control or strips its Set-Cookie never unlocks encoding.
+fn front_decide_reply(
+    coding: FrontCoding,
+    origin: std.http1.DynamicResponse,
+    eligible: bool,
+    sent: std.http1.DynamicResponse,
+    gzip: bool,
+) -> FrontReply noalloc {
+    let merged = std.http1.DynamicResponse(
+        status: sent.status,
+        passthrough: origin.passthrough || sent.passthrough,
+        no_transform: origin.no_transform || sent.no_transform,
+        private: origin.private || sent.private,
+        set_cookie: origin.set_cookie || sent.set_cookie,
+        vary_credentials: origin.vary_credentials || sent.vary_credentials,
+        vary_encoding: sent.vary_encoding,
+    )
+    let d = std.http1.dynamic_coding(
+        coding.request,
+        merged,
+        coding.secrecy,
+        eligible,
+        std.http1.codings(true, coding.gzip && gzip, false, false),
+    )
+    FrontReply(coding: d, vary: std.http1.dynamic_vary(d, merged))
+}
+
+// An encoded reply the front cannot get an encoder for goes out as identity,
+// still varying on Accept-Encoding.
+fn front_reply_identity(reply: FrontReply) -> FrontReply noalloc {
+    FrontReply(coding: std.http1.VaryOnly, vary: reply.vary)
 }
 
 fn front_decimal_below(value: Bytes, limit: u64) -> bool noalloc {
@@ -109,14 +144,6 @@ fn front_decimal_below(value: Bytes, limit: u64) -> bool noalloc {
         }
     }
     true
-}
-
-fn front_encoding_omit(mode: FrontEncoding, name: Bytes) -> bool noalloc {
-    (mode == GzipEncoding || mode == GzipNotModified)
-        && (
-            std.http1.equal_ascii(name, string.as_bytes("content-length"))
-                || std.http1.equal_ascii(name, string.as_bytes("transfer-encoding"))
-        )
 }
 
 fn front_has_header(raw: Bytes, head: std.http1.Head, wanted: Bytes) -> bool noalloc {
@@ -145,31 +172,6 @@ fn front_response_closes(raw: Bytes, head: std.http1.Head) -> bool noalloc {
         }
     }
     false
-}
-
-fn front_encoding_has_vary(raw: Bytes, head: std.http1.Head) -> bool noalloc {
-    for i in 0 .. head.count {
-        let f = head.fields[i]
-        if std.http1.equal_ascii(
-            list.slice(raw, f.name.start, f.name.end),
-            string.as_bytes("vary"),
-        ) {
-            let value = list.slice(raw, f.value.start, f.value.end)
-            if std.http1.contains(value, string.as_bytes("accept-encoding"))
-                || std.http1.contains(value, string.as_bytes("*")) {
-                return true
-            }
-        }
-    }
-    false
-}
-
-fn front_encoding_weakens(mode: FrontEncoding, name: Bytes, value: Bytes) -> bool noalloc {
-    (mode == GzipEncoding || mode == GzipNotModified)
-        && std.http1.equal_ascii(name, string.as_bytes("etag"))
-        && list.len(value) >= 2u64
-        && value[0u64] == b'"'
-        && value[list.len(value) - 1u64] == b'"'
 }
 
 type FrontGzip {
@@ -233,7 +235,8 @@ type FrontHttp1Head {
     raw: Bytes,
     fields: std.http1.Head,
     cursor: std.http1.Cursor,
-    gzip: Option[bool],
+    coding: Option[FrontCoding],
+    is_head: bool,
     policy: Option[EdgeResponsePolicy],
     inert: bool,
     alt_svc: Option[Bytes],
@@ -251,7 +254,8 @@ type FrontHttp1Encoding =
     | FrontHttp1Done
 
 fn front_http1_start(
-    gzip: Option[bool],
+    take coding: Option[FrontCoding],
+    is_head: bool,
     take policy: Option[EdgeResponsePolicy],
     inert: bool,
     take alt_svc: Option[Bytes],
@@ -260,26 +264,44 @@ fn front_http1_start(
         raw: list.new(),
         fields: std.http1.head(),
         cursor: std.http1.response_cursor(),
-        gzip,
+        coding: take coding,
+        is_head,
         policy: take policy,
         inert,
         alt_svc: take alt_svc,
     ))
 }
 
+// The Place declared the reply this exchange has yet to head secret-free.
+fn front_http1_declare(mut state: FrontHttp1Encoding) {
+    if let FrontHttp1Start(mut h) = state {
+        if let Some(mut c) = h.coding {
+            c.secrecy = std.http1.SecretFree
+        }
+    }
+}
+
+fn front_reply_rewrites(reply: FrontReply) -> bool noalloc {
+    reply.vary || reply.coding == std.http1.Revalidate || front_reply_encodes(reply)
+}
+
 fn front_http1_head(
     raw: Bytes,
     head: std.http1.Head,
-    mode: FrontEncoding,
+    reply: FrontReply,
+    is_head: bool,
     alt_svc: Option[Bytes],
     write: scoped fn(Bytes) -> bool,
 ) -> bool {
     let mut at = 0u64
     for i in 0 .. head.count {
         let f = head.fields[i]
-        let name = list.slice(raw, f.name.start, f.name.end)
-        let value = list.slice(raw, f.value.start, f.value.end)
-        if front_encoding_omit(mode, name) {
+        let rewrite = std.http1.dynamic_field(
+            reply.coding,
+            list.slice(raw, f.name.start, f.name.end),
+            list.slice(raw, f.value.start, f.value.end),
+        )
+        if rewrite == std.http1.Drop {
             if at < f.name.start && !write(list.slice(raw, at, f.name.start)) {
                 return false
             }
@@ -288,7 +310,7 @@ fn front_http1_head(
                 at += 1u64
             }
             at += 1u64
-        } else if front_encoding_weakens(mode, name, value) {
+        } else if rewrite == std.http1.Weaken {
             if !write(list.slice(raw, at, f.value.start)) || !write(b"W/") {
                 return false
             }
@@ -303,12 +325,18 @@ fn front_http1_head(
     if at < blank && !write(list.slice(raw, at, blank)) {
         return false
     }
-    if mode == GzipEncoding && !write(b"Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n") {
-        return false
+    if front_reply_encodes(reply) {
+        // A HEAD reply mirrors the GET head but frames no body.
+        let added: Bytes = if is_head {
+            b"Content-Encoding: gzip\r\n"
+        } else {
+            b"Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"
+        }
+        if !write(added) {
+            return false
+        }
     }
-    if mode != Unchanged
-        && !front_encoding_has_vary(raw, head)
-        && !write(b"Vary: Accept-Encoding\r\n") {
+    if reply.vary && !write(b"Vary: Accept-Encoding\r\n") {
         return false
     }
     if head.status >= 200u16 {
@@ -488,6 +516,8 @@ fn front_http1_transform(
                     current = FrontHttp1Start(take h)
                     continue
                 }
+                let origin = front_dynamic_response(h.raw, h.fields)
+                let eligible = front_eligible(h.raw, h.fields)
                 if !front_response_headers(mut h.raw, mut h.fields, h.policy, h.inert) {
                     return None
                 }
@@ -495,7 +525,7 @@ fn front_http1_transform(
                 let framing = match std.http.response_framing(
                     h.raw,
                     view h.fields,
-                    false,
+                    h.is_head,
                     0xffffffffffffffffu64,
                 ) {
                     Ok(f) => f,
@@ -512,24 +542,28 @@ fn front_http1_transform(
                         }
                     )
                     && front_response_closes(h.raw, h.fields)
-                let mode = match h.gzip {
+                let mut reply = match view h.coding {
                     Some(
-                        wanted,
-                    ) => front_encoding(
-                        h.raw,
-                        h.fields,
-                        framing,
-                        wanted && h.fields.version == 1u8,
+                        c,
+                    ) => front_decide_reply(
+                        c,
+                        origin,
+                        eligible,
+                        front_dynamic_response(h.raw, h.fields),
+                        h.fields.version == 1u8,
                     ),
-                    None => Unchanged,
+                    None => front_reply_pass(),
                 }
-                let encoding_slot = if mode == GzipEncoding {
+                let encoding_slot = if front_reply_encodes(reply) && !h.is_head {
                     front_gzip()
                 } else {
                     None
                 }
+                if front_reply_encodes(reply) && !h.is_head && option.is_none(encoding_slot) {
+                    reply = front_reply_identity(reply)
+                }
                 if let Some(take gzip) = take encoding_slot {
-                    if !front_http1_head(h.raw, h.fields, GzipEncoding, h.alt_svc, write) {
+                    if !front_http1_head(h.raw, h.fields, reply, false, h.alt_svc, write) {
                         return None
                     }
                     let decoder = std.http.decoder(
@@ -556,24 +590,16 @@ fn front_http1_transform(
                         None => return None,
                     }
                 } else {
-                    let need_vary = mode != Unchanged && !front_encoding_has_vary(h.raw, h.fields)
-                    let head_mode = if mode == GzipNotModified {
-                        mode
-                    } else if need_vary {
-                        VaryEncoding
-                    } else {
-                        Unchanged
-                    }
                     let need_alt = status >= 200u16
                         && match h.alt_svc {
                             Some(_) => !front_has_header(h.raw, h.fields, b"alt-svc"),
                             None => false,
                         }
-                    if head_mode == Unchanged && !need_alt {
+                    if !front_reply_rewrites(reply) && !need_alt {
                         if !write(h.raw) {
                             return None
                         }
-                    } else if !front_http1_head(h.raw, h.fields, head_mode, h.alt_svc, write)
+                    } else if !front_http1_head(h.raw, h.fields, reply, h.is_head, h.alt_svc, write)
                         || !write(list.slice(h.raw, body_at, list.len(h.raw))) {
                         return None
                     }

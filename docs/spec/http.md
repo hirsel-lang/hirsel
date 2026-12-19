@@ -2048,35 +2048,41 @@ A static cache header cannot override that decision.
 ### B-14: Dynamic reply content coding
 
 On HTTP/1.1, HTTP/2 and HTTP/3, the Front can stream gzip for a dynamic reply relayed from a
-Place. A reply is eligible when all of these conditions hold.
+Place. `std.http1.dynamic_coding` decides every reply under HTTP-19, so compression is denied
+unless the Place declares the reply secret-free.
 
-- The body is at least 512 bytes or its length is unknown.
-- The media type is `application/json`, `application/javascript`, `application/xml`,
-  `image/svg+xml`, `application/wasm`, or a `text/*` type other than `text/event-stream`.
-- The reply carries no Content-Encoding.
-
-The Front passes these replies through.
-
-- Replies to HEAD.
-- 1xx, 204 or 304 replies.
-- A 206 reply, or a reply carrying `Accept-Ranges: bytes`.
-- Replies carrying Content-Range, Trailer or `Cache-Control: no-transform`.
+- **Declaration.** A handler calls `std.http.declare_secret_free(mut response)`. The Place's
+  serving connection sends the exchange's `SecretFreeReply` decision on the exchange's own
+  channel before the reply head, and the Front marks that exchange `SecretFree`. Each exchange
+  starts `Undeclared` and the mark never outlives it. No request or reply field sets it,
+  including `Cache-Control: public`, Cookie, Authorization and `Sec-Fetch-*`.
+- **Eligibility.** The reply carries exactly one Content-Type, and it is `application/json`,
+  `application/javascript`, `application/xml`, `image/svg+xml`, `application/wasm`, or a
+  `text/*` type other than `text/event-stream`. Its body is at least 512 bytes or of unknown
+  length. A 304 without Content-Type is eligible, as it stands for its 200.
+- **Vetoes read before the rewrite.** The Front reads `no-transform`, `private`, `no-store`,
+  Set-Cookie and a Vary naming `Cookie`, `Authorization` or `*` from the Place's own head
+  before a route policy (HTTP-18) replaces or strips any field. A veto in the Place's head or
+  the rewritten head holds. When a route policy replaces Cache-Control, the Front keeps the
+  Place's `no-transform` (RFC 9111 §5.2.2.6).
+- **Passthrough.** 1xx, 204, 205 and 206 replies, and replies carrying Content-Encoding,
+  Content-Range, Trailer or `Accept-Ranges: bytes`, pass through unchanged. So does every
+  undeclared or vetoed reply, without an added Vary.
 
 HTTP-14 controls static representations.
 
-The Front honors the request's Accept-Encoding quality weights. An explicit gzip
-weight overrides the wildcard. When Accept-Encoding does not list identity, the Front
-selects gzip whenever gzip's weight is positive. When it lists identity, the Front
-selects gzip if its weight is positive and at least as high as identity's. Without an
-Accept-Encoding field it sends identity. If the connection cannot admit another encoder
-within its budget, it sends identity.
+Negotiation follows HTTP-19's `std.http1.negotiate` over identity and gzip. A declared
+eligible reply varies on Accept-Encoding even when it is sent as identity. The gzip
+representation carries `Content-Encoding: gzip` and weakens a strong ETag once.
+HTTP/1.1 carries it as chunked and HTTP/2 and HTTP/3 carry it in DATA frames, without
+Content-Length. A HEAD reply carries the head its GET would, with no body, no encoder and no
+invented Content-Length. A 304 carries its 200's Vary, weakened ETag and cache policy, with or
+without Content-Type. The Front streams bounded chunks. A successful decode yields the exact
+body bytes written by the Place. SSE events pass through as the Place writes them.
 
-Every eligible reply varies on Accept-Encoding, including when sent as identity.
-The gzip representation carries `Content-Encoding: gzip` and a weak validator in
-place of any strong ETag. HTTP/1.1 carries it as chunked and HTTP/2 and HTTP/3 carry it
-in DATA frames, without Content-Length. The Front streams bounded chunks. A successful
-decode yields the exact body bytes written by the Place. SSE events pass through as
-the Place writes them.
+Each encoder takes one 32 KiB grant. If the grant does not fit, or an HTTP/2 or HTTP/3
+connection's one encoder slot is busy, the reply goes out as identity with its
+`Vary: Accept-Encoding`.
 
 ### B-15: Edge Front HTTP/3, `Alt-Svc`, priorities and `GOAWAY` drain
 
@@ -2133,3 +2139,4 @@ Front directory as HTTP/1.1 and HTTP/2:
 | L-connect | HTTP-4(8) and HTTP-10 CONNECT |
 | L23, L23k | §5 and K-4–9 |
 | `http_content_coding:content_coding_negotiation`, `http_content_coding:dynamic_compression_safety`, `http_content_coding:dynamic_field_rewrites` | HTTP-19 |
+| `runner@1/runner/front_dynamic_gzip_round_trip`, `runner@1/runner/front_dynamic_gzip_preserves_identity`, `runner@1/runner/front_dynamic_coding_survives_edge_rewrite`, `runner@1/runner/front_h3_dynamic_coding_follows_place_declaration` | B-14 and HTTP-19 |

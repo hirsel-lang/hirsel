@@ -310,7 +310,7 @@ type MuxParsedRequest {
     accept_events: bool,
     priority_header: Option[Bytes],
     has_content_length: bool,
-    gzip: bool,
+    coding: FrontCoding,
     http1_head: Bytes,
 }
 
@@ -323,7 +323,7 @@ type MuxReqAccum {
     accept_events: bool,
     priority_combined: Bytes,
     has_priority: bool,
-    weights: std.http1.EncodingWeights,
+    dynamic: std.http1.DynamicRequest,
     cookie_joined: Bytes,
     headers: Bytes,
 }
@@ -338,7 +338,7 @@ fn front_mux_req_accum(take authority: Option[Bytes]) -> MuxReqAccum {
         accept_events: false,
         priority_combined: list.new(),
         has_priority: false,
-        weights: std.http1.encoding_weights(),
+        dynamic: std.http1.dynamic_request(),
         cookie_joined: list.new(),
         headers: list.new(),
     )
@@ -359,8 +359,8 @@ fn front_mux_req_field(mut acc: MuxReqAccum, nm: Bytes, val: Bytes) -> Result[()
         acc.has_content_length = true
     } else if nm == b"accept" {
         acc.accept_events = acc.accept_events || std.http1.accepts_event_stream(val)
-    } else if nm == b"accept-encoding" {
-        std.http1.accept_encoding(mut acc.weights, val)
+    } else if nm == b"accept-encoding" || nm == b"cache-control" {
+        std.http1.dynamic_request_field(mut acc.dynamic, nm, val)
     } else if nm == b"traceparent" {
         acc.trace = if acc.seen_trace {
             None
@@ -409,7 +409,7 @@ fn front_mux_req_finish(
         accept_events,
         priority_combined: take priority_combined,
         has_priority,
-        weights,
+        dynamic,
         cookie_joined: take cookie_joined,
         headers: take headers,
     ) = take acc
@@ -450,7 +450,7 @@ fn front_mux_req_finish(
         accept_events,
         priority_header: take priority_header,
         has_content_length,
-        gzip: std.http1.wants_gzip(weights),
+        coding: front_coding(dynamic, true),
         http1_head: take head,
     ))
 }
@@ -496,10 +496,41 @@ fn front_mux_resolve_challenge(
     }
 }
 
+// The fields front_mux_emit_response_fields adds to the Place's head.
+fn front_mux_extra_fields(head: std.http1.Head, reply: FrontReply, alt_svc: Option[Bytes]) -> u64 {
+    let mut extra = 0u64
+    for added in [
+        front_reply_encodes(reply),
+        reply.vary,
+        head.status >= 200u16 && option.is_some(alt_svc),
+    ] {
+        if added {
+            extra += 1u64
+        }
+    }
+    extra
+}
+
+fn h3_response_fields(raw: Bytes, head: std.http1.Head, reply: FrontReply) -> List[h3.qpack.Field] {
+    let extra = front_mux_extra_fields(head, reply, None)
+    let mut fields: List[h3.qpack.Field] = list.with_capacity(head.count + extra)
+    front_mux_emit_response_fields(
+        raw,
+        head,
+        reply,
+        None,
+        scoped fn(name: Bytes, value: Bytes, sensitive: bool) {
+            let _ = sensitive
+            list.push(mut fields, h3.qpack.Field(name: clone(name), value: clone(value)))
+        },
+    )
+    take fields
+}
+
 fn front_mux_emit_response_fields(
     raw: Bytes,
     head: std.http1.Head,
-    mode: FrontEncoding,
+    reply: FrontReply,
     alt_svc: Option[Bytes],
     push_field: scoped fn(Bytes, Bytes, bool),
 ) {
@@ -512,11 +543,12 @@ fn front_mux_emit_response_fields(
         for b in nm {
             list.push(mut lower, std.int.to_ascii_lower(b))
         }
-        if h2_is_hop_by_hop(lower) || front_encoding_omit(mode, lower) {
+        let rewrite = std.http1.dynamic_field(reply.coding, lower, val)
+        if h2_is_hop_by_hop(lower) || rewrite == std.http1.Drop {
             continue
         }
         let sensitive = front_mux_is_sensitive_response_header(lower)
-        if front_encoding_weakens(mode, lower, val) {
+        if rewrite == std.http1.Weaken {
             let mut weak: Bytes = list.with_capacity(list.len(val) + 2u64)
             list.append(mut weak, b"W/")
             list.append(mut weak, val)
@@ -525,10 +557,10 @@ fn front_mux_emit_response_fields(
             push_field(lower, val, sensitive)
         }
     }
-    if mode == GzipEncoding {
+    if front_reply_encodes(reply) {
         push_field(b"content-encoding", b"gzip", false)
     }
-    if mode != Unchanged && !front_encoding_has_vary(raw, head) {
+    if reply.vary {
         push_field(b"vary", b"Accept-Encoding", false)
     }
     if head.status >= 200u16 {
@@ -633,7 +665,7 @@ fn front_mux_finish_body_eof(
 fn front_mux_consume_response(
     mut phase: MuxRespPhase,
     is_head: bool,
-    gzip_wanted: bool,
+    coding: FrontCoding,
     policy: Option[EdgeResponsePolicy],
     inert: bool,
     mut resp_buf: Bytes,
@@ -641,7 +673,7 @@ fn front_mux_consume_response(
     mut active_gzip: u32,
     mut send_buf: Bytes,
     data: Bytes,
-    send_headers: scoped fn(Bytes, std.http1.Head, FrontEncoding, bool) -> bool,
+    send_headers: scoped fn(Bytes, std.http1.Head, FrontReply, bool) -> bool,
 ) -> MuxRespOutcome {
     list.append(mut resp_buf, data)
     loop {
@@ -679,13 +711,15 @@ fn front_mux_consume_response(
                         }
                         if status < 200u16 {
                             if inert && !inert_relay_strip(mut resp_buf, mut resp_head)
-                                || !send_headers(resp_buf, resp_head, Unchanged, false) {
+                                || !send_headers(resp_buf, resp_head, front_reply_pass(), false) {
                                 front_mux_drop_gzip(mut gzip_slot, mut active_gzip)
                                 return MuxRespError
                             }
                             front_mux_drop_buf(mut resp_buf, resp_head.end)
                             continue
                         }
+                        let origin = front_dynamic_response(resp_buf, resp_head)
+                        let eligible = front_eligible(resp_buf, resp_head)
                         if !front_response_headers(mut resp_buf, mut resp_head, policy, inert) {
                             front_mux_drop_gzip(mut gzip_slot, mut active_gzip)
                             return MuxRespError
@@ -706,9 +740,15 @@ fn front_mux_consume_response(
                             ContentLength(0u64) => true,
                             _ => false,
                         }
-                        let wanted = front_encoding(resp_buf, resp_head, framing, gzip_wanted)
-                        let mut mode = wanted
-                        if wanted == GzipEncoding {
+                        let mut reply = front_decide_reply(
+                            coding,
+                            origin,
+                            eligible,
+                            front_dynamic_response(resp_buf, resp_head),
+                            true,
+                        )
+                        // A HEAD reply carries the encoded head and no body, so needs no encoder.
+                        if front_reply_encodes(reply) && !empty_body {
                             if active_gzip == 0u32 && option.is_none(gzip_slot) {
                                 if let Some(take encoder) = front_gzip() {
                                     gzip_slot = Some(box.new(take encoder))
@@ -716,10 +756,10 @@ fn front_mux_consume_response(
                                 }
                             }
                             if option.is_none(gzip_slot) {
-                                mode = VaryEncoding
+                                reply = front_reply_identity(reply)
                             }
                         }
-                        if !send_headers(resp_buf, resp_head, mode, empty_body) {
+                        if !send_headers(resp_buf, resp_head, reply, empty_body) {
                             front_mux_drop_gzip(mut gzip_slot, mut active_gzip)
                             return MuxRespError
                         }

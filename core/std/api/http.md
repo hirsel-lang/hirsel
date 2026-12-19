@@ -281,7 +281,11 @@ the head before its first send. If the head exceeds the buffer, the connection
 can send a bounded error without sending part of the original head.
 
 `response(status, take body, close)` builds a final response for status 200
-through 599, and `response_status(response)` returns its status code. `response_shared(status, take body, close)` sends a whole
+through 599, and `response_status(response)` returns its status code. `declare_secret_free(mut response)` declares
+that the body holds no credential, token, session or per-user value, so a front may compress it
+dynamically (HTTP-19). The connection sends the exchange's `SecretFreeReply` decision on the
+exchange's own channel before the head; no header makes or forges the declaration, and an
+undeclared response is never compressed by a front. `response_shared(status, take body, close)` sends a whole
 `Arc[Bytes]`. `response_slice(status, take body, close)` sends a fixed-length
 `stream.Slice` directly from its `Shared[Bytes]` backing. Use
 `stream.slice(take backing, offset, length)` to select a range and set
