@@ -121,22 +121,6 @@ TEST_FILES_ENV = {
         "HIRSEL_FLEET_TEST_CONTROL": "//:toolchain-helpers[fleet_control]",
         "HIRSEL_FLEET_TEST_JANITOR": "//:toolchain-helpers[fleet_janitor]",
     },
-    "hirsel-pack-test-pack_export_abi": {
-        "HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]",
-        "HIRSEL_PACK_TEST_TOOLCHAIN": "//:hirsel-toolchain-base",
-        "HIRSEL_PREPARED_INSTALL": "//:prepared-install-fixture",
-        **{f"HIRSEL_RECIPE_{arm.upper()}_{part.upper()}": f"//:mixed-recipe-{arm}-{part}"
-           for arm in ("installed", "source") for part in ("prepare", "0", "1", "2")},
-        "HIRSEL_MIXED_CRANELIFT_NEXT": "//:mixed-place-cranelift-next",
-        "HIRSEL_SERIAL_CRANELIFT_0": "//:mixed-place-cranelift-serial0",
-        "HIRSEL_SERIAL_CRANELIFT_1": "//:mixed-place-cranelift-serial1",
-        "HIRSEL_SERIAL_LLVM_0": "//:mixed-place-llvm-serial0",
-        **{f"HIRSEL_MIXED_{engine.upper()}_{kind.upper()}": f"//:mixed-place-{engine}-{kind}"
-           for engine in ("cranelift", "llvm")
-           for kind in ("place", "callers", "starter", "exe")},
-        "HIRSEL_COMPILER_WORKER": "//:hirsel-cli-bin-hirsel",
-        "HIRSEL_PLACE_TEST_PACKAGES": "//:place-starter-packages",
-    },
     "hirsel-core-rt-test-compiler_input": {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_ENGINE_FREE_WORKER": "//:hirsel-compiler-pair[hirsel-worker]",

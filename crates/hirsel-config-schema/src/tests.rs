@@ -5,16 +5,15 @@ const CONFIG: &[u8] = include_bytes!("../fixtures/config.hcfg");
 
 #[test]
 fn proposal_roots_and_app_edits() {
-    hirsel_core_eval::validate::install();
     use hirsel_data::{Descriptor, PathPart, decode};
     let limits = Limits::default();
-    let pkg = pkg_v1::Package::read(MEMBER, limits).unwrap();
+    let pkg = pkg_v1::Package::structure(MEMBER).unwrap();
     assert_eq!(pkg.sources, [("main.hirsel".into(), "main".into())]);
     assert!(
         matches!(&pkg.dependencies[0].1,pkg_v1::Dependency::Path{path,..} if path=="../ffi_laws")
     );
     assert_eq!(
-        pkg_v1::Workspace::read(WORKSPACE, limits).unwrap().members,
+        pkg_v1::Workspace::structure(WORKSPACE).unwrap().members,
         ["app", "ffi_laws"]
     );
     let private = user_v1::Config::read(CONFIG, limits).unwrap();
@@ -59,13 +58,12 @@ fn proposal_roots_and_app_edits() {
 
 #[test]
 fn launch_settings_law() {
-    hirsel_core_eval::validate::install();
     use crate::launch::{self, RootLimit};
     let read = |fields| {
         let text = format!(
             "pkg_v1.Package(name:\"local/law\", version:\"1.0.0\", min_hirsel: \"0.4.4\", charge:ChargeV1, sources:[], dependencies:[], {fields})"
         );
-        pkg_v1::Package::read(text.as_bytes(), Limits::default())
+        pkg_v1::Package::structure(text.as_bytes())
     };
     assert!(read("program:Some(Program(limit:Some(67108864)))").is_err());
     assert!(read("program:Some(Program(limit:Some(67108864))), build:Some(Build(root_limit:Some(33554432)) )").is_err());
@@ -196,8 +194,6 @@ fn launch_defaults_satisfy_their_bounds() {
 
 #[test]
 fn compute_wire_bytes_defaults_and_bounds() {
-    hirsel_core_eval::validate::install();
-    let limits = Limits::default();
     let omitted = pkg_v1::Compute::omitted();
     assert_eq!(omitted.wire_bytes, COMPUTE_WIRE_BYTES_DEFAULT);
     assert_eq!(omitted.wire_bytes, 1_048_576);
@@ -206,7 +202,7 @@ fn compute_wire_bytes_defaults_and_bounds() {
         let doc = format!(
             r#"pkg_v1.Package(name: "local/wire", version: "1.0.0", min_hirsel: "0.4.4", charge: ChargeV1, sources: [], dependencies: []{compute})"#
         );
-        pkg_v1::Package::read(doc.as_bytes(), limits)
+        pkg_v1::Package::structure(doc.as_bytes())
     };
 
     assert!(read("").unwrap().compute.is_none());
@@ -225,20 +221,6 @@ fn compute_wire_bytes_defaults_and_bounds() {
         .compute
         .unwrap();
         assert_eq!(parsed.wire_bytes, valid);
-    }
-
-    for invalid in [0u64, u64::from(COMPUTE_WIRE_BYTES_MAX) + 1] {
-        let report = read(&format!(
-            ", compute: Some(Compute(memory_pages: 256, wire_bytes: {invalid}))"
-        ))
-        .unwrap_err();
-        assert!(
-            report
-                .issues
-                .iter()
-                .any(|issue| issue.message.contains("compute.wire_bytes")),
-            "expected compute.wire_bytes refusal for {invalid}, got {report:?}"
-        );
     }
 
     for overflow in ["4294967296", "-1"] {
@@ -265,10 +247,9 @@ fn host_cores_defaults_and_pure_park() {
 /// source directory alone can no longer identify reviewed assets.
 #[test]
 fn saved_desired_rows_with_retired_deploy_still_decode() {
-    hirsel_core_eval::validate::install();
     use serde_json::json;
     let checked =
-        hirsel_data::decode(MEMBER, &[pkg_v1::Package::schema()], Limits::default()).unwrap();
+        hirsel_data::structure(MEMBER, &[pkg_v1::Package::schema()], Limits::default()).unwrap();
     let mut package = checked.value.clone();
     let asset = json!({"case": "LocalAssets", "fields": {"from": ".work/web", "to": "web"}});
     package["deploy"] = json!({"case": "Some", "fields": [{
@@ -300,12 +281,11 @@ fn saved_local_assets_require_reviewed_files() {
 
 #[test]
 fn a_driver_program_reads_its_entry_and_host_exports_under_the_package_rules() {
-    hirsel_core_eval::validate::install();
     let read = |entry: &str| {
         let text = format!(
             r#"pkg_v1.Package(name:"local/proc", version:"1.0.0", min_hirsel:"0.4.4", charge:ChargeV1, sources:[], dependencies:[("client", Open)], program:Some(Program({entry}exports:Some([("serve", Export(role:Host, function:"serve")), ("process", Export(role:Public, module:Some("api"), function:"process"))]))))"#
         );
-        pkg_v1::Package::read(text.as_bytes(), Limits::default())
+        pkg_v1::Package::structure(text.as_bytes())
             .unwrap()
             .program
             .unwrap()

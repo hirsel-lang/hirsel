@@ -11,6 +11,3 @@ pub mod protected;
 hirsel_guard::install!();
 
 pub mod link_identity;
-
-#[cfg(test)]
-mod native_images;

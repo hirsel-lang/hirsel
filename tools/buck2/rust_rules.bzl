@@ -15,7 +15,7 @@ CARGO_TARGET_TMPDIR and CARGO_BIN_EXE_<name>.
 load("@root//compiler/hirsel-operator-wire:operator_wire.bzl", "operator_wire")
 load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST")
 load(":platforms.bzl", "CLIPPY_REQUEST", "PROBE_CPUS", "budget_constraint", "compile_request", "doctest_properties", "dist_compile_request", "floor_exec", "pool_budget_name", "test_budget_name", "test_executor", "test_request", "test_memory_limit")
-load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PACK_CASE_FILES", "PACK_SOURCE_RECIPE", "PACK_SUITE", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
+load(":test_requirements.bzl", "FILE_RING_TEST_CASES", "GATE_TEST_CASES", "HOST_TEST_BINARIES", "NAMESPACE_TEST_CASES", "NATIVE_EXEC_TEST_CASES", "OPENAT2_TEST_CASES", "OPERATOR_ROOT_TEST_CASES", "host_case_target", "PARALLEL_TEST_SHARDS", "PERF_TEST_CASES", "PLACE_INSTALL_CASES", "POOL_TEST_CASES", "USER_SCOPE_TEST_CASES", "without_dev_caches")
 load(":evaluator.bzl", "evaluator_packages")
 load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
@@ -686,8 +686,6 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
     host_cases = OPENAT2_TEST_CASES.get(name, []) + perf_cases + namespace_cases + file_ring_cases + user_scope_cases
     pool_cases = POOL_TEST_CASES.get(name, [])
     install_cases = PLACE_INSTALL_CASES.get(name, {})
-    if name == PACK_SUITE:
-        common["files_env"] = {}
     if install_cases:
         common["files_env"] = {key: value for key, value in files_env.items() if key != "HIRSEL_PLACE_TEST_INSTALL"}
     selection_env = {"HIRSEL_TEST_HOST_CASES": " ".join(host_cases)} if host_cases else {}
@@ -732,11 +730,6 @@ def hirsel_test(name, crate, crate_root, srcs, features, deps, manifest_dir, pac
         target = "{}-shard-{}".format(name, index + shard_count + 1)
         pool_targets.append(":" + target)
         case_inputs = installs.get(case, isolated_common)
-        if name == PACK_SUITE:
-            case_data = data
-            if case == PACK_SOURCE_RECIPE:
-                case_data = data + native.glob(["core/core/**", "core/std/**"])
-            case_inputs = dict(isolated_common, data = case_data, files_env = {key: files_env[key] for key in PACK_CASE_FILES[case]})
         _rust_test(
             name = target,
             args = ["--exact", case],

@@ -349,7 +349,7 @@ def test_data(binary: str, package: str, package_dir: pathlib.Path, src: pathlib
     if binary == "hirsel-core-driver-test-layering":
         expression += ' + ["//tools/buck2:workspace-metadata.json"]'
     own = target_dir(package_dir, src)
-    if own != package_dir / "tests" and binary != "hirsel-pack-test-pack_export_abi":
+    if own != package_dir / "tests":
         directory = relative(own)
         excluded = [directory + "/**/*.rs"]
         expression += f" + glob([{json.dumps(directory + '/**')}], exclude = {starlark(excluded, 4)})"
