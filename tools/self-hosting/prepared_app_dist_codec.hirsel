@@ -1,0 +1,1711 @@
+// Standalone native App distribution CLI (`pack app.hirsel -o FILE` and `inspect FILE.hpkg`).
+// Implements the canonical `HIRSCLOS` v1 kind=12 App archive wire format, Portable record
+// capture & manifest normalization, in-memory zero-side-effect archive reopening, and
+// exact CLI option validation matching `crates/hirsel-core-driver/src/app/distribution/`
+// and `crates/hirsel-cli/src/app_cli/distribution.rs`.
+
+const APP_ARCHIVE_VERSION: u8 = 1u8
+
+const APP_KIND_LIBRARY: u8 = 6u8
+
+const APP_KIND_APP: u8 = 12u8
+
+const APP_KIND_BLOB: u8 = 13u8
+
+const APP_HEADER_LIMIT: u64 = 8388608u64
+
+const APP_ARCHIVE_LIMIT: u64 = 536870912u64
+
+const APP_CONTENT_LIMIT: u64 = 67108864u64
+
+const APP_PAYLOAD_LIMIT: u64 = 65536u64
+
+const APP_PACKAGE_LIMIT: u64 = 4096u64
+
+const APP_MAX_MANIFEST_BYTES: u64 = 4194304u64
+
+type DistSiteSlot {
+    key: String,
+    kind: u8,
+    consumers: List[String],
+}
+
+type DistDepSpec {
+    alias: String,
+    kind: u8, // 0=Toolchain, 1=Path, 2=Published
+    package_name: String,
+    major: u64,
+    path: String,
+    root: Option[Inline[u8, 32]],
+}
+
+type DistPkgMeta {
+    selector: String,
+    name: String,
+    version: String,
+    major: u64,
+    id: String,
+    min_hirsel: (u64, u64, u64),
+    deps: List[DistDepSpec],
+    sources: List[(String, String)],
+    assets: List[String],
+    foreign_files: List[String],
+    raw_manifest: Bytes,
+}
+
+type DistFileEntry {
+    path: String,
+    is_file: bool,
+    len: u64,
+    digest: Inline[u8, 32],
+}
+
+type DistPortable {
+    root: Inline[u8, 32],
+    declarations: Inline[u8, 32],
+    requirements_encoded: Bytes,
+    record: Bytes,
+    files: List[DistFileEntry],
+    blobs: List[(Inline[u8, 32], Bytes)],
+    libraries: List[(Inline[u8, 32], Bytes)],
+    members: List[(String, Option[Inline[u8, 32]])],
+    sites: List[DistSiteSlot],
+    unresolved: List[String],
+    plan: AppPlan,
+}
+
+type DistPathTreeNode {
+    spelling: String,
+    first: String,
+    is_file: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Wire primitives & low-level utilities
+// ---------------------------------------------------------------------------
+
+fn dist_bytes_eq(a: Bytes, b: Bytes) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn dist_bytes_lt(a: Bytes, b: Bytes) -> bool {
+    list.compare_bytes(a, b) == Less
+}
+
+fn dist_digest_lt(a: Inline[u8, 32], b: Inline[u8, 32]) -> bool {
+    for i in 0u64 .. 32u64 {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    false
+}
+
+fn dist_key_lt(ak: u8, ad: Inline[u8, 32], bk: u8, bd: Inline[u8, 32]) -> bool {
+    if ak != bk {
+        return ak < bk
+    }
+    dist_digest_lt(ad, bd)
+}
+
+fn dist_domain_hash(domain: Bytes, payload: Bytes) -> Inline[u8, 32] {
+    let mut buf: Bytes = list.with_capacity(16u64 + list.len(domain) + list.len(payload))
+    list.put_word_le(mut buf, list.len(domain))
+    list.append(mut buf, domain)
+    list.put_word_le(mut buf, list.len(payload))
+    list.append(mut buf, payload)
+    std.sha256.hash(take buf)
+}
+
+fn dist_std_digest() -> Inline[u8, 32] {
+    let raw = standard_pin()
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    if list.len(raw) == 32u64 {
+        for i in 0u64 .. 32u64 {
+            out[i] = raw[i]
+        }
+    }
+    out
+}
+
+fn dist_put_uleb(mut out: Bytes, val: u64) {
+    let mut n = val
+    while n >= 128u64 {
+        let low: u8 = int.truncate(n & 127u64)
+        list.push(mut out, low | 128u8)
+        n = n >> 7u64
+    }
+    list.push(mut out, int.truncate(n))
+}
+
+fn dist_put_bytes(mut out: Bytes, data: Bytes) {
+    dist_put_uleb(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn dist_put_text(mut out: Bytes, s: String) {
+    dist_put_bytes(mut out, string.as_bytes(s))
+}
+
+fn dist_put_digest(mut out: Bytes, d: Inline[u8, 32]) {
+    for i in 0u64 .. 32u64 {
+        list.push(mut out, d[i])
+    }
+}
+
+fn dist_encoded_string(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    dist_put_text(mut out, s)
+    take out
+}
+
+fn dist_sort_byte_rows(mut rows: List[Bytes]) {
+    let n = list.len(rows)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0u64 && dist_bytes_lt(rows[j], rows[j - 1u64]) {
+            let a = clone(rows[j - 1u64])
+            let b = clone(rows[j])
+            rows[j - 1u64] = take b
+            rows[j] = take a
+            j -= 1u64
+        }
+    }
+}
+
+fn dist_put_sorted(mut out: Bytes, rows: List[Bytes]) {
+    let mut sorted = clone(rows)
+    dist_sort_byte_rows(mut sorted)
+    dist_put_uleb(mut out, list.len(sorted))
+    for r in sorted {
+        list.append(mut out, r)
+    }
+}
+
+fn dist_read_uleb(data: Bytes, mut at: u64) -> Result[u64, String] {
+    let mut n = 0u64
+    let mut shift = 0u64
+    while shift < 64u64 {
+        if at >= list.len(data) {
+            return Error("truncated App record")
+        }
+        let b = data[at]
+        at += 1u64
+        if (shift == 63u64 && b > 1u8) || (shift != 0u64 && b == 0u8) {
+            return Error("noncanonical App integer")
+        }
+        let part: u64 = int.widen(b & 127u8)
+        n = n | (part << shift)
+        if b < 128u8 {
+            return Ok(n)
+        }
+        shift += 7u64
+    }
+    Error("overflowing App integer")
+}
+
+fn dist_read_count(data: Bytes, mut at: u64, max: u64) -> Result[u64, String] {
+    let n = dist_read_uleb(data, mut at)?
+    if n > max {
+        return Error("App limit \(max) exceeded")
+    }
+    Ok(n)
+}
+
+fn dist_read_take(data: Bytes, mut at: u64, n: u64) -> Result[Bytes, String] {
+    if n > list.len(data) - at {
+        return Error("truncated App record")
+    }
+    let out = clone(list.slice(data, at, at + n))
+    at += n
+    Ok(take out)
+}
+
+fn dist_read_digest(data: Bytes, mut at: u64) -> Result[Inline[u8, 32], String] {
+    if 32u64 > list.len(data) - at {
+        return Error("truncated App record")
+    }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        out[i] = data[at + i]
+    }
+    at += 32u64
+    Ok(out)
+}
+
+fn dist_read_bytes(data: Bytes, mut at: u64, max: u64) -> Result[Bytes, String] {
+    let n = dist_read_count(data, mut at, max)?
+    dist_read_take(data, mut at, n)
+}
+
+fn dist_read_text(data: Bytes, mut at: u64) -> Result[String, String] {
+    let raw = dist_read_bytes(data, mut at, 65536u64)?
+    match string.from_utf8(take raw) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error("invalid App text"),
+    }
+}
+
+fn dist_ascii_lower(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out: Bytes = list.with_capacity(list.len(b))
+    for c in b {
+        if c >= b'A' && c <= b'Z' {
+            list.push(mut out, c + 32u8)
+        } else {
+            list.push(mut out, c)
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take low) => take low,
+        Error(_) => clone(s),
+    }
+}
+
+fn dist_path_tree_insert(
+    mut tree: Map[String, DistPathTreeNode],
+    path: String,
+) -> Result[(), String] {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    let mut prefix = string.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1u64 {
+        if i == n || b[i] == b'/' {
+            let comp = clone(string.slice(path, start, i))
+            let is_file = i == n
+            if !string.is_empty(prefix) {
+                string.push_char(mut prefix, '/')
+            }
+            string.push(mut prefix, dist_ascii_lower(comp))
+            if let Some(prev) = map.get(tree, prefix) {
+                if prev.is_file && is_file {
+                    if path == prev.first {
+                        return Error("duplicate App destination")
+                    }
+                    return Error("case-colliding App path \(path)")
+                }
+                if prev.is_file != is_file {
+                    return Error("conflicting App file/directory path \(path)")
+                }
+                if !is_file && prev.spelling != comp {
+                    return Error("conflicting App directory spelling \(path)")
+                }
+            } else {
+                map.insert(
+                    mut tree,
+                    clone(prefix),
+                    DistPathTreeNode(spelling: take comp, first: clone(path), is_file: is_file),
+                )
+            }
+            start = i + 1u64
+        }
+    }
+    Ok(())
+}
+
+fn dist_parse_core_ver(s: String) -> Option[(u64, u64, u64)] {
+    let Some((maj_s, rest)) = string.split_once(s, ".") else {
+        return None
+    }
+    let Some((min_s, pat_s)) = string.split_once(rest, ".") else {
+        return None
+    }
+    let Some(maj) = parse_u64_dec(clone(maj_s)) else {
+        return None
+    }
+    let Some(min) = parse_u64_dec(clone(min_s)) else {
+        return None
+    }
+    let Some(pat) = parse_u64_dec(clone(pat_s)) else {
+        return None
+    }
+    Some((maj, min, pat))
+}
+
+fn dist_core_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 {
+        return a.0 > b.0
+    }
+    if a.1 != b.1 {
+        return a.1 > b.1
+    }
+    a.2 > b.2
+}
+
+fn dist_core_str(v: (u64, u64, u64)) -> String {
+    "\(v.0).\(v.1).\(v.2)"
+}
+
+fn dist_is_ident_seg(s: String) -> bool {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    if !(b[0u64] >= b'a' && b[0u64] <= b'z') {
+        return false
+    }
+    for i in 1u64 .. n {
+        let c = b[i]
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn dist_is_dns_label(s: String, max_len: u64) -> bool {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n == 0u64 || n > max_len {
+        return false
+    }
+    if b[0u64] == b'-' || b[n - 1u64] == b'-' {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn dist_is_all_digits(s: String) -> bool {
+    let b = string.as_bytes(s)
+    if list.is_empty(b) {
+        return false
+    }
+    for c in b {
+        if c < b'0' || c > b'9' {
+            return false
+        }
+    }
+    true
+}
+
+fn dist_is_valid_host(host: String) -> bool {
+    let b = string.as_bytes(host)
+    let n = list.len(b)
+    if n == 0u64 || n > 253u64 {
+        return false
+    }
+    let mut start = 0u64
+    let mut count = 0u64
+    let mut last = string.new()
+    for i in 0u64 .. n + 1u64 {
+        if i == n || b[i] == b'.' {
+            let lbl = clone(string.slice(host, start, i))
+            if !dist_is_dns_label(clone(lbl), 63u64) {
+                return false
+            }
+            last = take lbl
+            count += 1u64
+            start = i + 1u64
+        }
+    }
+    count >= 2u64 && count <= 127u64 && !dist_is_all_digits(last)
+}
+
+fn dist_is_scoped_name(name: String) -> bool {
+    let b = string.as_bytes(name)
+    let n = list.len(b)
+    if n == 0u64 || n > 255u64 {
+        return false
+    }
+    let mut last_slash = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            last_slash = i
+        }
+    }
+    if last_slash == n || last_slash == 0u64 || last_slash + 1u64 >= n {
+        return false
+    }
+    let scope = clone(string.slice(name, 0u64, last_slash))
+    let leaf = clone(string.slice(name, last_slash + 1u64, n))
+    if !dist_is_ident_seg(leaf) {
+        return false
+    }
+    let sb = string.as_bytes(scope)
+    let sn = list.len(sb)
+    for i in 0u64 .. sn {
+        if sb[i] == b'/' {
+            let h = clone(string.slice(scope, 0u64, i))
+            let t = clone(string.slice(scope, i + 1u64, sn))
+            return dist_is_valid_host(h) && dist_is_dns_label(t, 64u64)
+        }
+    }
+    dist_is_valid_host(scope)
+}
+
+fn dist_validate_semver(text: String) -> Result[(), String] {
+    if string.byte_len(text) > 255u64 {
+        return Error("invalid App build metadata")
+    }
+    let (ver, build_opt) = match string.split_once(text, "+") {
+        Some((v, b)) => (clone(v), Some(clone(b))),
+        None => (clone(text), None),
+    }
+    if let Some(build) = build_opt {
+        let bb = string.as_bytes(build)
+        if list.is_empty(bb) {
+            return Error("invalid App build metadata")
+        }
+        let mut start = 0u64
+        for i in 0u64 .. list.len(bb) + 1u64 {
+            if i == list.len(bb) || bb[i] == b'.' {
+                let part = string.slice(build, start, i)
+                let pb = string.as_bytes(part)
+                if list.is_empty(pb) || list.len(pb) > 64u64 {
+                    return Error("invalid App build metadata")
+                }
+                for c in pb {
+                    let ok = (c >= b'a' && c <= b'z')
+                        || (c >= b'A' && c <= b'Z')
+                        || (c >= b'0' && c <= b'9')
+                        || c == b'-'
+                    if !ok {
+                        return Error("invalid App build metadata")
+                    }
+                }
+                start = i + 1u64
+            }
+        }
+    }
+    let (core, pre_opt) = match string.split_once(ver, "-") {
+        Some((c, p)) => (clone(c), Some(clone(p))),
+        None => (clone(ver), None),
+    }
+    let Some((maj_s, rest)) = string.split_once(core, ".") else {
+        return Error("invalid App SemVer")
+    }
+    let Some((min_s, pat_s)) = string.split_once(rest, ".") else {
+        return Error("invalid App SemVer")
+    }
+    for seg in [clone(maj_s), clone(min_s), clone(pat_s)] {
+        let sb = string.as_bytes(seg)
+        if list.is_empty(sb) || (list.len(sb) > 1u64 && sb[0u64] == b'0') {
+            return Error("invalid App SemVer")
+        }
+        if option.is_none(parse_u64_dec(seg)) {
+            return Error("invalid App SemVer")
+        }
+    }
+    if let Some(pre) = pre_opt {
+        let pb = string.as_bytes(pre)
+        if list.is_empty(pb) {
+            return Error("invalid App SemVer")
+        }
+        let mut start = 0u64
+        for i in 0u64 .. list.len(pb) + 1u64 {
+            if i == list.len(pb) || pb[i] == b'.' {
+                let seg = clone(string.slice(pre, start, i))
+                let sb = string.as_bytes(seg)
+                if list.is_empty(sb) {
+                    return Error("invalid App SemVer")
+                }
+                let mut all_dig = true
+                for c in sb {
+                    let ok = (c >= b'a' && c <= b'z')
+                        || (c >= b'A' && c <= b'Z')
+                        || (c >= b'0' && c <= b'9')
+                        || c == b'-'
+                    if !ok {
+                        return Error("invalid App SemVer")
+                    }
+                    if c < b'0' || c > b'9' {
+                        all_dig = false
+                    }
+                }
+                if all_dig && list.len(sb) > 1u64 && sb[0u64] == b'0' {
+                    return Error("invalid App SemVer")
+                }
+                start = i + 1u64
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dist_site_kind_name(k: u8) -> String {
+    match k {
+        0u8 => "origin",
+        1u8 => "suffix",
+        _ => "region",
+    }
+}
+
+fn dist_site_kind_json(k: u8) -> String {
+    match k {
+        0u8 => "OneHost",
+        1u8 => "Wildcard",
+        _ => "Location",
+    }
+}
+
+fn dist_valid_site_key(key: String) -> bool {
+    let b = string.as_bytes(key)
+    let n = list.len(b)
+    if n == 0u64 || n > 58u64 || b[n - 1u64] == b'-' {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn dist_collect_sites(
+    rows: List[driver_call.AppProjectionRow],
+) -> Result[List[DistSiteSlot], String] {
+    let mut keys: List[String] = list.new()
+    let mut kinds: Map[String, u8] = map.new()
+    let mut consumers: Map[String, List[String]] = map.new()
+    for r in rows {
+        if let Some(sk) = view r.site_slot_key {
+            if !dist_valid_site_key(clone(sk)) {
+                return Error("invalid site key")
+            }
+            if let Some(existing_kind) = option.copied(map.get(kinds, sk)) {
+                if existing_kind != r.site_slot_kind {
+                    return Error("conflicting site kinds for \(sk)")
+                }
+            } else {
+                list.push(mut keys, clone(sk))
+                map.insert(mut kinds, clone(sk), r.site_slot_kind)
+            }
+            let mut cs = match map.get(consumers, sk) {
+                Some(prev) => clone(prev),
+                None => list.new(),
+            }
+            if !app_list_contains(cs, r.key) {
+                list.push(mut cs, clone(r.key))
+            }
+            map.insert(mut consumers, clone(sk), take cs)
+        }
+    }
+    app_sort_strings(mut keys)
+    let mut out: List[DistSiteSlot] = list.with_capacity(list.len(keys))
+    for k in keys {
+        let kind = option.unwrap_or(option.copied(map.get(kinds, k)), 0u8)
+        let mut cs = match map.get(consumers, k) {
+            Some(xs) => clone(xs),
+            None => list.new(),
+        }
+        app_sort_strings(mut cs)
+        list.push(mut out, DistSiteSlot(key: clone(k), kind: kind, consumers: take cs))
+    }
+    Ok(take out)
+}
+
+fn dist_is_prefix_overlap(a: String, b: String) -> bool {
+    if a == b {
+        return true
+    }
+    let ap = "\(a)/"
+    let bp = "\(b)/"
+    string.starts_with(b, ap) || string.starts_with(a, bp)
+}
+
+// ---------------------------------------------------------------------------
+// HCFG canonical manifest normalization & package metadata extraction
+// ---------------------------------------------------------------------------
+
+fn dist_hcfg_raw_slice(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> String {
+    let n = source.hcfg.node(doc, id)
+    if n.kind == source.hcfg.LITERAL {
+        if let Some(s) = hcfg_str(doc, id) {
+            return app_quote_json(s)
+        }
+    }
+    let sp = source.hcfg.token(doc, n.token).span
+    let start: u64 = int.widen(sp.start)
+    let end: u64 = source.lex.end(sp)
+    if end <= list.len(doc.source) && start <= end {
+        match string.view_utf8(list.slice(doc.source, start, end)) {
+            Some(s) => clone(s),
+            None => "",
+        }
+    } else {
+        ""
+    }
+}
+
+fn dist_hcfg_is_none(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> bool {
+    let n = source.hcfg.node(doc, id)
+    if n.kind == source.hcfg.NAME {
+        return dist_hcfg_raw_slice(doc, id) == "None"
+    }
+    if n.kind == source.hcfg.CALL && n.count == 0u32 {
+        return match hcfg_call_name(doc, id) {
+            Some(cn) => cn == "None",
+            None => false,
+        }
+    }
+    false
+}
+
+fn dist_hcfg_render_node(
+    doc: source.hcfg.Document,
+    id: source.hcfg.NodeId,
+    inherited: Map[String, String],
+    is_dep_value: bool,
+    dep_alias: String,
+    is_locator: bool,
+) -> Result[String, String] {
+    if is_locator {
+        return Ok("Store")
+    }
+    let n = source.hcfg.node(doc, id)
+    if n.kind == source.hcfg.LITERAL {
+        if let Some(s) = hcfg_str(doc, id) {
+            return Ok(app_quote_json(s))
+        }
+        return Ok(dist_hcfg_raw_slice(doc, id))
+    }
+    if n.kind == source.hcfg.NEGATE && n.count == 1u32 {
+        let inner = dist_hcfg_render_node(
+            doc,
+            source.hcfg.child(doc, id, 0u32),
+            inherited,
+            false,
+            "",
+            false,
+        )?
+        return Ok("-\(inner)")
+    }
+    if n.kind == source.hcfg.GROUP && n.count == 1u32 {
+        return dist_hcfg_render_node(
+            doc,
+            source.hcfg.child(doc, id, 0u32),
+            inherited,
+            is_dep_value,
+            dep_alias,
+            is_locator,
+        )
+    }
+    if n.kind == source.hcfg.UNIT {
+        return Ok("()")
+    }
+    if n.kind == source.hcfg.NAME {
+        let name = dist_hcfg_raw_slice(doc, id)
+        if is_dep_value && name == "Inherit" {
+            let Some(rep) = map.get(inherited, dep_alias) else {
+                return Error("missing workspace dependency")
+            }
+            return Ok(clone(rep))
+        }
+        if name == "WorkspaceCharge" {
+            return Ok("ChargeV1")
+        }
+        return Ok(take name)
+    }
+    if n.kind == source.hcfg.TUPLE {
+        let mut out = "("
+        for i in 0u32 .. n.count {
+            if i > 0u32 {
+                string.push(mut out, ", ")
+            }
+            let rendered = dist_hcfg_render_node(
+                doc,
+                source.hcfg.child(doc, id, i),
+                inherited,
+                false,
+                "",
+                false,
+            )?
+            string.push(mut out, rendered)
+        }
+        string.push(mut out, ")")
+        return Ok(take out)
+    }
+    if n.kind == source.hcfg.LIST {
+        let mut out = "["
+        for i in 0u32 .. n.count {
+            if i > 0u32 {
+                string.push(mut out, ", ")
+            }
+            let rendered = dist_hcfg_render_node(
+                doc,
+                source.hcfg.child(doc, id, i),
+                inherited,
+                false,
+                "",
+                false,
+            )?
+            string.push(mut out, rendered)
+        }
+        string.push(mut out, "]")
+        return Ok(take out)
+    }
+    if n.kind == source.hcfg.CALL || n.kind == source.hcfg.ROOT {
+        let name = match hcfg_call_name(doc, id) {
+            Some(take s) => take s,
+            None => return Error("invalid manifest constructor"),
+        }
+        if is_dep_value && name == "Inherit" {
+            let Some(rep) = map.get(inherited, dep_alias) else {
+                return Error("missing workspace dependency")
+            }
+            return Ok(clone(rep))
+        }
+        let eff_name = if name == "WorkspaceCharge" {
+            "ChargeV1"
+        } else {
+            clone(name)
+        }
+        if n.count == 0u32 {
+            return Ok(take eff_name)
+        }
+        let mut is_labelled = false
+        for i in 0u32 .. n.count {
+            let ch = source.hcfg.child(doc, id, i)
+            if source.hcfg.node(doc, ch).kind == source.hcfg.LABELLED {
+                is_labelled = true
+                break
+            }
+        }
+        let mut out = "\(eff_name)("
+        let mut emitted = 0u64
+        for i in 0u32 .. n.count {
+            let ch = source.hcfg.child(doc, id, i)
+            let cn = source.hcfg.node(doc, ch)
+            if is_labelled && cn.kind == source.hcfg.LABELLED {
+                let fsp = source.hcfg.token(doc, cn.token).span
+                let fname = match string
+                    .view_utf8(list.slice(doc.source, int.widen(fsp.start), source.lex.end(fsp))) {
+                    Some(s) => clone(s),
+                    None => "",
+                }
+                let fval = source.hcfg.child(doc, ch, 0u32)
+                if fname == "toolchain" || dist_hcfg_is_none(doc, fval) {
+                    continue
+                }
+                if emitted > 0u64 {
+                    string.push(mut out, ", ")
+                }
+                emitted += 1u64
+                let f_is_loc = fname == "locator"
+                let val_str = dist_hcfg_render_node(doc, fval, inherited, false, "", f_is_loc)?
+                string.push(mut out, "\(fname): \(val_str)")
+            } else {
+                if emitted > 0u64 {
+                    string.push(mut out, ", ")
+                }
+                emitted += 1u64
+                let val_str = dist_hcfg_render_node(doc, ch, inherited, false, "", false)?
+                string.push(mut out, val_str)
+            }
+        }
+        string.push(mut out, ")")
+        return Ok(take out)
+    }
+    Ok(dist_hcfg_raw_slice(doc, id))
+}
+
+fn dist_render_kv_map(
+    doc: source.hcfg.Document,
+    list_id: source.hcfg.NodeId,
+    inherited: Map[String, String],
+    is_deps: bool,
+    filter_keys: Option[List[String]],
+) -> Result[(String, u64), String] {
+    let ln = source.hcfg.node(doc, list_id)
+    if ln.kind != source.hcfg.LIST {
+        return Error("invalid manifest map")
+    }
+    let mut keys_enc: List[Bytes] = list.new()
+    let mut pairs: Map[String, String] = map.new()
+    let mut key_to_str: Map[String, String] = map.new()
+    for i in 0u32 .. ln.count {
+        let pair = source.hcfg.child(doc, list_id, i)
+        let pn = source.hcfg.node(doc, pair)
+        if pn.kind != source.hcfg.TUPLE || pn.count != 2u32 {
+            return Error("invalid manifest map entry")
+        }
+        let Some(k) = hcfg_str(doc, source.hcfg.child(doc, pair, 0u32)) else {
+            return Error("invalid manifest key")
+        }
+        if let Some(allowed) = view filter_keys {
+            if !app_list_contains(allowed, k) {
+                continue
+            }
+        }
+        let v_str = dist_hcfg_render_node(
+            doc,
+            source.hcfg.child(doc, pair, 1u32),
+            inherited,
+            is_deps,
+            clone(k),
+            false,
+        )?
+        let kenc = dist_encoded_string(clone(k))
+        let khex = app_sha256_hex(clone(kenc))
+        if option.is_some(map.get(pairs, khex)) {
+            return Error("duplicate manifest key")
+        }
+        list.push(mut keys_enc, take kenc)
+        map.insert(mut pairs, clone(khex), "(\(app_quote_json(clone(k))), \(v_str))")
+        map.insert(mut key_to_str, take khex, clone(k))
+    }
+    dist_sort_byte_rows(mut keys_enc)
+    let mut out = "["
+    let count = list.len(keys_enc)
+    for i in 0u64 .. count {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        let khex = app_sha256_hex(clone(keys_enc[i]))
+        if let Some(entry) = map.get(pairs, khex) {
+            string.push(mut out, entry)
+        }
+    }
+    string.push(mut out, "]")
+    Ok((take out, count))
+}
+
+fn dist_render_package_body(
+    doc: source.hcfg.Document,
+    pkg_node: source.hcfg.NodeId,
+    inherited: Map[String, String],
+) -> Result[String, String] {
+    let n = source.hcfg.node(doc, pkg_node)
+    let mut out = "Package("
+    let mut emitted = 0u64
+    for i in 0u32 .. n.count {
+        let ch = source.hcfg.child(doc, pkg_node, i)
+        let cn = source.hcfg.node(doc, ch)
+        if cn.kind != source.hcfg.LABELLED {
+            continue
+        }
+        let fsp = source.hcfg.token(doc, cn.token).span
+        let fname = match string
+            .view_utf8(list.slice(doc.source, int.widen(fsp.start), source.lex.end(fsp))) {
+            Some(s) => clone(s),
+            None => "",
+        }
+        let fval = source.hcfg.child(doc, ch, 0u32)
+        if fname == "tests" || fname == "toolchain" || dist_hcfg_is_none(doc, fval) {
+            continue
+        }
+        if emitted > 0u64 {
+            string.push(mut out, ", ")
+        }
+        emitted += 1u64
+        if fname == "dependencies" {
+            let (mstr, _) = dist_render_kv_map(doc, fval, inherited, true, None)?
+            string.push(mut out, "dependencies: \(mstr)")
+        } else if fname == "sources" || fname == "assets" || fname == "foreign" {
+            let (mstr, _) = dist_render_kv_map(doc, fval, inherited, false, None)?
+            string.push(mut out, "\(fname): \(mstr)")
+        } else {
+            let vstr = dist_hcfg_render_node(doc, fval, inherited, false, "", false)?
+            string.push(mut out, "\(fname): \(vstr)")
+        }
+    }
+    string.push(mut out, ")")
+    Ok(take out)
+}
+
+fn dist_extract_workspace_inherited(root_bytes: Bytes) -> Result[Map[String, String], String] {
+    let doc = match source.hcfg.read(clone(root_bytes), source.hcfg.limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid root manifest"),
+    }
+    let mut out: Map[String, String] = map.new()
+    let root_sp = source.hcfg.token(doc, source.hcfg.root_name(doc)).span
+    if !source.lex.spelled(doc.source, root_sp, "Workspace") {
+        return Ok(take out)
+    }
+    if let Ok(Some(dn)) = source.hcfg.field(doc, source.hcfg.root(), "dependencies") {
+        if let Some(inner) = hcfg_unwrap_some(doc, dn) {
+            let ln = source.hcfg.node(doc, inner)
+            if ln.kind == source.hcfg.LIST {
+                let empty_map: Map[String, String] = map.new()
+                for i in 0u32 .. ln.count {
+                    let pair = source.hcfg.child(doc, inner, i)
+                    let pn = source.hcfg.node(doc, pair)
+                    if pn.kind == source.hcfg.TUPLE && pn.count == 2u32 {
+                        if let Some(alias) = hcfg_str(doc, source.hcfg.child(doc, pair, 0u32)) {
+                            let vstr = dist_hcfg_render_node(
+                                doc,
+                                source.hcfg.child(doc, pair, 1u32),
+                                empty_map,
+                                false,
+                                "",
+                                false,
+                            )?
+                            map.insert(mut out, take alias, take vstr)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn dist_normalize_manifest(
+    raw: Bytes,
+    reached_members: List[String],
+    reached_selections: List[String],
+    inherited: Map[String, String],
+) -> Result[Bytes, String] {
+    let doc = match source.hcfg.read(clone(raw), source.hcfg.limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid App manifest"),
+    }
+    let root_node = source.hcfg.root()
+    let root_sp = source.hcfg.token(doc, source.hcfg.root_name(doc)).span
+    if source.lex.spelled(doc.source, root_sp, "Package") {
+        let body = dist_render_package_body(doc, root_node, inherited)?
+        return Ok(clone(string.as_bytes("pkg_v1.\(body)")))
+    }
+    if !source.lex.spelled(doc.source, root_sp, "Workspace") {
+        return Error("expected Package or Workspace manifest")
+    }
+    let mut non_root: List[String] = list.new()
+    for m in reached_members {
+        if m != "." {
+            list.push(mut non_root, clone(m))
+        }
+    }
+    app_sort_strings(mut non_root)
+    non_root = app_dedup_sorted(non_root)
+
+    let mut out = "pkg_v1.Workspace(members: ["
+    for i in 0u64 .. list.len(non_root) {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, app_quote_json(non_root[i]))
+    }
+    string.push(mut out, "]")
+    if app_list_contains(reached_members, ".") {
+        if let Ok(Some(rpn)) = source.hcfg.field(doc, root_node, "root_package") {
+            if let Some(inner) = hcfg_unwrap_some(doc, rpn) {
+                let pbody = dist_render_package_body(doc, inner, inherited)?
+                string.push(mut out, ", root_package: Some(\(pbody))")
+            }
+        }
+    }
+    if let Ok(Some(sn)) = source.hcfg.field(doc, root_node, "selections") {
+        if let Some(inner) = hcfg_unwrap_some(doc, sn) {
+            let (
+                sstr,
+                scount,
+            ) = dist_render_kv_map(doc, inner, inherited, false, Some(clone(reached_selections)))?
+            if scount > 0u64 {
+                string.push(mut out, ", selections: Some(\(sstr))")
+            }
+        }
+    }
+    string.push(mut out, ")")
+    Ok(clone(string.as_bytes(out)))
+}
+
+fn dist_parse_dep_node(
+    doc: source.hcfg.Document,
+    alias: String,
+    dep_node: source.hcfg.NodeId,
+    ws_deps: Map[String, DistDepSpec],
+) -> Result[DistDepSpec, String] {
+    let Some(cname) = hcfg_call_name(doc, dep_node) else {
+        return Error("invalid dependency entry")
+    }
+    if cname == "Inherit" {
+        let Some(found) = map.get(ws_deps, alias) else {
+            return Error("missing workspace dependency \(alias)")
+        }
+        return Ok(clone(found))
+    }
+    if cname == "Toolchain" {
+        let pkg = match source.hcfg.field(doc, dep_node, "package") {
+            Ok(Some(v)) => option.unwrap_or(hcfg_str(doc, v), ""),
+            _ => "",
+        }
+        let maj = match source.hcfg.field(doc, dep_node, "major") {
+            Ok(Some(v)) => option.unwrap_or(parse_u64_dec(dist_hcfg_raw_slice(doc, v)), 1u64),
+            _ => 1u64,
+        }
+        return Ok(DistDepSpec(
+            alias: clone(alias),
+            kind: 0u8,
+            package_name: take pkg,
+            major: maj,
+            path: "",
+            root: None,
+        ))
+    }
+    if cname == "Path" {
+        let path = match source.hcfg.field(doc, dep_node, "path") {
+            Ok(Some(v)) => option.unwrap_or(hcfg_str(doc, v), ""),
+            _ => "",
+        }
+        return Ok(DistDepSpec(
+            alias: clone(alias),
+            kind: 1u8,
+            package_name: "",
+            major: 0u64,
+            path: take path,
+            root: None,
+        ))
+    }
+    if cname == "Published" {
+        let pkg = match source.hcfg.field(doc, dep_node, "package") {
+            Ok(Some(v)) => option.unwrap_or(hcfg_str(doc, v), ""),
+            _ => "",
+        }
+        let maj = match source.hcfg.field(doc, dep_node, "major") {
+            Ok(Some(v)) => option.unwrap_or(parse_u64_dec(dist_hcfg_raw_slice(doc, v)), 1u64),
+            _ => 1u64,
+        }
+        let root_opt = match source.hcfg.field(doc, dep_node, "root") {
+            Ok(Some(v)) => match hcfg_str(doc, v) {
+                Some(rs) => pkg_archive.parse_root_hex(rs),
+                None => None,
+            },
+            _ => None,
+        }
+        return Ok(DistDepSpec(
+            alias: clone(alias),
+            kind: 2u8,
+            package_name: take pkg,
+            major: maj,
+            path: "",
+            root: root_opt,
+        ))
+    }
+    Error("unsupported dependency kind \(cname)")
+}
+
+fn dist_parse_pkg_meta(
+    selector: String,
+    manifest_bytes: Bytes,
+    is_root_pkg: bool,
+    ws_deps: Map[String, DistDepSpec],
+) -> Result[DistPkgMeta, String] {
+    let doc = match source.hcfg.read(clone(manifest_bytes), source.hcfg.limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid package manifest for \(selector)"),
+    }
+    let root_node = source.hcfg.root()
+    let pkg_node = if is_root_pkg {
+        let root_sp = source.hcfg.token(doc, source.hcfg.root_name(doc)).span
+        if source.lex.spelled(doc.source, root_sp, "Workspace") {
+            match source.hcfg.field(doc, root_node, "root_package") {
+                Ok(Some(rpn)) => match hcfg_unwrap_some(doc, rpn) {
+                    Some(inner) => inner,
+                    None => return Error("missing root_package"),
+                },
+                _ => return Error("missing root_package"),
+            }
+        } else {
+            root_node
+        }
+    } else {
+        root_node
+    }
+
+    let name = match source.hcfg.field(doc, pkg_node, "name") {
+        Ok(Some(v)) => match hcfg_str(doc, v) {
+            Some(take s) => take s,
+            None => return Error("missing package name"),
+        },
+        _ => return Error("missing package name"),
+    }
+    let version = match source.hcfg.field(doc, pkg_node, "version") {
+        Ok(Some(v)) => match hcfg_str(doc, v) {
+            Some(take s) => take s,
+            None => return Error("missing package version"),
+        },
+        _ => return Error("missing package version"),
+    }
+    let major_str = match string.split_once(version, ".") {
+        Some((m, _)) => clone(m),
+        None => clone(version),
+    }
+    let major = option.unwrap_or(parse_u64_dec(major_str), 0u64)
+    let id = "\(name)@\(major)"
+    let min_hirsel = match source.hcfg.field(doc, pkg_node, "min_hirsel") {
+        Ok(Some(v)) => match hcfg_str(doc, v) {
+            Some(ms) => option.unwrap_or(dist_parse_core_ver(ms), (0u64, 4u64, 4u64)),
+            None => (0u64, 4u64, 4u64),
+        },
+        _ => (0u64, 4u64, 4u64),
+    }
+
+    let mut deps: List[DistDepSpec] = list.new()
+    if let Ok(Some(dn)) = source.hcfg.field(doc, pkg_node, "dependencies") {
+        let ln = source.hcfg.node(doc, dn)
+        if ln.kind == source.hcfg.LIST {
+            for i in 0u32 .. ln.count {
+                let pair = source.hcfg.child(doc, dn, i)
+                let pn = source.hcfg.node(doc, pair)
+                if pn.kind == source.hcfg.TUPLE && pn.count == 2u32 {
+                    if let Some(alias) = hcfg_str(doc, source.hcfg.child(doc, pair, 0u32)) {
+                        let dep = dist_parse_dep_node(
+                            doc,
+                            take alias,
+                            source.hcfg.child(doc, pair, 1u32),
+                            ws_deps,
+                        )?
+                        list.push(mut deps, take dep)
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sources: List[(String, String)] = list.new()
+    if let Ok(Some(sn)) = source.hcfg.field(doc, pkg_node, "sources") {
+        let ln = source.hcfg.node(doc, sn)
+        if ln.kind == source.hcfg.LIST {
+            for i in 0u32 .. ln.count {
+                let pair = source.hcfg.child(doc, sn, i)
+                let pn = source.hcfg.node(doc, pair)
+                if pn.kind == source.hcfg.TUPLE && pn.count == 2u32 {
+                    if let Some(p) = hcfg_str(doc, source.hcfg.child(doc, pair, 0u32)) {
+                        if let Some(m) = hcfg_str(doc, source.hcfg.child(doc, pair, 1u32)) {
+                            list.push(mut sources, (take p, take m))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut assets: List[String] = list.new()
+    if let Ok(Some(an)) = source.hcfg.field(doc, pkg_node, "assets") {
+        let ln = source.hcfg.node(doc, an)
+        if ln.kind == source.hcfg.LIST {
+            for i in 0u32 .. ln.count {
+                let item = source.hcfg.child(doc, an, i)
+                if let Some(ap) = hcfg_str(doc, item) {
+                    list.push(mut assets, take ap)
+                } else {
+                    let in_n = source.hcfg.node(doc, item)
+                    if in_n.kind == source.hcfg.TUPLE && in_n.count >= 1u32 {
+                        if let Some(ap) = hcfg_str(doc, source.hcfg.child(doc, item, 0u32)) {
+                            list.push(mut assets, take ap)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut foreign_files: List[String] = list.new()
+    if let Ok(Some(fn_node)) = source.hcfg.field(doc, pkg_node, "foreign") {
+        let ln = source.hcfg.node(doc, fn_node)
+        if ln.kind == source.hcfg.LIST {
+            for i in 0u32 .. ln.count {
+                let pair = source.hcfg.child(doc, fn_node, i)
+                let pn = source.hcfg.node(doc, pair)
+                if pn.kind == source.hcfg.TUPLE && pn.count == 2u32 {
+                    let fval = source.hcfg.child(doc, pair, 1u32)
+                    if let Ok(Some(cn)) = source.hcfg.field(doc, fval, "code") {
+                        if let Ok(Some(mn)) = source.hcfg.field(doc, cn, "module") {
+                            if let Ok(Some(pp)) = source.hcfg.field(doc, mn, "path") {
+                                if let Some(fp) = hcfg_str(doc, pp) {
+                                    list.push(mut foreign_files, take fp)
+                                }
+                            }
+                        }
+                        if let Ok(Some(arn)) = source.hcfg.field(doc, cn, "archives") {
+                            let aln = source.hcfg.node(doc, arn)
+                            if aln.kind == source.hcfg.LIST {
+                                for k in 0u32 .. aln.count {
+                                    let ap = source.hcfg.child(doc, arn, k)
+                                    let apn = source.hcfg.node(doc, ap)
+                                    if apn.kind == source.hcfg.TUPLE && apn.count == 2u32 {
+                                        let row = source.hcfg.child(doc, ap, 1u32)
+                                        if let Ok(Some(pp)) = source.hcfg.field(doc, row, "path") {
+                                            if let Some(fp) = hcfg_str(doc, pp) {
+                                                list.push(mut foreign_files, take fp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(DistPkgMeta(
+        selector: clone(selector),
+        name: take name,
+        version: take version,
+        major: major,
+        id: take id,
+        min_hirsel: min_hirsel,
+        deps: take deps,
+        sources: take sources,
+        assets: take assets,
+        foreign_files: take foreign_files,
+        raw_manifest: clone(manifest_bytes),
+    ))
+}
+
+fn dist_resolve_member_rel(base_sel: String, rel: String) -> Option[String] {
+    let joined = if base_sel == "." || string.is_empty(base_sel) {
+        clone(rel)
+    } else {
+        "\(base_sel)/\(rel)"
+    }
+    app_norm_rel(joined)
+}
+
+// ---------------------------------------------------------------------------
+// Portable collection (works from disk OR in-memory reopened archive!)
+// ---------------------------------------------------------------------------
+
+fn dist_read_ws_file(
+    ws_dir: Dir,
+    ws_rel: String,
+    mem_files: Option[Map[String, Bytes]],
+    rel: String,
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    if let Some(m) = view mem_files {
+        let Some(data) = map.get(m, rel) else {
+            return Error("missing App file \(rel)")
+        }
+        if list.len(data) > limit {
+            return Error("App file \(rel) exceeds limit")
+        }
+        return Ok(clone(data))
+    }
+    let full = app_join_rel(ws_rel, rel)
+    match std.dir.stat(ws_dir, clone(full)) {
+        Ok(meta) => match meta.kind {
+            File => {},
+            _ => return Error("expected regular App file \(rel)"),
+        },
+        Error(_) => return Error("missing App file \(rel)"),
+    }
+    app_read_file_rel(ws_dir, full, limit)
+}
+
+fn dist_open_store_ro(store_opt: Option[String]) -> Result[Option[Dir], String] waits {
+    match view store_opt {
+        Some(path) => match driver_call.open_readonly_dir(clone(path)) {
+            Ok((dir, _, _)) => Ok(Some(dir)),
+            Error(_) => Error("cannot open package store \(path)"),
+        },
+        None => match driver_call.open_default_store() {
+            Ok(dir) => Ok(Some(dir)),
+            Error(_) => Ok(None),
+        },
+    }
+}
+
+fn dist_load_library(
+    root: Inline[u8, 32],
+    expected_id: String,
+    mem_libs: Option[Map[String, Bytes]],
+    store_dir: Option[Dir],
+) -> Result[pkg_archive.DecodedContent, String] waits {
+    let hex = pkg_archive.hex_digest(root)
+    if let Some(m) = view mem_libs {
+        let Some(raw) = map.get(m, hex) else {
+            return Error("missing App library \(pkg_archive.format_root_hex(root))")
+        }
+        let dec = pkg_archive.decode_store_entry_bytes(clone(raw), root)?
+        if dec.id != expected_id {
+            return Error("wrong App library identity")
+        }
+        return Ok(take dec)
+    }
+    let Some(sdir) = store_dir else {
+        return Error("missing App library \(pkg_archive.format_root_hex(root))")
+    }
+    let entry_rel = "\(string.slice(hex, 0u64, 2u64))/\(string.slice(hex, 2u64, 64u64))"
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(sdir, mut raw, entry_rel, APP_CONTENT_LIMIT) {
+        Ok(()) => {},
+        Error(_) => return Error("missing App library \(pkg_archive.format_root_hex(root))"),
+    }
+    let dec = pkg_archive.decode_store_entry_bytes(take raw, root)?
+    if dec.id != expected_id {
+        return Error("wrong App library identity")
+    }
+    Ok(take dec)
+}
+
+fn dist_add_file(
+    mut entries_map: Map[String, DistFileEntry],
+    mut entries_order: List[String],
+    mut blobs_map: Map[String, (Inline[u8, 32], Bytes)],
+    mut blob_hexes: List[String],
+    mut path_tree: Map[String, DistPathTreeNode],
+    mut total_size: u64,
+    path: String,
+    data: Option[Bytes],
+) -> Result[(), String] {
+    app_asset_path_rule(clone(path))?
+    if list.len(entries_order) >= APP_PAYLOAD_LIMIT {
+        return Error("App file count exceeds 65536")
+    }
+    if option.is_some(map.get(entries_map, path)) {
+        return Error("duplicate App destination")
+    }
+    match data {
+        Some(raw_data) => {
+            dist_path_tree_insert(mut path_tree, clone(path))?
+            let sz = list.len(raw_data)
+            if sz > APP_ARCHIVE_LIMIT || total_size > APP_ARCHIVE_LIMIT - sz {
+                return Error("App logical size exceeds 512 MiB")
+            }
+            total_size += sz
+            let digest = std.sha256.hash(raw_data)
+            let dhex = pkg_archive.hex_digest(digest)
+            if option.is_none(map.get(blobs_map, dhex)) {
+                map.insert(mut blobs_map, clone(dhex), (digest, clone(raw_data)))
+                list.push(mut blob_hexes, take dhex)
+            }
+            map.insert(
+                mut entries_map,
+                clone(path),
+                DistFileEntry(path: clone(path), is_file: true, len: sz, digest: digest),
+            )
+            list.push(mut entries_order, clone(path))
+        },
+        None => {
+            let zero: Inline[u8, 32] = [0u8; 32]
+            map.insert(
+                mut entries_map,
+                clone(path),
+                DistFileEntry(path: clone(path), is_file: false, len: 0u64, digest: zero),
+            )
+            list.push(mut entries_order, clone(path))
+        },
+    }
+    Ok(())
+}
+
+fn dist_encode_declarations(
+    plan: AppPlan,
+    sites: List[DistSiteSlot],
+    manifests: List[(String, Inline[u8, 32])],
+) -> Inline[u8, 32] {
+    let mut out: Bytes = list.new()
+    dist_put_text(mut out, plan.key)
+
+    let mut site_rows: List[Bytes] = list.with_capacity(list.len(sites))
+    for s in sites {
+        let mut row: Bytes = list.new()
+        dist_put_text(mut row, s.key)
+        dist_put_uleb(mut row, int.widen(s.kind))
+        let mut cs: List[Bytes] = list.with_capacity(list.len(s.consumers))
+        for c in s.consumers {
+            list.push(mut cs, dist_encoded_string(clone(c)))
+        }
+        dist_put_sorted(mut row, take cs)
+        list.push(mut site_rows, take row)
+    }
+    dist_put_sorted(mut out, take site_rows)
+
+    let mut prov_rows: List[Bytes] = list.with_capacity(list.len(plan.rows))
+    for r in plan.rows {
+        let mut row: Bytes = list.new()
+        dist_put_uleb(mut row, int.widen(r.kind))
+        dist_put_text(mut row, r.key)
+        dist_put_text(mut row, r.package)
+        dist_put_text(mut row, r.slot)
+        dist_put_text(mut row, r.value)
+        dist_put_text(mut row, r.peer)
+        dist_put_text(mut row, r.selector)
+        dist_put_text(mut row, r.address)
+        dist_put_uleb(mut row, int.widen(r.protocol))
+        dist_put_uleb(
+            mut row,
+            if r.required {
+                1u64
+            } else {
+                0u64
+            },
+        )
+        dist_put_uleb(
+            mut row,
+            if r.program {
+                1u64
+            } else {
+                0u64
+            },
+        )
+        dist_put_uleb(mut row, r.amount)
+        dist_put_uleb(mut row, r.publications)
+        // ClassPolicy & ClassFront placeholder (0 = None when no class policy)
+        dist_put_uleb(mut row, 0u64)
+        list.push(mut prov_rows, take row)
+    }
+    dist_put_sorted(mut out, take prov_rows)
+
+    let mut man_rows: List[Bytes] = list.with_capacity(list.len(manifests))
+    for item in manifests {
+        let mut row: Bytes = list.new()
+        dist_put_text(mut row, item.0)
+        dist_put_digest(mut row, item.1)
+        list.push(mut man_rows, take row)
+    }
+    dist_put_sorted(mut out, take man_rows)
+
+    // Permissions (0 entries when none declared)
+    dist_put_uleb(mut out, 0u64)
+    // Publications (0 entries when none declared)
+    dist_put_uleb(mut out, 0u64)
+
+    dist_domain_hash(b"hirsel.app-declaration.v1", take out)
+}
+
+fn dist_encode_requirements(min_ver: (u64, u64, u64)) -> Bytes {
+    let mut out: Bytes = list.new()
+    let ver_s = dist_core_str(min_ver)
+    dist_put_text(mut out, clone(ver_s))
+    dist_put_text(mut out, take ver_s)
+    dist_put_digest(mut out, dist_std_digest())
+    // Toolchain packages beyond std (empty)
+    dist_put_uleb(mut out, 0u64)
+    // Protocols: ["app@1"]
+    let mut protos: List[Bytes] = [dist_encoded_string("app@1")]
+    dist_put_sorted(mut out, take protos)
+    take out
+}
+
+fn dist_encode_payload_entry(
+    mut inv: Bytes,
+    mut body: Bytes,
+    mut left: u64,
+    kind: u8,
+    digest: Inline[u8, 32],
+    expanded: u64,
+    stored_bytes: Bytes,
+) -> Result[(), String] {
+    if expanded > left {
+        return Error("App exceeds 512 MiB")
+    }
+    left -= expanded
+    let slen = list.len(stored_bytes)
+    if slen > APP_ARCHIVE_LIMIT || list.len(body) > APP_ARCHIVE_LIMIT - slen {
+        return Error("stored App exceeds 512 MiB")
+    }
+    let wire_digest = std.sha256.hash(stored_bytes)
+    list.push(mut inv, kind)
+    dist_put_digest(mut inv, digest)
+    dist_put_uleb(
+        mut inv,
+        if kind == APP_KIND_LIBRARY {
+            1u64
+        } else {
+            0u64
+        },
+    )
+    dist_put_uleb(mut inv, slen)
+    dist_put_digest(mut inv, wire_digest)
+    dist_put_uleb(mut inv, expanded)
+    list.append(mut body, stored_bytes)
+    Ok(())
+}
+
+fn dist_encode_archive(p: DistPortable) -> Result[Bytes, String] {
+    let count = list.len(p.libraries) + 1u64 + list.len(p.blobs)
+    if count > APP_PAYLOAD_LIMIT {
+        return Error("too many App payloads")
+    }
+    let mut inv: Bytes = list.new()
+    dist_put_uleb(mut inv, count)
+    let mut body: Bytes = list.new()
+    let mut left = APP_ARCHIVE_LIMIT
+
+    for lib in p.libraries {
+        let frame = pkg_archive.zstd_encode_raw(lib.1)
+        dist_encode_payload_entry(
+            mut inv,
+            mut body,
+            mut left,
+            APP_KIND_LIBRARY,
+            lib.0,
+            list.len(lib.1),
+            take frame,
+        )?
+    }
+    dist_encode_payload_entry(
+        mut inv,
+        mut body,
+        mut left,
+        APP_KIND_APP,
+        p.root,
+        list.len(p.record),
+        clone(p.record),
+    )?
+    for blob in p.blobs {
+        dist_encode_payload_entry(
+            mut inv,
+            mut body,
+            mut left,
+            APP_KIND_BLOB,
+            blob.0,
+            list.len(blob.1),
+            clone(blob.1),
+        )?
+    }
+
+    let mut header: Bytes = list.new()
+    dist_put_uleb(mut header, 0u64) // unsigned
+    list.append(mut header, take inv)
+
+    let mut out: Bytes = list.new()
+    list.append(mut out, b"HIRSCLOS")
+    list.push(mut out, APP_ARCHIVE_VERSION)
+    list.push(mut out, APP_KIND_APP)
+    dist_put_digest(mut out, p.root)
+    dist_put_bytes(mut out, take header)
+    if list.len(out) > APP_HEADER_LIMIT || list.len(out) + list.len(body) > APP_ARCHIVE_LIMIT {
+        return Error("App header or file over limit")
+    }
+    list.append(mut out, take body)
+    Ok(take out)
+}
+
+fn dist_is_app_prefix(raw: Bytes) -> bool {
+    if list.len(raw) < 10u64 {
+        return false
+    }
+    let magic = b"HIRSCLOS"
+    for i in 0u64 .. 8u64 {
+        if raw[i] != magic[i] {
+            return false
+        }
+    }
+    raw[8u64] == APP_ARCHIVE_VERSION && raw[9u64] == APP_KIND_APP
+}
+
+fn dist_read_requirements(data: Bytes, mut at: u64) -> Result[(), String] {
+    let lang = dist_read_text(data, mut at)?
+    if option.is_none(dist_parse_core_ver(lang)) {
+        return Error("invalid language minimum")
+    }
+    let comp = dist_read_text(data, mut at)?
+    if option.is_none(dist_parse_core_ver(comp)) {
+        return Error("invalid compiler minimum")
+    }
+    let _ = dist_read_digest(data, mut at)?
+    let pkg_n = dist_read_count(data, mut at, APP_PACKAGE_LIMIT)?
+    let mut seen_pkg: Map[String, bool] = map.new()
+    for _ in 0u64 .. pkg_n {
+        let name = dist_read_text(data, mut at)?
+        if string.is_empty(name) || option.is_some(map.get(seen_pkg, name)) {
+            return Error("invalid toolchain requirement")
+        }
+        map.insert(mut seen_pkg, take name, true)
+        let _ = dist_read_digest(data, mut at)?
+    }
+    let proto_n = dist_read_count(data, mut at, APP_PACKAGE_LIMIT)?
+    let mut seen_proto: Map[String, bool] = map.new()
+    for _ in 0u64 .. proto_n {
+        let name = dist_read_text(data, mut at)?
+        if string.is_empty(name) || option.is_some(map.get(seen_proto, name)) {
+            return Error("invalid protocol requirement")
+        }
+        map.insert(mut seen_proto, take name, true)
+    }
+    Ok(())
+}
+
+fn dist_unpack_record(
+    record: Bytes,
+    blobs_by_hex: Map[String, Bytes],
+    total_blobs: u64,
+) -> Result[(Map[String, Bytes], Map[String, bool]), String] {
+    let mut at = 0u64
+    if dist_read_uleb(record, mut at)? != 1u64 {
+        return Error("unsupported App version")
+    }
+    dist_read_requirements(record, mut at)?
+    if dist_read_text(record, mut at)? != "app.hirsel" {
+        return Error("invalid App entry")
+    }
+    let mem_n = dist_read_count(record, mut at, APP_PACKAGE_LIMIT)?
+    for _ in 0u64 .. mem_n {
+        let _ = dist_read_text(record, mut at)?
+        if dist_read_count(record, mut at, 1u64)? == 1u64 {
+            let _ = dist_read_digest(record, mut at)?
+        }
+    }
+    let edge_n = dist_read_count(record, mut at, APP_PAYLOAD_LIMIT)?
+    for _ in 0u64 .. edge_n {
+        let _ = dist_read_text(record, mut at)?
+        let _ = dist_read_text(record, mut at)?
+        let ek = dist_read_count(record, mut at, 3u64)?
+        if ek == 2u64 {
+            let _ = dist_read_digest(record, mut at)?
+            if dist_read_count(record, mut at, 1u64)? == 1u64 {
+                let _ = dist_read_digest(record, mut at)?
+            }
+        }
+    }
+    let mut path_tree: Map[String, DistPathTreeNode] = map.new()
+    let mut used_blobs: Map[String, bool] = map.new()
+    let mut used_count = 0u64
+    let mut left = APP_ARCHIVE_LIMIT
+    let mut has_prev = false
+    let mut prev_order: Bytes = list.new()
+    let mut files_map: Map[String, Bytes] = map.new()
+    let mut dirs_map: Map[String, bool] = map.new()
+
+    let file_n = dist_read_count(record, mut at, APP_PAYLOAD_LIMIT)?
+    for _ in 0u64 .. file_n {
+        let name = dist_read_text(record, mut at)?
+        app_asset_path_rule(clone(name))?
+        let order = dist_encoded_string(clone(name))
+        if has_prev && !dist_bytes_lt(prev_order, order) {
+            return Error("duplicate or unordered App file")
+        }
+        has_prev = true
+        prev_order = take order
+        if dist_read_count(record, mut at, 1u64)? == 0u64 {
+            map.insert(mut dirs_map, take name, true)
+            continue
+        }
+        dist_path_tree_insert(mut path_tree, clone(name))?
+        let size = dist_read_count(record, mut at, left)?
+        left -= size
+        let digest = dist_read_digest(record, mut at)?
+        let dhex = pkg_archive.hex_digest(digest)
+        let Some(blob) = map.get(blobs_by_hex, dhex) else {
+            return Error("missing App blob")
+        }
+        if list.len(blob) != size {
+            return Error("App file length mismatch")
+        }
+        if option.is_none(map.get(used_blobs, dhex)) {
+            map.insert(mut used_blobs, take dhex, true)
+            used_count += 1u64
+        }
+        map.insert(mut files_map, take name, clone(blob))
+    }
+    let _ = dist_read_digest(record, mut at)?
+    if at != list.len(record) || used_count != total_blobs {
+        return Error("excess App bytes")
+    }
+    Ok((take files_map, take dirs_map))
+}

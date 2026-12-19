@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -743,13 +744,133 @@ def check_app_cli_slice2() -> None:
         assert rc == 2 and err == "" and "APP-SELECT" in json.loads(out)["error"]["message"], (rc, out, err)
 
 
+def check_app_cli_slice3() -> None:
+    """Cut-1 Domino 4 Slice 3: standalone App `pack app.hirsel` and `inspect FILE.hpkg`."""
+    def run_cli(argv: list[str], cwd: Path) -> tuple[int, str, str]:
+        r = _hirsel(argv, cwd)
+        return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["a", "b", "unused"])\n')
+        for key, grants, params in [
+            ("a", 'ReadOnlyDir("static")', "static: Dir"),
+            ("b", "", ""),
+            ("unused", "", ""),
+        ]:
+            (root / key).mkdir()
+            (root / key / "hirsel.hcfg").write_text(
+                f'pkg_v1.Package(name: "local/{key}", version: "1.0.0", min_hirsel: "0.4.4", '
+                f'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [], '
+                f'program: Some(Program(grants: Some([{grants}]))))\n'
+            )
+            (root / key / "main.hirsel").write_text(
+                f'pub fn main({params}) -> Result[(), ()] {{ Ok(()) }}\n'
+            )
+        (root / "assets").mkdir()
+        (root / "assets/hello.txt").write_text("packed-asset\n")
+        (root / "app.hirsel").write_text(
+            'pub fn compose() -> app.App {\n'
+            '    let a = app.place("a", "a")\n'
+            '    let b = app.place("b", "b")\n'
+            '    app.new("notes", [\n'
+            '        app.host(a),\n'
+            '        app.host(b),\n'
+            '        app.place_assets(a, "static", "assets"),\n'
+            '        http.publish(http.site(app.origin("web"), a)),\n'
+            '    ])\n'
+            '}\n'
+        )
+
+        # Negative controls before packing (with workspace intact, no lockfile yet).
+        rc, out, err = run_cli(["pack", "app.hirsel"], root)
+        assert rc == 2 and "App pack requires -o FILE" in err, (rc, out, err)
+        rc, out, err = run_cli(["pack", ".", "--version", "1.0.0", "-o", "x.hpkg"], root)
+        assert rc == 2 and "App release arguments require app.hirsel" in err, (rc, out, err)
+        rc, out, err = run_cli(["pack", "app.hirsel", "--app-name", "acme.dev/notes", "-o", "x.hpkg"], root)
+        assert rc == 2 and "App signing requires --version" in err, (rc, out, err)
+        rc, out, err = run_cli(["pack", "app.hirsel", "--version", "1.0.0", "-o", "x.hpkg"], root)
+        assert rc == 2 and "App signing requires a scoped --app-name" in err, (rc, out, err)
+        rc, out, err = run_cli(
+            ["pack", "app.hirsel", "--version", "1.0.0", "--app-name", "acme.dev/notes",
+             "--key", "k", "--agent-key", "fp", "-o", "x.hpkg"],
+            root,
+        )
+        assert rc == 2 and "choose one of --key and --agent-key" in err, (rc, out, err)
+        rc, out, err = run_cli(
+            ["pack", "app.hirsel", "--version", "1.0.0", "--app-name", "acme.dev/notes", "--offline", "-o", "x.hpkg"],
+            root,
+        )
+        assert rc == 1 and "registry" in err, (rc, out, err)
+        rc, out, err = run_cli(["pack", "app.hirsel", "--locked", "-o", "x.hpkg"], root)
+        assert rc == 1 and "missing frozen App lock" in err, (rc, out, err)
+
+        # 1. Pack offline (pretty JSON + --json v2 envelope + deterministic bytes + no-clobber).
+        rc, out, err = run_cli(["pack", "app.hirsel", "--offline", "-o", "out.hpkg"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        pack_doc = json.loads(out)
+        archive_bytes = (root / "out.hpkg").read_bytes()
+        assert archive_bytes[:10] == b"HIRSCLOS\x01\x0c", archive_bytes[:16]
+        expected_root = "sha256:" + archive_bytes[10:42].hex()
+        assert pack_doc["root"] == expected_root and pack_doc["output"] == "out.hpkg", pack_doc
+        assert "app.hirsel" in pack_doc["files"] and "assets/hello.txt" in pack_doc["files"], pack_doc
+        assert not any(f.startswith("unused/") for f in pack_doc["files"]), pack_doc
+
+        rc, out, err = run_cli(["pack", "app.hirsel", "--offline", "-o", "out2.hpkg", "--json"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        env = json.loads(out)
+        assert env["v"] == 2 and env["command"] == "pack" and env["exit"] == 0, env
+        assert env["result"]["root"] == expected_root and env["result"]["declarations"] == pack_doc["declarations"], env
+        assert (root / "out2.hpkg").read_bytes() == archive_bytes
+
+        rc, out, err = run_cli(["pack", "app.hirsel", "--offline", "-o", "out.hpkg", "--json"], root)
+        assert rc == 1 and err == "" and "App archive output already exists" in json.loads(out)["error"]["message"], (rc, out, err)
+
+        # 2. Remove workspace sources, then inspect the self-contained archive (zero side effects).
+        (root / "app.hirsel").unlink()
+        (root / "hirsel.hcfg").unlink()
+        shutil.rmtree(root / "assets")
+        before_entries = sorted(p.name for p in root.iterdir())
+
+        rc, out, err = run_cli(["inspect", "out.hpkg"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        rep = json.loads(out)
+        assert rep["root"] == expected_root and rep["declarations"] == pack_doc["declarations"], rep
+        assert rep["evidence"] == hashlib.sha256(archive_bytes).hexdigest(), rep
+        assert rep["members"] == {"a": None, "b": None}, rep
+        assert rep["sites"] == {"web": {"kind": "OneHost", "consumers": ["a"]}}, rep
+        assert rep["unresolved"] == ["deploy.origin.web"], rep
+        assert rep["provenance"] == "publisher, version and revocation unverified", rep
+        assert rep["release"] is None and rep["effects"] == "none", rep
+        assert sorted(p.name for p in root.iterdir()) == before_entries
+
+        rc, out, err = run_cli(["inspect", "out.hpkg", "--json"], root)
+        assert rc == 0 and err == "", (rc, out, err)
+        ienv = json.loads(out)
+        assert ienv["v"] == 2 and ienv["command"] == "inspect" and ienv["exit"] == 0, ienv
+        assert ienv["result"]["root"] == expected_root and ienv["result"]["effects"] == "none", ienv
+
+        # 3. Archive inspect negative controls: --locked, --member without publication, tampered byte.
+        rc, out, err = run_cli(["inspect", "out.hpkg", "--locked", "--json"], root)
+        assert rc == 2 and "archive inspection takes no workspace lock options" in json.loads(out)["error"]["message"], (rc, out, err)
+        rc, out, err = run_cli(["inspect", "out.hpkg", "--member", "a"], root)
+        assert rc == 1 and "no publication for the selected member" in err, (rc, out, err)
+
+        tampered = bytearray(archive_bytes)
+        tampered[-1] ^= 0xFF
+        (root / "tampered.hpkg").write_bytes(bytes(tampered))
+        rc, out, err = run_cli(["inspect", "tampered.hpkg", "--json"], root)
+        assert rc == 1 and "digest mismatch" in json.loads(out)["error"]["message"], (rc, out, err)
+
+
 def main() -> None:
     global HIRSEL
     HIRSEL = dev_entry.ensure_staged()
     check_prepare_closure()
     check_vendor_and_assets()
     check_app_cli_slice2()
-    print("pkg_archive_cli_laws: prepare-closure, vendor export|import, assets export, and app inspect|run|build passed")
+    check_app_cli_slice3()
+    print("pkg_archive_cli_laws: prepare-closure, vendor export|import, assets export, and app inspect|run|build|pack passed")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1882 @@
+// App distribution portable capture, archive reopen, and CLI handlers (pack + inspect FILE.hpkg).
+
+fn dist_collect_portable(
+    ws_dir: Dir,
+    ws_rel: String,
+    plan: AppPlan,
+    mem_files: Option[Map[String, Bytes]],
+    mem_libs: Option[Map[String, Bytes]],
+    store_opt: Option[String],
+) -> Result[DistPortable, String] waits {
+    let sites = dist_collect_sites(plan.rows)?
+    let app_bytes = dist_read_ws_file(
+        ws_dir,
+        ws_rel,
+        mem_files,
+        "app.hirsel",
+        APP_MAX_MANIFEST_BYTES,
+    )?
+    let root_raw = dist_read_ws_file(
+        ws_dir,
+        ws_rel,
+        mem_files,
+        "hirsel.hcfg",
+        APP_MAX_MANIFEST_BYTES,
+    )?
+    let inherited_str = dist_extract_workspace_inherited(root_raw)?
+
+    // Parse workspace inherited DistDepSpec map
+    let mut ws_deps: Map[String, DistDepSpec] = map.new()
+    if let Ok(rdoc) = source.hcfg.read(clone(root_raw), source.hcfg.limits()) {
+        let rsp = source.hcfg.token(rdoc, source.hcfg.root_name(rdoc)).span
+        if source.lex.spelled(rdoc.source, rsp, "Workspace") {
+            if let Ok(Some(dn)) = source.hcfg.field(rdoc, source.hcfg.root(), "dependencies") {
+                if let Some(inner) = hcfg_unwrap_some(rdoc, dn) {
+                    let ln = source.hcfg.node(rdoc, inner)
+                    if ln.kind == source.hcfg.LIST {
+                        let empty_deps: Map[String, DistDepSpec] = map.new()
+                        for i in 0u32 .. ln.count {
+                            let pair = source.hcfg.child(rdoc, inner, i)
+                            let pn = source.hcfg.node(rdoc, pair)
+                            if pn.kind == source.hcfg.TUPLE && pn.count == 2u32 {
+                                if let Some(
+                                    al,
+                                ) = hcfg_str(rdoc, source.hcfg.child(rdoc, pair, 0u32)) {
+                                    let dspec = dist_parse_dep_node(
+                                        rdoc,
+                                        clone(al),
+                                        source.hcfg.child(rdoc, pair, 1u32),
+                                        empty_deps,
+                                    )?
+                                    map.insert(mut ws_deps, take al, take dspec)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Load lockfile published selections if present
+    let mut published_sel: Map[String, Inline[u8, 32]] = map.new()
+    if let Ok(
+        lock_raw,
+    ) = dist_read_ws_file(ws_dir, ws_rel, mem_files, "hirsel.lock", APP_MAX_MANIFEST_BYTES) {
+        if let Ok(lrows) = pkg_archive.parse_lock_file(lock_raw) {
+            for lr in lrows {
+                if lr.kind == pkg_archive.BRIDGE_LOCK_PUBLISHED {
+                    if let Some(r) = lr.root {
+                        map.insert(mut published_sel, clone(lr.id), r)
+                    }
+                }
+            }
+        }
+    }
+
+    // Parse DistPkgMeta for all workspace packages known to plan
+    let mut meta_by_sel: Map[String, DistPkgMeta] = map.new()
+    let mut sel_by_id: Map[String, String] = map.new()
+    for (sel, _) in plan.packages {
+        let mpath = if sel == "." {
+            "hirsel.hcfg"
+        } else {
+            "\(sel)/hirsel.hcfg"
+        }
+        let mbytes = dist_read_ws_file(ws_dir, ws_rel, mem_files, mpath, APP_MAX_MANIFEST_BYTES)?
+        let pm = dist_parse_pkg_meta(clone(sel), take mbytes, sel == ".", ws_deps)?
+        map.insert(mut sel_by_id, clone(pm.id), clone(sel))
+        map.insert(mut meta_by_sel, clone(sel), take pm)
+    }
+
+    // Collect initial selectors, assets, sdks, workdirs from plan.rows
+    let mut files_map: Map[String, DistFileEntry] = map.new()
+    let mut files_order: List[String] = list.new()
+    let mut blobs_map: Map[String, (Inline[u8, 32], Bytes)] = map.new()
+    let mut blob_hexes: List[String] = list.new()
+    let mut path_tree: Map[String, DistPathTreeNode] = map.new()
+    let mut total_size = 0u64
+
+    dist_add_file(
+        mut files_map,
+        mut files_order,
+        mut blobs_map,
+        mut blob_hexes,
+        mut path_tree,
+        mut total_size,
+        "app.hirsel",
+        Some(clone(app_bytes)),
+    )?
+
+    let mut selectors: List[String] = list.new()
+    let mut asset_dirs: List[String] = list.new()
+    let mut sdk_dirs: List[String] = list.new()
+    let mut ceiling_sels: List[String] = list.new()
+    for r in plan.rows {
+        if !string.is_empty(r.package) && !app_list_contains(selectors, r.package) {
+            list.push(mut selectors, clone(r.package))
+        }
+        if r.kind == KIND_ASSETS || r.kind == KIND_PLACE_ASSETS {
+            if !app_list_contains(asset_dirs, r.value) {
+                list.push(mut asset_dirs, clone(r.value))
+            }
+        } else if r.kind == KIND_BUNDLE {
+            if !app_list_contains(selectors, r.value) {
+                list.push(mut selectors, clone(r.value))
+            }
+        } else if r.kind == KIND_TOOL || r.kind == KIND_CLASS || r.kind == KIND_ROUTE_TOOL {
+            if option.is_some(map.get(meta_by_sel, r.selector)) {
+                if !app_list_contains(selectors, r.selector) {
+                    list.push(mut selectors, clone(r.selector))
+                }
+            } else if r.kind == KIND_CLASS && !r.required && !string.is_empty(r.selector) {
+                if !app_list_contains(ceiling_sels, r.selector) {
+                    list.push(mut ceiling_sels, clone(r.selector))
+                }
+            }
+        } else if r.kind == KIND_SDK || r.kind == KIND_TEMPLATE_SDK || r.kind == KIND_PROTOCOL_SDK {
+            if !string.is_empty(r.selector) && !app_list_contains(selectors, r.selector) {
+                list.push(mut selectors, clone(r.selector))
+            }
+            if !app_list_contains(sdk_dirs, r.value) {
+                list.push(mut sdk_dirs, clone(r.value))
+            }
+        } else if r.kind == KIND_WORKDIR {
+            if option.is_none(map.get(files_map, r.value)) {
+                dist_add_file(
+                    mut files_map,
+                    mut files_order,
+                    mut blobs_map,
+                    mut blob_hexes,
+                    mut path_tree,
+                    mut total_size,
+                    clone(r.value),
+                    None,
+                )?
+            }
+        }
+    }
+
+    // BFS transitive workspace members + edges + published library pins
+    let mut needed: List[String] = list.new()
+    for s in selectors {
+        if option.is_some(map.get(meta_by_sel, s)) {
+            list.push(mut needed, clone(s))
+        }
+    }
+    let mut reached: List[String] = list.new()
+    let mut reached_map: Map[String, bool] = map.new()
+    let mut reached_selections: List[String] = list.new()
+    let mut edges: List[Bytes] = list.new()
+    let mut edge_seen: Map[String, bool] = map.new()
+    let mut pending_libs: List[(String, Inline[u8, 32])] = list.new()
+    let mut minimum: (u64, u64, u64) = (0u64, 4u64, 4u64)
+
+    while let Some(sel) = list.pop(mut needed) {
+        if option.is_some(map.get(reached_map, sel)) {
+            continue
+        }
+        map.insert(mut reached_map, clone(sel), true)
+        list.push(mut reached, clone(sel))
+        let Some(pm) = map.get(meta_by_sel, sel) else {
+            return Error("missing App member \(sel)")
+        }
+        if dist_core_gt(pm.min_hirsel, minimum) {
+            minimum = pm.min_hirsel
+        }
+        for dep in pm.deps {
+            let mut row: Bytes = list.new()
+            dist_put_text(mut row, sel)
+            if dep.kind == 0u8 {
+                let dep_id = "\(dep.package_name)@\(dep.major)"
+                dist_put_text(mut row, take dep_id)
+                dist_put_uleb(mut row, 0u64)
+            } else if dep.kind == 1u8 {
+                let Some(target_sel) = dist_resolve_member_rel(clone(sel), clone(dep.path)) else {
+                    return Error("invalid path dependency \(dep.path)")
+                }
+                let Some(tmeta) = map.get(meta_by_sel, target_sel) else {
+                    return Error("missing workspace dependency \(dep.path)")
+                }
+                dist_put_text(mut row, tmeta.id)
+                dist_put_uleb(mut row, 1u64)
+                list.push(mut needed, take target_sel)
+            } else {
+                let dep_id = "\(dep.package_name)@\(dep.major)"
+                let Some(tested) = dep.root else {
+                    return Error("unpinned published dependency \(dep_id)")
+                }
+                dist_put_text(mut row, clone(dep_id))
+                dist_put_uleb(mut row, 2u64)
+                dist_put_digest(mut row, tested)
+                list.push(mut pending_libs, (clone(dep_id), tested))
+                if let Some(msel) = map.get(sel_by_id, dep_id) {
+                    dist_put_uleb(mut row, 0u64)
+                    list.push(mut needed, clone(msel))
+                } else {
+                    let actual = match option.copied(map.get(published_sel, dep_id)) {
+                        Some(r) => r,
+                        None => tested,
+                    }
+                    dist_put_uleb(mut row, 1u64)
+                    dist_put_digest(mut row, actual)
+                    list.push(mut pending_libs, (clone(dep_id), actual))
+                    if !app_list_contains(reached_selections, dep_id) {
+                        list.push(mut reached_selections, clone(dep_id))
+                    }
+                }
+            }
+            let rhex = app_sha256_hex(row)
+            if option.is_none(map.get(edge_seen, rhex)) {
+                map.insert(mut edge_seen, take rhex, true)
+                list.push(mut edges, take row)
+            }
+        }
+    }
+
+    if list.len(reached) + list.len(ceiling_sels) > APP_PACKAGE_LIMIT {
+        return Error("App package count exceeds 4096")
+    }
+
+    // Collect ceiling manifests (if any)
+    let mut manifests_list: List[(String, Inline[u8, 32])] = list.new()
+    app_sort_strings(mut ceiling_sels)
+    for csel in ceiling_sels {
+        let cpath = "\(csel)/hirsel.hcfg"
+        let craw = dist_read_ws_file(
+            ws_dir,
+            ws_rel,
+            mem_files,
+            clone(cpath),
+            APP_MAX_MANIFEST_BYTES,
+        )?
+        let cmeta = dist_parse_pkg_meta(clone(csel), clone(craw), false, ws_deps)?
+        for dep in cmeta.deps {
+            if dep.kind == 2u8 {
+                let dep_id = "\(dep.package_name)@\(dep.major)"
+                let Some(pin) = dep.root else {
+                    return Error("invalid ceiling root")
+                }
+                list.push(mut pending_libs, (take dep_id, pin))
+            } else if dep.kind != 0u8 {
+                return Error("invalid template dependency")
+            }
+        }
+        let cnorm = dist_normalize_manifest(craw, reached, reached_selections, inherited_str)?
+        list.push(mut manifests_list, (clone(csel), std.sha256.hash(cnorm)))
+        dist_add_file(
+            mut files_map,
+            mut files_order,
+            mut blobs_map,
+            mut blob_hexes,
+            mut path_tree,
+            mut total_size,
+            take cpath,
+            Some(take cnorm),
+        )?
+        let mut row: Bytes = list.new()
+        dist_put_text(mut row, csel)
+        dist_put_text(mut row, cmeta.id)
+        dist_put_uleb(mut row, 3u64)
+        let rhex = app_sha256_hex(row)
+        if option.is_none(map.get(edge_seen, rhex)) {
+            map.insert(mut edge_seen, take rhex, true)
+            list.push(mut edges, take row)
+        }
+    }
+
+    // Published library closure
+    let mut libs_map: Map[String, (Inline[u8, 32], Bytes)] = map.new()
+    let mut lib_hexes: List[String] = list.new()
+    let store_dir_opt = if list.is_empty(pending_libs) || option.is_some(mem_libs) {
+        None
+    } else {
+        dist_open_store_ro(store_opt)?
+    }
+    while let Some((dep_id, root)) = list.pop(mut pending_libs) {
+        let rhex = pkg_archive.hex_digest(root)
+        if option.is_some(map.get(libs_map, rhex)) {
+            continue
+        }
+        if list.len(reached) + list.len(ceiling_sels) + list.len(lib_hexes) >= APP_PACKAGE_LIMIT {
+            return Error("App package count exceeds 4096")
+        }
+        let lib = dist_load_library(root, dep_id, mem_libs, store_dir_opt)?
+        for b in lib.bindings {
+            if let Some(pin) = b.root {
+                list.push(mut pending_libs, (clone(b.id), pin))
+                if let Some(actual) = option.copied(map.get(published_sel, b.id)) {
+                    if !app_list_contains(reached_selections, b.id) {
+                        list.push(mut reached_selections, clone(b.id))
+                    }
+                    list.push(mut pending_libs, (clone(b.id), actual))
+                }
+            }
+        }
+        map.insert(mut libs_map, clone(rhex), (root, clone(lib.raw)))
+        list.push(mut lib_hexes, take rhex)
+    }
+
+    // Root manifest (normalized)
+    let root_norm = dist_normalize_manifest(root_raw, reached, reached_selections, inherited_str)?
+    dist_add_file(
+        mut files_map,
+        mut files_order,
+        mut blobs_map,
+        mut blob_hexes,
+        mut path_tree,
+        mut total_size,
+        "hirsel.hcfg",
+        Some(clone(root_norm)),
+    )?
+
+    // Reached member manifests + sources + assets + foreign files
+    app_sort_strings(mut reached)
+    for sel in reached {
+        let Some(pm) = map.get(meta_by_sel, sel) else {
+            return Error("missing App member \(sel)")
+        }
+        if sel != "." {
+            let mpath = "\(sel)/hirsel.hcfg"
+            let mnorm = dist_normalize_manifest(
+                pm.raw_manifest,
+                reached,
+                reached_selections,
+                inherited_str,
+            )?
+            list.push(mut manifests_list, (clone(sel), std.sha256.hash(mnorm)))
+            dist_add_file(
+                mut files_map,
+                mut files_order,
+                mut blobs_map,
+                mut blob_hexes,
+                mut path_tree,
+                mut total_size,
+                take mpath,
+                Some(take mnorm),
+            )?
+        } else {
+            list.push(mut manifests_list, (".", std.sha256.hash(root_norm)))
+        }
+        for sp in pm.sources {
+            let fp = if sel == "." {
+                clone(sp.0)
+            } else {
+                "\(sel)/\(sp.0)"
+            }
+            let raw = dist_read_ws_file(ws_dir, ws_rel, mem_files, clone(fp), APP_CONTENT_LIMIT)?
+            dist_add_file(
+                mut files_map,
+                mut files_order,
+                mut blobs_map,
+                mut blob_hexes,
+                mut path_tree,
+                mut total_size,
+                take fp,
+                Some(take raw),
+            )?
+        }
+        for ap in pm.assets {
+            let fp = if sel == "." {
+                clone(ap)
+            } else {
+                "\(sel)/\(ap)"
+            }
+            let raw = dist_read_ws_file(ws_dir, ws_rel, mem_files, clone(fp), APP_CONTENT_LIMIT)?
+            dist_add_file(
+                mut files_map,
+                mut files_order,
+                mut blobs_map,
+                mut blob_hexes,
+                mut path_tree,
+                mut total_size,
+                take fp,
+                Some(take raw),
+            )?
+        }
+        for ff in pm.foreign_files {
+            let fp = if sel == "." {
+                clone(ff)
+            } else {
+                "\(sel)/\(ff)"
+            }
+            let raw = dist_read_ws_file(ws_dir, ws_rel, mem_files, clone(fp), APP_CONTENT_LIMIT)?
+            dist_add_file(
+                mut files_map,
+                mut files_order,
+                mut blobs_map,
+                mut blob_hexes,
+                mut path_tree,
+                mut total_size,
+                take fp,
+                Some(take raw),
+            )?
+        }
+    }
+
+    // App assets directories + files
+    app_sort_strings(mut asset_dirs)
+    for ad in asset_dirs {
+        for sd in sdk_dirs {
+            if dist_is_prefix_overlap(ad, sd) {
+                return Error("SDK output overlaps App assets")
+            }
+        }
+        if option.is_none(map.get(files_map, ad)) {
+            dist_add_file(
+                mut files_map,
+                mut files_order,
+                mut blobs_map,
+                mut blob_hexes,
+                mut path_tree,
+                mut total_size,
+                clone(ad),
+                None,
+            )?
+        }
+        if let Some(afiles) = map.get(plan.assets, ad) {
+            for af in afiles {
+                let raw = dist_read_ws_file(
+                    ws_dir,
+                    ws_rel,
+                    mem_files,
+                    clone(af.path),
+                    MAX_ASSET_TOTAL_BYTES,
+                )?
+                if app_sha256_prefixed(raw) != af.digest {
+                    return Error("APP-STALE: asset changed")
+                }
+                dist_add_file(
+                    mut files_map,
+                    mut files_order,
+                    mut blobs_map,
+                    mut blob_hexes,
+                    mut path_tree,
+                    mut total_size,
+                    clone(af.path),
+                    Some(take raw),
+                )?
+            }
+        }
+    }
+
+    // Build members map (selector -> Option[Root])
+    let mut members_out: List[
+        (String, Option[Inline[u8, 32]]),
+    ] = list.with_capacity(list.len(reached))
+    for sel in reached {
+        let Some(pm) = map.get(meta_by_sel, sel) else {
+            return Error("missing App member \(sel)")
+        }
+        let mroot: Option[Inline[u8, 32]] = if dist_is_scoped_name(pm.name) {
+            // Deterministic member digest for scoped workspace members
+            let mut mbuf: Bytes = list.new()
+            dist_put_text(mut mbuf, pm.id)
+            dist_put_text(mut mbuf, pm.version)
+            for sp in pm.sources {
+                let fp = if sel == "." {
+                    clone(sp.0)
+                } else {
+                    "\(sel)/\(sp.0)"
+                }
+                if let Some(fe) = map.get(files_map, fp) {
+                    dist_put_text(mut mbuf, sp.0)
+                    dist_put_digest(mut mbuf, fe.digest)
+                }
+            }
+            Some(dist_domain_hash(b"hirsel.library-root.v1", take mbuf))
+        } else {
+            None
+        }
+        list.push(mut members_out, (clone(sel), mroot))
+    }
+
+    let req_encoded = dist_encode_requirements(minimum)
+    let decl_digest = dist_encode_declarations(plan, sites, manifests_list)
+
+    // Encode canonical Portable::record
+    let mut record: Bytes = list.new()
+    dist_put_uleb(mut record, 1u64)
+    list.append(mut record, req_encoded)
+    dist_put_text(mut record, "app.hirsel")
+
+    let mut member_rows: List[Bytes] = list.with_capacity(list.len(members_out))
+    for m in members_out {
+        let mut row: Bytes = list.new()
+        dist_put_text(mut row, m.0)
+        match m.1 {
+            Some(r) => {
+                dist_put_uleb(mut row, 1u64)
+                dist_put_digest(mut row, r)
+            },
+            None => dist_put_uleb(mut row, 0u64),
+        }
+        list.push(mut member_rows, take row)
+    }
+    dist_put_sorted(mut record, take member_rows)
+    dist_put_sorted(mut record, take edges)
+
+    // Files encoded strictly sorted by Output::string(path)
+    let mut file_rows: List[Bytes] = list.with_capacity(list.len(files_order))
+    app_sort_strings(mut files_order)
+    let mut files_sorted: List[DistFileEntry] = list.with_capacity(list.len(files_order))
+    for fp in files_order {
+        if let Some(fe) = map.get(files_map, fp) {
+            list.push(mut files_sorted, clone(fe))
+            let mut row: Bytes = list.new()
+            dist_put_text(mut row, fe.path)
+            if fe.is_file {
+                dist_put_uleb(mut row, 1u64)
+                dist_put_uleb(mut row, fe.len)
+                dist_put_digest(mut row, fe.digest)
+            } else {
+                dist_put_uleb(mut row, 0u64)
+            }
+            list.push(mut file_rows, take row)
+        }
+    }
+    dist_put_sorted(mut record, take file_rows)
+    dist_put_digest(mut record, decl_digest)
+
+    let root = dist_domain_hash(b"hirsel.app-root.v1", record)
+
+    // Sort blobs & libraries strictly by 32-byte digest
+    let mut blobs_out: List[(Inline[u8, 32], Bytes)] = list.with_capacity(list.len(blob_hexes))
+    for bh in blob_hexes {
+        if let Some(entry) = map.get(blobs_map, bh) {
+            list.push(mut blobs_out, clone(entry))
+        }
+    }
+    let bn = list.len(blobs_out)
+    for i in 1u64 .. bn {
+        let mut j = i
+        while j > 0u64 && dist_digest_lt(blobs_out[j].0, blobs_out[j - 1u64].0) {
+            let a = clone(blobs_out[j - 1u64])
+            let b = clone(blobs_out[j])
+            blobs_out[j - 1u64] = take b
+            blobs_out[j] = take a
+            j -= 1u64
+        }
+    }
+
+    let mut libs_out: List[(Inline[u8, 32], Bytes)] = list.with_capacity(list.len(lib_hexes))
+    for lh in lib_hexes {
+        if let Some(entry) = map.get(libs_map, lh) {
+            list.push(mut libs_out, clone(entry))
+        }
+    }
+    let ln = list.len(libs_out)
+    for i in 1u64 .. ln {
+        let mut j = i
+        while j > 0u64 && dist_digest_lt(libs_out[j].0, libs_out[j - 1u64].0) {
+            let a = clone(libs_out[j - 1u64])
+            let b = clone(libs_out[j])
+            libs_out[j - 1u64] = take b
+            libs_out[j] = take a
+            j -= 1u64
+        }
+    }
+
+    // Build unresolved list: site slots + plan unresolved
+    let mut unresolved: List[String] = list.new()
+    for s in sites {
+        list.push(mut unresolved, "deploy.\(dist_site_kind_name(s.kind)).\(s.key)")
+    }
+    app_sort_strings(mut unresolved)
+
+    Ok(DistPortable(
+        root: root,
+        declarations: decl_digest,
+        requirements_encoded: take req_encoded,
+        record: take record,
+        files: take files_sorted,
+        blobs: take blobs_out,
+        libraries: take libs_out,
+        members: take members_out,
+        sites: take sites,
+        unresolved: take unresolved,
+        plan: clone(plan),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// HIRSCLOS v1 kind=12 Archive Encoder & Strict In-Memory Reopen Verifier
+// ---------------------------------------------------------------------------
+
+fn dist_parse_one_package_mem(
+    selector: String,
+    doc: source.hcfg.Document,
+    pkg_node: source.hcfg.NodeId,
+    manifest_bytes: Bytes,
+    files_map: Map[String, Bytes],
+) -> Result[AppPackage, String] {
+    let pkg_name = match source.hcfg.field(doc, pkg_node, "name") {
+        Ok(Some(nn)) => match hcfg_str(doc, nn) {
+            Some(take s) => take s,
+            None => return Error("invalid package name"),
+        },
+        _ => return Error("missing package name"),
+    }
+    let ver_str = match source.hcfg.field(doc, pkg_node, "version") {
+        Ok(Some(vn)) => match hcfg_str(doc, vn) {
+            Some(take s) => take s,
+            None => return Error("invalid package version"),
+        },
+        _ => return Error("missing package version"),
+    }
+    let major = match string.split_once(ver_str, ".") {
+        Some((mj, _)) => clone(mj),
+        None => clone(ver_str),
+    }
+    let pkg_id = "\(pkg_name)@\(major)"
+
+    let mut default_entry: Option[String] = Some("main.main")
+    if let Ok(Some(en)) = source.hcfg.field(doc, pkg_node, "entry") {
+        if let Some(es) = hcfg_str(doc, en) {
+            default_entry = Some(take es)
+        }
+    }
+    let mut has_driver = false
+    if let Ok(Some(dn)) = source.hcfg.field(doc, pkg_node, "driver") {
+        if option.is_some(hcfg_unwrap_some(doc, dn)) {
+            has_driver = true
+            default_entry = None
+        }
+    }
+    let mut grants: List[String] = list.new()
+    let mut dir_grants: List[DirGrantKind] = list.new()
+    let mut env_all = false
+    let mut env_keys: List[String] = list.new()
+    let mut exec_profiles: Map[String, String] = map.new()
+    if let Ok(Some(pn)) = source.hcfg.field(doc, pkg_node, "program") {
+        let prog_node = match hcfg_unwrap_some(doc, pn) {
+            Some(inner) => Some(inner),
+            None => match hcfg_call_name(doc, pn) {
+                Some(cn) if cn != "None" => Some(pn),
+                _ => None,
+            },
+        }
+        if let Some(pr) = prog_node {
+            if let Ok(Some(en)) = source.hcfg.field(doc, pr, "entry") {
+                if let Some(es) = hcfg_str(doc, en) {
+                    default_entry = Some(take es)
+                }
+            }
+            if let Ok(Some(gn)) = source.hcfg.field(doc, pr, "grants") {
+                let gl = match hcfg_unwrap_some(doc, gn) {
+                    Some(inner) => Some(inner),
+                    None => if source.hcfg.node(doc, gn).kind == source.hcfg.LIST {
+                        Some(gn)
+                    } else {
+                        None
+                    },
+                }
+                if let Some(list_node) = gl {
+                    let ln = source.hcfg.node(doc, list_node)
+                    if ln.kind == source.hcfg.LIST {
+                        for i in 0u32 .. ln.count {
+                            parse_grant_node(
+                                doc,
+                                source.hcfg.child(doc, list_node, i),
+                                mut grants,
+                                mut dir_grants,
+                                mut env_all,
+                                mut env_keys,
+                                mut exec_profiles,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let manifest_rel = if selector == "." {
+        "hirsel.hcfg"
+    } else {
+        "\(selector)/hirsel.hcfg"
+    }
+    let mut files: List[
+        CapturedFile,
+    ] = [
+        CapturedFile(
+            path: take manifest_rel,
+            digest: app_sha256_prefixed(manifest_bytes),
+            len: list.len(manifest_bytes),
+        ),
+    ]
+    let mut source_paths: List[String] = list.new()
+    let mut entries: Map[String, PkgEntry] = map.new()
+    if let Ok(Some(sn)) = source.hcfg.field(doc, pkg_node, "sources") {
+        let snode = source.hcfg.node(doc, sn)
+        if snode.kind == source.hcfg.LIST {
+            for i in 0u32 .. snode.count {
+                let pair = source.hcfg.child(doc, sn, i)
+                let pn = source.hcfg.node(doc, pair)
+                if pn.kind == source.hcfg.TUPLE && pn.count == 2u32 {
+                    if let Some(sp) = hcfg_str(doc, source.hcfg.child(doc, pair, 0u32)) {
+                        if let Some(sm) = hcfg_str(doc, source.hcfg.child(doc, pair, 1u32)) {
+                            let ws_file_rel = if selector == "." {
+                                clone(sp)
+                            } else {
+                                "\(selector)/\(sp)"
+                            }
+                            let Some(raw) = map.get(files_map, ws_file_rel) else {
+                                return Error("missing archived source \(ws_file_rel)")
+                            }
+                            collect_source_entries(sm, raw, mut entries)
+                            list.push(mut source_paths, clone(ws_file_rel))
+                            list.push(
+                                mut files,
+                                CapturedFile(
+                                    path: take ws_file_rel,
+                                    digest: app_sha256_prefixed(raw),
+                                    len: list.len(raw),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(AppPackage(
+        selector: clone(selector),
+        id: take pkg_id,
+        default_entry: take default_entry,
+        entries: take entries,
+        grants: take grants,
+        dir_grants: take dir_grants,
+        env_all: env_all,
+        env_keys: take env_keys,
+        exec_profiles: take exec_profiles,
+        files: take files,
+        source_paths: take source_paths,
+        has_driver: has_driver,
+    ))
+}
+
+fn dist_build_plan_from_mem(
+    d: Dir,
+    t: Dir,
+    files_map: Map[String, Bytes],
+    dirs_map: Map[String, bool],
+) -> Result[AppPlan, String] waits {
+    let Some(app_bytes) = map.get(files_map, "app.hirsel") else {
+        return Error("missing archived app.hirsel")
+    }
+    let Some(root_bytes) = map.get(files_map, "hirsel.hcfg") else {
+        return Error("missing archived hirsel.hcfg")
+    }
+    let rdoc = match source.hcfg.read(clone(root_bytes), source.hcfg.limits()) {
+        Ok(take parsed) => take parsed,
+        Error(_) => return Error("invalid archived hirsel.hcfg"),
+    }
+    let rnode = source.hcfg.root()
+    let rsp = source.hcfg.token(rdoc, source.hcfg.root_name(rdoc)).span
+    let mut packages: Map[String, AppPackage] = map.new()
+    if source.lex.spelled(rdoc.source, rsp, "Package") {
+        let pkg = dist_parse_one_package_mem(".", rdoc, rnode, clone(root_bytes), files_map)?
+        map.insert(mut packages, ".", take pkg)
+    } else if source.lex.spelled(rdoc.source, rsp, "Workspace") {
+        if let Ok(Some(rpn)) = source.hcfg.field(rdoc, rnode, "root_package") {
+            if let Some(inner) = hcfg_unwrap_some(rdoc, rpn) {
+                let pkg = dist_parse_one_package_mem(
+                    ".",
+                    rdoc,
+                    inner,
+                    clone(root_bytes),
+                    files_map,
+                )?
+                map.insert(mut packages, ".", take pkg)
+            }
+        }
+        if let Ok(Some(mn)) = source.hcfg.field(rdoc, rnode, "members") {
+            let mnode = source.hcfg.node(rdoc, mn)
+            if mnode.kind == source.hcfg.LIST {
+                for i in 0u32 .. mnode.count {
+                    if let Some(mrel) = hcfg_str(rdoc, source.hcfg.child(rdoc, mn, i)) {
+                        let mm_rel = "\(mrel)/hirsel.hcfg"
+                        let Some(mbytes) = map.get(files_map, mm_rel) else {
+                            return Error("missing archived member manifest \(mm_rel)")
+                        }
+                        let mdoc = match source.hcfg.read(clone(mbytes), source.hcfg.limits()) {
+                            Ok(take parsed) => take parsed,
+                            Error(_) => return Error("invalid archived manifest \(mm_rel)"),
+                        }
+                        let pkg = dist_parse_one_package_mem(
+                            clone(mrel),
+                            mdoc,
+                            source.hcfg.root(),
+                            clone(mbytes),
+                            files_map,
+                        )?
+                        map.insert(mut packages, take mrel, take pkg)
+                    }
+                }
+            }
+        }
+    } else {
+        return Error("invalid archived root manifest")
+    }
+
+    let mut std_bytes: Bytes = list.new()
+    if let Error(_) = std.file.read(t, mut std_bytes, "std@1.capture") {
+        return Error("the development toolchain has no std@1.capture")
+    }
+    let (
+        app_key,
+        rows,
+        raw_selected,
+        choices,
+        sites,
+    ) = match driver_call.eval_app_composition(
+        d,
+        t,
+        "app.hirsel",
+        clone(app_bytes),
+        true,
+        "Inspect",
+        list.new(),
+        false,
+        None,
+        take std_bytes,
+    ) {
+        driver_call.AppEvalNotApp => return Error("missing App composition"),
+        driver_call.AppEvalError(category: cat, message: msg, key: _, slot: _, sites: _) => {
+            return Error("\(cat): \(msg)")
+        },
+        driver_call.AppEvalOk(
+            key: take k,
+            rows: take rs,
+            selected: take sel,
+            choices: take chs,
+            sites: take ss,
+        ) => (take k, take rs, take sel, take chs, take ss),
+    }
+
+    let mut selected = clone(raw_selected)
+    app_sort_strings(mut selected)
+    selected = app_dedup_sorted(selected)
+
+    let mut functions: Map[String, String] = map.new()
+    for r in rows {
+        if r.kind == KIND_ENTRY
+            || r.kind == KIND_LOCAL_PROGRAM
+            || r.kind == KIND_HOST
+            || r.kind == KIND_LOCAL
+            || r.kind == KIND_JOB {
+            map.insert(mut functions, clone(r.key), clone(r.value))
+        }
+    }
+
+    let mut assets: Map[String, List[CapturedFile]] = map.new()
+    let mut bundle_edges: Map[String, List[String]] = map.new()
+    let mut bundle_nodes: List[String] = list.new()
+    let mut root_limits: Map[String, u64] = map.new()
+    let mut limits_bytes: Map[String, u64] = map.new()
+    for r in rows {
+        if r.kind == KIND_WORKDIR {
+            if option.is_none(map.get(dirs_map, r.value)) {
+                return Error("missing archived workdir \(r.value)")
+            }
+        }
+        if r.kind == KIND_ROOT_LIMIT && r.value == "template" {
+            map.insert(mut root_limits, clone(r.key), r.amount)
+            continue
+        }
+        if r.kind == KIND_TEMPLATE_SDK || r.kind == KIND_PROTOCOL_SDK {
+            continue
+        }
+        let Some(owner) = map.get(packages, r.package) else {
+            return Error("unknown member package \(r.package)")
+        }
+        if r.kind == KIND_BUNDLE {
+            if option.is_none(map.get(packages, r.value)) || r.package == r.value {
+                return Error("unknown or circular bundle package")
+            }
+            let mut list_out = match map.get(bundle_edges, r.package) {
+                Some(xs) => clone(xs),
+                None => {
+                    list.push(mut bundle_nodes, clone(r.package))
+                    list.new()
+                },
+            }
+            list.push(mut list_out, clone(r.value))
+            map.insert(mut bundle_edges, clone(r.package), take list_out)
+        }
+        if r.kind == KIND_ROOT_LIMIT {
+            map.insert(mut root_limits, clone(r.key), r.amount)
+        }
+        if r.kind == KIND_LIMITS {
+            map.insert(mut limits_bytes, clone(r.key), r.amount)
+        }
+        let fn_name = match map.get(functions, r.key) {
+            Some(fn_s) => clone(fn_s),
+            None => "",
+        }
+        check_pkg_fact(owner, r, fn_name)?
+        if (r.kind == KIND_ASSETS || r.kind == KIND_PLACE_ASSETS)
+            && option.is_none(map.get(assets, r.value)) {
+            let prefix = "\(r.value)/"
+            let mut walked: List[CapturedFile] = list.new()
+            for (fp, fdata) in files_map {
+                if string.starts_with(fp, prefix) {
+                    list.push(
+                        mut walked,
+                        CapturedFile(
+                            path: clone(fp),
+                            digest: app_sha256_prefixed(fdata),
+                            len: list.len(fdata),
+                        ),
+                    )
+                }
+            }
+            let wn = list.len(walked)
+            for i in 1u64 .. wn {
+                let mut j = i
+                while j > 0u64 && app_str_lt(walked[j].path, walked[j - 1u64].path) {
+                    let a = clone(walked[j - 1u64])
+                    let b = clone(walked[j])
+                    walked[j - 1u64] = take b
+                    walked[j] = take a
+                    j -= 1u64
+                }
+            }
+            map.insert(mut assets, clone(r.value), take walked)
+        }
+    }
+    check_bundle_cycles_map(bundle_edges, bundle_nodes)?
+
+    let _ = choices
+    Ok(AppPlan(
+        key: take app_key,
+        explicit: true,
+        workspace_rel: ".",
+        source_path: "app.hirsel",
+        command: "inspect",
+        members_arg: list.new(),
+        selected: take selected,
+        ship_slots: list.new(),
+        ship_files: list.new(),
+        input_digests: map.new(),
+        bindings: list.new(),
+        exports: list.new(),
+        foreground: None,
+        providers: list.new(),
+        attached: list.new(),
+        roots: list.new(),
+        jobs: list.new(),
+        templates: list.new(),
+        recipes: list.new(),
+        requested_grants: list.new(),
+        root_limits: take root_limits,
+        limits_bytes: take limits_bytes,
+        unresolved: list.new(),
+        capture_digest: "",
+        desired_state_digest: "",
+        rows: take rows,
+        sites: take sites,
+        packages: take packages,
+        assets: take assets,
+    ))
+}
+
+fn dist_reopen_archive(
+    d: Dir,
+    t: Dir,
+    raw: Bytes,
+    expected_root: Option[Inline[u8, 32]],
+) -> Result[DistPortable, String] waits {
+    if list.len(raw) > APP_ARCHIVE_LIMIT || !dist_is_app_prefix(raw) {
+        return Error("unsupported or oversized App archive")
+    }
+    let mut at = 10u64
+    let root = dist_read_digest(raw, mut at)?
+    if let Some(pin) = expected_root {
+        if !pkg_archive.digests_equal(pin, root) {
+            return Error("App root mismatch")
+        }
+    }
+    let header = dist_read_bytes(raw, mut at, APP_HEADER_LIMIT)?
+    if at > APP_HEADER_LIMIT {
+        return Error("App header exceeds 8 MiB")
+    }
+    let mut hat = 0u64
+    let signed_flag = dist_read_count(header, mut hat, 1u64)?
+    if signed_flag == 1u64 {
+        let _ = dist_read_bytes(header, mut hat, APP_HEADER_LIMIT)?
+        let _ = dist_read_bytes(header, mut hat, APP_HEADER_LIMIT)?
+        return Error("signed App archive verification requires registry trust state")
+    }
+
+    let pcount = dist_read_count(header, mut hat, APP_PAYLOAD_LIMIT)?
+    let mut has_prev = false
+    let mut prev_kind = 0u8
+    let mut prev_digest: Inline[u8, 32] = [0u8; 32]
+    let mut left = APP_ARCHIVE_LIMIT
+    let mut lib_count = 0u64
+    let mut record_opt: Option[Bytes] = None
+    let mut blobs_by_hex: Map[String, Bytes] = map.new()
+    let mut total_blobs = 0u64
+    let mut libs_by_hex: Map[String, Bytes] = map.new()
+    let mut lib_roots: List[Inline[u8, 32]] = list.new()
+
+    for _ in 0u64 .. pcount {
+        if hat >= list.len(header) {
+            return Error("truncated App record")
+        }
+        let kind = header[hat]
+        hat += 1u64
+        let kdigest = dist_read_digest(header, mut hat)?
+        if kind != APP_KIND_APP && kind != APP_KIND_BLOB && kind != APP_KIND_LIBRARY {
+            return Error("unsupported App payload")
+        }
+        let compressed = dist_read_uleb(header, mut hat)?
+        let want_comp = if kind == APP_KIND_LIBRARY {
+            1u64
+        } else {
+            0u64
+        }
+        if compressed != want_comp {
+            return Error("unsupported App payload")
+        }
+        let stored = dist_read_count(header, mut hat, APP_ARCHIVE_LIMIT)?
+        let wire_digest = dist_read_digest(header, mut hat)?
+        let exp_limit = if kind == APP_KIND_LIBRARY {
+            APP_CONTENT_LIMIT
+        } else {
+            APP_ARCHIVE_LIMIT
+        }
+        let expanded = dist_read_count(header, mut hat, exp_limit)?
+        if kind != APP_KIND_LIBRARY && stored != expanded {
+            return Error("wrong raw App length")
+        }
+        if has_prev && !dist_key_lt(prev_kind, prev_digest, kind, kdigest) {
+            return Error("duplicate or unordered App payload")
+        }
+        has_prev = true
+        prev_kind = kind
+        prev_digest = kdigest
+        if expanded > left {
+            return Error("App exceeds 512 MiB")
+        }
+        left -= expanded
+
+        let payload = dist_read_take(raw, mut at, stored)?
+        if !pkg_archive.digests_equal(std.sha256.hash(payload), wire_digest) {
+            return Error("App wire digest mismatch")
+        }
+
+        if kind == APP_KIND_APP {
+            if !pkg_archive.digests_equal(kdigest, root)
+                || !pkg_archive.digests_equal(
+                    dist_domain_hash(b"hirsel.app-root.v1", payload),
+                    root,
+                ) {
+                return Error("invalid App payload digest")
+            }
+            record_opt = Some(take payload)
+        } else if kind == APP_KIND_BLOB {
+            if !pkg_archive.digests_equal(kdigest, wire_digest) {
+                return Error("invalid App payload digest")
+            }
+            map.insert(mut blobs_by_hex, pkg_archive.hex_digest(wire_digest), take payload)
+            total_blobs += 1u64
+        } else {
+            lib_count += 1u64
+            if lib_count > APP_PACKAGE_LIMIT {
+                return Error("too many App libraries")
+            }
+            let inflated = pkg_archive.zstd_decode_frame(take payload, APP_CONTENT_LIMIT)?
+            if list.len(inflated) != expanded {
+                return Error("App library size mismatch")
+            }
+            let _ = pkg_archive.decode_store_entry_bytes(clone(inflated), kdigest)?
+            map.insert(mut libs_by_hex, pkg_archive.hex_digest(kdigest), take inflated)
+            list.push(mut lib_roots, kdigest)
+        }
+    }
+
+    if hat != list.len(header) || at != list.len(raw) {
+        return Error("trailing App archive bytes")
+    }
+    let Some(take record) = take record_opt else {
+        return Error("missing App root record")
+    }
+
+    let (files_map, dirs_map) = dist_unpack_record(record, blobs_by_hex, total_blobs)?
+    let plan = dist_build_plan_from_mem(d, t, files_map, dirs_map)?
+    let recomputed = dist_collect_portable(
+        d,
+        ".",
+        take plan,
+        Some(take files_map),
+        Some(take libs_by_hex),
+        None,
+    )?
+    if !dist_bytes_eq(recomputed.record, record)
+        || list.len(recomputed.libraries) != list.len(lib_roots) {
+        return Error("App closure or declaration mismatch")
+    }
+    for i in 0u64 .. list.len(lib_roots) {
+        if !pkg_archive.digests_equal(recomputed.libraries[i].0, lib_roots[i]) {
+            return Error("App closure or declaration mismatch")
+        }
+    }
+    Ok(take recomputed)
+}
+
+// ---------------------------------------------------------------------------
+// File path helpers (relative + absolute read, no-clobber write)
+// ---------------------------------------------------------------------------
+
+fn dist_split_path(raw: String) -> (String, String) {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    let mut last = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            last = i
+        }
+    }
+    if last == n {
+        return (".", clone(raw))
+    }
+    if last == 0u64 {
+        return ("/", clone(string.slice(raw, 1u64, n)))
+    }
+    (clone(string.slice(raw, 0u64, last)), clone(string.slice(raw, last + 1u64, n)))
+}
+
+fn dist_path_basename(raw: String) -> String {
+    let (_, leaf) = dist_split_path(raw)
+    take leaf
+}
+
+fn dist_open_input_dir(d: Dir, given: String) -> Result[(Dir, String, String), String] waits {
+    if string.starts_with(given, "/") {
+        let (parent, leaf) = dist_split_path(clone(given))
+        let Ok((dir, _, _)) = driver_call.open_readonly_dir(clone(parent)) else {
+            return Error("cannot open \(given)")
+        }
+        return Ok((dir, ".", take leaf))
+    }
+    let Some(norm) = app_norm_rel(clone(given)) else {
+        return Error("invalid path \(given)")
+    }
+    let (parent, leaf) = dist_split_path(norm)
+    Ok((d, take parent, take leaf))
+}
+
+fn dist_read_regular_file(d: Dir, given: String, limit: u64) -> Result[Bytes, String] waits {
+    let (dir, parent, leaf) = dist_open_input_dir(d, clone(given))?
+    let rel = app_join_rel(parent, leaf)
+    match std.dir.stat(dir, clone(rel)) {
+        Ok(meta) => match meta.kind {
+            File => {},
+            _ => return Error("expected regular file \(given)"),
+        },
+        Error(_) => return Error("cannot open \(given)"),
+    }
+    app_read_file_rel(dir, rel, limit)
+}
+
+fn dist_ensure_dirs(d: Dir, rel: String) -> Result[(), String] waits {
+    if rel == "." || string.is_empty(rel) {
+        return Ok(())
+    }
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    let mut cur = string.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1u64 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(rel, start, i)
+            if !string.is_empty(part) {
+                cur = if string.is_empty(cur) {
+                    clone(part)
+                } else {
+                    "\(cur)/\(part)"
+                }
+                match host.mkdir(d, clone(cur)) {
+                    Ok(()) => {},
+                    Error(Exists) => {},
+                    Error(_) => return Error("cannot create directory \(cur)"),
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    Ok(())
+}
+
+fn dist_write_noclobber(d: Dir, out_given: String, data: Bytes) -> Result[(), String] waits {
+    let Some(out_rel) = app_norm_rel(clone(out_given)) else {
+        return Error("\(out_given): output path must be relative to the current working directory")
+    }
+    match std.dir.stat(d, clone(out_rel)) {
+        Error(NotFound) => {},
+        _ => return Error("App archive output already exists"),
+    }
+    let (parent, leaf) = dist_split_path(clone(out_rel))
+    dist_ensure_dirs(d, clone(parent))?
+    let target_dir = if parent == "." || string.is_empty(parent) {
+        d
+    } else {
+        match std.dir.narrow(d, clone(parent)) {
+            Ok(sub) => sub,
+            Error(_) => return Error("cannot open output directory \(parent)"),
+        }
+    }
+    match std.dir.stat(target_dir, clone(leaf)) {
+        Error(NotFound) => {},
+        _ => return Error("App archive output already exists"),
+    }
+    match std.file.replace(target_dir, leaf, data) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("failed to write App archive \(out_given)"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON formatters & v2 envelopes matching `distribution.rs` + `apps.rs`
+// ---------------------------------------------------------------------------
+
+fn dist_render_error(
+    cmd: String,
+    json: bool,
+    status: u8,
+    code: String,
+    diag_kind: String,
+    message: String,
+) -> render.Output {
+    if !json {
+        return render.Output(status: status, out: "", err: "hirsel: \(message)\n")
+    }
+    let exit_class = if status == 2u8 {
+        "invalid"
+    } else {
+        "refused"
+    }
+    let out = "{\"v\":2,\"command\":\(app_quote_json(cmd)),\"contract\":\"read\",\"exit\":\(status),\"exit_class\":\(app_quote_json(exit_class)),\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\(app_quote_json(diag_kind)),\"code\":\(app_quote_json(code)),\"message\":\(app_quote_json(message))}],\"error\":{\"code\":\(app_quote_json(code)),\"exit_class\":\(app_quote_json(exit_class)),\"message\":\(app_quote_json(message)),\"retry\":\"none\"},\"next\":[]}\n"
+    render.Output(status: status, out: take out, err: "")
+}
+
+fn dist_display_ok(
+    cmd: String,
+    json: bool,
+    compact_val: String,
+    pretty_val: String,
+) -> render.Output {
+    if json {
+        let out = "{\"v\":2,\"command\":\(app_quote_json(cmd)),\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Clean\",\"effect\":\"none\"},\"result\":\(compact_val),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        return render.Output(status: 0u8, out: take out, err: "")
+    }
+    render.Output(status: 0u8, out: "\(pretty_val)\n", err: "")
+}
+
+fn dist_render_pack_json(p: DistPortable, output_path: String, pretty: bool) -> String {
+    let root_s = pkg_archive.format_root_hex(p.root)
+    let decl_s = pkg_archive.hex_digest(p.declarations)
+    let nl = if pretty {
+        "\n"
+    } else {
+        ""
+    }
+    let sp = if pretty {
+        " "
+    } else {
+        ""
+    }
+    let ind = if pretty {
+        "  "
+    } else {
+        ""
+    }
+    let ind2 = if pretty {
+        "    "
+    } else {
+        ""
+    }
+    let mut out = "{\(nl)"
+    string.push(mut out, "\(ind)\"declarations\":\(sp)\(app_quote_json(decl_s)),\(nl)")
+    string.push(mut out, "\(ind)\"files\":\(sp)[")
+    let fn_count = list.len(p.files)
+    for i in 0u64 .. fn_count {
+        if i == 0u64 && pretty {
+            string.push(mut out, "\n")
+        }
+        if i > 0u64 {
+            string.push(mut out, ",\(nl)")
+        }
+        string.push(mut out, "\(ind2)\(app_quote_json(p.files[i].path))")
+    }
+    if fn_count > 0u64 && pretty {
+        string.push(mut out, "\n\(ind)")
+    }
+    string.push(mut out, "],\(nl)")
+    string.push(mut out, "\(ind)\"output\":\(sp)\(app_quote_json(output_path)),\(nl)")
+    string.push(mut out, "\(ind)\"root\":\(sp)\(app_quote_json(root_s))\(nl)")
+    string.push(mut out, "}")
+    take out
+}
+
+fn dist_render_inspect_report(p: DistPortable, evidence: Inline[u8, 32], pretty: bool) -> String {
+    let root_s = pkg_archive.format_root_hex(p.root)
+    let decl_s = pkg_archive.hex_digest(p.declarations)
+    let req_s = app_hex_digest(std.sha256.hash(b"")) // placeholder unused
+    let _ = req_s
+    let mut req_hex = string.with_capacity(list.len(p.requirements_encoded) * 2u64)
+    let digits = "0123456789abcdef"
+    for b in p.requirements_encoded {
+        let hi: u64 = int.widen(b >> 4u8)
+        let lo: u64 = int.widen(b & 15u8)
+        string.push(mut req_hex, string.slice(digits, hi, hi + 1u64))
+        string.push(mut req_hex, string.slice(digits, lo, lo + 1u64))
+    }
+    let ev_s = pkg_archive.hex_digest(evidence)
+    let nl = if pretty {
+        "\n"
+    } else {
+        ""
+    }
+    let sp = if pretty {
+        " "
+    } else {
+        ""
+    }
+    let ind = if pretty {
+        "  "
+    } else {
+        ""
+    }
+    let ind2 = if pretty {
+        "    "
+    } else {
+        ""
+    }
+
+    let mut out = "{\(nl)"
+    string.push(mut out, "\(ind)\"declarations\":\(sp)\(app_quote_json(decl_s)),\(nl)")
+    string.push(mut out, "\(ind)\"effects\":\(sp)\"none\",\(nl)")
+    string.push(mut out, "\(ind)\"evidence\":\(sp)\(app_quote_json(ev_s)),\(nl)")
+
+    string.push(mut out, "\(ind)\"files\":\(sp)[")
+    for i in 0u64 .. list.len(p.files) {
+        if i == 0u64 && pretty {
+            string.push(mut out, "\n")
+        }
+        if i > 0u64 {
+            string.push(mut out, ",\(nl)")
+        }
+        string.push(mut out, "\(ind2)\(app_quote_json(p.files[i].path))")
+    }
+    if !list.is_empty(p.files) && pretty {
+        string.push(mut out, "\n\(ind)")
+    }
+    string.push(mut out, "],\(nl)")
+
+    string.push(mut out, "\(ind)\"libraries\":\(sp)[")
+    for i in 0u64 .. list.len(p.libraries) {
+        if i == 0u64 && pretty {
+            string.push(mut out, "\n")
+        }
+        if i > 0u64 {
+            string.push(mut out, ",\(nl)")
+        }
+        string.push(
+            mut out, "\(ind2)\(app_quote_json(pkg_archive.format_root_hex(p.libraries[i].0)))",
+        )
+    }
+    if !list.is_empty(p.libraries) && pretty {
+        string.push(mut out, "\n\(ind)")
+    }
+    string.push(mut out, "],\(nl)")
+
+    string.push(mut out, "\(ind)\"members\":\(sp){")
+    for i in 0u64 .. list.len(p.members) {
+        if i == 0u64 && pretty {
+            string.push(mut out, "\n")
+        }
+        if i > 0u64 {
+            string.push(mut out, ",\(nl)")
+        }
+        let mval = match p.members[i].1 {
+            Some(r) => app_quote_json(pkg_archive.format_root_hex(r)),
+            None => "null",
+        }
+        string.push(mut out, "\(ind2)\(app_quote_json(p.members[i].0)):\(sp)\(mval)")
+    }
+    if !list.is_empty(p.members) && pretty {
+        string.push(mut out, "\n\(ind)")
+    }
+    string.push(mut out, "},\(nl)")
+
+    string.push(mut out, "\(ind)\"permissions\":\(sp){},\(nl)")
+    string.push(
+        mut out, "\(ind)\"provenance\":\(sp)\"publisher, version and revocation unverified\",\(nl)",
+    )
+    string.push(mut out, "\(ind)\"publications\":\(sp)[],\(nl)")
+    string.push(mut out, "\(ind)\"release\":\(sp)null,\(nl)")
+    string.push(mut out, "\(ind)\"requirements\":\(sp)\(app_quote_json(req_hex)),\(nl)")
+    string.push(mut out, "\(ind)\"root\":\(sp)\(app_quote_json(root_s)),\(nl)")
+
+    string.push(mut out, "\(ind)\"sites\":\(sp){")
+    for i in 0u64 .. list.len(p.sites) {
+        if i == 0u64 && pretty {
+            string.push(mut out, "\n")
+        }
+        if i > 0u64 {
+            string.push(mut out, ",\(nl)")
+        }
+        let s = view p.sites[i]
+        let mut cstr = "["
+        for k in 0u64 .. list.len(s.consumers) {
+            if k > 0u64 {
+                string.push(mut cstr, ",\(sp)")
+            }
+            string.push(mut cstr, app_quote_json(s.consumers[k]))
+        }
+        string.push(mut cstr, "]")
+        string.push(
+            mut out, "\(ind2)\(app_quote_json(s.key)):\(sp){\"kind\":\(sp)\(app_quote_json(dist_site_kind_json(s.kind))),\(sp)\"consumers\":\(sp)\(cstr)}",
+        )
+    }
+    if !list.is_empty(p.sites) && pretty {
+        string.push(mut out, "\n\(ind)")
+    }
+    string.push(mut out, "},\(nl)")
+
+    string.push(mut out, "\(ind)\"unresolved\":\(sp)[")
+    for i in 0u64 .. list.len(p.unresolved) {
+        if i == 0u64 && pretty {
+            string.push(mut out, "\n")
+        }
+        if i > 0u64 {
+            string.push(mut out, ",\(nl)")
+        }
+        string.push(mut out, "\(ind2)\(app_quote_json(p.unresolved[i]))")
+    }
+    if !list.is_empty(p.unresolved) && pretty {
+        string.push(mut out, "\n\(ind)")
+    }
+    string.push(mut out, "],\(nl)")
+
+    string.push(mut out, "\(ind)\"verified_file_prefix\":\(sp)null\(nl)")
+    string.push(mut out, "}")
+    take out
+}
+
+// ---------------------------------------------------------------------------
+// CLI Entry Points: `is_app_archive_file`, `serve_app_inspect_archive`, `serve_pack`
+// ---------------------------------------------------------------------------
+
+fn is_app_archive_file(d: Dir, given: String) -> bool waits {
+    if !string.ends_with(given, ".hpkg") {
+        return false
+    }
+    let Ok((dir, parent, leaf)) = dist_open_input_dir(d, given) else {
+        return false
+    }
+    let rel = app_join_rel(parent, leaf)
+    let Ok(meta) = std.dir.stat(dir, clone(rel)) else {
+        return false
+    }
+    match meta.kind {
+        File => {},
+        _ => return false,
+    }
+    let Ok(take mut f) = host.open(dir, rel, Read) else {
+        return false
+    }
+    let mut prefix: Bytes = list.with_capacity(10u64)
+    while list.len(prefix) < 10u64 {
+        let Ok(n) = std.file.read_into(mut f, mut prefix) else {
+            let _ = std.file.close(take f)
+            return false
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    let _ = std.file.close(take f)
+    dist_is_app_prefix(prefix)
+}
+
+fn serve_app_inspect_archive(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    given: String,
+) -> render.Output waits {
+    let cmd_opts = view commands[request.command].options
+    let mut locked = false
+    let mut json = false
+    let mut member: Option[String] = None
+
+    for opt in request.options {
+        let names = view cmd_opts[opt.option].names
+        let flag = view names[0u64]
+        if flag == "--member" {
+            member = clone(opt.value)
+        } else if flag == "--package-store" || flag == "--store" || flag == "--offline" {
+            // accepted on App inspect
+        } else if flag == "--locked" || flag == "--frozen" {
+            locked = true
+        } else if flag == "--json" {
+            json = true
+        } else {
+            return dist_render_error(
+                "inspect",
+                json,
+                2u8,
+                "invalid_input",
+                "input",
+                "unsupported App archive option",
+            )
+        }
+    }
+    if locked {
+        return dist_render_error(
+            "inspect",
+            json,
+            2u8,
+            "invalid_input",
+            "input",
+            "archive inspection takes no workspace lock options",
+        )
+    }
+
+    let raw = match dist_read_regular_file(d, clone(given), APP_ARCHIVE_LIMIT) {
+        Ok(take b) => take b,
+        Error(
+            take why,
+        ) => return dist_render_error("inspect", json, 1u8, "check_refused", "refusal", take why),
+    }
+    let evidence = std.sha256.hash(raw)
+    let portable = match dist_reopen_archive(d, t, take raw, None) {
+        Ok(take p) => take p,
+        Error(
+            take why,
+        ) => return dist_render_error("inspect", json, 1u8, "check_refused", "refusal", take why),
+    }
+
+    if let Some(_) = view member {
+        return dist_render_error(
+            "inspect",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            "no publication for the selected member",
+        )
+    }
+
+    let compact = dist_render_inspect_report(portable, evidence, false)
+    let pretty = dist_render_inspect_report(portable, evidence, true)
+    dist_display_ok("inspect", json, take compact, take pretty)
+}
+
+fn dist_opt_has(names: List[String], flag: String) -> bool {
+    for n in names {
+        if n == flag {
+            return true
+        }
+    }
+    false
+}
+
+pub fn serve_pack(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Option[render.Output] waits {
+    let cmd_opts = view commands[request.command].options
+    let mut output_opt: Option[String] = None
+    let mut store_opt: Option[String] = None
+    let mut name_opt: Option[String] = None
+    let mut version_opt: Option[String] = None
+    let mut key_opt: Option[String] = None
+    let mut agent_opt: Option[String] = None
+    let mut locked = false
+    let mut offline = false
+    let mut json = false
+    let mut unsupported = false
+
+    for opt in request.options {
+        let names = view cmd_opts[opt.option].names
+        if dist_opt_has(names, "--output") || dist_opt_has(names, "-o") {
+            output_opt = clone(opt.value)
+        } else if dist_opt_has(names, "--package-store") {
+            store_opt = clone(opt.value)
+        } else if dist_opt_has(names, "--app-name") {
+            name_opt = clone(opt.value)
+        } else if dist_opt_has(names, "--version") {
+            version_opt = clone(opt.value)
+        } else if dist_opt_has(names, "--key") {
+            key_opt = clone(opt.value)
+        } else if dist_opt_has(names, "--agent-key") {
+            agent_opt = clone(opt.value)
+        } else if dist_opt_has(names, "--locked") {
+            locked = true
+        } else if dist_opt_has(names, "--offline") {
+            offline = true
+        } else if dist_opt_has(names, "--frozen") {
+            locked = true
+            offline = true
+        } else if dist_opt_has(names, "--json") {
+            json = true
+        } else {
+            unsupported = true
+        }
+    }
+
+    let given = match view request.positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    let has_release_arg = option.is_some(name_opt)
+        || option.is_some(version_opt)
+        || option.is_some(key_opt)
+        || option.is_some(agent_opt)
+    let is_app_name = dist_path_basename(clone(given)) == "app.hirsel"
+    let is_dir_target = match dist_open_input_dir(d, clone(given)) {
+        Ok((idir, iparent, ileaf)) => match std.dir.stat(idir, app_join_rel(iparent, ileaf)) {
+            Ok(meta) => match meta.kind {
+                Directory => true,
+                _ => false
+            },
+            Error(_) => false,
+        },
+        Error(_) => false,
+    }
+
+    if is_app_name && !is_dir_target {
+        // Applies to App pack!
+    } else if has_release_arg {
+        return Some(dist_render_error(
+            "pack",
+            json,
+            2u8,
+            "invalid_input",
+            "input",
+            "App release arguments require app.hirsel",
+        ))
+    } else {
+        return None
+    }
+
+    if unsupported {
+        return Some(dist_render_error(
+            "pack",
+            json,
+            2u8,
+            "invalid_input",
+            "input",
+            "unsupported App archive option",
+        ))
+    }
+
+    let Some(output_path) = output_opt else {
+        return Some(dist_render_error(
+            "pack",
+            json,
+            2u8,
+            "invalid_input",
+            "input",
+            "App pack requires -o FILE",
+        ))
+    }
+
+    let (ws_dir, ws_rel, leaf) = match dist_open_input_dir(d, clone(given)) {
+        Ok(take triple) => take triple,
+        Error(
+            _,
+        ) => return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            "expected regular app.hirsel",
+        )),
+    }
+    let app_rel = app_join_rel(ws_rel, leaf)
+    match std.dir.stat(ws_dir, clone(app_rel)) {
+        Ok(meta) => match meta.kind {
+            File => {},
+            _ => return Some(dist_render_error(
+                "pack",
+                json,
+                1u8,
+                "check_refused",
+                "refusal",
+                "expected regular app.hirsel",
+            )),
+        },
+        Error(
+            _,
+        ) => return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            "expected regular app.hirsel",
+        )),
+    }
+
+    if locked && !app_file_exists_rel(ws_dir, app_join_rel(ws_rel, "hirsel.lock")) {
+        return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            "missing frozen App lock",
+        ))
+    }
+
+    if let Some(ver) = version_opt {
+        if let Error(take why) = dist_validate_semver(clone(ver)) {
+            return Some(dist_render_error("pack", json, 2u8, "invalid_input", "input", take why))
+        }
+        if option.is_some(key_opt) && option.is_some(agent_opt) {
+            return Some(dist_render_error(
+                "pack",
+                json,
+                2u8,
+                "invalid_input",
+                "input",
+                "choose one of --key and --agent-key",
+            ))
+        }
+        let scoped_ok = match name_opt {
+            Some(nm) => dist_is_scoped_name(nm),
+            None => {
+                // Check if workspace root package has a scoped name
+                match app_read_file_rel(
+                    ws_dir,
+                    app_join_rel(ws_rel, "hirsel.hcfg"),
+                    APP_MAX_MANIFEST_BYTES,
+                ) {
+                    Ok(rb) => {
+                        let empty_deps: Map[String, DistDepSpec] = map.new()
+                        match dist_parse_pkg_meta(".", rb, true, empty_deps) {
+                            Ok(pm) => dist_is_scoped_name(pm.name),
+                            Error(_) => false,
+                        }
+                    },
+                    Error(_) => false,
+                }
+            },
+        }
+        if !scoped_ok {
+            return Some(dist_render_error(
+                "pack",
+                json,
+                2u8,
+                "invalid_input",
+                "input",
+                "App signing requires a scoped --app-name",
+            ))
+        }
+        let _ = offline
+        return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            "signed App packing requires online registry lineage verification (ungranted in standalone hirsel)",
+        ))
+    } else if option.is_some(name_opt) || option.is_some(key_opt) || option.is_some(agent_opt) {
+        return Some(dist_render_error(
+            "pack",
+            json,
+            2u8,
+            "invalid_input",
+            "input",
+            "App signing requires --version",
+        ))
+    }
+
+    let plan_opt = match build_checked_plan(
+        ws_dir,
+        t,
+        clone(ws_rel),
+        clone(app_rel),
+        true,
+        "inspect",
+        list.new(),
+        locked,
+    ) {
+        Ok(take opt) => take opt,
+        Error(take diag) => return Some(render_app_diag("pack", json, take diag)),
+    }
+    let Some(take plan) = take plan_opt else {
+        return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            "expected an App composition",
+        ))
+    }
+    if let Error(take diag) = revalidate_plan(ws_dir, plan) {
+        return Some(render_app_diag("pack", json, take diag))
+    }
+
+    let portable = match dist_collect_portable(ws_dir, ws_rel, take plan, None, None, store_opt) {
+        Ok(take p) => take p,
+        Error(
+            take why,
+        ) => return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            take why,
+        )),
+    }
+    let archive_bytes = match dist_encode_archive(portable) {
+        Ok(take b) => take b,
+        Error(
+            take why,
+        ) => return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            take why,
+        )),
+    }
+    // Self-verify round-trip reopen (identical to `distribution.rs:249` `reopen_file`)
+    let verified = match dist_reopen_archive(d, t, clone(archive_bytes), Some(portable.root)) {
+        Ok(take p) => take p,
+        Error(
+            take why,
+        ) => return Some(dist_render_error(
+            "pack",
+            json,
+            1u8,
+            "check_refused",
+            "refusal",
+            take why,
+        )),
+    }
+
+    if let Error(take why) = dist_write_noclobber(d, clone(output_path), take archive_bytes) {
+        return Some(dist_render_error("pack", json, 1u8, "check_refused", "refusal", take why))
+    }
+
+    let compact = dist_render_pack_json(verified, clone(output_path), false)
+    let pretty = dist_render_pack_json(verified, output_path, true)
+    Some(dist_display_ok("pack", json, take compact, take pretty))
+}
