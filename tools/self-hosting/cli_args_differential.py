@@ -10,11 +10,9 @@ import threading
 
 from bootstrap import BWRAP, package_units
 from diag_catalogue import add_explain_cases, build_generator, diag_units, run_generator, stage_installed_driver
-import lock_witness
-import place_starter
 import place_starter_laws
 from registered_shell import standalone
-import settings_data
+from tools.compiler_cycle.cache import ensure_staged_hirsel, gen_units
 
 UNSERVED = 70
 DATA_NO_PATH = (2, b"", b"hirsel: data formatting requires files or --stdin\n")
@@ -117,8 +115,10 @@ def units(data):
         for stem in files:
             units.append((f"evaluator.{module}", Path(f"compiler/hirsel-guest-eval/{stem}.hirsel").read_bytes()))
     units.extend((unit, path.read_bytes()) for path, unit in package_units(Path("compiler/hirsel-format")))
-    units.extend([*diag_units(), ("diag_data", data), ("lock_witness_data", lock_witness.unit_bytes()),
-                  ("settings_data", settings_data.unit_bytes())])
+    gen_units()
+    units.extend([*diag_units(), ("diag_data", data),
+                  ("lock_witness_data", (PACKAGE / "lock_witness_data.hirsel").read_bytes()),
+                  ("settings_data", (PACKAGE / "settings_data.hirsel").read_bytes())])
     manifest = (PACKAGE / "hirsel.hcfg").read_text()
     units.extend((module, (PACKAGE / file).read_bytes())
                  for file, module in re.findall(r'\("([^"]+\.hirsel)", "(\w+)"\)', manifest)
@@ -992,7 +992,7 @@ def check(compiler, kit, work, oracle):
     check_fmt_contracts(candidate, oracle)
     check_lock_inspect_contracts(candidate, oracle)
     check_new_contracts(candidate, oracle)
-    starter = place_starter.layout(compiler, kit, work)
+    starter = ensure_staged_hirsel().parent / "toolchain/libexec/hirsel/place-starter"
     place_starter_laws.check_all(starter, oracle, candidate)
     rejected = controls(rows)
     unserved = [name for _, name, _, _ in rows if name is not None]

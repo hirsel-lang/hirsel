@@ -300,16 +300,17 @@ def _stage_generated_units(root: Path, cache) -> dict[Path, str]:
     """Ensure the three generated compiler units exist and are verified before fingerprinting."""
     _ensure_paths()
     import diag_catalogue
-    import lock_witness
+    from tools.compiler_cycle.cache import gen_units
     from tools.compiler_cycle.errors import Refused
 
-    witness_src = root / lock_witness.WITNESS_REL
+    witness_src = root / "crates/hirsel-config-schema/rules/pkg_v1.Lock.witness"
+    witness_rel = Path("compiler/hirsel-cli-args/lock_witness_data.hirsel")
     if witness_src.is_symlink() or not witness_src.is_file():
         raise Refused(f"missing or non-regular lock witness input: {witness_src}")
     for rel, label in (
         (diag_catalogue.UNIT_STAGED_REL, "diagnostic unit"),
         (diag_catalogue.LINKS_STAGED_REL, "rule links unit"),
-        (lock_witness.UNIT_STAGED_REL, "lock witness unit"),
+        (witness_rel, "lock witness unit"),
     ):
         dest = root / rel
         if dest.is_symlink():
@@ -318,7 +319,8 @@ def _stage_generated_units(root: Path, cache) -> dict[Path, str]:
             raise Refused(f"expected a regular {label} file: {dest}")
     try:
         diag_sha, links_sha = diag_catalogue.stage_units(root, cache=cache)
-        witness_dest, witness_sha = lock_witness.stage_unit(root)
+        witness_sha = gen_units(root, write=True)["lock_witness_data"]
+        witness_dest = root / witness_rel
     except (OSError, ValueError, SystemExit) as exc:
         raise Refused(str(exc)) from exc
     staged = {

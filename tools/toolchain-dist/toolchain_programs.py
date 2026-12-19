@@ -521,6 +521,92 @@ def _record_inventory_member(inventory_path, member, generation_path=None):
         _write_atomic(generation_path, (json.dumps(record, separators=(',', ':')) + '\n').encode('utf-8'), 0o600)
 
 
+_DEV_CONTROL_TARGETS = ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin')
+_DEV_CONTROL_IMAGE_LIMIT = 4 << 20
+_DEV_CONTROL_UNITS = (
+    ('std.sha256', 'core/std/sha256.hirsel'),
+    ('std.hex', 'core/std/hex.hirsel'),
+    ('cli_dev_control', 'tools/self-hosting/cli_dev_control.hirsel'),
+    ('main', 'tools/self-hosting/cli_dev_control_main.hirsel'),
+)
+
+
+def _dev_control_grant_flags(target):
+    if target not in _DEV_CONTROL_TARGETS:
+        raise ValueError(f'unsupported dev-control target: {target}')
+    return ('--grant', 'ReadOnlyDir=.', '--grant', 'UnixClient=/proc/self/fd/8', '--grant', 'Clock')
+
+
+def _verify_elf(image, target, *, label='dev-control', limit=_DEV_CONTROL_IMAGE_LIMIT):
+    expected_machine = {
+        'x86_64-unknown-linux-gnu': b'\x3e\x00',
+        'aarch64-unknown-linux-gnu': b'\xb7\x00',
+    }[target]
+    if len(image) < 64 or image[:6] != b'\x7fELF\x02\x01' or image[18:20] != expected_machine:
+        raise ValueError(f'{label} output is not a valid {target} ELF64 image')
+    if len(image) > limit:
+        raise ValueError(f'{label} output of {len(image)} bytes exceeds its {limit}-byte budget')
+    home = os.environ.get('HOME', '')
+    if home and home != '/' and home.encode('utf-8') in image:
+        raise ValueError(f'{label} image leaks user HOME path')
+    with tempfile.TemporaryDirectory(prefix='hirsel-direct-elf-') as tmp:
+        path = Path(tmp) / label
+        path.write_bytes(image)
+        dyn = subprocess.check_output(['readelf', '-dW', str(path)], text=True)
+        needed = [line[line.find('[') + 1:line.find(']')] for line in dyn.splitlines()
+                  if '(NEEDED)' in line and '[' in line and ']' in line]
+        if needed != ['libc.so.6']:
+            raise ValueError(f"{label} DT_NEEDED must be ['libc.so.6'], found {needed}")
+        syms = subprocess.check_output(['readelf', '-sW', str(path)], text=True)
+        for line in syms.splitlines():
+            if 'hirsel_core_' in line:
+                raise ValueError(f'{label} contains unexpected hirsel_core_* symbol: {line.strip()}')
+
+
+def _staged_hirsel_bin(root):
+    override = os.environ.get('HIRSEL_STAGED_BIN')
+    if override:
+        return Path(override)
+    from tools.compiler_cycle.cache import ensure_staged_hirsel
+    return ensure_staged_hirsel(root=root)
+
+
+def _darwin_link_macho(obj_bytes, tbd_bytes, lld, *, lld_sha256=None, root=None):
+    repo = Path(root) if root is not None else Path(__file__).resolve().parents[2]
+    cli = _staged_hirsel_bin(repo)
+    with tempfile.TemporaryDirectory(prefix='hirsel-darwin-link-') as tmp:
+        work = Path(tmp)
+        os.chmod(work, 0o700)
+        obj_path, tbd_path, out_path = work / 'direct.o', work / 'libSystem.tbd', work / 'dev-control'
+        obj_path.write_bytes(obj_bytes)
+        tbd_path.write_bytes(tbd_bytes)
+        cmd = [str(cli), 'self-host', 'darwin-link', '--obj', str(obj_path), '--tbd', str(tbd_path),
+               '--lld', str(lld), '--out', str(out_path), '--repo', str(repo)]
+        if lld_sha256 is not None:
+            cmd.extend(['--lld-sha256', lld_sha256])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ValueError(proc.stderr.strip() or f'hirsel self-host darwin-link failed ({proc.returncode})')
+        return out_path.read_bytes()
+
+
+def _darwin_verify_macho(image, *, image_limit=_DEV_CONTROL_IMAGE_LIMIT, root=None):
+    repo = Path(root) if root is not None else Path(__file__).resolve().parents[2]
+    cli = _staged_hirsel_bin(repo)
+    with tempfile.TemporaryDirectory(prefix='hirsel-darwin-verify-') as tmp:
+        img_path = Path(tmp) / 'dev-control'
+        img_path.write_bytes(image)
+        cmd = [str(cli), 'self-host', 'darwin-verify', '--image', str(img_path),
+               '--image-limit', str(image_limit), '--repo', str(repo), '--json']
+        home = os.environ.get('HOME', '')
+        if home:
+            cmd.extend(['--home', home])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ValueError(proc.stderr.strip() or f'hirsel self-host darwin-verify failed ({proc.returncode})')
+        return json.loads(proc.stdout)
+
+
 def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, shell, shell_sha256,
                         descriptor, lld=None, lld_sha256=None, inventory=None, generation=None):
     """Build and stage a Direct empty-shell helper directly from the release toolchain's
@@ -537,9 +623,8 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
     repo = str(Path(root).resolve())
     if repo not in sys.path:
         sys.path.insert(0, repo)
-    from tools.compiler_cycle import dev_control
 
-    if target not in dev_control.TARGETS:
+    if target not in _DEV_CONTROL_TARGETS:
         raise ValueError(f'unsupported direct helper target for {name}: {target}')
     _check_hex64('driver_sha256', driver_sha256)
     _check_hex64('shell_sha256', shell_sha256)
@@ -569,19 +654,19 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
         stdout = _hirsel_lsp_layout(root_path, driver, shell_bytes, descriptor)
         _read_pinned_file(driver, driver_sha256, 'Direct driver (post-layout)', executable=True)
     else:
-        flags = dev_control.grant_flags(target)
+        flags = _dev_control_grant_flags(target)
         stdout = _dev_control_layout(root_path, driver, driver_sha256, shell_bytes, descriptor, flags)
     if is_darwin:
         _read_pinned_file(lld, lld_sha256, 'Darwin linker (pre-link)', executable=True)
-        image = dev_control.darwin_link_macho(stdout, shell_bytes, lld, lld_sha256=lld_sha256)
+        image = _darwin_link_macho(stdout, shell_bytes, lld, lld_sha256=lld_sha256, root=root_path)
         _read_pinned_file(lld, lld_sha256, 'Darwin linker (post-link)', executable=True)
-        dev_control.darwin_verify_macho(image, image_limit=dev_control.IMAGE_LIMIT)
+        _darwin_verify_macho(image, image_limit=_DEV_CONTROL_IMAGE_LIMIT, root=root_path)
     else:
         image = stdout
         if name == 'hirsel-lsp':
-            dev_control.verify_elf(image, target, label=name, limit=_LSP_IMAGE_LIMIT)
+            _verify_elf(image, target, label=name, limit=_LSP_IMAGE_LIMIT)
         else:
-            dev_control.verify_elf(image, target)
+            _verify_elf(image, target)
     digest = hashlib.sha256(image).hexdigest()
     _write_atomic(output, image, DIRECT_HELPER_MODE)
     member = {
@@ -626,11 +711,11 @@ def stage_direct_helper(name, target, root, output, *, driver, driver_sha256, sh
 
 
 def _dev_control_layout(root_path, driver, driver_sha256, shell_bytes, descriptor, flags):
-    from tools.compiler_cycle import dev_control, session
+    from tools.compiler_cycle import session
 
     resolved = []
     unit_digests = []
-    for module, rel in dev_control.DEV_CONTROL_UNITS:
+    for module, rel in _DEV_CONTROL_UNITS:
         unit_path = root_path / rel
         if unit_path.is_symlink() or not unit_path.is_file():
             raise ValueError(f'direct helper source missing or symlinked: {unit_path}')
@@ -679,17 +764,18 @@ def _hirsel_lsp_layout(root, driver, shell_bytes, descriptor):
     driver, as tools/self-hosting/prepared_build.py builds the checkout's."""
     if str(root / 'tools/self-hosting') not in sys.path:
         sys.path.insert(0, str(root / 'tools/self-hosting'))
-    import diag_catalogue, lock_witness, package_capture, settings_data
-    from tools.compiler_cycle import session
+    import diag_catalogue, package_capture
+    from tools.compiler_cycle import cache as cc_cache, session
     with tempfile.TemporaryDirectory(prefix='hirsel-lsp-generator-') as tmp:
         generator = diag_catalogue.build_generator(str(driver), (shell_bytes, descriptor), Path(tmp) / 'generator', root)
         diag_data = diag_catalogue.run_generator(generator, repo=root)
     diag_catalogue.validate_unit_data(diag_data)
+    cc_cache.gen_units(root, write=True)
     generated = {
         'hirsel-cli-args/diag_data.hirsel': diag_data,
         'hirsel-lsp/rule_links.hirsel': diag_catalogue.rule_links_unit(diag_data),
-        'hirsel-cli-args/lock_witness_data.hirsel': lock_witness.unit_bytes(root),
-        'hirsel-cli-args/settings_data.hirsel': settings_data.unit_bytes(root),
+        'hirsel-cli-args/lock_witness_data.hirsel': (root / 'compiler/hirsel-cli-args/lock_witness_data.hirsel').read_bytes(),
+        'hirsel-cli-args/settings_data.hirsel': (root / 'compiler/hirsel-cli-args/settings_data.hirsel').read_bytes(),
     }
     command = session.isolated_command(driver)
     capture = package_capture.capture(package_capture.compiler_member(command, root / 'compiler', 'hirsel-lsp', generated))

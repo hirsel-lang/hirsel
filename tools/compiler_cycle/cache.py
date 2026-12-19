@@ -158,6 +158,18 @@ def ensure_staged_hirsel(dest: Path | None = None, *, root: Path = ROOT, refresh
     return target / "hirsel"
 
 
+def gen_units(root: Path = ROOT, *, write: bool = True) -> dict:
+    """Generate and verify checkout Hirsel units via native `hirsel self-host gen-units`."""
+    seed = find_hirsel_seed(root)
+    cmd = [str(seed), "self-host", "gen-units"]
+    if write:
+        cmd.append("--write")
+    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Refused(proc.stderr.strip() or f"hirsel self-host gen-units failed ({proc.returncode})")
+    return json.loads(proc.stdout)
+
+
 def fma_object(digest: str) -> Path:
     if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
         raise Refused("invalid baseline FMA pin")

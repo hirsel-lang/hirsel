@@ -502,14 +502,14 @@ class HostProduct(unittest.TestCase):
 
                 with patch.dict(os.environ, {'HIRSEL_CACHE_DIR': '/nonexistent-s5-no-cache'}), \
                      patch('subprocess.run', side_effect=fake_run), \
-                     patch('tools.compiler_cycle.dev_control.verify_elf') as mock_elf, \
-                     patch('tools.compiler_cycle.dev_control.darwin_link_macho', return_value=fake_image) as mock_link, \
-                     patch('tools.compiler_cycle.dev_control.darwin_verify_macho') as mock_macho:
+                     patch.object(toolchain_programs, '_verify_elf') as mock_elf, \
+                     patch.object(toolchain_programs, '_darwin_link_macho', return_value=fake_image) as mock_link, \
+                     patch.object(toolchain_programs, '_darwin_verify_macho') as mock_macho:
                     record = toolchain_programs.stage_direct_helper(
                         'dev-control', target, repo_root, target_out, **kwargs,
                     )
                 if target == 'aarch64-apple-darwin':
-                    mock_link.assert_called_once_with(b'fake-arm64-macho-obj', shell_bytes, lld, lld_sha256=lld_sha)
+                    mock_link.assert_called_once_with(b'fake-arm64-macho-obj', shell_bytes, lld, lld_sha256=lld_sha, root=repo_root)
                     mock_macho.assert_called_once()
                     mock_elf.assert_not_called()
                     self.assertEqual(record['lld_sha256'], lld_sha)

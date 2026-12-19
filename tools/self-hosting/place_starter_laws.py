@@ -21,10 +21,28 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 
-import place_starter
-
 UNSERVED = 70
 UNSERVED_MARKER = b"hirsel: direct cli does not serve new\n"
+
+
+def _select_place_starter(args: list[str]) -> bool:
+    if not args or args[0] != "new":
+        return False
+    place = False
+    literal = False
+    positionals = 0
+    for word in args[1:]:
+        if not literal and word == "--":
+            literal = True
+        elif not literal and word == "--place":
+            if place:
+                return False
+            place = True
+        elif not literal and word.startswith("-") and word != "-":
+            return False
+        else:
+            positionals += 1
+    return place and positionals == 1
 
 
 def _b64url_decode(text: str) -> bytes:
@@ -162,14 +180,14 @@ def check_confinement_and_no_random_on_refusals(starter: Path) -> None:
         ["new", "app", "--place", "--zz"], ["new", "--json", "app", "--place"],
         ["new", "a", "b", "--place"],
     ):
-        assert not place_starter.select_place_starter(argv), f"must not route {argv} to place-starter"
+        assert not _select_place_starter(argv), f"must not route {argv} to place-starter"
     for argv in (
         ["new", "app", "--place"],
         ["new", "--place", "app"],
         ["new", "--place", "--", "app"],
         ["new", "github.com/sam/service", "--place"],
     ):
-        assert place_starter.select_place_starter(argv), f"expected {argv} to route to place-starter"
+        assert _select_place_starter(argv), f"expected {argv} to route to place-starter"
 
     # 3. Kernel-level getrandom check via strace: zero draws on any refusal, exactly one 32-byte draw on success.
     assert shutil.which("strace"), "strace is required to verify non-consumption of randomness"
