@@ -68,7 +68,7 @@ hirsel test . --offline --rerun --fixture evidence=/tmp/retro-out/settled
 intent, a generation, the parties and an amount. Each rule decides whether to apply a
 request, return the prior receipt or refuse it.
 
-`choice` is pure and finite:
+The choice math lives in `std.model` (`core/std/model-choice.hirsel`) and is pure and finite:
 
 - `choose` picks the situation whose worst answer rules out the most distinct candidate
   rules. Ties go to fewer actions, then fewer altered facts, then the first situation.
@@ -77,6 +77,8 @@ request, return the prior receipt or refuse it.
 - `feasible` checks whether one action per visible situation can satisfy every row that
   shares it. On a conflict it returns a reduced witness, which `replays` re-checks.
 
+Their table tests are in `core/std/tests/model_choice.hirsel`.
+
 ```sh
 cd tools/retrospective/exercise
 hirsel test . --offline --rerun --filter /policy/
@@ -84,7 +86,7 @@ hirsel test . --offline --rerun --filter /policy/
 
 The policy tests check:
 
-- all 31 candidate subsets and all 4,096 three-row tables against brute-force oracles;
+- all 31 candidate subsets against a brute-force oracle;
 - pairs of rules with `std.model`: the shortest action sequence on which they first
   disagree, and the exact depth and state bounds at which that sequence is found;
 - that `std.prop` reduces a disagreement to its one essential change and replays it.

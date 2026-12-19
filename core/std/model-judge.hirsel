@@ -1,0 +1,327 @@
+/// Finite memory carried beside each model state while a trace is matched. A path breaks
+/// the rule when `bad` holds for its memory at any point, and stays broken.
+pub type Monitor[S: key, A, M: key + plain] {
+    label: String,
+    start: own fn(S) -> M,
+    step: own fn(M, S, A, S) -> M,
+    bad: own fn(M) -> bool
+}
+
+/// Whether hidden steps after the last observation belong to the judged interval.
+pub type Cut: key = LastSeen | Settled
+
+/// One explanation of the whole trace. `broke` counts the entries matched when the path
+/// first broke the rule, or is `None` for a path that never broke it.
+pub type Explained: key {
+    path: Path,
+    broke: Option[u64]
+}
+
+pub type Judgement[
+    L: key,
+] =
+    Holds(u64, u64)
+    | Breaks(Explained)
+    | Ambiguous(Explained, Explained)
+    | Departs(u64, u64, Reason[L])
+    | Unfinished(u64, Limit, Option[Explained])
+
+type Back: plain = Root(u64) | Hidden(u64, u64) | Shown(u64, u64)
+
+type Product[M: key + plain]: key + plain {
+    state: u64,
+    memory: M,
+    broken: bool
+}
+
+scoped type Frontier[S: key, M: key + plain] {
+    states: map.IndexSet[S],
+    nodes: List[Product[M]],
+    index: Map[Product[M], u64],
+    depths: List[u64],
+    back: List[Back]
+}
+
+fn frontier[S: key, M: key + plain](init: List[S]) -> Frontier[S, M] in init {
+    Frontier(
+        states: map.index_set(init),
+        nodes: list.new(),
+        index: map.new(),
+        depths: list.new(),
+        back: list.new(),
+    )
+}
+
+// The product this state and memory would form, when the frontier lacks it and has room.
+fn placed[S: key, M: key + plain](
+    f: Frontier[S, M],
+    b: Bounds,
+    state: S,
+    memory: M,
+    broken: bool,
+    distance: u64,
+) -> Result[Option[Product[M]], Limit] {
+    let ordinal = match map.index_of(f.states, state) {
+        Some(o) => o,
+        None => map.index_len(f.states),
+    }
+    let p = Product(state: ordinal, memory: memory, broken: broken)
+    if let Some(_) = map.get(f.index, p) {
+        return Ok(None)
+    }
+    if distance > b.depth {
+        return Error(Depth)
+    }
+    if list.len(f.nodes) == b.states {
+        return Error(States)
+    }
+    Ok(Some(p))
+}
+
+fn push[S: key, M: key + plain](mut f: Frontier[S, M], p: Product[M], back: Back, distance: u64) {
+    map.insert(mut f.index, p, list.len(f.nodes))
+    list.push(mut f.nodes, p)
+    list.push(mut f.depths, distance)
+    list.push(mut f.back, back)
+}
+
+fn note(mut cutoff: Option[(u64, Limit)], at: u64, limit: Limit) {
+    if let None = cutoff {
+        cutoff = Some((at, limit))
+    }
+}
+
+fn admit_owned[S: key, M: key + plain](
+    mut f: Frontier[S, M],
+    b: Bounds,
+    take next: S,
+    stepped: (M, bool),
+    back: Back,
+    distance: u64,
+    at: u64,
+    mut cutoff: Option[(u64, Limit)],
+) {
+    match placed(f, b, next, stepped.0, stepped.1, distance) {
+        Ok(Some(p)) => {
+            map.include_owned(mut f.states, take next)
+            push(mut f, p, back, distance)
+        },
+        Ok(None) => {},
+        Error(limit) => note(mut cutoff, at, limit),
+    }
+}
+
+fn breaks[S: key, A, M: key + plain](rule: Monitor[S, A, M], b: Bounds, memory: M) -> bool {
+    boundary_result(bounded(
+        b,
+        "monitor",
+        scoped fn() -> bool {
+            rule.bad(memory)
+        },
+    ))
+}
+
+fn monitor_step[S: key, A, M: key + plain](
+    rule: Monitor[S, A, M],
+    b: Bounds,
+    from: Product[M],
+    prev: S,
+    action: A,
+    next: S,
+) -> (M, bool) {
+    let memory = boundary_result(bounded(
+        b,
+        "monitor",
+        scoped fn() -> M {
+            rule.step(from.memory, prev, action, next)
+        },
+    ))
+    (memory, from.broken || breaks(rule, b, memory))
+}
+
+fn hide[S: key, A, L: key, O: key, M: key + plain](
+    m: Model[S, A],
+    b: Bounds,
+    v: Boundary[S, A, L, O],
+    rule: Monitor[S, A, M],
+    mut f: Frontier[S, M],
+    at: u64,
+    mut cutoff: Option[(u64, Limit)],
+) {
+    let mut i: u64 = 0
+    while i < list.len(f.nodes) {
+        let from = clone(f.nodes[i])
+        let actions = boundary_result(enabled(m, b, discovered(f.states, from.state)))
+        let distance = f.depths[i] + 1
+        for k in 0 .. list.len(actions) {
+            let internal = internal_successor(m, b, v, discovered(f.states, from.state), actions[k])
+            if let Some(take next) = take internal {
+                let stepped = monitor_step(
+                    rule,
+                    b,
+                    from,
+                    discovered(f.states, from.state),
+                    actions[k],
+                    next,
+                )
+                admit_owned(mut f, b, take next, stepped, Hidden(i, k), distance, at, mut cutoff)
+            }
+        }
+        i += 1
+    }
+}
+
+fn shown[S: key, A, L: key, O: key, M: key + plain](
+    m: Model[S, A],
+    b: Bounds,
+    v: Boundary[S, A, L, O],
+    rule: Monitor[S, A, M],
+    from: Frontier[S, M],
+    entry: Seen[L, O],
+    mut to: Frontier[S, M],
+    at: u64,
+    mut cutoff: Option[(u64, Limit)],
+) -> Reason[L] {
+    let mut reason: Reason[L] = NoTransition
+    for i in 0 .. list.len(from.nodes) {
+        let p = from.nodes[i]
+        let state = discovered(from.states, p.state)
+        let actions = boundary_result(enabled(m, b, state))
+        for k in 0 .. list.len(actions) {
+            let next = boundary_result(advance(m, b, state, actions[k]))
+            let Some(seen) = observe(v, b, state, actions[k], next) else {
+                continue
+            }
+            if seen != entry.seen {
+                continue
+            }
+            let label = boundary_result(bounded(
+                b,
+                "label",
+                scoped fn() -> L {
+                    v.label(actions[k])
+                },
+            ))
+            if label == entry.hint {
+                let stepped = monitor_step(rule, b, p, state, actions[k], next)
+                admit_owned(mut to, b, take next, stepped, Shown(i, k), 0, at, mut cutoff)
+            } else if let NoTransition = reason {
+                reason = HintMismatch(take label)
+            }
+        }
+    }
+    take reason
+}
+
+fn trail[S: key, M: key + plain](f: Frontier[S, M]) -> List[(Back, bool)] {
+    let mut out: List[(Back, bool)] = list.with_capacity(list.len(f.nodes))
+    for i in 0 .. list.len(f.nodes) {
+        list.push(mut out, (f.back[i], f.nodes[i].broken))
+    }
+    take out
+}
+
+fn explain(layers: List[List[(Back, bool)]], tip: u64) -> Explained {
+    let mut at = list.len(layers) - 1
+    let mut k = tip
+    let mut reversed: List[u64] = list.new()
+    let mut broke: Option[u64] = None
+    loop {
+        let (back, broken) = layers[at][k]
+        if broken {
+            broke = Some(at)
+        }
+        match back {
+            Root(initial) => {
+                list.reverse(mut reversed)
+                return Explained(path: Path(initial: initial, choices: take reversed), broke: broke)
+            },
+            Hidden(parent, choice) => {
+                list.push(mut reversed, choice)
+                k = parent
+            },
+            Shown(parent, choice) => {
+                list.push(mut reversed, choice)
+                k = parent
+                at -= 1
+            },
+        }
+    }
+}
+
+/// Matches a trace against the model with the rule's monitor carried beside each state,
+/// and says whether the explanations of the trace keep or break the rule. Equal product
+/// states at one position merge; no path is pruned for breaking the rule.
+pub fn judge[S: key, A, L: key, O: key, M: key + plain](
+    m: Model[S, A],
+    b: Bounds,
+    v: Boundary[S, A, L, O],
+    rule: Monitor[S, A, M],
+    cut: Cut,
+    trace: List[Seen[L, O]],
+) -> Judgement[L] {
+    validate(m)
+    let mut cutoff: Option[(u64, Limit)] = None
+    let mut layers: List[List[(Back, bool)]] = list.with_capacity(list.len(trace) + 1)
+    let empty: List[S] = list.new()
+    let mut current: Frontier[S, M] in m, empty = frontier(m.init)
+    for root in 0 .. list.len(m.init) {
+        let state = view m.init[root]
+        let memory = boundary_result(bounded(
+            b,
+            "monitor",
+            scoped fn() -> M {
+                rule.start(state)
+            },
+        ))
+        let broken = breaks(rule, b, memory)
+        match placed(current, b, state, memory, broken, 0) {
+            Ok(Some(p)) => {
+                map.include_source(mut current.states, root)
+                push(mut current, p, Root(root), 0)
+            },
+            Ok(None) => {},
+            Error(limit) => note(mut cutoff, 0, limit),
+        }
+    }
+    let mut widest: u64 = 0
+    for i in 0 .. list.len(trace) {
+        hide(m, b, v, rule, mut current, i, mut cutoff)
+        widest = order.max(widest, list.len(current.nodes))
+        let mut next: Frontier[S, M] in empty = frontier(empty)
+        let reason = shown(m, b, v, rule, current, trace[i], mut next, i + 1, mut cutoff)
+        if list.len(next.nodes) == 0 {
+            return match cutoff {
+                Some((at, limit)) => Unfinished(at, limit, None),
+                None => Departs(i, list.len(current.nodes), take reason),
+            }
+        }
+        list.push(mut layers, trail(current))
+        current = take next
+    }
+    if cut == Settled {
+        hide(m, b, v, rule, mut current, list.len(trace), mut cutoff)
+    }
+    widest = order.max(widest, list.len(current.nodes))
+    let mut safe: Option[u64] = None
+    let mut bad: Option[u64] = None
+    for k in 0 .. list.len(current.nodes) {
+        if current.nodes[k].broken {
+            if let None = bad {
+                bad = Some(k)
+            }
+        } else if let None = safe {
+            safe = Some(k)
+        }
+    }
+    list.push(mut layers, trail(current))
+    match (safe, bad, cutoff) {
+        (Some(s), Some(u), _) => Ambiguous(explain(layers, s), explain(layers, u)),
+        (Some(s), None, Some((at, limit))) => Unfinished(at, limit, Some(explain(layers, s))),
+        (None, Some(u), Some((at, limit))) => Unfinished(at, limit, Some(explain(layers, u))),
+        (None, None, Some((at, limit))) => Unfinished(at, limit, None),
+        (Some(_), None, None) => Holds(list.len(trace), widest),
+        (None, Some(u), None) => Breaks(explain(layers, u)),
+        (None, None, None) => fail("model: judge: no final state"),
+    }
+}

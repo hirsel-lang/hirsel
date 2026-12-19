@@ -1,0 +1,439 @@
+// A client sends up to two requests. The server may apply a queued request or absorb it
+// as a duplicate of an earlier one; either way it queues a reply, which may be lost.
+// `Stall` is a hidden cycle. Sends, acknowledgements and audits of the applied count are
+// visible.
+type Retry: key {
+    sent: u64,
+    queued: u64,
+    applied: u64,
+    replies: u64,
+    acked: u64,
+    busy: bool
+}
+
+type Step: key = Begin | Send | Apply | Absorb | Drop | Ack | Stall | Audit
+
+fn retry_model() -> std.model.Model[Retry, Step] {
+    std.model.Model(
+        init: [Retry(sent: 0, queued: 0, applied: 0, replies: 0, acked: 0, busy: false)],
+        start: Begin,
+        actions: fn(s: Retry, mut out: List[Step]) {
+            if s.sent < 2 {
+                list.push(mut out, Send)
+            }
+            if s.queued > 0 {
+                list.push(mut out, Apply)
+                if s.applied > 0 {
+                    list.push(mut out, Absorb)
+                }
+            }
+            if s.replies > 0 {
+                list.push(mut out, Drop)
+                list.push(mut out, Ack)
+            }
+            list.push(mut out, Stall)
+            list.push(mut out, Audit)
+        },
+        step: fn(s: Retry, a: Step) -> Retry {
+            let mut n = clone(s)
+            match a {
+                Send => {
+                    n.sent += 1
+                    n.queued += 1
+                },
+                Apply => {
+                    n.queued -= 1
+                    n.applied += 1
+                    n.replies += 1
+                },
+                Absorb => {
+                    n.queued -= 1
+                    n.replies += 1
+                },
+                Drop => {
+                    n.replies -= 1
+                },
+                Ack => {
+                    n.replies -= 1
+                    n.acked += 1
+                },
+                Stall => {
+                    n.busy = !n.busy
+                },
+                Begin | Audit => {},
+            }
+            take n
+        },
+        done: fn(_s: Retry) -> bool {
+            false
+        },
+        always: list.new(),
+        sometimes: [
+            std.model.Sometimes(
+                label: string.from("acked"),
+                holds: fn(s: Retry) -> bool {
+                    s.acked > 0
+                },
+            ),
+        ],
+        sometimes_step: list.new(),
+        show: fn(_a: Step, mut out: String) {
+            string.push(mut out, "step")
+        },
+    )
+}
+
+fn seen_by(a: Step, next: Retry) -> Option[u64] {
+    match a {
+        Send => Some(next.sent),
+        Ack => Some(next.acked),
+        Audit => Some(next.applied),
+        _ => None,
+    }
+}
+
+fn boundary() -> std.model.Boundary[Retry, Step, Step, u64] {
+    std.model.Boundary(
+        label: fn(a: Step) -> Step {
+            a
+        },
+        observe: fn(_prev: Retry, a: Step, next: Retry) -> Option[u64] {
+            seen_by(a, next)
+        },
+        show: fn(_hint: Step, seen: u64, mut out: String) {
+            string.push(mut out, "\(seen)")
+        },
+    )
+}
+
+fn at_most_once() -> std.model.Monitor[Retry, Step, u64] {
+    std.model.Monitor(
+        label: string.from("at most once"),
+        start: fn(_s: Retry) -> u64 {
+            0
+        },
+        step: fn(count: u64, _prev: Retry, a: Step, _next: Retry) -> u64 {
+            if a == Apply && count < 2 {
+                count + 1
+            } else {
+                count
+            }
+        },
+        bad: fn(count: u64) -> bool {
+            count >= 2
+        },
+    )
+}
+
+fn bounds(depth: u64, states: u64) -> std.model.Bounds {
+    std.model.Bounds(depth: depth, states: states, step_steps: 100000, step_bytes: 1 << 20)
+}
+
+fn judged(
+    trace: List[std.model.Seen[Step, u64]],
+    cut: std.model.Cut,
+    depth: u64,
+    states: u64,
+) -> std.model.Judgement[Step] {
+    std.model.judge(retry_model(), bounds(depth, states), boundary(), at_most_once(), cut, trace)
+}
+
+fn seen(hint: Step, value: u64) -> std.model.Seen[Step, u64] {
+    std.model.Seen(hint: hint, seen: value)
+}
+
+fn traces() -> List[List[std.model.Seen[Step, u64]]] {
+    let twice: List[
+        std.model.Seen[Step, u64],
+    ] = [seen(Send, 1), seen(Send, 2), seen(Ack, 1), seen(Ack, 2)]
+    let mut audited_once = clone(twice)
+    list.push(mut audited_once, seen(Audit, 1))
+    let mut audited_twice = clone(twice)
+    list.push(mut audited_twice, seen(Audit, 2))
+    let empty: List[std.model.Seen[Step, u64]] = list.new()
+    [
+        take twice,
+        take audited_once,
+        take audited_twice,
+        [seen(Send, 1), seen(Ack, 1)],
+        [seen(Send, 1), seen(Send, 2)],
+        [seen(Send, 1), seen(Send, 2), seen(Ack, 1)],
+        [seen(Send, 1), seen(Audit, 1), seen(Send, 2), seen(Ack, 1), seen(Ack, 2)],
+        [seen(Ack, 1)],
+        [seen(Send, 1), seen(Send, 1)],
+        [seen(Audit, 1)],
+        take empty,
+    ]
+}
+
+type Found {
+    safe: bool,
+    bad: bool,
+    reach: u64
+}
+
+// Independent oracle: every action sequence up to `limit` long whose observations stay a
+// prefix of the trace, counting applications along each sequence.
+fn enumerate(
+    m: std.model.Model[Retry, Step],
+    trace: List[std.model.Seen[Step, u64]],
+    cut: std.model.Cut,
+    s: Retry,
+    matched: u64,
+    applies: u64,
+    visible: bool,
+    left: u64,
+    mut found: Found,
+) {
+    if matched > found.reach {
+        found.reach = matched
+    }
+    // LastSeen ends the interval at the last observation, or at the start for no trace.
+    let ended = cut == Settled
+        || if list.len(trace) == 0 {
+            left == list.len(trace) + 4
+        } else {
+            visible
+        }
+    if matched == list.len(trace) && ended {
+        if applies >= 2 {
+            found.bad = true
+        } else {
+            found.safe = true
+        }
+    }
+    if left == 0 || (cut == LastSeen && matched == list.len(trace)) {
+        return
+    }
+    let mut actions: List[Step] = list.new()
+    m.actions(s, mut actions)
+    for a in actions {
+        let next = m.step(s, a)
+        let counted = if a == Apply {
+            applies + 1
+        } else {
+            applies
+        }
+        match seen_by(a, next) {
+            None => enumerate(m, trace, cut, next, matched, counted, false, left - 1, mut found),
+            Some(value) => {
+                if matched < list.len(trace)
+                    && trace[matched].hint == a
+                    && trace[matched].seen == value {
+                    enumerate(m, trace, cut, next, matched + 1, counted, true, left - 1, mut found)
+                }
+            },
+        }
+    }
+}
+
+fn oracle(trace: List[std.model.Seen[Step, u64]], cut: std.model.Cut) -> Found {
+    let m = retry_model()
+    let mut found = Found(safe: false, bad: false, reach: 0)
+    enumerate(m, trace, cut, clone(m.init[0]), 0, 0, false, list.len(trace) + 4, mut found)
+    take found
+}
+
+// Replays an explanation step by step and returns the entries matched when its second
+// application happened, or `None` when it never applied twice.
+fn replayed(
+    e: std.model.Explained,
+    trace: List[std.model.Seen[Step, u64]],
+    cut: std.model.Cut,
+) -> Option[Option[u64]] {
+    let m = retry_model()
+    if e.path.initial != 0 {
+        return None
+    }
+    let mut s = clone(m.init[0])
+    let mut matched = 0u64
+    let mut applies = 0u64
+    let mut broke: Option[u64] = None
+    let mut last_visible = false
+    for choice in e.path.choices {
+        let mut actions: List[Step] = list.new()
+        m.actions(s, mut actions)
+        if choice >= list.len(actions) {
+            return None
+        }
+        let a = actions[choice]
+        let next = m.step(s, a)
+        last_visible = false
+        if let Some(value) = seen_by(a, next) {
+            if matched >= list.len(trace)
+                || trace[matched].hint != a
+                || trace[matched].seen != value {
+                return None
+            }
+            matched += 1
+            last_visible = true
+        }
+        if a == Apply {
+            applies += 1
+            if applies == 2 {
+                broke = Some(matched)
+            }
+        }
+        s = take next
+    }
+    if matched != list.len(trace) || (cut == LastSeen && list.len(trace) > 0 && !last_visible) {
+        return None
+    }
+    Some(broke)
+}
+
+fn explains(
+    e: std.model.Explained,
+    trace: List[std.model.Seen[Step, u64]],
+    cut: std.model.Cut,
+) -> bool {
+    replayed(e, trace, cut) == Some(e.broke)
+}
+
+@test
+fn judgements_match_exhaustive_enumeration() {
+    let cuts: List[std.model.Cut] = [LastSeen, Settled]
+    let mut kinds: List[u64] = [0, 0, 0, 0]
+    for trace in traces() {
+        for cut in cuts {
+            let want = oracle(trace, cut)
+            match judged(trace, cut, 12, 4096) {
+                Holds(entries, widest) => {
+                    assert(want.safe && !want.bad && entries == list.len(trace) && widest > 0)
+                    kinds[0] += 1
+                },
+                Breaks(e) => {
+                    assert(!want.safe && want.bad && e.broke != None && explains(e, trace, cut))
+                    kinds[1] += 1
+                },
+                Ambiguous(safe, bad) => {
+                    assert(want.safe && want.bad)
+                    assert(safe.broke == None && explains(safe, trace, cut))
+                    assert(bad.broke != None && explains(bad, trace, cut))
+                    kinds[2] += 1
+                },
+                Departs(at, width, _) => {
+                    assert(!want.safe && !want.bad && at == want.reach && width > 0)
+                    kinds[3] += 1
+                },
+                Unfinished(_, _, _) => fail("unbounded search was cut"),
+            }
+        }
+    }
+    // Each verdict is exercised.
+    for n in kinds {
+        assert(n > 0)
+    }
+}
+
+@test
+fn named_judgements() {
+    let twice: List[
+        std.model.Seen[Step, u64],
+    ] = [seen(Send, 1), seen(Send, 2), seen(Ack, 1), seen(Ack, 2)]
+    // Two identical successes: one application or two.
+    let Ambiguous(one, two) = judged(clone(twice), LastSeen, 8, 4096) else {
+        fail("identical replies")
+    }
+    assert(one.broke == None && two.broke != None)
+    let mut late = clone(twice)
+    list.push(mut late, seen(Audit, 1))
+    let Holds(5, _) = judged(clone(late), LastSeen, 8, 4096) else {
+        fail("a late audit removes the duplicate")
+    }
+    late[4] = seen(Audit, 2)
+    let Breaks(e) = judged(clone(late), LastSeen, 8, 4096) else {
+        fail("an audit of two applications")
+    }
+    // The second application needs the second send and precedes the audit.
+    assert(e.broke == Some(2) || e.broke == Some(3) || e.broke == Some(4))
+    // The interval either ends at the second send or takes in the hidden steps after it.
+    let sends: List[std.model.Seen[Step, u64]] = [seen(Send, 1), seen(Send, 2)]
+    let Holds(2, _) = judged(clone(sends), LastSeen, 8, 4096) else {
+        fail("closed at the last observation")
+    }
+    let Ambiguous(_, after) = judged(clone(sends), Settled, 8, 4096) else {
+        fail("settled after the last observation")
+    }
+    assert(after.broke == Some(2))
+    // Before any send only the hidden stall can happen, so two states. Nothing there
+    // yields 3, and only the send yields 1.
+    let Departs(0, 2, NoTransition) = judged([seen(Ack, 3)], LastSeen, 8, 4096) else {
+        fail("a value nothing yields")
+    }
+    let Departs(0, 2, HintMismatch(Send)) = judged([seen(Audit, 1)], LastSeen, 8, 4096) else {
+        fail("a value seen only under another label")
+    }
+}
+
+fn ambiguous(j: std.model.Judgement[Step]) -> bool {
+    if let Ambiguous(_, _) = j {
+        return true
+    }
+    false
+}
+
+fn same(take a: std.model.Judgement[Step], take b: std.model.Judgement[Step]) -> bool {
+    match (a, b) {
+        (Holds(n, w), Holds(m, x)) => n == m && w == x,
+        (Breaks(e), Breaks(f)) => e == f,
+        (Departs(i, w, NoTransition), Departs(j, x, NoTransition)) => i == j && w == x,
+        (
+            Departs(i, w, HintMismatch(h)),
+            Departs(j, x, HintMismatch(g))
+        ) => i == j && w == x && h == g,
+        _ => false,
+    }
+}
+
+fn decisive(j: std.model.Judgement[Step]) -> bool {
+    if let Unfinished(_, _, _) = j {
+        return false
+    }
+    true
+}
+
+@test
+fn limits_below_the_required_reach_leave_it_unfinished() {
+    let cuts: List[std.model.Cut] = [LastSeen, Settled]
+    for trace in traces() {
+        for cut in cuts {
+            let full = judged(trace, cut, 12, 4096)
+            for states in 0u64 .. 24 {
+                let j = judged(trace, cut, 12, states)
+                match j {
+                    Unfinished(at, limit, found) => {
+                        assert(limit == States && at <= list.len(trace))
+                        if let Some(e) = found {
+                            assert(explains(e, trace, cut))
+                        }
+                    },
+                    // Two opposing explanations decide even a truncated search.
+                    Ambiguous(safe, bad) => {
+                        assert(explains(safe, trace, cut) && explains(bad, trace, cut))
+                        assert(ambiguous(full))
+                    },
+                    _ => assert(same(clone(j), clone(full))),
+                }
+            }
+            assert(decisive(judged(trace, cut, 12, 23)))
+            if let Holds(_, widest) = full {
+                assert(!decisive(judged(trace, cut, 12, widest - 1)))
+                assert(same(judged(trace, cut, 12, widest), clone(full)))
+            }
+            let mut reached = false
+            for depth in 0u64 .. 12 {
+                let j = judged(trace, cut, depth, 4096)
+                if decisive(j) {
+                    reached = true
+                } else {
+                    let Unfinished(_, Depth, _) = j else {
+                        fail("a depth cut reported another limit")
+                    }
+                    assert(!reached)
+                }
+            }
+            assert(reached)
+        }
+    }
+}

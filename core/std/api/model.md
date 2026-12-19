@@ -422,6 +422,116 @@ model: conforms: incomplete at entry 4: more than 64 compatible states
 No reverse direction exists in this version. Driving model-chosen actions back into a
 shell needs a per-program driver, and none exists yet.
 
+## Judging a trace against a rule
+
+```hirsel
+pub type Monitor[S: key, A, M: key + plain] {
+    label: String,
+    start: own fn(S) -> M,
+    step: own fn(M, S, A, S) -> M,
+    bad: own fn(M) -> bool
+}
+pub type Cut: key = LastSeen | Settled
+pub type Explained: key { path: Path, broke: Option[u64] }
+pub type Judgement[L: key] =
+    Holds(u64, u64)
+    | Breaks(Explained)
+    | Ambiguous(Explained, Explained)
+    | Departs(u64, u64, Reason[L])
+    | Unfinished(u64, Limit, Option[Explained])
+pub fn judge[S: key, A, L: key, O: key, M: key + plain](m: Model[S, A], b: Bounds, v: Boundary[S, A, L, O], rule: Monitor[S, A, M], cut: Cut, trace: List[Seen[L, O]]) -> Judgement[L]
+```
+
+`conforms` asks whether some model path explains a trace. `judge` asks whether the
+paths that explain it keep a rule, when the trace does not show every step the rule
+depends on. The walk is the compatible-set walk of `conforms`, with the rule's memory
+carried beside each state:
+
+- `start` gives a root's memory. `step` folds every transition, internal or
+  observable, into it. A path **breaks** the rule once `bad` holds for its memory, and
+  stays broken.
+- Two paths that reach the same state with the same memory and the same broken flag at
+  one position merge. No path is dropped because it broke the rule.
+- With `LastSeen` the judged interval ends at the last observation. With `Settled` it
+  also takes the internal steps after it.
+
+The result:
+
+- `Holds(entries, widest)`: every explanation keeps the rule. `widest` is the largest
+  compatible set, counting memory.
+- `Breaks(e)`: every explanation breaks it, and `e` is one of them.
+- `Ambiguous(keeps, breaks)`: the trace has explanations of both kinds. The observable
+  boundary cannot decide the rule, and both paths are given.
+- `Departs(i, width, reason)`: no model path explains the trace. The fields are those of
+  `Diverged`.
+- `Unfinished(i, limit, found)`: a bound cut the walk at entry `i`, which is a final
+  verdict only when it is `Ambiguous`. `found` is an explanation reached before the cut,
+  when there is one.
+
+`Ambiguous` survives a cut because both its explanations are real paths. `Holds` and
+`Breaks` are never reported from a capped walk, because a dropped state could have
+been the other kind.
+
+`Explained.path` is a tape in the format of [replay](#paths-tokens-and-replay): an
+initial index, then each action's index in its state's `actions`, hidden and
+observable steps alike. `broke` counts the entries matched when the path first broke
+the rule. Results are deterministic: states, memory and actions are visited in order,
+and the first safe and first broken final states are explained.
+
+`b.states` caps the products at one position. `b.depth` caps the internal steps
+between two observations. The monitor runs under `step_steps` and `step_bytes` as the
+handlers do, and a monitor failure raises out of `judge`.
+
+## Choosing a question
+
+```hirsel
+pub type Cost: key { actions: u64, altered: u64 }
+pub type Scope: key = Exhaustive | Sampled
+pub type Report: key { candidates: u64, distinct: u64, cases: u64, scope: Scope }
+pub type Question: key { case: u64, largest: u64, groups: u64 }
+pub type Selection: key = Ask(Question, Report) | Alike(Report) | NoCandidates | Malformed(u64) | Oversized
+pub fn choose[O: key + plain](rows: List[List[O]], costs: List[Cost], scope: Scope) -> Selection
+pub type Answer[O: key + plain]: key = Skip | NeedsContext | Permit(List[O])
+pub type Narrowed: key = Unchanged | Undecidable | Remaining(List[u64]) | Revisit
+pub fn narrow[O: key + plain](rows: List[List[O]], case: u64, answer: Answer[O]) -> Narrowed
+```
+
+Each row of `rows` is one candidate's outcome on every case. `choose` picks the case
+whose worst answer rules out the most distinct candidates. `largest` is the number of
+distinct candidates that answer still leaves, and `groups` is the number of distinct
+outcomes on that case. Ties go to fewer actions, then fewer altered facts, then the
+first case. Copies of a candidate do not change the choice.
+
+- `Alike` means no case separates the candidates. It is an equivalence only under an
+  `Exhaustive` scope.
+- `Malformed(i)` names the first row whose length differs from `costs`.
+- `Oversized` means more than `CANDIDATES_MAX` candidates or `CASES_MAX` cases.
+
+`narrow` keeps the candidates whose outcome on `case` is permitted. A skip, or a case
+outside a row, leaves them `Unchanged`, and `NeedsContext` gives `Undecidable`.
+`Revisit` means no candidate is permitted, which questions the candidates or the
+assumptions, not the answer.
+
+```hirsel
+pub type Row[V: key + plain, A: key + plain]: key { visible: V, allowed: List[A] }
+pub type Enumeration: key = Complete | Partial
+pub type Witness[V: key + plain, A: key + plain]: key { visible: V, group: List[u64], rows: List[u64], obligations: List[List[A]] }
+pub type Feasibility[V: key + plain, A: key + plain]: key = Possible(List[(V, A)]) | Conflict(Witness[V, A]) | Unsettled(Option[Witness[V, A]]) | NoRows | Unknown(u64) | Invalid | TooMany
+pub fn feasible[V: key + plain, A: key + plain](domain: List[A], rows: List[Row[V, A]], enumeration: Enumeration) -> Feasibility[V, A]
+pub fn replays[V: key + plain, A: key + plain](domain: List[A], rows: List[Row[V, A]], w: Witness[V, A]) -> bool
+```
+
+`feasible` asks whether one decision, which sees only `visible`, can pick an action
+from `domain` that every row with that view allows. `Possible` gives one action per
+view. `Conflict` gives a view whose rows share no action, reduced by deletion to a
+smallest conflicting subset. Only a `Complete` enumeration is definitive. A `Partial`
+one gives `Unsettled`, with the conflict when it found one. With no rows, a complete
+enumeration gives `NoRows`. `Unknown(i)` names a row that allows an action outside
+`domain`. `Invalid` is an empty domain, a repeated action or more than `ACTIONS_MAX`
+actions. `TooMany` is more than `ROWS_MAX` rows or a row allowing more than
+`ACTIONS_MAX` actions. `replays` re-checks a witness against the rows, independently
+of `feasible`.
+
 ## Example: a counter
 
 ```hirsel
