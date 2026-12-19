@@ -1,0 +1,851 @@
+// Filesystem helpers (under Dir=.), workspace/lock parsing, LockArchive decoding,
+// and `hirsel vendor` / `hirsel vendor import` handlers.
+
+const LOCK_TOOLCHAIN: u8 = 0u8
+
+const LOCK_MEMBER: u8 = 1u8
+
+const LOCK_PUBLISHED: u8 = 2u8
+
+const DEP_TOOLCHAIN: u8 = 0u8
+
+const DEP_PATH: u8 = 1u8
+
+const DEP_PUBLISHED: u8 = 2u8
+
+type LockRow {
+    id: String,
+    kind: u8,
+    version: String,
+    dir: String,
+    root: Option[Inline[u8, 32]],
+    source_kind: String,
+    source_arg: String,
+    source_display: String,
+    edges: List[String],
+}
+
+type ManifestDep {
+    alias: String,
+    kind: u8,
+    package_name: String,
+    major: u32,
+    path: String,
+    root: Option[Inline[u8, 32]],
+    locator_kind: String,
+    locator_arg: String,
+}
+
+type ManifestPkg {
+    id: String,
+    name: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: String,
+    version_str: String,
+    min_hirsel: (u32, u32, u32),
+    dir_rel: String,
+    sources: List[(String, List[String])],
+    deps: List[ManifestDep],
+    assets: List[String],
+    has_foreign: bool,
+    has_driver: bool,
+}
+
+type LoadedWorkspace {
+    root_rel: String,
+    selected_idx: Option[u64],
+    members: List[ManifestPkg],
+    by_id: Map[String, u64],
+    by_dir: Map[String, u64],
+}
+
+fn norm_dir_rel(given: String) -> Option[String] {
+    if string.is_empty(given) || given == "." {
+        return Some("")
+    }
+    let b = string.as_bytes(given)
+    let n = list.len(b)
+    if b[0] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            let part = string.slice(given, start, i)
+            if part == ".." {
+                return None
+            }
+            if !string.is_empty(part) && part != "." {
+                list.push(mut parts, clone(part))
+            }
+            start = i + 1
+        } else if b[i] == 0u8 {
+            return None
+        }
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+fn norm_file_rel(given: String) -> Option[String] {
+    let Some(take rel) = norm_dir_rel(given) else {
+        return None
+    }
+    if string.is_empty(rel) {
+        return None
+    }
+    Some(take rel)
+}
+
+fn split_rel_file(given: String) -> Option[(String, String)] {
+    let Some(take rel) = norm_file_rel(given) else {
+        return None
+    }
+    let b = string.as_bytes(rel)
+    let n = list.len(b)
+    let mut cut = n
+    for i in 0u64 .. n {
+        if b[i] == b'/' {
+            cut = i
+        }
+    }
+    if cut == n {
+        return Some(("", clone(rel)))
+    }
+    let parent = clone(string.slice(rel, 0, cut))
+    let leaf = clone(string.slice(rel, cut + 1, n))
+    if string.is_empty(leaf) {
+        return None
+    }
+    Some((take parent, take leaf))
+}
+
+fn join_rel(prefix: String, name: String) -> String {
+    if string.is_empty(prefix) || prefix == "." {
+        return clone(name)
+    }
+    if string.is_empty(name) || name == "." {
+        return clone(prefix)
+    }
+    "\(prefix)/\(name)"
+}
+
+fn resolve_rel_from(base_dir: String, rel_path: String) -> Option[String] {
+    let b = string.as_bytes(rel_path)
+    if list.is_empty(b) || b[0] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    if !string.is_empty(base_dir) {
+        let bb = string.as_bytes(base_dir)
+        let mut s = 0u64
+        for i in 0u64 .. list.len(bb) + 1 {
+            if i == list.len(bb) || bb[i] == b'/' {
+                let p = string.slice(base_dir, s, i)
+                if !string.is_empty(p) && p != "." {
+                    list.push(mut parts, clone(p))
+                }
+                s = i + 1
+            }
+        }
+    }
+    let mut s = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == b'/' {
+            let p = string.slice(rel_path, s, i)
+            if p == ".." {
+                if list.is_empty(parts) {
+                    return None
+                }
+                let _ = list.pop(mut parts)
+            } else if !string.is_empty(p) && p != "." {
+                list.push(mut parts, clone(p))
+            }
+            s = i + 1
+        } else if b[i] == 0u8 {
+            return None
+        }
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push_char(mut out, '/')
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+fn io_err_msg(err: IoError) -> String {
+    match err {
+        NotFound => "No such file or directory",
+        Denied => "Permission denied",
+        Exists => "File exists",
+        Closed => "File closed",
+        NoSpace => "No space left",
+        Other(code) => "os error \(code)",
+    }
+}
+
+fn read_regular_bounded(
+    d: Dir,
+    display: String,
+    rel: String,
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    let st = match host.stat(d, rel) {
+        Ok(s) => s,
+        Error(e) => return Error(io_err_msg(e)),
+    }
+    match st.kind {
+        File => {},
+        _ => return Error("expected a regular file"),
+    }
+    if st.size > limit {
+        return Error("over the limit of \(limit) bytes")
+    }
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, rel, limit) {
+        Ok(()) => Ok(take raw),
+        Error(TooLarge(_)) => Error("over the limit of \(limit) bytes"),
+        Error(ReadError(Io(e))) => Error(io_err_msg(e)),
+        Error(ReadError(NotUtf8)) => Error("cannot read \(display)"),
+    }
+}
+
+fn read_optional_regular(d: Dir, rel: String, limit: u64) -> Result[Option[Bytes], String] waits {
+    match host.stat(d, rel) {
+        Ok(st) => match st.kind {
+            File => {},
+            _ => return Error("\(rel): expected a regular file"),
+        },
+        Error(NotFound) => return Ok(None),
+        Error(e) => return Error("\(rel): \(io_err_msg(e))"),
+    }
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, rel, limit) {
+        Ok(()) => Ok(Some(take raw)),
+        Error(TooLarge(_)) => Error("\(rel): over the limit of \(limit) bytes"),
+        Error(ReadError(Io(e))) => Error("\(rel): \(io_err_msg(e))"),
+        Error(ReadError(NotUtf8)) => Error("\(rel): read failed"),
+    }
+}
+
+fn open_or_create_parent(d: Dir, parent_rel: String, create: bool) -> Result[Dir, String] waits {
+    if string.is_empty(parent_rel) {
+        return Ok(d)
+    }
+    if create {
+        match std.dir.create_dir_all(d, parent_rel) {
+            Ok(sub) => Ok(sub),
+            Error(e) => Error(io_err_msg(e)),
+        }
+    } else {
+        match std.dir.narrow(d, parent_rel) {
+            Ok(sub) => Ok(sub),
+            Error(e) => Error(io_err_msg(e)),
+        }
+    }
+}
+
+fn atomic_write_rel(
+    d: Dir,
+    parent_rel: String,
+    leaf: String,
+    data: Bytes,
+) -> Result[(), String] waits {
+    let parent = open_or_create_parent(d, parent_rel, false)?
+    match std.file.replace(parent, leaf, data) {
+        Ok(()) => Ok(()),
+        Error(NotReplaced(e)) => Error(io_err_msg(e)),
+        Error(Unsynced(e)) => Error(io_err_msg(e)),
+    }
+}
+
+fn publish_staged_dir(
+    parent: Dir,
+    stage_name: String,
+    target_leaf: String,
+) -> Result[(), String] waits {
+    let target_ok = match host.stat(parent, target_leaf) {
+        Error(NotFound) => true,
+        Ok(st) => match st.kind {
+            Directory => {
+                let mut entries: List[std.dir.Entry] = list.new()
+                match std.dir.list(parent, mut entries, Some(clone(target_leaf))) {
+                    Ok(()) => list.is_empty(entries),
+                    Error(_) => false,
+                }
+            },
+            _ => false,
+        },
+        Error(_) => false,
+    }
+    if !target_ok {
+        let _ = std.dir.remove_all(parent, stage_name)
+        return Error("requires an absent or empty directory")
+    }
+    let Ok(from_c) = host.component(clone(string.as_bytes(stage_name))) else {
+        let _ = std.dir.remove_all(parent, stage_name)
+        return Error("invalid staging directory name")
+    }
+    let Ok(to_c) = host.component(clone(string.as_bytes(target_leaf))) else {
+        let _ = std.dir.remove_all(parent, stage_name)
+        return Error("invalid target directory name")
+    }
+    if let Error(e) = host.rename_dir_component(parent, from_c, to_c) {
+        let _ = std.dir.remove_all(parent, stage_name)
+        return Error("requires an absent or empty directory: \(io_err_msg(e))")
+    }
+    let _ = host.sync_dir(parent)
+    Ok(())
+}
+
+fn materialize_store_dir(
+    d: Dir,
+    parent_rel: String,
+    target_leaf: String,
+    create_parent: bool,
+    entries: List[(Inline[u8, 32], Bytes)],
+    git_records: List[(String, Inline[u8, 32])],
+) -> Result[(), String] waits {
+    let parent = open_or_create_parent(d, parent_rel, create_parent)?
+    let mut stage_name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut stage_name, ".hirsel-stage-")
+    let stage = match std.dir.create_temp(parent, mut stage_name) {
+        Ok(dir) => dir,
+        Error(e) => return Error(io_err_msg(e)),
+    }
+    for item in entries {
+        let (root, encoded) = view item
+        let hex = hex_of(root)
+        let shard = clone(string.slice(hex, 0, 2))
+        let rest = clone(string.slice(hex, 2, 64))
+        let shard_dir = match std.dir.create_dir_all(stage, shard) {
+            Ok(sd) => sd,
+            Error(e) => {
+                let _ = std.dir.remove_all(parent, stage_name)
+                return Error(io_err_msg(e))
+            },
+        }
+        if let Error(_) = std.file.replace(shard_dir, rest, clone(encoded)) {
+            let _ = std.dir.remove_all(parent, stage_name)
+            return Error("failed to write store entry")
+        }
+    }
+    if !list.is_empty(git_records) {
+        let git_dir = match std.dir.create_dir_all(stage, "git") {
+            Ok(gd) => gd,
+            Error(e) => {
+                let _ = std.dir.remove_all(parent, stage_name)
+                return Error(io_err_msg(e))
+            },
+        }
+        for rec in git_records {
+            let (source, root) = view rec
+            let digest = std.sha256.hash(clone(string.as_bytes(source)))
+            let mut raw_root: Bytes = list.with_capacity(32)
+            write_digest(mut raw_root, root)
+            if let Error(_) = std.file.replace(git_dir, hex_of(digest), take raw_root) {
+                let _ = std.dir.remove_all(parent, stage_name)
+                return Error("failed to write git commit record")
+            }
+        }
+    }
+    publish_staged_dir(parent, stage_name, target_leaf)
+}
+
+fn cfg_is(doc: source.hcfg.Document, id: source.hcfg.NodeId, kind: u8, name: String) -> bool {
+    let n = source.hcfg.node(doc, id)
+    n.kind == kind && source.lex.spelled(doc.source, source.hcfg.token(doc, n.token).span, name)
+}
+
+fn cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL {
+        return None
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    let mut data: Bytes = list.new()
+    if tok.kind != source.lex.STRING || !source.lex.decode(doc.source, tok, mut data, 65536) {
+        return None
+    }
+    match string.from_utf8(take data) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn cfg_u32(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[u32] {
+    let n = source.hcfg.node(doc, id)
+    if n.kind != source.hcfg.LITERAL {
+        return None
+    }
+    let Ok(
+        v,
+    ) = source.number.integer(
+        doc.source,
+        source.hcfg.token(doc, n.token),
+        source.number.U32,
+        false,
+    ) else {
+        return None
+    }
+    Some(int.narrow(v.magnitude))
+}
+
+fn cfg_some(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[source.hcfg.NodeId] {
+    if cfg_is(doc, id, source.hcfg.CALL, "Some") && source.hcfg.node(doc, id).count == 1 {
+        return Some(source.hcfg.child(doc, id, 0))
+    }
+    None
+}
+
+fn split_pkg_id(id: String) -> Option[(String, u32)] {
+    let b = string.as_bytes(id)
+    let mut at = list.len(b)
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'@' {
+            if at != list.len(b) {
+                return None
+            }
+            at = i
+        }
+    }
+    if at == 0 || at + 1 >= list.len(b) {
+        return None
+    }
+    let name = clone(string.slice(id, 0, at))
+    let Ok(maj) = int.parse_decimal_span(b, at + 1, list.len(b), 4294967295) else {
+        return None
+    }
+    Some((take name, int.narrow(maj)))
+}
+
+fn parse_semver(ver: String) -> Option[(u32, u32, u32, String)] {
+    let b = string.as_bytes(ver)
+    let n = list.len(b)
+    let mut d1 = n
+    let mut d2 = n
+    let mut dash = n
+    for i in 0u64 .. n {
+        if b[i] == b'-' {
+            dash = i
+            break
+        }
+        if b[i] == b'.' {
+            if d1 == n {
+                d1 = i
+            } else if d2 == n {
+                d2 = i
+            } else {
+                return None
+            }
+        }
+    }
+    if d1 == 0 || d1 >= d2 || d2 + 1 >= dash {
+        return None
+    }
+    let Ok(maj) = int.parse_decimal_span(b, 0, d1, 4294967295) else {
+        return None
+    }
+    let Ok(min) = int.parse_decimal_span(b, d1 + 1, d2, 4294967295) else {
+        return None
+    }
+    let Ok(pat) = int.parse_decimal_span(b, d2 + 1, dash, 4294967295) else {
+        return None
+    }
+    let pre = if dash < n {
+        clone(string.slice(ver, dash + 1, n))
+    } else {
+        string.new()
+    }
+    Some((int.narrow(maj), int.narrow(min), int.narrow(pat), take pre))
+}
+
+fn parse_core_version(ver: String) -> Option[(u32, u32, u32)] {
+    let Some((maj, min, pat, pre)) = parse_semver(ver) else {
+        return None
+    }
+    if !string.is_empty(pre) {
+        return None
+    }
+    Some((maj, min, pat))
+}
+
+fn is_legacy_toml(raw: Bytes) -> bool {
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return false
+    }
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut saw_comment = false
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'\n' {
+            let mut lo = start
+            let mut hi = i
+            while lo < hi && (b[lo] == b' ' || b[lo] == b'\t' || b[lo] == b'\r') {
+                lo += 1
+            }
+            while hi > lo && (b[hi - 1] == b' ' || b[hi - 1] == b'\t' || b[hi - 1] == b'\r') {
+                hi -= 1
+            }
+            start = i + 1
+            if lo == hi {
+                continue
+            }
+            let line = string.slice(text, lo, hi)
+            if b[lo] == b'#' {
+                saw_comment = true
+                continue
+            }
+            if line == "[[package]]" || line == "[packages]" {
+                return true
+            }
+            if string.starts_with(line, "version") && option.is_some(string.find(line, 0, "=")) {
+                return true
+            }
+            return saw_comment && option.is_some(string.find(line, 0, " = "))
+        }
+    }
+    false
+}
+
+fn parse_lock_rows(raw: Bytes) -> Result[List[LockRow], String] {
+    if is_legacy_toml(raw) {
+        return Error(
+            "hirsel.lock uses the retired TOML format. Delete hirsel.lock and run `hirsel lock`.",
+        )
+    }
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    let doc = match source.hcfg.read(clone(raw), syntax) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid hirsel.lock"),
+    }
+    let root = source.hcfg.root()
+    let Ok(Some(pkgs_id)) = source.hcfg.field(doc, root, "packages") else {
+        return Error("invalid hirsel.lock: missing packages")
+    }
+    let pn = source.hcfg.node(doc, pkgs_id)
+    if pn.kind != source.hcfg.LIST {
+        return Error("invalid hirsel.lock: packages must be a list")
+    }
+    let mut rows: List[LockRow] = list.new()
+    for i in 0u32 .. pn.count {
+        let pair = source.hcfg.child(doc, pkgs_id, i)
+        let pair_n = source.hcfg.node(doc, pair)
+        if pair_n.kind != source.hcfg.TUPLE || pair_n.count != 2 {
+            return Error("invalid hirsel.lock: expected package tuple")
+        }
+        let Some(take id) = cfg_text(doc, source.hcfg.child(doc, pair, 0)) else {
+            return Error("invalid hirsel.lock: expected package identity")
+        }
+        if option.is_none(split_pkg_id(id)) {
+            return Error("invalid package identity \"\(id)\"")
+        }
+        let rv = source.hcfg.child(doc, pair, 1)
+        if !cfg_is(doc, rv, source.hcfg.CALL, "LockRow") {
+            return Error("invalid hirsel.lock: expected LockRow")
+        }
+        let Ok(Some(kv)) = source.hcfg.field(doc, rv, "kind") else {
+            return Error("invalid hirsel.lock: missing kind")
+        }
+        let Ok(Some(ev)) = source.hcfg.field(doc, rv, "edges") else {
+            return Error("invalid hirsel.lock: missing edges")
+        }
+        let en = source.hcfg.node(doc, ev)
+        if en.kind != source.hcfg.LIST {
+            return Error("invalid hirsel.lock: edges must be a list")
+        }
+        let mut edges: List[String] = list.new()
+        for k in 0u32 .. en.count {
+            let Some(take eid) = cfg_text(doc, source.hcfg.child(doc, ev, k)) else {
+                return Error("invalid hirsel.lock: bad edge")
+            }
+            list.push(mut edges, take eid)
+        }
+        if cfg_is(doc, kv, source.hcfg.NAME, "Toolchain") {
+            list.push(
+                mut rows,
+                LockRow(
+                    id: take id,
+                    kind: LOCK_TOOLCHAIN,
+                    version: "",
+                    dir: "",
+                    root: None,
+                    source_kind: "toolchain",
+                    source_arg: "",
+                    source_display: "toolchain",
+                    edges: take edges,
+                ),
+            )
+        } else if cfg_is(doc, kv, source.hcfg.CALL, "Member") {
+            let Ok(Some(vn)) = source.hcfg.field(doc, kv, "version") else {
+                return Error("invalid Member row")
+            }
+            let Ok(Some(dn)) = source.hcfg.field(doc, kv, "dir") else {
+                return Error("invalid Member row")
+            }
+            let Some(take ver) = cfg_text(doc, vn) else {
+                return Error("invalid Member version")
+            }
+            let Some(mdir) = cfg_text(doc, dn) else {
+                return Error("invalid Member dir")
+            }
+            let mut exact: Option[Inline[u8, 32]] = None
+            if let Ok(Some(enode)) = source.hcfg.field(doc, kv, "exact_root") {
+                if let Some(inner) = cfg_some(doc, enode) {
+                    let Some(rtxt) = cfg_text(doc, inner) else {
+                        return Error("invalid exact_root")
+                    }
+                    let Some(rd) = parse_root_str(rtxt) else {
+                        return Error("invalid exact_root")
+                    }
+                    exact = Some(rd)
+                }
+            }
+            list.push(
+                mut rows,
+                LockRow(
+                    id: take id,
+                    kind: LOCK_MEMBER,
+                    version: take ver,
+                    dir: clone(mdir),
+                    root: exact,
+                    source_kind: "member",
+                    source_arg: clone(mdir),
+                    source_display: "member:\(mdir)",
+                    edges: take edges,
+                ),
+            )
+        } else if cfg_is(doc, kv, source.hcfg.CALL, "Published") {
+            let Ok(Some(vn)) = source.hcfg.field(doc, kv, "version") else {
+                return Error("invalid Published row")
+            }
+            let Ok(Some(rn)) = source.hcfg.field(doc, kv, "root") else {
+                return Error("invalid Published row")
+            }
+            let Ok(Some(sn)) = source.hcfg.field(doc, kv, "source") else {
+                return Error("invalid Published row")
+            }
+            let Some(take ver) = cfg_text(doc, vn) else {
+                return Error("invalid Published version")
+            }
+            let Some(rtxt) = cfg_text(doc, rn) else {
+                return Error("invalid Published root")
+            }
+            let Some(rd) = parse_root_str(rtxt) else {
+                return Error("\(id): invalid root \"\(rtxt)\"")
+            }
+            let mut skind = string.new()
+            let mut sarg = string.new()
+            let mut sdisp = string.new()
+            if cfg_is(doc, sn, source.hcfg.NAME, "Store") {
+                skind = "store"
+                sdisp = "store"
+            } else if cfg_is(doc, sn, source.hcfg.CALL, "Archive")
+                && source.hcfg.node(doc, sn).count == 1 {
+                let Some(a) = cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
+                    return Error("invalid Archive source")
+                }
+                skind = "archive"
+                sarg = clone(a)
+                sdisp = "archive:\(a)"
+            } else if cfg_is(doc, sn, source.hcfg.CALL, "Via")
+                && source.hcfg.node(doc, sn).count == 1 {
+                let Some(v) = cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
+                    return Error("invalid Via source")
+                }
+                skind = "via"
+                sarg = clone(v)
+                sdisp = "via:\(v)"
+            } else if cfg_is(doc, sn, source.hcfg.CALL, "Registry")
+                && source.hcfg.node(doc, sn).count == 1 {
+                let Some(u) = cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
+                    return Error("invalid Registry source")
+                }
+                skind = "registry"
+                sarg = clone(u)
+                sdisp = "registry:\(u)"
+            } else if cfg_is(doc, sn, source.hcfg.CALL, "Url")
+                && source.hcfg.node(doc, sn).count == 1 {
+                let Some(u) = cfg_text(doc, source.hcfg.child(doc, sn, 0)) else {
+                    return Error("invalid Url source")
+                }
+                skind = "url"
+                sarg = clone(u)
+                sdisp = "url:\(u)"
+            } else if cfg_is(doc, sn, source.hcfg.CALL, "Git") {
+                let Ok(Some(un)) = source.hcfg.field(doc, sn, "url") else {
+                    return Error("invalid Git source")
+                }
+                let Ok(Some(revn)) = source.hcfg.field(doc, sn, "rev") else {
+                    return Error("invalid Git source")
+                }
+                let Some(url) = cfg_text(doc, un) else {
+                    return Error("invalid Git url")
+                }
+                let Some(rev) = cfg_text(doc, revn) else {
+                    return Error("invalid Git rev")
+                }
+                let mut gdir: Option[String] = None
+                if let Ok(Some(dn)) = source.hcfg.field(doc, sn, "dir") {
+                    if let Some(inner) = cfg_some(doc, dn) {
+                        gdir = cfg_text(doc, inner)
+                    }
+                }
+                skind = "git"
+                sdisp = match gdir {
+                    Some(gd) => "git:\(url)#\(rev)/\(gd)",
+                    None => "git:\(url)#\(rev)",
+                }
+                sarg = clone(sdisp)
+            } else {
+                return Error("invalid hirsel.lock: unsupported source")
+            }
+            list.push(
+                mut rows,
+                LockRow(
+                    id: take id,
+                    kind: LOCK_PUBLISHED,
+                    version: take ver,
+                    dir: "",
+                    root: Some(rd),
+                    source_kind: take skind,
+                    source_arg: take sarg,
+                    source_display: take sdisp,
+                    edges: take edges,
+                ),
+            )
+        } else {
+            return Error("invalid hirsel.lock: unsupported LockRow kind")
+        }
+    }
+    Ok(take rows)
+}
+
+fn decode_lock_archive(raw: Bytes) -> Result[DecodedLockArchive, String] {
+    if list.len(raw) > ARCHIVE_LIMIT {
+        return Error("over the limit of \(ARCHIVE_LIMIT) bytes")
+    }
+    if list.len(raw) < 42 {
+        return Error("truncated at 0")
+    }
+    if list.slice(raw, 0, 8) != b"HIRSCLOS" {
+        return Error("Unsupported(closure bundle magic)")
+    }
+    if raw[8] != HPKG_VERSION {
+        return Error("Unsupported(closure bundle version)")
+    }
+    let mut at = 9u64
+    let head_kind = raw[at]
+    at += 1
+    if head_kind != KIND_LOCK {
+        return Error("Unsupported(closure kind \(head_kind))")
+    }
+    let head_digest = read_digest(raw, mut at)?
+    let count = read_uleb(raw, mut at, ARCHIVE_LIMIT)?
+    if count == 0 {
+        return Error("no entries")
+    }
+    if count - 1 > PACKAGE_LIMIT {
+        return Error("over the limit of \(PACKAGE_LIMIT) packages")
+    }
+    let mut has_prev = false
+    let mut prev_kind = 0u8
+    let mut prev_digest: Inline[u8, 32] = [0u8; 32]
+    let mut total_inflated = 0u64
+    let mut entries: List[(Inline[u8, 32], DecodedContent)] = list.new()
+    let mut by_hex: Map[String, u64] = map.new()
+    let mut lock_opt: Option[Bytes] = None
+    for index in 0u64 .. count {
+        if at >= list.len(raw) {
+            return Error("truncated at \(at)")
+        }
+        let kind = raw[at]
+        at += 1
+        if kind != KIND_LIBRARY && kind != KIND_LOCK {
+            return Error("Unsupported(closure kind \(kind))")
+        }
+        let digest = read_digest(raw, mut at)?
+        if has_prev && !key_lt(prev_kind, prev_digest, kind, digest) {
+            return Error("closure entries out of order")
+        }
+        has_prev = true
+        prev_kind = kind
+        prev_digest = digest
+        let payload_len = read_uleb(raw, mut at, ARCHIVE_LIMIT)?
+        if payload_len > list.len(raw) - at {
+            return Error("truncated at \(at)")
+        }
+        let payload = list.slice(raw, at, at + payload_len)
+        at += payload_len
+        if kind == KIND_LIBRARY {
+            let encoded = match decode_zstd_single_frame(
+                clone(payload),
+                mut total_inflated,
+                ARCHIVE_LIMIT,
+            ) {
+                Ok(take data) => take data,
+                Error(take why) => return Error("bad compressed entry \(index): \(why)"),
+            }
+            let content = decode_content(take encoded, digest)?
+            map.insert(mut by_hex, hex_of(digest), list.len(entries))
+            list.push(mut entries, (digest, take content))
+        } else {
+            let lock_data = clone(payload)
+            if !digest_eq(digest, head_digest)
+                || !digest_eq(std.sha256.hash(lock_data), head_digest) {
+                return Error("lock entry does not match the archive's lock digest")
+            }
+            lock_opt = Some(take lock_data)
+        }
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes at \(at)")
+    }
+    let Some(take lock_bytes) = take lock_opt else {
+        return Error("no lock entry")
+    }
+    let rows = match parse_lock_rows(lock_bytes) {
+        Ok(take r) => take r,
+        Error(take why) => return Error("lock entry is invalid: \(why)"),
+    }
+    let mut pinned: Map[String, String] = map.new()
+    for row in rows {
+        if row.kind == LOCK_PUBLISHED {
+            let Some(root) = row.root else {
+                continue
+            }
+            let rhex = hex_of(root)
+            map.insert(mut pinned, clone(rhex), clone(row.id))
+            let Some(idx) = option.copied(map.get(by_hex, rhex)) else {
+                return Error(
+                    "archive lacks \(root_display(root)), which the lock pins as \(row.id)",
+                )
+            }
+            let found_id = entries[idx].1.id
+            if found_id != row.id {
+                return Error("\(row.id): \(root_display(root)) is \(found_id)")
+            }
+        }
+    }
+    for item in entries {
+        let (root, _) = view item
+        if option.is_none(map.get(pinned, hex_of(root))) {
+            return Error("archive holds \(root_display(root)), which the lock does not pin")
+        }
+    }
+    Ok(DecodedLockArchive(lock: take lock_bytes, entries: take entries))
+}

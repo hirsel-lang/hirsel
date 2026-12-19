@@ -47,6 +47,17 @@ def owner_units(
     config_pins = constant("standard_pin", standard) + constant("schemas_pin", schemas)
     startup_std = [("std." + name, (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
                    for name in ("hex", "map", "order")]
+    zstd_std = [
+        ("std.crc32", (ROOT / "core/std/crc32.hirsel").read_bytes()),
+        ("std.flate", (ROOT / "core/std/flate.hirsel").read_bytes()),
+        ("std.flate", (ROOT / "core/std/flate-fast.hirsel").read_bytes()),
+        *[("std.zstd", (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
+          for name in ("zstd", "zstd-frame", "zstd-header", "zstd-tables", "zstd-encoder")],
+        *[("std.zstd_encode", (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
+          for name in ("zstd_encode", "zstd_encode-literals", "zstd_encode-parse")],
+    ]
+    pkg_archive_units = [("pkg_archive", (HERE / f"prepared_pkg_{name}.hirsel").read_bytes())
+                         for name in ("codec", "archive", "lock", "vendor", "assets")]
     data_schema_units = [
         ("data_schema.schema", (ROOT / "compiler/hirsel-data-schema" / f"{name}.hirsel").read_bytes())
         for name in ("schema", "sites", "builtin", "hooks")
@@ -77,6 +88,8 @@ def owner_units(
         *data_schema_units,
         ("config_export_cli", (HERE / "prepared_config_export.hirsel").read_bytes()),
         ("config_export_cli", config_pins),
+        *zstd_std,
+        *pkg_archive_units,
         ("driver", (ROOT / "compiler/hirsel-cli-args/driver.hirsel").read_bytes()),
         *startup_std,
         ("generation", (HERE / "cli_generation.hirsel").read_bytes()),

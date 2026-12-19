@@ -1,0 +1,604 @@
+// Canonical v7 member content encoder and `hirsel assets export` handler.
+// Matches crates/hirsel-cli-package/src/assets.rs and
+// crates/hirsel-pkg/src/package_content/{mod,assets}.rs.
+
+type ExportedAssetPkg {
+    name: String,
+    version: String,
+    root: Inline[u8, 32],
+    assets: List[(String, Bytes)],
+}
+
+fn read_member_assets(
+    d: Dir,
+    pkg: ManifestPkg,
+    mut paths: Map[String, PathTreeEntry],
+    source_count: u64,
+) -> Result[List[(String, Bytes)], String] waits {
+    let n = list.len(pkg.assets)
+    if n > ASSET_LIMIT {
+        return Error("over the limit of \(ASSET_LIMIT) assets")
+    }
+    if n > FILE_LIMIT - source_count {
+        return Error("over the limit of \(FILE_LIMIT) files and archive rows")
+    }
+    // Sort asset paths strictly (matching BTreeMap<String, Bytes>).
+    let mut sorted = clone(pkg.assets)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && str_lt(sorted[j], sorted[j - 1]) {
+            let a = clone(sorted[j - 1])
+            let b = clone(sorted[j])
+            sorted[j - 1] = take b
+            sorted[j] = take a
+            j -= 1
+        }
+    }
+    let mut used = 0u64
+    let mut out: List[(String, Bytes)] = list.new()
+    for ap in sorted {
+        let suf = admit_asset_suffix(ap, pkg.min_hirsel)?
+        path_check_basic(ap, suf)?
+        path_tree_insert(mut paths, clone(ap))?
+        let rel = join_rel(pkg.dir_rel, ap)
+        let body = match read_regular_bounded(d, rel, rel, ASSET_BYTES_LIMIT) {
+            Ok(take data) => take data,
+            Error(take msg) => return Error("\(rel): \(msg)"),
+        }
+        let blen = list.len(body)
+        if blen > ASSET_BYTES_LIMIT || used > ASSET_BYTES_LIMIT - blen {
+            return Error("over the limit of 1048576 asset bytes")
+        }
+        used += blen
+        list.push(mut out, (clone(ap), take body))
+    }
+    Ok(take out)
+}
+
+fn encode_member_content_v7(
+    d: Dir,
+    ws: LoadedWorkspace,
+    member_idx: u64,
+    mut member_roots: Map[String, Inline[u8, 32]],
+    mut visiting: Map[String, bool],
+) -> Result[(Inline[u8, 32], List[(String, Bytes)]), String] waits {
+    let pkg = view ws.members[member_idx]
+    if pkg.has_foreign || pkg.has_driver {
+        return Error(
+            "\(pkg.id): member packages with foreign or driver sections are not yet supported in native assets export",
+        )
+    }
+    if !is_scoped_name(pkg.name) {
+        return Error("\(pkg.id) can only be packed from the invoker's library root")
+    }
+    if option.is_some(map.get(visiting, pkg.id)) {
+        return Error("dependency cycle involving \(pkg.id)")
+    }
+    map.insert(mut visiting, clone(pkg.id), true)
+    // Sort dependencies by alias (matching BTreeMap<String, (Id, Binding)>).
+    let mut deps_sorted = clone(pkg.deps)
+    let dn = list.len(deps_sorted)
+    for i in 1u64 .. dn {
+        let mut j = i
+        while j > 0 && str_lt(deps_sorted[j].alias, deps_sorted[j - 1].alias) {
+            let a = clone(deps_sorted[j - 1])
+            let b = clone(deps_sorted[j])
+            deps_sorted[j - 1] = take b
+            deps_sorted[j] = take a
+            j -= 1
+        }
+    }
+    // Resolve bindings before encoding.
+    let mut resolved_bindings: List[(String, String, u32, u8, Option[Inline[u8, 32]])] = list.new()
+    for dep in deps_sorted {
+        if dep.kind == DEP_TOOLCHAIN {
+            list.push(
+                mut resolved_bindings,
+                (clone(dep.alias), clone(dep.package_name), dep.major, 0u8, None),
+            )
+        } else if dep.kind == DEP_PUBLISHED {
+            let Some(root) = dep.root else {
+                return Error("\(pkg.id): missing root for \(dep.alias)")
+            }
+            list.push(
+                mut resolved_bindings,
+                (clone(dep.alias), clone(dep.package_name), dep.major, 1u8, Some(root)),
+            )
+        } else {
+            let Some(dep_dir) = resolve_rel_from(pkg.dir_rel, dep.path) else {
+                return Error("\(pkg.id): path dependency \(dep.path) escapes cwd (Dir=.)")
+            }
+            let Some(dep_idx) = option.copied(map.get(ws.by_dir, dep_dir)) else {
+                return Error("\(pkg.id): unknown path member \(dep.path)")
+            }
+            let dep_pkg = view ws.members[dep_idx]
+            let dep_root = match option.copied(map.get(member_roots, dep_pkg.id)) {
+                Some(r) => r,
+                None => {
+                    let (
+                        r,
+                        _,
+                    ) = encode_member_content_v7(d, ws, dep_idx, mut member_roots, mut visiting)?
+                    r
+                },
+            }
+            list.push(
+                mut resolved_bindings,
+                (clone(dep.alias), clone(dep_pkg.name), dep_pkg.major, 1u8, Some(dep_root)),
+            )
+        }
+    }
+    // Sort sources by path and validate PathTree.
+    let mut srcs = clone(pkg.sources)
+    let sn = list.len(srcs)
+    if sn == 0 {
+        return Error("\(pkg.id): no files")
+    }
+    for i in 1u64 .. sn {
+        let mut j = i
+        while j > 0 && str_lt(srcs[j].0, srcs[j - 1].0) {
+            let a = clone(srcs[j - 1])
+            let b = clone(srcs[j])
+            srcs[j - 1] = take b
+            srcs[j] = take a
+            j -= 1
+        }
+    }
+    let mut paths: Map[String, PathTreeEntry] = map.new()
+    let mut file_bodies: List[(String, List[String], Bytes)] = list.new()
+    for src in srcs {
+        let (sp, smod) = view src
+        path_check_basic(sp, ".hirsel")?
+        path_tree_insert(mut paths, clone(sp))?
+        let rel = join_rel(pkg.dir_rel, sp)
+        let body = match read_regular_bounded(d, rel, rel, CONTENT_LIMIT) {
+            Ok(take data) => take data,
+            Error(take msg) => return Error("\(rel): \(msg)"),
+        }
+        list.push(mut file_bodies, (clone(sp), clone(smod), take body))
+    }
+    let assets = read_member_assets(d, clone(pkg), mut paths, sn)?
+    // Canonical v7 encoding matching ContentInventory::encode.
+    let mut out: Bytes = list.new()
+    write_uleb(mut out, 7u64)
+    write_uleb(mut out, int.widen(pkg.min_hirsel.0))
+    write_uleb(mut out, int.widen(pkg.min_hirsel.1))
+    write_uleb(mut out, int.widen(pkg.min_hirsel.2))
+    write_text(mut out, pkg.name)
+    write_uleb(mut out, int.widen(pkg.major))
+    write_uleb(mut out, int.widen(pkg.minor))
+    write_uleb(mut out, int.widen(pkg.patch))
+    write_text(mut out, pkg.pre)
+    write_text(mut out, "charge-v1")
+    // Default ChargeV1 ComptimeEnvelope: steps=16777216, bytes=67108864, activations=4096, package_steps=33554432.
+    write_uleb(mut out, 16777216u64)
+    write_uleb(mut out, 67108864u64)
+    write_uleb(mut out, 4096u64)
+    write_uleb(mut out, 33554432u64)
+    write_uleb(mut out, list.len(resolved_bindings))
+    for b in resolved_bindings {
+        let (alias, bname, bmaj, tag, broot) = view b
+        write_text(mut out, alias)
+        write_text(mut out, bname)
+        write_uleb(mut out, int.widen(bmaj))
+        write_uleb(mut out, int.widen(tag))
+        if let Some(rd) = broot {
+            write_digest(mut out, rd)
+        }
+    }
+    write_uleb(mut out, list.len(file_bodies))
+    for f in file_bodies {
+        let (fp, fmod, fbody) = view f
+        write_text(mut out, fp)
+        write_module(mut out, fmod)
+        write_frame(mut out, fbody)
+    }
+    write_uleb(mut out, 0u64)
+    write_uleb(mut out, list.len(assets))
+    for a in assets {
+        let (ap, abody) = view a
+        write_text(mut out, ap)
+        write_frame(mut out, abody)
+    }
+    if list.len(out) > CONTENT_LIMIT {
+        return Error("over the limit of \(CONTENT_LIMIT) bytes")
+    }
+    let root = library_root_digest(out)
+    map.insert(mut member_roots, clone(pkg.id), root)
+    Ok((root, take assets))
+}
+
+fn sri_sha256(digest: Inline[u8, 32]) -> String {
+    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let mut out: Bytes = list.with_capacity(51)
+    list.append(mut out, b"sha256-")
+    for g in 0u64 .. 10 {
+        let i = g * 3
+        let b0: u64 = int.widen(digest[i])
+        let b1: u64 = int.widen(digest[i + 1])
+        let b2: u64 = int.widen(digest[i + 2])
+        list.push(mut out, alpha[(b0 >> 2) & 63])
+        list.push(mut out, alpha[((b0 & 3) << 4) | ((b1 >> 4) & 15)])
+        list.push(mut out, alpha[((b1 & 15) << 2) | ((b2 >> 6) & 3)])
+        list.push(mut out, alpha[b2 & 63])
+    }
+    let t0: u64 = int.widen(digest[30])
+    let t1: u64 = int.widen(digest[31])
+    list.push(mut out, alpha[(t0 >> 2) & 63])
+    list.push(mut out, alpha[((t0 & 3) << 4) | ((t1 >> 4) & 15)])
+    list.push(mut out, alpha[(t1 & 15) << 2])
+    list.push(mut out, b'=')
+    match string.from_utf8(take out) {
+        Ok(take s) => take s,
+        Error(_) => "sha256-",
+    }
+}
+
+fn write_asset_file_in_stage(
+    stage: Dir,
+    alias: String,
+    asset_path: String,
+    body: Bytes,
+) -> Result[(), String] waits {
+    let full = join_rel(alias, asset_path)
+    let Some((parent_rel, leaf)) = split_rel_file(full) else {
+        return Error("invalid asset destination \(asset_path)")
+    }
+    let parent = open_or_create_parent(stage, parent_rel, true)?
+    match std.file.write(parent, leaf, body) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(io_err_msg(e)),
+    }
+}
+
+pub fn serve_assets_export(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let mut aliases_lower: Map[String, String] = map.new()
+    let mut alias_list: List[String] = list.new()
+    let mut output_opt: Option[String] = None
+    let mut store_opt: Option[String] = None
+    let mut libraries_opt: Option[String] = None
+    let mut frozen = false
+    let cmd = view commands[request.command]
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if opt_has_name(names, "--from") {
+            if let Some(alias) = opt.value {
+                let low = ascii_lower(alias)
+                if option.is_some(map.get(aliases_lower, low)) {
+                    return supplied.refusal("duplicate or case-colliding --from alias")
+                }
+                map.insert(mut aliases_lower, take low, clone(alias))
+                list.push(mut alias_list, clone(alias))
+            }
+        } else if opt_has_name(names, "--output") {
+            output_opt = clone(opt.value)
+        } else if opt_has_name(names, "--package-store") {
+            store_opt = clone(opt.value)
+        } else if opt_has_name(names, "--libraries") {
+            libraries_opt = clone(opt.value)
+        } else if opt_has_name(names, "--frozen") {
+            frozen = true
+        }
+    }
+    if list.is_empty(alias_list) {
+        return supplied.refusal("assets export requires --from ALIAS")
+    }
+    let Some(output_given) = output_opt else {
+        return supplied.refusal("assets export requires --output OUT")
+    }
+    let Some((out_parent, out_leaf)) = split_rel_file(output_given) else {
+        return render.Output(
+            status: 1,
+            out: "",
+            err: "hirsel: --output \(output_given): path must be relative to the current working directory (Dir=.)\n",
+        )
+    }
+    let store_rel: Option[String] = match store_opt {
+        Some(s) => match norm_dir_rel(s) {
+            Some(take r) => Some(take r),
+            None => return render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: --package-store \(s): path must be relative to the current working directory (Dir=.)\n",
+            ),
+        },
+        None => None,
+    }
+    let libraries_rel: Option[String] = match libraries_opt {
+        Some(l) => match norm_dir_rel(l) {
+            Some(take r) => Some(take r),
+            None => return render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: --libraries \(l): path must be relative to the current working directory (Dir=.)\n",
+            ),
+        },
+        None => None,
+    }
+    let dir_given = match request.positional {
+        Some(p) => clone(p),
+        None => ".",
+    }
+    let ws_opt = match load_workspace_at(d, dir_given) {
+        Ok(take w) => take w,
+        Error(take msg) => return render.Output(status: 1, out: "", err: "hirsel: \(msg)\n"),
+    }
+    let Some(take ws) = take ws_opt else {
+        return render.Output(status: 1, out: "", err: "hirsel: assets export needs a package\n")
+    }
+    let Some(sel_idx) = ws.selected_idx else {
+        return render.Output(status: 1, out: "", err: "hirsel: assets export needs a package\n")
+    }
+    let selected_pkg = clone(ws.members[sel_idx])
+    let mut lock_pub_by_id: Map[String, Inline[u8, 32]] = map.new()
+    if frozen {
+        let lock_rel = join_rel(ws.root_rel, "hirsel.lock")
+        let lock_opt = match read_optional_regular(d, lock_rel, source.hcfg.limits().bytes) {
+            Ok(take r) => take r,
+            Error(take msg) => return render.Output(status: 1, out: "", err: "hirsel: \(msg)\n"),
+        }
+        let Some(take lock_bytes) = take lock_opt else {
+            return render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: hirsel.lock is missing under --frozen; run hirsel lock\n",
+            )
+        }
+        let rows = match parse_lock_rows(lock_bytes) {
+            Ok(take r) => take r,
+            Error(take why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
+        }
+        for row in rows {
+            if row.kind == LOCK_PUBLISHED {
+                if let Some(r) = row.root {
+                    map.insert(mut lock_pub_by_id, clone(row.id), r)
+                }
+            }
+        }
+    }
+    // Sort requested aliases alphabetically (matching BTreeMap<String, _> in assets.rs).
+    let an = list.len(alias_list)
+    for i in 1u64 .. an {
+        let mut j = i
+        while j > 0 && str_lt(alias_list[j], alias_list[j - 1]) {
+            let a = clone(alias_list[j - 1])
+            let b = clone(alias_list[j])
+            alias_list[j - 1] = take b
+            alias_list[j] = take a
+            j -= 1
+        }
+    }
+    let mut pool_list: List[(Inline[u8, 32], DecodedContent)] = list.new()
+    let mut pool_idx: Map[String, u64] = map.new()
+    let mut member_roots: Map[String, Inline[u8, 32]] = map.new()
+    let mut resolved: List[(String, ExportedAssetPkg)] = list.new()
+    for alias in alias_list {
+        let mut found_dep: Option[ManifestDep] = None
+        for dep in selected_pkg.deps {
+            if dep.alias == alias {
+                found_dep = Some(clone(dep))
+                break
+            }
+        }
+        let Some(take dep) = take found_dep else {
+            return render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: \"\(alias)\" is not a direct dependency of \(selected_pkg.id)\n",
+            )
+        }
+        if dep.kind == DEP_TOOLCHAIN {
+            return render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: \"\(alias)\" has no selected library root\n",
+            )
+        }
+        if dep.kind == DEP_PATH {
+            let Some(dep_dir) = resolve_rel_from(selected_pkg.dir_rel, dep.path) else {
+                return render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: path dependency \(dep.path) escapes cwd (Dir=.)\n",
+                )
+            }
+            let Some(dep_idx) = option.copied(map.get(ws.by_dir, dep_dir)) else {
+                return render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: unknown workspace member \(dep.path)\n",
+                )
+            }
+            let dep_pkg = view ws.members[dep_idx]
+            if !is_scoped_name(dep_pkg.name) {
+                return render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: \"\(alias)\" has no selected library root\n",
+                )
+            }
+            let mut visiting: Map[String, bool] = map.new()
+            let (
+                mroot,
+                take massets,
+            ) = match encode_member_content_v7(d, ws, dep_idx, mut member_roots, mut visiting) {
+                Ok(take res) => take res,
+                Error(
+                    take why,
+                ) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
+            }
+            if list.is_empty(massets) {
+                return render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: \"\(alias)\" ships no assets\n",
+                )
+            }
+            list.push(
+                mut resolved,
+                (
+                    clone(alias),
+                    ExportedAssetPkg(
+                        name: clone(dep_pkg.name),
+                        version: clone(dep_pkg.version_str),
+                        root: mroot,
+                        assets: take massets,
+                    ),
+                ),
+            )
+            continue
+        }
+        // Published dependency.
+        let Some(pin) = dep.root else {
+            return render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: \"\(alias)\" has no selected library root\n",
+            )
+        }
+        let dep_id = "\(dep.package_name)@\(dep.major)"
+        if frozen {
+            match option.copied(map.get(lock_pub_by_id, dep_id)) {
+                Some(locked_root) if digest_eq(locked_root, pin) => {},
+                _ => return render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: hirsel.lock does not match \(dep_id) \(root_display(pin)) under --frozen\n",
+                ),
+            }
+        }
+        if dep.locator_kind == "archive" && !string.is_empty(dep.locator_arg) {
+            if let Error(
+                take why,
+            ) = admit_archive_into_pool(
+                d,
+                selected_pkg.dir_rel,
+                libraries_rel,
+                dep.locator_arg,
+                mut pool_list,
+                mut pool_idx,
+            ) {
+                return render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+            }
+        }
+        let phex = hex_of(pin)
+        let content = match option.copied(map.get(pool_idx, phex)) {
+            Some(idx) => clone(pool_list[idx].1),
+            None => match store_rel {
+                None => return render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: \(dep_id) \(root_display(pin)) is not in any local archive; pass --package-store DIR (relative to cwd under Dir=.)\n",
+                ),
+                Some(sdir) => match load_store_entry(d, sdir, pin) {
+                    Ok(Some(take c)) => take c,
+                    Ok(
+                        None,
+                    ) => return render.Output(
+                        status: 1,
+                        out: "",
+                        err: "hirsel: \(dep_id) \(root_display(pin)) is not in package store \(sdir) and cannot be fetched offline\n",
+                    ),
+                    Error(
+                        take why,
+                    ) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
+                },
+            },
+        }
+        if content.id != dep_id {
+            return render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: \(dep_id): \(root_display(pin)) is \(content.id)\n",
+            )
+        }
+        if list.is_empty(content.assets) {
+            return render.Output(status: 1, out: "", err: "hirsel: \"\(alias)\" ships no assets\n")
+        }
+        list.push(
+            mut resolved,
+            (
+                clone(alias),
+                ExportedAssetPkg(
+                    name: clone(content.name),
+                    version: clone(content.version),
+                    root: pin,
+                    assets: clone(content.assets),
+                ),
+            ),
+        )
+    }
+    let parent = match open_or_create_parent(d, out_parent, true) {
+        Ok(p) => p,
+        Error(
+            take why,
+        ) => return render.Output(
+            status: 1,
+            out: "",
+            err: "hirsel: --output \(output_given): \(why)\n",
+        ),
+    }
+    let mut stage_name = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut stage_name, ".hirsel-assets-")
+    let stage = match std.dir.create_temp(parent, mut stage_name) {
+        Ok(dir) => dir,
+        Error(
+            e,
+        ) => return render.Output(
+            status: 1,
+            out: "",
+            err: "hirsel: --output \(output_given): \(io_err_msg(e))\n",
+        ),
+    }
+    let mut json_rows = "[\n"
+    let mut first_row = true
+    for item in resolved {
+        let (alias, pkg) = view item
+        let root_str = root_display(pkg.root)
+        for asset in pkg.assets {
+            let (apath, body) = view asset
+            if let Error(take why) = write_asset_file_in_stage(stage, alias, apath, clone(body)) {
+                let _ = std.dir.remove_all(parent, stage_name)
+                return render.Output(
+                    status: 1,
+                    out: "",
+                    err: "hirsel: --output \(output_given): \(why)\n",
+                )
+            }
+            let digest = std.sha256.hash(body)
+            let sha_hex = hex_of(digest)
+            let sri = sri_sha256(digest)
+            if !first_row {
+                string.push(mut json_rows, ",\n")
+            }
+            first_row = false
+            string.push(mut json_rows, "  {\n")
+            string.push(mut json_rows, "    \"alias\": \(json_quoted_local(alias)),\n")
+            string.push(mut json_rows, "    \"bytes\": \(list.len(body)),\n")
+            string.push(mut json_rows, "    \"package\": \(json_quoted_local(pkg.name)),\n")
+            string.push(mut json_rows, "    \"path\": \(json_quoted_local(apath)),\n")
+            string.push(mut json_rows, "    \"root\": \(json_quoted_local(root_str)),\n")
+            string.push(mut json_rows, "    \"sha256\": \(json_quoted_local(sha_hex)),\n")
+            string.push(mut json_rows, "    \"sri\": \(json_quoted_local(sri)),\n")
+            string.push(mut json_rows, "    \"version\": \(json_quoted_local(pkg.version))\n")
+            string.push(mut json_rows, "  }")
+        }
+    }
+    string.push(mut json_rows, "\n]")
+    if let Error(e) = std.file.write(stage, "assets.json", clone(string.as_bytes(json_rows))) {
+        let _ = std.dir.remove_all(parent, stage_name)
+        return render.Output(
+            status: 1,
+            out: "",
+            err: "hirsel: --output \(output_given): \(io_err_msg(e))\n",
+        )
+    }
+    if let Error(take why) = publish_staged_dir(parent, stage_name, out_leaf) {
+        return render.Output(status: 1, out: "", err: "hirsel: --output \(output_given) \(why)\n")
+    }
+    render.Output(status: 0, out: "", err: "")
+}
