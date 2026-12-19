@@ -432,7 +432,7 @@ fn dev_front_rust_boundary_refuses_corrupt_wire_inputs_and_replies() {
         vec![super::OP_CHUNK_SIZE, 0, 0, 0, 0, 0],
         vec![super::OP_RESPONSE_STATUS, 0xff, 0xff, 0xff, 0xff],
     ] {
-        assert!((super::DEV_FRONT)(bad.clone()).is_err(), "{bad:?}");
+        assert!(super::dev_front(bad.clone()).is_err(), "{bad:?}");
     }
     let valid =
         codec::encode::<super::RequestReply>(&Ok((0, false, Some(0), b"ok".to_vec()))).unwrap();

@@ -90,27 +90,7 @@ fn main() -> io::Result<()> {
         PackageManifest::directory(&sources.join("core/core"), package("core"), true)?,
     ];
     let (worker, entry);
-    let (domain, roots): (Option<&str>, &[&str]) = if let Some((files, domain, root)) =
-        match program.to_str() {
-            Some("dev_front") => Some((
-                &[("dev-front", "runner")][..],
-                "hirsel.dev-front.v1",
-                &["runner@1/runner/dev_front"][..],
-            )),
-            _ => None,
-        } {
-        packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
-        packages.insert(
-            0,
-            modules(
-                &sources.join("core/programs/runner"),
-                "runner",
-                files,
-                &["core", "std"],
-            ),
-        );
-        (Some(domain), root)
-    } else if program == "evaluator" {
+    let (domain, roots): (Option<&str>, &[&str]) = if program == "evaluator" {
         packages.push(CheckRequest::source_std(&sources.join("core/std"))?);
         packages.insert(
             0,

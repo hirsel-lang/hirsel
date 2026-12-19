@@ -258,7 +258,7 @@ _PACKAGE_PROGRAMS = {
     "crates/hirsel-compute/src/lib.rs": ["compute-descriptor", "compute-frame", "compute-map", "compute-operations"],
     "crates/hirsel-core-driver/src/lib.rs": ["archive-object", "module-plan", "compute-signature", "foreign-imports", "foreign-late-load", "elf-strip", "release-partition", "std-partition", "std-record-select", "std-side-select", "launch-config", "recipe-grants", "sim-boundary", "test-selection", "test-session-row"],
     "crates/hirsel-cli-package/src/lib.rs": ["package-report", "git-source", "ci-oidc", "graph-delta", "package-consent"],
-    "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-front", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compiler-flags-plan", "sim-flags", "release-manifest", "test-report"],
+    "crates/hirsel-cli/src/lib.rs": ["app-image", "cache-cli", "submission", "dev-classes", "dev-history-desk", "dev-history-image", "dev-session-plan", "diagnostic", "doc-examples", "docs-library", "eval-desk-package", "eval-replay", "foreign-header", "interface-view", "internal-route", "request-envelope", "request-output-plan", "rebind-plan", "remote-build-plan", "remote-test-client-plan", "remote-test-snapshot-plan", "remote-test-worker-plan", "environment-plan", "compiler-flags-plan", "sim-flags", "release-manifest", "test-report"],
 }
 
 _COMPILER_ID_MAPPED_SRCS = {

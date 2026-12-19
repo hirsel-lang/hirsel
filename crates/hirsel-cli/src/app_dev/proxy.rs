@@ -3,8 +3,8 @@
 //!
 //! Request parsing, authority normalization, canonical path checks, reserved `/place` and
 //! private-path refusals, longest-prefix routing, framing, forwarded head rewriting,
-//! response 101 status checks and chunk-size validation run in the sealed Hirsel
-//! `hirsel.dev-front.v1` program. Rust retains only OS socket/thread custody and byte relay.
+//! response 101 status checks and chunk-size validation run in the pinned `dev-front` plan.
+//! Rust retains only OS socket/thread custody and byte relay.
 use super::ready::{Announcement, ReadyGate};
 use hirsel_client::codec::{self, Wire};
 use hirsel_core_driver::app::{CheckedPlan, Kind, Protocol};
@@ -12,7 +12,7 @@ use hirsel_rt_kernel::Joined as _;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -29,7 +29,6 @@ const OP_CHUNK_SIZE: u8 = 3;
 const OP_READY_PARSE: u8 = 4;
 const OP_REMOTE_HEAD: u8 = 5;
 
-type FrontProgram = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync;
 type RequestReply = Result<(u64, bool, Option<u64>, Vec<u8>), u16>;
 type ReadyReply = Result<(String, String, u64, String, String), String>;
 pub(crate) type RemoteClaim = (Option<String>, Option<String>, Option<String>);
@@ -37,16 +36,9 @@ pub(crate) type RemoteAfterAuth =
     Result<(String, String, Option<RemoteClaim>, Result<(u8, u64), u16>), u16>;
 pub(crate) type RemoteHeadReply = Result<(Option<(u64, u64)>, RemoteAfterAuth), u16>;
 
-static DEV_FRONT: LazyLock<Box<FrontProgram>> = LazyLock::new(|| {
-    Box::new(
-        hirsel_core_eval::validate::prepare_program(
-            "hirsel.dev-front.v1",
-            include_bytes!(concat!("../../dev-front.", "ir")),
-            include_bytes!(concat!("../../dev-front.", "digest")),
-        )
-        .expect("sealed dev front program"),
-    )
-});
+fn dev_front(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    hirsel_cli_launcher::plan("dev-front", input)
+}
 
 /// One `app.route_tool` site path and the ready input its tool announces on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,7 +263,7 @@ fn call_front<T: Wire>(op: u8, prefix: &[u8], parts: &[&[u8]]) -> Result<T, Stri
     for part in parts {
         u8::write_list(part, &mut writer).map_err(|_| "request exceeds wire limit".to_owned())?;
     }
-    let reply = DEV_FRONT(writer.finish())?;
+    let reply = dev_front(writer.finish())?;
     codec::decode(&reply).map_err(|_| "malformed dev front reply".to_owned())
 }
 
