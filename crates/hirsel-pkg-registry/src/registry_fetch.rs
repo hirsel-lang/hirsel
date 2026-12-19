@@ -34,7 +34,7 @@ pub struct Client<'a> {
 }
 
 pub fn now() -> Result<u64> {
-    #[cfg(any(test, feature = "registry-test-clock"))]
+    #[cfg(feature = "registry-test-clock")]
     if let Ok(value) = std::env::var("HIRSEL_TEST_REGISTRY_SECONDS") {
         return Ok(value.parse()?);
     }

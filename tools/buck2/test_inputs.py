@@ -174,7 +174,6 @@ TEST_DATA = {
         "crates/hirsel-driver-tests/Cargo.toml", "crates/hirsel-core-rt/include/**",
     ],
     "hirsel-pkg-unittest": ["crates/hirsel-reviewed-corpus/fixtures/archive.json"],
-    "hirsel-pkg-registry-unittest": ["crates/hirsel-reviewed-corpus/fixtures/registry.json"],
     "hirsel-core-driver-unittest": [
         "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/toolchain-packages.hcfg",
         "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",

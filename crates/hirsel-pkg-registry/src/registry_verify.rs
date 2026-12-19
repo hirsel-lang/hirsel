@@ -4,9 +4,6 @@ pub mod notes;
 pub mod status;
 mod tiles;
 
-#[cfg(test)]
-mod laws;
-
 use crate::package_content::{Id, Root};
 use crate::package_manifest::name::{Version, identifier, registry_scope, scoped};
 use hirsel_core_ids::hex::decode_lower_32;

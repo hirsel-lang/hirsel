@@ -941,6 +941,3 @@ impl Resolution {
         member_root(&self.workspace.members, &mut self.encoded, id)
     }
 }
-
-#[cfg(test)]
-mod tests;

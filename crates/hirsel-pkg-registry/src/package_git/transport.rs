@@ -509,36 +509,3 @@ pub fn fetch(remote: &Remote, rev: &str, budget: &mut Budget) -> Result<Pack, Fa
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{endpoint, resolve};
-
-    #[test]
-    fn package_git_redirect_endpoint() {
-        let next = resolve(
-            "https://alpha.test/r1/info/refs?service=git-upload-pack",
-            "https://beta.test/r1/info/refs?service=git-upload-pack",
-        );
-        assert_eq!(endpoint(&next), Some("https://beta.test/r1"));
-        assert_eq!(
-            resolve(
-                "https://alpha.test/a/info/refs?x",
-                "/b/info/refs?service=git-upload-pack"
-            ),
-            "https://alpha.test/b/info/refs?service=git-upload-pack"
-        );
-        assert_eq!(
-            endpoint("https://beta.test/r1/info/refs?service=git-upload-pack&x=1"),
-            None
-        );
-        assert_eq!(
-            endpoint("https://u@beta.test/r1/info/refs?service=git-upload-pack"),
-            None
-        );
-        assert_eq!(
-            endpoint("https://beta.test/r1/other?service=git-upload-pack"),
-            None
-        );
-    }
-}

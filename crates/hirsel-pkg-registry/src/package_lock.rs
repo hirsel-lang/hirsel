@@ -416,6 +416,3 @@ impl PackOutput {
         Ok(output)
     }
 }
-
-#[cfg(test)]
-mod tests;

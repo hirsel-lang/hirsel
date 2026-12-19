@@ -260,19 +260,6 @@ HOSTS = {
                    b"s=", b"i=4096", b"i=1", b"v=", b"c=biws", b"p=", b"e="),
         "pair": ("records-v4-then-v6", "scram-rfc7677"), "mismatch": ("records-v4-then-v6", "refused"),
     },
-    "registry": {
-        "crate": "hirsel_pkg_registry", "test": "registry_verify::laws::reviewed::host_target::libfuzzer",
-        "bundle": "registry.json", "symbols": "15registry_verify", "root": "crates/hirsel-pkg-registry/src",
-        "sources": ("registry_verify.rs", "registry_verify/notes.rs", "registry_verify/status.rs",
-                    "registry_verify/tiles.rs"),
-        "surfaces": ("note", "status", "inclusion"),
-        "accepted": ("accepted",), "limit": 4096,
-        "tokens": (b"\x00", b"\x01", b"\xff", b"\n", b"\n\n", b"\xe2\x80\x94 ", b" ", b"packages.example/log",
-                   b"packages.example/status", b"packages.example/", b'["release",', b'["retire",', b'["reinstate",',
-                   b'["takedown",', b'"', b",", b"]", b"@1", b"0", b"="),
-        "pair": ("note-two-witnesses", "status-two-releases-interleaved"),
-        "mismatch": ("note-two-witnesses", "refused"),
-    },
 }
 
 

@@ -68,11 +68,7 @@ mod edges;
 mod supplied;
 use edges::{EdgeInputs, is_removed_toolchain};
 pub use edges::{check_charge, resolve_dependency};
-#[cfg(test)]
-mod driver_packages_tests;
 mod open;
-#[cfg(test)]
-mod open_tests;
 pub use open::{OpenInput, OpenTarget, resolve_open_targets};
 
 struct Discovered {

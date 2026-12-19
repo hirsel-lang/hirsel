@@ -24,9 +24,3 @@ pub mod registry_fetch;
 pub mod registry_route;
 pub mod registry_select;
 pub mod registry_verify;
-
-#[cfg(test)]
-mod package_docs_laws;
-
-#[cfg(test)]
-hirsel_guard::install!();

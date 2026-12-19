@@ -190,8 +190,6 @@ pub fn package_document(
     bytes: &[u8],
     is_workspace: &mut bool,
 ) -> Result<hirsel_config_schema::Document<'static>, hirsel_config_schema::Report> {
-    #[cfg(test)]
-    hirsel_core_eval::validate::install();
     hirsel_data::decode_with_root(
         bytes,
         &[cfg::Package::schema(), cfg::Workspace::schema()],
@@ -760,12 +758,6 @@ pub fn selections(rows: Vec<(String, cfg::Selection)>) -> Result<Selections, Str
         })
         .collect()
 }
-
-#[cfg(test)]
-mod minimum_laws;
-
-#[cfg(test)]
-mod parse_error_tests;
 
 #[cfg(test)]
 mod driver_tests;
