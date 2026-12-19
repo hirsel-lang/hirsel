@@ -168,8 +168,10 @@ def _copy_compiler_tree(dst: Path) -> Path:
     return dst / "hirsel-compiler"
 
 
-def _check_mutation(label: str, old: str, new: str, want_selector: str, want_substrings: tuple[str, ...],
-                    c3_path: Path, c3_sha: str, kit: tuple[bytes, str], work: Path) -> None:
+def _check_mutation(label: str, old: str, new: str, want_selector: str, want_inputs: list[int],
+                    want_value: int, want_spec: int, want_substrings: tuple[str, ...],
+                    unmod_units: list[tuple[str, bytes]],
+                    c3_path: Path, c3_sha: str, kit: tuple[bytes, str], work: Path) -> dict:
     pkg_dir = _copy_compiler_tree(work / f"mut-{label}")
     liveness = pkg_dir / "liveness.hirsel"
     text = liveness.read_text(encoding="utf-8")
@@ -190,10 +192,114 @@ def _check_mutation(label: str, old: str, new: str, want_selector: str, want_sub
     proof = verify_cli.run_lean_consumer(evidence, consumer_cfg, root=ROOT)
     assert proof["result"] == "disproved", f"mutation {label} expected disproved, got {proof}"
     witness = proof["witness"]
-    assert witness and witness["selector"] == want_selector, witness
+    assert isinstance(witness, dict), witness
+    assert witness["kind"] == "disproved", witness
+    assert witness["selector"] == want_selector, witness
+    assert witness["inputs"] == want_inputs, witness
+    assert witness["outcome"] == "returned", witness
+    assert witness["value"] == want_value, witness
     for sub in want_substrings:
         assert sub in witness["detail"], f"missing `{sub}` in witness `{witness['detail']}`"
-    print(f"PASS mutation witness ({label}): {witness['detail']}", flush=True)
+
+    # Replay the exact disproof witness through a compiled harness built from the
+    # same modified source, compiler, and kit: native == checked IR != independent spec.
+    replay = verify_cli.replay_disproof_native(
+        witness,
+        mut_units,
+        compiler_path=c3_path,
+        compiler_sha256=c3_sha,
+        kit=kit,
+        work_dir=work / f"replay-{label}-mut",
+    )
+    assert replay["agreed"] is True, f"disproof replay failed ({label}): {replay}"
+    assert replay["outcome"] == "returned", replay
+    assert replay["native_value"] == witness["value"] == want_value, replay
+    assert replay["spec_value"] == want_spec, replay
+    assert replay["native_value"] != replay["spec_value"], replay
+
+    # Negative control: substituting unmodified code must fail agreement even though
+    # the proof checker produced the expected disproof witness.
+    unmod_replay = verify_cli.replay_disproof_native(
+        witness,
+        unmod_units,
+        compiler_path=c3_path,
+        compiler_sha256=c3_sha,
+        kit=kit,
+        work_dir=work / f"replay-{label}-unmod",
+    )
+    assert unmod_replay["agreed"] is False, f"unmodified substitution must fail agreement ({label}): {unmod_replay}"
+    assert unmod_replay["outcome"] == "returned", unmod_replay
+    assert unmod_replay["native_value"] == want_spec, unmod_replay
+    assert unmod_replay["native_eq_checked_ir"] is False, unmod_replay
+    assert unmod_replay["native_ne_spec"] is False, unmod_replay
+
+    print(
+        f"PASS mutation witness + native replay ({label}): "
+        f"{want_selector}({want_inputs}) native={replay['native_value']} == ir={witness['value']} != spec={want_spec}; "
+        f"unmodified={unmod_replay['native_value']} rejected",
+        flush=True,
+    )
+    return witness
+
+
+def _check_replay_negative_controls(
+    sample_witness: dict,
+    unmod_units: list[tuple[str, bytes]],
+    c3_path: Path,
+    c3_sha: str,
+    kit: tuple[bytes, str],
+    work: Path,
+) -> None:
+    # 1. Missing witness and non-returned witness never count.
+    miss = verify_cli.replay_disproof_native(
+        None, unmod_units, compiler_path=c3_path, compiler_sha256=c3_sha, kit=kit, work_dir=work / "neg-miss"
+    )
+    assert miss["agreed"] is False and miss["outcome"] == "missing_witness", miss
+
+    failed_w = {**sample_witness, "outcome": "failed", "value": None}
+    nonret = verify_cli.replay_disproof_native(
+        failed_w, unmod_units, compiler_path=c3_path, compiler_sha256=c3_sha, kit=kit, work_dir=work / "neg-nonret"
+    )
+    assert nonret["agreed"] is False and nonret["outcome"] == "missing_witness", nonret
+
+    # 2. Trapping native execution never counts as agreement.
+    ir_bytes = dict(unmod_units)["ir"]
+    trap_liveness = b'pub fn words_for(names: u64) -> u64 { let z = names - names\n 1u64 / z }\n'
+    trapped = verify_cli.replay_disproof_native(
+        sample_witness,
+        [("ir", ir_bytes), ("liveness", trap_liveness)],
+        compiler_path=c3_path,
+        compiler_sha256=c3_sha,
+        kit=kit,
+        work_dir=work / "neg-trap",
+    )
+    assert trapped["agreed"] is False and trapped["outcome"] == "trapped" and trapped["native_value"] is None, trapped
+
+    # 3. Compile refusal never counts as agreement.
+    bad_liveness = b"pub fn words_for(names: u64) -> u64 { ??? }\n"
+    refused = verify_cli.replay_disproof_native(
+        sample_witness,
+        [("ir", ir_bytes), ("liveness", bad_liveness)],
+        compiler_path=c3_path,
+        compiler_sha256=c3_sha,
+        kit=kit,
+        work_dir=work / "neg-refuse",
+    )
+    assert refused["agreed"] is False and refused["outcome"] == "compile_refused" and refused["native_value"] is None, refused
+
+    # 4. Timeout never counts as agreement.
+    loop_liveness = b"pub fn words_for(names: u64) -> u64 { let mut x = names\n loop { x = x ^ 1u64 }\n x }\n"
+    timed_out = verify_cli.replay_disproof_native(
+        sample_witness,
+        [("ir", ir_bytes), ("liveness", loop_liveness)],
+        compiler_path=c3_path,
+        compiler_sha256=c3_sha,
+        kit=kit,
+        work_dir=work / "neg-timeout",
+        timeout_s=0.5,
+    )
+    assert timed_out["agreed"] is False and timed_out["outcome"] == "timeout" and timed_out["native_value"] is None, timed_out
+    print("PASS replay negative controls (missing, non-returned, trapped, compile_refused, timeout)", flush=True)
 
 
 def _check_negative_controls(work: Path) -> None:
@@ -271,12 +377,16 @@ def main() -> int:
         assert "C2==C3=True, resident==C3=True" in proc.stdout, proc.stdout
         print("PASS tools/hirsel verify compiler/hirsel-compiler --only liveness.bitmap --explain --no-cache", flush=True)
 
-        _check_mutation(
+        w_words = _check_mutation(
             "words-for-65",
             "    let w = if names % 64 == 0 {\n        whole\n    } else {\n        whole + 1\n    }",
             "    let w = if names % 64 == 0 {\n        whole\n    } else {\n        whole + 0\n    }",
             "liveness.words_for",
+            [65],
+            1,
+            2,
             ("names=65", "expected 2", "returned 1"),
+            units,
             c3_path,
             c3_sha,
             dev["kit"],
@@ -287,12 +397,17 @@ def main() -> int:
             "    if used >= 64 {\n        18446744073709551615\n    } else {\n        (1u64 << int.narrow(used)) - 1\n    }",
             "    if used >= 64 {\n        0\n    } else {\n        (1u64 << int.narrow(used)) - 1\n    }",
             "liveness.tail_mask",
+            [64, 1],
+            0,
+            (1 << 64) - 1,
             ("names=64", "words=1", "bit 0 expected 1", "returned 0"),
+            units,
             c3_path,
             c3_sha,
             dev["kit"],
             work,
         )
+        _check_replay_negative_controls(w_words, units, c3_path, c3_sha, dev["kit"], work)
         _check_negative_controls(work)
     print("ALL CHECKED-IR BITMAP CHECKS PASSED", flush=True)
     return 0

@@ -289,21 +289,243 @@ def _build_and_export(pkg_dir: Path, selectors: tuple[str, ...], *, no_cache: bo
     }
 
 
+U64_MAX = (1 << 64) - 1
+UINT_RE = re.compile(r"^[0-9]+$")
+
+
+def _is_u64(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= U64_MAX
+
+
 def _parse_witness(stdout: str) -> dict | None:
     for line in stdout.splitlines():
-        if "witness:" not in line:
+        if "witness_json:" not in line:
             continue
-        payload = line.split("witness:", 1)[1].strip()
-        if payload == "none":
+        raw = line.split("witness_json:", 1)[1].strip()
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError:
             return None
-        parts = payload.split(None, 2)
-        kind = parts[0] if parts else "unknown"
-        selector = parts[1] if len(parts) > 1 else ""
-        detail = ""
-        if "detail=" in payload:
-            detail = payload.split("detail=", 1)[1].strip()
-        return {"kind": kind, "selector": selector, "detail": detail or payload, "raw": payload}
+        if doc is None:
+            return None
+        if not isinstance(doc, dict):
+            return None
+        kind = doc.get("kind")
+        selector = doc.get("selector")
+        inputs = doc.get("inputs")
+        outcome = doc.get("outcome")
+        value = doc.get("value")
+        detail = doc.get("detail")
+        if kind not in ("disproved", "unsupported"):
+            return None
+        if not isinstance(selector, str) or not selector:
+            return None
+        if not isinstance(inputs, list) or not all(_is_u64(x) for x in inputs):
+            return None
+        if not isinstance(outcome, str) or not outcome:
+            return None
+        if outcome == "returned":
+            if not _is_u64(value):
+                return None
+        elif value is not None:
+            return None
+        if not isinstance(detail, str) or not detail:
+            return None
+        return {
+            "kind": kind,
+            "selector": selector,
+            "inputs": list(inputs),
+            "outcome": outcome,
+            "value": value,
+            "detail": detail,
+        }
     return None
+
+
+def _independent_bitmap_spec(selector: str, inputs: list[int]) -> int | None:
+    if selector == "liveness.words_for" and len(inputs) == 1 and _is_u64(inputs[0]):
+        n = inputs[0]
+        return 1 if n == 0 else (n + 63) // 64
+    if selector == "liveness.tail_mask" and len(inputs) == 2 and all(_is_u64(x) for x in inputs):
+        n, w = inputs
+        expected_w = 1 if n == 0 else (n + 63) // 64
+        if w != expected_w:
+            return None
+        used = n - (w - 1) * 64
+        return U64_MAX if used >= 64 else (1 << used) - 1
+    return None
+
+
+def replay_disproof_native(
+    witness: dict | None,
+    units: list[tuple[str, bytes]],
+    *,
+    compiler_path: Path,
+    compiler_sha256: str,
+    kit: tuple[bytes, str],
+    work_dir: Path,
+    timeout_s: float = 30.0,
+) -> dict:
+    """Replay a typed disproof witness in a compiled harness built from the same
+    modified source units, compiler, and kit. Refusals, traps, timeouts, and
+    missing outputs never count as agreement.
+    """
+    if (
+        not isinstance(witness, dict)
+        or witness.get("kind") != "disproved"
+        or witness.get("outcome") != "returned"
+        or not _is_u64(witness.get("value"))
+    ):
+        return {
+            "agreed": False,
+            "selector": witness.get("selector") if isinstance(witness, dict) else None,
+            "inputs": witness.get("inputs") if isinstance(witness, dict) else None,
+            "outcome": "missing_witness",
+            "native_value": None,
+            "checked_ir_value": witness.get("value") if isinstance(witness, dict) else None,
+            "spec_value": None,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+        }
+
+    selector = witness["selector"]
+    inputs = witness["inputs"]
+    checked_ir_value = witness["value"]
+    spec_value = _independent_bitmap_spec(selector, inputs)
+    if spec_value is None:
+        return {
+            "agreed": False,
+            "selector": selector,
+            "inputs": inputs,
+            "outcome": "unsupported_selector",
+            "native_value": None,
+            "checked_ir_value": checked_ir_value,
+            "spec_value": None,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+        }
+
+    unit_map = {name: data for name, data in units}
+    if "ir" not in unit_map or "liveness" not in unit_map:
+        return {
+            "agreed": False,
+            "selector": selector,
+            "inputs": inputs,
+            "outcome": "missing_source",
+            "native_value": None,
+            "checked_ir_value": checked_ir_value,
+            "spec_value": spec_value,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+        }
+
+    if selector == "liveness.words_for":
+        call_expr = f"liveness.words_for({inputs[0]}u64)"
+    else:
+        call_expr = f"liveness.tail_mask({inputs[0]}u64, {inputs[1]}u64)"
+
+    harness_src = (
+        "pub fn main(out: Stdout) -> Result[(), Exit] waits {\n"
+        f"    let value: u64 = {call_expr}\n"
+        '    stdout.write(out, "\\(value)\\n") ?=> |_| Exit(status: 74)\n'
+        "    Ok(())\n"
+        "}\n"
+    ).encode("utf-8")
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    exe = work_dir / "replay_bin"
+    res = producer.fresh_layout(
+        compiler_path,
+        kit,
+        [("ir", unit_map["ir"]), ("liveness", unit_map["liveness"]), ("main", harness_src)],
+        exe,
+        expected_sha256=compiler_sha256,
+    )
+    if res["rc"] != 0:
+        return {
+            "agreed": False,
+            "selector": selector,
+            "inputs": inputs,
+            "outcome": "compile_refused",
+            "native_value": None,
+            "checked_ir_value": checked_ir_value,
+            "spec_value": spec_value,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+            "stderr": res["stderr"][-500:],
+        }
+
+    try:
+        proc = subprocess.run([str(exe)], capture_output=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return {
+            "agreed": False,
+            "selector": selector,
+            "inputs": inputs,
+            "outcome": "timeout",
+            "native_value": None,
+            "checked_ir_value": checked_ir_value,
+            "spec_value": spec_value,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+        }
+
+    if proc.returncode != 0:
+        return {
+            "agreed": False,
+            "selector": selector,
+            "inputs": inputs,
+            "outcome": "trapped",
+            "returncode": proc.returncode,
+            "native_value": None,
+            "checked_ir_value": checked_ir_value,
+            "spec_value": spec_value,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+        }
+
+    raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not UINT_RE.fullmatch(raw_out):
+        return {
+            "agreed": False,
+            "selector": selector,
+            "inputs": inputs,
+            "outcome": "missing_output",
+            "native_value": None,
+            "checked_ir_value": checked_ir_value,
+            "spec_value": spec_value,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+        }
+
+    native_value = int(raw_out)
+    if not _is_u64(native_value):
+        return {
+            "agreed": False,
+            "selector": selector,
+            "inputs": inputs,
+            "outcome": "out_of_range_output",
+            "native_value": None,
+            "checked_ir_value": checked_ir_value,
+            "spec_value": spec_value,
+            "native_eq_checked_ir": False,
+            "native_ne_spec": False,
+        }
+
+    native_eq_ir = native_value == checked_ir_value
+    native_ne_spec = native_value != spec_value
+    ir_ne_spec = checked_ir_value != spec_value
+    return {
+        "agreed": native_eq_ir and native_ne_spec and ir_ne_spec,
+        "selector": selector,
+        "inputs": inputs,
+        "outcome": "returned",
+        "native_value": native_value,
+        "checked_ir_value": checked_ir_value,
+        "spec_value": spec_value,
+        "native_eq_checked_ir": native_eq_ir,
+        "native_ne_spec": native_ne_spec,
+    }
 
 
 def run_lean_consumer(

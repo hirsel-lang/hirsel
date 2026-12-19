@@ -84,10 +84,18 @@ succeed:
   the environment to allow only `{propext, Classical.choice, Quot.sound}` (no
   `sorry`, `admit`, `native_decide`, `unsafe`, `partial`, `extern`, or custom
   axioms).
-- **Witness checker** (`CheckedIR/WitnessCheck.lean`): when a proof fails on a
-  broken candidate, evaluates boundary points through `evalValid` with sound
-  falsity bridges to emit a concrete disproof witness (e.g. `names=65` for an
-  off-by-one in `words_for`, `names=64` for a broken full-word `tail_mask`).
+- **Witness checker and compiled disproof replay**
+  (`CheckedIR/WitnessCheck.lean`, `verify_cli.replay_disproof_native`): when a
+  proof fails on a broken candidate, evaluates boundary points through
+  `evalValid` with sound falsity bridges and emits a typed JSON witness
+  (`selector`, `inputs`, `outcome`, full unsigned 64-bit `value`, `detail`).
+  The native replay harness builds a standalone binary from the same modified
+  sources, compiler, and shell kit, captures the full unsigned result, and
+  verifies `native == checked IR evaluation != independent specification`
+  (refusals, traps, timeouts, missing outputs, and unmodified-code substitutions
+  never count as agreement). Scope limit: the separately built replay harness
+  exercises the function on the witness inputs only; proving equivalence of
+  final relocated machine instructions remains separate work.
 - **Uncached CI**: `python3 proofs/lean_check.py checked-ir` verifies the
   pinned contract digest and builds `proofs/checked-ir` uncached (`--no-cache
   --wfail`) in a fresh temporary directory on every Linux CI run.

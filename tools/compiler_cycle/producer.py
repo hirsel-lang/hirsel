@@ -19,7 +19,7 @@ from .errors import Refused
 from .seed import read_sources
 from .session import SessionV1Client, isolated_command
 
-LAYOUT_LIMIT = 16 << 20
+LAYOUT_LIMIT = 32 << 20
 # The bounded runner stops every local invocation at 300 s; end the session first.
 SESSION_LIMIT_S = 295
 # Exit statuses of a runner that refused or timed out the producer before it answered.
