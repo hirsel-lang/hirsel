@@ -417,21 +417,26 @@ def python_gates(out, reads, root):
                 + flags + " -Wl,-z,noexecstack $SRCS -o $OUT",
         ))
     # The private AF_UNIX handoff runs inside its own bubblewrap namespace.
+    compiler_cycle_data = (["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py",
+                            "tools/tests/checker_custody.py", "tools/tests/generation_platform.py"]
+                           + [f"tools/compiler_cycle/{name}" for name in (
+                               "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",
+                               "construction.py", "declared.py", "fixtures/e1_construction.graph",
+                               "minimum.py", "fixtures/e2_literal_range.hirsel", "fixtures/e2_literal_operands.hirsel",
+                               "scoped.py", "session.py", "fixtures/e3_driver.json", "fixtures/e5_ripple.json",
+                               "fixtures/MANIFEST.json", "fixtures/e1_failure_edge.graph",
+                               "fixtures/e1_source_witness.hirsel", "fixtures/e2_literal_refusal.hirsel",
+                               "fixtures/e2_loan_refusal.hirsel", "fixtures/e4_arithmetic.hirsel")])
     out.append("\n" + call("hirsel_script_test", name="test-compiler-cycle", script="tools/tests/test_compiler_cycle.py",
                            host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
                            files_env={"HIRSEL_CHECKER_ENTRY": "//:checker-entry-law",
                                       "HIRSEL_CHECKER_FILES": "//:checker-files-law",
                                       "HIRSEL_GENERATION_PLATFORM": "//:generation-platform-law"},
-                           data=["tools/self-hosting/bootstrap.py", "tools/self-hosting/registered_shell.py",
-                                 "tools/tests/checker_custody.py", "tools/tests/generation_platform.py"]
-                                + [f"tools/compiler_cycle/{name}" for name in (
-                                    "__init__.py", "cases.py", "cli.py", "errors.py", "producer.py", "runner.py", "seed.py",
-                                    "construction.py", "declared.py", "fixtures/e1_construction.graph",
-                                    "minimum.py", "fixtures/e2_literal_range.hirsel", "fixtures/e2_literal_operands.hirsel",
-                                    "scoped.py", "session.py", "fixtures/e3_driver.json", "fixtures/e5_ripple.json",
-                                    "fixtures/MANIFEST.json", "fixtures/e1_failure_edge.graph",
-                                    "fixtures/e1_source_witness.hirsel", "fixtures/e2_literal_refusal.hirsel",
-                                    "fixtures/e2_loan_refusal.hirsel", "fixtures/e4_arithmetic.hirsel")]))
+                           data=compiler_cycle_data))
+    # The Direct image budget law reuses the compiler-cycle fixtures and bubblewrap runner.
+    out.append("\n" + call("hirsel_script_test", name="test-layout-budget", script="tools/tests/test_layout_budget.py",
+                           host=True, needs_llvm=False, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1"},
+                           data=compiler_cycle_data + ["tools/tests/test_compiler_cycle.py"]))
     out.append("\n" + call("hirsel_script_test", name="test-pinned-workspace",
                            script="tools/tests/test_pinned_workspace.py", needs_llvm=False, files_env=exporter,
                            data=Raw('glob(["core/programs/realtime_cohort/**", "core/vendor/**"]) + '
