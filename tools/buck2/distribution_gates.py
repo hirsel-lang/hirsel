@@ -273,6 +273,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                                      '"tools/self-hosting/format_laws.hirsel", '
                                      '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
                                      '"tools/self-hosting/source_shell_producer.py", "tools/self-hosting/registered_shell.py", '
+                                     '"tools/self-hosting/package_capture.py", '
                                      '"crates/hirsel-config-schema/rules/pkg_v1.Lock.witness", '
                                      '"//tools/target-shell:child.hirsel", '
                                      '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))

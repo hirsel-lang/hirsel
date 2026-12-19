@@ -13,7 +13,7 @@ import tempfile
 import zlib
 
 sys.path[:0] = [str(Path(__file__).absolute().parent), str(Path(__file__).resolve().parents[2])]
-from source_shell_producer import WORKER_GROUPS, build_compiler, worker_reference, worker_units
+from source_shell_producer import WORKER_GROUPS, build_compiler, check_data_decode, worker_reference, worker_units
 from registered_shell import (
     check_capabilities, check_process, check_self_compiled, check_source_map, check_source_pin,
     check_reader_frames, check_uncaught, expect, expect_reader, paired_program, publish_workers, reader_frame,
@@ -973,6 +973,7 @@ def run():
         check_codec(driver, compiler, kit, work)
         check_box(driver, compiler, kit, work)
         check_utf8_tail(driver, compiler, kit, work)
+        check_data_decode(compiler, kit, work)
         check_process(compiler, kit, work)
         c2 = check_self_compiled(compiler, kit, work)
         check_else_if(c2, kit, work)

@@ -1,4 +1,4 @@
-"""Build compiler/hirsel-compiler and the guest worker programs for source-shell."""
+"""Build compiler/hirsel-compiler and the guest worker programs for source-shell, and check std.data decoding."""
 
 import hashlib
 import json
@@ -17,6 +17,8 @@ if str(ROOT) not in sys.path:
 from tools.compiler_cycle import development, session
 from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.seed import hcfg_list
+from package_capture import capture, std_kit
+from registered_shell import expect
 
 COMPILER_ROOT_LIMIT = 320 << 20
 COMPILER_IMAGE_LIMIT = 20 << 20
@@ -293,3 +295,66 @@ def worker_reference(driver, work):
     shutil.copyfile(source / "main.hirsel", wrapper / "main.hirsel")
     subprocess.run([driver, "build", wrapper, "-o", work / "reference-workers"],
                    env=dict(os.environ, HIRSEL_NO_RESIDENT="1"), check=True)
+
+
+def check_data_decode(compiler, kit, work):
+    """Decode one document through std@1's data decoder into a native value."""
+    member = b"""type Site { name: String, port: i32, tags: List[u8], vars: Map[String, u64], up: Option[bool] }
+fn limits() -> std.data.Limits {
+    std.data.Limits(input_bytes: 4096, depth: 16, nodes: 256, collection: 64, decoded_bytes: 65536,
+        comparison_bytes: 4096, diagnostics: 8, validation_steps: 4096, validation_bytes: 65536)
+}
+pub fn main() -> Result[(), Exit] {
+    let w: std.data.Witness[Site] = std.data.witness("app")
+    let doc = b"app.Site(name: \\"ab\\", port: -2, tags: [7, 9], vars: [(\\"a\\", 3), (\\"exactly8\\", 5), (\\"longer key\\", 8)], up: Some(true))"
+    let Ok(s) = std.data.decode(w, doc, limits()) else { fail("rejected") }
+    assert(s.name == "ab" && s.port == -2 && s.tags == [7u8, 9] && s.up == Some(true) && map.len(s.vars) == 3)
+    assert(map.get(s.vars, "a") == Some(3) && map.get(s.vars, "exactly8") == Some(5))
+    assert(map.get(s.vars, "longer key") == Some(8) && map.get(s.vars, "absent") == None)
+    let Error(_) = std.data.decode(w, b"app.Site(name: 1)", limits()) else { fail("accepted") }
+    Error(Exit(status: 42))
+}
+"""
+    files = {
+        "hirsel.hcfg": b'pkg_v1.Workspace(members: ["demo"])\n',
+        "hirsel.lock": b"""// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("local/demo@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "demo",
+            ),
+            edges: ["std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)
+""",
+        "demo/hirsel.hcfg": b"""pkg_v1.Package(
+    name: "local/demo",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    program: Some(Program(module: Some("main"), grants: Some([]))),
+)
+""",
+        "demo/main.hirsel": member,
+    }
+    shell, descriptor = kit
+    std, raw = std_kit(Path.cwd()), capture(files)
+    result = subprocess.run(
+        [compiler, "standalone", "--package", "demo", hashlib.sha256(raw).hexdigest(),
+         "--std", str(len(std)), hashlib.sha256(std).hexdigest(), "--shell", str(len(shell)), "--descriptor", descriptor],
+        input=shell + std + raw, capture_output=True)
+    if result.returncode or result.stderr or not result.stdout:
+        raise SystemExit(f"std.data.decode layout failed: {result.returncode} {result.stderr!r}")
+    image = work / "data-decode"
+    image.write_bytes(result.stdout)
+    image.chmod(0o700)
+    expect(subprocess.run([image], capture_output=True), 42, b"")
