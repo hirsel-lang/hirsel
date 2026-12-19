@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run the shard with a systemd user manager and delegated cgroup v2 controllers for
-# //:core-evaluator-cgroup, //:hirsel-compiler-unittest and the `requires-user-scope` leaves.
+# //:hirsel-compiler-unittest and the `requires-user-scope` leaves.
 #
 #   user_tree.sh provision   start the user manager on a hosted runner
 #   user_tree.sh run CMD...  join app.slice, with elevation only when HOSTED_RUNNER=true
