@@ -92,7 +92,14 @@ fn field_layout(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], field: 
 }
 
 fn fixed_layouts(raw: Bytes, m: Module, mut d: Debit) -> Result[List[Option[SizeAlign]], AdmissionError] {
+    let (take layouts, _) = fixed_recipes(raw, m, mut d)?
+    Ok(take layouts)
+}
+
+// Layouts with each row's drop state: 3 when its recipe has a drop.
+fn fixed_recipes(raw: Bytes, m: Module, mut d: Debit) -> Result[(List[Option[SizeAlign]], Bytes), AdmissionError] {
     let n = list.len(m.tables.shapes)
+    let zero = zero_rows(raw, m, mut d)?
     charge(mut d, n*41)?
     let mut layouts: List[Option[SizeAlign]] = list.with_capacity(n)
     let mut stack: List[(u64, u64)] = list.with_capacity(n)
@@ -121,14 +128,14 @@ fn fixed_layouts(raw: Bytes, m: Module, mut d: Debit) -> Result[List[Option[Size
             }
             if !deferred {
                 charge(mut d, 328)?
-                let drops = recipe_storage(raw, row, seen, mut d)?
+                let drops = recipe_storage(raw, row, seen, zero, mut d)?
                 seen[id] = if drops { 3u8 } else { 2u8 }
-                let layout = fixed_row(raw, m, layouts, row, seen)?
+                let layout = fixed_row(raw, m, layouts, row, seen, zero)?
                 layouts[id] = layout
             }
         }
     }
-    Ok(take layouts)
+    Ok((take layouts, take seen))
 }
 
 fn layout_value(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], inst: Instruction) -> Result[Option[u64], AdmissionError] {
@@ -157,7 +164,7 @@ fn layout_value(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], inst: I
 // The normal decoder's field charges cover storage for the input.
 // Computed recipes also retain one offset per field and the cleanup
 // paths of owning fields. Inline rows have already been visited here.
-fn recipe_storage(raw: Bytes, row: TableRow, seen: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
+fn recipe_storage(raw: Bytes, row: TableRow, seen: Bytes, zero: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
     let repr = row_repr(raw, row)?
     let cases = list.len(row.cases)
     let fields = list.len(row.field_ranges)
@@ -167,7 +174,7 @@ fn recipe_storage(raw: Bytes, row: TableRow, seen: Bytes, mut d: Debit) -> Resul
     }
     let mut drops = 0u64
     for field in row.field_ranges {
-        let needed = field_drops(raw, field, seen)?
+        let needed = field_drops(raw, field, seen, zero)?
         if needed { drops += 1 }
     }
     let cleanup = drops > 0 || repr == 1 || option.is_some(row.hooks[0])
@@ -176,25 +183,73 @@ fn recipe_storage(raw: Bytes, row: TableRow, seen: Bytes, mut d: Debit) -> Resul
     Ok(cleanup)
 }
 
-fn field_drops(raw: Bytes, field: Span, seen: Bytes) -> Result[bool, AdmissionError] {
+// The span of a field's element type under its inline arrays, or None when
+// some array is empty.
+fn array_base(raw: Bytes, field: Span) -> Option[Span] {
     let mut start = field.start
     let mut end = field.end
     while raw[start] == 7 {
         end -= 8
         let n: u64 = list.word_le(raw, end)
-        if n == 0 {
-            start = end
-            break
-        }
+        if n == 0 { return None }
         start += 1
     }
-    if start == end { return Ok(false) }
-    let t = raw[start]
+    Some(Span(start: start, end: end))
+}
+
+fn zero_field(raw: Bytes, field: Span, zero: Bytes) -> Result[bool, AdmissionError] {
+    let Some(base) = array_base(raw, field) else { return Ok(true) }
+    if raw[base.start] != 1 { return Ok(false) }
+    let mut at = base.start+1
+    Ok(zero[int.widen(index(raw, mut at)?)] == 3)
+}
+
+// Rust `ZeroSizes`: an inline record is zero sized when it is neither a
+// resource nor compact and each of its fields is. A cycle proves nothing.
+fn zero_rows(raw: Bytes, m: Module, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    let n = list.len(m.tables.shapes)
+    charge(mut d, n*17)?
+    let mut zero = filled(n, 0)
+    let mut stack: List[(u64, u64)] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        if zero[i] != 0 { continue }
+        list.push(mut stack, (i, 0u64))
+        zero[i] = 1
+        while let Some((id, next)) = list.pop(mut stack) {
+            let row = view m.tables.shapes[id]
+            let repr = row_repr(raw, row)?
+            let mut state = if row.is_variant || repr == 1 || repr == 3 { 2u8 } else { 3u8 }
+            let mut deferred = false
+            for j in next .. list.len(row.field_ranges) {
+                if state == 2 { break }
+                let Some(base) = array_base(raw, row.field_ranges[j]) else { continue }
+                if raw[base.start] != 1 { state = 2; break }
+                let mut at = base.start+1
+                let child: u64 = int.widen(index(raw, mut at)?)
+                if zero[child] == 0 {
+                    list.push(mut stack, (id, j))
+                    list.push(mut stack, (child, 0u64))
+                    zero[child] = 1
+                    deferred = true
+                    break
+                }
+                if zero[child] != 3 { state = 2 }
+            }
+            if !deferred { zero[id] = state }
+        }
+    }
+    Ok(take zero)
+}
+
+fn field_drops(raw: Bytes, field: Span, seen: Bytes, zero: Bytes) -> Result[bool, AdmissionError] {
+    let Some(base) = array_base(raw, field) else { return Ok(false) }
+    let t = raw[base.start]
     let needed = if t == 1 {
-        let mut cursor = start+1
+        let mut cursor = base.start+1
         seen[int.widen(index(raw, mut cursor)?)] == 3
-    } else if t == 12 { raw[start+1] != 4 }
-    else { match t { 2 | 3 | 4 | 5 | 9 | 13 | 20 | 21 | 22 | 26 | 29 => true, _ => false } }
+    } else if t == 12 { raw[base.start+1] != 4 }
+    else if t == 3 || t == 22 { !zero_field(raw, Span(start: base.start+1, end: base.end), zero)? }
+    else { match t { 2 | 4 | 5 | 9 | 13 | 20 | 21 | 26 | 29 => true, _ => false } }
     Ok(needed)
 }
 
@@ -220,4 +275,46 @@ pub fn layout_constants(
         }
     }
     Ok(take out)
+}
+
+// Rust `measure::has_buffer` over the inline rows a type holds.
+fn row_buffer(raw: Bytes, m: Module, ty: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+    let n = list.len(m.tables.shapes)
+    charge(mut d, n*9)?
+    let mut seen = filled(n, 0)
+    let mut stack: List[u64] = list.with_capacity(n)
+    list.push(mut stack, ty)
+    seen[ty] = 1
+    while let Some(id) = list.pop(mut stack) {
+        let row = view m.tables.shapes[id]
+        if row_repr(raw, row)? == 3 { continue }
+        for field in row.field_ranges {
+            let Some(base) = array_base(raw, field) else { continue }
+            let t = raw[base.start]
+            if t == 30 || t == 32 { return Ok(true) }
+            if t != 1 { continue }
+            let mut at = base.start+1
+            let child: u64 = int.widen(index(raw, mut at)?)
+            if seen[child] == 0 {
+                seen[child] = 1
+                list.push(mut stack, child)
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The native size and alignment of an inline `ty`, and whether its values
+/// are plain: without a drop, a resource representation or a buffer.
+pub fn type_layout(raw: Bytes, m: Module, ty: u32, mut d: Debit) -> Result[(u64, u64, bool), AdmissionError] {
+    let id: u64 = int.widen(ty)
+    if id >= list.len(m.tables.shapes) { return Error(Malformed("type outside normal form table")) }
+    let (take layouts, take seen) = fixed_recipes(raw, m, mut d)?
+    let repr = row_repr(raw, m.tables.shapes[id])?
+    let (size, align) = if repr == 1 { (8u64, 8u64) } else {
+        let Some(l) = layouts[id] else { return Error(Malformed("type has no fixed layout")) }
+        (l.size, l.align)
+    }
+    let plain = seen[id] != 3 && repr != 1 && !row_buffer(raw, m, id, mut d)?
+    Ok((size, align, plain))
 }
