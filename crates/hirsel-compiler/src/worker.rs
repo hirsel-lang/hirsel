@@ -25,6 +25,7 @@ pub(crate) fn run(
     run_with(
         service,
         arg,
+        &[],
         caps,
         diagnostics_limit,
         cancelled,
@@ -45,9 +46,34 @@ pub(crate) fn run_module(
     diagnostics_limit: usize,
     write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
 ) -> Result<Reply, Refusal> {
+    run_module_with(
+        service,
+        input_bytes,
+        cancelled,
+        arg,
+        &[],
+        caps,
+        diagnostics_limit,
+        write,
+    )
+}
+
+/// [`run_module`] with `extra` arguments after the worker's `arg`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_module_with(
+    service: &Service,
+    input_bytes: u64,
+    cancelled: &AtomicBool,
+    arg: &str,
+    extra: &[&str],
+    caps: Caps,
+    diagnostics_limit: usize,
+    write: impl FnOnce(&mut supervise::Input<'_>) -> std::io::Result<()> + Send,
+) -> Result<Reply, Refusal> {
     run_with(
         service,
         arg,
+        extra,
         caps,
         diagnostics_limit,
         cancelled,
@@ -63,6 +89,7 @@ pub(crate) fn run_module(
 fn run_with(
     service: &Service,
     arg: &str,
+    extra: &[&str],
     caps: Caps,
     diagnostics_limit: usize,
     cancelled: &AtomicBool,
@@ -110,10 +137,10 @@ fn run_with(
         .map_err(unavailable)?;
 
     let mut command = if let Some(confinement) = &confinement {
-        confinement.command(arg)
+        confinement.command(arg, extra)
     } else {
         let mut command = std::process::Command::new(&executable);
-        command.arg(arg);
+        command.arg(arg).args(extra);
         let cpu = spec.cpu_seconds;
         let file = spec.file_bytes;
         // SAFETY: these are the same async-signal-safe cap setters as PACK-3.

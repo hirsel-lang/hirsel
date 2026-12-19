@@ -51,11 +51,7 @@ fn main() {
             std::process::exit(status);
         }
         if first == "--describe" || first == "--preview" {
-            let status = hirsel_cli::inspect_packed_place(
-                hirsel_compiler_id::IDENTITY,
-                rest,
-                first == "--preview",
-            );
+            let status = hirsel_cli::inspect_packed_place(rest, first == "--preview");
             std::process::exit(status);
         }
     }

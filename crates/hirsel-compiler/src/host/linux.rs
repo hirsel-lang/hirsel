@@ -463,9 +463,9 @@ impl Confinement {
         })
     }
 
-    pub(crate) fn command(&self, worker_arg: &str) -> Command {
+    pub(crate) fn command(&self, worker_arg: &str, extra: &[&str]) -> Command {
         let mut command = Command::new(&self.worker);
-        command.arg(worker_arg);
+        command.arg(worker_arg).args(extra);
         let ruleset_fd = self.ruleset.as_raw_fd();
         let cpu = self.cpu_seconds;
         let memory = self.memory_bytes;

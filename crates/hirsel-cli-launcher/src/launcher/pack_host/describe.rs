@@ -56,11 +56,7 @@ pub fn inspect_admitted_place(args: &[std::ffi::OsString]) -> i32 {
 }
 
 #[doc(hidden)]
-pub fn inspect_packed_place(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    args: &[std::ffi::OsString],
-    preview: bool,
-) -> i32 {
+pub fn inspect_packed_place(args: &[std::ffi::OsString], preview: bool) -> i32 {
     let flag = if preview { "--preview" } else { "--describe" };
     let [code, root, recipe_len, decoded_bytes, module, n_place] = args else {
         eprintln!(
@@ -97,7 +93,6 @@ pub fn inspect_packed_place(
         return 2;
     };
     match inspect_packed_inner(
-        compiler,
         &code,
         root,
         decoded_bytes,
@@ -149,7 +144,6 @@ fn print_result(
 }
 
 fn inspect_packed_inner(
-    compiler: hirsel_core_ids::CompilerIdentity,
     code: &std::path::Path,
     root: ObjectRef,
     decoded_bytes: u64,
@@ -157,29 +151,10 @@ fn inspect_packed_inner(
     n_place: u64,
     preview: bool,
 ) -> Result<i32, Error> {
-    use hirsel_core_driver::native::recipe_build::DescribeProduct;
-    let (release, _) = admit_packed(compiler, code, root, decoded_bytes, None)?;
-    if release.recipe().launch.n_place != n_place {
-        return Err("the inspection allowance differs from the admitted release".into());
-    }
-    let recipe = release.serving_recipe()?.ok_or("the release is no Place")?;
-    let file = std::fs::File::open(module)?;
-    let (_, digest) = hirsel_mod::named(&file).map_err(|refused| format!("module: {refused:?}"))?;
-    let installer = start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES)
-        .map_err(|refused| format!("start_serving: {refused:?}"))?;
-    let image = PackedImage::open(installer, &recipe, &file, digest)
-        .map_err(|refusal| format!("install: {refusal:?}"))?;
-    drop((image, file));
-    let mut view = release.describe_view(DescribeProduct::Packed(digest))?;
-    let mut command =
-        crate::child_env::command(std::env::current_exe()?, crate::child_env::Kind::Inspection);
-    if let Some(limit) = crate::packed_writer::process_memory_limit() {
-        command.env("HIRSEL_MEMORY_LIMIT", limit.to_string());
-    }
-    hirsel_host_tools::die_with_parent(&mut command, libc::SIGKILL);
-    let mut inspection =
-        crate::describe::Inspection::new(&mut command, root.hash, digest, decoded_bytes)?;
-    if preview {
+    let image = std::fs::read(module)?;
+    let (_, digest) = hirsel_mod::named(&std::fs::File::open(module)?)
+        .map_err(|refused| format!("module: {refused:?}"))?;
+    let input = if preview {
         let mut input = Vec::new();
         io::stdin()
             .lock()
@@ -188,16 +163,16 @@ fn inspect_packed_inner(
         if input.len() as u64 > n_place {
             return Err(io::Error::from_raw_os_error(libc::EFBIG).into());
         }
-        inspection.preview(&mut command, input);
-    }
-    let (status, served) = inspection.run(
-        &mut view,
-        || Ok(()),
-        move |socket| command.stdin(socket).status(),
-    )?;
-    let status = status?;
-    if status.success() {
-        served?;
-    }
-    Ok(status.code().unwrap_or(70))
+        Some(input)
+    } else {
+        None
+    };
+    let result = super::admitted::packed_serving(code, root, decoded_bytes, |serving| {
+        serving.describe(&image, digest, n_place, input.as_deref())
+    })?;
+    hirsel_guard::output::stderr().write_all(&result.stderr)?;
+    let mut stdout = hirsel_guard::output::stdout();
+    stdout.write_all(&result.stdout)?;
+    stdout.flush()?;
+    Ok(i32::from(result.status))
 }

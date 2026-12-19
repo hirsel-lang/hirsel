@@ -153,6 +153,7 @@ impl Producer {
         run_with(
             &self.service,
             EVALUATE_WORKER,
+            &[],
             caps,
             caps.diagnostics_bytes,
             cancelled,

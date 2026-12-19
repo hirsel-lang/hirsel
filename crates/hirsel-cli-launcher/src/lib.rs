@@ -62,6 +62,15 @@ pub fn plan(name: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    packed_place_with(verb, &[], input)
+}
+
+/// [`packed_place`] with the arguments `extra` after `verb`.
+pub fn packed_place_with(
+    verb: &'static str,
+    extra: &[&str],
+    input: Vec<u8>,
+) -> Result<Vec<u8>, String> {
     #[cfg(any(test, feature = "host-test-fixtures"))]
     {
         static FIXTURE: std::sync::Once = std::sync::Once::new();
@@ -74,7 +83,7 @@ pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, Strin
             }
         });
     }
-    hirsel_compiler::plans::packed_place(verb, input)
+    hirsel_compiler::plans::packed_place_with(verb, extra, input)
 }
 
 pub fn run_saved_plan(input: Vec<u8>) -> Result<Vec<u8>, String> {

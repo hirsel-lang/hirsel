@@ -94,7 +94,7 @@ impl Confinement {
         ))
     }
 
-    pub(crate) fn command(&self, _worker_arg: &str) -> Command {
+    pub(crate) fn command(&self, _worker_arg: &str, _extra: &[&str]) -> Command {
         match self._uninhabited {}
     }
 

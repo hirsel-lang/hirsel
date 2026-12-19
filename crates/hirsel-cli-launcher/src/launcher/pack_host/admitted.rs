@@ -339,6 +339,40 @@ pub fn dev_pack_service_refusal(services: &hirsel_launch::Services) -> Option<&'
         .then_some("the Place has places grants")
 }
 
+fn admission_limits(
+    root: ObjectRef,
+    decoded_bytes: u64,
+) -> Result<hirsel_code_admission::AdmissionLimits, Error> {
+    Ok(hirsel_code_admission::AdmissionLimits {
+        recipe_bytes: usize::try_from(root.len).map_err(|_| "recipe length exceeds the host")?,
+        decoded_bytes: usize::try_from(decoded_bytes)
+            .map_err(|_| "decoded length exceeds the host")?,
+        ..super::local_admission_limits()
+    })
+}
+
+/// Runs `serve` on the Hirsel serving request for the packed release under `root`.
+pub(in crate::launcher) fn packed_serving<R>(
+    code: &Path,
+    root: ObjectRef,
+    decoded_bytes: u64,
+    serve: impl FnOnce(&mut super::packed_place::Serving<'_>) -> Result<R, String>,
+) -> Result<R, Error> {
+    let limits = admission_limits(root, decoded_bytes)?;
+    let frame = super::packed_place::recipe_frame(&CodeStore::new(code), root.hash, &limits)?;
+    let installation = hirsel_code_admission::installation::Installed::discover(
+        &hirsel_host_tools::compiler_executable()?,
+    )?;
+    let mut serving = super::packed_place::Serving::new(
+        frame,
+        root.hash,
+        &limits,
+        true,
+        installation.as_ref().map(|i| i.root.as_path()),
+    );
+    Ok(serve(&mut serving)?)
+}
+
 pub(in crate::launcher) fn admit_packed(
     compiler: hirsel_core_ids::CompilerIdentity,
     code: &std::path::Path,
@@ -346,34 +380,13 @@ pub(in crate::launcher) fn admit_packed(
     decoded_bytes: u64,
     frames: Option<&mut hirsel_core_driver::code_admission::DevFrames>,
 ) -> Result<(super::VerifiedRelease, LaunchPlan), Error> {
-    use super::{
-        Link, NativeOptions, NativeSemantics, ServingExecutor, admit_local_serving,
-        local_admission_limits,
-    };
+    use super::{NativeSemantics, admit_local_serving};
     let store = CodeStore::new(code);
-    let limits = hirsel_code_admission::AdmissionLimits {
-        recipe_bytes: usize::try_from(root.len).map_err(|_| "recipe length exceeds the host")?,
-        decoded_bytes: usize::try_from(decoded_bytes)
-            .map_err(|_| "decoded length exceeds the host")?,
-        ..local_admission_limits()
-    };
-    let root = root.hash;
+    let limits = admission_limits(root, decoded_bytes)?;
     let release = match frames {
-        Some(frames) => frames.admit_serving(compiler, &store, root, &limits)?,
-        None => admit_local_serving(compiler, &store, root, &limits, &NativeSemantics)?,
+        Some(frames) => frames.admit_serving(compiler, &store, root.hash, &limits)?,
+        None => admit_local_serving(compiler, &store, root.hash, &limits, &NativeSemantics)?,
     };
-    let plan = release
-        .launch_plan(&NativeOptions::development(
-            compiler,
-            String::new(),
-            PathBuf::new(),
-            Link::Driver(PathBuf::new()),
-            PathBuf::new(),
-            PathBuf::new(),
-        ))
-        .map_err(|stop| stop.to_string())?;
-    if release.serving_executor(&plan) != ServingExecutor::Packed {
-        return Err("the release serves in a dedicated process".into());
-    }
-    Ok((release, plan))
+    let admitted = packed_serving(code, root, decoded_bytes, |serving| serving.admit())?;
+    Ok((release, admitted.plan))
 }

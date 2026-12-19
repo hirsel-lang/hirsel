@@ -7,6 +7,7 @@ mod front_law;
 pub use admitted::dev_pack_service_refusal;
 mod describe;
 mod notices;
+pub(in crate::launcher) mod packed_place;
 pub use describe::{inspect_admitted_place, inspect_packed_place};
 use notices::Board;
 #[cfg(test)]

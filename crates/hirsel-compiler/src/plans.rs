@@ -89,11 +89,22 @@ impl Plans {
 
     /// The reply of `plan` to `input`.
     pub fn run(&self, plan: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
-        let reply = worker::run_module(
+        self.run_with(plan, &[], input)
+    }
+
+    /// The reply of `plan`, given the arguments `extra` after it, to `input`.
+    pub fn run_with(
+        &self,
+        plan: &'static str,
+        extra: &[&str],
+        input: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        let reply = worker::run_module_with(
             &self.service,
             0,
             &AtomicBool::new(false),
             plan,
+            extra,
             CAPS,
             CAPS.diagnostics_bytes,
             move |out| std::io::Write::write_all(out, &input),
@@ -151,6 +162,16 @@ pub fn install_packed_place(tool: Plans) {
 /// The reply of `hirsel-packed-place <verb>` to `input`, from the tool installed
 /// with this `hirsel`.
 pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    packed_place_with(verb, &[], input)
+}
+
+/// [`packed_place`] with the arguments `extra` after `verb`, as in
+/// `describe-packed --preview`.
+pub fn packed_place_with(
+    verb: &'static str,
+    extra: &[&str],
+    input: Vec<u8>,
+) -> Result<Vec<u8>, String> {
     PACKED_PLACE
         .get_or_init(|| {
             let compiler = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -158,5 +179,5 @@ pub fn packed_place(verb: &'static str, input: Vec<u8>) -> Result<Vec<u8>, Strin
         })
         .as_ref()
         .map_err(Clone::clone)?
-        .run(verb, input)
+        .run_with(verb, extra, input)
 }
