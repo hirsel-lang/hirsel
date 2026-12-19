@@ -271,8 +271,9 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
     Ok(())
 }
 """
-    units = [(f"std.{name}", Path(f"core/std/{name}.hirsel").read_bytes())
-             for name in ("path_pattern", "path", "file", "dir")]
+    units = [(f"std.{name.split('-')[0]}", Path(f"core/std/{name}.hirsel").read_bytes())
+             for name in ("int", "order", "list", "char", "string-find", "string-unicode", "string",
+                          "path_pattern", "path", "file", "io", "dir")]
     grant = work / "grant"
     grant.mkdir()
     compare("temp_bounds", source, b"Bounds at @toolchain/std@1/dir.hirsel:", 'Dir("grant")', units, ["--dir", "grant"])

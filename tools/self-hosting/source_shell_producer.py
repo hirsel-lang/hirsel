@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
 from tools.compiler_cycle import development, session
 from tools.compiler_cycle.cache import NativeBuildCache
 
-COMPILER_ROOT_LIMIT = 256 << 20
+COMPILER_ROOT_LIMIT = 320 << 20
 COMPILER_IMAGE_LIMIT = 20 << 20
 _LOCK_ROW = re.compile(
     r'        \("([^"]+)", LockRow\(\n'
