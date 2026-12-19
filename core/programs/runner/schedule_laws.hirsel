@@ -29,7 +29,20 @@ fn schedule_law_wiring() -> (triggers.Entries, triggers.Entry[schedule.Tick]) {
     let work = result.unwrap(triggers.transact(schedule_law_run))
     let mut entries = triggers.empty_entries()
     result.unwrap(triggers.allow(mut entries, work))
+    result.unwrap(triggers.allow(mut entries, schedule_law_granted()))
     (take entries, take work)
+}
+
+fn schedule_law_granted() -> triggers.Entry[schedule.Tick] {
+    result.unwrap(triggers.granted(schedule_law_remote))
+}
+
+fn schedule_law_remote(
+    _g: (),
+    _caller: Caller,
+    take arg: schedule.Tick,
+) -> Result[u64, Capacity] waits {
+    Ok(arg.anchor)
 }
 
 fn schedule_law_run(
@@ -65,6 +78,64 @@ fn schedule_law_first(
     let commit = schedule_law_commit(take made)
     result.unwrap(store.durable(mut db, commit.ticket))
     take commit
+}
+
+fn schedule_law_held_every(mut db: store.Db, h: ScheduleLaw) -> schedule.Registration waits {
+    let made = store.run(
+        mut db,
+        None,
+        store.copy_env(h),
+        fn(mut tx, handles) -> Result[schedule.Registration, schedule.Error] {
+            let (take wiring, _) = schedule_law_wiring()
+            schedule.every(
+                mut tx,
+                handles.schedules,
+                wiring,
+                "job",
+                1000,
+                schedule_law_granted(),
+                Invocation,
+            )
+        },
+    )
+    let commit = schedule_law_commit(take made)
+    result.unwrap(store.durable(mut db, commit.ticket))
+    commit.value
+}
+
+fn schedule_law_start(mut db: store.Db, h: ScheduleLaw, id: triggers.Id) -> triggers.Attempt waits {
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.triggers), id),
+        fn(mut tx, env) -> Result[triggers.Attempt, triggers.Error] {
+            let found = triggers.fetch_pending(tx, env.0, env.1) ?=> Store
+            let Some(p) = found else {
+                return Error(StaleAttempt)
+            }
+            let Body(a) = triggers.start(mut tx, env.0, p, string.as_bytes("r1"))? else {
+                return Error(StaleAttempt)
+            }
+            Ok(a)
+        },
+    )
+    let commit = schedule_law_commit(take ran)
+    result.unwrap(store.durable(mut db, commit.ticket))
+    let store.Done(value: take a, ..) = take commit
+    take a
+}
+
+fn schedule_law_finish(mut db: store.Db, h: ScheduleLaw, take a: triggers.Attempt) waits {
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.triggers), take a),
+        fn(mut tx, env) -> Result[(), triggers.Error] {
+            triggers.finish(mut tx, env.0, env.1, Returned(list.new()))
+        },
+    )
+    let commit = schedule_law_commit(take ran)
+    result.unwrap(store.durable(mut db, commit.ticket))
 }
 
 fn schedule_law_find(mut db: store.Db, h: ScheduleLaw) -> Option[schedule.Status] waits {
@@ -148,6 +219,7 @@ fn schedule_law_attempt(mut db: store.Db, h: ScheduleLaw, id: triggers.Id) -> Tr
         },
     )
     result.unwrap(transact_recovered(mut reg, schedule_law_run, 131072, DEFAULT_STEPS))
+    result.unwrap(granted(mut reg, schedule_law_remote, 131072u64, DEFAULT_STEPS))
     let config = trigger_law_config(take entries)
     let (take key, _) = option.unwrap(result.unwrap(trigger_key(reg, pend, config.entries)))
     result
@@ -382,7 +454,7 @@ fn every_no_double_no_gap(d: Dir, random: Random, tasks: Tasks) -> Result[(), ()
     let Skipped(_) = trimmed.history[0u64] else {
         fail("the replacement ran over its predecessor's open run")
     }
-    let Removed = schedule_law_remove(mut narrow, small, "job", trimmed.registration) else {
+    let Removed = schedule_law_remove(mut narrow, small, "job", replacement.value) else {
         fail("the current registration did not remove its schedule")
     }
     let Some(Cancelled) = schedule_law_settled(narrow, small, trimmed.tick) else {
@@ -401,7 +473,8 @@ fn every_no_double_no_gap(d: Dir, random: Random, tasks: Tasks) -> Result[(), ()
         || option.is_some(recreated.last_run) {
         fail("a recreated schedule inherited its predecessor")
     }
-    clock.set_wall(mut time, recreated.next)
+    // Settled 2.5 periods late: one event for its own anchor, then the next boundary.
+    clock.set_wall(mut time, recreated.next + 2500u64)
     schedule_law_fire(mut narrow, small, recreated.tick)
     let ran = schedule_law_status(mut narrow, small)
     let Some(new_run) = ran.last_run else {
@@ -410,14 +483,135 @@ fn every_no_double_no_gap(d: Dir, random: Random, tasks: Tasks) -> Result[(), ()
     if new_run == next_run || ran.registration != fresh {
         return Error(())
     }
+    if ran.next != recreated.next + 3000u64 || list.len(ran.history) != 1u64 {
+        fail("a late tick did not arm the next boundary after settlement")
+    }
+    let Ran(late, late_run) = ran.history[0u64] else {
+        fail("a late tick recorded a period it never settled")
+    }
+    if late != recreated.next || late_run != new_run {
+        fail("a late tick ran under another anchor")
+    }
+    let Some(Returned(_)) = schedule_law_settled(narrow, small, recreated.tick) else {
+        fail("the late alarm was not consumed")
+    }
+    if option.is_some(schedule_law_settled(narrow, small, ran.tick)) {
+        fail("the next alarm is not pending")
+    }
     schedule_law_fire(mut narrow, small, next_run)
     let Some(BusinessError(_)) = schedule_law_settled(narrow, small, next_run) else {
         fail("the predecessor's open run did not run")
     }
+    schedule_law_fire(mut narrow, small, new_run)
+    let Some(BusinessError(_)) = schedule_law_settled(narrow, small, new_run) else {
+        fail("the recreated schedule's run did not run")
+    }
     if !schedule_law_same(schedule_law_status(mut narrow, small), ran) {
-        fail("the predecessor's run changed the recreated schedule")
+        fail("a run's settlement changed the recreated schedule")
     }
     result.unwrap(store.close(take narrow))
+    let mut last = result.unwrap(store.open(tasks, dir, c, random, triggers.law_options()))
+    let h3 = result.unwrap(store.bind_declaration(mut last, Open, schedule_law_schema))
+    let Removed = schedule_law_remove(mut last, h3, "job", fresh) else {
+        fail("the issued registration did not remove its schedule after ticks and reopen")
+    }
+    if option.is_some(schedule_law_find(mut last, h3))
+        || option.is_none(schedule_law_settled(last, h3, ran.tick)) {
+        fail("a removal left the schedule or its alarm")
+    }
+    result.unwrap(store.close(take last))
+    Ok(())
+}
+
+@test
+fn granted_run_spans_replacement(d: Dir, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let base = 1709078400000u64
+    let (c, take control) = provide.clock(0u64, base)
+    let mut time = take control
+    let dir = triggers.law_directory(d)
+    let mut db = result.unwrap(store.open(tasks, dir, c, random, triggers.law_options()))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, schedule_law_schema))
+    let original = schedule_law_held_every(mut db, h)
+    clock.set_wall(mut time, base + 1000u64)
+    schedule_law_fire(mut db, h, original.id)
+    let Some(run) = schedule_law_status(mut db, h).last_run else {
+        fail("the first tick did not run")
+    }
+    let held = schedule_law_start(mut db, h, run)
+    let replaced = schedule_law_held_every(mut db, h)
+    clock.set_wall(mut time, base + 2000u64)
+    let kept = schedule_law_status(mut db, h)
+    if kept.registration != replaced
+        || kept.registration == original
+        || kept.last_run != Some(run) {
+        fail("an in-place replacement forgot the open run")
+    }
+    schedule_law_fire(mut db, h, kept.tick)
+    let skipped = schedule_law_status(mut db, h)
+    let Skipped(anchor) = skipped.history[list.len(skipped.history) - 1u64] else {
+        fail("a replacement ran over its predecessor's open granted run")
+    }
+    if anchor != base + 2000u64 || skipped.last_run != Some(run) {
+        return Error(())
+    }
+    let Removed = schedule_law_remove(mut db, h, "job", replaced) else {
+        fail("the replacement's registration did not remove it")
+    }
+    let fresh = schedule_law_held_every(mut db, h)
+    clock.set_wall(mut time, base + 3000u64)
+    schedule_law_fire(mut db, h, fresh.id)
+    let ran = schedule_law_status(mut db, h)
+    let Some(new_run) = ran.last_run else {
+        fail("a recreated schedule waited for its predecessor's open granted run")
+    }
+    if new_run == run || list.len(ran.history) != 1u64 || ran.registration != fresh {
+        return Error(())
+    }
+    if option.is_some(schedule_law_settled(db, h, run)) {
+        fail("the open granted run settled while held")
+    }
+    schedule_law_finish(mut db, h, take held)
+    let Some(Returned(_)) = schedule_law_settled(db, h, run) else {
+        return Error(())
+    }
+    if !schedule_law_same(schedule_law_status(mut db, h), ran) {
+        fail("the predecessor's granted run changed the recreated schedule")
+    }
+    let next = schedule_law_start(mut db, h, new_run)
+    schedule_law_finish(mut db, h, take next)
+    let Some(Returned(_)) = schedule_law_settled(db, h, new_run) else {
+        fail("the recreated schedule's granted run did not finish")
+    }
+    let gone = store.run(
+        mut db,
+        None,
+        (store.copy_env(h.triggers), ran.tick),
+        fn(mut tx, env) -> Result[(), triggers.Error] {
+            let found = triggers.fetch_pending(tx, env.0, env.1) ?=> Store
+            let Some(p) = found else {
+                return Error(StaleAttempt)
+            }
+            triggers.finish_transact(mut tx, env.0, p, Gone)
+        },
+    )
+    let consumed = schedule_law_commit(take gone)
+    result.unwrap(store.durable(mut db, consumed.ticket))
+    let stranded = schedule_law_status(mut db, h)
+    let Some(Gone) = clone(stranded.tick_outcome) else {
+        fail("status hid a tick consumed as Gone")
+    }
+    if stranded.tick != ran.tick
+        || stranded.next != ran.next
+        || stranded.last_run != Some(new_run) {
+        fail("a tick consumed as Gone rearmed or rewrote its schedule")
+    }
+    let Removed = schedule_law_remove(mut db, h, "job", fresh) else {
+        fail("a schedule whose tick was consumed as Gone could not be removed")
+    }
+    let Some(Gone) = schedule_law_settled(db, h, ran.tick) else {
+        fail("removal rewrote a tick consumed as Gone")
+    }
+    result.unwrap(store.close(take db))
     Ok(())
 }
 
