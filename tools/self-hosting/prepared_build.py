@@ -201,6 +201,8 @@ def owner_units(
         ("dev_cli", (HERE / "prepared_dev_token.hirsel").read_bytes()),
         ("dev_cli", (HERE / "prepared_launcher_run.hirsel").read_bytes()),
         ("dev_cli", (HERE / "prepared_dev.hirsel").read_bytes()),
+        ("evaluator.mcp_schema", (ROOT / "compiler/hirsel-guest-eval/mcp_schema.hirsel").read_bytes()),
+        ("mcp_cli", (HERE / "prepared_mcp.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 

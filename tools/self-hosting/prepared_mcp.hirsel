@@ -1,0 +1,713 @@
+// Native standalone `hirsel mcp` and `hirsel call` implementation.
+// Imports `evaluator.mcp_schema` directly in pure Hirsel (zero IR evaluator,
+// zero Rust, zero new grants on main `hirsel`).
+//
+// - Validates all CLI options, launch settings (`cli.call_timeout_ms`,
+//   `place.n_place`, `build.place_timeout_ms`, `build.stack_reserve` refusal),
+//   `ws://`/`wss://` URLs, 32-hex `--stream`/`--request-id`, and
+//   `PLACE@BIRTH` `--hosted-caller`.
+// - Serves local JSON Place catalog listing (`hirsel call CATALOG.json [--list]`)
+//   and per-entry help (`hirsel call CATALOG.json -- MODULE/ENTRY --help`)
+//   directly via `evaluator.mcp_schema.worker` (modes 2 & 3), plus schema
+//   projection and argument unwrapping helpers (modes 1 & 4).
+// - Fails closed cleanly at the ungranted host-service boundary (`Net`
+//   WebSocket Place client, `Env` credential lookup, operator context socket)
+//   for live remote calls and live MCP serving.
+
+const MAX_CATALOG_BYTES: u64 = 16777216u64
+
+fn mcp_err(status: u8, message: String) -> render.Output {
+    render.Output(status: status, out: "", err: "hirsel: \(message)\n")
+}
+
+fn mcp_opt_has(cmd: table.Command, opt: parse.Given, flag: String) -> bool {
+    for name in cmd.options[opt.option].names {
+        if name == flag {
+            return true
+        }
+    }
+    false
+}
+
+fn mcp_split_once_byte(s: String, sep: u8) -> Option[(String, String)] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    for i in 0u64 .. n {
+        if raw[i] == sep {
+            let left = clone(string.slice(s, 0u64, i))
+            let right = clone(string.slice(s, i + 1u64, n))
+            return Some((take left, take right))
+        }
+    }
+    None
+}
+
+fn mcp_rsplit_once_byte(s: String, sep: u8) -> Option[(String, String)] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    let mut i = n
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == sep {
+            let left = clone(string.slice(s, 0u64, i))
+            let right = clone(string.slice(s, i + 1u64, n))
+            return Some((take left, take right))
+        }
+    }
+    None
+}
+
+fn mcp_parse_u64_pos(text: String) -> Option[u64] {
+    let b = string.as_bytes(text)
+    if list.is_empty(b) {
+        return None
+    }
+    let mut v = 0u64
+    for c in b {
+        if c < b'0' || c > b'9' {
+            return None
+        }
+        let d: u64 = int.widen(c - b'0')
+        if v > (18446744073709551615u64 - d) / 10u64 {
+            return None
+        }
+        v = v * 10u64 + d
+    }
+    if v == 0u64 {
+        return None
+    }
+    Some(v)
+}
+
+fn mcp_is_hex32(text: String) -> bool {
+    let b = string.as_bytes(text)
+    if list.len(b) != 32u64 {
+        return false
+    }
+    for c in b {
+        let ok = (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn mcp_validate_ws_url(raw: String) -> Result[(), String] {
+    let rest: String = if string.starts_with(raw, "ws://") {
+        clone(string.slice(raw, 5u64, string.byte_len(raw)))
+    } else if string.starts_with(raw, "wss://") {
+        clone(string.slice(raw, 6u64, string.byte_len(raw)))
+    } else {
+        return Error("expected a ws:// or wss:// Place address")
+    }
+    let b = string.as_bytes(rest)
+    if list.is_empty(b) || b[0] == b'/' || b[0] == b':' {
+        return Error("expected a ws:// or wss:// Place address with a host")
+    }
+    for c in b {
+        if c <= 32u8 || c == 127u8 {
+            return Error("invalid whitespace or control character in --url")
+        }
+    }
+    Ok(())
+}
+
+fn mcp_validate_env_name(name: String) -> Result[(), String] {
+    let b = string.as_bytes(name)
+    if list.is_empty(b) {
+        return Error("credential environment variable name cannot be empty")
+    }
+    for c in b {
+        if c == 0u8 || c == b'=' {
+            return Error("credential environment variable `\(name)` is missing or invalid")
+        }
+    }
+    Ok(())
+}
+
+fn mcp_validate_hosted_caller(text: String) -> Result[(), String] {
+    let bad = "--hosted-caller requires PLACE@BIRTH"
+    let Some((place, birth)) = mcp_split_once_byte(text, b'@') else {
+        return Error(bad)
+    }
+    if string.is_empty(place) || string.is_empty(birth) {
+        return Error(bad)
+    }
+    for c in string.as_bytes(place) {
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_'
+            || c == b'-'
+            || c == b'.'
+        if !ok {
+            return Error(bad)
+        }
+    }
+    let b = string.as_bytes(birth)
+    let mut v = 0u64
+    for c in b {
+        if c < b'0' || c > b'9' {
+            return Error(bad)
+        }
+        let d: u64 = int.widen(c - b'0')
+        if v > (18446744073709551615u64 - d) / 10u64 {
+            return Error(bad)
+        }
+        v = v * 10u64 + d
+    }
+    Ok(())
+}
+
+fn mcp_list_contains(items: List[String], needle: String) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn mcp_validate_settings(settings: List[String], allow_place_settings: bool) -> Result[(), String] {
+    let mut seen: List[String] = list.new()
+    for raw in settings {
+        let Some((key, val)) = mcp_split_once_byte(clone(raw), b'=') else {
+            return Error("--set requires KEY=VALUE")
+        }
+        if string.is_empty(key) {
+            return Error("--set requires KEY=VALUE")
+        }
+        if mcp_list_contains(seen, clone(key)) {
+            return Error("repeated setting \(key)")
+        }
+        if key == "build.stack_reserve" {
+            return Error(
+                "--set build.stack_reserve is fixed at build time. Pass it to `hirsel build` when building the executable.",
+            )
+        }
+        let known = key == "cli.call_timeout_ms"
+            || (allow_place_settings && (key == "place.n_place" || key == "build.place_timeout_ms"))
+        if !known {
+            return Error("unknown setting `\(key)`")
+        }
+        if option.is_none(mcp_parse_u64_pos(clone(val))) {
+            return Error("\(key): expects a positive whole number")
+        }
+        list.push(mut seen, take key)
+    }
+    Ok(())
+}
+
+pub fn run_schema_raw(mode: u8, payload: String) -> Result[String, String] {
+    let mut frame: Bytes = [mode]
+    list.append(mut frame, string.as_bytes(payload))
+    let reply = evaluator.mcp_schema.worker(take frame)
+    if list.is_empty(reply) {
+        return Error("malformed mcp-schema reply")
+    }
+    let tag = reply[0]
+    let body = list.slice(reply, 1u64, list.len(reply))
+    let Some(text) = string.view_utf8(body) else {
+        return Error("malformed mcp-schema reply")
+    }
+    if tag == 0u8 {
+        return Ok(clone(text))
+    }
+    if tag == 1u8 {
+        return Error(clone(text))
+    }
+    Error("malformed mcp-schema reply")
+}
+
+fn mcp_unquote_json_string(raw: String) -> Result[String, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw)) else {
+            return Error("malformed mcp-schema reply")
+        }
+        let Some(text) = std.json.as_text(doc) else {
+            return Error("malformed mcp-schema reply")
+        }
+        Ok(clone(text))
+    }
+}
+
+pub fn render_listing(catalog_doc: String) -> Result[String, String] {
+    let body = run_schema_raw(2u8, catalog_doc)?
+    mcp_unquote_json_string(body)
+}
+
+pub fn render_entry_help(entry_doc: String) -> Result[String, String] {
+    let body = run_schema_raw(3u8, entry_doc)?
+    mcp_unquote_json_string(body)
+}
+
+pub fn project_tool(entry_doc: String) -> Result[(String, String), String] {
+    let body = run_schema_raw(4u8, entry_doc)?
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(body)) else {
+            return Error("malformed mcp-schema reply")
+        }
+        let Arr(xs) = doc else {
+            return Error("malformed mcp-schema reply")
+        }
+        if seq.len(xs) != 2u64 {
+            return Error("malformed mcp-schema reply")
+        }
+        let Some(d_node) = indexed.get(xs, 0u64) else {
+            return Error("malformed mcp-schema reply")
+        }
+        let Some(s_node) = indexed.get(xs, 1u64) else {
+            return Error("malformed mcp-schema reply")
+        }
+        let Some(desc) = std.json.as_text(d_node) else {
+            return Error("malformed mcp-schema reply")
+        }
+        let Some(schema) = std.json.as_text(s_node) else {
+            return Error("malformed mcp-schema reply")
+        }
+        Ok((clone(desc), clone(schema)))
+    }
+}
+
+pub fn unwrap_arguments(args_doc: String) -> Result[String, String] {
+    run_schema_raw(1u8, args_doc)
+}
+
+fn mcp_read_file(d: Dir, raw_path: String) -> Result[Bytes, String] waits {
+    let (parent_path, leaf): (String, String) = match mcp_rsplit_once_byte(clone(raw_path), b'/') {
+        Some((p, l)) => if string.is_empty(p) {
+            ("/", take l)
+        } else {
+            (take p, take l)
+        },
+        None => (".", clone(raw_path)),
+    }
+    if string.is_empty(leaf) {
+        return Error("\(raw_path) is not a server executable")
+    }
+    let parent_dir = if parent_path == "." {
+        host.read_only(d)
+    } else {
+        match prepared_run.readonly_dir(clone(parent_path)) {
+            Ok((opened, _, _)) => opened,
+            Error(_) => return Error("\(raw_path) is not a server executable"),
+        }
+    }
+    let Ok(take f) = generation_platform.open(parent_dir, clone(leaf)) else {
+        return Error("\(raw_path) is not a server executable")
+    }
+    let mut fh = take f
+    let mut out: Bytes = list.new()
+    let mut failed = false
+    loop {
+        if list.len(out) > MAX_CATALOG_BYTES {
+            failed = true
+            break
+        }
+        let mut chunk: Bytes = list.with_capacity(65536u64)
+        match host.read(mut fh, mut chunk) {
+            Ok(0u64) => break,
+            Ok(n) => list.append(mut out, list.slice(chunk, 0u64, n)),
+            Error(_) => {
+                failed = true
+                break
+            },
+        }
+    }
+    let _ = host.close(take fh)
+    if failed {
+        return Error("cannot read \(raw_path)")
+    }
+    Ok(take out)
+}
+
+fn mcp_json_field(x: std.json.Json, name: String) -> Option[View[std.json.Json]] in x {
+    let Obj(ms) = x else {
+        return None
+    }
+    std.json.find(ms, name)
+}
+
+fn mcp_serialize_json(x: std.json.Json) -> String {
+    let mut out = string.new()
+    std.json.push_json(mut out, x)
+    take out
+}
+
+fn mcp_normalize_catalog_doc(raw_json: String) -> Result[String, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw_json)) else {
+            return Error("invalid JSON catalog")
+        }
+        let Some(entries_node) = mcp_json_field(doc, "entries") else {
+            return Error("catalog missing `entries`")
+        }
+        let Arr(_) = entries_node else {
+            return Error("catalog `entries` must be an array")
+        }
+        if option.is_some(mcp_json_field(doc, "target")) {
+            return Ok(clone(raw_json))
+        }
+        let Some(launch) = mcp_json_field(doc, "launch") else {
+            return Error("catalog missing `target` or `launch`")
+        }
+        let Some(target_node) = mcp_json_field(launch, "target") else {
+            return Error("catalog launch missing `target`")
+        }
+        let Some(n_place_node) = mcp_json_field(launch, "n_place") else {
+            return Error("catalog launch missing `n_place`")
+        }
+        let mut out = string.new()
+        string.push(mut out, "{\"target\":")
+        std.json.push_json(mut out, target_node)
+        string.push(mut out, ",\"n_place\":")
+        std.json.push_json(mut out, n_place_node)
+        string.push(mut out, ",\"entries\":")
+        std.json.push_json(mut out, entries_node)
+        string.push(mut out, "}")
+        Ok(take out)
+    }
+}
+
+fn mcp_select_entry_json(
+    raw_json: String,
+    wanted_path: String,
+) -> Result[(String, String), String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(raw_json)) else {
+            return Error("invalid JSON catalog")
+        }
+        let Some(Arr(entries)) = mcp_json_field(doc, "entries") else {
+            return Error("catalog missing `entries`")
+        }
+        for entry in entries {
+            let Some(p_node) = mcp_json_field(entry, "path") else {
+                continue
+            }
+            let Some(p_text) = std.json.as_text(p_node) else {
+                continue
+            }
+            if p_text == wanted_path {
+                let kind_text = match mcp_json_field(entry, "kind") {
+                    Some(k_node) => match std.json.as_text(k_node) {
+                        Some(s) => clone(s),
+                        None => "",
+                    },
+                    None => "",
+                }
+                return Ok((mcp_serialize_json(entry), take kind_text))
+            }
+        }
+        Error("unknown entry `\(wanted_path)`")
+    }
+}
+
+fn mcp_starts_with_json_object(raw: Bytes) -> bool {
+    for b in raw {
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+            continue
+        }
+        return b == b'{'
+    }
+    false
+}
+
+pub fn serve_mcp(
+    _d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let mut instance_opt: Option[String] = None
+    let mut tenant_opt: Option[String] = None
+    let mut member_opt: Option[String] = None
+    let mut context_opt: Option[String] = None
+    let mut url_opt: Option[String] = None
+    let mut cred_env_opt: Option[String] = None
+    let mut settings: List[String] = list.new()
+    let mut allows: List[String] = list.new()
+
+    for opt in request.options {
+        if mcp_opt_has(cmd, opt, "--instance") {
+            instance_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--tenant") {
+            tenant_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--member") {
+            member_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--context") {
+            context_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--url") {
+            url_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--credential-env") {
+            cred_env_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--set") {
+            if let Some(v) = opt.value {
+                list.push(mut settings, clone(v))
+            }
+        } else if mcp_opt_has(cmd, opt, "--allow") {
+            if let Some(v) = opt.value {
+                list.push(mut allows, clone(v))
+            }
+        }
+    }
+
+    if let Some(_) = instance_opt {
+        if option.is_some(url_opt) || option.is_some(cred_env_opt) || !list.is_empty(settings) {
+            return mcp_err(
+                2u8,
+                "installed App MCP does not accept --url, --credential-env, or --set",
+            )
+        }
+        if option.is_none(tenant_opt) {
+            return mcp_err(2u8, "installed App MCP requires --tenant")
+        }
+        if option.is_none(member_opt) {
+            return mcp_err(2u8, "installed App MCP requires --member")
+        }
+        let _ = context_opt
+        let _ = allows
+        return mcp_err(
+            75u8,
+            "standalone hirsel mcp --instance requires ungranted operator context and host socket services",
+        )
+    }
+
+    if option.is_some(tenant_opt) || option.is_some(member_opt) || option.is_some(context_opt) {
+        return mcp_err(2u8, "installed App MCP requires --instance")
+    }
+    if let Error(msg) = mcp_validate_settings(settings, false) {
+        return mcp_err(2u8, msg)
+    }
+    let Some(url_raw) = url_opt else {
+        return mcp_err(2u8, "mcp requires --url with a ws:// or wss:// Place address")
+    }
+    if let Error(msg) = mcp_validate_ws_url(url_raw) {
+        return mcp_err(2u8, msg)
+    }
+    let Some(cred_var) = cred_env_opt else {
+        return mcp_err(2u8, "mcp requires --credential-env VAR")
+    }
+    if let Error(msg) = mcp_validate_env_name(cred_var) {
+        return mcp_err(2u8, msg)
+    }
+    // Exercise evaluator.mcp_schema directly to confirm the compiled schema module is live.
+    let _ = run_schema_raw(
+        4u8,
+        "{\"path\":\"_probe/unit\",\"kind\":\"compute\",\"root\":[0],\"definitions\":[],\"result\":{\"root\":[0],\"definitions\":[]},\"slots\":[],\"room\":null,\"event\":null}",
+    )
+    mcp_err(
+        75u8,
+        "standalone hirsel mcp cannot connect to a live Place without ungranted Net WebSocket and Env credential services",
+    )
+}
+
+pub fn serve_call(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let mut instance_opt: Option[String] = None
+    let mut tenant_opt: Option[String] = None
+    let mut member_opt: Option[String] = None
+    let mut context_opt: Option[String] = None
+    let mut allow_opt: Option[String] = None
+    let mut hosted_caller_opt: Option[String] = None
+    let mut request_id_opt: Option[String] = None
+    let mut url_opt: Option[String] = None
+    let mut stream_opt: Option[String] = None
+    let mut each_opt: Option[String] = None
+    let mut cred_env_opt: Option[String] = None
+    let mut list_only = false
+    let mut follow = false
+    let mut settings: List[String] = list.new()
+
+    for opt in request.options {
+        if mcp_opt_has(cmd, opt, "--instance") {
+            instance_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--tenant") {
+            tenant_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--member") {
+            member_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--context") {
+            context_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--allow") {
+            allow_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--hosted-caller") {
+            hosted_caller_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--request-id") {
+            request_id_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--url") {
+            url_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--stream") {
+            stream_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--each") {
+            each_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--credential-env") {
+            cred_env_opt = clone(opt.value)
+        } else if mcp_opt_has(cmd, opt, "--list") {
+            list_only = true
+        } else if mcp_opt_has(cmd, opt, "--follow") {
+            follow = true
+        } else if mcp_opt_has(cmd, opt, "--set") {
+            if let Some(v) = opt.value {
+                list.push(mut settings, clone(v))
+            }
+        }
+    }
+
+    if let Some(_) = instance_opt {
+        if option.is_some(url_opt)
+            || option.is_some(cred_env_opt)
+            || option.is_some(stream_opt)
+            || option.is_some(each_opt)
+            || follow
+            || !list.is_empty(settings) {
+            return mcp_err(
+                2u8,
+                "installed App call does not accept --url, --credential-env, --stream, --each, --follow, or --set",
+            )
+        }
+        if option.is_none(tenant_opt) {
+            return mcp_err(2u8, "installed App call requires --tenant")
+        }
+        if option.is_none(member_opt) {
+            return mcp_err(2u8, "installed App call requires --member")
+        }
+        if let Some(req_id) = request_id_opt {
+            if !mcp_is_hex32(req_id) {
+                return mcp_err(2u8, "--request-id expects 32 hexadecimal digits")
+            }
+        }
+        if let Some(caller) = hosted_caller_opt {
+            if let Error(msg) = mcp_validate_hosted_caller(caller) {
+                return mcp_err(2u8, msg)
+            }
+            if option.is_none(allow_opt) {
+                return mcp_err(2u8, "--hosted-caller requires --allow")
+            }
+            if !list.is_empty(request.arguments) {
+                return mcp_err(2u8, "--hosted-caller cannot invoke an entry")
+            }
+        }
+        if list_only && (option.is_some(allow_opt) || !list.is_empty(request.arguments)) {
+            return mcp_err(2u8, "--list cannot select an entry")
+        }
+        let _ = context_opt
+        return mcp_err(
+            75u8,
+            "standalone hirsel call --instance requires ungranted operator context and host socket services",
+        )
+    }
+
+    if option.is_some(tenant_opt)
+        || option.is_some(member_opt)
+        || option.is_some(context_opt)
+        || option.is_some(allow_opt)
+        || option.is_some(hosted_caller_opt)
+        || option.is_some(request_id_opt) {
+        return mcp_err(2u8, "installed App calls require --instance")
+    }
+    if let Some(stream_hex) = stream_opt {
+        if !mcp_is_hex32(stream_hex) {
+            return mcp_err(2u8, "--stream expects exactly 32 hexadecimal digits")
+        }
+    }
+    if let Some(cred_var) = cred_env_opt {
+        if let Error(msg) = mcp_validate_env_name(cred_var) {
+            return mcp_err(2u8, msg)
+        }
+    }
+    if let Error(msg) = mcp_validate_settings(settings, true) {
+        return mcp_err(2u8, msg)
+    }
+    if list_only && !list.is_empty(request.arguments) {
+        return mcp_err(2u8, "--list cannot select an entry")
+    }
+    if let Some(url_raw) = url_opt {
+        if let Error(msg) = mcp_validate_ws_url(url_raw) {
+            return mcp_err(2u8, msg)
+        }
+    }
+
+    if let Some(server_path) = request.positional {
+        let raw_bytes = match mcp_read_file(d, clone(server_path)) {
+            Ok(take b) => b,
+            Error(msg) => return mcp_err(1u8, msg),
+        }
+        if mcp_starts_with_json_object(raw_bytes) {
+            let Some(raw_text) = string.view_utf8(raw_bytes) else {
+                return mcp_err(1u8, "\(server_path): catalog is not UTF-8")
+            }
+            let catalog_doc = match mcp_normalize_catalog_doc(clone(raw_text)) {
+                Ok(take doc) => doc,
+                Error(msg) => return mcp_err(1u8, msg),
+            }
+            if list.is_empty(request.arguments)
+                || request.arguments[0] == "--help"
+                || request.arguments[0] == "-h" {
+                match render_listing(catalog_doc) {
+                    Ok(shown) => return render.Output(status: 0u8, out: shown, err: ""),
+                    Error(msg) => return mcp_err(1u8, msg),
+                }
+            }
+            let entry_name = clone(request.arguments[0])
+            let (
+                entry_doc,
+                entry_kind,
+            ) = match mcp_select_entry_json(clone(catalog_doc), clone(entry_name)) {
+                Ok(pair) => pair,
+                Error(msg) => return mcp_err(1u8, msg),
+            }
+            let mut want_help = false
+            for i in 1u64 .. list.len(request.arguments) {
+                if request.arguments[i] == "--help" || request.arguments[i] == "-h" {
+                    want_help = true
+                    break
+                }
+            }
+            if want_help {
+                match render_entry_help(entry_doc) {
+                    Ok(shown) => return render.Output(status: 0u8, out: shown, err: ""),
+                    Error(msg) => return mcp_err(1u8, msg),
+                }
+            }
+            if entry_kind == "room" || entry_kind == "event" {
+                return mcp_err(1u8, "`\(entry_name)` is a \(entry_kind) entry (unsupported)")
+            }
+            if follow && entry_kind != "query" {
+                return mcp_err(1u8, "--follow requires a query")
+            }
+            if option.is_some(each_opt) {
+                if entry_kind == "query" {
+                    return mcp_err(1u8, "--each is unavailable for a query")
+                }
+                if list.len(request.arguments) > 1u64 {
+                    return mcp_err(1u8, "--each takes each call's flags from its file")
+                }
+                if option.is_none(stream_opt) {
+                    return mcp_err(1u8, "--each requires --stream")
+                }
+            }
+            if option.is_none(url_opt) {
+                return mcp_err(2u8, "call requires --url with a ws:// or wss:// Place address")
+            }
+            return mcp_err(
+                75u8,
+                "standalone hirsel call cannot invoke a live Place without ungranted Net WebSocket services",
+            )
+        }
+        return mcp_err(
+            75u8,
+            "standalone hirsel call cannot describe or dial a compiled Place binary without ungranted host execution and Net WebSocket services; pass a JSON Place catalog to inspect entries offline",
+        )
+    }
+
+    if option.is_none(url_opt) {
+        return mcp_err(2u8, "call requires --url")
+    }
+    mcp_err(
+        75u8,
+        "standalone hirsel call cannot fetch a remote catalog without ungranted Net WebSocket services",
+    )
+}
