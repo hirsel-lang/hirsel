@@ -216,10 +216,8 @@ def runner_gates(out):
     _emit_runner_splits(out, RUNNER_R0_SPLITS, RUNNER_R0_DATA)
     out.append("\n" + call("hirsel_script_test", name="core-runner-wire", script="core/tools/runner_tests.py",
                             host=True,
-                            args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-runner-wire/hirsel",
-                                  "--evaluator", "buck-out/tmp/cargo-bin-exe/core-runner-wire/hirsel-core-contract-eval", "--part", "wire"],
-                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel",
-                                      "hirsel-core-contract-eval": "//:hirsel-core-contract-eval-bin-hirsel-core-contract-eval"},
+                            args=["--compiler", "buck-out/tmp/cargo-bin-exe/core-runner-wire/hirsel", "--part", "wire"],
+                            bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
                             files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
                                        "HIRSEL_WIRE_FAULT_INSTALL": "//:place-fault-install"},
                             data=Raw('glob(["core/core/**", "core/std/**", "crates/hirsel-core-rt/include/**", ' + WORKSPACE + ']) + ["core/tools/runner_host_laws.py", "core/tools/store_r6.py", "core/tools/frame_vectors.py", "core/tools/runner_host.py", "core/tools/operator_fixture.py", "core/tools/runner_rest.py", "core/programs/runner/frame-vectors.json", "core/tools/std_native.py", "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/tools/store_tests.py", "core/tools/fault_fixture.py", "tools/tests/wire_build.py", "tools/tests/wire_admission.py", "tools/tests/wire_migration.py", "tools/tests/wire_wsock.py", "tools/tests/wire_process.py"] + ["core/tools/case_progress.py"]')))
