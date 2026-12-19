@@ -257,15 +257,15 @@ impl Workspace {
         &self,
         open: &OpenTarget,
         driver: &DriverContent,
-    ) -> hirsel_core_resolve::DriverProgram {
-        use hirsel_core_resolve::DriverProgramEntry;
+    ) -> hirsel_core_ids::package_input::DriverProgram {
+        use hirsel_core_ids::package_input::DriverProgramEntry;
         let role = |call| {
             (driver.callables.iter())
                 .filter(move |(_, c)| c.call == call)
                 .map(|(key, c)| (key.clone(), c.path.clone()))
                 .collect()
         };
-        hirsel_core_resolve::DriverProgram {
+        hirsel_core_ids::package_input::DriverProgram {
             label: self.driver_label(open),
             entry: match &driver.entry {
                 DriverEntry::Process => DriverProgramEntry::Process,

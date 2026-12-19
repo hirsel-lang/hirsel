@@ -514,7 +514,7 @@ pub(super) fn capture(
                     package: package.package.clone(),
                     modules: source.modules.clone(),
                 },
-                source.mode(),
+                hirsel_core_resolve::source_mode(source),
                 bytes,
                 hash,
                 name,

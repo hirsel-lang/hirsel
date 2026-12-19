@@ -832,6 +832,7 @@ fn settle(model: &Model, built: &Built, context: &str) -> Result<(), Class> {
 
 #[test]
 fn resolution_agrees_with_the_brute_force_oracle() {
+    hirsel_core_eval::validate::install();
     let read = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap());
     let seeds = match read("HIRSEL_RESOLVER_SEEDS") {
         None => SMOKE,
@@ -886,6 +887,7 @@ fn resolution_agrees_with_the_brute_force_oracle() {
 
 #[test]
 fn select_settles_displaced_diamonds_and_conflicts() {
+    hirsel_core_eval::validate::install();
     let ver = |minor, patch| Ver {
         minor,
         patch,

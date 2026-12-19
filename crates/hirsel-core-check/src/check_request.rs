@@ -67,13 +67,14 @@ impl CheckRequest {
                 }
                 let read = source.read();
                 if let Some(path) = source.disk_path() {
-                    let is_source = source.mode() == hirsel_core_syntax::ParseMode::Source;
+                    let is_source = hirsel_core_resolve::source_mode(source)
+                        == hirsel_core_syntax::ParseMode::Source;
                     let kind = if is_source { Kind::Source } else { Kind::File };
                     input_watch::record(path, kind, || match &read {
                         Ok(bytes) => {
                             let raw = hirsel_core_ids::ContentHash::of_bytes(bytes);
                             let digest = if is_source {
-                                source_layout(source.mode(), bytes, raw)
+                                source_layout(hirsel_core_resolve::source_mode(source), bytes, raw)
                             } else {
                                 raw
                             };

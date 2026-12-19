@@ -13,6 +13,7 @@ pub mod embed;
 pub mod encoding;
 pub mod field_bounds;
 pub mod foreign_settings;
+pub mod package_input;
 
 /// Static host declaration for a pinned Wasm module. Empty optional names
 /// select the conventional exports when a prefix is used.

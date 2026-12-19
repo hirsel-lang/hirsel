@@ -105,7 +105,7 @@ pub struct Package {
     pub compute_exports: Vec<DefPath>,
     pub compute_state: Option<DefPath>,
     pub guest_archives: BTreeMap<String, String>,
-    pub exports: BTreeMap<String, hirsel_core_resolve::ProgramExport>,
+    pub exports: BTreeMap<String, hirsel_core_ids::package_input::ProgramExport>,
     /// The `Public` and `Host` exports by key: a driver's exports, or an
     /// application's own Public callables.
     pub callables: BTreeMap<String, Callable>,
@@ -134,15 +134,6 @@ pub struct Package {
 }
 
 impl Package {
-    pub fn source_mode(&self, file: &str) -> hirsel_core_syntax::ParseMode {
-        match self.sources.get(file) {
-            Some(module) if self.foreign.contains_key(module) => {
-                hirsel_core_syntax::ParseMode::Foreign
-            }
-            _ => hirsel_core_syntax::ParseMode::Source,
-        }
-    }
-
     /// What this package's canonical library content carries beyond encoding 7:
     /// a driver's Open alias, entry and exports, and the header declarations.
     /// The driver selection is program settings and stays out, as are an
@@ -193,12 +184,13 @@ pub use launch::ManifestLaunch;
 pub use published::PublishedTemplate;
 
 /// Decode a package manifest, a `pkg_v1.Package` or `pkg_v1.Workspace` root,
-/// with its validation rules; `is_workspace` reports which root it is. Every
-/// manifest read goes through here, so this installs the rules' engine.
+/// with its validation rules on the process's installed engine; `is_workspace`
+/// reports which root it is.
 pub fn package_document(
     bytes: &[u8],
     is_workspace: &mut bool,
 ) -> Result<hirsel_config_schema::Document<'static>, hirsel_config_schema::Report> {
+    #[cfg(test)]
     hirsel_core_eval::validate::install();
     hirsel_data::decode_with_root(
         bytes,
@@ -454,8 +446,8 @@ impl Manifest {
             let path =
                 DefPath::from_full(&format!("{id}/{}/{function}", modules.join("/"))).unwrap();
             let role = match export.role {
-                cfg::Role::Replay => hirsel_core_resolve::ProgramExportRole::Replay,
-                cfg::Role::Publish => hirsel_core_resolve::ProgramExportRole::Publish,
+                cfg::Role::Replay => hirsel_core_ids::package_input::ProgramExportRole::Replay,
+                cfg::Role::Publish => hirsel_core_ids::package_input::ProgramExportRole::Publish,
                 cfg::Role::Public => {
                     callables.insert(
                         name.clone(),
@@ -473,7 +465,7 @@ impl Manifest {
             };
             exports.insert(
                 name.clone(),
-                hirsel_core_resolve::ProgramExport { path, role },
+                hirsel_core_ids::package_input::ProgramExport { path, role },
             );
         }
         let driver_entry = driver::entry(program.as_ref(), open_alias.as_deref(), &callables)?;

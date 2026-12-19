@@ -38,6 +38,7 @@ fn root(byte: u8) -> Root {
 
 #[test]
 fn g51_docs_edits_preserve_code_and_build_identity() {
+    hirsel_core_eval::validate::install();
     let (bare_bytes, bare) = pack(&[]).unwrap();
     let editions: [&[(&str, &[u8])]; 4] = [
         &[("README.md", b"# Demo\n")],
@@ -116,6 +117,7 @@ fn g51_docs_digest_must_match_exactly() {
 
 #[test]
 fn g51_archive_refuses_tampered_docs_entries() {
+    hirsel_core_eval::validate::install();
     let (bytes, archive) = pack(&[("README.md", b"# Demo\n")]).unwrap();
     let docs = archive.docs.clone().unwrap();
     let payload = docs.payload();
@@ -187,6 +189,7 @@ fn g51_archive_refuses_tampered_docs_entries() {
 
 #[test]
 fn g51_docs_cap_and_utf8_refusals() {
+    hirsel_core_eval::validate::install();
     let largest = DOCS_LIMIT - 32 - 2 - 3;
     let fits = PackageDocs::new(root(1), Some(vec![b'a'; largest]), None)
         .unwrap()
@@ -314,6 +317,7 @@ fn g51_docs_payload_is_canonical() {
 
 #[test]
 fn g51_missing_docs_are_an_explicit_answer() {
+    hirsel_core_eval::validate::install();
     let (bytes, archive) = pack(&[]).unwrap();
     assert!(archive.docs.is_none());
     assert!(read(&bytes).unwrap().docs.is_none());

@@ -358,6 +358,7 @@ pub fn parse_rows(bytes: &[u8]) -> Result<Rows, String> {
     if is_legacy_toml(bytes) {
         return Err(LEGACY_TOML_REFUSAL.to_owned());
     }
+    #[cfg(test)]
     hirsel_core_eval::validate::install();
     let lock = cfg::Lock::read(bytes, Limits::default())
         .map_err(|report| report.render(Some(Path::new(NAME)), bytes))?;

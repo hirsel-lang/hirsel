@@ -333,7 +333,7 @@ impl Driver {
             .map_or_else(Symbols::default, |i| i.index.symbols.as_ref().clone());
         let base_symbols = symbols.len();
         for p in &request.inputs.packages {
-            p.intern(&mut symbols);
+            hirsel_core_resolve::intern_package(&p, &mut symbols);
         }
         let resident_parse =
             working_sets::serving() && editor.is_none() && dev.is_none() && peek.is_none();

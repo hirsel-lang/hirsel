@@ -3,6 +3,7 @@ mod test_dependencies;
 
 #[test]
 fn package_topics_validate_and_do_not_enter_canonical_content() {
+    hirsel_core_eval::validate::install();
     use super::*;
     use crate::package_manifest::Manifest;
     use std::fs;
@@ -59,6 +60,7 @@ fn package_topics_validate_and_do_not_enter_canonical_content() {
 
 #[test]
 fn minimum_covers_a_transitive_selected_floor_not_just_its_tested_root() {
+    hirsel_core_eval::validate::install();
     use super::*;
     use crate::package_content::Content;
     use hirsel_core_ids::hirsel_version::Core;
@@ -139,6 +141,7 @@ fn minimum_covers_a_transitive_selected_floor_not_just_its_tested_root() {
 
 #[test]
 fn published_toolchain_edge_reaches_the_source_workspace_member() {
+    hirsel_core_eval::validate::install();
     use crate::package_content::{Binding, Content, Id, Source};
     use crate::package_lock::make_rows;
     use crate::package_sources::PackageSources;
@@ -283,6 +286,7 @@ fn published_toolchain_edge_reaches_the_source_workspace_member() {
 
 #[test]
 fn source_toolchain_member_uses_its_own_bindings_in_lock_and_pack() {
+    hirsel_core_eval::validate::install();
     use crate::package_content::Binding;
     use crate::package_lock::{Lock, make_rows};
     use crate::package_resolve::Resolution;
@@ -363,6 +367,7 @@ fn source_toolchain_member_uses_its_own_bindings_in_lock_and_pack() {
 
 #[test]
 fn package_member_root_enforces_content_file_limit() {
+    hirsel_core_eval::validate::install();
     use crate::package_content::{Root, Source};
     use crate::package_resolve::Resolution;
     use crate::package_sources::PackageSources;
@@ -408,6 +413,7 @@ fn package_member_root_enforces_content_file_limit() {
 
 #[test]
 fn workspace_selection_refusal_names_declared_members() {
+    hirsel_core_eval::validate::install();
     use crate::package_workspace::{Workspace, WorkspaceRootRefusal};
 
     let dir = tempfile::tempdir().unwrap();
@@ -473,6 +479,7 @@ fn workspace_selection_refusal_names_declared_members() {
 
 #[test]
 fn compiler_pin_preserves_package_content_and_lock() {
+    hirsel_core_eval::validate::install();
     use crate::package_content::Root;
     use crate::package_lock::Lock;
     use crate::package_resolve::Resolution;
@@ -524,6 +531,7 @@ fn compiler_pin_preserves_package_content_and_lock() {
 
 #[test]
 fn package_description_is_a_nonempty_single_line() {
+    hirsel_core_eval::validate::install();
     use crate::package_manifest::Manifest;
 
     let path = std::path::Path::new("app/hirsel.hcfg");
@@ -612,6 +620,7 @@ fn package_l57_minimum_decides_before_the_encoding_version() {
 
 #[test]
 fn package_store_v6_entry_reports_unknown_encoding_not_damaged() {
+    hirsel_core_eval::validate::install();
     use crate::package_content::Root;
     use crate::package_resolve::Resolution;
     use crate::package_sources::PackageSources;
@@ -688,6 +697,7 @@ fn package_store_v6_entry_reports_unknown_encoding_not_damaged() {
 
 #[test]
 fn system_library_list_enters_the_package_root() {
+    hirsel_core_eval::validate::install();
     use crate::package_content::{Content, Root};
     use crate::package_resolve::Resolution;
     use crate::package_sources::PackageSources;
@@ -780,6 +790,7 @@ fn system_library_list_enters_the_package_root() {
 
 #[test]
 fn package_l60_pack_refuses_a_minimum_below_the_encodings_first_reader() {
+    hirsel_core_eval::validate::install();
     use crate::package_resolve::Resolution;
     use crate::package_sources::PackageSources;
     use crate::package_workspace::Workspace;
@@ -808,6 +819,7 @@ fn package_l60_pack_refuses_a_minimum_below_the_encodings_first_reader() {
 /// client appears as the driver's edge (a cycle through every client).
 #[test]
 fn a_selected_driver_is_a_locked_edge_of_its_client_only() {
+    hirsel_core_eval::validate::install();
     use super::*;
     use crate::package_lock::make_rows;
     use crate::package_sources::PackageSources;

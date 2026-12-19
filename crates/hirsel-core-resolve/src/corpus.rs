@@ -91,7 +91,7 @@ impl CorpusManifest {
                     file: source.file.clone(),
                     text: String::from_utf8(source.read()?.to_vec())
                         .map_err(std::io::Error::other)?,
-                    mode: source.mode(),
+                    mode: crate::source_mode(source),
                 });
             }
         }
@@ -110,7 +110,7 @@ impl Corpus {
     pub fn parse(&self) -> ParsedCorpus {
         let mut symbols = Symbols::default();
         for p in &self.manifest.packages {
-            p.intern(&mut symbols);
+            crate::intern_package(&p, &mut symbols);
         }
         let has_std = self.manifest.has_std();
         let (files, authored_roundtrips) = self
@@ -312,25 +312,4 @@ pub fn code_lines(text: &str) -> usize {
         cursor = end;
     }
     count
-}
-/// Slash-separated path relative to `root`; canonicalized first so relative inputs agree.
-pub fn manifest_name(root: &Path, file: &Path) -> std::io::Result<String> {
-    use std::path::Component;
-    let (root, file) = (std::path::absolute(root)?, std::path::absolute(file)?);
-    let normal = |p: &Path| -> Vec<String> {
-        let mut out: Vec<String> = vec![];
-        for c in p.components() {
-            match c {
-                Component::ParentDir => drop(out.pop()),
-                Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
-                _ => {}
-            }
-        }
-        out
-    };
-    let (root, file) = (normal(&root), normal(&file));
-    let shared = root.iter().zip(&file).take_while(|(a, b)| a == b).count();
-    let mut parts = vec![".."; root.len() - shared];
-    parts.extend(file[shared..].iter().map(String::as_str));
-    Ok(parts.join("/"))
 }

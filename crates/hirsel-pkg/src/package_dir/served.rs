@@ -3,9 +3,9 @@
 
 use crate::package_content::{Content, DriverContent, Id, Root};
 use crate::package_manifest::DriverProtocol;
+use hirsel_core_ids::package_input::PackageManifest;
 use hirsel_core_layout::driver_abi::ProviderProtocolDecl;
 use hirsel_core_layout::driver_abi::inventory::Call;
-use hirsel_core_resolve::PackageManifest;
 use std::collections::BTreeMap;
 use std::io;
 

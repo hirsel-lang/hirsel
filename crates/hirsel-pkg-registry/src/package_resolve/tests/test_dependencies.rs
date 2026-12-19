@@ -6,6 +6,7 @@ use std::fs;
 
 #[test]
 fn test_dependency_lock_does_not_enter_canonical_content() {
+    hirsel_core_eval::validate::install();
     let temp = tempfile::tempdir().unwrap();
     let work = temp.path();
     let app = work.join("app");

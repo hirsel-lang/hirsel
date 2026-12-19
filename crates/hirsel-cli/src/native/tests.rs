@@ -19,6 +19,7 @@ pub(crate) mod process {
             return;
         };
         let args: Vec<String> = serde_json::from_str(args.to_str().unwrap()).unwrap();
+        hirsel_core_eval::validate::install();
         use std::io::Write;
         std::io::stdout().write_all(CHILD_MARK.as_bytes()).unwrap();
         std::io::stdout().flush().unwrap();

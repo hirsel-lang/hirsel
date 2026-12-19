@@ -240,7 +240,13 @@ fn stamp(
         } else {
             digest()
         };
-        let file = (logical, &source.modules, source.mode() as u8, test, text);
+        let file = (
+            logical,
+            &source.modules,
+            hirsel_core_resolve::source_mode(source) as u8,
+            test,
+            text,
+        );
         contents.push(file.clone());
         files.push((name, file));
     }
@@ -440,7 +446,7 @@ impl CoreImage {
         let mut index = directory.index.as_ref().clone();
         let mut symbols = index.symbols.as_ref().clone();
         for package in &inputs.packages {
-            package.intern(&mut symbols);
+            hirsel_core_resolve::intern_package(&package, &mut symbols);
         }
         index.symbols = Arc::new(symbols);
         let mut manifests = inputs.packages.clone();

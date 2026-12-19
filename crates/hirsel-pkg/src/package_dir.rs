@@ -4,8 +4,8 @@ mod resolved;
 mod served;
 use crate::package_content::{Content, Id, PackageArchive, Root, Source};
 pub use grants::Grants;
+use hirsel_core_ids::package_input::{ForeignModuleCapture, ModuleSource, PackageManifest};
 use hirsel_core_ids::{DefPath, PackageId};
-use hirsel_core_resolve::{ForeignModuleCapture, ModuleSource, PackageManifest};
 pub use resolved::ResolvedDirectory;
 use std::collections::BTreeMap;
 use std::io;
@@ -142,19 +142,23 @@ impl TestRuns {
 }
 
 pub fn module_path(module: &str) -> Option<Vec<String>> {
-    let mut symbols = hirsel_core_syntax::Symbols::default();
+    const KEYWORDS: [&str; 27] = [
+        "fn", "let", "mut", "match", "if", "else", "loop", "while", "for", "in", "break",
+        "continue", "return", "take", "copy", "view", "type", "resource", "scoped", "region",
+        "pub", "opaque", "const", "where", "true", "false", "bytes",
+    ];
+    let identifier = |name: &str| {
+        let mut bytes = name.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !KEYWORDS.contains(&name)
+    };
     let names: Vec<_> = module.split('.').collect();
     names
         .iter()
-        .all(|name| {
-            let lexed = hirsel_core_syntax::lex(name, &mut symbols);
-            lexed.diagnostics.is_empty()
-                && lexed.tokens.first().is_some_and(|token| {
-                    token.kind == hirsel_core_syntax::TokenKind::Ident
-                        && token.span.start == 0
-                        && token.span.end as usize == name.len()
-                })
-        })
+        .all(|name| identifier(name))
         .then(|| names.into_iter().map(str::to_owned).collect())
 }
 
@@ -650,7 +654,7 @@ impl PackageDir {
         tests: Option<&BTreeMap<String, Source>>,
     ) -> PackageManifest {
         use hirsel_core_ids::ContentHash;
-        use hirsel_core_resolve::{CapturedSource, PackageNamespace};
+        use hirsel_core_ids::package_input::{CapturedSource, PackageNamespace};
 
         let sources = content
             .files

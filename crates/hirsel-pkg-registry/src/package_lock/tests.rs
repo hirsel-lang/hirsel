@@ -17,6 +17,7 @@ fn root(byte: u8) -> Root {
 
 #[test]
 fn canonical_hcfg_lock_round_trips_every_variant() {
+    hirsel_core_eval::validate::install();
     let r_a = root(0x11);
     let r_b = root(0x22);
     let r_c = root(0x33);

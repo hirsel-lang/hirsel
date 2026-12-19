@@ -73,7 +73,7 @@ fn source_index(request: &CheckRequest, only: Option<&DefPath>) -> io::Result<Na
     let mut symbols = index.symbols.as_ref().clone();
     let mut parsed = Vec::new();
     for package in &inputs.packages {
-        package.intern(&mut symbols);
+        hirsel_core_resolve::intern_package(&package, &mut symbols);
         for source in &package.sources {
             if only.is_some_and(|path| {
                 path.0.package != package.package || path.0.modules != source.modules
@@ -83,7 +83,7 @@ fn source_index(request: &CheckRequest, only: Option<&DefPath>) -> io::Result<Na
             let derive = codec_derive(&package.package, &source.modules, has_std);
             let parsed_source = parse_module(
                 &source.read()?,
-                source.mode(),
+                hirsel_core_resolve::source_mode(source),
                 &mut symbols,
                 derive.as_ref(),
             );

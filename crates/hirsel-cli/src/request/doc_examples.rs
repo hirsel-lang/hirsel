@@ -34,7 +34,11 @@ pub(in crate::request) fn examples(
         if !bytes.windows(3).any(|window| window == b"//!") {
             continue;
         }
-        let parsed = parse_bytes(&bytes, source.mode(), &mut symbols);
+        let parsed = parse_bytes(
+            &bytes,
+            hirsel_core_resolve::source_mode(source),
+            &mut symbols,
+        );
         if let Ok(Some(doc)) = parsed.syntax.module_doc()
             && let Some(example) = doc.example
         {

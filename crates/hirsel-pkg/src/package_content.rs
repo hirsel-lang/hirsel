@@ -247,7 +247,7 @@ pub struct Source {
     pub bytes: Bytes,
 }
 
-pub use hirsel_core_resolve::{
+pub use hirsel_core_ids::package_input::{
     ForeignArchiveCapture as ArchiveRow, ForeignCode, ForeignModuleCapture as ForeignModule,
 };
 

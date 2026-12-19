@@ -293,7 +293,9 @@ fn read_fences(path: &Path, std_by_default: bool, failures: &mut Vec<String>) ->
             }
             "" | "c" | "ebnf" | "json" | "sh" | "stdout" | "text" | "toml" | "ts" => continue,
             _ if signature_module.is_some() => ParseMode::Signatures,
-            _ if context.is_some() => context.as_ref().unwrap().1.mode(),
+            _ if context.is_some() => {
+                hirsel_core_resolve::source_mode(&context.as_ref().unwrap().1)
+            }
             _ => {
                 failures.push(format!("{location}: unknown fence info string {info:?}"));
                 continue;

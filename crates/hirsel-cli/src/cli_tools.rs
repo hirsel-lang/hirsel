@@ -81,7 +81,14 @@ fn package_source_mode(
             .map(|part| part.to_str())
             .collect::<Option<Vec<_>>>()
             .map(|parts| parts.join("/"));
-        return Ok(file.map_or(ParseMode::Source, |file| package.source_mode(&file)));
+        let foreign = file
+            .and_then(|file| package.sources.get(&file))
+            .is_some_and(|module| package.foreign.contains_key(module));
+        return Ok(if foreign {
+            ParseMode::Foreign
+        } else {
+            ParseMode::Source
+        });
     }
     Ok(ParseMode::Source)
 }

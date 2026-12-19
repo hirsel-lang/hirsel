@@ -756,7 +756,7 @@ impl EditorSession {
                     )
                 });
             for source in &mut package.sources {
-                let mode = source.mode();
+                let mode = hirsel_core_resolve::source_mode(source);
                 let Some(capture) = &mut source.captured else {
                     continue;
                 };
