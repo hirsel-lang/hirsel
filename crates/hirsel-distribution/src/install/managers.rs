@@ -182,7 +182,7 @@ fn checkout(executable: &Path) -> Option<Install> {
         }
         let root = parent.parent()?;
         if !root.join("Cargo.toml").is_file()
-            || !root.join("crates/hirsel-core-driver/Cargo.toml").is_file()
+            || !root.join("crates/hirsel-distribution/Cargo.toml").is_file()
             || !root.join("tools/install-cargo-toolchain.sh").is_file()
         {
             continue;
