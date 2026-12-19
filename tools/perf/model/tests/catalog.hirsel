@@ -1,0 +1,201 @@
+fn decl(name: String, take peers: List[String]) -> wire.MetricDecl {
+    wire.MetricDecl(
+        name: clone(name),
+        unit: Count,
+        direction: Cost,
+        domain: Integer,
+        zero: false,
+        aggregation: Median,
+        required: true,
+        peers: take peers,
+    )
+}
+
+fn perf(id: String, take d: catalog.Disposition) -> catalog.Row {
+    catalog.Row(
+        id: clone(id),
+        kind: PerfRow,
+        route: "runners/awfy",
+        shard: "main",
+        cadence: Nightly,
+        owner: "perf",
+        host_class: "i9",
+        requires: ["pmu"],
+        metrics: [decl("instructions", ["cycles"]), decl("cycles", [])],
+        budget: catalog.Budget(wall_s: 600u64, rss_bytes: 1073741824u64, cpus: 1u64),
+        disposition: take d,
+    )
+}
+
+fn fixture() -> catalog.Catalog {
+    let mut laws = perf("checks/laws", Scheduled)
+    laws.kind = CheckRow
+    laws.route = "suites/checks"
+    laws.host_class = "ci"
+    laws.requires = ["valgrind"]
+    laws.metrics = list.new()
+    catalog.Catalog(
+        routes: ["runners/awfy", "suites/checks"],
+        hosts: [
+            catalog.HostDecl(
+                id: "bazelbox-04",
+                class: "i9",
+                cpus: [wire.CpuRole(role: "measure", cpu: 4u64)],
+                provides: ["pmu", "valgrind"],
+                enabled: true,
+            ),
+            catalog.HostDecl(
+                id: "ci-1",
+                class: "ci",
+                cpus: [],
+                provides: ["valgrind"],
+                enabled: true,
+            ),
+        ],
+        rows: [
+            perf("awfy/richards", Scheduled),
+            perf("awfy/deltablue", Scheduled),
+            perf("awfy/havlak", Disabled("weekly opt-in")),
+            perf("frames/startup", ReceiptOnly),
+            laws,
+        ],
+    )
+}
+
+fn picks(
+    take ps: List[String],
+    want: Result[List[String], catalog.SelectError],
+) -> Result[(), String] {
+    let got = catalog.select(fixture(), Prefixes(clone(ps)))
+    if got == want {
+        Ok(())
+    } else {
+        Error("selector \(list.len(ps)) gave an unexpected result")
+    }
+}
+
+@test
+fn selectors_match_whole_components_or_refuse() -> Result[(), String] {
+    picks(["awfy"], Ok(["awfy/deltablue", "awfy/richards"]))?
+    picks(["awfy/richards"], Ok(["awfy/richards"]))?
+    picks(["awfy", "awfy/richards"], Ok(["awfy/deltablue", "awfy/richards"]))?
+    picks(["awfy/rich"], Error(NotComponent("awfy/rich")))?
+    picks(["aw"], Error(NotComponent("aw")))?
+    picks(["nope"], Error(Unknown("nope")))?
+    picks([""], Error(Empty))?
+    picks(["/"], Error(SlashOnly("/")))?
+    picks(["///"], Error(SlashOnly("///")))?
+    picks(["awfy/"], Error(Malformed("awfy/")))?
+    picks(["/awfy"], Error(Malformed("/awfy")))?
+    picks([], Error(NoSelector))?
+    picks(["awfy/havlak"], Error(ZeroEligible("awfy/havlak")))?
+    picks(["frames"], Error(ZeroEligible("frames")))?
+    picks(["awfy", "nope"], Error(Unknown("nope")))?
+    picks(["awfy/richards", "awfy/rich"], Error(NotComponent("awfy/rich")))?
+    if catalog.select(fixture(), All) != Ok(["awfy/deltablue", "awfy/richards", "checks/laws"]) {
+        return Error(string.from("--all differs"))
+    }
+    Ok(())
+}
+
+fn refuses(take c: catalog.Catalog, want: catalog.CatalogError) -> Result[(), String] {
+    match catalog.check(c) {
+        Ok(()) => Error(string.from("an invalid catalog was accepted")),
+        Error(got) => if got == want {
+            Ok(())
+        } else {
+            Error(string.from("a different catalog refusal"))
+        },
+    }
+}
+
+@test
+fn catalog_refuses_unresolvable_inventories() -> Result[(), String] {
+    if catalog.check(fixture()) != Ok(()) {
+        return Error(string.from("fixture refused"))
+    }
+    let mut c = fixture()
+    list.push(mut c.rows, perf("awfy/richards", ReceiptOnly))
+    refuses(take c, DuplicateRow("awfy/richards"))?
+    c = fixture()
+    list.push(mut c.rows, perf("awfy", ReceiptOnly))
+    refuses(take c, NestedRow("awfy", "awfy/richards"))?
+    c = fixture()
+    c.rows[0].route = "runners/gone"
+    refuses(take c, UnknownRoute("awfy/richards", "runners/gone"))?
+    c = fixture()
+    list.push(mut c.routes, "runners/idle")
+    refuses(take c, UnusedRoute("runners/idle"))?
+    c = fixture()
+    list.push(mut c.routes, "runners/awfy")
+    refuses(take c, DuplicateRoute("runners/awfy"))?
+    c = fixture()
+    list.push(
+        mut c.hosts,
+        catalog.HostDecl(id: "ci-1", class: "ci", cpus: [], provides: [], enabled: false),
+    )
+    refuses(take c, DuplicateHost("ci-1"))?
+    c = fixture()
+    c.rows[1].requires = ["pmu", "gpu"]
+    refuses(take c, Unresolved("awfy/deltablue"))?
+    c = fixture()
+    c.hosts[0].enabled = false
+    refuses(take c, Unresolved("awfy/richards"))?
+    c = fixture()
+    c.rows[2].disposition = Disabled("")
+    refuses(take c, NoReason("awfy/havlak"))?
+    c = fixture()
+    c.rows[4].metrics = [decl("instructions", [])]
+    refuses(take c, CheckWithMetrics("checks/laws"))?
+    c = fixture()
+    c.rows[0].metrics = list.new()
+    refuses(take c, PerfWithoutMetrics("awfy/richards"))?
+    c = fixture()
+    c.rows[0].metrics = [decl("instructions", ["cycles"])]
+    refuses(take c, Metrics("awfy/richards", UnknownPeer("instructions", "cycles")))?
+    c = fixture()
+    c.rows[0].disposition = Disabled("held")
+    c.rows[1].disposition = ReceiptOnly
+    refuses(take c, NoPerfRows)?
+    // A disabled row needs no eligible host.
+    c = fixture()
+    c.rows[2].requires = ["gpu"]
+    if catalog.check(c) != Ok(()) {
+        return Error(string.from("a disabled row was resolved against hosts"))
+    }
+    Ok(())
+}
+
+@test
+fn roster_partitions_every_declared_row() -> Result[(), String] {
+    let r = catalog.roster(fixture())
+    let want = catalog.Roster(
+        scheduled: ["awfy/deltablue", "awfy/richards", "checks/laws"],
+        receipt_only: ["frames/startup"],
+        disabled: [("awfy/havlak", "weekly opt-in")],
+    )
+    if r != want {
+        return Error(string.from("roster differs"))
+    }
+    Ok(())
+}
+
+@test
+fn response_matches_the_requested_roster() -> Result[(), String] {
+    let want: List[String] = ["a/x", "a/y"]
+    let cases: List[
+        (List[String], Result[(), catalog.ResponseError]),
+    ] = [
+        (["a/y", "a/x"], Ok(())),
+        (["a/x"], Error(MissingRow("a/y"))),
+        (["a/x", "a/y", "a/z"], Error(ExtraRow("a/z"))),
+        (["a/x", "a/x", "a/y"], Error(RepeatedRow("a/x"))),
+        ([], Error(MissingRow("a/x"))),
+    ]
+    for (got, verdict) in cases {
+        if catalog.check_response(want, got) != verdict {
+            return Error(string.from("response verdict differs"))
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,339 @@
+// A staged benchmark kit: a manifest naming every file by path, size and sha256, and a
+// directory that must hold exactly those files, with no links or special files.
+
+pub const MANIFEST_NAME: String = "kit.manifest"
+
+pub const KIT_SCHEMA: String = "hirsel.perf.kit"
+
+pub const KIT_VERSION: u64 = 1
+
+pub const KIT_FILES_MAX: u64 = 4096
+
+pub const MANIFEST_BYTES_MAX: u64 = 1048576
+
+pub const KIT_FILE_BYTES_MAX: u64 = 268435456
+
+pub type Entry: key {
+    path: String,
+    size: u64,
+    sha256: String
+}
+
+/// source is the 40-hex commit the kit was built from. files are in bytewise path order.
+pub type Manifest: key {
+    kit: String,
+    source: String,
+    files: List[Entry]
+}
+
+/// Line numbers are 1-based.
+pub type ManifestError: key =
+    NotKit
+    | Version(String)
+    | BadField(u64)
+    | Escape(u64)
+    | Unordered(u64)
+    | Shadowed(u64)
+    | NoFiles
+    | TooMany
+    | Unterminated
+
+pub fn manifest_error_text(e: ManifestError) -> String {
+    match e {
+        NotKit => "not a \(KIT_SCHEMA) manifest",
+        Version(v) => "kit manifest version \(v) is not \(KIT_VERSION)",
+        BadField(n) => "kit manifest line \(n) is malformed",
+        Escape(n) => "kit manifest line \(n) names a path outside the kit",
+        Unordered(n) => "kit manifest line \(n) is out of order or repeated",
+        Shadowed(n) => "kit manifest line \(n) puts a file where a directory must be",
+        NoFiles => "kit manifest lists no files",
+        TooMany => "kit manifest lists more than \(KIT_FILES_MAX) files",
+        Unterminated => "kit manifest does not end in a newline",
+    }
+}
+
+/// A relative path of `[A-Za-z0-9_.-]` components joined by single slashes, none of
+/// them `.` or `..`.
+pub fn safe_path(p: String) -> bool {
+    if string.byte_len(p) == 0 {
+        return false
+    }
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_split(p, at, "/") {
+        at = next
+        if !model.wire.is_name(c) || c == "." || c == ".." {
+            return false
+        }
+    }
+    true
+}
+
+fn under(dir: String, p: String) -> bool {
+    string.starts_with(p, dir)
+        && string.byte_len(p) > string.byte_len(dir)
+        && string.as_bytes(p)[string.byte_len(dir)] == b'/'
+}
+
+fn field_list(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(line, at, " ") {
+        at = next
+        list.push(mut out, string.from(w))
+    }
+    out
+}
+
+fn tagged(lines: List[String], i: u64, tag: String) -> Result[String, ManifestError] {
+    if i >= list.len(lines) {
+        return Error(BadField(i + 1))
+    }
+    let fs = field_list(lines[i])
+    if list.len(fs) != 2 || fs[0] != tag {
+        return Error(BadField(i + 1))
+    }
+    Ok(clone(fs[1]))
+}
+
+/// Parses the canonical manifest text: a header, kit and source lines, then one
+/// `file SHA256 SIZE PATH` line per file in strictly increasing path order.
+pub fn parse_manifest(text: String) -> Result[Manifest, ManifestError] {
+    if string.byte_len(text) > 0 && !string.ends_with(text, "\n") {
+        return Error(Unterminated)
+    }
+    let mut lines: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        list.push(mut lines, string.from(line))
+    }
+    if list.len(lines) == 0 {
+        return Error(NotKit)
+    }
+    let head = field_list(lines[0])
+    if list.len(head) != 2 || head[0] != KIT_SCHEMA {
+        return Error(NotKit)
+    }
+    if head[1] != "\(KIT_VERSION)" {
+        return Error(Version(clone(head[1])))
+    }
+    let kit = tagged(lines, 1, "kit")?
+    if !model.wire.is_name(kit) {
+        return Error(BadField(2))
+    }
+    let source = tagged(lines, 2, "source")?
+    if !model.wire.is_hex(source, 40) {
+        return Error(BadField(3))
+    }
+    if list.len(lines) == 3 {
+        return Error(NoFiles)
+    }
+    if list.len(lines) - 3 > KIT_FILES_MAX {
+        return Error(TooMany)
+    }
+    let mut files: List[Entry] = list.new()
+    for i in 3u64 .. list.len(lines) {
+        let n = i + 1
+        let fs = field_list(lines[i])
+        if list.len(fs) != 4 || fs[0] != "file" || !model.wire.is_hex(fs[1], 64) {
+            return Error(BadField(n))
+        }
+        let size = match int.parse_uint(fs[2], 10) {
+            Ok(s) if s <= KIT_FILE_BYTES_MAX && fs[2] == "\(s)" => s,
+            _ => return Error(BadField(n)),
+        }
+        if !safe_path(fs[3]) {
+            return Error(Escape(n))
+        }
+        if list.len(files) > 0 {
+            let prev = list.len(files) - 1
+            if !(
+                list.compare_bytes(string.as_bytes(files[prev].path), string.as_bytes(fs[3]))
+                    == Less
+            ) {
+                return Error(Unordered(n))
+            }
+        }
+        for f in files {
+            if under(f.path, fs[3]) {
+                return Error(Shadowed(n))
+            }
+        }
+        list.push(mut files, Entry(path: clone(fs[3]), size: size, sha256: clone(fs[1])))
+    }
+    Ok(Manifest(kit: kit, source: source, files: take files))
+}
+
+/// The canonical text of m, which parse_manifest reads back to m.
+pub fn render_manifest(m: Manifest) -> String {
+    let mut out = "\(KIT_SCHEMA) \(KIT_VERSION)\nkit \(m.kit)\nsource \(m.source)\n"
+    for f in m.files {
+        string.push(mut out, "file \(f.sha256) \(f.size) \(f.path)\n")
+    }
+    out
+}
+
+/// One directory entry as found, without following links.
+pub type Node: key = FileNode(u64, String) | DirNode | LinkNode | OtherNode
+
+pub type Found: key {
+    path: String,
+    node: Node
+}
+
+pub type BundleError: key =
+    ManifestDigest(String)
+    | BadManifest(ManifestError)
+    | Stale(String)
+    | Link(String)
+    | Special(String)
+    | Extra(String)
+    | Absent(String)
+    | Size(String, u64, u64)
+    | Digest(String)
+    | Unreadable(String)
+
+pub fn bundle_error_text(e: BundleError) -> String {
+    match e {
+        ManifestDigest(got) => "kit manifest digest \(got) is not the planned one",
+        BadManifest(m) => manifest_error_text(m),
+        Stale(field) => "kit \(field) differs from the plan",
+        Link(p) => "kit holds a symbolic link at \(p)",
+        Special(p) => "kit holds a special file at \(p)",
+        Extra(p) => "kit holds \(p), which its manifest does not list",
+        Absent(p) => "kit lacks \(p)",
+        Size(p, want, got) => "kit file \(p) has \(got) bytes, manifest says \(want)",
+        Digest(p) => "kit file \(p) does not match its digest",
+        Unreadable(p) => "cannot read kit path \(p)",
+    }
+}
+
+/// Checks the manifest text against the plan's digest, kit name and source commit.
+pub fn accept(
+    text: String,
+    digest: String,
+    kit: String,
+    source: String,
+) -> Result[Manifest, BundleError] {
+    let got = std.sha256.hex(string.as_bytes(text))
+    if got != digest {
+        return Error(ManifestDigest(got))
+    }
+    let m = match parse_manifest(text) {
+        Ok(m) => m,
+        Error(e) => return Error(BadManifest(e)),
+    }
+    if m.kit != kit {
+        return Error(Stale(string.from("kit")))
+    }
+    if m.source != source {
+        return Error(Stale(string.from("source")))
+    }
+    Ok(m)
+}
+
+fn wanted_dir(m: Manifest, p: String) -> bool {
+    for f in m.files {
+        if under(p, f.path) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks that the kit directory holds exactly the manifest's files and their parent
+/// directories, besides the manifest itself. Links anywhere are refused first.
+pub fn audit(m: Manifest, found: List[Found]) -> Result[(), BundleError] {
+    for f in found {
+        match f.node {
+            LinkNode => return Error(Link(clone(f.path))),
+            OtherNode => return Error(Special(clone(f.path))),
+            _ => (),
+        }
+    }
+    let mut files: List[(String, u64, String)] = list.new()
+    for f in found {
+        match f.node {
+            DirNode => if !wanted_dir(m, f.path) {
+                return Error(Extra(clone(f.path)))
+            },
+            FileNode(size, sha) => if f.path != MANIFEST_NAME {
+                list.push(mut files, (clone(f.path), size, clone(sha)))
+            },
+            _ => (),
+        }
+    }
+    let mut used: List[bool] = list.new()
+    for _ in files {
+        list.push(mut used, false)
+    }
+    for e in m.files {
+        let mut hit: Option[u64] = None
+        for i in 0u64 .. list.len(files) {
+            if files[i].0 == e.path {
+                hit = Some(i)
+            }
+        }
+        let Some(i) = hit else {
+            return Error(Absent(clone(e.path)))
+        }
+        if files[i].1 != e.size {
+            return Error(Size(clone(e.path), e.size, files[i].1))
+        }
+        if files[i].2 != e.sha256 {
+            return Error(Digest(clone(e.path)))
+        }
+        used[i] = true
+    }
+    for i in 0u64 .. list.len(files) {
+        if !used[i] {
+            return Error(Extra(clone(files[i].0)))
+        }
+    }
+    Ok(())
+}
+
+/// Walks root without following links, hashing every regular file.
+pub fn scan(root: Dir) -> Result[List[Found], BundleError] waits {
+    let mut out: List[Found] = list.new()
+    let mut w = std.dir.walk(root, None)
+    loop {
+        let e = match std.dir.next(mut w) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Error(e) => return Error(Unreadable(clone(e.path))),
+        }
+        let node = match e.kind {
+            File => {
+                let mut data: Bytes = list.new()
+                match std.file.read_bounded(root, mut data, e.name, KIT_FILE_BYTES_MAX) {
+                    Ok(()) => FileNode(list.len(data), std.sha256.hex(data)),
+                    Error(_) => return Error(Unreadable(clone(e.name))),
+                }
+            }
+            Directory => DirNode,
+            Symlink => LinkNode,
+            Other => OtherNode,
+        }
+        list.push(mut out, Found(path: clone(e.name), node: node))
+    }
+    Ok(take out)
+}
+
+/// Verifies a staged kit against the plan before any window uses it.
+pub fn verify(
+    root: Dir,
+    digest: String,
+    kit: String,
+    source: String,
+) -> Result[Manifest, BundleError] waits {
+    let mut text = string.new()
+    if let Error(
+        _,
+    ) = std.file.read_string_bounded(root, mut text, MANIFEST_NAME, MANIFEST_BYTES_MAX) {
+        return Error(Unreadable(string.from(MANIFEST_NAME)))
+    }
+    let m = accept(text, digest, kit, source)?
+    audit(m, scan(root)?)?
+    Ok(m)
+}

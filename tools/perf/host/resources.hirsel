@@ -1,0 +1,353 @@
+// Process peak RSS from GNU time and cgroup v2 accounting around one workload.
+
+pub const FILE_BYTES_MAX: u64 = 65536
+
+/// GNU time prefixes `%M` with one status line when the command did not exit 0.
+pub type TimeNote: key = Plain | NonZero(u64) | KilledBy(u64)
+
+/// Process peak resident set in bytes (GNU time reports KiB).
+pub type Rss: key {
+    bytes: u64,
+    note: TimeNote
+}
+
+pub type RssError: key = NoValue | BadLine(u64) | TooBig
+
+fn number(s: String) -> Option[u64] {
+    match int.parse_uint(s, 10) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn status_line(line: String) -> Option[TimeNote] {
+    if let Some(rest) = string.strip_prefix(line, "Command exited with non-zero status ") {
+        return match number(rest) {
+            Some(n) => Some(NonZero(n)),
+            None => None,
+        }
+    }
+    if let Some(rest) = string.strip_prefix(line, "Command terminated by signal ") {
+        return match number(rest) {
+            Some(n) => Some(KilledBy(n)),
+            None => None,
+        }
+    }
+    None
+}
+
+/// Parses a `time -f %M -o FILE` result: an optional status line, then KiB.
+pub fn parse_rss(text: String) -> Result[Rss, RssError] {
+    let mut lines: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        list.push(mut lines, string.from(line))
+        at = next
+    }
+    if list.len(lines) == 0 {
+        return Error(NoValue)
+    }
+    if list.len(lines) > 2 {
+        return Error(BadLine(3))
+    }
+    let note = if list.len(lines) == 2 {
+        match status_line(lines[0]) {
+            Some(n) => n,
+            None => return Error(BadLine(1)),
+        }
+    } else {
+        Plain
+    }
+    let last = list.len(lines)
+    let kib = match number(lines[last - 1]) {
+        Some(n) => n,
+        None => return Error(BadLine(last)),
+    }
+    match int.checked_mul(kib, 1024) {
+        Some(b) => Ok(Rss(bytes: b, note: note)),
+        None => Error(TooBig),
+    }
+}
+
+/// memory.events counters. Kernels that predate a key are refused rather than zeroed.
+pub type Events: key {
+    low: u64,
+    high: u64,
+    max: u64,
+    oom: u64,
+    oom_kill: u64
+}
+
+/// cpu.stat in microseconds.
+pub type Cpu: key {
+    usage_usec: u64,
+    user_usec: u64,
+    system_usec: u64
+}
+
+/// io.stat summed over every device.
+pub type Io: key {
+    rbytes: u64,
+    wbytes: u64,
+    rios: u64,
+    wios: u64
+}
+
+/// io is None when the io controller is not enabled for the cgroup (no io.stat).
+pub type Snapshot: key {
+    peak: u64,
+    events: Events,
+    cpu: Cpu,
+    io: Option[Io]
+}
+
+/// File names the error concerns, and the key within it when one is at fault.
+pub type CgroupError: key =
+    Unreadable(String)
+    | Malformed(String, u64)
+    | Duplicate(String, String)
+    | Missing(String, String)
+    | Overflow(String)
+    | Decreased(String)
+
+pub fn cgroup_error_text(e: CgroupError) -> String {
+    match e {
+        Unreadable(f) => "cannot read \(f)",
+        Malformed(f, n) => "\(f) line \(n) is malformed",
+        Duplicate(f, k) => "\(f) repeats \(k)",
+        Missing(f, k) => "\(f) lacks \(k)",
+        Overflow(f) => "\(f) overflowed u64",
+        Decreased(k) => "\(k) decreased during the run",
+    }
+}
+
+/// Parses `key value` lines, keeping only the wanted keys, each exactly once.
+fn keyed(file: String, text: String, wanted: List[String]) -> Result[List[u64], CgroupError] {
+    let mut got: List[Option[u64]] = list.new()
+    for _ in wanted {
+        list.push(mut got, None)
+    }
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        n += 1
+        let (k, v) = match string.split_once(line, " ") {
+            Some(pair) => pair,
+            None => return Error(Malformed(clone(file), n)),
+        }
+        let mut i = 0u64
+        while i < list.len(wanted) {
+            if wanted[i] == k {
+                if option.is_some(got[i]) {
+                    return Error(Duplicate(clone(file), string.from(k)))
+                }
+                got[i] = match number(v) {
+                    Some(x) => Some(x),
+                    None => return Error(Malformed(clone(file), n)),
+                }
+            }
+            i += 1
+        }
+    }
+    let mut out: List[u64] = list.new()
+    let mut i = 0u64
+    while i < list.len(wanted) {
+        match got[i] {
+            Some(x) => list.push(mut out, x),
+            None => return Error(Missing(clone(file), clone(wanted[i]))),
+        }
+        i += 1
+    }
+    Ok(take out)
+}
+
+pub fn parse_events(text: String) -> Result[Events, CgroupError] {
+    let keys: List[String] = ["low", "high", "max", "oom", "oom_kill"]
+    let v = keyed("memory.events", text, keys)?
+    Ok(Events(low: v[0], high: v[1], max: v[2], oom: v[3], oom_kill: v[4]))
+}
+
+pub fn parse_cpu(text: String) -> Result[Cpu, CgroupError] {
+    let keys: List[String] = ["usage_usec", "user_usec", "system_usec"]
+    let v = keyed("cpu.stat", text, keys)?
+    Ok(Cpu(usage_usec: v[0], user_usec: v[1], system_usec: v[2]))
+}
+
+pub fn parse_peak(text: String) -> Result[u64, CgroupError] {
+    match number(string.trim(text)) {
+        Some(n) => Ok(n),
+        None => Error(Malformed(string.from("memory.peak"), 1)),
+    }
+}
+
+fn add(file: String, a: u64, b: u64) -> Result[u64, CgroupError] {
+    match int.checked_add(a, b) {
+        Some(s) => Ok(s),
+        None => Error(Overflow(clone(file))),
+    }
+}
+
+/// Sums `MAJ:MIN rbytes=.. wbytes=.. rios=.. wios=.. ...` lines. An empty file is zero IO.
+pub fn parse_io(text: String) -> Result[Io, CgroupError] {
+    let file = "io.stat"
+    let mut total = Io(rbytes: 0, wbytes: 0, rios: 0, wios: 0)
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        n += 1
+        let mut seen = 0u64
+        let mut first = true
+        let mut f = 0u64
+        while let Some((field, after)) = string.next_split(line, f, " ") {
+            f = after
+            if first {
+                first = false
+                continue
+            }
+            let (k, v) = match string.split_once(field, "=") {
+                Some(pair) => pair,
+                None => return Error(Malformed(string.from(file), n)),
+            }
+            let x = match number(v) {
+                Some(x) => x,
+                None => return Error(Malformed(string.from(file), n)),
+            }
+            if k == "rbytes" {
+                total.rbytes = add(file, total.rbytes, x)?
+                seen += 1
+            } else if k == "wbytes" {
+                total.wbytes = add(file, total.wbytes, x)?
+                seen += 1
+            } else if k == "rios" {
+                total.rios = add(file, total.rios, x)?
+                seen += 1
+            } else if k == "wios" {
+                total.wios = add(file, total.wios, x)?
+                seen += 1
+            }
+        }
+        if seen != 4 {
+            return Error(Malformed(string.from(file), n))
+        }
+    }
+    Ok(total)
+}
+
+fn read_file(d: Dir, name: String) -> Result[String, CgroupError] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(d, mut out, name, FILE_BYTES_MAX) {
+        Ok(()) => Ok(take out),
+        Error(_) => Error(Unreadable(clone(name))),
+    }
+}
+
+fn read_optional(d: Dir, name: String) -> Result[Option[String], CgroupError] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(d, mut out, name, FILE_BYTES_MAX) {
+        Ok(()) => Ok(Some(take out)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error(Unreadable(clone(name))),
+    }
+}
+
+/// Parses the text of one cgroup's accounting files; io is None without io.stat.
+pub fn snapshot_of(
+    peak: String,
+    events: String,
+    cpu: String,
+    io: Option[String],
+) -> Result[Snapshot, CgroupError] {
+    Ok(Snapshot(
+        peak: parse_peak(peak)?,
+        events: parse_events(events)?,
+        cpu: parse_cpu(cpu)?,
+        io: match io {
+            Some(text) => Some(parse_io(text)?),
+            None => None,
+        },
+    ))
+}
+
+/// Reads one cgroup v2 directory (a retained unit or scope) before teardown.
+pub fn read_snapshot(d: Dir) -> Result[Snapshot, CgroupError] waits {
+    let peak = read_file(d, "memory.peak")?
+    let events = read_file(d, "memory.events")?
+    let cpu = read_file(d, "cpu.stat")?
+    let io = read_optional(d, "io.stat")?
+    snapshot_of(peak, events, cpu, io)
+}
+
+/// What one run consumed between two snapshots of the same cgroup. memory.peak is
+/// the cgroup's high-water mark at the second snapshot, not a difference. io holds
+/// read and written bytes when both snapshots had io.stat.
+pub type Usage: key {
+    peak: u64,
+    oom: u64,
+    oom_kill: u64,
+    max: u64,
+    cpu_usage_usec: u64,
+    cpu_user_usec: u64,
+    cpu_system_usec: u64,
+    io: Option[(u64, u64)]
+}
+
+fn grew(name: String, before: u64, after: u64) -> Result[u64, CgroupError] {
+    if after < before {
+        Error(Decreased(clone(name)))
+    } else {
+        Ok(after - before)
+    }
+}
+
+pub fn usage(before: Snapshot, after: Snapshot) -> Result[Usage, CgroupError] {
+    Ok(Usage(
+        peak: after.peak,
+        oom: grew("oom", before.events.oom, after.events.oom)?,
+        oom_kill: grew("oom_kill", before.events.oom_kill, after.events.oom_kill)?,
+        max: grew("max", before.events.max, after.events.max)?,
+        cpu_usage_usec: grew("usage_usec", before.cpu.usage_usec, after.cpu.usage_usec)?,
+        cpu_user_usec: grew("user_usec", before.cpu.user_usec, after.cpu.user_usec)?,
+        cpu_system_usec: grew("system_usec", before.cpu.system_usec, after.cpu.system_usec)?,
+        io: match (before.io, after.io) {
+            (
+                Some(b),
+                Some(a),
+            ) => Some((grew("rbytes", b.rbytes, a.rbytes)?, grew("wbytes", b.wbytes, a.wbytes)?)),
+            _ => None,
+        },
+    ))
+}
+
+/// How the workload ended. OomKilled needs both an abnormal end and an oom_kill
+/// increment in the run's own cgroup; a 137 status alone stays ExitCode(137).
+pub type Cause: key = Clean | ExitCode(u64) | Signal(u64) | OomKilled(u64)
+
+pub fn cause(t: Termination, note: TimeNote, u: Option[Usage]) -> Cause {
+    let ended: Cause = match note {
+        KilledBy(s) => Signal(s),
+        NonZero(n) => ExitCode(n),
+        Plain => match t {
+            Exited(0) => Clean,
+            Exited(n) => ExitCode(int.widen(n)),
+            Signalled(s) => Signal(int.widen(s)),
+        },
+    }
+    if ended == Clean {
+        return Clean
+    }
+    match u {
+        Some(x) if x.oom_kill > 0 => OomKilled(x.oom_kill),
+        _ => ended,
+    }
+}
+
+pub fn cause_text(c: Cause) -> String {
+    match c {
+        Clean => "exited 0",
+        ExitCode(n) => "exited \(n)",
+        Signal(s) => "terminated by signal \(s)",
+        OomKilled(k) => "killed by the cgroup OOM killer (\(k) kills)",
+    }
+}

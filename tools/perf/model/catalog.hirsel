@@ -1,0 +1,329 @@
+pub type RowKind: key = CheckRow | PerfRow
+
+pub type Cadence: key = PerPr | PerTick | Nightly | Weekly
+
+/// Every declared row is exactly one of these. A disabled row names why.
+pub type Disposition: key = Scheduled | ReceiptOnly | Disabled(String)
+
+pub type Budget: key {
+    wall_s: u64,
+    rss_bytes: u64,
+    cpus: u64
+}
+
+/// One row: its path `suite/...`, the runner route that produces it, and what it needs.
+/// `requires` names capabilities an eligible host must provide, e.g. `pmu` or `valgrind`.
+pub type Row: key {
+    id: String,
+    kind: RowKind,
+    route: String,
+    shard: String,
+    cadence: Cadence,
+    owner: String,
+    host_class: String,
+    requires: List[String],
+    metrics: List[wire.MetricDecl],
+    budget: Budget,
+    disposition: Disposition
+}
+
+pub type HostDecl: key {
+    id: String,
+    class: String,
+    cpus: List[wire.CpuRole],
+    provides: List[String],
+    enabled: bool
+}
+
+pub type Catalog: key {
+    routes: List[String],
+    hosts: List[HostDecl],
+    rows: List[Row]
+}
+
+pub type CatalogError: key =
+    BadId(String)
+    | DuplicateRow(String)
+    | NestedRow(String, String)
+    | DuplicateRoute(String)
+    | UnknownRoute(String, String)
+    | UnusedRoute(String)
+    | DuplicateHost(String)
+    | Unresolved(String)
+    | NoReason(String)
+    | CheckWithMetrics(String)
+    | PerfWithoutMetrics(String)
+    | Metrics(String, wire.SchemaError)
+    | NoPerfRows
+
+/// The first path component.
+pub fn suite_of(id: String) -> String {
+    match string.split_once(id, "/") {
+        Some((s, _)) => string.from(s),
+        None => string.from(id),
+    }
+}
+
+/// True when `prefix` names `id` itself or an ancestor of it on a component boundary.
+pub fn covers(prefix: String, id: String) -> bool {
+    if !string.starts_with(id, prefix) {
+        return false
+    }
+    let n = string.byte_len(prefix)
+    n == string.byte_len(id) || string.as_bytes(id)[n] == b'/'
+}
+
+fn provides_all(h: HostDecl, needs: List[String]) -> bool {
+    for n in needs {
+        if !list.contains(h.provides, n) {
+            return false
+        }
+    }
+    true
+}
+
+/// An enabled host of the row's class that provides every requirement, if any.
+pub fn eligible_host(c: Catalog, r: Row) -> Option[HostDecl] {
+    for h in c.hosts {
+        if h.enabled && h.class == r.host_class && provides_all(h, r.requires) {
+            return Some(clone(h))
+        }
+    }
+    None
+}
+
+/// Validates the whole inventory before any plan is compiled from it.
+pub fn check(c: Catalog) -> Result[(), CatalogError] {
+    for i in 0u64 .. list.len(c.routes) {
+        if !wire.is_path(c.routes[i]) {
+            return Error(BadId(clone(c.routes[i])))
+        }
+        for j in i + 1u64 .. list.len(c.routes) {
+            if c.routes[j] == c.routes[i] {
+                return Error(DuplicateRoute(clone(c.routes[i])))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(c.hosts) {
+        if !wire.is_id(c.hosts[i].id) {
+            return Error(BadId(clone(c.hosts[i].id)))
+        }
+        for j in i + 1u64 .. list.len(c.hosts) {
+            if c.hosts[j].id == c.hosts[i].id {
+                return Error(DuplicateHost(clone(c.hosts[i].id)))
+            }
+        }
+    }
+    let mut perf = 0u64
+    for i in 0u64 .. list.len(c.rows) {
+        let r = c.rows[i]
+        if !wire.is_path(r.id) || !wire.is_path(r.shard) {
+            return Error(BadId(clone(r.id)))
+        }
+        for j in 0u64 .. list.len(c.rows) {
+            if j == i {
+                continue
+            }
+            let other = c.rows[j]
+            if other.id == r.id {
+                return Error(DuplicateRow(clone(r.id)))
+            }
+            if covers(r.id, other.id) {
+                return Error(NestedRow(clone(r.id), clone(other.id)))
+            }
+        }
+        if !list.contains(c.routes, r.route) {
+            return Error(UnknownRoute(clone(r.id), clone(r.route)))
+        }
+        match r.kind {
+            CheckRow => if !list.is_empty(r.metrics) {
+                return Error(CheckWithMetrics(clone(r.id)))
+            },
+            PerfRow => {
+                if list.is_empty(r.metrics) {
+                    return Error(PerfWithoutMetrics(clone(r.id)))
+                }
+                match wire.check_decls(r.metrics) {
+                    Ok(()) => (),
+                    Error(e) => return Error(Metrics(clone(r.id), e)),
+                }
+            },
+        }
+        match r.disposition {
+            Disabled(why) => if string.byte_len(why) == 0u64 {
+                return Error(NoReason(clone(r.id)))
+            },
+            Scheduled => {
+                if eligible_host(c, r) == None {
+                    return Error(Unresolved(clone(r.id)))
+                }
+                if r.kind == PerfRow {
+                    perf += 1u64
+                }
+            },
+            ReceiptOnly => (),
+        }
+    }
+    for route in c.routes {
+        let mut used = false
+        for r in c.rows {
+            if r.route == route {
+                used = true
+            }
+        }
+        if !used {
+            return Error(UnusedRoute(clone(route)))
+        }
+    }
+    if perf == 0u64 {
+        return Error(NoPerfRows)
+    }
+    Ok(())
+}
+
+/// Declared row IDs split exactly by disposition, each list sorted.
+pub type Roster: key {
+    scheduled: List[String],
+    receipt_only: List[String],
+    disabled: List[(String, String)]
+}
+
+fn by_text(a: String, b: String) -> Order {
+    order.compare(a, b)
+}
+
+fn by_first(a: (String, String), b: (String, String)) -> Order {
+    order.compare(a.0, b.0)
+}
+
+pub fn roster(c: Catalog) -> Roster {
+    let mut scheduled: List[String] = list.new()
+    let mut receipt_only: List[String] = list.new()
+    let mut disabled: List[(String, String)] = list.new()
+    for r in c.rows {
+        match r.disposition {
+            Scheduled => list.push(mut scheduled, clone(r.id)),
+            ReceiptOnly => list.push(mut receipt_only, clone(r.id)),
+            Disabled(why) => list.push(mut disabled, (clone(r.id), clone(why))),
+        }
+    }
+    list.sort(mut scheduled, by_text)
+    list.sort(mut receipt_only, by_text)
+    list.sort(mut disabled, by_first)
+    Roster(scheduled: scheduled, receipt_only: receipt_only, disabled: disabled)
+}
+
+/// `All` is only the explicit `--all` request; an empty prefix list is not a request.
+pub type Selector: key = All | Prefixes(List[String])
+
+pub type SelectError: key =
+    NoSelector
+    | Empty
+    | SlashOnly(String)
+    | Malformed(String)
+    | Unknown(String)
+    | NotComponent(String)
+    | ZeroEligible(String)
+
+fn slash_only(p: String) -> bool {
+    for c in string.as_bytes(p) {
+        if c != b'/' {
+            return false
+        }
+    }
+    true
+}
+
+fn select_one(c: Catalog, p: String, mut out: List[String]) -> Result[(), SelectError] {
+    if string.byte_len(p) == 0u64 {
+        return Error(Empty)
+    }
+    if slash_only(p) {
+        return Error(SlashOnly(clone(p)))
+    }
+    if !wire.is_path(p) {
+        return Error(Malformed(clone(p)))
+    }
+    let mut textual = false
+    let mut matched = false
+    let mut eligible = false
+    for r in c.rows {
+        if string.starts_with(r.id, p) {
+            textual = true
+        }
+        if covers(p, r.id) {
+            matched = true
+            if r.disposition == Scheduled {
+                eligible = true
+                if !list.contains(out, r.id) {
+                    list.push(mut out, clone(r.id))
+                }
+            }
+        }
+    }
+    if !matched {
+        if textual {
+            return Error(NotComponent(clone(p)))
+        }
+        return Error(Unknown(clone(p)))
+    }
+    if !eligible {
+        return Error(ZeroEligible(clone(p)))
+    }
+    Ok(())
+}
+
+/// The sorted scheduled rows a request names. Every requested prefix must itself match an
+/// eligible row on a component boundary, or the whole request is refused before any work.
+pub fn select(c: Catalog, s: Selector) -> Result[List[String], SelectError] {
+    let mut out: List[String] = list.new()
+    match s {
+        All => {
+            for r in c.rows {
+                if r.disposition == Scheduled {
+                    list.push(mut out, clone(r.id))
+                }
+            }
+            if list.is_empty(out) {
+                return Error(ZeroEligible(string.from("--all")))
+            }
+        },
+        Prefixes(ps) => {
+            if list.is_empty(ps) {
+                return Error(NoSelector)
+            }
+            for p in ps {
+                select_one(c, p, mut out)?
+            }
+        },
+    }
+    list.sort(mut out, by_text)
+    Ok(out)
+}
+
+pub type ResponseError: key = MissingRow(String) | ExtraRow(String) | RepeatedRow(String)
+
+/// Checks a delivered row set against the roster that was requested, independently of
+/// whoever produced it. A missing row fails the run.
+pub fn check_response(
+    expected: List[String],
+    delivered: List[String],
+) -> Result[(), ResponseError] {
+    for i in 0u64 .. list.len(delivered) {
+        let d = delivered[i]
+        for j in i + 1u64 .. list.len(delivered) {
+            if delivered[j] == d {
+                return Error(RepeatedRow(clone(d)))
+            }
+        }
+        if !list.contains(expected, d) {
+            return Error(ExtraRow(clone(d)))
+        }
+    }
+    for e in expected {
+        if !list.contains(delivered, e) {
+            return Error(MissingRow(clone(e)))
+        }
+    }
+    Ok(())
+}

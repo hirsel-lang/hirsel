@@ -1,0 +1,156 @@
+fn wanted() -> List[String] {
+    counters.default_events()
+}
+
+fn row(value: String, event: String, runtime: String, percent: String) -> String {
+    "\(value);;\(event);\(runtime);\(percent);;"
+}
+
+fn file(rows: List[String]) -> String {
+    let mut out = string.from("# started on Sat Dec 19 21:05:47 2026\n\n")
+    for r in rows {
+        string.push(mut out, r)
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+fn good_rows() -> List[String] {
+    let rows: List[
+        String,
+    ] = [
+        row("10648712", "instructions:u", "3227352", "100.00"),
+        row("8174923", "cycles:u", "3227352", "100.00"),
+    ]
+    rows
+}
+
+fn parsed(text: String) -> Result[List[counters.Count], counters.CountError] {
+    counters.parse_counts(text, wanted())
+}
+
+// The bytes perf 7.0 wrote on this repository's reference host for a gated 4 MiB checksum.
+@test
+fn counts_from_the_reference_capture() -> Result[(), ()] {
+    let text =
+        "# started on Sat Dec 19 21:05:47 2026\n\n10648712;;instructions:u;3227352;100.00;;\n8174923;;cycles:u;3227352;100.00;;\n"
+    let cs = result.unwrap(parsed(text))
+    assert(list.len(cs) == 2)
+    assert(cs[0].event == "instructions:u" && cs[0].value == 10648712 && cs[0].runtime == 3227352)
+    assert(cs[1].event == "cycles:u" && cs[1].value == 8174923)
+    // Output order does not decide result order.
+    let swapped: List[String] = [clone(good_rows()[1]), clone(good_rows()[0])]
+    let again = result.unwrap(parsed(file(swapped)))
+    assert(again == cs)
+    Ok(())
+}
+
+@test
+fn counts_refuse_partial_or_unusable_events() -> Result[(), ()] {
+    let ins = "instructions:u"
+    let cyc = row("8174923", "cycles:u", "3227352", "100.00")
+    let cases: List[
+        (String, counters.CountError),
+    ] = [
+        (
+            file([row("<not counted>", ins, "0", "100.00"), clone(cyc)]),
+            NotCounted(string.from(ins)),
+        ),
+        (
+            file([row("<not supported>", ins, "0", "100.00"), clone(cyc)]),
+            NotSupported(string.from(ins)),
+        ),
+        (file([row("5", ins, "0", "100.00"), clone(cyc)]), ZeroRuntime(string.from(ins))),
+        (file([row("5", ins, "9", "99.99"), clone(cyc)]), Multiplexed(string.from(ins))),
+        (file([row("5", ins, "9", "100.0"), clone(cyc)]), Multiplexed(string.from(ins))),
+        (file([clone(cyc)]), Missing(string.from(ins))),
+        (file([clone(cyc), clone(cyc)]), Duplicate(string.from("cycles:u"))),
+        (file([row("5", "branches:u", "9", "100.00")]), Unexpected(string.from("branches:u"))),
+        (file([row("-5", ins, "9", "100.00")]), Malformed(3)),
+        (file([row("18446744073709551616", ins, "9", "100.00")]), Malformed(3)),
+        (file([string.from("5;;instructions:u;9;100.00;")]), Malformed(3)),
+        (file([string.from("5;;instructions:u;9;100.00;;;")]), Malformed(3)),
+    ]
+    for (text, want) in cases {
+        assert(parsed(text) == Error(clone(want)))
+    }
+    assert(counters.parse_counts("", list.new()) == Error(NoEvents))
+    // Paired boundaries: runtime 1 and the u64 maximum value are accepted.
+    let edge = result
+        .unwrap(parsed(file([row("18446744073709551615", ins, "1", "100.00"), clone(cyc)])))
+    assert(edge[0].value == 18446744073709551615 && edge[0].runtime == 1)
+    Ok(())
+}
+
+@test
+fn paranoid_levels_above_two_refuse_counting() -> Result[(), ()] {
+    let cases: List[
+        (String, counters.Access),
+    ] = [
+        ("-1\n", Permitted(-1)),
+        ("2\n", Permitted(2)),
+        ("3\n", Refused(3)),
+        ("4\n", Refused(4)),
+        ("", Unreadable),
+        ("two\n", Unreadable),
+    ]
+    for (text, want) in cases {
+        assert(counters.parse_paranoid(text) == want)
+    }
+    assert(counters.pmu_denied(
+        "Error:\nAccess to performance monitoring and observability operations is limited.\n",
+    ))
+    assert(!counters.pmu_denied("Events disabled\n"))
+    Ok(())
+}
+
+fn transcript(parts: List[String]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for p in parts {
+        list.append(mut out, string.as_bytes(p))
+    }
+    out
+}
+
+fn full() -> Bytes {
+    let out: Bytes = b"Events disabled\nEvents enabled\nack\n\x00Events disabled\nack\n\x00"
+    out
+}
+
+// Boundaries 16, 36 and 57 are the cumulative lengths of the start notice (16), the
+// enable response (15 + 5) and the disable response (16 + 5).
+@test
+fn control_transcript_needs_every_ack_in_order() -> Result[(), ()] {
+    let steps: List[counters.Step] = [Enable, Disable]
+    let all = full()
+    assert(list.len(all) == 57)
+    assert(counters.check_transcript(all, steps) == Ok(()))
+    let mut k = 0u64
+    while k < 57 {
+        let cut = clone(list.slice(all, 0, k))
+        let want: u64 = if k < 16 {
+            0
+        } else if k < 36 {
+            1
+        } else {
+            2
+        }
+        assert(counters.check_transcript(cut, steps) == Error(Short(want)))
+        k += 1
+    }
+    let mut extra = clone(all)
+    list.push(mut extra, b'x')
+    assert(counters.check_transcript(extra, steps) == Error(Extra(57)))
+    // An enable notice without its ack is refused where the ack should start.
+    let mut no_ack = transcript(["Events disabled\n", "Events enabled\n", "Events disabled\nack\n"])
+    list.push(mut no_ack, 0)
+    assert(counters.check_transcript(no_ack, steps) == Error(Wrong(31)))
+    // A repeated ack is refused where the disable notice should start.
+    let mut twice = clone(list.slice(all, 0, 36))
+    list.append(mut twice, b"ack\n\x00")
+    assert(counters.check_transcript(twice, steps) == Error(Wrong(36)))
+    // Steps in the other order do not match.
+    let reversed: List[counters.Step] = [Disable, Enable]
+    assert(counters.check_transcript(all, reversed) == Error(Wrong(23)))
+    Ok(())
+}

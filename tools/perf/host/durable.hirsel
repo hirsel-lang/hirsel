@@ -1,0 +1,175 @@
+// The single-writer lock, atomic replacement and content-addressed objects under one
+// private root. Objects are zstd frames named by the sha256 of their decoded bytes.
+
+/// The lock inode is permanent: it is created once and never removed, so two writers
+/// can never lock different inodes under the same name.
+pub const LOCK_NAME: String = "LOCK"
+
+pub const WINDOW_MAX: u64 = 8388608
+
+const LEVEL: u8 = 3
+
+pub type LockFail = Busy | LockIo(IoError)
+
+pub fn lock_fail_text(e: LockFail) -> String {
+    match e {
+        Busy => "another writer holds the lock",
+        LockIo(e) => "lock file failed: \(io_text(e))",
+    }
+}
+
+pub fn io_text(e: IoError) -> String {
+    match e {
+        NotFound => "not found",
+        Denied => "denied",
+        Exists => "exists",
+        Closed => "closed",
+        NoSpace => "no space",
+        Other(n) => "OS error \(n)",
+    }
+}
+
+fn lock_file(root: Dir) -> Result[HostFile, IoError] waits {
+    match std.file.open(root, LOCK_NAME, Read) {
+        Ok(take f) => return Ok(take f),
+        Error(NotFound) => (),
+        Error(e) => return Error(e),
+    }
+    match std.file.open(root, LOCK_NAME, CreateNew) {
+        Ok(take f) => Ok(take f),
+        Error(Exists) => std.file.open(root, LOCK_NAME, Read),
+        Error(e) => Error(e),
+    }
+}
+
+/// Takes the root's writer lock without waiting. Dropping the Lock releases it.
+pub fn lock(root: Dir) -> Result[std.file.Lock, LockFail] waits {
+    let f = match lock_file(root) {
+        Ok(take f) => take f,
+        Error(e) => return Error(LockIo(e)),
+    }
+    match std.file.try_lock(take f) {
+        Ok(take l) => Ok(take l),
+        Error(Held(_)) => Error(Busy),
+        Error(Io(e, _)) => Error(LockIo(e)),
+        Error(Capacity(_, _)) => Error(LockIo(NoSpace)),
+    }
+}
+
+/// Committed is durable. Kept left the previous file in place. Indeterminate made the new
+/// file visible without a directory sync: block further mutation until it is re-read,
+/// verified and synced.
+pub type Commit = Committed | Kept(IoError) | Indeterminate(IoError)
+
+pub fn commit_of(r: Result[(), std.file.ReplaceError]) -> Commit {
+    match r {
+        Ok(()) => Committed,
+        Error(NotReplaced(e)) => Kept(e),
+        Error(Unsynced(e)) => Indeterminate(e),
+    }
+}
+
+/// Atomically replaces d/name (a single path component) with data.
+pub fn publish(d: Dir, name: String, data: Bytes) -> Commit waits {
+    commit_of(std.file.replace(d, name, data))
+}
+
+/// Each error carries the object's digest as requested.
+pub type ObjectError: key =
+    BadDigest(String)
+    | Missing(String)
+    | Oversize(String)
+    | Corrupt(String)
+    | DigestMismatch(String)
+    | Collision(String)
+    | Unreadable(String)
+    | NotStored(String)
+    | Unsettled(String)
+
+pub fn object_error_text(e: ObjectError) -> String {
+    match e {
+        BadDigest(d) => "\(d) is not a lowercase sha256 digest",
+        Missing(d) => "object \(d) is missing",
+        Oversize(d) => "object \(d) exceeds its size bound",
+        Corrupt(d) => "object \(d) is not a valid zstd frame",
+        DigestMismatch(d) => "object \(d) decodes to bytes with another digest",
+        Collision(d) => "object \(d) already holds different bytes",
+        Unreadable(d) => "object \(d) could not be read",
+        NotStored(d) => "object \(d) was not stored",
+        Unsettled(d) => "object \(d) is visible but its directory sync failed",
+    }
+}
+
+/// The largest frame a payload of at most max bytes can need at this level.
+pub fn frame_bound(max: u64) -> u64 {
+    int.saturating_add(max, max / 128 + 4096)
+}
+
+/// The digest of data and its zstd frame.
+pub fn seal(data: Bytes) -> (String, Bytes) {
+    let mut frame: Bytes = list.new()
+    let Some(level) = std.zstd.checked_level(LEVEL) else {
+        fail("zstd level 3 is valid")
+    }
+    std.zstd.encode(mut frame, data, level)
+    (std.sha256.hex(data), take frame)
+}
+
+/// Decodes a frame claimed to hold the object `digest`, decoding at most max bytes.
+pub fn unseal(digest: String, frame: Bytes, max: u64) -> Result[Bytes, ObjectError] {
+    if !model.wire.is_hex(digest, 64) {
+        return Error(BadDigest(clone(digest)))
+    }
+    let mut out: Bytes = list.new()
+    match std.zstd.decode(mut out, frame, max, WINDOW_MAX) {
+        Ok(()) => (),
+        Error(Data(TooLarge)) => return Error(Oversize(clone(digest))),
+        Error(_) => return Error(Corrupt(clone(digest))),
+    }
+    if std.sha256.hex(out) != digest {
+        return Error(DigestMismatch(clone(digest)))
+    }
+    Ok(take out)
+}
+
+fn read_frame(objects: Dir, digest: String, max: u64) -> Result[Option[Bytes], ObjectError] waits {
+    let mut frame: Bytes = list.new()
+    match std.file.read_bounded(objects, mut frame, digest, frame_bound(max)) {
+        Ok(()) => Ok(Some(take frame)),
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(TooLarge(_)) => Error(Oversize(clone(digest))),
+        Error(_) => Error(Unreadable(clone(digest))),
+    }
+}
+
+/// Reads object `digest` from the objects directory, verifying its bytes.
+pub fn get_object(objects: Dir, digest: String, max: u64) -> Result[Bytes, ObjectError] waits {
+    if !model.wire.is_hex(digest, 64) {
+        return Error(BadDigest(clone(digest)))
+    }
+    match read_frame(objects, digest, max)? {
+        Some(frame) => unseal(digest, frame, max),
+        None => Error(Missing(clone(digest))),
+    }
+}
+
+/// Stores data once by digest and returns the digest. An existing object must decode
+/// to exactly data; anything else is a Collision and nothing is overwritten.
+pub fn put_object(objects: Dir, data: Bytes) -> Result[String, ObjectError] waits {
+    let (digest, frame) = seal(data)
+    if let Some(existing) = read_frame(objects, digest, list.len(data))? {
+        let same = match unseal(digest, existing, list.len(data)) {
+            Ok(got) => got == data,
+            Error(_) => false,
+        }
+        if same {
+            return Ok(take digest)
+        }
+        return Error(Collision(take digest))
+    }
+    match std.file.replace(objects, digest, frame) {
+        Ok(()) => Ok(take digest),
+        Error(NotReplaced(_)) => Error(NotStored(take digest)),
+        Error(Unsynced(_)) => Error(Unsettled(take digest)),
+    }
+}

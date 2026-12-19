@@ -1,0 +1,104 @@
+// Bounded child runs over std.exec. Arguments travel as an argv vector and never
+// through a shell; the Exec grant pins image, argument forms, environment and cwd.
+
+/// One child launch: profile name, argv after argv0, caller environment, cwd label
+/// and the relative run directory below it, both capture caps and the time budget.
+pub type Spec {
+    program: String,
+    args: List[Bytes],
+    env: List[(String, Bytes)],
+    dir: String,
+    path: String,
+    stdout_max: u64,
+    stderr_max: u64,
+    timeout_ns: u64
+}
+
+/// A child that ran to its own termination within the budget.
+pub type Ran: send {
+    termination: Termination,
+    stdout: std.exec.Capture,
+    stderr: std.exec.Capture,
+    elapsed_ns: u64
+}
+
+/// Denied names the refused profile. TimedOut carries the elapsed nanoseconds when
+/// the budget ran out; the child's group is killed when its Proc is released.
+pub type CommandError = Denied(String) | Failed(ExecError) | TimedOut(u64) | Pipe(String)
+
+pub fn launch(s: Spec, stdin: Stdio, stdout: Stdio, stderr: Stdio) -> Launch {
+    Launch(
+        program: clone(s.program),
+        args: clone(s.args),
+        env: clone(s.env),
+        dir: clone(s.dir),
+        path: clone(s.path),
+        io: Streams(stdin: stdin, stdout: stdout, stderr: stderr),
+    )
+}
+
+pub fn error_text(e: CommandError) -> String {
+    match e {
+        Denied(p) => "exec grant refused profile \(p)",
+        Failed(Denied) => "exec refused the launch",
+        Failed(TimedOut) => "exec timed out",
+        Failed(Aborted) => "exec aborted",
+        Failed(Other(n)) => "exec failed with OS error \(n)",
+        TimedOut(ns) => "child exceeded its budget after \(ns) ns",
+        Pipe(what) => "child pipe failed: \(what)",
+    }
+}
+
+fn net_text(stream: String, e: NetError) -> String {
+    match e {
+        TimedOut => "\(stream) timed out",
+        _ => "\(stream) read failed",
+    }
+}
+
+/// Runs s with stdin closed, draining stdout and stderr concurrently up to their caps
+/// until the absolute deadline start + timeout_ns.
+pub fn run(tasks: Tasks, e: Exec, c: Clock, s: Spec) -> Result[Ran, CommandError] waits {
+    let start = host.mono_ns(c)
+    let until: Until = At(c, int.saturating_add(start, s.timeout_ns))
+    let outcome = std.exec.output(
+        tasks,
+        e,
+        launch(s, Discard, Piped, Piped),
+        bytes s.stdout_max,
+        bytes s.stderr_max,
+        until,
+    )
+    let elapsed = host.mono_ns(c) - start
+    match take outcome {
+        Ok(take o) => {
+            let std.exec.Output(
+                termination: termination,
+                stdout: take out,
+                stderr: take err,
+            ) = take o
+            Ok(Ran(
+                termination: termination,
+                stdout: take out,
+                stderr: take err,
+                elapsed_ns: elapsed,
+            ))
+        },
+        Error(Process(Denied)) => Error(Denied(clone(s.program))),
+        Error(Process(TimedOut)) => Error(TimedOut(elapsed)),
+        Error(Process(other)) => Error(Failed(other)),
+        Error(Stdout(TimedOut)) => Error(TimedOut(elapsed)),
+        Error(Stderr(TimedOut)) => Error(TimedOut(elapsed)),
+        Error(Stdout(n)) => Error(Pipe(net_text("stdout", n))),
+        Error(Stderr(n)) => Error(Pipe(net_text("stderr", n))),
+        Error(Worker(_)) => Error(Pipe(string.from("reader task failed"))),
+    }
+}
+
+/// True only for a natural exit with status zero and no truncated capture.
+pub fn clean(r: Ran) -> bool {
+    match r.termination {
+        Exited(0) => !r.stdout.truncated && !r.stderr.truncated,
+        _ => false,
+    }
+}

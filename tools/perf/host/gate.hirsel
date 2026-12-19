@@ -1,0 +1,317 @@
+// Paired measurement plans and the per-invocation evidence a gate scores.
+
+/// One invocation of a plan. Warmup slots run first and are never scored.
+pub type Slot: key {
+    window: u64,
+    arm: model.wire.Arm,
+    warmup: bool
+}
+
+fn other(arm: model.wire.Arm, a: model.wire.Arm, b: model.wire.Arm) -> model.wire.Arm {
+    if arm == a {
+        b
+    } else {
+        a
+    }
+}
+
+/// Warms both arms once, then runs `windows` pairs. The first arm alternates by
+/// window and rotates by row, so row r window w opens with a when r + w is even.
+pub fn plan(row: u64, windows: u64, a: model.wire.Arm, b: model.wire.Arm) -> List[Slot] {
+    let mut out: List[Slot] = list.new()
+    let lead = if row % 2 == 0 {
+        a
+    } else {
+        b
+    }
+    list.push(mut out, Slot(window: 0, arm: lead, warmup: true))
+    list.push(mut out, Slot(window: 0, arm: other(lead, a, b), warmup: true))
+    for w in 0u64 .. windows {
+        let first = if (row + w) % 2 == 0 {
+            a
+        } else {
+            b
+        }
+        list.push(mut out, Slot(window: w, arm: first, warmup: false))
+        list.push(mut out, Slot(window: w, arm: other(first, a, b), warmup: false))
+    }
+    out
+}
+
+/// One scored window in executed order: which arm ran first and each arm's value.
+pub type Paired: key {
+    window: u64,
+    first: model.wire.Arm,
+    a: u64,
+    b: u64
+}
+
+pub type PlanError: key = Length(u64, u64) | Unpaired(u64)
+
+/// Pairs one value per executed slot, dropping warmups. `values` follows the plan order.
+pub fn pairs(
+    p: List[Slot],
+    values: List[u64],
+    a: model.wire.Arm,
+) -> Result[List[Paired], PlanError] {
+    if list.len(p) != list.len(values) {
+        return Error(Length(list.len(p), list.len(values)))
+    }
+    let mut out: List[Paired] = list.new()
+    let mut i = 0u64
+    while i < list.len(p) {
+        if p[i].warmup {
+            i += 1
+            continue
+        }
+        if i + 1 >= list.len(p)
+            || p[i + 1].warmup
+            || p[i + 1].window != p[i].window
+            || p[i + 1].arm == p[i].arm {
+            return Error(Unpaired(p[i].window))
+        }
+        let (va, vb) = if p[i].arm == a {
+            (values[i], values[i + 1])
+        } else {
+            (values[i + 1], values[i])
+        }
+        list.push(mut out, Paired(window: p[i].window, first: p[i].arm, a: va, b: vb))
+        i += 2
+    }
+    Ok(take out)
+}
+
+/// Callgrind output faults. Torn means the file did not end in a newline.
+pub type IrError: key =
+    Torn
+    | NoEvents
+    | NoIr
+    | NoSummary
+    | Again(String)
+    | BadCost(u64)
+    | Width(u64)
+    | Disagrees
+
+pub fn ir_error_text(e: IrError) -> String {
+    match e {
+        Torn => "callgrind output is torn (no final newline)",
+        NoEvents => "callgrind output has no events line",
+        NoIr => "callgrind events do not name Ir",
+        NoSummary => "callgrind output has no summary",
+        Again(k) => "callgrind output repeats \(k)",
+        BadCost(n) => "callgrind line \(n) has a malformed cost",
+        Width(n) => "callgrind line \(n) does not cover the Ir column",
+        Disagrees => "callgrind totals disagree with the summary",
+    }
+}
+
+fn words(line: String, n: u64) -> Result[List[String], IrError] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(line, at, " ") {
+        at = next
+        if string.byte_len(w) == 0 {
+            return Error(BadCost(n))
+        }
+        list.push(mut out, string.from(w))
+    }
+    Ok(take out)
+}
+
+fn costs(line: String, n: u64) -> Result[List[u64], IrError] {
+    let mut out: List[u64] = list.new()
+    for w in words(line, n)? {
+        match int.parse_uint(w, 10) {
+            Ok(x) => list.push(mut out, x),
+            Error(_) => return Error(BadCost(n)),
+        }
+    }
+    Ok(take out)
+}
+
+/// The program's total Ir: the `summary:` value in the column `events:` names Ir.
+/// Exactly one events line and one summary; a `totals:` line must agree with it.
+pub fn callgrind_ir(text: String) -> Result[u64, IrError] {
+    if !string.ends_with(text, "\n") {
+        return Error(Torn)
+    }
+    let mut events: Option[List[String]] = None
+    let mut summary: Option[(List[u64], u64)] = None
+    let mut totals: Option[(List[u64], u64)] = None
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        n += 1
+        if let Some(rest) = string.strip_prefix(line, "events: ") {
+            if option.is_some(events) {
+                return Error(Again(string.from("events")))
+            }
+            events = Some(words(rest, n)?)
+        } else if let Some(rest) = string.strip_prefix(line, "summary: ") {
+            if option.is_some(summary) {
+                return Error(Again(string.from("summary")))
+            }
+            summary = Some((costs(rest, n)?, n))
+        } else if let Some(rest) = string.strip_prefix(line, "totals: ") {
+            if option.is_some(totals) {
+                return Error(Again(string.from("totals")))
+            }
+            totals = Some((costs(rest, n)?, n))
+        }
+    }
+    let Some(names) = events else {
+        return Error(NoEvents)
+    }
+    let mut column: Option[u64] = None
+    for i in 0u64 .. list.len(names) {
+        if names[i] == "Ir" {
+            column = Some(i)
+        }
+    }
+    let Some(ir) = column else {
+        return Error(NoIr)
+    }
+    let Some((sum, sum_line)) = summary else {
+        return Error(NoSummary)
+    }
+    if list.len(sum) > list.len(names) || ir >= list.len(sum) {
+        return Error(Width(sum_line))
+    }
+    if let Some((tot, tot_line)) = totals {
+        if list.len(tot) > list.len(names) || ir >= list.len(tot) {
+            return Error(Width(tot_line))
+        }
+        if tot != sum {
+            return Error(Disagrees)
+        }
+    }
+    Ok(sum[ir])
+}
+
+/// The workload's closing line: `RESULT iters bytes checksum extra`.
+pub type Report: key {
+    iters: u64,
+    bytes: u64,
+    checksum: String,
+    extra: String
+}
+
+/// Line numbers are 1-based positions in the workload's stdout.
+pub type ReportError: key =
+    Unframed(u64)
+    | Regions(u64, u64)
+    | NoResult
+    | AfterResult(u64)
+    | BadResult(u64)
+    | Iterations(u64, u64)
+
+pub fn report_error_text(e: ReportError) -> String {
+    match e {
+        Unframed(n) => "stdout line \(n) breaks the READY/DONE framing",
+        Regions(want, got) => "workload declared \(want) measured regions and framed \(got)",
+        NoResult => "workload printed no RESULT line",
+        AfterResult(n) => "stdout line \(n) follows RESULT",
+        BadResult(n) => "stdout line \(n) is not RESULT iters bytes checksum extra",
+        Iterations(want, got) => "workload ran \(got) iterations, declared \(want)",
+    }
+}
+
+/// Reads a workload's stdout: `regions` READY/DONE pairs in order, then exactly one
+/// RESULT line as the last line, reporting the declared iteration count.
+pub fn report(stdout: String, regions: u64, iters: u64) -> Result[Report, ReportError] {
+    let mut open = false
+    let mut framed = 0u64
+    let mut found: Option[Report] = None
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(stdout, at) {
+        at = next
+        n += 1
+        if option.is_some(found) {
+            return Error(AfterResult(n))
+        }
+        if line == "READY" {
+            if open {
+                return Error(Unframed(n))
+            }
+            open = true
+        } else if line == "DONE" {
+            if !open {
+                return Error(Unframed(n))
+            }
+            open = false
+            framed += 1
+        } else if let Some(rest) = string.strip_prefix(line, "RESULT ") {
+            if open {
+                return Error(Unframed(n))
+            }
+            let mut fs: List[String] = list.new()
+            let mut f = 0u64
+            while let Some((w, after)) = string.next_split(rest, f, " ") {
+                f = after
+                list.push(mut fs, string.from(w))
+            }
+            if list.len(fs) != 4 || string.byte_len(fs[2]) == 0 || string.byte_len(fs[3]) == 0 {
+                return Error(BadResult(n))
+            }
+            let (Ok(it), Ok(by)) = (int.parse_uint(fs[0], 10), int.parse_uint(fs[1], 10)) else {
+                return Error(BadResult(n))
+            }
+            found = Some(Report(iters: it, bytes: by, checksum: clone(fs[2]), extra: clone(fs[3])))
+        } else {
+            return Error(Unframed(n))
+        }
+    }
+    if open {
+        return Error(Unframed(n))
+    }
+    if framed != regions {
+        return Error(Regions(regions, framed))
+    }
+    let Some(r) = found else {
+        return Error(NoResult)
+    }
+    if r.iters != iters {
+        return Error(Iterations(iters, r.iters))
+    }
+    Ok(r)
+}
+
+pub type CalibrationError: key = NotOneLine | WrongName(String) | Mismatch(String, String)
+
+pub fn calibration_error_text(e: CalibrationError) -> String {
+    match e {
+        NotOneLine => "checksum output is not one sha256sum line",
+        WrongName(got) => "checksum names \(got)",
+        Mismatch(want, got) => "native checksum \(got) differs from expected \(want)",
+    }
+}
+
+/// Checks the native checksum loop's `sha256sum NAME` output against the digest of
+/// the bytes the gate wrote, so the counted region provably consumed every byte.
+pub fn calibrate(
+    expected_hex: String,
+    stdout: String,
+    name: String,
+) -> Result[(), CalibrationError] {
+    let Some((line, next)) = string.next_line(stdout, 0) else {
+        return Error(NotOneLine)
+    }
+    if next != string.byte_len(stdout) || !string.ends_with(stdout, "\n") {
+        return Error(NotOneLine)
+    }
+    let Some((hex, rest)) = string.split_once(line, "  ") else {
+        return Error(NotOneLine)
+    }
+    if !model.wire.is_hex(hex, 64) {
+        return Error(NotOneLine)
+    }
+    if rest != name {
+        return Error(WrongName(string.from(rest)))
+    }
+    if hex != expected_hex {
+        return Error(Mismatch(clone(expected_hex), string.from(hex)))
+    }
+    Ok(())
+}

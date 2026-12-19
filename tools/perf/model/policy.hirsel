@@ -1,0 +1,200 @@
+/// Relative quantities are integer parts per million so every threshold compares exactly.
+pub const PPM: u64 = 1000000u64
+
+/// Sealed A/A windows needed before a metric can be scored.
+pub const ADMISSION_WINDOWS: u64 = 3u64
+
+/// Twice the worst A/A relative error may not exceed this for instructions (0.5%).
+pub const INSTRUCTION_RUNG_PPM: u64 = 5000u64
+
+/// The ratio and peak-RSS rung (3%).
+pub const RATIO_RUNG_PPM: u64 = 30000u64
+
+/// Frames qualifies at the smallest of these rungs (3%, 5%, 10%).
+pub fn frames_rungs() -> List[u64] {
+    [30000u64, 50000u64, 100000u64]
+}
+
+/// Consecutive genuine failed nights that evict an admitted metric.
+pub const EVICTION_NIGHTS: u64 = 3u64
+
+pub const ROW_RETENTION_S: u64 = 2592000u64
+
+pub const EVIDENCE_RETENTION_S: u64 = 604800u64
+
+pub const TREND_ACQUISITIONS_PINNED: u64 = 7u64
+
+pub const FLOWS_RETAINED: u64 = 14u64
+
+/// How a metric is admitted and gated.
+pub type Class: key = Instructions | Counted | Ratio(List[u64]) | PeakRss(Option[u64])
+
+/// One sealed A/A window: two runs of the same build under one method. `error_ppm` is the
+/// metric's relative difference between them.
+pub type Window: key {
+    id: String,
+    method: String,
+    sealed: bool,
+    error_ppm: u64
+}
+
+pub type AdmissionError: key =
+    TooFewWindows(u64)
+    | Unsealed(String)
+    | StaleMethod(String)
+    | RepeatedWindow(String)
+
+/// Admitted with the bound the gate scores against, or visibly unqualified with twice the
+/// worst A/A error that kept it out.
+pub type Qualification: key = Admitted(u64) | Unqualified(u64)
+
+fn doubled(x: u64) -> u64 {
+    int.saturating_mul(x, 2u64)
+}
+
+/// Admits one metric from matching sealed A/A windows under the current method.
+pub fn admit(
+    class: Class,
+    method: String,
+    windows: List[Window],
+) -> Result[Qualification, AdmissionError] {
+    if list.len(windows) < ADMISSION_WINDOWS {
+        return Error(TooFewWindows(list.len(windows)))
+    }
+    let mut worst = 0u64
+    for i in 0u64 .. list.len(windows) {
+        let w = windows[i]
+        for j in i + 1u64 .. list.len(windows) {
+            if windows[j].id == w.id {
+                return Error(RepeatedWindow(clone(w.id)))
+            }
+        }
+        if !w.sealed {
+            return Error(Unsealed(clone(w.id)))
+        }
+        if w.method != method {
+            return Error(StaleMethod(clone(w.id)))
+        }
+        worst = order.max(worst, w.error_ppm)
+    }
+    let spread = doubled(worst)
+    Ok(
+        match class {
+            Instructions => if spread <= INSTRUCTION_RUNG_PPM {
+                Admitted(INSTRUCTION_RUNG_PPM)
+            } else {
+                Unqualified(spread)
+            },
+            Counted => if worst == 0u64 {
+                Admitted(0u64)
+            } else {
+                Unqualified(spread)
+            },
+            Ratio(rungs) => {
+                let mut chosen = int.U64_MAX
+                for r in rungs {
+                    if spread <= r && r < chosen {
+                        chosen = r
+                    }
+                }
+                if chosen == int.U64_MAX {
+                    Unqualified(spread)
+                } else {
+                    Admitted(chosen)
+                }
+            },
+            PeakRss(budget) => {
+                let bound = order.max(RATIO_RUNG_PPM, spread)
+                match budget {
+                    Some(b) => Admitted(order.min(b, bound)),
+                    None => Admitted(bound),
+                }
+            },
+        },
+    )
+}
+
+/// A scored night's effect on standing. Excused nights (no capacity, infrastructure
+/// failure, missing data) neither strike nor clear. A failure under a stale method never
+/// strikes.
+pub type Night: key = Passed | GenuineFailure | Excused | StaleFailure
+
+pub type Standing: key {
+    bound_ppm: u64,
+    denominator: wire.Number,
+    strikes: u64,
+    evicted: bool
+}
+
+pub fn admitted(bound_ppm: u64, take denominator: wire.Number) -> Standing {
+    Standing(bound_ppm: bound_ppm, denominator: take denominator, strikes: 0u64, evicted: false)
+}
+
+/// The next standing. Eviction lasts until fresh qualification replaces the standing; the
+/// original denominator stays as it was admitted.
+pub fn after(s: Standing, n: Night) -> Standing {
+    let mut next = clone(s)
+    if s.evicted {
+        return next
+    }
+    match n {
+        Passed => {
+            next.strikes = 0u64
+        },
+        GenuineFailure => {
+            next.strikes = s.strikes + 1u64
+            if next.strikes >= EVICTION_NIGHTS {
+                next.evicted = true
+            }
+        },
+        Excused | StaleFailure => (),
+    }
+    next
+}
+
+pub type Retained: key = RowRecord | EvidenceRecord
+
+/// Whether an unpinned record arrived recently enough to keep. Pinned records are always kept.
+pub fn retained(kind: Retained, age_s: u64, pinned: bool) -> bool {
+    if pinned {
+        return true
+    }
+    match kind {
+        RowRecord => age_s < ROW_RETENTION_S,
+        EvidenceRecord => age_s < EVIDENCE_RETENTION_S,
+    }
+}
+
+/// Which hosts may run timed work and how. Nothing is approved by omission.
+pub type Isolation: key {
+    exclusive_hosts: List[String],
+    shared_hosts: List[String]
+}
+
+pub type Grant: key = Exclusive | Shared
+
+pub type IsolationError: key = NoSharedHosts | Conflicting(String) | Unlisted(String)
+
+pub fn check_isolation(p: Isolation) -> Result[(), IsolationError] {
+    if list.is_empty(p.shared_hosts) {
+        return Error(NoSharedHosts)
+    }
+    for h in p.exclusive_hosts {
+        if list.contains(p.shared_hosts, h) {
+            return Error(Conflicting(clone(h)))
+        }
+    }
+    Ok(())
+}
+
+/// The grant for a host, refused for any host the policy does not list.
+pub fn isolation_for(p: Isolation, host: String) -> Result[Grant, IsolationError] {
+    check_isolation(p)?
+    if list.contains(p.exclusive_hosts, host) {
+        return Ok(Exclusive)
+    }
+    if list.contains(p.shared_hosts, host) {
+        return Ok(Shared)
+    }
+    Error(Unlisted(clone(host)))
+}

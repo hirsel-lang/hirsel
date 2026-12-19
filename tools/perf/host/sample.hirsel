@@ -1,0 +1,216 @@
+// One gated native sample: perf counts only the window between the enable and disable
+// acknowledgements, while the workload consumes the payload through a private fifo.
+
+pub const FIFO: String = "go.fifo"
+
+pub const COUNTS: String = "COUNTS"
+
+pub const RSS: String = "RSS"
+
+pub const STDOUT_MAX: u64 = 65536
+
+pub const STDERR_MAX: u64 = 65536
+
+/// perf and mkfifo name exec profiles whose cwd label is `dir`, the directory d holds.
+/// workload is the argv perf launches after `--`; it reads FIFO and must not read stdin.
+pub type Gate {
+    perf: String,
+    mkfifo: String,
+    dir: String,
+    workload: List[Bytes],
+    events: List[String],
+    timeout_ns: u64
+}
+
+pub type Gated {
+    termination: Termination,
+    stdout: String,
+    counts: List[counters.Count],
+    rss: resources.Rss
+}
+
+pub type SampleError =
+    Spawn(String)
+    | Fifo(IoError)
+    | Control(String)
+    | Ack(counters.AckError)
+    | Unread(String)
+    | Counts(counters.CountError)
+    | Rss(resources.RssError)
+    | Ended(Termination)
+    | Timeout
+
+pub fn sample_error_text(e: SampleError) -> String {
+    match e {
+        Spawn(what) => "could not launch \(what)",
+        Fifo(e) => "payload fifo failed: \(durable.io_text(e))",
+        Control(what) => "perf control failed: \(what)",
+        Ack(a) => counters.ack_error_text(a),
+        Unread(f) => "cannot read \(f)",
+        Counts(c) => counters.count_error_text(c),
+        Rss(_) => "GNU time output is malformed",
+        Ended(Exited(n)) => "workload exited \(n)",
+        Ended(Signalled(s)) => "workload ended by signal \(s)",
+        Timeout => "the sample exceeded its budget",
+    }
+}
+
+fn clear(d: Dir, name: String) -> Result[(), SampleError] waits {
+    match std.file.remove(d, name) {
+        Ok(()) => Ok(()),
+        Error(NotFound) => Ok(()),
+        Error(e) => Error(Fifo(e)),
+    }
+}
+
+fn make_fifo(e: Exec, g: Gate, until: Until) -> Result[(), SampleError] waits {
+    let l = Launch(
+        program: clone(g.mkfifo),
+        args: [clone(string.as_bytes(FIFO))],
+        env: list.new(),
+        dir: clone(g.dir),
+        path: string.new(),
+        io: Streams(stdin: Discard, stdout: Discard, stderr: Discard),
+    )
+    let Ok(Spawned(take child, _, _, _)) = std.process.spawn(e, l) else {
+        return Error(Spawn(clone(g.mkfifo)))
+    }
+    let mut p = take child
+    match std.process.wait(mut p, until) {
+        Ok(Exited(0)) => Ok(()),
+        Ok(t) => Error(Ended(t)),
+        Error(_) => Error(Timeout),
+    }
+}
+
+/// Reads until buf holds the expected response to step, then checks it.
+fn await_ack(
+    mut se: ReadHalf,
+    mut buf: Bytes,
+    at: u64,
+    step: Option[counters.Step],
+    n: u64,
+    until: Until,
+) -> Result[u64, SampleError] waits {
+    let want = list.len(counters.expected(step))
+    match std.net.read_exact_to(mut se, mut buf, at + want, until) {
+        Ok(Complete) => (),
+        Ok(_) => return Error(Ack(Short(n))),
+        Error(TimedOut) => return Error(Timeout),
+        Error(_) => return Error(Control(string.from("stderr read failed"))),
+    }
+    match counters.scan(buf, at, step) {
+        Matched(next) => Ok(next),
+        Mismatch(i) => Error(Ack(Wrong(i))),
+        Need => Error(Ack(Short(n))),
+    }
+}
+
+fn send(mut ctl: WriteHalf, step: counters.Step, until: Until) -> Result[(), SampleError] waits {
+    match std.net.send_all(mut ctl, counters.command(step), b"", until) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Control(string.from("control write failed"))),
+    }
+}
+
+fn drain(mut r: ReadHalf, mut out: Bytes, max: u64, until: Until) -> Result[(), SampleError] waits {
+    let start = list.len(out)
+    loop {
+        let room = order.min(4096, int.saturating_add(max, 1) - (list.len(out) - start))
+        list.reserve(mut out, room)
+        match host.recv_bounded(mut r, mut out, room, until) {
+            Ok(0) => return Ok(()),
+            Ok(_) => if list.len(out) - start > max {
+                return Error(Control(string.from("child output exceeded its cap")))
+            },
+            Error(TimedOut) => return Error(Timeout),
+            Error(_) => return Error(Control(string.from("child pipe failed"))),
+        }
+    }
+}
+
+fn read_text(d: Dir, name: String) -> Result[String, SampleError] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(d, mut out, name, STDOUT_MAX) {
+        Ok(()) => Ok(take out),
+        Error(_) => Error(Unread(clone(name))),
+    }
+}
+
+/// Runs one gated sample in d. The enable acknowledgement precedes the first payload
+/// byte and the disable acknowledgement follows the last, so the counted window holds
+/// the workload's consumption of the payload and nothing launched before it.
+pub fn run_gated(
+    e: Exec,
+    d: Dir,
+    c: Clock,
+    g: Gate,
+    payload: Bytes,
+) -> Result[Gated, SampleError] waits {
+    let until: Until = At(c, int.saturating_add(host.mono_ns(c), g.timeout_ns))
+    clear(d, FIFO)?
+    clear(d, COUNTS)?
+    clear(d, RSS)?
+    make_fifo(e, g, until)?
+    let l = Launch(
+        program: clone(g.perf),
+        args: counters.perf_args(COUNTS, g.events, g.workload),
+        env: list.new(),
+        dir: clone(g.dir),
+        path: string.new(),
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    let Ok(
+        Spawned(take child, Some(take ctl_half), Some(take so_half), Some(take se_half)),
+    ) = std.process.spawn(e, l) else {
+        return Error(Spawn(clone(g.perf)))
+    }
+    let mut proc = take child
+    let mut ctl = take ctl_half
+    let mut so = take so_half
+    let mut se = take se_half
+    let mut transcript: Bytes = list.new()
+    let mut at = await_ack(mut se, mut transcript, 0, None, 0, until)?
+    let mut fifo = match std.file.open(d, FIFO, Write) {
+        Ok(take f) => take f,
+        Error(e) => return Error(Fifo(e)),
+    }
+    send(mut ctl, Enable, until)?
+    at = await_ack(mut se, mut transcript, at, Some(Enable), 1, until)?
+    if let Error(w) = std.file.write_all(mut fifo, payload) {
+        return Error(Fifo(w.error))
+    }
+    send(mut ctl, Disable, until)?
+    let _ = await_ack(mut se, mut transcript, at, Some(Disable), 2, until)?
+    if let Error(e) = std.file.close(take fifo) {
+        return Error(Fifo(e))
+    }
+    drop(take ctl)
+    let mut stdout: Bytes = list.new()
+    drain(mut so, mut stdout, STDOUT_MAX, until)?
+    drain(mut se, mut transcript, STDERR_MAX, until)?
+    let steps: List[counters.Step] = [Enable, Disable]
+    if let Error(a) = counters.check_transcript(transcript, steps) {
+        return Error(Ack(a))
+    }
+    let termination = match std.process.wait(mut proc, until) {
+        Ok(t) => t,
+        Error(_) => return Error(Timeout),
+    }
+    match termination {
+        Exited(0) => (),
+        t => return Error(Ended(t)),
+    }
+    let counts = match counters.parse_counts(read_text(d, COUNTS)?, g.events) {
+        Ok(cs) => cs,
+        Error(e) => return Error(Counts(e)),
+    }
+    let rss = match resources.parse_rss(read_text(d, RSS)?) {
+        Ok(r) => r,
+        Error(e) => return Error(Rss(e)),
+    }
+    let Ok(text) = string.from_utf8(take stdout) else {
+        return Error(Unread(string.from("stdout")))
+    }
+    Ok(Gated(termination: termination, stdout: text, counts: counts, rss: rss))
+}

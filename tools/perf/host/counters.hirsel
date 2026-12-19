@@ -1,0 +1,265 @@
+// Hardware counters through a pinned `perf stat` bracket. perf starts with events
+// disabled (-D -1), reads enable/disable commands on its stdin and acknowledges them on
+// its stderr (--control=fd:0,2). Counts go to a COUNTS file in CSV (-x ';').
+
+/// The user-space event pair measured on non-hybrid hosts.
+pub fn default_events() -> List[String] {
+    let xs: List[String] = ["instructions:u", "cycles:u"]
+    xs
+}
+
+pub type Count: key {
+    event: String,
+    value: u64,
+    runtime: u64
+}
+
+/// Refusals of a COUNTS file. Every requested event must appear exactly once with a
+/// decimal value, nonzero runtime and 100.00% enabled/running coverage.
+pub type CountError: key =
+    Malformed(u64)
+    | NotCounted(String)
+    | NotSupported(String)
+    | Unexpected(String)
+    | Duplicate(String)
+    | Missing(String)
+    | Multiplexed(String)
+    | ZeroRuntime(String)
+    | NoEvents
+
+pub fn count_error_text(e: CountError) -> String {
+    match e {
+        Malformed(n) => "COUNTS line \(n) is not a 7-field perf CSV record",
+        NotCounted(ev) => "\(ev) was not counted",
+        NotSupported(ev) => "\(ev) is not supported",
+        Unexpected(ev) => "\(ev) was not requested",
+        Duplicate(ev) => "\(ev) appears twice",
+        Missing(ev) => "\(ev) is missing",
+        Multiplexed(ev) => "\(ev) ran below full coverage",
+        ZeroRuntime(ev) => "\(ev) has zero runtime",
+        NoEvents => "no events were requested",
+    }
+}
+
+fn digits(s: String) -> Option[u64] {
+    match int.parse_uint(s, 10) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+/// The ';'-separated fields of one line.
+pub fn fields(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((f, next)) = string.next_split(line, at, ";") {
+        list.push(mut out, string.from(f))
+        at = next
+    }
+    out
+}
+
+fn index_of(xs: List[String], s: String) -> Option[u64] {
+    let mut i = 0u64
+    while i < list.len(xs) {
+        if xs[i] == s {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// Parses perf's `-x ';'` output into one Count per wanted event, in wanted order.
+/// Comment lines (`# started on ...`) and blank lines are skipped.
+pub fn parse_counts(text: String, wanted: List[String]) -> Result[List[Count], CountError] {
+    if list.len(wanted) == 0 {
+        return Error(NoEvents)
+    }
+    let mut found: List[Option[Count]] = list.new()
+    for _ in wanted {
+        list.push(mut found, None)
+    }
+    let mut number = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        number += 1
+        if string.byte_len(line) == 0 || string.starts_with(line, "#") {
+            continue
+        }
+        let fs = fields(line)
+        if list.len(fs) != 7 {
+            return Error(Malformed(number))
+        }
+        let event = clone(fs[2])
+        let slot = match index_of(wanted, event) {
+            Some(i) => i,
+            None => return Error(Unexpected(event)),
+        }
+        if option.is_some(found[slot]) {
+            return Error(Duplicate(event))
+        }
+        if fs[0] == "<not counted>" {
+            return Error(NotCounted(event))
+        }
+        if fs[0] == "<not supported>" {
+            return Error(NotSupported(event))
+        }
+        let value = match digits(fs[0]) {
+            Some(v) => v,
+            None => return Error(Malformed(number)),
+        }
+        let runtime = match digits(fs[3]) {
+            Some(v) => v,
+            None => return Error(Malformed(number)),
+        }
+        if runtime == 0 {
+            return Error(ZeroRuntime(event))
+        }
+        if fs[4] != "100.00" {
+            return Error(Multiplexed(event))
+        }
+        found[slot] = Some(Count(event: take event, value: value, runtime: runtime))
+    }
+    let mut out: List[Count] = list.new()
+    let mut i = 0u64
+    while i < list.len(wanted) {
+        match found[i] {
+            Some(c) => list.push(mut out, clone(c)),
+            None => return Error(Missing(clone(wanted[i]))),
+        }
+        i += 1
+    }
+    Ok(take out)
+}
+
+pub fn value_of(cs: List[Count], event: String) -> Option[u64] {
+    for c in cs {
+        if c.event == event {
+            return Some(c.value)
+        }
+    }
+    None
+}
+
+/// kernel.perf_event_paranoid as read from /proc. Upstream levels up to 2 allow an
+/// unprivileged process to count its own children in user space; distribution levels
+/// 3 and 4 refuse every unprivileged perf_event_open.
+pub type Access: key = Permitted(i64) | Refused(i64) | Unreadable
+
+pub fn parse_paranoid(text: String) -> Access {
+    match int.parse_int(string.trim(text), 10) {
+        Ok(level) if level <= 2 => Permitted(level),
+        Ok(level) => Refused(level),
+        Error(_) => Unreadable,
+    }
+}
+
+/// perf's own refusal text when the PMU is closed to this user.
+pub fn pmu_denied(stderr: String) -> bool {
+    string.contains(stderr, "perf_event_paranoid")
+        || string.contains(
+            stderr,
+            "Access to performance monitoring and observability operations is limited",
+        )
+        || string.contains(stderr, "No permission to enable")
+}
+
+/// The control commands written to perf's stdin.
+pub type Step: key = Enable | Disable
+
+pub fn command(s: Step) -> Bytes {
+    match s {
+        Enable => b"enable\n",
+        Disable => b"disable\n",
+    }
+}
+
+/// The exact stderr bytes perf writes for the start (None) and after each command.
+pub fn expected(step: Option[Step]) -> Bytes {
+    match step {
+        None => b"Events disabled\n",
+        Some(Enable) => b"Events enabled\nack\n\x00",
+        Some(Disable) => b"Events disabled\nack\n\x00",
+    }
+}
+
+/// Need: buf from at is a proper prefix of the expected bytes. Matched(next): the
+/// expected bytes end at next. Mismatch(i): byte i differs.
+pub type Scan: key = Need | Matched(u64) | Mismatch(u64)
+
+pub fn scan(buf: Bytes, at: u64, step: Option[Step]) -> Scan {
+    let want = expected(step)
+    let mut i = 0u64
+    while i < list.len(want) {
+        if at + i >= list.len(buf) {
+            return Need
+        }
+        if buf[at + i] != want[i] {
+            return Mismatch(at + i)
+        }
+        i += 1
+    }
+    Matched(at + list.len(want))
+}
+
+pub type AckError: key = Short(u64) | Wrong(u64) | Extra(u64)
+
+pub fn ack_error_text(e: AckError) -> String {
+    match e {
+        Short(n) => "perf acknowledgement \(n) never arrived",
+        Wrong(at) => "perf control stream differs at byte \(at)",
+        Extra(at) => "perf wrote unexpected bytes from byte \(at)",
+    }
+}
+
+/// Checks a complete control transcript: the start notice, then one acknowledged
+/// notice per step in order, then nothing. Short(i) names the first missing response,
+/// 0 being the start notice.
+pub fn check_transcript(buf: Bytes, steps: List[Step]) -> Result[(), AckError] {
+    let mut at = 0u64
+    let mut n = 0u64
+    let mut expect: Option[Step] = None
+    loop {
+        match scan(buf, at, expect) {
+            Need => return Error(Short(n)),
+            Mismatch(i) => return Error(Wrong(i)),
+            Matched(next) => {
+                at = next
+            },
+        }
+        if n == list.len(steps) {
+            break
+        }
+        expect = Some(steps[n])
+        n += 1
+    }
+    if at != list.len(buf) {
+        return Error(Extra(at))
+    }
+    Ok(())
+}
+
+/// The argv for perf after argv0: a disabled, control-gated, CSV count of events
+/// written to counts, around the workload argv.
+pub fn perf_args(counts: String, events: List[String], workload: List[Bytes]) -> List[Bytes] {
+    let mut joined = string.new()
+    for ev in events {
+        if string.byte_len(joined) > 0 {
+            string.push(mut joined, ",")
+        }
+        string.push(mut joined, ev)
+    }
+    let mut out: List[
+        Bytes,
+    ] = [b"stat", b"-D", b"-1", b"--control=fd:0,2", b"--no-big-num", b"-x", b";", b"-o"]
+    list.push(mut out, clone(string.as_bytes(counts)))
+    list.push(mut out, b"-e")
+    list.push(mut out, string.into_bytes(take joined))
+    list.push(mut out, b"--")
+    for w in workload {
+        list.push(mut out, clone(w))
+    }
+    out
+}

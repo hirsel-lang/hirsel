@@ -1,0 +1,295 @@
+// Host, CPU, boot and launch-environment identity. A window is valid only on the
+// identity it was planned for; any drift is refused before measuring.
+
+pub const PROC_BYTES_MAX: u64 = 4194304
+
+/// The CPU as every logical processor reports it. flags is the sha256 of the flags line.
+pub type Cpu: key {
+    vendor: String,
+    family: u64,
+    model: u64,
+    name: String,
+    stepping: u64,
+    microcode: String,
+    flags: String,
+    logical: u64
+}
+
+pub type CpuError: key =
+    NoProcessor
+    | BadLine(u64)
+    | Lacks(String, u64)
+    | Differs(String, u64)
+    | BadNumber(String, u64)
+
+pub fn cpu_error_text(e: CpuError) -> String {
+    match e {
+        NoProcessor => "cpuinfo lists no processor",
+        BadLine(n) => "cpuinfo line \(n) is not `key : value`",
+        Lacks(k, p) => "processor \(p) lacks \(k)",
+        Differs(k, p) => "processor \(p) reports a different \(k)",
+        BadNumber(k, p) => "processor \(p) has a malformed \(k)",
+    }
+}
+
+fn cpu_keys() -> List[String] {
+    ["vendor_id", "cpu family", "model", "model name", "stepping", "microcode", "flags"]
+}
+
+fn entry(line: String, n: u64) -> Result[(String, String), CpuError] {
+    let Some((k, v)) = string.split_once(line, ":") else {
+        return Error(BadLine(n))
+    }
+    Ok((string.from(string.trim(k)), string.from(string.trim(v))))
+}
+
+fn num(got: List[String], i: u64, p: u64) -> Result[u64, CpuError] {
+    match int.parse_uint(got[i], 10) {
+        Ok(x) => Ok(x),
+        Error(_) => Error(BadNumber(clone(cpu_keys()[i]), p)),
+    }
+}
+
+fn block_cpu(values: List[Option[String]], p: u64) -> Result[Cpu, CpuError] {
+    let mut got: List[String] = list.new()
+    for i in 0u64 .. list.len(cpu_keys()) {
+        match values[i] {
+            Some(v) => list.push(mut got, clone(v)),
+            None => return Error(Lacks(clone(cpu_keys()[i]), p)),
+        }
+    }
+    Ok(Cpu(
+        vendor: clone(got[0]),
+        family: num(got, 1, p)?,
+        model: num(got, 2, p)?,
+        name: clone(got[3]),
+        stepping: num(got, 4, p)?,
+        microcode: clone(got[5]),
+        flags: std.sha256.hex(string.as_bytes(got[6])),
+        logical: 1,
+    ))
+}
+
+fn agree(f: Cpu, c: Cpu, p: u64) -> Result[(), CpuError] {
+    let same: List[
+        bool,
+    ] = [
+        f.vendor == c.vendor,
+        f.family == c.family,
+        f.model == c.model,
+        f.name == c.name,
+        f.stepping == c.stepping,
+        f.microcode == c.microcode,
+        f.flags == c.flags,
+    ]
+    for i in 0u64 .. list.len(same) {
+        if !same[i] {
+            return Error(Differs(clone(cpu_keys()[i]), p))
+        }
+    }
+    Ok(())
+}
+
+fn blank() -> List[Option[String]] {
+    let mut out: List[Option[String]] = list.new()
+    for _ in cpu_keys() {
+        list.push(mut out, None)
+    }
+    out
+}
+
+/// Parses /proc/cpuinfo (x86). Every processor block must agree on every identity key.
+pub fn parse_cpuinfo(text: String) -> Result[Cpu, CpuError] {
+    let mut first: Option[Cpu] = None
+    let mut count = 0u64
+    let mut values = blank()
+    let mut open = false
+    let mut n = 0u64
+    let mut at = 0u64
+    loop {
+        let (line, ended) = match string.next_line(text, at) {
+            Some((l, next)) => {
+                at = next
+                n += 1
+                (string.from(l), false)
+            }
+            None => (string.new(), true),
+        }
+        if string.byte_len(string.trim(line)) == 0 {
+            if open {
+                let cpu = block_cpu(values, count)?
+                if let Some(f) = first {
+                    agree(f, cpu, count)?
+                } else {
+                    first = Some(cpu)
+                }
+                count += 1
+                open = false
+            }
+            if ended {
+                break
+            }
+            continue
+        }
+        let (k, v) = entry(line, n)?
+        if !open {
+            if k != "processor" {
+                return Error(BadLine(n))
+            }
+            open = true
+            values = blank()
+            continue
+        }
+        for i in 0u64 .. list.len(cpu_keys()) {
+            if cpu_keys()[i] == k {
+                if option.is_some(values[i]) {
+                    return Error(BadLine(n))
+                }
+                values[i] = Some(clone(v))
+            }
+        }
+    }
+    let Some(f) = first else {
+        return Error(NoProcessor)
+    }
+    let mut cpu = clone(f)
+    cpu.logical = count
+    Ok(cpu)
+}
+
+/// /proc/sys/kernel/random/boot_id: a lowercase 8-4-4-4-12 hex UUID and a newline.
+pub fn parse_boot_id(text: String) -> Option[String] {
+    let Some(id) = string.strip_suffix(text, "\n") else {
+        return None
+    }
+    let b = string.as_bytes(id)
+    if list.len(b) != 36 {
+        return None
+    }
+    for i in 0u64 .. 36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        let hex = int.is_ascii_digit(b[i]) || b[i] >= b'a' && b[i] <= b'f'
+        if dash != (b[i] == b'-') || !dash && !hex {
+            return None
+        }
+    }
+    Some(string.from(id))
+}
+
+pub type EnvError: key = BadName(String) | BadValue(String) | Repeated(String)
+
+pub fn env_error_text(e: EnvError) -> String {
+    match e {
+        BadName(k) => "environment name \(k) is not a pin name",
+        BadValue(k) => "environment value for \(k) contains a newline",
+        Repeated(k) => "environment repeats \(k)",
+    }
+}
+
+/// The sha256 of the launch environment and tool pins, independent of their order:
+/// one `name=value` line per pin in name order.
+pub fn environment_digest(pins: List[model.wire.Pin]) -> Result[String, EnvError] {
+    let mut rows: List[(String, String)] = list.new()
+    for p in pins {
+        if !model.wire.is_name(p.name) {
+            return Error(BadName(clone(p.name)))
+        }
+        if string.contains(p.value, "\n") {
+            return Error(BadValue(clone(p.name)))
+        }
+        list.push(mut rows, (clone(p.name), clone(p.value)))
+    }
+    list.sort_ordered(mut rows)
+    let mut text = string.new()
+    for i in 0u64 .. list.len(rows) {
+        if i > 0 && rows[i].0 == rows[i - 1].0 {
+            return Error(Repeated(clone(rows[i].0)))
+        }
+        string.push(mut text, "\(rows[i].0)=\(rows[i].1)\n")
+    }
+    Ok(std.sha256.hex(string.as_bytes(text)))
+}
+
+/// Everything a window's validity depends on that the host itself reports.
+pub type Identity: key {
+    host: String,
+    kernel: String,
+    boot: String,
+    cpu: Cpu,
+    paranoid: i64,
+    environment: String
+}
+
+/// The first identity field that changed between plan and measurement, if any.
+pub fn drift(planned: Identity, now: Identity) -> Option[String] {
+    let fields: List[
+        (String, bool),
+    ] = [
+        ("host", planned.host == now.host),
+        ("kernel", planned.kernel == now.kernel),
+        ("boot", planned.boot == now.boot),
+        ("cpu", planned.cpu == now.cpu),
+        ("paranoid", planned.paranoid == now.paranoid),
+        ("environment", planned.environment == now.environment),
+    ]
+    for (name, same) in fields {
+        if !same {
+            return Some(clone(name))
+        }
+    }
+    None
+}
+
+pub type MachineError: key = Unreadable(String) | Malformed(String) | Cpuinfo(CpuError)
+
+pub fn machine_error_text(e: MachineError) -> String {
+    match e {
+        Unreadable(f) => "cannot read \(f)",
+        Malformed(f) => "\(f) is malformed",
+        Cpuinfo(c) => cpu_error_text(c),
+    }
+}
+
+fn read(proc: Dir, p: String) -> Result[String, MachineError] waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(proc, mut out, p, PROC_BYTES_MAX) {
+        Ok(()) => Ok(take out),
+        Error(_) => Error(Unreadable(clone(p))),
+    }
+}
+
+fn line_of(p: String, text: String) -> Result[String, MachineError] {
+    let Some(v) = string.strip_suffix(text, "\n") else {
+        return Error(Malformed(clone(p)))
+    }
+    if string.byte_len(v) == 0 || string.contains(v, "\n") {
+        return Error(Malformed(clone(p)))
+    }
+    Ok(string.from(v))
+}
+
+/// Reads the host's identity from a read-only /proc grant and the declared environment.
+pub fn read_identity(proc: Dir, environment: String) -> Result[Identity, MachineError] waits {
+    let host = line_of("sys/kernel/hostname", read(proc, "sys/kernel/hostname")?)?
+    let kernel = line_of("sys/kernel/osrelease", read(proc, "sys/kernel/osrelease")?)?
+    let Some(boot) = parse_boot_id(read(proc, "sys/kernel/random/boot_id")?) else {
+        return Error(Malformed(string.from("sys/kernel/random/boot_id")))
+    }
+    let cpu = match parse_cpuinfo(read(proc, "cpuinfo")?) {
+        Ok(c) => c,
+        Error(e) => return Error(Cpuinfo(e)),
+    }
+    let paranoid = match counters.parse_paranoid(read(proc, "sys/kernel/perf_event_paranoid")?) {
+        Permitted(n) => n,
+        Refused(n) => n,
+        Unreadable => return Error(Malformed(string.from("sys/kernel/perf_event_paranoid"))),
+    }
+    Ok(Identity(
+        host: host,
+        kernel: kernel,
+        boot: boot,
+        cpu: cpu,
+        paranoid: paranoid,
+        environment: clone(environment),
+    ))
+}

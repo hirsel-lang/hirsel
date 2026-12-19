@@ -1,0 +1,162 @@
+// u64::MAX / 1024 rounded down, and that times 1024.
+const KIB_MAX: u64 = 18014398509481983
+
+const KIB_MAX_BYTES: u64 = 18446744073709550592
+
+@test
+fn gnu_time_rss_is_kib_times_1024_with_its_status_line() -> Result[(), ()] {
+    let ok: List[
+        (String, resources.Rss),
+    ] = [
+        ("2956\n", resources.Rss(bytes: 3026944, note: Plain)),
+        ("2956", resources.Rss(bytes: 3026944, note: Plain)),
+        (
+            "Command terminated by signal 9\n2956\n",
+            resources.Rss(bytes: 3026944, note: KilledBy(9)),
+        ),
+        (
+            "Command exited with non-zero status 3\n1\n",
+            resources.Rss(bytes: 1024, note: NonZero(3)),
+        ),
+        ("0\n", resources.Rss(bytes: 0, note: Plain)),
+        ("18014398509481983\n", resources.Rss(bytes: KIB_MAX_BYTES, note: Plain)),
+    ]
+    for (text, want) in ok {
+        assert(resources.parse_rss(text) == Ok(clone(want)))
+    }
+    let bad: List[
+        (String, resources.RssError),
+    ] = [
+        ("", NoValue),
+        ("2956 KiB\n", BadLine(1)),
+        ("Command terminated by signal x\n2956\n", BadLine(1)),
+        ("Command was slow\n2956\n", BadLine(1)),
+        ("a\nb\nc\n", BadLine(3)),
+        ("18014398509481984\n", TooBig),
+    ]
+    for (text, want) in bad {
+        assert(resources.parse_rss(text) == Error(want))
+    }
+    assert(KIB_MAX * 1024 == KIB_MAX_BYTES)
+    Ok(())
+}
+
+fn with_kills(kills: u64) -> Option[resources.Usage] {
+    Some(resources.Usage(
+        peak: 1,
+        oom: kills,
+        oom_kill: kills,
+        max: 0,
+        cpu_usage_usec: 0,
+        cpu_user_usec: 0,
+        cpu_system_usec: 0,
+        io: None,
+    ))
+}
+
+@test
+fn oom_needs_cgroup_evidence_not_just_137() -> Result[(), ()] {
+    let cases: List[
+        (Termination, resources.TimeNote, Option[resources.Usage], resources.Cause),
+    ] = [
+        (Exited(137), Plain, None, ExitCode(137)),
+        (Exited(137), Plain, with_kills(0), ExitCode(137)),
+        (Exited(137), Plain, with_kills(1), OomKilled(1)),
+        (Signalled(9), Plain, None, Signal(9)),
+        (Signalled(9), Plain, with_kills(0), Signal(9)),
+        (Signalled(9), Plain, with_kills(2), OomKilled(2)),
+        (Exited(0), KilledBy(9), with_kills(0), Signal(9)),
+        (Exited(0), KilledBy(9), with_kills(3), OomKilled(3)),
+        (Exited(1), NonZero(1), None, ExitCode(1)),
+        (Exited(0), Plain, with_kills(1), Clean),
+    ]
+    for (t, note, u, want) in cases {
+        assert(resources.cause(t, note, u) == want)
+    }
+    Ok(())
+}
+
+const EVENTS: String =
+    "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n"
+
+const EVENTS_AFTER: String =
+    "low 0\nhigh 4\nmax 12\noom 1\noom_kill 1\noom_group_kill 0\nsock_throttled 0\n"
+
+const CPU: String = "usage_usec 100\nuser_usec 60\nsystem_usec 40\nnice_usec 0\nnr_periods 0\n"
+
+const CPU_AFTER: String =
+    "usage_usec 1100\nuser_usec 760\nsystem_usec 340\nnice_usec 0\nnr_periods 0\n"
+
+const IO: String =
+    "8:0 rbytes=4096 wbytes=8192 rios=1 wios=2 dbytes=0 dios=0\n259:0 rbytes=1 wbytes=2 rios=3 wios=4 dbytes=0 dios=0\n"
+
+const IO_AFTER: String =
+    "8:0 rbytes=8192 wbytes=8192 rios=2 wios=2 dbytes=0 dios=0\n259:0 rbytes=1 wbytes=10 rios=3 wios=5 dbytes=0 dios=0\n"
+
+fn snap(
+    peak: String,
+    events: String,
+    cpu: String,
+    io: Option[String],
+) -> Result[resources.Snapshot, resources.CgroupError] {
+    resources.snapshot_of(peak, events, cpu, io)
+}
+
+// A run whose workload the OOM killer ended: the snapshot taken before teardown keeps
+// the kill, the cgroup high-water mark and the CPU and IO it used.
+@test
+fn snapshots_bracket_a_run_and_keep_oom_evidence() -> Result[(), ()] {
+    let before = result.unwrap(snap("1000\n", EVENTS, CPU, Some(string.from(IO))))
+    let after = result
+        .unwrap(snap("134218728\n", EVENTS_AFTER, CPU_AFTER, Some(string.from(IO_AFTER))))
+    let u = result.unwrap(resources.usage(before, after))
+    assert(u.peak == 134218728 && u.oom == 1 && u.oom_kill == 1 && u.max == 12)
+    assert(u.cpu_usage_usec == 1000 && u.cpu_user_usec == 700 && u.cpu_system_usec == 300)
+    assert(u.io == Some((4096u64, 8u64)))
+    assert(resources.cause(Exited(137), Plain, Some(clone(u))) == OomKilled(1))
+    // Counters never run backwards within one cgroup.
+    assert(resources.usage(after, before) == Error(Decreased(string.from("oom"))))
+    // Without the io controller the snapshot carries no IO, and neither does usage.
+    let no_io = result.unwrap(snap("1\n", EVENTS_AFTER, CPU_AFTER, None))
+    assert(no_io.io == None)
+    assert(result.unwrap(resources.usage(before, no_io)).io == None)
+    // An empty io.stat is a controller with no IO yet.
+    assert(
+        result.unwrap(snap("1\n", EVENTS, CPU, Some(string.new()))).io
+            == Some(resources.Io(rbytes: 0, wbytes: 0, rios: 0, wios: 0)),
+    )
+    // Torn, repeated or absent accounting is refused, naming the file and key.
+    let mev = "memory.events"
+    assert(
+        snap("1\n", "low 0\nhigh 0\nmax 0\noom 0\n", CPU, None)
+            == Error(Missing(string.from(mev), string.from("oom_kill"))),
+    )
+    assert(
+        snap("1\n", "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_kill 1\n", CPU, None)
+            == Error(Duplicate(string.from(mev), string.from("oom_kill"))),
+    )
+    assert(
+        snap("1\n", "low 0\nhigh 0\nmax 0\noom 0\noom_kill\n", CPU, None)
+            == Error(Malformed(string.from(mev), 5)),
+    )
+    assert(
+        snap("1\n", "low 0\nhigh 0\nmax 0\noom 0\noom_kill -1\n", CPU, None)
+            == Error(Malformed(string.from(mev), 5)),
+    )
+    assert(
+        snap("1\n", EVENTS, "usage_usec 1\nuser_usec 1\n", None)
+            == Error(Missing(string.from("cpu.stat"), string.from("system_usec"))),
+    )
+    assert(snap("max\n", EVENTS, CPU, None) == Error(Malformed(string.from("memory.peak"), 1)))
+    assert(
+        snap("1\n", EVENTS, CPU, Some(string.from("8:0 rbytes=1 wbytes=2 rios=3\n")))
+            == Error(Malformed(string.from("io.stat"), 1)),
+    )
+    let huge =
+        "8:0 rbytes=18446744073709551615 wbytes=0 rios=0 wios=0\n8:1 rbytes=1 wbytes=0 rios=0 wios=0\n"
+    assert(
+        snap("1\n", EVENTS, CPU, Some(string.from(huge)))
+            == Error(Overflow(string.from("io.stat"))),
+    )
+    Ok(())
+}
