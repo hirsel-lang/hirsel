@@ -517,6 +517,7 @@ pub enum CallOption {
     HostedCaller(String),
     RequestId(String),
     CallList,
+    Json,
     Setting(String),
     CallStream(String),
     CallEach(String),

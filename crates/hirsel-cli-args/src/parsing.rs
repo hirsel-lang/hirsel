@@ -34,7 +34,9 @@ impl<T: Clone + std::fmt::Debug + Sync> CommandSchema for Schema<T> {
                 request.arguments.extend(arguments);
                 break;
             }
-            if argument.starts_with('-') {
+            // In a tail command `-` is the operand naming standard input.
+            let stdin = argument == "-" && matches!(self.positionals, Positionals::Tail);
+            if argument.starts_with('-') && !stdin {
                 let mut attached = None;
                 let option = self
                     .options

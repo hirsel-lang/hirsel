@@ -54,6 +54,7 @@ fn call_wrong_typed_flags_refuse_before_any_connection() {
             credential: None,
             follow: false,
             list: false,
+            json: false,
             call,
         };
         run_with(options, |_, _, _| Ok(describe.clone()))
@@ -402,7 +403,7 @@ fn put_entry() -> Value {
 }
 
 #[test]
-fn call_catalog_lists_and_selects_canonical_export_keys() {
+fn call_catalog_selects_canonical_export_keys() {
     let row = |module: &[&str], name: &str, identity: &[u8]| {
         let mut value = put_entry();
         value["module"] = json!(module);
@@ -419,16 +420,6 @@ fn call_catalog_lists_and_selects_canonical_export_keys() {
                     row(&["a.b"], "c/d", literal)],
     });
     let catalog = Catalog::read(manifest.to_string().as_bytes()).unwrap();
-    let listing = listing(&catalog).unwrap();
-    assert_eq!(
-        listing
-            .lines()
-            .skip(1)
-            .take(3)
-            .map(|line| line.split_whitespace().next().unwrap())
-            .collect::<Vec<_>>(),
-        ["a.b/c", "a/b", "a%2Eb/c%2Fd"],
-    );
     for (key, identity) in [
         ("a.b/c", child.as_slice()),
         ("a/b", parent.as_slice()),

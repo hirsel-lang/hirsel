@@ -129,7 +129,8 @@ result: the whole manifest without `-- CATEGORY`. Untrusted manifest text is
 escaped: controls and bidirectional overrides print as `\u{..}` in text and
 `\uXXXX` in JSON. A manifest over 16 MiB is refused with `frame_too_large` and
 a malformed one with `invalid_reply`. An unknown NAME exits 1 with
-`invalid_name`. SERVER may also be a manifest file, which is described offline.
+`invalid_name`. SERVER may also be a manifest file, or `-` for a manifest on
+standard input, which is described offline without network access.
 
 `--credential-env VAR` passes the hex-encoded credential in VAR to the
 Place's existing credential binding. A query prints its complete image and

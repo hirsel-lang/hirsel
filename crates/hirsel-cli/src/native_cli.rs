@@ -20,12 +20,17 @@ const HOST_TARGET: &str = "x86_64-unknown-linux-gnu";
 /// Fails closed if the native binary is absent or fails generation verification;
 /// there is no Rust command fallback.
 pub(crate) fn run(args: &[String]) -> io::Result<i32> {
+    run_with_input(args, None)
+}
+
+/// [`run`] with `input`, when given, as the native command's standard input.
+pub(crate) fn run_with_input(args: &[String], input: Option<&[u8]>) -> io::Result<i32> {
     let exe = hirsel_host_tools::compiler_executable()?;
     if let Some(installed) = hirsel_core_driver::installation::Installed::discover(&exe)? {
         let helper = crate::installed_helper(&installed, "hirsel-native", "native CLI")?;
         let mut command = helper.command();
         command.args(args);
-        let status = supervise(command);
+        let status = supervise(command, input);
         drop(helper);
         return status;
     }
@@ -41,7 +46,7 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     )]
     let mut command = Command::new(&path);
     command.args(args);
-    supervise(command)
+    supervise(command, input)
 }
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
@@ -67,8 +72,8 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
 
 /// Runs the native CLI as this process's only work: stop signals sent to this
 /// process are passed to it, it dies with this process, and its status is
-/// this process's status.
-fn supervise(mut command: Command) -> io::Result<i32> {
+/// this process's status. `input`, when given, is written to its standard input.
+fn supervise(mut command: Command, input: Option<&[u8]>) -> io::Result<i32> {
     hirsel_host_tools::die_with_parent(&mut command, libc::SIGTERM);
     for signal in FORWARDED {
         // SAFETY: the handler only reads atomics and calls kill; the action
@@ -83,6 +88,9 @@ fn supervise(mut command: Command) -> io::Result<i32> {
             }
         }
     }
+    if input.is_some() {
+        command.stdin(std::process::Stdio::piped());
+    }
     let mut child = command.spawn()?;
     CHILD.store(child.id() as i32, Ordering::SeqCst);
     let pending = PENDING.swap(0, Ordering::SeqCst);
@@ -90,6 +98,10 @@ fn supervise(mut command: Command) -> io::Result<i32> {
         // SAFETY: the pid is this process's unreaped child.
         unsafe { libc::kill(child.id() as libc::pid_t, pending) };
     }
+    let written = match (input, child.stdin.take()) {
+        (Some(input), Some(mut stdin)) => io::Write::write_all(&mut stdin, input),
+        _ => Ok(()),
+    };
     // Wait without reaping, so the forwarded pid cannot be reused before the
     // handler stops using it.
     loop {
@@ -113,7 +125,12 @@ fn supervise(mut command: Command) -> io::Result<i32> {
         }
     }
     CHILD.store(0, Ordering::SeqCst);
-    Ok(exit_code(child.wait()?))
+    let status = child.wait()?;
+    // A command that refuses before reading all of its input closes the pipe.
+    match written {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
+        _ => Ok(exit_code(status)),
+    }
 }
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {

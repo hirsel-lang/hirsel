@@ -61,7 +61,7 @@ pub(crate) fn run(request: Request<McpOption>) -> Result<i32, Error> {
     let url = Url::parse(&url.ok_or("mcp requires --url with a ws:// or wss:// Place address")?)?;
     let credential =
         super::credential(&credential_env.ok_or("mcp requires --credential-env VAR")?)?;
-    let catalog = Catalog::fetch(&url, timeout)?;
+    let catalog = Catalog::read(&Catalog::fetch(&url, timeout)?)?;
     let drive = Drive::new(catalog, url, credential, timeout, &allowed)?;
     drive.serve(std::io::stdin().lock())
 }
@@ -532,16 +532,6 @@ fn public_entry(entry: &Entry) -> Value {
         "room": entry.room.as_ref().map(|r| json!({"state": r.state, "message": r.message})),
         "event": entry.event.as_ref().map(|e| &e.payload)
     })
-}
-
-pub(super) fn listing(catalog: &Catalog) -> Result<String, Error> {
-    let mut doc = json!({"target": catalog.launch.target, "n_place": catalog.launch.n_place});
-    doc["entries"] = Value::Array(catalog.entries.iter().map(public_entry).collect());
-    run_mcp_schema(2, doc)
-}
-
-pub(super) fn entry_help(entry: &Entry) -> Result<String, Error> {
-    run_mcp_schema(3, public_entry(entry))
 }
 
 fn run_mcp_schema<T: serde::de::DeserializeOwned>(mode: u8, payload: Value) -> Result<T, Error> {

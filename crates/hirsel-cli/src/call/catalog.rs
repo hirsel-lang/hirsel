@@ -93,19 +93,19 @@ impl Catalog {
             .ok_or_else(|| format!("the Place has no entry `{name}`; use --list").into())
     }
 
-    pub fn fetch(url: &Url, timeout: Duration) -> Result<Self, Error> {
+    /// The raw manifest a serving Place publishes at its manifest endpoint.
+    pub fn fetch(url: &Url, timeout: Duration) -> Result<Vec<u8>, Error> {
         let agent = hirsel_http::place_catalog_agent(timeout, url.secure())?;
         let endpoint = url.manifest();
         let mut reply = agent
             .get(&endpoint)
             .call()
             .map_err(|err| format!("fetch Place manifest at {endpoint}: {err}"))?;
-        let bytes = reply
+        Ok(reply
             .body_mut()
             .with_config()
             .limit(super::MESSAGE_LIMIT as u64)
-            .read_to_vec()?;
-        Self::read(&bytes)
+            .read_to_vec()?)
     }
 }
 

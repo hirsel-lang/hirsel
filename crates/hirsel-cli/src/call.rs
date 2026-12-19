@@ -18,7 +18,6 @@ mod query;
 mod session;
 pub(crate) use catalog::url;
 use catalog::{Catalog, Entry, Launch};
-use mcp::{entry_help, listing};
 
 pub struct Options {
     pub server: Option<PathBuf>,
@@ -30,6 +29,7 @@ pub struct Options {
     credential: Option<Vec<u8>>,
     follow: bool,
     list: bool,
+    json: bool,
     each: Option<PathBuf>,
     pub call: Vec<String>,
 }
@@ -59,6 +59,7 @@ impl Options {
         let mut credential_bytes = None;
         let mut follow = false;
         let mut list = false;
+        let mut json = false;
         let mut each = None;
         for option in invocation.options {
             match option {
@@ -73,6 +74,7 @@ impl Options {
                 Opt::CredentialEnv(name) => credential_bytes = Some(credential(&name)?),
                 Opt::Follow => follow = true,
                 Opt::CallList => list = true,
+                Opt::Json => json = true,
                 Opt::CallEach(path) => each = Some(PathBuf::from(path)),
                 Opt::Setting(value) => settings.insert(&value)?,
                 Opt::CallStream(text) => {
@@ -104,6 +106,7 @@ impl Options {
             credential: credential_bytes,
             follow,
             list,
+            json,
             each,
             call: invocation.arguments,
         })
@@ -129,42 +132,35 @@ fn run_with(
     options: Options,
     describe: impl FnOnce(&Path, u64, Duration) -> Result<Vec<u8>, Error>,
 ) -> Result<i32, Error> {
-    if options.list && !options.call.is_empty() {
-        return Err("--list cannot select an entry".into());
-    }
     let url = options.url.as_deref().map(Url::parse).transpose()?;
-    let catalog = match &options.server {
-        Some(server) => {
-            if !server.is_file() {
-                return Err(format!("{} is not a server executable", server.display()).into());
-            }
-            let description = match crate::launcher::objects::Records::read_module_description(
-                server,
-                options.n_place,
-            ) {
-                Some(description) => description,
-                None => Describe::read(&describe(server, options.n_place, options.place_timeout)?)?,
-            };
-            Catalog::read(hirsel_sdk::manifest_json(&description)?.as_bytes())?
+    let stdin = options.server.as_deref() == Some(Path::new("-"));
+    if let Some(server) = &options.server
+        && !stdin
+        && !server.is_file()
+    {
+        return Err(format!("{} is not a server executable", server.display()).into());
+    }
+    let help = |arg: &String| arg == "--help" || arg == "-h";
+    let (name, flags) = match options.call.split_first() {
+        Some((name, flags))
+            if !options.list && !options.json && !help(name) && !flags.iter().any(help) =>
+        {
+            (name, flags)
         }
+        _ => return describe_place(&options, url.as_ref(), describe),
+    };
+    if stdin {
+        return Err(
+            "SERVER `-` only describes a Place manifest; a call needs --url or a server executable"
+                .into(),
+        );
+    }
+    let manifest = match &options.server {
+        Some(server) => server_manifest(server, &options, describe)?,
         None => Catalog::fetch(url.as_ref().ok_or("call requires --url")?, options.timeout)?,
     };
-    let (name, flags) = match options.call.split_first() {
-        None => {
-            print!("{}", listing(&catalog)?);
-            return Ok(0);
-        }
-        Some((name, _)) if name == "--help" || name == "-h" => {
-            print!("{}", listing(&catalog)?);
-            return Ok(0);
-        }
-        Some(call) => call,
-    };
+    let catalog = Catalog::read(&manifest)?;
     let entry = catalog.select(name)?;
-    if flags.iter().any(|f| f == "--help" || f == "-h") {
-        print!("{}", entry_help(entry)?);
-        return Ok(0);
-    }
     use catalog::Kind;
     if matches!(entry.kind, Kind::Room | Kind::Event) {
         return Err(format!("`{name}` is a {} entry (unsupported)", entry.kind.name()).into());
@@ -228,6 +224,71 @@ fn run_with(
     let outcome = decode_outcome(&entry.result, outcome)?;
     println!("{outcome}");
     Ok(if outcome["tag"] == "Returned" { 0 } else { 1 })
+}
+
+/// `--list`, `--json` and `--help` describe the Place through native `hirsel call`,
+/// which decodes and renders the public manifest. Here the manifest only gets its
+/// bytes: the fetched or described manifest goes over standard input as SERVER `-`,
+/// and a manifest file is read by native `hirsel` itself.
+fn describe_place(
+    options: &Options,
+    url: Option<&Url>,
+    describe: impl FnOnce(&Path, u64, Duration) -> Result<Vec<u8>, Error>,
+) -> Result<i32, Error> {
+    let mut args = vec!["call".to_owned()];
+    let input = match &options.server {
+        Some(server) if server == Path::new("-") || manifest_file(server)? => {
+            let path = server.to_str().ok_or("SERVER path is not UTF-8")?;
+            args.push(path.to_owned());
+            None
+        }
+        Some(server) => Some(server_manifest(server, options, describe)?),
+        None => Some(Catalog::fetch(
+            url.ok_or("call requires --url")?,
+            options.timeout,
+        )?),
+    };
+    if input.is_some() {
+        args.push("-".to_owned());
+    }
+    if options.list {
+        args.push("--list".to_owned());
+    }
+    if options.json {
+        args.push("--json".to_owned());
+    }
+    if !options.call.is_empty() {
+        args.push("--".to_owned());
+        args.extend(options.call.iter().cloned());
+    }
+    Ok(crate::native_cli::run_with_input(&args, input.as_deref())?)
+}
+
+/// Whether SERVER is a Place manifest (its first non-blank byte opens a JSON
+/// object) rather than a server executable.
+fn manifest_file(server: &Path) -> Result<bool, Error> {
+    use std::io::Read;
+    for byte in std::io::BufReader::new(std::fs::File::open(server)?).bytes() {
+        match byte? {
+            b' ' | b'\t' | b'\n' | b'\r' => continue,
+            first => return Ok(first == b'{'),
+        }
+    }
+    Ok(false)
+}
+
+/// The v2 manifest a server executable describes.
+fn server_manifest(
+    server: &Path,
+    options: &Options,
+    describe: impl FnOnce(&Path, u64, Duration) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let description =
+        match crate::launcher::objects::Records::read_module_description(server, options.n_place) {
+            Some(description) => description,
+            None => Describe::read(&describe(server, options.n_place, options.place_timeout)?)?,
+        };
+    Ok(hirsel_sdk::manifest_json(&description)?.into_bytes())
 }
 
 fn credential(name: &str) -> Result<Vec<u8>, Error> {
