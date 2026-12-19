@@ -27,15 +27,6 @@ pub(crate) fn current_process_pss() -> (Option<u64>, Option<u64>) {
     (bytes("Pss_Anon:"), bytes("Pss_File:"))
 }
 
-/// Process `pid`'s resident set in bytes (`/proc/{pid}/statm`), or `None` if unavailable.
-pub fn process_resident_bytes(pid: u32) -> Option<u64> {
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let pages = statm.split_ascii_whitespace().nth(1)?.parse::<u64>().ok()?;
-    // SAFETY: sysconf reads a constant.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    (page > 0).then(|| pages * page as u64)
-}
-
 /// Count of open file descriptors held by process `pid` (`/proc/{pid}/fd`).
 pub fn process_fd_count(pid: u32) -> Option<usize> {
     Some(std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count())

@@ -24,10 +24,8 @@ pub use runtime::{
 };
 #[path = "place_image/describe.rs"]
 mod describe;
-#[path = "place_image/executor.rs"]
-mod executor;
-pub use executor::ServingExecutor;
-use executor::serving_executor;
+pub use hirsel_code_admission::serving_executor::ServingExecutor;
+use hirsel_code_admission::serving_executor::serving_executor;
 #[path = "place_image/dev_config.rs"]
 pub mod dev_config;
 pub use describe::{

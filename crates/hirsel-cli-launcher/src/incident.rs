@@ -5,8 +5,8 @@ use crate::{
 use hirsel_cli_args::ReplayExport;
 use hirsel_code_admission::AdmissionError;
 use hirsel_code_admission::AdmissionLimits;
+use hirsel_code_admission::AssemblyRecord;
 use hirsel_code_admission::Limit;
-use hirsel_core_driver::AssemblyRecord;
 use hirsel_core_driver::{
     code_admission::incident::check_record, code_admission::incident::recipe_limits,
     code_admission::incident::recording_image, code_admission::incident::recording_limits,

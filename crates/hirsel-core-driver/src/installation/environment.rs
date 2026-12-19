@@ -57,7 +57,7 @@ pub fn environment(
         };
         let registered = installed.is_some_and(|installed| {
             installed
-                .registration
+                .registration()
                 .products
                 .get(name)
                 .is_some_and(|path| {

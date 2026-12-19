@@ -11,6 +11,9 @@ use std::{
 };
 
 pub mod places;
+#[path = "host/process_memory.rs"]
+mod process_memory;
+pub use process_memory::process_resident_bytes;
 pub mod resolver;
 mod signals;
 

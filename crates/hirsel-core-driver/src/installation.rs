@@ -36,7 +36,6 @@ pub use hirsel_pkg::installed::{DOCS_URL, version};
 mod installed_linker;
 use crate::{CoreImage, Meter, PackageProduct};
 use hirsel_config_schema::install_layout;
-use hirsel_config_schema::install_layout::{REGISTRATION as FILE, registration_roots};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::Target;
 use hirsel_host_tools::compiler_executable;
@@ -61,63 +60,52 @@ pub use hirsel_pkg::installed::registration::{Engine, Flavour, Observation, chec
 
 use hirsel_pkg::installed::registration::{PreparedSelection, Registration};
 
-/// The registration files searched relative to the physical compiler executable.
-pub fn registration_paths(executable: &Path) -> impl Iterator<Item = PathBuf> {
-    executable
-        .parent()
-        .into_iter()
-        .flat_map(registration_roots)
-        .map(|root| root.join(FILE))
+pub use hirsel_code_admission::installation::{registration_paths, slot_name};
+
+/// An installation as the driver uses it: the registered slots
+/// (`hirsel_code_admission::installation::Installed`) plus the runtime checks
+/// and products that read the driver's tool records or open package images.
+pub struct Installed(hirsel_code_admission::installation::Installed);
+
+impl std::ops::Deref for Installed {
+    type Target = hirsel_code_admission::installation::Installed;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-pub struct Installed {
-    pub root: PathBuf,
-    registration: Registration,
+impl std::ops::DerefMut for Installed {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
+
+impl From<hirsel_code_admission::installation::Installed> for Installed {
+    fn from(installed: hirsel_code_admission::installation::Installed) -> Self {
+        Self(installed)
+    }
+}
+
 impl Installed {
     pub fn at(root: &Path) -> io::Result<Option<Self>> {
-        Ok(Registration::read(root)?.map(|registration| Self {
-            root: root.to_owned(),
-            registration,
-        }))
+        Ok(hirsel_code_admission::installation::Installed::at(root)?.map(Self))
     }
     pub fn discover(executable: &Path) -> io::Result<Option<Self>> {
-        Ok(Registration::discover(executable)?
-            .map(|(root, registration)| Self { root, registration }))
+        Ok(hirsel_code_admission::installation::Installed::discover(executable)?.map(Self))
     }
-    /// An installed helper program under `libexec/hirsel`.
-    pub fn libexec(&self, name: &str) -> PathBuf {
-        self.root.join(install_layout::LIBEXEC).join(name)
-    }
+    // Forwarders for callers that name these as paths (`Installed::cache`),
+    // which do not resolve through `Deref`.
     pub fn cache(&self) -> PathBuf {
-        self.root.join(install_layout::PACKAGES)
+        self.0.cache()
     }
-    /// The package images this toolchain shipped (PKG §10), one store per
-    /// image key.
     pub fn images(&self) -> PathBuf {
-        self.cache().join("images")
+        self.0.images()
     }
-    /// The offline documentation sidecar directory (`share/hirsel/docs`).
-    pub fn docs_dir(&self) -> PathBuf {
-        self.root.join("share/hirsel/docs")
-    }
-    /// The signed offline documentation manifest (`share/hirsel/docs/manifest.v1`).
     pub fn docs_manifest(&self) -> PathBuf {
-        self.docs_dir().join("manifest.v1")
+        self.0.docs_manifest()
     }
-
     pub fn runtimes(&self) -> impl Iterator<Item = (Flavour, &str, &Path)> {
-        self.registration
-            .runtimes
-            .iter()
-            .map(|((flavour, target), path)| (*flavour, target.as_str(), path.as_path()))
-    }
-
-    pub fn runtime(&self, target: &str, flavour: Flavour) -> Option<PathBuf> {
-        self.registration
-            .runtimes
-            .get(&(flavour, target.to_owned()))
-            .map(|path| self.root.join(path))
+        self.0.runtimes()
     }
 
     /// Refuse a runtime slot this installation does not register, and a
@@ -161,49 +149,6 @@ impl Installed {
         Ok(())
     }
 
-    /// The digest named by the selected runtime's registration path.
-    pub fn registered_runtime_digest(
-        &self,
-        target: &str,
-        flavour: Flavour,
-    ) -> io::Result<Option<ContentHash>> {
-        let Some(path) = self
-            .registration
-            .runtimes
-            .get(&(flavour, target.to_owned()))
-        else {
-            return Ok(None);
-        };
-        path.parent()
-            .and_then(Path::file_name)
-            .and_then(std::ffi::OsStr::to_str)
-            .and_then(hirsel_core_ids::hex::decode_lower_32)
-            .map(|digest| Some(ContentHash(digest)))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "installed runtime archive {} has no registered digest",
-                        self.root.join(path).display()
-                    ),
-                )
-            })
-    }
-    /// The link recipe this installation provides for `target`. Every
-    /// installed runtime's target has one, whatever host the compiler runs on.
-    pub fn link(&self, target: &str) -> Option<PathBuf> {
-        self.registration
-            .links
-            .get(target)
-            .map(|path| self.root.join(path))
-    }
-    /// Resolve the registered desktop Exec helper for an embedded launch.
-    pub fn exec_helper(&self, target: &str) -> Option<PathBuf> {
-        self.registration
-            .exec_helpers
-            .get(target)
-            .map(|path| self.root.join(path))
-    }
     /// Open a registered library product by its package identity. A registered
     /// path that is missing or damaged is an installation error; callers must
     /// not silently fall back to source for a named installed product.
@@ -223,7 +168,7 @@ impl Installed {
     ) -> io::Result<Option<std::sync::Arc<CoreImage>>> {
         crate::install_info::installed_product(
             &self.root,
-            &self.registration,
+            self.registration(),
             compiler,
             name,
             previous,
@@ -241,7 +186,8 @@ pub fn register<'a>(
 ) -> io::Result<()> {
     let _lock = profiles::lock(root)?;
     stage_product(root, name, image, runtimes, link, None)?
-        .registration
+        .0
+        .into_registration()
         .write(root)
 }
 
@@ -300,7 +246,9 @@ fn stage_product<'a>(
             .links
             .insert(target.to_owned(), recipe.to_owned());
     }
-    Ok(Installed { root, registration })
+    Ok(Installed(
+        hirsel_code_admission::installation::Installed::new(root, registration),
+    ))
 }
 
 pub fn read_runtime_archive(path: &Path) -> io::Result<Vec<u8>> {
@@ -403,20 +351,6 @@ fn archive_has_symbol(bytes: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
         at = data_end + (size & 1);
     }
     false
-}
-
-/// The slot option a flavour is installed by, for diagnostics.
-pub fn slot_name(flavour: Flavour) -> String {
-    let slot = match (flavour.embedded, flavour.observation, flavour.record) {
-        (true, ..) => "embed-runtime",
-        (false, Observation::None, false) => "runtime",
-        (false, Observation::None, true) => "recording-runtime",
-        (false, Observation::Prof, false) => "prof-runtime",
-        (false, Observation::Prof, true) => "prof-recording-runtime",
-        (false, Observation::Observed, false) => "observed-runtime",
-        (false, Observation::Observed, true) => "observed-recording-runtime",
-    };
-    slot.to_owned()
 }
 
 /// Validate the supplied slot. Checked reach determines which slot to link.
@@ -656,10 +590,11 @@ pub fn publish_product(
         if std {
             let prepared = prebuild(compiler, &product.image, target, &archive, recipe, meter)?;
             let digest = prepared.publish(&root)?;
-            installed.registration.select(
+            let directory = installed.registration().products["std"].clone();
+            installed.registration_mut().select(
                 target,
                 PreparedSelection {
-                    directory: installed.registration.products["std"].clone(),
+                    directory,
                     image: product.image.identity,
                     record: digest,
                 },
@@ -669,7 +604,7 @@ pub fn publish_product(
     if std && let Some(target) = executable {
         prebuild_release(compiler, &product.image, target, consumer.llvm, meter)?;
     }
-    installed.registration.write(&root)?;
+    installed.0.into_registration().write(&root)?;
     Ok(product)
 }
 

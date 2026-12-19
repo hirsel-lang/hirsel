@@ -238,7 +238,7 @@ fn recording_image_requires_capture_to_serve() {
         )]
     );
     use super::objects::AssembledArtifact;
-    use hirsel_core_driver::AssemblyRecord;
+    use hirsel_code_admission::AssemblyRecord;
     use hirsel_core_ids::ContentHash;
     let objects = state.join("objects");
     fs::create_dir(&objects).unwrap();

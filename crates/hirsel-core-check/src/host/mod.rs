@@ -7,12 +7,13 @@ mod linux;
 #[cfg(all(any(test, feature = "native-test-fixtures"), target_os = "macos"))]
 pub use darwin::*;
 #[cfg(target_os = "macos")]
-pub use darwin::{HOST_TARGET, link_sdk, process_fd_count, process_resident_bytes};
+pub use darwin::{HOST_TARGET, link_sdk, process_fd_count};
 #[cfg(all(any(test, feature = "native-test-fixtures"), target_os = "linux"))]
 pub use linux::*;
 #[cfg(target_os = "linux")]
-pub use linux::{HOST_TARGET, link_sdk, process_fd_count, process_resident_bytes};
+pub use linux::{HOST_TARGET, link_sdk, process_fd_count};
 
+pub use hirsel_launch::process_resident_bytes;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::current_process_pss;
 #[cfg(all(feature = "mimalloc", target_os = "linux"))]

@@ -6,7 +6,7 @@ use crate::{
     operator::{Recovery, RestoreCode},
     operator_cli::{bucket::Destination, store_process},
 };
-use hirsel_core_driver::AssemblyRecord;
+use hirsel_code_admission::AssemblyRecord;
 use hirsel_core_ids::{ContentHash, hex};
 use std::{fs::File, io, os::fd::OwnedFd, path::Path, time::Instant};
 

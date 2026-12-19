@@ -10,7 +10,7 @@ pub enum ServingExecutor {
 /// process can hold, and a UDP or Unix-socket grant select a dedicated process. A Place's TCP Listen rule
 /// does not: under the launcher the Front session replaces the Runner's own
 /// listener.
-pub(super) fn serving_executor(place: bool, plan: &hirsel_core_net::LaunchPlan) -> ServingExecutor {
+pub fn serving_executor(place: bool, plan: &hirsel_core_net::LaunchPlan) -> ServingExecutor {
     if !place {
         return ServingExecutor::Dedicated("Program");
     }

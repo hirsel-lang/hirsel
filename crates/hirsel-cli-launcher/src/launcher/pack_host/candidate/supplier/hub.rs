@@ -2,7 +2,7 @@
 //! incoming calls are supported here. Never derive grants from B's declaration.
 use super::{Child, Input, LaunchPlan};
 use crate::launcher::session::{Reader, Serve};
-use hirsel_core_driver::native::recipe_build::dev_config::{ClosedPlan, HostDirection};
+use hirsel_code_admission::dev_config::{ClosedPlan, HostDirection};
 use hirsel_core_net::{LaunchBinding, MaskedGrant};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,7 +149,7 @@ impl Grants {
 #[test]
 fn hub_seed_requires_the_catalog_schema_and_cannot_supply_wire() {
     use super::{Profile, Supply, laws::starter, unit_policy};
-    use hirsel_core_driver::native::recipe_build::dev_config::{EntryFact, GroupFact, StartupPlan};
+    use hirsel_code_admission::dev_config::{EntryFact, GroupFact, StartupPlan};
     let (_, mut startup, launch) = starter();
     let StartupPlan::Fixed(fixed) = &mut startup.plan else {
         unreachable!()

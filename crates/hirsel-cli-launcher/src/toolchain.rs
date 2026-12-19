@@ -1,12 +1,13 @@
 use hirsel_core_driver::{
     NativeStop,
-    installation::{self, Flavour, Installed, MissingInstalledLinkInput, Observation},
+    installation::{self, Installed, MissingInstalledLinkInput},
     native::Link,
 };
 use hirsel_core_ids::{encoding, launch::TestSweep};
 use hirsel_core_layout::Target;
 use hirsel_distribution::{Identity, Install};
 use hirsel_pkg::installed::PackageRefusal;
+use hirsel_pkg::installed::registration::{Flavour, Observation};
 use serde::Serialize;
 use std::error::Error;
 use std::io;

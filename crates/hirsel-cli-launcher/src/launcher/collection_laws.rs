@@ -231,8 +231,8 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
 #[test]
 fn collection_allows_only_the_adjacent_bind_and_joins_before_session_replacement() {
     use super::{bind_control, objects::AssembledArtifact, stores::Stores};
+    use hirsel_code_admission::AssemblyRecord;
     use hirsel_code_admission::ObjectKey;
-    use hirsel_core_driver::AssemblyRecord;
     use hirsel_core_ids::ContentHash;
     use std::{cell::RefCell, sync::mpsc};
 

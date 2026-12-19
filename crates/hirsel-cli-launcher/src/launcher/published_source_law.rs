@@ -333,7 +333,7 @@ fn publish_admitted_carries_the_frozen_receipt() {
                 added: vec!["Clock".into()],
                 removed: vec!["Dir=a".into()],
             },
-            bindings: vec![hirsel_core_driver::native::recipe_grants::EntryBinding {
+            bindings: vec![hirsel_code_admission::recipe_grants::EntryBinding {
                 kind: hirsel_core_ids::launch::GrantKind::Clock,
                 slot: 3,
                 param: "clock".into(),

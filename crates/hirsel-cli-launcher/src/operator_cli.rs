@@ -46,7 +46,7 @@ const PIN_WAIT: Duration = Duration::from_secs(5);
 
 pub fn installed(name: &str) -> Result<PathBuf, Error> {
     let executable = hirsel_host_tools::compiler_executable()?;
-    let installation = hirsel_core_driver::installation::Installed::discover(&executable)?
+    let installation = hirsel_code_admission::installation::Installed::discover(&executable)?
         .ok_or("hirsel is not running from an installation")?;
     Ok(installation.libexec(name))
 }

@@ -7,9 +7,9 @@ use crate::launcher::{
     pack_host::{WorkspaceSettings, front::Publication},
     stores::Stores,
 };
+use hirsel_code_admission::AssemblyRecord;
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::code_store::CodeStore;
-use hirsel_core_driver::AssemblyRecord;
 use hirsel_core_ids::ContentHash;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};

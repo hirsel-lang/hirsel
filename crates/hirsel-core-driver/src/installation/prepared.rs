@@ -225,7 +225,7 @@ impl PreparedObjects {
 
 impl Installed {
     pub(crate) fn prepared_digest(&self, target: &str, image: ContentHash) -> Option<ContentHash> {
-        self.registration
+        self.registration()
             .prepared
             .get(target)
             .into_iter()
@@ -235,7 +235,7 @@ impl Installed {
     }
 
     pub(crate) fn prepared_digests(&self, target: &str) -> Vec<(ContentHash, ContentHash)> {
-        self.registration
+        self.registration()
             .prepared
             .get(target)
             .into_iter()
@@ -265,7 +265,7 @@ impl Installed {
         expected: ContentHash,
     ) -> Result<Arc<PreparedObjects>, AdmissionError> {
         let image = self
-            .registration
+            .registration()
             .prepared
             .get(target)
             .into_iter()
@@ -318,7 +318,7 @@ impl Installed {
     ) -> Result<PreparedIndex, AdmissionError> {
         load_index(
             &self.root,
-            &self.registration,
+            self.registration(),
             compiler,
             target,
             expected,

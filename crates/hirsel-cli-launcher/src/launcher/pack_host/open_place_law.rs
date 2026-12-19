@@ -373,7 +373,7 @@ fn packed_open_place_serves(backend: &str, optimize: bool) {
     let records_dir = work.path().join("objects");
     fs::create_dir(&records_dir).unwrap();
     let records = super::super::objects::Records::open(&records_dir).unwrap();
-    let record = hirsel_core_driver::AssemblyRecord::new_packed(
+    let record = hirsel_code_admission::AssemblyRecord::new_packed(
         listed(&code, root),
         ContentHash::default(),
         decoded_limit,

@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_driver::native::recipe_build::dev_config::{
+use hirsel_code_admission::dev_config::{
     ClosedPlan, GroupFact, MintFact, ProviderNeed, StartupPlan,
 };
 use hirsel_core_ids::{
@@ -288,7 +288,7 @@ fn take_only_delivers_the_resident_generations_grants_once() {
 }
 
 pub(super) fn unit_wire() -> Startup {
-    use hirsel_core_driver::native::recipe_build::dev_config::EntryFact;
+    use hirsel_code_admission::dev_config::EntryFact;
     let (_, starter, _) = starter();
     let StartupPlan::Fixed(mut yes) = starter.plan else {
         unreachable!()

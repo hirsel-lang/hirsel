@@ -84,7 +84,7 @@ impl Stores {
 }
 
 impl Stores {
-    fn image(&self, record: hirsel_core_driver::AssemblyRecord) -> Result<Image, String> {
+    fn image(&self, record: hirsel_code_admission::AssemblyRecord) -> Result<Image, String> {
         #[cfg(test)]
         self.resolve_loads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -324,7 +324,7 @@ pub(super) mod tests {
         AssembledArtifact, encode_test_describe, take_write_record_sync_dir_calls,
     };
     use crate::launcher::session::PlaceReady;
-    use hirsel_core_driver::AssemblyRecord;
+    use hirsel_code_admission::AssemblyRecord;
     use hirsel_core_driver::test_fixtures::admission::Fixture;
     use std::sync::atomic::Ordering;
     use std::time::Duration;

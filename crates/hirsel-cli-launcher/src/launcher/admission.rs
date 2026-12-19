@@ -1,5 +1,5 @@
 use super::{Attempt, Grants, Reader, Wire, Writer, malformed};
-use hirsel_core_driver::native::recipe_grants::EntryBinding;
+use hirsel_code_admission::recipe_grants::EntryBinding;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::launch::GrantKind;
 use std::io;

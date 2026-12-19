@@ -22,21 +22,6 @@ pub fn link_sdk(target: hirsel_core_layout::Target) -> Option<OsString> {
     (output.status.success() && path.is_absolute() && path.is_dir()).then(|| path.into_os_string())
 }
 
-/// Process `pid`'s resident set in bytes (`proc_pid_rusage`'s `ri_resident_size`).
-pub fn process_resident_bytes(pid: u32) -> Option<u64> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
-    // SAFETY: RUSAGE_INFO_V4 writes one rusage_info_v4 into the buffer.
-    let rc = unsafe {
-        libc::proc_pid_rusage(
-            pid as libc::c_int,
-            libc::RUSAGE_INFO_V4,
-            usage.as_mut_ptr().cast(),
-        )
-    };
-    // SAFETY: the call succeeded, so the whole struct is written.
-    (rc == 0).then(|| unsafe { usage.assume_init() }.ri_resident_size)
-}
-
 /// Count of open file descriptors held by process `pid` (`PROC_PIDLISTFDS`).
 pub fn process_fd_count(pid: u32) -> Option<usize> {
     let size = size_of::<libc::proc_fdinfo>() as libc::c_int;

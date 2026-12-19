@@ -1,6 +1,6 @@
 use super::objects::{AssembledArtifact, Records};
 use super::session::{Approvals, Event, Input, MAX_FRAME, Request, Wire, write_frame};
-use hirsel_core_driver::AssemblyRecord;
+use hirsel_code_admission::AssemblyRecord;
 use hirsel_core_ids::ContentHash;
 use std::fs;
 use std::io::Read;
@@ -380,9 +380,8 @@ fn check_release_boundary(
     law_runtime: &Path,
 ) {
     use hirsel_code::TARGET as HOST_TARGET;
-    use hirsel_core_driver::{
-        installation::Flavour, installation::Installed, test_fixtures::check_static_pie,
-    };
+    use hirsel_core_driver::{installation::Installed, test_fixtures::check_static_pie};
+    use hirsel_pkg::installed::registration::Flavour;
     use hirsel_test_platform::fault::{
         Action, Controller, INSTALL_FLAG, InstallScope, Plan, Point,
     };
@@ -454,7 +453,8 @@ fn check_registered_archive_substitution(
     use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_code_admission::ObjectKind;
     use hirsel_code_admission::code_store::CodeStore;
-    use hirsel_core_driver::installation::{Flavour, Installed};
+    use hirsel_core_driver::installation::Installed;
+    use hirsel_pkg::installed::registration::Flavour;
     use std::os::unix::fs::symlink;
 
     let prefix = app.join("substituted");

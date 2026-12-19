@@ -1,8 +1,7 @@
 use super::*;
 use crate::launcher::session::{ClassBound, FrontCall, HubTicket, Serve, ServingRoom};
-use hirsel_core_driver::native::recipe_build::dev_config::{
-    EntryFact, HostDirection, Startup, StartupPlan,
-};
+use hirsel_code_admission::dev_config::{EntryFact, HostDirection, StartupPlan};
+use hirsel_core_driver::native::recipe_build::dev_config::Startup;
 use sha2::{Digest, Sha256};
 
 // A Catalog-issued incoming call from the class "items". Its source slot is

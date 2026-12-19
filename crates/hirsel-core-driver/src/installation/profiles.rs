@@ -337,7 +337,7 @@ impl Installed {
         } else {
             drop((checked, image));
         }
-        installed.registration.select(
+        installed.registration_mut().select(
             triple,
             PreparedSelection {
                 image: image_id,
@@ -345,7 +345,7 @@ impl Installed {
                 directory,
             },
         );
-        installed.registration.write(&root)?;
+        installed.0.into_registration().write(&root)?;
         Ok(record)
     }
 
@@ -354,7 +354,7 @@ impl Installed {
         target: &str,
         prepared: &[ContentHash],
     ) -> Vec<(PathBuf, ContentHash)> {
-        self.registration
+        self.registration()
             .prepared
             .get(target)
             .into_iter()
@@ -387,7 +387,7 @@ impl ProfilesDriver for Driver {
         request.inputs.normalise(request.manifest.as_deref());
         let mut selected = None;
         for row in install
-            .registration
+            .registration()
             .prepared
             .get(target)
             .into_iter()

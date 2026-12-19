@@ -268,6 +268,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                         | "hirsel-store"
                         | "hirsel-tape-format"
                         | "hirsel-tls"
+                        | "hirsel-working-sets"
                 )
         }
         _ if from == "hirsel-cli-package" => {
@@ -575,6 +576,7 @@ fn check_edge(from: &str, to: &str, kind: Kind) -> Result<(), String> {
                     | "hirsel-core-layout"
                     | "hirsel-guard"
                     | "hirsel-meter"
+                    | "hirsel-mod"
                     | "hirsel-pkg"
                     | "hirsel-pkg-registry"
                     | "hirsel-zstd"

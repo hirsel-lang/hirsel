@@ -1,10 +1,13 @@
 pub mod app;
 mod archives;
+mod assembly_record;
+pub use assembly_record::AssemblyRecord;
 mod closure;
 pub mod code_store;
 mod constants;
 pub use constants::bind_value;
 pub mod contained;
+pub mod dev_config;
 mod dev_frames;
 pub mod engine;
 pub mod entry_show;
@@ -16,6 +19,7 @@ pub use foreign_grants::{
     recording_refusal, unapproved_foreign,
 };
 mod identity_ids;
+pub mod installation;
 pub(crate) mod fast_map {
     use std::collections::HashMap;
     use std::hash::{BuildHasherDefault, Hasher};
@@ -101,8 +105,10 @@ pub mod packed;
 pub mod placement;
 pub mod prepared;
 pub mod publication;
+pub mod recipe_grants;
 mod recipe_root;
 mod recipe_store;
+pub mod serving_executor;
 pub mod stored;
 pub use recipe_root::{packed_build_key, parse_root};
 pub use recipe_store::{read_listed_recipe, read_stored_recipe};

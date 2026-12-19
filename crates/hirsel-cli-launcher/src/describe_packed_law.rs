@@ -235,7 +235,7 @@ fn describe_held_release(
     let (release, lease) = admitted.into_parts();
     let n_place = release.recipe().launch.n_place;
     let module_bytes = fs::read(module).unwrap();
-    let record = hirsel_core_driver::AssemblyRecord::new_packed(
+    let record = hirsel_code_admission::AssemblyRecord::new_packed(
         hirsel_core_ir::release_recipe::ObjectRef {
             hash: root,
             len: release.recipe_bytes().len() as u64,
@@ -246,7 +246,7 @@ fn describe_held_release(
     );
     let file = fs::File::open(module).unwrap();
     let mut refused =
-        hirsel_core_driver::AssemblyRecord::decode(record.identity, &record.encode()).unwrap();
+        hirsel_code_admission::AssemblyRecord::decode(record.identity, &record.encode()).unwrap();
     refused.digest.0[0] ^= 1;
     let view = |record| release.describe_view(&lease, record, &file);
     let error = view(&refused).err().unwrap();
@@ -398,7 +398,7 @@ fn verify_packed_launch_and_cached_describe(
     let objects_dir = work.join("objects");
     fs::create_dir(&objects_dir).unwrap();
     let records = Records::open(&objects_dir).unwrap();
-    let record = hirsel_core_driver::AssemblyRecord::new_packed(
+    let record = hirsel_code_admission::AssemblyRecord::new_packed(
         listed,
         hirsel_core_ids::ContentHash::default(),
         decoded_limit,

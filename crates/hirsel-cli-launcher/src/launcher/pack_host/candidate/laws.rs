@@ -725,9 +725,8 @@ fn publication_waits_for_matching_live_but_owner_release_waits_for_retired() {
 #[test]
 fn checked_open_binds_the_exact_child_and_image_and_settles_on_the_guest_clock() {
     use super::super::dev_control::{AckFrame, COMMAND_BYTES, CommandFrame, ControlChannel};
-    use hirsel_core_driver::native::recipe_build::dev_config::{
-        MintFact, Startup, StartupPlan, Supply,
-    };
+    use hirsel_code_admission::dev_config::{MintFact, StartupPlan};
+    use hirsel_core_driver::native::recipe_build::dev_config::{Startup, Supply};
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     let module = hirsel_core_ir::text::parse(

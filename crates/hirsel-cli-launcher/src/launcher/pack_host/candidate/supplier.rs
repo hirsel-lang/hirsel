@@ -3,9 +3,8 @@ mod hub;
 use super::super::{HeadCheckout, PackedImage, admitted::StartupSource};
 use super::*;
 use bind::Bind;
-use hirsel_core_driver::native::recipe_build::dev_config::{
-    DevProvider, Startup, Supply, SupplyInput,
-};
+use hirsel_code_admission::dev_config::DevProvider;
+use hirsel_core_driver::native::recipe_build::dev_config::{Startup, Supply, SupplyInput};
 use hirsel_rt_host::runner_bindings::{candidate::Supplier, no_entry};
 use hirsel_rt_kernel::Context;
 use hub::Grants;

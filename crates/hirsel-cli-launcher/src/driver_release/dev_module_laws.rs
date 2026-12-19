@@ -18,10 +18,10 @@ use super::{
 use crate::launcher::pack_host::{DevAdmission, DevDriverAdmission, DevDriverRefusal, DevModule};
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::code_store::CodeStore;
-use hirsel_core_driver::driver_inventory::DriverReleaseRecipe;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::host_op::DIR_READ_ONLY;
 use hirsel_core_layout::driver_abi::inventory::{ClosedType, DriverInventory};
+use hirsel_core_layout::driver_abi::release::DriverReleaseRecipe;
 use hirsel_rt_host::driver_host::{AdmitError, HostTypes, LaunchOutcome};
 use hirsel_rt_kernel::units::HostPool;
 use std::path::{Path, PathBuf};

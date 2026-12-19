@@ -1,5 +1,5 @@
 use super::*;
-use hirsel_core_driver::native::recipe_build::ServingExecutor;
+use hirsel_code_admission::serving_executor::ServingExecutor;
 
 pub(super) fn recording_room(approvals: &Approvals) -> Result<(), Failure> {
     use crate::operator::ClassRoom;
@@ -176,7 +176,7 @@ pub(super) fn assemble<'a>(
     ad: &'a Admission,
     admitted: AdmittedRelease<'_, RuntimeRelease>,
     approvals: &Approvals,
-    executor: hirsel_core_driver::native::recipe_build::ServingExecutor,
+    executor: hirsel_code_admission::serving_executor::ServingExecutor,
     source_store: Option<PathBuf>,
     hub: Option<open_publish::Hub<'_>>,
     deadline: Instant,
@@ -190,7 +190,7 @@ pub(super) fn assemble<'a>(
     ) -> Result<Note, Failure>,
 ) -> Result<(Note, std::sync::MutexGuard<'a, ()>), Failure> {
     use super::super::objects::AssembledArtifact;
-    use hirsel_core_driver::native::recipe_build::ServingExecutor;
+    use hirsel_code_admission::serving_executor::ServingExecutor;
 
     let recording = approvals.recording;
     let memory = hirsel_core_driver::assembly_memory::Probe::enabled();
@@ -240,9 +240,9 @@ pub(super) fn assemble<'a>(
     let launch_target = verified.recipe().launch.target.clone();
     let launch_backend = verified.recipe().launch.backend;
     let launch_allowance = verified.recipe().launch.n_place;
-    let flavour = hirsel_core_driver::installation::Flavour {
+    let flavour = hirsel_pkg::installed::registration::Flavour {
         record: recording,
-        ..hirsel_core_driver::installation::Flavour::PLAIN
+        ..hirsel_pkg::installed::registration::Flavour::PLAIN
     };
     let staging = tempfile::tempdir_in(ad.state.join("assemble")).map_err(|e| unassembled(&e))?;
     let (installed, mut native) = crate::toolchain::assembly_options(

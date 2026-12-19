@@ -8,8 +8,8 @@ use crate::launcher::{Artifact, Image, PackedRelease, sealed};
 use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::limits;
 use hirsel_core_driver::code_admission::DevFrames;
-use hirsel_core_driver::driver_inventory::{DRIVER_RELEASE_RECIPE_MAGIC, DriverReleaseRecipe};
 use hirsel_core_ids::CompilerIdentity;
+use hirsel_core_layout::driver_abi::release::{DRIVER_RELEASE_RECIPE_MAGIC, DriverReleaseRecipe};
 use std::io::Read;
 use std::path::Path;
 

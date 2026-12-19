@@ -1,5 +1,5 @@
 use super::{LaunchPlan, SupplyInput};
-use hirsel_core_driver::native::recipe_build::dev_config::ClosedPlan;
+use hirsel_code_admission::dev_config::ClosedPlan;
 use hirsel_core_ids::{
     host_op::DIR_READ_ONLY,
     launch::{GrantKind, read_only_dir_path},

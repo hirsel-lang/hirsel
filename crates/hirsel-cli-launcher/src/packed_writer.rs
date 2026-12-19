@@ -4,14 +4,15 @@ use hirsel_code_admission::NativeSemantics;
 use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
 use hirsel_core_driver::{
-    NativeStop, code_admission::AdmissionStore, code_admission::Verdicts, installation::Flavour,
-    installation::Installed, native::recipe_build::PackedProduct,
-    native::recipe_build::PackedSource, native::recipe_build::packed_product,
+    NativeStop, code_admission::AdmissionStore, code_admission::Verdicts, installation::Installed,
+    native::recipe_build::PackedProduct, native::recipe_build::PackedSource,
+    native::recipe_build::packed_product,
 };
 use hirsel_core_ids::{
     CompilerIdentity, ContentHash,
     encoding::{encode_fixed, read_fixed},
 };
+use hirsel_pkg::installed::registration::Flavour;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};

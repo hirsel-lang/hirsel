@@ -7,7 +7,8 @@ use crate::launcher::{
     session::{Event, Failure, Request},
     stores::Stores,
 };
-use hirsel_core_driver::{AssemblyRecord, test_fixtures::admission::limits};
+use hirsel_code_admission::AssemblyRecord;
+use hirsel_core_driver::test_fixtures::admission::limits;
 use hirsel_core_ids::ContentHash;
 use std::{fs, time::Duration};
 

@@ -166,7 +166,7 @@ pub(crate) fn apply_memory_limit(command: &mut std::process::Command) {
 }
 
 pub(crate) fn release_process_memory() {
-    hirsel_core_driver::working_sets::release_unused_pages();
+    hirsel_working_sets::release_unused_pages();
     #[cfg(target_env = "gnu")]
     // SAFETY: glibc `malloc_trim(0)` returns free heap arenas to the OS and takes no pointers.
     unsafe {

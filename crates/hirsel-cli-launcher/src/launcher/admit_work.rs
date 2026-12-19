@@ -113,7 +113,7 @@ pub(super) fn work(
         let fail = |why| Some(Note::Failed(id, attempt, why));
         let recipe = admitted.release().recipe();
         let root = admitted.release().root();
-        use hirsel_core_driver::native::recipe_build::ServingExecutor;
+        use hirsel_code_admission::serving_executor::ServingExecutor;
         let options = NativeOptions::development(
             ad.identity,
             recipe.launch.target.clone(),

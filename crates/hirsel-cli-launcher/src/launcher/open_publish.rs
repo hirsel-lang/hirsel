@@ -1,6 +1,6 @@
 use super::super::session::{Reader, Wire, Writer};
 use super::{Failure, PublishLimits, RuntimeRelease, Source};
-use hirsel_core_driver::native::recipe_grants::EntryBinding;
+use hirsel_code_admission::recipe_grants::EntryBinding;
 use hirsel_core_ids::launch::GrantKind;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;

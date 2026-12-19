@@ -81,7 +81,7 @@ impl Drop for Planner {
 impl Planner {
     pub(super) fn open() -> Result<Self, Error> {
         let exe = hirsel_host_tools::compiler_executable()?;
-        let install = hirsel_core_driver::installation::Installed::discover(&exe)?
+        let install = hirsel_code_admission::installation::Installed::discover(&exe)?
             .ok_or("install the target-native Hirsel toolchain before provisioning a runner")?;
         let path = toolchain_target(&install.root, &install.libexec("supervisor"))?;
         for component in path.ancestors() {

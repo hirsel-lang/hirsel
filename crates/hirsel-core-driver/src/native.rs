@@ -358,15 +358,7 @@ pub mod recipe_grants {
     use serde::{Serialize, de::DeserializeOwned};
     use std::collections::BTreeSet;
 
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct EntryBinding {
-        pub kind: GrantKind,
-        pub slot: u32,
-        pub param: String,
-        pub values: Vec<String>,
-        pub policy: Option<ContentHash>,
-        pub hub: Option<hirsel_core_ir::normal::HubSchemas>,
-    }
+    pub use hirsel_code_admission::recipe_grants::EntryBinding;
 
     fn eval<T: DeserializeOwned>(request: &impl Serialize) -> T {
         type Program = dyn Fn(Vec<u8>) -> Result<Vec<u8>, String>;

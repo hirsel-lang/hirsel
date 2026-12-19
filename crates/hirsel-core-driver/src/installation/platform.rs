@@ -184,7 +184,7 @@ impl Installed {
         compiler: CompilerIdentity,
         target: &str,
     ) -> io::Result<Option<PlatformPack>> {
-        self.registration
+        self.registration()
             .platform
             .get(target)
             .map(|selection| {
@@ -303,9 +303,9 @@ impl Installed {
         );
         let selection = publish(&cache.join("platform"), &product, &options)?;
         installed
-            .registration
+            .registration_mut()
             .platform
             .insert(target.to_owned(), selection);
-        installed.registration.write(root)
+        installed.0.into_registration().write(root)
     }
 }
