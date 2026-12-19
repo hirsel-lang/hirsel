@@ -104,14 +104,19 @@ def hirsel_compiler_identity(name, x86_closure_name, inputs, input_files, input_
         visibility = ["PUBLIC"],
     )
 
-_COMPILER_WORKERS = ("archive_object", "diagnostic", "test_selection")
+_COMPILER_WORKERS = {
+    "archive_object": "hirsel-compiler",
+    "diagnostic": "hirsel-compiler",
+    "foreign_late_load": "hirsel-code-admission",
+    "test_selection": "hirsel-compiler",
+}
 
 def _eval_package_impl(ctx):
     inputs = {src.short_path: src for src in ctx.attrs.sources}
     if ctx.attrs.program in _COMPILER_WORKERS:
         # Use the compiler's module verbatim as the single closed guest module.
         name = ctx.attrs.program
-        inputs["compiler/hirsel-guest-eval/" + name + ".hirsel"] = inputs.pop("compiler/hirsel-compiler/" + name + ".hirsel")
+        inputs["compiler/hirsel-guest-eval/" + name + ".hirsel"] = inputs.pop("compiler/" + _COMPILER_WORKERS[name] + "/" + name + ".hirsel")
     tree = ctx.actions.symlinked_dir("inputs", inputs)
     package = ctx.actions.declare_output("evaluator.ir")
     producer = ctx.attrs.producer[DefaultInfo].default_outputs[0]
@@ -154,9 +159,9 @@ _EVALUATOR_MODULES = [
 ]
 
 def evaluator_packages(scratch_sh):
-    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "compute_operations", "compute_signature", "compiler_flags_plan", "cache_cli", "ci_oidc", "git_source", "dev_classes", "dev_history_desk", "dev_history_image", "dev_session_plan", "graph_delta", "package_consent", "diagnostic", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "foreign_header", "foreign_imports", "foreign_late_load", "interface_view", "request_envelope", "request_output_plan", "rebind_plan", "recipe_grants", "remote_build_plan", "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan", "environment_plan", "internal_route", "sim_boundary", "sim_flags", "test_report", "test_selection", "test_session_row", "package_report", "release_manifest", "elf_strip", "release_partition", "std_partition", "std_record_select", "std_side_select", "launch_config"]}
+    workers = {name: "compiler/hirsel-guest-eval/" + name + ".hirsel" for name in ["app_image", "submission", "module_plan", "compute_descriptor", "compute_frame", "compute_map", "compute_operations", "compute_signature", "compiler_flags_plan", "cache_cli", "ci_oidc", "git_source", "dev_classes", "dev_history_desk", "dev_history_image", "dev_session_plan", "graph_delta", "package_consent", "diagnostic", "doc_examples", "docs_library", "eval_desk_package", "eval_replay", "foreign_header", "foreign_imports", "interface_view", "request_envelope", "request_output_plan", "rebind_plan", "recipe_grants", "remote_build_plan", "remote_test_client_plan", "remote_test_snapshot_plan", "remote_test_worker_plan", "environment_plan", "internal_route", "sim_boundary", "sim_flags", "test_report", "test_selection", "test_session_row", "package_report", "release_manifest", "elf_strip", "release_partition", "std_partition", "std_record_select", "std_side_select", "launch_config"]}
     for name in _COMPILER_WORKERS:
-        workers[name] = "compiler/hirsel-compiler/" + name + ".hirsel"
+        workers[name] = "compiler/" + _COMPILER_WORKERS[name] + "/" + name + ".hirsel"
     common = ["core/core/**/*.hirsel", "compiler/hirsel-source/*.hirsel"]
     std = ["core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     tests = ["core/core/tests/**", "core/std/tests/**"]

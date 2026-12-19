@@ -74,6 +74,7 @@ pub type ServingRequest: codec {
 pub type Stop: codec =
     Needs(records: List[(String, String)], checks: List[Check])
     | Refused(String)
+    | NeedsP3(String, Hash)
 
 pub type ServingReply: codec = Plan(admit_serving.LaunchPlan) | Unplanned(Stop)
 
@@ -214,11 +215,8 @@ pub fn asked_check(why: String) -> Option[Check] {
     }
 }
 
-// The installed records the recipe in `frame` names that the request does not carry.
-fn missing(r: ServingRequest) -> Result[List[(String, String)], admission.publication.AdmissionError] {
-    let mut d = admission.publication.debit(limits(r.limits), r.root)
-    let c = admission.publication.decode_recipe_bundle(clone(r.frame), mut d)?
-    let mut out: List[(String, String)] = list.new()
+fn missing(r: ServingRequest, c: admission.publication.Candidate) -> List[(String, String)] {
+    let mut out: List[(String, String)] = []
     for pin in c.recipe.prepared {
         let p = hash_hex(pin)
         let mut found = false
@@ -227,7 +225,7 @@ fn missing(r: ServingRequest) -> Result[List[(String, String)], admission.public
         }
         if !found { list.push(mut out, (clone(c.recipe.launch.target), take p)) }
     }
-    Ok(take out)
+    take out
 }
 
 fn record(target: String, pin: String, installed: List[Installed]) -> Result[Bytes, compiler.PreparedIndexError] {
@@ -246,12 +244,25 @@ fn needs_check(take check: Check) -> Stop {
 // The release the request admits, or the installed records and the policy checks the
 // host must add to the request before it can be admitted.
 fn released(r: ServingRequest, mut reuse: admission.publication.PackHandoff) -> Result[admit_serving.Release, Stop] waits {
+    checked_release(r, None, mut reuse)
+}
+
+fn checked_release(r: ServingRequest, policy: Option[Policy], mut reuse: admission.publication.PackHandoff)
+    -> Result[admit_serving.Release, Stop] waits {
     for v in r.verdicts {
         if let Some(why) = view v.refusal {
             if std.string.starts_with(why, ASKED) { return Error(Refused("a verdict reads as an unanswered check")) }
         }
     }
-    let records = missing(r) ?=> |f| Refused(fault_text(f))
+    let mut d = admission.publication.debit(limits(r.limits), r.root)
+    let c = admission.publication.decode_recipe_bundle(clone(r.frame), mut d) ?=> |f| Refused(fault_text(f))
+    if let Some(p) = view policy {
+        if p.recording {
+            if let Some(take why) = recording_refusal(c.recipe) { return Error(Refused(take why)) }
+        }
+        require_p3(c.recipe, p)?
+    }
+    let records = missing(r, c)
     if !list.is_empty(records) { return Error(Needs(records: take records, checks: list.new())) }
     let installed = scoped fn(target: String, pin: String, _: u64, _: u64) -> Result[Bytes, compiler.PreparedIndexError] waits {
         record(target, pin, r.installed)
@@ -259,7 +270,7 @@ fn released(r: ServingRequest, mut reuse: admission.publication.PackHandoff) -> 
     let validate = scoped fn(kind: launch_grant.GrantKind, name: String, values: List[String]) -> Result[(), String] {
         answered(kind, name, values, r.verdicts)
     }
-    let got = admit_serving.admit_with_packs(clone(r.frame), r.root, limits(r.limits), installed, validate, r.packed, mut reuse)
+    let got = admit_serving.admit_candidate(take c, r.root, installed, validate, r.packed, option.is_some(policy), mut reuse, mut d)
     match got {
         Ok(take release) => Ok(take release),
         Error(admission.publication.Binding(why)) => match asked_check(why) {
@@ -274,7 +285,7 @@ fn released(r: ServingRequest, mut reuse: admission.publication.PackHandoff) -> 
 pub fn admit(r: ServingRequest) -> ServingReply waits {
     let mut reuse = admission.publication.PackHandoff(room: 0, rows: [])
     match released(r, mut reuse) {
-        Ok(release) => Plan(clone(release.plan)),
+        Ok(admit_serving.Release(plan: take plan, ..)) => Plan(take plan),
         Error(take stop) => Unplanned(take stop),
     }
 }
@@ -336,10 +347,7 @@ fn reply(verb: String, preview: bool, offline: bool, take request: Bytes) -> Res
         let o: std.codec.Codec[PackedReply] = std.codec.of()
         std.codec.encode(o, mut out, assemble_packed(r, offline)) ?=> |_| "unencodable assemble-packed reply"
     } else if verb == "admit-serving" {
-        let c: std.codec.Codec[ServingRequest] = std.codec.of()
-        let r = std.codec.decode(c, request) ?=> |_| "malformed admit-serving request"
-        let o: std.codec.Codec[ServingReply] = std.codec.of()
-        std.codec.encode(o, mut out, admit(r)) ?=> |_| "unencodable admit-serving reply"
+        return admit_wire(request)
     } else if verb == "describe-packed" {
         let c: std.codec.Codec[DescribeRequest] = std.codec.of()
         // --preview appends one codec Bytes to the normal request, including for an empty input.
