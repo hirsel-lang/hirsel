@@ -49,6 +49,7 @@ type Rows {
     free: u32,
     zero: u32,
     null_walk: u32,
+    memmove: u32,
 }
 
 // A block that continues only after zeroing `size` bytes at an allocated `block` when
@@ -65,7 +66,8 @@ fn row_of(table: List[rows.Row], symbol: String) -> u32 {
 fn memory_rows() -> Rows {
     let table = rows.table()
     Rows(alloc: row_of(table, "hirsel_core_alloc"), free: row_of(table, "hirsel_core_free_value"),
-         zero: row_of(table, "bzero"), null_walk: row_of(table, "hirsel_core_null_walk"))
+         zero: row_of(table, "bzero"), null_walk: row_of(table, "hirsel_core_null_walk"),
+         memmove: row_of(table, "memmove"))
 }
 
 // The import row that refills a spent step window.
@@ -298,8 +300,8 @@ fn word_lane(lane: u8) -> bool {
 }
 
 // The Direct step that reaches a place of `lane` `offset` bytes past its base: a
-// narrow lane is read at its width and extension, a word or layout place is the
-// address of its whole words.
+// narrow lane is read at its width and extension, a word or word-aligned layout place
+// is the address of its whole words.
 fn place_step(lane: Option[u8], offset: u64) -> Result[hcompiler.ir.Step, String] {
     if offset > 2147483647 { return Error("place offset \(offset)") }
     let word = match lane {
@@ -643,7 +645,8 @@ fn alloc(raw: Bytes, shapes: Shapes, inst: admission.publication.Instruction, mu
 
 // The Direct instructions for Core instruction `inst`, appended to the body; an
 // allocation names the split it needs.
-fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, inst: admission.publication.Instruction, places: List[Option[u8]], mut b: hcompiler.ir.Body, mut out: Out) -> Result[Option[Split], String] {
+fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, placements: Placements, inst: admission.publication.Instruction,
+               places: List[Option[u8]], mut b: hcompiler.ir.Body, mut out: Out) -> Result[Option[Split], String] {
     let t = inst.opcode
     let refs = view inst.operands.refs
     let one = match t {
@@ -682,11 +685,21 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, inst: admission.public
             Some(hcompiler.ir.Store(address: address(refs[0]), value: value(refs[1])))
         },
         14 => {
-            let zero = fresh(mut out)
             let a = hcompiler.ir.AddressId(id: out.slot_address + refs[0].id)
-            list.push(mut b.insts, hcompiler.ir.Const(result: zero, bits: 0))
-            list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
-            Some(hcompiler.ir.Store(address: a, value: zero))
+            let s: u64 = int.widen(refs[0].id)
+            let words: u64 = if s < list.len(b.slot_words) { int.widen(b.slot_words[s]) } else { 1 }
+            if words == 1 {
+                let zero = constant(mut b, mut out, 0)
+                list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
+                Some(hcompiler.ir.Store(address: a, value: zero))
+            } else {
+                list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
+                let p = fresh(mut out)
+                list.push(mut b.insts, hcompiler.ir.Locate(result: p, address: a))
+                let n = constant(mut b, mut out, words * 8)
+                import_call(mut b, out.rows.zero, false, false, [p, n], [])
+                None
+            }
         },
         17 => Some(hcompiler.ir.Call(call: hcompiler.ir.CallId(id: refs[0].id))),
         18 => {
@@ -696,6 +709,10 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, inst: admission.public
             Some(hcompiler.ir.Locate(result: value(refs[0]), address: address(refs[1])))
         },
         19 => return Ok(Some(alloc(raw, shapes, inst, mut b, mut out)?)),
+        22 | 44 => {
+            copy_bytes(raw, lb, shapes, placements, refs, mut b, mut out)?
+            None
+        },
         20 => {
             import_call(mut b, out.rows.free, true, false, [value(refs[0]), value(refs[1])], [])
             None
@@ -718,6 +735,60 @@ fn instruction(raw: Bytes, lb: Admission, shapes: Shapes, inst: admission.public
         list.push(mut b.insts, i)
     }
     Ok(None)
+}
+
+// A copy or move of `refs[2]` elements, `refs[2]` bytes or the whole of the place at
+// `refs[0]` from `refs[1]`, as a memmove, which the ranges may overlap.
+fn copy_bytes(raw: Bytes, lb: Admission, shapes: Shapes, placements: Placements, refs: List[Reference],
+        mut b: hcompiler.ir.Body, mut out: Out) -> Result[(), String] {
+    let tag = raw[refs[1].end]
+    let n = if tag == 0 {
+        let (whole, _) = place_layout(raw, shapes, placements, lb.addresses[int.widen(refs[0].id)].place_at)?
+        constant(mut b, mut out, whole)
+    } else {
+        let lane = lane_of(lb, refs[2])
+        if lane != 5 && lane != 9 { return Error("copy length on lane \(lane)") }
+        let (stride, _) = if tag == 1 {
+            place_layout(raw, shapes, placements, lb.addresses[int.widen(refs[0].id)].place_at)?
+        } else {
+            (1u64, 1u64)
+        }
+        if stride == 1 {
+            value(refs[2])
+        } else {
+            let k = constant(mut b, mut out, stride)
+            let n = fresh(mut out)
+            list.push(mut b.insts, hcompiler.ir.Binary(op: hcompiler.ir.Mul, ty: hcompiler.ir.U64, result: n,
+                                                       left: value(refs[2]), right: k, fail: None))
+            n
+        }
+    }
+    let to = fresh(mut out)
+    let from = fresh(mut out)
+    list.push(mut b.insts, hcompiler.ir.Locate(result: to, address: address(refs[0])))
+    list.push(mut b.insts, hcompiler.ir.Locate(result: from, address: address(refs[1])))
+    import_call(mut b, out.rows.memmove, false, false, [to, from, n], [])
+    Ok(())
+}
+
+// The size and alignment of a place of the type encoded at `at`, as hirsel-llvm's
+// place layout gives them: a resource or region is held by its block pointer.
+fn place_layout(raw: Bytes, shapes: Shapes, placements: Placements, at: u64) -> Result[(u64, u64), String] {
+    if let Some(lane) = place_lane(raw, at) {
+        return match lane {
+            0 | 2 | 6 => Ok((1, 1)),
+            3 | 7 => Ok((2, 2)),
+            1 | 4 | 8 | 10 => Ok((4, 4)),
+            5 | 9 | 11 | 12 => Ok((8, 8)),
+            _ => Error("vector place"),
+        }
+    }
+    if raw[at] == 0 { return Error("place of storage kind \(raw[at + 1])") }
+    let mut i = at + 1
+    let t = leb(raw, mut i)
+    if let Pointer(_) = kind_of(raw, shapes, int.narrow(t)) { return Ok((8, 8)) }
+    let Some(p) = placements[t] else { return Error("place of unplaced t\(t)") }
+    Ok((p.size, p.align))
 }
 
 fn cause(raw: Bytes, row: admission.publication.TableRow) -> Result[hcompiler.ir.Cause, String] {
@@ -830,19 +901,39 @@ fn places(raw: Bytes, m: admission.publication.Module, lb: Admission, placements
             base = loaded
         }
         let step = count(list.len(b.steps))
-        list.push(mut b.steps, place_step(lane, segments[last])?)
+        if lane == None && segments[last] % 8 != 0 {
+            let offset = fresh(mut out)
+            list.push(mut prelude, Emit(hcompiler.ir.Const(result: offset, bits: segments[last])))
+            list.push(mut b.steps, hcompiler.ir.Byte(offset))
+        } else {
+            list.push(mut b.steps, place_step(lane, segments[last])?)
+        }
         list.push(mut out.preludes, prelude)
         list.push(mut b.addresses, hcompiler.ir.AddressRow(base: hcompiler.ir.ValueBase(base),
                                                            steps: hcompiler.ir.Range(start: step, len: 1)))
     }
     for s in 0u64 .. list.len(lb.slots) {
-        let Some(lane) = place_lane(raw, lb.slots[s].place_at) else { return Error("layout slot") }
-        if lane > 12 { return Error("vector slot") }
-        list.push(mut lanes, Some(lane))
+        let place = lb.slots[s].place_at
+        let lane = place_lane(raw, place)
+        let words = match lane {
+            Some(l) if l > 12 => return Error("vector slot"),
+            Some(_) => 1u64,
+            None => {
+            let (size, align) = place_layout(raw, shapes, placements, place)?
+            if align > 8 { return Error("slot aligned to \(align)") }
+            if size > hcompiler.x86_64.FRAME_LIMIT { return Error("slot of \(size) bytes") }
+            if size == 0 { 1 } else { (size + 7) / 8 }
+        },
+        }
+        list.push(mut b.slot_words, int.narrow(words))
+        list.push(mut lanes, lane)
         list.push(mut b.addresses, hcompiler.ir.AddressRow(
             base: hcompiler.ir.SlotBase(hcompiler.ir.SlotId(id: count(s))),
             steps: hcompiler.ir.Range(start: 0, len: 0),
         ))
+    }
+    while list.len(b.slot_words) > 0 && b.slot_words[list.len(b.slot_words) - 1] == 1 {
+        let _ = list.pop(mut b.slot_words)
     }
     for r in loads {
         list.push(mut lanes, Some(12u8))
@@ -947,7 +1038,7 @@ fn body(raw: Bytes, m: admission.publication.Module, f: admission.publication.Fu
         let mut params = pooled(mut b, blk.params.refs, 0, list.len(blk.params.refs))
         let mut start = list.len(b.insts)
         for k in blk.insts.start .. blk.insts.end {
-            let Some(split) = instruction(raw, lb, shapes, lb.instructions[k], lanes, mut b, mut out)? else { continue }
+            let Some(split) = instruction(raw, lb, shapes, placements, lb.instructions[k], lanes, mut b, mut out)? else { continue }
             match split {
                 Zeroed(block: p, size: n) => {
                     let fill = new_block(mut out)
