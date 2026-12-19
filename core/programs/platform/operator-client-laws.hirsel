@@ -1,0 +1,331 @@
+@test
+fn operator_client_bounds_multipart() -> Result[(), ()] {
+    let mut parts = Parts(total: None, whole: list.new())
+    let frame = option.unwrap(encode_answer(PartAnswer(65537, 0, b"x"), MAX_FRAME))
+    let Error(Malformed) = accept_frame(mut parts, frame, 65536) else {
+        fail("unbounded multipart")
+    }
+    assert(list.capacity(parts.whole) == 0)
+    Ok(())
+}
+
+fn client_frame(take answer: Answer) -> Bytes {
+    option.unwrap(encode_answer(answer, MAX_FRAME))
+}
+
+fn client_packet(body: Bytes) -> Bytes {
+    let mut packet: Bytes = list.new()
+    std.codec.put_u32(mut packet, int.narrow(list.len(body)))
+    list.append(mut packet, body)
+    take packet
+}
+
+fn reject_part(mut parts: Parts, take answer: Answer) {
+    let Error(Malformed) = accept_frame(mut parts, client_frame(take answer), 1024) else {
+        fail("bad continuation accepted")
+    }
+}
+
+@test
+fn operator_client_orders_parts() -> Result[(), ()] {
+    let mut parts = Parts(total: None, whole: list.new())
+    let body = client_frame(CatalogAnswer(23, 71))
+    let n = list.len(body)
+    reject_part(mut parts, PartAnswer(n, 1, b"x"))
+    reject_part(mut parts, PartAnswer(n, 0, b""))
+    reject_part(mut parts, PartAnswer(1, 0, b"xx"))
+    let start = client_frame(PartAnswer(n, 0, clone(list.slice(body, 0, 3))))
+    let Ok(None) = accept_frame(mut parts, start, 1024) else {
+        fail("partial delivery")
+    }
+    reject_part(mut parts, PartAnswer(n, 0, b"x"))
+    reject_part(mut parts, PartAnswer(n, 4, b"x"))
+    reject_part(mut parts, PartAnswer(n + 1, 3, b"x"))
+    reject_part(mut parts, ErrorAnswer(DeniedClass, "injected"))
+    let end = client_frame(PartAnswer(n, 3, clone(list.slice(body, 3, n))))
+    let Ok(Some(CatalogAnswer(23, 71))) = accept_frame(mut parts, end, 1024) else {
+        fail("missing complete reply")
+    }
+    let mut outer = Parts(total: None, whole: list.new())
+    let nested = client_frame(PartAnswer(1, 0, b"x"))
+    reject_part(mut outer, PartAnswer(list.len(nested), 0, take nested))
+    Ok(())
+}
+
+type ClientPeer: send {
+    port: Served[NetOp],
+    input: Bytes,
+    stop: Option[NetError],
+    writes: Sender[Bytes],
+}
+
+fn serve_client_peer(take peer: ClientPeer) waits {
+    let ClientPeer(port: take incoming, input: take wire, stop, writes: take writes) = take peer
+    let mut port = take incoming
+    let mut at = 0u64
+    while let Some(take next) = provide.next(mut port) {
+        let mut call = take next
+        let reply: NetReply = match provide.net_op(call) {
+            ConnectUnix(root: 5, path: 13) => UnixSocket(1),
+            Send(socket: 1, prefix, tail) => {
+                let mut packet: Bytes = list.with_capacity(prefix + tail)
+                provide.payload(call, 1, mut packet)
+                provide.payload(call, 2, mut packet)
+                result.unwrap(channel.send(writes, take packet))
+                Count(prefix + tail)
+            },
+            Recv(socket: 1, room, max) => {
+                if let Some(e) = stop {
+                    Failed(e)
+                } else {
+                    let n = order.min(2, order.min(order.min(room, max), list.len(wire) - at))
+                    let _ = provide.fill(mut port, mut call, list.slice(wire, at, at + n))
+                    at += n
+                    Count(n)
+                }
+            },
+            Released(..) => continue,
+            _ => fail("unexpected client operation"),
+        }
+        result.unwrap(provide.reply(mut port, take call, provide.net_reply(take reply)))
+    }
+}
+
+fn read_fixture(
+    tasks: Tasks,
+    take input: Bytes,
+    stop: Option[NetError],
+) -> Result[RevisionStatus, ClientError] waits {
+    let (network, take port) = provide.net(bytes 65536)
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 262144,
+        ClientPeer(port: take port, input: take input, stop, writes: take tx),
+        serve_client_peer,
+    )
+    let client = unix_client(network, "state", CatalogStore(hi: 15, lo: 22), 1024)
+    let answer = revision_status(client, b"d", Never)
+    let _ = task.cancel_join(take server)
+    let request = ask_bytes(PinnedAsk(15, 22, ask_bytes(DeploymentStatusAsk(b"d"))))
+    assert(result.unwrap(channel.try_receive(rx)) == client_packet(request))
+    take answer
+}
+
+@test
+fn operator_client_distinguishes_failures(tasks: Tasks) -> Result[(), ()] waits {
+    let valid = client_frame(DeploymentStatusAnswer(b"d", true, list.new()))
+    let Ok(
+        RevisionStatus(current: true, ..),
+    ) = read_fixture(tasks, client_packet(valid), None) else {
+        fail("fragmented frame")
+    }
+    let Error(Exchange(Unavailable)) = read_fixture(tasks, b"", Some(Reset)) else {
+        fail("reset")
+    }
+    let Error(Exchange(Cancelled)) = read_fixture(tasks, b"", Some(Aborted)) else {
+        fail("cancel")
+    }
+    let Error(Exchange(Malformed)) = read_fixture(tasks, b"\xff\xff\xff\xff", None) else {
+        fail("oversize header")
+    }
+    let other = client_frame(DeploymentStatusAnswer(b"e", true, list.new()))
+    let Error(Exchange(Malformed)) = read_fixture(tasks, client_packet(other), None) else {
+        fail("different operation")
+    }
+    let denied = client_frame(ErrorAnswer(DeniedClass, "refused"))
+    let Error(
+        Refusal(DeniedClass, "refused"),
+    ) = read_fixture(tasks, client_packet(denied), None) else {
+        fail("refusal")
+    }
+    let conflict = client_frame(ErrorAnswer(ConflictClass, "changed"))
+    let Error(Conflict("changed")) = read_fixture(tasks, client_packet(conflict), None) else {
+        fail("catalog change")
+    }
+    Ok(())
+}
+
+@test
+fn operator_client_records_before_sending(tasks: Tasks) -> Result[(), ()] waits {
+    let (network, take port) = provide.net(bytes 65536)
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(3)
+    let server = task.spawn(
+        tasks,
+        bytes 262144,
+        ClientPeer(port: take port, input: b"", stop: Some(Reset), writes: channel.sender(tx)),
+        serve_client_peer,
+    )
+    let catalog = CatalogStore(hi: 15, lo: 22)
+    let client = unix_client(network, "state", catalog, 1024)
+    let plan = DeploymentPlan(
+        name: "demo",
+        previous: None,
+        parallel: 1,
+        roots: list.new(),
+        installation: None,
+    )
+    let Error(NotRecorded) = save_revision(
+        client,
+        plan,
+        scoped fn(op: Operation) -> bool waits {
+            false
+        },
+        Never,
+    ) else {
+        fail("unrecorded request sent")
+    }
+    let Error(
+        UnknownOutcome(id, Unavailable),
+    ) = save_revision(
+        client,
+        plan,
+        scoped fn(op: Operation) -> bool waits {
+            assert(op.id == revision_digest(catalog, plan))
+            result.unwrap(channel.send(tx, clone(op.intent)))
+            true
+        },
+        Never,
+    ) else {
+        fail("lost reply")
+    }
+    let _ = task.cancel_join(take server)
+    assert(id == revision_digest(catalog, plan))
+    let expected = ask_bytes(PinnedAsk(15, 22, ask_bytes(DeploymentSaveAsk(clone(plan)))))
+    assert(result.unwrap(channel.try_receive(rx)) == expected)
+    assert(result.unwrap(channel.try_receive(rx)) == client_packet(expected))
+    if let Ok(_) = channel.try_receive(rx) {
+        fail("duplicate send")
+    }
+    Ok(())
+}
+
+fn law_signer(seed: String, usage: String) -> Secret[Bytes] {
+    let mut key = result.unwrap(std.hex.decode_string("302e020100300506032b657004220420"))
+    list.append(mut key, result.unwrap(std.hex.decode_string(seed)))
+    result.unwrap(secret.seal(take key, usage))
+}
+
+fn peer_key() -> Bytes {
+    result
+        .unwrap(std.hex.decode_string(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    ))
+}
+
+fn user_key() -> Bytes {
+    result
+        .unwrap(std.hex.decode_string(
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    ))
+}
+
+fn operator_wire_peer(take job: (UdpSocket, Clock, u64, Random)) -> bool waits {
+    let (take sock, clock, deadline, random) = take job
+    let mut socket = take sock
+    let mut limits = client_transport()
+    limits.max_streams_bidi = 1
+    let profile = quic.ListenerProfile(identity: None, transport: take limits)
+    let mut ep = result
+        .unwrap(quic.endpoint(random, result.unwrap(client_config(random)), [take profile]))
+    let server_key = law_signer(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "tls_serve",
+    )
+    result.unwrap(quic.listen_raw(mut ep, "hirsel-operator/1", peer_key(), server_key))
+    let mut request: Bytes = list.with_capacity(1024)
+    let expected = client_packet(ask_bytes(PinnedAsk(15, 22, ask_bytes(DeploymentStatusAsk(b"d")))))
+    while host.mono_ns(clock) < deadline {
+        let mut events: List[quic.Event] = list.new()
+        result.unwrap(quic.drive(mut ep, clock, mut socket, mut events, deadline))
+        for event in events {
+            match event {
+                Readable(c: c, s: s, early_data: early) => {
+                    assert(!early && quic.peer_raw_key(ep, c) == Some(user_key()))
+                    let _ = result.unwrap(quic.read(mut ep, c, s, mut request))
+                    if list.len(request) >= list.len(expected) {
+                        assert(request == expected)
+                        let reply = client_packet(client_frame(DeploymentStatusAnswer(
+                            b"d",
+                            true,
+                            list.new(),
+                        )))
+                        assert(
+                            result.unwrap(quic.write(mut ep, c, s, reply, true)) == list.len(reply),
+                        )
+                        let mut sent: List[quic.Event] = list.new()
+                        result
+                            .unwrap(quic.drive(
+                            mut ep,
+                            clock,
+                            mut socket,
+                            mut sent,
+                            host.mono_ns(clock),
+                        ))
+                        return true
+                    }
+                },
+                Closed(..) => fail("Wire peer closed before receiving a request"),
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+@test
+fn operator_client_pinned_wire(
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (
+        take socket,
+        address,
+    ) = result.unwrap(host.udp_bind(network, std.net.localhost(0), net.udp_defaults()))
+    let deadline = host.mono_ns(clock) + 5000000000
+    let peer = task.spawn(
+        tasks,
+        bytes 16777216,
+        (take socket, clock, deadline, random),
+        operator_wire_peer,
+    )
+    let key = law_signer(
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "sign(ed25519)",
+    )
+    let mut derived: Bytes = list.with_capacity(32)
+    let _ = result.unwrap(secret.public_key(key, Ed25519, mut derived))
+    assert(derived == user_key())
+    let client = result
+        .unwrap(wire_client(
+        network,
+        random,
+        address,
+        peer_key(),
+        user_key(),
+        key,
+        CatalogStore(hi: 15, lo: 22),
+        1024,
+    ))
+    let answer = revision_status(client, b"d", At(clock, deadline))
+    let served = task.join(take peer)
+    if !result.unwrap(take served) {
+        match answer {
+            Error(Exchange(WireUnavailable(SocketOpen))) => fail("socket"),
+            Error(Exchange(WireUnavailable(EndpointSetup))) => fail("endpoint"),
+            Error(Exchange(WireUnavailable(ClientIdentity))) => fail("identity"),
+            Error(Exchange(WireUnavailable(HandshakeSetup))) => fail("TLS setup"),
+            Error(Exchange(WireUnavailable(HandshakeIO))) => fail("handshake I/O"),
+            Error(Exchange(WireUnavailable(PeerClosed))) => fail("peer"),
+            Error(Exchange(WireUnavailable(DialTimeout))) => fail("handshake timeout"),
+            Error(Exchange(WireUnavailable(StreamOpen))) => fail("stream open"),
+            _ => fail("client did not deliver the request"),
+        }
+    }
+    let Ok(RevisionStatus(current: true, ..)) = answer else {
+        fail("pinned Wire exchange")
+    }
+    Ok(())
+}

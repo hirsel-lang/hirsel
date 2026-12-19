@@ -1,0 +1,256 @@
+pub opaque type OperatorClient {
+    route: Route,
+    catalog: CatalogStore,
+    reply_bytes: u64,
+}
+
+type Route = Local(Net, String, String) | Remote(Wire)
+
+type Wire {
+    network: Net,
+    random: Random,
+    peer: Addr,
+    pin: Bytes,
+    public: Bytes,
+    signer: Secret[Bytes],
+}
+
+pub type ExchangeFailure =
+    Unavailable
+    | Cancelled
+    | Malformed
+    | ReplyCapacity
+    | WireUnavailable(WireStage)
+
+pub type WireStage =
+    SocketOpen
+    | EndpointSetup
+    | HandshakeSetup
+    | ClientIdentity
+    | HandshakeIO
+    | PeerClosed
+    | DialTimeout
+    | StreamOpen
+
+pub type ClientError =
+    Exchange(ExchangeFailure)
+    | Refusal(Class, String)
+    | Conflict(String)
+    | NotRecorded
+    | UnknownOutcome(Bytes, ExchangeFailure)
+
+pub fn unix_client(
+    network: Net,
+    state: String,
+    catalog: CatalogStore,
+    reply_bytes: u64,
+) -> OperatorClient {
+    OperatorClient(route: Local(network, clone(state), "operator.sock"), catalog, reply_bytes)
+}
+
+pub fn wire_client(
+    network: Net,
+    random: Random,
+    peer: Addr,
+    pin: Bytes,
+    public: Bytes,
+    signer: Secret[Bytes],
+    catalog: CatalogStore,
+    reply_bytes: u64,
+) -> Result[OperatorClient, ClientError] {
+    if peer.port == 0 || ed25519.weak_point(pin) || ed25519.weak_point(public) {
+        return Error(Exchange(Unavailable))
+    }
+    let wire = Wire(
+        network,
+        random,
+        peer,
+        pin: clone(pin),
+        public: clone(public),
+        signer: secret.share(signer),
+    )
+    Ok(OperatorClient(route: Remote(take wire), catalog, reply_bytes))
+}
+
+type Parts {
+    total: Option[u64],
+    whole: Bytes,
+}
+
+fn accept_frame(
+    mut parts: Parts,
+    body: Bytes,
+    cap: u64,
+) -> Result[Option[Answer], ExchangeFailure] {
+    if list.len(body) > order.min(MAX_FRAME, cap) {
+        return Error(Malformed)
+    }
+    let codec: std.codec.Codec[Answer] = std.codec.of()
+    let decoded = std.codec.decode(codec, body) ?=> |_| Malformed
+    match take decoded {
+        PartAnswer(n, offset, take chunk) => {
+            if n > cap
+                || offset != list.len(parts.whole)
+                || offset > n
+                || list.len(chunk) == 0
+                || list.len(chunk) > n - offset {
+                return Error(Malformed)
+            }
+            if let Some(expected) = parts.total {
+                if n != expected {
+                    return Error(Malformed)
+                }
+            } else {
+                list.try_reserve(mut parts.whole, n) ?=> |_| ReplyCapacity
+                parts.total = Some(n)
+            }
+            list.append(mut parts.whole, chunk)
+            if list.len(parts.whole) < n {
+                return Ok(None)
+            }
+            match std.codec.decode(codec, parts.whole) {
+                Ok(PartAnswer(..)) | Error(_) => Error(Malformed),
+                Ok(take complete) => Ok(Some(take complete)),
+            }
+        },
+        take answer => {
+            if option.is_some(parts.total) {
+                return Error(Malformed)
+            }
+            Ok(Some(take answer))
+        },
+    }
+}
+
+fn bounded_ask(ask: Ask) -> Result[Bytes, ExchangeFailure] {
+    let codec: std.codec.Codec[Ask] = std.codec.of()
+    let n = std.codec.encoded_len(codec, ask) ?=> |_| ReplyCapacity
+    if n > MAX_FRAME {
+        return Error(ReplyCapacity)
+    }
+    let mut body: Bytes = list.new()
+    list.try_reserve(mut body, n) ?=> |_| ReplyCapacity
+    let _ = std.codec.encode_bounded(codec, mut body, ask, n) ?=> |_| ReplyCapacity
+    Ok(take body)
+}
+
+fn pinned(client: OperatorClient, take ask: Ask) -> Result[Bytes, ClientError] {
+    let inner = bounded_ask(ask) ?=> |e| Exchange(e)
+    Ok(bounded_ask(PinnedAsk(client.catalog.hi, client.catalog.lo, take inner)) ?=> |e| Exchange(e))
+}
+
+fn uncertain(id: Option[Bytes], why: ExchangeFailure) -> ClientError {
+    match id {
+        Some(operation) => UnknownOutcome(clone(operation), why),
+        None => Exchange(why),
+    }
+}
+
+fn request(
+    client: OperatorClient,
+    body: Bytes,
+    id: Option[Bytes],
+    until: Until,
+) -> Result[Answer, ClientError] waits {
+    let mut link = connect(client.route, until) ?=> |e| Exchange(e)
+    let received = converse(mut link, body, client.reply_bytes, until)
+    if let WireLink(mut s) = link {
+        quic.close(mut s.endpoint, s.connection, 0, b"")
+        let mut events: List[quic.Event] = list.new()
+        let _ = quic.drive(mut s.endpoint, s.clock, mut s.socket, mut events, host.mono_ns(s.clock))
+    }
+    let reply = received ?=> |e| uncertain(id, e)
+    match take reply {
+        ErrorAnswer(ConflictClass, take text) => Error(Conflict(take text)),
+        ErrorAnswer(take kind, take text) => Error(Refusal(take kind, take text)),
+        take answer => Ok(take answer),
+    }
+}
+
+pub type RevisionStatus {
+    current: bool,
+    members: List[DeploymentReceipt],
+}
+
+pub fn revision_status(
+    client: OperatorClient,
+    digest: Bytes,
+    until: Until,
+) -> Result[RevisionStatus, ClientError] waits {
+    let body = pinned(client, DeploymentStatusAsk(clone(digest)))?
+    match request(client, body, None, until)? {
+        DeploymentStatusAnswer(
+            id,
+            current,
+            take members,
+        ) if id == digest => Ok(RevisionStatus(current, members: take members)),
+        _ => Error(Exchange(Malformed)),
+    }
+}
+
+pub fn revision_digest(catalog: CatalogStore, plan: DeploymentPlan) -> Bytes {
+    let codec: std.codec.Codec[(String, CatalogStore, DeploymentPlan)] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut raw,
+        ("hirsel.host.deployment.plan.v1", catalog, clone(plan)),
+    ))
+    let digest = std.sha256.hash(raw)
+    clone(bytebuf.view_inline(digest, 0, 32))
+}
+
+pub type Operation: codec + send {
+    id: Bytes,
+    intent: Bytes,
+}
+
+pub type Saved = Revision(Bytes) | AlreadyInstalled(Bytes) | AlreadySelected(Bytes, Bytes)
+
+/// The recorder must durably bind the operation ID to this exact intent before returning true.
+pub fn save_revision(
+    client: OperatorClient,
+    plan: DeploymentPlan,
+    record: scoped fn(Operation) -> bool waits,
+    until: Until,
+) -> Result[Saved, ClientError] waits {
+    let intent = pinned(client, DeploymentSaveAsk(clone(plan)))?
+    let digest = revision_digest(client.catalog, plan)
+    let id = match view plan.installation {
+        Some(install) => clone(install.operation),
+        None => clone(digest),
+    }
+    let op = Operation(id: take id, intent: take intent)
+    if !record(op) {
+        return Error(NotRecorded)
+    }
+    match request(client, op.intent, Some(clone(op.id)), until)? {
+        DeploymentSavedAnswer(take saved) if saved == digest => Ok(Revision(take saved)),
+        AlreadyAtAnswer(take recipe, take root) => {
+            if let Some(install) = view plan.installation {
+                if list.len(recipe) == 0 && root == install.root {
+                    return Ok(AlreadyInstalled(take root))
+                }
+            } else if list.len(root) == 32 && (list.len(recipe) == 0 || list.len(recipe) == 32) {
+                return Ok(AlreadySelected(take recipe, take root))
+            }
+            Error(UnknownOutcome(clone(op.id), Malformed))
+        },
+        _ => Error(UnknownOutcome(clone(op.id), Malformed)),
+    }
+}
+
+pub fn exchange(
+    network: Net,
+    root: String,
+    path: String,
+    ask: Ask,
+    reply_bytes: u64,
+    until: Until,
+) -> Option[Answer] waits {
+    let body = result.ok(bounded_ask(ask))?
+    let route: Route = Local(network, clone(root), clone(path))
+    let mut link = result.ok(connect(route, until))?
+    result.ok(converse(mut link, body, reply_bytes, until))
+}
