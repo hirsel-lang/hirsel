@@ -265,13 +265,19 @@ prepared_issue_test:
 .hidden prepared_issue_test_fixture
 prepared_issue_test_fixture:
     mov edx, 2
+    jmp .Lissue
+.globl prepared_issue_piped
+.hidden prepared_issue_piped
+prepared_issue_piped:
+    mov edx, 3
 .Lissue:
     push rbx
     push r12
     push r13
     push r14
     push r15
-    sub rsp, 192
+    sub rsp, 208
+    mov qword ptr [rsp + 192], -1
     mov r15, rdx
     mov r12, rdi
     mov r13, rsi
@@ -308,6 +314,8 @@ prepared_issue_test_fixture:
     cmp eax, 0x2f
     jne .Lissue_close
     xor ebx, ebx
+    cmp r15, 3
+    je .Lissue_make_stdin
     cmp r15, 2
     jne .Lissue_spawn
     mov rbx, [r12 + 40]
@@ -328,11 +336,61 @@ prepared_issue_test_fixture:
     and eax, 0xf000
     cmp eax, 0x4000                # S_IFDIR
     jne .Lissue_close
+    jmp .Lissue_spawn
+.Lissue_make_stdin:
+    mov dword ptr [rsp], 0x00006e69 # "in\0\0"
+    mov rdi, rsp
+    mov esi, 9                     # MFD_CLOEXEC | MFD_NOEXEC_SEAL
+    mov eax, 319
+    syscall
+    test rax, rax
+    js .Lissue_close
+    cmp rax, 3
+    jb .Lissue_close_stdin_bad
+    mov [rsp + 192], rax
+    mov rcx, [r12 + 48]            # stdin_len
+    test rcx, rcx
+    jz .Lissue_stdin_seek
+    xor r8d, r8d                   # offset
+.Lissue_stdin_write:
+    mov edi, [rsp + 192]
+    mov rsi, [r12 + 40]
+    add rsi, r8
+    mov rdx, [r12 + 48]
+    sub rdx, r8
+    mov eax, 1                     # write
+    syscall
+    cmp rax, -4                    # EINTR
+    je .Lissue_stdin_write
+    test rax, rax
+    jle .Lissue_close
+    add r8, rax
+    cmp r8, [r12 + 48]
+    jb .Lissue_stdin_write
+.Lissue_stdin_seek:
+    mov edi, [rsp + 192]
+    xor esi, esi
+    xor edx, edx                   # SEEK_SET
+    mov eax, 8                     # lseek
+    syscall
+    test rax, rax
+    js .Lissue_close
+    jmp .Lissue_spawn
+.Lissue_close_stdin_bad:
+    mov edi, eax
+    mov eax, 3
+    syscall
+    jmp .Lissue_close
 .Lissue_spawn:
     mov rdi, rsp
     xor eax, eax
     mov ecx, 24
     rep stosq
+    mov rax, [rsp + 192]
+    test rax, rax
+    js .Lissue_no_stdin_fd
+    mov [rsp + 32], rax
+.Lissue_no_stdin_fd:
     test r15, r15
     setne al
     movzx eax, al
@@ -370,11 +428,18 @@ prepared_issue_test_fixture:
     mov rax, [rsp + 112]
     mov [r13 + 16], rax
 .Lissue_close:
+    mov rax, [rsp + 192]
+    test rax, rax
+    js .Lissue_close_img
+    mov edi, eax
+    mov eax, 3
+    syscall
+.Lissue_close_img:
     mov edi, r14d
     mov eax, 3
     syscall
 .Lissue_done:
-    add rsp, 192
+    add rsp, 208
     pop r15
     pop r14
     pop r13

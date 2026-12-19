@@ -206,6 +206,13 @@ def owner_units(
         ("dev_cli", (HERE / "prepared_dev.hirsel").read_bytes()),
         ("evaluator.mcp_schema", (ROOT / "compiler/hirsel-guest-eval/mcp_schema.hirsel").read_bytes()),
         ("mcp_cli", (HERE / "prepared_mcp.hirsel").read_bytes()),
+        ("std.check", (ROOT / "core/std/check.hirsel").read_bytes()),
+        ("pack", (ROOT / "tools/compiler_cycle/hirsel-build-cache/pack.hirsel").read_bytes()),
+        ("cache_auth", (ROOT / "tools/compiler_cycle/hirsel-build-cache/auth.hirsel").read_bytes()),
+        ("checker_scope", (ROOT / "tools/compiler_cycle/hirsel-build-cache/checker_scope.hirsel").read_bytes()),
+        ("root_state", (ROOT / "tools/compiler_cycle/hirsel-build-cache/root_state.hirsel").read_bytes()),
+        ("self_host", (HERE / "prepared_build_cache.hirsel").read_bytes()),
+        ("self_host", (HERE / "prepared_self_host.hirsel").read_bytes()),
         ("pinned", pinned),
     ]
 
@@ -230,6 +237,7 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
                    ".Lopen_installed_file", ".Linstalled_dir_path", ".Lissue_installed", ".Lissue_libexec",
                    "prepared_parallelism", "prepared_poll_ready",
                    ".Lopen_readonly_dir", ".Lstat_dir", ".Lopen_default_store",
+                   ".Lissue_piped",
                    ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace",
                    ".Lgen_image", ".Lgen_named", ".Lgen_slot", ".Lgen_compiler",
                    ".Lgen_home", ".Lgen_open", ".Lgen_dir_meta", ".Lgen_file_meta", ".Lgen_inherit")
@@ -367,7 +375,7 @@ def launcher(cache, work):
     )
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
-        "36d18da578768b330b7074823f2699b833514d2d51849cee475868869fc58a8c",
+        "23664f0f825336b4c999a46c2072ec170e489e583fef343833f47f7082bb9efd",
         "f44364bab39479c8b0eb9e4c7d669eebbc751de19d7ac03427d8797d971ac441",
         "26544751dcf0968982c5f1e30bdb63680fac0ade341a4095e63f4d1e2ea97eba",
     ):

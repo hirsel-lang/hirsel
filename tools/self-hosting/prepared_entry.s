@@ -257,6 +257,58 @@ _start:
 .Lopen_default_store:
     jmp prepared_open_default_store
 
+.Lissue_piped:
+    cmp qword ptr [r9 + 8], 2
+    jne .Lip_denied
+    mov rax, [r8 + 8]
+    cmp rax, 67108864
+    ja .Lip_denied
+    push rbx
+    sub rsp, 64
+    mov rbx, rdi
+    mov r10, [r9]
+    mov rax, [r10]
+    mov [rsp + 8], rax
+    mov rax, [r10 + 8]
+    mov [rsp + 16], rax
+    mov [rsp + 24], rdx
+    mov [rsp + 32], rcx
+    mov rax, [r8]
+    mov [rsp + 40], rax
+    mov rax, [r8 + 8]
+    mov [rsp + 48], rax
+    mov rdi, rsi
+    mov esi, 1030
+    mov edx, 3
+    mov eax, 72
+    syscall
+    test rax, rax
+    js .Lip_dup_err
+    mov [rsp], rax
+    mov rdi, rsp
+    mov rsi, rbx
+    call prepared_issue_piped
+    add rsp, 64
+    pop rbx
+    ret
+.Lip_dup_err:
+    neg rax
+    mov qword ptr [rbx], 1
+    mov qword ptr [rbx + 8], 3
+    mov [rbx + 16], rax
+    mov qword ptr [rbx + 24], 0
+    xor edx, edx
+    add rsp, 64
+    pop rbx
+    ret
+.Lip_denied:
+    mov qword ptr [rdi], 1
+    mov qword ptr [rdi + 8], 0
+    mov qword ptr [rdi + 16], 0
+    mov qword ptr [rdi + 24], 0
+    xor edx, edx
+    ret
+
 .section .note.GNU-stack,"",@progbits
 
 .section .rodata,"a",@progbits

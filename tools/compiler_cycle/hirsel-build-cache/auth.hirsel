@@ -1,0 +1,244 @@
+// Controller-authenticated format-3 `.hpack` sealing, verification, and component key derivation.
+// Implements RFC 2104 HMAC-SHA256 directly over `std.sha256` with constant-time tag comparison.
+
+pub const MAX_PACK_BYTES: u64 = 67108864
+
+const MIN_PACK_BYTES: u64 = 184
+
+const PACK_TAIL_BYTES: u64 = 72
+
+const PACK_AUTH_BYTES: u64 = 88
+
+fn word_le(mut sha: std.sha256.Sha256, value: u64) noalloc {
+    for i in 0u64 .. 8 {
+        std.sha256.add_byte(mut sha, int.truncate(value >> (8 * i)))
+    }
+}
+
+fn hash_bytes_field(mut sha: std.sha256.Sha256, data: Bytes) noalloc {
+    word_le(mut sha, list.len(data))
+    std.sha256.add(mut sha, data, 0, list.len(data))
+}
+
+fn hash_str_field(mut sha: std.sha256.Sha256, text: String) noalloc {
+    hash_bytes_field(mut sha, string.as_bytes(text))
+}
+
+pub fn inline32_to_bytes(hash: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut out, hash[i])
+    }
+    take out
+}
+
+pub fn hmac_sha256(key: Bytes, msg: Bytes) -> Inline[u8, 32] noalloc {
+    let mut kblock: Inline[u8, 64] = [0; 64]
+    let klen = list.len(key)
+    if klen > 64 {
+        let hashed = std.sha256.hash(key)
+        for i in 0u64 .. 32 {
+            kblock[i] = hashed[i]
+        }
+    } else {
+        for i in 0u64 .. klen {
+            kblock[i] = key[i]
+        }
+    }
+    let mut inner = std.sha256.start()
+    for i in 0u64 .. 64 {
+        std.sha256.add_byte(mut inner, kblock[i] ^ 0x36u8)
+    }
+    std.sha256.add(mut inner, msg, 0, list.len(msg))
+    let inner_hash = std.sha256.finish(inner)
+
+    let mut outer = std.sha256.start()
+    for i in 0u64 .. 64 {
+        std.sha256.add_byte(mut outer, kblock[i] ^ 0x5cu8)
+    }
+    for i in 0u64 .. 32 {
+        std.sha256.add_byte(mut outer, inner_hash[i])
+    }
+    std.sha256.finish(outer)
+}
+
+pub fn constant_time_eq(a: Bytes, b: Bytes) -> bool noalloc {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    let mut diff = 0u8
+    for i in 0u64 .. n {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+pub fn subkey(master: Bytes, scope: Bytes) -> Option[Inline[u8, 32]] {
+    if list.len(master) != 32 || list.len(scope) != 32 {
+        return None
+    }
+    let domain = string.as_bytes("hirsel.build-cache.subkey.v1")
+    let mut msg: Bytes = list.with_capacity(list.len(domain) + 1 + 32)
+    list.append(mut msg, domain)
+    list.push(mut msg, 0u8)
+    list.append(mut msg, scope)
+    Some(hmac_sha256(master, msg))
+}
+
+pub fn pack_tag(master: Bytes, scope: Bytes, root: Bytes) -> Option[Inline[u8, 32]] {
+    if list.len(root) != 32 {
+        return None
+    }
+    let sk = subkey(master, scope)?
+    Some(hmac_sha256(inline32_to_bytes(sk), root))
+}
+
+pub fn extract_root_and_tag(raw: Bytes) -> Option[(Bytes, Bytes)] {
+    let size = list.len(raw)
+    if size < MIN_PACK_BYTES {
+        return None
+    }
+    if list.compare_bytes(list.slice(raw, 0, 8), b"HIRSELPK") != Equal {
+        return None
+    }
+    if list.compare_bytes(list.slice(raw, size - 8, size), b"HPACKEND") != Equal {
+        return None
+    }
+    let tail = size - PACK_TAIL_BYTES
+    let auth = tail - PACK_AUTH_BYTES
+    let root = clone(list.slice(raw, tail + 24, tail + 56))
+    let tag = clone(list.slice(raw, auth + 56, auth + 88))
+    Some((take root, take tag))
+}
+
+pub fn seal_record(
+    master: Bytes,
+    scope: Bytes,
+    key: Bytes,
+    body: Bytes,
+    max_bytes: u64,
+) -> Result[Bytes, String] {
+    if list.len(master) != 32 || list.len(scope) != 32 || list.len(key) != 32 {
+        return Error("master, scope, and key must be 32 bytes")
+    }
+    let entry = pack.RecordInput(name: clone(key), body: clone(body))
+    let unsealed = match pack.write_unsealed_records(scope, [entry], max_bytes, 1) {
+        Ok(take u) => take u,
+        Error(pack.Invalid) => return Error("invalid record input for format-3 pack"),
+        Error(pack.TooLarge) => return Error("record exceeds format-3 pack size limit"),
+    }
+    let root = inline32_to_bytes(pack.unsealed_root(unsealed))
+    let Some(tag_inline) = pack_tag(master, scope, root) else {
+        return Error("failed to derive pack MAC tag")
+    }
+    let tag = inline32_to_bytes(tag_inline)
+    let raw = pack.unsealed_bytes(take unsealed)
+    let Some(take sealed) = pack.restamp_unsealed(take raw, root, tag, max_bytes) else {
+        return Error("failed to stamp format-3 pack")
+    }
+    Ok(take sealed)
+}
+
+pub fn open_sealed_record(
+    master: Bytes,
+    scope: Bytes,
+    key: Bytes,
+    take raw: Bytes,
+    max_bytes: u64,
+) -> Result[Bytes, String] {
+    if list.len(master) != 32 || list.len(scope) != 32 || list.len(key) != 32 {
+        return Error("master, scope, and key must be 32 bytes")
+    }
+    if list.len(raw) > max_bytes {
+        return Error("format-3 pack exceeds maximum size")
+    }
+    let Some((root, tag)) = extract_root_and_tag(raw) else {
+        return Error("malformed format-3 pack framing")
+    }
+    let Some(expected_inline) = pack_tag(master, scope, root) else {
+        return Error("failed to derive expected pack MAC tag")
+    }
+    let expected = inline32_to_bytes(expected_inline)
+    if !constant_time_eq(expected, tag) {
+        return Error("MAC verification failed")
+    }
+    let lim = pack.Limits(bytes: max_bytes, rows: 1, candidates: 1, payload_bytes: max_bytes)
+    match pack.open_authenticated_record(take raw, scope, key, root, tag, lim) {
+        Ok(take body) => Ok(take body),
+        Error(pack.Damaged) => Error("damaged format-3 pack"),
+        Error(pack.Truncated) => Error("truncated format-3 pack"),
+    }
+}
+
+pub fn derive_component_key(
+    pin: Bytes,
+    producer_digest: Bytes,
+    descriptor: Bytes,
+    shell: Bytes,
+    target: String,
+    component: String,
+    flags: List[String],
+    units: List[(String, Bytes)],
+    deps: List[(String, Bytes)],
+) -> Option[(Bytes, Bytes)] {
+    if list.len(pin) != 32
+        || list.len(producer_digest) != 32
+        || list.len(descriptor) != 32
+        || list.is_empty(shell)
+        || string.is_empty(target)
+        || string.is_empty(component)
+        || list.is_empty(units) {
+        return None
+    }
+    let mut scope_sha = std.sha256.start()
+    let sdom = string.as_bytes("hirsel.component-scope.v1")
+    std.sha256.add(mut scope_sha, sdom, 0, list.len(sdom))
+    std.sha256.add_byte(mut scope_sha, 0u8)
+    std.sha256.add(mut scope_sha, pin, 0, 32)
+    hash_str_field(mut scope_sha, target)
+    let scope = inline32_to_bytes(std.sha256.finish(scope_sha))
+
+    let mut key_sha = std.sha256.start()
+    let kdom = string.as_bytes("hirsel.component-artifact.v1")
+    std.sha256.add(mut key_sha, kdom, 0, list.len(kdom))
+    std.sha256.add_byte(mut key_sha, 0u8)
+    std.sha256.add(mut key_sha, pin, 0, 32)
+    std.sha256.add(mut key_sha, producer_digest, 0, 32)
+    std.sha256.add(mut key_sha, descriptor, 0, 32)
+    hash_bytes_field(mut key_sha, shell)
+    hash_str_field(mut key_sha, target)
+    hash_str_field(mut key_sha, component)
+
+    word_le(mut key_sha, list.len(flags))
+    for f in flags {
+        hash_str_field(mut key_sha, f)
+    }
+
+    word_le(mut key_sha, list.len(units))
+    for u in units {
+        if string.is_empty(u.0) {
+            return None
+        }
+        hash_str_field(mut key_sha, u.0)
+        hash_bytes_field(mut key_sha, u.1)
+    }
+
+    word_le(mut key_sha, list.len(deps))
+    for i in 0u64 .. list.len(deps) {
+        let dep_name = view deps[i].0
+        let dep_digest = view deps[i].1
+        if string.is_empty(dep_name) || list.len(dep_digest) != 32 {
+            return None
+        }
+        if i > 0
+            && list.compare_bytes(string.as_bytes(deps[i - 1].0), string.as_bytes(dep_name))
+                != Less {
+            return None
+        }
+        hash_str_field(mut key_sha, dep_name)
+        std.sha256.add(mut key_sha, dep_digest, 0, 32)
+    }
+    let key = inline32_to_bytes(std.sha256.finish(key_sha))
+    Some((take scope, take key))
+}

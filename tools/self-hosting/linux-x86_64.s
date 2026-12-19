@@ -561,7 +561,14 @@
 .macro stream mode, parent, child, input
 .ifdef PREPARED_RUN
     mov edi, (\mode - 32) / 8
-.if \mode != 32
+.if \mode == 32
+    mov rax, [rbp-16]
+    mov rax, [rax + 32]
+    test rax, rax
+    jz .Lcopy_stream\@
+    mov rdi, rax
+.Lcopy_stream\@:
+.else
     # Tests need independently drained output even when both streams exceed pipe capacity.
     mov rax, [rbp-16]
     cmp qword ptr [rax + \mode], 0

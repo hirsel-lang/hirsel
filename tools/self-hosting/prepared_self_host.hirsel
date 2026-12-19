@@ -1,0 +1,969 @@
+// Native self-hosting commands: format-3 `.hpack` build cache operations and C1 -> C2 -> C3
+// fixed-point compiler bootstrap directly inside standalone `hirsel`.
+
+const PRODUCER_LIMIT_BYTES: u64 = 16777216
+
+const SOURCE_FILE_LIMIT_BYTES: u64 = 4194304
+
+const STAGE_TIMEOUT_MS: i64 = 300000
+
+type ManifestEntry {
+    role: String,
+    logical_path: String,
+    unit: String,
+    bytes: u64,
+    sha256: String,
+}
+
+type CompilerSnapshot {
+    manifest_digest: Bytes,
+    units: List[(String, Bytes)],
+}
+
+fn sh_err(status: u8, msg: String) -> render.Output {
+    render.Output(status: status, out: "", err: "hirsel self-host: \(msg)\n")
+}
+
+fn sh_ms_str(ns: u64) -> String {
+    let micros = (ns + 500) / 1000
+    let frac = micros % 1000
+    let pad = if frac < 10 {
+        "00"
+    } else if frac < 100 {
+        "0"
+    } else {
+        ""
+    }
+    "\(micros / 1000).\(pad)\(frac)"
+}
+
+fn is_elf_within_cap(data: Bytes) -> bool {
+    let n = list.len(data)
+    n >= 64
+        && n <= PRODUCER_LIMIT_BYTES
+        && data[0] == 127u8
+        && data[1] == b'E'
+        && data[2] == b'L'
+        && data[3] == b'F'
+}
+
+fn hcfg_tok_text(doc: source.hcfg.Document, id: source.lex.TokenId) -> String {
+    let tok = source.hcfg.token(doc, id)
+    let start: u64 = int.widen(tok.span.start)
+    let end = source.lex.end(tok.span)
+    match string.from_utf8(clone(list.slice(doc.source, start, end))) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+fn hcfg_string_literal(doc: source.hcfg.Document, nid: source.hcfg.NodeId) -> Option[String] {
+    let n = source.hcfg.node(doc, nid)
+    if n.kind != source.hcfg.LITERAL {
+        return None
+    }
+    let tok = source.hcfg.token(doc, n.token)
+    let start: u64 = int.widen(tok.span.start)
+    let end = source.lex.end(tok.span)
+    if end < start + 2 || doc.source[start] != b'"' || doc.source[end - 1] != b'"' {
+        return None
+    }
+    let mut out: Bytes = list.with_capacity(end - start - 2)
+    let mut i = start + 1
+    while i < end - 1 {
+        let ch = doc.source[i]
+        if ch == b'\\' {
+            if i + 1 >= end - 1 {
+                return None
+            }
+            let esc = doc.source[i + 1]
+            let decoded = if esc == b'"' {
+                b'"'
+            } else if esc == b'\\' {
+                b'\\'
+            } else if esc == b'n' {
+                b'\n'
+            } else if esc == b'r' {
+                b'\r'
+            } else if esc == b't' {
+                b'\t'
+            } else {
+                return None
+            }
+            list.push(mut out, decoded)
+            i += 2
+        } else {
+            list.push(mut out, ch)
+            i += 1
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+fn hcfg_find_field(
+    doc: source.hcfg.Document,
+    parent: source.hcfg.NodeId,
+    label: String,
+) -> Option[source.hcfg.NodeId] {
+    let pn = source.hcfg.node(doc, parent)
+    for k in 0u32 .. pn.count {
+        let cid = source.hcfg.child(doc, parent, k)
+        let cn = source.hcfg.node(doc, cid)
+        if cn.kind == source.hcfg.LABELLED && cn.count == 1 && hcfg_tok_text(doc, cn.token) == label {
+            return Some(source.hcfg.child(doc, cid, 0))
+        }
+    }
+    None
+}
+
+fn hcfg_read_sources(
+    doc: source.hcfg.Document,
+    root: source.hcfg.NodeId,
+) -> Result[List[(String, String)], String] {
+    let Some(list_id) = hcfg_find_field(doc, root, "sources") else {
+        return Error("missing `sources` field in package manifest")
+    }
+    let ln = source.hcfg.node(doc, list_id)
+    if ln.kind != source.hcfg.LIST {
+        return Error("`sources` field must be a list")
+    }
+    let mut out: List[(String, String)] = list.with_capacity(int.widen(ln.count))
+    for k in 0u32 .. ln.count {
+        let item_id = source.hcfg.child(doc, list_id, k)
+        let item = source.hcfg.node(doc, item_id)
+        if item.kind != source.hcfg.TUPLE || item.count != 2 {
+            return Error("source entry must be a 2-tuple (file, unit)")
+        }
+        let Some(file) = hcfg_string_literal(doc, source.hcfg.child(doc, item_id, 0)) else {
+            return Error("source file must be a string literal")
+        }
+        let Some(unit) = hcfg_string_literal(doc, source.hcfg.child(doc, item_id, 1)) else {
+            return Error("source unit must be a string literal")
+        }
+        list.push(mut out, (take file, take unit))
+    }
+    Ok(take out)
+}
+
+fn hcfg_read_path_deps(
+    doc: source.hcfg.Document,
+    root: source.hcfg.NodeId,
+) -> Result[List[(String, String)], String] {
+    let Some(list_id) = hcfg_find_field(doc, root, "dependencies") else {
+        return Ok(list.new())
+    }
+    let ln = source.hcfg.node(doc, list_id)
+    if ln.kind != source.hcfg.LIST {
+        return Error("`dependencies` field must be a list")
+    }
+    let mut out: List[(String, String)] = list.new()
+    for k in 0u32 .. ln.count {
+        let item_id = source.hcfg.child(doc, list_id, k)
+        let item = source.hcfg.node(doc, item_id)
+        if item.kind != source.hcfg.TUPLE || item.count != 2 {
+            return Error("dependency entry must be a 2-tuple (alias, spec)")
+        }
+        let Some(alias) = hcfg_string_literal(doc, source.hcfg.child(doc, item_id, 0)) else {
+            return Error("dependency alias must be a string literal")
+        }
+        let spec_id = source.hcfg.child(doc, item_id, 1)
+        let spec = source.hcfg.node(doc, spec_id)
+        if spec.kind != source.hcfg.CALL || hcfg_tok_text(doc, spec.token) != "Path" {
+            return Error("compiler dependency `\(alias)` is not a Path dependency")
+        }
+        let Some(path_id) = hcfg_find_field(doc, spec_id, "path") else {
+            return Error("Path dependency `\(alias)` missing `path`")
+        }
+        let Some(rel_path) = hcfg_string_literal(doc, path_id) else {
+            return Error("Path dependency `\(alias)` path must be a string literal")
+        }
+        list.push(mut out, (take alias, take rel_path))
+    }
+    Ok(take out)
+}
+
+fn resolve_dep_dir(compiler_rel: String, pkg_subdir: String, dep_path: String) -> Result[String, String] {
+    let mut stack: List[String] = list.new()
+    if !string.is_empty(pkg_subdir) {
+        list.push(mut stack, clone(pkg_subdir))
+    }
+    let b = string.as_bytes(dep_path)
+    let n = list.len(b)
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            if i > start {
+                let seg = clone(string.slice(dep_path, start, i))
+                if seg == "." {
+                    // no-op
+                } else if seg == ".." {
+                    if list.is_empty(stack) {
+                        return Error("dependency path escapes `\(compiler_rel)`: \(dep_path)")
+                    }
+                    let _ = list.pop(mut stack)
+                } else {
+                    list.push(mut stack, take seg)
+                }
+            }
+            start = i + 1
+        }
+    }
+    if list.is_empty(stack) {
+        return Error("dependency path resolves to root `\(compiler_rel)`")
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(stack) {
+        if i > 0 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, stack[i])
+    }
+    Ok(take out)
+}
+
+fn entry_less(a: ManifestEntry, b: ManifestEntry) -> bool {
+    let r = list.compare_bytes(string.as_bytes(a.role), string.as_bytes(b.role))
+    if r != Equal {
+        return r == Less
+    }
+    let p = list.compare_bytes(string.as_bytes(a.logical_path), string.as_bytes(b.logical_path))
+    if p != Equal {
+        return p == Less
+    }
+    list.compare_bytes(string.as_bytes(a.unit), string.as_bytes(b.unit)) == Less
+}
+
+fn sort_manifest_entries(mut entries: List[ManifestEntry]) {
+    let n = list.len(entries)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && entry_less(entries[j], entries[j - 1]) {
+            let tmp = clone(entries[j])
+            entries[j] = clone(entries[j - 1])
+            entries[j - 1] = take tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn compute_manifest_digest(entries: List[ManifestEntry]) -> Bytes {
+    // Matches `tools/compiler_cycle/seed.py` compact JSON manifest hash byte-for-byte.
+    let mut json = "["
+    for i in 0u64 .. list.len(entries) {
+        if i > 0 {
+            string.push(mut json, ",")
+        }
+        let e = view entries[i]
+        string.push(mut json, "{\"bytes\":\(e.bytes),\"logical_path\":")
+        std.json.push_quoted(mut json, e.logical_path)
+        string.push(mut json, ",\"role\":")
+        std.json.push_quoted(mut json, e.role)
+        string.push(mut json, ",\"sha256\":")
+        std.json.push_quoted(mut json, e.sha256)
+        string.push(mut json, ",\"unit\":")
+        std.json.push_quoted(mut json, e.unit)
+        string.push(mut json, "}")
+    }
+    string.push(mut json, "]")
+    cache_auth.inline32_to_bytes(std.sha256.hash(string.as_bytes(json)))
+}
+
+fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapshot, String] waits {
+    let mut entries: List[ManifestEntry] = list.new()
+    let mut manifest_seen: List[String] = list.new()
+    for extra in ["hirsel.hcfg", "hirsel.lock"] {
+        let rel = "\(compiler_rel)/\(extra)"
+        let data = read_regular_bounded(d, clone(rel), SOURCE_FILE_LIMIT_BYTES)?
+        let digest_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(data)))
+        list.push(mut manifest_seen, clone(extra))
+        list.push(
+            mut entries,
+            ManifestEntry(
+                role: "manifest",
+                logical_path: clone(extra),
+                unit: "",
+                bytes: list.len(data),
+                sha256: take digest_hex,
+            ),
+        )
+    }
+
+    let pkg_cfg_logical = "hirsel-compiler/hirsel.hcfg"
+    let pkg_cfg_raw = read_regular_bounded(
+        d,
+        "\(compiler_rel)/\(pkg_cfg_logical)",
+        SOURCE_FILE_LIMIT_BYTES,
+    )?
+    let pkg_cfg_len = list.len(pkg_cfg_raw)
+    let pkg_cfg_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(pkg_cfg_raw)))
+    list.push(mut manifest_seen, clone(pkg_cfg_logical))
+    list.push(
+        mut entries,
+        ManifestEntry(
+            role: "manifest",
+            logical_path: clone(pkg_cfg_logical),
+            unit: "",
+            bytes: pkg_cfg_len,
+            sha256: take pkg_cfg_hex,
+        ),
+    )
+
+    let pkg_doc = match source.hcfg.read(take pkg_cfg_raw, source.hcfg.limits()) {
+        Ok(take doc) => take doc,
+        Error(_) => return Error("failed to parse \(compiler_rel)/\(pkg_cfg_logical)"),
+    }
+    let pkg_root = source.hcfg.root()
+    let deps = hcfg_read_path_deps(pkg_doc, pkg_root)?
+    let main_sources = hcfg_read_sources(pkg_doc, pkg_root)?
+
+    let mut units: List[(String, Bytes)] = list.new()
+    let mut seen_logical: List[String] = list.new()
+
+    for dep in deps {
+        let alias = view dep.0
+        let dep_subdir = resolve_dep_dir(compiler_rel, "hirsel-compiler", dep.1)?
+        let dep_cfg_logical = "\(dep_subdir)/hirsel.hcfg"
+        let dep_cfg_raw = read_regular_bounded(
+            d,
+            "\(compiler_rel)/\(dep_cfg_logical)",
+            SOURCE_FILE_LIMIT_BYTES,
+        )?
+        let dep_cfg_len = list.len(dep_cfg_raw)
+        let dep_cfg_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(dep_cfg_raw)))
+        let mut already = false
+        for prev in manifest_seen {
+            if prev == dep_cfg_logical {
+                already = true
+            }
+        }
+        if !already {
+            list.push(mut manifest_seen, clone(dep_cfg_logical))
+            list.push(
+                mut entries,
+                ManifestEntry(
+                    role: "manifest",
+                    logical_path: clone(dep_cfg_logical),
+                    unit: "",
+                    bytes: dep_cfg_len,
+                    sha256: take dep_cfg_hex,
+                ),
+            )
+        }
+        let dep_doc = match source.hcfg.read(take dep_cfg_raw, source.hcfg.limits()) {
+            Ok(take doc) => take doc,
+            Error(_) => return Error("failed to parse \(compiler_rel)/\(dep_cfg_logical)"),
+        }
+        let dep_root = source.hcfg.root()
+        let nested = hcfg_read_path_deps(dep_doc, dep_root)?
+        if !list.is_empty(nested) {
+            return Error("\(dep_cfg_logical): path dependency has dependencies of its own")
+        }
+        let dep_sources = hcfg_read_sources(dep_doc, dep_root)?
+        for src in dep_sources {
+            let logical = "\(dep_subdir)/\(src.0)"
+            for prev in seen_logical {
+                if prev == logical {
+                    return Error("duplicate logical source input: \(logical)")
+                }
+            }
+            list.push(mut seen_logical, clone(logical))
+            let data = read_regular_bounded(
+                d,
+                "\(compiler_rel)/\(logical)",
+                SOURCE_FILE_LIMIT_BYTES,
+            )?
+            let u_name = "\(alias).\(src.1)"
+            let d_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(data)))
+            list.push(
+                mut entries,
+                ManifestEntry(
+                    role: "source",
+                    logical_path: take logical,
+                    unit: clone(u_name),
+                    bytes: list.len(data),
+                    sha256: take d_hex,
+                ),
+            )
+            list.push(mut units, (take u_name, take data))
+        }
+    }
+
+    for src in main_sources {
+        let logical = "hirsel-compiler/\(src.0)"
+        for prev in seen_logical {
+            if prev == logical {
+                return Error("duplicate logical source input: \(logical)")
+            }
+        }
+        list.push(mut seen_logical, clone(logical))
+        let data = read_regular_bounded(
+            d,
+            "\(compiler_rel)/\(logical)",
+            SOURCE_FILE_LIMIT_BYTES,
+        )?
+        let u_name = clone(src.1)
+        let d_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(data)))
+        list.push(
+            mut entries,
+            ManifestEntry(
+                role: "source",
+                logical_path: take logical,
+                unit: clone(u_name),
+                bytes: list.len(data),
+                sha256: take d_hex,
+            ),
+        )
+        list.push(mut units, (take u_name, take data))
+    }
+
+    if list.is_empty(units) {
+        return Error("compiler package has no sources")
+    }
+    sort_manifest_entries(mut entries)
+    let manifest_digest = compute_manifest_digest(entries)
+    Ok(CompilerSnapshot(manifest_digest: take manifest_digest, units: take units))
+}
+
+fn snapshots_equal(a: CompilerSnapshot, b: CompilerSnapshot) -> bool {
+    if a.manifest_digest != b.manifest_digest || list.len(a.units) != list.len(b.units) {
+        return false
+    }
+    for i in 0u64 .. list.len(a.units) {
+        if a.units[i].0 != b.units[i].0 || a.units[i].1 != b.units[i].1 {
+            return false
+        }
+    }
+    true
+}
+
+fn compile_c1_in_process(
+    shell: Bytes,
+    descriptor_hex: String,
+    units: List[(String, Bytes)],
+) -> Result[(Bytes, Bytes, List[String]), String] {
+    let mut total_bytes = list.len(shell)
+    for u in units {
+        total_bytes += list.len(u.1)
+    }
+    let mut payload: Bytes = list.with_capacity(total_bytes)
+    list.append(mut payload, shell)
+    let mut unit_args: List[String] = list.with_capacity(list.len(units))
+    let mut header = "request standalone \(total_bytes) --shell \(list.len(shell)) --descriptor \(descriptor_hex)"
+    for u in units {
+        let spec = "\(u.0):\(list.len(u.1))"
+        string.push(mut header, " ")
+        string.push(mut header, spec)
+        list.push(mut unit_args, take spec)
+        list.append(mut payload, u.1)
+    }
+    let mut rs = driver_call.resident_session()
+    let reply = driver_call.handle_request(mut rs, header, clone(payload))
+    let driver_call.Reply(status: status, body: take body, ..) = take reply
+    if status != 0u8 {
+        let msg = match string.from_utf8(clone(body)) {
+            Ok(take s) => take s,
+            Error(_) => "non-utf8 compiler error",
+        }
+        return Error("C1 in-process standalone failed (status \(status)): \(msg)")
+    }
+    if !is_elf_within_cap(body) {
+        return Error("C1 output is not a valid ELF within 16 MiB cap (\(list.len(body)) bytes)")
+    }
+    Ok((take body, take payload, take unit_args))
+}
+
+fn run_bootstrap_stage(
+    d: Dir,
+    stage: String,
+    compiler_image: Bytes,
+    shell_len: u64,
+    descriptor_hex: String,
+    unit_args: List[String],
+    payload: Bytes,
+) -> Result[Bytes, String] waits {
+    let mut argv: List[String] = list.with_capacity(list.len(unit_args) + 6)
+    list.push(mut argv, "hirsel-compiler")
+    list.push(mut argv, "standalone")
+    list.push(mut argv, "--shell")
+    list.push(mut argv, "\(shell_len)")
+    list.push(mut argv, "--descriptor")
+    list.push(mut argv, clone(descriptor_hex))
+    for spec in unit_args {
+        list.push(mut argv, clone(spec))
+    }
+    let (status, timed_out, take out_bytes, take err_bytes) = match prepared_run.run_sealed_piped(
+        d,
+        compiler_image,
+        argv,
+        payload,
+        STAGE_TIMEOUT_MS,
+    ) {
+        Ok(take res) => take res,
+        Error(_) => return Error("\(stage) sealed execution failed"),
+    }
+    if timed_out {
+        return Error("\(stage) timed out")
+    }
+    if status != 0u8 || !list.is_empty(err_bytes) {
+        let err_text = match string.from_utf8(take err_bytes) {
+            Ok(take s) => take s,
+            Error(_) => "non-utf8 stderr",
+        }
+        return Error("\(stage) layout failed (rc \(status)): \(err_text)")
+    }
+    if !is_elf_within_cap(out_bytes) {
+        return Error("\(stage) output is not a valid ELF within 16 MiB cap (\(list.len(out_bytes)) bytes)")
+    }
+    Ok(take out_bytes)
+}
+
+fn parse_opt_value(words: List[String], idx: u64, flag: String) -> Result[String, String] {
+    if idx + 1 >= list.len(words) {
+        return Error("missing value for \(flag)")
+    }
+    Ok(clone(words[idx + 1]))
+}
+
+fn serve_cache_init(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    words: List[String],
+) -> render.Output waits {
+    let mut cache_rel: Option[String] = None
+    let mut key_rel: Option[String] = None
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" {
+            let v = match parse_opt_value(words, i, "--cache") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            cache_rel = Some(take v)
+            i += 2
+        } else if w == "--key-file" {
+            let v = match parse_opt_value(words, i, "--key-file") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            key_rel = Some(take v)
+            i += 2
+        } else {
+            return sh_err(2, "unknown option `\(w)` for self-host cache-init")
+        }
+    }
+    let Some(c_rel) = cache_rel else {
+        return sh_err(2, "cache-init requires --cache DIR")
+    }
+    let cache = match cache_open(d, launcher, c_rel, key_rel, true) {
+        Ok(take c) => take c,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let mut out = "{\"ok\":true,\"cache\":"
+    std.json.push_quoted(mut out, cache.cache_rel)
+    string.push(mut out, ",\"key_file\":")
+    std.json.push_quoted(mut out, cache.key_rel)
+    string.push(mut out, ",\"capacity\":\(cache.capacity)}\n")
+    render.Output(status: 0, out: take out, err: "")
+}
+
+fn serve_cache_put(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    words: List[String],
+) -> render.Output waits {
+    let mut cache_rel: Option[String] = None
+    let mut key_rel: Option[String] = None
+    let mut scope_hex: Option[String] = None
+    let mut key_hex: Option[String] = None
+    let mut in_rel: Option[String] = None
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" {
+            let v = match parse_opt_value(words, i, "--cache") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            cache_rel = Some(take v)
+            i += 2
+        } else if w == "--key-file" {
+            let v = match parse_opt_value(words, i, "--key-file") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            key_rel = Some(take v)
+            i += 2
+        } else if w == "--scope" {
+            let v = match parse_opt_value(words, i, "--scope") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            scope_hex = Some(take v)
+            i += 2
+        } else if w == "--key" {
+            let v = match parse_opt_value(words, i, "--key") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            key_hex = Some(take v)
+            i += 2
+        } else if w == "--in" {
+            let v = match parse_opt_value(words, i, "--in") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            in_rel = Some(take v)
+            i += 2
+        } else {
+            return sh_err(2, "unknown option `\(w)` for self-host cache-put")
+        }
+    }
+    let Some(c_rel) = cache_rel else { return sh_err(2, "cache-put requires --cache DIR") }
+    let Some(sc_h) = scope_hex else { return sh_err(2, "cache-put requires --scope HEX") }
+    let Some(ky_h) = key_hex else { return sh_err(2, "cache-put requires --key HEX") }
+    let Some(in_p) = in_rel else { return sh_err(2, "cache-put requires --in FILE") }
+    let Some(scope) = hex_decode_32(sc_h) else { return sh_err(2, "invalid 64-hex --scope") }
+    let Some(key) = hex_decode_32(ky_h) else { return sh_err(2, "invalid 64-hex --key") }
+    let body = match read_regular_bounded(d, in_p, cache_auth.MAX_PACK_BYTES) {
+        Ok(take data) => take data,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let cache = match cache_open(d, launcher, c_rel, key_rel, true) {
+        Ok(take c) => take c,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let pack_rel = match cache_store(cache, scope, key, body) {
+        Ok(take p) => take p,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let digest = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(body)))
+    let mut out = "{\"ok\":true,\"pack\":"
+    std.json.push_quoted(mut out, pack_rel)
+    string.push(mut out, ",\"digest\":")
+    std.json.push_quoted(mut out, digest)
+    string.push(mut out, ",\"bytes\":\(list.len(body))}\n")
+    render.Output(status: 0, out: take out, err: "")
+}
+
+fn serve_cache_get(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    words: List[String],
+) -> render.Output waits {
+    let mut cache_rel: Option[String] = None
+    let mut key_rel: Option[String] = None
+    let mut scope_hex: Option[String] = None
+    let mut key_hex: Option[String] = None
+    let mut out_rel: Option[String] = None
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" {
+            let v = match parse_opt_value(words, i, "--cache") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            cache_rel = Some(take v)
+            i += 2
+        } else if w == "--key-file" {
+            let v = match parse_opt_value(words, i, "--key-file") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            key_rel = Some(take v)
+            i += 2
+        } else if w == "--scope" {
+            let v = match parse_opt_value(words, i, "--scope") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            scope_hex = Some(take v)
+            i += 2
+        } else if w == "--key" {
+            let v = match parse_opt_value(words, i, "--key") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            key_hex = Some(take v)
+            i += 2
+        } else if w == "--out" {
+            let v = match parse_opt_value(words, i, "--out") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            out_rel = Some(take v)
+            i += 2
+        } else {
+            return sh_err(2, "unknown option `\(w)` for self-host cache-get")
+        }
+    }
+    let Some(c_rel) = cache_rel else { return sh_err(2, "cache-get requires --cache DIR") }
+    let Some(sc_h) = scope_hex else { return sh_err(2, "cache-get requires --scope HEX") }
+    let Some(ky_h) = key_hex else { return sh_err(2, "cache-get requires --key HEX") }
+    let Some(scope) = hex_decode_32(sc_h) else { return sh_err(2, "invalid 64-hex --scope") }
+    let Some(key) = hex_decode_32(ky_h) else { return sh_err(2, "invalid 64-hex --key") }
+    let cache = match cache_open(d, launcher, c_rel, key_rel, false) {
+        Ok(take c) => take c,
+        Error(msg) => return sh_err(1, msg),
+    }
+    match cache_lookup(cache, scope, key) {
+        Ok(None) => render.Output(status: 0, out: "{\"hit\":false}\n", err: ""),
+        Ok(Some((take body, take pack_rel))) => {
+            if let Some(dest) = out_rel {
+                if let Error(msg) = atomic_write_rel(d, dest, body) {
+                    return sh_err(1, msg)
+                }
+            }
+            let digest = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(body)))
+            let mut out = "{\"hit\":true,\"pack\":"
+            std.json.push_quoted(mut out, pack_rel)
+            string.push(mut out, ",\"digest\":")
+            std.json.push_quoted(mut out, digest)
+            string.push(mut out, ",\"bytes\":\(list.len(body))}\n")
+            render.Output(status: 0, out: take out, err: "")
+        },
+        Error(msg) => sh_err(1, msg),
+    }
+}
+
+fn serve_bootstrap_driver(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    words: List[String],
+    save_exe: scoped fn(path: String, image: Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
+    let t0 = prepared_run.now_ns()
+    let mut cache_rel = "target/hirsel-cache"
+    let mut key_rel: Option[String] = None
+    let mut out_rel: Option[String] = None
+    let mut compiler_rel = "compiler"
+    let mut i = 2u64
+    while i < list.len(words) {
+        let w = view words[i]
+        if w == "--cache" {
+            let v = match parse_opt_value(words, i, "--cache") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            cache_rel = take v
+            i += 2
+        } else if w == "--key-file" {
+            let v = match parse_opt_value(words, i, "--key-file") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            key_rel = Some(take v)
+            i += 2
+        } else if w == "--out" {
+            let v = match parse_opt_value(words, i, "--out") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            out_rel = Some(take v)
+            i += 2
+        } else if w == "--compiler" {
+            let v = match parse_opt_value(words, i, "--compiler") {
+                Ok(take s) => take s,
+                Error(msg) => return sh_err(2, msg),
+            }
+            compiler_rel = take v
+            i += 2
+        } else {
+            return sh_err(2, "unknown option `\(w)` for self-host bootstrap-driver")
+        }
+    }
+
+    let (shell, descriptor) = match prepared_run.load_shell(t) {
+        Ok(take pair) => take pair,
+        Error(_) => return sh_err(1, "failed to load verified target shell from toolchain"),
+    }
+    let descriptor_hex = hex_encode(descriptor)
+    let compiler_pin = prepared_run.compiler_digest(launcher)
+    let snap1 = match load_compiler_snapshot(d, clone(compiler_rel)) {
+        Ok(take s) => take s,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let Some((scope, key)) = cache_auth.derive_component_key(
+        compiler_pin,
+        compiler_pin,
+        descriptor,
+        shell,
+        "x86_64-unknown-linux-gnu",
+        "hirsel-compiler-fixed-point",
+        list.new(),
+        snap1.units,
+        [("compiler-manifest", clone(snap1.manifest_digest))],
+    ) else {
+        return sh_err(1, "failed to derive component cache key")
+    }
+
+    let cache = match cache_open(d, launcher, cache_rel, key_rel, true) {
+        Ok(take c) => take c,
+        Error(msg) => return sh_err(1, msg),
+    }
+
+    let cached = match cache_lookup(cache, scope, key) {
+        Ok(take opt) => take opt,
+        Error(msg) => return sh_err(1, msg),
+    }
+    if let Some((take image, take pack_rel)) = cached {
+        if !is_elf_within_cap(image) {
+            return sh_err(1, "cached driver image is not a valid ELF within 16 MiB cap")
+        }
+        let snap2 = match load_compiler_snapshot(d, clone(compiler_rel)) {
+            Ok(take s) => take s,
+            Error(msg) => return sh_err(1, msg),
+        }
+        if !snapshots_equal(snap1, snap2) {
+            return sh_err(1, "compiler inputs changed during driver cache reuse")
+        }
+        if let Some(dest) = out_rel {
+            if let Some((parent_rel, _)) = split_parent_leaf(clone(dest)) {
+                if !string.is_empty(parent_rel) {
+                    if let Error(msg) = ensure_dir_all(d, parent_rel) {
+                        return sh_err(1, msg)
+                    }
+                }
+            }
+            if let Error(msg) = save_exe(dest, image) {
+                return sh_err(1, msg)
+            }
+        }
+        let elapsed_ns = prepared_run.now_ns() - t0
+        let digest = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(image)))
+        let mut out = "{\"hit\":true,\"c2_eq_c3\":true,\"digest\":"
+        std.json.push_quoted(mut out, digest)
+        string.push(mut out, ",\"bytes\":\(list.len(image)),\"pack\":")
+        std.json.push_quoted(mut out, pack_rel)
+        string.push(mut out, ",\"elapsed_ms\":\(sh_ms_str(elapsed_ns))}\n")
+        return render.Output(status: 0, out: take out, err: "")
+    }
+
+    let t_c1 = prepared_run.now_ns()
+    let (take c1, take payload, take unit_args) = match compile_c1_in_process(
+        shell,
+        clone(descriptor_hex),
+        snap1.units,
+    ) {
+        Ok(take res) => take res,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let c1_ns = prepared_run.now_ns() - t_c1
+
+    let t_c2 = prepared_run.now_ns()
+    let c2 = match run_bootstrap_stage(
+        d,
+        "c2",
+        c1,
+        list.len(shell),
+        clone(descriptor_hex),
+        unit_args,
+        payload,
+    ) {
+        Ok(take img) => take img,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let c2_ns = prepared_run.now_ns() - t_c2
+
+    let t_c3 = prepared_run.now_ns()
+    let c3 = match run_bootstrap_stage(
+        d,
+        "c3",
+        c2,
+        list.len(shell),
+        clone(descriptor_hex),
+        unit_args,
+        payload,
+    ) {
+        Ok(take img) => take img,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let c3_ns = prepared_run.now_ns() - t_c3
+
+    if c2 != c3 {
+        let d2 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c2)))
+        let d3 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c3)))
+        return sh_err(1, "no fixpoint: C2 \(d2) differs from C3 \(d3)")
+    }
+
+    let snap2 = match load_compiler_snapshot(d, clone(compiler_rel)) {
+        Ok(take s) => take s,
+        Error(msg) => return sh_err(1, msg),
+    }
+    if !snapshots_equal(snap1, snap2) {
+        return sh_err(1, "compiler inputs changed during bootstrap")
+    }
+
+    let pack_rel = match cache_store(cache, scope, key, c3) {
+        Ok(take p) => take p,
+        Error(msg) => return sh_err(1, msg),
+    }
+
+    if let Some(dest) = out_rel {
+        if let Some((parent_rel, _)) = split_parent_leaf(clone(dest)) {
+            if !string.is_empty(parent_rel) {
+                if let Error(msg) = ensure_dir_all(d, parent_rel) {
+                    return sh_err(1, msg)
+                }
+            }
+        }
+        if let Error(msg) = save_exe(dest, c3) {
+            return sh_err(1, msg)
+        }
+    }
+
+    let elapsed_ns = prepared_run.now_ns() - t0
+    let c1_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c1)))
+    let c3_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c3)))
+    let mut out = "{\"hit\":false,\"c2_eq_c3\":true,\"digest\":"
+    std.json.push_quoted(mut out, clone(c3_hex))
+    string.push(mut out, ",\"c1_digest\":")
+    std.json.push_quoted(mut out, c1_hex)
+    string.push(mut out, ",\"c2_digest\":")
+    std.json.push_quoted(mut out, clone(c3_hex))
+    string.push(mut out, ",\"c3_digest\":")
+    std.json.push_quoted(mut out, c3_hex)
+    string.push(mut out, ",\"bytes\":\(list.len(c3)),\"pack\":")
+    std.json.push_quoted(mut out, pack_rel)
+    string.push(
+        mut out,
+        ",\"c1_ms\":\(sh_ms_str(c1_ns)),\"c2_ms\":\(sh_ms_str(c2_ns)),\"c3_ms\":\(sh_ms_str(c3_ns)),\"elapsed_ms\":\(sh_ms_str(elapsed_ns))}\n",
+    )
+    render.Output(status: 0, out: take out, err: "")
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    words: List[String],
+    save_exe: scoped fn(path: String, image: Bytes) -> Result[(), String] waits,
+) -> render.Output waits {
+    if list.len(words) < 2 {
+        return sh_err(
+            2,
+            "usage: hirsel self-host <cache-init|cache-put|cache-get|bootstrap-driver> [options]",
+        )
+    }
+    let sub = view words[1]
+    if sub == "cache-init" {
+        return serve_cache_init(d, launcher, words)
+    }
+    if sub == "cache-put" {
+        return serve_cache_put(d, launcher, words)
+    }
+    if sub == "cache-get" {
+        return serve_cache_get(d, launcher, words)
+    }
+    if sub == "bootstrap-driver" {
+        return serve_bootstrap_driver(d, t, launcher, words, save_exe)
+    }
+    sh_err(2, "unknown self-host subcommand `\(sub)`")
+}

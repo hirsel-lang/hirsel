@@ -1,0 +1,527 @@
+// Native in-process format-3 `.hpack` build cache over `Dir=.`.
+// Zero subprocesses, zero new grants: master key generation uses confined `place-starter cache-key`.
+
+pub type BuildCache {
+    workspace: Dir,
+    cache_rel: String,
+    lock_rel: String,
+    key_rel: String,
+    master: Bytes,
+    capacity: u64,
+}
+
+fn hex_lower_bytes(data: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(list.len(data) * 2)
+    for b in data {
+        let hi: u64 = int.widen(b >> 4u8)
+        let lo: u64 = int.widen(b & 15u8)
+        string.push(mut out, string.slice(digits, hi, hi + 1))
+        string.push(mut out, string.slice(digits, lo, lo + 1))
+    }
+    take out
+}
+
+pub fn hex_encode(data: Bytes) -> String {
+    hex_lower_bytes(data)
+}
+
+pub fn hex_decode_32(text: String) -> Option[Bytes] {
+    if string.byte_len(text) != 64 {
+        return None
+    }
+    let mut out: Bytes = list.with_capacity(32)
+    if !std.hex.decode(mut out, string.as_bytes(text)) {
+        return None
+    }
+    if list.len(out) != 32 {
+        return None
+    }
+    Some(take out)
+}
+
+fn split_rel_parts(raw: String) -> Option[List[String]] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    if n == 0 || b[0] == b'/' || b[n - 1] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        if b[i] == 0u8 {
+            return None
+        }
+        if b[i] == b'/' {
+            if i == start {
+                return None
+            }
+            let seg = clone(string.slice(raw, start, i))
+            if seg == "." || seg == ".." {
+                return None
+            }
+            let Ok(_) = host.component(clone(string.as_bytes(seg))) else {
+                return None
+            }
+            list.push(mut parts, take seg)
+            start = i + 1
+        }
+    }
+    if start >= n {
+        return None
+    }
+    let last = clone(string.slice(raw, start, n))
+    if last == "." || last == ".." {
+        return None
+    }
+    let Ok(_) = host.component(clone(string.as_bytes(last))) else {
+        return None
+    }
+    list.push(mut parts, take last)
+    Some(take parts)
+}
+
+fn join_parts(parts: List[String], count: u64) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. count {
+        if i > 0 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, parts[i])
+    }
+    take out
+}
+
+fn split_parent_leaf(rel: String) -> Option[(String, String)] {
+    let parts = split_rel_parts(rel)?
+    let count = list.len(parts)
+    if count == 0 {
+        return None
+    }
+    let leaf = clone(parts[count - 1])
+    let parent = join_parts(parts, count - 1)
+    Some((take parent, take leaf))
+}
+
+pub fn ensure_dir_all(d: Dir, rel: String) -> Result[Dir, String] waits {
+    if string.is_empty(rel) {
+        return Ok(d)
+    }
+    let Some(parts) = split_rel_parts(clone(rel)) else {
+        return Error("invalid relative directory path: \(rel)")
+    }
+    let mut cur = d
+    for part in parts {
+        match host.mkdir(cur, clone(part)) {
+            Ok(()) | Error(Exists) => {},
+            Error(_) => return Error("cannot create directory `\(rel)`"),
+        }
+        cur = match host.open_dir(cur, clone(part)) {
+            Ok(sub) => sub,
+            Error(_) => return Error("cannot open directory `\(rel)`"),
+        }
+    }
+    Ok(cur)
+}
+
+pub fn read_regular_bounded(d: Dir, rel: String, max_bytes: u64) -> Result[Bytes, String] waits {
+    let mut f = match host.open(d, clone(rel), Read) {
+        Ok(take h) => take h,
+        Error(NotFound) => return Error("missing file: \(rel)"),
+        Error(_) => return Error("cannot open file: \(rel)"),
+    }
+    match host.stat_file(mut f) {
+        Ok(Stat(kind: File, size, ..)) => {
+            if size > max_bytes {
+                let _ = host.close(take f)
+                return Error("file exceeds limit: \(rel)")
+            }
+        },
+        _ => {
+            let _ = host.close(take f)
+            return Error("expected regular file: \(rel)")
+        },
+    }
+    let mut out: Bytes = list.new()
+    loop {
+        let at = list.len(out)
+        if at > max_bytes {
+            let _ = host.close(take f)
+            return Error("file grew past limit: \(rel)")
+        }
+        let step = if max_bytes - at + 1 < 65536 {
+            max_bytes - at + 1
+        } else {
+            65536
+        }
+        list.reserve(mut out, step)
+        match host.read(mut f, mut out) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Error(_) => {
+                let _ = host.close(take f)
+                return Error("failed reading file: \(rel)")
+            },
+        }
+    }
+    if let Error(_) = host.close(take f) {
+        return Error("failed closing file: \(rel)")
+    }
+    if list.len(out) > max_bytes {
+        return Error("file exceeded limit: \(rel)")
+    }
+    Ok(take out)
+}
+
+fn dir_is_empty(d: Dir) -> Result[bool, String] waits {
+    let mut h = match host.entries(d, None) {
+        Ok(take it) => take it,
+        Error(_) => return Error("cannot list cache directory"),
+    }
+    let mut buf: Bytes = list.with_capacity(host.ENTRY_RECORD_BYTES)
+    match host.next_entries(mut h, mut buf) {
+        Ok(0) => Ok(true),
+        Ok(_) => Ok(false),
+        Error(_) => Error("cannot read cache directory entries"),
+    }
+}
+
+fn acquire_lock(d: Dir, lock_rel: String, exclusive: bool) -> Result[HostFile, String] waits {
+    let Some((parent_rel, _)) = split_parent_leaf(clone(lock_rel)) else {
+        return Error("invalid lock path: \(lock_rel)")
+    }
+    if !string.is_empty(parent_rel) {
+        let _ = ensure_dir_all(d, clone(parent_rel))?
+    }
+    let mut f = match host.open(d, clone(lock_rel), ReadWrite) {
+        Ok(take h) => take h,
+        Error(_) => return Error("cannot open cache lock: \(lock_rel)"),
+    }
+    for _ in 0u64 .. 256 {
+        let locked = if exclusive {
+            host.try_lock(mut f)
+        } else {
+            host.try_lock_shared(mut f)
+        }
+        match locked {
+            Ok(true) => return Ok(take f),
+            Ok(false) => {},
+            Error(_) => {
+                let _ = host.close(take f)
+                return Error("cache lock failed: \(lock_rel)")
+            },
+        }
+    }
+    let _ = host.close(take f)
+    Error("cache lock is busy: \(lock_rel)")
+}
+
+fn release_lock(take lock_file: HostFile) waits {
+    let mut f = take lock_file
+    let _ = host.unlock(mut f)
+    let _ = host.close(take f)
+}
+
+pub fn atomic_write_rel(d: Dir, rel: String, data: Bytes) -> Result[(), String] waits {
+    let Some((parent_rel, leaf)) = split_parent_leaf(clone(rel)) else {
+        return Error("invalid output path: \(rel)")
+    }
+    let parent_dir = ensure_dir_all(d, parent_rel)?
+    match std.file.replace(parent_dir, clone(leaf), data) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("cannot atomically write \(rel)"),
+    }
+}
+
+fn load_or_create_key(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    key_rel: String,
+    create: bool,
+) -> Result[Bytes, String] waits {
+    match host.stat(d, clone(key_rel)) {
+        Ok(Stat(kind: File, size: 32, ..)) => {
+            let raw = read_regular_bounded(d, clone(key_rel), 32)?
+            if list.len(raw) != 32 {
+                return Error("cache key must be 32 bytes: \(key_rel)")
+            }
+            return Ok(take raw)
+        },
+        Ok(_) => return Error("cache key path is not a 32-byte regular file: \(key_rel)"),
+        Error(NotFound) => {
+            if !create {
+                return Error("missing cache key: \(key_rel)")
+            }
+        },
+        Error(_) => return Error("cannot stat cache key: \(key_rel)"),
+    }
+    match prepared_run.run_cache_key(launcher, clone(key_rel)) {
+        Ok(0u8) => {},
+        Ok(code) => return Error("place-starter cache-key exited \(code) for \(key_rel)"),
+        Error(_) => return Error("failed to invoke place-starter cache-key for \(key_rel)"),
+    }
+    let raw = read_regular_bounded(d, clone(key_rel), 32)?
+    if list.len(raw) != 32 {
+        return Error("generated cache key is not 32 bytes: \(key_rel)")
+    }
+    Ok(take raw)
+}
+
+fn ensure_subdir(base: Dir, name: String, create: bool) -> Result[Dir, String] waits {
+    match host.stat(base, clone(name)) {
+        Ok(Stat(kind: Directory, ..)) => {},
+        Ok(_) => return Error("expected cache subdirectory `\(name)`"),
+        Error(NotFound) => {
+            if !create {
+                return Error("missing cache subdirectory `\(name)`")
+            }
+            match host.mkdir(base, clone(name)) {
+                Ok(()) | Error(Exists) => {},
+                Error(_) => return Error("cannot create cache subdirectory `\(name)`"),
+            }
+        },
+        Error(_) => return Error("cannot stat cache subdirectory `\(name)`"),
+    }
+    match host.open_dir(base, clone(name)) {
+        Ok(sub) => Ok(sub),
+        Error(_) => Error("cannot open cache subdirectory `\(name)`"),
+    }
+}
+
+pub fn cache_open(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    cache_rel_raw: String,
+    key_rel_opt: Option[String],
+    create: bool,
+) -> Result[BuildCache, String] waits {
+    let Some(parts) = split_rel_parts(clone(cache_rel_raw)) else {
+        return Error("cache path must be a clean relative path inside Dir=.: \(cache_rel_raw)")
+    }
+    let count = list.len(parts)
+    let cache_rel = join_parts(parts, count)
+    let parent_rel = join_parts(parts, count - 1)
+    let leaf = clone(parts[count - 1])
+    let lock_rel = if string.is_empty(parent_rel) {
+        "\(leaf).lock"
+    } else {
+        "\(parent_rel)/\(leaf).lock"
+    }
+    let key_rel = match key_rel_opt {
+        Some(custom) => {
+            let Some(kparts) = split_rel_parts(clone(custom)) else {
+                return Error("key path must be a clean relative path inside Dir=.: \(custom)")
+            }
+            join_parts(kparts, list.len(kparts))
+        },
+        None => if string.is_empty(parent_rel) {
+            "\(leaf).key"
+        } else {
+            "\(parent_rel)/\(leaf).key"
+        },
+    }
+    if create && !string.is_empty(parent_rel) {
+        let _ = ensure_dir_all(d, clone(parent_rel))?
+    }
+    let master = load_or_create_key(d, launcher, clone(key_rel), create)?
+    let lock_file = acquire_lock(d, clone(lock_rel), create)?
+
+    let cache_dir = match host.stat(d, clone(cache_rel)) {
+        Ok(Stat(kind: Directory, ..)) => match host.open_dir(d, clone(cache_rel)) {
+            Ok(sub) => sub,
+            Error(_) => {
+                release_lock(take lock_file)
+                return Error("cannot open cache root: \(cache_rel)")
+            },
+        },
+        Ok(_) => {
+            release_lock(take lock_file)
+            return Error("cache root is not a directory: \(cache_rel)")
+        },
+        Error(NotFound) => {
+            if !create {
+                release_lock(take lock_file)
+                return Error("missing cache root: \(cache_rel)")
+            }
+            match ensure_dir_all(d, clone(cache_rel)) {
+                Ok(sub) => sub,
+                Error(msg) => {
+                    release_lock(take lock_file)
+                    return Error(take msg)
+                },
+            }
+        },
+        Error(_) => {
+            release_lock(take lock_file)
+            return Error("cannot stat cache root: \(cache_rel)")
+        },
+    }
+
+    let capacity = match host.stat(cache_dir, "FORMAT") {
+        Ok(Stat(kind: File, ..)) => {
+            let fmt_raw = match read_regular_bounded(cache_dir, "FORMAT", root_state.FORMAT_BOUND) {
+                Ok(take data) => take data,
+                Error(msg) => {
+                    release_lock(take lock_file)
+                    return Error(take msg)
+                },
+            }
+            match root_state.parse_format(fmt_raw) {
+                root_state.Current(cap) => cap,
+                _ => {
+                    release_lock(take lock_file)
+                    return Error("unsupported or malformed cache FORMAT (expected format 3)")
+                },
+            }
+        },
+        Ok(_) => {
+            release_lock(take lock_file)
+            return Error("cache FORMAT is not a regular file")
+        },
+        Error(NotFound) => {
+            if !create {
+                release_lock(take lock_file)
+                return Error("missing cache FORMAT in \(cache_rel)")
+            }
+            match dir_is_empty(cache_dir) {
+                Ok(true) => {},
+                Ok(false) => {
+                    release_lock(take lock_file)
+                    return Error("refusing to claim non-empty unformatted directory: \(cache_rel)")
+                },
+                Error(msg) => {
+                    release_lock(take lock_file)
+                    return Error(take msg)
+                },
+            }
+            let fmt = root_state.format_bytes(root_state.DEFAULT_CAPACITY)
+            if let Error(_) = std.file.replace(cache_dir, "FORMAT", fmt) {
+                release_lock(take lock_file)
+                return Error("cannot write cache FORMAT in \(cache_rel)")
+            }
+            root_state.DEFAULT_CAPACITY
+        },
+        Error(_) => {
+            release_lock(take lock_file)
+            return Error("cannot stat cache FORMAT")
+        },
+    }
+
+    if let Error(msg) = ensure_subdir(cache_dir, "tmp", create) {
+        release_lock(take lock_file)
+        return Error(take msg)
+    }
+    let packs_dir = match ensure_subdir(cache_dir, "packs", create) {
+        Ok(sub) => sub,
+        Error(msg) => {
+            release_lock(take lock_file)
+            return Error(take msg)
+        },
+    }
+    if let Error(msg) = ensure_subdir(packs_dir, "g0", create) {
+        release_lock(take lock_file)
+        return Error(take msg)
+    }
+    release_lock(take lock_file)
+    Ok(BuildCache(
+        workspace: d,
+        cache_rel: take cache_rel,
+        lock_rel: take lock_rel,
+        key_rel: take key_rel,
+        master: take master,
+        capacity: capacity,
+    ))
+}
+
+fn pack_filename(key: Bytes) -> String {
+    let hex = hex_lower_bytes(key)
+    let prefix = clone(string.slice(hex, 0, 32))
+    "\(prefix).hpack"
+}
+
+pub fn cache_lookup(
+    cache: BuildCache,
+    scope: Bytes,
+    key: Bytes,
+) -> Result[Option[(Bytes, String)], String] waits {
+    if list.len(scope) != 32 || list.len(key) != 32 {
+        return Error("scope and key must be 32 bytes")
+    }
+    let name = pack_filename(key)
+    let pack_rel = "\(cache.cache_rel)/packs/g0/\(name)"
+    let lock_file = acquire_lock(cache.workspace, clone(cache.lock_rel), false)?
+    let found = match host.stat(cache.workspace, clone(pack_rel)) {
+        Error(NotFound) => {
+            release_lock(take lock_file)
+            return Ok(None)
+        },
+        Ok(Stat(kind: File, ..)) => {
+            let raw = match read_regular_bounded(
+                cache.workspace,
+                clone(pack_rel),
+                cache_auth.MAX_PACK_BYTES,
+            ) {
+                Ok(take data) => take data,
+                Error(msg) => {
+                    release_lock(take lock_file)
+                    return Error(take msg)
+                },
+            }
+            cache_auth.open_sealed_record(
+                cache.master,
+                scope,
+                key,
+                take raw,
+                cache_auth.MAX_PACK_BYTES,
+            )
+        },
+        Ok(_) => {
+            release_lock(take lock_file)
+            return Error("cache pack is not a regular file: \(pack_rel)")
+        },
+        Error(_) => {
+            release_lock(take lock_file)
+            return Error("cannot stat cache pack: \(pack_rel)")
+        },
+    }
+    release_lock(take lock_file)
+    match take found {
+        Ok(take body) => Ok(Some((take body, take pack_rel))),
+        Error(msg) => Error(take msg),
+    }
+}
+
+pub fn cache_store(
+    cache: BuildCache,
+    scope: Bytes,
+    key: Bytes,
+    body: Bytes,
+) -> Result[String, String] waits {
+    if list.len(scope) != 32 || list.len(key) != 32 {
+        return Error("scope and key must be 32 bytes")
+    }
+    let sealed = cache_auth.seal_record(
+        cache.master,
+        scope,
+        key,
+        body,
+        cache_auth.MAX_PACK_BYTES,
+    )?
+    let name = pack_filename(key)
+    let gen_rel = "\(cache.cache_rel)/packs/g0"
+    let pack_rel = "\(gen_rel)/\(name)"
+    let lock_file = acquire_lock(cache.workspace, clone(cache.lock_rel), true)?
+    let gen_dir = match host.open_dir(cache.workspace, clone(gen_rel)) {
+        Ok(sub) => sub,
+        Error(_) => {
+            release_lock(take lock_file)
+            return Error("cannot open cache pack dir: \(gen_rel)")
+        },
+    }
+    let written = std.file.replace(gen_dir, clone(name), sealed)
+    release_lock(take lock_file)
+    match written {
+        Ok(()) => Ok(take pack_rel),
+        Error(_) => Error("cannot store cache pack: \(pack_rel)"),
+    }
+}
