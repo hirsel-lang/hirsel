@@ -26,7 +26,12 @@ _str_list = lambda *values: _words(len(values)) + _fields(*values)
 _opt_field = lambda value: b"\0" if value is None else b"\1" + _fields(value)
 
 
-COMPILER_WORKERS = ("archive_object", "diagnostic", "test_selection")
+COMPILER_WORKERS = {
+    "archive_object": "compiler",
+    "diagnostic": "compiler",
+    "foreign_late_load": "code-admission",
+    "test_selection": "compiler",
+}
 
 WORKER_GROUPS = {
     "workers": (
@@ -166,7 +171,7 @@ def worker_units(work, root):
             units.append("std.sha256 sha256")
         if group in ("reports", "requests", "audits", "plans", "documents", "testing", "preview", "dns"):
             units.append("std.cursor cursor")
-        units.extend(f"eval.{n} compiler/{n}" for n in COMPILER_WORKERS if n in members)
+        units.extend(f"eval.{n} {p}/{n}" for n, p in COMPILER_WORKERS.items() if n in members)
         if "release_manifest" in members:
             units.extend(lock); selected |= {"hook_ops", "hook_kernel", "hook_blake", "hook_block", "validate", "plan", "witness", "decode"}
         if "dns_providers" in members:
@@ -195,8 +200,8 @@ def worker_reference(driver, work):
     for package in ("hirsel-source", "hirsel-registry-check", "hirsel-guest-eval"):
         shutil.copytree(Path("compiler") / package, root / package, copy_function=shutil.copyfile)
     guest = root / "hirsel-guest-eval"
-    for n in COMPILER_WORKERS:
-        shutil.copyfile(f"compiler/hirsel-compiler/{n}.hirsel", guest / f"{n}.hirsel")
+    for n, p in COMPILER_WORKERS.items():
+        shutil.copyfile(f"compiler/hirsel-{p}/{n}.hirsel", guest / f"{n}.hirsel")
     add = "".join(f'\n        ("{n}.hirsel", "{n}"),' for n in COMPILER_WORKERS)
     (guest / "hirsel.hcfg").write_text((guest / "hirsel.hcfg").read_text().replace("sources: [", "sources: [" + add, 1))
     source = Path("tools/self-hosting/worker-shell")
