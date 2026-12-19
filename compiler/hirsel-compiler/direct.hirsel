@@ -476,43 +476,14 @@ fn adjacent_access(next: ir.Inst, address: ir.AddressId) -> bool {
     }
 }
 
-// Count definitions and uses together. An adjacent place and access account for
-// two occurrences, so exactly two leaves no other reader of the scratch address.
-fn occurrences(b: ir.Body, names: u64) -> (List[u64], List[bool]) {
-    let mut count: List[u64] = list.new()
-    let mut adjacent: List[bool] = list.new()
-    list.fill(mut count, names, 0)
-    list.fill(mut adjacent, names, false)
-    let mut uses: List[u64] = list.new()
-    let mut defs: List[u64] = list.new()
-    for t in 0u64 .. list.len(b.blocks) {
-        let blk = b.blocks[t]
-        for p in 0u64 .. int.widen(blk.params.len) {
-            count[ir.value_name(ir.param(b, t, p))] += 1
-        }
-        list.clear(mut uses)
-        ir.terminator_uses(b, t, mut uses)
-        for u in uses { count[u] += 1 }
-        let stop = ir.end(blk.insts)
-        for k in int.widen(blk.insts.start) .. stop {
-            list.clear(mut uses)
-            list.clear(mut defs)
-            ir.operands(b, b.insts[k], mut uses, mut defs)
-            for u in uses { count[u] += 1 }
-            for d in defs { count[d] += 1 }
-            if let ir.Place(address: a, ..) = b.insts[k] {
-                adjacent[ir.address_name(b, a)] = k + 1 < stop && adjacent_access(b.insts[k + 1], a)
-            }
-        }
-    }
-    (take count, take adjacent)
-}
-
 // Interference as a bit matrix: row `x` is `words` words from `x * words`, bit `y` set
 // when `x` and `y` exist at once.
 type Clash {
     words: u64,
-    rows: List[u64]
+    rows: List[u64],
+    count: List[u64],
+    adjacent: List[bool],
+    spill: List[bool]
 }
 
 fn add_name(mut set: List[u64], x: u64) {
@@ -555,7 +526,12 @@ fn interference(b: ir.Body, live: liveness.Live) -> Clash {
     let words = (n + 63) / 64
     let mut rows: List[u64] = list.new()
     list.fill(mut rows, n * words, 0)
-    let mut m = Clash(words: words, rows: take rows)
+    let mut m = Clash(
+        words: words, rows: take rows, count: list.new(), adjacent: list.new(), spill: list.new(),
+    )
+    list.fill(mut m.count, n, 0)
+    list.fill(mut m.adjacent, n, false)
+    list.fill(mut m.spill, n, false)
     if n == 0 {
         return m
     }
@@ -574,18 +550,37 @@ fn interference(b: ir.Body, live: liveness.Live) -> Clash {
         connect(mut m, set, set)
         // Dense selection requests every site. Only the live row, without dead
         // results, contributes to the block-wide conflicts of its parameters.
-        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+        let stop = ir.end(blk.insts)
+        for k in int.widen(blk.insts.start) .. stop {
+            list.clear(mut uses)
+            list.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in uses { m.count[x] += 1 }
+            let clobber = match b.insts[k] {
+                ir.Place(address: a, ..) => {
+                    m.adjacent[ir.address_name(b, a)] = k + 1 < stop && adjacent_access(b.insts[k + 1], a)
+                    false
+                }
+                ir.Drop(..) => true,
+                ir.Call(..) => ir.opens_handler(b, k),
+                _ => false,
+            }
             for w in 0u64 .. words {
-                let bits = live.rows[k * words + w]
+                let mut bits = live.rows[k * words + w]
                 set[w] = bits
                 if blk.params.len != 0 {
                     union[w] = union[w] | bits
                 }
+                if clobber {
+                    while bits != 0 {
+                        let x = w * 64 + int.widen(int.trailing_zeros(bits))
+                        if x < n && !has_u64(defs, x) { m.spill[x] = true }
+                        bits = bits & (bits - 1)
+                    }
+                }
             }
-            list.clear(mut uses)
-            list.clear(mut defs)
-            ir.operands(b, b.insts[k], mut uses, mut defs)
             for x in defs {
+                m.count[x] += 1
                 add_name(mut set, x)
             }
             // Any two non-results live here were already live together before
@@ -594,17 +589,17 @@ fn interference(b: ir.Body, live: liveness.Live) -> Clash {
                 connect_result(mut m, x, set)
             }
         }
-        if blk.params.len == 0 {
-            continue
-        }
         list.clear(mut uses)
         ir.terminator_uses(b, t, mut uses)
+        for x in uses { m.count[x] += 1 }
+        if blk.params.len == 0 { continue }
         for x in uses {
             add_name(mut union, x)
         }
         list.fill_slice(mut set, 0, words, 0)
         for p in 0u64 .. int.widen(blk.params.len) {
             let name = ir.value_name(ir.param(b, t, p))
+            m.count[name] += 1
             add_name(mut set, name)
             add_name(mut union, name)
         }
@@ -821,41 +816,9 @@ fn allocate_dense(
 ) -> Homes {
     let names = live.names
     let spill_base = status + 8
-    let (count, adjacent) = occurrences(b, names)
-    let mut spill: List[bool] = list.new()
-    list.fill(mut spill, names, false)
-    let mut uses: List[u64] = list.new()
-    let mut defs: List[u64] = list.new()
-    for i in 0u64 .. list.len(live.sites) {
-        let k = live.sites[i]
-        let clobber = match b.insts[k] {
-            ir.Drop(..) => true,
-            ir.Call(..) => ir.opens_handler(b, k),
-            _ => false,
-        }
-        if clobber {
-            list.clear(mut uses)
-            list.clear(mut defs)
-            ir.operands(b, b.insts[k], mut uses, mut defs)
-            let base = i * live.words
-            for w in 0u64 .. live.words {
-                let mut bits = live.rows[base + w]
-                while bits != 0 {
-                    let bit: u64 = int.widen(int.trailing_zeros(bits))
-                    let x = w * 64 + bit
-                    if x < names && !has_u64(defs, x) {
-                        spill[x] = true
-                    }
-                    bits = bits & (bits - 1)
-                }
-            }
-        }
-    }
     let clash = interference(b, live)
     let dummy = if list.len(regs) > 0 { machine.Reg(regs[0]) } else { machine.Reg(0) }
     let mut locs: List[machine.Loc] = list.new()
-    let mut taken: List[bool] = list.new()
-    list.fill(mut taken, list.len(regs), false)
     let mut spill_slot: List[u64] = list.new()
     list.fill(mut spill_slot, names, NO_SPILL)
     let mut seen_slot: List[u64] = list.new()
@@ -865,19 +828,18 @@ fn allocate_dense(
             list.push(mut locs, machine.Slot(f.homes[x]))
             continue
         }
-        if count[x] == 0 {
+        if clash.count[x] == 0 {
             list.push(mut locs, dummy)
             continue
         }
-        if count[x] == 2 && adjacent[x] {
+        // Exactly the adjacent place and access use this scratch address.
+        if clash.count[x] == 2 && clash.adjacent[x] {
             list.push(mut locs, machine.Reg(machine.R10))
             continue
         }
         let stamp = x + 1
-        let try_reg = !spill[x] && list.len(regs) > 0
-        if try_reg {
-            list.fill_slice(mut taken, 0, list.len(regs), false)
-        }
+        let try_reg = !clash.spill[x] && list.len(regs) > 0
+        let mut taken: Inline[u64, 4] = [0; 4]
         for w in 0u64 .. x / 64 + 1 {
             let mut bits = clash.rows[x * clash.words + w]
             while bits != 0 {
@@ -886,12 +848,9 @@ fn allocate_dense(
                 if y >= x {
                     break
                 }
-                if try_reg {
-                    for r in 0u64 .. list.len(regs) {
-                        if locs[y] == machine.Reg(regs[r]) {
-                            taken[r] = true
-                        }
-                    }
+                if let machine.Reg(r) = locs[y] {
+                    let k: u64 = int.widen(r)
+                    taken[k / 64] = taken[k / 64] | (1u64 << int.narrow(k % 64))
                 }
                 if spill_slot[y] != NO_SPILL {
                     seen_slot[spill_slot[y]] = stamp
@@ -902,7 +861,8 @@ fn allocate_dense(
         let mut chosen: Option[u8] = None
         if try_reg {
             for r in 0u64 .. list.len(regs) {
-                if !taken[r] {
+                let k: u64 = int.widen(regs[r])
+                if (taken[k / 64] & (1u64 << int.narrow(k % 64))) == 0 {
                     chosen = Some(regs[r])
                     break
                 }
