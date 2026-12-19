@@ -1,0 +1,290 @@
+// Pure watch-mode validation, lexed-layout fingerprinting, snapshot hashing,
+// and capture-plan parsing shared by `hirsel check --watch` and `hirsel test --watch`.
+
+pub fn hex_digest(d: Inline[u8, 32]) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.with_capacity(64)
+    for i in 0u64 .. 32 {
+        let hi: u64 = int.widen(d[i] >> 4)
+        let lo: u64 = int.widen(d[i] & 15)
+        string.push(mut out, string.slice(digits, hi, hi + 1))
+        string.push(mut out, string.slice(digits, lo, lo + 1))
+    }
+    take out
+}
+
+pub fn zero_digest() -> Inline[u8, 32] {
+    [0u8; 32]
+}
+
+pub fn digests_equal(a: Inline[u8, 32], b: Inline[u8, 32]) -> bool {
+    for i in 0u64 .. 32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn json_quoted(value: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, value)
+    take out
+}
+
+pub fn json_watch_invalid(command: String, contract: String, message: String) -> render.Output {
+    let q_cmd = json_quoted(command)
+    let q_con = json_quoted(contract)
+    let q_msg = json_quoted(message)
+    let out = "{\"v\":2,\"command\":\(q_cmd),\"contract\":\(q_con),\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Invalid\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"invalid_input\",\"message\":\(q_msg),\"field\":\"arguments\"}],\"error\":{\"code\":\"invalid_input\",\"exit_class\":\"invalid\",\"message\":\(q_msg),\"retry\":\"none\",\"field\":\"arguments\"},\"next\":[]}\n"
+    render.Output(status: 2, out: take out, err: "")
+}
+
+pub fn watch_contract(commands: List[table.Command], request: parse.Request) -> String {
+    let cmd_name = view commands[request.command].name
+    if cmd_name == "check" || parse.has_option(commands, request, "--list") {
+        "read"
+    } else {
+        "execute"
+    }
+}
+
+pub fn disallowed_watch_flag(commands: List[table.Command], request: parse.Request) -> bool {
+    parse.has_option(commands, request, "--show-settings")
+        || parse.has_option(commands, request, "--remote")
+        || parse.has_option(commands, request, "--since")
+        || parse.has_option(commands, request, "--against")
+        || parse.has_option(commands, request, "--tape")
+}
+
+pub fn validate_watch_request(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Option[render.Output] {
+    if !disallowed_watch_flag(commands, request) {
+        return None
+    }
+    let cmd_name = clone(commands[request.command].name)
+    let contract = watch_contract(commands, request)
+    let msg = "--watch requires a local check or test of the current sources"
+    if parse.has_option(commands, request, "--json") {
+        Some(json_watch_invalid(cmd_name, contract, msg))
+    } else {
+        Some(render.Output(status: 2, out: "", err: "hirsel: \(msg)\n"))
+    }
+}
+
+pub fn strip_watch_option(commands: List[table.Command], request: parse.Request) -> parse.Request {
+    let cmd = view commands[request.command]
+    let mut kept: List[parse.Given] = list.new()
+    for g in request.options {
+        let names = view cmd.options[g.option].names
+        let mut is_watch = false
+        for name in names {
+            if name == "--watch" {
+                is_watch = true
+                break
+            }
+        }
+        if !is_watch {
+            list.push(mut kept, clone(g))
+        }
+    }
+    parse.Request(
+        command: request.command,
+        options: take kept,
+        positional: clone(request.positional),
+        arguments: clone(request.arguments),
+    )
+}
+
+pub fn check_simple_flags(commands: List[table.Command], inner: parse.Request) -> bool {
+    let cmd = view commands[inner.command]
+    for g in inner.options {
+        let name = view cmd.options[g.option].names[0]
+        if name != "--json" && name != "--workspace" {
+            return false
+        }
+    }
+    true
+}
+
+// Match crates/hirsel-core-syntax/src/source_layout.rs: comments and trailing
+// space preserve source identity when no token's line, column, or text moves.
+pub fn lexed_layout(raw: Bytes) -> Inline[u8, 32] {
+    let Ok(tokens) = source.lex.scan_source(raw, 67108864) else {
+        return std.sha256.hash(raw)
+    }
+    let mut out: Bytes = b"hirsel.dev-source-layout.v1"
+    let mut line = 1u64
+    let mut line_start = 0u64
+    let mut scanned = 0u64
+    let n = list.len(raw)
+    for tok in tokens {
+        if tok.kind == source.lex.COMMENT || tok.kind == source.lex.EOF {
+            continue
+        }
+        let start: u64 = int.widen(tok.span.start)
+        let len: u64 = int.widen(tok.span.len)
+        let stop = start + len
+        if start > n || stop > n || start < scanned {
+            return std.sha256.hash(raw)
+        }
+        let mut i = scanned
+        while i < start {
+            if raw[i] == b'\n' {
+                line += 1
+                line_start = i + 1
+            }
+            i += 1
+        }
+        scanned = start
+        let mut column = 1u64
+        let mut j = line_start
+        while j < start {
+            if (raw[j] & 0xC0u8) != 0x80u8 {
+                column += 1
+            }
+            j += 1
+        }
+        list.put_word_le(mut out, line)
+        list.put_word_le(mut out, column)
+        list.put_word_le(mut out, len)
+        list.append(mut out, list.slice(raw, start, stop))
+    }
+    std.sha256.hash(out)
+}
+
+pub fn watched_entry_name(name: String, is_dir: bool) -> bool {
+    if string.starts_with(name, ".") {
+        return false
+    }
+    if is_dir {
+        return true
+    }
+    string.ends_with(name, ".hirsel") || name == "hirsel.hcfg" || name == "hirsel.lock"
+}
+
+fn sort_strings(mut items: List[String]) {
+    let n = list.len(items)
+    let mut i = 1u64
+    while i < n {
+        let mut j = i
+        while j > 0 && items[j] < items[j - 1] {
+            list.swap(mut items, j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn dir_entries_digest(entries: List[(String, bool)]) -> Inline[u8, 32] {
+    let mut keys: List[String] = list.new()
+    for e in entries {
+        if watched_entry_name(e.0, e.1) {
+            let tag = if e.1 { "d:" } else { "f:" }
+            list.push(mut keys, "\(tag)\(e.0)")
+        }
+    }
+    sort_strings(mut keys)
+    let mut raw: Bytes = b"hirsel.watch-dir.v1"
+    for k in keys {
+        list.put_word_le(mut raw, string.byte_len(k))
+        list.append(mut raw, string.as_bytes(k))
+    }
+    std.sha256.hash(raw)
+}
+
+pub fn parent_dir(path: String) -> String {
+    let b = string.as_bytes(path)
+    let mut i = list.len(b)
+    while i > 0 {
+        i -= 1
+        if b[i] == b'/' {
+            return clone(string.slice(path, 0, i))
+        }
+    }
+    ""
+}
+
+pub fn add_unique(mut items: List[String], value: String) {
+    for existing in items {
+        if existing == value {
+            return
+        }
+    }
+    list.push(mut items, clone(value))
+}
+
+pub fn capture_word(mut out: Bytes, n: u64) {
+    for i in 0u64 .. 4 {
+        list.push(mut out, int.truncate(n >> (i * 8)))
+    }
+}
+
+pub fn capture_record(mut capture: Bytes, path: String, data: Bytes) {
+    capture_word(mut capture, string.byte_len(path))
+    list.append(mut capture, string.as_bytes(path))
+    capture_word(mut capture, list.len(data))
+    list.append(mut capture, data)
+}
+
+pub fn relative_path(path: String) -> bool {
+    let b = string.as_bytes(path)
+    if list.len(b) == 0 || b[0] == b'/' {
+        return false
+    }
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == b'/' {
+            let part = string.slice(path, start, i)
+            if string.is_empty(part) || part == "." || part == ".." {
+                return false
+            }
+            start = i + 1
+        }
+    }
+    true
+}
+
+pub fn parse_plan_lines(raw_bytes: Bytes, expected_head: String) -> Option[(String, List[String])] {
+    let Ok(raw) = string.from_utf8(clone(raw_bytes)) else { return None }
+    let b = string.as_bytes(raw)
+    let mut lines: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'\n' {
+            list.push(mut lines, clone(string.slice(raw, start, i)))
+            start = i + 1
+        }
+    }
+    if start != list.len(b) || list.is_empty(lines) || !string.starts_with(lines[0], expected_head) {
+        return None
+    }
+    let mut out: List[String] = list.new()
+    for i in 1u64 .. list.len(lines) {
+        if !relative_path(lines[i]) {
+            return None
+        }
+        list.push(mut out, clone(lines[i]))
+    }
+    Some((clone(lines[0]), take out))
+}
+
+pub fn is_root_operand(given: String) -> bool {
+    given == "." || given == "./"
+}
+
+pub fn clean_member_operand(given: String) -> String {
+    let mut s = clone(given)
+    while string.starts_with(s, "./") {
+        s = clone(string.slice(s, 2, string.byte_len(s)))
+    }
+    while string.byte_len(s) > 1 && string.ends_with(s, "/") {
+        s = clone(string.slice(s, 0, string.byte_len(s) - 1))
+    }
+    if string.is_empty(s) {
+        return "."
+    }
+    take s
+}
