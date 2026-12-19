@@ -25,18 +25,23 @@ pub type Workspace {
     revision: String,
     last_body_checks: u64,
     last_body_hits: u64,
+    metadata: Map[String, ParsedPkgMeta],
     cached: List[CachedMember]
+}
+
+fn empty_snapshot() -> WorkspaceSnapshot {
+    WorkspaceSnapshot(
+        members: [],
+        root_manifest: None,
+        root_lock: None,
+        root_test_lock: None,
+        include_tests: true,
+    )
 }
 
 pub fn new() -> Workspace {
     Workspace(
-        snapshot: WorkspaceSnapshot(
-            members: list.new(),
-            root_manifest: None,
-            root_lock: None,
-            root_test_lock: None,
-            include_tests: true,
-        ),
+        snapshot: empty_snapshot(),
         std_capture: Error("the toolchain's std@1 capture was not supplied"),
         toolchains: map.new(),
         published: list.new(),
@@ -45,6 +50,7 @@ pub fn new() -> Workspace {
         revision: "",
         last_body_checks: 0,
         last_body_hits: 0,
+        metadata: map.new(),
         cached: list.new(),
     )
 }
@@ -331,7 +337,7 @@ fn recover_partial_checked(
 
 fn manifest_error_member(directory: String, message: String) -> CachedMember {
     let (path, detail) = split_manifest_error(directory, message)
-    let coverage = if string.starts_with(detail, "hirsel.lock is stale") {
+    let coverage = if string.starts_with(detail, "hirsel.lock is stale") || string.starts_with(detail, "hirsel.test.lock is stale") {
         CoverageStaleLock(clone(detail))
     } else if detail == "missing captured file hirsel.lock"
         || detail == "missing captured file hirsel.test.lock" {
@@ -406,7 +412,7 @@ fn stale_lock_member(directory: String) -> CachedMember {
     )
 }
 
-fn body_belongs_to_member(body_name: String, capture_dir: String, is_single_root: bool) -> bool {
+pub fn body_belongs_to_member(body_name: String, capture_dir: String, is_single_root: bool) -> bool {
     if is_single_root {
         !string.starts_with(body_name, "std@1/")
             && !string.starts_with(body_name, "published@")
@@ -452,6 +458,9 @@ fn check_single_member(
     if list.is_empty(lines1) || lines1[0] != "manifests" {
         return manifest_error_member(member_dir, "unreadable manifest capture plan")
     }
+    if is_single_root && list.len(lines1) == 1 && option.is_some(view snap.root_lock) {
+        record_capture_file(mut cap, "hirsel.lock", lock_bytes)
+    }
     for i in 1u64 .. list.len(lines1) {
         let wanted = view lines1[i]
         if wanted == "hirsel.lock" {
@@ -466,7 +475,7 @@ fn check_single_member(
             for m in snap.members {
                 if let Some(inner) = strip_prefix_dir(wanted, m.directory) {
                     found = find_member_file(m.files, inner)
-                    break
+                    if option.is_some(view found) { break }
                 }
             }
             let Some(take data) = take found else {
@@ -500,7 +509,7 @@ fn check_single_member(
             for m in snap.members {
                 if let Some(inner) = strip_prefix_dir(wanted, m.directory) {
                     found = find_member_file(m.files, inner)
-                    break
+                    if option.is_some(view found) { break }
                 }
             }
         }
@@ -730,9 +739,9 @@ fn carry_last_checked(prev: List[CachedMember], mut next: List[CachedMember]) {
     }
 }
 
-fn check_all(mut ws: Workspace) {
-    let snap = clone(ws.snapshot)
+fn check_all(mut ws: Workspace, snap: WorkspaceSnapshot, frozen: bool) {
     let prev_cached = replace(mut ws.cached, list.new())
+    ws.metadata = map.new()
     ws.revision = compute_snapshot_revision(snap)
     ws.last_body_checks = 0
     ws.last_body_hits = 0
@@ -747,7 +756,7 @@ fn check_all(mut ws: Workspace) {
             ws.cached = take next_cached
             return
         }
-        let meta = match parse_pkg_meta(".", clone(pkg_bytes)) {
+        let meta = match parse_pkg_meta(".", clone(pkg_bytes), None, snap.include_tests) {
             Ok(take meta) => meta,
             Error(why) => {
                 if let Some(f) = hcompiler.check.manifest_issue(pkg_bytes, "hirsel.hcfg") {
@@ -760,6 +769,7 @@ fn check_all(mut ws: Workspace) {
                 return
             },
         }
+        map.insert(mut ws.metadata, ROOT_MEMBER, clone(meta))
         if let Some(lock_bytes) = view snap.root_lock {
             if !lock_matches_metas(lock_bytes, [clone(meta)], true) {
                 list.push(mut next_cached, stale_lock_member(clone(ROOT_MEMBER)))
@@ -770,6 +780,7 @@ fn check_all(mut ws: Workspace) {
         }
         let lock_bytes = match view snap.root_lock {
             Some(b) => clone(b),
+            None if frozen => [],
             None => synthesize_member_lock_with_toolchains(
                 [clone(meta)],
                 false,
@@ -779,6 +790,7 @@ fn check_all(mut ws: Workspace) {
         }
         let test_lock_bytes = match view snap.root_test_lock {
             Some(b) => clone(b),
+            None if frozen => [],
             None => synthesize_member_lock_with_toolchains(
                 [take meta],
                 true,
@@ -819,7 +831,8 @@ fn check_all(mut ws: Workspace) {
     let mut all_metas_ok = true
     for m in snap.members {
         if let Some(pkg_bytes) = find_member_file(m.files, "hirsel.hcfg") {
-            if let Ok(take meta) = parse_pkg_meta(clone(m.directory), take pkg_bytes) {
+            if let Ok(take meta) = parse_pkg_meta(m.directory, take pkg_bytes, snap.root_manifest, snap.include_tests) {
+                map.insert(mut ws.metadata, clone(m.directory), clone(meta))
                 list.push(mut parsed_metas, take meta)
             } else {
                 all_metas_ok = false
@@ -842,6 +855,7 @@ fn check_all(mut ws: Workspace) {
     }
     let lock_bytes = match view snap.root_lock {
         Some(b) => clone(b),
+        None if frozen => [],
         None => synthesize_member_lock_with_toolchains(
             parsed_metas,
             false,
@@ -851,6 +865,7 @@ fn check_all(mut ws: Workspace) {
     }
     let test_lock_bytes = match view snap.root_test_lock {
         Some(b) => clone(b),
+        None if frozen => [],
         None => synthesize_member_lock_with_toolchains(
             take parsed_metas,
             true,
@@ -876,11 +891,17 @@ fn check_all(mut ws: Workspace) {
 }
 
 pub fn open(mut ws: Workspace, take snapshot: WorkspaceSnapshot) {
+    check_all(mut ws, snapshot, false)
     ws.snapshot = take snapshot
-    check_all(mut ws)
 }
 
 pub fn edit(mut ws: Workspace, edits: List[WorkspaceEdit]) {
+    let _ = apply_edits(mut ws, edits, false)
+    let snap = replace(mut ws.snapshot, empty_snapshot())
+    open(mut ws, take snap)
+}
+
+fn apply_edits(mut ws: Workspace, edits: List[WorkspaceEdit], strict: bool) -> Result[(), String] {
     for ev in edits {
         match ev {
             PutFile(directory: dir, file: wf) => {
@@ -906,6 +927,7 @@ pub fn edit(mut ws: Workspace, edits: List[WorkspaceEdit]) {
                     }
                 }
                 if !found_member {
+                    if strict { return Error("unknown member \(dir)") }
                     list.push(
                         mut ws.snapshot.members,
                         WorkspaceMember(
@@ -918,19 +940,21 @@ pub fn edit(mut ws: Workspace, edits: List[WorkspaceEdit]) {
                 }
             },
             DeleteFile(directory: dir, path: target_path) => {
+                let mut removed = false
                 for i in 0u64 .. list.len(ws.snapshot.members) {
                     if ws.snapshot.members[i].directory == dir {
-                        let old = replace(mut ws.snapshot.members[i].files, list.new())
-                        let mut kept: List[WorkspaceFile] = list.new()
-                        for f in old {
-                            if f.path != target_path {
-                                list.push(mut kept, clone(f))
+                        let mut j = list.len(ws.snapshot.members[i].files)
+                        while j > 0 {
+                            j -= 1
+                            if ws.snapshot.members[i].files[j].path == target_path {
+                                let _ = list.remove(mut ws.snapshot.members[i].files, j)
+                                removed = true
                             }
                         }
-                        ws.snapshot.members[i].files = take kept
                         break
                     }
                 }
+                if strict && !removed { return Error("missing \(dir)/\(target_path)") }
             },
             PutRootManifest(m) => {
                 ws.snapshot.root_manifest = clone(m)
@@ -946,5 +970,80 @@ pub fn edit(mut ws: Workspace, edits: List[WorkspaceEdit]) {
             },
         }
     }
-    check_all(mut ws)
+    Ok(())
+}
+
+pub fn files(ws: Workspace) -> View[WorkspaceSnapshot] in ws {
+    view ws.snapshot
+}
+
+pub fn select_tests(
+    ws: Workspace, directory: String, filters: List[String], exact: List[String],
+) -> Result[List[String], String] {
+    if !ws.snapshot.include_tests { return Error("tests excluded from snapshot") }
+    for item in ws.cached {
+        if item.directory != directory { continue }
+        if item.diagnostics.coverage != CoverageComplete { return Error("incomplete member") }
+        let Some(m) = view item.last_parsed else { return Error("missing parsed member") }
+        let scope = hcompiler.check.TestScope(selected: item.selected_pkg, declared: list.len(m.functions))
+        let selected = hcompiler.check.member_select_tests(scope, m, filters, exact)
+            ?=> |why| clone(why.1)
+        let mut names: List[String] = []
+        for (name, _) in selected { list.push(mut names, clone(name)) }
+        return Ok(take names)
+    }
+    Error("unknown member \(directory)")
+}
+
+pub fn open_frozen(take workspace: Workspace, take snap: WorkspaceSnapshot) -> Result[Workspace, String] {
+    let mut ws = take workspace
+    let single = list.len(snap.members) == 1 && snap.members[0].directory == ROOT_MEMBER
+    if list.is_empty(snap.members) || single == option.is_some(view snap.root_manifest) {
+        return Error("invalid workspace root")
+    }
+    let mut needs_lock = !single
+    let mut needs_test = false
+    for m in snap.members {
+        let Some(data) = find_member_file(m.files, "hirsel.hcfg") else {
+            return Error("missing \(m.directory)/hirsel.hcfg")
+        }
+        let meta = parse_pkg_meta(m.directory, take data, snap.root_manifest, snap.include_tests)?
+        for edge in meta.edges {
+            if edge.test_only {
+                needs_test = true
+            } else {
+                needs_lock = true
+            }
+        }
+    }
+    if needs_lock && option.is_none(view snap.root_lock) { return Error("missing hirsel.lock") }
+    if snap.include_tests && needs_test && option.is_none(view snap.root_test_lock) { return Error("missing hirsel.test.lock") }
+    check_all(mut ws, snap, true)
+    ws.snapshot = take snap
+    for member in ws.cached {
+        match member.diagnostics.coverage {
+            CoverageComplete => (),
+            CoveragePartial(_) => (),
+            CoverageMissingLock(why) => return Error(clone(why)),
+            CoverageStaleLock(why) => return Error(clone(why)),
+            CoverageUnavailable(why) => return Error(clone(why)),
+        }
+    }
+    let report = coverage(ws)
+    if !list.is_empty(report.missing_pins) {
+        return Error("missing verified pin \(report.missing_pins[0])")
+    }
+    for member in report.members {
+        for edge in member.edges {
+            if !edge.resolved || !edge.locked { return Error("unresolved dependency \(edge.target_id)") }
+        }
+    }
+    Ok(take ws)
+}
+
+pub fn edit_frozen(take workspace: Workspace, edits: List[WorkspaceEdit]) -> Result[Workspace, String] {
+    let mut next = take workspace
+    apply_edits(mut next, edits, true)?
+    let snap = replace(mut next.snapshot, empty_snapshot())
+    open_frozen(take next, take snap)
 }

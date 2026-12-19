@@ -421,3 +421,97 @@ fn grant_free_workspace_analysis_toolchain_closure() -> Result[(), ()] {
     assert(list.is_empty(summary.witnesses))
     Ok(())
 }
+
+@test
+fn inherited_bindings_preserve_paths_pins_and_test_scope() -> Result[(), ()] {
+    let encoded = encode_content_v7("pkg.example/support", 1, [], [
+        ("support.hirsel", ["support"], b"pub fn two() -> u64 { 2 }\n"),
+    ])
+    let pin = workspace.library_root_hex(encoded)
+    let root = string.into_bytes(
+        "pkg_v1.Workspace(members: [\"apps/nested\", \"lib\"], dependencies: Some([(\"math\", Path(package: \"local/helper\", major: 1, path: \"lib\", authority: [])), (\"fixture\", Published(package: \"pkg.example/support\", major: 1, root: \"\(pin)\", locator: Store, authority: []))]))\n",
+    )
+    let app = b"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"app.hirsel\", \"app\")], dependencies: [(\"math\", Inherit)], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], dependencies: Some([(\"fixture\", Inherit)]), grants: [], runs: [])))\n"
+    let lib = b"pkg_v1.Package(name: \"local/helper\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"helper.hirsel\", \"helper\")], dependencies: [])\n"
+    let metas: List[workspace.ParsedPkgMeta] = [
+        result.unwrap(workspace.parse_pkg_meta("apps/nested", clone(app), Some(clone(root)), true)),
+        result.unwrap(workspace.parse_pkg_meta("lib", clone(lib), Some(clone(root)), true)),
+    ]
+    assert(metas[0].edges[0].base == "." && metas[0].edges[0].path == "lib")
+    assert(metas[0].edges[1].test_only && metas[0].edges[1].root == pin)
+    let entry = result.unwrap(workspace.decode_content(encoded, pin))
+    let ordinary = workspace.synthesize_member_lock(metas, false, [])
+    let tested = workspace.synthesize_member_lock(metas, true, [clone(entry.archive)])
+    let snap = workspace.WorkspaceSnapshot(members: [
+        workspace.WorkspaceMember(directory: "apps/nested", files: [
+            workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(app)),
+            workspace.WorkspaceFile(path: "app.hirsel", content: b"pub fn one() -> u64 { math.one() }\n"),
+            workspace.WorkspaceFile(path: "laws.hirsel", content: b"@test\nfn sum() -> Result[(), ()] { assert(app.one() + fixture.two() == 3)\n Ok(()) }\n"),
+        ]),
+        workspace.WorkspaceMember(directory: "lib", files: [
+            workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(lib)),
+            workspace.WorkspaceFile(path: "helper.hirsel", content: b"pub fn one() -> u64 { 1 }\n"),
+        ]),
+    ], root_manifest: Some(clone(root)), root_lock: Some(clone(ordinary)),
+       root_test_lock: Some(clone(tested)), include_tests: true)
+    let mut ws = workspace.new()
+    result.unwrap(workspace.set_published_content(mut ws, [(clone(pin), clone(encoded))]))
+    let current = match workspace.open_frozen(take ws, clone(snap)) {
+        Ok(take opened) => take opened,
+        Error(why) => fail(why),
+    }
+    let report = workspace.coverage(current)
+    assert(list.is_empty(report.uncovered_members))
+    let edges = view report.members[0].edges
+    assert(list.len(edges) == 2 && edges[0].alias == "math" && edges[0].target_id == "local/helper@1")
+    assert(edges[1].alias == "fixture" && edges[1].target_id == "pkg.example/support@1")
+    assert(!edges[0].test_only && edges[1].test_only)
+    for edge in edges { assert(edge.locked && edge.resolved) }
+    assert(workspace.select_tests(current, "apps/nested", [], []) == Ok(["local/app@1/laws/sum"]))
+    let mut prod = clone(snap)
+    prod.include_tests = false
+    prod.root_test_lock = None
+    let base = result.unwrap(workspace.open_frozen(workspace.new(), take prod))
+    assert(list.len(workspace.coverage(base).members[0].edges) == 1)
+    let Error(missing) = workspace.edit_frozen(take base, [workspace.SetIncludeTests(true)]) else { fail("missing test lock") }
+    assert(missing == "missing hirsel.test.lock")
+    let Error(pin_issue) = workspace.open_frozen(workspace.new(), clone(snap)) else { fail("missing pin") }
+    assert(string.contains(pin_issue, "pkg.example/support@1"))
+    let Error(stale) = workspace.edit_frozen(take current, [workspace.PutRootTestLock(Some(take ordinary))]) else { fail("stale test lock") }
+    assert(string.contains(stale, "hirsel.test.lock"))
+    let mut missing_alias = take snap
+    missing_alias.root_manifest = Some(b"pkg_v1.Workspace(members: [\"apps/nested\", \"lib\"])\n")
+    let Error(why) = workspace.open_frozen(workspace.new(), take missing_alias) else { fail("missing inherited alias") }
+    assert(string.contains(why, "workspace declares no"))
+    Ok(())
+}
+
+@test
+fn raw_pinned_content_binds_each_transitive_root_to_its_identity() -> Result[(), ()] {
+    let child = encode_content_v7("pkg.example/child", 1, [], [
+        ("child.hirsel", ["child"], b"pub fn one() -> u64 { 1 }\n"),
+    ])
+    let other = encode_content_v7("pkg.example/other", 1, [], [
+        ("other.hirsel", ["other"], b"pub fn one() -> u64 { 1 }\n"),
+    ])
+    let mut ws = workspace.new()
+    for valid in [true, false] {
+        let digest = if valid { workspace.library_root_digest(child) } else { workspace.library_root_digest(other) }
+        let parent = encode_content_v7("pkg.example/parent", 1,
+            [("alias", "pkg.example/child", 1, 1, Some(digest))],
+            [("parent.hirsel", ["parent"], b"pub fn one() -> u64 { alias.one() }\n")])
+        let applied = workspace.set_published_content(mut ws, [
+            (workspace.library_root_hex(parent), clone(parent)),
+            (workspace.library_root_hex(child), clone(child)),
+            (workspace.library_root_hex(other), clone(other)),
+        ])
+        if valid {
+            assert(applied == Ok(()))
+        } else {
+            assert(applied == Error("wrong root for dependency pkg.example/child@1"))
+        }
+        let missing = workspace.set_published_content(mut ws, [(workspace.library_root_hex(parent), clone(parent))])
+        assert(missing == Error("missing pinned dependency pkg.example/child@1"))
+    }
+    Ok(())
+}

@@ -732,30 +732,12 @@ fn parse_one_package(
     d: Dir,
     ws_rel: String,
     selector: String,
-    doc: source.hcfg.Document,
-    pkg_node: source.hcfg.NodeId,
-    manifest_bytes: Bytes,
+    member: dep_edit_cli.DepMember,
 ) -> Result[AppPackage, String] waits {
-    let pkg_name = match source.hcfg.field(doc, pkg_node, "name") {
-        Ok(Some(nn)) => match hcfg_str(doc, nn) {
-            Some(take s) => take s,
-            None => return Error("invalid package name"),
-        },
-        _ => return Error("missing package name"),
-    }
-    let ver_str = match source.hcfg.field(doc, pkg_node, "version") {
-        Ok(Some(vn)) => match hcfg_str(doc, vn) {
-            Some(take s) => take s,
-            None => return Error("invalid package version"),
-        },
-        _ => return Error("missing package version"),
-    }
-    let major = match string.split_once(ver_str, ".") {
-        Some((mj, _)) => clone(mj),
-        None => clone(ver_str),
-    }
-    let pkg_id = "\(pkg_name)@\(major)"
-
+    let doc = view member.doc
+    let pkg_node = member.node
+    let manifest_bytes = view doc.source
+    let pkg_id = clone(member.id)
     let mut default_entry: Option[String] = Some("main.main")
     if let Ok(Some(en)) = source.hcfg.field(doc, pkg_node, "entry") {
         if let Some(es) = hcfg_str(doc, en) {
@@ -879,48 +861,17 @@ fn load_workspace_packages(
     d: Dir,
     ws_rel: String,
 ) -> Result[(Bytes, Map[String, AppPackage]), String] waits {
-    let root_manifest_rel = app_join_rel(ws_rel, "hirsel.hcfg")
-    let root_bytes = app_read_file_rel(d, clone(root_manifest_rel), source.hcfg.limits().bytes)?
-    let doc = match source.hcfg.read(clone(root_bytes), source.hcfg.limits()) {
-        Ok(take parsed) => take parsed,
-        Error(_) => return Error("\(root_manifest_rel): invalid manifest"),
-    }
-    let root_node = source.hcfg.root()
-    let root_sp = source.hcfg.token(doc, source.hcfg.root_name(doc)).span
+    let root = if ws_rel == "." { "" } else { clone(ws_rel) }
+    let ws = dep_edit_cli.ops_discover_at(d, map.new(), root, false)?
+    if ws.root_rel != root { return Error("app manifest must name a workspace root") }
     let mut packages: Map[String, AppPackage] = map.new()
-    if source.lex.spelled(doc.source, root_sp, "Package") {
-        let pkg = parse_one_package(d, ws_rel, ".", doc, root_node, clone(root_bytes))?
-        map.insert(mut packages, ".", take pkg)
-        return Ok((take root_bytes, take packages))
+    for i in 0u64 .. ws.declared {
+        let member = view ws.members[i]
+        let selector = if member.dir_rel == root { "." } else { app_strip_rel_prefix(member.dir_rel, root) }
+        let pkg = parse_one_package(d, ws_rel, selector, member)?
+        map.insert(mut packages, take selector, take pkg)
     }
-    if source.lex.spelled(doc.source, root_sp, "Workspace") {
-        if let Ok(Some(rpn)) = source.hcfg.field(doc, root_node, "root_package") {
-            if let Some(inner) = hcfg_unwrap_some(doc, rpn) {
-                let pkg = parse_one_package(d, ws_rel, ".", doc, inner, clone(root_bytes))?
-                map.insert(mut packages, ".", take pkg)
-            }
-        }
-        if let Ok(Some(mn)) = source.hcfg.field(doc, root_node, "members") {
-            let mnode = source.hcfg.node(doc, mn)
-            if mnode.kind == source.hcfg.LIST {
-                for i in 0u32 .. mnode.count {
-                    if let Some(mrel) = hcfg_str(doc, source.hcfg.child(doc, mn, i)) {
-                        let mdir = app_join_rel(ws_rel, mrel)
-                        let mm_rel = app_join_rel(mdir, "hirsel.hcfg")
-                        let mbytes = app_read_file_rel(d, clone(mm_rel), source.hcfg.limits().bytes)?
-                        let mdoc = match source.hcfg.read(clone(mbytes), source.hcfg.limits()) {
-                            Ok(take parsed) => take parsed,
-                            Error(_) => return Error("\(mm_rel): invalid manifest"),
-                        }
-                        let pkg = parse_one_package(d, ws_rel, clone(mrel), mdoc, source.hcfg.root(), take mbytes)?
-                        map.insert(mut packages, take mrel, take pkg)
-                    }
-                }
-            }
-        }
-        return Ok((take root_bytes, take packages))
-    }
-    Error("\(root_manifest_rel): expected Package or Workspace")
+    Ok((clone(ws.root_bytes), take packages))
 }
 
 fn walk_assets_tree(
@@ -1837,36 +1788,20 @@ fn op_revalidate(
     }
     for csel in ceiling_sels {
         if option.is_none(map.get(packages, csel)) {
-            let mm_rel = app_join_rel(app_join_rel(ws_rel, csel), "hirsel.hcfg")
-            let mbytes = match app_read_file_rel(ws_dir, clone(mm_rel), source.hcfg.limits().bytes) {
-                Ok(take b) => take b,
-                Error(
-                    take why,
-                ) => return app_review_core.err_key(
-                    op,
-                    "APP-STALE", "reviewed inputs changed: \(why)",
-                    clone(summary.key),
-                    "",
+            let path = app_join_rel(ws_rel, csel)
+            let ws = match dep_edit_cli.ops_discover_at(ws_dir, map.new(), path, false) {
+                Ok(take w) => take w,
+                Error(why) => return app_review_core.err_key(
+                    op, "APP-STALE", "reviewed inputs changed: \(why)", clone(summary.key), "",
                 ),
             }
-            let mdoc = match source.hcfg.read(clone(mbytes), source.hcfg.limits()) {
-                Ok(take parsed) => take parsed,
-                Error(
-                    _,
-                ) => return app_review_core.err_key(
-                    op,
-                    "APP-STALE", "reviewed inputs changed: invalid ceiling manifest \(mm_rel)",
-                    clone(summary.key),
-                    "",
-                ),
+            let Some(index) = ws.selected_idx else {
+                return app_review_core.err_key(
+                    op, "APP-STALE", "reviewed inputs changed: missing ceiling \(csel)", clone(summary.key), "",
+                )
             }
             let pkg = match parse_one_package(
-                ws_dir,
-                clone(ws_rel),
-                clone(csel),
-                mdoc,
-                source.hcfg.root(),
-                take mbytes,
+                ws_dir, ws_rel, csel, ws.members[index],
             ) {
                 Ok(take p) => take p,
                 Error(
@@ -1991,4 +1926,3 @@ fn app_review_open_ws(d: Dir, workspace: String) -> Result[(Dir, String), String
         Ok((d, clone(workspace)))
     }
 }
-

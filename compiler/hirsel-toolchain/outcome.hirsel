@@ -1,0 +1,126 @@
+pub type Role: key = Builder | Tester
+pub type Provenance: key {
+    role: Role,
+    signer: String,
+    key: String,
+    digest: String,
+    executed: u64,
+    cached: u64,
+}
+pub type Status: key =
+    FreshExecuted(Provenance)
+    | Cached(Provenance)
+    | CheckedOnly
+    | ZeroSelected
+    | Refused(String)
+    | Failed(String)
+    | Cancelled
+    | Unknown
+
+pub type Outcome: key {
+    source: Source,
+    execution: String,
+    status: Status,
+}
+
+fn outcome(plan: Plan, take status: Status) -> Outcome {
+    Outcome(source: clone(plan.inputs.source), execution: identity(plan), status: take status)
+}
+
+pub type Authority: key =
+    NoAuthority
+    | Compile(execution: String, depot: String, trusted: List[String])
+    | Execute(execution: String, trusted_testers: List[String])
+
+pub type Admission: key = Ready(Role) | Stop(Outcome)
+
+fn test_operation(op: Operation) -> bool {
+    match op {
+        Test(_) => true,
+        Sim(..) => true,
+        _ => false,
+    }
+}
+
+pub fn admit(plan: Plan, authority: Authority) -> Admission {
+    let Prepare(request) = view plan.inputs.action else { return Stop(outcome(plan, CheckedOnly)) }
+    if test_operation(request.operation) {
+        if list.is_empty(plan.inputs.selected) { return Stop(outcome(plan, ZeroSelected)) }
+        if let Execute(execution: id, trusted_testers: keys) = authority {
+            if id != plan.digest { return Stop(outcome(plan, Refused("wrong execution"))) }
+            if !list.is_empty(keys) {
+                for key in keys {
+                    if let Error(_) = std.hex.decode_fixed32(key) {
+                        return Stop(outcome(plan, Refused("invalid tester key")))
+                    }
+                }
+                return Ready(Tester)
+            }
+        }
+        return Stop(outcome(plan, Refused("test execution authority required")))
+    }
+    if let Compile(execution: id, depot: url, trusted: keys) = authority {
+        if id != plan.digest { return Stop(outcome(plan, Refused("wrong execution"))) }
+        if let Error(why) = evaluator.remote_build_plan.require_release(request.profile == Release) {
+            return Stop(outcome(plan, Refused(take why)))
+        }
+        let first = if list.is_empty(keys) { "" } else { clone(keys[0]) }
+        if let Error(why) = evaluator.remote_build_plan.trusted_builder(url, list.len(keys), first) {
+            return Stop(outcome(plan, Refused(take why)))
+        }
+        return Ready(Builder)
+    }
+    Stop(outcome(plan, Refused("build authority required")))
+}
+
+// Only the consuming verifier may construct this value. Never decode it from a peer.
+pub opaque type Verified {
+    execution: String,
+    provenance: Provenance,
+}
+
+pub type Reply =
+    Evidence(Verified)
+    | Unverified
+    | Failure(String)
+    | CancellationConfirmed
+    | LostReply
+
+pub fn resolve(plan: Plan, authority: Authority, reply: Reply) -> Outcome {
+    let role = match admit(plan, authority) {
+        Ready(r) => r,
+        Stop(take result) => return take result,
+    }
+    let Evidence(evidence) = reply else {
+        return outcome(plan, match reply {
+            Failure(why) => Failed(clone(why)),
+            CancellationConfirmed => Cancelled,
+            LostReply => Unknown,
+            _ => Refused("unverified result"),
+        })
+    }
+    let p = view evidence.provenance
+    if evidence.execution != plan.digest || p.role != role {
+        return outcome(plan, Refused("wrong execution or signer role"))
+    }
+    let trusted = match authority {
+        Compile(trusted: keys, ..) => list.contains(keys, p.signer),
+        Execute(trusted_testers: keys, ..) => list.contains(keys, p.signer),
+        NoAuthority => false,
+    }
+    if !trusted || string.is_empty(p.key) || string.is_empty(p.digest) {
+        return outcome(plan, Refused("untrusted result"))
+    }
+    let expected = if role == Tester { list.len(plan.inputs.selected) } else { 1u64 }
+    if p.executed > expected || p.cached != expected - p.executed {
+        return outcome(plan, Refused("incomplete result"))
+    }
+    if p.cached > 0 {
+        if let Prepare(request) = view plan.inputs.action {
+            if let Sim(..) = request.operation { return outcome(plan, Refused("simulation requires fresh execution")) }
+        }
+        // A mixed report cannot prove that the entire selection ran freshly.
+        return outcome(plan, Cached(clone(p)))
+    }
+    outcome(plan, FreshExecuted(clone(p)))
+}

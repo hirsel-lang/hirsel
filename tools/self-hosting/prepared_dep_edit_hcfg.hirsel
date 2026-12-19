@@ -21,7 +21,7 @@ const DEP_ARCHIVE_LIMIT: u64 = 536870912u64
 
 const DEP_PACKAGE_LIMIT: u64 = 4096u64
 
-type DepEntry {
+pub type DepEntry {
     alias: String,
     kind: u8,
     package_name: String,
@@ -35,7 +35,9 @@ type DepEntry {
     inherited: bool,
 }
 
-type DepMember {
+pub type DepMember {
+    doc: source.hcfg.Document,
+    node: source.hcfg.NodeId,
     id: String,
     name: String,
     major: u32,
@@ -48,7 +50,9 @@ type DepMember {
     test_deps: List[DepEntry],
 }
 
-type DepWorkspace {
+pub type DepWorkspace {
+    root_bytes: Bytes,
+    declared: u64,
     is_workspace: bool,
     has_root_package: bool,
     root_rel: String,
@@ -307,7 +311,10 @@ fn dep_parse_authority(
     doc: source.hcfg.Document,
     dep_node: source.hcfg.NodeId,
 ) -> Result[u32, String] {
-    let Ok(Some(an)) = source.hcfg.field(doc, dep_node, "authority") else {
+    let Ok(opt) = source.hcfg.field(doc, dep_node, "authority") else {
+        return Error("duplicate authority field")
+    }
+    let Some(an) = opt else {
         return Ok(0u32)
     }
     let anode = source.hcfg.node(doc, an)
@@ -323,6 +330,7 @@ fn dep_parse_authority(
         let Some(bit) = check.audit_grant_mask(clone(name)) else {
             return Error("unknown authority kind \(name)")
         }
+        if (mask & bit) != 0u32 { return Error("duplicate authority kind \(name)") }
         mask = mask | bit
     }
     Ok(mask)
@@ -386,9 +394,15 @@ fn dep_parse_dep_list(
                     let mut entry = clone(wd)
                     entry.inherited = true
                     if entry.kind == DEP_KIND_PATH {
-                        if let Some(target_dir) = dep_resolve_rel_from(ws_root_rel, entry.path) {
-                            entry.path = dep_relative_path(member_dir_rel, target_dir)
+                        let Some(target_dir) = dep_resolve_rel_from(ws_root_rel, entry.path) else {
+                            return Error("inherited path \(alias) escapes cwd")
                         }
+                        entry.path = dep_relative_path(member_dir_rel, target_dir)
+                    } else if entry.locator_kind == "archive" {
+                        let Some(path) = dep_resolve_rel_from(ws_root_rel, entry.locator_arg) else {
+                            return Error("inherited archive \(alias) escapes cwd")
+                        }
+                        entry.locator_arg = dep_relative_path(member_dir_rel, path)
                     }
                     resolved = Some(take entry)
                     break
@@ -569,6 +583,7 @@ fn dep_parse_member(
     manifest_rel: String,
     ws_deps: List[DepEntry],
     ws_root_rel: String,
+    include_tests: bool,
 ) -> Result[DepMember, String] {
     let Ok(Some(nn)) = source.hcfg.field(doc, node, "name") else {
         return Error("\(manifest_rel): missing package name")
@@ -595,20 +610,24 @@ fn dep_parse_member(
     }
     let mut test_sources: List[(String, List[String])] = list.new()
     let mut test_deps: List[DepEntry] = list.new()
-    if let Ok(Some(tn)) = source.hcfg.field(doc, node, "tests") {
-        if let Some(inner) = dep_cfg_some(doc, tn) {
-            if let Ok(Some(tsn)) = source.hcfg.field(doc, inner, "sources") {
-                test_sources = dep_parse_sources(doc, tsn)?
-            }
-            if let Ok(Some(tdn)) = source.hcfg.field(doc, inner, "dependencies") {
-                let list_node = option.unwrap_or(dep_cfg_some(doc, tdn), tdn)
-                if source.hcfg.node(doc, list_node).kind == source.hcfg.LIST {
-                    test_deps = dep_parse_dep_list(doc, list_node, ws_deps, ws_root_rel, dir_rel)?
+    if include_tests {
+        if let Ok(Some(tn)) = source.hcfg.field(doc, node, "tests") {
+            if let Some(inner) = dep_cfg_some(doc, tn) {
+                if let Ok(Some(tsn)) = source.hcfg.field(doc, inner, "sources") {
+                    test_sources = dep_parse_sources(doc, tsn)?
+                }
+                if let Ok(Some(tdn)) = source.hcfg.field(doc, inner, "dependencies") {
+                    let list_node = option.unwrap_or(dep_cfg_some(doc, tdn), tdn)
+                    if source.hcfg.node(doc, list_node).kind == source.hcfg.LIST {
+                        test_deps = dep_parse_dep_list(doc, list_node, ws_deps, ws_root_rel, dir_rel)?
+                    }
                 }
             }
         }
     }
     Ok(DepMember(
+        doc: clone(doc),
+        node: node,
         id: "\(name)@\(major)",
         name: take name,
         major: major,
@@ -632,6 +651,8 @@ fn dep_load_workspace_doc(
 ) -> Result[DepWorkspace, String] waits {
     let root = source.hcfg.root()
     let syntax = dep_hcfg_limits()
+    let declared_dirs = check.root_workspace_members(doc.source)?
+    let standalone = option.is_none(view declared_dirs)
     let mut ws_deps: List[DepEntry] = list.new()
     let empty_deps: List[DepEntry] = list.new()
     if let Ok(Some(wdn)) = source.hcfg.field(doc, root, "dependencies") {
@@ -643,53 +664,40 @@ fn dep_load_workspace_doc(
     let mut by_id: Map[String, u64] = map.new()
     let mut by_dir: Map[String, u64] = map.new()
     let mut selected_idx: Option[u64] = None
-    let mut has_root_package = false
-    if let Ok(Some(rp)) = source.hcfg.field(doc, root, "root_package") {
-        if let Some(inner) = dep_cfg_some(doc, rp) {
-            has_root_package = true
-            let mrel = dep_join_rel(ws_root_rel, "hirsel.hcfg")
-            let pkg = dep_parse_member(doc, inner, clone(ws_root_rel), mrel, ws_deps, ws_root_rel)?
-            map.insert(mut by_id, clone(pkg.id), 0)
-            map.insert(mut by_dir, clone(pkg.dir_rel), 0)
-            list.push(mut members, take pkg)
-            selected_idx = Some(0)
+    let root_node = if standalone {
+        Some(root)
+    } else {
+        match source.hcfg.field(doc, root, "root_package") {
+            Ok(Some(rp)) => dep_cfg_some(doc, rp),
+            _ => None,
         }
     }
-    if let Ok(Some(ml)) = source.hcfg.field(doc, root, "members") {
-        let mnode = source.hcfg.node(doc, ml)
-        if mnode.kind != source.hcfg.LIST {
-            return Error("workspace members must be a list")
-        }
-        for i in 0u32 .. mnode.count {
-            let Some(mpath) = dep_cfg_text(doc, source.hcfg.child(doc, ml, i)) else {
-                return Error("invalid workspace member path")
-            }
-            let Some(mdir) = dep_resolve_rel_from(ws_root_rel, mpath) else {
-                return Error("workspace member \(mpath) escapes cwd (Dir=.)")
-            }
-            if option.is_some(map.get(by_dir, mdir)) {
-                continue
-            }
+    if let Some(inner) = root_node {
+        let mrel = dep_join_rel(ws_root_rel, "hirsel.hcfg")
+        let pkg = dep_parse_member(doc, inner, ws_root_rel, mrel, ws_deps, ws_root_rel, include_tests)?
+        map.insert(mut by_id, clone(pkg.id), 0)
+        map.insert(mut by_dir, clone(pkg.dir_rel), 0)
+        list.push(mut members, take pkg)
+        selected_idx = Some(0)
+    }
+    if let Some(dirs) = view declared_dirs {
+        for mpath in dirs {
+            let mdir = dep_join_rel(ws_root_rel, mpath)
             let mrel = dep_join_rel(mdir, "hirsel.hcfg")
             let mraw = dep_read_regular(d, overrides, clone(mrel), syntax.bytes)?
             let mdoc = match source.hcfg.read(take mraw, syntax) {
                 Ok(take p) => take p,
                 Error(_) => return Error("invalid manifest \(mrel)"),
             }
-            let mpkg = dep_parse_member(
-                mdoc,
-                source.hcfg.root(),
-                clone(mdir),
-                clone(mrel),
-                ws_deps,
-                ws_root_rel,
-            )?
+            let mpkg = dep_parse_member(mdoc, root, mdir, mrel, ws_deps, ws_root_rel, include_tests)?
             let idx = list.len(members)
+            if map.contains(by_id, mpkg.id) { return Error("duplicate package \(mpkg.id)") }
             map.insert(mut by_id, clone(mpkg.id), idx)
             map.insert(mut by_dir, clone(mdir), idx)
             list.push(mut members, take mpkg)
         }
     }
+    let declared = list.len(members)
     // Also discover any non-member local path dependencies referenced transitively.
     let mut cursor = 0u64
     while cursor < list.len(members) {
@@ -705,7 +713,7 @@ fn dep_load_workspace_doc(
                 continue
             }
             let Some(dep_dir) = dep_resolve_rel_from(cur_dir, dep.path) else {
-                continue
+                return Error("path dependency \(dep.path) escapes cwd")
             }
             if option.is_some(map.get(by_dir, dep_dir)) {
                 continue
@@ -723,8 +731,10 @@ fn dep_load_workspace_doc(
                 clone(mrel),
                 ws_deps,
                 ws_root_rel,
+                false,
             )?
             let idx = list.len(members)
+            if map.contains(by_id, mpkg.id) { return Error("duplicate package \(mpkg.id)") }
             map.insert(mut by_id, clone(mpkg.id), idx)
             map.insert(mut by_dir, clone(dep_dir), idx)
             list.push(mut members, take mpkg)
@@ -735,96 +745,14 @@ fn dep_load_workspace_doc(
         selected_idx = option.copied(map.get(by_dir, sel_dir))
     }
     Ok(DepWorkspace(
-        is_workspace: true,
-        has_root_package: has_root_package,
+        root_bytes: clone(doc.source),
+        declared: declared,
+        is_workspace: !standalone,
+        has_root_package: option.is_some(root_node),
         root_rel: clone(ws_root_rel),
         root_manifest_rel: dep_join_rel(ws_root_rel, "hirsel.hcfg"),
         selected_idx: selected_idx,
         workspace_deps: take ws_deps,
-        members: take members,
-        by_id: take by_id,
-        by_dir: take by_dir,
-    ))
-}
-
-fn dep_discover_workspace(
-    d: Dir,
-    overrides: Map[String, Bytes],
-    include_tests: bool,
-) -> Result[DepWorkspace, String] waits {
-    let syntax = dep_hcfg_limits()
-    let manifest_rel = "hirsel.hcfg"
-    let Some(take raw) = dep_read_optional(d, overrides, clone(manifest_rel), syntax.bytes)? else {
-        return Error("missing hirsel.hcfg in the current directory")
-    }
-    let doc = match source.hcfg.read(take raw, syntax) {
-        Ok(take p) => take p,
-        Error(_) => return Error("invalid manifest \(manifest_rel)"),
-    }
-    let kind = dep_manifest_root_kind(doc)
-    if kind == 2u8 {
-        return dep_load_workspace_doc(d, overrides, "", doc, None, include_tests)
-    }
-    if kind != 1u8 {
-        return Error("expected pkg_v1.Package or pkg_v1.Workspace in \(manifest_rel)")
-    }
-    let empty_deps: List[DepEntry] = list.new()
-    let pkg = dep_parse_member(doc, source.hcfg.root(), "", manifest_rel, empty_deps, "")?
-    let mut members: List[DepMember] = list.new()
-    let mut by_id: Map[String, u64] = map.new()
-    let mut by_dir: Map[String, u64] = map.new()
-    map.insert(mut by_id, clone(pkg.id), 0)
-    map.insert(mut by_dir, clone(pkg.dir_rel), 0)
-    list.push(mut members, take pkg)
-    let mut cursor = 0u64
-    while cursor < list.len(members) {
-        let cur_dir = clone(members[cursor].dir_rel)
-        let mut all_deps = clone(members[cursor].deps)
-        if cursor == 0 && include_tests {
-            for td in members[cursor].test_deps {
-                list.push(mut all_deps, clone(td))
-            }
-        }
-        for dep in all_deps {
-            if dep.kind != DEP_KIND_PATH {
-                continue
-            }
-            let Some(dep_dir) = dep_resolve_rel_from(cur_dir, dep.path) else {
-                return Error(
-                    "path dependency \(dep.path) escapes the current working directory (Dir=.)",
-                )
-            }
-            if option.is_some(map.get(by_dir, dep_dir)) {
-                continue
-            }
-            let mrel = dep_join_rel(dep_dir, "hirsel.hcfg")
-            let mraw = dep_read_regular(d, overrides, clone(mrel), syntax.bytes)?
-            let mdoc = match source.hcfg.read(take mraw, syntax) {
-                Ok(take p) => take p,
-                Error(_) => return Error("invalid manifest \(mrel)"),
-            }
-            let mpkg = dep_parse_member(
-                mdoc,
-                source.hcfg.root(),
-                clone(dep_dir),
-                clone(mrel),
-                empty_deps,
-                "",
-            )?
-            let idx = list.len(members)
-            map.insert(mut by_id, clone(mpkg.id), idx)
-            map.insert(mut by_dir, clone(dep_dir), idx)
-            list.push(mut members, take mpkg)
-        }
-        cursor += 1
-    }
-    Ok(DepWorkspace(
-        is_workspace: false,
-        has_root_package: true,
-        root_rel: "",
-        root_manifest_rel: "hirsel.hcfg",
-        selected_idx: Some(0),
-        workspace_deps: empty_deps,
         members: take members,
         by_id: take by_id,
         by_dir: take by_dir,
@@ -909,6 +837,9 @@ fn dep_build_lock_bytes(
                 }
                 let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
                     return Error("unknown path dependency \(dep.path)")
+                }
+                if ws.members[didx].id != "\(dep.package_name)@\(dep.major)" {
+                    return Error("wrong member path for \(dep.package_name)@\(dep.major)")
                 }
                 list.push(mut edges, clone(ws.members[didx].id))
             } else if dep.kind == DEP_KIND_PUBLISHED {
@@ -1085,7 +1016,7 @@ fn dep_check_root_member(
         map.insert(mut pkg_slot, clone(cur_id), slot)
         list.push(
             mut packages,
-            source.syntax.Package(id: clone(cur_id), root: "", aliases: list.new()),
+            check.audit_package(cur_id)?,
         )
         list.push(mut report_packages, slot)
         if let Some(midx) = option.copied(map.get(ws.by_id, cur_id)) {

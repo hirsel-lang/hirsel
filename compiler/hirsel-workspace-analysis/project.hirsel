@@ -100,24 +100,29 @@ pub fn record_capture_file(mut out: Bytes, path: String, data: Bytes) {
     list.append(mut out, data)
 }
 
-pub fn compute_snapshot_revision(snap: WorkspaceSnapshot) -> String {
-    let mut buf: Bytes = list.new()
-    list.push(
-        mut buf,
-        if snap.include_tests {
-            1u8
-        } else {
-            0u8
-        },
-    )
+fn hash_field(mut hash: std.sha256.Sha256, data: Bytes) {
+    let mut size: Bytes = []
+    put_u32_le(mut size, list.len(data))
+    std.sha256.add(mut hash, size, 0, 4)
+    std.sha256.add(mut hash, data, 0, list.len(data))
+}
+
+fn hash_file(mut hash: std.sha256.Sha256, path: String, data: Bytes) {
+    hash_field(mut hash, string.as_bytes(path))
+    hash_field(mut hash, data)
+}
+
+fn snapshot_hash(snap: WorkspaceSnapshot, tests: bool) -> String {
+    let mut hash = std.sha256.start()
+    std.sha256.add(mut hash, [if tests { 1u8 } else { 0u8 }], 0, 1)
     if let Some(m) = view snap.root_manifest {
-        record_capture_file(mut buf, "hirsel.hcfg", m)
+        hash_file(mut hash, "hirsel.hcfg", m)
     }
     if let Some(l) = view snap.root_lock {
-        record_capture_file(mut buf, "hirsel.lock", l)
+        hash_file(mut hash, "hirsel.lock", l)
     }
     if let Some(tl) = view snap.root_test_lock {
-        record_capture_file(mut buf, "hirsel.test.lock", tl)
+        hash_file(mut hash, "hirsel.test.lock", tl)
     }
     let mut dirs: List[String] = list.new()
     for m in snap.members {
@@ -137,14 +142,22 @@ pub fn compute_snapshot_revision(snap: WorkspaceSnapshot) -> String {
             for path in paths {
                 for f in m.files {
                     if f.path == path {
-                        record_capture_file(mut buf, "\(dir)/\(path)", f.content)
+                        hash_file(mut hash, "\(dir)/\(path)", f.content)
                         break
                     }
                 }
             }
         }
     }
-    hex_digest(std.sha256.hash(buf))
+    hex_digest(std.sha256.finish(hash))
+}
+
+pub fn compute_snapshot_revision(snap: WorkspaceSnapshot) -> String {
+    snapshot_hash(snap, snap.include_tests)
+}
+
+pub fn source_revision(ws: Workspace) -> String {
+    if ws.snapshot.include_tests { snapshot_hash(ws.snapshot, false) } else { revision(ws) }
 }
 
 fn split_lines_text(raw: String) -> List[String] {
@@ -193,180 +206,24 @@ fn cfg_text(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Result[String,
     Ok(take value)
 }
 
-fn version_major(version: String) -> Result[String, String] {
-    let b = string.as_bytes(version)
-    for i in 0u64 .. list.len(b) {
-        if b[i] == b'.' {
-            if i == 0 {
-                return Error("invalid version")
-            }
-            return Ok(clone(string.slice(version, 0, i)))
+pub fn parse_pkg_meta(
+    dir: String, take data: Bytes, root: Option[Bytes], tests: bool,
+) -> Result[ParsedPkgMeta, String] {
+    let (name, version, id, bindings) = hcompiler.check.member_metadata(dir, take data, root, tests)?
+    let mut edges: List[ParsedPkgEdge] = []
+    for edge in bindings {
+        let (kind, base, path, pin) = match edge.binding {
+            LocalBinding(base: from, path: rel) => (PathDep, clone(from), clone(rel), ""),
+            PublishedBinding(root: digest, archive: arc) => (PublishedDep, ".", clone(arc), clone(digest)),
+            ToolchainBinding => (ToolchainDep, "", "", ""),
+            OpenBinding => (OpenDep, "", "", ""),
         }
+        list.push(mut edges, ParsedPkgEdge(
+            alias: clone(edge.alias), name: clone(edge.name), id: clone(edge.id), kind: kind,
+            test_only: edge.test_only, base: take base, path: take path, root: take pin,
+        ))
     }
-    Error("expected MAJOR.MINOR.PATCH")
-}
-
-fn parse_dep_list(
-    doc: source.hcfg.Document,
-    deps_node: source.hcfg.NodeId,
-    test_only: bool,
-    mut edges: List[ParsedPkgEdge],
-) {
-    let dn = source.hcfg.node(doc, deps_node)
-    if dn.kind != source.hcfg.LIST {
-        return
-    }
-    for i in 0u32 .. dn.count {
-        let pair = source.hcfg.child(doc, deps_node, i)
-        let pn = source.hcfg.node(doc, pair)
-        if pn.kind != source.hcfg.TUPLE || pn.count != 2 {
-            continue
-        }
-        let Ok(take alias) = cfg_text(doc, source.hcfg.child(doc, pair, 0)) else {
-            continue
-        }
-        let dep = source.hcfg.child(doc, pair, 1)
-        if cfg_is(doc, dep, source.hcfg.CALL, "Toolchain") {
-            let pkg = match source.hcfg.field(doc, dep, "package") {
-                Ok(Some(pn2)) => match cfg_text(doc, pn2) {
-                    Ok(take s) => s,
-                    Error(_) => "std",
-                },
-                _ => "std",
-            }
-            let maj = match source.hcfg.field(doc, dep, "major") {
-                Ok(Some(mn)) => {
-                    let tok = source.hcfg.token(doc, source.hcfg.node(doc, mn).token)
-                    match source.number.integer(doc.source, tok, source.number.U32, false) {
-                        Ok(v) => "\(v.magnitude)",
-                        Error(_) => "1",
-                    }
-                },
-                _ => "1",
-            }
-            list.push(
-                mut edges,
-                ParsedPkgEdge(
-                    alias: take alias,
-                    name: clone(pkg),
-                    id: "\(pkg)@\(maj)",
-                    kind: ToolchainDep,
-                    test_only: test_only,
-                    root: "",
-                ),
-            )
-        } else if cfg_is(doc, dep, source.hcfg.CALL, "Path") {
-            if let (
-                Ok(Some(pn2)),
-                Ok(Some(mn)),
-            ) = (source.hcfg.field(doc, dep, "package"), source.hcfg.field(doc, dep, "major")) {
-                if let Ok(take dep_name) = cfg_text(doc, pn2) {
-                    let tok = source.hcfg.token(doc, source.hcfg.node(doc, mn).token)
-                    if let Ok(
-                        val,
-                    ) = source.number.integer(doc.source, tok, source.number.U32, false) {
-                        list.push(
-                            mut edges,
-                            ParsedPkgEdge(
-                                alias: take alias,
-                                name: clone(dep_name),
-                                id: "\(dep_name)@\(val.magnitude)",
-                                kind: PathDep,
-                                test_only: test_only,
-                                root: "",
-                            ),
-                        )
-                    }
-                }
-            }
-        } else if cfg_is(doc, dep, source.hcfg.CALL, "Published") {
-            if let (
-                Ok(Some(pn2)),
-                Ok(Some(mn)),
-            ) = (source.hcfg.field(doc, dep, "package"), source.hcfg.field(doc, dep, "major")) {
-                if let Ok(take dep_name) = cfg_text(doc, pn2) {
-                    let tok = source.hcfg.token(doc, source.hcfg.node(doc, mn).token)
-                    if let Ok(
-                        val,
-                    ) = source.number.integer(doc.source, tok, source.number.U32, false) {
-                        let root_hex = match source.hcfg.field(doc, dep, "root") {
-                            Ok(Some(rn)) => match cfg_text(doc, rn) {
-                                Ok(take s) => s,
-                                Error(_) => "",
-                            },
-                            _ => "",
-                        }
-                        list.push(
-                            mut edges,
-                            ParsedPkgEdge(
-                                alias: take alias,
-                                name: clone(dep_name),
-                                id: "\(dep_name)@\(val.magnitude)",
-                                kind: PublishedDep,
-                                test_only: test_only,
-                                root: take root_hex,
-                            ),
-                        )
-                    }
-                }
-            }
-        } else {
-            let dep_name = match source.hcfg.field(doc, dep, "package") {
-                Ok(Some(pn2)) => match cfg_text(doc, pn2) {
-                    Ok(take s) => s,
-                    Error(_) => clone(alias),
-                },
-                _ => clone(alias),
-            }
-            list.push(
-                mut edges,
-                ParsedPkgEdge(
-                    alias: take alias,
-                    name: clone(dep_name),
-                    id: take dep_name,
-                    kind: OpenDep,
-                    test_only: test_only,
-                    root: "",
-                ),
-            )
-        }
-    }
-}
-
-pub fn parse_pkg_meta(dir: String, take data: Bytes) -> Result[ParsedPkgMeta, String] {
-    let Ok(take doc) = source.hcfg.read(take data, source.hcfg.limits()) else {
-        return Error("invalid HCFG")
-    }
-    let root = source.hcfg.root()
-    let Ok(Some(name_node)) = source.hcfg.field(doc, root, "name") else {
-        return Error("missing package name")
-    }
-    let name = cfg_text(doc, name_node)?
-    let Ok(Some(ver_node)) = source.hcfg.field(doc, root, "version") else {
-        return Error("missing package version")
-    }
-    let version = cfg_text(doc, ver_node)?
-    let major = version_major(version)?
-    let mut edges: List[ParsedPkgEdge] = list.new()
-    if let Ok(Some(deps_node)) = source.hcfg.field(doc, root, "dependencies") {
-        parse_dep_list(doc, deps_node, false, mut edges)
-    }
-    if let Ok(Some(tests_opt)) = source.hcfg.field(doc, root, "tests") {
-        if cfg_is(doc, tests_opt, source.hcfg.CALL, "Some")
-            && source.hcfg.node(doc, tests_opt).count == 1 {
-            let tests_node = source.hcfg.child(doc, tests_opt, 0)
-            if let Ok(Some(tdeps)) = source.hcfg.field(doc, tests_node, "dependencies") {
-                parse_dep_list(doc, tdeps, true, mut edges)
-            }
-        }
-    }
-    Ok(ParsedPkgMeta(
-        dir: clone(dir),
-        name: clone(name),
-        version: clone(version),
-        id: "\(name)@\(major)",
-        edges: take edges,
-    ))
+    Ok(ParsedPkgMeta(dir: clone(dir), name: take name, version: take version, id: take id, edges: take edges))
 }
 
 fn split_id_name_major(id: String) -> (String, String) {
@@ -1143,7 +1000,8 @@ fn split_manifest_error(directory: String, message: String) -> (String, String) 
                 }
                 let raw_detail = clone(string.slice(message, rest_start, list.len(b)))
                 let mapped = if raw_detail == "frozen member lock mismatch" {
-                    "hirsel.lock is stale under --frozen. Run hirsel lock . to refresh package analysis."
+                    let lock = if string.ends_with(path, "hirsel.test.lock") { "hirsel.test.lock" } else { "hirsel.lock" }
+                    "\(lock) is stale under --frozen. Run hirsel lock . to refresh package analysis."
                 } else {
                     take raw_detail
                 }

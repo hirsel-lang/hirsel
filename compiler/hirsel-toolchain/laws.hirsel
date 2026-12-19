@@ -1,0 +1,304 @@
+fn component(id: String, raw: Bytes) -> toolchain.Component {
+    toolchain.Component(id: clone(id), digest: std.sha256.hash(raw), content: clone(raw))
+}
+
+fn fixture() -> toolchain.Inputs {
+    let manifest =
+        b"pkg_v1.Package(name: \"local/demo\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], grants: [], runs: [])))\n"
+    let files: List[analysis.workspace.WorkspaceFile] = [
+        analysis.workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+        analysis.workspace.WorkspaceFile(path: "main.hirsel", content: b"pub fn one() -> u64 { 1 }\npub fn two() -> u64 { 2 }\n"),
+        analysis.workspace.WorkspaceFile(path: "laws.hirsel", content: b"@test\nfn first() -> Result[(), ()] { assert(main.one() == 1)\n Ok(()) }\n@test\nfn second() -> Result[(), ()] { assert(main.two() == 2)\n Ok(()) }\n"),
+    ]
+    toolchain.Inputs(proposal: "draft", base: "initial",
+        workspace: analysis.workspace.WorkspaceSnapshot(
+            members: [analysis.workspace.WorkspaceMember(directory: analysis.workspace.ROOT_MEMBER, files: take files)],
+            root_manifest: None, root_lock: None, root_test_lock: None, include_tests: true,
+        ),
+        compiler: component("driver", b"fixture compiler"),
+        toolchain: [], pins: [],
+    )
+}
+
+fn request(take operation: toolchain.Operation) -> toolchain.Request {
+    toolchain.Request(member: analysis.workspace.ROOT_MEMBER, operation: take operation,
+        target: "x86_64-unknown-linux-gnu", profile: toolchain.Release, engine: toolchain.Direct,
+        grants: [], limits: toolchain.Limits(memory_bytes: 1048576, wall_ms: 5000,
+            request_bytes: 1048576, result_bytes: 4096))
+}
+
+fn first() -> toolchain.Selection {
+    toolchain.Selection(filters: [], exact: ["local/demo@0/laws/first"])
+}
+
+@test
+fn immutable_check_and_selection() -> Result[(), ()] {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    let report = toolchain.check(ws)
+    assert(report.result.status == toolchain.CheckedOnly)
+    let plan = result.unwrap(toolchain.plan(ws, request(toolchain.Test(first()))))
+    assert(toolchain.inputs(plan).selected == ["local/demo@0/laws/first"])
+    assert(report.result.source == toolchain.inputs(plan).source)
+    assert(report.result.execution != toolchain.identity(plan))
+    Ok(())
+}
+
+fn replace_main(raw: Bytes) -> analysis.workspace.WorkspaceEdit {
+    analysis.workspace.PutFile(directory: analysis.workspace.ROOT_MEMBER,
+        file: analysis.workspace.WorkspaceFile(path: "main.hirsel", content: clone(raw)))
+}
+
+@test
+fn edits_reuse_unchanged_bodies_and_do_not_mutate_prior_receipts() -> Result[(), ()] {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    let before = toolchain.check(ws)
+    let next = result.unwrap(toolchain.edit(take ws, "edited", [
+        replace_main(b"pub fn one() -> u64 { 3 }\npub fn two() -> u64 { 2 }\n"),
+    ]))
+    let work = toolchain.work(next)
+    assert(work.body_checks > 0 && work.body_hits > 0)
+    let after = toolchain.check(next)
+    assert(before.result.source.proposal == "draft" && after.result.source.proposal == "edited")
+    assert(before.result.source.tree != after.result.source.tree)
+    assert(before.result.execution != after.result.execution)
+    let invalid = result.unwrap(toolchain.edit(take next, "broken", [
+        replace_main(b"pub fn one() -> u64 { true }\npub fn two() -> u64 { 2 }\n"),
+    ]))
+    let broken = toolchain.check(invalid)
+    let toolchain.Failed(_) = broken.result.status else { fail("type error was checked") }
+    let Error(_) = toolchain.plan(invalid, request(toolchain.Test(first()))) else { fail("stale plan") }
+    assert(before.result.status == toolchain.CheckedOnly)
+    Ok(())
+}
+
+@test
+fn invalid_edits_and_missing_inputs_never_fall_back() -> Result[(), ()] {
+    for edit in [
+        analysis.workspace.DeleteFile(directory: analysis.workspace.ROOT_MEMBER, path: "absent"),
+        analysis.workspace.DeleteFile(directory: analysis.workspace.ROOT_MEMBER, path: "main.hirsel"),
+        analysis.workspace.DeleteFile(directory: analysis.workspace.ROOT_MEMBER, path: "hirsel.hcfg"),
+        analysis.workspace.PutFile(directory: "unknown", file: analysis.workspace.WorkspaceFile(path: "x", content: [])),
+        analysis.workspace.PutFile(directory: analysis.workspace.ROOT_MEMBER, file: analysis.workspace.WorkspaceFile(path: "../escape", content: [])),
+        analysis.workspace.PutRootLock(Some(b"broken")),
+    ] {
+        let ws = result.unwrap(toolchain.open(fixture()))
+        let Error(_) = toolchain.edit(take ws, "invalid", [clone(edit)]) else { fail("accepted missing or invalid input") }
+    }
+    let mut bad = fixture()
+    bad.compiler.digest = std.sha256.hash(b"other")
+    let Error(_) = toolchain.open(take bad) else { fail("compiler mismatch") }
+    let mut missing = fixture()
+    missing.pins = [("sha256:invalid", b"unverified")]
+    let Error(_) = toolchain.open(take missing) else { fail("bad pin") }
+    Ok(())
+}
+
+fn execute_id(ws: toolchain.Snapshot, take req: toolchain.Request) -> String {
+    let p = result.unwrap(toolchain.plan(ws, take req))
+    assert(toolchain.inputs(p).source == toolchain.source(ws))
+    toolchain.identity(p)
+}
+
+@test
+fn source_order_is_canonical_and_execution_binds_the_environment() -> Result[(), ()] {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    let reference = toolchain.check(ws).result
+    let mut reordered = fixture()
+    let moved = list.remove(mut reordered.workspace.members[0].files, 0)
+    list.push(mut reordered.workspace.members[0].files, take moved)
+    let same = result.unwrap(toolchain.open(take reordered))
+    assert(toolchain.check(same).result == reference)
+    let mut different = fixture()
+    different.compiler = component("driver", b"second driver")
+    let other = result.unwrap(toolchain.open(take different))
+    assert(toolchain.source(other) == reference.source)
+    assert(toolchain.check(other).result.execution != reference.execution)
+    let mut rebased = fixture()
+    rebased.base = "other"
+    let base = result.unwrap(toolchain.open(take rebased))
+    assert(toolchain.source(base).tree == reference.source.tree)
+    assert(toolchain.check(base).result.execution != reference.execution)
+    let prod = result.unwrap(toolchain.edit(take ws, "draft", [analysis.workspace.SetIncludeTests(false)]))
+    assert(toolchain.source(prod) == reference.source)
+    assert(toolchain.check(prod).result.execution != reference.execution)
+    let Error(_) = toolchain.plan(prod, request(toolchain.Test(first()))) else { fail("tests excluded") }
+    Ok(())
+}
+
+@test
+fn target_profile_engine_seed_selection_grants_and_limits_are_bound() -> Result[(), ()] {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    let req = request(toolchain.Sim(selection: first(), seed: 1))
+    let id = execute_id(ws, clone(req))
+    let mut changed = clone(req)
+    changed.target = "aarch64-apple-darwin"
+    assert(execute_id(ws, clone(changed)) != id)
+    changed = clone(req)
+    changed.profile = toolchain.Debug
+    assert(execute_id(ws, clone(changed)) != id)
+    changed = clone(req)
+    changed.engine = toolchain.Eval
+    assert(execute_id(ws, clone(changed)) != id)
+    changed = clone(req)
+    changed.limits.wall_ms += 1
+    assert(execute_id(ws, clone(changed)) != id)
+    changed = clone(req)
+    changed.grants = ["Random", "Clock"]
+    let grant_id = execute_id(ws, clone(changed))
+    assert(grant_id != id)
+    changed.grants = ["Clock", "Random", "Clock"]
+    assert(execute_id(ws, clone(changed)) == grant_id)
+    changed.grants = ["Dir"]
+    let Error(_) = toolchain.plan(ws, clone(changed)) else { fail("unsafe grant") }
+    changed = clone(req)
+    changed.limits.request_bytes = 1
+    let Error(_) = toolchain.plan(ws, clone(changed)) else { fail("oversize request") }
+    changed = clone(req)
+    changed.limits.result_bytes = 0
+    let Error(_) = toolchain.plan(ws, clone(changed)) else { fail("unbounded result") }
+    assert(execute_id(ws, request(toolchain.Sim(selection: first(), seed: 2))) != id)
+    let all = toolchain.Selection(filters: [], exact: [])
+    assert(execute_id(ws, request(toolchain.Sim(selection: take all, seed: 1))) != id)
+    assert(execute_id(ws, request(toolchain.Test(first()))) != id)
+    assert(execute_id(ws, request(toolchain.Sdk(toolchain.Browser))) !=
+        execute_id(ws, request(toolchain.Build(entry: "main.one"))))
+    Ok(())
+}
+
+const SIGNER: String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn tester(p: toolchain.Plan) -> toolchain.Authority {
+    toolchain.Execute(execution: toolchain.identity(p), trusted_testers: [SIGNER])
+}
+
+fn builder(p: toolchain.Plan) -> toolchain.Authority {
+    toolchain.Compile(execution: toolchain.identity(p), depot: "https://depot.example", trusted: [SIGNER])
+}
+
+fn provenance() -> toolchain.Provenance {
+    toolchain.Provenance(role: toolchain.Tester, signer: SIGNER, key: "cache-key", digest: "result", executed: 1, cached: 0)
+}
+
+fn refused(out: toolchain.Outcome) -> bool {
+    match out.status { toolchain.Refused(_) => true, _ => false }
+}
+
+@test
+fn all_terminal_outcomes_are_distinct_and_bound_to_the_plan() -> Result[(), ()] {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    let p = result.unwrap(toolchain.plan(ws, request(toolchain.Test(first()))))
+    let id = toolchain.identity(p)
+    let auth = tester(p)
+    let mut row = provenance()
+    let fresh = toolchain.resolve(p, auth, toolchain.fixture_evidence(id, clone(row)))
+    assert(fresh.execution == id && fresh.source == toolchain.source(ws))
+    assert(fresh.status == toolchain.FreshExecuted(clone(row)))
+    row.executed = 0
+    row.cached = 1
+    assert(toolchain.resolve(p, auth, toolchain.fixture_evidence(id, clone(row))).status == toolchain.Cached(clone(row)))
+    assert(toolchain.check(ws).result.status == toolchain.CheckedOnly)
+    assert(toolchain.resolve(p, auth, toolchain.LostReply).status == toolchain.Unknown)
+    assert(toolchain.resolve(p, auth, toolchain.CancellationConfirmed).status == toolchain.Cancelled)
+    assert(toolchain.resolve(p, auth, toolchain.Failure("failed")).status == toolchain.Failed("failed"))
+    assert(refused(toolchain.resolve(p, auth, toolchain.Unverified)))
+    let none = toolchain.Selection(filters: ["not-a-match"], exact: [])
+    let Error(_) = toolchain.plan(ws, request(toolchain.Test(take none))) else { fail("unmatched filter") }
+    let empty_ws = result.unwrap(toolchain.edit(take ws, "no tests", [
+        analysis.workspace.PutFile(directory: analysis.workspace.ROOT_MEMBER,
+            file: analysis.workspace.WorkspaceFile(path: "laws.hirsel", content: b"fn helper() -> u64 { 1 }\n")),
+    ]))
+    let empty = result.unwrap(toolchain.plan(empty_ws, request(toolchain.Test(toolchain.Selection(filters: [], exact: [])))))
+    assert(toolchain.resolve(empty, toolchain.NoAuthority, toolchain.Unverified).status == toolchain.ZeroSelected)
+    Ok(())
+}
+
+@test
+fn admission_and_consumption_refuse_cross_role_stale_and_partial_evidence() -> Result[(), ()] {
+    let ws = result.unwrap(toolchain.open(fixture()))
+    let build = result.unwrap(toolchain.plan(ws, request(toolchain.Build(entry: "main.one"))))
+    let p = result.unwrap(toolchain.plan(ws, request(toolchain.Test(first()))))
+    let sim = result.unwrap(toolchain.plan(ws, request(toolchain.Sim(selection: first(), seed: 22))))
+    assert(toolchain.admit(build, builder(build)) == toolchain.Ready(toolchain.Builder))
+    assert(toolchain.admit(p, tester(p)) == toolchain.Ready(toolchain.Tester))
+    assert(refused(toolchain.resolve(p, builder(p), toolchain.LostReply)))
+    assert(refused(toolchain.resolve(build, tester(build), toolchain.LostReply)))
+    assert(refused(toolchain.resolve(p, toolchain.NoAuthority, toolchain.LostReply)))
+    assert(refused(toolchain.resolve(p, tester(sim), toolchain.LostReply)))
+    let unsafe = toolchain.Compile(execution: toolchain.identity(build), depot: "http://depot.example", trusted: [SIGNER])
+    assert(refused(toolchain.resolve(build, unsafe, toolchain.LostReply)))
+    let id = toolchain.identity(p)
+    let mut row = provenance()
+    assert(refused(toolchain.resolve(p, tester(p), toolchain.fixture_evidence("wrong", clone(row)))))
+    row.signer = "unknown"
+    assert(refused(toolchain.resolve(p, tester(p), toolchain.fixture_evidence(id, clone(row)))))
+    row = provenance()
+    row.role = toolchain.Builder
+    assert(refused(toolchain.resolve(p, tester(p), toolchain.fixture_evidence(id, clone(row)))))
+    row = provenance()
+    row.executed = 0
+    assert(refused(toolchain.resolve(p, tester(p), toolchain.fixture_evidence(id, clone(row)))))
+    row.cached = 1
+    assert(refused(toolchain.resolve(sim, tester(sim), toolchain.fixture_evidence(toolchain.identity(sim), clone(row)))))
+    Ok(())
+}
+
+@test
+fn both_locks_bind_the_tree_and_execution_and_cannot_be_substituted() -> Result[(), ()] {
+    let root = b"pkg_v1.Workspace(members: [\"app\", \"lib\"], dependencies: Some([(\"fixture\", Path(package: \"local/helper\", major: 1, path: \"lib\", authority: []))]))\n"
+    let app = b"pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"app.hirsel\", \"app\")], dependencies: [], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], dependencies: Some([(\"fixture\", Inherit)]), grants: [], runs: [])))\n"
+    let lib = b"pkg_v1.Package(name: \"local/helper\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"helper.hirsel\", \"helper\")], dependencies: [])\n"
+    let metas: List[analysis.workspace.ParsedPkgMeta] = [
+        result.unwrap(analysis.workspace.parse_pkg_meta("app", clone(app), Some(clone(root)), true)),
+        result.unwrap(analysis.workspace.parse_pkg_meta("lib", clone(lib), Some(clone(root)), true)),
+    ]
+    let mut ordinary = analysis.workspace.synthesize_member_lock(metas, false, [])
+    let mut tested = analysis.workspace.synthesize_member_lock(metas, true, [])
+    let mut input = fixture()
+    input.workspace = analysis.workspace.WorkspaceSnapshot(members: [
+        analysis.workspace.WorkspaceMember(directory: "app", files: [
+            analysis.workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(app)),
+            analysis.workspace.WorkspaceFile(path: "app.hirsel", content: b"pub fn one() -> u64 { 1 }\n"),
+            analysis.workspace.WorkspaceFile(path: "laws.hirsel", content: b"@test\nfn sum() -> Result[(), ()] { assert(app.one() + fixture.one() == 2)\n Ok(()) }\n"),
+        ]),
+        analysis.workspace.WorkspaceMember(directory: "lib", files: [
+            analysis.workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(lib)),
+            analysis.workspace.WorkspaceFile(path: "helper.hirsel", content: b"pub fn one() -> u64 { 1 }\n"),
+        ]),
+    ], root_manifest: Some(clone(root)), root_lock: Some(clone(ordinary)),
+       root_test_lock: Some(clone(tested)), include_tests: true)
+    let ws = result.unwrap(toolchain.open(clone(input)))
+    let report = toolchain.check(ws)
+    assert(report.result.status == toolchain.CheckedOnly)
+    assert(report.diagnostics.revision == analysis.workspace.compute_snapshot_revision(input.workspace))
+    // Frozen locks are canonical byte strings. Even whitespace changes must
+    // change the revision and fail admission rather than reuse a receipt.
+    list.push(mut ordinary, b'\n')
+    list.push(mut tested, b'\n')
+    let mut dirty = clone(input.workspace)
+    dirty.root_lock = Some(clone(ordinary))
+    assert(analysis.workspace.compute_snapshot_revision(dirty) != report.diagnostics.revision)
+    let Error(prod_error) = toolchain.edit(take ws, "draft", [analysis.workspace.PutRootLock(Some(take ordinary))]) else {
+        fail("noncanonical production lock")
+    }
+    assert(string.contains(prod_error, "hirsel.lock"))
+    dirty = clone(input.workspace)
+    dirty.root_test_lock = Some(clone(tested))
+    assert(analysis.workspace.compute_snapshot_revision(dirty) != report.diagnostics.revision)
+    let test_ws = result.unwrap(toolchain.open(clone(input)))
+    let Error(test_error) = toolchain.edit(take test_ws, "draft", [analysis.workspace.PutRootTestLock(Some(clone(tested)))]) else {
+        fail("noncanonical test lock")
+    }
+    assert(string.contains(test_error, "hirsel.test.lock"))
+    input.workspace.include_tests = false
+    let prod = result.unwrap(toolchain.open(take input))
+    let baseline = toolchain.check(prod)
+    let changed = result.unwrap(toolchain.edit(take prod, "draft", [analysis.workspace.PutRootTestLock(Some(take tested))]))
+    let current = toolchain.check(changed)
+    assert(current.result.status == toolchain.CheckedOnly)
+    assert(current.result.source.tree != baseline.result.source.tree)
+    assert(current.result.execution != baseline.result.execution)
+    let Error(_) = toolchain.edit(take changed, "draft", [analysis.workspace.SetIncludeTests(true)]) else {
+        fail("reactivated a stale test lock")
+    }
+    Ok(())
+}
