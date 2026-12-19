@@ -759,6 +759,27 @@ pub(super) fn refusal_rows(
     Ok(rows)
 }
 
+/// `sdk describe` and `test --entry DEFINITION -o PATH` run as builds. The latter links one entry
+/// with test sources under the command line's grants (cli.md "Test selection and scheduling").
+pub(super) fn build_alias<'a>(
+    command: &'a str,
+    invocation: &Invocation<Opt>,
+) -> Result<(&'a str, bool, bool), String> {
+    let count = |f: fn(&Opt) -> bool| invocation.options.iter().filter(|o| f(o)).count();
+    let entries = count(|o| matches!(o, Opt::Entry(_)));
+    let linking = command == "test" && entries > 0 && count(|o| matches!(o, Opt::Output(_))) > 0;
+    if linking && entries > 1 {
+        return Err("test: -o/--output accepts a single --entry".into());
+    }
+    let sdk_describe = command == "sdk describe";
+    let built = if sdk_describe || linking {
+        "build"
+    } else {
+        command
+    };
+    Ok((built, sdk_describe, linking))
+}
+
 pub(super) fn runs(
     test: bool,
     entry: &mut Option<hirsel_core_ids::DefPath>,

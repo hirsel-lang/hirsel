@@ -25,7 +25,7 @@ fn build_fixture(dir: &Path) -> PathBuf {
             "--entry",
             "platform@1/platform/live_handover",
             "--set",
-            "tests.root_limit=536870912",
+            "build.root_limit=536870912",
             "--dir",
             ".",
             "--grant",

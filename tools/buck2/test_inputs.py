@@ -148,6 +148,10 @@ TEST_DATA = {
         "core/tools/contract_exec.py", "core/tools/std_contracts.py",
     ],
     "hirsel-cli-launcher-unittest": [ "core/vendor/**", "core/programs/platform/*.hirsel", "core/programs/platform/hirsel.hcfg",
+        # The workspace the live handover law links platform's test closure from: loading it
+        # checks every member's manifest and sources.
+        "core/programs/hirsel.lock", "core/programs/hirsel.test.lock", "core/programs/*.hcfg",
+        "core/programs/**/hirsel.hcfg", "core/programs/**/*.hirsel",
         "core/tools/store_tests.py", "core/tools/case_progress.py", "core/tools/std_native.py",
         "core/tools/contract_exec.py", "core/tools/std_contracts.py", "tools/loopback_peer.py", "core/core/**", "core/programs/ffi_laws/**", "core/programs/wasm_laws/**", "core/front/**", "core/std/**", "core/programs/m1/**", "core/programs/m2b/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/*.hirsel", "core/programs/runner/fixtures/**", "core/programs/runner/observe/*.hirsel", "core/programs/runner/refusals/*.hirsel", "core/programs/runner/tests/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/langarena/**/*.hirsel", "core/HOOK-ALLOWLIST", "crates/hirsel-core-rt/include/**"],
     "hirsel-core-driver-test-compute_admission": ["core/core/**", "core/std/**", "core/programs/wasm_laws/**"],

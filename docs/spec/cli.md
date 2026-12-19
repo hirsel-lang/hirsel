@@ -2370,6 +2370,12 @@ under `summary`, with keys `passed`, `failed`, `timed_out`, `cached`, `not_run`,
   ended and runs alone. Rows, repro lines and the summary
   are the same at every N and print in selection order. A refusal sweep uses the
   jobs for ordinals of one test instance at a time.
+- **`--entry DEFINITION -o PATH`** builds the entry DEFINITION, as `build --entry`
+  does, from the package with its test sources and test dependencies, writes the
+  executable to PATH, and runs nothing. The executable holds only the command line's
+  `--grant` and `--dir` authority and its `--set build.root_limit`; the manifest's
+  `tests` grants, dirs, limits and runs do not apply. It takes a single `--entry`;
+  `--entry` without `-o` selects tests as `--exact` does.
 - **`--fail-fast`** starts no test after the first unsuccessful run. Tests already
   running finish. Each test left unstarted prints `not run DEFINITION: --fail-fast after
   an earlier failure` and, under `--json`, is a row `{"definition", "engine",

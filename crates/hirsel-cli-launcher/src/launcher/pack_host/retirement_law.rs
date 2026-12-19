@@ -1,3 +1,4 @@
+use super::super::admit::test_installation::isolated_install;
 use super::super::session::{HostCommand, HostReply, InstallRefusal, Role, tests::serve_fixture};
 use super::open_place_law::{answer_cut, check_status, status_route};
 use super::*;
@@ -132,7 +133,7 @@ fn packed_retirement_reserves_headroom_before_runner_stage() {
         .canonicalize()
         .unwrap();
     if let Some(work) = std::env::var_os(CHILD) {
-        switch(&install, Path::new(&work));
+        switch(Path::new(&work));
         return;
     }
     let work = tempfile::tempdir().unwrap();
@@ -276,8 +277,8 @@ pub(super) fn reply(stream: &mut UnixStream) -> HostReply {
     }
 }
 
-fn build_fixture(install: &Path, work: &Path) {
-    let compiler = install.join("hirsel");
+fn build_fixture(work: &Path) {
+    let compiler = isolated_install(work).join("hirsel");
     run(
         Command::new(&compiler)
             .current_dir(work)
@@ -303,11 +304,11 @@ fn build_fixture(install: &Path, work: &Path) {
     }
 }
 
-fn switch(install: &Path, work: &Path) {
+fn switch(work: &Path) {
     let zero = work.ends_with("zero");
     let fixture = work.with_file_name("bounded");
     if !zero {
-        build_fixture(install, &fixture);
+        build_fixture(&fixture);
     }
     let first = release(&fixture, "first");
     let next = release(&fixture, "next");

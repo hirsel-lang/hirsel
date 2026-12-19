@@ -23,12 +23,27 @@ pub(in crate::launcher) fn isolated_install(root: &Path) -> PathBuf {
             let destination = prefix.join(dir).join(&name);
             if name == executable {
                 fs::copy(entry.path(), destination).unwrap();
+            } else if dir == "libexec/hirsel" && (name == "hirsel-native" || name == "toolchain") {
+                native_owned(&entry.path(), &destination);
             } else if name != "libexec" {
                 std::os::unix::fs::symlink(entry.path(), destination).unwrap();
             }
         }
     }
     prefix
+}
+
+// The native CLI opens its image and `toolchain/` only as single-link files this user owns,
+// mode 0500 or 0400. Remote execution shares test inputs as 0555 and 0444 hard links.
+fn native_owned(from: &Path, to: &Path) {
+    let script =
+        r#"cp -R "$1" "$2" && chmod -R u+w,go-rwx "$2" && find "$2" -type f -exec chmod u-w {} +"#;
+    let status = Command::new("sh")
+        .args(["-c", script, "sh"])
+        .arg(from)
+        .arg(to)
+        .status();
+    assert!(status.unwrap().success());
 }
 
 fn stage_tree(from: &Path, to: &Path) {

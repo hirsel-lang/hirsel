@@ -50,8 +50,7 @@ fn run_compiler_request(
     let _ice = hirsel_core_ids::ice::command(invocation.command.name);
     let channel = dev.as_ref().map(|r| r.channel);
     let (mut dev, dev_diagnostic) = dev.map(|r| (r.build, r.diagnostic)).unzip();
-    let sdk_describe = command == "sdk describe";
-    let command = if sdk_describe { "build" } else { command };
+    let (command, sdk_describe, linking) = test_command::build_alias(command, &invocation)?;
     let _reads = hirsel_meter::trace::code_reads();
     let discovery = hirsel_meter::law_report::span("discovery");
     let historical = capture.is_some();
@@ -233,7 +232,8 @@ fn run_compiler_request(
                 let selected = packages::selected(&workspace, dependency)?;
                 let library_root =
                     environment_worker::libraries(libraries.as_deref(), source_core || source_std);
-                let include_tests = test_schedule.includes_test_sources(command)
+                let include_tests = linking
+                    || test_schedule.includes_test_sources(command)
                     || inspection
                         .as_ref()
                         .is_some_and(|option| option.includes_tests());
