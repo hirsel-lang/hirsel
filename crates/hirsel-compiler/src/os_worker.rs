@@ -40,11 +40,15 @@ fn read_pin(path: &Path) -> io::Result<ContentHash> {
     Ok(ContentHash(digest))
 }
 
-fn capture_std_if_present() -> Option<Vec<u8>> {
-    let dir = std::env::var_os("HIRSEL_STD_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("core/std"));
-    let pkg = hirsel_config_schema::std_package(&dir).ok()?;
+const STD_CAPTURE_REL: &str = "toolchain/std@1.capture";
+
+fn read_std_capture(libexec: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(libexec.join(STD_CAPTURE_REL)).ok()?;
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+pub(crate) fn encode_std_dir(dir: &Path) -> Option<Vec<u8>> {
+    let pkg = hirsel_config_schema::std_package(dir).ok()?;
     let manifest = std::fs::read(dir.join("hirsel.hcfg")).ok()?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(pkg.sources.len() + 1);
     entries.push(("hirsel.hcfg".into(), manifest));
@@ -55,12 +59,40 @@ fn capture_std_if_present() -> Option<Vec<u8>> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Vec::new();
     for (path, data) in entries {
-        out.extend_from_slice(&(path.len() as u64).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(path.len()).ok()?.to_le_bytes());
         out.extend_from_slice(path.as_bytes());
+        out.extend_from_slice(&u32::try_from(data.len()).ok()?.to_le_bytes());
         out.extend_from_slice(&data);
     }
     Some(out)
+}
+
+fn capture_std_if_present(service: &crate::Service) -> Option<Vec<u8>> {
+    if let Ok(pinned) = &service.os_worker {
+        if let Some(libexec) = pinned.path().parent()
+            && let Some(bytes) = read_std_capture(libexec)
+        {
+            return Some(bytes);
+        }
+        if let Ok(canonical) = std::fs::canonicalize(pinned.path())
+            && let Some(libexec) = canonical.parent()
+            && let Some(bytes) = read_std_capture(libexec)
+        {
+            return Some(bytes);
+        }
+    }
+    if let Some(root) = installed_toolchain_root(&service.worker)
+        .ok()
+        .flatten()
+        .or_else(|| service.worker.parent())
+        && let Some(bytes) = read_std_capture(&root.join(LIBEXEC))
+    {
+        return Some(bytes);
+    }
+    let dir = std::env::var_os("HIRSEL_STD_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("core/std"));
+    encode_std_dir(&dir)
 }
 
 pub(crate) fn run_framed(
@@ -88,7 +120,7 @@ fn build(
     let service = grant.service().map_err(crate::unavailable)?;
     let caps = grant.bounds;
     let std_capture = (arg != crate::grant::app::WORKER_ARG)
-        .then(capture_std_if_present)
+        .then(|| capture_std_if_present(&service.service))
         .flatten();
     let reply = crate::worker::run(
         &service.service,

@@ -76,6 +76,10 @@ impl Pinned {
         }
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.worker.path
+    }
+
     /// The canonical path of the pinned executable, once its bytes match the pin.
     pub(crate) fn verify(&self) -> Result<PathBuf, Refusal> {
         let refuse = |what: String| {

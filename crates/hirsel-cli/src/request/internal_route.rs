@@ -1,4 +1,5 @@
-#[path = "check_app/mod.rs"]
+#[cfg(test)]
+#[path = "check_app/tests.rs"]
 mod check_app;
 use super::Outcome;
 use crate::request::launch::dev::compiler;
@@ -66,19 +67,6 @@ impl Action {
     pub(super) fn compiler_worker(&self, compiler: CompilerIdentity) -> Option<i32> {
         Some(match self {
             Self::Dev => compiler::run_worker(compiler),
-            Self::PlanDependencies => hirsel_compiler_worker::workspace::serve_bounded(
-                |caps| caps.total,
-                |_, caps, bytes| {
-                    hirsel_cli_package::dependencies::plan(
-                        compiler,
-                        caps.raw,
-                        caps.packages,
-                        caps.output,
-                        bytes,
-                    )
-                },
-            ),
-            Self::CheckApp => check_app::serve(compiler),
             Self::Compile => crate::request::module::compile_source(compiler),
             Self::Publish => {
                 hirsel_core_driver::native::recipe_build::run_publication_worker(compiler)

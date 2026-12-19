@@ -3,7 +3,6 @@ extern crate hirsel_cli_output;
 
 pub mod apps;
 pub(crate) mod assets;
-pub mod dependencies;
 pub mod package_add;
 pub mod package_audit;
 pub mod package_update;

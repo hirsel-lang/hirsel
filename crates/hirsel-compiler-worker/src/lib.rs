@@ -6,7 +6,6 @@ use std::io;
 use std::path::PathBuf;
 
 pub mod module;
-pub mod workspace;
 
 /// A directory the supervisor named for this worker; never the current directory.
 fn worker_dir(name: &str) -> io::Result<PathBuf> {

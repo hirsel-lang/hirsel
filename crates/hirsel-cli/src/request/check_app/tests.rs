@@ -1,10 +1,13 @@
-use super::*;
 use hirsel_compiler::{
     GrantSettings,
-    grant::{Designation, app::MAGIC},
+    grant::{
+        Designation,
+        app::{MAGIC, SOURCES},
+    },
     workspace::Reader,
 };
-use hirsel_core_driver::app::{Discovery, discover_with_sources};
+use hirsel_core_driver::app::{Discovery, Evaluator, Selection, discover_with_sources};
+use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_pkg::{
     package_content::{Binding, Content, Id, Root, Source},
     package_manifest::name::Version,

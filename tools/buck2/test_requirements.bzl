@@ -67,13 +67,14 @@ FILE_RING_TEST_CASES = {
 # These laws create delegated systemd user scopes or measure their io.pressure.
 USER_SCOPE_TEST_CASES = {
     "hirsel-cli-unittest": [
-        "request::dispatch::internal::check_app::tests::check_app_reopens_two_places_with_tested_and_selected_libraries",
-        "request::dispatch::internal::check_app::tests::prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries",
+        "request::dispatch::internal::check_app::check_app_reopens_two_places_with_tested_and_selected_libraries",
+        "request::dispatch::internal::check_app::prepare_app_matches_cli_pack_and_refuses_review_drift_and_missing_libraries",
     ],
     "hirsel-compiler-unittest": [
         "tests::check_library_reply::a_new_revision_needs_its_own_root_and_authority_card",
         "tests::check_library_reply::check_library_worker_reply_matches_strict_reader",
         "tests::dependencies::offline_plan_matches_add_and_rejects_missing_warm_pin",
+        "tests::dependencies::plan_dependencies_loads_std_from_kit_capture_and_dir_fallback",
         "tests::g22_check_library_boundary",
         "tests::pinned_worker::a_pinned_read_source_worker_over_its_memory_cap_is_a_memory_limit",
         "tests::pinned_worker::a_pinned_read_source_worker_serves_reads_confined",

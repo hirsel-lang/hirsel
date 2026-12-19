@@ -299,3 +299,178 @@ fn offline_plan_matches_add_and_rejects_missing_warm_pin() {
             .contains(&leaf.to_string())
     );
 }
+
+struct EnvGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: Option<&std::path::Path>) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: This test runs in its own user-scope test process (`USER_SCOPE_TEST_CASES`).
+        unsafe {
+            match value {
+                Some(path) => std::env::set_var(key, path),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the original environment value before process exit.
+        unsafe {
+            match &self.prev {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[test]
+fn plan_dependencies_loads_std_from_kit_capture_and_dir_fallback() {
+    use hirsel_config_schema::install_layout::{LIBEXEC, REGISTRATION};
+    use std::os::unix::fs::PermissionsExt;
+
+    let std_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../core/std")
+        .canonicalize()
+        .unwrap();
+    let std_capture = crate::os_worker::encode_std_dir(&std_dir).unwrap();
+    assert!(!std_capture.is_empty());
+
+    // Verify wire layout matches `capture_part`: repeated (u32 path_len, path, u32 data_len, data).
+    let mut at = 0usize;
+    let mut saw_manifest = false;
+    while at < std_capture.len() {
+        let plen = u32::from_le_bytes(std_capture[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        let path = std::str::from_utf8(&std_capture[at..at + plen]).unwrap();
+        at += plen;
+        let dlen = u32::from_le_bytes(std_capture[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        assert!(at + dlen <= std_capture.len());
+        if path == "hirsel.hcfg" {
+            saw_manifest = true;
+        }
+        at += dlen;
+    }
+    assert_eq!(at, std_capture.len());
+    assert!(saw_manifest);
+
+    // Stage an installed kit layout with `bin/hirsel`, `libexec/hirsel/hirsel-os-worker`,
+    // and `libexec/hirsel/toolchain/std@1.capture`.
+    let temp = tempfile::tempdir().unwrap();
+    let kit = temp.path().join("kit");
+    let bin_dir = kit.join("bin");
+    let libexec = kit.join(LIBEXEC);
+    let toolchain_dir = libexec.join("toolchain");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&toolchain_dir).unwrap();
+    fs::write(kit.join(REGISTRATION), b"{}").unwrap();
+    let compiler = bin_dir.join("hirsel");
+    fs::write(&compiler, b"#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let worker = libexec.join(crate::os_worker::WORKER_NAME);
+    fs::copy(super::os_worker_path(), &worker).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        libexec.join(crate::os_worker::PIN_NAME),
+        crate::worker_digest(&worker).unwrap().0,
+    )
+    .unwrap();
+    let capture_path = toolchain_dir.join("std@1.capture");
+    fs::write(&capture_path, &std_capture).unwrap();
+
+    let (leaf, child) = encode_c_v7(
+        "fixture.test/leaf",
+        (1, 0, 0),
+        "",
+        &[],
+        &[("leaf.hirsel", &["leaf"], b"pub fn one() -> u64 { 1u64 }")],
+    );
+    let std_manifest = r#"pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))])"#;
+    let std_main =
+        "pub fn main() -> Result[(), Exit] { let _ = std.hex.encode([1u8, 2u8])\nOk(()) }";
+    let files = [
+        ("hirsel.hcfg", std_manifest.as_bytes()),
+        ("main.hirsel", std_main.as_bytes()),
+    ];
+    let pins = [(leaf, child.as_slice())];
+    let edits = [(0, "leaf", leaf, "")];
+    let input = request(&files, &pins, &edits);
+    let settings = GrantSettings::read(None, &[], 2 << 30).unwrap();
+
+    // 1. Installed kit `libexec/hirsel/toolchain/std@1.capture` wins even when HIRSEL_STD_DIR is absent/invalid.
+    let _guard = EnvGuard::set(
+        "HIRSEL_STD_DIR",
+        Some(&temp.path().join("nonexistent-std-dir")),
+    );
+    let (tag, answer) = Designation::new(compiler.clone(), settings.clone()).check(&input);
+    assert_eq!(
+        tag,
+        0,
+        "kit std@1.capture failed: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    let mut fields = Reader(&answer);
+    assert_eq!(
+        fields.byte().unwrap(),
+        0,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(fields.count().unwrap(), 1);
+    assert_eq!(fields.text().unwrap(), "hirsel.hcfg");
+    let _ = fields.bytes().unwrap();
+    assert_eq!(fields.count().unwrap(), 1);
+    let (lock, _) = read_lock(&mut fields, "hirsel.lock");
+    fields.finish().unwrap();
+    assert!(
+        std::str::from_utf8(lock)
+            .unwrap()
+            .contains(&leaf.to_string())
+    );
+
+    // 2. Without `std@1.capture`, directory fallback via `HIRSEL_STD_DIR` also succeeds.
+    fs::remove_file(&capture_path).unwrap();
+    let (tag, why) = Designation::new(compiler.clone(), settings.clone()).check(&input);
+    assert_eq!(tag, 1, "expected missing frozen std@1 refusal");
+    assert!(
+        String::from_utf8_lossy(&why).contains("missing frozen std@1"),
+        "{}",
+        String::from_utf8_lossy(&why)
+    );
+
+    let _dir_guard = EnvGuard::set("HIRSEL_STD_DIR", Some(&std_dir));
+    let (tag, answer) = Designation::new(compiler, settings).check(&input);
+    assert_eq!(
+        tag,
+        0,
+        "HIRSEL_STD_DIR fallback failed: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    let mut fields = Reader(&answer);
+    assert_eq!(
+        fields.byte().unwrap(),
+        0,
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(fields.count().unwrap(), 1);
+    assert_eq!(fields.text().unwrap(), "hirsel.hcfg");
+    let _ = fields.bytes().unwrap();
+    assert_eq!(fields.count().unwrap(), 1);
+    let (lock, _) = read_lock(&mut fields, "hirsel.lock");
+    fields.finish().unwrap();
+    assert!(
+        std::str::from_utf8(lock)
+            .unwrap()
+            .contains(&leaf.to_string())
+    );
+}
