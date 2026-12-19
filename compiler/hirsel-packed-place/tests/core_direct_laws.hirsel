@@ -438,6 +438,7 @@ fn binary_word(o: hcompiler.ir.BinaryOp, ty: hcompiler.ir.Int, checked: bool, a:
         return None
     }
     if o == hcompiler.ir.Shl && ty == hcompiler.ir.U64 && b < 64 { return Some(a << b) }
+    if o == hcompiler.ir.Shr && ty == hcompiler.ir.U64 && b < 64 { return Some(a >> b) }
     if o == hcompiler.ir.Shr && ty == hcompiler.ir.I64 && b < 64 {
         return Some(if (a >> 63) == 1 { ~((~a) >> b) } else { a >> b })
     }
@@ -765,6 +766,162 @@ fn indexed_places_scale_by_their_element_size() {
         #|  v4 = const 4
         #|  v5 = mul v1, v4
         #|  v6 = add v3, v5
+        #|  address a1
+        #|  v2 = read a1
+        #|  return v2
+        #|
+    )
+}
+
+fn record_body(shape: Bytes, instructions: Bytes, lane: u8) -> Bytes {
+    let mut template = second_body()
+    template[76] = lane
+    let mut raw = clone(list.slice(template, 0, 40))
+    list.append(mut raw, shape)
+    list.append(mut raw, list.slice(template, 54, 127))
+    list.append(mut raw, instructions)
+    list.append(mut raw, [3u8, 1, 1, 0, 2, 1, 0, 0, lane, 0, 1, 1, 0, 0, 1, 0, 0, 0])
+    take raw
+}
+
+fn checked_graph(raw: Bytes) -> hcompiler.ir.Body {
+    let b = match translated(raw, 0) {
+        Ok(take g) => take g,
+        Error(e) => fail(take e),
+    }
+    let Ok(p) = hcompiler.direct.select_contained(b, core_direct.step_out_row()) else { fail("selection refused") }
+    assert(hcompiler.direct_check.contained_plan(b, p) == Ok(()))
+    let Ok(_) = hcompiler.x86_64.encode(p, 0, 0) else { fail("encoding refused") }
+    take b
+}
+
+fn tagged(lane: u8, index: u8) -> hcompiler.ir.Body {
+    let row: Bytes = [1, 2, 1, 65, 0, 1, 66, 2, 1, 97, 0, 9, 1, 98, 0, lane]
+    checked_graph(record_body(row, [4, 49, 0, 11, 0, 0, 25, 0, index, 24, 1, 0], 8))
+}
+
+fn tag_words(g: hcompiler.ir.Body, offset: u32, input: u64) -> (Option[u64], u64) {
+    let mut r = Run(vals: map.new(), faults: 0)
+    let mut stored: Option[u64] = None
+    for i in g.insts {
+        match i {
+            hcompiler.ir.Locate(..) | hcompiler.ir.Place(..) => {},
+            hcompiler.ir.Read(result: v, address: a) => {
+                let row = g.addresses[int.widen(a.id)]
+                assert(g.steps[int.widen(row.steps.start)] == hcompiler.ir.Lane(offset: offset, width: 1, signed: false))
+                map.insert(mut r.vals, v.id, input)
+            },
+            hcompiler.ir.Store(address: a, value: v) => {
+                let row = g.addresses[int.widen(a.id)]
+                assert(g.steps[int.widen(row.steps.start)] == hcompiler.ir.Lane(offset: offset, width: 1, signed: false))
+                assert(stored == None)
+                stored = Some(at(r, v))
+            },
+            _ => step(mut r, i),
+        }
+    }
+    assert(r.faults == 0)
+    (stored, at(r, hcompiler.ir.ValueId(id: 1)))
+}
+
+@test
+fn variant_tags_preserve_payload_and_use_native_width() {
+    let direct = tagged(6, 1)
+    assert(tag_words(direct, 0, 0) == (Some(1u64), 0u64))
+    assert(tag_words(direct, 0, 1) == (Some(1u64), 1u64))
+    let empty = tagged(0, 0)
+    let payload = tagged(0, 1)
+    assert(tag_words(empty, 8, 2) == (Some(2u64), 0u64))
+    assert(tag_words(payload, 8, 0) == (None, 1u64))
+    assert(tag_words(payload, 8, 1) == (None, 1u64))
+}
+
+@test
+fn carrier_block_and_held_size_use_all_three_words() {
+    let row: Bytes = [0, 1, 1, 97, 3, 0, 6]
+    let g = checked_graph(record_body(row, [4, 49, 0, 11, 0, 0, 39, 1, 1, 0, 55, 0, 1, 0, 1, 1], 9))
+    let mut stores: List[(u32, u32)] = list.new()
+    for i in g.insts {
+        if let hcompiler.ir.Store(address: a, value: v) = i {
+            let row = g.addresses[int.widen(a.id)]
+            let hcompiler.ir.Lane(offset: o, width: 8, signed: false) = g.steps[int.widen(row.steps.start)] else { fail("carrier lane") }
+            list.push(mut stores, (o, v.id))
+        }
+    }
+    assert(list.contains(g.insts, hcompiler.ir.Const(result: hcompiler.ir.ValueId(id: 1), bits: 24)))
+    assert(stores == [(0u32, 0u32), (8u32, 1u32), (16u32, 1u32)])
+}
+
+@test
+fn unary_bitnot_inverts_the_unsigned_lane() {
+    let src = twice_body()
+    let mut raw = clone(list.slice(src, 0, 65))
+    list.append(mut raw, [4u8, 1, 2, 0, 0])
+    list.append(mut raw, list.slice(src, 71, list.len(src)))
+    raw[15] = 7
+    raw[19] = 7
+    raw[76] = 7
+    raw[78] = 7
+    direct_graph(raw, 0,
+        #|graph v1
+        #|values 3
+        #|b0(v0):
+        #|  v2 = const 65535
+        #|  v1 = bitxor u64 v0, v2
+        #|  return v1
+        #|
+    )
+}
+
+@test
+fn map_regions_scale_and_preserve_group_thresholds() {
+    let v0 = hcompiler.ir.ValueId(id: 0)
+    let v1 = hcompiler.ir.ValueId(id: 1)
+    let (offsets, next, offset) = core_direct.region_offset(v1, [24], true, true, 2)
+    let (ops, _, data, len) = core_direct.map_groups(v0, v1, offset, Some(hcompiler.ir.BlockId(id: 1)), next)
+    let cases: List[(u64, u64, u64)] = [
+        (100, 0, 0), (0, 8, 0), (100, 1, 80), (100, 8, 80), (100, 9, 160), (100, 17, 320),
+        (100, 4294967296, 42949672960), (100, 4294967297, 154618822656),
+    ]
+    for (p, cap, length) in cases {
+        let mut r = Run(vals: map.new(), faults: 0)
+        map.insert(mut r.vals, 0, p)
+        map.insert(mut r.vals, 1, cap)
+        for i in offsets { step(mut r, i) }
+        for i in ops { step(mut r, i) }
+        assert(r.faults == 0)
+        assert(at(r, data) == (if length == 0 { 0 } else { p + cap * 24 + 32 }))
+        assert(at(r, len) == length)
+    }
+    let (columns, _, column) = core_direct.region_offset(v1, [1, 4], false, false, 2)
+    let mut r = Run(vals: map.new(), faults: 0)
+    map.insert(mut r.vals, 1, 3)
+    for i in columns { step(mut r, i) }
+    assert(at(r, column) == 24)
+}
+
+@test
+fn map_entry_key_follows_aligned_value() {
+    let row: Bytes = [0, 1, 1, 97, 13, 0, 6, 0, 9]
+    let prefix = record_body(row, [5, 49, 0, 11, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 11, 1, 0, 12, 2, 1, 0], 6)
+    let mut raw = clone(list.slice(prefix, 0, list.len(prefix) - 14))
+    raw[list.len(raw) - 2] = 2
+    list.append(mut raw, [3u8, 1, 0, 0, 9, 0, 6, 0, 2, 1, 0, 0, 1, 0, 2, 0, 4, 0, 1, 0, 3, 1, 1, 1, 0, 0, 6, 0, 0])
+    direct_graph(raw, 0,
+        #|graph v1
+        #|values 8
+        #|addr a0 = v0 field 0
+        #|addr a1 = v7 lane 16 1 0
+        #|addr a2 = v3 field 0
+        #|b0(v0):
+        #|  address a0
+        #|  v1 = const 1
+        #|  v3 = locate a0
+        #|  address a2
+        #|  v4 = read a2
+        #|  v5 = const 24
+        #|  v6 = mul v1, v5
+        #|  v7 = add v4, v6
         #|  address a1
         #|  v2 = read a1
         #|  return v2
