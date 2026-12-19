@@ -592,7 +592,9 @@ appears as `<file>:<line>` in hotspots.
 
 ### Top, callers and callees
 
-`prof top` defaults to self cost and groups by definition path. `prof callers`
+`prof top` defaults to self cost and groups by definition path. Its result
+holds `event`, the sorted `rows` and `truncated`, which is true when `--limit`
+dropped matching functions. `prof callers`
 and `prof callees` follow sampled stacks up to the depth selected with
 `--depth`, which defaults to 5.
 

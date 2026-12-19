@@ -92,11 +92,28 @@ fn require_counter(p: hprof_format.Hprof, key: String) -> Result[u64, String] {
 
 // --- Quality Computation ---
 
+// One quality field, typed as the profile records it. A ratio is None
+// when its denominator is zero; a recorded value is JSON the capture wrote.
+pub type QualityValue =
+    QualityCount(u64)
+    | QualityText(String)
+    | QualityFlag(bool)
+    | QualityRatio(Option[f64])
+    | QualityMissing
+    | QualityRecorded(String)
+
+pub type QualityEntry {
+    key: String,
+    value: QualityValue,
+}
+
+// The quality every query carries: the capture's run_meta fields in key
+// order, then the derived shares, the verdict and its warnings.
 pub type QualityReport {
     verdict: String,
     warnings: List[String],
     primary_event: String,
-    json: String,
+    entries: List[QualityEntry],
 }
 
 pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
@@ -240,8 +257,7 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         },
     )
 
-    let mut out_builder = std.json.builder()
-    std.json.begin_object(mut out_builder)
+    let mut entries: List[QualityEntry] = list.new()
     let mut has_sidecar = false
     let mut has_retained = false
     let mut has_ret_first = false
@@ -257,80 +273,90 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         } else if e.key == "retained_last_ns" {
             has_ret_last = true
         }
-        if e.key == "mem_callsites_exact" {
-            let b = e.value != "0" && e.value != "false"
-            std.json.builder_field_bool(mut out_builder, e.key, b)
-        } else if e.key == "perf_buffers" {
-            std.json.builder_field_raw(mut out_builder, e.key, e.value)
-                ?=> |_| "invalid perf_buffers JSON"
-            if lost != 0 {
-                std.json.builder_field_str(mut out_builder, "perf_loss_advice", PERF_LOSS_ADVICE)
-            }
-        } else if e.key == "precise_ip" {
-            std.json.builder_field_raw(mut out_builder, e.key, e.value)
-                ?=> |_| "invalid precise_ip JSON"
+        let value = if e.key == "mem_callsites_exact" {
+            QualityFlag(e.value != "0" && e.value != "false")
+        } else if e.key == "perf_buffers" || e.key == "precise_ip" {
+            QualityRecorded(clone(e.value))
         } else if e.is_u64 {
             match result.ok(int.parse_uint(e.value, 10)) {
-                Some(n) => {
-                    std.json.builder_key(mut out_builder, e.key)
-                    prof_export.write_count(mut out_builder, n)
-                },
-                None => {
-                    std.json.builder_field_str(mut out_builder, e.key, e.value)
-                },
+                Some(n) => QualityCount(n),
+                None => QualityText(clone(e.value)),
             }
         } else {
-            std.json.builder_field_str(mut out_builder, e.key, e.value)
+            QualityText(clone(e.value))
+        }
+        list.push(mut entries, QualityEntry(key: clone(e.key), value: take value))
+        if e.key == "perf_buffers" && lost != 0 {
+            list.push(mut entries, QualityEntry(key: "perf_loss_advice", value: QualityText(PERF_LOSS_ADVICE)))
         }
     }
     if has_retained {
         if !has_ret_first {
-            std.json.builder_field_null(mut out_builder, "retained_first_ns")
+            list.push(mut entries, QualityEntry(key: "retained_first_ns", value: QualityMissing))
         }
         if !has_ret_last {
-            std.json.builder_field_null(mut out_builder, "retained_last_ns")
+            list.push(mut entries, QualityEntry(key: "retained_last_ns", value: QualityMissing))
         }
     }
     if !has_sidecar {
-        std.json.builder_field_null(mut out_builder, "sidecar_sha256")
+        list.push(mut entries, QualityEntry(key: "sidecar_sha256", value: QualityMissing))
     }
     if let Some(cpu_ns) = hprof_format.meta_u64(p, "profiler_cpu_ns")? {
         let wall_ns = match hprof_format.meta_u64(p, "duration_ns")? {
             Some(ns) => ns,
             None => 0u64,
         }
-        std.json.builder_key(mut out_builder, "profiler_cpu_pct")
-        prof_export.write_ratio(mut out_builder, cpu_ns, wall_ns, 100.0)
+        let pct = prof_export.ratio(cpu_ns, wall_ns, 100.0)
+        list.push(mut entries, QualityEntry(key: "profiler_cpu_pct", value: QualityRatio(pct)))
     }
     if list.len(ledger) != 0 {
-        std.json.builder_key(mut out_builder, "loss_ledger_entries")
-        prof_export.write_count(mut out_builder, list.len(ledger))
-        std.json.builder_key(mut out_builder, "loss_ledger_total")
-        prof_export.write_count(mut out_builder, ledger_total)
+        list.push(mut entries, QualityEntry(key: "loss_ledger_entries", value: QualityCount(list.len(ledger))))
+        list.push(mut entries, QualityEntry(key: "loss_ledger_total", value: QualityCount(ledger_total)))
     }
-    let recv_and_lost = total + lost
-    std.json.builder_key(mut out_builder, "lost_fraction")
-    prof_export.write_ratio(mut out_builder, lost, recv_and_lost, 1.0)
-    std.json.builder_key(mut out_builder, "unresolved_fraction")
-    prof_export.write_ratio(mut out_builder, unresolved, total, 1.0)
-    std.json.builder_key(mut out_builder, "unresolved_pct")
-    prof_export.write_ratio(mut out_builder, unresolved, total, 100.0)
-    std.json.builder_key(mut out_builder, "host_stack_share")
-    prof_export.write_ratio(mut out_builder, host, total, 1.0)
-    std.json.builder_field_str(mut out_builder, "verdict", verdict)
-    std.json.builder_field_array(mut out_builder, "warnings")
-    for item in warnings {
-        std.json.builder_string(mut out_builder, item)
+    let shares: List[(String, u64, u64, f64)] = [
+        ("lost_fraction", lost, total + lost, 1.0),
+        ("unresolved_fraction", unresolved, total, 1.0),
+        ("unresolved_pct", unresolved, total, 100.0),
+        ("host_stack_share", host, total, 1.0),
+    ]
+    for (key, num, den, scale) in shares {
+        list.push(mut entries, QualityEntry(key: string.from(key), value: QualityRatio(prof_export.ratio(num, den, scale))))
     }
-    std.json.end_array(mut out_builder)
-    std.json.end_object(mut out_builder)
-    let out = std.json.finish_builder(take out_builder)
     Ok(QualityReport(
         verdict: verdict,
         warnings: take warnings,
         primary_event: primary,
-        json: take out,
+        entries: take entries,
     ))
+}
+
+// The machine view of a quality report.
+pub fn write_quality(mut b: std.json.Builder, q: QualityReport) -> Result[(), String] {
+    std.json.begin_object(mut b)
+    for e in q.entries {
+        std.json.builder_key(mut b, e.key)
+        match e.value {
+            QualityCount(n) => prof_export.write_count(mut b, n),
+            QualityText(t) => std.json.builder_string(mut b, t),
+            QualityFlag(f) => std.json.builder_bool(mut b, f),
+            QualityRatio(Some(r)) => std.json.builder_f64(mut b, r),
+            QualityRatio(None) => std.json.builder_null(mut b),
+            QualityMissing => std.json.builder_null(mut b),
+            QualityRecorded(raw) => {
+                if result.is_err(std.json.builder_raw(mut b, raw)) {
+                    return Error("invalid \(e.key) JSON")
+                }
+            },
+        }
+    }
+    std.json.builder_field_str(mut b, "verdict", q.verdict)
+    std.json.builder_field_array(mut b, "warnings")
+    for item in q.warnings {
+        std.json.builder_string(mut b, item)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    Ok(())
 }
 
 // --- Totals / Top (Query 8) ---
@@ -349,7 +375,6 @@ pub fn compute_totals(
     by_inclusive: bool,
     by_instance: bool,
     filter: String,
-    limit: Option[u64],
 ) -> Result[List[TotalRow], String] {
     let mut rows: List[TotalRow] = list.new()
     for si in 0u64 .. list.len(p.cpu_samples) {
@@ -444,35 +469,31 @@ pub fn compute_totals(
             std.order.then(cost, order.compare(a.key, b.key))
         },
     )
-    if let Some(lim) = limit {
-        if list.len(rows) > lim {
-            let mut sliced: List[TotalRow] = list.with_capacity(lim)
-            for k in 0u64 .. lim {
-                list.push(mut sliced, clone(rows[k]))
-            }
-            return Ok(take sliced)
-        }
-    }
     Ok(take rows)
 }
 
-fn format_total_rows(rows: List[TotalRow]) -> String {
-    let mut out_builder = std.json.builder()
-    std.json.begin_array(mut out_builder)
-    for i in 0u64 .. list.len(rows) {
-        let r = rows[i]
-        std.json.begin_object(mut out_builder)
-        std.json.builder_field_str(mut out_builder, "function", r.key)
-        std.json.builder_key(mut out_builder, "self_total")
-        prof_export.write_count(mut out_builder, r.self_total)
-        std.json.builder_key(mut out_builder, "inclusive_total")
-        prof_export.write_count(mut out_builder, r.inclusive_total)
-        std.json.builder_key(mut out_builder, "sample_count")
-        prof_export.write_count(mut out_builder, r.sample_count)
-        std.json.end_object(mut out_builder)
+fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
+    std.json.begin_array(mut b)
+    for r in rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "function", r.key)
+        std.json.builder_key(mut b, "self_total")
+        prof_export.write_count(mut b, r.self_total)
+        std.json.builder_key(mut b, "inclusive_total")
+        prof_export.write_count(mut b, r.inclusive_total)
+        std.json.builder_key(mut b, "sample_count")
+        prof_export.write_count(mut b, r.sample_count)
+        std.json.end_object(mut b)
     }
-    std.json.end_array(mut out_builder)
-    std.json.finish_builder(take out_builder)
+    std.json.end_array(mut b)
+}
+
+// The costliest functions of one event, at most `limit` of them;
+// `truncated` says more matched.
+pub type TopResult {
+    event: String,
+    rows: List[TotalRow],
+    truncated: bool,
 }
 
 pub fn query_top(
@@ -482,7 +503,7 @@ pub fn query_top(
     by_instance: bool,
     filter: String,
     limit: u64,
-) -> Result[String, String] {
+) -> Result[TopResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
@@ -505,13 +526,20 @@ pub fn query_top(
         string.push(mut msg, "\" is not in this profile")
         return Error(take msg)
     }
-    let rows = compute_totals(p, ev, by_inclusive, by_instance, filter, Some(limit))?
-    let mut out_builder = std.json.builder()
-    std.json.begin_object(mut out_builder)
-    std.json.builder_field_str(mut out_builder, "event", ev)
-    result.unwrap(std.json.builder_field_raw(mut out_builder, "rows", format_total_rows(rows)))
-    std.json.end_object(mut out_builder)
-    Ok(std.json.finish_builder(take out_builder))
+    let mut rows = compute_totals(p, ev, by_inclusive, by_instance, filter)?
+    let truncated = list.len(rows) > limit
+    list.truncate(mut rows, limit)
+    Ok(TopResult(event: take ev, rows: take rows, truncated: truncated))
+}
+
+// The machine view of a top result.
+pub fn write_top(mut b: std.json.Builder, t: TopResult) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "event", t.event)
+    std.json.builder_key(mut b, "rows")
+    write_total_rows(mut b, t.rows)
+    std.json.builder_field_bool(mut b, "truncated", t.truncated)
+    std.json.end_object(mut b)
 }
 
 // --- Query 2: Tail ---
@@ -1167,18 +1195,16 @@ pub fn query_summary(p: hprof_format.Hprof, limit: u64) -> Result[String, String
     }
     let q = compute_quality(p)?
     let evs = collect_events(p, q.primary_event)
-    let mut hot_builder = std.json.builder()
-    std.json.begin_object(mut hot_builder)
-    for i in 0u64 .. list.len(evs) {
-        let rows = compute_totals(p, evs[i], false, false, "*", Some(lim))?
-        result.unwrap(std.json.builder_field_raw(mut hot_builder, evs[i], format_total_rows(rows)))
-    }
-    std.json.end_object(mut hot_builder)
-    let hot = std.json.finish_builder(take hot_builder)
-
     let mut out_builder = std.json.builder()
     std.json.begin_object(mut out_builder)
-    result.unwrap(std.json.builder_field_raw(mut out_builder, "hotspots", hot))
+    std.json.builder_field_object(mut out_builder, "hotspots")
+    for ev in evs {
+        let mut rows = compute_totals(p, ev, false, false, "*")?
+        list.truncate(mut rows, lim)
+        std.json.builder_key(mut out_builder, ev)
+        write_total_rows(mut out_builder, rows)
+    }
+    std.json.end_object(mut out_builder)
     if option.is_some(hprof_format.meta_get(p, "mem_mode")) {
         result
             .unwrap(std.json.builder_field_raw(mut out_builder, "memory", query_peak_mem(p, lim)?))
