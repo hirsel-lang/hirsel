@@ -420,3 +420,245 @@ fn ordered_key_derivation_handles_key_records_and_inline_u8() -> Result[(), ()] 
     assert(!list.is_empty(schema_o) && schema_o[0] == 4u8)
     Ok(())
 }
+
+fn codec_read_as_one_module(m: source.syntax.Module) {
+    let mut names: List[String] = list.new()
+    let mut ends: List[u64] = list.new()
+    let mut owners: List[source.syntax.Owner] = list.new()
+    for u in m.units {
+        list.push(mut names, clone(u.name))
+        list.push(mut ends, u.start + u.len)
+        list.push(mut owners, source.syntax.Owner(package: u.package, module: clone(u.module)))
+    }
+    let Ok(
+        take full,
+    ) = source.syntax.read_staged_units(
+        clone(m.source),
+        names,
+        owners,
+        ends,
+        clone(m.packages),
+        1048576,
+        m.staged,
+    ) else {
+        fail("assembled codec module")
+    }
+    equal_read(m, full)
+    assert(m.starts == full.starts)
+    assert(map.len(m.paths.names) == map.len(full.paths.names))
+    for u in m.units {
+        assert(
+            option.copied(map.get(m.paths.names, u.name))
+                == option.copied(map.get(full.paths.names, u.name)),
+        )
+    }
+    assert(list.len(m.paths.rows) == list.len(full.paths.rows))
+    for i in 0u64 .. list.len(m.paths.rows) {
+        let a = view m.paths.rows[i]
+        let b = view full.paths.rows[i]
+        assert(a.first == b.first && a.staged == b.staged && a.longer == b.longer)
+    }
+}
+
+fn codec_read_revision(
+    mut prior: check.SourceReads,
+    head: String,
+    tail: String,
+    changed: u64,
+    size: u64,
+    codecs: bool,
+) {
+    let mut next = check.source_reads(true)
+    let raw = clone(string.as_bytes("\(head)\(tail)"))
+    let ends: List[u64] = [string.byte_len(head), list.len(raw)]
+    let Ok(
+        take m,
+    ) = check.read_resident(
+        take raw,
+        ["std.head", "tail"],
+        ends,
+        1048576,
+        false,
+        prior,
+        mut next,
+    ) else {
+        fail("codec read")
+    }
+    let work = check.read_work(next)
+    assert(work.scanned == changed && work.parsed == changed)
+    assert(work.scanned_bytes == size && work.parsed_bytes == size)
+    assert(check.worker_units(next) == 0 && check.parallel_fallbacks(next) == 0)
+    equal_read(m, inc_read_units([("std.head", clone(head)), ("tail", clone(tail))]))
+    if codecs {
+        codec_read_as_one_module(m)
+        assert(
+            work.projected
+                && !work.supplied
+                && work.derived_units == 1
+                && work.derived_bytes == m.units[3].len,
+        )
+        assert(m.units[3].name == "tail" && work.derived_bytes > 0)
+        let maker = "codec_of_\(m.records[0].name)"
+        let Some(rows) = map.get(m.symbols, string.as_bytes(maker)) else {
+            fail("missing codec maker")
+        }
+        assert(
+            list.len(rows) == 1 && rows[0].unit == 1 && rows[0].kind == source.syntax.FUNCTION_NAME,
+        )
+        let mut grant = 0u64
+        for u in 0u64 .. list.len(m.units) {
+            if m.units[u].name == "core.launch_grant" {
+                grant = u
+            }
+        }
+        assert(grant > 3)
+        let projections = if changed == 2 {
+            1u64
+        } else {
+            0u64
+        }
+        assert(work.projection_scanned == projections && work.projection_parsed == projections)
+        if changed == 0 {
+            assert(
+                work.tail_scanned == work.projection_scanned
+                    && work.tail_parsed == work.projection_parsed,
+            )
+            assert(work.tail_bytes == 0)
+        }
+        let originals = source.syntax.unit_rows(m, 0).types.len
+            + source.syntax.unit_rows(m, 1).types.len
+        assert(
+            work.visits
+                == int.widen::[u32, u64](originals + source.syntax.unit_rows(m, grant).types.len),
+        )
+    } else {
+        assert(!work.projected && !work.supplied)
+        assert(work.visits == 0 && work.derived_units == 0 && work.derived_bytes == 0)
+    }
+    check.commit_reads(mut prior, take next)
+}
+
+@test
+fn codec_projection_reads_only_changed_sources_and_recovers_after_a_fault() -> Result[(), ()] {
+    let initial = "pub fn value() -> u64 { 7 }\n"
+    let edit = "pub fn value() -> u64 { 8 }\n"
+    let signature = "\npub fn value() -> u32 { 8 }\n"
+    let record = "type R: codec { k: launch_grant.GrantKind, x: u8 }\n"
+    let use = "fn get() -> std.codec.Codec[R] { std.codec. // discovery gap\n of() }\n"
+    for codecs in [false, true] {
+        let tail = if codecs {
+            "\(record)\(use)"
+        } else {
+            clone(record)
+        }
+        let mut prior = check.source_reads(true)
+        codec_read_revision(
+            mut prior,
+            initial,
+            tail,
+            2,
+            string.byte_len(initial) + string.byte_len(tail),
+            codecs,
+        )
+        codec_read_revision(mut prior, initial, tail, 0, 0, codecs)
+        codec_read_revision(mut prior, edit, tail, 1, string.byte_len(edit), codecs)
+        codec_read_revision(mut prior, signature, tail, 1, string.byte_len(signature), codecs)
+        let mut next = check.source_reads(true)
+        let bad = "fn (\n"
+        let raw = clone(string.as_bytes("\(bad)\(tail)"))
+        let ends: List[u64] = [string.byte_len(bad), list.len(raw)]
+        let Error(
+            actual,
+        ) = check.read_resident(
+            take raw,
+            ["std.head", "tail"],
+            ends,
+            1048576,
+            false,
+            prior,
+            mut next,
+        ) else {
+            fail("accepted malformed declaration")
+        }
+        let Error(
+            expected,
+        ) = check.read_units(
+            clone(string.as_bytes("\(bad)\(tail)")),
+            ["std.head", "tail"],
+            ends,
+            1048576,
+        ) else {
+            fail("fresh read accepted malformed declaration")
+        }
+        assert(actual == expected && check.read_work(next).derived_units == 0)
+        assert(check.read_work(next).scanned == 1 && check.read_work(next).parsed == 1)
+        codec_read_revision(mut prior, signature, tail, 0, 0, codecs)
+    }
+    Ok(())
+}
+
+@test
+fn codec_rows_follow_split_modules_and_the_worker_boundary() -> Result[(), ()] {
+    for count in [15u64, 16u64] {
+        let mut units: List[
+            (String, String),
+        ] = [
+            (
+                "split",
+                "type A: codec { k: u8 }\nfn get() -> std.codec.Codec[A] { std.codec.of() }\n",
+            ),
+            ("std.other", "type B: codec { k: u8 }\n"),
+            ("split", "type C: codec = One | Two(A)\n"),
+        ]
+        for i in 3u64 .. count {
+            list.push(mut units, ("unit\(i)", "type T\(i) = List[u64]\n"))
+        }
+        let mut prior = check.source_reads(true)
+        let serial = observed_read(mut prior, units, true)
+        let once = observed_read(mut prior, units, false)
+        let workers = check.worker_units(once)
+        let work = check.read_work(once)
+        assert(
+            work.derived_units == 1 && work.derived_bytes == check.read_work(serial).derived_bytes,
+        )
+        assert(work.visits == check.read_work(serial).visits)
+        assert(work.projection_scanned == 1 && work.projection_parsed == 1)
+        assert(
+            work.tail_scanned == check.read_work(serial).tail_scanned
+                && work.tail_bytes == check.read_work(serial).tail_bytes,
+        )
+        assert(work.scanned + workers == count && work.parsed + workers == count)
+        if count == 15 {
+            assert(workers == 0)
+        }
+        if workers > 0 {
+            assert(workers == count && check.parallel_fallbacks(once) == 0)
+        }
+        let m = inc_read_units(units)
+        let code = check.standard_codec_source(m, 0)
+        assert(string.contains(code, "-> std.codec.Codec[A]"))
+        assert(string.contains(code, "-> std.codec.Codec[C]"))
+        assert(!string.contains(code, "-> std.codec.Codec[B]"))
+        assert(string.is_empty(check.standard_codec_source(m, 2)))
+    }
+    Ok(())
+}
+
+@test
+fn codec_projection_reparses_ambiguous_ranges_from_retained_tokens() -> Result[(), ()] {
+    let tail = "type R: codec { x: u8 }\nfn get() -> std.codec.Codec[R] { std.codec.of() }\n"
+    let mut prior = check.source_reads(true)
+    let before = observed_read(mut prior, [("std.head", ""), ("tail", clone(tail))], true)
+    check.commit_reads(mut prior, take before)
+    let head = "type T = List[u64]\n"
+    let units: List[(String, String)] = [("std.head", clone(head)), ("tail", clone(tail))]
+    let shifted = observed_read(mut prior, units, true)
+    let work = check.read_work(shifted)
+    assert(work.scanned == 1 && work.scanned_bytes == string.byte_len(head))
+    assert(work.parsed == 2 && work.parsed_bytes == string.byte_len(head) + string.byte_len(tail))
+    assert(work.derived_units == 1)
+    check.commit_reads(mut prior, take shifted)
+    let stable = observed_read(mut prior, units, true)
+    assert(check.read_work(stable).scanned == 0 && check.read_work(stable).parsed == 0)
+    Ok(())
+}
