@@ -127,10 +127,13 @@ VARIABLES
                 \* else only "idleNoRetire" (IdleProgress), so baselines add no states
     stg,        \* "tend" only, writer memory: a planned cut not yet published
     hot,        \* WithInPlace only: mutable Hot Arc pool, pack values, logical head/snap/stg values
-    crashes
+    crashes,
+    forkLife    \* ghost, Track and WithFork only (else 0): how far one child's life has got,
+                \* 0 none, 1 fork published, 2 parent divergence published, 3 crash and
+                \* reopen with the child durable, 4 the child deleted after that reopen
 
 vars == <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, bld,
-          acked, pending, fault, rewind, ev, stg, hot, crashes>>
+          acked, pending, fault, rewind, ev, stg, hot, crashes, forkLife>>
 
 HotReach(hRefs, sOn, sRefs, gOn, gFrom) ==
     {hRefs[x].p : x \in {k \in Keys : hRefs[k].k = "H"}}
@@ -212,6 +215,7 @@ InitFor(res) ==
                    edited |-> {}]
              ELSE NoHot
     /\ crashes = 0
+    /\ forkLife = 0
 
 Init == InitFor("T")
 
@@ -251,7 +255,7 @@ Write(x) ==
             /\ ev' = {}
     /\ nextStamp' = nextStamp + 1
     /\ rewind' = "none"
-    /\ UNCHANGED <<gen, packRows, files, nextPack, cursor, snap, export, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<gen, packRows, files, nextPack, cursor, snap, export, bld, acked, pending, fault, stg, crashes, forkLife>>
 
 \* Tiered Hot in-place edit (AP10). Mutates a uniquely owned Hot page
 \* in place and restamps it. Mutant inplace_edits_cold tries to mutate a Cold
@@ -280,7 +284,7 @@ WriteInPlace(x) ==
                   /\ ev' = IF Track THEN {"hotInPlace"} ELSE {}
     /\ nextStamp' = nextStamp + 1
     /\ rewind' = "none"
-    /\ UNCHANGED <<gen, packRows, files, nextPack, cursor, snap, export, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<gen, packRows, files, nextPack, cursor, snap, export, bld, acked, pending, fault, stg, crashes, forkLife>>
 
 \* §13.5 holder leases: a Snapshot that reaches Cold slots leases its generation;
 \* AP16's Remove defers a pack while a lease names a generation that lists it.
@@ -301,7 +305,7 @@ Capture ==
               THEN [hot EXCEPT !.snapVals = [x \in Keys |-> RefVal(head.refs[x])]]
               ELSE hot
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, crashes, forkLife>>
 
 DropSnap ==
     /\ snap.on
@@ -312,7 +316,7 @@ DropSnap ==
                                !.snapVals = ZeroVals]
               ELSE hot
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, crashes, forkLife>>
 
 \* §13.5 "Expiry is not a cache event": after lease_ms the lease ends while the
 \* Snapshot is still held. Its Cold reads are Reclaimed(floor), through the
@@ -321,7 +325,7 @@ Expire ==
     /\ WithTail /\ snap.on /\ ~snap.expired
     /\ snap' = [snap EXCEPT !.leased = {}, !.expired = TRUE]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, export, bld, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 \* Mutant ack_before_publish: `pin` answers before its cut publishes (§1.9 says the
 \* ticket is the cut's generation).
@@ -331,7 +335,7 @@ RequestPin ==
     /\ pending' = TRUE
     /\ acked' = acked \cup {"s"}
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, bld, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, bld, fault, stg, hot, crashes, forkLife>>
 
 -----------------------------------------------------------------------------
 \* The cut. op is the holder change H; sel is a pack newly chosen for a
@@ -394,9 +398,8 @@ Cut(op, sel, dr, pg) ==
     /\ (op \in {"build", "graft"}) <=> bld.on
     /\ sel \in {0} \cup {p \in gen.listed : ~cursor[p].on}
     /\ (~pg => sel = 0)
-    \* Only branch where the choice can matter: a skipped drain needs an installed
-    \* row, and a dropped probe step needs a listed pack.
-    /\ (~dr => gen.queue # {})
+    \* Only branch where the choice can matter: a skipped drain needs a row it
+    \* could take (below), and a dropped probe step needs a listed pack.
     /\ (~pg => gen.listed # {})
     /\ LET
         hRes == CASE op = "toMemory" -> "M" [] op = "toTiered" -> "T" [] OTHER -> head.res
@@ -524,7 +527,9 @@ Cut(op, sel, dr, pg) ==
         imgRefs3 == [x \in Keys |-> Move(imgRefs2[x])]
         finishes == tp # 0 /\ row = Len(packRows[tp])
         idleRetired == IF pg /\ v2164Idle THEN IdleTake(gen.listed, cur0) ELSE {}
-        eligible == {r \in gen.queue : Move(r) = r}
+        \* §13.6a T8: step 3 transfers this cut's added rows before step 4 drains,
+        \* so a drain may take an added row as well as an installed one.
+        eligible == {r \in qPart : Move(r) = r}
         drained == IF ~dr \/ eligible = {} THEN {} ELSE {CHOOSE r \in eligible : TRUE}
         queueOut == {Move(r) : r \in qPart} \ drained
         holderOut == {hRefs3[x] : x \in Keys} \cup {uRef3}
@@ -620,6 +625,7 @@ Cut(op, sel, dr, pg) ==
        IN
         /\ (needFresh => nextPack <= MaxPack)
         /\ (v2164Idle => sel = 0)
+        /\ (~dr => eligible # {})
         /\ LET genOut == [hres |-> hRes, hrefs |-> hRefs3, hu |-> uRef3,
                           pin |-> IF pinOn THEN [on |-> TRUE, refs |-> pinRefs3, w |-> pinW] ELSE NoRoot,
                           queue |-> queueOut,
@@ -683,6 +689,15 @@ Cut(op, sel, dr, pg) ==
         /\ fault' = (fault \/ copyFault)
         /\ rewind' = rew
         /\ ev' = IF Track THEN tags ELSE (IF noRetire THEN {"idleNoRetire"} ELSE {})
+        \* The fork-crash witness: a published fork, then a cut publishing main's
+        \* head apart from the child's, a crash and reopen, then delete_branch
+        \* handing the child's own Cold roots to the queue. Deleting the child
+        \* earlier starts over.
+        /\ forkLife' = IF ~(Track /\ WithFork) \/ Tended THEN forkLife
+                       ELSE CASE op = "fork" -> 1
+                              [] op = "unfork" -> (IF forkLife = 3 /\ addFork # {} THEN 4 ELSE 0)
+                              [] forkLife = 1 /\ forkOn /\ hRefs3 # forkRefs3 -> 2
+                              [] OTHER -> forkLife
         /\ UNCHANGED <<snap, export, crashes>>
 
 \* "tend": the MANIFEST rename, then the install. The published generation is the
@@ -706,7 +721,7 @@ TendPublish ==
                             !.stgVals = ZeroVals]
                     ELSE hot
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<packRows, files, nextPack, nextStamp, snap, export, bld, fault, crashes>>
+    /\ UNCHANGED <<packRows, files, nextPack, nextStamp, snap, export, bld, fault, crashes, forkLife>>
 -----------------------------------------------------------------------------
 \* A hot Tiered build between its cuts (§13.10a "Hot Tiered builds"). Staging keeps
 \* the head's map, so the untouched collection's staging root is remembered.
@@ -714,7 +729,7 @@ BeginBuild ==
     /\ WithBuild /\ ~bld.on /\ head.res = "T"
     /\ bld' = [on |-> TRUE, work |-> MemRefs, stage |-> head.u]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 \* A build step writes target row x as a Hot page with a writer stamp (one stamp
 \* authority, v2.171), copying on write over the pin's tree.
@@ -723,7 +738,7 @@ BuildWrite(x) ==
     /\ bld' = [bld EXCEPT !.work[x] = Hot(nextStamp)]
     /\ nextStamp' = nextStamp + 1
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, cursor, snap, export, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 \* The working map leaves a pin frame out: a chain's intermediate collection or a
 \* scratch run that the next pin and the graft do not name.
@@ -731,7 +746,7 @@ BuildDrop(x) ==
     /\ bld.on /\ bld.work[x] # Mem
     /\ bld' = [bld EXCEPT !.work[x] = Mem]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 \* Every error return forgets the build and publishes nothing; a listed build pin
 \* is now an orphan (§13.10a "Refusals").
@@ -739,7 +754,7 @@ BuildAbort ==
     /\ bld.on
     /\ bld' = NoBuild
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, export, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 -----------------------------------------------------------------------------
 \* AP16 Remove: delete a delisted pack's file once no lease names it. Under "tend"
@@ -759,7 +774,7 @@ RemoveFile(p) ==
     /\ ev' = IF Track /\ snap.on /\ snap.expired /\ snap.prim = "M" /\ ~gen.img.on
                 /\ \E x \in Keys : snap.base[x].k = "C" /\ snap.base[x].p = p
              THEN {"tailReclaim"} ELSE {}
-    /\ UNCHANGED <<head, gen, packRows, nextPack, nextStamp, cursor, snap, export, bld, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, nextPack, nextStamp, cursor, snap, export, bld, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 \* §13.10a (v2.157, D-ZL-2): the export lease names every listed class-3/4 pack.
 BeginExport ==
@@ -769,20 +784,20 @@ BeginExport ==
                     ELSE gen.listed
        IN export' = [on |-> TRUE, lease |-> lease, listed |-> gen.listed, copied |-> FALSE, image |-> {}]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 \* The copy task copies each leased pack byte for byte while the store serves.
 CopyDone ==
     /\ export.on /\ ~export.copied
     /\ export' = [export EXCEPT !.copied = TRUE, !.image = export.lease \cap files]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 ReleaseExport ==
     /\ export.on /\ export.copied
     /\ export' = [on |-> FALSE, lease |-> {}, listed |-> {}, copied |-> FALSE, image |-> {}]
     /\ rewind' = "none" /\ ev' = {}
-    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes>>
+    /\ UNCHANGED <<head, gen, packRows, files, nextPack, nextStamp, cursor, snap, bld, acked, pending, fault, stg, hot, crashes, forkLife>>
 
 \* Crash and reopen: writer memory is lost (cursors, Snapshots and their leases,
 \* the export attempt, a hot build; a listed build pin is an orphan). Open removes
@@ -792,6 +807,7 @@ ReleaseExport ==
 Crash ==
     /\ crashes < MaxCrash
     /\ crashes' = crashes + 1
+    /\ forkLife' = IF forkLife = 2 /\ gen.fork.on THEN 3 ELSE forkLife
     /\ cursor' = [p \in Packs |-> NoCursor]
     /\ snap' = NoSnap
     /\ export' = [on |-> FALSE, lease |-> {}, listed |-> {}, copied |-> FALSE, image |-> {}]
@@ -959,5 +975,7 @@ NoHotInPlace        == "hotInPlace" \notin ev        \* Lane H: uniquely owned T
 NoHotCowOnSnap      == "hotCowSnap" \notin ev        \* Lane H: Snapshot-shared Tiered Hot page copied on write
 NoHotInPlaceThenCut == "hotInPlaceCut" \notin ev     \* Lane H: in-place-edited Hot page emitted by a cut
 NoHotCowOnTend      == "hotCowTend" \notin ev        \* Lane H: tend-pinned Tiered Hot page copied on write
+\* A witnessed fork, parent divergence, crash, reopen and child deletion, in that order.
+NoForkCrashDelete   == forkLife # 4
 
 =============================================================================

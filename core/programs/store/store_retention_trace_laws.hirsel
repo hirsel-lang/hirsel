@@ -10,7 +10,20 @@
 //   capture a held Snapshot's read inventory: its generation and the
 //           class-3/4 packs it lists (the lease AP16 Remove honours);
 //   drop    that Snapshot released;
-//   reopen  after a crash and open: the installed lists and the files left.
+//   write   main committed for the first time since the last cut or reopen
+//           row (later commits before the next cut add no row: one key of
+//           the model stands for the whole tree);
+//   fork    a live head appeared with no new generation: a live-head fork
+//           journaled and synced, not published (its name, branch id and the
+//           packs its tree reaches);
+//   reopen  after a crash and open: the installed lists, the files left and
+//           the heads open recovered, from the MANIFEST and the journal.
+// Cut and reopen rows also carry every live head in slot order (main first):
+// its name, branch id and the class-3/4 packs (any an observed generation
+// listed) its tree reaches, walked frame by frame from the pack files
+// (compact_walk_from), so branch presence and reach at each publication are
+// observed, not taken from the store's location records. A Memory head's
+// checkpoint image is not a class-3/4 pack and is outside the model.
 // Pack ids are the store's own sequence numbers; the runner renumbers them.
 // The rows carry observations only. The TLA+ trace spec decides from them,
 // through StoreRetention's Cut, whether each cut was allowed, so the
@@ -23,11 +36,28 @@ type RtTrace {
     tiered: Map[u64, ()],
     // The class-3/4 pack files present at the last row.
     files: List[u64],
-    generation: u64
+    generation: u64,
+    // The traced table, and the live head names at the last row.
+    table: u32,
+    names: List[String],
+    // Main's head position at the last row, and whether a write row has
+    // shown it changed since the last cut.
+    main_head: u64,
+    dirty: bool
 }
 
 fn rt_new() -> RtTrace {
-    RtTrace(out: string.new(), armed: false, tiered: map.new(), files: list.new(), generation: 0)
+    RtTrace(
+        out: string.new(),
+        armed: false,
+        tiered: map.new(),
+        files: list.new(),
+        generation: 0,
+        table: 0,
+        names: list.new(),
+        main_head: 0,
+        dirty: false,
+    )
 }
 
 fn rt_push_list(mut out: String, key: String, xs: List[u64]) {
@@ -148,13 +178,131 @@ fn rt_residency(tiered: u8) -> String {
 }
 
 // Starts the trace once the table is Tiered: the model's Init.
-fn rt_arm(db: Db, mut st: CsimState) {
+fn rt_arm(db: Db, table: u32, mut st: CsimState) {
     if let Some(mut t) = st.trace {
         if !t.armed {
             t.armed = true
             t.generation = db.accounting.checkpointed
+            t.table = table
+            t.names = rt_names(db)
+            t.main_head = pages.holder_heads(db.holders)[0u64].head
         }
     }
+}
+
+fn rt_names(db: Db) -> List[String] {
+    let mut names: List[String] = list.new()
+    for slot in 0u64 .. list.len(pages.holder_heads(db.holders)) {
+        list.push(mut names, string.from(pages.holder_heads(db.holders)[slot].name))
+    }
+    take names
+}
+
+fn rt_has_name(names: List[String], name: String) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+// The class-3/4 packs one live head's tree of the traced table reaches; none
+// when its root is not Cold (a Memory or Hot root).
+// The class-3/4 packs (any an observed generation listed) a head's traced
+// table reaches.
+fn rt_reach(
+    db: Db,
+    d: Dir,
+    slot: u64,
+    table: u32,
+    tiered: Map[u64, ()],
+) -> Result[List[u64], String] waits {
+    let id = failure_result_from_rep(catalog.prefix(table))
+        ?=> |_| "retention trace: the traced table has a key prefix"
+    let mut packs: Map[u64, ()] = map.new()
+    if let Some(
+        (ColdPage(ptr), _),
+    ) = page_layout.collection_slot(
+        pages.holder_heads(db.holders)[slot].roots.collections.root,
+        id,
+    ) {
+        let walk = compact_walk_from(d, db, ptr) ?=> |_| "retention trace: walking a head failed"
+        for (p, _) in walk.live {
+            if option.is_some(map.get(tiered, p)) {
+                map.insert(mut packs, p, ())
+            }
+        }
+    }
+    Ok(rt_sorted(packs))
+}
+
+fn rt_push_head(
+    mut out: String,
+    db: Db,
+    d: Dir,
+    slot: u64,
+    table: u32,
+    tiered: Map[u64, ()],
+) -> Result[(), String] waits {
+    let packs = rt_reach(db, d, slot, table, tiered)?
+    string.push(mut out, "{\"name\":\"")
+    string.push(mut out, pages.holder_heads(db.holders)[slot].name)
+    string.push(mut out, "\"")
+    rt_push_u64(mut out, "id", int.widen(pages.holder_heads(db.holders)[slot].id))
+    rt_push_list(mut out, "packs", packs)
+    string.push(mut out, "}")
+    Ok(())
+}
+
+// Every live head, in slot order (main first).
+fn rt_push_heads(
+    mut out: String,
+    db: Db,
+    root: Dir,
+    table: u32,
+    tiered: Map[u64, ()],
+) -> Result[(), String] waits {
+    let d = host.open_dir(root, "s") ?=> |_| "retention trace: open_dir of the store failed"
+    string.push(mut out, ",\"heads\":[")
+    for slot in 0u64 .. list.len(pages.holder_heads(db.holders)) {
+        if slot != 0 {
+            string.push(mut out, ",")
+        }
+        rt_push_head(mut out, db, d, slot, table, tiered)?
+    }
+    string.push(mut out, "]")
+    Ok(())
+}
+
+// Main's first commit since the last cut: one write row.
+fn rt_write_row(db: Db, at: u64, mut t: RtTrace) {
+    let now = pages.holder_heads(db.holders)[0u64].head
+    if now != t.main_head && !t.dirty {
+        rt_open_row(mut t.out, "write", at)
+        rt_push_u64(mut t.out, "generation", db.accounting.checkpointed)
+        string.push(mut t.out, "}\n")
+        t.dirty = true
+    }
+    t.main_head = now
+}
+
+// A live head the last row did not show, with no new generation: one fork
+// row per such head (a journaled live-head fork).
+fn rt_fork_rows(db: Db, root: Dir, at: u64, mut t: RtTrace) -> Result[(), String] waits {
+    let d = host.open_dir(root, "s") ?=> |_| "retention trace: open_dir of the store failed"
+    let table = t.table
+    for slot in 0u64 .. list.len(pages.holder_heads(db.holders)) {
+        if !rt_has_name(t.names, pages.holder_heads(db.holders)[slot].name) {
+            rt_open_row(mut t.out, "fork", at)
+            rt_push_u64(mut t.out, "generation", db.accounting.checkpointed)
+            string.push(mut t.out, ",\"head\":")
+            rt_push_head(mut t.out, db, d, slot, table, t.tiered)?
+            string.push(mut t.out, "}\n")
+        }
+    }
+    t.names = rt_names(db)
+    Ok(())
 }
 
 // After a call that may have cut: one cut row per new generation, then a
@@ -165,6 +313,9 @@ fn rt_cut(db: Db, root: Dir, mut st: CsimState) -> Result[(), String] waits {
     if let Some(mut t) = st.trace {
         if t.armed && db.accounting.checkpointed != t.generation {
             rt_cut_row(db, root, at, residency, mut t)?
+        } else if t.armed {
+            rt_write_row(db, at, mut t)
+            rt_fork_rows(db, root, at, mut t)?
         }
         t.generation = db.accounting.checkpointed
     }
@@ -178,6 +329,7 @@ fn rt_cut_row(
     residency: String,
     mut t: RtTrace,
 ) -> Result[(), String] waits {
+    let table = t.table
     let listed = rt_listed(db)
     for seq in listed {
         map.insert(mut t.tiered, seq, ())
@@ -199,6 +351,7 @@ fn rt_cut_row(
     rt_push_list(mut t.out, "queue", queue)
     rt_push_list(mut t.out, "files", files)
     rt_push_list(mut t.out, "removed", removed)
+    rt_push_heads(mut t.out, db, root, table, t.tiered)?
     string.push(mut t.out, "}\n")
     for p in removed {
         rt_open_row(mut t.out, "remove", at)
@@ -207,6 +360,9 @@ fn rt_cut_row(
         string.push(mut t.out, "}\n")
     }
     t.files = take files
+    t.names = rt_names(db)
+    t.main_head = pages.holder_heads(db.holders)[0u64].head
+    t.dirty = false
     Ok(())
 }
 
@@ -237,6 +393,7 @@ fn rt_reopen(db: Db, root: Dir, mut st: CsimState) -> Result[(), String] waits {
 }
 
 fn rt_reopen_row(db: Db, root: Dir, at: u64, mut t: RtTrace) -> Result[(), String] waits {
+    let table = t.table
     let listed = rt_listed(db)
     for seq in listed {
         map.insert(mut t.tiered, seq, ())
@@ -248,8 +405,11 @@ fn rt_reopen_row(db: Db, root: Dir, at: u64, mut t: RtTrace) -> Result[(), Strin
     rt_push_list(mut t.out, "listed", listed)
     rt_push_list(mut t.out, "queue", queue)
     rt_push_list(mut t.out, "files", files)
+    rt_push_heads(mut t.out, db, root, table, t.tiered)?
     string.push(mut t.out, "}\n")
     t.files = take files
+    t.names = rt_names(db)
+    t.main_head = pages.holder_heads(db.holders)[0u64].head
     t.generation = db.accounting.checkpointed
     Ok(())
 }
@@ -322,13 +482,62 @@ fn rt_plan() -> CsimPlan {
     )
 }
 
-// The crash sim's oracles (a)-(d) hold over the plan, and its trace goes to
-// stdout. proofs/store/check_proofs.py --only trace checks the trace against
-// StoreRetention; the nightly board's laws stage runs that check.
-@test
-fn test_store_retention_trace(tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+// CS_PUT of one row on main once forks exist: csim_pick_head(cur, a) takes
+// head a % heads, and main is head 0.
+fn rt_put_main(at: u64, key: u64, heads: u64) -> CsimStep {
+    for band in [2u64, 1u64, 0u64] {
+        for third in 0u64 .. 8 {
+            let b = third * 3
+            for a in 0u64 .. 24 {
+                let edit = (a * 5 + b * 3 + at) % 256
+                if a % heads == 0 && (a * 7 + b) % CSIM_KEYS == key && edit % 4 == band {
+                    return CsimStep(op: CS_PUT, a: a, b: b)
+                }
+            }
+        }
+    }
+    fail("retention trace: a put on main reaches every key")
+}
+
+// A child's life: main goes Tiered and takes RT_ROWS rows in pack P1, a cut
+// publishes them, a live-head fork f0 of main is journaled (no generation),
+// a crash and reopen recover f0 from the journal alone, a cut publishes it,
+// main rewrites every row and a cut puts them in P2 (P1 is now reached by f0
+// only), a second crash and reopen, then delete_branch(f0). While main is
+// Tiered no cut is Tiered-idle and compact_permille 0 keeps probes off, so P1
+// stays listed; main then goes Tiered -> Memory and each drain empties the
+// queue in its own cut (free_budget 4096). With probe_budget 1 each
+// Tiered-idle cut retires one pack, P1 then P2, and their files are removed.
+fn rt_fork_plan() -> CsimPlan {
+    let mut plan = rt_plan()
+    plan.options.free_budget = FREE_BUDGET
+    plan.options.probe_budget = 1
+    let mut steps: List[CsimStep] = list.new()
+    list.push(mut steps, CsimStep(op: CS_RESIDENCY, a: 0, b: 0))
+    for k in 0 .. RT_ROWS {
+        let at = list.len(steps)
+        list.push(mut steps, rt_put(at, k))
+    }
+    list.push(mut steps, CsimStep(op: CS_CUT, a: 0, b: 0))
+    list.push(mut steps, CsimStep(op: CS_FORK, a: 0, b: 0))
+    list.push(mut steps, CsimStep(op: CS_CRASH, a: 0, b: 0))
+    list.push(mut steps, CsimStep(op: CS_CUT, a: 0, b: 0))
+    for k in 0 .. RT_ROWS {
+        let at = list.len(steps)
+        list.push(mut steps, rt_put_main(at, k, 2))
+    }
+    list.push(mut steps, CsimStep(op: CS_CUT, a: 0, b: 0))
+    list.push(mut steps, CsimStep(op: CS_CRASH, a: 0, b: 0))
+    list.push(mut steps, CsimStep(op: CS_DROP_BRANCH, a: 0, b: 0))
+    list.push(mut steps, CsimStep(op: CS_RESIDENCY, a: 0, b: 0))
+    list.push(mut steps, CsimStep(op: CS_CUT, a: 2, b: 0))
+    plan.steps = take steps
+    take plan
+}
+
+fn rt_print(take plan: CsimPlan, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
     let case = std.prop.Case(
-        value: rt_plan(),
+        value: plan,
         index: 0,
         world_seed: std.prop.world_seed(3215, 0),
         tasks,
@@ -342,4 +551,20 @@ fn test_store_retention_trace(tasks: Tasks, out: Stdout) -> Result[(), ()] waits
         Ok(_) => fail("retention trace: the recorder ran"),
         Error(take text) => fail(take text),
     }
+}
+
+// The fork plan's trace: check_proofs.py --only trace checks it against
+// StoreRetention (branch presence and reach at each publication) and
+// StoreForkJournal (the fork's journal durability).
+@test
+fn test_store_fork_retention_trace(tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    rt_print(rt_fork_plan(), tasks, out)
+}
+
+// The crash sim's oracles (a)-(d) hold over the plan, and its trace goes to
+// stdout. proofs/store/check_proofs.py --only trace checks the trace against
+// StoreRetention; the nightly board's laws stage runs that check.
+@test
+fn test_store_retention_trace(tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    rt_print(rt_plan(), tasks, out)
 }

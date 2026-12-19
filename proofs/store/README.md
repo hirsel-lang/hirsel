@@ -42,9 +42,11 @@ implementation lane starts.
 | `StoreBucketFollower.tla` | Conditional checkpoint publication, retained and leased closures, and Cold reads across observed MARK eviction (§§12.5–12.6, 13.5). |
 | `StoreBucketResidency.tla` | A bound Bucket residency cycle using `StoreRetention.Cut` and the HEAD, MARK and read rules shared with the Follower in `StoreBucketCheckpoint.tla`. |
 | `StoreHorizon.tla` | The reclaim horizon of a Bucket Place (§12.6 "The reclaim horizon", §12.3 "Retiring a Place with a window", §15.3 "A retired Place as a source"): policy revisions installed r + 1 over r, scoped Fleet time, the run and its selection, residuals of a shortened window, the base index trimmed by whole chunk, reclaim after the publish only, a claim, late DELETEs, and removal with a receipt before the terminal CAS and an erase gated on the end of every window. See "The reclaim horizon" below. |
-| `TraceStoreRetention.tla` | Trace validation: each row of a crash-sim retention trace is one `StoreRetention` action whose result equals what the sim observed (below). |
+| `StoreForkJournal.tla` | A live-head fork's journal durability, apart from checkpoint publication (`store-fork.hirsel` `fork_live`): prepare, send, sync, install and return, a crash between any two (a lost acknowledgement), reopen from the MANIFEST and the journal's durable prefix, cuts and `delete_branch`. See "Fork journal durability" below. |
+| `TraceStoreRetention.tla` | Trace validation: each row of a crash-sim retention trace is one `StoreRetention` action whose result equals what the sim observed, with every head's presence and reach at each publication (below). |
+| `TraceStoreForkJournal.tla` | Trace validation of the crash sim's fork trace against `StoreForkJournal` (below). |
 | `mutants.txt` | The seeded one-rule mutants and the invariant that must catch each. |
-| `traces/` | TLC counterexamples for the v2.157 holes and the two park wake checks that read too little (`park-wake-*.txt`), written by `--save-traces`, and `idle-predicts-drain-f1.txt`, review 3177 F1's broken idle reading. `retention-trace-green.ndjson` is the crash sim's retention trace; `retention-trace-f1.ndjson` is the same trace hand-edited into F1's behaviour. |
+| `traces/` | TLC counterexamples for the v2.157 holes and the two park wake checks that read too little (`park-wake-*.txt`), written by `--save-traces`, and `idle-predicts-drain-f1.txt`, review 3177 F1's broken idle reading. `retention-trace-green.ndjson` is the crash sim's retention trace; `retention-trace-f1.ndjson` is the same trace hand-edited into F1's behaviour. `fork-trace-green.ndjson` is the crash sim's fork trace. |
 | `python/` | The §3.9 executable models: `model_v2.py` (journal, checkpoint and damage cuts), `model_v25_packs.py`, `model_v29_refusal.py`, `model_v23_streams.py`, `model_v24_streams.py`, `model_v221_streams.py`, `model_v221_scope.py`, and `model-v2-mutants.txt` (the record of the hand-edited M1–M4 runs §3.9 cites). Each exits non-zero on a failed cut or a surviving mutant. |
 | `check_proofs.py` | Runs the retention traces, the baselines, the known holes, the mutants and the Python models. A check passes only on its expected outcome: "No error has been found", or `Invariant <name> is violated` for the named invariant. |
 
@@ -100,20 +102,28 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `SnapshotStable` | AP10; §4 "What a reader can observe" | A held Snapshot reads the state of the version it was sealed for, whatever the writer applies afterwards. |
 | `StampFunctional` | AP6 | A stamp names one content: among the pages a holder reaches, and between such a page and the record a cut wrote under its stamp. |
 | `CutComplete` | AP16; §1.9 | The installed cut and the journal above its watermark recover every journaled operation, and retirement never passes the watermark. |
+| `AckedSurvives` (`StoreForkJournal`) | §1.9; §3.5 | A fork that returned success is a head of the store after every crash and reopen. |
+| `AckedDurable` (`StoreForkJournal`) | §1.9; §3.6 | Success is reported only for a durable fork: every acknowledged child is in the MANIFEST or in the journal's synced prefix, never only in unsynced frames. |
+| `UniqueHeads` | §1.9; §11.13 | No two heads share a name or a branch id, and the next branch id is past every id a head or a replayable journal frame holds. |
 
 ## Results (bounds in `check_proofs.py` `BOUNDS`)
 
-Counts are from one run with 8 workers. `check_proofs.py` prints them and never asserts them.
+Counts are from one run with 8 workers unless a row says otherwise. `check_proofs.py` prints them and never asserts them.
+Rows marked † were last run before `Cut`'s drain could take the rows the same cut added
+(§13.6a T8, "Retention traces" below). That change only adds behaviour, so their mutants and
+witnesses still hold, but their state counts predate it.
 
 | Check | Outcome |
 |---|---|
-| `StoreRetention` v2164 (retention bounds) | no error; 467,410 distinct states, depth 20, about 8 min |
-| `StoreRetention` v2164, fork row on, one key, no crash (`--deep`, `retention_fork`) | no error; 1,634,153 distinct states, depth 26, about 25 min |
-| `StoreRetention` v2164, fork row on, one key, one crash (run once by hand, not in the runner) | no error; 3,662,469 distinct states, depth 26, about 60 min |
+| `StoreRetention` v2164 (retention bounds) † | no error; 467,410 distinct states, depth 20, about 8 min |
+| `StoreRetention` v2164, fork row on, one key, no crash (`--deep`, `retention_fork`) † | no error; 1,634,153 distinct states, depth 26, about 25 min |
+| `StoreRetention` v2164, fork row on, one key, one crash, three stamps, three packs (run once by hand, not in the runner) † | no error; 3,662,469 distinct states, depth 26, about 60 min |
+| `StoreRetention` v2164, fork row on, one key, one crash, two stamps, two packs (`retention_fork_crash`) | no error; 23,175 distinct states, depth 16, about 45 s on 2 workers. Witness `NoForkCrashDelete` reached at depth 5: a published fork, main's divergence, a crash and reopen with the child durable, then the child's deletion |
 | `StoreRetention` v2164, export lease on (`--deep`) | not rerun since the v2.164 fold (1,403,440 distinct states under the v2161 model) |
-| `StoreRetention` v2164, build pin on (`retention_build`) | no error; 302,662 distinct states, depth 23, about 5 min |
-| `StoreRetention` v2164, tail base on (`retention_tail`) | no error; 304,456 distinct states, depth 23, about 3 min |
-| `StoreRetention` count3157 (3157's rejected rule) | no error; 633,996 distinct states, depth 23, about 11 min |
+| `StoreRetention` v2164, build pin on (`retention_build`) † | no error; 302,662 distinct states, depth 23, about 5 min |
+| `StoreRetention` v2164, tail base on (`retention_tail`) † | no error; 304,456 distinct states, depth 23, about 3 min |
+| `StoreRetention` count3157 (3157's rejected rule) † | no error; 633,996 distinct states, depth 23, about 11 min |
+| `StoreForkJournal` (`fork_journal`: two names, ids up to 3, two crashes) | no error; 2,012 distinct states, depth 30, about 1 s on 2 workers |
 | `StoreRetention` v2157 | `RetainReachable` violated: the 3160 hole (`traces/tiered-idle-v2157.txt`) |
 | `StoreRetention` v2157_restart | `Progress` violated (`traces/tiered-idle-v2157-restart.txt`) |
 | `StoreCatchUp` v2161 | no error; 577,192 distinct states, depth 15, about 7 s |
@@ -126,8 +136,8 @@ Counts are from one run with 8 workers. `check_proofs.py` prints them and never 
 | `StoreStreamPark` reg | `AckedDurable` violated in 15 states (`traces/park-wake-register-only.txt`); `ClaimVisible` is violated too (run by hand) |
 | `StoreStreamPark` head_lease | `AckedDurable` violated in 15 states (`traces/park-wake-head-before-lease.txt`) |
 | `StoreStreamPark` mutants and witnesses | 8 of 8 caught and 13 of 13 reached, each in under 3 s on 2 workers |
-| `StoreRetention` tend (`tend`: one key, two packs, one crash) | no error; 188,518 distinct states, about 20 s. At three packs (run once by hand): no error, 3,797,879 distinct states, about 20 min |
-| `StoreRetention` Lane H in-place (`retention_inplace`, `retention_inplace_tend`: one key, four stamps, two packs, one crash, `WithInPlace = TRUE`) | no error; 180,615 distinct states (`v2164`, depth 23, ~37 s) and 1,162,986 distinct states (`tend`, depth 35, ~63 s); 4 of 4 mutants caught (`inplace_ignores_snap`, `inplace_keeps_stamp`, `inplace_edits_cold`, `inplace_ignores_tend`) and 4 of 4 witnesses reached (`NoHotInPlace`, `NoHotCowOnSnap`, `NoHotInPlaceThenCut`, `NoHotCowOnTend`) in under 1 s each |
+| `StoreRetention` tend (`tend`: one key, two packs, one crash) | no error; 186,940 distinct states, depth 30, about 85 s on 2 workers. At three packs (run once by hand): no error, 3,797,879 distinct states, about 20 min |
+| `StoreRetention` Lane H in-place (`retention_inplace`, `retention_inplace_tend`: one key, four stamps, two packs, one crash, `WithInPlace = TRUE`) | no error; 180,615 distinct states (`v2164`, depth 22, ~5 min on 2 workers) and 1,216,419 distinct states (`tend`, depth 33, ~8 min on 2 workers); 4 of 4 mutants caught (`inplace_ignores_snap`, `inplace_keeps_stamp`, `inplace_edits_cold`, `inplace_ignores_tend`) and 4 of 4 witnesses reached (`NoHotInPlace`, `NoHotCowOnSnap`, `NoHotInPlaceThenCut`, `NoHotCowOnTend`) in under 1 s each |
 | `StoreInPlace` (`inplace`: two slots, three operations, two Snapshots, one crash), with `CutPublishes` under weak fairness of `tend` and recovery | no error; 74,609 distinct states, about 15 s. Its 8 mutants are each caught by the named invariant in under 2 s |
 | `StoreHorizon` lengthen (`horizon`: 4 ticks, 4 bases, 1 claim, revisions of 1 then 3 days, `retain` 1, 2 rows a chunk) | no error; 771,865 distinct states, depth 15, about 26 s on 2 workers |
 | `StoreHorizon` shorten (`horizon_shorten`: 3 then 1 days) | no error; 767,617 distinct states, depth 15, about 28 s |
@@ -135,8 +145,8 @@ Counts are from one run with 8 workers. `check_proofs.py` prints them and never 
 | `StoreHorizon` removal (`horizon_retire`: 3 bases, revisions of 1 then 2 days, a removal) | no error; 15,682,993 distinct states, depth 22, about 5 min on 2 workers |
 | `StoreHorizon` removal across three revisions (`horizon_retire3`: 2 bases, 1, 3 then 1 days) | no error; 1,170,496 distinct states, depth 20, about 20 s |
 | `StoreHorizon` mutants and witnesses | 14 of 14 caught, each in under 25 s, and 9 of 9 reached, each in under 3 s |
-| Mutants | 72 of 72 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 8 each `StoreStreamPark` and `StoreInPlace`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
-| Reachability witnesses | 63 of 63 reached with `Track = TRUE`, each in under 8 s: 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, and the replay, bucket, follower-capture and direct pack witnesses |
+| Mutants | 74 of 74 caught (21 `StoreRetention` including the four in-place mutants above, 14 `StoreHorizon`, 8 each `StoreStreamPark` and `StoreInPlace`, 5 `StoreBucketFollower`, 4 each `StoreCatchUp`, `StoreDirectPack` and `StoreFollowerCapture`, 2 each `StoreDirectReplay`, `StoreForkJournal` and `StoreJanitor`), each in under 5 s (`StoreHorizon`'s in under 25 s); `idle_predicts_drain` is the broken idle-drain reading (`traces/idle-predicts-drain-f1.txt`) |
+| Reachability witnesses | 69 of 69 reached with `Track = TRUE`, each in under 8 s: 13 on `StoreStreamPark`, 9 on `StoreHorizon`, 11 on `retention_fork`, 4 on `retention_inplace` / `retention_inplace_tend` above, 3 on `retention_build` (a build cut's probe moves U, the graft leaves a pin frame out, a holder-free cut drops an orphan pin), 2 on `retention_tail` (an image-only pack retires under a live capture, and its file goes after expiry), 3 on `tend`, 1 on `retention_fork_crash` and 5 on `fork_journal` (above), and the replay, bucket, follower-capture and direct pack witnesses |
 | Python models (§3.9) | 7 of 7 pass; `model_v221_scope.py` takes about 28 s |
 | Whole default run | 2,020 s on 2026-11-30 (shared host; the two retention baselines are most of it). Hosted CI splits it into one cell per module |
 
@@ -300,7 +310,7 @@ This is a bounded protocol trace. L62, L66, L68 and L70 specify the correspondin
 
 - **One collection, small bounds.** `StoreRetention` has one Tiered collection of `NKeys` rows, one frame per row, a few stamps and packs, one crash. Pages, offsets, BLOB frames and the class-3/4 split are not modelled: a frame is a stamp at a PACK_INDEX row.
 - **Budgets of 1.** `probe_budget` and `FreeBudget` are 1 row per cut, so a probe spans cuts, which is where both holes live. Larger budgets change only the step count.
-- **Holders.** One pin name stands for every pin of a Snapshot (the import pin and `ImportPin` follow the same promotion and probe rules), and one live-head fork of main stands for the fork rows (its child's head is frozen at the fork). One Snapshot at a time. Optional holders include the export lease (`WithExport`) and the hot build's owner-3 `build` pin (`WithBuild`, above).
+- **Holders.** One pin name stands for every pin of a Snapshot (the import pin and `ImportPin` follow the same promotion and probe rules), and one live-head fork of main stands for the fork rows (its child's head is frozen at the fork). `StoreRetention` publishes a fork at the cut that creates it; the journaled interval before that cut is `StoreForkJournal`'s, and the fork trace checks the two together. One Snapshot at a time. Optional holders include the export lease (`WithExport`) and the hot build's owner-3 `build` pin (`WithBuild`, above).
 - **Accounting.** `live` and the deadlists are advisory (D-ZL-1). The model keeps `live` and retires only by a finished probe or a Tiered-idle cut, so the mutant that retires on zero live shows why. Lineage cells are holder cells of main's chain, one per frame (`k` the holder watermark, the pack, the stamp), filed, dropped and relocated as §13.6 says; origin cells, `m` keys and byte counts are abstracted (a frame's stamp stands for its `m`). Fork ghost rows are abstracted: `unfork` removes the row with the child's head. Recount probes, `repair_cuts` and `compact_ratio` arithmetic are abstracted: any listed pack without a cursor may be selected at any cut.
 - **Reachability witnesses.** `ev` records what the last cut did. Baselines keep only the tag `IdleProgress` reads, so it adds no states. `check_proofs.py` reruns with `Track = TRUE` and requires TLC to violate each `No…` witness in the module, so each new behaviour (an idle retirement, of an unselected pack, of a pack with a cursor, of a pack with cells; an idle generation with a holder and cells; a dropped idle step; the drain emptying the queue at a non-idle cut; a skipped drain; `unfork` queueing roots; a filed and a moved cell) occurs.
 - **Cuts are atomic.** A cut is one action in §13.6a's order. A crash inside a cut is the state before the MANIFEST rename (§3.6), which equals no cut. The pre-rename durability steps are `python/model_v2.py`'s and `model_v29_refusal.py`'s job.
@@ -335,33 +345,56 @@ export. Crash and re-export are separate model evidence.
 
 ## Retention traces
 
-`test_store_retention_trace` (`core/programs/store/store_retention_trace_laws.hirsel`) runs one
-fixed plan through the Store crash sim (`store_crash_sim_laws.hirsel`) with its recorder on, and
-prints one NDJSON row per observed transition. The plan is one log@1 store: main goes Tiered,
+`test_store_retention_trace` and `test_store_fork_retention_trace`
+(`core/programs/store/store_retention_trace_laws.hirsel`) each run one fixed plan through the
+Store crash sim (`store_crash_sim_laws.hirsel`) with its recorder on, and print one NDJSON row
+per observed transition. The crash sim's own oracles (a)-(d) hold over both runs.
+
+The green plan is one log@1 store: main goes Tiered,
 takes 24 rows into one class-3 pack P, a Snapshot is captured, main goes Tiered → Memory with
 `free_budget = 1`, cuts drain P's rows over four cuts while the Snapshot leases P, a
 Tiered-idle cut retires P, the Snapshot is released, the next cut removes P's file, and a
-crash and reopen follow. `compact_permille = 0`, so only the idle step can retire P. The crash
-sim's own oracles (a)-(d) hold over the run.
+crash and reopen follow. `compact_permille = 0`, so only the idle step can retire P.
+
+The fork plan is a child's life: main goes Tiered and its 24 rows land in P1, a cut
+publishes them, `fork` journals a live-head child f0 with no new generation, a crash and
+reopen recover f0 from the journal alone, a cut publishes it, main rewrites every row and a
+cut puts them in P2 (P1 is now reached by f0 only), a second crash and reopen keep f0, then
+`delete_branch(f0)`. While main is Tiered no cut is Tiered-idle and probes are off, so P1 stays
+listed; main then goes Tiered → Memory (`free_budget = 4096`, `probe_budget = 1`) and
+Tiered-idle cuts retire P1, then P2, and remove their files.
 
 | Row | Observed, where | Matched by |
 |---|---|---|
-| `cut` | After every cut (each checkpoint in `CS_CUT`, and any step whose call cut, such as `set_residency`): the installed generation's listed class-3/4 packs (`disk_state(db).pages.locations.packs`), the packs its deferred-free rows name (`l87_queue`), main's residency, and the class-3/4 pack files in the store directory on the simulated disk, plus the ones the call removed | `Cut(op, sel, dr, pg)` for some arguments, with `gen'.hres`, `gen'.listed`, the queue's packs and `files'` (present plus removed) equal to the row |
+| `write` | Main's head moved for the first time since the last cut or reopen row (later commits before the next cut add no row) | `Write(x)` of the model's one key |
+| `cut` | After every cut (each checkpoint in `CS_CUT`, and any step whose call cut, such as `set_residency` or `delete_branch`): the installed generation's listed class-3/4 packs (`disk_state(db).pages.locations.packs`), the packs its deferred-free rows name (`l87_queue`), main's residency, the class-3/4 pack files in the store directory on the simulated disk, plus the ones the call removed, and the heads | `Cut(op, sel, dr, pg)` for some arguments, with `gen'.hres`, `gen'.listed`, the queue's packs, `files'` (present plus removed) and the heads equal to the row; a journaled fork is published by this cut (`op = "fork"` over the roots the fork row saw) |
+| `fork` | A live head appeared with no new generation: its name, branch id and reach | Nothing in `StoreRetention`'s state: the trace spec's `jr` holds the child's roots, which must equal main's, until the next cut publishes them |
 | `remove` | One per pack file a cut removed, from listing the store directory at the `std.sim.fs` boundary | `RemoveFile(p)`, apart from the cut |
 | `capture` | `CS_CAPTURE` (and eviction from the held list as `drop`): the Snapshot's read inventory generation and its listed class-3/4 packs | `Capture` with `snap'.leased` equal to the row |
 | `drop` | `CS_RELEASE`: the same for the released Snapshot | `DropSnap`, of a Snapshot leasing the row's packs |
-| `reopen` | After a crash and a successful open: the installed lists and the files open left | `Crash`, with the installed lists and `files'` equal to the row |
+| `reopen` | After a crash and a successful open: the installed lists, the files open left and the heads | `Crash`, with the installed lists, `files'` and the heads (a journaled child included) equal to the row |
+
+**Heads at each publication.** Cut and reopen rows carry every live head in slot order
+(main first) with the class-3/4 packs its traced table reaches, walked frame by frame from
+the pack files (`compact_walk_from`), not read from the store's location records. A Memory
+head's checkpoint image is not a class-3/4 pack and is left out. The trace spec requires main's
+packs to equal the Cold packs of the model's head roots, the child to be present exactly when
+the model's fork row is on, and its packs to equal the fork's Cold packs. So branch presence
+and reachable packs are observed at every publication boundary.
 
 The rows carry observations only, never the store's idle decision or what it retired: the
 model's `Cut` decides from the observed generations whether a cut may retire a pack, so a
 broken idle decision in the store cannot certify itself. `check_proofs.py` renumbers pack
 sequence numbers 1..n in sequence order and writes the cfg (`NKeys = 1`, one `MaxPack` per
-pack, one `MaxCrash` per reopen row; the queue is compared as the set of packs it names, and
-the optional drain lets one key stand for P's many queued pages). A trace conforms iff TLC
-reports `TraceUnfinished` violated; otherwise the search depth is the first row no action
-admits, and the runner prints it. It also requires the trace to exercise the F1 window: at
-least two cuts draining a held pack, a cut retiring a leased pack, a removal after the drop and
-a reopen, with one cut per generation.
+pack, one `MaxCrash` per reopen row, one stamp per write row; the queue is compared as the set
+of packs it names, and the optional drain lets one key stand for P's many queued pages). Every
+row is one model step, so a trace conforms iff TLC reports `TraceUnfinished` violated;
+otherwise the search depth is the first row no action admits, and the runner prints it. It
+also requires each trace to exercise its window. The green trace must show at least two cuts
+draining a held pack, a cut retiring a leased pack, a removal after the drop and a reopen,
+with one cut per generation. The fork trace must show a reopen recovering the child before
+any cut publishes it, a cut where the child alone reaches a pack, a cut without the child
+and a removal after the fork.
 
 `retention-trace-f1.ndjson` is the green trace with the generation-6 cut (the first after
 Tiered → Memory) retiring P while its queue still names P (review 3177 F1: the drain was predicted to empty the queue; it left P's
@@ -370,10 +403,67 @@ that row, and the `idle_predicts_drain` model admits it, so the edit is F1's beh
 a malformed trace. A removal is matched on its own: the runner also checks that the green
 trace with P's removal moved before the drop is refused at the `remove` row.
 
-The nightly Store retention check (`tools/perf-check-worker`) runs the law once, fresh, and
+The fork trace's negative control is made by the runner from the trace itself. At the first
+cut where the child's only pack is one main does not reach (P1 at generation 6), that pack is
+delisted and its file removed while the cut's heads still show the child reaching it. TLC
+refuses exactly that cut row. With the head observations replaced by `TRUE` (the mapping before
+heads were observed), the same edited cut is admitted and the trace is refused only at the
+next reopen, which lists P1 again. So the reach observation is what pins the refusal to the
+cut that dropped the pack.
+
+The fork trace first met the model with two mismatches. Both were the model's, not the
+store's. (1) A cut drained the rows it had just added: `delete_branch`'s released root and
+the demotion's old root were queued and drained in the same cut with `free_budget = 4096`.
+STORE-SPEC §13.6a T8 transfers the added rows (step 3) before the drain (step 4), but the
+model drained installed rows only. `Cut`'s drain now takes any row of the candidate queue the
+cut did not move, which only adds behaviour. (2) An idle cut with the default
+`probe_budget = 65536` retired both packs at once, and `IdleTake` assumes a budget of 1, so
+the fork plan sets `probe_budget = 1`. The trace then shows the lowest-numbered pack retiring
+first.
+
+The same fork trace is also checked against `StoreForkJournal` (below).
+
+The nightly Store retention check (`tools/perf-check-worker`) runs the green law once, fresh, and
 `check_proofs.py --trace-only --trace-from-tests` on its report; a red law or a refused trace
-is a Store law red (about 10 s). Removal is observed by listing the directory after each call,
-so it is ordered against the call's publication only by the cut row that precedes it.
+is a Store law red (about 10 s). A report that does not run `test_store_fork_retention_trace`
+replays the archived fork trace instead. Removal is observed by listing the directory after
+each call, so it is ordered against the call's publication only by the cut row that precedes it.
+
+## Fork journal durability
+
+`StoreForkJournal` (STORE-SPEC §1.9, §3.5, §3.6; `store-fork.hirsel` `fork_live`) models
+the window `StoreRetention` folds into one cut: a live-head fork is one writer call that
+prepares the head and its id (the holder's next branch id), sends one fork frame to the
+journal, waits for `durable(fork_ticket)` (the journal synced through the frame),
+installs the head and advances the id, then returns success. A crash can land between
+any two steps. Past the send, the caller never learns the outcome (`lost`). Frames past
+the last sync survive as any prefix. Reopen loads the MANIFEST and replays the journal's
+durable prefix. A cut publishes the installed heads and retires the journal it covers;
+`delete_branch` is a cut. A sync is never a publication: a synced fork is in no MANIFEST
+until a cut runs.
+
+The safety claims are `AckedSurvives`, `AckedDurable` and `UniqueHeads` above: returned
+success survives every reopen, a synced fork whose reply was lost may come back
+(`NoLostAckRecovered` reaches it) or, if its frame never reached the disk, be gone
+(`NoLostAckDropped`), an unsynced frame is never reported durable, and no reopen hands
+out a branch id twice. Witnesses also reach an acknowledged fork recovered from the
+journal with no MANIFEST naming it, a cut publishing a journaled fork, and a delete.
+
+| Mutant | Seeded bug | Caught by |
+|---|---|---|
+| `ack_before_sync` | The call returns success once its frame is sent, before the sync (drop `durable(fork_ticket)`) | `AckedSurvives`: prepare, send, install and return with nothing synced; a crash keeps an empty journal prefix and reopen has no child |
+| `reopen_next_from_manifest` | Reopen takes the next branch id from the MANIFEST alone | `UniqueHeads`: a replayed child's id is handed out again |
+
+`TraceStoreForkJournal` checks the crash sim's fork trace against this model. A `fork` row
+is `Return` of a child with the row's name and branch id; the fork call's prepare, send, sync,
+durable wait and install, and any crash, run unobserved before it. A `cut` row is a
+checkpoint or a delete that publishes exactly the row's children. A `reopen` row recovers
+exactly the row's children. The other rows change nothing here. Because unobserved steps add
+search depth, the depth does not name the refused row. The negative control therefore uses
+two runs over a `RefuseRow` constant: TLC must reach that row (`ReachedRefuseRow` violated)
+and never pass it (`StoppedAtRefuseRow` holds). The control removes the child from the heads
+of the first reopen after the fork, which is a returned fork lost across a crash. TLC refuses
+that reopen row, because every way to reach it has synced the child's frame.
 
 ## In-place edit
 

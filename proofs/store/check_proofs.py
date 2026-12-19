@@ -67,6 +67,13 @@ BOUNDS = {
         "WithExport": "FALSE", "WithFork": "TRUE", "WithBuild": "FALSE", "WithTail": "FALSE",
         "WithInPlace": "FALSE",
     },
+    # The fork-enabled crash case: a witnessed fork, parent divergence, a crash and
+    # reopen with the child durable, then delete_branch (NoForkCrashDelete).
+    "retention_fork_crash": {
+        "NKeys": "1", "MaxStamp": "2", "MaxPack": "2", "MaxCrash": "1",
+        "WithExport": "FALSE", "WithFork": "TRUE", "WithBuild": "FALSE", "WithTail": "FALSE",
+        "WithInPlace": "FALSE",
+    },
     "retention_export": {
         "NKeys": "2", "MaxStamp": "3", "MaxPack": "3", "MaxCrash": "1",
         "WithExport": "TRUE", "WithFork": "FALSE", "WithBuild": "FALSE", "WithTail": "FALSE",
@@ -106,6 +113,8 @@ BOUNDS = {
 }
 
 BOUNDS["direct"] = {"MaxPack": "4"}
+# A live-head fork's journal frame (StoreForkJournal): two names, three ids, two crashes.
+BOUNDS["fork_journal"] = {"Names": '{"a", "b"}', "MaxId": "3", "MaxCrash": "2"}
 BOUNDS["direct_replay"] = {"MaxOps": "4"}
 # Directory follower capture retention (STORE-SPEC §13.5 "Followers"): three
 # publishes, three packs, one lost or kept unsynced rename, one erased pack.
@@ -152,6 +161,7 @@ INVARIANTS = {
     "StoreCatchUp": ["NoFalseCorrupt", "InstallExact", "BackfillNoneEmpty", "HolderNoCorrupt",
                      "RecoveredPrefix", "SupersedePremise"],
     "StoreSequence": ["CutSafe"],
+    "StoreForkJournal": ["AckedSurvives", "AckedDurable", "UniqueHeads"],
     "StoreJanitor": ["HeadBatchesKept"],
     "StoreStreamPark": ["AckedDurable", "ClaimVisible", "HoldStands", "ParkedIdle", "NoStray"],
     "StoreInPlace": ["SnapshotStable", "StampFunctional", "CutComplete", "CutSnapshotStable",
@@ -172,6 +182,8 @@ BASELINES = [
     ("direct-pack", "StoreDirectPack", None, "direct", False),
     ("retention-v2164", "StoreRetention", "v2164", "retention", False),
     ("retention-v2164-fork", "StoreRetention", "v2164", "retention_fork", True),
+    ("retention-v2164-fork-crash", "StoreRetention", "v2164", "retention_fork_crash", False),
+    ("fork-journal", "StoreForkJournal", None, "fork_journal", False),
     ("retention-count3157", "StoreRetention", "count3157", "retention", False),
     ("retention-v2164-build", "StoreRetention", "v2164", "retention_build", False),
     ("retention-v2164-tail", "StoreRetention", "v2164", "retention_tail", False),
@@ -218,8 +230,10 @@ COVER_MODULE = {"catchup": "StoreCatchUp", "sequence": "StoreSequence",
                 "direct_replay": "StoreDirectReplay", "direct": "StoreDirectPack",
                 "follower_capture": "StoreFollowerCapture", "bucket_follower": "StoreBucketFollower",
                 "bucket_cycle": "StoreBucketResidency", "park": "StoreStreamPark", "horizon": "StoreHorizon",
-                "horizon_shorten": "StoreHorizon", "horizon_retire": "StoreHorizon"}
-UNRULED = ("sequence", "direct_replay", "direct", "follower_capture", "bucket_follower", "horizon", "horizon_shorten", "horizon_retire")
+                "horizon_shorten": "StoreHorizon", "horizon_retire": "StoreHorizon",
+                "fork_journal": "StoreForkJournal"}
+UNRULED = ("sequence", "direct_replay", "direct", "follower_capture", "bucket_follower", "horizon", "horizon_shorten",
+           "horizon_retire", "fork_journal")
 # The rules a witness runs under; v2164 for the rest.
 COVER_RULES = {"catchup": "v2161", "tend": "tend", "retention_inplace_tend": "tend", "park": "lease_head"}
 CATCHUP_ACTIONS = {"NoSupersessionInstall": "Demote", "NoChunkInstall": "Build", "NoReexportInstall": "Crash"}
@@ -244,6 +258,13 @@ COVERS = [
     ("NoDrainNotIdle", "retention_fork"), ("NoDrainSkipped", "retention_fork"),
     ("NoUnforkQueued", "retention_fork"), ("NoCellFiled", "retention_fork"),
     ("NoCellMoved", "retention_fork"),
+    ("NoForkCrashDelete", "retention_fork_crash"),
+    # A live-head fork's journal frame: a reply lost after the frame was sent comes back on
+    # reopen, or is gone; an acknowledged fork comes back from the journal with no MANIFEST
+    # naming it; a cut publishes a journaled fork; delete_branch of a child.
+    ("NoLostAckRecovered", "fork_journal"), ("NoLostAckDropped", "fork_journal"),
+    ("NoJournalRecovered", "fork_journal"), ("NoForkPublished", "fork_journal"),
+    ("NoForkDeleted", "fork_journal"),
     ("NoBuildMovesU", "retention_build"), ("NoGraftLeavesPinFrame", "retention_build"),
     ("NoOrphanDropped", "retention_build"),
     ("NoTailRetire", "retention_tail"), ("NoTailReclaim", "retention_tail"),
@@ -281,7 +302,8 @@ def write_cfg(path, module, rules, mutant, bounds, invariants, track, properties
     spec = spec or {"direct": "DirectSpec", "bucket_cycle": "CycleSpec"}.get(bounds, "Spec")
     lines = [f"SPECIFICATION {spec}", "CONSTANTS"]
     lines += [f"    {k} = {v}" for k, v in {**BOUNDS[bounds], **(extra or {})}.items()]
-    if module in ("StoreCatchUp", "StoreBucketResidency", "StoreRetention", "StoreDirectPack", "StoreStreamPark"):
+    if module in ("StoreCatchUp", "StoreBucketResidency", "StoreRetention", "StoreDirectPack", "StoreStreamPark",
+                  "StoreForkJournal"):
         lines.append(f"    Track = {'TRUE' if track else 'FALSE'}")
     if rules is not None:
         lines.append(f'    Rules = "{rules}"')
@@ -318,7 +340,15 @@ def tlc(module, rules, mutant, bounds, invariants, tmp, track=False, properties=
 TRACE_GREEN = HERE / "traces" / "retention-trace-green.ndjson"
 TRACE_F1 = HERE / "traces" / "retention-trace-f1.ndjson"
 TRACE_F1_GENERATION = 6
+# fork-trace-green is test_store_fork_retention_trace: a child forked, recovered
+# from the journal, published, left alone in P1 by main's rewrite, then deleted.
+TRACE_FORK = HERE / "traces" / "fork-trace-green.ndjson"
 PACK_FIELDS = ("listed", "queue", "files", "removed", "leased")
+
+
+def row_heads(r):
+    """The head records a row carries (cut and reopen rows: heads; fork rows: head)."""
+    return r.get("heads", []) + ([r["head"]] if "head" in r else [])
 
 
 def load_trace(path):
@@ -336,6 +366,8 @@ def normalize(rows):
             seqs.update(r.get(k, []))
         if "pack" in r:
             seqs.add(r["pack"])
+        for h in row_heads(r):
+            seqs.update(h["packs"])
     rank = {s: i + 1 for i, s in enumerate(sorted(seqs))}
     out = []
     for r in rows:
@@ -345,6 +377,10 @@ def normalize(rows):
                 n[k] = sorted(rank[s] for s in n[k])
         if "pack" in n:
             n["pack"] = rank[n["pack"]]
+        if "heads" in n:
+            n["heads"] = [dict(h, packs=sorted(rank[s] for s in h["packs"])) for h in n["heads"]]
+        if "head" in n:
+            n["head"] = dict(n["head"], packs=sorted(rank[s] for s in n["head"]["packs"]))
         out.append(n)
     return out, len(seqs)
 
@@ -397,26 +433,51 @@ def early_removal(rows):
     return None
 
 
-def trace_tlc(path, mutant, tmp, rows=None, reject=None):
-    """(conforms, stuck row index or None, rows, stats) for one raw trace under Mutant."""
+def trace_tlc(path, mutant, tmp, rows=None, reject=None, module="TraceStoreRetention", refuse_row=None):
+    """(conforms, stuck row index or None, rows, stats) for one raw trace under Mutant.
+
+    refuse_row (TraceStoreForkJournal, whose unobserved steps make TLC's depth no row
+    number): the trace must match rows before it and never match it; stuck is that row."""
     rows, packs = normalize(rows if rows is not None else load_trace(path))
-    tag = f"trace-{Path(path).stem}-{mutant}"
+    tag = f"{module}-{Path(path).stem}-{mutant}"
     norm = Path(tmp) / f"{tag}.ndjson"
     norm.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    consts = {"NKeys": "1", "MaxStamp": "2", "MaxPack": str(max(1, packs)),
-              "MaxCrash": str(sum(r["kind"] == "reopen" for r in rows)),
-              "WithExport": "FALSE", "WithFork": "FALSE", "WithBuild": "FALSE",
-              "WithTail": "FALSE", "WithInPlace": "FALSE", "Track": "FALSE",
-              "Rules": '"v2164"', "Mutant": f'"{mutant}"'}
-    cfg = Path(tmp) / f"{tag}.cfg"
-    cfg.write_text("SPECIFICATION TraceSpec\nCONSTANTS\n" +
-                   "".join(f"    {k} = {v}\n" for k, v in consts.items()) +
-                   "INVARIANTS\n    TraceUnfinished\n")
-    expect = (Expect(depths=tuple(i for i, row in enumerate(rows, 1) if reject(row)),
+    crashes = str(sum(r["kind"] == "reopen" for r in rows))
+    if module == "TraceStoreForkJournal":
+        consts = {"Names": '{"f0", "f1", "f2"}', "MaxId": "3", "MaxCrash": crashes, "Track": "FALSE",
+                  "Mutant": f'"{mutant}"', "RefuseRow": str(refuse_row or 0)}
+    else:
+        # One stamp for Init's Hot head and one per write row.
+        writes = sum(r["kind"] == "write" for r in rows)
+        consts = {"NKeys": "1", "MaxStamp": str(max(2, 1 + writes)), "MaxPack": str(max(1, packs)), "MaxCrash": crashes,
+                  "WithExport": "FALSE", "WithFork": "TRUE", "WithBuild": "FALSE",
+                  "WithTail": "FALSE", "WithInPlace": "FALSE", "Track": "FALSE",
+                  "Rules": '"v2164"', "Mutant": f'"{mutant}"'}
+    def config(invariant):
+        cfg = Path(tmp) / f"{tag}-{invariant}.cfg"
+        cfg.write_text("SPECIFICATION TraceSpec\nCONSTANTS\n" +
+                       "".join(f"    {k} = {v}\n" for k, v in consts.items()) +
+                       f"INVARIANTS\n    {invariant}\n")
+        return cfg
+    if refuse_row:
+        t0 = time.monotonic()
+        reached = run_tlc(HERE / f'{module}.tla', config("ReachedRefuseRow"), Path(tmp) / f'meta-{tag}-r',
+                          workers=1, heap='1g', trace=norm,
+                          expect=Expect(violation='ReachedRefuseRow', witness=True))[1]
+        stopped = run_tlc(HERE / f'{module}.tla', config("StoppedAtRefuseRow"), Path(tmp) / f'meta-{tag}-s',
+                          workers=1, heap='1g', trace=norm)[1]
+        stats = (f"{len(rows)} rows, rows before {refuse_row} {'matched' if reached else 'NOT matched'}, "
+                 f"row {refuse_row} {'refused' if stopped else 'NOT refused'}, {time.monotonic() - t0:.1f}s")
+        return False, refuse_row if reached and stopped else None, rows, stats
+    cfg = config("TraceUnfinished")
+    # reject: a predicate on rows, or the 1-based depths of the rows to refuse.
+    depths = reject if isinstance(reject, tuple) else tuple(
+        i for i, row in enumerate(rows, 1) if reject(row)) if reject else None
+    expect = (Expect(depths=depths,
                      rejected_trace='trace stops before the expected row')
               if reject else Expect(violation='TraceUnfinished', witness=True))
     t0 = time.monotonic()
-    res, outcome = run_tlc(HERE / 'TraceStoreRetention.tla', cfg, Path(tmp) / f'meta-{tag}',
+    res, outcome = run_tlc(HERE / f'{module}.tla', cfg, Path(tmp) / f'meta-{tag}',
                            workers=1, heap='1g', trace=norm, expect=expect)
     secs = time.monotonic() - t0
     if outcome is not None:
@@ -438,8 +499,18 @@ def row_name(rows, stuck):
 
 
 RETENTION_TEST = "store@1/store/test_store_retention_trace"
+FORK_TEST = "store@1/store/test_store_fork_retention_trace"
 CATCHUP_TEST = "store@1/store/test_store_catchup_trace"
 CATCHUP_TRACE = HERE / "traces" / "catchup-trace-green.ndjson"
+
+
+def report_definitions(report):
+    try:
+        envelope = json.loads(Path(report).read_text())
+    except (OSError, ValueError):
+        return set()
+    body = envelope.get("result") or {} if envelope.get("v") == 2 else envelope
+    return {t.get("definition") for t in body.get("tests", [])}
 
 
 def trace_from_tests(report, tmp, definition):
@@ -491,15 +562,23 @@ def selected_traces(args, checks, tmp, failures):
     requested = args.module or "StoreRetention"
     for module, definition, archived, check in (
         ("StoreRetention", RETENTION_TEST, TRACE_GREEN, check_traces),
+        ("StoreRetention", FORK_TEST, TRACE_FORK, check_fork_retention),
+        ("StoreForkJournal", FORK_TEST, TRACE_FORK, check_fork_journal),
         ("StoreCatchUp", CATCHUP_TEST, CATCHUP_TRACE, check_catchup),
     ):
         if not checks.want(module, str(archived.relative_to(HERE))):
             continue
-        if args.trace_from_tests is not None and module == requested:
+        # A StoreRetention report may run only the original trace law; the fork
+        # trace then replays its archive, and says so.
+        fresh = args.trace_from_tests is not None and module == requested and (
+            definition != FORK_TEST or module != "StoreRetention"
+            or definition in report_definitions(args.trace_from_tests))
+        if fresh:
             path = trace_from_tests(args.trace_from_tests, tmp, definition)
             print(f"== fresh execution of {definition}", flush=True)
         else:
-            path = Path(args.trace) if args.trace is not None and module == requested else archived
+            path = (Path(args.trace) if args.trace is not None and module == requested
+                    and (archived == TRACE_FORK) == (module == "StoreForkJournal") else archived)
             print(f"== archived replay of {path.name}", flush=True)
         check(path, tmp, failures)
 
@@ -545,6 +624,102 @@ def check_traces(green, tmp, failures):
         failures.append("trace/early-removal")
 
 
+def child_only_pack(rows):
+    """The first cut where the child reaches a pack main does not: (row index, pack)."""
+    for i, r in enumerate(rows):
+        if r["kind"] != "cut":
+            continue
+        main = set(r["heads"][0]["packs"])
+        for h in r["heads"][1:]:
+            only = [p for p in h["packs"] if p not in main]
+            if only and len(h["packs"]) == 1:
+                return i, only[0]
+    return None
+
+
+def fork_shape(rows):
+    """What the fork trace must exercise. Returns the gaps."""
+    gaps = []
+    kinds = [r["kind"] for r in rows]
+    fork = kinds.index("fork") if "fork" in kinds else None
+    if fork is None:
+        return ["no fork row"]
+    child = rows[fork]["head"]["name"]
+    has = lambda r: any(h["name"] == child for h in r.get("heads", []))
+    after = rows[fork + 1:]
+    first_cut = next((r for r in after if r["kind"] == "cut"), None)
+    first_reopen = next((r for r in after if r["kind"] == "reopen"), None)
+    if not (first_reopen and first_cut and after.index(first_reopen) < after.index(first_cut)
+            and has(first_reopen)):
+        gaps.append("the child is not recovered by a reopen before any cut publishes it")
+    if child_only_pack(rows) is None:
+        gaps.append("no cut where the child alone reaches a pack")
+    if not any(r["kind"] == "cut" and not has(r) for r in after):
+        gaps.append("the child is never deleted")
+    if not any(r["kind"] == "remove" for r in after):
+        gaps.append("no pack file is removed after the fork")
+    return gaps
+
+
+def report_trace(name, ok, stuck, rows, stats, claim, failures, failure, module="StoreRetention"):
+    print(f"  {'PASS' if ok else 'FAIL'}  {name} {claim}: {stats}", flush=True)
+    if stuck:
+        print(f"        no {module} action admits {row_name(rows, stuck)}", flush=True)
+    if not ok:
+        failures.append(failure)
+
+
+def check_fork_retention(path, tmp, failures):
+    print("== fork trace (TraceStoreRetention: heads and reach at each publication)", flush=True)
+    ok, stuck, rows, stats = trace_tlc(path, "none", tmp)
+    gaps = fork_shape(load_trace(path))
+    report_trace(Path(path).name, ok and not gaps, stuck, rows, stats, "conforms", failures, "trace/fork")
+    for gap in gaps:
+        failures.append("trace/fork-shape")
+        print(f"        vacuous trace: {gap}", flush=True)
+    # The negative control: the cut where the child alone reaches P drops P
+    # (delisted and its file removed) while the child still reaches it.
+    raw = load_trace(path)
+    hit = child_only_pack(raw)
+    if hit is None:
+        failures.append("trace/fork-dropped-pack")
+        print("  FAIL  no cut where the child alone reaches a pack", flush=True)
+        return
+    i, p = hit
+    cut = raw[i]
+    raw[i] = dict(cut, listed=[q for q in cut["listed"] if q != p], files=[q for q in cut["files"] if q != p],
+                  removed=sorted(cut["removed"] + [p]))
+    raw.insert(i + 1, {"kind": "remove", "step": cut["step"], "generation": cut["generation"], "pack": p})
+    _, stuck, rows, stats = trace_tlc(Path(tmp) / "fork-dropped-pack.ndjson", "none", tmp, raw,
+                                      reject=(i + 1,))
+    ok = stuck == i + 1
+    report_trace("fork trace with the child's only pack dropped", ok, stuck, rows, stats,
+                 f"refused at row {i + 1}", failures, "trace/fork-dropped-pack")
+
+
+def check_fork_journal(path, tmp, failures):
+    print("== fork trace (TraceStoreForkJournal: the fork's journal durability)", flush=True)
+    ok, _, rows, stats = trace_tlc(path, "none", tmp, module="TraceStoreForkJournal")
+    # TLC's depth names no row here (unobserved steps), so no row is blamed.
+    report_trace(Path(path).name, ok, None, rows, stats, "conforms", failures, "trace/fork-journal",
+                 "StoreForkJournal")
+    # The negative control: the first reopen after the acknowledged fork does not
+    # show the child.
+    raw = load_trace(path)
+    fork = next((k for k, r in enumerate(raw) if r["kind"] == "fork"), None)
+    i = next((k for k in range(fork + 1, len(raw)) if raw[k]["kind"] == "reopen"), None) if fork is not None else None
+    if i is None:
+        failures.append("trace/fork-journal-lost")
+        print("  FAIL  no reopen after the fork row", flush=True)
+        return
+    child = raw[fork]["head"]["name"]
+    raw[i] = dict(raw[i], heads=[h for h in raw[i]["heads"] if h["name"] != child])
+    _, stuck, rows, stats = trace_tlc(Path(tmp) / "fork-lost-at-reopen.ndjson", "none", tmp, raw,
+                                      module="TraceStoreForkJournal", refuse_row=i + 1)
+    report_trace("fork trace with the acked child missing at reopen", stuck == i + 1, stuck, rows, stats,
+                 f"refused at row {i + 1}", failures, "trace/fork-journal-lost", "StoreForkJournal")
+
+
 def trace_text(out):
     lines = out.splitlines()
     start = next((i for i, l in enumerate(lines) if "is violated" in l), None)
@@ -571,8 +746,8 @@ def main():
     started = time.monotonic()
 
     if (args.trace is not None or args.trace_from_tests is not None) and args.module not in (
-            None, "StoreRetention", "StoreCatchUp"):
-        ap.error("trace input requires StoreRetention or StoreCatchUp")
+            None, "StoreRetention", "StoreForkJournal", "StoreCatchUp"):
+        ap.error("trace input requires StoreRetention, StoreForkJournal or StoreCatchUp")
     if args.trace_only and not args.module:
         checks.module = "StoreRetention"
     with tempfile.TemporaryDirectory(prefix="tlc-store-") as tmp:
