@@ -338,6 +338,123 @@ fn transmit(
     result.unwrap(stdout.write(out, line))
 }
 
+const BURSTS: u64 = 512
+
+const WIDTH: u64 = 32
+
+fn drain_burst(take input: (UdpSocket, Clock, u64, bool)) -> (UdpSocket, u64, u64) waits {
+    let (take owned, clock, base, stamped) = take input
+    let entered = host.mono_ns(clock)
+    let mut socket = take owned
+    let mut data: Bytes = list.with_capacity(WIDTH * S2_BYTES)
+    let mut packets: List[UdpPacket] = list.with_capacity(WIDTH)
+    let mut seen: Inline[bool, 32] = [false; 32]
+    let mut received = 0u64
+    let mut arrival = entered
+    while received < WIDTH {
+        list.clear(mut data)
+        list.clear(mut packets)
+        let n = result.unwrap(host.udp_recv(mut socket, mut data, mut packets, Never))
+        arrival = host.mono_ns(clock)
+        assert(n > 0 && n == list.len(packets) && n * S2_BYTES == list.len(data))
+        for p in packets {
+            let UdpPacket(at, len, truncated, stamp, ..) = p
+            assert(!truncated && len == S2_BYTES)
+            let id: u64 = list.word_le(data, at)
+            assert(id >= base && id < base + WIDTH && !seen[id - base])
+            seen[id - base] = true
+            match stamp {
+                Some(
+                    s,
+                ) => assert(
+                    stamped && s.domain == Software && s.quality != Unavailable && s.ns > 0,
+                ),
+                None => assert(!stamped),
+            }
+        }
+        received += n
+    }
+    assert(received == WIDTH)
+    (take socket, entered, arrival)
+}
+
+fn burst_p99(mut times: List[u64]) -> u64 {
+    assert(list.len(times) == BURSTS)
+    list.sort_ordered(mut times)
+    times[(99 * BURSTS - 1) / 100]
+}
+
+fn burst(net: Net, tasks: Tasks, clock: Clock, out: Stdout, to: Addr, stamped: bool) waits {
+    let opts = UdpOptions(
+        slots: 32,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let mut sender = result.unwrap(host.udp_open(net, false, opts))
+    let stamps = if stamped {
+        Some(Stamps(
+            clock,
+            domain: Software,
+            mask: TimestampMask(
+                rx: true,
+                tx_sched: false,
+                tx_sw: false,
+                tx_hw: false,
+                tx_ack: false,
+            ),
+        ))
+    } else {
+        None
+    }
+    let rx = UdpOptions(
+        slots: 32,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps,
+    )
+    let (take bound, addr) = result.unwrap(host.udp_bind(net, to, rx))
+    let mut socket = take bound
+    let mut tx: List[UdpTx] = list.with_capacity(WIDTH)
+    let mut data: Bytes = list.with_capacity(WIDTH * S2_BYTES)
+    list.fill(mut data, WIDTH * S2_BYTES, 0)
+    for i in 0u64 .. WIDTH {
+        list.push(mut tx, UdpTx(to: addr, at: i * S2_BYTES, len: S2_BYTES, ecn: 0, dscp: 0))
+    }
+    let mut sends: List[u64] = list.with_capacity(BURSTS)
+    let mut handovers: List[u64] = list.with_capacity(BURSTS)
+    let mut deliveries: List[u64] = list.with_capacity(BURSTS)
+    let start = host.mono_ns(clock)
+    for i in 0u64 .. BURSTS {
+        let base = i * WIDTH
+        for j in 0u64 .. WIDTH {
+            list.set_word_le(mut data, j * S2_BYTES, base + j)
+        }
+        let began = host.mono_ns(clock)
+        let committed = result.unwrap(host.udp_send(mut sender, data, tx, Never))
+        let sent = host.mono_ns(clock)
+        assert(committed == WIDTH)
+        let job = task.spawn(tasks, bytes 1048576, (take socket, clock, base, stamped), drain_burst)
+        let (take returned, entered, arrived) = result.unwrap(task.join(take job))
+        socket = take returned
+        list.push(mut sends, sent - began)
+        list.push(mut handovers, entered - sent)
+        list.push(mut deliveries, arrived - began)
+    }
+    let ns = host.mono_ns(clock) - start
+    let send = burst_p99(mut sends)
+    let handover = burst_p99(mut handovers)
+    let delivery = burst_p99(mut deliveries)
+    result
+        .unwrap(stdout.write_line(
+        out, "BURST \(BURSTS) \(WIDTH) \(ns) \(send) \(handover) \(delivery)",
+    ))
+}
+
 pub fn main(
     net: Net,
     clock: Clock,
@@ -353,6 +470,10 @@ pub fn main(
         return Error(Exit(status: 2))
     }
     let port: u16 = result.unwrap(int.parse(port_text))
+    if mode == "burst" || mode == "burst-stamped" {
+        burst(net, tasks, clock, out, std.net.localhost(port), mode == "burst-stamped")
+        return Ok(())
+    }
     let mut schedule: Bytes = list.with_capacity(16)
     while list.len(schedule) < 16 {
         if result.unwrap(stdin.read(input, mut schedule, Never)) == 0 {

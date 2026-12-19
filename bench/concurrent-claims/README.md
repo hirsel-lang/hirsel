@@ -124,3 +124,19 @@ reporting occur after DONE. The gate wall interval encloses the request span.
 Throughput, overlap and reply latency still use the original caller timestamps.
 Process counters remain separate and cover the entire run. Only Hirsel rows
 provide gated CPU and wait counters.
+
+## Claim mixes on four shared CPUs
+
+Run `measure` once for each of `--mode all-new`, `--mode mixed` and
+`--mode shared-keys` with the same binary and these arguments (use a fresh
+output directory for each mode).
+
+    --regime shared --only-arms hirsel --callers 32 --ops 8192 --warmup 500 --seed 42 --max-keys 262144 --repeats 5
+
+The frozen controls lack the two new modes. Both use the same key domain.
+All-new assigns a distinct lane to each caller and expects 262144 wins.
+Shared-keys assigns every caller lane zero and advances the key every
+iteration. It expects 8192 wins and 253952 repeats, with wins throughout
+the run. Neither rotates. A zero repeat percentile in all-new means there
+were no such samples. Use total operations per second for throughput.
+Both new modes also run under `verify` for every Hirsel policy and layout.

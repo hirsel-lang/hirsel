@@ -131,3 +131,25 @@ then reused/direct within the Hirsel binary. Each path gets one untimed
 warm-up and retains its output buffer. Only the reusable path keeps an
 encoder between frames. The ordinary `fresh` mode constructs a bounded
 encoder per frame and is a separate operation.
+
+### Native latency cases
+
+Use `core-std-bench compare BASE HEAD --only readers-equal,readers-promoted,fees-boundary,fees-mixed,prepared-routes`
+with two kits that contain these cases. They have no frozen SOTA counterpart.
+Default rows and budgets stay unchanged. For example, with the kit's two-byte
+gate file, `./core-std-hirsel fees-mixed 65536 fill` prints the usual region and
+result, plus `TAIL samples operations_per_sample p99_ns`. Nearest-rank p99
+covers one whole sample. DONE includes loop bookkeeping and validation.
+RESULT size counts operations and its checksum stays deterministic.
+
+- Each of 4096 reader samples calls the selective scheduler on a complete
+  4096-member ready snapshot. Equal ranks select the first hint. Promoting
+  the final hint to rank zero selects it instead. Check ticket identity and
+  allowance, spend one byte and restore the order outside the sample.
+  This measures selection without socket discovery or reads.
+- Each fee sample checks eight exact 64 × 64 products divided at full width
+  against fixed quotient and remainder pairs. The inputs include fractions
+  around one unit, maximum words and a range of amounts and basis points.
+- Each route sample checks eight lookups against an index prepared once
+  from 256 literals and two parameter routes. It includes HEAD fallback,
+  precedence and misses. It excludes path decoding and handler execution.

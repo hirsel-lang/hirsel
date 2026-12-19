@@ -116,6 +116,9 @@ def pool_checksum(keys: list[bytes]) -> tuple[int, int]:
 def oracle_keys(mode: str, callers: int, ops: int, seed: int) -> set[bytes]:
     epoch_salt = mix64(seed ^ 0x2222222222222222)
     distinct: set[bytes] = set()
+    if mode in ("all-new", "shared-keys"):
+        lanes = callers if mode == "all-new" else 1
+        return {make_key(3, epoch_salt, c, i) for c in range(lanes) for i in range(ops)}
     if mode == "mixed":
         wave_width = max(4, callers)
         for c in range(callers):
@@ -445,7 +448,8 @@ def run_verify(bins: Path, hirsel_label: str, seed: int, only_hirsel: bool = Fal
         configs = [c for c in configs if c[0] == "hirsel"]
     failures = 0
     for arm, dedicated, opol, cpol in configs:
-        for mode, callers, ops, warmup, max_keys, refuse_at in suite:
+        native = [(mode, 32, 256, 32, 131072, 0) for mode in ("all-new", "shared-keys")]
+        for mode, callers, ops, warmup, max_keys, refuse_at in suite + (native if arm == "hirsel" else []):
             cmd = arm_command(
                 bins, arm, mode=mode, callers=callers, ops=ops, warmup=warmup, seed=seed,
                 max_keys=max_keys, refuse_at=refuse_at, dedicated=dedicated,
@@ -670,6 +674,8 @@ def run_measure(args) -> int:
 
     if not arm_specs or len({s[1] for s in arm_specs}) != len(arm_specs):
         raise ValueError("expected distinct, nonempty arm labels")
+    if args.mode in ("all-new", "shared-keys") and any(s[0].startswith("rust-") for s in arm_specs):
+        raise ValueError("frozen controls lack this mode; select --only-arms hirsel")
     if len(set(callers_list)) != len(callers_list) or min(callers_list) <= 0 or args.repeats <= 0:
         raise ValueError("invalid callers or repeats")
     if args.max_keys <= 0 or args.warmup < 0 or (args.ops is not None and args.ops <= 0):
@@ -749,7 +755,7 @@ def main() -> int:
     p_meas.add_argument("--bins", type=Path, required=True)
     p_meas.add_argument("--out", type=Path, required=True)
     p_meas.add_argument("--regime", choices=["shared", "dedicated", "policies", "compare"], default="shared")
-    p_meas.add_argument("--mode", default="mixed", choices=["mixed", "collision", "pressure", "storm", "reset", "skew"])
+    p_meas.add_argument("--mode", default="mixed", choices=["mixed", "collision", "pressure", "storm", "reset", "skew", "all-new", "shared-keys"])
     p_meas.add_argument("--callers", nargs="+", type=int)
     p_meas.add_argument("--ops", type=int)
     p_meas.add_argument("--warmup", type=int, default=500)
