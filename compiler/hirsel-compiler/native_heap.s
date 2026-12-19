@@ -4,6 +4,7 @@
 .equ BOUND, STATE+32
 .equ EPOCH, STATE+40
 .equ FREE, STATE+64
+.equ CAUSE_REQ, STATE+2224
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
 
@@ -16,7 +17,14 @@
     mov ecx, LIMIT
     mov r11, [rcx]
     add r11, \charge
-    jc \denied
+    jnc .Ladmitted\@
+    mov r11, [rcx]
+    not r11
+    mov ecx, CAUSE_REQ
+    mov [rcx], \charge
+    mov [rcx + 8], r11
+    jmp \denied
+.Ladmitted\@:
     cmp rsi, LARGE_LIMIT
     ja .Ldirect\@
     mov r8, rsi

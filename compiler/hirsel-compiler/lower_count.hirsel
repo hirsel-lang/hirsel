@@ -2,10 +2,14 @@
 // Neither a borrowed argument nor a byte slice transfers an owning word.
 fn counted_payload(c: check.Checked, t: u32) -> Option[u32] {
     if int.widen(t) < types.FIRST_COMPOSITE { return None }
-    let types.ArcOf(item) = c.tys[int.widen(t)] else { return None }
+    let item = match c.tys[int.widen(t)] {
+        types.ArcOf(x) | types.RcOf(x) => x,
+        _ => return None,
+    }
+    if int.widen(item) < types.FIRST_COMPOSITE { return Some(item) }
     match c.tys[int.widen(item)] {
         types.ListOf(el) if el == types.U8 => Some(item),
-        types.RecordOf(_) | types.ResultOf(..) => Some(item),
+        types.RecordOf(_) | types.SumOf(_) | types.OptionOf(_) | types.ResultOf(..) => Some(item),
         _ => None,
     }
 }
@@ -19,7 +23,32 @@ fn arc_operation(m: source.syntax.Module, e: source.syntax.ExprId, name: String)
     let source.syntax.Call(callee: f, args: args, ..) = source.syntax.expr(m, e) else { return false }
     let source.syntax.Field(base: q, name: n) = source.syntax.expr(m, f) else { return false }
     let source.syntax.Name(token: t) = source.syntax.expr(m, q) else { return false }
-    args.len == 1 && check.spelled(m, t, "arc") && check.spelled(m, n, name)
+    args.len == 1 && (check.spelled(m, t, "arc") || check.spelled(m, t, "rc")) && check.spelled(m, n, name)
+}
+
+fn counted_call_match(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId, kind: u8, ty: u32) -> bool {
+    if kind != check.HANDLE_CALL && kind != check.HANDLE_TAKE { return false }
+    counted_payload(c, ty) != None || kind == check.HANDLE_TAKE && arc_operation(m, e, "try_unwrap")
+}
+
+fn rc_field_value(
+    m: source.syntax.Module, c: check.Checked, mut l: Lower, bt: u32, v: List[ir.ValueId], k: u64, ty: u32,
+) -> Option[List[ir.ValueId]] {
+    let mut cur = bt
+    let mut vals = clone(v)
+    let mut saw_rc = false
+    while int.widen(cur) >= types.FIRST_COMPOSITE {
+        match c.tys[int.widen(cur)] {
+            types.RcOf(inner) => {
+                saw_rc = true
+                vals = read_words(mut l, vals[0], 1, words(m, c, inner))
+                cur = inner
+            }
+            _ => break,
+        }
+    }
+    if !saw_rc || !types.is_product(c.tys, cur) { return None }
+    Some(slice(vals, offset_of(m, c, cur, k), words(m, c, ty)))
 }
 
 // A prelude declaration can mention an Arc without giving this program a
@@ -39,11 +68,37 @@ fn counted_call(
     m: source.syntax.Module, c: check.Checked, mut l: Lower,
     e: source.syntax.ExprId, args: source.syntax.Range, kind: u8, ty: u32,
 ) -> Result[Values, String] {
+    let x = m.args[check.low(args)].value
+    if kind == check.HANDLE_TAKE && arc_operation(m, e, "try_unwrap") {
+        let Some(payload) = counted_payload(c, type_at(c, x)) else {
+            return refuse(m, e, "unsupported counted operation")
+        }
+        let handle = owned_value(m, c, mut l, x)?
+        if l.cur == None { return Ok(None) }
+        let node = handle[0]
+        let count = read_word(mut l, node, 0)
+        let one_c = constant(mut l, 1)
+        let unique = compare(mut l, ir.Eq, types.U64, count, one_c)
+        let ok_b = block(mut l, 0)
+        let err_b = block(mut l, 0)
+        let join = block(mut l, words(m, c, ty))
+        branch(mut l, unique, ok_b, err_b)
+        l.cur = Some(ok_b)
+        let data = read_words(mut l, node, 1, words(m, c, payload))
+        let _ = runtime(mut l, "free", [node], 0, false)
+        let ok_v = variant_value(m, c, mut l, ty, 0, data)
+        jump(mut l, join, ok_v)
+        l.cur = Some(err_b)
+        let err_v = variant_value(m, c, mut l, ty, 1, [node])
+        jump(mut l, join, err_v)
+        l.cur = Some(join)
+        l.owned = true
+        return Ok(Some(params_of(l, join)))
+    }
     let share = kind == check.HANDLE_CALL
     if !arc_operation(m, e, if share { "share" } else { "new" }) {
         return refuse(m, e, "unsupported counted operation")
     }
-    let x = m.args[check.low(args)].value
     if share && type_at(c, x) == ty {
         let handle = sub(m, c, mut l, x)?
         if l.cur == None { return Ok(None) }
