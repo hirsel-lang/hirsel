@@ -13,10 +13,10 @@ The same applies to modules that track vendors or fast-moving protocols, such as
 cloud, and LLM SDKs, or that are heavy or specific to one domain, such as media, HTML,
 YAML, XML, and domain engines.
 
-Each module is declared in [`hirsel.hcfg`](hirsel.hcfg) across one or more `.hirsel` source
-files in this directory, with one contract page in `api/<module>.md`. This document holds what
-the files share: how to read contracts, name modules, and run their contract tests. Every
-signature and every implementation lives in its `.hirsel` source file. The
+[`hirsel.hcfg`](hirsel.hcfg) maps each module to one or more `.hirsel` files.
+Each public module has a contract in `api/<module>.md`. This document explains how
+to read contracts, name modules and run contract tests. Signatures and implementations
+live in the source files. The
 [operation index](API-INDEX.md) is generated from those files by
 `python3 core/tools/std_api_index.py --write` (`--check` exits 1 when it is stale).
 
@@ -25,7 +25,8 @@ operations and Hirsel bodies over private kernels. `core/std/*.hirsel` extends t
 with Hirsel bodies over the public core operations. A body can therefore occur in either
 directory. `Deque[T]`, `Heap[T]`, `list.swap` and `list.sort_stable` belong to core;
 `list.sort` is std's unstable sort. Each public operation is declared in one module.
-A plain `fn` or `const` is private to its module. Contract tests live under
+A plain `fn` or `const` is private to its module. A `pkg` declaration is visible only
+within its package. Contract tests live under
 `core/core/tests` and `core/std/tests`: small functions with hand-derived
 `// expect: run f() = R` oracles. `python3 core/tools/std_native.py --backend both`
 runs them through the package product on the two native engines; `--filter` selects

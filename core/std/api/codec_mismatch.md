@@ -19,7 +19,4 @@ empty.
 field the variant name and the field's index (`.Paid.0`). A missing or moved variant
 is named without an index (`Tag.Marked`).
 
-`name_text`, `push_type`, `variant_text` and `place` render names, types and paths from
-schema bytes `codec` has already checked. They index the bytes without checking them.
-
 [Value codec contract](codec.md)

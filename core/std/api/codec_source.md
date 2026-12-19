@@ -14,11 +14,11 @@ a sum with no variant. `type_text` prints one type expression. `tokens(list, pac
 module)` prints the `schema` package's token functions for `desk@1`, one per `Token { name,
 join, key, value }`: `pub fn orders() -> desk.Table[u64, Order]` returning
 `desk.table("orders")`, or `desk.Index[J, K, V]` from `desk.index` when `join` is Some.
-`identifiers(names)` gives the function names: a name of `a`-`z`, `0`-`9` and `_` that
-does not start with a digit and is not a keyword is kept; any other has ASCII capitals
-lowered and every other byte replaced by `_`, `n_` before a leading digit or an empty name,
-and `_` after a keyword; a name already taken gets the first free suffix `_2`, `_3`, and
-kept names are taken first.
+`identifiers(names)` preserves lowercase ASCII identifiers except for `_`, `bound` and
+lexer keywords. It lowercases ASCII capitals, replaces each non-alphanumeric byte with
+`_`, adds `n_` before a leading digit or an empty name and appends `_` to reserved names.
+If the result is taken, it adds the first free suffix starting at `_2`. Names that keep
+their spelling have priority.
 
 A reader that walks an older value uses [the value walker](codec_walk.md).
 
