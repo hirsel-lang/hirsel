@@ -148,6 +148,8 @@ def build(
     target: str = empty_shell.TRIPLE,
     materialize: Path | None = None,
     cache: NativeBuildCache | None = None,
+    driver: Path | None = None,
+    driver_digest: str | None = None,
 ) -> BuildResult:
     """Build and cache the Direct `dev-control` executable for `target`."""
     flags = grant_flags(target)
@@ -164,9 +166,13 @@ def build(
 
     def run_with_cache(active_cache: NativeBuildCache) -> BuildResult:
         with tempfile.TemporaryDirectory(prefix="hirsel-dev-control-driver-") as tmp:
-            driver_path = Path(tmp) / "driver"
-            built_driver = producer.cached_driver(active_cache, root / "compiler", driver_path)
-            driver_sha256 = built_driver.digest
+            if driver is not None and driver_digest is not None:
+                driver_path = driver
+                driver_sha256 = driver_digest
+            else:
+                driver_path = Path(tmp) / "driver"
+                built_driver = producer.cached_driver(active_cache, root / "compiler", driver_path)
+                driver_sha256 = built_driver.digest
             spec = ComponentSpec(
                 name="dev-control",
                 units=tuple((module, root / rel) for module, rel in DEV_CONTROL_UNITS),

@@ -413,6 +413,130 @@ def check_vendor_info_and_docs() -> None:
     assert rdt.returncode == 66 and rdt.stdout == "" and "hirsel: missing_file:" in rdt.stderr, rdt
 
 
+def check_standalone_boot_and_libexec() -> None:
+    import os
+    import stat
+
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import cli_dev_control_laws as dc_laws
+    import dev_entry
+
+    staged = dev_entry.staged_dir()
+    native_bin = staged / "hirsel"
+    dev_ctrl_bin = staged / "toolchain/libexec/hirsel/dev-control"
+    starter_bin = staged / "toolchain/libexec/hirsel/place-starter"
+    assert native_bin.is_file() and dev_ctrl_bin.is_file() and starter_bin.is_file(), (
+        native_bin, dev_ctrl_bin, starter_bin
+    )
+
+    # 1. Direct standalone execution of native `hirsel` WITHOUT `tools/hirsel` or Python fd-3 wrapper.
+    clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
+    r = subprocess.run([str(native_bin), "--version"], env=clean_env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout.startswith("hirsel "), r
+    r = subprocess.run([str(native_bin), "explain", "index"], env=clean_env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and "Hirsel task map" in r.stdout, r
+    r = subprocess.run([str(native_bin), "settings", "describe", "launch"], env=clean_env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout == (ROOT / "docs/launch-settings.md").read_text(), r
+    r = subprocess.run([str(native_bin), "data", "check", "core/std/hirsel.hcfg"], cwd=ROOT, env=clean_env, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout == "core/std/hirsel.hcfg: valid\n", r
+
+    # 2. Direct standalone `new --place` via native `hirsel` -> confined `libexec/hirsel/place-starter`.
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        r = subprocess.run([str(native_bin), "new", "acme.dev/directplace", "--place"], cwd=work, env=clean_env, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and r.stderr == "", r
+        jwk = work / "directplace/.dev-issuer.jwk"
+        assert jwk.is_file() and stat.S_IMODE(jwk.stat().st_mode) == 0o600, jwk
+        rf = subprocess.run(
+            [str(native_bin), "fmt", "--check", "hirsel.hcfg", "app.hirsel", "main.hirsel", "auth.hirsel", "tests.hirsel"],
+            cwd=work / "directplace", env=clean_env, capture_output=True, text=True, timeout=30,
+        )
+        assert rf.returncode == 0, rf
+
+        # 3. All 6 `dev-control` commands via BOTH direct native `hirsel` AND `tools/hirsel` with live UnixServer.
+        xdg = work / "run"
+        xdg.mkdir(mode=0o700)
+        runtime_dir = xdg / "hirsel"
+        runtime_dir.mkdir(mode=0o700)
+        proj = work / "proj"
+        proj.mkdir(mode=0o700)
+        (proj / ".hirsel-dev").mkdir(mode=0o700)
+        link_proj = work / "proj-link"
+        link_proj.symlink_to(proj)
+        st = proj.stat()
+        canonical = os.fsencode(proj.resolve())
+        sock_path = runtime_dir / dc_laws.expected_socket_name(canonical, st.st_dev, st.st_ino)
+        dc_env = {**clean_env, "XDG_RUNTIME_DIR": str(xdg)}
+        wrapper_env = {**os.environ, "XDG_RUNTIME_DIR": str(xdg)}
+
+        def reply(req: bytes, _idx: int) -> bytes:
+            text = req.decode("utf-8", errors="replace")
+            if text.startswith("link "):
+                return json.dumps({"address": "127.0.0.1:41234", "state": text}).encode()
+            return json.dumps({"session": "s1", "state": text}).encode()
+
+        with dc_laws.UnixServer(sock_path, reply) as srv:
+            # Explicit, default, and symlinked directories through direct native `hirsel` AND `tools/hirsel`
+            cases = [
+                (native_bin, ["dev", "link", "hold", "in", "--json"], proj, dc_env, "dev link hold", b"link hold in"),
+                (native_bin, ["dev", "link", "open", str(link_proj), "--json"], work, dc_env, "dev link open", b"link open"),
+                (HIRSEL, ["dev", "link", "cut", "proj", "--json"], work, wrapper_env, "dev link cut", b"link cut"),
+                (native_bin, ["dev", "checkpoint", "snap1", str(proj), "--json"], work, dc_env, "dev checkpoint", b"checkpoint snap1"),
+                (HIRSEL, ["dev", "restore", "snap1", "--json"], proj, wrapper_env, "dev restore", b"restore snap1"),
+            ]
+            for exe, args, cwd_dir, run_env, cmd_name, want_wire in cases:
+                before = srv.count()
+                res = subprocess.run([str(exe), *args], cwd=cwd_dir, env=run_env, capture_output=True, text=True, timeout=20)
+                assert res.returncode == 0 and res.stderr == "", (exe, args, res)
+                env_json = json.loads(res.stdout)
+                assert env_json["v"] == 2 and env_json["command"] == cmd_name and env_json["exit"] == 0, (args, env_json)
+                assert srv.count() == before + 1 and srv.seen[-1][0] == want_wire, (args, srv.seen[-1])
+
+        # `dev stop` polls until socket closes after receiving stopping:true — verify with 1-shot stopping server.
+        with dc_laws.UnixServer(sock_path, lambda _req, _idx: b'{"session":"s1","stopping":true}') as srv:
+            def close_after_first() -> None:
+                import time
+                deadline = time.monotonic() + 5.0
+                while srv.count() < 1 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                srv.close()
+                if sock_path.exists():
+                    sock_path.unlink()
+
+            import threading
+            closer = threading.Thread(target=close_after_first, daemon=True)
+            closer.start()
+            res = subprocess.run([str(native_bin), "dev", "stop", str(proj), "--json"], cwd=work, env=dc_env, capture_output=True, text=True, timeout=20)
+            closer.join(timeout=5)
+            assert res.returncode == 0 and res.stderr == "", res
+            env_json = json.loads(res.stdout)
+            assert env_json["v"] == 2 and env_json["command"] == "dev stop" and env_json["exit"] == 0, env_json
+
+        # Invalid directory target -> invalid_input on field "directory", exit 2 (text + JSON)
+        missing = subprocess.run([str(native_bin), "dev", "stop", "does-not-exist", "--json"], cwd=work, env=dc_env, capture_output=True, text=True, timeout=20)
+        assert missing.returncode == 2 and missing.stderr == "", missing
+        menv = json.loads(missing.stdout)
+        assert menv["command"] == "dev stop" and menv["error"]["code"] == "invalid_input" and menv["error"]["field"] == "directory", menv
+        not_a_dir = work / "plain.txt"
+        not_a_dir.write_text("hi")
+        nad = subprocess.run([str(native_bin), "dev", "link", "open", str(not_a_dir)], cwd=work, env=dc_env, capture_output=True, text=True, timeout=20)
+        assert nad.returncode == 2 and nad.stdout == "" and "Not a directory" in nad.stderr, nad
+
+        # Tampered `libexec/hirsel/dev-control` must be refused BEFORE exec.
+        raw_dc = dev_ctrl_bin.read_bytes()
+        try:
+            dev_ctrl_bin.chmod(0o600)
+            dev_ctrl_bin.write_bytes(raw_dc[:-1] + bytes([raw_dc[-1] ^ 1]))
+            dev_ctrl_bin.chmod(0o500)
+            tampered = subprocess.run([str(native_bin), "dev", "stop", str(proj)], cwd=work, env=dc_env, capture_output=True, text=True, timeout=20)
+            assert tampered.returncode == 1 and "refused dev-control" in tampered.stderr, tampered
+        finally:
+            dev_ctrl_bin.chmod(0o600)
+            dev_ctrl_bin.write_bytes(raw_dc)
+            dev_ctrl_bin.chmod(0o500)
+
+
 def main() -> None:
     check_settings_describe()
     check_simple_namespaces()
@@ -421,7 +545,8 @@ def main() -> None:
     check_data_check()
     check_version_and_upgrade()
     check_vendor_info_and_docs()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, and docs passed")
+    check_standalone_boot_and_libexec()
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, data check, version, upgrade, vendor info, docs, standalone boot, and libexec helpers passed")
 
 
 if __name__ == "__main__":

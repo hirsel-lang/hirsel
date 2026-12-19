@@ -23,7 +23,6 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT)]
 import diag_catalogue
 import lock_witness
-import place_starter
 import prepared_build
 import settings_data
 from tools.compiler_cycle.build_cache import NativeBuildCache
@@ -86,8 +85,12 @@ def _copy_toolchain(src: Path, dst: Path) -> None:
             _copy_toolchain(item, target)
         else:
             shutil.copyfile(item, target)
-            mode = 0o500 if (item.parent.name == "lsp" and item.name == "hirsel-lsp") else 0o400
-            target.chmod(mode)
+            is_exec = (
+                (item.parent.name == "lsp" and item.name == "hirsel-lsp")
+                or (item.parent.name == "hirsel" and item.parent.parent.name == "libexec"
+                    and item.name in ("dev-control", "place-starter"))
+            )
+            target.chmod(0o500 if is_exec else 0o400)
 
 
 def stage(dest: Path | None = None) -> dict:
@@ -97,7 +100,6 @@ def stage(dest: Path | None = None) -> dict:
     with NativeBuildCache.open() as cache, tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         work = Path(tmp)
         built, _ = prepared_build.launcher(cache, work / "build")
-        starter = place_starter.build(cache, work / "place-build", driver=work / "build/driver")
         diag_data_sha, rule_links_sha = diag_catalogue.stage_units(ROOT, cache=cache)
         _, lock_witness_sha = lock_witness.stage_unit(ROOT)
         _, settings_data_sha = settings_data.stage_unit(ROOT)
@@ -107,21 +109,22 @@ def stage(dest: Path | None = None) -> dict:
         _copy_toolchain(work / "build/toolchain", new / "toolchain")
         (new / "hirsel").write_bytes(built.data)
         (new / "hirsel").chmod(0o500)
-        (new / "place-starter").write_bytes(starter.data)
-        (new / "place-starter").chmod(0o500)
         lsp_digest = _read_regular_sha256(new / "toolchain/lsp/hirsel-lsp")
         lsp_hcfg_schemas_digest = _read_regular_sha256(
             new / "toolchain/lsp/hcfg_schemas@1/hcfg_schemas@1.capture"
         )
-        if lsp_digest is None or lsp_hcfg_schemas_digest is None:
-            raise Refused("missing staged lsp helper or hcfg_schemas@1 capture")
+        dev_control_digest = _read_regular_sha256(new / "toolchain/libexec/hirsel/dev-control")
+        place_starter_digest = _read_regular_sha256(new / "toolchain/libexec/hirsel/place-starter")
+        if (lsp_digest is None or lsp_hcfg_schemas_digest is None
+                or dev_control_digest is None or place_starter_digest is None):
+            raise Refused("missing staged lsp or libexec/hirsel helper")
         record = {
             "inputs": inputs, "scope": built.scope, "key": built.key, "digest": built.digest,
             "lsp_digest": lsp_digest,
             "lsp_hcfg_schemas_digest": lsp_hcfg_schemas_digest,
+            "dev_control_digest": dev_control_digest,
+            "place_starter_digest": place_starter_digest,
             "hit": built.hit,
-            "place_starter_scope": starter.scope, "place_starter_key": starter.key,
-            "place_starter_digest": starter.digest, "place_starter_hit": starter.hit,
             "diag_data_sha256": diag_data_sha, "rule_links_sha256": rule_links_sha,
             "lock_witness_sha256": lock_witness_sha,
             "settings_data_sha256": settings_data_sha,
@@ -172,20 +175,6 @@ def launcher_image(dest: Path) -> bytes:
     return found[0]
 
 
-def starter_image(dest: Path) -> bytes:
-    try:
-        record = json.loads((dest / "record.json").read_text())
-    except FileNotFoundError:
-        raise Refused(f"no staged development launcher; run {STAGE}") from None
-    if launcher_inputs() != record["inputs"]:
-        raise Refused(f"the staged development launcher is stale; run {STAGE}")
-    with NativeBuildCache.open(create=False) as cache:
-        found = cache.lookup(bytes.fromhex(record["place_starter_scope"]), bytes.fromhex(record["place_starter_key"]))
-    if found is None or sha256(found[0]).hexdigest() != record["place_starter_digest"]:
-        raise Refused(f"the staged place starter is not in the authenticated cache; run {STAGE}")
-    return found[0]
-
-
 def verified_executable(dest: Path, image: bytes, name: str = "hirsel") -> int:
     fd = os.open(dest / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
@@ -217,14 +206,6 @@ def serve(args: list[str], dest: Path | None = None) -> None:
         import verify_cli
         sys.exit(verify_cli.main(args[2:], json_default=True))
     dest = staged_dir() if dest is None else dest
-    if place_starter.select_place_starter(args):
-        try:
-            image = starter_image(dest)
-            executable = verified_executable(dest, image, "place-starter")
-        except (Refused, OSError, ValueError, KeyError) as error:
-            sys.stderr.write(f"hirsel: {error}\n")
-            sys.exit(UNAVAILABLE)
-        os.execve(executable, ["hirsel", *args], {})
     try:
         image = launcher_image(dest)
         toolchain = os.open(dest / "toolchain", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -236,7 +217,11 @@ def serve(args: list[str], dest: Path | None = None) -> None:
     except (Refused, OSError, ValueError, KeyError) as error:
         sys.stderr.write(f"hirsel: {error}\n")
         sys.exit(UNAVAILABLE)
-    os.execve(executable, ["hirsel", *args], {})
+    child_env = {}
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        child_env["XDG_RUNTIME_DIR"] = xdg
+    os.execve(executable, ["hirsel", *args], child_env)
 
 
 if __name__ == "__main__":

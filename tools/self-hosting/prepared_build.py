@@ -18,10 +18,11 @@ import cli_dev_loop
 import diag_catalogue
 import lock_witness
 import package_capture
+import place_starter
 import settings_data
 from source_tools import _read_regular_nofollow
 import toolchain_programs
-from tools.compiler_cycle import development, producer, seed, session
+from tools.compiler_cycle import dev_control, development, producer, seed, session
 from tools.compiler_cycle.build_cache import ComponentSpec
 from tools.compiler_cycle.errors import Refused
 from tools.lib.atomic import atomic_write_bytes
@@ -32,11 +33,17 @@ def constant(name, digest):
     return f'fn {name}() -> Bytes {{ b"{literal}" }}\n'.encode()
 
 
-def owner_units(compiler, pin, standard, schemas, cli, lsp_digest, lsp_std_digest, lsp_hcfg_schemas_digest):
+def owner_units(
+    compiler, pin, standard, schemas, cli,
+    lsp_digest, lsp_std_digest, lsp_hcfg_schemas_digest,
+    dev_control_digest, place_starter_digest,
+):
     pins = (constant("compiler_pin", pin) + constant("standard_pin", standard)
             + constant("shell_pin", development.SHELL) + constant("descriptor_pin", development.DESCRIPTOR)
             + constant("lsp_pin", lsp_digest) + constant("lsp_std_pin", lsp_std_digest)
-            + constant("lsp_hcfg_schemas_pin", lsp_hcfg_schemas_digest))
+            + constant("lsp_hcfg_schemas_pin", lsp_hcfg_schemas_digest)
+            + constant("dev_control_pin", dev_control_digest)
+            + constant("place_starter_pin", place_starter_digest))
     config_pins = constant("standard_pin", standard) + constant("schemas_pin", schemas)
     startup_std = [("std." + name, (ROOT / "core/std" / f"{name}.hirsel").read_bytes())
                    for name in ("hex", "map", "order")]
@@ -96,7 +103,7 @@ def bind(work, obj, sources, *, publication=False, compiler_id=None):
                    "dir-view-x86_64", "generation-x86_64", "checker-files-x86_64")
         targets = (".Lseal", ".Lissue", ".Ltest", "prepared_time", ".Loutput",
                    ".Lopen_fixture", ".Ltest_fixture",
-                   ".Lopen_installed_file", ".Linstalled_dir_path", ".Lissue_installed",
+                   ".Lopen_installed_file", ".Linstalled_dir_path", ".Lissue_installed", ".Lissue_libexec",
                    ".Lcreate", ".Lrestrict", ".Ldescend", ".Lreplace",
                    ".Lgen_image", ".Lgen_named", ".Lgen_slot", ".Lgen_compiler",
                    ".Lgen_home", ".Lgen_open", ".Lgen_dir_meta", ".Lgen_file_meta", ".Lgen_inherit")
@@ -250,13 +257,20 @@ def launcher(cache, work):
     schemas = sha256((tools / "builtin-schemas.capture").read_bytes()).hexdigest()
     lsp_built = _build_lsp(cache, driver, built.digest, loaded["kit"], std_kit, diag_data)
     lsp_std_digest, lsp_hcfg_schemas_digest = _stage_lsp_assembly(tools, lsp_built.data, work / "export/binding.json")
+    dev_ctrl = dev_control.build(ROOT, cache=cache, driver=driver, driver_digest=built.digest)
+    starter = place_starter.build(cache, work / "place-build", driver=driver)
+    libexec_dir = tools / "libexec/hirsel"
+    libexec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write_bytes(libexec_dir / "dev-control", dev_ctrl.data, mode=0o500)
+    atomic_write_bytes(libexec_dir / "place-starter", starter.data, mode=0o500)
     owner = owner_units(
         compiler[1], built.digest, standard, schemas, cli,
         lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
+        dev_ctrl.digest, starter.digest,
     )
     # The assembly wrappers below implement exactly these three ordered signatures.
     if (sha256(owner[0][1]).hexdigest(), sha256(owner[1][1]).hexdigest(), sha256(owner[2][1]).hexdigest()) != (
-        "73a7d52f95e7496304e67fa28279056ecc75e84c0d7cd0d2a5d53643930d1b8c",
+        "f6a04783f6e0d139dd85a1dc772df8b671561ecfc3ba3b2adecbd73a060708ab",
         "f44364bab39479c8b0eb9e4c7d669eebbc751de19d7ac03427d8797d971ac441",
         "26544751dcf0968982c5f1e30bdb63680fac0ade341a4095e63f4d1e2ea97eba",
     ):
@@ -277,8 +291,8 @@ def launcher(cache, work):
 
     builder = work / "builder"
     tool = cache.build_component(spec, materialize=builder, builder=build_tool)
-    assembly = [(n, HERE / n) for n in ("prepared_entry.s", "prepared-run-x86_64.s", "checker-stat-x86_64.s",
-                                        "linux-x86_64.s", "dir-view-x86_64.s",
+    assembly = [(n, HERE / n) for n in ("prepared_entry.s", "prepared-run-x86_64.s", "libexec-helper-x86_64.s",
+                                        "checker-stat-x86_64.s", "linux-x86_64.s", "dir-view-x86_64.s",
                                         "generation-x86_64.s", "checker-files-x86_64.s")]
     spec = ComponentSpec("private-launcher", (*owner, *assembly), deps=(("builder", tool.digest),
                          ("linker", sha256(Path(__file__).read_bytes()).hexdigest())))
@@ -294,7 +308,8 @@ def launcher(cache, work):
     result = cache.build_component(spec, builder=layout)
     if compiler != seed.read_sources(ROOT / "compiler") or owner != owner_units(
             compiler[1], built.digest, standard, schemas, cli_args_differential.units(dict(cli)["diag_data"]),
-            lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest):
+            lsp_built.digest, lsp_std_digest, lsp_hcfg_schemas_digest,
+            dev_ctrl.digest, starter.digest):
         raise Refused("launcher sources changed during build or reuse")
     atomic_write_bytes(work / "hirsel", result.data, mode=0o500)
     return result, owner

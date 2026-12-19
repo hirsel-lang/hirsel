@@ -984,4 +984,5 @@ prepared_issue_installed:
 .globl prepared_time
 .hidden prepared_time
 .set prepared_time, .text.mono_ns
+.include "libexec-helper-x86_64.s"
 .section .note.GNU-stack,"",@progbits

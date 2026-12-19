@@ -395,7 +395,7 @@ def check_staged_entry() -> None:
     import dev_entry
 
     staged = dev_entry.staged_dir()
-    starter_bin = staged / "place-starter"
+    starter_bin = staged / "toolchain/libexec/hirsel/place-starter"
     assert starter_bin.is_file(), f"missing staged place-starter at {starter_bin}"
     raw = starter_bin.read_bytes()
     with tempfile.TemporaryDirectory() as tmp:
@@ -426,7 +426,7 @@ def check_staged_entry() -> None:
             starter_bin.chmod(0o500)
             bad2 = subprocess.run([str(ROOT / "tools/hirsel"), "new", "tampered2", "--place"],
                                   cwd=cwd, capture_output=True, timeout=60)
-            assert bad2.returncode == dev_entry.UNAVAILABLE and b"image changed" in bad2.stderr, bad2
+            assert bad2.returncode == dev_entry.UNAVAILABLE and b"image is invalid" in bad2.stderr, bad2
         finally:
             starter_bin.chmod(0o600)
             starter_bin.write_bytes(raw)
@@ -446,6 +446,6 @@ if __name__ == "__main__":
     dev_entry.stage()
     staged = dev_entry.staged_dir()
     oracle = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-    check_all(staged / "place-starter", oracle, staged / "hirsel")
+    check_all(staged / "toolchain/libexec/hirsel/place-starter", oracle, staged / "hirsel")
     check_staged_entry()
     print("place_starter_laws: staged tools/hirsel integration and tamper refusal passed")
