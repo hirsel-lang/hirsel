@@ -367,6 +367,80 @@ fn hook_fn_names(module: String, rules: List[evaluator.hook_ops.Rule]) -> List[S
     take names
 }
 
+type LoadedSchema {
+    plan: evaluator.plan.Plan,
+    ops: Bytes,
+    rules: List[evaluator.hook_ops.Rule],
+    digest: String,
+}
+
+fn load_schema_from_files(
+    t: Dir,
+    schema_files: Map[String, Bytes],
+    module: String,
+    root: String,
+) -> Result[LoadedSchema, String] waits {
+    let found = "\(module).\(root)"
+    let Some(take catalog_spec) = data_schema.schema.catalog(module) else {
+        return Error("unknown built-in schema \(found)")
+    }
+    let mut parts: List[(String, Bytes)] = list.new()
+    for part in catalog_spec.parts {
+        let key = "\(module)/\(part)"
+        let Some(data) = map.get(schema_files, key) else {
+            return Error("missing built-in schema part \(key)")
+        }
+        list.push(mut parts, (clone(part), clone(data)))
+    }
+    let bm = match data_schema.schema.read_builtin(module, parts, 1048576) {
+        Ok(take m) => take m,
+        Error(_) => return Error("failed to read built-in schema \(found)"),
+    }
+    let lowered = match data_schema.schema.builtin(bm, root) {
+        Ok(take l) => take l,
+        Error(_) => return Error("failed to lower built-in schema \(found)"),
+    }
+    if list.is_empty(lowered.rules) {
+        let digest = data_schema.schema.schema_digest(lowered.schema, [])
+        let data_schema.schema.Lowered(schema: take s, ..) = take lowered
+        let plan = evaluator.plan.Plan(schema: take s, nodes: [], result: 0, hooks: [])
+        return Ok(LoadedSchema(plan: take plan, ops: b"", rules: [], digest: take digest))
+    }
+    let std_raw = trusted_toolchain(t, "std@1.capture", standard_pin())?
+    let mut checked_module = check.read_builtin_checked(module, root, parts, std_raw)?
+    let checked = match check.check(mut checked_module) {
+        Ok(take c) => take c,
+        Error(r) => return Error("built-in schema check failed for \(found): \(r.message)"),
+    }
+    let Some(root_row) = find_root_record(checked_module, module, root) else {
+        return Error("built-in schema root \(found) not found")
+    }
+    let validation = match data_schema.schema.compile(checked_module, checked, module, root_row) {
+        Ok(take v) => take v,
+        Error(e) => {
+            let reason = match e {
+                Schema(_) => "schema error",
+                Emit(Expression(expr)) => "unsupported expression \(expr)",
+                Emit(Layout(ty)) => "unsupported layout \(ty)",
+                Emit(Unbound(f)) => "unbound function \(f)",
+                Emit(_) => "hook emission error",
+                Open(_) => "hook image verification failed",
+                Layout(ty) => "plan layout error \(ty)",
+            }
+            return Error("cannot compile validation hooks for \(found): \(reason)")
+        },
+    }
+    let hook_names = hook_fn_names(module, validation.rules)
+    let digest = data_schema.schema.schema_digest(validation.plan.schema, hook_names)
+    let data_schema.schema.Validation(plan: take plan, ops: take ops, rules: take rules, ..) = take validation
+    Ok(LoadedSchema(plan: take plan, ops: take ops, rules: take rules, digest: take digest))
+}
+
+fn load_schema_files(t: Dir) -> Result[Map[String, Bytes], String] waits {
+    let schemas_raw = trusted_toolchain(t, "builtin-schemas.capture", schemas_pin())?
+    check.unpack_capture(take schemas_raw)
+}
+
 pub fn serve(
     d: Dir,
     t: Dir,
@@ -427,71 +501,983 @@ pub fn serve(
         let span = source.lex.span(int.widen(a.start), source.lex.end(b))
         return json_error(render_span(given, doc.source, span, "wrong nominal root", "", false))
     }
-    let Some(take catalog_spec) = take spec else {
-        return json_error("unknown built-in schema \(found)")
-    }
-    let schemas_raw = match trusted_toolchain(t, "builtin-schemas.capture", schemas_pin()) {
-        Ok(take data) => take data,
-        Error(take msg) => return json_error(take msg),
-    }
-    let schema_files = match check.unpack_capture(take schemas_raw) {
+    let schema_files = match load_schema_files(t) {
         Ok(take files) => take files,
         Error(take msg) => return json_error(take msg),
     }
-    let mut parts: List[(String, Bytes)] = list.new()
-    for part in catalog_spec.parts {
-        let key = "\(module)/\(part)"
-        let Some(data) = map.get(schema_files, key) else {
-            return json_error("missing built-in schema part \(key)")
-        }
-        list.push(mut parts, (clone(part), clone(data)))
-    }
-    let bm = match data_schema.schema.read_builtin(module, parts, 1048576) {
-        Ok(take m) => take m,
-        Error(_) => return json_error("failed to read built-in schema \(found)"),
-    }
-    let lowered = match data_schema.schema.builtin(bm, root) {
+    let loaded = match load_schema_from_files(t, schema_files, module, root) {
         Ok(take l) => take l,
-        Error(_) => return json_error("failed to lower built-in schema \(found)"),
-    }
-    if list.is_empty(lowered.rules) {
-        let digest = data_schema.schema.schema_digest(lowered.schema, [])
-        let data_schema.schema.Lowered(schema: take s, ..) = take lowered
-        let plan = evaluator.plan.Plan(schema: take s, nodes: [], result: 0, hooks: [])
-        return finish_export(given, found, digest, doc, take plan, b"", [], take raw)
-    }
-    let std_raw = match trusted_toolchain(t, "std@1.capture", standard_pin()) {
-        Ok(take data) => take data,
         Error(take msg) => return json_error(take msg),
     }
-    let mut checked_module = match check.read_builtin_checked(module, root, parts, std_raw) {
-        Ok(take m) => take m,
-        Error(take msg) => return json_error(take msg),
+    let LoadedSchema(plan: take plan, ops: take ops, rules: take rules, digest: take digest) = take loaded
+    finish_export(given, found, digest, doc, take plan, take ops, take rules, take raw)
+}
+
+fn path_basename(path: String) -> Option[String] {
+    let b = string.as_bytes(path)
+    let mut stop = list.len(b)
+    while stop > 0 && b[stop - 1] == b'/' {
+        stop -= 1
     }
-    let checked = match check.check(mut checked_module) {
-        Ok(take c) => take c,
-        Error(r) => return json_error("built-in schema check failed for \(found): \(r.message)"),
+    if stop == 0 {
+        return None
     }
-    let Some(root_row) = find_root_record(checked_module, module, root) else {
-        return json_error("built-in schema root \(found) not found")
+    let mut start = stop
+    while start > 0 && b[start - 1] != b'/' {
+        start -= 1
     }
-    let validation = match data_schema.schema.compile(checked_module, checked, module, root_row) {
-        Ok(take v) => take v,
-        Error(e) => {
-            let reason = match e {
-                Schema(_) => "schema error",
-                Emit(Expression(expr)) => "unsupported expression \(expr)",
-                Emit(Layout(ty)) => "unsupported layout \(ty)",
-                Emit(Unbound(f)) => "unbound function \(f)",
-                Emit(_) => "hook emission error",
-                Open(_) => "hook image verification failed",
-                Layout(ty) => "plan layout error \(ty)",
+    let name = string.slice(path, start, stop)
+    if string.is_empty(name) || name == "." || name == ".." {
+        return None
+    }
+    Some(clone(name))
+}
+
+fn find_labelled_child(doc: source.hcfg.Document, parent: source.hcfg.NodeId, name: String) -> Option[source.hcfg.NodeId] {
+    let n = source.hcfg.node(doc, parent)
+    for k in 0u32 .. n.count {
+        let cid = source.hcfg.child(doc, parent, k)
+        let c = source.hcfg.node(doc, cid)
+        if c.kind == source.hcfg.LABELLED && token_text(doc, c.token) == name && c.count == 1 {
+            return Some(source.hcfg.child(doc, cid, 0))
+        }
+    }
+    None
+}
+
+fn decode_str(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> Option[String] {
+    let Some(read) = evaluator.validate.literal(doc, id, evaluator.validate.Str) else {
+        return None
+    }
+    let evaluator.validate.Read(bytes: take maybe_raw, ..) = take read
+    let Some(take raw) = take maybe_raw else {
+        return None
+    }
+    let Ok(s) = string.from_utf8(take raw) else {
+        return None
+    }
+    Some(take s)
+}
+
+fn has_comment_between(doc: source.hcfg.Document, start: u64, end: u64) -> bool {
+    for tok in doc.tokens {
+        if (tok.kind == source.lex.COMMENT || tok.kind == source.lex.DOC)
+            && int.widen::[u32, u64](tok.span.start) >= start
+            && source.lex.end(tok.span) <= end {
+            return true
+        }
+    }
+    false
+}
+
+fn splice_str(text: String, start: u64, end: u64, replacement: String) -> String {
+    let mut out = string.new()
+    string.push(mut out, string.slice(text, 0, start))
+    string.push(mut out, replacement)
+    string.push(mut out, string.slice(text, end, string.byte_len(text)))
+    take out
+}
+
+fn line_indent_at(text: String, pos: u64) -> Option[String] {
+    let b = string.as_bytes(text)
+    let mut line_start = pos
+    while line_start > 0 && b[line_start - 1] != 10 {
+        line_start -= 1
+    }
+    for i in line_start .. pos {
+        if b[i] != b' ' && b[i] != b'\t' && b[i] != 13 {
+            return None
+        }
+    }
+    Some(clone(string.slice(text, line_start, pos)))
+}
+
+fn insert_entry(
+    text: String,
+    doc: source.hcfg.Document,
+    container: source.hcfg.NodeId,
+    pos: u64,
+    entry: String,
+) -> Result[String, String] {
+    let cnode = source.hcfg.node(doc, container)
+    let span_start: u64 = int.widen(cnode.span.start)
+    let span_end = source.lex.end(cnode.span)
+    let close = span_end - 1
+    let count: u64 = int.widen(cnode.count)
+    if pos < count {
+        let next_node = source.hcfg.node(doc, source.hcfg.child(doc, container, int.narrow(pos)))
+        let next_start: u64 = int.widen(next_node.span.start)
+        let prev_end: u64 = if pos == 0 {
+            span_start
+        } else {
+            source.lex.end(source.hcfg.node(doc, source.hcfg.child(doc, container, int.narrow(pos - 1))).span)
+        }
+        let mut at = next_start
+        for tok in doc.tokens {
+            if (tok.kind == source.lex.COMMENT || tok.kind == source.lex.DOC)
+                && int.widen::[u32, u64](tok.span.start) >= prev_end
+                && source.lex.end(tok.span) <= next_start {
+                let cstart: u64 = int.widen(tok.span.start)
+                if option.is_none(line_indent_at(text, cstart)) {
+                    return Error("ambiguous comment attachment")
+                }
+                at = cstart
+                break
             }
-            return json_error("cannot compile validation hooks for \(found): \(reason)")
+        }
+        let replacement = match line_indent_at(text, at) {
+            Some(indent) => "\(entry),\n\(indent)",
+            None => "\(entry), ",
+        }
+        return Ok(splice_str(text, at, at, replacement))
+    }
+    let last_end: Option[u64] = if count == 0 {
+        None
+    } else {
+        Some(source.lex.end(source.hcfg.node(doc, source.hcfg.child(doc, container, int.narrow(count - 1))).span))
+    }
+    let prev = option.unwrap_or(last_end, span_start)
+    if has_comment_between(doc, prev, close) {
+        return Error("ambiguous comment attachment")
+    }
+    let at = option.unwrap_or(last_end, close)
+    let mut multiline = false
+    let b = string.as_bytes(text)
+    for i in prev .. close {
+        if b[i] == 10 {
+            multiline = true
+        }
+    }
+    let indent = if count == 0 {
+        ""
+    } else {
+        let last_start: u64 = int.widen(source.hcfg.node(doc, source.hcfg.child(doc, container, int.narrow(count - 1))).span.start)
+        option.unwrap_or(line_indent_at(text, last_start), "")
+    }
+    let sep = if option.is_none(last_end) {
+        ""
+    } else if multiline {
+        ",\n\(indent)"
+    } else {
+        ", "
+    }
+    Ok(splice_str(text, at, at, "\(sep)\(entry)"))
+}
+
+fn dep_value_shape(s: evaluator.validate.Schema) -> Option[u32] {
+    let Product(fs) = s.nominals[0].body else {
+        return None
+    }
+    for f in fs {
+        if f.name == "dependencies" {
+            if let MapOf(v) = s.shapes[int.widen(f.shape)] {
+                return Some(v)
+            }
+        }
+    }
+    None
+}
+
+fn validate_with(
+    given: String,
+    loaded: LoadedSchema,
+    src: String,
+) -> Result[source.hcfg.Document, String] {
+    let raw = clone(string.as_bytes(src))
+    let checked = evaluator.validate.validate(
+        loaded.plan,
+        loaded.ops,
+        loaded.rules,
+        list.len(loaded.ops),
+        default_limits(),
+        clone(raw),
+        yes,
+        no,
+        ignore,
+    )
+    if checked.report.verdict != evaluator.validate.Valid {
+        let mut syntax = source.hcfg.limits()
+        syntax.depth = 129
+        return match source.hcfg.read(clone(raw), syntax) {
+            Ok(doc) => Error(render_report(given, doc, loaded.plan.schema, loaded.rules, checked.report)),
+            Error(e) => Error(render_span(given, raw, e.span, "data syntax", "", false)),
+        }
+    }
+    let evaluator.validate.Checked(document: take maybe_doc, ..) = take checked
+    let Some(take doc) = take maybe_doc else {
+        return Error("validated document missing")
+    }
+    Ok(take doc)
+}
+
+fn str_less(a: String, b: String) -> bool {
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    let n = order.min(list.len(ab), list.len(bb))
+    for i in 0u64 .. n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    list.len(ab) < list.len(bb)
+}
+
+fn compose_vector_package(
+    d: Dir,
+    t: Dir,
+    pkg_arg: String,
+    vec_arg: String,
+    dir_arg: String,
+) -> Result[String, String] waits {
+    let db = string.as_bytes(dir_arg)
+    if list.is_empty(db) || db[0] != b'/' {
+        return Error("expected an absolute vector directory")
+    }
+    let Some(dir_base) = path_basename(dir_arg) else {
+        return Error("expected an absolute vector directory")
+    }
+    let Some(pkg_rel) = normalize_relative(pkg_arg) else {
+        return Error("cannot open \(pkg_arg): path must be relative to the current working directory")
+    }
+    let Some(vec_rel) = normalize_relative(vec_arg) else {
+        return Error("cannot open \(vec_arg): path must be relative to the current working directory")
+    }
+    let pkg_bytes = read_bounded(d, pkg_arg, pkg_rel)?
+    let vec_bytes = read_bounded(d, vec_arg, vec_rel)?
+    let Ok(mut base) = string.from_utf8(take pkg_bytes) else {
+        return Error("invalid UTF-8 in \(pkg_arg)")
+    }
+    let Ok(mut spec) = string.from_utf8(take vec_bytes) else {
+        return Error("invalid UTF-8 in \(vec_arg)")
+    }
+    let schema_files = load_schema_files(t)?
+    let vt_loaded = load_schema_from_files(t, schema_files, "pkg_v1", "VectorTests")?
+    let pkg_loaded = load_schema_from_files(t, schema_files, "pkg_v1", "Package")?
+    let Some(vt_dep_shape) = dep_value_shape(vt_loaded.plan.schema) else {
+        return Error("missing dependencies field in pkg_v1.VectorTests")
+    }
+    let Some(pkg_dep_shape) = dep_value_shape(pkg_loaded.plan.schema) else {
+        return Error("missing dependencies field in pkg_v1.Package")
+    }
+    let spec_doc = validate_with(vec_arg, vt_loaded, spec)?
+    let Some(tests_id) = find_labelled_child(spec_doc, source.hcfg.root(), "tests") else {
+        return Error("missing vector tests")
+    }
+    let mut grant_edits: List[(u64, u64)] = list.new()
+    if let Some(grants_id) = find_labelled_child(spec_doc, tests_id, "grants") {
+        let gnode = source.hcfg.node(spec_doc, grants_id)
+        for k in 0u32 .. gnode.count {
+            let gid = source.hcfg.child(spec_doc, grants_id, k)
+            let g = source.hcfg.node(spec_doc, gid)
+            if g.kind == source.hcfg.CALL {
+                let cname = token_text(spec_doc, g.token)
+                if cname == "DirView" {
+                    return Error("vector directories cannot carry DirView rights")
+                }
+                if (cname == "Dir" || cname == "ReadOnlyDir") && g.count >= 1 {
+                    let arg0 = source.hcfg.child(spec_doc, gid, 0)
+                    let Some(gpath) = decode_str(spec_doc, arg0) else {
+                        return Error("expected string vector directory")
+                    }
+                    if gpath != dir_base {
+                        return Error("unexpected vector directory \(json_quoted(gpath))")
+                    }
+                    let aspan = source.hcfg.node(spec_doc, arg0).span
+                    list.push(mut grant_edits, (int.widen(aspan.start), source.lex.end(aspan)))
+                }
+            }
+        }
+    }
+    let dir_quoted = json_quoted(dir_arg)
+    let mut idx = list.len(grant_edits)
+    while idx > 0 {
+        idx -= 1
+        let (s, e) = grant_edits[idx]
+        spec = splice_str(spec, s, e, dir_quoted)
+    }
+    let spec_doc2 = validate_with(vec_arg, vt_loaded, spec)?
+    let Some(tests_id2) = find_labelled_child(spec_doc2, source.hcfg.root(), "tests") else {
+        return Error("missing vector tests")
+    }
+    let tspan = source.hcfg.node(spec_doc2, tests_id2).span
+    let tests_lit = clone(string.slice(spec, int.widen(tspan.start), source.lex.end(tspan)))
+    let mut vec_deps: List[(String, String, String)] = list.new()
+    if let Some(vdeps_id) = find_labelled_child(spec_doc2, source.hcfg.root(), "dependencies") {
+        let vd = source.hcfg.node(spec_doc2, vdeps_id)
+        for k in 0u32 .. vd.count {
+            let pid = source.hcfg.child(spec_doc2, vdeps_id, k)
+            let pair = source.hcfg.node(spec_doc2, pid)
+            if pair.count == 2 {
+                let kid = source.hcfg.child(spec_doc2, pid, 0)
+                let vid = source.hcfg.child(spec_doc2, pid, 1)
+                let Some(alias) = decode_str(spec_doc2, kid) else {
+                    return Error("missing vector dependency")
+                }
+                let vspan = source.hcfg.node(spec_doc2, vid).span
+                let vlit = clone(string.slice(spec, int.widen(vspan.start), source.lex.end(vspan)))
+                let mut vproj = string.new()
+                evaluator.project.project(mut vproj, spec_doc2, vt_loaded.plan.schema, vid, vt_dep_shape)
+                list.push(mut vec_deps, (take alias, take vlit, take vproj))
+            }
+        }
+    }
+    let base_doc = validate_with(pkg_arg, pkg_loaded, base)?
+    if let Some(existing_tests) = find_labelled_child(base_doc, source.hcfg.root(), "tests") {
+        let espan = source.hcfg.node(base_doc, existing_tests).span
+        base = splice_str(base, int.widen(espan.start), source.lex.end(espan), "Some(\(tests_lit))")
+    } else {
+        let rnode = source.hcfg.node(base_doc, source.hcfg.root())
+        base = insert_entry(base, base_doc, source.hcfg.root(), int.widen(rnode.count), "tests: Some(\(tests_lit))")?
+    }
+    for (alias, vlit, vproj) in vec_deps {
+        let cur_doc = validate_with(pkg_arg, pkg_loaded, base)?
+        let Some(bdeps_id) = find_labelled_child(cur_doc, source.hcfg.root(), "dependencies") else {
+            return Error("missing dependencies in package manifest")
+        }
+        let bd = source.hcfg.node(cur_doc, bdeps_id)
+        let mut keys: List[String] = list.new()
+        let mut found_same = false
+        for k in 0u32 .. bd.count {
+            let pid = source.hcfg.child(cur_doc, bdeps_id, k)
+            let pair = source.hcfg.node(cur_doc, pid)
+            if pair.count == 2 {
+                let kid = source.hcfg.child(cur_doc, pid, 0)
+                let vid = source.hcfg.child(cur_doc, pid, 1)
+                if let Some(kstr) = decode_str(cur_doc, kid) {
+                    if kstr == alias {
+                        let mut existing_proj = string.new()
+                        evaluator.project.project(mut existing_proj, cur_doc, pkg_loaded.plan.schema, vid, pkg_dep_shape)
+                        if existing_proj != vproj {
+                            return Error("vector dependency conflicts with the package")
+                        }
+                        found_same = true
+                    }
+                    list.push(mut keys, take kstr)
+                }
+            }
+        }
+        if !found_same {
+            let mut sorted = true
+            for i in 1u64 .. list.len(keys) {
+                if str_less(keys[i], keys[i - 1]) {
+                    sorted = false
+                }
+            }
+            let mut pos = list.len(keys)
+            if sorted {
+                pos = 0
+                while pos < list.len(keys) && str_less(keys[pos], alias) {
+                    pos += 1
+                }
+            }
+            let entry = "(\(json_quoted(alias)), \(vlit))"
+            base = insert_entry(base, cur_doc, bdeps_id, pos, entry)?
+        }
+    }
+    let _ = validate_with(pkg_arg, pkg_loaded, base)?
+    Ok(take base)
+}
+
+pub fn serve_vector_package(
+    d: Dir,
+    t: Dir,
+    request: parse.Request,
+) -> render.Output waits {
+    let Some(pkg_arg) = request.positional else {
+        return supplied.refusal("config vector-package requires PACKAGE.hcfg VECTOR.hcfg ABSOLUTE_FIXTURE_DIR")
+    }
+    if list.len(request.arguments) != 2 {
+        return supplied.refusal("config vector-package requires PACKAGE.hcfg VECTOR.hcfg ABSOLUTE_FIXTURE_DIR")
+    }
+    match compose_vector_package(d, t, pkg_arg, request.arguments[0], request.arguments[1]) {
+        Ok(take out) => render.Output(status: 0, out: take out, err: ""),
+        Error(take msg) => supplied.refusal(take msg),
+    }
+}
+
+fn data_check_limits() -> evaluator.validate.Limits {
+    evaluator.validate.Limits(
+        input_bytes: 1048576,
+        depth: 64,
+        nodes: 131072,
+        collection: 65536,
+        decoded_bytes: 4194304,
+        comparison_bytes: 16777216,
+        diagnostics: 65536,
+        validation_steps: 4194304,
+        validation_bytes: 4194304,
+    )
+}
+
+fn option_value(commands: List[table.Command], request: parse.Request, flag: String) -> Option[String] {
+    for option in request.options {
+        if commands[request.command].options[option.option].names[0] == flag {
+            return clone(option.value)
+        }
+    }
+    None
+}
+
+fn line_col_of(raw: Bytes, offset: u64) -> (u64, u64) {
+    let at = order.min(offset, list.len(raw))
+    let mut line = 1u64
+    let mut col = 1u64
+    for i in 0u64 .. at {
+        if raw[i] == 10 {
+            line += 1
+            col = 1
+        } else if raw[i] & 192 != 128 {
+            col += 1
+        }
+    }
+    (line, col)
+}
+
+fn source_line_at(raw: Bytes, offset: u64) -> String {
+    let at = order.min(offset, list.len(raw))
+    let mut start = at
+    while start > 0 && raw[start - 1] != 10 {
+        start -= 1
+    }
+    let mut end = at
+    while end < list.len(raw) && raw[end] != 10 {
+        end += 1
+    }
+    if end < list.len(raw) && end > start && raw[end - 1] == 13 {
+        end -= 1
+    }
+    line_text(list.slice(raw, start, end))
+}
+
+fn span_json(raw: Bytes, span: source.lex.Span, role_name: Option[String]) -> String {
+    let start: u64 = int.widen(span.start)
+    let end = source.lex.end(span)
+    let (line, col) = line_col_of(raw, start)
+    let mut out = "{\"start\":\(start),\"end\":\(end),\"line\":\(line),\"column\":\(col)"
+    if let Some(r) = role_name {
+        string.push(mut out, ",\"role\":\(json_quoted(r))")
+    }
+    string.push(mut out, "}")
+    take out
+}
+
+fn source_site_json(file: String, raw: Bytes, span: source.lex.Span) -> String {
+    let start: u64 = int.widen(span.start)
+    let end = source.lex.end(span)
+    let (line, col) = line_col_of(raw, start)
+    let (end_line, end_col) = line_col_of(raw, end)
+    let row = source_line_at(raw, start)
+    "{\"module\":\(json_quoted(file)),\"span\":{\"start\":\(start),\"end\":\(end)},\"line\":\(line),\"column\":\(col),\"end_line\":\(end_line),\"end_column\":\(end_col),\"line_text\":\(json_quoted(row))}"
+}
+
+fn role_pascal(role: evaluator.validate.Role) -> String {
+    match role {
+        Value => "Value",
+        Label => "Label",
+        MapKey => "MapKey",
+        Omitted => "Omitted",
+        DeclaredDefault => "DeclaredDefault",
+    }
+}
+
+fn role_snake(role: evaluator.validate.Role) -> String {
+    match role {
+        Value => "related_value",
+        Label => "related_field",
+        MapKey => "related_key",
+        Omitted => "omitted_field",
+        DeclaredDefault => "declared_default",
+    }
+}
+
+fn role_label(role: evaluator.validate.Role) -> String {
+    match role {
+        Value => "related value",
+        Label => "related field",
+        MapKey => "related key",
+        Omitted => "omitted field",
+        DeclaredDefault => "declared default",
+    }
+}
+
+fn issue_rule_code(issue: evaluator.validate.Issue) -> String {
+    match issue.code {
+        Syntax(_) => "data.syntax",
+        WrongRoot => "data.root",
+        Unlabelled => "data.field",
+        UnknownField => "data.unknown_field",
+        DuplicateField => "data.duplicate_field",
+        MissingField => "data.missing_field",
+        NotScalar => "data.scalar",
+        Structure(_) => "data.structure",
+        MapPair => "data.map_pair",
+        BadKey => "data.map_key",
+        DuplicateKey => "data.duplicate_key",
+        Rule => match view issue.detail {
+            Some((code, _)) => clone(code),
+            None => "data.rule",
         },
     }
-    let hook_names = hook_fn_names(module, validation.rules)
-    let digest = data_schema.schema.schema_digest(validation.plan.schema, hook_names)
-    let data_schema.schema.Validation(plan: take plan, ops: take ops, rules: take rules, ..) = take validation
-    finish_export(given, found, digest, doc, take plan, take ops, take rules, take raw)
+}
+
+fn issue_full_message(issue: evaluator.validate.Issue) -> String {
+    let mut message = string.new()
+    for part in issue.path {
+        if !string.is_empty(message) {
+            string.push(mut message, ".")
+        }
+        string.push(mut message, part)
+    }
+    if !string.is_empty(message) {
+        string.push(mut message, ": ")
+    }
+    string.push(mut message, issue_text(issue))
+    take message
+}
+
+fn limit_name(k: evaluator.validate.LimitKind) -> String {
+    match k {
+        InputBytes => "input bytes",
+        Depth => "depth",
+        Nodes => "nodes",
+        Collection => "collection length",
+        DecodedBytes => "decoded bytes",
+        ComparisonBytes => "key comparisons",
+        Diagnostics => "diagnostics",
+        ValidationSteps => "validation steps",
+        ValidationBytes => "validation bytes",
+        Activations => "activations",
+    }
+}
+
+fn lexical_root(raw: Bytes) -> Option[(String, String, source.lex.Span)] {
+    if list.len(raw) > 1048576 {
+        return None
+    }
+    let Ok(tokens) = source.lex.scan(raw, 1048576) else {
+        return None
+    }
+    let mut sig: List[source.lex.Token] = list.new()
+    for tok in tokens {
+        if tok.kind != source.lex.COMMENT && tok.kind != source.lex.DOC {
+            list.push(mut sig, tok)
+            if list.len(sig) == 3 {
+                break
+            }
+        }
+    }
+    if list.len(sig) < 3 {
+        return None
+    }
+    if sig[0].kind != source.lex.IDENT || sig[1].kind != source.lex.DOT || sig[2].kind != source.lex.IDENT {
+        return None
+    }
+    let a_raw = list.slice(raw, int.widen(sig[0].span.start), source.lex.end(sig[0].span))
+    let t_raw = list.slice(raw, int.widen(sig[2].span.start), source.lex.end(sig[2].span))
+    let Ok(alias) = string.from_utf8(clone(a_raw)) else {
+        return None
+    }
+    let Ok(ty) = string.from_utf8(clone(t_raw)) else {
+        return None
+    }
+    let span = source.lex.span(int.widen(sig[0].span.start), source.lex.end(sig[2].span))
+    Some((take alias, take ty, span))
+}
+
+fn data_check_invalid(message: String, json: bool) -> render.Output {
+    if !json {
+        return supplied.refusal(message)
+    }
+    let q = json_quoted(message)
+    render.Output(
+        status: 2,
+        out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":2,\"exit_class\":\"invalid\",\"outcome\":{\"kind\":\"Invalid\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"invalid_input\",\"message\":\(q),\"field\":\"arguments\"}],\"error\":{\"code\":\"invalid_input\",\"exit_class\":\"invalid\",\"message\":\(q),\"retry\":{\"kind\":\"none\"},\"field\":\"arguments\"},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn data_check_unresolved(
+    file: String,
+    raw: Bytes,
+    root_name: Option[String],
+    root_span: Option[source.lex.Span],
+    rule_code: String,
+    message: String,
+    json: bool,
+) -> render.Output {
+    if !json {
+        let prefix = match root_span {
+            Some(sp) => {
+                let (line, col) = line_col_of(raw, int.widen(sp.start))
+                "\(file):\(line):\(col)"
+            },
+            None => clone(file),
+        }
+        return render.Output(status: 4, out: "\(prefix): \(rule_code): \(message)\n", err: "")
+    }
+    let rjson = match root_name {
+        Some(r) => json_quoted(r),
+        None => "null",
+    }
+    let result = "{\"file\":\(json_quoted(file)),\"root\":\(rjson),\"schema\":null,\"verdict\":\"unresolved\",\"unresolved\":{\"code\":\(json_quoted(rule_code)),\"message\":\(json_quoted(message))}}"
+    let mut diag = "{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"data_root_unresolved\",\"message\":\(json_quoted(message)),\"rule\":\(json_quoted(rule_code))"
+    if let Some(sp) = root_span {
+        string.push(mut diag, ",\"primary\":\(source_site_json(file, raw, sp))")
+    }
+    string.push(mut diag, "}")
+    let q = json_quoted(message)
+    render.Output(
+        status: 4,
+        out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":4,\"exit_class\":\"needs_flag\",\"outcome\":{\"kind\":\"NeedsFlag\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[\(diag)],\"error\":{\"code\":\"data_root_unresolved\",\"exit_class\":\"needs_flag\",\"message\":\(q),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn data_check_unavailable(
+    file: String,
+    root_name: Option[String],
+    schema_json: String,
+    why: String,
+    json: bool,
+) -> render.Output {
+    if !json {
+        return render.Output(status: 5, out: "\(file): validation unavailable: \(why)\n", err: "")
+    }
+    let rjson = match root_name {
+        Some(r) => json_quoted(r),
+        None => "null",
+    }
+    let q = json_quoted(why)
+    let result = "{\"file\":\(json_quoted(file)),\"root\":\(rjson),\"schema\":\(schema_json),\"verdict\":\"unavailable\",\"unavailable\":\(q)}"
+    let diag = "{\"severity\":\"error\",\"kind\":\"internal\",\"code\":\"data_schema_unavailable\",\"message\":\(q)}"
+    render.Output(
+        status: 5,
+        out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":5,\"exit_class\":\"transient\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[\(diag)],\"error\":{\"code\":\"data_schema_unavailable\",\"exit_class\":\"transient\",\"message\":\(q),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn strip_hint_prefix(raw_hint: String) -> Option[String] {
+    if string.is_empty(raw_hint) {
+        return None
+    }
+    match string.strip_prefix(raw_hint, "\n  hint: ") {
+        Some(rest) => Some(clone(rest)),
+        None => Some(clone(raw_hint)),
+    }
+}
+
+fn report_status_text(report: evaluator.validate.Report, rules: List[evaluator.hook_ops.Rule]) -> Option[String] {
+    match report.verdict {
+        Invalid => if report.truncated {
+            Some("additional diagnostics omitted")
+        } else {
+            None
+        },
+        Limit(k) => Some("incomplete check: the \(limit_name(k)) limit was reached"),
+        ValidatorFault(k) => {
+            let i: u64 = int.widen(k)
+            let name = if i < list.len(rules) {
+                clone(rules[i].source)
+            } else {
+                "hook \(k)"
+            }
+            Some("incomplete check: validation rule \(name) faulted")
+        },
+        _ => None,
+    }
+}
+
+fn data_check_report(
+    file: String,
+    raw: Bytes,
+    root_name: Option[String],
+    schema_json: String,
+    schema: evaluator.validate.Schema,
+    rules: List[evaluator.hook_ops.Rule],
+    report: evaluator.validate.Report,
+    json: bool,
+) -> render.Output {
+    let invalid = report.verdict == evaluator.validate.Invalid
+    let exit_code: u8 = if invalid { 1 } else { 3 }
+    let mut syntax = source.hcfg.limits()
+    syntax.depth = 129
+    let parsed_doc: Option[source.hcfg.Document] = match source.hcfg.read(clone(raw), syntax) {
+        Ok(take d) => Some(take d),
+        Error(_) => None,
+    }
+    let status_opt = report_status_text(report, rules)
+    if !json {
+        let mut out = string.new()
+        for issue in report.issues {
+            let (line, col) = line_col_of(raw, int.widen(issue.primary.start))
+            let code = issue_rule_code(issue)
+            let msg = issue_full_message(issue)
+            string.push(mut out, "\(file):\(line):\(col): \(code): \(msg)\n")
+            if let Some(rel) = issue.related {
+                let (rline, rcol) = line_col_of(raw, int.widen(rel.start))
+                string.push(mut out, "  \(file):\(rline):\(rcol): \(role_label(issue.related_role))\n")
+            }
+            if issue.code == evaluator.validate.UnknownField {
+                if let Some(doc) = view parsed_doc {
+                    if let Some(h) = strip_hint_prefix(evaluator.validate.unknown_hint(doc, schema, issue.primary)) {
+                        string.push(mut out, "  hint: \(h)\n")
+                    }
+                }
+            }
+        }
+        if let Some(st) = status_opt {
+            string.push(mut out, "\(file): \(st)\n")
+        }
+        return render.Output(status: exit_code, out: take out, err: "")
+    }
+    let rjson = match root_name {
+        Some(r) => json_quoted(r),
+        None => "null",
+    }
+    let verdict_str = if invalid { "invalid" } else { "incomplete" }
+    let outcome_json = match report.verdict {
+        Invalid => "\"invalid\"",
+        Limit(k) => "{\"limit\":\(json_quoted(limit_name(k)))}",
+        ValidatorFault(k) => {
+            let i: u64 = int.widen(k)
+            let name = if i < list.len(rules) {
+                clone(rules[i].source)
+            } else {
+                "hook \(k)"
+            }
+            "{\"validator_fault\":{\"rule\":\(json_quoted(name))}}"
+        },
+        _ => "\"invalid\"",
+    }
+    let mut issues_json = string.new()
+    let mut diags_json = string.new()
+    let mut summary = "data document is invalid"
+    for i in 0u64 .. list.len(report.issues) {
+        let issue = view report.issues[i]
+        let code = issue_rule_code(issue)
+        let msg_short = issue_text(issue)
+        let msg_full = issue_full_message(issue)
+        if i == 0 {
+            summary = clone(msg_full)
+        } else {
+            string.push(mut issues_json, ",")
+            string.push(mut diags_json, ",")
+        }
+        let mut path_json = string.new()
+        for p in 0u64 .. list.len(issue.path) {
+            if p > 0 {
+                string.push(mut path_json, ",")
+            }
+            string.push(mut path_json, json_quoted(issue.path[p]))
+        }
+        let mut row = "{\"code\":\(json_quoted(code)),\"message\":\(json_quoted(msg_short)),\"path\":[\(path_json)],\"primary\":\(span_json(raw, issue.primary, Some(role_pascal(issue.role))))"
+        if let Some(rel) = issue.related {
+            string.push(mut row, ",\"related\":\(span_json(raw, rel, Some(role_pascal(issue.related_role))))")
+        }
+        let mut suggestion: Option[String] = None
+        if issue.code == evaluator.validate.UnknownField {
+            if let Some(doc) = view parsed_doc {
+                if let Some(h) = strip_hint_prefix(evaluator.validate.unknown_hint(doc, schema, issue.primary)) {
+                    string.push(mut row, ",\"hint\":\(json_quoted(h))")
+                }
+                suggestion = evaluator.validate.unknown_suggestion(doc, schema, issue.primary)
+            }
+        }
+        string.push(mut row, "}")
+        string.push(mut issues_json, row)
+        let mut diag = "{\"severity\":\"error\",\"kind\":\"input\",\"code\":\"data_invalid\",\"message\":\(json_quoted(msg_full)),\"rule\":\(json_quoted(code)),\"primary\":\(source_site_json(file, raw, issue.primary))"
+        if let Some(sug) = suggestion {
+            let sstart: u64 = int.widen(issue.primary.start)
+            let send = source.lex.end(issue.primary)
+            let (sl, sc) = line_col_of(raw, sstart)
+            let (el, ec) = line_col_of(raw, send)
+            let old_slice = list.slice(raw, sstart, send)
+            let old_text = match string.from_utf8(clone(old_slice)) {
+                Ok(take s) => take s,
+                Error(_) => "",
+            }
+            let edit = "{\"module\":\(json_quoted(file)),\"span\":{\"start\":\(sstart),\"end\":\(send)},\"line\":\(sl),\"column\":\(sc),\"end_line\":\(el),\"end_column\":\(ec),\"old\":\(json_quoted(old_text)),\"text\":\(json_quoted(sug))}"
+            string.push(mut diag, ",\"fixes\":[{\"applicability\":\"maybe\",\"edits\":[\(edit)]}]")
+        }
+        if let Some(rel) = issue.related {
+            let sec = "{\"role\":\(json_quoted(role_snake(issue.related_role))),\"label\":\(json_quoted(role_label(issue.related_role))),\"site\":\(source_site_json(file, raw, rel))}"
+            string.push(mut diag, ",\"secondary\":[\(sec)]")
+        }
+        string.push(mut diag, "}")
+        string.push(mut diags_json, diag)
+    }
+    if let Some(st) = status_opt {
+        summary = clone(st)
+        if !invalid {
+            if !list.is_empty(report.issues) {
+                string.push(mut diags_json, ",")
+            }
+            let kind = match report.verdict {
+                ValidatorFault(_) => "runtime",
+                _ => "resource",
+            }
+            string.push(mut diags_json, "{\"severity\":\"error\",\"kind\":\"\(kind)\",\"code\":\"data_incomplete\",\"message\":\(json_quoted(st))}")
+        }
+    }
+    let trunc = if report.truncated { "true" } else { "false" }
+    let result = "{\"file\":\(json_quoted(file)),\"root\":\(rjson),\"schema\":\(schema_json),\"verdict\":\"\(verdict_str)\",\"outcome\":\(outcome_json),\"issues\":[\(issues_json)],\"truncated\":\(trunc)}"
+    let err_code = if invalid { "data_invalid" } else { "data_incomplete" }
+    let exit_class = if invalid { "negative" } else { "refused" }
+    render.Output(
+        status: exit_code,
+        out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":\(exit_code),\"exit_class\":\"\(exit_class)\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[\(diags_json)],\"error\":{\"code\":\"\(err_code)\",\"exit_class\":\"\(exit_class)\",\"message\":\(json_quoted(summary)),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
+        err: "",
+    )
+}
+
+pub fn serve_data_check(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    let schema_opt = option_value(commands, request, "--schema")
+    let _package_opt = option_value(commands, request, "--package")
+    let Some(given) = request.positional else {
+        return data_check_invalid("data check requires FILE", json)
+    }
+    let Some(rel) = normalize_relative(given) else {
+        return data_check_invalid("cannot open \(given): path must be relative to the current working directory", json)
+    }
+    let raw = match read_bounded(d, given, rel) {
+        Ok(take data) => take data,
+        Error(take msg) => return data_check_invalid(take msg, json),
+    }
+    let doc_root = lexical_root(raw)
+    let root_name: Option[String] = match doc_root {
+        Some((alias, ty, _)) => Some("\(alias).\(ty)"),
+        None => None,
+    }
+    let root_span: Option[source.lex.Span] = match doc_root {
+        Some((_, _, sp)) => Some(sp),
+        None => None,
+    }
+    let mut allowed: List[(String, String)] = list.new()
+    let mut is_registered = false
+    if option.is_some(schema_opt) {
+        if option.is_none(doc_root) {
+            return data_check_invalid("--schema needs a document that opens with `alias.Type`", json)
+        }
+        is_registered = true
+    } else {
+        let base = option.unwrap_or(path_basename(given), "")
+        if base == "hirsel.hcfg" {
+            allowed = [("pkg_v1", "Package"), ("pkg_v1", "Workspace")]
+        } else if base == "hirsel.lock" {
+            allowed = [("pkg_v1", "Lock")]
+        } else if base == "config.hcfg" {
+            allowed = [("user_v1", "Config")]
+        } else if base == "product.hcfg" {
+            allowed = [("product_v1", "Product")]
+        } else if base == "toolchain-packages.hcfg" {
+            allowed = [("toolchain_v1", "Packages")]
+        } else if base == "workloads.hcfg" {
+            allowed = [("workloads_v1", "Config")]
+        } else if let Some((alias, _, _)) = doc_root {
+            if let Some(spec) = data_schema.schema.catalog(alias) {
+                for r in spec.roots {
+                    list.push(mut allowed, (clone(alias), clone(r)))
+                }
+            } else {
+                is_registered = true
+            }
+        } else {
+            allowed = [("pkg_v1", "Package")]
+        }
+    }
+    if is_registered {
+        let rstr = option.unwrap_or(root_name, "")
+        let has_manifest = match host.open(d, "hirsel.hcfg", Read) {
+            Ok(take f) => {
+                let _ = host.close(take f)
+                true
+            },
+            Error(_) => false,
+        }
+        if !has_manifest {
+            return data_check_unresolved(
+                given,
+                raw,
+                root_name,
+                root_span,
+                "data.root.no_workspace",
+                "document root \(rstr) is not built in, and no workspace encloses this file to register it",
+                json,
+            )
+        }
+        if option.is_none(schema_opt) {
+            return data_check_unresolved(
+                given,
+                raw,
+                root_name,
+                root_span,
+                "data.root.unknown",
+                "no built-in schema or workspace package registers document root \(rstr)",
+                json,
+            )
+        }
+        return data_check_unavailable(
+            given,
+            root_name,
+            "null",
+            "package-registered schema witnesses are not yet supported in the native CLI",
+            json,
+        )
+    }
+    let mut sel_mod = clone(allowed[0].0)
+    let mut sel_root = clone(allowed[0].1)
+    if let Some((alias, ty, _)) = doc_root {
+        for (am, ar) in allowed {
+            if am == alias && ar == ty {
+                sel_mod = clone(am)
+                sel_root = clone(ar)
+            }
+        }
+    }
+    let schema_json = match doc_root {
+        Some((alias, _, _)) => "{\"built_in\":\(json_quoted(alias))}",
+        None => "null",
+    }
+    let schema_files = match load_schema_files(t) {
+        Ok(take files) => take files,
+        Error(take msg) => return data_check_unavailable(given, root_name, schema_json, take msg, json),
+    }
+    let loaded = match load_schema_from_files(t, schema_files, sel_mod, sel_root) {
+        Ok(take l) => take l,
+        Error(take msg) => return data_check_unavailable(given, root_name, schema_json, take msg, json),
+    }
+    let checked = evaluator.validate.validate(
+        loaded.plan,
+        loaded.ops,
+        loaded.rules,
+        list.len(loaded.ops),
+        data_check_limits(),
+        clone(raw),
+        yes,
+        no,
+        ignore,
+    )
+    if checked.report.verdict == evaluator.validate.Valid {
+        if !json {
+            return render.Output(status: 0, out: "\(given): valid\n", err: "")
+        }
+        let rjson = match root_name {
+            Some(r) => json_quoted(r),
+            None => "null",
+        }
+        let result = "{\"file\":\(json_quoted(given)),\"root\":\(rjson),\"schema\":\(schema_json),\"verdict\":\"valid\"}"
+        return render.Output(
+            status: 0,
+            out: "{\"v\":2,\"command\":\"data check\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+            err: "",
+        )
+    }
+    data_check_report(given, raw, root_name, schema_json, loaded.plan.schema, loaded.rules, checked.report, json)
 }

@@ -144,11 +144,166 @@ def check_manifest_show() -> None:
         assert r.returncode == 2 and b"trailing bytes" in r.stderr, r
 
 
+def check_config_vector_package() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        r = subprocess.run([str(HIRSEL), "config", "vector-package"], cwd=cwd, capture_output=True, timeout=30)
+        assert r.returncode == 2 and b"PACKAGE.hcfg VECTOR.hcfg ABSOLUTE_FIXTURE_DIR" in r.stderr, r
+
+        pkg = (
+            'pkg_v1.Package(\n'
+            '    name: "local/demo",\n'
+            '    version: "0.1.0",\n'
+            '    min_hirsel: "0.4.4",\n'
+            '    charge: ChargeV1,\n'
+            '    sources: [("main.hirsel", "main")],\n'
+            '    dependencies: [\n'
+            '        ("std", Toolchain(package: "std", major: 1, authority: [])),\n'
+            '    ],\n'
+            ')\n'
+        )
+        vec = (
+            'pkg_v1.VectorTests(\n'
+            '    tests: Tests(\n'
+            '        sources: [("vec_tests.hirsel", "vec_tests")],\n'
+            '        runs: [],\n'
+            '        grants: [ReadOnlyDir("fixtures"), Clock],\n'
+            '    ),\n'
+            '    dependencies: [\n'
+            '        ("alpha", Path(package: "local/alpha", major: 0, path: "../alpha", authority: [])),\n'
+            '        ("std", Toolchain(package: "std", major: 1, authority: [])),\n'
+            '    ],\n'
+            ')\n'
+        )
+        (cwd / "hirsel.hcfg").write_text(pkg)
+        (cwd / "vector.hcfg").write_text(vec)
+
+        # Valid composition rewrites ReadOnlyDir("fixtures"), inserts tests + sorted alpha dep, accepts matching std dep.
+        r = subprocess.run(
+            [str(HIRSEL), "config", "vector-package", "hirsel.hcfg", "vector.hcfg", "/abs/path/fixtures"],
+            cwd=cwd, capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 0 and r.stderr == "", (r.returncode, r.stdout, r.stderr)
+        assert 'ReadOnlyDir("/abs/path/fixtures")' in r.stdout, r.stdout
+        assert 'tests: Some(Tests(' in r.stdout, r.stdout
+        assert r.stdout.index('"alpha"') < r.stdout.index('"std"'), r.stdout
+        # Composed output must itself pass `data check` and `config export --json`.
+        (cwd / "composed.hcfg").write_text(r.stdout)
+        chk = subprocess.run([str(HIRSEL), "data", "check", "composed.hcfg"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert chk.returncode == 0 and chk.stdout == "composed.hcfg: valid\n", (chk.returncode, chk.stdout, chk.stderr)
+
+        # Reject relative fixture dir.
+        r = subprocess.run(
+            [str(HIRSEL), "config", "vector-package", "hirsel.hcfg", "vector.hcfg", "rel/fixtures"],
+            cwd=cwd, capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 2 and "expected an absolute vector directory" in r.stderr, r
+
+        # Reject mismatched fixture basename.
+        r = subprocess.run(
+            [str(HIRSEL), "config", "vector-package", "hirsel.hcfg", "vector.hcfg", "/abs/path/other"],
+            cwd=cwd, capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 2 and 'unexpected vector directory "fixtures"' in r.stderr, r
+
+        # Reject DirView grant in vector tests.
+        (cwd / "dirview.hcfg").write_text(
+            'pkg_v1.VectorTests(tests: Tests(sources: [], runs: [], grants: [DirView(path: "fixtures", rights: [Read])]), dependencies: [])\n'
+        )
+        r = subprocess.run(
+            [str(HIRSEL), "config", "vector-package", "hirsel.hcfg", "dirview.hcfg", "/abs/path/fixtures"],
+            cwd=cwd, capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 2 and "DirView" in r.stderr, r
+
+        # Reject conflicting dependency alias.
+        (cwd / "conflict.hcfg").write_text(
+            'pkg_v1.VectorTests(\n'
+            '    tests: Tests(sources: [], runs: [], grants: []),\n'
+            '    dependencies: [("std", Path(package: "local/std", major: 1, path: "../std", authority: []))],\n'
+            ')\n'
+        )
+        r = subprocess.run(
+            [str(HIRSEL), "config", "vector-package", "hirsel.hcfg", "conflict.hcfg", "/abs/path/fixtures"],
+            cwd=cwd, capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 2 and "conflicts with the package" in r.stderr, r
+
+
+def check_data_check() -> None:
+    # 1. Valid repo manifest (text + JSON)
+    r = subprocess.run([str(HIRSEL), "data", "check", "core/std/hirsel.hcfg"], cwd=ROOT, capture_output=True, text=True, timeout=30)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "core/std/hirsel.hcfg: valid\n", ""), r
+    rj = subprocess.run([str(HIRSEL), "data", "check", "core/std/hirsel.hcfg", "--json"], cwd=ROOT, capture_output=True, text=True, timeout=30)
+    assert rj.returncode == 0 and rj.stderr == "", rj
+    env = json.loads(rj.stdout)
+    assert env["v"] == 2 and env["command"] == "data check" and env["contract"] == "read" and env["exit"] == 0, env
+    assert env["result"]["verdict"] == "valid" and env["result"]["root"] == "pkg_v1.Package", env
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        # Missing FILE
+        r = subprocess.run([str(HIRSEL), "data", "check", "--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert r.returncode == 2 and json.loads(r.stdout)["error"]["code"] == "invalid_input", r
+
+        # Unknown field with spelling fix edit + hint (text + JSON)
+        valid_pkg = (
+            'pkg_v1.Package(\r\n'
+            '  name: "local/app",\r\n'
+            '  version: "0.1.0",\r\n'
+            '  charge: ChargeV1,\r\n'
+            '  sources: [("main.hirsel", "main")],\r\n'
+            '  dependencies: [],\r\n'
+            ')\r\n'
+        )
+        typo_pkg = valid_pkg.replace("name:", "nmae:")
+        (cwd / "hirsel.hcfg").write_text(typo_pkg)
+        rt = subprocess.run([str(HIRSEL), "data", "check", "hirsel.hcfg"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert rt.returncode == 1 and "data.unknown_field" in rt.stdout and "did you mean `name`?" in rt.stdout, rt
+        rj = subprocess.run([str(HIRSEL), "data", "check", "hirsel.hcfg", "--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert rj.returncode == 1 and rj.stderr == "", rj
+        env = json.loads(rj.stdout)
+        assert env["exit"] == 1 and env["exit_class"] == "negative" and env["error"]["code"] == "data_invalid", env
+        diag = [d for d in env["diagnostics"] if d["rule"] == "data.unknown_field"][0]
+        assert diag["primary"]["line"] == 2 and diag["primary"]["column"] == 3, diag
+        edit = diag["fixes"][0]["edits"][0]
+        assert edit["old"] == "nmae" and edit["text"] == "name", edit
+        s, e = edit["span"]["start"], edit["span"]["end"]
+        fixed = typo_pkg[:s] + edit["text"] + typo_pkg[e:]
+        assert fixed == valid_pkg, (fixed, valid_pkg)
+
+        # Hook-invalid document (check_package fires)
+        (cwd / "bad_hook.hcfg").write_text(
+            'pkg_v1.Package(name: "local/x", version: "0.1.0", charge: ChargeV1, sources: [], dependencies: [], compute: Some(Compute(wire_bytes: 0)))\n'
+        )
+        rh = subprocess.run([str(HIRSEL), "data", "check", "bad_hook.hcfg", "--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert rh.returncode == 1, rh
+        henv = json.loads(rh.stdout)
+        assert henv["result"]["issues"][0]["code"] == "compute.wire_bytes", henv
+
+        # Wrong nominal root for role-specific filename config.hcfg
+        (cwd / "config.hcfg").write_text('exec_v1.Policy(profiles: [])\n')
+        rw = subprocess.run([str(HIRSEL), "data", "check", "config.hcfg", "--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        assert rw.returncode == 1 and json.loads(rw.stdout)["result"]["issues"][0]["code"] == "data.root", rw
+
+        # Unresolved custom root (no workspace in separate empty dir -> data.root.no_workspace, exit 4)
+        solo = cwd / "solo"
+        solo.mkdir()
+        (solo / "custom.hcfg").write_text("custom_v1.Thing()\n")
+        ru = subprocess.run([str(HIRSEL), "data", "check", "custom.hcfg", "--json"], cwd=solo, capture_output=True, text=True, timeout=30)
+        assert ru.returncode == 4 and ru.stderr == "", ru
+        uenv = json.loads(ru.stdout)
+        assert uenv["exit"] == 4 and uenv["exit_class"] == "needs_flag" and uenv["error"]["code"] == "data_root_unresolved", uenv
+        assert uenv["result"]["unresolved"]["code"] == "data.root.no_workspace", uenv
+
+
 def main() -> None:
     check_settings_describe()
     check_simple_namespaces()
     check_manifest_show()
-    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, and manifest show passed")
+    check_config_vector_package()
+    check_data_check()
+    print("cli_cut1_laws: SettingsDescribe, Simple namespaces, manifest show, config vector-package, and data check passed")
 
 
 if __name__ == "__main__":
