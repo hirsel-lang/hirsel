@@ -18,12 +18,12 @@ import format_cases
 
 def printer_inputs(root):
     """Freeze the producer's ordered units and bind their two package manifests too."""
-    from tools.compiler_cycle.seed import load_bootstrap
+    from tools.compiler_cycle.errors import Refused
+    from tools.compiler_cycle.seed import package_units
 
-    bootstrap = load_bootstrap()
     try:
-        paths = bootstrap.package_units(root / 'compiler/hirsel-format')
-    except bootstrap.Refused as error:
+        paths = package_units(root / 'compiler/hirsel-format')
+    except Refused as error:
         raise ValueError(str(error)) from error
     paths.append((root / 'tools/self-hosting/format_laws.hirsel', 'main'))
     manifests = [(root / 'compiler' / package / 'hirsel.hcfg', '')

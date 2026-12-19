@@ -71,9 +71,9 @@ def registry_probe(laws):
 
 
 def client_sources():
-    from tools.compiler_cycle.seed import load_bootstrap
+    from tools.compiler_cycle.seed import hcfg_list
 
-    manifest = load_bootstrap()._list
+    manifest = hcfg_list
 
     def sources(name):
         folder = ROOT / "core" / name

@@ -16,7 +16,7 @@ from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.development import PIN, check_image
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.session import cached_driver, fresh_layout
-from tools.compiler_cycle.seed import load_bootstrap
+from tools.compiler_cycle.seed import hcfg_list
 from tools.compiler_cycle.session import isolated_command
 from tools.lib.hashutil import sha256_bytes
 
@@ -55,7 +55,7 @@ def layout(producer, units, work):
     # The standalone producer needs a single entry in the private source unit.
     # Preserve the law bodies, reporting each name only after it returns Ok.
     (_, tests), (_, manifest), (_, workspace), (_, lock) = units[-4:]
-    members = load_bootstrap()._list(workspace.decode(), "members") or ""
+    members = hcfg_list(workspace.decode(), "members") or ""
     # Pin the complete resolver dependency closure independently of sibling packages.
     if (sha256_bytes(manifest) != "532a02638e3e793ec9d0a5860676c23e9242a42b53dbbcb2c3bbc44ffaeda8c2"
             or members.count('"resolver"') != 1
