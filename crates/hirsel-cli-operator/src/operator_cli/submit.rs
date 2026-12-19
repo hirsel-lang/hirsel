@@ -48,7 +48,7 @@ impl Inputs {
                     "installation approval uses the reviewed store",
                 ));
             }
-            let (app, group) = super::app_deploy::distribution::approval::reopen(compiler, self)?;
+            let (app, group) = super::app_deploy::distribution::approval::reopen(self)?;
             _app = app;
             group
         } else if self

@@ -9,9 +9,9 @@ use super::{
     receipt::Inputs,
     wait::Wait,
 };
+use hirsel_code_admission::app::native::ReleaseInputs;
 use hirsel_code_admission::app::{CheckedPlan, Diagnostic};
 use hirsel_code_admission::parse_root;
-pub(super) use hirsel_core_driver::app::Evaluator;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -87,7 +87,7 @@ pub(super) struct Live<'a> {
 /// One reviewed release: the checked plan with the operator's bindings and decision on it.
 pub(super) struct Review {
     compiler: hirsel_core_ids::CompilerIdentity,
-    evaluator: Evaluator,
+    release: ReleaseInputs,
     pub plan: CheckedPlan,
 }
 
@@ -103,7 +103,7 @@ impl Review {
         bindings: &Bindings,
         settings: &[String],
     ) -> Result<Option<Self>, Failure> {
-        let Some((evaluator, mut plan)) =
+        let Some((release, mut plan)) =
             config::open_release(compiler, store, target, offline, package_store)
                 .map_err(refusal)?
         else {
@@ -118,13 +118,13 @@ impl Review {
         plan.operator_decision_digest = Some(plan.decision_digest(reviewed.join("\n").as_bytes()));
         Ok(Some(Self {
             compiler,
-            evaluator,
+            release,
             plan,
         }))
     }
 
     pub(super) fn declaration(&self, settings: &[String]) -> Result<config::Declaration, Failure> {
-        let capture = self.evaluator.revalidate(&self.plan).map_err(refusal)?;
+        let capture = self.release.revalidate(&self.plan).map_err(refusal)?;
         let assignments = settings
             .iter()
             .filter(|s| !s.starts_with(FRONT))
@@ -201,7 +201,7 @@ impl Review {
             live.wait,
             env,
             &|| {
-                self.evaluator.revalidate(&self.plan).map_err(refusal)?;
+                self.release.revalidate(&self.plan).map_err(refusal)?;
                 live.wait.map(Wait::restart).transpose().map(drop)
             },
         )

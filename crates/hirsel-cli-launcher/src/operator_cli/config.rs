@@ -235,7 +235,7 @@ fn class_line(class: &Class, code: Code) -> Result<ClassLine, Error> {
 mod lower;
 #[cfg(test)]
 mod lower_law;
-pub use lower::{DevRecipes, dev_class_lines, open_release, settle};
+pub use lower::{DevRecipes, dev_class_lines, native_cli, open_release, settle};
 
 /// One site a hosted root serves through the host's front.
 #[derive(Clone, Debug)]

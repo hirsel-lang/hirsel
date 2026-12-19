@@ -133,7 +133,7 @@ fn submit(
     if &observed != statement || content != archive {
         return Err("App registry inclusion differs from the reviewed submission".into());
     }
-    check_libraries(&status, &item.app.content)?;
+    check_libraries(&status, item.app.content.libraries().map(|(root, _)| root))?;
     if let Some((mut temp, target)) = staged.take() {
         let evidence = client
             .after_submit()
@@ -155,7 +155,7 @@ fn submit(
                 .map_err(|e| e.to_string())?;
             let proof = serde_json::to_vec(&(proof, &evidence)).map_err(|e| e.to_string())?;
             verify_file(client, statement, wire, &proof)
-                .and_then(|file| file.finish(&item.app.content))
+                .and_then(|file| file.finish(item.app.content.libraries().map(|(root, _)| root)))
                 .map_err(|e| e.to_string())?;
             Ok(proof)
         };

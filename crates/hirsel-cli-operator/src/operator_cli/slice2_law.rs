@@ -85,7 +85,7 @@ fn terminal_and_document_choose_identical_wire_bytes() {
         },
     };
     let hash = [0x56; 32];
-    let (master, slave) = hirsel_driver_fixtures::pty();
+    let (master, slave) = crate::operator_cli::app_fixture::pty();
     let mut master = File::from(master);
     master.write_all(b"approve\neach\ncancel\n").unwrap();
     let entered = thread::scope(|scope| {

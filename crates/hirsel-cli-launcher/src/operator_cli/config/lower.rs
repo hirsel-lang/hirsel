@@ -6,51 +6,95 @@ use super::{
 };
 use crate::operator::ClassLine;
 use crate::operator::{DeploymentCondition, DeploymentDependency, Record};
-use hirsel_config_schema::{Config, Limits};
-use hirsel_core_driver::app::{
-    self, Capture, CheckedPlan, Command, Diagnostic, Discovery, Evaluator, Fact, Kind, Protocol,
-    Selection,
+use hirsel_code_admission::app::{
+    CheckedPlan, Diagnostic, Fact, Kind, Protocol,
+    native::{Capture, Manifests, Native, ReleaseInputs},
 };
+use hirsel_pkg::package_store::PackageStore;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
+
+pub fn native_cli() -> io::Result<Native> {
+    let exe = hirsel_host_tools::compiler_executable()?;
+    let name = "hirsel-native";
+    if let Some(installed) = hirsel_code_admission::installation::Installed::discover(&exe)? {
+        let helper = hirsel_distribution::startup::generation_helper(&installed.root, name)
+            .map_err(|why| io::Error::other(format!("{name}: {}", why.detail)))?;
+        if let Some(helper) = helper {
+            let (path, file) = helper.into_parts();
+            return Ok(Native {
+                path,
+                executable: Some(file),
+            });
+        }
+        let path = crate::toolchain::installed_input(installed.libexec(name), name)?;
+        return Ok(Native {
+            path,
+            executable: None,
+        });
+    }
+    let path = std::env::var_os("HIRSEL_NATIVE_CLI").map(std::path::PathBuf::from);
+    #[cfg(any(test, feature = "host-test-fixtures"))]
+    let path = path.or_else(|| {
+        std::path::absolute(std::env::var_os("HIRSEL_NATIVE_CLI_DIR")?)
+            .ok()
+            .map(|p| p.join("hirsel-native"))
+    });
+    let path = path
+        .filter(|p| p.is_absolute() && p.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "hirsel-native is not installed or staged",
+            )
+        })?;
+    Ok(Native {
+        path,
+        executable: None,
+    })
+}
 
 /// Check the composition a deploy target names. `None` when it names no `app.hirsel`:
 /// a `*.hcfg` file, or a directory without one, deploys as a standalone package.
 pub fn open_release(
-    compiler: hirsel_core_ids::CompilerIdentity,
-    store: &Path,
+    _compiler: hirsel_core_ids::CompilerIdentity,
+    _store: &Path,
     target: &Path,
     offline: bool,
     package_store: Option<&Path>,
-) -> Result<Option<(Evaluator, CheckedPlan)>, Diagnostic> {
+) -> Result<Option<(ReleaseInputs, CheckedPlan)>, Diagnostic> {
     let standalone = || match package_store {
         Some(_) => Err(Diagnostic::store(
             "--package-store requires an app.hirsel composition",
         )),
         None => Ok(None),
     };
-    let (invocation, position) = if target.is_dir() {
-        (target, Path::new("."))
-    } else if target.extension().is_some_and(|e| e == "hirsel") && target.is_file() {
-        let parent = target.parent().unwrap_or(Path::new("/"));
-        (parent, Path::new(target.file_name().unwrap_or_default()))
+    let workspace = if target.is_dir() {
+        target
+    } else if target.extension().is_some_and(|e| e == "hirsel") {
+        if target.file_name().is_none_or(|name| name != "app.hirsel") {
+            return Err(Diagnostic::store("native release requires app.hirsel"));
+        }
+        target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
     } else {
         return standalone();
     };
-    let Discovery::Composition(capture) =
-        app::discover_with_package_store(invocation, position, package_store)?
-    else {
-        return standalone();
-    };
-    let mut evaluator =
-        Evaluator::new(compiler, store).map_err(|e| Diagnostic::store(e.to_string()))?;
-    let selection = Selection {
-        command: Command::Deploy,
-        offline,
-        ..Default::default()
-    };
-    let plan = evaluator.check(&capture, &selection)?;
-    Ok(Some((evaluator, plan)))
+    let store = PackageStore::new(package_store.map(Path::to_owned)).map_err(Diagnostic::store)?;
+    let source = workspace.join("app.hirsel");
+    match std::fs::symlink_metadata(&source) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && target.is_dir() => return standalone(),
+        Ok(m) if m.is_file() => {}
+        _ => return Err(Diagnostic::store("expected a regular app.hirsel")),
+    }
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|e| Diagnostic::store(e.to_string()))?;
+    let native = native_cli().map_err(|e| Diagnostic::store(e.to_string()))?;
+    native.open_workspace(workspace, store, offline).map(Some)
 }
 
 /// Bind each root's effective grants to the grants it requests.
@@ -70,8 +114,7 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn package(bytes: &[u8], path: &Path) -> Result<h::Package, Error> {
-    h::Package::read(bytes, Limits::default())
-        .map_err(|report| report.render(Some(path), bytes).into())
+    native_cli()?.config(bytes, path).map_err(Into::into)
 }
 
 fn condition(value: &str) -> Result<DeploymentCondition, Error> {
@@ -120,7 +163,6 @@ impl Declaration {
     /// One package without a composition: its Program's grants and nothing else. Sites,
     /// classes, limits and readiness belong in an `app.hirsel`.
     pub fn standalone(manifest: &Path, assignments: &[String]) -> Result<Self, Error> {
-        hirsel_core_eval::validate::install();
         let bytes = hirsel_config_schema::read_bounded(std::fs::File::open(manifest)?)?;
         let package = package(&bytes, manifest)?;
         let grants = package
@@ -217,32 +259,20 @@ impl Declaration {
             plan.release.recipes.clone(),
             (plan.desired_bytes(), digest),
             Some(plan.key.clone()),
-            capture.root().to_owned(),
-            Some(capture.resolution().store.cache.clone()),
+            capture.root.clone(),
+            Some(capture.store.clone()),
             assignments,
         )
     }
 }
 
-/// The manifest of the workspace package at `selector`, as `capture` read it.
-fn captured_manifest(capture: &Capture, selector: &str) -> Result<(h::Package, [u8; 32]), Error> {
-    let workspace = &capture.resolution().workspace;
-    let member = workspace.members.values().find(|m| {
-        let d = m.directory.to_string_lossy();
-        (if d.is_empty() { "." } else { d.as_ref() }) == selector
-    });
-    let path = capture.root().join(selector).join("hirsel.hcfg");
-    let external;
-    let bytes = match member {
-        Some(m) => workspace
-            .member_manifest(m)
-            .ok_or("missing captured manifest")?,
-        None => {
-            external = capture.ceiling_manifest(selector)?;
-            &external
-        }
-    };
-    Ok((package(bytes, &path)?, sha256(bytes)))
+fn captured_manifest(
+    capture: &impl Manifests,
+    selector: &str,
+) -> Result<(h::Package, [u8; 32]), Error> {
+    let bytes = capture.manifest(selector)?;
+    let path = Path::new(selector).join("hirsel.hcfg");
+    Ok((package(&bytes, &path)?, sha256(&bytes)))
 }
 
 fn class(plan: &CheckedPlan, fact: &Fact, package: h::Package) -> Result<Class, Error> {
@@ -309,7 +339,7 @@ pub struct DevRecipes {
 impl DevRecipes {
     pub fn open<'a>(
         plan: &CheckedPlan,
-        capture: &Capture,
+        capture: &impl Manifests,
         bindings: impl Iterator<Item = &'a str>,
         directory: Option<&Path>,
     ) -> Result<Self, Error> {
@@ -395,7 +425,7 @@ fn missing_recipe(fact: &Fact) -> String {
 
 pub fn dev_class_lines(
     plan: &CheckedPlan,
-    capture: &Capture,
+    capture: &impl Manifests,
     member: &str,
     recipes: &DevRecipes,
 ) -> Result<Vec<ClassLine>, Error> {

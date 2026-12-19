@@ -87,3 +87,87 @@ pub(super) fn deploy(
     };
     req
 }
+
+pub(super) fn pin_library(
+    workspace: &Path,
+    member: &str,
+    store: &Path,
+) -> hirsel_pkg::package_content::Root {
+    use hirsel_pkg::{
+        package_content::{Content, Id, Source},
+        package_store::PackageStore,
+    };
+
+    let content = Content {
+        id: Id {
+            name: "fixture.test/colors".into(),
+            major: 1,
+        },
+        version: hirsel_pkg::package_manifest::name::Version::parse("1.0.0").unwrap(),
+        min_hirsel: hirsel_core_ids::hirsel_version::Core::new(0, 4, 4),
+        files: [(
+            "colors.hirsel".into(),
+            Source {
+                module: vec!["colors".into()],
+                bytes: "pub fn red() -> u64 { 1u64 }\n".into(),
+            },
+        )]
+        .into(),
+        bindings: Default::default(),
+        comptime: Default::default(),
+        foreign: Default::default(),
+        assets: Default::default(),
+        extension: Default::default(),
+    };
+    let (root, bytes) = content.inventory().unwrap().encode().unwrap();
+    let sources = PackageStore::new(Some(store.to_owned())).unwrap();
+    sources.install_entry(root, &bytes).unwrap();
+    let path = workspace.join(member).join("hirsel.hcfg");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let pin = format!(
+        r#"dependencies: [("colors", Published(package: "fixture.test/colors", major: 1, root: "{root}", locator: Store, authority: []))]"#
+    );
+    assert!(text.contains("dependencies: []"));
+    std::fs::write(path, text.replace("dependencies: []", &pin)).unwrap();
+    let output = super::config::native_cli()
+        .unwrap()
+        .command()
+        .current_dir(workspace)
+        .args(["update", "--package-store"])
+        .arg(store)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    root
+}
+
+pub(super) fn pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::FromRawFd;
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: the two result slots are distinct and live. Null selects
+    // the default terminal settings and skips the device name.
+    unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            0,
+            "{}",
+            std::io::Error::last_os_error(),
+        );
+        (
+            std::os::fd::OwnedFd::from_raw_fd(master),
+            std::os::fd::OwnedFd::from_raw_fd(slave),
+        )
+    }
+}

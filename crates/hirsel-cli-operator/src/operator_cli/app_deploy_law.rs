@@ -18,8 +18,6 @@ fn write(root: &Path, file: &str, text: &str) {
 }
 
 pub(super) fn project() -> tempfile::TempDir {
-    // The CLI installs the settings engine at startup; in-process laws install it here.
-    hirsel_core_eval::validate::install();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(
@@ -288,4 +286,23 @@ fn site_review_binds_approved_browser_front_and_exact_issuer() {
     }
     let rows = site::reviews(&plan, &mut vec![site.replace(",dev,", ",hosted,")]).unwrap();
     assert_eq!(site::report(&rows)[0]["environment"], "hosted");
+}
+
+#[test]
+fn missing_native_helper_refuses_before_review() {
+    use hirsel_test_platform::process;
+    const CHILD: &str = "HIRSEL_TEST_MISSING_NATIVE";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut child = process::command();
+        child
+            .env(CHILD, "1")
+            .env("HIRSEL_NATIVE_CLI", temp.path().join("missing"));
+        process::run_exactly(child, std::thread::current().name().unwrap());
+        return;
+    }
+    let p = project();
+    let why = open(p.path(), true, &[], &[]).err().unwrap();
+    assert!(why.contains("hirsel-native"), "{why}");
+    assert!(!p.path().join("hirsel.lock").exists());
 }

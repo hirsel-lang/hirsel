@@ -218,7 +218,7 @@ fn deploy_assets_end_to_end_dotfiles_decoupled_from_source_bytes_and_symlink_ref
         ],
     );
     let packages = root.join("operator-packages");
-    let library = hirsel_core_driver::test_fixtures::pin_library(&app_dir, "front", &packages);
+    let library = crate::operator_cli::app_fixture::pin_library(&app_dir, "front", &packages);
     let bound = [("front".to_owned(), recipe_hex.clone())];
 
     {

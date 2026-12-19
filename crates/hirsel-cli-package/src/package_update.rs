@@ -756,9 +756,7 @@ pub(crate) fn execute(
         )
         .into());
     }
-    if !receipt.authorize(expansion)? {
-        return Ok(());
-    }
+    receipt.authorize(expansion)?;
     transaction::commit(
         "update",
         cwd,

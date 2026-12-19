@@ -24,6 +24,24 @@ pub struct Capture {
     pub(super) ceilings: std::collections::BTreeMap<String, String>,
 }
 
+impl hirsel_code_admission::app::native::Manifests for Capture {
+    fn manifest(&self, selector: &str) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let workspace = &self.resolution.workspace;
+        if let Some(member) = workspace.members.values().find(|m| {
+            let d = m.directory.to_string_lossy();
+            (if d.is_empty() { "." } else { d.as_ref() }) == selector
+        }) {
+            return workspace
+                .member_manifest(member)
+                .map(std::borrow::Cow::Borrowed)
+                .ok_or_else(|| "missing captured manifest".into());
+        }
+        Ok(std::borrow::Cow::Owned(
+            self.ceiling_manifest(selector)?.to_vec(),
+        ))
+    }
+}
+
 impl Capture {
     pub fn path(&self) -> &Path {
         &self.path

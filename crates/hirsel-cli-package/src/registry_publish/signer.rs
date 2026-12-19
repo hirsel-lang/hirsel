@@ -118,10 +118,10 @@ pub(super) mod ci {
     }
 }
 pub(super) mod keys;
-pub(super) mod ssh;
+pub(super) use hirsel_code_admission::app::distribution::registry::{Intent, ssh};
 
+use super::Failure;
 use super::contract::Refusal;
-use super::{Failure, hex};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hirsel_envelope::RefusalCode;
 use hirsel_pkg_registry::registry_verify::{Action, Grant, Role};
@@ -137,39 +137,6 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const KEY_LIMIT: usize = 64 * 1024;
-
-pub(super) struct Intent<'a> {
-    pub(super) origin: &'a str,
-    pub(super) action: &'a str,
-    pub(super) scope: &'a str,
-    pub(super) generation: u64,
-    pub(super) root: Option<&'a str>,
-    pub(super) body: Value,
-}
-
-impl Intent<'_> {
-    pub(super) fn value(&self) -> Value {
-        json!([
-            "hirsel-intent-v1",
-            self.origin,
-            self.action,
-            self.scope,
-            self.generation.to_string(),
-            self.root,
-            self.body,
-        ])
-    }
-
-    pub(super) fn audience(&self, bytes: &[u8]) -> String {
-        format!(
-            "{}/intent/{}/{}/{}",
-            self.origin,
-            self.action,
-            self.root.unwrap_or("-"),
-            hex(&Sha256::digest(bytes))
-        )
-    }
-}
 
 enum Signer {
     Key(keys::Key),

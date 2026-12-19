@@ -59,7 +59,7 @@ fn load(path: &Path) -> Result<Frozen, Failure> {
 pub(super) fn save(
     plan: &Install<'_>,
     inputs: &Inputs,
-    resolved: &hirsel_cli_package::apps::Resolved,
+    resolved: &super::Delivery,
     previous: Option<super::Previous>,
     host: &Target,
     id: &[u8],
@@ -92,7 +92,7 @@ pub(super) fn save(
         Err(e) => return Err(Failure::io(e)),
     }
     if frozen.registry.is_none() {
-        publish_archive(&path.with_extension("hpkg"), resolved.archive())?;
+        publish_archive(&path.with_extension("hpkg"), &resolved.packed().archive)?;
     }
     env.operation_mut()["id"] = format!("app/{authority:032x}/{}", hex::encode(id)).into();
     Ok(())
@@ -109,7 +109,8 @@ fn publish_archive(archive: &Path, bytes: &[u8]) -> Result<(), Failure> {
         Ok(()) => staged.keep().map(drop).map_err(|e| Failure::io(e.error)),
         Err(e)
             if e.kind() == io::ErrorKind::AlreadyExists
-                && hirsel_cli_package::apps::file(archive).is_ok_and(|old| old == bytes) =>
+                && hirsel_code_admission::app::distribution::delivery::file(archive)
+                    .is_ok_and(|old| old == bytes) =>
         {
             Ok(())
         }
@@ -228,13 +229,13 @@ pub(super) fn archive(host: &Target, id: &[u8]) -> Result<PathBuf, Failure> {
 // saved rows against the archive on both paths, including offers on publications.
 pub(super) fn check_declarations(
     report: &Value,
-    resolved: &hirsel_cli_package::apps::Resolved,
+    resolved: &super::Delivery,
 ) -> Result<(), Failure> {
-    let content = &resolved.app.content;
+    let content = resolved.packed();
     if report["evidence"] != hex::encode(&resolved.evidence)
-        || report["declarations"] != hex::encode(&content.declarations().0)
-        || report["permissions"] != json!(content.permissions())
-        || report["publications"] != json!(content.publications())
+        || report["declarations"] != hex::encode(&content.declarations.0)
+        || report["permissions"] != json!(resolved.app.permissions)
+        || report["publications"] != json!(resolved.app.publications)
     {
         return Err(stale());
     }
@@ -242,38 +243,28 @@ pub(super) fn check_declarations(
 }
 
 pub(in crate::operator_cli) fn reopen(
-    compiler: CompilerIdentity,
     inputs: &Inputs,
 ) -> Result<
     (
-        hirsel_cli_package::apps::Resolved,
+        super::Delivery,
         hirsel_cli_launcher::operator_cli::config::GroupPlan,
     ),
     Failure,
 > {
-    use super::super::Evaluator;
     use hirsel_cli_launcher::operator_cli::config;
-    use hirsel_code_admission::app::{Command, Selection, distribution::SiteBindings};
+    use hirsel_code_admission::app::distribution::SiteBindings;
     let frozen = load(&inputs.manifest.with_extension("json"))?;
     let report = &frozen.result["distribution"];
-    let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
-    let mut evaluator = Evaluator::new(compiler, &store).map_err(Failure::io)?;
-    let selection = Selection {
-        command: Command::Deploy,
-        offline: frozen.offline,
-        ..Default::default()
-    };
     let reference = frozen
         .registry
         .as_deref()
         .or_else(|| inputs.manifest.to_str())
         .ok_or_else(stale)?;
     let bad = |why: String| Failure::input("app", why);
-    let resolved = hirsel_cli_package::apps::resolve(
-        &mut evaluator,
+    let resolved = super::Delivery::open(
+        config::native_cli().map_err(Failure::io)?,
         reference,
         report["root"].as_str(),
-        &selection,
         frozen.package_store.as_deref(),
         frozen.offline,
     )
@@ -285,12 +276,8 @@ pub(in crate::operator_cli) fn reopen(
     let sites: Vec<String> =
         serde_json::from_value(report["bindings"].clone()).map_err(|_| stale())?;
     let bindings = SiteBindings::parse(&sites).map_err(bad)?;
-    let capture = evaluator
-        .revalidate(&resolved.app.plan)
-        .map_err(super::refusal)?;
-    let mut plan = evaluator
-        .check_at(&capture, &selection, &bindings)
-        .map_err(super::refusal)?;
+    let mut plan = resolved.bind(&bindings).map_err(super::refusal)?;
+    let capture = resolved.inputs.revalidate(&plan).map_err(super::refusal)?;
     let mut fronts = frozen
         .settings
         .iter()
@@ -345,27 +332,15 @@ pub(super) fn check(
 
 #[test]
 fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
-    use super::super::Evaluator;
-    use hirsel_code_admission::app::{Command, Selection};
-    use hirsel_core_driver::app::{Discovery, discover};
+    use super::config;
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
-
     let project = crate::operator_cli::app_deploy_law::project();
-    let Discovery::Composition(capture) =
-        discover(project.path(), Path::new("app.hirsel")).unwrap()
-    else {
-        panic!("expected an App");
-    };
     let dir = tempfile::tempdir().unwrap();
-    let compiler = crate::TEST_COMPILER;
-    let mut evaluator = Evaluator::new(compiler, dir.path()).unwrap();
-    let selection = Selection {
-        command: Command::Deploy,
-        offline: true,
-        ..Default::default()
-    };
-    let (content, _) = evaluator.portable(&capture, &selection).unwrap();
+    let content = config::native_cli()
+        .unwrap()
+        .pack(project.path(), None)
+        .unwrap();
     let inputs = Inputs {
         manifest: dir.path().join("operations/app.hpkg"),
         member: Some("api".into()),
@@ -375,22 +350,18 @@ fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
         .mode(0o700)
         .create(dir.path().join("operations"))
         .unwrap();
-    fs::write(&inputs.manifest, content.archive(None).unwrap()).unwrap();
-    let resolved = hirsel_cli_package::apps::resolve(
-        &mut evaluator,
+    fs::write(&inputs.manifest, &content.archive).unwrap();
+    let resolved = super::Delivery::open(
+        config::native_cli().unwrap(),
         inputs.manifest.to_str().unwrap(),
-        Some(&format!("sha256:{}", hex::encode(&content.root().0))),
-        &selection,
+        Some(&format!("sha256:{}", hex::encode(&content.root.0))),
         None,
         true,
     )
     .unwrap();
     let (_, mut report) = resolved.review("example", false, None, None, &[]).unwrap();
     report["recipes"] = json!(inputs.recipes);
-    assert_eq!(
-        report["declarations"],
-        hex::encode(&content.declarations().0)
-    );
+    assert_eq!(report["declarations"], hex::encode(&content.declarations.0));
     assert_eq!(report["permissions"]["api"], json!([]));
     let mut frozen = Frozen {
         previous: None,
@@ -405,7 +376,7 @@ fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
     };
     let path = inputs.manifest.with_extension("json");
     persist(&path, &frozen).unwrap();
-    reopen(compiler, &inputs).unwrap();
+    reopen(&inputs).unwrap();
 
     // Keep the original archive, evidence and D. Only the saved offer map changes.
     frozen.result["distribution"]["permissions"]["api"] = json!([{
@@ -415,9 +386,7 @@ fn resumed_member_refuses_permissions_outside_the_checked_declarations() {
         "review":"Double a number"
     }]);
     fs::write(path, serde_json::to_vec(&frozen).unwrap()).unwrap();
-    let failure = reopen(compiler, &inputs)
-        .err()
-        .expect("unreviewed offer accepted");
+    let failure = reopen(&inputs).err().expect("unreviewed offer accepted");
     assert_eq!(failure.to_string(), stale().to_string());
 }
 

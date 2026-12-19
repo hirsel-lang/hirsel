@@ -50,6 +50,7 @@ TEST_FILES_ENV = {
         "HIRSEL_PACK_HOST_TEST_HELPER": "//:hirsel-cli-bin-hirsel-pack-host",
     },
     "hirsel-cli-operator-unittest": {
+        "HIRSEL_NATIVE_CLI_DIR": "toolchains//:hirsel-native",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
         # The plans and OS worker beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
         "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
@@ -59,6 +60,7 @@ TEST_FILES_ENV = {
         "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
     },
     "hirsel-cli-launcher-unittest": {
+        "HIRSEL_NATIVE_CLI_DIR": "toolchains//:hirsel-native",
         "HIRSEL_DEV_FAULT_RUNTIME": "//:runtime-fault-pic",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
         # The plans and OS worker beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.

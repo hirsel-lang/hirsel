@@ -1,11 +1,11 @@
 use super::super::context::Target;
-use super::Evaluator;
+
 use super::{Bindings, Envelope, Failure, Inputs, bind, config, refusal};
 use crate::operator::{Answer, Ask, InstallPlan, InstallRelease, InstallationReceipt};
-use hirsel_cli_package::apps;
-use hirsel_cli_package::apps::{Floor, Previous};
 use hirsel_code_admission::app::distribution::ReleaseStatement;
-use hirsel_code_admission::app::{Command, Selection};
+use hirsel_code_admission::app::distribution::delivery::Delivery;
+use hirsel_code_admission::app::distribution::review::{Floor, Previous};
+
 use hirsel_core_ids::{CompilerIdentity, hex};
 use serde_json::json;
 use std::path::Path;
@@ -52,18 +52,10 @@ impl Install<'_> {
         env: &mut Envelope,
     ) -> Result<(), Failure> {
         let bad = |why: String| Failure::input("app", why);
-        let store = hirsel_config_schema::user_config::compiler_store().map_err(Failure::io)?;
-        let mut evaluator = Evaluator::new(compiler, &store).map_err(Failure::io)?;
-        let selection = Selection {
-            command: Command::Deploy,
-            offline: self.offline,
-            ..Default::default()
-        };
-        let resolved = apps::resolve(
-            &mut evaluator,
+        let resolved = Delivery::open(
+            config::native_cli().map_err(Failure::io)?,
             self.reference,
             self.pin,
-            &selection,
             self.cache,
             self.offline,
         )
@@ -182,16 +174,14 @@ impl Install<'_> {
             resolved.review(self.alias, self.update, previous.as_ref(), guard, &sites)
         }
         .map_err(bad)?;
-        let capture = evaluator.revalidate(&resolved.app.plan).map_err(refusal)?;
-        let mut plan = evaluator
-            .check_at(&capture, &selection, &bindings)
-            .map_err(refusal)?;
+        let mut plan = resolved.bind(&bindings).map_err(refusal)?;
+        let capture = resolved.inputs.revalidate(&plan).map_err(refusal)?;
         super::bind_fronts(&mut plan, &mut inputs.settings)?;
         let reviews = site::reviews(&plan, &mut inputs.settings)?;
         report["site_reviews"] = site::report(&reviews);
         bind(&mut plan, self.recipes)?;
         config::settle(&mut plan).map_err(bad)?;
-        inputs.manifest = plan.workspace.clone();
+        inputs.manifest = capture.root.clone();
         inputs.recipes = plan
             .release
             .recipes
@@ -257,8 +247,8 @@ impl Install<'_> {
                 alias: self.alias.to_owned(),
                 install_id: id,
                 operation: operation.clone(),
-                root: resolved.app.content.root().0.to_vec(),
-                declarations: resolved.app.content.declarations().0.to_vec(),
+                root: resolved.packed().root.0.to_vec(),
+                declarations: resolved.packed().declarations.0.to_vec(),
                 release: resolved
                     .app
                     .release
@@ -276,13 +266,13 @@ impl Install<'_> {
                 permissions: declaration
                     .members()
                     .into_iter()
-                    .filter_map(|member| resolved.app.content.permissions().get(member))
+                    .filter_map(|member| resolved.app.permissions.get(member))
                     .flatten()
                     .cloned()
                     .collect(),
                 transfer: None,
                 rollback: None,
-                publications: install_publications(resolved.app.content.publications()),
+                publications: install_publications(&resolved.app.publications),
                 sites: reviews,
                 attachment: None,
                 decision: Vec::new(),
@@ -324,9 +314,9 @@ impl Install<'_> {
                     ));
                 }
                 resolved
-                    .app
-                    .content
-                    .publication_input(&capture, &resolved.app.plan, &row.hub, &row.param)
+                    .inputs
+                    .native
+                    .publication(resolved.packed(), &resolved.app.plan, &row.hub, &row.param)
                     .map_err(|why| bad(why.to_string()))?;
                 let group = declaration
                     .plan_group(&row.hub)
@@ -349,7 +339,7 @@ impl Install<'_> {
                     approved,
                     &mut report,
                 )?;
-                evaluator.revalidate(&plan).map_err(refusal)?;
+                resolved.inputs.revalidate(&plan).map_err(refusal)?;
                 decision.apply(host, compiler, report, self.approval, env)?;
                 if self.approval.is_none() {
                     approval::save(&self, &original, &resolved, previous, host, &operation, env)?;
@@ -363,9 +353,11 @@ impl Install<'_> {
             for (key, recipe) in &inputs.recipes {
                 let (_, upload, _, _) = inputs.attested_submission(recipe, &[], &bounds)?;
                 let upload = upload.ok_or_else(|| bad(format!("missing recipe for {key}")))?;
-                capture
-                    .check_app_recipe(&mut evaluator, &plan, key, &upload.recipe)
-                    .map_err(bad)?;
+                resolved
+                    .inputs
+                    .native
+                    .check_recipe(resolved.packed(), &plan, key, &upload.recipe.encode())
+                    .map_err(refusal)?;
                 if upload.recipe.launch.target != bounds.target {
                     return Err(bad(format!("wrong recipe target for {key}")));
                 }
@@ -409,7 +401,7 @@ impl Install<'_> {
                     None,
                     self.wait,
                     env,
-                    &|| evaluator.revalidate(&plan).map(drop).map_err(refusal),
+                    &|| resolved.inputs.revalidate(&plan).map(drop).map_err(refusal),
                 )?;
                 if !planning {
                     report["reviewable"] = false.into();

@@ -1,5 +1,5 @@
-use super::Resolved;
-use hirsel_core_driver::app::distribution::{ReleaseStatement, SiteBindings, precedence};
+use super::delivery::Delivery;
+use super::{ReleaseStatement, SiteBindings, precedence};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub struct Previous {
     pub members: Vec<String>,
 }
 
-impl Resolved {
+impl Delivery {
     pub fn review(
         &self,
         alias: &str,

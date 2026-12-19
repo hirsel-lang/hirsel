@@ -497,27 +497,7 @@ impl Capture {
     }
 }
 
-pub(super) fn asset_path_rule(path: &str) -> Result<(), String> {
-    if path.is_empty() || path.len() > 1024 {
-        return Err("path over 1024 bytes".into());
-    }
-    if path.starts_with('/') || path.ends_with('/') || path.contains('\0') || path.contains('\\') {
-        return Err(format!("bad asset path {path:?}"));
-    }
-    for component in path.split('/') {
-        if component.is_empty() || component.len() > 255 {
-            return Err("component over 255 bytes".into());
-        }
-        // A served tree keeps dotfiles such as `.well-known`; only `.` and `..` are refused.
-        let name = component.strip_prefix('.').unwrap_or(component);
-        let mut bytes = name.bytes();
-        let first = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'+';
-        if !bytes.next().is_some_and(first) || !bytes.all(|b| first(b) || b".-".contains(&b)) {
-            return Err(format!("bad component {component:?}"));
-        }
-    }
-    Ok(())
-}
+pub(super) use hirsel_code_admission::app::distribution::archive::asset_path_rule;
 
 pub(super) fn ship(files: &mut Vec<File>, r: &Fact, inventory: &Inventory) {
     let directory = match r.kind {

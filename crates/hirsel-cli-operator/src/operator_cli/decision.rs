@@ -358,6 +358,104 @@ impl DecisionSource {
     }
 }
 
+fn decide_update(req: Request<O>, reply: &serde_json::Value, json: bool) -> Result<i32, Failure> {
+    let invalid = || {
+        Failure::input(
+            "operation",
+            "expected a native update plan for this workspace",
+        )
+    };
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct UpdatePlan {
+        manifests: Vec<String>,
+        lock: Lock,
+    }
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Lock {
+        path: String,
+        changed: bool,
+    }
+    let result = &reply["result"];
+    let plan: UpdatePlan = serde_json::from_value(result["plan"].clone()).map_err(|_| invalid())?;
+    let encoded = serde_json::to_vec(&plan).map_err(|_| invalid())?;
+    let intent = &result["intent"];
+    let digest = result["plan_digest"].as_str().ok_or_else(invalid)?;
+    let args: Vec<String> =
+        serde_json::from_value(intent["arguments"].clone()).map_err(|_| invalid())?;
+    if reply["v"] != hirsel_envelope::SCHEMA_VERSION
+        || reply["command"] != "update"
+        || reply["contract"] != "plan"
+        || reply["exit"] != 0
+        || reply["outcome"]["effect"] != "none"
+        || result["action"] != "update"
+        || intent["directory"] != "."
+        || args.len() > 1
+        || args
+            .iter()
+            .any(|arg| arg.starts_with('-') || arg.is_empty())
+        || digest != format!("sha256:{}", hex::encode(&Sha256::digest(encoded)))
+    {
+        return Err(invalid());
+    }
+    let mut source = DecisionSource::Terminal;
+    for option in req.options {
+        match option {
+            O::Json => (),
+            O::DecisionFile(path) if matches!(source, DecisionSource::Terminal) => {
+                source = DecisionSource::File(path)
+            }
+            _ => {
+                return Err(Failure::input(
+                    "arguments",
+                    "package decisions accept one --decision and --json",
+                ));
+            }
+        }
+    }
+    let (decision, _) = source.read(|reader, tty| {
+        writeln!(tty, "{}", result["plan"]).map_err(Failure::io)?;
+        Ok(h::Decision {
+            plan_digest: digest.into(),
+            verdict: hirsel_cli_output::input::read_verdict(reader, tty)?,
+            all: None,
+            entries: vec![],
+        })
+    })?;
+    if decision.plan_digest != digest || decision.all.is_some() || !decision.entries.is_empty() {
+        return Err(Failure::input(
+            "decision",
+            "expected the receipt's plan_digest and no held fates",
+        ));
+    }
+    let verdict = match decision.verdict {
+        h::Verdict::Approve => "approve",
+        h::Verdict::Refuse => "refuse",
+    };
+    let mut file = tempfile::NamedTempFile::new().map_err(Failure::io)?;
+    serde_json::to_writer(
+        &mut file,
+        &serde_json::json!({"plan_digest":digest,"verdict":verdict}),
+    )
+    .map_err(|why| Failure::io(why.into()))?;
+    let native = super::config::native_cli().map_err(Failure::io)?;
+    let mut command = native.command();
+    command
+        .arg("update")
+        .args(args)
+        .arg("--decision")
+        .arg(file.path());
+    if json {
+        command.arg("--json");
+    }
+    let status = command.status().map_err(Failure::io)?;
+    use std::os::unix::process::ExitStatusExt;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
 pub fn decide(compiler: hirsel_core_ids::CompilerIdentity, mut req: Request<O>) -> i32 {
     let json = req.options.contains(&O::Json);
     let mut env = Envelope::read("op decide");
@@ -388,7 +486,13 @@ pub fn decide(compiler: hirsel_core_ids::CompilerIdentity, mut req: Request<O>) 
                             Some("add" | "update")
                         )) =>
             {
-                return hirsel_cli_package::receipt::decide(compiler, req, reply, json);
+                return match decide_update(req, &reply, json) {
+                    Ok(code) => code,
+                    Err(f) => {
+                        env.fail(f);
+                        env.render(json)
+                    }
+                };
             }
             Ok(reply) => Some(reply),
             Err(f) => {

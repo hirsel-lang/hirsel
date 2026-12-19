@@ -2,13 +2,11 @@ use crate::operator_cli::{
     finite::{Envelope, Failure},
     submit,
 };
-use hirsel_core_driver::prelude::*;
 
 fn offline_fixture(
     root: &std::path::Path,
     store: &hirsel_code_admission::code_store::CodeStore,
 ) -> String {
-    hirsel_core_eval::validate::install();
     use hirsel_code_admission::ObjectKind;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
@@ -80,7 +78,6 @@ fn write_standalone(root: &std::path::Path) {
 }
 
 fn offline_deploy(args: &[&str]) -> Result<Envelope, Failure> {
-    hirsel_core_eval::validate::install();
     use hirsel_cli_args::{Action, Invocation, parse};
     let Action::Invoke(Invocation::Deploy(req)) = parse(
         ["deploy", "--plan", "--offline"]
@@ -133,11 +130,7 @@ fn dogfood_standalone_source_names_its_package() {
 
 #[test]
 fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
-    use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_code_admission::code_store::CodeStore;
-    use hirsel_core_driver::{
-        Driver, Meter, native::Link, native::NativeOptions, test_fixtures::source_request,
-    };
     const FIXTURE: &str = "HIRSEL_TEST_OFFLINE_COMPILER_STORE";
     let Some(path) = std::env::var_os(FIXTURE) else {
         let temp = tempfile::tempdir().unwrap();
@@ -172,31 +165,8 @@ fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
     assert_eq!(env.result_ref()["unchecked"], serde_json::json!([]));
     assert_eq!(env.outcome.phase, None);
 
-    let identity = crate::TEST_COMPILER;
-    let options = NativeOptions::development(
-        identity,
-        HOST_TARGET.triple().into(),
-        root.join("runtime.a"),
-        Link::Driver(root.join("linker")),
-        root.join("program"),
-        compiler.clone(),
-    );
-    let inputs = hirsel_driver_fixtures::native_source_inputs(
-        "pub fn main() -> Result[(), Exit] { Ok(()) }",
-        &root,
-    );
-    let request = source_request(inputs, &root);
-    let entry = request.entry.clone().unwrap();
-    let mut driver = Driver::new(identity);
-    let checked = driver.check(request, &mut Meter::new(false)).unwrap();
-    assert!(checked.accepted(), "{:?}", checked.diagnostics);
-    let reached = checked.reachable_recipe(&entry, &options).unwrap();
-    let store = CodeStore::cache(&compiler).unwrap();
-    let recipe = checked
-        .publish_release(&entry, &reached, &options, &store, 0)
-        .unwrap()
-        .root()
-        .to_string();
+    let cache = CodeStore::cache(&compiler).unwrap();
+    let recipe = offline_fixture(&release, &cache);
     let env = offline_deploy(&[path, "--recipe", &recipe]).unwrap();
     assert_eq!(
         env.result_ref()["roots"][0]["recipe_resolved"],

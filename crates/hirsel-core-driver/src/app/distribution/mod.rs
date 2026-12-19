@@ -11,7 +11,7 @@ pub use hirsel_code_admission::app::distribution::{
     SiteBindings, precedence,
 };
 use hirsel_code_admission::app::distribution::{
-    DeclarationDigest, Hash, Input, Output, Publication, PublicationCeiling, PublicationInput,
+    DeclarationDigest, Hash, Output, Publication, PublicationCeiling, PublicationInput,
     Requirements, Result, SiteKind, hash,
 };
 use sha2::{Digest, Sha256};

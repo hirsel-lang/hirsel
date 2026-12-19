@@ -256,3 +256,88 @@ fn reply(client: &mut UnixStream, answer: Answer) {
         .unwrap();
     client.write_all(&bytes).unwrap();
 }
+
+#[test]
+fn update_decision_reopens_native_plan_and_refuses_changed_lock() {
+    use hirsel_cli_args::{Action, Invocation, parse};
+    const CHILD: &str = "HIRSEL_TEST_UPDATE_RESUME";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = crate::operator_cli::config::native_cli().unwrap();
+        let output = hirsel_test_platform::process::command()
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .env("HIRSEL_NATIVE_CLI", native.path)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains("plan_digest_mismatch"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    crate::operator_cli::app_fixture::workspace(
+        Path::new("."),
+        &[crate::operator_cli::app_fixture::Member::plain("api")],
+        &["app.host(api)".into()],
+    );
+    let native = crate::operator_cli::config::native_cli().unwrap();
+    let plan = native
+        .command()
+        .args(["update", "--plan", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stdout)
+    );
+    let saved: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let digest = saved["result"]["plan_digest"].as_str().unwrap();
+    std::fs::write("review.json", plan.stdout).unwrap();
+    let resume = |verdict: &str| {
+        std::fs::write(
+            "decision.hcfg",
+            format!(
+                r#"host_v1.Decision(plan_digest: "{digest}", verdict: {verdict}, entries: [])"#
+            ),
+        )
+        .unwrap();
+        let Action::Invoke(Invocation::Decide(req)) = parse(
+            [
+                "op",
+                "decide",
+                "@review.json",
+                "--decision",
+                "decision.hcfg",
+                "--json",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        decide(crate::TEST_COMPILER, req)
+    };
+    let mut altered = saved.clone();
+    altered["result"]["plan"]["lock"]["changed"] = false.into();
+    std::fs::write("review.json", altered.to_string()).unwrap();
+    assert_ne!(resume("Approve"), 0);
+    assert!(!Path::new("hirsel.lock").exists());
+    std::fs::write("review.json", saved.to_string()).unwrap();
+    assert_eq!(resume("Refuse"), 0);
+    assert!(!Path::new("hirsel.lock").exists());
+    assert_eq!(resume("Approve"), 0);
+    let lock = std::fs::read("hirsel.lock").unwrap();
+    assert_eq!(resume("Approve"), 2);
+    assert_eq!(std::fs::read("hirsel.lock").unwrap(), lock);
+}

@@ -336,7 +336,7 @@ pub(super) fn resolve_identify_read() {
         document(&out.stdout, exit)
     };
     let unknown = run(&["no-such-command", "--json"], 2);
-    let (master, slave) = hirsel_driver_fixtures::pty();
+    let (master, slave) = crate::operator_cli::app_fixture::pty();
     let status = cli(&["no-such-command", "--json"])
         .stdin(slave.try_clone().unwrap())
         .stderr(slave.try_clone().unwrap())

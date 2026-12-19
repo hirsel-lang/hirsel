@@ -326,6 +326,7 @@ pub struct CheckedPlan {
 }
 
 pub mod distribution;
+pub mod native;
 
 impl Span {
     pub fn error(&self, category: &str, message: impl Into<String>) -> Diagnostic {

@@ -1,11 +1,12 @@
-use crate::registry_publish::apps as registry_apps;
+pub use hirsel_code_admission::app::distribution::delivery::{file, stage};
+use hirsel_code_admission::app::distribution::registry as registry_apps;
 use hirsel_core_driver::app::{
     Discovery, Evaluator, Selection, discover_with_sources,
     distribution::{AppRoot, Portable, ReleaseStatement, Reopened},
 };
 use hirsel_core_ids::hex;
 use hirsel_pkg::{
-    package_content::{ARCHIVE_LIMIT, Root},
+    package_content::Root,
     package_manifest::{GitSource, git_rev_rule},
     package_store::Transport,
 };
@@ -14,38 +15,10 @@ use hirsel_pkg_registry::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::{Read, Write};
+
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-pub fn file(path: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let input = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)?;
-    if !input.metadata()?.is_file() {
-        return Err("expected regular App archive".into());
-    }
-    let mut bytes = Vec::new();
-    input
-        .take(ARCHIVE_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > ARCHIVE_LIMIT {
-        return Err("App archive exceeds 512 MiB".into());
-    }
-    Ok(bytes)
-}
-
-/// Write one supplied App file below `dir`. A repeated or colliding destination refuses.
-pub fn stage(dir: &Path, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
-    let p = dir.join(name);
-    std::fs::create_dir_all(p.parent().unwrap())
-        .and_then(|()| File::create_new(p)?.write_all(bytes))
-        .map_err(|e| format!("{name}: {e}"))
-}
 
 pub fn capture(e: &mut Evaluator, dir: &Path, sources: PackageSources) -> Result<Portable> {
     let Discovery::Composition(c) = discover_with_sources(dir, Path::new("app.hirsel"), sources)?
@@ -221,7 +194,9 @@ pub(crate) fn reopen_file_at(
         file = Some(verify(s, wire, proof).map_err(|e| e.to_string())?);
         Ok(())
     })?;
-    let prefix = file.map(|f| f.finish(&app.content)).transpose()?;
+    let prefix = file
+        .map(|f| f.finish(app.content.libraries().map(|(root, _)| root)))
+        .transpose()?;
     Ok((app, prefix))
 }
 
@@ -245,10 +220,7 @@ pub(crate) fn reopen_logged(
     {
         return Err("App archive differs from logged release".into());
     }
-    registry_apps::check_libraries(status, &app.content)?;
+    registry_apps::check_libraries(status, app.content.libraries().map(|(root, _)| root))?;
     app.release = Some(expected.clone());
     Ok(app)
 }
-
-mod review;
-pub use review::{Floor, Previous};

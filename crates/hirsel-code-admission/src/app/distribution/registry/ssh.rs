@@ -2,19 +2,19 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
 
-pub(crate) const NAMESPACE: &str = "hirsel-intent";
-pub(crate) const ED25519: &str = "ssh-ed25519";
-pub(crate) const SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
+pub const NAMESPACE: &str = "hirsel-intent";
+pub const ED25519: &str = "ssh-ed25519";
+pub const SK_ED25519: &str = "sk-ssh-ed25519@openssh.com";
 
-pub(crate) fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+pub fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend((bytes.len() as u32).to_be_bytes());
     out.extend(bytes);
 }
 
-pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
+pub struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
-    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.0.len() < n {
             return None;
         }
@@ -23,32 +23,32 @@ impl<'a> Reader<'a> {
         Some(head)
     }
 
-    pub(crate) fn byte(&mut self) -> Option<u8> {
+    pub fn byte(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
 
-    pub(crate) fn u32(&mut self) -> Option<u32> {
+    pub fn u32(&mut self) -> Option<u32> {
         Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
     }
 
-    pub(crate) fn string(&mut self) -> Option<&'a [u8]> {
+    pub fn string(&mut self) -> Option<&'a [u8]> {
         let n = self.u32()? as usize;
         self.take(n)
     }
 
-    pub(crate) fn done(&self) -> bool {
+    pub fn done(&self) -> bool {
         self.0.is_empty()
     }
 }
 
-pub(crate) fn ed25519_blob(key: &[u8]) -> Vec<u8> {
+pub fn ed25519_blob(key: &[u8]) -> Vec<u8> {
     let mut blob = Vec::new();
     put_string(&mut blob, ED25519.as_bytes());
     put_string(&mut blob, key);
     blob
 }
 
-pub(crate) fn blob_subject(blob: &[u8]) -> Option<Value> {
+pub fn blob_subject(blob: &[u8]) -> Option<Value> {
     let mut r = Reader(blob);
     let kind = r.string()?;
     let key = r.string().filter(|key| key.len() == 32)?;
@@ -66,7 +66,7 @@ pub(crate) fn blob_subject(blob: &[u8]) -> Option<Value> {
     r.done().then_some(subject)
 }
 
-pub(crate) fn signed_data(namespace: &str, msg: &[u8]) -> Vec<u8> {
+pub fn signed_data(namespace: &str, msg: &[u8]) -> Vec<u8> {
     let mut data = b"SSHSIG".to_vec();
     put_string(&mut data, namespace.as_bytes());
     put_string(&mut data, b"");
@@ -75,7 +75,7 @@ pub(crate) fn signed_data(namespace: &str, msg: &[u8]) -> Vec<u8> {
     data
 }
 
-pub(crate) fn sshsig(public: &[u8], namespace: &str, signature: &[u8]) -> Vec<u8> {
+pub fn sshsig(public: &[u8], namespace: &str, signature: &[u8]) -> Vec<u8> {
     let mut blob = b"SSHSIG".to_vec();
     blob.extend(1u32.to_be_bytes());
     put_string(&mut blob, public);
@@ -86,14 +86,14 @@ pub(crate) fn sshsig(public: &[u8], namespace: &str, signature: &[u8]) -> Vec<u8
     blob
 }
 
-pub(crate) fn ed25519_signature(sig: &[u8]) -> Vec<u8> {
+pub fn ed25519_signature(sig: &[u8]) -> Vec<u8> {
     let mut blob = Vec::new();
     put_string(&mut blob, ED25519.as_bytes());
     put_string(&mut blob, sig);
     blob
 }
 
-pub(crate) fn fingerprint(subject: &Value) -> String {
+pub fn fingerprint(subject: &Value) -> String {
     let key = |at: usize| {
         subject[at]
             .as_str()
@@ -115,7 +115,7 @@ pub(crate) fn fingerprint(subject: &Value) -> String {
     format!("{kind} {}", sha256_fingerprint(&bytes))
 }
 
-pub(crate) fn sha256_fingerprint(bytes: &[u8]) -> String {
+pub fn sha256_fingerprint(bytes: &[u8]) -> String {
     let encoded = BASE64.encode(Sha256::digest(bytes));
     format!("SHA256:{}", encoded.trim_end_matches('='))
 }
