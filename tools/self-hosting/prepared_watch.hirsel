@@ -60,45 +60,107 @@ fn stamp_dir(d: Dir, path: String) -> DirStamp waits {
 type PlanCapture {
     capture: Bytes,
     standard: bool,
-    files: List[String],
 }
 
-fn plan_member_capture(
+fn capture_refused(a: driver_call.Answer) -> render.Output {
+    let shown = match string.from_utf8(clone(a.err)) { Ok(take s) => take s, Error(_) => "capture failed\n" }
+    let code: u8 = if a.status == 65 { 1 } else { 70 }
+    render.Output(status: code, out: "", err: take shown)
+}
+
+// JSON carries the bare message a one-shot check reports, without the text prefix.
+fn plan_error_message(err: String) -> String {
+    let trimmed = string.trim(err)
+    match string.strip_prefix(trimmed, "hirsel: ") {
+        Some(rest) => clone(rest),
+        None => clone(trimmed),
+    }
+}
+
+fn unreadable_plan() -> render.Output {
+    render.Output(status: 70, out: "", err: "hirsel: unreadable capture plan\n")
+}
+
+fn is_store_key(path: String) -> bool {
+    if string.byte_len(path) != 71 || !string.starts_with(path, "@store/") { return false }
+    let b = string.as_bytes(path)
+    for i in 7u64 .. 71 {
+        let ch = b[i]
+        if !((ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'f')) { return false }
+    }
+    true
+}
+
+fn open_store(pkg_store: Option[String]) -> Result[Dir, render.Output] waits {
+    let opened = match view pkg_store {
+        Some(dir_path) => match driver_call.open_readonly_dir(clone(dir_path)) {
+            Ok((dir, _, _)) => Some(dir),
+            Error(_) => None,
+        },
+        None => match driver_call.open_default_store() {
+            Ok(dir) => Some(dir),
+            Error(_) => None,
+        },
+    }
+    match opened {
+        Some(dir) => Ok(dir),
+        None => Error(render.Output(status: 1, out: "", err: "hirsel: cannot open package store\n")),
+    }
+}
+
+fn bad_archive(request: String) -> render.Output {
+    render.Output(status: 1, out: "", err: "hirsel: invalid archive request \(request)\n")
+}
+
+// Archive requests name a pinned head and a workspace-relative archive file;
+// its verified contents enter the capture under their store keys.
+fn capture_archive(
+    d: Dir,
+    request: String,
+    mut contents: Map[String, Bytes],
+    mut files: List[String],
+) -> Result[(), render.Output] waits {
+    let b = string.as_bytes(request)
+    if list.len(b) <= 72 || b[71] != b'/' { return Error(bad_archive(request)) }
+    let Some(pin) = pkg_archive_core.parse_root_str(string.slice(request, 0, 71)) else { return Error(bad_archive(request)) }
+    let path = clone(string.slice(request, 72, list.len(b)))
+    if !watch_cli.relative_path(path) { return Error(bad_archive(request)) }
+    watch_cli.add_unique(mut files, clone(path))
+    let mut raw: Bytes = []
+    if let Error(_) = std.file.read_bounded(d, mut raw, clone(path), pkg_archive_core.ARCHIVE_LIMIT) {
+        return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read archive \(path)\n"))
+    }
+    let mut archive = pkg_archive_core.verify_package_archive(raw, pkg_archive_core.ARCHIVE_LIMIT, pkg_archive_core.PACKAGE_LIMIT)
+        ?=> |why| render.Output(status: 1, out: "", err: "hirsel: archive \(path): \(why)\n")
+    if archive.head != pin { return Error(bad_archive(request)) }
+    while let Some((root, take content)) = list.pop(mut archive.entries) {
+        let pkg_archive_core.DecodedContent(raw: take data, ..) = take content
+        map.insert(mut contents, "@store/\(watch_cli.hex_digest(root))", take data)
+    }
+    Ok(())
+}
+
+// One capture-paths round with the words, lock rule, archives and store keys
+// the driver uses for the same request, so watched inputs are the inputs the
+// check actually read. Each local path enters `files` before it is read, so a
+// missing source stays watched for its recreation.
+fn plan_round(
     d: Dir,
     launcher: prepared_run.Launcher,
     member: String,
-    tests: bool,
-) -> Result[PlanCapture, render.Output] waits {
-    let mut root: Bytes = list.new()
-    if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
-        return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
-    }
-    let mut capture: Bytes = list.new()
-    let mut files: List[String] = ["hirsel.hcfg"]
-    watch_cli.capture_record(mut capture, "hirsel.hcfg", root)
-    let mut w1: List[String] = ["capture-paths", "--package", clone(member), watch_cli.hex_digest(std.sha256.hash(capture))]
-    if tests { list.push(mut w1, "--test-run") }
-    let a1 = driver_call.call(launcher, w1, capture)?
-    if a1.status != 0 {
-        let shown = match string.from_utf8(clone(a1.err)) { Ok(take s) => take s, Error(_) => "capture failed\n" }
-        let code: u8 = if a1.status == 65 { 1 } else { 70 }
-        return Error(render.Output(status: code, out: "", err: take shown))
-    }
-    let Some((head1, listed1)) = watch_cli.parse_plan_lines(a1.out, "manifests") else {
-        return Error(render.Output(status: 70, out: "", err: "hirsel: unreadable capture plan\n"))
-    }
-    if head1 != "manifests" {
-        return Error(render.Output(status: 70, out: "", err: "hirsel: unreadable capture plan\n"))
-    }
-    for path in listed1 {
-        watch_cli.add_unique(mut files, clone(path))
-        let mut data: Bytes = list.new()
-        if let Error(_) = std.file.read(d, mut data, clone(path)) {
-            return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)\n"))
-        }
-        watch_cli.capture_record(mut capture, path, data)
-    }
-    if list.is_empty(listed1) {
+    mode: String,
+    pkg_store: Option[String],
+    mut capture: Bytes,
+    head: String,
+    mut files: List[String],
+) -> Result[String, render.Output] waits {
+    let mut words: List[String] = ["capture-paths", "--package", clone(member), watch_cli.hex_digest(std.sha256.hash(capture))]
+    if !string.is_empty(mode) { list.push(mut words, clone(mode)) }
+    if head == "sources" { list.push(mut words, "--sources") }
+    let answer = driver_call.call(launcher, words, capture)?
+    if answer.status != 0 { return Error(capture_refused(answer)) }
+    let Some((got, listed)) = watch_cli.parse_plan_lines(answer.out, head) else { return Error(unreadable_plan()) }
+    if got == "manifests" && list.is_empty(listed) {
         let mut lock: Bytes = []
         match std.file.read(d, mut lock, "hirsel.lock") {
             Ok(()) => {
@@ -109,31 +171,67 @@ fn plan_member_capture(
             Error(_) => return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.lock\n")),
         }
     }
-    let mut w2: List[String] = ["capture-paths", "--package", clone(member), watch_cli.hex_digest(std.sha256.hash(capture))]
-    if tests { list.push(mut w2, "--test-run") }
-    list.push(mut w2, "--sources")
-    let a2 = driver_call.call(launcher, w2, capture)?
-    if a2.status != 0 {
-        let shown = match string.from_utf8(clone(a2.err)) { Ok(take s) => take s, Error(_) => "capture failed\n" }
-        let code: u8 = if a2.status == 65 { 1 } else { 70 }
-        return Error(render.Output(status: code, out: "", err: take shown))
+    let stored = !string.is_empty(mode)
+    let mut contents: Map[String, Bytes] = map.new()
+    if stored {
+        for path in listed {
+            if let Some(request) = string.strip_prefix(path, "@archive/") {
+                capture_archive(d, request, mut contents, mut files)?
+            }
+        }
     }
-    let Some((head2, listed2)) = watch_cli.parse_plan_lines(a2.out, "sources") else {
-        return Error(render.Output(status: 70, out: "", err: "hirsel: unreadable capture plan\n"))
-    }
-    let uses_std = head2 == "sources std@1"
-    if !uses_std && head2 != "sources" {
-        return Error(render.Output(status: 70, out: "", err: "hirsel: unreadable capture plan\n"))
-    }
-    for path in listed2 {
-        watch_cli.add_unique(mut files, clone(path))
+    let mut store_dir: Option[Dir] = None
+    for path in listed {
+        if stored && string.starts_with(path, "@archive/") { continue }
         let mut data: Bytes = list.new()
-        if let Error(_) = std.file.read(d, mut data, clone(path)) {
-            return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)\n"))
+        if stored && is_store_key(path) {
+            if let Some(take entry) = map.remove(mut contents, path) {
+                watch_cli.capture_record(mut capture, path, entry)
+                continue
+            }
+            let sdir = match store_dir {
+                Some(sd) => sd,
+                None => {
+                    let sd = open_store(pkg_store)?
+                    store_dir = Some(sd)
+                    sd
+                },
+            }
+            let hex_part = string.slice(path, 7, 71)
+            if let Error(_) = std.file.read(sdir, mut data, "\(string.slice(hex_part, 0, 2))/\(string.slice(hex_part, 2, 64))") {
+                return Error(render.Output(status: 1, out: "", err: "hirsel: missing package store entry sha256:\(hex_part)\n"))
+            }
+        } else {
+            watch_cli.add_unique(mut files, clone(path))
+            if let Error(_) = std.file.read(d, mut data, clone(path)) {
+                return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)\n"))
+            }
         }
         watch_cli.capture_record(mut capture, path, data)
     }
-    Ok(PlanCapture(capture: take capture, standard: uses_std, files: take files))
+    Ok(got)
+}
+
+fn plan_member_capture(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    member: String,
+    mode: String,
+    pkg_store: Option[String],
+    mut files: List[String],
+) -> Result[PlanCapture, render.Output] waits {
+    watch_cli.add_unique(mut files, "hirsel.hcfg")
+    let mut root: Bytes = list.new()
+    if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
+        return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
+    }
+    let mut capture: Bytes = list.new()
+    watch_cli.capture_record(mut capture, "hirsel.hcfg", root)
+    let manifests = plan_round(d, launcher, clone(member), clone(mode), clone(pkg_store), mut capture, "manifests", mut files)?
+    if manifests != "manifests" { return Error(unreadable_plan()) }
+    let sources = plan_round(d, launcher, member, mode, pkg_store, mut capture, "sources", mut files)?
+    if sources != "sources" && sources != "sources std@1" { return Error(unreadable_plan()) }
+    Ok(PlanCapture(capture: take capture, standard: sources == "sources std@1"))
 }
 
 fn discover_members(d: Dir, launcher: prepared_run.Launcher) -> Result[List[String], render.Output] waits {
@@ -196,6 +294,7 @@ fn snapshot_changed(d: Dir, snap: Snapshot) -> bool waits {
 }
 
 fn record_watched_paths(
+    prefix: String,
     files: List[String],
     mut watched_files: List[String],
     mut watched_dirs: List[String],
@@ -203,9 +302,92 @@ fn record_watched_paths(
     watch_cli.add_unique(mut watched_files, "hirsel.hcfg")
     watch_cli.add_unique(mut watched_dirs, "")
     for p in files {
-        watch_cli.add_unique(mut watched_files, clone(p))
-        let parent = watch_cli.parent_dir(p)
-        watch_cli.add_unique(mut watched_dirs, clone(parent))
+        let at = if string.is_empty(prefix) { clone(p) } else { "\(prefix)/\(p)" }
+        watch_cli.add_unique(mut watched_dirs, watch_cli.parent_dir(at))
+        watch_cli.add_unique(mut watched_files, take at)
+    }
+}
+
+// A member whose plan failed is watched through its manifest and directory so
+// that creating or repairing either re-runs the check.
+fn record_recovery_paths(member: String, mut watched_files: List[String], mut watched_dirs: List[String]) {
+    watch_cli.add_unique(mut watched_files, "hirsel.hcfg")
+    watch_cli.add_unique(mut watched_dirs, "")
+    if !watch_cli.is_root_operand(member) {
+        watch_cli.add_unique(mut watched_dirs, clone(member))
+        watch_cli.add_unique(mut watched_files, "\(member)/hirsel.hcfg")
+    }
+}
+
+fn request_package_store(commands: List[table.Command], request: parse.Request) -> Option[String] {
+    for given in request.options {
+        if commands[request.command].options[given.option].names[0] == "--package-store" {
+            return clone(given.value)
+        }
+    }
+    None
+}
+
+// Records the inputs of a check that the driver serves itself (offline,
+// frozen, locked or an explicit package store): the same members and the
+// same `--check` capture plan, so source edits re-run it like a plain watch.
+fn record_request_inputs(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    inner: parse.Request,
+    prefix: String,
+    mut watched_files: List[String],
+    mut watched_dirs: List[String],
+) waits {
+    let pkg_store = request_package_store(commands, inner)
+    let json = parse.has_option(commands, inner, "--json")
+    watch_cli.add_unique(mut watched_files, "hirsel.hcfg")
+    watch_cli.add_unique(mut watched_dirs, "")
+    if json && parse.has_option(commands, inner, "--workspace") {
+        return
+    }
+    let member = match inner.positional {
+        None => ".",
+        Some(given) => watch_cli.clean_member_operand(given),
+    }
+    let mut members: List[String] = list.new()
+    if watch_cli.is_root_operand(member) {
+        let Ok(listed) = discover_members(d, launcher) else { return }
+        for m in listed {
+            record_watched_paths(prefix, ["\(m)/hirsel.hcfg"], mut watched_files, mut watched_dirs)
+        }
+        if list.is_empty(listed) {
+            list.push(mut members, ".")
+        } else if json {
+            return
+        } else {
+            members = clone(listed)
+        }
+    } else {
+        if !watch_cli.relative_path(member) { return }
+        let mut cwd_manifest: Bytes = list.new()
+        if let Error(_) = std.file.read(d, mut cwd_manifest, "hirsel.hcfg") {
+            if string.is_empty(prefix) {
+                if let Ok((sub, _, _)) = driver_call.open_readonly_dir(clone(member)) {
+                    let mut at_sub = clone(inner)
+                    at_sub.positional = None
+                    record_recovery_paths(member, mut watched_files, mut watched_dirs)
+                    record_request_inputs(sub, launcher, commands, at_sub, member, mut watched_files, mut watched_dirs)
+                    return
+                }
+            }
+        }
+        list.push(mut members, member)
+    }
+    for m in members {
+        let mut files: List[String] = list.new()
+        let planned = plan_member_capture(d, launcher, clone(m), "--check", clone(pkg_store), mut files)
+        record_watched_paths(prefix, files, mut watched_files, mut watched_dirs)
+        if let Error(_) = planned {
+            let at = if string.is_empty(prefix) { clone(m) } else if watch_cli.is_root_operand(m) { clone(prefix) } else { "\(prefix)/\(m)" }
+            record_recovery_paths(at, mut watched_files, mut watched_dirs)
+        }
     }
 }
 
@@ -299,17 +481,14 @@ fn check_one_cached(
     mut watched_files: List[String],
     mut watched_dirs: List[String],
 ) -> render.Output waits {
-    let planned = match plan_member_capture(d, launcher, clone(member), false) {
+    let mut files: List[String] = list.new()
+    let planned = match plan_member_capture(d, launcher, clone(member), "", None, mut files) {
         Ok(take p) => take p,
         Error(take o) => {
-            watch_cli.add_unique(mut watched_files, "hirsel.hcfg")
-            watch_cli.add_unique(mut watched_dirs, "")
-            if !watch_cli.is_root_operand(member) {
-                watch_cli.add_unique(mut watched_dirs, clone(member))
-                watch_cli.add_unique(mut watched_files, "\(member)/hirsel.hcfg")
-            }
+            record_watched_paths("", files, mut watched_files, mut watched_dirs)
+            record_recovery_paths(member, mut watched_files, mut watched_dirs)
             if json {
-                let q = watch_cli.json_quoted(clone(string.trim(o.err)))
+                let q = watch_cli.json_quoted(plan_error_message(o.err))
                 return render.Output(
                     status: o.status,
                     out: "{\"v\":2,\"command\":\"check\",\"contract\":\"read\",\"exit\":\(o.status),\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"compiler\",\"code\":\"failed\",\"message\":\(q)}],\"error\":{\"code\":\"failed\",\"exit_class\":\"negative\",\"message\":\(q),\"retry\":\"none\"},\"next\":[]}\n",
@@ -319,7 +498,7 @@ fn check_one_cached(
             return take o
         },
     }
-    record_watched_paths(planned.files, mut watched_files, mut watched_dirs)
+    record_watched_paths("", files, mut watched_files, mut watched_dirs)
     let std_bytes = match read_std_capture(t, planned.standard) {
         Ok(take b) => take b,
         Error(take o) => return take o,
@@ -360,8 +539,7 @@ fn run_check_cycle(
     let ws_flag = parse.has_option(commands, inner, "--workspace")
     if !watch_cli.check_simple_flags(commands, inner) {
         let mut fixtures: List[prepared_run.HeldFixture] = list.new()
-        watch_cli.add_unique(mut watched_files, "hirsel.hcfg")
-        watch_cli.add_unique(mut watched_dirs, "")
+        record_request_inputs(d, launcher, commands, inner, "", mut watched_files, mut watched_dirs)
         return match driver.serve(d, t, launcher, commands, clone(inner), mut fixtures) {
             driver.Shown(take o) => take o,
             _ => render.Output(status: 70, out: "", err: "hirsel: check --watch expected direct check output\n"),
@@ -385,7 +563,7 @@ fn run_check_cycle(
                 watch_cli.add_unique(mut watched_files, "hirsel.hcfg")
                 watch_cli.add_unique(mut watched_dirs, "")
                 if json {
-                    let q = watch_cli.json_quoted(clone(string.trim(o.err)))
+                    let q = watch_cli.json_quoted(plan_error_message(o.err))
                     return render.Output(
                         status: o.status,
                         out: "{\"v\":2,\"command\":\"check\",\"contract\":\"read\",\"exit\":\(o.status),\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"Refused\",\"effect\":\"none\"},\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"compiler\",\"code\":\"failed\",\"message\":\(q)}],\"error\":{\"code\":\"failed\",\"exit_class\":\"negative\",\"message\":\(q),\"retry\":\"none\"},\"next\":[]}\n",
@@ -438,6 +616,7 @@ fn run_check_cycle(
 fn discover_test_watch_paths(
     d: Dir,
     launcher: prepared_run.Launcher,
+    commands: List[table.Command],
     inner: parse.Request,
     mut watched_files: List[String],
     mut watched_dirs: List[String],
@@ -453,9 +632,9 @@ fn discover_test_watch_paths(
             watch_cli.add_unique(mut watched_dirs, clone(member))
             watch_cli.add_unique(mut watched_files, "\(member)/hirsel.hcfg")
         }
-        if let Ok(planned) = plan_member_capture(d, launcher, member, true) {
-            record_watched_paths(planned.files, mut watched_files, mut watched_dirs)
-        }
+        let mut files: List[String] = list.new()
+        let _ = plan_member_capture(d, launcher, member, "--test-run", request_package_store(commands, inner), mut files)
+        record_watched_paths("", files, mut watched_files, mut watched_dirs)
     }
 }
 
@@ -515,7 +694,7 @@ pub fn serve(
             emit_output(out, err, take output)
             take s
         } else {
-            discover_test_watch_paths(d, launcher, inner, mut watched_files, mut watched_dirs)
+            discover_test_watch_paths(d, launcher, commands, inner, mut watched_files, mut watched_dirs)
             let s = build_snapshot(d, watched_files, watched_dirs)
             let mut fixtures: List[prepared_run.HeldFixture] = list.new()
             match driver.serve(d, t, launcher, commands, clone(inner), mut fixtures) {

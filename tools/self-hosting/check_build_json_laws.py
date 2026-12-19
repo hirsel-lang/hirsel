@@ -17,6 +17,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -359,6 +361,111 @@ def verify_live_test_fixtures_and_parallel(*, require_repo_wasm_laws: bool = Fal
         assert doc_to["result"]["tests"][1]["repro"] == "hirsel test app --exact local/app@1/laws/b_hang --test-timeout 1 --rerun"
 
 
+def _watch_verdict(doc):
+    diags = sorted((d.get("rule"), d.get("message")) for d in doc["diagnostics"])
+    accepted = doc["result"]["accepted"] if isinstance(doc["result"], dict) else None
+    return doc["exit"], doc["outcome"]["kind"], accepted, diags
+
+
+class _Watch:
+    def __init__(self, args, cwd):
+        self.proc = subprocess.Popen(
+            [str(_hirsel_path()), *args], cwd=cwd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        self.buf = b""
+
+    def next_doc(self, timeout):
+        deadline = time.monotonic() + timeout
+        fd = self.proc.stdout.fileno()
+        while b"\n" not in self.buf:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                return None
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                rc = self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+                raise AssertionError("watch did not exit on SIGINT")
+            assert rc == 130, rc
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def _write_library(directory: Path, source: str, lock: bool) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = PACKAGE_MANIFEST.replace('    program: Some(Program(module: Some("main"), grants: Some([]))),\n', "")
+    assert manifest != PACKAGE_MANIFEST
+    (directory / "hirsel.hcfg").write_text(manifest)
+    if lock:
+        (directory / "hirsel.lock").write_text(PACKAGE_LOCK)
+    (directory / "main.hirsel").write_text(source)
+
+
+def verify_live_check_watch() -> None:
+    """Every material edit yields a fresh-equal envelope under plain and driver-served
+    (`--offline`) watches; a comment-only save yields none and leaves the watch alive."""
+    body = lambda expr: f"pub fn value() -> u64 {{ {expr} }}\n"
+    edits = [
+        ("in-place type error", lambda f: f.write_text(body("true"))),
+        ("atomic rename repair", lambda f: _atomic_write(f, body("42u64"))),
+        ("equal-length edit", lambda f: f.write_text(body("43u64"))),
+        ("ignored comment", lambda f: f.write_text(body("43u64") + "// note\n")),
+        ("syntax error", lambda f: f.write_text(body("43u64 +"))),
+        ("delete source", lambda f: f.unlink()),
+        ("recreate source", lambda f: _atomic_write(f, body("44u64"))),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        for layout in ("package", "member"):
+            for opts in ([], ["--offline"]):
+                ws = Path(tmp) / f"{layout}{'-'.join([''] + [o.strip('-') for o in opts])}"
+                if layout == "package":
+                    _write_library(ws, body("41u64"), True)
+                    operand, src = ".", ws / "main.hirsel"
+                else:
+                    ws.mkdir()
+                    (ws / "hirsel.hcfg").write_text('pkg_v1.Workspace(members: ["app"])\n')
+                    (ws / "hirsel.lock").write_text(PACKAGE_LOCK.replace('dir: "."', 'dir: "app"'))
+                    _write_library(ws / "app", body("41u64"), False)
+                    operand, src = "app", ws / "app/main.hirsel"
+                fresh = lambda: _run(["check", operand, "--json", *opts], ws)
+                watch = _Watch(["check", operand, "--watch", "--json", *opts], ws)
+                try:
+                    rc, out, _ = fresh()
+                    first = watch.next_doc(60)
+                    assert first is not None, (layout, opts, "no initial result")
+                    assert _watch_verdict(first) == _watch_verdict(json.loads(out)), (layout, opts, first, out)
+                    assert first["exit"] == 0, (layout, opts, first)
+                    for name, edit in edits:
+                        time.sleep(0.1)
+                        edit(src)
+                        if name == "ignored comment":
+                            assert watch.next_doc(1.5) is None, (layout, opts, name)
+                            continue
+                        got = watch.next_doc(30)
+                        assert got is not None, (layout, opts, name, "no result after edit")
+                        rc, out, _ = fresh()
+                        want = json.loads(out)
+                        assert rc == want["exit"] and _watch_verdict(got) == _watch_verdict(want), (layout, opts, name, got, want)
+                finally:
+                    watch.close()
+
+
 def verify_all(
     workspace_member: str = "hirsel-source",
     *,
@@ -373,6 +480,7 @@ def verify_all(
         verify_compiler_workspace(workspace_member)
         verify_live_build_and_recipe()
         verify_live_test_fixtures_and_parallel(require_repo_wasm_laws=require_repo_wasm_laws)
+        verify_live_check_watch()
         lsp_dev_laws.verify_lsp(resolved)
     finally:
         _ACTIVE_HIRSEL = prior
