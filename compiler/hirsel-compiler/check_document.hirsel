@@ -27,11 +27,11 @@ fn at_call(
     match c.tys[int.widen(ty)] {
         types.OptionOf(t) => {
             let item = at_call(m, mut c, ps, args, t)?
-            Ok(intern(mut c, types.OptionOf(item)))
+            Ok(opt_of(mut c, item))
         }
         types.ResultOf(ok: t, err: err) => {
             let item = at_call(m, mut c, ps, args, t)?
-            Ok(intern(mut c, types.ResultOf(ok: item, err: err)))
+            Ok(res_of(mut c, item, err))
         }
         types.CompactRef(name: name, indexed: indexed, region: r) if r != source.syntax.NO_TOKEN => {
             for j in low(ps) .. high(ps) {
@@ -249,17 +249,27 @@ fn document_index_input(
 // As Rust: a tuple whose items each view a local or a field path of one, or are call results
 // beside such a view, is a tuple of views, and its parts bind views. So is a tuple of list
 // elements and plain values with an element that owns storage.
-fn view_tuple(m: source.syntax.Module, c: Ctx, r: source.syntax.Range) -> bool {
-    if element_tuple(m, c, r) { return true }
+fn view_tuple(m: source.syntax.Module, c: Ctx, w: Flow, r: source.syntax.Range) -> bool {
+    if element_tuple(m, c, w, r) { return true }
     let mut views = false
     for i in low(r) .. high(r) {
-        match source.syntax.expr(m, m.args[i].value) {
+        let item = m.args[i]
+        match source.syntax.expr(m, item.value) {
             Moved(mode: md, operand: v, ..) => {
                 if md != source.syntax.VIEW || !local_path(m, c, v) { return false }
                 views = true
             }
-            Call(..) => if m.args[i].mode != source.syntax.PLAIN { return false },
-            _ => return false,
+            Call(..) => if item.mode != source.syntax.PLAIN { return false },
+            _ => if item.mode != source.syntax.PLAIN {
+                return false
+            } else if types.plain(m, c.tys, c.field_ty, c.types[int.widen(item.value.index)]) {
+                ()
+            } else if indexed_part(m, c, w, item.value)
+                || borrowed(m, c, w, item.value) && !owned_field(m, c, w, item.value) {
+                views = true
+            } else {
+                return false
+            },
         }
     }
     views || r.len == 0
@@ -275,16 +285,13 @@ fn local_path(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool 
 }
 
 // Whether every item of a tuple is a list element or a plain value, and some element owns storage.
-fn element_tuple(m: source.syntax.Module, c: Ctx, r: source.syntax.Range) -> bool {
+fn element_tuple(m: source.syntax.Module, c: Ctx, w: Flow, r: source.syntax.Range) -> bool {
     let mut owned = false
     for i in low(r) .. high(r) {
         let item = m.args[i]
         let plain = types.plain(m, c.tys, c.field_ty, c.types[int.widen(item.value.index)])
         if item.mode != source.syntax.PLAIN { return false }
-        let indexed = match source.syntax.expr(m, item.value) {
-            Index(..) => true,
-            _ => false,
-        }
+        let indexed = indexed_part(m, c, w, item.value)
         if !indexed && !plain { return false }
         owned = owned || !plain
     }
@@ -304,7 +311,7 @@ fn walk_subject(m: source.syntax.Module, mut c: Ctx, mut w: Flow, e: source.synt
                 break
             }
         }
-        if view_tuple(m, c, r) {
+        if view_tuple(m, c, w, r) {
             c.kind[int.widen(e.index)] = VIEW_BINDING
             readers = true
         }
@@ -314,7 +321,25 @@ fn walk_subject(m: source.syntax.Module, mut c: Ctx, mut w: Flow, e: source.synt
             }
             return Ok(true)
         }
+        let mut mixed = false
+        for i in low(r) .. high(r) {
+            if let Moved(mode: md, ..) = source.syntax.expr(m, m.args[i].value) {
+                if md == source.syntax.VIEW { mixed = true }
+            }
+        }
+        if mixed {
+            for i in low(r) .. high(r) {
+                let v = m.args[i].value
+                let item_moving = match source.syntax.expr(m, v) {
+                    Moved(mode: md, ..) if md == source.syntax.VIEW => false,
+                    _ => true,
+                }
+                if !walk(m, mut c, mut w, v, item_moving)? { return Ok(false) }
+            }
+            return Ok(true)
+        }
     }
+    if view_tuple_branch(m, c, w, e) { mark_view_tuples(m, mut c, e) }
     walk(m, mut c, mut w, e, false)
 }
 
@@ -353,7 +378,7 @@ fn document_operation(
     if spelled(m, n, "commit_document") {
         arity(m, n, args, 2)?
         let arena = intern(mut c, types.RegionParam)
-        let buffer = intern(mut c, types.ListOf(types.U8))
+        let buffer = list_of(mut c, types.U8)
         let _ = plain_arg(m, mut c, args, 0, arena)?
         let _ = passed(m, mut c, args, 1, buffer)?
         if arg(m, args, 1).mode != source.syntax.TAKE || want == types.NO_TYPE {
@@ -423,7 +448,7 @@ fn document_operation(
         return Ok(Some(types.U64))
     }
     c.kind[at] = COMPACT_DATA
-    Ok(Some(intern(mut c, types.ListOf(types.U8))))
+    Ok(Some(list_of(mut c, types.U8)))
 }
 
 // The member table supplies constant-time access by ordinal. Sort only
@@ -1086,7 +1111,7 @@ fn writer_input(
 
 fn stream_result(m: source.syntax.Module, mut c: Ctx, ok: u32) -> Result[u32, Refusal] {
     let err = prelude_type(m, mut c, "BuildError")?
-    Ok(intern(mut c, types.ResultOf(ok: ok, err: err)))
+    Ok(res_of(mut c, ok, err))
 }
 
 fn child_result(
@@ -1099,7 +1124,7 @@ fn child_result(
     let child = intern(mut c, types.Stream(role: types.CHILD, item: item, region: source.syntax.NO_TOKEN))
     let Named(args: parts, ..) = source.syntax.type_expr_of(m, id) else { return Ok(None) }
     let err = resolve_type(m, mut c, unit, m.type_args[low(parts) + 1])?
-    Ok(Some(intern(mut c, types.ResultOf(ok: child, err: err))))
+    Ok(Some(res_of(mut c, child, err)))
 }
 
 fn stream_callback(
@@ -1277,4 +1302,35 @@ fn writer_call(c: Ctx, at: u64) -> bool {
 fn writer_tail(m: source.syntax.Module, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
     for at in w.returned { if at == int.widen(e.index) { return Ok(()) } }
     Error(refuse(m, token_of(m, e), "a writer result must propagate or be returned"))
+}
+
+fn substituted_result(
+    m: source.syntax.Module, mut c: Ctx, def: source.syntax.Function, bound: List[u32], r: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    let names = replace(mut c.generic.names, list.new())
+    let tys = replace(mut c.generic.types, list.new())
+    bind_generics(m, mut c, def.generics, bound)
+    let compact = if r.anchor != source.syntax.NO_TOKEN && mentions_view(m, r) {
+        compact_signature(m, mut c, def, r, true)
+    } else { Ok(None) }
+    let got = match compact {
+        Ok(Some(t)) => Ok(t),
+        Ok(None) => match child_result(m, mut c, def.unit, r) {
+            Ok(Some(t)) => Ok(t),
+            Ok(None) => {
+                let mut ty = r
+                if mentions_view(m, ty) { ty.anchor = source.syntax.NO_TOKEN }
+                if scoped_result(m, def.unit, ty) && ty.anchor != source.syntax.NO_TOKEN || compact_carrier(m, def.unit, ty) != None {
+                    signature_type(m, mut c, def.unit, ty, true)
+                } else {
+                    resolve_type(m, mut c, def.unit, ty)
+                }
+            }
+            Error(take err) => Error(take err),
+        },
+        Error(take err) => Error(take err),
+    }
+    c.generic.names = take names
+    c.generic.types = take tys
+    got
 }

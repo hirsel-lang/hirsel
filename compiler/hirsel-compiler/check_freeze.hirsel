@@ -14,17 +14,33 @@ fn anchor(
     e: source.syntax.ExprId,
 ) -> Option[source.syntax.ExprId] {
     match source.syntax.expr(m, e) {
-        Name(..) | Field(..) | Index(..) => Some(e),
+        Name(..) => Some(e),
+        Field(base: b, ..) | Index(base: b, ..) => if root_local(m, c, e) != None {
+            Some(e)
+        } else {
+            anchor(m, c, b)
+        },
         Moved(mode: md, operand: v, ..) => if md == source.syntax.VIEW {
             anchor(m, c, v)
         } else {
             None
         },
         Call(args: a, ..) => {
-            let k = c.kind[int.widen(e.index)]
+            let at: u64 = int.widen(e.index)
+            let k = c.kind[at]
             if a.len > 0
-                && (k == LIST_SLICE || k == STRING_SLICE || k == SAME_WORDS || borrows_first(k)) {
+                && (k == LIST_SLICE || k == STRING_SLICE
+                    || k == SAME_WORDS && types.element(c.tys, c.types[at]) == Some(types.U8)
+                    || borrows_first(k)) {
                 anchor(m, c, arg(m, a, 0).value)
+            } else if k == FUNCTION && !is_view_option(c, c.types[at]) {
+                let f = m.functions[int.widen(c.target[at])]
+                match view_parameter(m, f) {
+                    Ok(Some(i)) if i < int.widen(a.len) && arg(m, a, i).mode != source.syntax.MUT => {
+                        anchor(m, c, arg(m, a, i).value)
+                    }
+                    _ => None,
+                }
             } else {
                 None
             }
@@ -47,7 +63,7 @@ fn view_value(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId)
             }
             true
         }
-        Call(..) | Try(..) => borrowed(m, c, w, e),
+        Call(..) | Try(..) | TryMap(..) => borrowed(m, c, w, e),
         Moved(mode: md, ..) => md == source.syntax.VIEW,
         Name(..) if c.kind[at] == LOCAL => {
             w.views[int.widen(c.target[at]) - w.base]
@@ -76,8 +92,147 @@ pub fn freeze_subject(
         || types.has_view_field(m, c.tys, c.types[at])
         || document_views(m, c, c.types[at]) {
         freeze_binding(m, mut c, x)?
+    } else if writable_scoped(m, c, x) || view_call_anchor(m, c, x) {
+        let _ = freeze(m, mut c, x)
     }
     Ok(())
+}
+
+fn view_tuple_expr(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> u8 {
+    if c.types[int.widen(e.index)] == types.NEVER { return JOINED_NEVER }
+    match source.syntax.expr(m, e) {
+        Block(stmts: r, tail: Some(x), ..) => {
+            if lets(m, c, r) { JOINED_NONE } else { view_tuple_expr(m, c, w, x) }
+        }
+        If(yes: y, no: Some(n), ..) => view_join(view_tuple_expr(m, c, w, y), view_tuple_expr(m, c, w, n)),
+        Match(arms: r, ..) => {
+            let mut all = JOINED_NEVER
+            for i in low(r) .. high(r) { all = view_join(all, view_tuple_expr(m, c, w, m.arms[i].body)) }
+            all
+        }
+        Tuple(items: r, ..) => {
+            let mut has_view = false
+            for i in low(r) .. high(r) {
+                let a = m.args[i]
+                if a.mode != source.syntax.PLAIN || taking_expr(m, c, a.value) { return JOINED_NONE }
+                let j: u64 = int.widen(a.value.index)
+                let ty = c.types[j]
+                if types.plain(m, c.tys, c.field_ty, ty) { continue }
+                let is_lit = match source.syntax.expr(m, a.value) {
+                    Literal(..) => ty == types.STRING,
+                    _ => false,
+                }
+                if is_lit { continue }
+                let is_view = c.kind[j] == LOCAL && c.local_view[int.widen(c.target[j])]
+                    || direct_borrowed(m, c, w, a.value) && !owned_field(m, c, w, a.value)
+                if !is_view { return JOINED_NONE }
+                has_view = true
+            }
+            if has_view { JOINED_VIEW } else { JOINED_NONE }
+        }
+        _ => JOINED_NONE,
+    }
+}
+
+fn view_tuple_branch(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let t = c.types[int.widen(e.index)]
+    if int.widen(t) < types.FIRST_COMPOSITE { return false }
+    let types.TupleOf(..) = c.tys[int.widen(t)] else { return false }
+    match source.syntax.expr(m, e) {
+        If(..) | Match(..) | Block(..) => view_tuple_expr(m, c, w, e) == JOINED_VIEW,
+        _ => false,
+    }
+}
+
+fn mark_view_tuples(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) {
+    match source.syntax.expr(m, e) {
+        Block(tail: Some(x), ..) => mark_view_tuples(m, mut c, x),
+        If(yes: y, no: Some(n), ..) => {
+            mark_view_tuples(m, mut c, y)
+            mark_view_tuples(m, mut c, n)
+        }
+        Match(arms: r, ..) => for i in low(r) .. high(r) {
+            mark_view_tuples(m, mut c, m.arms[i].body)
+        },
+        Tuple(..) => { c.kind[int.widen(e.index)] = VIEW_BINDING }
+        _ => {}
+    }
+}
+
+fn owned_local(m: source.syntax.Module, c: Ctx, w: Flow, at: u64) -> bool {
+    if c.kind[at] == LOCAL { return w.owning[int.widen(c.target[at]) - w.base] }
+    if c.kind[at] == VARIANT {
+        let t = c.types[at]
+        if int.widen(t) >= types.FIRST_COMPOSITE {
+            if let types.OptionOf(el) = c.tys[int.widen(t)] { return owning_type(m, c, el) }
+        }
+    }
+    false
+}
+
+fn taking_expr(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    if c.kind[int.widen(e.index)] == REPLACE { return true }
+    match source.syntax.expr(m, e) {
+        Moved(mode: md, ..) => md == source.syntax.TAKE,
+        _ => false,
+    }
+}
+
+fn replaceable_scoped(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    if reader_borrow(m, c, x) { return false }
+    let t = c.types[int.widen(x.index)]
+    if int.widen(t) < types.FIRST_COMPOSITE { return false }
+    match c.tys[int.widen(t)] {
+        types.OptionOf(el) => owning_type(m, c, el),
+        _ => false,
+    }
+}
+
+pub fn view_subject_place(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, x) {
+        Moved(mode: md, operand: o, ..) => md == source.syntax.VIEW && root_local(m, c, o) != None,
+        _ => root_local(m, c, x) != None,
+    }
+}
+
+fn view_call_anchor(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    if let Moved(..) = source.syntax.expr(m, x) { return false }
+    if root_local(m, c, x) != None || types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) {
+        return false
+    }
+    match anchor(m, c, x) {
+        Some(place) => root_local(m, c, place) != None,
+        None => false,
+    }
+}
+
+fn view_call_subject(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId) -> bool {
+    if !view_call_anchor(m, c, x) { return false }
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] == FUNCTION {
+        if let Some(res) = m.functions[int.widen(c.target[at])].result {
+            if let Named(name: n, args: a) = source.syntax.type_expr_of(m, res) {
+                if spelled(m, n, "Result") && a.len == 2 {
+                    let pat: u64 = int.widen(p.index)
+                    if c.pat_kind[pat] == patterns.P_TAG && c.pat_target[pat] < 2 {
+                        return mentions_view(m, m.type_args[low(a) + int.widen(c.pat_target[pat])])
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn writable_scoped(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(x.index)
+    if !scoped_reader(m, c, c.types[at]) || c.kind[at] == SPLIT_BYTE || c.kind[at] == NEXT_LINE
+        || is_view_option(c, c.types[at]) || c.kind[at] == VIEW_BINDING
+        || unwrapped_view(m, c, x) || reader_borrow(m, c, x) {
+        return false
+    }
+    let Some(local) = root_local(m, c, x) else { return false }
+    c.local_mut[int.widen(local)] && !c.local_view[int.widen(local)]
 }
 
 // Whether a view-tuple item is an explicit view.
@@ -133,7 +288,7 @@ fn freeze_binding(
     let reader = types.has_view_field(m, c.tys, c.types[at])
     match source.syntax.expr(m, e) {
         Block(tail: Some(x), ..) => return freeze_binding(m, mut c, x),
-        Ascribe(value: x, ..) | Try(value: x, ..) if reader || optional => {
+        Ascribe(value: x, ..) | Try(value: x, ..) | TryMap(value: x, ..) if reader || optional => {
             return freeze_binding(m, mut c, x)
         }
         If(yes: a, no: Some(b), ..) => {
@@ -153,8 +308,9 @@ fn freeze_binding(
             for i in low(args) .. high(args) {
                 let a = m.args[i]
                 let input = c.kind[int.widen(a.value.index)]
+                let view_local = input == LOCAL && c.local_view[int.widen(c.target[int.widen(a.value.index)])]
                 if a.mode == source.syntax.VIEW
-                    || kind == RECORD && (input == LIST_SLICE || input == VIEW_FIELD) {
+                    || kind == RECORD && (input == LIST_SLICE || input == VIEW_FIELD || view_local) {
                     if !freeze(m, mut c, a.value) {
                         return Error(refuse(
                             m,
@@ -165,6 +321,7 @@ fn freeze_binding(
                 } else if optional
                     || kind == VARIANT && sum_view(m, c, at, args, i - low(args))
                     || is_view_option(c, c.types[int.widen(a.value.index)])
+                    || direct_view_fn(m, c, a.value)
                     || types.has_view_field(m, c.tys, c.types[int.widen(a.value.index)]) {
                     freeze_binding(m, mut c, a.value)?
                 }
@@ -194,9 +351,14 @@ fn freeze_binding(
             return Ok(())
         }
         let sources = result_regions(m, f)?
-        for source in sources {
-            let x = arg(m, args, source.1).value
-            if !freeze(m, mut c, x) {
+        for src in sources {
+            let x = arg(m, args, src.1).value
+            let unit_variant = c.kind[int.widen(x.index)] == VARIANT && match source.syntax.expr(m, x) {
+                Name(..) | Field(..) => true,
+                Call(args: a, ..) => a.len == 0,
+                _ => false,
+            }
+            if !unit_variant && !freeze(m, mut c, x) {
                 return Error(refuse(m, token_of(m, x), "a scoped result needs a stable place"))
             }
         }
@@ -318,9 +480,12 @@ fn projected_view(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> b
     let at: u64 = int.widen(e.index)
     match source.syntax.expr(m, e) {
         Name(..) => c.kind[at] == LOCAL && c.local_view[int.widen(c.target[at])],
-        Field(base: b, ..) => c.kind[at] == VIEW_FIELD || projected_view(m, c, b) || view_call(m, c, b, c.types[at]),
-        Index(base: b, ..) => projected_view(m, c, b) || view_call(m, c, b, c.types[at]),
-        Moved(operand: b, ..) => projected_view(m, c, b),
+        Field(base: b, ..) => c.kind[at] == VIEW_FIELD
+            || !types.plain(m, c.tys, c.field_ty, c.types[at])
+                && (projected_view(m, c, b) || view_call(m, c, b, c.types[at])),
+        Index(base: b, ..) => !types.plain(m, c.tys, c.field_ty, c.types[at])
+            && (projected_view(m, c, b) || view_call(m, c, b, c.types[at])),
+        Moved(mode: md, operand: b, ..) => (md == source.syntax.VIEW || is_view_option(c, c.types[at])) && projected_view(m, c, b),
         _ => false,
     }
 }
@@ -715,12 +880,13 @@ fn yields_view(
         return true
     }
     match source.syntax.expr(m, e) {
-        Block(tail: Some(x), ..) => return yields_view(m, mut c, w, x, pattern),
+        Block(stmts: r, tail: Some(x), ..) => return !lets(m, c, r) && yields_view(m, mut c, w, x, pattern),
         If(yes: a, no: Some(b), ..) => {
             return yields_view(m, mut c, w, a, pattern) && yields_view(m, mut c, w, b, pattern)
         }
         Match(subject: x, arms: arms, ..) => {
             let optional = is_view_option(c, c.types[int.widen(x.index)])
+            let borrowed_subj = !optional && root_local(m, c, x) != None && borrowed(m, c, w, x)
             if optional && c.kind[int.widen(x.index)] != LOCAL {
                 let Call(..) = source.syntax.expr(m, x) else {
                     return false
@@ -728,7 +894,7 @@ fn yields_view(
             }
             for i in low(arms) .. high(arms) {
                 let a = m.arms[i]
-                let binding = if optional {
+                let binding = if optional || borrowed_subj {
                     Some(a.pattern)
                 } else {
                     pattern
@@ -741,6 +907,8 @@ fn yields_view(
                 let Ok(()) = freeze_binding(m, mut c, x) else {
                     return false
                 }
+            } else if borrowed_subj {
+                if !freeze(m, mut c, x) { return false }
             }
             return true
         }
@@ -758,7 +926,7 @@ fn yields_view(
         }
     }
     let k = int.widen(local) - w.base
-    w.names[k] != source.syntax.NO_TOKEN && (w.views[k] || view_value(m, c, w, e))
+    w.names[k] != source.syntax.NO_TOKEN && (w.views[k] || view_value(m, c, w, e) || indexed_part(m, c, w, e))
 }
 
 // The place of a `view` that `e` yields of a slot whose storage ends with it: a slot from
@@ -829,7 +997,9 @@ fn binds(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, local: u32) ->
 fn view_bound(m: source.syntax.Module, c: Ctx, w: Flow, p: source.syntax.PatId) -> bool {
     let at: u64 = int.widen(p.index)
     match source.syntax.pattern_of(m, p) {
-        Bind(..) => c.pat_kind[at] == patterns.P_BIND && w.views[int.widen(c.pat_target[at]) - w.base],
+        Bind(..) => c.pat_kind[at] == patterns.P_BIND
+            && w.views[int.widen(c.pat_target[at]) - w.base]
+            && !types.plain(m, c.tys, c.field_ty, c.pat_ty[at]),
         Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => {
             for i in low(r) .. high(r) {
                 if view_bound(m, c, w, m.pat_fields[i].pattern) { return true }
@@ -861,6 +1031,12 @@ fn binds_view(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, local: u3
         }
         _ => false,
     }
+}
+
+fn owned_sum_payload(m: source.syntax.Module, c: Ctx, sum_ty: u32, t: u32) -> bool {
+    if int.widen(sum_ty) < types.FIRST_COMPOSITE { return false }
+    let types.SumOf(_) = c.tys[int.widen(sum_ty)] else { return false }
+    !is_view_option(c, t) && !scoped_reader(m, c, t) && types.callable_parts(c.tys, t) == None
 }
 
 fn sum_view(m: source.syntax.Module, c: Ctx, at: u64, r: source.syntax.Range, i: u64) -> bool {
@@ -912,11 +1088,27 @@ fn mark_returned(m: source.syntax.Module, c: Ctx, mut w: Flow, e: source.syntax.
         Match(arms: r, ..) => for i in low(r) .. high(r) {
             mark_returned(m, c, mut w, m.arms[i].body)
         },
-        Call(..) => if c.kind[int.widen(e.index)] == VARIANT || writer_call(c, int.widen(e.index)) {
+        Call(args: r, ..) => if c.kind[int.widen(e.index)] == VARIANT || writer_call(c, int.widen(e.index)) {
             list.push(mut w.returned, int.widen(e.index))
+            if c.kind[int.widen(e.index)] == VARIANT && r.len == 1 {
+                if let Tuple(..) = source.syntax.expr(m, m.args[low(r)].value) {
+                    list.push(mut w.returned, int.widen(m.args[low(r)].value.index))
+                }
+            }
         },
+        Tuple(..) => list.push(mut w.returned, int.widen(e.index)),
         _ => {}
     }
+}
+
+fn view_tuple_slot(m: source.syntax.Module, w: Flow, at: u64, slot: u64) -> bool {
+    let mut marked = false
+    for r in w.returned { marked = marked || r == at }
+    if !marked { return false }
+    let Some(res) = w.result else { return false }
+    let target = match result_arg(m, w, 0) { Some(o) => o, None => res }
+    let TupleType(items: tr, ..) = source.syntax.type_expr_of(m, target) else { return false }
+    slot < int.widen(tr.len) && mentions_view(m, m.type_args[low(tr) + slot])
 }
 
 fn view_ok(m: source.syntax.Module, c: Ctx, w: Flow, at: u64) -> bool {
@@ -933,7 +1125,7 @@ fn view_ok(m: source.syntax.Module, c: Ctx, w: Flow, at: u64) -> bool {
     let Some(o) = result_arg(m, w, 0) else {
         return false
     }
-    list.len(w.anchored) != 0 && direct_view(m, o)
+    list.len(w.anchored) != 0 && (direct_view(m, o) || mentions_view(m, o))
 }
 
 fn owned_error(m: source.syntax.Module, c: Ctx, w: Flow, at: u64) -> bool {
@@ -961,13 +1153,14 @@ fn iteration(
         }
         let _ = arm_bindings(m, c, mut w, p, true, None)?
     } else if table {
-        let _ = borrowed_pattern(m, c, mut w, p)?
+        let _ = borrowed_pattern(m, c, mut w, p, false)?
+        if !list.is_empty(w.anchored) && anchored(m, c, w, x) { anchor_pattern(m, c, mut w, p) }
     } else if list_item || borrowed_compact(c, ty) {
         // SEM-6 lends each list item even in a function without a view result.
         // A later let pattern must see a named borrow, never a fresh owner.
         let anchored_item = !list.is_empty(w.anchored) && anchored(m, c, w, x)
         if list_item || anchored_item {
-            let _ = borrowed_pattern(m, c, mut w, p)?
+            let _ = borrowed_pattern(m, c, mut w, p, false)?
         }
         if anchored_item { anchor_pattern(m, c, mut w, p) }
     }
@@ -1029,11 +1222,19 @@ fn indexed_part(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprI
         Index(..) => true,
         Field(base: b, ..) => {
             let at: u64 = int.widen(b.index)
+            let bty = c.types[at]
+            if int.widen(bty) >= types.FIRST_COMPOSITE {
+                match c.tys[int.widen(bty)] {
+                    types.ArcOf(_) | types.SharedOf(_) => return true,
+                    types.BoxOf(_) if borrowed(m, c, w, b) => return true,
+                    _ => {}
+                }
+            }
             if c.kind[at] == LOCAL {
                 let k = int.widen(c.target[at]) - w.base
-                w.indexed[k] || w.items[k]
+                w.indexed[k] || w.items[k] || w.views[k]
             } else {
-                indexed_part(m, c, w, b)
+                indexed_part(m, c, w, b) || root_local(m, c, b) == None
             }
         }
         _ => false,
@@ -1067,19 +1268,39 @@ fn view_try(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -
 // names its pattern binds own their parts as their types do.
 fn fresh_subject(
     m: source.syntax.Module,
-    c: Ctx,
+    mut c: Ctx,
     mut w: Flow,
     x: source.syntax.ExprId,
     p: source.syntax.PatId,
-) -> Option[u32] {
+) -> Result[Option[u32], Refusal] {
     let at: u64 = int.widen(x.index)
     let root = match source.syntax.expr(m, x) {
         _ if c.kind[at] == VARIANT || c.kind[at] == CONSTANT => None,
         Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => root_local(m, c, o),
         _ => root_local(m, c, x),
     }
-    if root == None { fresh_bindings(m, c, mut w, p) }
-    root
+    if root == None {
+        if let Tuple(items: r, ..) = source.syntax.expr(m, x) {
+            if let TuplePattern(items: pr, ..) = source.syntax.pattern_of(m, p) {
+                if r.len == pr.len {
+                    for i in 0u64 .. int.widen(r.len) {
+                        let v = m.args[low(r) + i].value
+                        let cp = m.pat_fields[low(pr) + i].pattern
+                        if let Moved(mode: md, ..) = source.syntax.expr(m, v) {
+                            if md == source.syntax.VIEW {
+                                if borrowed_pattern(m, c, mut w, cp, false)? { let _ = freeze(m, mut c, v) }
+                                continue
+                            }
+                        }
+                        fresh_bindings(m, c, mut w, cp)
+                    }
+                    return Ok(None)
+                }
+            }
+        }
+        fresh_bindings(m, c, mut w, p)
+    }
+    Ok(root)
 }
 
 // Name each binding of pattern `p` over a fresh value and record whether it owns.
@@ -1102,6 +1323,20 @@ const JOINED_NONE: u8 = 0
 const JOINED_NEVER: u8 = 1
 const JOINED_VIEW: u8 = 2
 
+fn direct_borrowed(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    if !borrowed(m, c, w, e) { return false }
+    if let Call(..) = source.syntax.expr(m, e) {
+        let at: u64 = int.widen(e.index)
+        if c.kind[at] == FUNCTION {
+            return match m.functions[int.widen(c.target[at])].result {
+                Some(t) => direct_view(m, t),
+                None => false,
+            }
+        }
+    }
+    true
+}
+
 // As Rust: an `if`, `match` or block whose every branch that completes gives a view gives that view.
 fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> u8 {
     if c.types[int.widen(e.index)] == types.NEVER { return JOINED_NEVER }
@@ -1109,7 +1344,7 @@ fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId
         If(yes: y, no: Some(n), ..) => view_join(branch_view(m, c, w, y), branch_view(m, c, w, n)),
         If(..) => JOINED_NONE,
         Block(stmts: r, tail: Some(x), ..) => {
-            for i in low(r) .. high(r) { if let Let(..) = m.stmts[i] { return JOINED_NONE } }
+            if lets(m, c, r) { return JOINED_NONE }
             branch_view(m, c, w, x)
         }
         Block(..) => JOINED_NONE,
@@ -1118,7 +1353,7 @@ fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId
             for i in low(r) .. high(r) { all = view_join(all, branch_view(m, c, w, m.arms[i].body)) }
             all
         }
-        _ => if borrowed(m, c, w, e) && !owned_field(m, c, w, e) { JOINED_VIEW } else { JOINED_NONE },
+        _ => if direct_borrowed(m, c, w, e) && !owned_field(m, c, w, e) { JOINED_VIEW } else { JOINED_NONE },
     }
 }
 
@@ -1134,15 +1369,19 @@ fn branch_leaves(
             branch_leaves(m, c, w, y, mut out)
             branch_leaves(m, c, w, n, mut out)
         }
-        Block(stmts: r, tail: Some(x), ..) => if !lets(m, r) { branch_leaves(m, c, w, x, mut out) },
+        Block(stmts: r, tail: Some(x), ..) => if !lets(m, c, r) { branch_leaves(m, c, w, x, mut out) },
         Match(arms: r, ..) => for i in low(r) .. high(r) { branch_leaves(m, c, w, m.arms[i].body, mut out) },
-        Call(..) | Moved(..) if !borrowed(m, c, w, e) => list.push(mut out, (e, false)),
+        Call(..) | Moved(..) if !direct_borrowed(m, c, w, e) => list.push(mut out, (e, false)),
         _ => if branch_view(m, c, w, e) == JOINED_VIEW { list.push(mut out, (e, true)) },
     }
 }
 
-fn lets(m: source.syntax.Module, r: source.syntax.Range) -> bool {
-    for i in low(r) .. high(r) { if let Let(..) = m.stmts[i] { return true } }
+fn lets(m: source.syntax.Module, c: Ctx, r: source.syntax.Range) -> bool {
+    for i in low(r) .. high(r) {
+        if let Let(value: v, ..) = m.stmts[i] {
+            if !types.plain(m, c.tys, c.field_ty, c.types[int.widen(v.index)]) { return true }
+        }
+    }
     false
 }
 

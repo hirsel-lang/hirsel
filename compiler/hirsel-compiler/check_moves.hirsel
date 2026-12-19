@@ -267,7 +267,7 @@ fn template_cleanup(
     cleanup_bound(m, c, name, t)
 }
 
-fn owning_type(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+pub fn owning_type(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     types.owns(m, c.tys, c.field_ty, t, 0)
 }
 
@@ -651,7 +651,7 @@ fn walk(
 ) -> Result[bool, Refusal] {
     let at: u64 = int.widen(e.index)
     // Projecting a plain element copies its value, never the borrowed storage.
-    if moving && (scoped_reader(m, c, c.types[at])
+    if moving && (scoped_reader(m, c, c.types[at]) && !owned_local(m, c, w, at)
         || reader_borrow(m, c, e) && !types.plain(m, c.tys, c.field_ty, c.types[at])
         || owning_type(m, c, c.types[at]) && scoped_part(m, c, e)) {
         return Error(refuse(m, token_of(m, e), "cannot move out of a scoped reader"))
@@ -821,22 +821,24 @@ fn walk(
                 let a = m.arms[i]
                 let at: u64 = int.widen(x.index)
                 if list.len(w.anchored) > 0 {
-                    let parameter = c.kind[at] == LOCAL && int.widen(c.target[at]) - w.base < int.widen(w.params.len)
-                        && w.anchored[int.widen(c.target[at]) - w.base]
+                    let root = match source.syntax.expr(m, x) { Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => o, _ => x }
+                    let rat: u64 = int.widen(root.index)
+                    let parameter = c.kind[rat] == LOCAL && int.widen(c.target[rat]) - w.base < int.widen(w.params.len)
+                        && w.anchored[int.widen(c.target[rat]) - w.base]
                     if parameter || anchored(m, c, w, x) {
                         anchor_pattern(m, c, mut w, a.pattern)
                     }
                 }
                 let frozen = list.len(c.frozen)
                 let subject: Option[u32] = if c.kind[at] == SPLIT_BYTE || c.kind[at] == NEXT_LINE || is_view_option(c, c.types[at])
-                    || scoped_reader(m, c, c.types[at]) || c.kind[at] == VIEW_BINDING
-                    || unwrapped_view(m, c, x) {
-                    if borrowed_pattern(m, c, mut w, a.pattern)? {
+                    || scoped_reader(m, c, c.types[at]) && !taking_expr(m, c, x) || c.kind[at] == VIEW_BINDING
+                    || unwrapped_view(m, c, x) || view_call_subject(m, c, x, a.pattern) || view_tuple_branch(m, c, w, x) {
+                    if borrowed_pattern(m, c, mut w, a.pattern, writable_scoped(m, c, x))? {
                         freeze_subject(m, mut c, x)?
                     }
                     None
                 } else {
-                    fresh_subject(m, c, mut w, x, a.pattern)
+                    fresh_subject(m, mut c, mut w, x, a.pattern)?
                 }
                 bound_reads(m, c, mut w, a.pattern, frozen, x)?
                 let mut through = match a.guard {
@@ -884,11 +886,13 @@ fn walk(
         }
         Elements(items: r, ..) | Tuple(items: r, ..) => {
             let slots = !moving && scoped_reader(m, c, c.types[at])
+            let tuple_ret = !moving && match source.syntax.expr(m, e) { Tuple(..) => true, _ => false }
             for i in low(r) .. high(r) {
                 let a = m.args[i]
                 let j: u64 = int.widen(a.value.index)
                 let fresh = slots && a.mode == source.syntax.PLAIN && c.kind[j] == VARIANT
                     && scoped_reader(m, c, c.types[j])
+                    || tuple_ret && (c.kind[at] == VIEW_BINDING || view_tuple_slot(m, w, at, i - low(r)))
                 if !walk(m, mut c, mut w, a.value, !fresh)? {
                     return Ok(false)
                 }
@@ -1080,6 +1084,11 @@ fn view_arguments(
         let item = arg(m, args, i)
         let at: u64 = int.widen(root.value.index)
         if c.kind[at] == LOCAL && root.mode != source.syntax.TAKE && item.mode != source.syntax.TAKE {
+            let rslot = int.widen(c.target[at]) - w.base
+            if !list.is_empty(w.anchored) && rslot < int.widen(w.params.len) && w.anchored[rslot]
+                && view_input(m, w.params, rslot)? == None && anchored(m, c, w, item.value) {
+                continue
+            }
             if let Some(local) = root_local(m, c, item.value) {
                 if local == c.target[at] { continue }
                 let base = w.base + w.first
@@ -1126,18 +1135,12 @@ fn moving_call(
         if a.mode == source.syntax.MUT
             && (
                 reader_borrow(m, c, a.value)
-                    || kind != FUNCTION && kind != CALL_VALUE && scoped_reader(m, c, c.types[int.widen(a.value.index)])
+                    || kind != FUNCTION && kind != CALL_VALUE && scoped_reader(m, c, c.types[int.widen(a.value.index)]) && !(kind == REPLACE && replaceable_scoped(m, c, a.value))
             ) {
             return Error(refuse(m, token_of(m, a.value), "cannot replace a scoped borrow"))
         }
-        if c.kind[int.widen(a.value.index)] == INLINE_VIEW {
-            let copied = kind == LIST_APPEND && i == 1 || kind == CLONE && i == 0
-            let borrowed = kind == FUNCTION
-                && c.signatures[int.widen(c.target[at])].modes[i] == source.syntax.PLAIN
-                && view_parameter(m, m.functions[int.widen(c.target[at])])? != Some(i)
-            if a.mode != source.syntax.PLAIN || !(copied || borrowed) {
-                return Error(refuse(m, token_of(m, a.value), "an inline byte view requires an immediate borrowing call"))
-            }
+        if c.kind[int.widen(a.value.index)] == INLINE_VIEW && !inline_view_ok(m, c, at, kind, a, i)? {
+            return Error(refuse(m, token_of(m, a.value), "an inline byte view requires an immediate borrowing call"))
         }
         if kind == VARIANT && a.mode == source.syntax.VIEW && types.reader_result(m, c.tys, c.types[at]) {
             return Error(refuse(m, token_of(m, a.value), "unexpected view payload"))
@@ -1191,7 +1194,7 @@ fn moving_call(
             || (nested || kind == VARIANT && scoped_reader(m, c, c.types[at]))
                 && a.mode == source.syntax.PLAIN && fresh
             || nested && (a.mode == source.syntax.VIEW || a.mode == source.syntax.PLAIN
-                && (value_kind == LIST_SLICE || value_kind == VIEW_FIELD))
+                && (value_kind == LIST_SLICE || value_kind == VIEW_FIELD || direct_view_fn(m, c, a.value) || value_kind == LOCAL && c.local_view[int.widen(c.target[int.widen(a.value.index)])]))
                 && direct_view(m, m.fields[low(m.records[int.widen(c.target[at])].fields) + int.widen(c.arg_field[low(r) + i])].ty)
             || list.len(w.anchored) != 0
                 && ((kind == VARIANT || nested) && a.mode == source.syntax.VIEW
@@ -1206,8 +1209,9 @@ fn moving_call(
             && (owning_type(m, c, actual) || c.kind[int.widen(a.value.index)] == FUNCTION) {
             return Error(refuse(m, token_of(m, a.value), "cannot move out of a view"))
         }
-        let copy_reader = kind == FUNCTION && types.has_view_field(m, c.tys, actual)
-            && !owning_type(m, c, actual)
+        let copy_reader = a.mode != source.syntax.TAKE
+            && (kind == FUNCTION || kind == CALL_VALUE || kind == VARIANT || kind == RECORD)
+            && types.has_view_field(m, c.tys, actual) && !owning_type(m, c, actual)
         let mut reborrow = false
         if nested && types.scoped_callable(c.tys, actual) {
             stored_callback(m, c, w, e, a.value)?
@@ -1223,7 +1227,7 @@ fn moving_call(
             && owning_type(m, c, actual) {
             return Error(refuse(m, token_of(m, a.value), "a moving place requires `take`"))
         }
-        if kind == FUNCTION || kind == CALL_VALUE {
+        if kind == FUNCTION || kind == CALL_VALUE || kind == HANDLE_CALL || kind == ISOLATE {
             w.callback_use = a.value.index
         }
         if writer_type(c, actual) && (kind == STREAM_WRITE && i == 0
@@ -1429,7 +1433,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 return Ok(walk(m, mut c, mut w, v, false)? && walk(m, mut c, mut w, x, false)?)
             }
             let target = c.types[int.widen(x.index)]
-            if scoped_reader(m, c, target) || types.scoped_callable(c.tys, target) {
+            if scoped_reader(m, c, target) && !replaceable_scoped(m, c, x) || types.scoped_callable(c.tys, target) {
                 return Error(refuse(m, token_of(m, x), "cannot replace a scoped borrow"))
             }
             if !walk(m, mut c, mut w, v, op == source.syntax.SET)? {
@@ -1622,30 +1626,26 @@ fn arm_bindings(
 
 // Names bound by a lookup or map iteration borrow their storage. Mark them
 // like read parameters so a later move out of an owning payload is refused.
-fn borrowed_pattern(
-    m: source.syntax.Module,
-    c: Ctx,
-    mut w: Flow,
-    p: source.syntax.PatId,
-) -> Result[bool, Refusal] {
+fn borrowed_pattern(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax.PatId, writable: bool) -> Result[bool, Refusal] {
     let mut bound = false
     let at: u64 = int.widen(p.index)
     match source.syntax.pattern_of(m, p) {
         Bind(name: n, mutable: mutable) => if c.pat_kind[at] == patterns.P_BIND {
-            if mutable || n > 0 && spelled(m, n - 1, "take") {
+            let taking = n > 0 && spelled(m, n - 1, "take") || mutable && n > 1 && spelled(m, n - 2, "take")
+            if taking || mutable && !writable {
                 return Error(refuse(m, n, "a pattern cannot take through a view"))
             }
             bound = true
             let k = int.widen(c.pat_target[at]) - w.base
             w.names[k] = n
-            w.views[k] = true
+            w.views[k] = !mutable
         },
         Ctor(fields: r, ..)
             | TuplePattern(items: r, ..)
             | Alt(items: r) => for i in low(r) .. high(r) {
             let child = m.pat_fields[i].pattern
             record_span(m, c, mut w, c.pat_ty[at], child)
-            bound = borrowed_pattern(m, c, mut w, child)? || bound
+            bound = borrowed_pattern(m, c, mut w, child, writable)? || bound
         },
         _ => {}
     }
@@ -1692,7 +1692,7 @@ fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, re
         Moved(mode: md, operand: x, ..) => (md == source.syntax.VIEW
             || md == source.syntax.TAKE && is_view_option(c, c.types[at]) && projected_view(m, c, x))
             && anchored(m, c, w, x),
-        Ascribe(value: x, ..) | Try(value: x, ..) => derived(m, c, w, x, region_name),
+        Ascribe(value: x, ..) | Try(value: x, ..) | TryMap(value: x, ..) => derived(m, c, w, x, region_name),
         Block(tail: t, ..) => match t {
             Some(x) => derived(m, c, w, x, region_name),
             None => false,
@@ -1763,6 +1763,7 @@ fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, re
                     if !anchored(m, c, w, x) { return false }
                     continue
                 }
+                if k == VARIANT && owned_sum_payload(m, c, c.types[at], t) { continue }
                 // A plain item of a tuple of views is held by value and borrows nothing.
                 if k != VARIANT && k != RECORD && types.plain(m, c.tys, c.field_ty, t) {
                     continue
@@ -1779,7 +1780,7 @@ fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, re
     }
 }
 
-fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+pub fn scoped_reader(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     if int.widen(t) < types.FIRST_COMPOSITE {
         return false
     }
@@ -1852,7 +1853,7 @@ fn reader_borrow(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bo
     }
 }
 
-fn is_view_option(c: Ctx, t: u32) -> bool {
+pub fn is_view_option(c: Ctx, t: u32) -> bool {
     match c.tys[int.widen(t)] {
         types.OptionViewOf(..) => true,
         types.OptionOf(x) => is_view_option(c, x),
@@ -1968,8 +1969,8 @@ fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -
                     return true
                 }
             }
-            types.SenderOf(el) | types.ReceiverOf(el) | types.LatestOf(el)
-                | types.CellOf(el) if use == Environment => list.push(mut pending, el),
+            types.SenderOf(el) | types.ReceiverOf(el) | types.LatestOf(el) if use == Environment => if x == t { list.push(mut pending, el) },
+            types.CellOf(el) if use == Environment => list.push(mut pending, el),
             types.CellOf(_) if use != CellElement => return true,
             types.ArcOf(el) | types.SharedOf(el) if use == CellElement || use == Environment => list.push(mut pending, el),
             types.OptionViewOf(..) | types.RegionParam | types.CompactRef(..) => return true,

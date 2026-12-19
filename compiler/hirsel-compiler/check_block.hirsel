@@ -92,6 +92,7 @@ fn block(
                 if a != source.syntax.NO_TOKEN {
                     return Error(refuse(m, a, "multiple slot anchors are outside the subset"))
                 }
+                let mut view_decl = false
                 let declared = match ty {
                     Some(tt) if tt.anchor != source.syntax.NO_TOKEN && option_view_item(m, tt) != None => {
                         let Some(item) = option_view_item(m, tt) else { return Error(refuse(m, n, REGION_VALUE)) }
@@ -102,6 +103,16 @@ fn block(
                         if !borrowed_compact(c, c.local_ty[int.widen(root)]) { return Error(refuse(m, tt.anchor, REGION_VALUE)) }
                         let t = intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN))
                         intern(mut c, types.OptionViewOf(payload: t, tuple_views: false))
+                    }
+                    Some(tt) if tt.anchor != source.syntax.NO_TOKEN && direct_view(m, tt) => {
+                        if mutable { return Error(refuse(m, n, "cannot make a view mutable")) }
+                        let Some(_) = local_of(m, c, tt.anchor) else { return Error(refuse(m, tt.anchor, "unknown anchor")) }
+                        let Named(args: a, ..) = source.syntax.type_expr_of(m, tt) else { return Error(refuse(m, tt.anchor, REGION_VALUE)) }
+                        view_decl = true
+                        resolve_type(m, mut c, c.unit, m.type_args[low(a)])?
+                    }
+                    Some(tt) if !mutable && tt.anchor == source.syntax.NO_TOKEN && scoped_sum(m, c.unit, tt) != None => {
+                        signature_type(m, mut c, c.unit, tt, false)?
                     }
                     Some(tt) => slot_type(m, mut c, c.unit, tt)?,
                     None => types.NO_TYPE,
@@ -142,8 +153,8 @@ fn block(
                     return Error(refuse(m, n, "a pattern cannot take through a view"))
                 }
                 let bound = if declared == types.NO_TYPE { got } else { declared }
-                let local = bind(mut c, n, bound, mutable && !projected)
-                c.local_view[int.widen(local)] = projected
+                let local = bind(mut c, n, bound, mutable && !projected && !view_decl)
+                c.local_view[int.widen(local)] = projected || view_decl
                 if projected {
                     if let Moved(..) = source.syntax.expr(m, v) {
                         c.kind[int.widen(v.index)] = VIEW_BINDING
@@ -217,7 +228,7 @@ fn block(
         }
     }
     let out = match tail {
-        Some(x) => expr(m, mut c, x, want)?,
+        Some(x) => view_expr(m, mut c, x, want)?,
         None => if diverges {
             types.NEVER
         } else {
@@ -261,14 +272,52 @@ fn bound(
     } else {
         got
     }
-    Ok(intern(mut c, types.ResultOf(ok: ok, err: failure)))
+    Ok(res_of(mut c, ok, failure))
 }
 
-// Whether every value of branch or arm `e` is an `Ok` or `Error` constructor, so its join
-// starts from a Result whose two types its values fill (LANG-12).
+pub fn empty_collection(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Elements(items: r, ..) => r.len == 0,
+        Call(callee: f, ..) => match source.syntax.expr(m, f) {
+            Field(base: b, name: n) => match source.syntax.expr(m, b) {
+                Name(token: q) => (spelled(m, q, "list") || spelled(m, q, "map"))
+                    && (spelled(m, n, "new") || spelled(m, n, "with_capacity") || spelled(m, n, "with_capacity_aligned")),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn diverges_syntax(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Return(..) | Break(..) | Continue(..) => true,
+        Call(callee: f, ..) => match source.syntax.expr(m, f) {
+            Name(token: n) => spelled(m, n, "fail"),
+            _ => false,
+        },
+        Block(stmts: ss, tail: t, ..) => match t {
+            Some(x) => diverges_syntax(m, x),
+            None => if ss.len > 0 {
+                match m.stmts[low(ss) + int.widen(ss.len) - 1] {
+                    Eval(x) => diverges_syntax(m, x),
+                    _ => false,
+                }
+            } else {
+                false
+            },
+        },
+        _ => false,
+    }
+}
+
+// Whether every value of branch or arm `e` is an `Ok` or `Error` constructor (or diverges),
+// so its join starts from a Result whose two types its values fill (LANG-12).
 pub fn result_values(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, e) {
         Block(tail: Some(x), ..) => result_values(m, x),
+        Block(tail: None, ..) => diverges_syntax(m, e),
         If(yes: y, no: Some(n), ..) => result_values(m, y) && result_values(m, n),
         Match(arms: r, ..) => {
             for i in 0u64 .. int.widen(r.len) {
@@ -278,8 +327,9 @@ pub fn result_values(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
             }
             r.len != 0
         }
+        Return(..) | Break(..) | Continue(..) => true,
         Call(callee: f, ..) => match source.syntax.expr(m, f) {
-            Name(token: n) => spelled(m, n, "Ok") || spelled(m, n, "Error"),
+            Name(token: n) => spelled(m, n, "Ok") || spelled(m, n, "Error") || spelled(m, n, "fail"),
             _ => false,
         },
         _ => false,
@@ -288,7 +338,7 @@ pub fn result_values(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
 
 // The open Result a join of Result constructors starts from.
 pub fn open_join(mut c: Ctx) -> u32 {
-    intern(mut c, types.ResultOf(ok: types.NO_TYPE, err: types.NO_TYPE))
+    res_of(mut c, types.NO_TYPE, types.NO_TYPE)
 }
 
 // The type of a join after a branch or arm of type `b`, given `a` before it: the one where
@@ -312,7 +362,7 @@ pub fn joined(mut c: Ctx, a: u32, b: u32) -> Option[u32] {
     }
     let o = if ok == types.NO_TYPE { g } else { ok }
     let e = if err == types.NO_TYPE { f } else { err }
-    Some(intern(mut c, types.ResultOf(ok: o, err: e)))
+    Some(res_of(mut c, o, e))
 }
 
 // End the outermost join of Result constructors `values` with type `t`: refuse a hole still

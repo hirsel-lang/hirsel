@@ -414,10 +414,11 @@ fn handle_member(m: source.syntax.Module, q: u32, n: u32) -> bool {
     spelled(m, q, "channel") && listed(" new sender depth send try_send receive receive_until try_receive ", token_text(m, n))
         || spelled(m, q, "box") && core_name("box", token_text(m, n))
         || spelled(m, q, "shared") && listed(" new share ", token_text(m, n))
-        || spelled(m, q, "arc") && listed(" new share try_unwrap ", token_text(m, n))
+        || spelled(m, q, "arc") && listed(" new share try_unwrap with_unique ", token_text(m, n))
         || spelled(m, q, "latest") && core_name("latest", token_text(m, n))
-        || spelled(m, q, "task") && listed(" spawn try_spawn join try_join cancel check_cancel ", token_text(m, n))
-        || spelled(m, q, "conn") && listed(" new client send try_send receive try_receive ", token_text(m, n))
+        || spelled(m, q, "posted") && listed(" new reader publish read read_if_newer ", token_text(m, n))
+        || spelled(m, q, "task") && listed(" spawn try_spawn spawn_unit join try_join cancel widen give_back check_cancel ", token_text(m, n))
+        || spelled(m, q, "conn") && listed(" new client send try_send receive try_receive receive_until ", token_text(m, n))
 }
 
 // CONC-3. A named function and a literal both need a plain callable context.
@@ -436,6 +437,7 @@ fn task_spawn(
     let body = arg(m, args, 3).value
     let mut input = types.NO_TYPE
     let mut result = types.NO_TYPE
+    let mut generic_f = NONE
     if let Some((r, at)) = explicit {
         if r.len != 2 { return Error(refuse(m, at, "expected two type arguments")) }
         input = type_argument(m, mut c, c.unit, m.type_args[low(r)])?
@@ -446,14 +448,7 @@ fn task_spawn(
             if list.len(c.signatures[i].params) == 1 { input = c.signatures[i].params[0] }
             result = c.signatures[i].result
         } else {
-            if let Some(t) = m.functions[i].result {
-                let UnitType(..) = source.syntax.type_expr_of(m, t) else {
-                    return Error(refuse(m, token_of(m, body), "a generic function is only called"))
-                }
-            }
-            // With a unit result the owned input supplies the entire
-            // callback signature. Let passed specialize and check its body.
-            result = types.UNIT
+            generic_f = f
         }
     } else if let Closure(params: ps, result: r, ..) = source.syntax.expr(m, body) {
         if ps.len == 1 {
@@ -468,11 +463,14 @@ fn task_spawn(
             None => types.UNIT,
         }
     }
+    let unit = spelled(m, n, "spawn_unit")
+    let bound = if unit { "cross" } else { "send" }
     let x = handle_input(m, mut c, args, 2, input)?
     let mut seen: List[u32] = list.new()
-    if !has_bound(m, c, x, "send", mut seen) {
-        return Error(refuse(m, n, "a task input must be send"))
+    if !has_bound(m, c, x, bound, mut seen) {
+        return Error(refuse(m, n, "a task input must be \(bound)"))
     }
+    if generic_f != NONE { result = generic_task_result(m, mut c, generic_f, x, token_of(m, body))? }
     let mut actual = types.NO_TYPE
     if result == types.NO_TYPE {
         actual = plain_arg(m, mut c, args, 3, types.NO_TYPE)?
@@ -489,11 +487,84 @@ fn task_spawn(
     }
     let handle = intern(mut c, types.TaskOf(result))
     handle_bound(m, c, n, handle)?
-    if spelled(m, n, "try_spawn") {
-        let back = tuple_of(mut c, [types.CAPACITY, x])
-        return Ok(intern(mut c, types.ResultOf(ok: handle, err: back)))
+    if unit {
+        let mut rseen: List[u32] = list.new()
+        if !has_bound(m, c, result, "cross", mut rseen) {
+            return Error(refuse(m, n, "a task result must be cross"))
+        }
+    }
+    if spelled(m, n, "try_spawn") || unit {
+        let back = pair_of(mut c, types.CAPACITY, x)
+        return Ok(res_of(mut c, handle, back))
     }
     Ok(handle)
+}
+
+fn arc_with_unique(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    n: u32,
+    args: source.syntax.Range,
+    want: u32,
+    explicit: Option[(source.syntax.Range, u32)],
+) -> Result[u32, Refusal] {
+    arity(m, n, args, 2)?
+    c.kind[int.widen(e.index)] = HANDLE_CALL
+    let mut item = types.NO_TYPE
+    let mut output = types.NO_TYPE
+    if let Some((r, at)) = explicit {
+        if r.len != 2 { return Error(refuse(m, at, "expected two type arguments")) }
+        item = type_argument(m, mut c, c.unit, m.type_args[low(r)])?
+        output = type_argument(m, mut c, c.unit, m.type_args[low(r) + 1])?
+    }
+    let h = mut_arg(m, mut c, args, 0)?
+    let types.ArcOf(t) = c.tys[int.widen(h)] else {
+        return Error(refuse(m, n, "wrong handle type"))
+    }
+    expect(m, c, arg(m, args, 0).value, t, item)?
+    c.program_box = true
+    let x = arg(m, args, 1).value
+    let mark = list.len(c.frozen)
+    let _ = freeze(m, mut c, arg(m, args, 0).value)
+    if output == types.NO_TYPE {
+        if let Closure(result: res, ..) = source.syntax.expr(m, x) {
+            output = match res {
+                Some(rt) => resolve_type(m, mut c, c.unit, rt)?,
+                None => types.UNIT,
+            }
+        } else if let Some(rt) = types.option_of(c.tys, want) {
+            output = rt
+        } else if let Name(token: tok) = source.syntax.expr(m, x) {
+            if let Some(i) = local_of(m, c, tok) {
+                if let Some((_, rt)) = types.callable_parts(c.tys, c.local_ty[int.widen(i)]) {
+                    output = rt
+                }
+            } else if let Some(i) = function_in(m, c.unit, tok) {
+                output = c.signatures[int.widen(i)].result
+            }
+        } else if let Some(named) = named_function(m, c, x)? {
+            output = c.signatures[int.widen(named)].result
+        }
+    }
+    let mut actual = types.NO_TYPE
+    if output == types.NO_TYPE {
+        actual = plain_arg(m, mut c, args, 1, types.NO_TYPE)?
+        let Some((_, rt)) = types.callable_parts(c.tys, actual) else {
+            list.truncate(mut c.frozen, mark)
+            return Error(refuse(m, token_of(m, x), "arc.with_unique requires a callback"))
+        }
+        output = rt
+    }
+    let cb = callable(m, mut c, n, source.syntax.SCOPED, [t], [source.syntax.MUT], output, false, c.noalloc)?
+    if actual == types.NO_TYPE {
+        let _ = passed(m, mut c, args, 1, cb)?
+    } else {
+        expect(m, c, x, actual, cb)?
+    }
+    list.truncate(mut c.frozen, mark)
+    disjoint(m, c, args)?
+    Ok(opt_of(mut c, output))
 }
 
 fn handle_call(
@@ -514,27 +585,41 @@ fn handle_call(
         c.kind[int.widen(e.index)] = LIBRARY_CALL
         return Ok(types.UNIT)
     }
-    if task && (spelled(m, n, "spawn") || spelled(m, n, "try_spawn")) {
+    if task && spelled(m, n, "give_back") {
+        if let Some(_) = explicit { return Error(refuse(m, n, EXPLICIT)) }
+        arity(m, n, args, 1)?
+        no_alloc(m, c, n)?
+        let _ = plain_arg(m, mut c, args, 0, types.U64)?
+        c.kind[int.widen(e.index)] = HANDLE_CALL
+        return Ok(res_of(mut c, types.UNIT, types.CAPACITY))
+    }
+    if task && (spelled(m, n, "spawn") || spelled(m, n, "try_spawn") || spelled(m, n, "spawn_unit")) {
         c.kind[int.widen(e.index)] = HANDLE_TAKE
         c.target[int.widen(e.index)] = 2
         return task_spawn(m, mut c, n, args, explicit)
     }
+    if spelled(m, q, "arc") && spelled(m, n, "with_unique") {
+        return arc_with_unique(m, mut c, e, n, args, want, explicit)
+    }
+    if spelled(m, q, "posted") { return posted_call(m, mut c, e, n, args, want, explicit) }
     let connection = spelled(m, q, "conn")
     let create = spelled(m, n, "new")
     let latest = spelled(m, q, "latest")
     let publish = latest && spelled(m, n, "publish")
     let poll = connection && (spelled(m, n, "try_send") || spelled(m, n, "try_receive"))
     let send = connection && (spelled(m, n, "send") || spelled(m, n, "try_send"))
-    let receive = connection && (spelled(m, n, "receive") || spelled(m, n, "try_receive"))
+    let conn_until = connection && spelled(m, n, "receive_until")
+    let receive = connection && (spelled(m, n, "receive") || spelled(m, n, "try_receive")) || conn_until
     let channel = spelled(m, q, "channel")
     let offer = channel && (spelled(m, n, "send") || spelled(m, n, "try_send"))
     let until = channel && spelled(m, n, "receive_until")
     let take_out = channel && (spelled(m, n, "receive") || spelled(m, n, "try_receive")) || until
+    let widen = task && spelled(m, n, "widen")
     arity(
         m,
         n,
         args,
-        if connection && create || publish || send || offer || until {
+        if connection && create || publish || send || conn_until || offer || until || widen {
             2
         } else {
             1
@@ -656,9 +741,14 @@ fn handle_call(
         let poll = spelled(m, n, "try_join")
         if !poll && !c.waits { return Error(refuse(m, n, "a waiting call requires `waits`")) }
         let err = prelude_type(m, mut c, "JoinError")?
-        let outcome = intern(mut c, types.ResultOf(ok: t, err: err))
-        if poll { return Ok(intern(mut c, types.ResultOf(ok: outcome, err: h))) }
+        let outcome = res_of(mut c, t, err)
+        if poll { return Ok(res_of(mut c, outcome, h)) }
         return Ok(outcome)
+    }
+    if widen {
+        no_alloc(m, c, n)?
+        let _ = plain_arg(m, mut c, args, 1, types.U64)?
+        return Ok(res_of(mut c, types.UNIT, types.CAPACITY))
     }
     if offer || take_out {
         return channel_member(m, mut c, n, args, t)
@@ -667,12 +757,16 @@ fn handle_call(
         if !poll && !c.waits { return Error(refuse(m, n, "a waiting call requires `waits`")) }
         no_alloc(m, c, n)?
         if receive {
-            let err = prelude_type(m, mut c, if poll { "InboxPoll" } else { "InboxError" })?
-            return Ok(intern(mut c, types.ResultOf(ok: t, err: err)))
+            if conn_until {
+                let deadline = prelude_type(m, mut c, "Until")?
+                let _ = plain_arg(m, mut c, args, 1, deadline)?
+            }
+            let err = prelude_type(m, mut c, if poll || conn_until { "InboxPoll" } else { "InboxError" })?
+            return Ok(res_of(mut c, t, err))
         }
         let _ = handle_input(m, mut c, args, 1, t)?
         let err = prelude_instance(m, mut c, n, if poll { "SendError" } else { "Closed" }, t)?
-        return Ok(intern(mut c, types.ResultOf(ok: types.UNIT, err: err)))
+        return Ok(res_of(mut c, types.UNIT, err))
     }
     if publish {
         let a = intern(mut c, types.ArcOf(t))
@@ -684,7 +778,7 @@ fn handle_call(
         return Ok(intern(mut c, types.ArcOf(t)))
     }
     if unwrap {
-        return Ok(intern(mut c, types.ResultOf(ok: t, err: h)))
+        return Ok(res_of(mut c, t, h))
     }
     Ok(
         if cancel {
@@ -711,7 +805,7 @@ fn channel_member(
     if spelled(m, n, "send") || spelled(m, n, "try_send") {
         let _ = handle_input(m, mut c, args, 1, t)?
         let err = prelude_instance(m, mut c, n, if poll { "SendError" } else { "Closed" }, t)?
-        return Ok(intern(mut c, types.ResultOf(ok: types.UNIT, err: err)))
+        return Ok(res_of(mut c, types.UNIT, err))
     }
     if spelled(m, n, "receive_until") {
         let until = prelude_type(m, mut c, "Until")?
@@ -722,7 +816,7 @@ fn channel_member(
     } else {
         prelude_type(m, mut c, "ReceiveError")?
     }
-    Ok(intern(mut c, types.ResultOf(ok: t, err: err)))
+    Ok(res_of(mut c, t, err))
 }
 
 // The instance of generic prelude sum `name` over `t`.
@@ -799,10 +893,10 @@ fn endpoint_pair(
         },
     )
     handle_bound(m, c, n, tx)?
-    let pair = tuple_of(mut c, [tx, rx])
+    let pair = pair_of(mut c, tx, rx)
     if connection {
         let _ = plain_arg(m, mut c, args, 1, types.U64)?
-        return Ok(intern(mut c, types.ResultOf(ok: pair, err: types.CAPACITY)))
+        return Ok(res_of(mut c, pair, types.CAPACITY))
     }
     Ok(pair)
 }
@@ -858,6 +952,12 @@ fn library_call(
     }
     if spelled(m, q, "ct") {
         if let Some(ty) = ct_call(m, mut c, e, n, args)? { return Ok(Some(ty)) }
+    }
+    if spelled(m, q, "log") { if let Some(ty) = log_call(m, mut c, e, n, args, want)? { return Ok(Some(ty)) } }
+    if spelled(m, q, "provide") { if let Some(ty) = provide_call(m, mut c, e, n, args)? { return Ok(Some(ty)) } }
+    if spelled(m, q, "runtime") { if let Some(ty) = runtime_call(m, mut c, e, n, args)? { return Ok(Some(ty)) } }
+    if spelled(m, q, "clock") || spelled(m, q, "process") {
+        if let Some(ty) = clock_call(m, mut c, e, n, args, spelled(m, q, "process"))? { return Ok(Some(ty)) }
     }
     if let Some(result) = check_spec(m, mut c, e, q, n, args)? {
         return Ok(Some(result))
@@ -963,7 +1063,7 @@ fn library_call(
             return Error(refuse(m, n, "expected a plain inline array"))
         }
         c.kind[int.widen(e.index)] = INLINE_AS_LIST
-        return Ok(Some(intern(mut c, types.ListOf(el))))
+        return Ok(Some(list_of(mut c, el)))
     }
     if key == "bytebuf.view_inline" {
         return Ok(Some(inline_view_call(m, mut c, e, n, args)?))
@@ -971,7 +1071,7 @@ fn library_call(
     if key == "bytebuf.append_inline" {
         arity(m, n, args, 4)?
         let dst = mut_arg(m, mut c, args, 0)?
-        let raw = intern(mut c, types.ListOf(types.U8))
+        let raw = list_of(mut c, types.U8)
         expect_mut(m, c, arg(m, args, 0).value, dst, raw)?
         let mark = list.len(c.frozen)
         let _ = freeze(m, mut c, arg(m, args, 0).value)
@@ -1043,8 +1143,8 @@ fn library_call(
         let _ = plain_arg(m, mut c, args, 1, types.U64)?
         c.kind[int.widen(e.index)] = NEXT_LINE
         c.target[int.widen(e.index)] = 10
-        let pair = tuple_of(mut c, [types.STRING, types.U64])
-        return Ok(Some(intern(mut c, types.OptionOf(pair))))
+        let pair = pair_of(mut c, types.STRING, types.U64)
+        return Ok(Some(opt_of(mut c, pair)))
     }
     if key == "order.compare" || key == "float.total_order" {
         arity(m, n, args, 2)?
@@ -1081,25 +1181,20 @@ fn library_call(
         c.target[int.widen(e.index)] = if key == "int.rotate_right" { 1 } else { 0 }
         return Ok(Some(t))
     }
-    if key == "int.div_floor" {
+    if key == "int.div_floor" || key == "int.div_ceil" {
         arity(m, n, args, 2)?
-        let hint = if types.is_integer(want) {
-            want
-        } else {
-            types.NO_TYPE
-        }
+        let hint = if types.is_integer(want) { want } else { types.NO_TYPE }
         let t = plain_arg(m, mut c, args, 0, hint)?
-        if !types.is_integer(t) {
-            return Error(refuse(m, n, "wrong numeric operand type"))
-        }
+        if !types.is_integer(t) { return Error(refuse(m, n, "wrong numeric operand type")) }
         let _ = plain_arg(m, mut c, args, 1, t)?
         c.kind[int.widen(e.index)] = DIV_FLOOR
+        c.target[int.widen(e.index)] = if key == "int.div_ceil" { 1 } else { 0 }
         return Ok(Some(t))
     }
     if key == "provide.stderr" || key == "provide.stdout" {
         no_alloc(m, c, n)?
         let term = prelude_type(m, mut c, "TermSize")?
-        let terminal = intern(mut c, types.OptionOf(term))
+        let terminal = opt_of(mut c, term)
         ps = [types.U64, terminal]
         let stream = if key == "provide.stderr" {
             types.STDERR
@@ -1108,7 +1203,7 @@ fn library_call(
         }
         let op = prelude_type(m, mut c, "StreamOp")?
         let port = intern(mut c, types.ServedOf(op))
-        result = tuple_of(mut c, [stream, port])
+        result = pair_of(mut c, stream, port)
     } else if key == "provide.random" {
         no_alloc(m, c, n)?
         ps = [types.U64]
@@ -1116,7 +1211,7 @@ fn library_call(
     } else if key == "provide.clock" {
         no_alloc(m, c, n)?
         ps = [types.U64, types.U64]
-        result = tuple_of(mut c, [types.CLOCK, types.CLOCK_HAND])
+        result = pair_of(mut c, types.CLOCK, types.CLOCK_HAND)
         c.target[int.widen(e.index)] = types.CLOCK
     } else if key == "clock.set_wall" {
         first_mut = true
@@ -1135,19 +1230,19 @@ fn library_call(
         if !types.is_integer(ok) {
             return Error(refuse(m, n, "`int.parse` needs a Result[integer, ParseError] context"))
         }
-        result = intern(mut c, types.ResultOf(ok: ok, err: err))
+        result = res_of(mut c, ok, err)
         ps = [types.STRING]
     } else if key == "int.is_ascii_digit" {
         ps = [types.U8]
         result = types.BOOL
     } else if key == "list.compare_bytes" {
-        let raw = intern(mut c, types.ListOf(types.U8))
+        let raw = list_of(mut c, types.U8)
         ps = [raw, raw]
         result = prelude_type(m, mut c, "Order")?
     } else if key == "string.append_base64_bytes" {
         no_alloc(m, c, n)?
         arity(m, n, args, 2)?
-        let raw = intern(mut c, types.ListOf(types.U8))
+        let raw = list_of(mut c, types.U8)
         let input = arg(m, args, 0)
         if input.mode == source.syntax.TAKE {
             return Error(refuse(m, token_of(m, input.value), "expected a borrowed byte buffer"))
@@ -1166,13 +1261,13 @@ fn library_call(
     } else if key == "string.push_base64" {
         no_alloc(m, c, n)?
         first_mut = true
-        ps = [types.STRING, intern(mut c, types.ListOf(types.U8))]
+        ps = [types.STRING, list_of(mut c, types.U8)]
     } else if key == "string.make_ascii_lower" || key == "string.make_ascii_upper" {
         no_alloc(m, c, n)?
         first_mut = true
         ps = [types.STRING]
     } else if key == "list.word_le" || key == "list.word_be" {
-        ps = [intern(mut c, types.ListOf(types.U8)), types.U64]
+        ps = [list_of(mut c, types.U8), types.U64]
         result = if want == types.NO_TYPE {
             types.U64
         } else {
@@ -1182,13 +1277,13 @@ fn library_call(
             return Error(refuse(m, n, "expected an integer result"))
         }
     } else if key == "bytebuf.freeze" {
-        ps = [intern(mut c, types.ListOf(types.U8))]
+        ps = [list_of(mut c, types.U8)]
         result = intern(mut c, types.FrozenBuffer)
     } else if key == "bytebuf.as_bytes" {
         ps = [intern(mut c, types.FrozenBuffer)]
-        result = intern(mut c, types.ListOf(types.U8))
+        result = list_of(mut c, types.U8)
     } else if key == "crc32.update_bytes" {
-        ps = [types.U32, intern(mut c, types.ListOf(types.U8))]
+        ps = [types.U32, list_of(mut c, types.U8)]
         result = types.U32
     } else if key == "check.xxh3_short_inline" {
         checksum = XXH3_SHORT_INLINE
@@ -1196,7 +1291,7 @@ fn library_call(
         result = types.U64
     } else if key == "check.xxh3_short" {
         checksum = XXH3_SHORT
-        ps = [intern(mut c, types.ListOf(types.U8))]
+        ps = [list_of(mut c, types.U8)]
         result = types.U64
     } else if key == "check.xxh3_stripe" || key == "check.xxh3_stripes" || key == "check.xxh3_blocks" {
         first_mut = true
@@ -1211,24 +1306,24 @@ fn library_call(
         let stripe = if checksum == XXH3_STRIPE {
             intern(mut c, types.InlineOf(element: types.U8, count: 64))
         } else {
-            intern(mut c, types.ListOf(types.U8))
+            list_of(mut c, types.U8)
         }
         let secret = intern(mut c, types.InlineOf(element: types.U8, count: 192))
         ps = [acc, stripe, secret]
         if checksum != XXH3_BLOCKS { list.push(mut ps, types.U64) }
     } else if key == "int.add_carry" || key == "int.sub_borrow" {
         ps = [types.U64, types.U64, types.BOOL]
-        result = tuple_of(mut c, [types.U64, types.BOOL])
+        result = pair_of(mut c, types.U64, types.BOOL)
     } else if key == "int.div_wide" {
         ps = [types.U64, types.U64, types.U64]
-        let pair = tuple_of(mut c, [types.U64, types.U64])
-        result = intern(mut c, types.OptionOf(pair))
+        let pair = pair_of(mut c, types.U64, types.U64)
+        result = opt_of(mut c, pair)
     } else if key == "int.mul_wide" {
         ps = [types.U64, types.U64]
         result = tuple_of(mut c, ps)
     } else if key == "core_ryu.parse_factor" || key == "core_ryu.decimal_power" {
         ps = [types.U64]
-        result = tuple_of(mut c, [types.U64, types.U64])
+        result = pair_of(mut c, types.U64, types.U64)
     } else if key == "core_ryu.shortest32" || key == "core_ryu.shortest64" {
         let width = if key == "core_ryu.shortest32" {
             types.U32
@@ -1236,7 +1331,7 @@ fn library_call(
             types.U64
         }
         ps = [width]
-        result = tuple_of(mut c, [types.U64, types.I64])
+        result = pair_of(mut c, types.U64, types.I64)
     } else if key == "core_ryu.decimal_quotient" {
         ps = [types.U64, types.U64, types.U64]
         result = types.U64
@@ -1273,16 +1368,16 @@ fn library_call(
         result = types.U64
     } else if key == "string.next_scalar" {
         ps = [types.STRING, types.U64]
-        let pair = tuple_of(mut c, [types.CHAR, types.U64])
-        result = intern(mut c, types.OptionOf(pair))
+        let pair = pair_of(mut c, types.CHAR, types.U64)
+        result = opt_of(mut c, pair)
     } else if key == "string.find" || key == "string.next_split" {
         ps = [types.STRING, types.U64, types.STRING]
         let payload = if key == "string.find" {
             types.U64
         } else {
-            tuple_of(mut c, [types.STRING, types.U64])
+            pair_of(mut c, types.STRING, types.U64)
         }
-        result = intern(mut c, types.OptionOf(payload))
+        result = opt_of(mut c, payload)
     } else if key == "string.rsplit_once" || key == "string.starts_with" {
         ps = [types.STRING, types.STRING]
         result = types.BOOL
@@ -1299,7 +1394,7 @@ fn library_call(
             let ty = mut_arg(m, mut c, args, i)?
             expect(m, c, arg(m, args, i).value, ty, ps[i])?
         } else {
-            let _ = plain_arg(m, mut c, args, i, ps[i])?
+            let _ = view_arg(m, mut c, args, i, ps[i])?
         }
     }
     disjoint(m, c, args)?
@@ -1827,7 +1922,8 @@ const STD_CHECK_TYPES: String =
 // SEM-7 order for the operands Direct lowers: numeric, `false` before `true`, bytewise
 // text and lexicographic tuples.
 fn compare_operand(tys: List[types.TypeRow], t: u32) -> bool {
-    if t == types.STRING || t == types.CHAR || t == types.BOOL || types.is_integer(t) {
+    if t == types.STRING || t == types.CHAR || t == types.BOOL || types.is_integer(t)
+        || types.element(tys, t) == Some(types.U8) {
         return true
     }
     let types.TupleOf(head: h, rest: r) = tys[int.widen(t)] else { return false }
@@ -1878,7 +1974,7 @@ fn ct_call(
         }
         if op == "eq_fixed" {
             arity(m, n, args, 2)?
-            let raw = intern(mut c, types.ListOf(types.U8))
+            let raw = list_of(mut c, types.U8)
             let _ = plain_arg(m, mut c, args, 0, raw)?
             let _ = plain_arg(m, mut c, args, 1, raw)?
             c.kind[int.widen(e.index)] = CT_CALL

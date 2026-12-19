@@ -11,6 +11,7 @@ type Shape =
     | Maybe(item: String)
     | Table(key: String, value: String)
     | Outcome(ok: String, err: String)
+    | Array(item: String, count: u64)
     | With(ty: String)
 
 // A field or payload: its label (empty when positional), its type's shape and spelling.
@@ -76,7 +77,13 @@ fn shape_of(m: source.syntax.Module, id: source.syntax.TypeId) -> Option[Shape] 
         }
         Named(name: t, args: a) => {
             let head = token_text(m, t)
-            if head == "Inline" { return None }
+            if head == "Inline" {
+                if a.len != 2 { return None }
+                let Ok(count) = int.parse::[u64](token_text(m, type_token(m, m.type_args[low(a) + 1]))) else { return None }
+                let item = type_spelling(m, m.type_args[low(a)])?
+                if !listed(" bool u8 i8 u16 i16 u32 i32 u64 i64 ", item) { return None }
+                return Some(Array(item: take item, count: count))
+            }
             let first = type_spelling(m, m.type_args[low(a)])?
             if a.len == 1 && head == "List" {
                 return Some(if first == "u8" { Octets } else { Seq(item: take first) })
@@ -142,6 +149,7 @@ fn codec_put(mut l: Lets, s: Shape, v: String) -> String {
             let a = codec_let(mut l, t)
             "std.codec.emit_result(\(v), \(a), \(codec_let(mut l, e)), d_out)?"
         }
+        Array(item: e, count: n) => "for d_i in 0u64 .. \(n)u64 { std.codec_sink.write_\(e)(\(v)[d_i], d_out) }",
         With(ty: t) => "std.codec.emit_with(\(v), \(codec_let(mut l, t)), d_out)?",
     }
 }
@@ -160,6 +168,10 @@ fn take_part(mut l: Lets, s: Shape) -> String {
             let a = codec_let(mut l, t)
             "std.codec.take_result(d_b, mut d_at, \(a), \(codec_let(mut l, e)))?"
         }
+        Array(item: e, count: n) => {
+            let zero = if e == "bool" { "false" } else { "0\(e)" }
+            "{ let mut d_a: Inline[\(e), \(n)] = [\(zero); \(n)]; for d_i in 0u64 .. \(n)u64 { d_a[d_i] = std.codec.take_\(e)(d_b, mut d_at)? }; d_a }"
+        }
         With(ty: t) => "std.codec.take_with(d_b, mut d_at, \(codec_let(mut l, t)))?",
     }
 }
@@ -170,6 +182,10 @@ fn least_of(mut l: Lets, parts: List[Part], mut calls: List[String]) -> u64 {
     for p in parts {
         match p.shape {
             Scalar(width: n, ..) => { fixed += n }
+            Array(item: e, count: n) => {
+                let w = match e { "bool" | "u8" | "i8" => 1u64, "u16" | "i16" => 2u64, "u32" | "i32" => 4u64, _ => 8u64 }
+                fixed += n * w
+            }
             With(ty: t) => list.push(mut calls, "std.codec.least(\(codec_let(mut l, t)))"),
             _ => { fixed += 4 }
         }
@@ -207,7 +223,13 @@ fn empty_parts(mut l: Lets, parts: List[Part]) -> Option[String] {
 fn schema_parts(mut l: Lets, mut s: String, parts: List[Part], fields: bool) {
     for p in parts {
         if fields { string.push(mut s, "    std.codec.field(mut d_s, \"\(p.label)\")?\n") }
-        string.push(mut s, "    std.codec.schema_of(mut d_s, \(codec_let(mut l, p.text)))?\n")
+        match p.shape {
+            Array(item: e, count: n) => {
+                string.push(mut s, "    std.codec.schema_tuple(mut d_s, \(n)u64)?\n")
+                string.push(mut s, "    for _ in 0u64 .. \(n)u64 { std.codec.schema_of(mut d_s, \(codec_let(mut l, e)))? }\n")
+            }
+            _ => string.push(mut s, "    std.codec.schema_of(mut d_s, \(codec_let(mut l, p.text)))?\n"),
+        }
         if fields { string.push(mut s, "    std.codec.storage_field_end(mut d_s)\n") }
     }
 }
@@ -461,26 +483,71 @@ fn reaches_itself(graph: List[(String, List[String])], name: String) -> bool {
     false
 }
 
+fn via_codec(
+    m: source.syntax.Module, mut out: String, key: u32, name: String, path: String,
+    v: source.syntax.CodecVia, q: String,
+) {
+    let Some(wire) = type_spelling(m, v.wire) else { return }
+    let to = token_text(m, v.to)
+    let from = token_text(m, v.from)
+    let ks = "\(key)"
+    let letc = "    let d_c0: \(q)Codec[\(wire)] = \(q)of()\n"
+    put4(mut out, "fn codec_encode_", ks, "(d_x: ", name)
+    put4(mut out, ", d_out: ", q, "Sink) -> Result[(), ", q)
+    put4(mut out, "EncodeError] {\n", letc, "    ", q)
+    put4(mut out, "emit_with(", to, "(d_x), d_c0, d_out)\n}\nfn codec_decode_", ks)
+    put4(mut out, "(d_b: Bytes, mut d_at: u64) -> Result[", name, ", ", q)
+    put4(mut out, "DecodeError] {\n", letc, "    ", q)
+    put4(mut out, "take_via(d_b, mut d_at, d_c0, ", from, ")\n}\nfn codec_schema_", ks)
+    put4(mut out, "(mut d_s: ", q, "Schema, d_c: ", q)
+    put4(mut out, "Codec[", name, "]) -> Result[(), ", q)
+    put4(mut out, "EncodeError] {\n", letc, "    ", q)
+    put4(mut out, "define(mut d_s, \"", path, "\", 0)?\n    if ", q)
+    put4(mut out, "storage_mode(d_s) {\n        return ", q, "storage_via(mut d_s, d_c0, ", q)
+    put4(mut out, "storage_hook(d_c, ", to, "), ", q)
+    put4(mut out, "storage_hook(d_c, ", from, "))\n    }\n    if ", q)
+    put4(mut out, "via(mut d_s)? { return Ok(()) }\n    ", q, "schema_of(mut d_s, d_c0)?\n    ", q)
+    put3(mut out, "close(mut d_s)\n    Ok(())\n}\nfn codec_of_", ks, "() -> ")
+    put4(mut out, q, "Codec[", name, "] {\n")
+    put4(mut out, letc, "    ", q, "storage_make(codec_encode_")
+    put4(mut out, ks, ", codec_decode_", ks, ", codec_schema_")
+    put4(mut out, ks, ", ", q, "least(d_c0), ")
+    put2(mut out, q, "is_empty(d_c0))\n}\n")
+}
+
 // The derived codec source of unit `u`'s codec declarations.
 fn standard_codecs(m: source.syntax.Module, u: u32, reached: Map[String, bool]) -> String {
     let mut out = string.new()
     let graph = codec_graph(m, u)
-    let core = m.units[int.widen(u)].package == CORE_PACKAGE
+    let pkg = m.units[int.widen(u)].package
+    let core = pkg == CORE_PACKAGE
+    let std_pkg = pkg == STD_PACKAGE
+    let q = if std_pkg { "codec." } else { "std.codec." }
     for r in 0u64 .. list.len(m.records) {
         let rec = m.records[r]
-        if rec.unit != u || rec.generics.len != 0 || rec.via != None || !declares(m, rec.bounds, "codec") { continue }
+        if rec.unit != u || rec.generics.len != 0 || !declares(m, rec.bounds, "codec") { continue }
         let name = token_text(m, rec.name)
-        if core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name) { continue }
+        if let Some(v) = rec.via {
+            if core && option.is_none(map.get(reached, name)) { continue }
+            via_codec(m, mut out, rec.name, name, definition_path(m, u, name), v, q)
+            continue
+        }
+        if std_pkg || core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name) { continue }
         let path = definition_path(m, u, name)
         record_codec(m, mut out, r, name, path)
     }
     for s in 0u64 .. list.len(m.sums) {
         let sum = m.sums[s]
-        if sum.unit != u || sum.generics.len != 0 || sum.via != None || sum.previous != None
+        if sum.unit != u || sum.generics.len != 0 || sum.previous != None
             || sum.untagged != source.syntax.NO_TOKEN || sum.variants.len == 0
             || !declares(m, sum.bounds, "codec") { continue }
         let name = token_text(m, sum.name)
-        if core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name) { continue }
+        if let Some(v) = sum.via {
+            if core && option.is_none(map.get(reached, name)) { continue }
+            via_codec(m, mut out, sum.name, name, definition_path(m, u, name), v, q)
+            continue
+        }
+        if std_pkg || core && option.is_none(map.get(reached, name)) || reaches_itself(graph, name) { continue }
         let path = definition_path(m, u, name)
         sum_codec(m, mut out, s, name, path)
     }
@@ -579,7 +646,9 @@ fn spelled_as(m: source.syntax.Module, mut spelling: Map[String, List[String]], 
     if list.is_empty(module) { return }
     let last = module[list.len(module) - 1]
     add_reach(mut spelling, "\(last).\(word)", [clone(name)])
-    if module == ["core"] { add_reach(mut spelling, word, [clone(name)]) }
+    if module == ["core"] || m.units[int.widen(u)].name == PRELUDE_UNIT {
+        add_reach(mut spelling, word, [clone(name)])
+    }
 }
 
 // Whether a declaration of unit `u` with `bounds` is a core codec one.
@@ -597,8 +666,66 @@ fn add_reach(mut graph: Map[String, List[String]], name: String, named: List[Str
     map.insert(mut graph, clone(name), take known)
 }
 
-// Appends SEM-10's tuple codecs up to the widest tuple `m` spells, as a further unit of the
-// first program unit whose package binds std, since a frozen std module is never extended.
+fn inline_codec_source(m: source.syntax.Module) -> String {
+    let mut seen: Map[String, bool] = map.new()
+    let mut out = string.new()
+    for ty in m.types {
+        let Named(name: t, args: a) = ty else { continue }
+        if a.len != 2 || !spelled(m, t, "Inline") { continue }
+        let Ok(n) = int.parse::[u64](token_text(m, type_token(m, m.type_args[low(a) + 1]))) else { continue }
+        let Some(e) = type_spelling(m, m.type_args[low(a)]) else { continue }
+        if !listed(" bool u8 i8 u16 i16 u32 i32 u64 i64 ", e) { continue }
+        let k = "\(e)_\(n)"
+        if option.is_some(map.get(seen, k)) { continue }
+        map.insert(mut seen, clone(k), true)
+        let w = match e { "bool" | "u8" | "i8" => 1u64, "u16" | "i16" => 2u64, "u32" | "i32" => 4u64, _ => 8u64 }
+        let z = if e == "bool" { "false" } else { "0\(e)" }
+        let it = "Inline[\(e), \(n)]"
+        put4(mut out, "fn codec_inline_e_", k, "(x: ", it)
+        put3(mut out, ", o: std.codec.Sink) -> Result[(), std.codec.EncodeError] {\n    for i in 0u64 .. \(n)u64 { std.codec_sink.write_", e, "(x[i], o) }\n    Ok(())\n}\n")
+        put4(mut out, "fn codec_inline_d_", k, "(b: Bytes, mut at: u64) -> Result[", it)
+        put4(mut out, ", std.codec.DecodeError] {\n    let mut a: ", it, " = [", z)
+        put3(mut out, "; \(n)]\n    for i in 0u64 .. \(n)u64 { a[i] = std.codec.take_", e, "(b, mut at)? }\n    Ok(a)\n}\n")
+        put4(mut out, "fn codec_schema_inline_", k, "(mut s: std.codec.Schema, _c: std.codec.Codec[", it)
+        put3(mut out, "]) -> Result[(), std.codec.EncodeError] {\n    let c: std.codec.Codec[", e, "] = std.codec.of()\n    std.codec.schema_tuple(mut s, \(n)u64)?\n    for _ in 0u64 .. \(n)u64 { std.codec.schema_of(mut s, c)? }\n    Ok(())\n}\n")
+        put4(mut out, "fn codec_of_inline_", k, "() -> std.codec.Codec[", it)
+        put4(mut out, "] noalloc { std.codec.storage_make(codec_inline_e_", k, ", codec_inline_d_", k)
+        put3(mut out, ", codec_schema_inline_", k, ", \(n * w)u64, false) }\n")
+    }
+    out
+}
+
+const CAPACITY_CODEC: String =
+    #|fn codec_e_cap(x: Capacity, o: std.codec.Sink) -> Result[(), std.codec.EncodeError] {
+    #|    std.codec_sink.write_u64(x.requested, o)
+    #|    std.codec_sink.write_u64(x.available, o)
+    #|    Ok(())
+    #|}
+    #|fn codec_d_cap(b: Bytes, mut at: u64) -> Result[Capacity, std.codec.DecodeError] {
+    #|    let requested = std.codec.take_u64(b, mut at)?
+    #|    let available = std.codec.take_u64(b, mut at)?
+    #|    Ok(Capacity(requested: requested, available: available))
+    #|}
+    #|fn codec_schema_cap(mut s: std.codec.Schema, _c: std.codec.Codec[Capacity]) -> Result[(), std.codec.EncodeError] {
+    #|    let c: std.codec.Codec[u64] = std.codec.of()
+    #|    std.codec.define(mut s, "core.core.Capacity", 0)?
+    #|    if std.codec.record(mut s, 2)? { return Ok(()) }
+    #|    std.codec.field(mut s, "requested")?
+    #|    std.codec.schema_of(mut s, c)?
+    #|    std.codec.storage_field_end(mut s)
+    #|    std.codec.field(mut s, "available")?
+    #|    std.codec.schema_of(mut s, c)?
+    #|    std.codec.storage_field_end(mut s)
+    #|    std.codec.close(mut s)
+    #|    Ok(())
+    #|}
+    #|fn codec_of_capacity() -> std.codec.Codec[Capacity] noalloc {
+    #|    std.codec.storage_make(codec_e_cap, codec_d_cap, codec_schema_cap, 16, false)
+    #|}
+    #|
+
+// Appends SEM-10's tuple and inline codecs, as a further unit of the first program
+// unit whose package binds std, since a frozen std module is never extended.
 fn derive_tuple_unit(
     m: source.syntax.Module,
     mut all: Bytes,
@@ -612,13 +739,17 @@ fn derive_tuple_unit(
         for b in m.packages[int.widen(unit.package)].aliases {
             if b.package != STD_PACKAGE { continue }
             list.append(mut all, string.as_bytes(tuple_codec_source(widest_tuple(m), "std.codec.")))
-            list.push(mut names, clone(unit.name))
+            list.append(mut all, string.as_bytes(inline_codec_source(m)))
+            list.append(mut all, string.as_bytes(CAPACITY_CODEC))
+            list.push(mut names, if unit.name == PRELUDE_UNIT { "<core_codecs>" } else { clone(unit.name) })
             list.push(mut owners, source.syntax.Owner(package: unit.package, module: clone(unit.module)))
             list.push(mut ends, list.len(all))
             return
         }
     }
 }
+
+const STD_DERIVED: String = "<std_codecs>"
 
 // Appends, as a further unit of each program and core unit, the codecs Rust derives for
 // its declarations against the program's own std.codec. std declares its own makers, and a
@@ -633,11 +764,11 @@ fn derive_standard_units(
     let reached = reached_core(m)
     for u in 0u64 .. list.len(m.units) {
         let unit = m.units[u]
-        if unit.name == LIBRARY_START || unit.package == STD_PACKAGE { continue }
+        if unit.name == LIBRARY_START || codec_unit(unit) { continue }
         let code = standard_codecs(m, int.narrow(u), reached)
         if !string.is_empty(code) {
             list.append(mut all, string.as_bytes(code))
-            list.push(mut names, clone(unit.name))
+            list.push(mut names, if unit.name == PRELUDE_UNIT { "<core_codecs>" } else if unit.package == STD_PACKAGE { STD_DERIVED } else { clone(unit.name) })
             list.push(mut owners, source.syntax.Owner(package: unit.package, module: clone(unit.module)))
             list.push(mut ends, list.len(all))
         }

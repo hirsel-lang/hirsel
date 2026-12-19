@@ -987,21 +987,28 @@ fn unify(
                 unify(m, c, g, mut bound, m.type_args[low(a)], got)
                 return
             }
-            // A holder meets another template, or a holder template a payload type, only where
-            // the holder is read through (OWN-8), which supplies no evidence for its parameter.
+            // A bare type parameter binds the holder itself above; a structured non-holder
+            // template unwraps the holder (OWN-8) to fix its inner type arguments.
             let holder = match c.tys[int.widen(got)] {
                 types.BoxOf(_) => "Box",
                 types.ArcOf(_) => "Arc",
                 types.SharedOf(_) => "Shared",
                 _ => "",
             }
-            if holder != "" && !spelled(m, n, holder)
-                || holder == "" && (spelled(m, n, "Box") || spelled(m, n, "Arc") || spelled(m, n, "Shared")) {
+            if holder != "" && !spelled(m, n, holder) {
+                unify(m, c, g, mut bound, id, types.held(c.tys, got))
                 return
             }
+            if holder == "" && (spelled(m, n, "Box") || spelled(m, n, "Arc") || spelled(m, n, "Shared")) {
+                return
+            }
+            if unify_alias(m, c, g, mut bound, id, a, got) { return }
             a
         }
-        Qualified(args: a, ..) => a,
+        Qualified(args: a, ..) => {
+            if unify_alias(m, c, g, mut bound, id, a, got) { return }
+            a
+        }
         UnitType(..) | Inferred(..) => return,
         TupleType(items: a, ..) => a,
         FnType(params: a, result: res, ..) => {
@@ -1042,25 +1049,13 @@ fn unify(
             types.TupleOf(..) => {
                 found = types.items(c.tys, got)
             }
-            types.RecordOf(i) => {
-                if let Some(row) = instance_row(c.generic.instances, GENERIC_RECORD, i) {
+            types.RecordOf(i) | types.SumOf(i) => {
+                let kind = match c.tys[int.widen(got)] { types.RecordOf(_) => GENERIC_RECORD, _ => GENERIC_SUM }
+                if let Some(row) = instance_row(c.generic.instances, kind, i) {
                     let x = c.generic.instances.rows[row]
                     if x.len == r.len {
-                        let start: u64 = int.widen(x.start)
                         for k in 0u64 .. int.widen(x.len) {
-                            unify(m, c, g, mut bound, m.type_args[low(r) + k], c.generic.instances.args[start + k])
-                        }
-                    }
-                }
-                return
-            }
-            types.SumOf(i) => {
-                if let Some(row) = instance_row(c.generic.instances, GENERIC_SUM, i) {
-                    let x = c.generic.instances.rows[row]
-                    if x.len == r.len {
-                        let start: u64 = int.widen(x.start)
-                        for k in 0u64 .. int.widen(x.len) {
-                            unify(m, c, g, mut bound, m.type_args[low(r) + k], c.generic.instances.args[start + k])
+                            unify(m, c, g, mut bound, m.type_args[low(r) + k], c.generic.instances.args[int.widen(x.start) + k])
                         }
                     }
                 }
@@ -1104,7 +1099,7 @@ fn substituted(
 }
 
 fn callable_shape(
-    m: source.syntax.Module, mut c: Ctx, g: source.syntax.Range,
+    m: source.syntax.Module, mut c: Ctx, unit: u32, g: source.syntax.Range,
     mut bound: List[u32], id: source.syntax.TypeId, x: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
     if let Named(name: n, args: a) = source.syntax.type_expr_of(m, id) {
@@ -1120,8 +1115,11 @@ fn callable_shape(
         return Ok(())
     }
     if let Some(f) = named_function(m, c, x)? {
+        if m.functions[int.widen(f)].generics.len != 0 {
+            return generic_callable_shape(m, mut c, unit, g, mut bound, r, res, f)
+        }
         let sig = view c.signatures[int.widen(f)]
-        if m.functions[int.widen(f)].generics.len != 0 || list.len(sig.params) != int.widen(r.len) {
+        if list.len(sig.params) != int.widen(r.len) {
             return Ok(())
         }
         for i in 0u64 .. list.len(sig.params) {
@@ -1132,7 +1130,7 @@ fn callable_shape(
         }
         return Ok(())
     }
-    let Closure(params: q, result: written, ..) = source.syntax.expr(m, x) else {
+    let Closure(params: q, result: written, body: cb, ..) = source.syntax.expr(m, x) else {
         return Ok(())
     }
     if q.len != r.len {
@@ -1154,7 +1152,11 @@ fn callable_shape(
         if let Some(w) = written {
             let t = resolve_type(m, mut c, c.unit, w)?
             unify(m, c, g, mut bound, a, t)
-        }
+        } else if match source.syntax.expr(m, cb) {
+            Block(tail: None, ..) => true,
+            Block(tail: Some(tx), ..) => match source.syntax.expr(m, tx) { If(no: None, ..) => true, _ => false },
+            _ => false,
+        } { unify(m, c, g, mut bound, a, types.UNIT) }
     }
     Ok(())
 }
@@ -1169,24 +1171,34 @@ fn bind_input_regions(
         if !g.is_region { continue }
         for j in low(f.params) .. high(f.params) {
             let p = m.params[j]
+            let mut hit = false
             if let Some((_, root)) = writer_parts(m, f.unit, p.ty) {
-                if p.mode == source.syntax.TAKE && same_name(m, root, g.name) {
-                    bound[k - low(f.generics)] = intern(mut c, types.RegionParam)
-                    break
+                hit = p.mode == source.syntax.TAKE && same_name(m, root, g.name)
+            }
+            if !hit {
+                if let Some((_, root)) = compact_carrier(m, f.unit, p.ty) {
+                    hit = p.mode == source.syntax.PLAIN && same_name(m, root, g.name)
                 }
             }
-            if let Some((_, root)) = compact_carrier(m, f.unit, p.ty) {
-                if p.mode == source.syntax.PLAIN && same_name(m, root, g.name) {
-                    bound[k - low(f.generics)] = intern(mut c, types.RegionParam)
-                    break
+            if !hit && (p.mode == source.syntax.PLAIN || p.mode == source.syntax.MUT) {
+                if let Some((r, _)) = scoped_record(m, f.unit, p.ty) {
+                    if region_record(m, r) {
+                        let a = match source.syntax.type_expr_of(m, p.ty) {
+                            Named(args: a, ..) | Qualified(args: a, ..) => a,
+                            _ => source.syntax.Range(start: 0, len: 0),
+                        }
+                        for ai in low(a) .. high(a) {
+                            let ta = m.type_args[ai]
+                            if ta.anchor != source.syntax.NO_TOKEN && spelled(m, type_token(m, ta), "in") && same_name(m, ta.anchor, g.name) { hit = true }
+                        }
+                    }
                 }
             }
-            if p.ty.anchor == source.syntax.NO_TOKEN || !same_name(m, p.ty.anchor, g.name) { continue }
-            if p.mode == source.syntax.PLAIN && compact_name(m, f.unit, p.ty) != None
-                || (p.mode == source.syntax.PLAIN || p.mode == source.syntax.MUT) && scoped_record(m, f.unit, p.ty) != None {
-                bound[k - low(f.generics)] = intern(mut c, types.RegionParam)
-                break
+            if !hit && p.ty.anchor != source.syntax.NO_TOKEN && same_name(m, p.ty.anchor, g.name) {
+                hit = p.mode == source.syntax.PLAIN && compact_name(m, f.unit, p.ty) != None
+                    || (p.mode == source.syntax.PLAIN || p.mode == source.syntax.MUT) && scoped_record(m, f.unit, p.ty) != None
             }
+            if hit { bound[k - low(f.generics)] = intern(mut c, types.RegionParam); break }
         }
     }
 }
@@ -1253,10 +1265,16 @@ fn generic_call(
     }
     let ps = def.params
     arity(m, n, args, int.widen(ps.len))?
+    if spelled(m, def.name, "storage_hook") && codec_unit(m.units[int.widen(def.unit)]) {
+        let _ = plain_arg(m, mut c, args, 0, types.NO_TYPE)?
+        if named_function(m, c, arg(m, args, 1).value)? == None { return Error(refuse(m, n, "expected a named codec hook")) }
+        c.kind[int.widen(e.index)] = FUNCTION; c.target[int.widen(e.index)] = index
+        return Ok(intern(mut c, types.StaticFnOf(callable(m, mut c, n, source.syntax.PLAIN, [], [], types.UNIT, false, false)?)))
+    }
     for i in context_last(m, args) {
         let p = m.params[low(ps) + i]
         if open(m, g, bound, p.ty) {
-            callable_shape(m, mut c, g, mut bound, p.ty, arg(m, args, i).value)?
+            callable_shape(m, mut c, def.unit, g, mut bound, p.ty, arg(m, args, i).value)?
         }
         let w = if open(m, g, bound, p.ty) {
             if contextual(m, arg(m, args, i).value) || untyped(m, arg(m, args, i).value) {
@@ -1306,22 +1324,13 @@ fn generic_call(
         let mode = m.params[low(ps) + i].mode
         if mode == source.syntax.MUT {
             expect_mut(m, c, a, got, pt)?
-        } else if mode == source.syntax.TAKE || !held_fits(m, c, a, got, pt) {
+        } else if mode == source.syntax.TAKE || (!held_reaches(c, got, pt) && !held_fits(m, c, a, got, pt)) {
             expect(m, c, a, got, pt)?
         }
     }
     disjoint(m, c, args)?
     let result = match def.result {
-        Some(r) => {
-            let compact = if r.anchor != source.syntax.NO_TOKEN && mentions_view(m, r) {
-                compact_signature(m, mut c, def, r, true)?
-            } else { None }
-            if let Some(t) = compact { t } else if let Some(t) = child_result(m, mut c, def.unit, r)? { t } else {
-                let mut ty = r
-                if mentions_view(m, ty) { ty.anchor = source.syntax.NO_TOKEN }
-                substituted(m, mut c, g, bound, def.unit, ty, false)?
-            }
-        }
+        Some(r) => substituted_result(m, mut c, def, bound, r)?,
         None => types.UNIT,
     }
     test_callee(m, c, index, n)?
@@ -1372,7 +1381,7 @@ fn generic_record(
         let a = m.args[i]
         let f = m.fields[low(def.fields) + int.widen(c.arg_field[i])]
         if open(m, g, bound, f.ty) {
-            callable_shape(m, mut c, g, mut bound, f.ty, a.value)?
+            callable_shape(m, mut c, def.unit, g, mut bound, f.ty, a.value)?
         }
         let w = if open(m, g, bound, f.ty) {
             open_list(m, mut c, f.ty, a.value)?
