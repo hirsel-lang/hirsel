@@ -57,7 +57,7 @@ def compiler_member(command, workspace, member, generated):
 def standard_library(root, exporter, digest=None):
     """Capture the full explicitly supplied std package in manifest order."""
     files = {}
-    remaining = 16 << 20  # Direct still checks the total request including its shell.
+    remaining = 128 << 20  # Direct still checks the total request including its shell.
 
     def component(name):
         if not name or name in (".", "..") or "/" in name or "\x00" in name:
