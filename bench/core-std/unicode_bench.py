@@ -50,9 +50,15 @@ ARMS = {"hirsel": "core-std-hirsel", "sota": "core-std-sota"}
 FOLD_INIT = 0xCBF29CE484222325
 M64 = (1 << 64) - 1
 NONE = M64
-OPS = ("validate", "view", "owned", "lossy", "append", "nfc", "nfd", "fold", "json", "sse", "ws")
-TEXT_OPS = ("lossy", "append", "nfc", "nfd", "fold", "json")
-SHORT = {"v-ident", "e-first", "e-lanes", "e-dense", "f-words"} | {f"v-{c}-32" for c in unicode_corpora.CLASSES}
+OPS = ("validate", "view", "owned", "lossy", "append", "compose", "nfc", "nfd", "fold", "json", "sse", "ws")
+TEXT_OPS = ("lossy", "append", "compose", "nfc", "nfd", "fold", "json")
+# Repair ops, all producing the same text: `lossy` returns an owned String, `append` repairs
+# straight into reused capacity with string.append_utf8_lossy, and `compose` is the composed
+# push(lossy(x)) path that `append` measured before it (kept so that series stays comparable).
+# Kits built before `append` switched run the composed path under the name `append`: compare them
+# with `compare --before-op compose=append`.
+REPAIR_OPS = ("lossy", "append", "compose")
+SHORT = {"v-ident", "e-first", "e-lanes", "e-dense", "e-short", "f-words"} | {f"v-{c}-32" for c in unicode_corpora.CLASSES}
 CONSUMER = {"json", "sse", "ws"}
 
 
@@ -60,13 +66,14 @@ def _cases():
     """Every Hirsel-only case: (id, op, group, sentinel, unit, budget bytes per sample)."""
     rows = []
     valid = [f"v-{c}-{s}" for c in unicode_corpora.CLASSES for s in ("32", "1k", "64k", "1m")]
-    errors = ["e-first", "e-middle", "e-last", "e-trunc", "e-every4096", "e-every64", "e-dense", "e-lanes"]
+    errors = ["e-first", "e-middle", "e-last", "e-trunc", "e-every4096", "e-every64", "e-dense", "e-lanes",
+              "e-mixed", "e-short", "e-unaligned"]
     for g in valid + ["v-ident", "source", "events"] + errors:
         rows.append(("validate", g))
     for g in [f"v-{c}-64k" for c in ("ascii", "latin", "cjk", "markup")] + ["v-ident", "source", "e-last"]:
         rows += [("view", g), ("owned", g)]
-    for g in ["v-markup-64k", "source"] + errors:
-        rows += [("lossy", g), ("append", g)]
+    for g in ["v-markup-64k", "v-cjk-64k", "v-ident", "source"] + errors:
+        rows += [(op, g) for op in REPAIR_OPS]
     rows += [("nfc", "n-decomposed"), ("nfc", "n-composed"), ("nfc", "n-ascii"), ("nfd", "n-composed"),
              ("fold", "f-full"), ("fold", "f-words"), ("fold", "v-cyrillic-64k"), ("fold", "v-ascii-64k"),
              ("json", "json"), ("sse", "sse"), ("ws", "ws")]
@@ -83,7 +90,8 @@ CASES = _cases()
 # A small fixed regression selection for the nightly kit build: every operation and the
 # input shapes most likely to move (real source, CJK, short identifiers, lane edges, dense errors).
 REGRESSION = ("validate:source", "validate:v-cjk-64k", "validate:v-ident", "validate:e-lanes",
-              "validate:e-every64", "lossy:e-dense", "append:e-every64", "owned:source", "view:v-ident",
+              "validate:e-every64", "lossy:e-dense", "append:e-every64", "compose:e-every64", "lossy:e-mixed",
+              "append:e-short", "owned:source", "view:v-ident",
               "nfc:n-decomposed", "fold:f-full", "fold:f-words", "json:json", "sse:sse", "ws:ws")
 
 
@@ -288,7 +296,7 @@ def expect(op, x):
         return ((1, at, k, at + k) if k is not None else (1, at, NONE, n)), None
     if op in ("view", "owned"):
         return ((0, n, 0, n) if first_error(x) is None else (1, 0, 0, n)), None
-    if op in ("lossy", "append"):
+    if op in REPAIR_OPS:
         out = repair(x)
         return text_rec(out, n), out
     if op == "json":
@@ -409,7 +417,7 @@ def _revision():
 # Running and refusing rows.
 
 def argv(kit, case, iters, gate, dump=False):
-    name = f"u:{case['op']}:{case['group']}:{1 if case['sentinel'] else 0}"
+    name = f"u:{case.get('wire_op', case['op'])}:{case['group']}:{1 if case['sentinel'] else 0}"
     return [Path(kit) / ARMS["hirsel"], name, iters, gate, *(["dump"] if dump else [])]
 
 
@@ -703,21 +711,26 @@ def paired(kit, out, names, samples, perf, iters_by_size):
                 incomplete=[n for n in names if rows[n]["outcome"] != "ok"])
 
 
-def compare(before, after, out, cases, samples, perf, target_ms):
-    """Matched Hirsel before/after: same iters, alternating arms per sample."""
+def compare(before, after, out, cases, samples, perf, target_ms, before_op=None):
+    """Matched Hirsel before/after: same iters, alternating arms per sample. `before_op` maps an
+    op name to the name the before kit runs it under (same oracle output, checked on both arms)."""
     out = Path(out)
+    before_op = before_op or {}
     rows = {}
     for case in cases:
         try:
             work = out / "work" / case["id"].replace(":", "_")
-            iters = calibrate(before, case, work / "cal", target_ms * 1e6)
+            arms = {"before": (before, dict(case, wire_op=before_op.get(case["op"], case["op"]))),
+                    "after": (after, case)}
+            iters = calibrate(before, arms["before"][1], work / "cal", target_ms * 1e6)
             pairs = []
             for k in range(samples):
-                order = (("before", before), ("after", after)) if k % 2 == 0 else (("after", after), ("before", before))
-                got = {arm: time_case(kit, case, iters, perf, work / arm) for arm, kit in order}
+                order = ("before", "after") if k % 2 == 0 else ("after", "before")
+                got = {arm: time_case(arms[arm][0], arms[arm][1], iters, perf, work / arm) for arm in order}
                 pairs.append(got)
             ratios = sorted(p["after"]["op_ns"] / p["before"]["op_ns"] for p in pairs)
-            rows[case["id"]] = dict(outcome="ok", iters=iters, ratio_median=statistics.median(ratios),
+            rows[case["id"]] = dict(outcome="ok", iters=iters, before_op=arms["before"][1]["wire_op"],
+                                    ratio_median=statistics.median(ratios),
                                     ratio_min=ratios[0], ratio_max=ratios[-1],
                                     samples=[{a: p[a]["op_ns"] for a in p} for p in pairs])
         except (RuntimeError, OSError, ValueError, AssertionError, IndexError) as error:
@@ -815,7 +828,8 @@ def main():
     p = sub.add_parser("sweep")
     p.add_argument("kit", type=Path)
     p.add_argument("--shard", default="0/1", help="I/N: run every Nth (op, length, placement) from I")
-    p.add_argument("--ops", nargs="+", default=["validate", "lossy"], choices=["validate", "lossy"])
+    p.add_argument("--ops", nargs="+", default=["validate", "lossy", "append"],
+                   choices=["validate", "lossy", "append"])
     p.add_argument("--procs", type=int, default=min(16, os.cpu_count() or 1))
     p = sub.add_parser("paired")
     p.add_argument("kit", type=Path)
@@ -832,6 +846,9 @@ def main():
     p.add_argument("--only", nargs="*")
     p.add_argument("--regression", action="store_true")
     p.add_argument("--target-ms", type=float, default=100)
+    p.add_argument("--before-op", nargs="*", default=[], metavar="OP=OLD",
+                   help="run OP under the name OLD on the before kit, e.g. compose=append for kits "
+                        "built before `append` called string.append_utf8_lossy")
     p = sub.add_parser("negative")
     p.add_argument("kit", type=Path)
     args = parser.parse_args()
@@ -872,7 +889,10 @@ def main():
         return 1 if res["incomplete"] else 0
     if args.command == "compare":
         args.out.mkdir(parents=True, exist_ok=True)
-        res = compare(args.before, args.after, args.out, cases, args.samples, args.perf, args.target_ms)
+        before_op = dict(v.split("=", 1) for v in args.before_op)
+        if not set(before_op) <= set(OPS) or not set(before_op.values()) <= set(OPS):
+            parser.error(f"--before-op: unknown op in {args.before_op}")
+        res = compare(args.before, args.after, args.out, cases, args.samples, args.perf, args.target_ms, before_op)
         (args.out / "compare.json").write_text(json.dumps(res, indent=1))
         return 1 if res["incomplete"] else 0
     if args.command == "negative":

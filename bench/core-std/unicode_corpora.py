@@ -220,7 +220,50 @@ def invalid_groups(source):
     lanes += [b"a" * 63 + b"\xc2\x41" + b"z" * 200, b"a" * 63 + b"\xc2\xa9" + b"z" * 200,
               b"a" * 31 + b"\xc2\xa9" + b"z" * 200, b"a" * 31 + b"\xc2" + b"z" * 200]
     groups["e-lanes"] = lanes
+    groups.update(_repair_shapes(mixed, src))
     return groups
+
+
+BAD = (b"\xff", b"\x80", b"\xc0\x80", b"\xc2\x41", b"\xe2\x82", b"\xe2\x82\x41", b"\xed\xa0\x80",
+       b"\xf0\x9f\x98", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xe0\x80\x80", b"\xc1\xbf")
+
+
+def _repair_shapes(mixed, src):
+    """Repair shapes a fast valid-run path and a slow error path must both get right and fast:
+    density that switches back and forth, short inputs where setup dominates, and errors at every
+    offset of a 64-byte block after both ASCII and multibyte runs."""
+    r = Mix(950)
+    # e-mixed: clean 4 KiB runs, sparse errors, a dense burst, clean multibyte, repeated. Each
+    # transition re-enters the valid-run path after an error and the error path after a long run.
+    out = bytearray(b"a")
+    for i in range(16):
+        out += cut(_stream("markup", 951 + i, 5000), 4096)
+        out += _with_errors(src[i * 2048:i * 2048 + 2048], 256, BAD[i % len(BAD)])
+        out += b"".join(BAD[r.below(len(BAD))] for _ in range(64))
+        out += cut(_stream("cjk", 960 + i, 2000), 1024)
+    mixed_density = [bytes(out)]
+    # e-short: 1 to 32 valid bytes of script-switching text with zero to three faults inserted
+    # after slot zero, one in eight ending mid-scalar. About a fifth stay valid.
+    short = []
+    for _ in range(512):
+        body = bytearray(b"a" + cut(_stream("alternating", 970 + len(short), 64), r.below(32)))
+        for _ in range(r.below(4)):
+            at = 1 + r.below(len(body))
+            body[at:at] = BAD[r.below(len(BAD))]
+        if r.below(8) == 0:
+            body += b"\xf0\x9f\x98"
+        short.append(bytes(body))
+    # e-unaligned: one fault at each offset 0..63 of a 64-byte block, after ASCII or after
+    # multibyte text, with valid text after it so the valid-run path must resume mid-block.
+    unaligned = []
+    cjk = _stream("cjk", 990, 4000)
+    for off in range(64):
+        k = BAD[off % len(BAD)]
+        unaligned.append(b"a" * (128 + off) + k + cut(_stream("markup", 991, 400), 192))
+        head = cut(cjk, 128 + off)
+        head += b"a" * (128 + off - len(head))
+        unaligned.append(head + k + cut(cjk, 192, 300))
+    return {"e-mixed": mixed_density, "e-short": short, "e-unaligned": unaligned}
 
 
 def nfc_groups():
