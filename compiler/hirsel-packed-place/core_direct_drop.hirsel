@@ -31,6 +31,11 @@ fn checked_sum(a: u64, b: u64) -> Result[u64, String] {
 fn logical_shape(raw: Bytes, shapes: Shapes, placements: Placements, t: u64) -> Result[u64, String] {
     let row = view shapes[t]
     if repr(raw, row) == 1 { return Ok(8) }
+    logical_storage(raw, shapes, placements, t)
+}
+
+fn logical_storage(raw: Bytes, shapes: Shapes, placements: Placements, t: u64) -> Result[u64, String] {
+    let row = view shapes[t]
     let mut largest = 0u64
     for span in row.cases {
         let mut size = if row.is_variant { 8u64 } else { 0u64 }
@@ -106,6 +111,14 @@ fn clean_buffer(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: 
     if !owned {
         import_call(mut b, out.rows.free, true, false, [data, charge], [])
     } else {
+        if let Some(Fixed(ty: owner, ..)) = out.drain.active {
+            if kind == 3 && staged_element(raw, shapes, elem, owner)? {
+                if list.len(open) != 1 { return Error("nested suspended buffer") }
+                stage_buffer(owner, ft, p, data, charge, done, mut b, mut out, c)?
+                c = begin(b, done)
+                return Ok(())
+            }
+        }
         if kind == 22 { return Error("column cleanup needs column strides") }
         let length = load_word(mut b, mut out, p, 8)
         let zero = constant(mut b, mut out, 0)
@@ -173,6 +186,12 @@ fn clean_counted(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, ato
     let release = new_block(mut out)
     let done = branch_on(mut b, mut out, c.id, c.params, c.start, last, release)
     c = begin(b, release)
+    let (points, _) = suspension_points(raw, shapes, placements, t)?
+    if !list.is_empty(points) {
+        release_fixed(raw, shapes, t, node, mut b, mut out, c, done)?
+        c = begin(b, done)
+        return Ok(())
+    }
     let logical = logical_shape(raw, shapes, placements, int.widen(t))?
     let charge = constant(mut b, mut out, checked_sum(logical, 15)? & ~7u64)
     if plain(raw, shapes, t) {
@@ -222,11 +241,19 @@ fn clean_field(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: h
         },
         12 => {
             let (name, ctx) = match raw[at] {
+                0 => ("task_drop", true),
+                2 => ("receiver_drop", true),
+                16 => ("held_drop", true),
                 1 => ("sender_drop", false),
                 3 => ("latest_drop", true),
                 4 => return Ok(()),
                 5 => ("causes_drop", false),
+                6 => ("hostfile_drop", true),
+                8 => ("socket_drop", true),
                 9 => ("flow_drop", false),
+                11 => ("inbox_drop", true),
+                12 => ("secret_drop", true),
+                13 => ("media_drop", true),
                 10 => ("client_drop", true),
                 17 => ("posted_publisher_drop", true),
                 18 => ("posted_reader_drop", true),
@@ -234,14 +261,20 @@ fn clean_field(raw: Bytes, shapes: Shapes, placements: Placements, ft: u64, p: h
                 _ => return Error("cleanup handle \(raw[at])"),
             }
             let handle = load_word(mut b, mut out, p, 0)
-            import_call(mut b, row_of(rows.table(), "hirsel_core_\(name)"), ctx, false, [handle], [])
+            let row = row_of(rows.table(), "hirsel_core_\(name)")
+            if raw[at] == 0 || raw[at] == 2 || raw[at] == 16 {
+                let failed = fresh(mut out)
+                import_call(mut b, row, ctx, false, [handle], [failed])
+                merge_failure(mut b, mut out, failed)?
+            } else { import_call(mut b, row, ctx, false, [handle], []) }
         },
         20 => import_call(mut b, row_of(rows.table(), "hirsel_core_drop_frozen_bytes"), true, false, [p], []),
         21 => {
             let shared = load_word(mut b, mut out, p, 0)
             import_call(mut b, row_of(rows.table(), "hirsel_core_shared_release"), true, false, [shared], [])
         },
-        9 | 26 | 29 => return Error("cleanup field \(kind)"),
+        9 => clean_closure(p, mut b, mut out, mut c)?,
+        26 | 29 => return Error("cleanup field \(kind)"),
         _ => {},
     }
     Ok(())
@@ -252,9 +285,8 @@ fn clean_row(raw: Bytes, shapes: Shapes, placements: Placements, t: u64, case_id
     let row = view shapes[t]
     let Some(place) = view placements[t] else { return Error("unplaced cleanup row") }
     let span = row.cases[case_id]
-    for i in span.start .. span.end {
+    for i in drop_indices(raw, shapes, t, case_id) {
         let ft = row.field_ranges[i].start
-        if field_free(raw, shapes, row, ft, mut open) { continue }
         let field = cleanup_pointer(mut b, mut out, p, place.cases[case_id][i - span.start])
         clean_field(raw, shapes, placements, ft, field, mut b, mut out, mut c, mut open)?
     }
@@ -266,7 +298,17 @@ fn clean_shape(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, p: hc
     let id: u64 = int.widen(t)
     let row = view shapes[id]
     if list.contains(open, t) { return Error("recursive cleanup \(row.name)") }
-    if repr(raw, row) == 1 || row.hooks[0] != None { return Error("effectful cleanup \(row.name)") }
+    if repr(raw, row) == 1 {
+        let object = load_word(mut b, mut out, p, 0)
+        let recipe = recipe_ref(mut b, mut out, Resource(t))
+        let storage = constant(mut b, mut out, logical_storage(raw, shapes, placements, id)?)
+        let site = constant(mut b, mut out, 0)
+        let failed = fresh(mut out)
+        import_call(mut b, row_of(rows.table(), "hirsel_core_resource_release"), true, false,
+                    [object, recipe, storage, site], [failed])
+        return merge_failure(mut b, mut out, failed)
+    }
+    if row.hooks[0] != None { return Error("effectful cleanup \(row.name)") }
     let Some(place) = view placements[id] else { return Error("unplaced cleanup \(row.name)") }
     list.push(mut open, t)
     if let Some(tag) = place.tag {
@@ -307,19 +349,100 @@ fn clean_shape(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, p: hc
     Ok(())
 }
 
-fn glue(raw: Bytes, shapes: Shapes, placements: Placements, t: u32) -> Result[hcompiler.ir.Body, String] {
+fn glue(raw: Bytes, shapes: Shapes, placements: Placements, t: u32, mut requests: List[Request]) -> Result[hcompiler.ir.Body, String] {
     let mut b = hcompiler.ir.empty()
     let mut out = Out(raw_blocks: 1, propagate: None, late: [], fresh: 1, slot_address: 0,
-                      rows: memory_rows(), preludes: [], null_stop: None, frames: map.new(), drops: [])
+                      rows: memory_rows(), preludes: [], null_stop: None, frames: map.new(), drops: [], drain: drain())
+    out.drain.requests = clone(requests)
     let p = hcompiler.ir.ValueId(id: 0)
     let mut c = Cursor(id: 0, start: 0, params: pool_values(mut b, [p]))
     let mut open: List[u32] = []
+    let mut seen: List[u32] = []
+    if reaches(raw, shapes, t, None, mut seen) {
+        let slot = temporary(mut b, 0, 8)?
+        let flag = slot_ptr(mut b, mut out, slot)
+        let zero = constant(mut b, mut out, 0)
+        store_word(mut b, flag, 0, zero)
+        out.drain.failure = Some(flag)
+    }
     clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)?
+    if let Some(flag) = out.drain.failure {
+        let failed = load_word(mut b, mut out, flag, 0)
+        let raise = new_block(mut out)
+        let ok = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Ne, failed, raise)
+        let bad = begin(b, raise)
+        complete(mut b, mut out, bad, hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None))
+        c = begin(b, ok)
+    }
     complete(mut b, mut out, c, hcompiler.ir.Return(empty_range()))
     for x in out.late {
         let Some(block) = x else { return Error("incomplete cleanup block") }
         list.push(mut b.blocks, block)
     }
     b.values = out.fresh
+    requests = clone(out.drain.requests)
     Ok(take b)
+}
+
+fn send_field(raw: Bytes, shapes: Shapes, at: u64, mut open: List[u32]) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1 | 2 => {
+            let t = count(leb(raw, mut i))
+            if list.contains(open, t) { return true }
+            let row = view shapes[int.widen(t)]
+            if raw[row.grant_at + 8] & 1 == 0 { return false }
+            list.push(mut open, t)
+            let mut ok = true
+            for field in row.field_ranges {
+                if !send_field(raw, shapes, field.start, mut open) { ok = false; break }
+            }
+            let _ = list.pop(mut open)
+            ok
+        },
+        3 | 7 | 22 => send_field(raw, shapes, i, mut open),
+        13 => send_field(raw, shapes, i, mut open) && send_field(raw, shapes, field_end(raw, i), mut open),
+        4 | 6 | 10 | 11 | 24 | 25 | 27 | 30 | 31 => false,
+        _ => true,
+    }
+}
+
+fn effect_field(raw: Bytes, shapes: Shapes, at: u64, mut seen: List[u32]) -> bool {
+    let mut i = at + 1
+    let mut open: List[u32] = []
+    match raw[at] {
+        1 | 2 | 4 => {
+            if raw[at] == 2 && send_field(raw, shapes, at, mut open) { return true }
+            effect_shape(raw, shapes, count(leb(raw, mut i)), mut seen)
+        },
+        3 | 13 | 22 if send_field(raw, shapes, at, mut open) => true,
+        3 | 7 | 15 | 16 | 17 | 22 => effect_field(raw, shapes, i, mut seen),
+        13 => effect_field(raw, shapes, i, mut seen) || effect_field(raw, shapes, field_end(raw, i), mut seen),
+        5 | 6 | 9 | 20 | 21 | 26 | 29 => true,
+        12 => raw[i] != 4,
+        _ => false,
+    }
+}
+
+fn effect_shape(raw: Bytes, shapes: Shapes, t: u32, mut seen: List[u32]) -> bool {
+    if list.contains(seen, t) { return false }
+    list.push(mut seen, t)
+    let row = view shapes[int.widen(t)]
+    if repr(raw, row) == 1 || row.hooks[0] != None { return true }
+    for field in row.field_ranges {
+        if effect_field(raw, shapes, field.start, mut seen) { return true }
+    }
+    false
+}
+
+fn drop_indices(raw: Bytes, shapes: Shapes, t: u64, k: u64) -> List[u64] {
+    let row = view shapes[t]
+    let span = row.cases[k]
+    let mut fields: List[u64] = []
+    let mut open: List[u32] = []
+    for i in span.start .. span.end {
+        if !field_free(raw, shapes, row, row.field_ranges[i].start, mut open) { list.push(mut fields, i) }
+    }
+    if list.len(fields) > 1 && effect_shape(raw, shapes, count(t), mut open) { list.reverse(mut fields) }
+    take fields
 }

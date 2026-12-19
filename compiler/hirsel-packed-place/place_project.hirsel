@@ -69,6 +69,9 @@ type Reached {
     def: Def,
     graph: hcompiler.ir.Body,
     drops: List[(String, Hash)],
+    recipes: List[Hash],
+    descriptor: Bytes,
+    callback: bool,
 }
 
 // The definition path and member identity of function `f` of `m`.
@@ -149,8 +152,10 @@ fn identity_order(a: Hash, b: Hash) -> Order {
     Equal
 }
 
-fn drop_name(id: Hash) -> String {
-    let mut name: Bytes = b"hirsel.core.drop."
+fn generated_name(family: String, id: Hash) -> String {
+    let mut name: Bytes = b"hirsel.core."
+    list.append(mut name, string.as_bytes(family))
+    list.push(mut name, b'.')
     for i in 0u64 .. 32 {
         let (hi, lo) = std.hex.encode_byte(id[i], false)
         list.push(mut name, hi)
@@ -171,16 +176,45 @@ fn reach(bodies: List[Admitted], defs: Map[Hash, Def], roots: List[(String, Hash
         map.insert(mut seen, id, true)
         let d = defined(defs, name, id)?
         let a = view bodies[d.body]
-        let core_direct.Unit(graph: g, drops: generated) = core_direct.unit(a.raw, a.module, a.placements, d.function)?
+        let core_direct.Unit(graph: g, drops: generated, recipes: callbacks) = core_direct.unit(a.raw, a.module, a.placements, d.function)?
+        // The entire ordered group binds local references, including cycles.
+        let mut stencils: List[Bytes] = []
+        for cb in callbacks {
+            list.push(mut stencils, clone(string.as_bytes(hcompiler.graph.print(cb.graph))))
+            list.push(mut stencils, clone(cb.descriptor))
+            list.push(mut stencils, clone(string.as_bytes(cb.family)))
+            for call in callees(a, cb.graph, [])? {
+                if let Some((path, target)) = call {
+                    list.push(mut stencils, wide(target))
+                    list.push(mut work, (clone(path), target))
+                }
+            }
+        }
+        let group = parts("hirsel.direct.recipes.v1", stencils)
+        let mut recipes: List[Hash] = []
+        for i in 0u64 .. list.len(callbacks) {
+            let mut slot: Bytes = []
+            list.put_word_le(mut slot, i)
+            list.push(mut recipes, parts("hirsel.direct.recipe.v1", [wide(group), take slot]))
+        }
+        for i in 0u64 .. list.len(callbacks) {
+            let key = recipes[i]
+            if option.is_some(map.get(seen, key)) { continue }
+            map.insert(mut seen, key, true)
+            let cb = view callbacks[i]
+            list.push(mut out, Reached(name: generated_name(cb.family, key), identity: key, def: clone(d),
+                                       graph: clone(cb.graph), drops: [], recipes: clone(recipes), descriptor: clone(cb.descriptor), callback: true))
+        }
         let mut drops: List[(String, Hash)] = []
         for (_, graph) in generated {
             let code = hcompiler.graph.print(graph)
-            let key = parts("hirsel.direct.cleanup.v1", [clone(string.as_bytes(code))])
-            let symbol = drop_name(key)
+            let key = parts("hirsel.direct.cleanup.v1", [clone(string.as_bytes(code)), wide(group)])
+            let symbol = generated_name("drop", key)
             list.push(mut drops, (clone(symbol), key))
             if option.is_some(map.get(seen, key)) { continue }
             map.insert(mut seen, key, true)
-            list.push(mut out, Reached(name: take symbol, identity: key, def: clone(d), graph: clone(graph), drops: []))
+            list.push(mut out, Reached(name: take symbol, identity: key, def: clone(d), graph: clone(graph), drops: [],
+                                       recipes: clone(recipes), descriptor: [], callback: false))
         }
         let mut next = callees(a, g, drops)?
         let Some(lb) = view a.module.functions[d.function].body else { return Error("missing definition") }
@@ -192,7 +226,8 @@ fn reach(bodies: List[Admitted], defs: Map[Hash, Def], roots: List[(String, Hash
         while let Some(c) = list.pop(mut next) {
             if let Some(take callee) = c { list.push(mut work, take callee) }
         }
-        list.push(mut out, Reached(name: take name, identity: id, def: d, graph: take g, drops: take drops))
+        list.push(mut out, Reached(name: take name, identity: id, def: d, graph: take g, drops: take drops,
+                                   recipes: take recipes, descriptor: [], callback: false))
     }
     list.sort(mut out, fn(a: Reached, b: Reached) -> Order {
         match order.compare(a.name, b.name) {
@@ -214,7 +249,8 @@ type Constants {
     data: Bytes,
     literals: Map[(u32, Bytes), u32],
     descriptors: Map[u32, (u32, Bytes)],
-    code: List[(u32, u32)],
+    code: List[(u32, u32, u8)],
+    fixed: Map[u32, u32],
 }
 
 fn aligned(mut data: Bytes, align: u64) -> Result[u32, String] {
@@ -256,8 +292,25 @@ fn constant_at(a: Admitted, reached: List[Reached], inst: admission.publication.
     list.append(mut pool.data, payload)
     // An unbound item revision has the weak, empty carrier.
     list.fill(mut pool.data, revision - 24 - len + 40, 0u8)
-    list.push(mut pool.code, (offset, target))
+    list.push(mut pool.code, (offset, target, 7u8))
     map.insert(mut pool.descriptors, target, (offset, take payload))
+    Ok(offset)
+}
+
+fn callback_index(reached: List[Reached], r: Reached, index: u32) -> Result[u32, String] {
+    let i: u64 = int.widen(0xffffffffu32 - index)
+    if i >= list.len(r.recipes) { return Error("missing recipe reference") }
+    index_of(reached, r.name, r.recipes[i])
+}
+
+fn fixed_descriptor(reached: List[Reached], target: u32, mut pool: Constants) -> Result[u32, String] {
+    if let Some(offset) = map.get(pool.fixed, target) { return Ok(offset) }
+    let payload = view reached[int.widen(target)].descriptor
+    if list.is_empty(payload) { return Error("missing fixed descriptor") }
+    let offset = aligned(mut pool.data, 8)?
+    list.append(mut pool.data, payload)
+    list.push(mut pool.code, (offset, target, 1u8))
+    map.insert(mut pool.fixed, target, offset)
     Ok(offset)
 }
 
@@ -280,11 +333,16 @@ fn relinked(a: Admitted, reached: List[Reached], r: Reached, mut pool: Constants
     for i in 0u64 .. list.len(g.addresses) {
         match g.addresses[i].base {
             hcompiler.ir.FunctionBase(f) => {
-                let (name, id) = instance(a.module, int.widen(f))?
-                out.addresses[i].base = hcompiler.ir.FunctionBase(index_of(reached, name, id)?)
+                let target = if int.widen(f) < list.len(a.module.functions) {
+                    let (name, id) = instance(a.module, int.widen(f))?
+                    index_of(reached, name, id)?
+                } else { callback_index(reached, r, f)? }
+                out.addresses[i].base = hcompiler.ir.FunctionBase(target)
             },
             hcompiler.ir.DataBase(k) => {
-                let offset = constant_at(a, reached, lb.instructions[int.widen(k)], mut pool)?
+                let offset = if int.widen(k) < list.len(lb.instructions) {
+                    constant_at(a, reached, lb.instructions[int.widen(k)], mut pool)?
+                } else { fixed_descriptor(reached, callback_index(reached, r, k)?, mut pool)? }
                 out.addresses[i].base = hcompiler.ir.DataBase(offset)
             },
             _ => {},
@@ -294,7 +352,7 @@ fn relinked(a: Admitted, reached: List[Reached], r: Reached, mut pool: Constants
 }
 
 // Member `id`: the Direct code of `g`, which must be one code section entered at its start.
-fn compiled(name: String, g: hcompiler.ir.Body, id: u32) -> Result[hcompiler.member.Member, String] {
+fn compiled(name: String, g: hcompiler.ir.Body, id: u32, callback: bool) -> Result[hcompiler.member.Member, String] {
     let p = match hcompiler.direct.select_contained(g, core_direct.step_out_row()) {
         Ok(take p) => take p,
         Error(e) => return Error("\(name): \(hcompiler.direct_error.select_error_text(e, hcompiler.ir.names(g)))"),
@@ -302,7 +360,8 @@ fn compiled(name: String, g: hcompiler.ir.Body, id: u32) -> Result[hcompiler.mem
     if let Error(f) = hcompiler.direct_check.contained_plan(g, p) {
         return Error("\(name): \(hcompiler.direct_error.check_fault_text(f))")
     }
-    let m = match hcompiler.x86_64.encode(p, id, 0) {
+    let encoded = if callback { hcompiler.x86_64.encode_callback(p, id, 0) } else { hcompiler.x86_64.encode(p, id, 0) }
+    let m = match encoded {
         Ok(take m) => take m,
         Error(f) => return Error("\(name): \(hcompiler.direct_error.x86_encode_text(f))"),
     }
@@ -414,11 +473,11 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
     for r in roots { list.push(mut rooted_ids, (clone(r.definition), rooted(named, r.definition)?)) }
     let reached = reach(bodies, defs, rooted_ids)?
     let mut members: List[hcompiler.member.Member] = list.new()
-    let mut pool = Constants(data: list.filled(hirsel_mod.slot_bytes(), 0u8), literals: map.new(), descriptors: map.new(), code: [])
+    let mut pool = Constants(data: list.filled(hirsel_mod.slot_bytes(), 0u8), literals: map.new(), descriptors: map.new(), code: [], fixed: map.new())
     for i in 0u64 .. list.len(reached) {
         let r = view reached[i]
         let g = relinked(bodies[r.def.body], reached, r, mut pool)?
-        list.push(mut members, compiled(r.name, g, int.narrow(i))?)
+        list.push(mut members, compiled(r.name, g, int.narrow(i), r.callback)?)
     }
     let plan = hcompiler.layout.Plan(cell: 64, fill: 0xCC)
     let link = match hcompiler.layout.link(plan, take members) {
@@ -437,9 +496,9 @@ pub fn project(bodies: List[Admitted], roots: List[Root], t: Toolchain) -> Resul
         list.push(mut names, clone(string.as_bytes(reached[i].name)))
     }
     let mut data_fixups: List[hirsel_mod.Fixup] = list.new()
-    for (offset, target) in pool.code {
+    for (offset, target, kind) in pool.code {
         let start = spans[int.widen(target)].start
-        list.push(mut data_fixups, hirsel_mod.Fixup(site: offset, kind: 7, bias: 0, addend: int.widen(start)))
+        list.push(mut data_fixups, hirsel_mod.Fixup(site: offset, kind: kind, bias: 0, addend: int.widen(start)))
     }
     let Constants(data, ..) = take pool
     let mut entries: List[(hirsel_mod.Entry, Option[Pinned])] = list.new()

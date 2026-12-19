@@ -1435,3 +1435,92 @@ fn buffer_cleanup_distinguishes_literals_and_rounds_only_the_logical_charge() {
     let table = cleanup_unit(record_body([0, 1, 1, 97, 13, 0, 6, 0, 9], ops, 9))
     assert(buffer_release(table.drops[0].1, 3) == [("hirsel_core_free_value", [9000, 80])])
 }
+
+pub fn tree_body() -> Bytes {
+    record_body([0, 1, 1, 97, 3, 5, 0], [3, 11, 0, 0, 39, 1, 1, 0, 31, 0, 0, 0], 9)
+}
+
+@test
+fn closure_cleanup_skips_empty_environments_and_merges_release_status() {
+    let ops: Bytes = [3, 11, 0, 0, 39, 1, 1, 0, 31, 0, 0, 0]
+    let unit = cleanup_unit(record_body([0, 1, 1, 97, 9, 0], ops, 9))
+    let g = view unit.drops[0].1
+    let Ok(plan) = hcompiler.direct.select_contained(g, core_direct.step_out_row()) else { fail("closure cleanup selection") }
+    assert(hcompiler.direct_check.contained_plan(g, plan) == Ok(()))
+    let hcompiler.ir.Branch(yes: skip, no: release, ..) = g.blocks[0].term else { fail("missing environment guard") }
+    let next = g.edges[int.widen(skip.id)].target
+    let owned = g.blocks[int.widen(g.edges[int.widen(release.id)].target.id)]
+    let hcompiler.ir.Jump(join) = owned.term else { fail("missing status join") }
+    assert(next == g.edges[int.widen(join.id)].target)
+    let hcompiler.ir.Branch(yes: failed, ..) = g.blocks[int.widen(next.id)].term else { fail("missing status test") }
+    assert(g.blocks[int.widen(g.edges[int.widen(failed.id)].target.id)].term == hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None))
+    let hcompiler.ir.Import(row: r, context: true, ..) = g.calls[0].callee else { fail("missing release") }
+    assert(rows.table()[int.widen(r)].symbol == "hirsel_core_release" && g.calls[0].results.len == 1)
+}
+
+@test
+fn effectful_cleanup_reverses_handles_and_checks_failure_after_both_calls() {
+    let ops: Bytes = [3, 11, 0, 0, 39, 1, 1, 0, 31, 0, 0, 0]
+    let unit = cleanup_unit(record_body([0, 2, 1, 97, 12, 0, 1, 98, 12, 2], ops, 9))
+    let g = view unit.drops[0].1
+    let mut names: List[String] = []
+    for c in g.calls {
+        let hcompiler.ir.Import(row: r, context: true, ..) = c.callee else { fail("missing handle cleanup") }
+        assert(c.results.len == 1 && c.fail == None)
+        list.push(mut names, clone(rows.table()[int.widen(r)].symbol))
+    }
+    assert(names == ["hirsel_core_receiver_drop", "hirsel_core_task_drop"])
+    let hcompiler.ir.Branch(yes: failed, ..) = g.blocks[0].term else { fail("missing status test") }
+    assert(g.blocks[int.widen(g.edges[int.widen(failed.id)].target.id)].term == hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None))
+}
+
+@test
+fn resource_callback_settles_the_grant_before_sender_cleanup_on_both_paths() {
+    let source = record_body([0, 1, 1, 97, 12, 1], [3, 11, 0, 0, 39, 1, 1, 0, 31, 0, 0, 0], 9)
+    let mut raw = clone(list.slice(source, 0, 47))
+    raw[38] = 1
+    list.append(mut raw, [1u8, 0])
+    list.append(mut raw, list.slice(source, 48, list.len(source)))
+    let unit = cleanup_unit(raw)
+    let g = view unit.recipes[0].graph
+    let mut names: List[String] = []
+    for c in g.calls {
+        match c.callee {
+            hcompiler.ir.Import(row: r, ..) => list.push(mut names, clone(rows.table()[int.widen(r)].symbol)),
+            hcompiler.ir.Direct(0) => list.push(mut names, "finalize"),
+            _ => fail("unexpected callback target"),
+        }
+    }
+    assert(names == ["hirsel_core_finalizer_begin", "finalize", "hirsel_core_finalizer_end", "hirsel_core_sender_drop"])
+    let Some(bad) = g.calls[1].fail else { fail("lost finalizer failure") }
+    let failure = g.blocks[int.widen(bad.id)]
+    let hcompiler.ir.Store(address: a, ..) = g.insts[hcompiler.ir.end(failure.insts) - 1] else { fail("no failure byte") }
+    let row = g.addresses[int.widen(a.id)]
+    assert(row.base == hcompiler.ir.ValueBase(hcompiler.ir.ValueId(id: 3)))
+    assert(g.steps[int.widen(row.steps.start)] == hcompiler.ir.Lane(offset: 40, width: 1, signed: false))
+    let hcompiler.ir.Jump(ok) = g.blocks[0].term else { fail("missing success edge") }
+    let hcompiler.ir.Jump(err) = failure.term else { fail("missing failure edge") }
+    assert(g.edges[int.widen(ok.id)].target == g.edges[int.widen(err.id)].target)
+}
+
+@test
+fn shared_item_describes_the_owned_sequence_and_trailing_padding() {
+    let mut raw = record_body([0, 2, 1, 97, 3, 0, 6, 1, 98, 0, 6], [2, 11, 0, 0, 17, 0], 9)
+    list.truncate(mut raw, list.len(raw) - 18)
+    list.append(mut raw, [3u8, 1, 1, 0, 3, 1, 0, 0, 9, 0, 9, 0, 1, 1, 0, 0, 1, 0,
+                          1, 2, 72, 0, 0, 2, 1, 0, 0, 0, 2, 1, 2, 0, 0])
+    let g = checked_graph(raw)
+    let hcompiler.ir.Import(row: r, context: true, indirect: false) = g.calls[0].callee else { fail("shared allocation import") }
+    assert(rows.table()[int.widen(r)].symbol == "hirsel_core_shared_new" && g.calls[0].args.len == 3)
+    let mut state = Run(vals: map.new(), faults: 0)
+    let mut stored: List[u64] = []
+    for inst in g.insts {
+        match inst {
+            hcompiler.ir.Place(..) | hcompiler.ir.Call(..) => {},
+            hcompiler.ir.Locate(result: v, ..) => map.insert(mut state.vals, v.id, 1000),
+            hcompiler.ir.Store(value: v, ..) => list.push(mut stored, at(state, v)),
+            _ => step(mut state, inst),
+        }
+    }
+    assert(stored == [32u64, 1040, 2, 0, 32, 0, 0, 1, 1, 25, 64, 7, 0])
+}
