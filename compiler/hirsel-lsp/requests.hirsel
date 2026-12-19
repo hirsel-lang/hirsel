@@ -1,19 +1,77 @@
-fn doc_bytes_lines(
+type ClosedSource {
+    path: String,
+    found: bool,
+    raw: Bytes,
+    lines: List[text.LineSpan]
+}
+
+// Closed sources read while answering one request. Each path is read and
+// indexed at most once and released with the response; open documents are
+// always read in place and never copied here.
+pub type Sources {
+    closed: List[ClosedSource],
+    builds: u64
+}
+
+pub fn new_sources() -> Sources {
+    Sources(closed: list.new(), builds: 0u64)
+}
+
+type Located = OpenDoc(u64) | ClosedDoc(u64) | Missing
+
+fn locate(
     prov: workspace.Provider,
     root_path: String,
     docs: List[text.Document],
+    mut src: Sources,
     abs_path: String,
-) -> Option[(Bytes, List[text.LineSpan])] {
-    for d in docs {
-        if d.path == abs_path {
-            return Some((clone(d.text), clone(d.lines)))
+) -> Located {
+    for i in 0u64 .. list.len(docs) {
+        if docs[i].path == abs_path {
+            return OpenDoc(i)
         }
     }
-    if let Some(take raw) = workspace.source_bytes(prov, root_path, abs_path) {
-        let lines = text.compute_lines(raw)
-        return Some((take raw, take lines))
+    for i in 0u64 .. list.len(src.closed) {
+        if src.closed[i].path == abs_path {
+            return if src.closed[i].found { ClosedDoc(i) } else { Missing }
+        }
     }
-    None
+    match workspace.source_bytes(prov, root_path, abs_path) {
+        Some(take raw) => {
+            let lines = text.compute_lines(raw)
+            src.builds += 1u64
+            list.push(mut src.closed, ClosedSource(path: clone(abs_path), found: true, raw: take raw, lines: take lines))
+            ClosedDoc(list.len(src.closed) - 1u64)
+        },
+        None => {
+            list.push(mut src.closed, ClosedSource(path: clone(abs_path), found: false, raw: list.new(), lines: list.new()))
+            Missing
+        },
+    }
+}
+
+fn point_at(docs: List[text.Document], src: Sources, at: Located, offset: u64, enc: u8) -> (u64, u64) noalloc {
+    match at {
+        OpenDoc(i) => text.byte_to_position(docs[i].text, docs[i].lines, offset, enc),
+        ClosedDoc(i) => text.byte_to_position(src.closed[i].raw, src.closed[i].lines, offset, enc),
+        Missing => (0u64, 0u64),
+    }
+}
+
+fn offset_at(docs: List[text.Document], src: Sources, at: Located, line: u64, ch: u64, enc: u8) -> Option[u64] noalloc {
+    match at {
+        OpenDoc(i) => text.position_to_offset(docs[i].text, docs[i].lines, line, ch, enc),
+        ClosedDoc(i) => text.position_to_offset(src.closed[i].raw, src.closed[i].lines, line, ch, enc),
+        Missing => None,
+    }
+}
+
+fn text_len(docs: List[text.Document], src: Sources, at: Located) -> u64 noalloc {
+    match at {
+        OpenDoc(i) => list.len(docs[i].text),
+        ClosedDoc(i) => list.len(src.closed[i].raw),
+        Missing => 0u64,
+    }
 }
 
 fn doc_version(docs: List[text.Document], abs_path: String) -> Option[i64] {
@@ -38,35 +96,16 @@ fn range_json(
     prov: workspace.Provider,
     root_path: String,
     docs: List[text.Document],
+    mut src: Sources,
     abs_path: String,
     start: u64,
     end: u64,
     enc: u8,
 ) -> String {
-    let (sl, sc, el, ec) = match doc_bytes_lines(prov, root_path, docs, abs_path) {
-        Some((raw, lines)) => {
-            let (l0, c0) = text.byte_to_position(raw, lines, start, enc)
-            let (l1, c1) = text.byte_to_position(raw, lines, end, enc)
-            (l0, c0, l1, c1)
-        },
-        None => (0u64, 0u64, 0u64, 0u64),
-    }
+    let at = locate(prov, root_path, docs, mut src, abs_path)
+    let (sl, sc) = point_at(docs, src, at, start, enc)
+    let (el, ec) = point_at(docs, src, at, end, enc)
     "{\"start\":{\"line\":\(sl),\"character\":\(sc)},\"end\":{\"line\":\(el),\"character\":\(ec)}}"
-}
-
-fn pos_json(
-    prov: workspace.Provider,
-    root_path: String,
-    docs: List[text.Document],
-    abs_path: String,
-    offset: u64,
-    enc: u8,
-) -> String {
-    let (l, c) = match doc_bytes_lines(prov, root_path, docs, abs_path) {
-        Some((raw, lines)) => text.byte_to_position(raw, lines, offset, enc),
-        None => (0u64, 0u64),
-    }
-    "{\"line\":\(l),\"character\":\(c)}"
 }
 
 fn jfield(x: std.json.Json, name: String) -> Option[View[std.json.Json]] in x {
@@ -95,6 +134,7 @@ fn position_offset(
     prov: workspace.Provider,
     root_path: String,
     docs: List[text.Document],
+    mut src: Sources,
     abs_path: String,
     enc: u8,
 ) -> Option[u64] {
@@ -103,71 +143,12 @@ fn position_offset(
     let cv = jfield(pv, "character")?
     let line = std.json.as_u64(lv)?
     let ch = std.json.as_u64(cv)?
-    let (raw, lines) = doc_bytes_lines(prov, root_path, docs, abs_path)?
-    text.position_to_offset(raw, lines, line, ch, enc)
+    let at = locate(prov, root_path, docs, mut src, abs_path)
+    offset_at(docs, src, at, line, ch, enc)
 }
 
 pub fn capabilities_json(enc_name: String) -> String {
     "{\"positionEncoding\":\"\(enc_name)\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"inlayHintProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"renameProvider\":{\"prepareProvider\":true},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"function\",\"type\",\"variable\",\"number\",\"string\",\"comment\",\"operator\",\"capability\",\"property\"],\"tokenModifiers\":[\"readonly\"]},\"full\":true}}"
-}
-
-fn is_utf8_cont(b: u8) -> bool noalloc {
-    b >= 128u8 && b <= 191u8
-}
-
-fn valid_utf8_second(b0: u8, b1: u8) -> bool noalloc {
-    if !is_utf8_cont(b1) {
-        return false
-    }
-    if b0 == 224u8 && b1 < 160u8 { return false }
-    if b0 == 237u8 && b1 > 159u8 { return false }
-    if b0 == 240u8 && b1 < 144u8 { return false }
-    if b0 == 244u8 && b1 > 143u8 { return false }
-    true
-}
-
-// Count UTF-8 bytes or lossy UTF-16 code units across raw[lo..hi], matching
-// evaluator.lsp_format's utf16_count_lossy without allocating or re-scanning.
-fn advance_units(raw: Bytes, lo: u64, hi: u64, enc: u8) -> u64 noalloc {
-    if hi <= lo {
-        return 0u64
-    }
-    if enc == text.ENC_UTF8 {
-        return hi - lo
-    }
-    let mut at = lo
-    let mut units = 0u64
-    while at < hi {
-        let b0 = raw[at]
-        if b0 < 128u8 {
-            units += 1u64
-            at += 1u64
-        } else if b0 >= 194u8 && b0 <= 223u8 && at + 1u64 < hi && is_utf8_cont(raw[at + 1u64]) {
-            units += 1u64
-            at += 2u64
-        } else if b0 >= 224u8 && b0 <= 239u8 && at + 2u64 < hi
-            && valid_utf8_second(b0, raw[at + 1u64]) && is_utf8_cont(raw[at + 2u64])
-        {
-            units += 1u64
-            at += 3u64
-        } else if b0 >= 240u8 && b0 <= 244u8 && at + 3u64 < hi
-            && valid_utf8_second(b0, raw[at + 1u64]) && is_utf8_cont(raw[at + 2u64])
-            && is_utf8_cont(raw[at + 3u64])
-        {
-            units += 2u64
-            at += 4u64
-        } else {
-            let mut skip = 1u64
-            if b0 >= 224u8 && b0 <= 239u8 && at + 1u64 < hi && valid_utf8_second(b0, raw[at + 1u64]) {
-                skip = 2u64
-            } else if b0 >= 240u8 && b0 <= 244u8 && at + 1u64 < hi && valid_utf8_second(b0, raw[at + 1u64]) {
-                skip = if at + 2u64 < hi && is_utf8_cont(raw[at + 2u64]) { 3u64 } else { 2u64 }
-            }
-            units += 1u64
-            at += skip
-        }
-    }
-    units
 }
 
 fn compare_token(a: facts.SemanticTokenFact, b: facts.SemanticTokenFact) -> Order noalloc {
@@ -239,11 +220,11 @@ pub fn encode_semantic_tokens(
             let seg_end = if tok.end < le { tok.end } else { le }
             if seg_start < seg_end {
                 if seg_start > cur_off {
-                    cur_col += advance_units(raw, cur_off, seg_start, enc)
+                    cur_col += text.count_units(raw, cur_off, seg_start, enc)
                     cur_off = seg_start
                 }
                 let col = cur_col
-                let len = advance_units(raw, cur_off, seg_end, enc)
+                let len = text.count_units(raw, cur_off, seg_end, enc)
                 cur_col += len
                 cur_off = seg_end
                 if len > 0u64 {
@@ -327,7 +308,8 @@ pub fn hover_for_path(
     doc_path: String,
     enc: u8,
 ) -> String {
-    let Some(off) = position_offset(params, prov, root_path, docs, clone(doc_path), enc) else { return "null" }
+    let mut src = new_sources()
+    let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(doc_path), enc) else { return "null" }
     let Some(h) = workspace.hover_at(prov, root_path, clone(logical_path), off) else { return "null" }
     let mut md = string.new()
     if let Some(sig) = h.signature {
@@ -342,7 +324,7 @@ pub fn hover_for_path(
         string.push(mut md, "`\(ty)`")
     }
     if string.is_empty(md) { return "null" }
-    let r = range_json(prov, root_path, docs, doc_path, h.start, h.end, enc)
+    let r = range_json(prov, root_path, docs, mut src, doc_path, h.start, h.end, enc)
     let mut out = "{\"contents\":{\"kind\":\"markdown\",\"value\":"
     std.json.push_quoted(mut out, take md)
     string.push(mut out, "},\"range\":\(r)}")
@@ -356,8 +338,9 @@ pub fn definition_at_params(
     docs: List[text.Document],
     enc: u8,
 ) -> Option[(String, facts.DefinitionFact)] {
+    let mut src = new_sources()
     let path = text_doc_path(params)?
-    let off = position_offset(params, prov, root_path, docs, clone(path), enc)?
+    let off = position_offset(params, prov, root_path, docs, mut src, clone(path), enc)?
     let d = workspace.definition_at(prov, root_path, clone(path), off)?
     Some((take path, take d))
 }
@@ -372,10 +355,11 @@ pub fn format_definition_json(
     enc: u8,
     link_support: bool,
 ) -> String {
-    let sel = range_json(prov, root_path, docs, clone(d.target_path), d.selection_start, d.selection_end, enc)
+    let mut src = new_sources()
+    let sel = range_json(prov, root_path, docs, mut src, clone(d.target_path), d.selection_start, d.selection_end, enc)
     if link_support {
-        let orig = range_json(prov, root_path, docs, origin_path, d.origin_start, d.origin_end, enc)
-        let decl = range_json(prov, root_path, docs, d.target_path, d.target_start, d.target_end, enc)
+        let orig = range_json(prov, root_path, docs, mut src, origin_path, d.origin_start, d.origin_end, enc)
+        let decl = range_json(prov, root_path, docs, mut src, d.target_path, d.target_start, d.target_end, enc)
         let mut out = "[{\"originSelectionRange\":\(orig),\"targetUri\":"
         std.json.push_quoted(mut out, target_uri)
         string.push(mut out, ",\"targetRange\":\(decl),\"targetSelectionRange\":\(sel)}]")
@@ -397,9 +381,26 @@ pub fn handle_request_opts(
     link_support: bool,
     sig_label_offsets: bool,
 ) -> Option[Result[String, (i64, String)]] {
+    let mut src = new_sources()
+    respond(method, params, prov, root_path, docs, mut src, enc, link_support, sig_label_offsets)
+}
+
+// Answers one request reading closed sources through src, which the caller
+// releases with the response.
+pub fn respond(
+    method: String,
+    params: std.json.Json,
+    prov: workspace.Provider,
+    root_path: String,
+    docs: List[text.Document],
+    mut src: Sources,
+    enc: u8,
+    link_support: bool,
+    sig_label_offsets: bool,
+) -> Option[Result[String, (i64, String)]] {
     if method == "textDocument/hover" {
         let Some(path) = text_doc_path(params) else { return Some(Ok("null")) }
-        let Some(off) = position_offset(params, prov, root_path, docs, clone(path), enc) else { return Some(Ok("null")) }
+        let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else { return Some(Ok("null")) }
         let Some(h) = workspace.hover_at(prov, root_path, clone(path), off) else { return Some(Ok("null")) }
         let mut md = string.new()
         if let Some(sig) = h.signature {
@@ -414,7 +415,7 @@ pub fn handle_request_opts(
             string.push(mut md, "`\(ty)`")
         }
         if string.is_empty(md) { return Some(Ok("null")) }
-        let r = range_json(prov, root_path, docs, path, h.start, h.end, enc)
+        let r = range_json(prov, root_path, docs, mut src, path, h.start, h.end, enc)
         let mut out = "{\"contents\":{\"kind\":\"markdown\",\"value\":"
         std.json.push_quoted(mut out, take md)
         string.push(mut out, "},\"range\":\(r)}")
@@ -422,17 +423,17 @@ pub fn handle_request_opts(
     }
     if method == "textDocument/definition" {
         let Some(path) = text_doc_path(params) else { return Some(Ok("null")) }
-        let Some(off) = position_offset(params, prov, root_path, docs, clone(path), enc) else { return Some(Ok("null")) }
+        let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else { return Some(Ok("null")) }
         let Some(d) = workspace.definition_at(prov, root_path, clone(path), off) else { return Some(Ok("null")) }
         let u = match std_source.path(prov, root_path, d.target_path) {
             Some(Ok(installed)) => text.file_uri(installed),
             Some(Error(why)) => return Some(Error((-32803, why))),
             None => uri_for(docs, clone(d.target_path)),
         }
-        let sel = range_json(prov, root_path, docs, clone(d.target_path), d.selection_start, d.selection_end, enc)
+        let sel = range_json(prov, root_path, docs, mut src, clone(d.target_path), d.selection_start, d.selection_end, enc)
         if link_support {
-            let orig = range_json(prov, root_path, docs, path, d.origin_start, d.origin_end, enc)
-            let decl = range_json(prov, root_path, docs, d.target_path, d.target_start, d.target_end, enc)
+            let orig = range_json(prov, root_path, docs, mut src, path, d.origin_start, d.origin_end, enc)
+            let decl = range_json(prov, root_path, docs, mut src, d.target_path, d.target_start, d.target_end, enc)
             let mut out = "[{\"originSelectionRange\":\(orig),\"targetUri\":"
             std.json.push_quoted(mut out, u)
             string.push(mut out, ",\"targetRange\":\(decl),\"targetSelectionRange\":\(sel)}]")
@@ -445,7 +446,7 @@ pub fn handle_request_opts(
     }
     if method == "textDocument/references" {
         let Some(path) = text_doc_path(params) else { return Some(Error((-32602, "Invalid document parameters"))) }
-        let Some(off) = position_offset(params, prov, root_path, docs, clone(path), enc) else {
+        let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else {
             return Some(Error((-32803, "No checked source for references")))
         }
         let mut inc = false
@@ -468,7 +469,7 @@ pub fn handle_request_opts(
             if i > 0 { string.push(mut out, ",") }
             let s = view sites[i]
             let u = uri_for(docs, clone(s.path))
-            let r = range_json(prov, root_path, docs, clone(s.path), s.selection_start, s.selection_end, enc)
+            let r = range_json(prov, root_path, docs, mut src, clone(s.path), s.selection_start, s.selection_end, enc)
             string.push(mut out, "{\"uri\":")
             std.json.push_quoted(mut out, u)
             string.push(mut out, ",\"range\":\(r)}")
@@ -478,14 +479,14 @@ pub fn handle_request_opts(
     }
     if method == "textDocument/documentHighlight" {
         let Some(path) = text_doc_path(params) else { return Some(Ok("[]")) }
-        let Some(off) = position_offset(params, prov, root_path, docs, clone(path), enc) else { return Some(Ok("[]")) }
+        let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else { return Some(Ok("[]")) }
         let Some(sites) = workspace.references_at(prov, root_path, clone(path), off, true) else { return Some(Ok("[]")) }
         let mut out = "["
         let mut count = 0u64
         for s in sites {
             if s.path != path { continue }
             if count > 0 { string.push(mut out, ",") }
-            let r = range_json(prov, root_path, docs, clone(s.path), s.selection_start, s.selection_end, enc)
+            let r = range_json(prov, root_path, docs, mut src, clone(s.path), s.selection_start, s.selection_end, enc)
             let kind: u64 = if s.declaration { 3 } else { 2 }
             string.push(mut out, "{\"range\":\(r),\"kind\":\(kind)}")
             count += 1
@@ -500,8 +501,8 @@ pub fn handle_request_opts(
         for i in 0u64 .. list.len(syms) {
             if i > 0 { string.push(mut out, ",") }
             let sym = view syms[i]
-            let r = range_json(prov, root_path, docs, clone(path), sym.start, sym.end, enc)
-            let sr = range_json(prov, root_path, docs, clone(path), sym.selection_start, sym.selection_end, enc)
+            let r = range_json(prov, root_path, docs, mut src, clone(path), sym.start, sym.end, enc)
+            let sr = range_json(prov, root_path, docs, mut src, clone(path), sym.selection_start, sym.selection_end, enc)
             string.push(mut out, "{\"name\":")
             std.json.push_quoted(mut out, sym.name)
             string.push(mut out, ",\"kind\":\(sym.kind),\"range\":\(r),\"selectionRange\":\(sr)")
@@ -510,8 +511,8 @@ pub fn handle_request_opts(
                 for ci in 0u64 .. list.len(sym.children) {
                     if ci > 0 { string.push(mut out, ",") }
                     let ch = view sym.children[ci]
-                    let cr = range_json(prov, root_path, docs, clone(path), ch.start, ch.end, enc)
-                    let csr = range_json(prov, root_path, docs, clone(path), ch.selection_start, ch.selection_end, enc)
+                    let cr = range_json(prov, root_path, docs, mut src, clone(path), ch.start, ch.end, enc)
+                    let csr = range_json(prov, root_path, docs, mut src, clone(path), ch.selection_start, ch.selection_end, enc)
                     string.push(mut out, "{\"name\":")
                     std.json.push_quoted(mut out, ch.name)
                     string.push(mut out, ",\"kind\":\(ch.kind),\"range\":\(cr),\"selectionRange\":\(csr)}")
@@ -525,15 +526,16 @@ pub fn handle_request_opts(
     }
     if method == "textDocument/inlayHint" {
         let Some(path) = text_doc_path(params) else { return Some(Ok("[]")) }
-        let Some((raw, lines)) = doc_bytes_lines(prov, root_path, docs, clone(path)) else { return Some(Ok("[]")) }
+        let at = locate(prov, root_path, docs, mut src, path)
+        if let Missing = at { return Some(Ok("[]")) }
         let mut lo = 0u64
-        let mut hi = list.len(raw)
+        let mut hi = text_len(docs, src, at)
         if let Some(rv) = jfield(params, "range") {
             if let (Some(sv), Some(ev)) = (jfield(rv, "start"), jfield(rv, "end")) {
                 if let (Some(slv), Some(scv), Some(elv), Some(ecv)) = (jfield(sv, "line"), jfield(sv, "character"), jfield(ev, "line"), jfield(ev, "character")) {
                     if let (Some(sl), Some(sc), Some(el), Some(ec)) = (std.json.as_u64(slv), std.json.as_u64(scv), std.json.as_u64(elv), std.json.as_u64(ecv)) {
-                        if let Some(o) = text.position_to_offset(raw, lines, sl, sc, enc) { lo = o }
-                        if let Some(o) = text.position_to_offset(raw, lines, el, ec, enc) { hi = o }
+                        if let Some(o) = offset_at(docs, src, at, sl, sc, enc) { lo = o }
+                        if let Some(o) = offset_at(docs, src, at, el, ec, enc) { hi = o }
                     }
                 }
             }
@@ -543,8 +545,8 @@ pub fn handle_request_opts(
         for i in 0u64 .. list.len(hints) {
             if i > 0 { string.push(mut out, ",") }
             let h = view hints[i]
-            let p = pos_json(prov, root_path, docs, clone(path), h.offset, enc)
-            string.push(mut out, "{\"position\":\(p),\"label\":")
+            let (pl, pc) = point_at(docs, src, at, h.offset, enc)
+            string.push(mut out, "{\"position\":{\"line\":\(pl),\"character\":\(pc)},\"label\":")
             std.json.push_quoted(mut out, h.label)
             string.push(mut out, ",\"kind\":\(h.kind)}")
         }
@@ -553,7 +555,7 @@ pub fn handle_request_opts(
     }
     if method == "textDocument/signatureHelp" {
         let Some(path) = text_doc_path(params) else { return Some(Ok("null")) }
-        let Some(off) = position_offset(params, prov, root_path, docs, clone(path), enc) else { return Some(Ok("null")) }
+        let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else { return Some(Ok("null")) }
         let Some(sig) = workspace.signature_help_at(prov, root_path, clone(path), off) else { return Some(Ok("null")) }
         let mut out = "{\"signatures\":[{\"label\":"
         std.json.push_quoted(mut out, sig.label)
@@ -568,8 +570,8 @@ pub fn handle_request_opts(
                 if let Some(pos) = find_subslice(label_bytes, pbytes, search_from) {
                     let end_b = pos + list.len(pbytes)
                     search_from = end_b
-                    let s16 = advance_units(label_bytes, 0, pos, text.ENC_UTF16)
-                    let e16 = advance_units(label_bytes, 0, end_b, text.ENC_UTF16)
+                    let s16 = text.count_units(label_bytes, 0, pos, text.ENC_UTF16)
+                    let e16 = text.count_units(label_bytes, 0, end_b, text.ENC_UTF16)
                     string.push(mut out, "[\(s16),\(e16)]")
                 } else {
                     std.json.push_quoted(mut out, sig.params[i])
@@ -584,9 +586,9 @@ pub fn handle_request_opts(
     }
     if method == "textDocument/prepareRename" {
         let Some(path) = text_doc_path(params) else { return Some(Ok("null")) }
-        let Some(off) = position_offset(params, prov, root_path, docs, clone(path), enc) else { return Some(Ok("null")) }
+        let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else { return Some(Ok("null")) }
         let Some((s, e, name)) = workspace.prepare_rename_at(prov, root_path, clone(path), off) else { return Some(Ok("null")) }
-        let r = range_json(prov, root_path, docs, path, s, e, enc)
+        let r = range_json(prov, root_path, docs, mut src, path, s, e, enc)
         let mut out = "{\"range\":\(r),\"placeholder\":"
         std.json.push_quoted(mut out, name)
         string.push(mut out, "}")
@@ -596,7 +598,7 @@ pub fn handle_request_opts(
         let Some(path) = text_doc_path(params) else { return Some(Error((-32602, "Invalid params"))) }
         let Some(nv) = jfield(params, "newName") else { return Some(Error((-32602, "Invalid params"))) }
         let Some(new_name) = jstr(nv) else { return Some(Error((-32602, "Invalid params"))) }
-        let Some(off) = position_offset(params, prov, root_path, docs, clone(path), enc) else {
+        let Some(off) = position_offset(params, prov, root_path, docs, mut src, clone(path), enc) else {
             return Some(Error((-32602, "No checked source for rename")))
         }
         let sites = match workspace.rename_sites_checked(prov, clone(root_path), clone(path), off, clone(new_name)) {
@@ -654,7 +656,7 @@ pub fn handle_request_opts(
             string.push(mut out, "},\"edits\":[")
             for k in 0u64 .. mlen {
                 if k > 0 { string.push(mut out, ",") }
-                let r = range_json(prov, root_path, docs, clone(cur_path), mine[k].0, mine[k].1, enc)
+                let r = range_json(prov, root_path, docs, mut src, clone(cur_path), mine[k].0, mine[k].1, enc)
                 string.push(mut out, "{\"range\":\(r),\"newText\":")
                 std.json.push_quoted(mut out, new_name)
                 string.push(mut out, "}")
@@ -666,9 +668,18 @@ pub fn handle_request_opts(
     }
     if method == "textDocument/semanticTokens/full" {
         let Some(path) = text_doc_path(params) else { return Some(Ok("{\"data\":[]}")) }
-        let Some((raw, lines)) = doc_bytes_lines(prov, root_path, docs, clone(path)) else { return Some(Ok("{\"data\":[]}")) }
-        let toks = workspace.semantic_tokens_in(prov, root_path, clone(path), clone(raw))
-        return Some(Ok(encode_semantic_tokens(raw, lines, toks, enc)))
+        let at = locate(prov, root_path, docs, mut src, path)
+        return Some(Ok(match at {
+            OpenDoc(i) => {
+                let toks = workspace.semantic_tokens_in(prov, root_path, clone(path), clone(docs[i].text))
+                encode_semantic_tokens(docs[i].text, docs[i].lines, toks, enc)
+            },
+            ClosedDoc(i) => {
+                let toks = workspace.semantic_tokens_in(prov, root_path, clone(path), clone(src.closed[i].raw))
+                encode_semantic_tokens(src.closed[i].raw, src.closed[i].lines, toks, enc)
+            },
+            Missing => "{\"data\":[]}",
+        }))
     }
     if method == "hirsel/workspaceAdvice" {
         let target = text_doc_path(params)
@@ -679,8 +690,8 @@ pub fn handle_request_opts(
             let arm = view arms[i]
             let luri = uri_for(docs, clone(arm.later_path))
             let euri = uri_for(docs, clone(arm.earlier_path))
-            let lr = range_json(prov, root_path, docs, clone(arm.later_path), arm.later_start, arm.later_end, enc)
-            let er = range_json(prov, root_path, docs, clone(arm.earlier_path), arm.earlier_start, arm.earlier_end, enc)
+            let lr = range_json(prov, root_path, docs, mut src, clone(arm.later_path), arm.later_start, arm.later_end, enc)
+            let er = range_json(prov, root_path, docs, mut src, clone(arm.earlier_path), arm.earlier_start, arm.earlier_end, enc)
             string.push(mut out, "{\"uri\":")
             std.json.push_quoted(mut out, luri)
             string.push(mut out, ",\"range\":\(lr),\"severity\":2,\"tags\":[1],\"code\":\"shadowed_arm\",\"message\":\"this arm never runs: an earlier arm matches every value it could\",\"relatedInformation\":[{\"location\":{\"uri\":")
