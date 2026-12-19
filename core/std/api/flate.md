@@ -86,6 +86,11 @@ fixed codes or dynamic codes, whichever is smallest. At level 0 every block is s
 holds up to 16 KiB or 1 KiB. A block's bytes reach `out` when it closes, so before then a
 step writes only the gzip or zlib header.
 
+No block is longer than its stored form, its input plus 5 bytes. Every block but the last
+covers at least 14,560 input bytes for `encoder` and 1,024 for `compact_encoder`, so a
+stream of n bytes is at most n + 5 × (n / 14,560 + 1) or n + 5 × (n / 1,024 + 1) bytes,
+plus 18 bytes of gzip or 6 of zlib framing.
+
 A caller branches on `stop`, never on `consumed` or `produced` being zero: a step can
 consume header bytes and still need output room, and a full `out` is not the end of input.
 
