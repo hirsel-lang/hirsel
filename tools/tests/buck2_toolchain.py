@@ -157,8 +157,8 @@ class ToolchainActions(unittest.TestCase):
         normal += [('2', 'llvm'), ('diff', 'module', 'dedicated'), ('watch', 'module', 'dedicated')]
         fault = [(str(r), 'fault') for r in range(5)]
         for target, install, runtime, expected in [
-                ('dev-fixture-cache', 'place-test-install', 'core-driver-runtime-pic', normal),
-                ('dev-fault-cache', 'place-fault-install', 'core-driver-fault-runtime-pic', fault)]:
+                ('dev-fixture-cache', 'place-test-install', 'runtime-contained-pic', normal),
+                ('dev-fault-cache', 'place-fault-install', 'runtime-fault-pic', fault)]:
             with self.subTest(target=target):
                 actions = self.actions('checked', f'attrfilter(category, dev_fixture_cache, deps("//:{target}", 8))')
                 stages = {}

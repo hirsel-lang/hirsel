@@ -5,7 +5,7 @@ REVIEWED_HTTP1 = {"HIRSEL_REVIEWED_HTTP1": "//tools/decoder-fuzz:http1"}
 FAULT_LAW_FILES = {
     "HIRSEL_PLACE_FAULT_INSTALL": "//:place-fault-install",
     "HIRSEL_DEV_FAULT_CACHE": "//:dev-fault-cache",
-    "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic",
+    "HIRSEL_DEV_FAULT_RUNTIME": "//:runtime-fault-pic",
 }
 
 TEST_FILES_ENV = {
@@ -15,7 +15,7 @@ TEST_FILES_ENV = {
     },
     "hirsel-core-driver-unittest": {
         "HIRSEL_LINK_TEST_AARCH64_RUNTIME": "//:hirsel-core-rt-archives[aarch64]",
-        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
+        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
         "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
         "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
         "HIRSEL_CORE_RT_SCRIPTED_ARCHIVE": "//:core-scripted-runtime-pic",
@@ -24,12 +24,12 @@ TEST_FILES_ENV = {
     "hirsel-cli-test-remote_test": {
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
         "HIRSEL_LINK_KIT": "//tools/buck2/native-toolchain:kit",
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
+        "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
     },
     "hirsel-cli-test-native_roots": {"HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel"},
     "hirsel-cli-test-cli_dx": {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+        "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
         "HIRSEL_EXPLAIN_HELPER": "//:toolchain-helpers[explain]",
     },
     "hirsel-cli-unittest": FAULT_LAW_FILES | {
@@ -52,10 +52,10 @@ TEST_FILES_ENV = {
         # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
         "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
         "HIRSEL_DEV_TEST_PLANS_PIN": "//:hirsel-compiler-pair[hirsel-plans.pin]",
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+        "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
     },
     "hirsel-cli-launcher-unittest": {
-        "HIRSEL_DEV_FAULT_RUNTIME": "//:core-driver-fault-runtime-pic",
+        "HIRSEL_DEV_FAULT_RUNTIME": "//:runtime-fault-pic",
         "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-compiler-pair[hirsel]",
         # The plans beside HIRSEL_DEV_TEST_DRIVER, as an installation holds them.
         "HIRSEL_DEV_TEST_PLANS": "//:hirsel-compiler-pair[hirsel-plans]",
@@ -75,7 +75,7 @@ TEST_FILES_ENV = {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
     },
     "hirsel-compiler-unittest": {
-        "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+        "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_READ_SOURCE_WORKER": "//:hirsel-read-source",
         # The guest producer beside HIRSEL_COMPILER_WORKER, as an installation holds it.

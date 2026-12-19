@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'core/tools'))
 import sdk_package
 
-TARGETS = ['//:hirsel-cli-bin-hirsel', '//:core-driver-runtime-pic']
+TARGETS = ['//:hirsel-cli-bin-hirsel', '//:runtime-contained-pic']
 
 
 def emit(compiler, runtime, work):

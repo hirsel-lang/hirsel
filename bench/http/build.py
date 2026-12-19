@@ -18,7 +18,7 @@ MICRO = ROOT / "bench/micro/http"
 PINNED_CC = ROOT / "tools/buck2/toolchains/llvm-files/bin/hirsel-clang"
 CAPPED = ROOT / "tools/capped"
 COMPILER = "//:hirsel-cli-bin-hirsel"
-RUNTIME = "//:core-driver-runtime-pic"
+RUNTIME = "//:runtime-contained-pic"
 
 sys.path.insert(0, str(ROOT / "core/tools"))
 from scratch_xdg import scratch_xdg

@@ -22,7 +22,7 @@ DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
 
 OPENAT2_SUITE = 'root//:core-driver-static-pie-openat2'
 COMPILER = 'root//:hirsel-cli-bin-hirsel'
-RUNTIME_PIC = 'root//:core-driver-runtime-pic'
+RUNTIME_PIC = 'root//:runtime-contained-pic'
 
 
 LAUNCH_SETTINGS_PATHS = ('crates/hirsel-cli/src/request/dispatch.rs', 'crates/hirsel-cli-launcher/src/launch_settings.rs',

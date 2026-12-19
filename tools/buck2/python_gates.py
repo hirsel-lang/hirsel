@@ -39,8 +39,8 @@ def python_gates(out, reads, root):
     for part in ("delivery", "runner", "store", "deploy"):
         name = "core-runner-http-" + ("delivery" if part == "delivery" else f"keyed-{part}")
         args = [] if part == "delivery" else ["--keyed-replay", part]
-        files = ({"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"} if part == "delivery" else
-                 {"HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic"})
+        files = ({"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"} if part == "delivery" else
+                 {"HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic"})
         if part == "runner":
             files["HIRSEL_RUNNER_TEST_INSTALL"] = RUNNER_PLACES_ENV["HIRSEL_RUNNER_TEST_INSTALL"]
         else:
@@ -79,7 +79,7 @@ def python_gates(out, reads, root):
                             data=sync_test_sources + ["BUCK", "//third-party:reindeer.toml"], files_env=exporter))
     # Built inputs only: the producer and its sources run from the checkout (law_board.run_transfer_counts).
     out.append("\n" + call("filegroup", name="bench-store-transfer", copy=False, srcs={
-        "libhirsel_core_rt.a": "//:core-driver-runtime-pic",
+        "libhirsel_core_rt.a": "//:runtime-contained-pic",
         "node": "//tools/buck2:sdk-node",
         "typescript.tgz": "//tools/buck2:sdk-typescript",
         "node-types.tgz": "//tools/buck2:sdk-node-types",
@@ -173,7 +173,7 @@ def python_gates(out, reads, root):
     out.append("\n" + call("filegroup", name="perf-dev-tools", copy=False,
                             visibility=["//bench/perf-canary:"], srcs={
         "edit-latency": "//:edit-latency",
-        "runtime.a": "//:core-driver-runtime-pic",
+        "runtime.a": "//:runtime-contained-pic",
     }))
     out.append("\n" + call("hirsel_script_test", name="test-affected", script="tools/tests/affected.py", host=True,
                            data=["tools/affected", "//tools/toolchain-dist:hcfg.py"], files_env=exporter))

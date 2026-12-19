@@ -70,7 +70,7 @@ def program(directory, dependencies, compiler):
 
 
 def build(out, counters_only=False):
-    targets = [COMPILER_TARGET, "//:core-driver-runtime-pic", RUNTIME_TARGET, ALLOCATION_RUNTIME_TARGET]
+    targets = [COMPILER_TARGET, "//:runtime-contained-pic", RUNTIME_TARGET, ALLOCATION_RUNTIME_TARGET]
     if not counters_only:
         targets.append(RECORD_RUNTIME_TARGET)
     paths = dispatched_outputs(targets) or json.loads(subprocess.check_output([

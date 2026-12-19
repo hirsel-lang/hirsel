@@ -21,7 +21,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 checkout=$PWD
 release=nightly-vopr
-targets=(hirsel-toolchain core-driver-runtime-pic core-driver-record-runtime-pic
+targets=(hirsel-toolchain runtime-contained-pic runtime-record-pic
          core-store-crash-runtime)
 
 usage() {

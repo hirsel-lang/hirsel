@@ -36,7 +36,7 @@ S4_DURABLE = {
     "runner": ("runner@1/runner/test_release_after_durable",),
     "store": ("store@1/store/journal_test_streams", "store@1/store/stream_quota_reopen_lost_response"),
 }
-SDK_INPUTS = ("//:core-driver-runtime-pic", "//tools/buck2:sdk-node", "//tools/buck2:sdk-typescript",
+SDK_INPUTS = ("//:runtime-contained-pic", "//tools/buck2:sdk-node", "//tools/buck2:sdk-typescript",
               "//tools/buck2:sdk-node-types", "//tools/buck2:sdk-undici-types")
 FOREIGN_GRANTS = {
     "ffi_laws": ("Foreign=hirsel.ai/ffi_laws@1/laws/Laws",),

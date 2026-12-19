@@ -13,10 +13,10 @@ trap 'rm -rf -- "$run/bundle" "$run/store" "$run/frames.hirsel" "$run/inputs.jso
 
 python3 tools/buck2/prepare.py
 outputs=$(.buck2/bin/buck2 build -j4 --show-json-output \
-  //:hirsel-toolchain //:core-driver-runtime-pic)
+  //:hirsel-toolchain //:runtime-contained-pic)
 prefix=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["root//:hirsel-toolchain"])' <<<"$outputs")
 driver=$prefix/hirsel
-runtime=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["root//:core-driver-runtime-pic"])' <<<"$outputs")
+runtime=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["root//:runtime-contained-pic"])' <<<"$outputs")
 
 # N3 lives in the realtime commit core/programs/realtime_cohort pins; it builds against this checkout.
 checkout=$(python3 -c 'import sys; sys.path.insert(0, "core/tools"); from pathlib import Path

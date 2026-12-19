@@ -507,17 +507,17 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         def test_attrs(binary: str, src: pathlib.Path) -> dict:
             sdk_manifest = binary == "hirsel-cli-test-sdk_manifest"
             files_env = ({
-                              "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic", "HIRSEL_STORE_RETAIN": "//:store-retain",
-                              "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:core-driver-base-runtime-pic",
+                              "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic", "HIRSEL_STORE_RETAIN": "//:store-retain",
+                              "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:runtime-base-pic",
                               "HIRSEL_DEV_TEST_DRIVER": "//:hirsel-cli-bin-hirsel",
-                              "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
-                              "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:core-driver-observed-runtime-pic",
+                              "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
+                              "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:runtime-observed-pic",
                               "HIRSEL_CORE_RT_OBSERVED_RECORD_ARCHIVE": "//:hirsel-core-rt-observed-record-archives[x86_64]",
                               "HIRSEL_CORE_RT_PROF_ARCHIVE": "//:hirsel-core-rt-prof-archives[x86_64]",
                               "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
                               "HIRSEL_CORE_RT_SCRIPTED_RECORD_ARCHIVE": "//:core-scripted-record-runtime-pic",
                           } if binary in ("hirsel-core-driver-unittest", "hirsel-cli-unittest", "hirsel-cli-launcher-unittest")
-                          else {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic"} if sdk_manifest
+                          else {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic"} if sdk_manifest
                           else None)
             return dict(data=test_data(binary, name, package_dir, src),
                         files_env=(files_env or {}) | TEST_FILES_ENV.get(binary, {}) or None,

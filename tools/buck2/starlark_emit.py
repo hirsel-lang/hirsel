@@ -171,7 +171,7 @@ def emit_native_driver_and_llvm_gates(out: list[str], std_schema_vectors: str) -
     emit(out, "hirsel_core_driver_native_test", name="core-driver-static-pie",
          case_filter="tool_inputs::tests::static_pie::",
          data=Raw('glob(["core/core/**", "core/std/**", "core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/runner/**/*.hirsel", "core/programs/store/hirsel.hcfg", "core/programs/claim_rule/hirsel.hcfg", "core/programs/runner/hirsel.hcfg", "core/programs/ffi_laws/**"]) + ["crates/hirsel-core-driver/Cargo.toml"]'),
-         files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+         files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                     "HIRSEL_SHIPPED_X86_RUNTIME": "//:hirsel-core-rt-archives[x86_64]",
                     "HIRSEL_ARM_RUNTIME": "//:hirsel-core-rt-archives[aarch64]",
                     "HIRSEL_ARCHIVE_RUST": "toolchains//:test-rustc",
@@ -249,27 +249,27 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          features=[], deps=[], manifest_dir=".", package_name="test-tool-profile",
          version="0.1.0", edition="2024")
     emit(out, "hirsel_dev_fixture_cache", name="dev-fixture-cache", install="//:place-test-install",
-         runtime="//:core-driver-runtime-pic")
+         runtime="//:runtime-contained-pic")
     emit(out, "hirsel_dev_fixture_cache", name="dev-fault-cache", install="//:place-fault-install",
-         runtime="//:core-driver-fault-runtime-pic", dedicated=True)
+         runtime="//:runtime-fault-pic", dedicated=True)
     emit_distribution_gates()
     emit(out, "hirsel_guest_check", name="hirsel-guest-check", hirsel="//:hirsel-cli-bin-hirsel",
-         base_runtime="//:core-driver-base-runtime-pic", visibility=["PUBLIC"])
+         base_runtime="//:runtime-base-pic", visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source", hirsel="//:hirsel-cli-bin-hirsel",
-         base_runtime="//:core-driver-base-runtime-pic",
+         base_runtime="//:runtime-base-pic",
          visibility=["PUBLIC"])
     emit(out, "hirsel_read_source_worker", name="hirsel-read-source-arm", hirsel="//:hirsel-cli-bin-hirsel",
          base_runtime="//:hirsel-core-rt-base-archives[aarch64]",
          arm="//tools/buck2/native-toolchain:arm")
     emit(out, "hirsel_plans_worker", name="hirsel-plans", hirsel="//:hirsel-cli-bin-hirsel",
-         base_runtime="//:core-driver-base-runtime-pic", visibility=["PUBLIC"])
+         base_runtime="//:runtime-base-pic", visibility=["PUBLIC"])
     emit(out, "hirsel_plans_worker", name="hirsel-plans-arm", hirsel="//:hirsel-cli-bin-hirsel",
          base_runtime="//:hirsel-core-rt-base-archives[aarch64]",
          arm="//tools/buck2/native-toolchain:arm")
     emit(out, "hirsel_script_test", name="test-source-worker-pins", script="tools/tests/source_worker_pins.py", data=[],
          needs_llvm=False, files_env={"SOURCE_BINDER": "//:hirsel-pin-source", "SOURCE_WORKER": "//:hirsel-read-source",
-                                      "BASE": "//:core-driver-base-runtime-pic",
-                                      "CONTAINED": "//:core-driver-runtime-pic",
+                                      "BASE": "//:runtime-base-pic",
+                                      "CONTAINED": "//:runtime-contained-pic",
                                       "SOURCE_PIN": "//:hirsel-read-source[pin]"})
     emit(out, "hirsel_compiler_pair",
          name="hirsel-compiler-pair", hirsel="//:hirsel-cli-bin-hirsel",
@@ -284,7 +284,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
          production=True, native_tools=True,
          bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
          args=["--check", "--compiler", "buck-out/tmp/cargo-bin-exe/core-sdk-package/hirsel"],
-         files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+         files_env={"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                     "HIRSEL_SDK_NODE_DIST": "//tools/buck2:sdk-node",
                     "HIRSEL_SDK_TYPESCRIPT": "//tools/buck2:sdk-typescript",
                     "HIRSEL_SDK_NODE_TYPES": "//tools/buck2:sdk-node-types",
@@ -317,7 +317,7 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
              host=(backend == "cranelift"),
              args=["--compiler", f"buck-out/tmp/cargo-bin-exe/{target}/hirsel", "--backend", backend, "--no-checker", "--schedules-only"],
              bin_exes={"hirsel": "//:hirsel-cli-bin-hirsel"},
-             files_env=store_s1_exporter | {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
+             files_env=store_s1_exporter | {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
                                            "HIRSEL_STD_SCHEDULE_RUNTIME": "//:core-std-schedule-runtime[x86_64]",
                                            "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-cli-fault-laws",
                                            "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit"},
@@ -347,8 +347,8 @@ def emit_core_and_tool_script_gates(out: list[str], std_schema_vectors: str, emi
                               "--schedule-runtime", "buck-out/tmp/cargo-bin-exe/" + name + "/schedule-runtime.a", *selection],
              bin_exes=compiler_bins | {"node": "//tools/buck2:sdk-node[bin/node]",
                                        "schedule-runtime.a": "//:core-std-schedule-runtime[x86_64]"},
-             files_env=REVIEWED_HTTP1 | {"HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-                        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
+             files_env=REVIEWED_HTTP1 | {"HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+                        "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
                         "HIRSEL_STD_HOST_RUNTIME": "//:core-std-host-runtime[x86_64]",
                         "HIRSEL_FAULT_TEST_COMPILER": "//:hirsel-cli-fault-laws",
                         "HIRSEL_FAULT_LINK_KIT": "//tools/buck2/native-toolchain:kit"},

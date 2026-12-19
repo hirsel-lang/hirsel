@@ -57,7 +57,7 @@ def phase_linker(cc, out, flavor):
 
 
 def build(out, mode):
-    targets = [COMPILER_TARGET, "//:core-driver-runtime-pic"]
+    targets = [COMPILER_TARGET, "//:runtime-contained-pic"]
     if mode != "allocations":
         targets.append(RUNTIME_TARGET)
     if mode != "instructions":

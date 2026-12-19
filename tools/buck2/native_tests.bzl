@@ -10,11 +10,11 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
     if files_env == None:
         files_env = {
             "HIRSEL_REQUEST_TEST_HARNESS": "//:hirsel-cli-unittest-harness",
-            "HIRSEL_CORE_RT_ARCHIVE": "//:core-driver-runtime-pic",
-            "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:core-driver-base-runtime-pic",
-            "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:core-driver-record-runtime-pic",
+            "HIRSEL_CORE_RT_ARCHIVE": "//:runtime-contained-pic",
+            "HIRSEL_CORE_RT_BASE_ARCHIVE": "//:runtime-base-pic",
+            "HIRSEL_CORE_RT_RECORD_ARCHIVE": "//:runtime-record-pic",
             # A runtime that writes the logical charge report.
-            "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:core-driver-observed-runtime-pic",
+            "HIRSEL_CORE_RT_OBSERVED_ARCHIVE": "//:runtime-observed-pic",
             "HIRSEL_CORE_RT_PROF_ARCHIVE": "//:hirsel-core-rt-prof-archives[x86_64]",
             "HIRSEL_CORE_RT_PROF_RECORD_ARCHIVE": "//:hirsel-core-rt-prof-record-archives[x86_64]",
             "HIRSEL_PROF_HELPER": "//:hirsel-prof-bin-hirsel-prof",
@@ -32,7 +32,7 @@ def hirsel_core_driver_native_test(name, data, case_filter = "native::tests::", 
         files_env["HIRSEL_PLACE_TEST_HOST"] = "//:toolchain-helpers[platform_main]"
         files_env["HIRSEL_PLACE_FAULT_INSTALL"] = "//:place-fault-install"
         files_env["HIRSEL_DEV_FAULT_CACHE"] = "//:dev-fault-cache"
-        files_env["HIRSEL_DEV_FAULT_RUNTIME"] = "//:core-driver-fault-runtime-pic"
+        files_env["HIRSEL_DEV_FAULT_RUNTIME"] = "//:runtime-fault-pic"
     if delegated_cgroup:
         files_env = {"HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]"}
     if owner == "hirsel-cli":
