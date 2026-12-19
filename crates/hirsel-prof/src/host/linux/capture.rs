@@ -2,22 +2,21 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
-use std::rc::Rc;
 
 use super::launch::SuspendedLaunchedProcess;
 use super::perf::{self, Event, PerfGroup, PerfSettings};
-pub(crate) use crate::capture::{
-    Capture, CaptureOptions, LIVE_EXACT, Launch, MemMode, ObservationOptions, Provenance,
-    SymbolSource, cmdline, finish,
+use crate::Result;
+use crate::capture::{
+    Capture, CaptureOptions, LIVE_EXACT, Launch, MemMode, ObservationImport, Stage, SymbolSource,
+    cmdline,
 };
-use crate::import::Import;
-use crate::observation::{ImportOptions, Observation};
-use crate::profile::{CaptureMode, ProfileWriter, Result};
+use crate::prof_image::ProfImageExec;
 
 /// Profile a just-built executable, starting its counters at successful exec.
 pub fn run(
     launch: &Launch<'_>,
     options: &CaptureOptions<'_>,
+    prof_image: &ProfImageExec,
     resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<ExitStatus> {
     let mem = launch.observation.and_then(|options| options.mem);
@@ -39,10 +38,8 @@ pub fn run(
         None => (path.clone(), Vec::new()),
     };
     arguments.extend_from_slice(launch.arguments);
-    let slab = crate::capture::slab(&path)?.map(Rc::new);
+    let slab = crate::capture::slab(&path)?;
     let mut executable = File::open(&program)?;
-    let provenance = Provenance::load(&program, &mut executable, resolve)?;
-    let profile = ProfileWriter::create(options.out)?;
     // Validate an explicit event list even when the runtime stream can
     // carry on without perf.
     perf::events(options.pmu.unwrap_or("cycles"))?;
@@ -60,16 +57,25 @@ pub fn run(
         endpoint.as_ref().map(|e| e.path.as_path()),
     )?;
     let pid = child.pid() as u32;
+    let mut stage = Stage::new(
+        prof_image,
+        options.out,
+        pid,
+        &program,
+        &mut executable,
+        resolve,
+    )?;
+    stage.slab(slab);
     let sampling = perf::online_cpus().and_then(|cpus| open_perf(pid, &cpus, options, true));
-    let (mut group, event, fallback, kernel) = match sampling {
-        Ok((group, events, fallback, kernel)) => (Some(group), events[0], fallback, kernel),
+    let (mut group, events, fallback, kernel) = match sampling {
+        Ok((group, events, fallback, kernel)) => (Some(group), events, fallback, kernel),
         Err(error) if launch.observation.is_some() => {
             let mut tracker = PerfGroup::new();
             match tracker.open_tracking(pid as i32) {
-                Ok(()) => (Some(tracker), perf::RUNTIME, error.to_string(), false),
+                Ok(()) => (Some(tracker), vec![perf::RUNTIME], error.to_string(), false),
                 Err(track) => (
                     None,
-                    perf::RUNTIME,
+                    vec![perf::RUNTIME],
                     format!("{error}; mapping tracking: {track}"),
                     false,
                 ),
@@ -77,24 +83,16 @@ pub fn run(
         }
         Err(error) => return Err(error),
     };
+    stage.events(&events);
     let start = perf::monotonic_ns()?;
     let producer = endpoint.map(|e| e.start(pid, start, false)).transpose()?;
     child
         .resume()
         .map_err(|err| format!("exec {}: {err}", program.display()))?;
-    let mut import = Import::new(
-        profile.connection(),
-        pid,
-        launch.source_roots.clone(),
-        provenance.main.clone(),
-        provenance.identity,
-    );
-    import.slab = slab;
-    import.source_remarks()?;
     let status = loop {
         if let Some(group) = &mut group {
             for record in group.collect(false)? {
-                import.record(record)?;
+                stage.record(record)?;
             }
         }
         if let Some(status) = child.try_wait()? {
@@ -107,45 +105,41 @@ pub fn run(
         }
     };
     let end = perf::monotonic_ns()?;
-    if let Some(observer) = producer {
-        observer.store(profile.connection(), false)?;
-    }
+    let flight = producer
+        .map(|observer| observer.snapshot(false))
+        .transpose()?;
     if let Some(group) = &mut group {
         for record in group.collect(true)? {
-            import.record(record)?;
+            stage.record(record)?;
         }
     }
     if let Some(options) = launch.observation {
-        let observations = Observation::read(options.path)?;
-        observations.import_into(
-            &mut import,
-            ImportOptions {
+        stage.observations(
+            options,
+            ObservationImport {
                 seed_mappings: group.is_none(),
                 runtime_samples: true,
-                memory: mem.map(|mode| (mode, true, options.memory)),
-                tasks: options.tasks,
+                live: true,
             },
         )?;
     }
-    import.close(end)?;
-    let samples_lost = import.samples_lost;
-    drop(import);
-    if let Some(group) = &group {
-        group.store_buffers(profile.connection(), options.stack_bytes, samples_lost)?;
-    }
-    finish(
-        profile,
+    let perf_buffers = match &group {
+        Some(group) => group.buffers(options.stack_bytes, stage.lost())?,
+        None => None,
+    };
+    stage.build(
+        launch.source_roots,
         Capture {
-            mode: CaptureMode::Run,
+            mode: "run",
             cmdline: cmdline(&path, launch.arguments)?,
             start,
             end,
-            samples_lost,
             freq: options.freq,
             fallback,
             kernel_capture: Some(kernel_capture(options.kernel, kernel)),
-            event,
-            provenance,
+            events,
+            flight,
+            perf_buffers,
         },
     )?;
     Ok(status)

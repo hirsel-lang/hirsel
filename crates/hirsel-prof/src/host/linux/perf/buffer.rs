@@ -3,9 +3,17 @@ use std::fs;
 use std::io;
 
 use super::{Event, Kind, Record, Ring};
-use crate::profile::Result;
-use crate::query::unsigned;
-use serde_json::json;
+use crate::Result;
+use serde_json::{Value, json};
+
+/// A count as JSON: a number while a JSON reader holds it exactly, else text.
+fn unsigned(value: u64) -> Value {
+    if value > 1 << 53 {
+        Value::String(value.to_string())
+    } else {
+        Value::from(value)
+    }
+}
 
 pub(super) const BASE_PAGES: usize = 64;
 const MAX_DATA: usize = 4 << 20;
@@ -197,15 +205,15 @@ impl Rings {
         Ok(())
     }
 
-    pub(super) fn store(
+    /// The rings' pressure report, as the profile's `perf_buffers` JSON.
+    pub(super) fn report(
         &self,
-        db: &rusqlite::Connection,
         plan: Option<Plan>,
         stack: u32,
         lost: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let Some((ring, _)) = self.live.first() else {
-            return Ok(());
+            return Ok(None);
         };
         let losses: Vec<_> = self
             .pressure
@@ -238,11 +246,7 @@ impl Rings {
             "peak_fill_fraction":self.pressure.peak as f64 / ring.data_size as f64,
             "losses":losses
         });
-        db.execute(
-            "INSERT INTO run_meta VALUES ('perf_buffers', ?1)",
-            [report.to_string()],
-        )?;
-        Ok(())
+        Ok(Some(report.to_string()))
     }
 }
 

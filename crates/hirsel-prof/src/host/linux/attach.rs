@@ -5,21 +5,20 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::capture::{
-    Capture, CaptureOptions, Provenance, finish, kernel_capture, open_perf, open_rings,
-};
+use super::capture::{kernel_capture, open_perf, open_rings};
 use super::perf::{self, Kind};
 use super::procfs;
-use crate::capture::SymbolSource;
-use crate::import::Import;
-use crate::profile::{CaptureMode, ProfileWriter, Result};
+use crate::Result;
+use crate::capture::{Capture, CaptureOptions, Stage, SymbolSource};
+use crate::prof_image::ProfImageExec;
 
 /// Profile a live process without stopping its threads.
 pub fn attach(
     pid: u32,
     duration: Option<Duration>,
     options: &CaptureOptions<'_>,
-    sources: crate::SourceRoots,
+    sources: &crate::SourceRoots,
+    prof_image: &ProfImageExec,
     resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<()> {
     let pid_arg = i32::try_from(pid)?;
@@ -35,7 +34,6 @@ pub fn attach(
     } else {
         &cpus
     };
-    let profile = ProfileWriter::create(options.out)?;
     let interrupt = Interrupt::register()?;
     let (mut group, events, fallback, kernel) = open_perf(pid, cpus, options, false)?;
     // Keep metadata flowing while the CPU sampling events stay disabled.
@@ -78,7 +76,7 @@ pub fn attach(
     let maps = procfs::mappings(pid)?;
     let proc = procfs::process(pid);
     let (path, mut exe) = procfs::executable(pid)?;
-    let provenance = Provenance::load(&path, &mut exe, resolve)?;
+    let mut stage = Stage::new(prof_image, options.out, pid, &path, &mut exe, resolve)?;
     let cmdline = std::fs::read(proc.join("cmdline"))?;
     let cmdline = serde_json::to_string(
         &cmdline
@@ -88,31 +86,18 @@ pub fn attach(
             .map(String::from_utf8_lossy)
             .collect::<Vec<_>>(),
     )?;
-    let mut import = Import::new(
-        profile.connection(),
-        pid,
-        sources,
-        provenance.main.clone(),
-        provenance.identity,
-    );
     // A slab host's script names its text; one gone or rewritten since the start
     // leaves the text unresolved, as any image the profiler cannot read.
-    import.slab = procfs::slab_script(pid, &maps)
-        .ok()
-        .flatten()
-        .and_then(|script| crate::capture::slab(&script).ok().flatten())
-        .map(std::rc::Rc::new);
-    import.source_remarks()?;
-    let mut snapshot = Some((threads, maps));
-    let apply =
-        |import: &mut Import<'_>, snapshot: &mut Option<_>, record: perf::Record| -> Result<()> {
-            if record.time >= snapshot_time
-                && let Some((threads, maps)) = snapshot.take()
-            {
-                import.initialize(threads, maps, snapshot_time)?;
-            }
-            import.record(record)
-        };
+    stage.slab(
+        procfs::slab_script(pid, &maps)
+            .ok()
+            .flatten()
+            .and_then(|script| crate::capture::slab(&script).ok().flatten()),
+    );
+    stage.events(&events);
+    // The builder starts the process from this snapshot at the first record
+    // at or after it.
+    stage.snapshot(snapshot_time, threads, maps)?;
     let start = perf::monotonic_ns()?;
     let instant = Instant::now();
     group.enable(0)?;
@@ -127,36 +112,29 @@ pub fn attach(
                 group.remove_tid(record.tid)?;
                 open_tids.remove(&record.tid);
             }
-            apply(&mut import, &mut snapshot, record)?;
+            stage.record(record)?;
         }
         group.wait()?;
     }
     group.disable()?;
     let end = perf::monotonic_ns()?;
     for record in group.collect(true)? {
-        apply(&mut import, &mut snapshot, record)?;
+        stage.record(record)?;
     }
-    if let Some((threads, maps)) = snapshot.take() {
-        import.initialize(threads, maps, snapshot_time)?;
-    }
-    import.close(end)?;
-    let missing_sources = import.missing_sources();
-    let samples_lost = import.samples_lost;
-    drop(import);
-    group.store_buffers(profile.connection(), options.stack_bytes, samples_lost)?;
-    finish(
-        profile,
+    let perf_buffers = group.buffers(options.stack_bytes, stage.lost())?;
+    let missing_sources = stage.build(
+        sources,
         Capture {
-            mode: CaptureMode::Attach,
+            mode: "attach",
             cmdline,
             start,
             end,
-            samples_lost,
             freq: options.freq,
             fallback,
             kernel_capture: Some(kernel_capture(options.kernel, kernel)),
-            event: events[0],
-            provenance,
+            events,
+            flight: None,
+            perf_buffers,
         },
     )?;
     if let Some(message) = missing_sources {

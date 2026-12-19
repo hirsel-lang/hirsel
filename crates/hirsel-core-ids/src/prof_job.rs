@@ -20,8 +20,8 @@ pub enum Job {
         mode: Mode,
         sampling: Sampling,
         outcome: OsString,
-        #[serde(default)]
-        prof_image: Option<ProfImageHelper>,
+        /// The checked builder that writes the capture's profile.
+        prof_image: ProfImageHelper,
     },
     Attach {
         pid: u32,
@@ -29,6 +29,8 @@ pub enum Job {
         sampling: Sampling,
         debug: Option<OsString>,
         sources: Sources,
+        /// The checked builder that writes the capture's profile.
+        prof_image: ProfImageHelper,
     },
 }
 

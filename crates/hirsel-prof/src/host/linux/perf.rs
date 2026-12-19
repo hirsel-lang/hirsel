@@ -9,9 +9,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::profile::Result;
+use crate::Result;
+use crate::record::Registers;
 pub(crate) use crate::record::{CPU_CLOCK, Event, Kind, Mapping, RUNTIME, Record, Sample};
-use crate::unwind::Registers;
 
 mod buffer;
 pub(super) use buffer::Plan;
@@ -293,13 +293,9 @@ impl PerfGroup {
         }
     }
 
-    pub(super) fn store_buffers(
-        &self,
-        db: &rusqlite::Connection,
-        stack: Option<u32>,
-        lost: u64,
-    ) -> Result<()> {
-        lock(&self.rings).store(db, self.plan, stack.unwrap_or(STACK_BYTES), lost)
+    /// The rings' pressure report, which must account for all `lost` records.
+    pub(super) fn buffers(&self, stack: Option<u32>, lost: u64) -> Result<Option<String>> {
+        lock(&self.rings).report(self.plan, stack.unwrap_or(STACK_BYTES), lost)
     }
 
     fn start(&mut self) -> io::Result<()> {

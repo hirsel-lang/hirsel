@@ -5,8 +5,30 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::profile::Result;
-use crate::unwind::Registers;
+use crate::Result;
+
+/// The sampled thread's registers a walk starts from.
+#[derive(Clone, Copy)]
+pub(crate) struct Registers {
+    pub(crate) pc: u64,
+    pub(crate) sp: u64,
+    pub(crate) fp: Option<u64>,
+    pub(crate) link: Option<u64>,
+    /// The caller-saved stack-probe register from the sampled frame.
+    pub(crate) probe: Option<u64>,
+}
+
+impl Registers {
+    pub(crate) fn new(pc: u64, sp: u64, fp: u64, link: u64) -> Self {
+        Self {
+            pc,
+            sp,
+            fp: Some(fp),
+            link: Some(link),
+            probe: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Event {

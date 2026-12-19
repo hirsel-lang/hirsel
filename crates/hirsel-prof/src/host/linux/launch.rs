@@ -1,4 +1,4 @@
-use super::capture::ObservationOptions;
+use crate::capture::ObservationOptions;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read, Write};

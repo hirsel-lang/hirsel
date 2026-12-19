@@ -7,7 +7,7 @@ mod procfs;
 pub use attach::attach;
 pub use capture::run;
 pub(crate) use perf::monotonic_ns;
-pub(crate) use procfs::{KernelSymbols, mapped_debug, mapped_file, vdso};
+pub(crate) use procfs::{kallsyms, mapped_debug, mapped_file, vdso};
 
 use std::ffi::OsStr;
 use std::os::fd::{AsRawFd as _, OwnedFd};

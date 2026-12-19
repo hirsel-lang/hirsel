@@ -1,29 +1,23 @@
-//! Portable CPU profiles for Hirsel.
+//! Portable CPU profiles for Hirsel: the OS supervisor that samples a process
+//! and stages what it saw for the checked Hirsel `prof-image` builder, which
+//! writes every `.hprof` v1 profile.
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
-mod compact;
-mod flight;
-mod image;
-mod import;
-mod joins;
-mod memory;
-mod observation;
-mod profile;
-mod query;
-mod record;
-mod rolling;
-use host::rolling_cpu;
-mod runtime_names;
-pub use rolling::{ProfImageExec, run_rolling};
-mod unwind;
-
-pub use profile::{CaptureMode, Profile, ProfileWriter, RunMeta};
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 mod capture;
-pub use capture::{CaptureOptions, Launch, MemMode, ObservationOptions, replay};
-
+mod flight;
 mod host;
-pub use host::{CONFIGURABLE_STACK_BYTES, LIVE_RSS_SAMPLING, attach, run};
+mod prof_image;
+mod record;
+mod rolling;
 mod sources;
+
+use host::rolling_cpu;
+
+pub use capture::{CaptureOptions, Launch, MemMode, ObservationOptions, replay};
+pub use host::{CONFIGURABLE_STACK_BYTES, LIVE_RSS_SAMPLING, attach, run};
+pub use prof_image::ProfImageExec;
+pub use rolling::run_rolling;
 pub use sources::SourceRoots;

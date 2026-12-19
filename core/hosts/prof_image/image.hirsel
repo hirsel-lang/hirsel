@@ -28,6 +28,20 @@ pub type Mapping {
     path: String,
 }
 
+// One `.debug_hirsel_remarks` entry: definition, instance, source position,
+// remark kind and outcome, occurrence count and the LLVM details object as JSON.
+pub type SourceRemark {
+    def_path: String,
+    instance: String,
+    file: String,
+    line: u32,
+    col: u32,
+    kind: String,
+    outcome: String,
+    count: u64,
+    details: String,
+}
+
 pub type Image {
     build_id: Option[String],
     digest: String,
@@ -43,11 +57,14 @@ pub type Image {
     symbols: List[object.Symbol],
     segments: List[object.ExecSegment],
     slab: bool,
+    remarks: List[SourceRemark],
 }
 
 const COMP_DIR_PREFIX: String = "/hirsel-source/"
 
 const SOURCE_DIGEST_SECTION: String = ".debug_hirsel_source_digests"
+
+const REMARK_SECTION: String = ".debug_hirsel_remarks"
 
 const IMAGE_NOTE: String = ".note.hirsel.image-digest"
 
@@ -323,8 +340,20 @@ fn parse_source_digests_json(raw: Bytes) -> Result[Map[String, String], String] 
                     mut cursor: std.json.Cursor,
                     mut out: Map[String, String],
                 ) -> Result[(), std.json.Error] {
-                    let mut digest = string.new()
-                    std.json.read_string(mut digest, text, mut cursor)?
+                    // The linker writes each ContentHash as its 32 bytes.
+                    let mut raw: List[u64] = list.new()
+                    std.json.list_of(mut raw, text, mut cursor, std.json.read_u64)?
+                    if list.len(raw) != 32 {
+                        return Error(std.json.Syntax(std.json.cursor_offset(cursor)))
+                    }
+                    let mut octets: Bytes = list.with_capacity(32)
+                    for i in 0u64 .. 32 {
+                        if raw[i] > 255 {
+                            return Error(std.json.Syntax(std.json.cursor_offset(cursor)))
+                        }
+                        list.push(mut octets, int.truncate(raw[i]))
+                    }
+                    let digest = std.hex.encode(octets)
                     map.insert(mut out, clone(name), take digest)
                     Ok(())
                 },
@@ -333,6 +362,120 @@ fn parse_source_digests_json(raw: Bytes) -> Result[Map[String, String], String] 
     )
         ?=> |_| "invalid source digests JSON object"
     Ok(take digests)
+}
+
+fn read_text(mut c: std.json.Cursor, s: String) -> Result[String, std.json.Error] {
+    let mut out = string.new()
+    std.json.read_string(mut out, s, mut c)?
+    Ok(take out)
+}
+
+fn read_remark(s: String, mut c: std.json.Cursor) -> Result[SourceRemark, std.json.Error] {
+    let mut fields: List[String] = list.new()
+    let mut numbers: List[u64] = list.new()
+    let mut details = clone("{}")
+    let mut count = 0u64
+    std.json.visit_array(
+        s,
+        mut c,
+        scoped fn(
+            index: u64,
+            text: String,
+            mut cursor: std.json.Cursor,
+        ) -> Result[std.json.VisitControl, std.json.Error] {
+            if index == 3 || index == 4 || index == 7 {
+                list.push(mut numbers, std.json.read_u64(text, mut cursor)?)
+            } else if index == 8 {
+                if std.json.peek(text, cursor)? == std.json.JsonNull {
+                    std.json.skip_value(text, mut cursor)?
+                } else {
+                    details = clone(std.json.read_raw(text, mut cursor)?)
+                }
+            } else if index < 8 {
+                list.push(mut fields, read_text(mut cursor, text)?)
+            } else {
+                return Error(std.json.Syntax(std.json.cursor_offset(cursor)))
+            }
+            count += 1
+            Ok(std.json.Continue)
+        },
+    )?
+    if count != 9 || numbers[0] > 4294967295 || numbers[1] > 4294967295 {
+        return Error(std.json.Syntax(std.json.cursor_offset(c)))
+    }
+    Ok(SourceRemark(
+        def_path: clone(fields[0]),
+        instance: clone(fields[1]),
+        file: clone(fields[2]),
+        line: int.truncate(numbers[0]),
+        col: int.truncate(numbers[1]),
+        kind: clone(fields[3]),
+        outcome: clone(fields[4]),
+        count: numbers[2],
+        details: take details,
+    ))
+}
+
+fn parse_remarks_json(raw: Bytes) -> Result[List[SourceRemark], String] {
+    let Some(doc) = string.view_utf8(raw) else {
+        return Error("codegen remarks section is not UTF-8")
+    }
+    let remarks = std.json.decode(
+        doc,
+        fn(s: String, mut c: std.json.Cursor) -> Result[List[SourceRemark], std.json.Error] {
+            let mut out: List[SourceRemark] = list.new()
+            std.json.list_of(mut out, s, mut c, read_remark)?
+            Ok(take out)
+        },
+    )
+        ?=> |_| "invalid codegen remarks JSON"
+    Ok(take remarks)
+}
+
+// A slab image's text as its host installed it: one executable band at
+// address zero whose symbols name their definitions. It carries no unwind
+// tables, so stacks above a slab frame follow frame pointers.
+pub fn slab(
+    arch: object.Arch,
+    digest: String,
+    text_len: u64,
+    take symbols: List[object.Symbol],
+) -> Image {
+    Image(
+        build_id: None,
+        digest: clone(digest),
+        arch: arch,
+        unwind: cfi.build_unwind_info(arch, list.new(), None, None, 0, 0),
+        linkage_jumps: list.new(),
+        popped_fp_epilogues: list.new(),
+        main: false,
+        entry: None,
+        source_digests: map.new(),
+        dwarf: None,
+        linked_dwarf: None,
+        symbols: take symbols,
+        segments: [object.ExecSegment(offset: 0, len: text_len, addr: 0, align: 1)],
+        slab: true,
+        remarks: list.new(),
+    )
+}
+
+// Whether `m` is the anonymous text a slab host installed for this slab image:
+// perf reports it as `//anon` and procfs by its name, both only as large as the
+// text's pages.
+pub fn installs(img: Image, m: Mapping, page: u64) -> bool {
+    if !img.slab || list.len(img.segments) == 0 || page == 0 {
+        return false
+    }
+    let anon = string.byte_len(m.path) == 0
+        || m.path == "//anon"
+        || string.starts_with(m.path, "[anon:")
+    let len = img.segments[0].len
+    let mut pages = (len + page - 1) / page * page
+    if pages < page {
+        pages = page
+    }
+    anon && m.end > m.start && m.end - m.start == pages
 }
 
 pub fn parse(
@@ -448,6 +591,7 @@ pub fn from_object(
     }
 
     let mut source_digests: Map[String, String] = map.new()
+    let mut remarks: List[SourceRemark] = list.new()
     let mut dwarf: Option[dwarf_info.DwarfSections] = None
     let mut linked_dwarf: Option[dwarf_info.DwarfSections] = None
 
@@ -457,12 +601,20 @@ pub fn from_object(
         ) = object.section_uncompressed_bytes(raw, obj, SOURCE_DIGEST_SECTION)? {
             source_digests = parse_source_digests_json(sec_bytes)?
         }
+        if let Some(sec_bytes) = object.section_uncompressed_bytes(raw, obj, REMARK_SECTION)? {
+            remarks = parse_remarks_json(sec_bytes)?
+        }
         dwarf = Some(load_dwarf_sections(raw, obj, "")?)
     } else if let Some((dbg_obj, dbg_bytes)) = detached_opt {
         if let Some(
             sec_bytes,
         ) = object.section_uncompressed_bytes(dbg_bytes, dbg_obj, SOURCE_DIGEST_SECTION)? {
             source_digests = parse_source_digests_json(sec_bytes)?
+        }
+        if let Some(
+            sec_bytes,
+        ) = object.section_uncompressed_bytes(dbg_bytes, dbg_obj, REMARK_SECTION)? {
+            remarks = parse_remarks_json(sec_bytes)?
         }
         dwarf = Some(load_dwarf_sections(dbg_bytes, dbg_obj, "")?)
         if option.is_some(object.find_section_index(dbg_obj, ".hirsel_native.debug_info")) {
@@ -490,6 +642,7 @@ pub fn from_object(
         symbols: take symbols,
         segments: clone(obj.segments),
         slab: false,
+        remarks: take remarks,
     ))
 }
 

@@ -284,12 +284,7 @@ impl Run {
         let mut sources = source_roots(&self.source_root, Some(self.source_root.clone()));
         sources.foreign = Some(self.source_root.clone().into_os_string());
         let outcome = tempfile::NamedTempFile::new()?;
-        let (prof_image_keep, prof_image_spec) = if self.sampling.rolling.is_some() {
-            let (keep, spec) = inherit_prof_image("prof run")?;
-            (keep, Some(spec))
-        } else {
-            (None, None)
-        };
+        let (prof_image_keep, prof_image_spec) = inherit_prof_image("prof run")?;
         let job = Job::Capture {
             launch: prof_job::Launch {
                 executable: executable.as_os_str().to_owned(),
@@ -367,12 +362,15 @@ pub(crate) fn attach(invocation: Request<AttachOption>) -> Result<()> {
         }
     }
     sampling.bind(settings, Observer::Attach, None)?;
+    // The duplicated descriptor stays open across the profiler's exec.
+    let (_prof_image_keep, prof_image) = inherit_prof_image("prof attach")?;
     hand_off(&Job::Attach {
         pid,
         duration,
         sampling: sampling.job(),
         debug: debug.map(PathBuf::into_os_string),
         sources: source_roots(&std::env::current_dir()?, source_root),
+        prof_image,
     })
 }
 

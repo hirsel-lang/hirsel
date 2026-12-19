@@ -896,11 +896,11 @@ every request it released and once in `stage_busy`.
   a different category leaves the wait comparison intact. A null
   interval ID means no linked wait was observed. This table requires
   a runtime stream with writer coverage metadata.
-- [`interval_costs`](../../crates/hirsel-prof/src/resource_cost.sql)
+- [`interval_costs`](../../core/hosts/prof_image/prof_query_joins.hirsel)
   gives each service or wait interval once. `attributed_requests` and
   `attributed_ns` report the exclusive spans assigned to it. An interval
   without an attributed span keeps both fields null.
-- [`resource_totals`](../../crates/hirsel-prof/src/resource_totals.sql)
+- [`resource_totals`](../../core/hosts/prof_image/prof_query_joins.hirsel)
   sums observed CPU sample periods by event, allocation counts and bytes
   by kind, counter deltas by name, closed wall durations by stage and
   exclusive wait exposure by stage. The observation count counts input

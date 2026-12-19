@@ -1,5 +1,5 @@
+use crate::Result;
 use crate::host::linux::perf::{self, PerfSettings, Ring};
-use crate::profile::Result;
 use crate::record::CPU_CLOCK;
 use std::collections::VecDeque;
 

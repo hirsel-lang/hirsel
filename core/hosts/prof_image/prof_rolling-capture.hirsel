@@ -1,0 +1,1900 @@
+// Checked Hirsel builder for `hirsel prof run | attach | replay`. The Rust
+// supervisor samples the process and stages what it saw: an HCAPT001 bundle
+// naming the capture, its images and settings, and an HPERF001 stream of
+// decoded perf records. `build-capture` resolves, unwinds and interns them with
+// the runtime's observations into an HPROF v1 profile and lists the source
+// lines its frames name; `add-sources` adds the snippets the supervisor read.
+
+const PERF_CHUNK_BYTES: u64 = 8388608
+
+type CaptureEvent {
+    name: String,
+    unit: String,
+}
+
+type CaptureSnapshot {
+    at: u64,
+    threads: List[(u32, String)],
+    mappings: List[record.Mapping],
+}
+
+type SlabSpec {
+    digest: String,
+    text_len: u64,
+    page: u64,
+    symbols: List[object.Symbol],
+}
+
+type CaptureAux {
+    dev_major: u64,
+    dev_minor: u64,
+    inode: u64,
+    path: String,
+    staged_file: String,
+    debug_file: String,
+}
+
+type CaptureBundle {
+    mode: String,
+    pid: u32,
+    start_ns: u64,
+    end_ns: u64,
+    freq_hz: u64,
+    main_dev_major: u64,
+    main_dev_minor: u64,
+    main_inode: u64,
+    target: String,
+    clock: String,
+    cmdline: String,
+    main_exe_file: String,
+    sidecar_file: String,
+    fallback: String,
+    kernel_capture: String,
+    events: List[CaptureEvent],
+    kallsyms_file: String,
+    obs_file: String,
+    tasks: bool,
+    runtime_samples: bool,
+    seed_mappings: bool,
+    mem_mode: String,
+    mem_live: bool,
+    meta: List[hprof_format.MetaEntry],
+    snapshot: Option[CaptureSnapshot],
+    slab: Option[SlabSpec],
+    flight: Option[FlightData],
+    perf_file: String,
+    aux: List[CaptureAux],
+}
+
+fn cap_u64(mut c: std.cursor.Cursor) -> Result[u64, String] {
+    Ok(std.cursor.take_le::[u64](mut c) ?=> |_| "truncated capture data")
+}
+
+fn cap_u32(mut c: std.cursor.Cursor) -> Result[u32, String] {
+    Ok(std.cursor.take_le::[u32](mut c) ?=> |_| "truncated capture data")
+}
+
+fn cap_bool(mut c: std.cursor.Cursor) -> Result[bool, String] {
+    Ok(std.cursor.take_bool(mut c) ?=> |_| "invalid capture data flag")
+}
+
+fn cap_len(mut c: std.cursor.Cursor) -> Result[u64, String] {
+    Ok(std.cursor.take_len(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated capture data")
+}
+
+fn cap_text(mut c: std.cursor.Cursor) -> Result[String, String] {
+    Ok(clone(
+        std.cursor.take_text(mut c, U32Le, int.U64_MAX)
+            ?=> |_| "invalid or truncated capture data text",
+    ))
+}
+
+fn cap_opt_u64(mut c: std.cursor.Cursor) -> Result[Option[u64], String] {
+    if cap_bool(mut c)? {
+        Ok(Some(cap_u64(mut c)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn cap_mapping(mut c: std.cursor.Cursor) -> Result[record.Mapping, String] {
+    let start = cap_u64(mut c)?
+    let end = cap_u64(mut c)?
+    let offset = cap_u64(mut c)?
+    let path = cap_text(mut c)?
+    let mut dev_major: Option[u64] = None
+    let mut dev_minor: Option[u64] = None
+    if cap_bool(mut c)? {
+        let maj: u64 = int.widen(cap_u32(mut c)?)
+        let min: u64 = int.widen(cap_u32(mut c)?)
+        dev_major = Some(maj)
+        dev_minor = Some(min)
+    }
+    let inode = cap_u64(mut c)?
+    Ok(record.Mapping(
+        start: start,
+        end: end,
+        offset: offset,
+        path: take path,
+        dev_major: dev_major,
+        dev_minor: dev_minor,
+        inode: inode,
+    ))
+}
+
+fn decode_capture_bundle(take raw: Bytes) -> Result[CaptureBundle, String] {
+    let mut c = std.cursor.new(raw)
+    std.cursor.expect_magic(mut c, b"HCAPT001")
+        ?=> |_| "unsupported capture bundle header, expected HCAPT001"
+    let mode = cap_text(mut c)?
+    if mode != "run" && mode != "attach" && mode != "replay" {
+        return Error("unknown capture mode in capture bundle")
+    }
+    let pid = cap_u32(mut c)?
+    let start_ns = cap_u64(mut c)?
+    let end_ns = cap_u64(mut c)?
+    let freq_hz = cap_u64(mut c)?
+    let main_dev_major = cap_u64(mut c)?
+    let main_dev_minor = cap_u64(mut c)?
+    let main_inode = cap_u64(mut c)?
+    let target = cap_text(mut c)?
+    let clock = cap_text(mut c)?
+    let cmdline = cap_text(mut c)?
+    let main_exe_file = cap_text(mut c)?
+    let sidecar_file = cap_text(mut c)?
+    let fallback = cap_text(mut c)?
+    let kernel_capture = cap_text(mut c)?
+    let event_count = cap_len(mut c)?
+    if event_count == 0 {
+        return Error("capture bundle names no event")
+    }
+    let mut events: List[CaptureEvent] = list.with_capacity(event_count)
+    for _ in 0u64 .. event_count {
+        let name = cap_text(mut c)?
+        let unit = cap_text(mut c)?
+        list.push(mut events, CaptureEvent(name: take name, unit: take unit))
+    }
+    let kallsyms_file = cap_text(mut c)?
+    let obs_file = cap_text(mut c)?
+    let tasks = cap_bool(mut c)?
+    let runtime_samples = cap_bool(mut c)?
+    let seed_mappings = cap_bool(mut c)?
+    let mem_mode = cap_text(mut c)?
+    let mem_live = cap_bool(mut c)?
+    let meta_count = cap_len(mut c)?
+    let mut meta: List[hprof_format.MetaEntry] = list.with_capacity(meta_count)
+    for _ in 0u64 .. meta_count {
+        let key = cap_text(mut c)?
+        let value = cap_text(mut c)?
+        let is_u64 = cap_bool(mut c)?
+        list.push(mut meta, hprof_format.MetaEntry(key: take key, value: take value, is_u64: is_u64))
+    }
+    let mut snapshot: Option[CaptureSnapshot] = None
+    if cap_bool(mut c)? {
+        let at = cap_u64(mut c)?
+        let thread_count = cap_len(mut c)?
+        let mut threads: List[(u32, String)] = list.with_capacity(thread_count)
+        for _ in 0u64 .. thread_count {
+            let tid = cap_u32(mut c)?
+            let name = cap_text(mut c)?
+            list.push(mut threads, (tid, take name))
+        }
+        let map_count = cap_len(mut c)?
+        let mut mappings: List[record.Mapping] = list.with_capacity(map_count)
+        for _ in 0u64 .. map_count {
+            list.push(mut mappings, cap_mapping(mut c)?)
+        }
+        snapshot = Some(CaptureSnapshot(at: at, threads: take threads, mappings: take mappings))
+    }
+    let mut slab: Option[SlabSpec] = None
+    if cap_bool(mut c)? {
+        let digest = cap_text(mut c)?
+        let text_len = cap_u64(mut c)?
+        let page = cap_u64(mut c)?
+        let sym_count = cap_len(mut c)?
+        let mut symbols: List[object.Symbol] = list.with_capacity(sym_count)
+        for _ in 0u64 .. sym_count {
+            let start: u64 = int.widen(cap_u32(mut c)?)
+            let len: u64 = int.widen(cap_u32(mut c)?)
+            let name = cap_text(mut c)?
+            let definition = cap_text(mut c)?
+            let def = if string.byte_len(definition) == 0 {
+                None
+            } else {
+                Some(take definition)
+            }
+            list.push(
+                mut symbols,
+                object.Symbol(name: take name, start: start, end: start + len, definition: def),
+            )
+        }
+        slab = Some(SlabSpec(
+            digest: take digest,
+            text_len: text_len,
+            page: page,
+            symbols: take symbols,
+        ))
+    }
+    let mut flight: Option[FlightData] = None
+    if cap_bool(mut c)? {
+        flight = Some(take_flight(mut c)?)
+    }
+    let perf_file = cap_text(mut c)?
+    let aux_count = cap_len(mut c)?
+    let mut aux: List[CaptureAux] = list.with_capacity(aux_count)
+    for _ in 0u64 .. aux_count {
+        let dev_major = cap_u64(mut c)?
+        let dev_minor = cap_u64(mut c)?
+        let inode = cap_u64(mut c)?
+        let path = cap_text(mut c)?
+        let staged_file = cap_text(mut c)?
+        let debug_file = cap_text(mut c)?
+        list.push(
+            mut aux,
+            CaptureAux(
+                dev_major: dev_major,
+                dev_minor: dev_minor,
+                inode: inode,
+                path: take path,
+                staged_file: take staged_file,
+                debug_file: take debug_file,
+            ),
+        )
+    }
+    if std.cursor.remaining(c) != 0 {
+        return Error("trailing bytes in capture bundle")
+    }
+    Ok(CaptureBundle(
+        mode: take mode,
+        pid: pid,
+        start_ns: start_ns,
+        end_ns: end_ns,
+        freq_hz: freq_hz,
+        main_dev_major: main_dev_major,
+        main_dev_minor: main_dev_minor,
+        main_inode: main_inode,
+        target: take target,
+        clock: take clock,
+        cmdline: take cmdline,
+        main_exe_file: take main_exe_file,
+        sidecar_file: take sidecar_file,
+        fallback: take fallback,
+        kernel_capture: take kernel_capture,
+        events: take events,
+        kallsyms_file: take kallsyms_file,
+        obs_file: take obs_file,
+        tasks: tasks,
+        runtime_samples: runtime_samples,
+        seed_mappings: seed_mappings,
+        mem_mode: take mem_mode,
+        mem_live: mem_live,
+        meta: take meta,
+        snapshot: take snapshot,
+        slab: take slab,
+        flight: take flight,
+        perf_file: take perf_file,
+        aux: take aux,
+    ))
+}
+
+// --- Images ---
+
+// The main executable with its verified detached debug, its symbol tier and
+// the debug file's digest.
+fn load_main_image(
+    d: Dir,
+    exe_file: String,
+    sidecar_file: String,
+) -> Result[(image.Image, String, Option[String]), String] waits {
+    let main_bytes = read_dir_bytes(d, exe_file)?
+    let main_obj = object.parse(main_bytes)?
+    let mut sidecar_sha: Option[String] = None
+    let main_source = if string.byte_len(sidecar_file) > 0 {
+        let raw_dbg = read_dir_bytes(d, sidecar_file)?
+        let dbg_bytes = image.unwrap_debug_bundle(take raw_dbg)?
+        if image.verify_detached_debug(main_obj, main_bytes, dbg_bytes)? {
+            sidecar_sha = Some(std.digest.sha256_hex(dbg_bytes))
+            image.DetachedDwarf(take dbg_bytes)
+        } else {
+            image.local_symbols(main_bytes)
+        }
+    } else {
+        image.local_symbols(main_bytes)
+    }
+    let tier = symbol_tier_str(main_source)
+    let main_img = image.from_object(main_obj, main_bytes, main_source, true)?
+    Ok((take main_img, take tier, take sidecar_sha))
+}
+
+// An image the supervisor staged: its own DWARF, else its detached debug, else
+// whatever symbols it carries. One that does not parse stays unresolved.
+fn load_aux_image(d: Dir, spec: CaptureAux, arch: object.Arch) -> Option[image.Image] waits {
+    let Ok(raw) = read_dir_bytes(d, spec.staged_file) else {
+        return None
+    }
+    let local = image.local_symbols(raw)
+    let embedded = match local {
+        image.EmbeddedDwarf => true,
+        _ => false,
+    }
+    if !embedded && string.byte_len(spec.debug_file) > 0 {
+        if let Ok(dbg) = read_dir_bytes(d, spec.debug_file) {
+            if let Ok(img) = image.parse(raw, image.DetachedDwarf(take dbg), false, Some(arch)) {
+                return Some(take img)
+            }
+        }
+    }
+    match image.parse(raw, local, false, Some(arch)) {
+        Ok(img) => Some(take img),
+        Error(_) => None,
+    }
+}
+
+fn kernel_address(arch: object.Arch, pc: u64) -> bool noalloc {
+    match arch {
+        object.X86_64 => {
+            pc >= 0xff00000000000000 && !(pc >= 0xffffffffff600000 && pc < 0xffffffffff601000)
+        },
+        object.Aarch64 => pc >= 0xfff0000000000000,
+        object.Other => false,
+    }
+}
+
+// --- Perf record stream ---
+
+type PerfChunks {
+    base: u64,
+    cap: u64,
+    started: bool,
+    eof: bool,
+}
+
+fn decode_perf_frame(frame: Bytes, events: List[CaptureEvent]) -> Result[record.Record, String] {
+    let mut c = std.cursor.new(frame)
+    let time = cap_u64(mut c)?
+    let pid: u64 = int.widen(cap_u32(mut c)?)
+    let tid: u64 = int.widen(cap_u32(mut c)?)
+    let tag = std.cursor.take_le::[u8](mut c) ?=> |_| "truncated capture data"
+    let kind = if tag == 0 {
+        let pc = cap_u64(mut c)?
+        let kernel = cap_bool(mut c)?
+        let cpu: Option[u64] = if cap_bool(mut c)? {
+            let v: u64 = int.widen(cap_u32(mut c)?)
+            Some(v)
+        } else {
+            None
+        }
+        let period = cap_u64(mut c)?
+        let ev: u64 = int.widen(cap_u32(mut c)?)
+        if ev >= list.len(events) {
+            return Error("perf sample names an unknown event")
+        }
+        let registers: Option[cfi.Registers] = if cap_bool(mut c)? {
+            let rpc = cap_u64(mut c)?
+            let sp = cap_u64(mut c)?
+            let fp = cap_opt_u64(mut c)?
+            let link = cap_opt_u64(mut c)?
+            let probe = cap_opt_u64(mut c)?
+            Some(cfi.Registers(pc: rpc, sp: sp, fp: fp, link: link, probe: probe))
+        } else {
+            None
+        }
+        let stack = clone(
+            std.cursor.take_frame(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated capture data",
+        )
+        let caller_count = cap_len(mut c)?
+        let mut callers: List[u64] = list.with_capacity(caller_count)
+        for _ in 0u64 .. caller_count {
+            list.push(mut callers, cap_u64(mut c)?)
+        }
+        record.SampleKind(record.Sample(
+            pc: pc,
+            kernel: kernel,
+            cpu: cpu,
+            period: period,
+            event: record.Event(
+                name: clone(events[ev].name),
+                unit: clone(events[ev].unit),
+                kind: 0,
+                config: 0,
+            ),
+            registers: registers,
+            stack: take stack,
+            callers: take callers,
+        ))
+    } else if tag == 1 {
+        record.MappingKind(cap_mapping(mut c)?)
+    } else if tag == 2 {
+        let name = cap_text(mut c)?
+        let exec = cap_bool(mut c)?
+        record.CommKind(take name, exec)
+    } else if tag == 3 {
+        let parent: u64 = int.widen(cap_u32(mut c)?)
+        record.ForkKind(parent)
+    } else if tag == 4 {
+        record.ExitKind
+    } else if tag == 5 {
+        record.LostKind(cap_u64(mut c)?)
+    } else {
+        return Error("unknown perf record tag")
+    }
+    if std.cursor.remaining(c) != 0 {
+        return Error("trailing bytes in perf record")
+    }
+    Ok(record.Record(time: time, pid: pid, tid: tid, kind: take kind))
+}
+
+// The next whole records of an HPERF001 stream, read a chunk at a time so a
+// long capture's stacks never sit in memory at once. None at the end.
+fn next_perf_chunk(
+    mut f: HostFile,
+    mut st: PerfChunks,
+    events: List[CaptureEvent],
+) -> Result[Option[List[record.Record]], String] waits {
+    if st.eof {
+        return Ok(None)
+    }
+    loop {
+        let mut buf: Bytes = list.with_capacity(st.cap)
+        let mut eof = false
+        while list.len(buf) < list.capacity(buf) {
+            let n = std.file.read_at(mut f, st.base + list.len(buf), mut buf)
+                ?=> |_| "could not read perf record stream"
+            if n == 0 {
+                eof = true
+                break
+            }
+        }
+        let len = list.len(buf)
+        let mut pos = 0u64
+        if !st.started {
+            if len < 8 || !std.list.starts_with(buf, b"HPERF001") {
+                return Error("unsupported perf record stream header, expected HPERF001")
+            }
+            pos = 8
+        }
+        let first = pos
+        let mut need = 0u64
+        let mut out: List[record.Record] = list.new()
+        while pos + 4 <= len {
+            let Some(flen) = object.word_at(buf, pos, U32Le) else {
+                break
+            }
+            let end = pos + 4 + flen
+            if end > len {
+                need = 4 + flen
+                break
+            }
+            list.push(mut out, decode_perf_frame(list.slice(buf, pos + 4, end), events)?)
+            pos = end
+        }
+        if eof {
+            if pos != len {
+                return Error("truncated perf record stream")
+            }
+            st.eof = true
+        } else if pos == first {
+            // One frame larger than the chunk: read again with room for it.
+            st.cap = std.order.max(st.cap * 2, need + 8)
+            continue
+        }
+        st.base += pos
+        st.started = true
+        return Ok(Some(take out))
+    }
+}
+
+// --- Capture import (Import::record) ---
+
+fn initialize_capture(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    imgs: ImageSet,
+    threads: List[(u32, String)],
+    mappings: List[record.Mapping],
+    time_ns: u64,
+) -> Result[(), String] {
+    for i in 0u64 .. list.len(threads) {
+        let (tid, name) = view threads[i]
+        let _ = open_or_update_thread(mut b, mut tr, tid, name, time_ns)
+    }
+    for i in 0u64 .. list.len(mappings) {
+        apply_mapping(mut b, mut tr, imgs, mappings[i], time_ns)?
+    }
+    Ok(())
+}
+
+fn capture_record(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut notes: SourceNotes,
+    imgs: ImageSet,
+    ks: procfs.KernelSymbols,
+    rec: record.Record,
+) -> Result[(), String] {
+    if let record.LostKind(n) = rec.kind {
+        let Some(sum) = int.checked_add(b.samples_lost, n) else {
+            return Error("profile loss exceeds u64")
+        }
+        b.samples_lost = sum
+        return Ok(())
+    }
+    let pid: u64 = int.widen(b.pid)
+    if rec.pid != pid {
+        return Ok(())
+    }
+    let tid: u32 = int.truncate(rec.tid)
+    match rec.kind {
+        record.SampleKind(samp) => {
+            let th = open_or_update_thread(mut b, mut tr, tid, "", rec.time)
+            let cpu: Option[u32] = match samp.cpu {
+                Some(v) => Some(int.truncate(v)),
+                None => None
+            }
+            let in_kernel = samp.kernel
+                || (kernel_address(imgs.main.arch, samp.pc)
+                    && option.is_none(find_active_map(tr.maps, samp.pc)))
+            if in_kernel {
+                let frames: List[SampleFrame] = [kernel_frame(procfs.kernel_label(ks, samp.pc))]
+                let site = callsite_of(mut b, mut notes, frames)
+                push_cpu_sample(
+                    mut b,
+                    rec.time,
+                    th,
+                    cpu,
+                    samp.pc,
+                    samp.event.name,
+                    samp.period,
+                    "kernel",
+                    "not_attempted",
+                    site,
+                )
+            } else {
+                let (frames, root, status) = unwind_sample_stack(
+                    tr.maps,
+                    imgs.main,
+                    imgs.aux,
+                    samp.pc,
+                    samp.registers,
+                    samp.stack,
+                    samp.callers,
+                )?
+                let site = callsite_of(mut b, mut notes, frames)
+                push_cpu_sample(
+                    mut b,
+                    rec.time,
+                    th,
+                    cpu,
+                    samp.pc,
+                    samp.event.name,
+                    samp.period,
+                    root,
+                    status,
+                    site,
+                )
+            }
+        },
+        record.MappingKind(m) => apply_mapping(mut b, mut tr, imgs, m, rec.time)?,
+        record.CommKind(name, exec) => {
+            if exec {
+                // Mappings from the previous image cannot resolve samples from the new one.
+                close_all_mappings(mut b, mut tr, rec.time)
+            }
+            let _ = open_or_update_thread(mut b, mut tr, tid, name, rec.time)
+        },
+        record.ForkKind(parent) => {
+            let pname = lookup_thread_name(tr, int.truncate(parent))
+            let _ = open_or_update_thread(mut b, mut tr, tid, pname, rec.time)
+        },
+        record.ExitKind => close_single_thread(mut b, mut tr, tid, rec.time),
+        record.LostKind(_) => {},
+    }
+    Ok(())
+}
+
+// Import::walked: a stack the runtime walked by frame pointers, the
+// interrupted PC then each return address.
+fn capture_walked(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut notes: SourceNotes,
+    imgs: ImageSet,
+    rec: prof_import.ObsRecord,
+) -> Result[(), String] {
+    let words = view rec.words
+    if list.len(words) < 4 || words[2] > 1 || words[0] > int.widen(int.U32_MAX) {
+        return Error("invalid runtime observation payload for cpu sample")
+    }
+    let tid: u32 = int.truncate(words[0])
+    let period = words[1]
+    let truncated = words[2] == 1
+    let leaf = words[3]
+    let th = open_or_update_thread(mut b, mut tr, tid, "", rec.ts)
+    let mut frames: List[SampleFrame] = list.new()
+    let mut host = false
+    let mut fiber = false
+    for wi in 3u64 .. list.len(words) {
+        let raw = words[wi]
+        let pc = if wi == 3 {
+            raw
+        } else if raw > 0 {
+            raw - 1
+        } else {
+            0u64
+        }
+        let mut map_id: Option[u64] = None
+        let mut rel_pc: Option[u64] = None
+        let mut slot = 0u64
+        let mut address = 0u64
+        if let Some(mi) = find_active_map(tr.maps, pc) {
+            let am = view tr.maps[mi]
+            map_id = Some(am.id)
+            rel_pc = Some(pc - am.start)
+            if am.img_slot > 0 {
+                if let Some(vs) = am.virtual_start {
+                    if let Some(addr) = int.checked_add(vs, pc - am.start) {
+                        slot = am.img_slot
+                        address = addr
+                    }
+                }
+            }
+        }
+        if slot == 0 {
+            list.push(
+                mut frames,
+                SampleFrame(mapping_id: map_id, rel_pc: rel_pc, symbol: default_symbolized()),
+            )
+            continue
+        }
+        let syms = if slot == 1 {
+            image.frames(imgs.main, address)?
+        } else {
+            image.frames(imgs.aux[slot - 2].img, address)?
+        }
+        if list.len(syms) == 0 {
+            list.push(
+                mut frames,
+                SampleFrame(mapping_id: map_id, rel_pc: rel_pc, symbol: default_symbolized()),
+            )
+        }
+        for si in 0u64 .. list.len(syms) {
+            list.push(
+                mut frames,
+                SampleFrame(mapping_id: map_id, rel_pc: rel_pc, symbol: clone(syms[si])),
+            )
+        }
+        if slot == 1 {
+            if let Some(name) = image.physical_name(imgs.main, address) {
+                if demangle.host_fiber_invocation(name) {
+                    host = true
+                }
+                if !host && demangle.fiber_boundary(name) {
+                    fiber = true
+                    break
+                }
+            }
+        }
+    }
+    let (root, status) = if option.is_none(find_active_map(tr.maps, leaf)) {
+        ("failed", "unknown_mapping")
+    } else if fiber {
+        ("fiber", "fiber_root")
+    } else if truncated {
+        ("truncated", "truncated_stack")
+    } else {
+        ("host", "ok")
+    }
+    let site = callsite_of(mut b, mut notes, frames)
+    push_cpu_sample(mut b, rec.ts, th, None, leaf, "cpu-clock", period, root, status, site)
+    Ok(())
+}
+
+// Import::memory_callsite: a memory snapshot's registers and stack bytes,
+// unwound and trimmed to the first Hirsel frame.
+fn memory_callsite(
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    tr: Tracker,
+    imgs: ImageSet,
+    raw: Bytes,
+) -> Result[(u64, String), String] {
+    if list.len(raw) < 32 {
+        return Error("truncated memory snapshot registers")
+    }
+    let mut regs: List[u64] = list.with_capacity(4)
+    for i in 0u64 .. 4 {
+        let Some(w) = object.word_at(raw, i * 8, U64Le) else {
+            return Error("truncated memory snapshot registers")
+        }
+        list.push(mut regs, w)
+    }
+    let captured = cfi.Registers(
+        pc: regs[0],
+        sp: regs[1],
+        fp: Some(regs[2]),
+        link: Some(regs[3]),
+        probe: None,
+    )
+    let stack = clone(list.slice(raw, 32, list.len(raw)))
+    let no_callers: List[u64] = list.new()
+    let (frames, _, status) = unwind_sample_stack(
+        tr.maps,
+        imgs.main,
+        imgs.aux,
+        regs[0],
+        Some(captured),
+        stack,
+        no_callers,
+    )?
+    let mut first = 0u64
+    let mut found = false
+    for i in 0u64 .. list.len(frames) {
+        if let Some(f) = frames[i].symbol.function {
+            if f.kind == "hirsel" {
+                first = i
+                found = true
+                break
+            }
+        }
+    }
+    let site = if found && first > 0 {
+        let kept = clone(list.slice(frames, first, list.len(frames)))
+        callsite_of(mut b, mut notes, kept)
+    } else {
+        callsite_of(mut b, mut notes, frames)
+    }
+    Ok((site, take status))
+}
+
+// --- Memory import ---
+
+type MemAlloc {
+    site: u64,
+    kind: String,
+    size: u64,
+    probability: f64,
+    start: u64,
+    end: Option[u64],
+}
+
+type MemSnapshot {
+    metric: String,
+    scope: Option[u64],
+    ts: u64,
+    size: u64,
+    epoch: u64,
+}
+
+type MemBudget {
+    id: u64,
+    task: u64,
+    parent: Option[u64],
+    kind: String,
+    limit: Option[u64],
+    peak: Option[u64],
+    enter: u64,
+    exit: Option[u64],
+    stack: u64,
+    refused: bool,
+}
+
+type MemEvent =
+    MemAllocate(u64, u64, String, f64, u64)
+    | MemFree(u64, u64)
+    | MemResize(u64, u64, u64)
+    | MemPeak(MemSnapshot)
+    | MemScopeStack(u64)
+    | MemBudgetScope(MemBudget)
+    | MemMeta(u64, u64)
+    | MemSlack(u64, u64, u64)
+    | MemResidentSnapshot(u64, u64)
+    | MemResidentMember(u64, u64, u64)
+
+type MemChange {
+    epoch: u64,
+    id: u64,
+    size: Option[u64],
+}
+
+type MemSlackEntry {
+    epoch: u64,
+    id: u64,
+    size: u64,
+}
+
+type MemoryImport {
+    allocs: List[MemAlloc],
+    alloc_pos: Map[u64, u64],
+    changes: List[MemChange],
+    snapshots: List[MemSnapshot],
+    peak_rss: Option[(u64, u64)],
+    peak_members: Map[u64, u64],
+    last_rss: Option[(u64, u64)],
+    last_members: Map[u64, u64],
+    budgets: List[MemBudget],
+    scope_stacks: Map[u64, u64],
+    slack: List[MemSlackEntry],
+    slack_pos: Map[(u64, u64), u64],
+    meta: Option[(u64, u64)],
+    records: u64,
+    unmatched: u64,
+    stacks: u64,
+    truncated: u64,
+    unwind_failed: u64,
+}
+
+fn new_memory_import() -> MemoryImport {
+    MemoryImport(
+        allocs: list.new(),
+        alloc_pos: map.new(),
+        changes: list.new(),
+        snapshots: list.new(),
+        peak_rss: None,
+        peak_members: map.new(),
+        last_rss: None,
+        last_members: map.new(),
+        budgets: list.new(),
+        scope_stacks: map.new(),
+        slack: list.new(),
+        slack_pos: map.new(),
+        meta: None,
+        records: 0,
+        unmatched: 0,
+        stacks: 0,
+        truncated: 0,
+        unwind_failed: 0,
+    )
+}
+
+fn mem_name(code: u64, names: List[String]) -> Result[String, String] {
+    if code >= list.len(names) {
+        return Error("invalid memory profile tag")
+    }
+    Ok(clone(names[code]))
+}
+
+fn decode_memory_event(kind: u16, w: List[u64]) -> Result[MemEvent, String] {
+    let n = list.len(w)
+    let backing: List[String] = ["block", "task_heap", "region", "task_storage", "channel", "cause_cell"]
+    let metrics: List[String] = ["charged_bytes", "retained_bytes", "slack_bytes"]
+    let scopes: List[String] = ["bytes", "steps", "capacity_unattributed"]
+    if kind == 16 && n == 6 {
+        if w[0] == 0 {
+            let p = float.from_bits64(w[4])
+            if !(float.gt(p, 0.0) && float.le(p, 1.0)) {
+                return Error("invalid memory sample inclusion probability")
+            }
+            return Ok(MemAllocate(w[1], w[2], mem_name(w[3], backing)?, p, w[5]))
+        }
+        if w[0] == 1 {
+            return Ok(MemFree(w[1], w[5]))
+        }
+        if w[0] == 2 {
+            return Ok(MemResize(w[1], w[2], w[5]))
+        }
+    } else if kind == 17 && n == 5 {
+        return Ok(MemPeak(MemSnapshot(
+            metric: mem_name(w[0], metrics)?,
+            scope: if w[1] == 0 {
+                None
+            } else {
+                Some(w[1])
+            },
+            ts: w[2],
+            size: w[3],
+            epoch: w[4],
+        )))
+    } else if kind == 19 && n == 1 {
+        return Ok(MemScopeStack(w[0]))
+    } else if kind == 18 && n == 10 {
+        let scope_kind = mem_name(w[3], scopes)?
+        let measured = scope_kind != "capacity_unattributed"
+        return Ok(MemBudgetScope(MemBudget(
+            id: w[0],
+            task: w[1],
+            parent: if w[2] == 0 {
+                None
+            } else {
+                Some(w[2])
+            },
+            kind: take scope_kind,
+            limit: if measured {
+                Some(w[4])
+            } else {
+                None
+            },
+            peak: if measured {
+                Some(w[5])
+            } else {
+                None
+            },
+            enter: w[6],
+            exit: if w[7] == 0 {
+                None
+            } else {
+                Some(w[7])
+            },
+            stack: w[8],
+            refused: w[9] != 0,
+        )))
+    } else if kind == 20 && n == 2 {
+        return Ok(MemMeta(w[0], w[1]))
+    } else if kind == 21 && n == 3 {
+        return Ok(MemSlack(w[0], w[1], w[2]))
+    } else if kind == 22 && n == 2 && w[0] <= 1 {
+        return Ok(MemResidentSnapshot(w[0], w[1]))
+    } else if kind == 23 && n == 3 && w[0] <= 1 {
+        return Ok(MemResidentMember(w[0], w[1], w[2]))
+    }
+    Error("invalid memory profile record \(kind)")
+}
+
+fn mem_stack(mut m: MemoryImport, status: String) {
+    m.stacks += 1
+    if status == "ok" || status == "fiber_root" {
+        return
+    }
+    if status == "truncated_stack" {
+        m.truncated += 1
+    } else {
+        m.unwind_failed += 1
+    }
+}
+
+fn mem_record(mut m: MemoryImport, ts: u64, ev: MemEvent, site: Option[u64]) -> Result[(), String] {
+    match ev {
+        MemAllocate(id, size, kind, probability, epoch) => {
+            let Some(s) = site else {
+                return Error("missing allocation callsite")
+            }
+            if map.contains(m.alloc_pos, id) {
+                return Error("duplicate memory allocation identity")
+            }
+            map.insert(mut m.alloc_pos, id, list.len(m.allocs))
+            list.push(
+                mut m.allocs,
+                MemAlloc(
+                    site: s,
+                    kind: clone(kind),
+                    size: size,
+                    probability: probability,
+                    start: ts,
+                    end: None,
+                ),
+            )
+            list.push(mut m.changes, MemChange(epoch: epoch, id: id, size: Some(size)))
+        },
+        MemFree(id, epoch) => {
+            match option.copied(map.get(m.alloc_pos, id)) {
+                Some(i) => {
+                    m.allocs[i].end = Some(ts)
+                    list.push(mut m.changes, MemChange(epoch: epoch, id: id, size: None))
+                },
+                None => {
+                    m.unmatched += 1
+                },
+            }
+        },
+        MemResize(id, size, epoch) => {
+            if map.contains(m.alloc_pos, id) {
+                list.push(mut m.changes, MemChange(epoch: epoch, id: id, size: Some(size)))
+            } else {
+                m.unmatched += 1
+            }
+        },
+        MemPeak(snap) => list.push(mut m.snapshots, clone(snap)),
+        MemScopeStack(id) => {
+            let Some(s) = site else {
+                return Error("missing scope callsite")
+            }
+            map.insert(mut m.scope_stacks, id, s)
+        },
+        MemBudgetScope(budget) => {
+            if let Some(s) = site {
+                map.insert(mut m.scope_stacks, budget.stack, s)
+            }
+            list.push(mut m.budgets, clone(budget))
+        },
+        MemMeta(version, state_loss) => {
+            m.meta = Some((version, state_loss))
+        },
+        MemSlack(epoch, id, size) => {
+            match option.copied(map.get(m.slack_pos, (epoch, id))) {
+                Some(i) => {
+                    m.slack[i].size = size
+                },
+                None => {
+                    map.insert(mut m.slack_pos, (epoch, id), list.len(m.slack))
+                    list.push(mut m.slack, MemSlackEntry(epoch: epoch, id: id, size: size))
+                },
+            }
+        },
+        MemResidentSnapshot(index, rss) => {
+            if index == 0 {
+                m.peak_rss = Some((ts, rss))
+            } else {
+                m.last_rss = Some((ts, rss))
+            }
+            return Ok(())
+        },
+        MemResidentMember(index, id, size) => {
+            if index == 0 {
+                map.insert(mut m.peak_members, id, size)
+            } else {
+                map.insert(mut m.last_members, id, size)
+            }
+            return Ok(())
+        },
+    }
+    m.records += 1
+    Ok(())
+}
+
+fn round_u64(x: f64) -> u64 {
+    let r: Result[u64, FloatError] = float.to_int(float.round(x))
+    match r {
+        Ok(v) => v,
+        Error(_) => if float.gt(x, 0.0) {
+            int.U64_MAX
+        } else {
+            0u64
+        },
+    }
+}
+
+fn x1000(x: f64) -> u64 {
+    round_u64(x * 1000.0)
+}
+
+// The allocations live after some prefix of `changes`, in insertion order.
+type LiveSet {
+    ids: List[u64],
+    size: List[u64],
+    pos: Map[u64, u64],
+}
+
+fn live_apply(mut s: LiveSet, c: MemChange) {
+    match c.size {
+        Some(n) => {
+            match option.copied(map.get(s.pos, c.id)) {
+                Some(i) => {
+                    s.size[i] = n
+                },
+                None => {
+                    map.insert(mut s.pos, c.id, list.len(s.ids))
+                    list.push(mut s.ids, c.id)
+                    list.push(mut s.size, n)
+                },
+            }
+        },
+        None => {
+            if let Some(i) = option.copied(map.get(s.pos, c.id)) {
+                let _ = map.remove(mut s.pos, c.id)
+                let last = list.len(s.ids) - 1
+                if i != last {
+                    s.ids[i] = s.ids[last]
+                    s.size[i] = s.size[last]
+                    let moved = s.ids[i]
+                    map.insert(mut s.pos, moved, i)
+                }
+                let _ = list.pop(mut s.ids)
+                let _ = list.pop(mut s.size)
+            }
+        },
+    }
+}
+
+fn change_epoch_order(a: MemChange, b: MemChange) -> Order noalloc {
+    order.compare(a.epoch, b.epoch)
+}
+
+type AllocTotal {
+    site: u64,
+    kind: String,
+    count: u64,
+    size: u64,
+    estimated_count: f64,
+    estimated_bytes: f64,
+    freed: u64,
+    lifetime: u64,
+}
+
+fn mem_allocations(mut b: prof_import.ProfileBuilder, m: MemoryImport) -> Result[(), String] {
+    let mut totals: List[AllocTotal] = list.new()
+    let mut index: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(m.allocs) {
+        let a = view m.allocs[i]
+        let key = "\(a.site):\(a.kind)"
+        let ti = match option.copied(map.get(index, key)) {
+            Some(t) => t,
+            None => {
+                let t = list.len(totals)
+                list.push(
+                    mut totals,
+                    AllocTotal(
+                        site: a.site,
+                        kind: clone(a.kind),
+                        count: 0,
+                        size: 0,
+                        estimated_count: 0.0,
+                        estimated_bytes: 0.0,
+                        freed: 0,
+                        lifetime: 0,
+                    ),
+                )
+                map.insert(mut index, clone(key), t)
+                t
+            },
+        }
+        totals[ti].count += 1
+        let Some(nb) = int.checked_add(totals[ti].size, a.size) else {
+            return Error("allocation bytes exceed u64")
+        }
+        totals[ti].size = nb
+        totals[ti].estimated_count = totals[ti].estimated_count + 1.0 / a.probability
+        totals[ti].estimated_bytes = totals[ti].estimated_bytes
+            + float.from_int(a.size) / a.probability
+        if let Some(end) = a.end {
+            totals[ti].freed += 1
+            let span = if end > a.start {
+                end - a.start
+            } else {
+                0u64
+            }
+            let Some(nl) = int.checked_add(totals[ti].lifetime, span) else {
+                return Error("allocation lifetime exceeds u64")
+            }
+            totals[ti].lifetime = nl
+        }
+    }
+    std.list.sort_stable(
+        mut totals,
+        scoped fn(x: AllocTotal, y: AllocTotal) -> Order {
+            std.order.then(order.compare(x.site, y.site), order.compare(x.kind, y.kind))
+        },
+    )
+    for i in 0u64 .. list.len(totals) {
+        let t = view totals[i]
+        list.push(
+            mut b.hprof.mem_alloc_agg,
+            hprof_format.MemAllocAggRow(
+                callsite_id: t.site,
+                allocation_kind: clone(t.kind),
+                observed_count: t.count,
+                observed_bytes: t.size,
+                estimated_count_x1000: x1000(t.estimated_count),
+                estimated_bytes_x1000: x1000(t.estimated_bytes),
+                freed_count: t.freed,
+                lifetime_ns: t.lifetime,
+            ),
+        )
+    }
+    Ok(())
+}
+
+type LiveMember {
+    site: u64,
+    allocated: f64,
+    resident: f64,
+    count: f64,
+    missing: bool,
+}
+
+fn push_peak_snapshot(
+    mut b: prof_import.ProfileBuilder,
+    metric: String,
+    scope: Option[u64],
+    ts: u64,
+    total: u64,
+    resident: Option[u64],
+) -> u64 {
+    let id = list.len(b.hprof.peak_snapshots) + 1
+    list.push(
+        mut b.hprof.peak_snapshots,
+        hprof_format.PeakSnapshotRow(
+            id: id,
+            scope_id: scope,
+            metric: clone(metric),
+            ts_ns: ts,
+            total_bytes: total,
+            resident_bytes: resident,
+        ),
+    )
+    id
+}
+
+fn mem_live_snapshots(mut b: prof_import.ProfileBuilder, mut m: MemoryImport, unknown: u64) {
+    std.list.sort_stable(mut m.changes, change_epoch_order)
+    let mut next = 0u64
+    let mut live = LiveSet(ids: list.new(), size: list.new(), pos: map.new())
+    for which in 0u64 .. 2 {
+        let label = if which == 0 {
+            "peak"
+        } else {
+            "last"
+        }
+        let read = if which == 0 {
+            m.peak_rss
+        } else {
+            m.last_rss
+        }
+        let Some((ts, rss)) = read else {
+            continue
+        }
+        hprof_format.meta_set(mut b.hprof.meta, "rss_\(label)_ns", "\(ts)", true)
+        hprof_format.meta_set(mut b.hprof.meta, "rss_\(label)_bytes", "\(rss)", true)
+        while next < list.len(m.changes) && m.changes[next].epoch <= ts {
+            live_apply(mut live, m.changes[next])
+            next += 1
+        }
+        let mut members: List[LiveMember] = list.new()
+        let mut index: Map[u64, u64] = map.new()
+        for li in 0u64 .. list.len(live.ids) {
+            let id = live.ids[li]
+            let size = live.size[li]
+            let (site, probability) = match map.get(m.alloc_pos, id) {
+                Some(ai) => (m.allocs[ai].site, m.allocs[ai].probability),
+                None => (unknown, 1.0),
+            }
+            let mi = match option.copied(map.get(index, site)) {
+                Some(x) => x,
+                None => {
+                    let x = list.len(members)
+                    list.push(
+                        mut members,
+                        LiveMember(site: site, allocated: 0.0, resident: 0.0, count: 0.0, missing: false),
+                    )
+                    map.insert(mut index, site, x)
+                    x
+                },
+            }
+            members[mi].allocated = members[mi].allocated + float.from_int(size) / probability
+            members[mi].count = members[mi].count + 1.0 / probability
+            let resident = if which == 0 {
+                option.copied(map.get(m.peak_members, id))
+            } else {
+                option.copied(map.get(m.last_members, id))
+            }
+            match resident {
+                Some(r) => {
+                    members[mi].resident = members[mi].resident + float.from_int(r) / probability
+                },
+                None => {
+                    members[mi].missing = true
+                },
+            }
+        }
+        std.list.sort_stable(
+            mut members,
+            scoped fn(x: LiveMember, y: LiveMember) -> Order {
+                order.compare(x.site, y.site)
+            },
+        )
+        let mut allocated: f64 = 0.0
+        let mut resident: f64 = 0.0
+        let mut any_missing = false
+        for i in 0u64 .. list.len(members) {
+            allocated = allocated + members[i].allocated
+            resident = resident + members[i].resident
+            if members[i].missing {
+                any_missing = true
+            }
+        }
+        let total_resident = if any_missing {
+            None
+        } else {
+            Some(round_u64(resident))
+        }
+        let sid = push_peak_snapshot(
+            mut b,
+            "retained_bytes",
+            None,
+            ts,
+            round_u64(allocated),
+            total_resident,
+        )
+        for i in 0u64 .. list.len(members) {
+            let mem = view members[i]
+            list.push(
+                mut b.hprof.peak_callsites,
+                hprof_format.PeakCallsiteRow(
+                    snapshot_id: sid,
+                    callsite_id: mem.site,
+                    live_bytes: round_u64(mem.allocated),
+                    resident_bytes: if mem.missing {
+                        None
+                    } else {
+                        Some(round_u64(mem.resident))
+                    },
+                    live_count: round_u64(mem.count),
+                ),
+            )
+        }
+    }
+}
+
+fn mem_budgets(mut b: prof_import.ProfileBuilder, m: MemoryImport, unknown: u64) {
+    for i in 0u64 .. list.len(m.budgets) {
+        let bg = view m.budgets[i]
+        let site = match option.copied(map.get(m.scope_stacks, bg.stack)) {
+            Some(s) => s,
+            None => unknown,
+        }
+        list.push(
+            mut b.hprof.budget_scopes,
+            hprof_format.BudgetScopeRow(
+                scope_id: bg.id,
+                parent_id: bg.parent,
+                scope_kind: clone(bg.kind),
+                task_id: bg.task,
+                callsite_id: Some(site),
+                enter_ts: bg.enter,
+                exit_ts: bg.exit,
+                limit_val: bg.limit,
+                peak_val: bg.peak,
+                refused: bg.refused,
+            ),
+        )
+    }
+}
+
+type PeakMember {
+    site: u64,
+    size: u64,
+    count: u64,
+}
+
+fn add_peak_member(
+    mut members: List[PeakMember],
+    mut index: Map[u64, u64],
+    site: u64,
+    size: u64,
+) -> Result[(), String] {
+    let mi = match option.copied(map.get(index, site)) {
+        Some(x) => x,
+        None => {
+            let x = list.len(members)
+            list.push(mut members, PeakMember(site: site, size: 0, count: 0))
+            map.insert(mut index, site, x)
+            x
+        },
+    }
+    let Some(nb) = int.checked_add(members[mi].size, size) else {
+        return Error("peak bytes exceed u64")
+    }
+    members[mi].size = nb
+    members[mi].count += 1
+    Ok(())
+}
+
+fn slack_epoch_below(e: MemSlackEntry, epoch: u64) -> bool noalloc {
+    e.epoch < epoch
+}
+
+fn mem_peaks(
+    mut b: prof_import.ProfileBuilder,
+    mut m: MemoryImport,
+    unknown: u64,
+) -> Result[bool, String] {
+    let mut complete = true
+    std.list.sort_stable(
+        mut m.snapshots,
+        scoped fn(x: MemSnapshot, y: MemSnapshot) -> Order {
+            order.compare(x.epoch, y.epoch)
+        },
+    )
+    std.list.sort_stable(mut m.changes, change_epoch_order)
+    std.list.sort_stable(
+        mut m.slack,
+        scoped fn(x: MemSlackEntry, y: MemSlackEntry) -> Order {
+            std.order.then(order.compare(x.epoch, y.epoch), order.compare(x.id, y.id))
+        },
+    )
+    let mut next = 0u64
+    let mut live = LiveSet(ids: list.new(), size: list.new(), pos: map.new())
+    for pi in 0u64 .. list.len(m.snapshots) {
+        let peak = clone(m.snapshots[pi])
+        while next < list.len(m.changes) && m.changes[next].epoch <= peak.epoch {
+            live_apply(mut live, m.changes[next])
+            next += 1
+        }
+        let mut members: List[PeakMember] = list.new()
+        let mut index: Map[u64, u64] = map.new()
+        if peak.metric == "retained_bytes" {
+            for li in 0u64 .. list.len(live.ids) {
+                let site = match map.get(m.alloc_pos, live.ids[li]) {
+                    Some(ai) => m.allocs[ai].site,
+                    None => unknown,
+                }
+                add_peak_member(mut members, mut index, site, live.size[li])?
+            }
+        } else if peak.metric == "slack_bytes" {
+            let mut si = std.list.partition_point(m.slack, peak.epoch, slack_epoch_below)
+            while si < list.len(m.slack) && m.slack[si].epoch == peak.epoch {
+                let site = match map.get(m.alloc_pos, m.slack[si].id) {
+                    Some(ai) => m.allocs[ai].site,
+                    None => unknown,
+                }
+                add_peak_member(mut members, mut index, site, m.slack[si].size)?
+                si += 1
+            }
+        } else {
+            list.push(mut members, PeakMember(site: unknown, size: peak.size, count: 0))
+        }
+        let mut total = 0u64
+        for i in 0u64 .. list.len(members) {
+            let Some(t) = int.checked_add(total, members[i].size) else {
+                return Error("peak bytes exceed u64")
+            }
+            total = t
+        }
+        if total != peak.size {
+            // A dropped free can leave a block looking live; its size cannot be
+            // told apart from the snapshot's other members.
+            complete = false
+            members = [PeakMember(site: unknown, size: peak.size, count: 0)]
+        }
+        std.list.sort_stable(
+            mut members,
+            scoped fn(x: PeakMember, y: PeakMember) -> Order {
+                order.compare(x.site, y.site)
+            },
+        )
+        let sid = push_peak_snapshot(mut b, peak.metric, peak.scope, peak.ts, peak.size, None)
+        for i in 0u64 .. list.len(members) {
+            list.push(
+                mut b.hprof.peak_callsites,
+                hprof_format.PeakCallsiteRow(
+                    snapshot_id: sid,
+                    callsite_id: members[i].site,
+                    live_bytes: members[i].size,
+                    resident_bytes: None,
+                    live_count: members[i].count,
+                ),
+            )
+        }
+    }
+    Ok(complete)
+}
+
+fn mem_finish(
+    mut b: prof_import.ProfileBuilder,
+    mut m: MemoryImport,
+    mode: String,
+    drops: u64,
+    emitted: Option[u64],
+    unknown: u64,
+    live: bool,
+) -> Result[(), String] {
+    mem_allocations(mut b, m)?
+    let complete = if live {
+        mem_live_snapshots(mut b, mut m, unknown)
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "mem_absent_metrics",
+            "charged_bytes,slack_bytes,budget_near_misses",
+            false,
+        )
+        false
+    } else {
+        mem_budgets(mut b, m, unknown)
+        mem_peaks(mut b, mut m, unknown)?
+    }
+    let (version, state_loss) = match m.meta {
+        Some(v) => v,
+        None => (0u64, 0u64),
+    }
+    let exact = mode == "exact"
+        && option.is_some(emitted)
+        && version != 0
+        && state_loss == 0
+        && drops == 0
+        && m.unmatched == 0
+        && complete
+    hprof_format.meta_set(mut b.hprof.meta, "mem_mode", clone(mode), false)
+    hprof_format.meta_set(mut b.hprof.meta, "metric_version", "\(version)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_records", "\(m.records)", true)
+    match emitted {
+        Some(e) => {
+            let Some(lost) = int.checked_sub(e, m.records) else {
+                return Error("invalid emitted memory record count")
+            }
+            hprof_format.meta_set(mut b.hprof.meta, "mem_records_emitted", "\(e)", true)
+            hprof_format.meta_set(mut b.hprof.meta, "mem_records_lost", "\(lost)", true)
+        },
+        None => hprof_format.meta_set(mut b.hprof.meta, "mem_records_lost", "\(drops)", true),
+    }
+    hprof_format.meta_set(mut b.hprof.meta, "mem_state_lost", "\(state_loss)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_unmatched", "\(m.unmatched)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_stacks", "\(m.stacks)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_stacks_truncated", "\(m.truncated)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "mem_unwind_failed", "\(m.unwind_failed)", true)
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "mem_callsites_exact",
+        if exact {
+            "1"
+        } else {
+            "0"
+        },
+        true,
+    )
+    Ok(())
+}
+
+// --- Build ---
+
+fn seq_order(a: prof_import.ObsRecord, b: prof_import.ObsRecord) -> Order noalloc {
+    order.compare(a.seq, b.seq)
+}
+
+fn reseed_mappings(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    imgs: ImageSet,
+    text: Bytes,
+    time_ns: u64,
+) -> Result[(), String] {
+    close_all_mappings(mut b, mut tr, time_ns)
+    let maps = record.parse_mappings(text)?
+    let none: List[(u32, String)] = list.new()
+    initialize_capture(mut b, mut tr, imgs, none, maps, time_ns)
+}
+
+fn import_capture_obs(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut notes: SourceNotes,
+    imgs: ImageSet,
+    bundle: CaptureBundle,
+    raw: Bytes,
+) -> Result[(), String] {
+    let obs = decode_obs(raw, false)?
+    if bundle.seed_mappings && obs.has_mappings {
+        let mut maps: List[prof_import.ObsRecord] = list.new()
+        for i in 0u64 .. list.len(obs.records) {
+            if obs.records[i].kind == 12 {
+                list.push(mut maps, clone(obs.records[i]))
+            }
+        }
+        std.list.sort_stable(mut maps, seq_order)
+        let mut text: Bytes = list.new()
+        for i in 0u64 .. list.len(maps) {
+            std.list.extend(mut text, maps[i].payload)
+            list.push(mut text, b'\n')
+        }
+        let parsed = record.parse_mappings(text)?
+        let none: List[(u32, String)] = list.new()
+        initialize_capture(mut b, mut tr, imgs, none, parsed, maps[0].ts)?
+    }
+    let memory_on = string.byte_len(bundle.mem_mode) > 0
+    let replay_memory = memory_on && !bundle.mem_live
+    let mut mem = new_memory_import()
+    let mut unknown = 0u64
+    if memory_on {
+        let blank: List[SampleFrame] = [
+            SampleFrame(mapping_id: None, rel_pc: None, symbol: default_symbolized()),
+        ]
+        unknown = callsite_of(mut b, mut notes, blank)
+    }
+    let mut pending: Option[u64] = None
+    let mut pending_text: Bytes = list.new()
+    for i in 0u64 .. list.len(obs.records) {
+        let r = view obs.records[i]
+        if let Some(at) = pending {
+            if !(r.kind == 12 && r.ts == at) {
+                reseed_mappings(mut b, mut tr, imgs, pending_text, at)?
+                pending = None
+                list.clear(mut pending_text)
+            }
+        }
+        if r.kind == 12 {
+            if replay_memory {
+                if option.is_none(pending) {
+                    pending = Some(r.ts)
+                }
+                std.list.extend(mut pending_text, r.payload)
+                list.push(mut pending_text, b'\n')
+            }
+        } else if r.kind == 13 {
+            if bundle.runtime_samples {
+                capture_walked(mut b, mut tr, mut notes, imgs, r)?
+            }
+        } else if r.kind >= 16 && r.kind <= 23 {
+            let ev = decode_memory_event(r.kind, r.words)?
+            if memory_on {
+                let site = if list.len(r.payload) == 0 {
+                    None
+                } else {
+                    let (s, status) = memory_callsite(mut b, mut notes, tr, imgs, r.payload)?
+                    mem_stack(mut mem, status)
+                    Some(s)
+                }
+                mem_record(mut mem, r.ts, ev, site)?
+            }
+        }
+    }
+    if let Some(at) = pending {
+        reseed_mappings(mut b, mut tr, imgs, pending_text, at)?
+    }
+    ingest_obs(mut b, obs, Some((bundle.tasks, memory_on)))?
+    if memory_on {
+        let mut drops = 0u64
+        for i in 0u64 .. list.len(b.hprof.runtime_gaps) {
+            if b.hprof.runtime_gaps[i].category == "memory" {
+                let Some(t) = int.checked_add(drops, b.hprof.runtime_gaps[i].count) else {
+                    return Error("runtime gap count overflows")
+                }
+                drops = t
+            }
+        }
+        mem_finish(
+            mut b,
+            mut mem,
+            bundle.mem_mode,
+            drops,
+            obs.memory_emitted,
+            unknown,
+            bundle.mem_live,
+        )?
+    }
+    Ok(())
+}
+
+fn source_remarks(mut b: prof_import.ProfileBuilder, mut notes: SourceNotes, main: image.Image) {
+    for i in 0u64 .. list.len(main.remarks) {
+        let r = view main.remarks[i]
+        let fid = prof_import.intern_function(
+            mut b,
+            Some(clone(r.def_path)),
+            r.instance,
+            r.def_path,
+            "hirsel",
+        )
+        let digest: Option[String] = match map.get(main.source_digests, r.file) {
+            Some(v) => Some(clone(v)),
+            None => None,
+        }
+        note_source(mut notes, r.file, r.line, digest)
+        list.push(
+            mut b.hprof.codegen_remarks,
+            hprof_format.CodegenRemarkRow(
+                function_id: fid,
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                evidence_level: clone("source_remark"),
+                count: r.count,
+                details: clone(r.details),
+            ),
+        )
+    }
+}
+
+fn encode_capture_output(hprof: Bytes, notes: SourceNotes) -> Bytes {
+    let mut out = std.wire.new(int.U64_MAX)
+    result.unwrap(std.wire.put_raw(mut out, b"HCAPOUT1"))
+    result.unwrap(std.wire.put_frame(mut out, U64Le, hprof, int.U64_MAX))
+    let mut per_file: List[List[u32]] = list.with_capacity(list.len(notes.files))
+    for _ in 0u64 .. list.len(notes.files) {
+        list.push(mut per_file, list.new())
+    }
+    for i in 0u64 .. list.len(notes.lines) {
+        let (fi, line) = notes.lines[i]
+        list.push(mut per_file[fi], line)
+    }
+    result.unwrap(std.wire.put_le::[u32](mut out, int.truncate(list.len(notes.files))))
+    for i in 0u64 .. list.len(notes.files) {
+        let f = view notes.files[i]
+        result.unwrap(std.wire.put_text(mut out, U32Le, f.file, int.U64_MAX))
+        match f.digest {
+            Some(dg) => {
+                result.unwrap(std.wire.put_bool(mut out, true))
+                result.unwrap(std.wire.put_text(mut out, U32Le, dg, int.U64_MAX))
+            },
+            None => result.unwrap(std.wire.put_bool(mut out, false)),
+        }
+        result.unwrap(std.wire.put_bool(mut out, f.stale))
+        let lines = view per_file[i]
+        result.unwrap(std.wire.put_le::[u32](mut out, int.truncate(list.len(lines))))
+        for j in 0u64 .. list.len(lines) {
+            result.unwrap(std.wire.put_le::[u32](mut out, lines[j]))
+        }
+    }
+    std.wire.finish(take out)
+}
+
+// `prof-image build-capture`: the profile of one run, attach or replay, then
+// the source lines its frames and remarks name.
+pub fn build_capture_output(d: Dir, bundle_path: String) -> Result[Bytes, String] waits {
+    let bundle_raw = read_dir_bytes(d, bundle_path)?
+    let bundle = decode_capture_bundle(take bundle_raw)?
+    let (main_img, tier, sidecar_sha) = load_main_image(d, bundle.main_exe_file, bundle.sidecar_file)?
+    let arch = main_img.arch
+    let mut aux: List[LoadedAux] = list.new()
+    for i in 0u64 .. list.len(bundle.aux) {
+        let spec = view bundle.aux[i]
+        if let Some(img) = load_aux_image(d, spec, arch) {
+            list.push(
+                mut aux,
+                LoadedAux(
+                    dev_major: spec.dev_major,
+                    dev_minor: spec.dev_minor,
+                    inode: spec.inode,
+                    path: clone(spec.path),
+                    img: take img,
+                ),
+            )
+        }
+    }
+    let mut slab_slot: Option[u64] = None
+    let mut page = 0u64
+    if let Some(spec) = bundle.slab {
+        slab_slot = Some(list.len(aux))
+        page = spec.page
+        let img = image.slab(arch, spec.digest, spec.text_len, clone(spec.symbols))
+        list.push(
+            mut aux,
+            LoadedAux(dev_major: 0, dev_minor: 0, inode: 0, path: clone(""), img: take img),
+        )
+    }
+    let imgs = ImageSet(
+        main: take main_img,
+        main_id: record.Identity(
+            dev_major: bundle.main_dev_major,
+            dev_minor: bundle.main_dev_minor,
+            inode: bundle.main_inode,
+        ),
+        aux: take aux,
+        slab: slab_slot,
+        page: page,
+    )
+    let ks = if string.byte_len(bundle.kallsyms_file) > 0 {
+        let raw = read_dir_bytes(d, bundle.kallsyms_file)?
+        procfs.parse_kallsyms(std.utf8.lossy_range(raw, 0, list.len(raw)))
+    } else {
+        procfs.KernelSymbols(entries: list.new())
+    }
+
+    let mut b = prof_import.new_builder(bundle.pid)
+    let mut tr = new_tracker()
+    let mut notes = new_source_notes()
+    source_remarks(mut b, mut notes, imgs.main)
+    for i in 0u64 .. list.len(bundle.meta) {
+        let e = view bundle.meta[i]
+        hprof_format.meta_set(mut b.hprof.meta, e.key, e.value, e.is_u64)
+    }
+
+    let mut snapshot_due = option.is_some(bundle.snapshot)
+    if string.byte_len(bundle.perf_file) > 0 {
+        let mut f = std.file.open(d, bundle.perf_file, Read)
+            ?=> |_| "could not open perf record stream"
+        let mut st = PerfChunks(base: 0, cap: PERF_CHUNK_BYTES, started: false, eof: false)
+        while let Some(records) = next_perf_chunk(mut f, mut st, bundle.events)? {
+            for i in 0u64 .. list.len(records) {
+                let rec = view records[i]
+                if snapshot_due {
+                    if let Some(snap) = bundle.snapshot {
+                        if rec.time >= snap.at {
+                            initialize_capture(mut b, mut tr, imgs, snap.threads, snap.mappings, snap.at)?
+                            snapshot_due = false
+                        }
+                    }
+                }
+                capture_record(mut b, mut tr, mut notes, imgs, ks, rec)?
+            }
+        }
+        let _ = std.file.close(take f)
+    }
+    if snapshot_due {
+        if let Some(snap) = bundle.snapshot {
+            initialize_capture(mut b, mut tr, imgs, snap.threads, snap.mappings, snap.at)?
+        }
+    }
+    if let Some(fl) = bundle.flight {
+        ingest_flight(mut b, fl)
+    }
+    if string.byte_len(bundle.obs_file) > 0 {
+        let obs_raw = read_dir_bytes(d, bundle.obs_file)?
+        import_capture_obs(mut b, mut tr, mut notes, imgs, bundle, obs_raw)?
+    }
+    if string.byte_len(bundle.perf_file) == 0 && bundle.runtime_samples {
+        // The runtime sampled its own threads: what it dropped is the loss.
+        let mut lost = 0u64
+        for i in 0u64 .. list.len(b.hprof.runtime_gaps) {
+            if b.hprof.runtime_gaps[i].category == "cpu" {
+                let Some(t) = int.checked_add(lost, b.hprof.runtime_gaps[i].count) else {
+                    return Error("profile loss exceeds u64")
+                }
+                lost = t
+            }
+        }
+        b.samples_lost = lost
+    }
+    close_all_mappings(mut b, mut tr, bundle.end_ns)
+    close_all_threads(mut b, mut tr, bundle.end_ns)
+    attribute_host_samples(mut b.hprof)
+
+    if string.byte_len(bundle.kernel_capture) > 0 {
+        hprof_format.meta_set(mut b.hprof.meta, "kernel_capture", bundle.kernel_capture, false)
+    }
+    if let Some(sc) = sidecar_sha {
+        hprof_format.meta_set(mut b.hprof.meta, "sidecar_sha256", sc, false)
+    }
+    let Some(duration_ns) = int.checked_sub(bundle.end_ns, bundle.start_ns) else {
+        return Error("monotonic clock regressed")
+    }
+    let build_id = match imgs.main.build_id {
+        Some(bid) => clone(bid),
+        None => clone(""),
+    }
+    let samples_lost = b.samples_lost
+    let finalized = prof_import.finalize(
+        take b,
+        prof_import.RunMetaInput(
+            capture_mode: clone(bundle.mode),
+            target: clone(bundle.target),
+            cmdline: clone(bundle.cmdline),
+            build_id: take build_id,
+            image_digest: clone(imgs.main.digest),
+            symbol_tier: take tier,
+            clock: clone(bundle.clock),
+            primary_event: clone(bundle.events[0].name),
+            primary_unit: clone(bundle.events[0].unit),
+            freq_hz: bundle.freq_hz,
+            fallback_reason: clone(bundle.fallback),
+            start_ns: bundle.start_ns,
+            duration_ns: duration_ns,
+            samples_lost: samples_lost,
+        ),
+    )?
+    validate_hprof(finalized)?
+    Ok(encode_capture_output(hprof_format.encode(finalized), notes))
+}
+
+// `prof-image add-sources`: the profile with the source snippets the
+// supervisor read for it, from an HSRCIN01 manifest of (file, line, text).
+pub fn add_sources(d: Dir, hprof_path: String, manifest_path: String) -> Result[Bytes, String] waits {
+    let raw = read_dir_bytes(d, hprof_path)?
+    let mut p = hprof_format.decode(raw)?
+    let manifest = read_dir_bytes(d, manifest_path)?
+    let mut c = std.cursor.new(manifest)
+    std.cursor.expect_magic(mut c, b"HSRCIN01")
+        ?=> |_| "unsupported source manifest header, expected HSRCIN01"
+    let count = cap_len(mut c)?
+    for _ in 0u64 .. count {
+        let file = cap_text(mut c)?
+        let line = cap_u32(mut c)?
+        let text = cap_text(mut c)?
+        list.push(
+            mut p.source_snippets,
+            hprof_format.SourceSnippetRow(file: take file, start_line: line, end_line: line, text: take text),
+        )
+    }
+    if std.cursor.remaining(c) != 0 {
+        return Error("trailing bytes in source manifest")
+    }
+    Ok(hprof_format.encode(p))
+}
+
+// `prof-image obs-mappings`: the `/proc/PID/maps` text the runtime wrote into
+// its observations, so the supervisor can stage the images they name.
+pub fn obs_mapping_text(d: Dir, obs_path: String) -> Result[Bytes, String] waits {
+    let raw = read_dir_bytes(d, obs_path)?
+    let obs = decode_obs(raw, false)?
+    let mut maps: List[prof_import.ObsRecord] = list.new()
+    for i in 0u64 .. list.len(obs.records) {
+        if obs.records[i].kind == 12 {
+            list.push(mut maps, clone(obs.records[i]))
+        }
+    }
+    std.list.sort_stable(mut maps, seq_order)
+    let mut text: Bytes = list.new()
+    for i in 0u64 .. list.len(maps) {
+        std.list.extend(mut text, maps[i].payload)
+        list.push(mut text, b'\n')
+    }
+    Ok(take text)
+}

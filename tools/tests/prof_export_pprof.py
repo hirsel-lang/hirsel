@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import pathlib
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -337,12 +336,9 @@ def main() -> None:
         exp2 = reference_pprof("instructions", "instructions", 999999, map2, fn2, fr2, cs2, s2)
         assert r2.stdout == exp2, f"multi_event mismatch:\ngot={r2.stdout.hex()}\nexp={exp2.hex()}"
 
-        # Refusal 1: SQLite v9 file
+        # Refusal 1: a pre-v1 profile, which was an SQLite database
         sq = d / "legacy.sqlite.hprof"
-        db = sqlite3.connect(sq)
-        db.execute("CREATE TABLE t(x)")
-        db.commit()
-        db.close()
+        sq.write_bytes(b"SQLite format 3\0" + bytes(4080))
         rs = subprocess.run([str(binary), "export-pprof", sq.name], cwd=d, capture_output=True)
         assert rs.returncode == 2 and not rs.stdout, (rs.returncode, rs.stderr)
 

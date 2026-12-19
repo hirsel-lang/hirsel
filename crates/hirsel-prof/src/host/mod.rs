@@ -1,7 +1,8 @@
 //! The profiler's host seam: how a CPU profile is captured, with one provider
 //! per host OS chosen at compile time. Linux samples a launched or attached
 //! process with perf events; macOS samples a launched Hirsel program from
-//! inside its runtime. Both feed the same importer, profile and queries.
+//! inside its runtime. Both stage what they saw for the same `prof-image`
+//! builder, profile and queries.
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -19,7 +20,7 @@ use linux as provider;
 use macos as provider;
 
 pub(crate) use provider::{
-    CLOCK, KernelSymbols, TARGET, helper_command, kernel_address, mapped_debug, mapped_file,
+    CLOCK, TARGET, helper_command, kallsyms, kernel_address, mapped_debug, mapped_file,
     monotonic_ns, vdso,
 };
 pub use provider::{attach, run};

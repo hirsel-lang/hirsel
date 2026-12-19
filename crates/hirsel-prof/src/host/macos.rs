@@ -2,9 +2,9 @@
 //! `task_for_pid`, which an ad-hoc signed `hirsel` is not granted, so `run`
 //! asks the Hirsel runtime to sample its own threads: it walks each running
 //! thread's frame-pointer chain and writes the stacks into its observation
-//! stream with the mappings of its images. The importer symbolizes them
-//! against the same image the way Linux perf samples are, so the profile,
-//! queries and exports are the shared ones.
+//! stream with the mappings of its images. The `prof-image` builder
+//! symbolizes them against the same image the way Linux perf samples are, so
+//! the profile, queries and exports are the shared ones.
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -12,13 +12,12 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 
+use crate::Result;
 use crate::capture::{
-    Capture, CaptureOptions, Launch, MemMode, ObservationOptions, Provenance, SymbolSource,
-    cmdline, finish,
+    Capture, CaptureOptions, Launch, MemMode, ObservationImport, ObservationOptions, Stage,
+    SymbolSource, cmdline,
 };
-use crate::import::Import;
-use crate::observation::{ImportOptions, Observation};
-use crate::profile::{CaptureMode, ProfileWriter, Result};
+use crate::prof_image::ProfImageExec;
 use crate::record::{CPU_CLOCK, Identity, Mapping};
 
 pub(crate) const TARGET: &str = "aarch64-apple-darwin";
@@ -31,6 +30,7 @@ const FREQUENCIES: std::ops::RangeInclusive<u64> = 1..=1_000_000;
 pub fn run(
     launch: &Launch<'_>,
     options: &CaptureOptions<'_>,
+    prof_image: &ProfImageExec,
     resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<ExitStatus> {
     if options.kernel {
@@ -58,8 +58,6 @@ pub fn run(
     }
     let path = launch.executable.canonicalize()?;
     let mut executable = File::open(&path)?;
-    let provenance = Provenance::load(&path, &mut executable, resolve)?;
-    let profile = ProfileWriter::create(options.out)?;
     // The runtime writes its samples into the observation stream, so a run
     // that asked for no task observations still needs one.
     let scratch = match launch.observation {
@@ -105,54 +103,51 @@ pub fn run(
     let mut child = command.spawn()?;
     let pid = child.id();
     let producer = endpoint.map(|e| e.start(pid, start, false)).transpose()?;
+    let staged = Stage::new(
+        prof_image,
+        options.out,
+        pid,
+        &path,
+        &mut executable,
+        resolve,
+    );
     let status = child.wait()?;
     let end = monotonic_ns()?;
-    if let Some(observer) = producer {
-        observer.store(profile.connection(), false)?;
-    }
-    let observations = Observation::read(observation.path).map_err(|error| {
-        format!(
-            "{}: no runtime samples ({error}); profile a Hirsel program built with the profiling runtime",
-            path.display()
+    let mut stage = staged?;
+    let flight = producer
+        .map(|observer| observer.snapshot(false))
+        .transpose()?;
+    stage.events(&[CPU_CLOCK]);
+    // The runtime's CPU samples carry its own losses as gaps, which the
+    // builder counts as the profile's lost samples.
+    stage
+        .observations(
+            observation,
+            ObservationImport {
+                seed_mappings: true,
+                runtime_samples: true,
+                live: false,
+            },
         )
-    })?;
-    let mut import = Import::new(
-        profile.connection(),
-        pid,
-        launch.source_roots.clone(),
-        provenance.main.clone(),
-        provenance.identity,
-    );
-    import.source_remarks()?;
-    observations.import_into(
-        &mut import,
-        ImportOptions {
-            seed_mappings: true,
-            runtime_samples: true,
-            memory: None,
-            tasks: observation.tasks,
-        },
-    )?;
-    import.close(end)?;
-    drop(import);
-    let crate::profile::Unsigned(samples_lost) = profile.connection().query_row(
-        "SELECT coalesce(sum(count),0) FROM runtime_gap WHERE category='cpu'",
-        [],
-        |row| row.get(0),
-    )?;
-    finish(
-        profile,
+        .map_err(|error| {
+            format!(
+                "{}: no runtime samples ({error}); profile a Hirsel program built with the profiling runtime",
+                path.display()
+            )
+        })?;
+    stage.build(
+        launch.source_roots,
         Capture {
-            mode: CaptureMode::Run,
+            mode: "run",
             cmdline: cmdline(&path, launch.arguments)?,
             start,
             end,
-            samples_lost,
             freq: options.freq,
             fallback: String::new(),
             kernel_capture: None,
-            event: CPU_CLOCK,
-            provenance,
+            events: vec![CPU_CLOCK],
+            flight,
+            perf_buffers: None,
         },
     )?;
     Ok(status)
@@ -164,7 +159,8 @@ pub fn attach(
     _pid: u32,
     _duration: Option<std::time::Duration>,
     _options: &CaptureOptions<'_>,
-    _sources: crate::SourceRoots,
+    _sources: &crate::SourceRoots,
+    _prof_image: &ProfImageExec,
     _resolve: impl FnOnce(&Path, &[u8]) -> io::Result<SymbolSource>,
 ) -> Result<()> {
     Err("hirsel prof attach is not available on macOS: sampling another process needs task_for_pid, which an ad-hoc signed hirsel is not granted; use 'hirsel prof run'".into())
@@ -188,16 +184,8 @@ pub(crate) fn kernel_address(_pc: u64) -> bool {
 
 /// macOS publishes no kernel symbols to a user process, and its samples
 /// hold no kernel PCs.
-pub(crate) struct KernelSymbols;
-
-impl KernelSymbols {
-    pub(crate) fn read() -> Self {
-        Self
-    }
-
-    pub(crate) fn label(&self, _pc: u64) -> &str {
-        "[kernel]"
-    }
+pub(crate) fn kallsyms() -> Option<Vec<u8>> {
+    None
 }
 
 /// The file a mapping names, refused when it is no longer the mapped image.

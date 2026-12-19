@@ -1,7 +1,8 @@
 //! `libexec/hirsel/prof`: the installed profiler. `hirsel prof` reads the
 //! command, its settings and the workspace, then hands this program one
-//! [`Job`] as its only argument. Everything that samples a process or reads a
-//! profile's SQLite database runs here, so the compiler links neither.
+//! [`Job`] as its only argument. Everything that samples a process runs here,
+//! so the compiler links no sampler; the checked `prof-image` helper builds
+//! the `.hprof` profile from what this program stages.
 hirsel_guard::install!();
 
 // Prints go through `hirsel_guard::output`: Rust's ignored SIGPIPE stays, and a
@@ -26,9 +27,7 @@ use std::process::ExitCode;
 
 use hirsel_core_ids::prof_job::{self, Job, Outcome};
 use hirsel_native_link::native_debug::resolve_symbols;
-use hirsel_prof::{
-    CaptureOptions, Launch, ObservationOptions, ProfImageExec, Profile, SourceRoots,
-};
+use hirsel_prof::{CaptureOptions, Launch, ObservationOptions, ProfImageExec, SourceRoots};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -75,16 +74,19 @@ fn run(job: Job) -> Result<()> {
             sampling,
             debug,
             sources,
+            prof_image,
         } => {
+            let exec = ProfImageExec::from_helper(prof_image)?;
             let out = PathBuf::from(&sampling.out);
             hirsel_prof::attach(
                 pid,
                 duration,
                 &options(&sampling, &out),
-                source_roots(sources),
+                &source_roots(sources),
+                &exec,
                 |path, image| resolve_symbols(path, image, debug.as_deref().map(Path::new)),
             )?;
-            report_capture(&out)?;
+            exec.report_capture(&out)?;
             eprintln!("hirsel: wrote {}", out.display());
             Ok(())
         }
@@ -95,8 +97,9 @@ fn capture(
     launch: prof_job::Launch,
     mode: prof_job::Mode,
     sampling: &prof_job::Sampling,
-    prof_image: Option<prof_job::ProfImageHelper>,
+    prof_image: prof_job::ProfImageHelper,
 ) -> Result<std::process::ExitStatus> {
+    let exec = ProfImageExec::from_helper(prof_image)?;
     let executable = PathBuf::from(launch.executable);
     let sources = source_roots(launch.sources);
     let observation = launch
@@ -121,13 +124,10 @@ fn capture(
     let options = options(sampling, &out);
     let status = match mode {
         prof_job::Mode::Replay(out) => {
-            return hirsel_prof::replay(&launch, Path::new(&out), resolve);
+            return hirsel_prof::replay(&launch, Path::new(&out), &exec, resolve);
         }
-        prof_job::Mode::Run => hirsel_prof::run(&launch, &options, resolve)?,
+        prof_job::Mode::Run => hirsel_prof::run(&launch, &options, &exec, resolve)?,
         prof_job::Mode::Rolling(recorder) => {
-            let helper =
-                prof_image.ok_or("rolling capture requires the verified prof-image helper")?;
-            let exec = ProfImageExec::from_helper(helper)?;
             return hirsel_prof::run_rolling(
                 &launch,
                 &options,
@@ -138,36 +138,8 @@ fn capture(
             );
         }
     };
-    report_capture(&out)?;
+    exec.report_capture(&out)?;
     Ok(status)
-}
-
-fn report_capture(out: &Path) -> Result<()> {
-    let profile = Profile::open(out)?;
-    let quality = profile.quality()?;
-    eprintln!(
-        "hirsel: profile build_id={} image_digest={} symbol_tier={} sidecar_sha256={} lost_fraction={} unresolved_fraction={}",
-        quality["build_id"],
-        quality["image_digest"],
-        quality["symbol_tier"],
-        quality["sidecar_sha256"],
-        quality["lost_fraction"],
-        quality["unresolved_fraction"],
-    );
-    if let Some(buffers) = quality.get("perf_buffers") {
-        eprintln!(
-            "hirsel: perf rings={} data_bytes_per_ring={} peak_mapped_bytes={} peak_pending_bytes={} limited_by={}",
-            buffers["peak_rings"],
-            buffers["data_bytes_per_ring"],
-            buffers["peak_mapped_bytes"],
-            buffers["peak_pending_bytes"],
-            buffers["limited_by"],
-        );
-        if let Some(advice) = quality["perf_loss_advice"].as_str() {
-            eprintln!("hirsel: {} lost. {advice}", quality["samples_lost"]);
-        }
-    }
-    Ok(())
 }
 
 fn options<'a>(sampling: &'a prof_job::Sampling, out: &'a Path) -> CaptureOptions<'a> {

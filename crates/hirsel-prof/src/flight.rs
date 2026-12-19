@@ -1,9 +1,8 @@
-//! One local producer channel per observed run. Producers never touch SQLite
-//! or control the runtime recorder. Only the observer issues and publishes cuts.
+//! One local producer channel per observed run. Producers never control the
+//! runtime recorder. Only the observer issues and publishes cuts.
+use crate::Result;
 use crate::host::{CLOCK, monotonic_ns};
-use crate::profile::{Result, Timestamp, Unsigned};
 use hirsel_core_ids::prof_job::EventRequest;
-use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -587,83 +586,5 @@ impl Observer {
         } else {
             s.counts.failures += 1;
         }
-    }
-    pub fn store(&self, db: &Connection, incident: bool) -> Result<()> {
-        if self.worker.as_ref().unwrap().is_finished() {
-            return Err("producer observer stopped unexpectedly".into());
-        }
-        let s = self.session.lock().unwrap();
-        let now = monotonic_ns()?;
-        let counts = s.counts;
-        let id = s.id.clone();
-        let pid = s.pid;
-        let mut cut = if incident {
-            Some(s.pending.clone().ok_or("missing incident")?)
-        } else {
-            None
-        };
-        let events = if let Some(c) = &mut cut {
-            std::mem::take(&mut c.events)
-        } else {
-            s.history.clone()
-        };
-        drop(s);
-        let mut meta = db.prepare("INSERT INTO run_meta VALUES (?1,?2)")?;
-        meta.execute(("producer_session", id))?;
-        for (k, v) in [
-            ("producer_pid", u64::from(pid)),
-            ("producer_evicted", counts.evicted),
-            ("producer_rejected", counts.rejected),
-            ("producer_late", counts.late),
-            ("incident_overlaps", counts.overlaps),
-            ("incident_failures", counts.failures),
-            ("incidents_published", counts.published),
-            (
-                "producer_observed_ns",
-                cut.as_ref()
-                    .map_or(now, |c| now.min(c.detected.saturating_add(TAIL_NS))),
-            ),
-        ] {
-            meta.execute((k, Unsigned(v)))?;
-        }
-        let mut insert =
-            db.prepare("INSERT INTO producer_event VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
-        for e in events {
-            insert.execute(params![
-                Unsigned(e.key.source),
-                Unsigned(e.key.window),
-                Unsigned(e.key.sequence),
-                e.kind,
-                Timestamp(e.start),
-                e.end.map(Timestamp),
-                Unsigned(e.tid),
-                Timestamp(e.thread_start),
-                e.correlation.map(Unsigned),
-                e.unit.map(Unsigned),
-                e.task.map(Unsigned),
-                e.expected.map(Timestamp),
-                e.submitted.map(Timestamp),
-                e.presentation,
-                e.presented.map(Timestamp),
-                e.callback.map(Timestamp),
-                e.clipped
-            ])?;
-        }
-        if let Some(c) = cut {
-            db.execute(
-                "INSERT INTO incident VALUES (1,?,?,?,?,?,?,?,?)",
-                params![
-                    Unsigned(c.key.source),
-                    Unsigned(c.key.window),
-                    Unsigned(c.key.sequence),
-                    Timestamp(c.crossing),
-                    Timestamp(c.detected),
-                    Timestamp(now),
-                    now >= c.detected.saturating_add(TAIL_NS),
-                    Unsigned(counts.published)
-                ],
-            )?;
-        }
-        Ok(())
     }
 }

@@ -1,5 +1,5 @@
+use crate::Result;
 use crate::capture::{CaptureOptions, Launch};
-use crate::profile::Result;
 use std::process::Command;
 
 #[cfg(target_os = "linux")]

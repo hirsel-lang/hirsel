@@ -1,20 +1,21 @@
 //! Thin OS rolling capture supervisor. The target owns a bounded recorder;
 //! checked Hirsel `prof-image` decodes observations, unwinds CPU samples,
 //! validates rolling invariants and encodes framed `.hprof` v1 cuts.
+use crate::Result;
 use crate::capture::{CaptureOptions, Launch, ObservationOptions, SymbolSource, cmdline};
 use crate::flight::{FlightSnapshot, Observer};
-use crate::profile::Result;
+use crate::prof_image::{
+    ProfImageExec, push_bytes, push_str, push_u8, push_u16, push_u32, push_u64, stage_readonly_file,
+};
 use crate::record::Identity;
 use crate::rolling_cpu::{PinnedCpu, RollingCpu};
-use hirsel_core_ids::prof_job::ProfImageHelper;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 const MAX_INCIDENT_BYTES: usize = 64 << 20;
@@ -53,103 +54,6 @@ fn refuse_overlaps(listener: &UnixListener) -> io::Result<()> {
         };
         let _ = other.write_all(&0u64.to_le_bytes());
     }
-    Ok(())
-}
-
-/// Verified `prof-image` executable handle passed from `hirsel-cli`.
-/// Sets `FD_CLOEXEC` immediately so the profiled target never inherits it.
-pub struct ProfImageExec {
-    path: OsString,
-    fd: Option<OwnedFd>,
-}
-
-impl ProfImageExec {
-    pub fn from_helper(helper: ProfImageHelper) -> io::Result<Self> {
-        let fd = match helper.fd {
-            Some(raw) => {
-                // SAFETY: `hirsel-cli` duplicated a verified helper fd for this process.
-                let rc = unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) };
-                if rc != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: this process owns the inherited descriptor exclusively.
-                Some(unsafe { OwnedFd::from_raw_fd(raw) })
-            }
-            None => None,
-        };
-        Ok(Self {
-            path: helper.path,
-            fd,
-        })
-    }
-
-    fn command(&self, args: &[&OsStr]) -> Command {
-        let mut cmd = crate::host::helper_command(&self.path, self.fd.as_ref());
-        cmd.args(args).stdin(Stdio::null());
-        cmd
-    }
-
-    pub fn report_capture(&self, profile_path: &Path) -> Result<()> {
-        let name = profile_path
-            .file_name()
-            .ok_or("rolling profile path must have a file name")?;
-        let dir = profile_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let status = self
-            .command(&[OsStr::new("report-capture"), name])
-            .current_dir(dir)
-            .status()?;
-        if !status.success() {
-            return Err(format!("prof-image report-capture failed with status {status}").into());
-        }
-        Ok(())
-    }
-}
-
-fn push_u8(out: &mut Vec<u8>, v: u8) {
-    out.push(v);
-}
-
-fn push_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
-    match v {
-        Some(n) => {
-            push_u8(out, 1);
-            push_u64(out, n);
-        }
-        None => push_u8(out, 0),
-    }
-}
-
-fn push_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<()> {
-    let len = u32::try_from(b.len()).map_err(|_| "rolling bundle slice exceeds u32")?;
-    push_u32(out, len);
-    out.extend_from_slice(b);
-    Ok(())
-}
-
-fn push_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
-    push_bytes(out, s.as_bytes())
-}
-
-fn stage_readonly_file(src: &Path, dst: &Path) -> io::Result<()> {
-    if fs::hard_link(src, dst).is_ok() {
-        return Ok(());
-    }
-    fs::copy(src, dst)?;
     Ok(())
 }
 
@@ -200,52 +104,7 @@ impl Publisher<'_> {
         push_str(&mut buf, self.sidecar_file)?;
         push_str(&mut buf, &pinned.fallback_reason)?;
 
-        // Flight observer snapshot
-        push_str(&mut buf, &flight.session)?;
-        push_u64(&mut buf, u64::from(flight.pid));
-        push_u64(&mut buf, flight.evicted);
-        push_u64(&mut buf, flight.rejected);
-        push_u64(&mut buf, flight.late);
-        push_u64(&mut buf, flight.overlaps);
-        push_u64(&mut buf, flight.failures);
-        push_u64(&mut buf, flight.published);
-        push_u64(&mut buf, flight.observed_ns);
-        push_u32(
-            &mut buf,
-            u32::try_from(flight.events.len()).map_err(|_| "flight event count overflow")?,
-        );
-        for e in &flight.events {
-            push_u64(&mut buf, e.source);
-            push_u64(&mut buf, e.window);
-            push_u64(&mut buf, e.sequence);
-            push_str(&mut buf, &e.kind)?;
-            push_u64(&mut buf, e.start_ns);
-            push_opt_u64(&mut buf, e.end_ns);
-            push_u32(&mut buf, e.tid);
-            push_u64(&mut buf, e.thread_start_ns);
-            push_opt_u64(&mut buf, e.correlation);
-            push_opt_u64(&mut buf, e.unit_id);
-            push_opt_u64(&mut buf, e.runtime_id);
-            push_opt_u64(&mut buf, e.expected_ns);
-            push_opt_u64(&mut buf, e.submitted_ns);
-            push_str(&mut buf, e.presentation)?;
-            push_opt_u64(&mut buf, e.presented_ns);
-            push_opt_u64(&mut buf, e.callback_ns);
-            push_u8(&mut buf, u8::from(e.clipped));
-        }
-        if let Some(inc) = &flight.incident {
-            push_u8(&mut buf, 1);
-            push_u64(&mut buf, inc.source);
-            push_u64(&mut buf, inc.window);
-            push_u64(&mut buf, inc.sequence);
-            push_u64(&mut buf, inc.crossing_ns);
-            push_u64(&mut buf, inc.detected_ns);
-            push_u64(&mut buf, inc.finalized_ns);
-            push_u8(&mut buf, u8::from(inc.tail_complete));
-            push_u64(&mut buf, inc.replaced);
-        } else {
-            push_u8(&mut buf, 0);
-        }
+        crate::prof_image::push_flight(&mut buf, flight)?;
 
         // Pinned raw perf records
         push_u32(
@@ -275,32 +134,20 @@ impl Publisher<'_> {
         let obs_name = raw
             .file_name()
             .ok_or("rolling observation path must have a file name")?;
-        let output = self
-            .prof_image
-            .command(&[
+        let built = self.prof_image.output(
+            self.scratch,
+            &[
                 OsStr::new("build-rolling"),
                 OsStr::new(bundle_name),
                 obs_name,
-            ])
-            .current_dir(self.scratch)
-            .output()?;
+            ],
+        );
         let _ = fs::remove_file(&bundle_path);
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(if err.is_empty() {
-                format!(
-                    "prof-image build-rolling failed with status {}",
-                    output.status
-                )
-                .into()
-            } else {
-                err.into()
-            });
-        }
-        if incident && output.stdout.len() > MAX_INCIDENT_BYTES {
+        let output = built?;
+        if incident && output.len() > MAX_INCIDENT_BYTES {
             return Err("rolling incident profile exceeds 64 MiB limit".into());
         }
-        Ok(output.stdout)
+        Ok(output)
     }
 
     fn publish(&mut self, raw: &Path, out: &Path, final_cut: bool, incident: bool) -> Result<()> {
