@@ -1,0 +1,479 @@
+// Native Hirsel @test laws covering `check` / `build` / `run` / `test` CLI parsing,
+// `--json` position parity, compiler arm flag validation, fail-closed `--remote` JSON v2
+// envelopes, Direct recipe binary framing, and `--fixture` / `-j` / `--test-timeout`
+// syntax refusals — migrated from `tools/self-hosting/check_build_json_laws.py`.
+
+fn parse_compile(commands: List[table.Command], take argv: List[String]) -> parse.Request {
+    match main.answer(commands, take argv) {
+        supplied.Compile(req) => clone(req),
+        _ => fail("expected supplied.Compile request"),
+    }
+}
+
+fn expect_done_reply(commands: List[table.Command], take argv: List[String]) -> render.Output {
+    match main.answer(commands, take argv) {
+        supplied.Done(out) => clone(out),
+        _ => fail("expected supplied.Done reply"),
+    }
+}
+
+fn eval_flags(
+    commands: List[table.Command],
+    take argv: List[String],
+    app_present: bool,
+) -> compiler_flags_core.PureFlagDecision {
+    let req = parse_compile(commands, take argv)
+    let Some(
+        take dec,
+    ) = compiler_flags_core.evaluate_compiler_arm_flags(
+        commands,
+        req,
+        "x86_64-unknown-linux-gnu",
+        app_present,
+    ) else {
+        fail("expected PureFlagDecision")
+    }
+    take dec
+}
+
+fn expect_finish(
+    commands: List[table.Command],
+    take argv: List[String],
+    app_present: bool,
+) -> render.Output {
+    match eval_flags(commands, take argv, app_present) {
+        compiler_flags_core.Finish(take out) => take out,
+        _ => fail("expected compiler_flags_core.Finish"),
+    }
+}
+
+fn assert_json_v2_envelope(
+    raw: String,
+    command: String,
+    contract: String,
+    exit_code: u64,
+    exit_class: String,
+    outcome_kind: String,
+    error_code: String,
+    needle: String,
+) {
+    assert(string.contains(raw, "\"v\":2"))
+    assert(string.contains(raw, "\"command\":\"\(command)\""))
+    assert(string.contains(raw, "\"contract\":\"\(contract)\""))
+    assert(string.contains(raw, "\"exit\":\(exit_code)"))
+    assert(string.contains(raw, "\"exit_class\":\"\(exit_class)\""))
+    assert(string.contains(raw, "\"outcome\":{\"kind\":\"\(outcome_kind)\",\"effect\":\"none\"}"))
+    assert(string.contains(raw, "\"result\":null"))
+    assert(string.contains(raw, "\"diagnostics\":["))
+    assert(string.contains(raw, "\"error\":{\"code\":\"\(error_code)\""))
+    assert(string.contains(raw, "\"next\":[]"))
+    assert(string.contains(raw, needle))
+}
+
+fn put_u32_le(mut out: Bytes, v: u32) {
+    list.put_word_le(mut out, v)
+}
+
+fn call_flags_plan_err(command: String, raw: List[(u8, String)]) -> String {
+    let mut data: Bytes = [0u8]
+    compiler_flags_core.put_str(mut data, command)
+    list.put_word_le(mut data, list.len(raw))
+    for (tag, val) in raw {
+        list.push(mut data, tag)
+        compiler_flags_core.put_str(mut data, val)
+    }
+    put_u32_le(mut data, 0u32)
+    let reply = evaluator.compiler_flags_plan.worker(take data)
+    let Some(msg) = compiler_flags_core.decode_result_err(reply) else {
+        fail("expected compiler_flags_plan refusal")
+    }
+    msg
+}
+
+@test
+fn check_build_test_json_positions_and_unknown_options() -> Result[(), ()] {
+    let commands = table.table()
+
+    // `--json` is accepted both before and after `check`, `build`, `test`.
+    let json_cases: List[
+        List[String],
+    ] = [
+        ["check", "hirsel-source", "--json"],
+        ["--json", "check", "hirsel-source"],
+        ["build", ".", "-o", "app1", "--json"],
+        ["--json", "build", ".", "-o", "app2"],
+        ["test", "hirsel-core-diag", "--json", "--rerun"],
+        ["--json", "test", "hirsel-core-diag", "--rerun"],
+    ]
+    for argv in json_cases {
+        let req = parse_compile(commands, clone(argv))
+        assert(parse.has_option(commands, req, "--json"))
+    }
+
+    // Unknown `--rerun` variants refuse with exit 2 and "unknown option".
+    let bad_cases: List[
+        List[String],
+    ] = [
+        ["test", "hirsel-core-diag", "--rerun", "--bogus"],
+        ["test", "hirsel-core-diag", "--rerun=1"],
+        ["test", "app", "-j"],
+        ["test", "app", "--test-timeout"],
+    ]
+    for bad in bad_cases {
+        let out = expect_done_reply(commands, clone(bad))
+        assert(out.status == 2u8 && !string.is_empty(out.err))
+    }
+
+    // Same missing-value `-j` and `--test-timeout` with `--json` emit valid JSON v2 exit 2.
+    let bad_json_cases: List[
+        List[String],
+    ] = [["test", "app", "--json", "-j"], ["test", "app", "--json", "--test-timeout"]]
+    for bad_j in bad_json_cases {
+        let out = expect_done_reply(commands, clone(bad_j))
+        assert(out.status == 2u8 && string.is_empty(out.err))
+        assert(string.contains(out.out, "\"v\":2"))
+        assert(string.contains(out.out, "\"code\":\"invalid_input\""))
+    }
+    Ok(())
+}
+
+@test
+fn fixture_jobs_and_timeout_syntax_refusals() -> Result[(), ()] {
+    // Fixture NAME=DIR syntax, bad component names, and duplicates refuse deterministically.
+    assert(string.contains(
+        call_flags_plan_err("test", [(6u8, "wasm_laws")]),
+        "--fixture requires NAME=DIR",
+    ))
+    assert(string.contains(
+        call_flags_plan_err("test", [(6u8, "=fixtures/wasm_laws")]),
+        "one path component",
+    ))
+    assert(string.contains(
+        call_flags_plan_err("test", [(6u8, "wasm_laws=")]),
+        "--fixture requires NAME=DIR",
+    ))
+    assert(string.contains(
+        call_flags_plan_err("test", [(6u8, "a/b=fixtures/wasm_laws")]),
+        "one path component",
+    ))
+    assert(string.contains(
+        call_flags_plan_err("test", [(6u8, ".=fixtures/wasm_laws")]),
+        "one path component",
+    ))
+    assert(string.contains(
+        call_flags_plan_err("test", [(6u8, "..=fixtures/wasm_laws")]),
+        "one path component",
+    ))
+    assert(string.contains(
+        call_flags_plan_err(
+            "test",
+            [(6u8, "wasm_laws=fixtures/wasm_laws"), (6u8, "wasm_laws=fixtures/wasm_laws")],
+        ),
+        "duplicate test fixture wasm_laws",
+    ))
+
+    // Invalid `-j` and `--test-timeout` values refuse deterministically.
+    assert(string.contains(call_flags_plan_err("test", [(7u8, "0")]), "positive job count"))
+    assert(string.contains(call_flags_plan_err("test", [(7u8, "abc")]), "positive job count"))
+    assert(string.contains(call_flags_plan_err("test", [(8u8, "0")]), "timeout must be positive"))
+    assert(string.contains(call_flags_plan_err("test", [(8u8, "abc")]), "invalid digit"))
+    Ok(())
+}
+
+@test
+fn compiler_arm_flags_positive_and_refusal_contracts() -> Result[(), ()] {
+    let commands = table.table()
+    let valid_root = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    // Positive host-Direct invocations proceed cleanly.
+    let ok_cases: List[
+        List[String],
+    ] = [
+        ["build", ".", "--release", "-o", "b_rel", "--json"],
+        ["build", ".", "--target", "x86_64-unknown-linux-gnu", "--backend", "llvm", "-o", "b_llvm"],
+        ["run", ".", "--release", "--backend", "llvm", "--target", "x86_64-unknown-linux-gnu"],
+        [
+            "test",
+            ".",
+            "--release",
+            "--backend",
+            "cranelift,llvm",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--json",
+        ],
+        ["test", ".", "--list", "--backend", "eval", "--json"],
+    ]
+    for ok_argv in ok_cases {
+        match eval_flags(commands, clone(ok_argv), false) {
+            compiler_flags_core.Proceed(runtime_path: _) => (),
+            _ => fail("expected Proceed for positive host-Direct flags"),
+        }
+    }
+
+    // `--emit recipe` and `--recipe` dispatch to the dedicated pure decisions.
+    match eval_flags(commands, ["build", ".", "--emit", "recipe", "--code-store", "cs"], false) {
+        compiler_flags_core.EmitRecipe(
+            code_store: cs,
+            target: tgt,
+            backend: be,
+            release: rel,
+            ..,
+        ) => {
+            assert(cs == "cs" && tgt == "x86_64-unknown-linux-gnu" && be == "cranelift" && !rel)
+        },
+        _ => fail("expected EmitRecipe"),
+    }
+    match eval_flags(
+        commands,
+        ["build", "--recipe", clone(valid_root), "--code-store", "cs", "-o", "from_recipe"],
+        false,
+    ) {
+        compiler_flags_core.AssembleRecipe(
+            recipe_root: r,
+            code_store: cs,
+            output_path: out,
+            ..,
+        ) => {
+            assert(r == valid_root && cs == "cs" && out == "from_recipe")
+        },
+        _ => fail("expected AssembleRecipe"),
+    }
+
+    // Validation refusals (target, backend, recipe, remote policy) emit exit 2 JSON v2 envelopes.
+    let refusals: List[
+        (List[String], String, String, String),
+    ] = [
+        (
+            ["build", ".", "--target", "bogus-triple", "--json"],
+            "build",
+            "execute",
+            "unsupported native target",
+        ),
+        (
+            ["build", ".", "--target", "aarch64-apple-ios", "--json"],
+            "build",
+            "execute",
+            "Xcode-signed app bundle",
+        ),
+        (
+            ["build", ".", "--target", "aarch64-unknown-linux-gnu", "--json"],
+            "build",
+            "execute",
+            "no staged target shell",
+        ),
+        (
+            ["run", ".", "--target", "aarch64-unknown-linux-gnu", "--json"],
+            "run",
+            "execute",
+            "cannot be executed on host",
+        ),
+        (
+            ["build", ".", "--backend", "bogus", "--json"],
+            "build",
+            "execute",
+            "expected cranelift or llvm",
+        ),
+        (
+            ["test", ".", "--backend", "eval", "--json"],
+            "test",
+            "execute",
+            "--backend eval is unavailable",
+        ),
+        (
+            ["test", ".", "--backend", "cranelift,cranelift", "--json"],
+            "test",
+            "execute",
+            "duplicate test backend",
+        ),
+        (
+            ["build", "--recipe", "nothex", "--code-store", "cs", "--json"],
+            "build",
+            "execute",
+            "64 lowercase hex",
+        ),
+        (
+            ["build", "--recipe", clone(valid_root), "--json"],
+            "build",
+            "execute",
+            "--recipe requires --code-store DIR",
+        ),
+        (
+            ["build", ".", "--recipe", clone(valid_root), "--code-store", "cs", "--json"],
+            "build",
+            "execute",
+            "--recipe supplies source, target, limits and grants",
+        ),
+        (
+            ["build", ".", "--remote", "https://builder.example", "--json"],
+            "build",
+            "execute",
+            "build --remote requires --release",
+        ),
+        (
+            [
+                "build",
+                ".",
+                "--release",
+                "--remote",
+                "https://builder.example",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--json",
+            ],
+            "build",
+            "execute",
+            "is unavailable with build --remote",
+        ),
+        (
+            ["test", ".", "--remote", "https://runner.example", "--workspace", "--json"],
+            "test",
+            "execute",
+            "is unavailable with test --remote",
+        ),
+    ]
+    for (argv, cmd, contract, needle) in refusals {
+        let out = expect_finish(commands, clone(argv), false)
+        assert(out.status == 2u8 && string.is_empty(out.err))
+        assert_json_v2_envelope(
+            out.out,
+            cmd,
+            contract,
+            2u64,
+            "invalid",
+            "Invalid",
+            "invalid_input",
+            needle,
+        )
+    }
+
+    // `build --remote` refuses when `app.hirsel` applies.
+    let app_rem = expect_finish(
+        commands,
+        ["build", ".", "--release", "--remote", "https://builder.example", "--json"],
+        true,
+    )
+    assert(app_rem.status == 2u8 && string.is_empty(app_rem.err))
+    assert_json_v2_envelope(
+        app_rem.out,
+        "build",
+        "execute",
+        2u64,
+        "invalid",
+        "Invalid",
+        "invalid_input",
+        "an App build takes no --remote",
+    )
+
+    // Fail-closed ungranted `--remote` on `build` and `test` emits exit 69 blocked JSON v2 envelope.
+    let blocked_cases: List[
+        (List[String], String, String),
+    ] = [
+        (
+            ["build", ".", "--release", "--remote", "https://builder.example", "--json"],
+            "build",
+            "remote builder unavailable",
+        ),
+        (
+            ["test", ".", "--remote", "https://runner.example", "--json"],
+            "test",
+            "remote test runner unavailable",
+        ),
+    ]
+    for (argv, cmd, needle) in blocked_cases {
+        let out = expect_finish(commands, clone(argv), false)
+        assert(out.status == 69u8 && string.is_empty(out.err))
+        assert_json_v2_envelope(
+            out.out,
+            cmd,
+            "execute",
+            69u64,
+            "blocked",
+            "Blocked",
+            "unavailable",
+            needle,
+        )
+        assert(string.contains(out.out, "\"retry\":{\"kind\":\"read\"}"))
+        assert(string.contains(out.out, "\"kind\":\"transport\""))
+    }
+    Ok(())
+}
+
+@test
+fn direct_recipe_framing_roundtrip_and_tamper_refusals() -> Result[(), ()] {
+    let pin = std.sha256.hash(b"compiler-gen-1")
+    let mut pin_bytes: Bytes = list.new()
+    for i in 0u64 .. 32u64 {
+        list.push(mut pin_bytes, pin[i])
+    }
+    let elf: Bytes = [127u8, b'E', b'L', b'F', 2u8, 1u8, 1u8, 0u8]
+    let raw = compiler_flags_core.encode_direct_recipe(
+        clone(pin_bytes),
+        "x86_64-unknown-linux-gnu",
+        "cranelift",
+        false,
+        clone(elf),
+    )
+    let root = compiler_flags_core.hex_of_digest(std.sha256.hash(raw))
+    assert(compiler_flags_core.is_lower_hex_64(clone(root)))
+
+    // Clean round-trip recovers target and ELF image byte-for-byte.
+    let Ok(
+        (got_target, got_elf),
+    ) = compiler_flags_core.decode_direct_recipe(clone(pin_bytes), clone(raw), clone(root)) else {
+        fail("valid recipe decode failed")
+    }
+    assert(got_target == "x86_64-unknown-linux-gnu" && got_elf == elf)
+
+    // Single-bit tamper fails closed with digest mismatch.
+    let mut tampered = clone(raw)
+    let last = list.len(tampered) - 1u64
+    tampered[last] = tampered[last] ^ 1u8
+    let Error(
+        tamper_msg,
+    ) = compiler_flags_core.decode_direct_recipe(
+        clone(pin_bytes),
+        take tampered,
+        clone(root),
+    ) else {
+        fail("tampered recipe accepted")
+    }
+    assert(string.contains(tamper_msg, "digest mismatch"))
+
+    // Different compiler generation pin fails closed.
+    let mut other_pin = clone(pin_bytes)
+    other_pin[0u64] = other_pin[0u64] ^ 1u8
+    let Error(
+        gen_msg,
+    ) = compiler_flags_core.decode_direct_recipe(take other_pin, clone(raw), clone(root)) else {
+        fail("wrong generation pin accepted")
+    }
+    assert(string.contains(gen_msg, "different compiler generation"))
+
+    // Non-ELF payload fails closed even with matching digest and pin.
+    let non_elf = compiler_flags_core.encode_direct_recipe(
+        clone(pin_bytes),
+        "x86_64-unknown-linux-gnu",
+        "cranelift",
+        false,
+        b"NOT_AN_ELF",
+    )
+    let non_elf_root = compiler_flags_core.hex_of_digest(std.sha256.hash(non_elf))
+    let Error(
+        elf_msg,
+    ) = compiler_flags_core.decode_direct_recipe(
+        take pin_bytes,
+        take non_elf,
+        take non_elf_root,
+    ) else {
+        fail("non-ELF recipe accepted")
+    }
+    assert(string.contains(elf_msg, "valid ELF executable"))
+
+    // Workspace-relative `--code-store` path normalization refuses escapes.
+    assert(compiler_flags_core.normalize_rel("cs") == Some("cs"))
+    assert(compiler_flags_core.normalize_rel("./cs/sub/") == Some("cs/sub"))
+    assert(compiler_flags_core.normalize_rel("../escape") == None)
+    assert(compiler_flags_core.normalize_rel("/abs/store") == None)
+    Ok(())
+}
