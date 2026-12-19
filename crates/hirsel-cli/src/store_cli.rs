@@ -143,14 +143,11 @@ fn capture_and_seal_offline(source: File, target: File, custody: &Path) -> Resul
     if !stderr.is_empty() {
         eprint!("{stderr}");
     }
-    let stdout = String::from_utf8(output.stdout)?;
-    let mut parts = stdout.split_whitespace();
-    let (Some("backup"), Some(store_id), Some("head"), Some(_)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(format!("unexpected store_tool backup output: {stdout:?}").into());
-    };
-    let status = store_process::seal(&capture_dir, &target, store_id, custody)?;
+    let mut stamp = hirsel_sdk::Reader::new(&output.stdout);
+    let store_id = format!("{:016x}{:016x}", stamp.word()?, stamp.word()?);
+    stamp.word()?;
+    stamp.done()?;
+    let status = store_process::seal(&capture_dir, &target, &store_id, custody)?;
     drop((capture_dir, target, scratch));
     Ok(status)
 }

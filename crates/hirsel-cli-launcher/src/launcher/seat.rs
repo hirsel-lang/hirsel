@@ -121,6 +121,7 @@ pub(super) fn checkpoint_rights(
         return Ok(Vec::new());
     };
     let mut key = resolve_backup_right(&Vault::at(state), BackupRight::Seal)?;
+    let signer = hirsel_core_ids::hex::encode(&custody.signer);
     key.label = label(FLEET_SEAT, SEAT_CHECKPOINT_KEY);
     Ok(vec![
         key,
@@ -131,7 +132,7 @@ pub(super) fn checkpoint_rights(
             &custody.deployment,
         ),
         text(FLEET_SEAT, SEAT_CHECKPOINT_TENANT, "text", &custody.tenant),
-        text(FLEET_SEAT, SEAT_CHECKPOINT_SIGNER, "text", &custody.signer),
+        text(FLEET_SEAT, SEAT_CHECKPOINT_SIGNER, "text", &signer),
     ])
 }
 

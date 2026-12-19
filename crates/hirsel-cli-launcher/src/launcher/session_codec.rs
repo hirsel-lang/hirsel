@@ -7,11 +7,11 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub(in crate::launcher) fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
     }
 
-    pub(in crate::launcher) fn finished(&self) -> bool {
+    pub(crate) fn finished(&self) -> bool {
         self.at == self.bytes.len()
     }
 

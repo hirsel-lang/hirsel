@@ -327,8 +327,6 @@ impl DirectoryForks {
     ) -> io::Result<()> {
         let custody = custody_scope(&self.state, Some(&job.tenant))?
             .ok_or_else(|| malformed("fork founder custody tenant"))?;
-        let signer =
-            hex::decode(&custody.signer).ok_or_else(|| malformed("fork checkpoint signer"))?;
         let (forks, lease) = worker_lease(&self.state)?;
         let key = hex::encode(&job.attempt.bytes());
         let scratch = private_child(&forks, &format!("bucket-{key}"))?;
@@ -347,7 +345,7 @@ impl DirectoryForks {
         let mut command = super::super::seat_erasure::command(&program, &services)?;
         let mut header = Writer::default();
         for field in [
-            signer.as_slice(),
+            custody.signer.as_slice(),
             custody.deployment.as_bytes(),
             job.tenant.as_bytes(),
             parent.as_bytes(),
@@ -422,8 +420,6 @@ impl DirectoryForks {
     ) -> io::Result<()> {
         let custody = custody_scope(&self.state, Some(&job.tenant))?
             .ok_or_else(|| malformed("fork source custody tenant"))?;
-        let signer =
-            hex::decode(&custody.signer).ok_or_else(|| malformed("fork checkpoint signer"))?;
         let (_, lease) = worker_lease(&self.state)?;
         let program = crate::operator_cli::installed("read_fork_point")
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -432,7 +428,7 @@ impl DirectoryForks {
         let mut command = super::super::seat_erasure::command(&program, &services)?;
         let mut header = Writer::default();
         for field in [
-            signer.as_slice(),
+            custody.signer.as_slice(),
             custody.deployment.as_bytes(),
             job.tenant.as_bytes(),
             format!("{}code/", home.prefix).as_bytes(),

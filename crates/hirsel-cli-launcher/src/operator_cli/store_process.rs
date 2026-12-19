@@ -1,16 +1,17 @@
 use super::finite::{Failure, RefusalCode};
+use crate::launcher::session::{Reader, Writer, malformed};
 use crate::sealed_store::{
     STORE_BACKUP_CHECKPOINT, STORE_BACKUP_CHECKPOINT_LEN, STORE_BACKUP_OPENER_LEN, Vault,
     refused_detail, store_backup_opener_name,
 };
-use hirsel_core_ids::{hex, launch::FIRST_INHERITED_FD};
+use hirsel_core_ids::launch::FIRST_INHERITED_FD;
 use hirsel_core_net::secret_rights::{self, BUCKET_TOOL_CRED, ENTRY_SECRET, SecretRight};
 use hirsel_envelope::{
     ContractMode, DiagnosticKind, Effect, Envelope, ExitClass, Outcome, RetryPolicy,
 };
 use std::{
     fs::{DirBuilder, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -395,12 +396,21 @@ fn spawn_keyed(
     child.wait_with_output()
 }
 
-/// The backup custody record's scope, as store_tool reads it: the signer is the record's
-/// hex text.
+/// store_tool's typed answer: `read` decodes the whole of `bytes`, a std.codec encoding.
+fn answer<T>(bytes: &[u8], read: impl FnOnce(&mut Reader) -> io::Result<T>) -> io::Result<T> {
+    let mut r = Reader::new(bytes);
+    let value = read(&mut r)?;
+    if !r.finished() {
+        return Err(malformed("trailing store_tool answer"));
+    }
+    Ok(value)
+}
+
+/// The backup custody record's scope, as store_tool answers it.
 pub(crate) struct CustodyScope {
     pub deployment: String,
     pub tenant: String,
-    pub signer: String,
+    pub signer: Vec<u8>,
 }
 
 /// The scope of the custody record under `state`, or None when there is none or it belongs
@@ -420,25 +430,22 @@ pub(crate) fn custody_scope(
     let output = command("store_tool", &root, &root)
         .map_err(|e| io::Error::other(e.to_string()))?
         .arg("custody-scope")
-        .args(tenant.map(|tenant| hex::encode(tenant.as_bytes())))
         .stdin(Stdio::null())
         .output()?;
-    let invalid = |cause: &str| io::Error::new(io::ErrorKind::InvalidData, cause.trim().to_owned());
     if !output.status.success() {
-        return Err(invalid(&String::from_utf8_lossy(&output.stderr)));
+        let cause = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, cause.trim()));
     }
-    let bad = || invalid("store_tool: bad custody scope");
-    let text = String::from_utf8(output.stdout).map_err(|_| bad())?;
-    let scoped = |line: &str| hex::decode(line).and_then(|raw| String::from_utf8(raw).ok());
-    match text.lines().collect::<Vec<_>>()[..] {
-        [] => Ok(None),
-        [deployment, tenant, signer] => Ok(Some(CustodyScope {
-            deployment: scoped(deployment).ok_or_else(bad)?,
-            tenant: scoped(tenant).ok_or_else(bad)?,
-            signer: signer.to_owned(),
-        })),
-        _ => Err(bad()),
-    }
+    let scope = answer(&output.stdout, |r| {
+        r.option(|r| {
+            Ok(CustodyScope {
+                deployment: r.string()?,
+                tenant: r.string()?,
+                signer: r.bytes()?,
+            })
+        })
+    })?;
+    Ok(scope.filter(|scope| tenant.is_none_or(|tenant| scope.tenant == tenant)))
 }
 
 /// `hirsel store backup` into an existing target: store_tool reports a sealed backup the
@@ -449,12 +456,15 @@ pub fn repeat_backup(target: &File, custody: &Path) -> Result<Option<i32>, Error
         .arg("repeat-backup")
         .arg(shown(custody))
         .output()?;
-    if output.status.success() && output.stdout == b"empty\n" {
-        return Ok(None);
-    }
-    io::stdout().write_all(&output.stdout)?;
     io::stderr().write_all(&output.stderr)?;
-    Ok(Some(status_code(output.status)))
+    if !output.status.success() {
+        return Ok(Some(status_code(output.status)));
+    }
+    let Some(report) = answer(&output.stdout, |r| r.option(Reader::string))? else {
+        return Ok(None);
+    };
+    print!("{report}");
+    Ok(Some(0))
 }
 
 /// Seals the export of `store_id` at `capture` into the empty `target`.
@@ -480,17 +490,13 @@ pub fn seal(capture: &File, target: &File, store_id: &str, custody: &Path) -> Re
     Ok(status_code(child.wait()?))
 }
 
-struct Opening {
-    epoch: u64,
-    /// The opening helper's stdin: deployment, tenant, signer and pointer lines.
-    config: Vec<u8>,
-}
-
+/// The epoch whose opener the opening helper needs, and its stdin: the OpenBackupConfig
+/// store_tool encoded.
 fn resolve_open(
     source: &File,
     custody: &Path,
     explicit_pointer: Option<&str>,
-) -> Result<Opening, ToolFailure> {
+) -> Result<(u64, Vec<u8>), ToolFailure> {
     let (root, _stand_in) = custody_reader(custody).map_err(ToolFailure::io)?;
     let mut cmd = command("store_tool", source, &root).map_err(|e| ToolFailure {
         exit_code: 75,
@@ -502,15 +508,9 @@ fn resolve_open(
     if !output.status.success() {
         return Err(ToolFailure::of(output));
     }
-    let resolved = String::from_utf8_lossy(&output.stdout);
-    let damaged = || ToolFailure {
+    answer(&output.stdout, |r| Ok((r.u64()?, r.bytes()?))).map_err(|_| ToolFailure {
         exit_code: 1,
         stderr: "hirsel store: refused: Backup(Damaged)\n".into(),
-    };
-    let (epoch, config) = resolved.split_once('\n').ok_or_else(damaged)?;
-    Ok(Opening {
-        epoch: epoch.parse().map_err(|_| damaged())?,
-        config: config.as_bytes().to_vec(),
     })
 }
 
@@ -522,25 +522,19 @@ pub fn run_store_open(
     verb: &str,
     args: &[String],
 ) -> Result<Vec<u8>, ToolFailure> {
-    let opening = resolve_open(source, custody, explicit_pointer)?;
+    let (epoch, config) = resolve_open(source, custody, explicit_pointer)?;
     let root = open_dir(custody).map_err(ToolFailure::io)?;
     let staging_tmp = tempfile::tempdir().map_err(ToolFailure::io)?;
     let staging = open_dir(staging_tmp.path()).map_err(ToolFailure::io)?;
-    let (mut cmd, pipe) = store_open_command(
-        source,
-        destination,
-        &root,
-        &staging,
-        custody,
-        opening.epoch,
-        false,
-    )
-    .map_err(|e| ToolFailure {
-        exit_code: 1,
-        stderr: format!("hirsel store: custody {}: {e}", custody.display()),
-    })?;
+    let (mut cmd, pipe) =
+        store_open_command(source, destination, &root, &staging, custody, epoch, false).map_err(
+            |e| ToolFailure {
+                exit_code: 1,
+                stderr: format!("hirsel store: custody {}: {e}", custody.display()),
+            },
+        )?;
     cmd.arg(verb).args(args);
-    let output = spawn_keyed(cmd, pipe, &opening.config).map_err(ToolFailure::io)?;
+    let output = spawn_keyed(cmd, pipe, &config).map_err(ToolFailure::io)?;
     drop((root, staging, staging_tmp));
     if !output.status.success() {
         return Err(ToolFailure::of(output));
@@ -557,20 +551,20 @@ pub(crate) fn run_bucket_open(
     verb: &str,
     args: &[String],
 ) -> Result<Vec<u8>, Failure> {
-    let opening =
+    let (epoch, config) =
         resolve_open(source, custody, explicit_pointer).map_err(|e| e.into_pitr_failure(true))?;
     let root = open_dir(custody).map_err(Failure::io)?;
     let staging_tmp = tempfile::tempdir().map_err(Failure::io)?;
     let staging = open_dir(staging_tmp.path()).map_err(Failure::io)?;
     let (mut cmd, mut pipe) =
-        bucket_open_command(source, work, &root, &staging, custody, opening.epoch, false)
+        bucket_open_command(source, work, &root, &staging, custody, epoch, false)
             .map_err(|e| Failure::authority(crate::operator::Class::Store, e.to_string()))?;
     let writer = configure(&mut cmd)?;
     if let Some(pipe) = pipe.as_mut() {
         pipe.add(writer);
     }
     cmd.arg(verb).args(args);
-    let output = spawn_keyed(cmd, pipe, &opening.config).map_err(Failure::io)?;
+    let output = spawn_keyed(cmd, pipe, &config).map_err(Failure::io)?;
     drop((root, staging, staging_tmp));
     if !output.status.success() {
         return Err(ToolFailure::of(output).into_pitr_failure(true));
@@ -597,19 +591,19 @@ fn custody_write(
     let mut child = cmd.spawn()?;
     drop(cmd);
     let mut keys = child.stdin.take();
-    let mut answer = BufReader::new(child.stdout.take().ok_or("store_tool: no stdout")?);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        answer.read_line(&mut line)?;
-        let Some(("keys", request)) = line.trim_end().split_once(' ') else {
+    let mut steps = child.stdout.take().ok_or("store_tool: no stdout")?;
+    // Each step is a u32 length and a CustodyStep: Keys(checkpoint, epoch), then Written(line)
+    // or Refused(field, message).
+    let (mut frame, mut len) = (Vec::new(), [0; 4]);
+    while steps.read_exact(&mut len).is_ok() {
+        frame.clear();
+        let n = u64::from(u32::from_le_bytes(len));
+        (&mut steps).take(n).read_to_end(&mut frame)?;
+        let request = answer(&frame, |r| Ok((r.u32()?, r.bool()?, r.u64()?)));
+        let (Ok((0, checkpoint, epoch)), Some(mut writer)) = (request, keys.take()) else {
             break;
         };
-        let request = request.to_owned();
-        let Some(mut writer) = keys.take() else {
-            break;
-        };
-        let publics = match vault_keys(custody, &request) {
+        let publics = match vault_keys(custody, checkpoint, epoch) {
             Ok(publics) => publics,
             Err(e) => {
                 drop(writer);
@@ -617,55 +611,49 @@ fn custody_write(
                 return Err(e);
             }
         };
-        writer.write_all(publics.as_bytes())?;
+        writer.write_all(&publics)?;
     }
     drop(keys);
-    answer.read_to_string(&mut line)?;
     let status = child.wait()?;
-    let line = line.trim_end();
-    if let Some(written) = line.strip_prefix("written ") {
-        if !json_out {
+    let outcome = answer(&frame, |r| match r.u32()? {
+        1 => Ok(Ok(r.string()?)),
+        2 => Ok(Err((r.option(Reader::string)?, r.string()?))),
+        _ => Err(malformed("custody step")),
+    });
+    match outcome {
+        Ok(Ok(written)) if !json_out => {
             println!("{written}");
-            return Ok(0);
+            Ok(0)
         }
-        let result: serde_json::Value = serde_json::from_str(written)?;
-        let mut envelope = Envelope::ok(command_name, ContractMode::Execute, Some(result));
-        envelope.outcome = Outcome::new("Written", Effect::Committed);
-        return Ok(hirsel_cli_args::render::emit_json(&mut envelope));
+        Ok(Ok(written)) => {
+            let result: serde_json::Value = serde_json::from_str(&written)?;
+            let mut envelope = Envelope::ok(command_name, ContractMode::Execute, Some(result));
+            envelope.outcome = Outcome::new("Written", Effect::Committed);
+            Ok(hirsel_cli_args::render::emit_json(&mut envelope))
+        }
+        Ok(Err((field, message))) => Ok(custody_refusal(command_name, json_out, field, message)),
+        Err(_) => Ok(status_code(status)),
     }
-    if let Some(refusal) = line.strip_prefix("refuse ") {
-        let (field, message) = refusal.split_once(' ').unwrap_or((refusal, ""));
-        let field = (field != "-").then_some(field);
-        return Ok(custody_refusal(command_name, json_out, field, message));
-    }
-    Ok(status_code(status))
 }
 
-/// The public halves of the keys store_tool asked for, one hex line each: `checkpoint
-/// EPOCH` is the signer and the opener for EPOCH, `opener EPOCH` the opener alone.
-fn vault_keys(custody: &Path, request: &str) -> Result<String, Error> {
-    let (kind, epoch) = request
-        .split_once(' ')
-        .ok_or("store_tool: bad key request")?;
-    let epoch: u64 = epoch.parse()?;
+/// The public halves of the keys store_tool asked for, as `(Option[Bytes], Bytes)`: the
+/// new signer when `checkpoint`, and the opener for `epoch`.
+fn vault_keys(custody: &Path, checkpoint: bool, epoch: u64) -> Result<Vec<u8>, Error> {
     let vault = Vault::at(custody);
-    let mut publics = String::new();
-    if kind == "checkpoint" {
-        publics.push_str(&hex::encode(&vault.make_store_backup_checkpoint()?));
-        publics.push('\n');
-    } else if kind != "opener" {
-        return Err("store_tool: bad key request".into());
-    }
-    publics.push_str(&hex::encode(&vault.make_store_backup_opener(epoch)?));
-    publics.push('\n');
-    Ok(publics)
+    let signer = checkpoint
+        .then(|| vault.make_store_backup_checkpoint())
+        .transpose()?;
+    let mut publics = Writer::default();
+    publics.option(&signer, |w, signer| w.bytes(signer));
+    publics.bytes(&vault.make_store_backup_opener(epoch)?);
+    Ok(publics.0)
 }
 
 fn custody_refusal(
     command_name: &'static str,
     json_out: bool,
-    field: Option<&str>,
-    message: &str,
+    field: Option<String>,
+    message: String,
 ) -> i32 {
     let (code, class, kind) = if field.is_some() {
         (
@@ -685,14 +673,7 @@ fn custody_refusal(
         return class.code();
     }
     let mut envelope: Envelope = Envelope::ok(command_name, ContractMode::Execute, None);
-    envelope.fail_simple(
-        code,
-        class,
-        kind,
-        message.to_owned(),
-        RetryPolicy::None,
-        field.map(str::to_owned),
-    );
+    envelope.fail_simple(code, class, kind, message, RetryPolicy::None, field);
     hirsel_cli_args::render::emit_json(&mut envelope)
 }
 
