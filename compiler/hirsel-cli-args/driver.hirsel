@@ -14,9 +14,9 @@ type Fixture {
 }
 
 type Goal =
-    Check(bool)
+    Check(bool, Option[String])
     | Build(String, bool)
-    | Workspace(bool)
+    | Workspace(bool, Option[String])
     | Listing(List[String], List[Fixture], bool)
     | Tested(List[String], List[String], List[Fixture], List[String], bool, Option[u64], Option[u64])
     | InvalidTest(String, bool, bool)
@@ -103,7 +103,17 @@ fn refused(take answer: driver_call.Answer) -> render.Output {
     failed("the development driver exited \(status): \(string.trim(shown))")
 }
 
-fn paths(take answer: driver_call.Answer, head: String) -> Result[(String, List[String]), render.Output] {
+fn is_store_key(path: String) -> bool {
+    if string.byte_len(path) != 71 || !string.starts_with(path, "@store/") { return false }
+    let b = string.as_bytes(path)
+    for i in 7u64 .. 71 {
+        let ch = b[i]
+        if !((ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'f')) { return false }
+    }
+    true
+}
+
+fn paths(take answer: driver_call.Answer, head: String, allow_store: bool) -> Result[(String, List[String]), render.Output] {
     let driver_call.Answer(status: _, out: take out, err: _) = take answer
     let raw = text(take out)
     let b = string.as_bytes(raw)
@@ -120,25 +130,73 @@ fn paths(take answer: driver_call.Answer, head: String) -> Result[(String, List[
     }
     let mut out: List[String] = list.new()
     for i in 1u64 .. list.len(lines) {
-        if !relative(lines[i]) { return Error(failed("the development driver planned \(lines[i]) outside the workspace")) }
+        let allowed = (allow_store && is_store_key(lines[i])) || relative(lines[i])
+        if !allowed { return Error(failed("the development driver planned \(lines[i]) outside the workspace")) }
         list.push(mut out, clone(lines[i]))
     }
     Ok((clone(lines[0]), take out))
 }
 
-fn round(d: Dir, e: driver_call.Backend, member: String, tests: bool, mut capture: Bytes, head: String) -> Result[String, render.Output] waits {
+fn open_package_store(pkg_store: Option[String]) -> Result[Dir, render.Output] waits {
+    match view pkg_store {
+        Some(dir_path) => match driver_call.open_readonly_dir(clone(dir_path)) {
+            Ok((dir, _, _)) => Ok(dir),
+            Error(_) => Error(render.Output(status: 1, out: "", err: "hirsel: cannot open package store \(dir_path)\n")),
+        },
+        None => match driver_call.open_default_store() {
+            Ok(dir) => Ok(dir),
+            Error(Other(22)) => Error(render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: cannot locate package store; pass --package-store DIR or set an absolute XDG_CACHE_HOME or HOME\n",
+            )),
+            Error(_) => Error(render.Output(
+                status: 1,
+                out: "",
+                err: "hirsel: cannot open default package store; pass --package-store DIR\n",
+            )),
+        },
+    }
+}
+
+fn round(
+    d: Dir,
+    e: driver_call.Backend,
+    member: String,
+    tests: bool,
+    check_mode: bool,
+    pkg_store: Option[String],
+    mut capture: Bytes,
+    head: String,
+) -> Result[String, render.Output] waits {
     let mut words: List[String] = list.new()
     list.push(mut words, "capture-paths")
     list.push(mut words, "--package")
     list.push(mut words, clone(member))
     list.push(mut words, hex(std.sha256.hash(capture)))
     if tests { list.push(mut words, "--test") }
+    if check_mode { list.push(mut words, "--check") }
     let answer = driver_call.call(e, words, capture)?
     if answer.status != 0 { return Error(refused(take answer)) }
-    let (got, wanted) = paths(take answer, head)?
+    let (got, wanted) = paths(take answer, head, check_mode)?
+    let mut store_dir: Option[Dir] = None
     for path in wanted {
         let mut data: Bytes = list.new()
-        if let Error(_) = std.file.read(d, mut data, clone(path)) {
+        if check_mode && is_store_key(path) {
+            let sdir = match store_dir {
+                Some(sd) => sd,
+                None => {
+                    let sd = open_package_store(pkg_store)?
+                    store_dir = Some(sd)
+                    sd
+                },
+            }
+            let hex_part = string.slice(path, 7, 71)
+            let entry_rel = "\(string.slice(hex_part, 0, 2))/\(string.slice(hex_part, 2, 64))"
+            if let Error(_) = std.file.read(sdir, mut data, clone(entry_rel)) {
+                return Error(render.Output(status: 1, out: "", err: "hirsel: missing package store entry sha256:\(hex_part)\n"))
+            }
+        } else if let Error(_) = std.file.read(d, mut data, clone(path)) {
             return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read \(path)\n"))
         }
         record(mut capture, path, data)
@@ -146,16 +204,23 @@ fn round(d: Dir, e: driver_call.Backend, member: String, tests: bool, mut captur
     Ok(got)
 }
 
-fn plan(d: Dir, e: driver_call.Backend, member: String, tests: bool) -> Result[Planned, render.Output] waits {
+fn plan(
+    d: Dir,
+    e: driver_call.Backend,
+    member: String,
+    tests: bool,
+    check_mode: bool,
+    pkg_store: Option[String],
+) -> Result[Planned, render.Output] waits {
     let mut root: Bytes = list.new()
     if let Error(_) = std.file.read(d, mut root, "hirsel.hcfg") {
         return Error(render.Output(status: 1, out: "", err: "hirsel: cannot read hirsel.hcfg\n"))
     }
     let mut capture: Bytes = list.new()
     record(mut capture, "hirsel.hcfg", root)
-    let manifests = round(d, e, member, tests, mut capture, "manifests")?
+    let manifests = round(d, e, member, tests, check_mode, pkg_store, mut capture, "manifests")?
     if manifests != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
-    let sources = round(d, e, member, tests, mut capture, "sources")?
+    let sources = round(d, e, member, tests, check_mode, pkg_store, mut capture, "sources")?
     if sources == "sources" { return Ok(Planned(capture: take capture, standard: false)) }
     if sources == "sources std@1" { return Ok(Planned(capture: take capture, standard: true)) }
     Error(failed("the development driver planned an unreadable capture"))
@@ -206,9 +271,6 @@ fn member(request: parse.Request) -> Option[String] {
     if string.starts_with(name, "./") { name = clone(string.slice(name, 2, string.byte_len(name))) }
     while string.ends_with(name, "/") { name = clone(string.slice(name, 0, string.byte_len(name) - 1)) }
     if !relative(name) { return None }
-    for b in string.as_bytes(name) {
-        if b == b'/' { return None }
-    }
     Some(take name)
 }
 
@@ -222,18 +284,24 @@ fn goal(commands: List[table.Command], request: parse.Request) -> Option[Goal] {
     if name == "check" {
         let mut json = false
         let mut ws = false
+        let mut pkg_store: Option[String] = None
         for option in request.options {
             let flag = view commands[request.command].options[option.option].names[0]
             if flag == "--json" {
                 json = true
             } else if flag == "--workspace" {
                 ws = true
+            } else if flag == "--package-store" {
+                let Some(path) = option.value else { return None }
+                pkg_store = Some(clone(path))
+            } else if flag == "--frozen" || flag == "--locked" || flag == "--offline" {
+                continue
             } else {
                 return None
             }
         }
-        if ws { return Some(Workspace(json)) }
-        return Some(Check(json))
+        if ws { return Some(Workspace(json, take pkg_store)) }
+        return Some(Check(json, take pkg_store))
     }
     if name == "test" { return listing(commands, request) }
     if name != "build" { return None }
@@ -690,8 +758,16 @@ fn compile(
         _ => false,
     }
     let pkg_json = match goal {
-        Check(json) | Build(_, json) => json,
+        Check(json, _) | Build(_, json) => json,
         _ => false,
+    }
+    let check_mode = match goal {
+        Check(_, _) => true,
+        _ => false,
+    }
+    let pkg_store = match view goal {
+        Check(_, store) => clone(store),
+        _ => None,
     }
     let pkg_cmd = match goal {
         Build(_, _) => "build",
@@ -732,7 +808,7 @@ fn compile(
         },
         _ => (),
     }
-    let planned = match plan(d, e, name, tests) {
+    let planned = match plan(d, e, name, tests, check_mode, pkg_store) {
         Ok(take p) => take p,
         Error(take o) => return Shown(if test_json {
             json_test_from_output(take o, test_contract)
@@ -869,7 +945,7 @@ fn members(d: Dir, e: driver_call.Backend) -> Result[List[String], render.Output
     record(mut capture, "hirsel.hcfg", root)
     let answer = driver_call.call(e, ["capture-paths", "--package", ".", hex(std.sha256.hash(capture))], capture)?
     if answer.status != 0 { return Error(refused(take answer)) }
-    let (head, listed) = paths(take answer, "manifests")?
+    let (head, listed) = paths(take answer, "manifests", false)?
     if head != "manifests" { return Error(failed("the development driver planned an unreadable capture")) }
     let mut out: List[String] = list.new()
     for path in listed {
@@ -882,14 +958,14 @@ fn members(d: Dir, e: driver_call.Backend) -> Result[List[String], render.Output
     Ok(take out)
 }
 
-fn workspace(d: Dir, t: Dir, e: driver_call.Backend) -> render.Output waits {
+fn workspace(d: Dir, t: Dir, e: driver_call.Backend, pkg_store: Option[String]) -> render.Output waits {
     let names = match members(d, e) {
         Ok(take n) => take n,
         Error(take o) => return take o,
     }
     let mut none: List[driver_call.HeldFixture] = list.new()
     if list.is_empty(names) {
-        return match compile(d, t, e, ".", Check(false), mut none) {
+        return match compile(d, t, e, ".", Check(false, clone(pkg_store)), mut none) {
             Shown(take o) => take o,
             _ => failed("checking . handed off a launch"),
         }
@@ -899,7 +975,7 @@ fn workspace(d: Dir, t: Dir, e: driver_call.Backend) -> render.Output waits {
     let mut err = string.new()
     for name in names {
         string.push(mut out, "== \(name)\n")
-        let one = match compile(d, t, e, clone(name), Check(false), mut none) {
+        let one = match compile(d, t, e, clone(name), Check(false, clone(pkg_store)), mut none) {
             Shown(take o) => take o,
             _ => failed("checking \(name) handed off a launch"),
         }
@@ -908,6 +984,56 @@ fn workspace(d: Dir, t: Dir, e: driver_call.Backend) -> render.Output waits {
         if one.status > status { status = one.status }
     }
     render.Output(status: status, out: take out, err: take err)
+}
+
+fn format_goal_output(chosen: Goal, take o: render.Output) -> render.Output {
+    match chosen {
+        Check(true, _) | Workspace(true, _) => json_from_output("check", "read", take o),
+        Build(_, true) => json_from_output("build", "execute", take o),
+        Listing(_, _, true) => json_test_from_output(take o, "read"),
+        Tested(_, _, _, _, true, _, _) => json_test_from_output(take o, "execute"),
+        _ => take o,
+    }
+}
+
+fn find_enclosing_workspace(target_dir: Dir, parent_base: String) -> Result[Option[(Dir, String)], render.Output] waits {
+    let Ok((target_dev, target_ino)) = driver_call.stat_dir(target_dir, ".") else { return Ok(None) }
+    let mut prev_dev = target_dev
+    let mut prev_ino = target_ino
+    let mut prefix = if string.is_empty(parent_base) { ".." } else { "\(parent_base)/.." }
+    for _ in 0u64 .. 64 {
+        let Ok((parent_dir, p_dev, p_ino)) = driver_call.open_readonly_dir(clone(prefix)) else { break }
+        if p_dev == prev_dev && p_ino == prev_ino { break }
+        prev_dev = p_dev
+        prev_ino = p_ino
+        let mut raw: Bytes = list.new()
+        if let Ok(()) = std.file.read(parent_dir, mut raw, "hirsel.hcfg") {
+            match driver_call.root_workspace_members(raw) {
+                Ok(Some(ws_members)) => {
+                    for m in ws_members {
+                        if let Ok((m_dev, m_ino)) = driver_call.stat_dir(parent_dir, clone(m)) {
+                            if m_dev == target_dev && m_ino == target_ino {
+                                return Ok(Some((parent_dir, clone(m))))
+                            }
+                        }
+                    }
+                    return Error(render.Output(
+                        status: 1,
+                        out: "",
+                        err: "hirsel: package is inside workspace \(prefix)/hirsel.hcfg, which does not list it as a member\n",
+                    ))
+                },
+                Ok(None) => (),
+                Error(why) => return Error(render.Output(
+                    status: 1,
+                    out: "",
+                    err: "\(prefix)/hirsel.hcfg:1: \(why)\n",
+                )),
+            }
+        }
+        prefix = "\(prefix)/.."
+    }
+    Ok(None)
 }
 
 pub fn save(d: Dir, take emission: Emission) -> render.Output waits {
@@ -946,7 +1072,7 @@ pub fn serve(
         if escapes(given) {
             let message = "package path \(given) escapes the workspace"
             match chosen {
-                Check(true) | Workspace(true) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
+                Check(true, _) | Workspace(true, _) => return Shown(json_simple_refusal("check", "read", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Build(_, true) => return Shown(json_simple_refusal("build", "execute", 1, "negative", "Refused", "invalid_input", "input", "null", Some("package"), message)),
                 Listing(_, _, true) => return Shown(json_test_refusal(1, "read", "negative", "Refused", "invalid_input", "input", "null", message)),
                 Tested(_, _, _, _, true, _, _) => return Shown(json_test_refusal(1, "execute", "negative", "Refused", "invalid_input", "input", "null", message)),
@@ -958,18 +1084,33 @@ pub fn serve(
         None => true,
         Some(given) => is_root(given),
     }
-    if let Workspace(true) = chosen {
+    if let Workspace(true, _) = chosen {
         if !root_given { return Shown(render.unserved(name)) }
         return Shown(json_simple_refusal("check", "read", 2, "invalid", "Invalid", "invalid_input", "input", "null", Some("arguments"), "--workspace accepts --json only with test"))
     }
     if root_given {
-        match chosen {
-            Check(true) => {
+        let mut root_raw: Bytes = list.new()
+        if let Ok(()) = std.file.read(d, mut root_raw, "hirsel.hcfg") {
+            if let Ok(None) = driver_call.root_workspace_members(root_raw) {
+                match find_enclosing_workspace(d, "") {
+                    Error(take o) => return Shown(format_goal_output(chosen, take o)),
+                    Ok(Some((ws_dir, ws_member))) => {
+                        if let Workspace(false, pkg_store) = view chosen {
+                            return Shown(workspace(ws_dir, t, e, clone(pkg_store)))
+                        }
+                        return compile(ws_dir, t, e, ws_member, chosen, mut held)
+                    },
+                    Ok(None) => (),
+                }
+            }
+        }
+        match view chosen {
+            Check(true, _) => {
                 let names = match members(d, e) {
                     Ok(take n) => take n,
                     Error(take o) => return Shown(json_from_output("check", "read", take o)),
                 }
-                if list.is_empty(names) { return compile(d, t, e, ".", Check(true), mut held) }
+                if list.is_empty(names) { return compile(d, t, e, ".", chosen, mut held) }
                 return Shown(json_workspace_root_refusal("check", "read", names))
             },
             Build(path, true) => {
@@ -984,14 +1125,52 @@ pub fn serve(
         }
     }
     let whole = match chosen {
-        Workspace(false) => true,
-        Check(false) => root_given,
+        Workspace(false, _) => true,
+        Check(false, _) => root_given,
         _ => false,
     }
     if whole {
         if !root_given { return Shown(render.unserved(name)) }
-        return Shown(workspace(d, t, e))
+        let ws_store = match view chosen {
+            Workspace(_, store) | Check(_, store) => clone(store),
+            _ => None,
+        }
+        return Shown(workspace(d, t, e, take ws_store))
     }
     let Some(selected) = member(request) else { return Shown(render.unserved(name)) }
+    let mut cwd_manifest: Bytes = list.new()
+    if let Error(_) = std.file.read(d, mut cwd_manifest, "hirsel.hcfg") {
+        if let Ok((sub_dir, _, _)) = driver_call.open_readonly_dir(clone(selected)) {
+            let mut sub_raw: Bytes = list.new()
+            if let Ok(()) = std.file.read(sub_dir, mut sub_raw, "hirsel.hcfg") {
+                match driver_call.root_workspace_members(sub_raw) {
+                    Ok(Some(_)) => match view chosen {
+                        Check(false, store) => return Shown(workspace(sub_dir, t, e, clone(store))),
+                        Check(true, _) => {
+                            let names = match members(sub_dir, e) {
+                                Ok(take n) => take n,
+                                Error(take o) => return Shown(json_from_output("check", "read", take o)),
+                            }
+                            return Shown(json_workspace_root_refusal("check", "read", names))
+                        },
+                        Build(_, true) => {
+                            let names = match members(sub_dir, e) {
+                                Ok(take n) => take n,
+                                Error(take o) => return Shown(json_from_output("build", "execute", take o)),
+                            }
+                            return Shown(json_workspace_root_refusal("build", "execute", names))
+                        },
+                        _ => (),
+                    },
+                    Ok(None) => match find_enclosing_workspace(sub_dir, selected) {
+                        Error(take o) => return Shown(format_goal_output(chosen, take o)),
+                        Ok(Some((ws_dir, ws_member))) => return compile(ws_dir, t, e, ws_member, chosen, mut held),
+                        Ok(None) => return compile(sub_dir, t, e, ".", chosen, mut held),
+                    },
+                    Error(_) => (),
+                }
+            }
+        }
+    }
     compile(d, t, e, selected, chosen, mut held)
 }

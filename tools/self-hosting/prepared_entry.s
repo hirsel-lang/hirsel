@@ -247,6 +247,16 @@ _start:
     xor edx, edx
     ret
 
+.Lopen_readonly_dir:
+    xchg rdi, rsi
+    jmp prepared_open_readonly_dir
+
+.Lstat_dir:
+    jmp prepared_stat_dir
+
+.Lopen_default_store:
+    jmp prepared_open_default_store
+
 .section .note.GNU-stack,"",@progbits
 
 .section .rodata,"a",@progbits

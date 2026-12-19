@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import cli_args_differential
 import cli_dev_loop
 import config_export_cli_laws
 import dev_entry
+import package_store_cli_laws
 from tools.compiler_cycle.errors import Refused
 
 # A tuple of std.json readers matches in place under the frozen std@1, as under the projected std.json.
@@ -453,10 +455,8 @@ def main():
             assert st == 1 and out == b"" and b"escapes the workspace" in err, (esc, st, out, err)
         st, out, err = invoke("test", "..", "--json")
         assert st == 1 and err == b"" and json.loads(out)["error"]["code"] == "invalid_input", (st, out, err)
-        # Member directory inside a workspace cannot act as a standalone package root without a lock.
-        nested = entry(project / "app")
-        st, out, err = nested("check", ".")
-        assert st == 1 and out == b"" and b"cannot read hirsel.lock" in err, (st, out, err)
+        # Enclosing-workspace discovery (packages.md §3) and verified Published(Store) CLI laws.
+        package_store_cli_laws.verify_enclosing_and_store(dev_entry.staged_binary(), entry, project, Path(tmp))
 
         # Empty workspace must refuse rather than returning zero-work success.
         empty_ws = Path(tmp) / "empty-ws"
@@ -757,12 +757,19 @@ def main():
     assert bc_checked[0] == 0 and bc_checked[1].startswith(b"accepted: ") and b"== " not in bc_checked[1], bc_checked
     assert build_cache("check", ".") == bc_checked
 
-    pin_source = entry(ROOT / "compiler/hirsel-pin-source", iso)
-    pin_checked = pin_source("check")
-    assert pin_checked[0] == 0 and pin_checked[1].startswith(b"accepted: "), pin_checked
-    assert pin_source("check", ".") == pin_checked
-    pin_out = ROOT / "compiler/hirsel-pin-source" / f".dev-entry-pin-{first['digest'][:12]}"
-    try:
+    # Packages sitting inside compiler/ but excluded from compiler/hirsel.hcfg MUST refuse per packages.md §3,
+    # while standalone copies outside any enclosing workspace (as staged by Buck2) check/build/run/test cleanly.
+    for excluded in (ROOT / "compiler/hirsel-pin-source", ROOT / "compiler/hirsel-size-class"):
+        st, out, err = entry(excluded, iso)("check")
+        assert st == 1 and out == b"" and b"does not list it as a member" in err, (excluded, st, out, err)
+    with tempfile.TemporaryDirectory() as solo_tmp:
+        pin_copy = Path(solo_tmp) / "hirsel-pin-source"
+        shutil.copytree(ROOT / "compiler/hirsel-pin-source", pin_copy)
+        pin_source = entry(pin_copy, iso)
+        pin_checked = pin_source("check")
+        assert pin_checked[0] == 0 and pin_checked[1].startswith(b"accepted: "), pin_checked
+        assert pin_source("check", ".") == pin_checked
+        pin_out = pin_copy / f".dev-entry-pin-{first['digest'][:12]}"
         assert pin_source("build", "-o", pin_out.name) == (0, b"", b"")
         first_pin = pin_out.read_bytes()
         assert pin_source("build", ".", "-o", pin_out.name) == (0, b"", b"")
@@ -770,26 +777,26 @@ def main():
         ran = subprocess.run([pin_out, "5"], input=b"hello", capture_output=True, env={}, timeout=60)
         want_pin = hashlib.sha256(struct.pack("<Q", 16) + b"hirsel.worker.v1" + struct.pack("<Q", 5) + b"hello").digest()
         assert ran.returncode == 0 and ran.stderr == b"" and ran.stdout == want_pin, ran
-    finally:
-        pin_out.unlink(missing_ok=True)
 
-    size_class = entry(ROOT / "compiler/hirsel-size-class", iso)
-    sc_checked = size_class("check")
-    assert sc_checked[0] == 0 and sc_checked[1].startswith(b"accepted: "), sc_checked
-    assert size_class("check", ".") == sc_checked
-    listed_bare = size_class("test", "--list")
-    assert listed_bare[0] == 0 and listed_bare[2] == b"", listed_bare
-    expected_tests = [line for line in listed_bare[1].decode().splitlines() if line]
-    assert len(expected_tests) == 2, listed_bare
-    assert size_class("test", ".", "--list") == listed_bare
-    st, out, err = size_class("test", "--json")
-    assert st == 0 and err == b"", (st, out[:200], err[:200])
-    sc_doc = json.loads(out)
-    assert sc_doc["result"]["passed"] is True
-    assert [row["definition"] for row in sc_doc["result"]["tests"]] == expected_tests
-    assert all(row["source"] == "executed" and row["passed"] is True for row in sc_doc["result"]["tests"])
-    st, out, err = size_class("test", ".", "--exact", expected_tests[0], "--json")
-    assert st == 0 and err == b"" and json.loads(out)["result"]["tests"][0]["definition"] == expected_tests[0]
+        sc_copy = Path(solo_tmp) / "hirsel-size-class"
+        shutil.copytree(ROOT / "compiler/hirsel-size-class", sc_copy)
+        size_class = entry(sc_copy, iso)
+        sc_checked = size_class("check")
+        assert sc_checked[0] == 0 and sc_checked[1].startswith(b"accepted: "), sc_checked
+        assert size_class("check", ".") == sc_checked
+        listed_bare = size_class("test", "--list")
+        assert listed_bare[0] == 0 and listed_bare[2] == b"", listed_bare
+        expected_tests = [line for line in listed_bare[1].decode().splitlines() if line]
+        assert len(expected_tests) == 2, listed_bare
+        assert size_class("test", ".", "--list") == listed_bare
+        st, out, err = size_class("test", "--json")
+        assert st == 0 and err == b"", (st, out[:200], err[:200])
+        sc_doc = json.loads(out)
+        assert sc_doc["result"]["passed"] is True
+        assert [row["definition"] for row in sc_doc["result"]["tests"]] == expected_tests
+        assert all(row["source"] == "executed" and row["passed"] is True for row in sc_doc["result"]["tests"])
+        st, out, err = size_class("test", ".", "--exact", expected_tests[0], "--json")
+        assert st == 0 and err == b"" and json.loads(out)["result"]["tests"][0]["definition"] == expected_tests[0]
 
     # Working package edits outside launcher inputs must run/fail and restore/pass without restaging.
     hosts = entry(ROOT / "core/hosts", iso)

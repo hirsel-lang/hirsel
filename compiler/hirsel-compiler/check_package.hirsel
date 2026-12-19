@@ -376,7 +376,12 @@ fn sibling_authority_set(doc: source.hcfg.Document, id: source.hcfg.NodeId) -> R
         else if name == "Stdout" { mask = mask | 2 }
         else if name == "Stderr" { mask = mask | 4 }
         else if name == "Args" { mask = mask | 8 }
+        else if name == "Tasks" { mask = mask | 32 }
         else if name == "Clock" { mask = mask | CLOCK_USE }
+        else if name == "Net" { mask = mask | NET_USE }
+        else if name == "Random" { mask = mask | RANDOM_USE }
+        else if name == "Secret" { mask = mask | SECRET_USE }
+        else if name == "Cred" { mask = mask | CRED_USE }
         else { extra = true }
     }
     Ok((mask, extra))
@@ -655,10 +660,19 @@ fn stream_set(doc: source.hcfg.Document, id: source.hcfg.NodeId, site: Capabilit
             }
             continue
         }
-        if site == PathAuthority && cfg_is(doc, v, source.hcfg.NAME, "Clock") {
-            if mask & CLOCK_USE != 0 { return Error("duplicate member capability") }
-            mask = mask | CLOCK_USE
-            continue
+        if site == PathAuthority {
+            let pbit = if cfg_is(doc, v, source.hcfg.NAME, "Clock") { CLOCK_USE }
+                else if cfg_is(doc, v, source.hcfg.NAME, "Net") { NET_USE }
+                else if cfg_is(doc, v, source.hcfg.NAME, "Random") { RANDOM_USE }
+                else if cfg_is(doc, v, source.hcfg.NAME, "Tasks") { 32u32 }
+                else if cfg_is(doc, v, source.hcfg.NAME, "Secret") { SECRET_USE }
+                else if cfg_is(doc, v, source.hcfg.NAME, "Cred") { CRED_USE }
+                else { 0u32 }
+            if pbit != 0 {
+                if mask & pbit != 0 { return Error("duplicate member capability") }
+                mask = mask | pbit
+                continue
+            }
         }
         if site == OtherProgram {
             if let Some(_) = is_known_authority(doc, v) { continue }
@@ -1006,7 +1020,7 @@ fn frozen_members(rows: List[LocalMember], by_id: Map[String, u64], head: u64, t
 }
 
 // Refuse a captured lock `file` that differs from the one `rows` give.
-fn frozen_lock(rows: List[LocalMember], by_id: Map[String, u64], mut files: Map[String, Bytes], file: String, test: bool) -> Result[(), String] {
+fn frozen_lock(rows: List[LocalMember], by_id: Map[String, u64], mut files: Map[String, Bytes], file: String, test: bool) -> Result[List[ParsedLockRow], String] {
     let lock = captured_file(mut files, file)?
     let mut external = false
     for row in rows {
@@ -1020,12 +1034,12 @@ fn frozen_lock(rows: List[LocalMember], by_id: Map[String, u64], mut files: Map[
         }
     }
     if external {
-        verify_external_lock(rows, by_id, lock, file, test) ?=> |why| "\(file):1: \(why)"
-        return Ok(())
+        let parsed = verify_external_lock(rows, by_id, lock, file, test) ?=> |why| "\(file):1: \(why)"
+        return Ok(take parsed)
     }
     let text = lock_text(rows, by_id, file, test) ?=> |why| "\(file):1: \(why)"
     if string.as_bytes(text) != lock { return Error("\(file):1: frozen member lock mismatch") }
-    Ok(())
+    Ok(list.new())
 }
 
 // Only the selected production closure is a build input. No recursion on
@@ -1094,6 +1108,14 @@ pub type VerifiedArchive {
     comptime: Comptime
 }
 
+type PublishedCeiling {
+    manifest: String,
+    alias: String,
+    target_id: String,
+    allowed: u32,
+    span: source.lex.Span
+}
+
 type MemberPlan {
     rows: List[LocalMember],
     packages: List[source.syntax.Package],
@@ -1103,6 +1125,7 @@ type MemberPlan {
     tested: bool,
     authority: List[u32],
     ceilings: List[DependencyCeiling],
+    pub_ceilings: List[PublishedCeiling],
     published: List[PublishedArchive],
     pub_auth: Map[String, u32]
 }
@@ -1136,6 +1159,12 @@ fn read_root_manifest(mut files: Map[String, Bytes]) -> Result[RootManifest, Str
     Ok(WorkspaceRoot(workspace_dirs(take data) ?=> |why| "hirsel.hcfg:1: \(why)"))
 }
 
+pub fn root_workspace_members(data: Bytes) -> Result[Option[List[String]], String] {
+    if is_pkg_v1_kind(data, "Package") { return Ok(None) }
+    let Workspace(dirs: take dirs, ..) = workspace_dirs(clone(data))?
+    Ok(Some(take dirs))
+}
+
 fn record_published(
     edge: MemberEdge,
     mut required: List[PublishedArchive],
@@ -1166,12 +1195,15 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
     }
     let mut by_id: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(rows) { map.insert(mut by_id, clone(rows[i].id), i) }
-    frozen_lock(rows, by_id, mut files, "hirsel.lock", false)?
+    let mut lock_rows = frozen_lock(rows, by_id, mut files, "hirsel.lock", false)?
     let mut tested = false
     for row in rows {
         if !list.is_empty(row.test_edges) { tested = true }
     }
-    if tested && test_lock { frozen_lock(rows, by_id, mut files, "hirsel.test.lock", true)? }
+    if tested && test_lock {
+        let test_rows = frozen_lock(rows, by_id, mut files, "hirsel.test.lock", true)?
+        if !list.is_empty(test_rows) { lock_rows = take test_rows }
+    }
     let mut selected: Option[u64] = None
     for i in 0u64 .. list.len(rows) {
         if rows[i].dir == dir { selected = Some(i) }
@@ -1182,6 +1214,7 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
     let mut authority: List[u32] = list.new()
     let mut seen_auth: List[bool] = list.new()
     let mut ceilings: List[DependencyCeiling] = list.new()
+    let mut pub_ceilings: List[PublishedCeiling] = list.new()
     for _ in 0u64 .. list.len(packages) {
         list.push(mut authority, 0u32)
         list.push(mut seen_auth, false)
@@ -1199,11 +1232,18 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
         }
         for edge in all_edges {
             if edge.kind == EDGE_PUBLISHED {
-                if !allow_published || string.is_empty(edge.path) {
+                if !allow_published {
                     return Error("\(cfg):1: expected Path or Toolchain binding")
                 }
                 if edge.unsupported_auth { return Error("\(cfg):1: unsupported member capability") }
                 record_published(edge, mut published, mut pub_idx, mut pub_auth) ?=> |why| "\(cfg):1: \(why)"
+                list.push(mut pub_ceilings, PublishedCeiling(
+                    manifest: clone(cfg),
+                    alias: clone(edge.alias),
+                    target_id: clone(edge.id),
+                    allowed: edge.auth,
+                    span: edge.auth_span,
+                ))
             } else if edge.kind == EDGE_TOOLCHAIN {
                 if edge.id != "std@1" { return Error("\(cfg):1: unsupported toolchain binding") }
                 needs_std = true
@@ -1227,10 +1267,11 @@ fn member_plan(take root: RootManifest, mut files: Map[String, Bytes], dir: Stri
         }
         if p == head + 2 { break }
     }
-    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority, ceilings: take ceilings, published: take published, pub_auth: take pub_auth))
+    expand_published_lock(lock_rows, mut published, mut pub_idx, mut pub_auth, mut needs_std)?
+    Ok(MemberPlan(rows: take rows, packages: take packages, order: take order, head: head, needs_std: needs_std, tested: tested, authority: take authority, ceilings: take ceilings, pub_ceilings: take pub_ceilings, published: take published, pub_auth: take pub_auth))
 }
 
-fn plan_capture(raw: Bytes, dir: String, test_mode: bool, allow_published: bool) -> Result[(String, List[PublishedArchive]), String] {
+fn plan_capture(raw: Bytes, dir: String, test_mode: bool, allow_published: bool, emit_store_keys: bool) -> Result[(String, List[PublishedArchive]), String] {
     let mut files = capture_files(raw)?
     let root = read_root_manifest(mut files)?
     let mut paths: List[String] = list.new()
@@ -1262,6 +1303,14 @@ fn plan_capture(raw: Bytes, dir: String, test_mode: bool, allow_published: bool)
             let head_row = view plan.rows[plan.head]
             for (path, _) in head_row.test_sources { list.push(mut paths, member_file(head_row.dir, path)) }
         }
+        if emit_store_keys {
+            for a in plan.published {
+                if !string.is_empty(a.path) {
+                    return Error("\(member_file(plan.rows[plan.head].dir, "hirsel.hcfg")):1: expected Path or Toolchain binding")
+                }
+                list.push(mut paths, store_entry_key(a.root))
+            }
+        }
         archives = clone(plan.published)
     }
     list.sort_ordered(mut paths)
@@ -1271,18 +1320,24 @@ fn plan_capture(raw: Bytes, dir: String, test_mode: bool, allow_published: bool)
 
 /// Plan the next capture from the root manifest alone or from all manifests and the lock.
 pub fn capture_paths(raw: Bytes, dir: String, test_mode: bool) -> Result[String, String] {
-    let (take text, _) = plan_capture(raw, dir, test_mode, false)?
+    let (take text, _) = plan_capture(raw, dir, test_mode, false, false)?
+    Ok(take text)
+}
+
+/// Plan capture for check mode, including verified package-store `@store/<64hex>` entries.
+pub fn capture_paths_for_check(raw: Bytes, dir: String) -> Result[String, String] {
+    let (take text, _) = plan_capture(raw, dir, false, true, true)?
     Ok(take text)
 }
 
 /// Like `capture_paths`, also returning verified-lock Published Archive dependencies for check-only callers.
 pub fn capture_paths_with_published(raw: Bytes, dir: String, test_mode: bool) -> Result[(String, List[PublishedArchive]), String] {
-    plan_capture(raw, dir, test_mode, true)
+    plan_capture(raw, dir, test_mode, true, false)
 }
 
 /// Return the Published Archive dependencies in the selected closure after validating the lock.
 pub fn published_archives(raw: Bytes, dir: String, test_mode: bool) -> Result[List[PublishedArchive], String] {
-    let (_, take archives) = plan_capture(raw, dir, test_mode, true)?
+    let (_, take archives) = plan_capture(raw, dir, test_mode, true, false)?
     Ok(take archives)
 }
 
@@ -1308,11 +1363,12 @@ pub fn member_test_list_input(raw: Bytes, dir: String, standard: Bytes) -> Resul
 
 fn attach_published(
     rows: List[LocalMember], order: List[u64], head: u64, test_mode: bool,
-    required: List[PublishedArchive], pub_auth: Map[String, u32],
+    required: List[PublishedArchive], pub_auth: Map[String, u32], pub_ceilings: List[PublishedCeiling],
     supplied: List[VerifiedArchive],
     mut packages: List[source.syntax.Package], mut comptime: List[Comptime],
     mut stated_loops: List[bool],
-    mut authority: List[u32], mut units: List[source.syntax.Unit],
+    mut authority: List[u32], mut ceilings: List[DependencyCeiling],
+    mut units: List[source.syntax.Unit],
     mut text: Bytes, mut needs_std: bool,
 ) -> Result[(), String] {
     if list.is_empty(required) && list.is_empty(supplied) { return Ok(()) }
@@ -1393,17 +1449,49 @@ fn attach_published(
             break
         }
     }
+    for pc in pub_ceilings {
+        if let Some(k) = option.copied(map.get(by_id, pc.target_id)) {
+            list.push(mut ceilings, DependencyCeiling(
+                manifest: clone(pc.manifest),
+                alias: clone(pc.alias),
+                target: int.narrow(base + k),
+                allowed: pc.allowed,
+                span: pc.span,
+            ))
+        }
+    }
     Ok(())
 }
 
 fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, check_only: bool, allow_published: bool, supplied: List[VerifiedArchive]) -> Result[MemberInput, String] {
     let mut files = capture_files(raw)?
+    let mut store_blobs: List[(String, Bytes)] = list.new()
+    if check_only && list.is_empty(supplied) {
+        let mut store_keys: List[String] = list.new()
+        for (k, _) in files {
+            if string.starts_with(k, "@store/") { list.push(mut store_keys, clone(k)) }
+        }
+        list.sort_ordered(mut store_keys)
+        for k in store_keys {
+            let Some(root) = parse_store_entry_key(k) else {
+                return Error("invalid package store capture key \(k)")
+            }
+            let data = captured_file(mut files, k)?
+            list.push(mut store_blobs, (take root, take data))
+        }
+    }
+    let allow_pub = allow_published || (check_only && !list.is_empty(store_blobs))
     let root = read_root_manifest(mut files)?
-    let MemberPlan(rows: take rows, packages: take base_packages, order: take order, head: head, needs_std: init_std, authority: take base_authority, ceilings: take ceilings, published: take required, pub_auth: take pub_auth, ..) =
-        member_plan(take root, mut files, dir, test_mode, test_mode, check_only, allow_published)?
+    let MemberPlan(rows: take rows, packages: take base_packages, order: take order, head: head, needs_std: init_std, authority: take base_authority, ceilings: take base_ceilings, pub_ceilings: take pub_ceilings, published: take required, pub_auth: take pub_auth, ..) =
+        member_plan(take root, mut files, dir, test_mode, test_mode, check_only, allow_pub)?
     let mut packages = take base_packages
     let mut authority = take base_authority
+    let mut ceilings = take base_ceilings
     let mut needs_std = init_std
+    let mut verified_supplied = clone(supplied)
+    if !list.is_empty(store_blobs) {
+        verify_store_blobs(store_blobs, mut verified_supplied)?
+    }
     let (module, function, streams, dirs, root_limit) = if test_mode {
         let empty: List[String] = list.new()
         (take empty, string.new(), rows[head].test_streams, clone(rows[head].test_dirs), rows[head].test_root_limit)
@@ -1450,7 +1538,7 @@ fn read_member_input(raw: Bytes, dir: String, standard: Bytes, test_mode: bool, 
         list.push(mut comptime, row.comptime)
         list.push(mut stated_loops, row.stated_loops)
     }
-    attach_published(rows, order, head, test_mode, required, pub_auth, supplied, mut packages, mut comptime, mut stated_loops, mut authority, mut units, mut text, mut needs_std)?
+    attach_published(rows, order, head, test_mode, required, pub_auth, pub_ceilings, verified_supplied, mut packages, mut comptime, mut stated_loops, mut authority, mut ceilings, mut units, mut text, mut needs_std)?
     if needs_std {
         if list.is_empty(standard) { return Error("missing frozen std@1") }
         standard_units(standard, packages, mut units, mut text)?
@@ -1798,6 +1886,18 @@ fn standard_paths(
                 }
                 if head && !internal {
                     bound = option.is_some(map.get(aliases, part))
+                    if !bound && !string.is_empty(core_names(b)) {
+                        if let Some(indices) = map.get(modules, part) {
+                            if !option.is_some(map.get(needed, part)) {
+                                let item = list.slice(data, int.widen(t.span.start), source.lex.end(t.span))
+                                let Ok(take name) = string.from_utf8(clone(item)) else { return Error("invalid item name") }
+                                if !core_name(part, name) {
+                                    map.insert(mut needed, clone(part), true)
+                                    list.append(mut pending, indices)
+                                }
+                            }
+                        }
+                    }
                 } else if bound {
                     if !string.is_empty(path) { string.push(mut path, ".") }
                     string.push(mut path, part)

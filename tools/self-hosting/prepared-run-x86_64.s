@@ -1207,4 +1207,382 @@ prepared_poll_ready:
     .byte 0
 .Lwatch_stopped:
     .byte 0
+
+.section .rodata.prepared_store,"a",@progbits
+.Lxdg_cache_prefix:
+    .ascii "XDG_CACHE_HOME="
+.Lhome_prefix:
+    .ascii "HOME="
+.Lhirsel_pkg_suffix:
+    .asciz "/hirsel/packages"
+.Ldotcache_pkg_suffix:
+    .asciz "/.cache/hirsel/packages"
+
+.section .text.prepared_store,"ax",@progbits
+# Helper: write IoError into 24-byte or 32-byte sret [r12] from negative errno in rax.
+# Writes [r12]=1, [r12+8]=tag, [r12+16]=errno_or_0. Caller clears [r12+24] if 32-byte sret.
+.Lps_write_io_err:
+    neg rax
+    mov qword ptr [r12], 1
+    mov qword ptr [r12 + 16], 0
+    cmp rax, 2
+    je .Lps_err_not_found
+    cmp rax, 1
+    je .Lps_err_denied
+    cmp rax, 13
+    je .Lps_err_denied
+    cmp rax, 18
+    je .Lps_err_denied
+    cmp rax, 20
+    je .Lps_err_denied
+    cmp rax, 40
+    je .Lps_err_denied
+    cmp rax, 17
+    je .Lps_err_exists
+    cmp rax, 9
+    je .Lps_err_closed
+    cmp rax, 32
+    je .Lps_err_closed
+    cmp rax, 28
+    je .Lps_err_nospace
+    mov qword ptr [r12 + 8], 4
+    mov [r12 + 16], rax
+    ret
+.Lps_err_not_found:
+    mov qword ptr [r12 + 8], 0
+    ret
+.Lps_err_denied:
+    mov qword ptr [r12 + 8], 1
+    ret
+.Lps_err_exists:
+    mov qword ptr [r12 + 8], 2
+    ret
+.Lps_err_closed:
+    mov qword ptr [r12 + 8], 3
+    ret
+.Lps_err_nospace:
+    mov qword ptr [r12 + 8], 5
+    ret
+
+# Open an existing directory read-only (O_PATH | O_DIRECTORY | O_CLOEXEC, READ_ONLY_DIR bit)
+# and return (Dir, st_dev, st_ino). rdi = *Bytes, rsi = sret.
+.globl prepared_open_readonly_dir
+.hidden prepared_open_readonly_dir
+.type prepared_open_readonly_dir,@function
+prepared_open_readonly_dir:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4192
+    mov r12, rsi
+    mov r13, [rdi]
+    mov r14, [rdi + 8]
+    test r14, r14
+    jz .Lord_denied
+    cmp r14, 4096
+    jae .Lord_nametoolong
+    xor ecx, ecx
+.Lord_copy:
+    movzx eax, byte ptr [r13 + rcx]
+    test eax, eax
+    jz .Lord_denied
+    mov byte ptr [rsp + rcx], al
+    inc rcx
+    cmp rcx, r14
+    jb .Lord_copy
+    mov byte ptr [rsp + r14], 0
+    lea rdx, [rsp + 4096]
+    mov qword ptr [rdx], 0x290000     # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0
+    mov rdi, -100                     # AT_FDCWD
+    mov rsi, rsp
+    mov r10d, 24
+    mov eax, 437                      # openat2
+    syscall
+    test rax, rax
+    js .Lord_err
+    mov rbx, rax
+    cmp rax, 3
+    jb .Lord_close_denied
+    mov edi, ebx
+    lea rsi, [rsp + 4120]
+    call checker_stat
+    test rax, rax
+    jnz .Lord_close_denied
+    mov eax, dword ptr [rsp + 4120 + 24]
+    and eax, 0xf000
+    cmp eax, 0x4000                   # S_IFDIR
+    jne .Lord_close_notdir
+    bts rbx, 32                       # READ_ONLY_DIR
+    mov qword ptr [r12], 0
+    mov [r12 + 8], rbx
+    mov rax, [rsp + 4120]
+    mov [r12 + 16], rax
+    mov rax, [rsp + 4120 + 8]
+    mov [r12 + 24], rax
+    jmp .Lord_done
+.Lord_close_notdir:
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    mov rax, -20
+    jmp .Lord_err
+.Lord_close_denied:
+    mov edi, ebx
+    mov eax, 3
+    syscall
+.Lord_denied:
+    mov rax, -13
+    jmp .Lord_err
+.Lord_nametoolong:
+    mov rax, -36
+.Lord_err:
+    mov qword ptr [r12 + 24], 0
+    call .Lps_write_io_err
+.Lord_done:
+    add rsp, 4192
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_open_readonly_dir, .-prepared_open_readonly_dir
+
+# Stat a directory beneath base Dir (or "." for base itself) and return (st_dev, st_ino)
+# without retaining any new fd. rdi = sret, rsi = base Dir, rdx = *Bytes.
+.globl prepared_stat_dir
+.hidden prepared_stat_dir
+.type prepared_stat_dir,@function
+prepared_stat_dir:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4192
+    mov r12, rdi
+    mov r15d, esi
+    cmp r15d, 3
+    jb .Lsd_denied
+    mov r13, [rdx]
+    mov r14, [rdx + 8]
+    cmp r14, 1
+    jne .Lsd_sub
+    cmp byte ptr [r13], '.'
+    jne .Lsd_sub
+    mov edi, r15d
+    lea rsi, [rsp + 4120]
+    call checker_stat
+    test rax, rax
+    jnz .Lsd_denied
+    mov eax, dword ptr [rsp + 4120 + 24]
+    and eax, 0xf000
+    cmp eax, 0x4000                   # S_IFDIR
+    jne .Lsd_notdir
+    mov qword ptr [r12], 0
+    mov rax, [rsp + 4120]
+    mov [r12 + 8], rax
+    mov rax, [rsp + 4120 + 8]
+    mov [r12 + 16], rax
+    jmp .Lsd_done
+.Lsd_sub:
+    test r14, r14
+    jz .Lsd_denied
+    cmp r14, 4096
+    jae .Lsd_nametoolong
+    xor ecx, ecx
+.Lsd_copy:
+    movzx eax, byte ptr [r13 + rcx]
+    test eax, eax
+    jz .Lsd_denied
+    mov byte ptr [rsp + rcx], al
+    inc rcx
+    cmp rcx, r14
+    jb .Lsd_copy
+    mov byte ptr [rsp + r14], 0
+    lea rdx, [rsp + 4096]
+    mov qword ptr [rdx], 0x290000     # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0x08    # RESOLVE_BENEATH
+    mov edi, r15d
+    mov rsi, rsp
+    mov r10d, 24
+    mov eax, 437                      # openat2
+    syscall
+    test rax, rax
+    js .Lsd_err
+    mov rbx, rax
+    mov edi, ebx
+    lea rsi, [rsp + 4120]
+    call checker_stat
+    mov r14, rax
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    test r14, r14
+    jnz .Lsd_denied
+    mov eax, dword ptr [rsp + 4120 + 24]
+    and eax, 0xf000
+    cmp eax, 0x4000                   # S_IFDIR
+    jne .Lsd_notdir
+    mov qword ptr [r12], 0
+    mov rax, [rsp + 4120]
+    mov [r12 + 8], rax
+    mov rax, [rsp + 4120 + 8]
+    mov [r12 + 16], rax
+    jmp .Lsd_done
+.Lsd_notdir:
+    mov rax, -20
+    jmp .Lsd_err
+.Lsd_denied:
+    mov rax, -13
+    jmp .Lsd_err
+.Lsd_nametoolong:
+    mov rax, -36
+.Lsd_err:
+    call .Lps_write_io_err
+.Lsd_done:
+    add rsp, 4192
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_stat_dir, .-prepared_stat_dir
+
+# Open default package store per docs/spec/packages.md:641-645:
+# absolute $XDG_CACHE_HOME/hirsel/packages, else absolute $HOME/.cache/hirsel/packages.
+# Returns Error(Other(22)) if neither supplies an absolute path. rdi = sret.
+.globl prepared_open_default_store
+.hidden prepared_open_default_store
+.type prepared_open_default_store,@function
+prepared_open_default_store:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4192
+    mov r12, rdi
+    mov rbx, [rip + prepared_initial_envp]
+    test rbx, rbx
+    jz .Lds_no_base
+.Lds_xdg_loop:
+    mov rdx, [rbx]
+    test rdx, rdx
+    jz .Lds_try_home
+    add rbx, 8
+    mov rdi, rdx
+    lea rsi, [rip + .Lxdg_cache_prefix]
+    mov ecx, 15
+    repe cmpsb
+    jne .Lds_xdg_loop
+    cmp byte ptr [rdi], '/'
+    jne .Lds_xdg_loop
+    xor ecx, ecx
+.Lds_xdg_len:
+    movzx eax, byte ptr [rdi + rcx]
+    test al, al
+    jz .Lds_xdg_ok
+    inc rcx
+    cmp rcx, 3800
+    ja .Lds_xdg_loop
+    jmp .Lds_xdg_len
+.Lds_xdg_ok:
+    mov rsi, rdi
+    mov rdi, rsp
+    rep movsb
+    lea rsi, [rip + .Lhirsel_pkg_suffix]
+    mov ecx, 17                       # "/hirsel/packages\0"
+    rep movsb
+    jmp .Lds_open
+.Lds_try_home:
+    mov rbx, [rip + prepared_initial_envp]
+.Lds_home_loop:
+    mov rdx, [rbx]
+    test rdx, rdx
+    jz .Lds_no_base
+    add rbx, 8
+    mov rdi, rdx
+    lea rsi, [rip + .Lhome_prefix]
+    mov ecx, 5
+    repe cmpsb
+    jne .Lds_home_loop
+    cmp byte ptr [rdi], '/'
+    jne .Lds_home_loop
+    xor ecx, ecx
+.Lds_home_len:
+    movzx eax, byte ptr [rdi + rcx]
+    test al, al
+    jz .Lds_home_ok
+    inc rcx
+    cmp rcx, 3800
+    ja .Lds_home_loop
+    jmp .Lds_home_len
+.Lds_home_ok:
+    mov rsi, rdi
+    mov rdi, rsp
+    rep movsb
+    lea rsi, [rip + .Ldotcache_pkg_suffix]
+    mov ecx, 24                       # "/.cache/hirsel/packages\0"
+    rep movsb
+.Lds_open:
+    lea rdx, [rsp + 4096]
+    mov qword ptr [rdx], 0x290000     # O_PATH | O_DIRECTORY | O_CLOEXEC
+    mov qword ptr [rdx + 8], 0
+    mov qword ptr [rdx + 16], 0
+    mov rdi, -100                     # AT_FDCWD
+    mov rsi, rsp
+    mov r10d, 24
+    mov eax, 437                      # openat2
+    syscall
+    test rax, rax
+    js .Lds_err
+    mov rbx, rax
+    cmp rax, 3
+    jb .Lds_close_denied
+    mov edi, ebx
+    lea rsi, [rsp + 4120]
+    call checker_stat
+    test rax, rax
+    jnz .Lds_close_denied
+    mov eax, dword ptr [rsp + 4120 + 24]
+    and eax, 0xf000
+    cmp eax, 0x4000                   # S_IFDIR
+    jne .Lds_close_notdir
+    bts rbx, 32                       # READ_ONLY_DIR
+    mov qword ptr [r12], 0
+    mov [r12 + 8], rbx
+    mov qword ptr [r12 + 16], 0
+    jmp .Lds_done
+.Lds_close_notdir:
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    mov rax, -20
+    jmp .Lds_err
+.Lds_close_denied:
+    mov edi, ebx
+    mov eax, 3
+    syscall
+    mov rax, -13
+    jmp .Lds_err
+.Lds_no_base:
+    mov rax, -22                      # EINVAL: no absolute XDG_CACHE_HOME/HOME
+.Lds_err:
+    call .Lps_write_io_err
+.Lds_done:
+    add rsp, 4192
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    finish
+.size prepared_open_default_store, .-prepared_open_default_store
 .section .note.GNU-stack,"",@progbits
