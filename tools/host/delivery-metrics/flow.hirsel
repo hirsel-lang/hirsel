@@ -1,0 +1,800 @@
+// The four flow measures, from explicit receipts only. This module reads nothing: report
+// or commit times, Buck actions and T3 activity never become an attempt, an acceptance or
+// a restart here. An item without its start clock is unknown; one without its end evidence
+// is missing; nothing is interpolated. An undated attempt is listed but never enters a
+// dated count. Zero-body and partial attempts never count as executed, and only a `pass`
+// verdict accepts. A receipt that names no lane (a Keynote run whose directory names none)
+// takes the lane of the one laned receipt with the same role, unit, scope and clock, so a
+// replay of it counts once. Build attempts feed measure 1 only.
+
+pub type State: key = Unknown | Missing | Inconsistent | Measured | Ambiguous
+
+pub type Item {
+    lane: String,
+    start: Option[i64],
+    end: Option[i64],
+    state: State
+}
+
+pub type Attempt {
+    lane: Option[String],
+    at: Option[i64],
+    outcome: String,
+    kind: String,
+    intended: Option[u64],
+    executed: Option[u64],
+    unit: Option[String],
+    scope: Option[String],
+    role: Option[String]
+}
+
+/// What one attempt shows. Only `executed` ran every intended test body.
+fn classify(outcome: String, intended: Option[u64], executed: Option[u64]) -> String {
+    if executed == Some(0u64) {
+        return "zero-body"
+    }
+    let (Some(i), Some(e)) = (intended, executed) else {
+        return "missing"
+    }
+    if i == 0 {
+        return "missing"
+    }
+    if outcome == "partial" {
+        return "partial"
+    }
+    if e >= i {
+        "executed"
+    } else {
+        "partial"
+    }
+}
+
+pub fn attempt(r: receipts.Receipt) -> Attempt {
+    let outcome = option.unwrap_or(clone(r.outcome), "")
+    Attempt(
+        lane: clone(r.lane),
+        at: r.at,
+        kind: classify(outcome, r.intended, r.executed),
+        outcome: outcome,
+        intended: r.intended,
+        executed: r.executed,
+        unit: clone(r.unit),
+        scope: clone(r.scope),
+        role: clone(r.role),
+    )
+}
+
+fn opt(v: Option[String]) -> String {
+    match v {
+        Some(s) => "s\(string.byte_len(s)):\(s)",
+        None => "-",
+    }
+}
+
+fn opt_at(v: Option[i64]) -> String {
+    match v {
+        Some(n) => "\(n)",
+        None => "-",
+    }
+}
+
+fn clock_key(a: Attempt) -> String {
+    "\(opt(a.role)) \(opt(a.unit)) \(opt(a.scope)) \(opt_at(a.at))"
+}
+
+fn result_key(a: Attempt) -> String {
+    "\(a.outcome) \(a.kind) \(opt_at(match a.intended { Some(n) => Some(int.truncate(n)), None => None })) \(opt_at(match a.executed { Some(n) => Some(int.truncate(n)), None => None }))"
+}
+
+pub type Deduped {
+    kept: List[Attempt],
+    duplicates: u64,
+    conflicting: u64
+}
+
+/// One attempt per (lane, role, unit, scope, clock). An identical repeat is dropped;
+/// attempts that share the key but disagree all leave the counts (fail closed).
+pub fn dedupe(attempts: List[Attempt]) -> Deduped {
+    let mut laned: Map[String, List[String]] = map.new()
+    for a in attempts {
+        let Some(l) = a.lane else {
+            continue
+        }
+        let k = clock_key(a)
+        if let None = map.get(laned, k) {
+            map.insert(mut laned, clone(k), list.new())
+        }
+        let _ = map.update(
+            mut laned,
+            k,
+            fn(mut ls: List[String]) {
+                let mut seen = false
+                for x in ls {
+                    if x == l {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    list.push(mut ls, clone(l))
+                }
+            },
+        )
+    }
+    let mut order: List[String] = list.new()
+    let mut groups: Map[String, List[Attempt]] = map.new()
+    for a in attempts {
+        let mut b = clone(a)
+        if let None = b.lane {
+            if let Some(ls) = map.get(laned, clock_key(a)) {
+                if list.len(ls) == 1 {
+                    b.lane = Some(clone(ls[0]))
+                }
+            }
+        }
+        let k = "\(opt(b.lane)) \(clock_key(b))"
+        if let None = map.get(groups, k) {
+            list.push(mut order, clone(k))
+            map.insert(mut groups, clone(k), list.new())
+        }
+        let _ = map.update(
+            mut groups,
+            k,
+            fn(mut g: List[Attempt]) {
+                list.push(mut g, clone(b))
+            },
+        )
+    }
+    let mut kept: List[Attempt] = list.new()
+    let mut duplicates: u64 = 0
+    let mut conflicting: u64 = 0
+    for k in order {
+        let Some(g) = map.get(groups, k) else {
+            continue
+        }
+        let first = result_key(g[0])
+        let mut same = true
+        for a in g {
+            if result_key(a) != first {
+                same = false
+            }
+        }
+        if same {
+            list.push(mut kept, clone(g[0]))
+            duplicates += list.len(g) - 1
+        } else {
+            conflicting += list.len(g)
+        }
+    }
+    Deduped(kept: take kept, duplicates: duplicates, conflicting: conflicting)
+}
+
+pub fn item(take lane: String, start: Option[i64], end: Option[i64]) -> Item {
+    let state = match (start, end) {
+        (None, _) => Unknown,
+        (Some(_), None) => Missing,
+        (Some(s), Some(e)) => if e < s {
+            Inconsistent
+        } else {
+            Measured
+        },
+    }
+    Item(lane: lane, start: start, end: end, state: state)
+}
+
+fn first(moments: List[Option[i64]], start: Option[i64]) -> Option[i64] {
+    let mut best: Option[i64] = None
+    for m in moments {
+        let Some(t) = m else {
+            continue
+        }
+        if let Some(s) = start {
+            if t < s {
+                continue
+            }
+        }
+        best = match best {
+            Some(b) => if t < b {
+                Some(t)
+            } else {
+                Some(b)
+            },
+            None => Some(t),
+        }
+    }
+    best
+}
+
+pub fn inside(moment: Option[i64], lo: i64, hi: i64) -> bool {
+    match moment {
+        Some(t) => lo <= t && t < hi,
+        None => false,
+    }
+}
+
+fn before(a: String, b: String) -> Order {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+}
+
+fn add_lane(mut lanes: List[String], l: String) {
+    for x in lanes {
+        if x == l {
+            return
+        }
+    }
+    list.push(mut lanes, clone(l))
+}
+
+/// Lanes approved in the day, plus build lanes started in the day without an approval
+/// clock. Working = the lane's first fully executed passing build attempt at or after
+/// approval. `approvals` holds one clock per lane, None where two receipts disagree.
+pub fn approval_to_working(
+    lo: i64,
+    hi: i64,
+    approvals: List[(String, Option[i64])],
+    attempts: List[Attempt],
+    build_lanes: List[String],
+) -> List[Item] {
+    let mut lanes: List[String] = list.new()
+    for l in build_lanes {
+        add_lane(mut lanes, l)
+    }
+    for (l, at) in approvals {
+        if inside(at, lo, hi) {
+            add_lane(mut lanes, l)
+        }
+    }
+    list.sort_stable(mut lanes, before)
+    let mut items: List[Item] = list.new()
+    for lane in lanes {
+        let mut start: Option[i64] = None
+        for (l, at) in approvals {
+            if l == lane {
+                start = at
+            }
+        }
+        if let Some(_) = start {
+            if !inside(start, lo, hi) {
+                continue
+            }
+        }
+        let mut passes: List[Option[i64]] = list.new()
+        for a in attempts {
+            if a.lane == Some(clone(lane))
+                && a.role == Some("build")
+                && a.outcome == "pass"
+                && a.kind == "executed" {
+                list.push(mut passes, a.at)
+            }
+        }
+        list.push(mut items, item(clone(lane), start, first(passes, start)))
+    }
+    take items
+}
+
+/// A landing that names a consumer lane: when origin/main first held it, and the clocks of
+/// the consumer's pass verdicts whose tested tip holds the landing.
+pub type Landing {
+    lane: Option[String],
+    consumer: String,
+    at: Option[i64],
+    accepted: List[i64]
+}
+
+/// A verdict accepts a landing only when it is a pass on the named consumer lane, that
+/// lane differs from the landing lane and is a lane T3 knows, and its tip holds the SHA.
+pub fn landing_to_acceptance(
+    lo: i64,
+    hi: i64,
+    landings: List[Landing],
+    known_lanes: List[String],
+) -> List[Item] {
+    let mut items: List[Item] = list.new()
+    for l in landings {
+        if let Some(_) = l.at {
+            if !inside(l.at, lo, hi) {
+                continue
+            }
+        }
+        let mut ok = false
+        for k in known_lanes {
+            if k == l.consumer {
+                ok = true
+            }
+        }
+        if l.lane == Some(clone(l.consumer)) {
+            ok = false
+        }
+        let mut stamps: List[Option[i64]] = list.new()
+        if ok {
+            for s in l.accepted {
+                list.push(mut stamps, Some(s))
+            }
+        }
+        let lane = option.unwrap_or(clone(l.lane), "-")
+        list.push(mut items, item(take lane, l.at, first(stamps, l.at)))
+    }
+    take items
+}
+
+pub type Clear {
+    lane: String,
+    at: Option[i64],
+    id: Option[String]
+}
+
+pub type Restart {
+    lane: String,
+    at: Option[i64],
+    clears: Option[String]
+}
+
+fn has(xs: List[u64], x: u64) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+fn ended(ends: List[(u64, i64)], n: u64) -> Option[i64] {
+    for (k, t) in ends {
+        if k == n {
+            return Some(t)
+        }
+    }
+    None
+}
+
+/// Matching is one to one and fails closed. A linked restart answers its named clear
+/// only when that clear id is unique, no other restart names it, and both are on the same
+/// consumer lane; a reused clear id or a clear named by two restarts is ambiguous. An
+/// unlinked restart answers the one open clear of its lane at or before it; with two or
+/// more open clears it answers none, and those stay ambiguous. Returns the items and the
+/// restarts left unmatched.
+pub fn cleared_to_restart(
+    lo: i64,
+    hi: i64,
+    clears: List[Clear],
+    restarts: List[Restart],
+) -> (List[Item], u64) {
+    let nc = list.len(clears)
+    let nr = list.len(restarts)
+    let mut ambiguous: List[u64] = list.new()
+    for n in 0u64 .. nc {
+        let Some(id) = clears[n].id else {
+            continue
+        }
+        for m in 0u64 .. nc {
+            if m != n && clears[m].id == Some(clone(id)) {
+                list.push(mut ambiguous, n)
+            }
+        }
+    }
+    let mut ends: List[(u64, i64)] = list.new()
+    let mut used: List[u64] = list.new()
+    let mut linked: List[u64] = list.new()
+    // Each claimed clear id once, in the order restarts first name it.
+    let mut claimed: List[String] = list.new()
+    for r in restarts {
+        let Some(cid) = r.clears else {
+            continue
+        }
+        let mut seen = false
+        for c in claimed {
+            if c == cid {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut claimed, clone(cid))
+        }
+    }
+    for cid in claimed {
+        let mut ns: List[u64] = list.new()
+        for n in 0u64 .. nc {
+            if clears[n].id == Some(clone(cid)) {
+                list.push(mut ns, n)
+            }
+        }
+        for n in ns {
+            list.push(mut linked, n)
+        }
+        if list.len(ns) != 1 {
+            continue
+        }
+        let n = ns[0]
+        let mut rs: List[u64] = list.new()
+        for r in 0u64 .. nr {
+            if restarts[r].clears == Some(clone(cid)) {
+                list.push(mut rs, r)
+            }
+        }
+        if list.len(rs) > 1 {
+            list.push(mut ambiguous, n)
+            continue
+        }
+        let s = restarts[rs[0]]
+        let c = clears[n]
+        if let (Some(sa), Some(ca)) = (s.at, c.at) {
+            if s.lane == c.lane && sa >= ca {
+                list.push(mut ends, (n, sa))
+                list.push(mut used, rs[0])
+            }
+        }
+    }
+    let mut queue: List[u64] = list.new()
+    for r in 0u64 .. nr {
+        list.push(mut queue, r)
+    }
+    list.sort_stable(
+        mut queue,
+        fn(a: u64, b: u64) -> Order {
+            match (restarts[a].at, restarts[b].at) {
+                (Some(x), Some(y)) => order.compare(x, y),
+                (Some(_), None) => Less,
+                (None, Some(_)) => Greater,
+                (None, None) => Equal,
+            }
+        },
+    )
+    for r in queue {
+        let s = restarts[r]
+        if has(used, r) {
+            continue
+        }
+        if let Some(_) = s.clears {
+            continue
+        }
+        let Some(sa) = s.at else {
+            continue
+        }
+        let mut open: List[u64] = list.new()
+        for n in 0u64 .. nc {
+            let c = clears[n]
+            let Some(ca) = c.at else {
+                continue
+            }
+            if c.lane == s.lane && !has(linked, n) && !has(ambiguous, n) && ca <= sa {
+                if let None = ended(ends, n) {
+                    list.push(mut open, n)
+                }
+            }
+        }
+        if list.len(open) == 1 {
+            list.push(mut ends, (open[0], sa))
+            list.push(mut used, r)
+        } else if list.len(open) > 1 {
+            for n in open {
+                list.push(mut ambiguous, n)
+            }
+        }
+    }
+    let mut idx: List[u64] = list.new()
+    for n in 0u64 .. nc {
+        list.push(mut idx, n)
+    }
+    list.sort_stable(
+        mut idx,
+        fn(a: u64, b: u64) -> Order {
+            before(clears[a].lane, clears[b].lane)
+        },
+    )
+    let mut items: List[Item] = list.new()
+    for n in idx {
+        let c = clears[n]
+        if let Some(_) = c.at {
+            if !inside(c.at, lo, hi) {
+                continue
+            }
+        }
+        let end = ended(ends, n)
+        let mut i = item(clone(c.lane), c.at, end)
+        if has(ambiguous, n) {
+            if let None = end {
+                i.state = Ambiguous
+            }
+        }
+        list.push(mut items, take i)
+    }
+    (take items, nr - list.len(used))
+}
+
+pub type Unit {
+    name: String,
+    attempts: u64,
+    executed: u64,
+    partial: u64,
+    missing: u64,
+    zero_body: u64,
+    intended: u64,
+    bodies: u64
+}
+
+pub type Share {
+    runs: u64,
+    unrecorded: u64,
+    units: List[Unit],
+    undated: u64,
+    undated_units: List[String],
+    duplicates: u64,
+    conflicting: u64,
+    build: u64,
+    unattributed: u64,
+    whole: bool,
+    executed: u64,
+    known: u64
+}
+
+/// `verify_runs`: lane -> T3 verification runs completed in the day. Only verify attempts
+/// count. A run is covered only by a dated attempt of its lane; attempts of one lane at one
+/// clock are one run. Runs never become attempts.
+pub fn attempt_share(
+    lo: i64,
+    hi: i64,
+    attempts: List[Attempt],
+    verify_runs: List[(String, u64)],
+) -> Share {
+    let mut verify: List[Attempt] = list.new()
+    let mut build: u64 = 0
+    let mut unattributed: u64 = 0
+    for a in attempts {
+        match a.role {
+            Some(r) => if r == "verify" {
+                list.push(mut verify, clone(a))
+            } else if r == "build" {
+                build += 1
+            },
+            None => {
+                unattributed += 1
+            },
+        }
+    }
+    let d = dedupe(verify)
+    let mut units: List[Unit] = list.new()
+    let mut undated: u64 = 0
+    let mut undated_units: List[String] = list.new()
+    let mut clocks: List[(Option[String], i64)] = list.new()
+    for a in d.kept {
+        let unit = option.unwrap_or(clone(a.unit), "unstated")
+        let Some(t) = a.at else {
+            undated += 1
+            add_lane(mut undated_units, unit)
+            continue
+        }
+        if !inside(a.at, lo, hi) {
+            continue
+        }
+        let mut found = list.len(units)
+        for i in 0u64 .. list.len(units) {
+            if units[i].name == unit {
+                found = i
+            }
+        }
+        if found == list.len(units) {
+            list.push(
+                mut units,
+                Unit(
+                    name: clone(unit),
+                    attempts: 0,
+                    executed: 0,
+                    partial: 0,
+                    missing: 0,
+                    zero_body: 0,
+                    intended: 0,
+                    bodies: 0,
+                ),
+            )
+        }
+        units[found].attempts += 1
+        if a.kind == "executed" {
+            units[found].executed += 1
+        } else if a.kind == "partial" {
+            units[found].partial += 1
+        } else if a.kind == "missing" {
+            units[found].missing += 1
+        } else if a.kind == "zero-body" {
+            units[found].zero_body += 1
+        }
+        if let Some(i) = a.intended {
+            units[found].intended += i
+        }
+        if a.kind == "executed" || a.kind == "partial" {
+            let (Some(i), Some(e)) = (a.intended, a.executed) else {
+                continue
+            }
+            units[found].bodies += if e < i {
+                e
+            } else {
+                i
+            }
+        }
+        let mut seen = false
+        for (l, c) in clocks {
+            if l == a.lane && c == t {
+                seen = true
+            }
+        }
+        if !seen {
+            list.push(mut clocks, (clone(a.lane), t))
+        }
+    }
+    list.sort_stable(
+        mut units,
+        fn(a: Unit, b: Unit) -> Order {
+            before(a.name, b.name)
+        },
+    )
+    list.sort_stable(mut undated_units, before)
+    let mut runs: u64 = 0
+    let mut unrecorded: u64 = 0
+    for (lane, n) in verify_runs {
+        runs += n
+        let mut covered: u64 = 0
+        for (l, _) in clocks {
+            if l == Some(clone(lane)) {
+                covered += 1
+            }
+        }
+        if n > covered {
+            unrecorded += n - covered
+        }
+    }
+    let mut executed: u64 = 0
+    let mut known: u64 = 0
+    for u in units {
+        executed += u.executed
+        known += u.attempts - u.missing
+    }
+    let whole = runs > 0
+        && unrecorded == 0
+        && d.conflicting == 0
+        && list.len(units) == 1
+        && units[0].name != "unstated"
+        && known > 0
+    Share(
+        runs: runs,
+        unrecorded: unrecorded,
+        units: take units,
+        undated: undated,
+        undated_units: take undated_units,
+        duplicates: d.duplicates,
+        conflicting: d.conflicting,
+        build: build,
+        unattributed: unattributed,
+        whole: whole,
+        executed: executed,
+        known: known,
+    )
+}
+
+/// `num / den` rounded half to even.
+pub fn round_div(num: i64, den: i64) -> i64 {
+    let q = int.div_floor(num, den)
+    let r = num - q * den
+    if 2 * r > den || (2 * r == den && int.rem_euclid(q, 2) == 1) {
+        q + 1
+    } else {
+        q
+    }
+}
+
+fn duration_of(minutes: i64) -> String {
+    if minutes < 60 {
+        "\(minutes)m"
+    } else {
+        let rest = minutes % 60
+        if rest < 10 {
+            "\(minutes / 60)h0\(rest)m"
+        } else {
+            "\(minutes / 60)h\(rest)m"
+        }
+    }
+}
+
+/// Measured spans in minutes, rounded half to even.
+pub fn measured_minutes(i: Item) -> Option[i64] {
+    if i.state != Measured {
+        return None
+    }
+    let (Some(s), Some(e)) = (i.start, i.end) else {
+        return None
+    }
+    Some(round_div(e - s, clock.MINUTE_NS))
+}
+
+fn state_count(items: List[Item], s: State) -> u64 {
+    let mut n: u64 = 0
+    for i in items {
+        if i.state == s {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn describe(
+    name: String,
+    items: List[Item],
+    start_word: String,
+    end_word: String,
+    extra: String,
+) -> String {
+    let mut spans: List[i64] = list.new()
+    let mut lanes = string.new()
+    for i in items {
+        if i.state != Measured {
+            continue
+        }
+        let (Some(s), Some(e)) = (i.start, i.end) else {
+            continue
+        }
+        list.push(mut spans, e - s)
+        let sep = if string.is_empty(lanes) {
+            " ["
+        } else {
+            ", "
+        }
+        string.push(mut lanes, sep)
+        string.push(mut lanes, "\(i.lane) \(duration_of(round_div(e - s, clock.MINUTE_NS)))")
+    }
+    if !string.is_empty(lanes) {
+        string.push(mut lanes, "]")
+    }
+    let mut stat = string.new()
+    let m = list.len(spans)
+    if m > 0 {
+        let mut sorted = clone(spans)
+        list.sort_ordered(mut sorted)
+        // The median of an even count is the mean of the middle two, rounded once.
+        let median = if m % 2 == 1 {
+            round_div(sorted[m / 2], clock.MINUTE_NS)
+        } else {
+            round_div(sorted[m / 2 - 1] + sorted[m / 2], 2 * clock.MINUTE_NS)
+        }
+        stat = ", median \(duration_of(median)), max \(duration_of(round_div(sorted[m - 1], clock.MINUTE_NS)))"
+    }
+    let amb = state_count(items, Ambiguous)
+    let amb_text = if amb > 0 {
+        ", ambiguous \(amb)"
+    } else {
+        ""
+    }
+    "flow \(name): n=\(list.len(items)), measured \(m)\(stat), unknown \(state_count(items, Unknown)) (no \(start_word) clock), missing \(state_count(items, Missing)) (no \(end_word)), inconsistent \(state_count(items, Inconsistent))\(amb_text)\(extra)\(lanes)"
+}
+
+pub fn percent(s: Share) -> Option[u64] {
+    if !s.whole {
+        return None
+    }
+    let p: i64 = round_div(int.truncate(100 * s.executed), int.truncate(s.known))
+    Some(int.truncate(p))
+}
+
+pub fn describe_share(s: Share) -> String {
+    let head = match percent(s) {
+        Some(p) => "\(s.executed)/\(s.known) = \(p)% (every T3 verification run recorded)",
+        None => "no overall share (\(s.unrecorded) of \(s.runs) T3 verification runs without an explicit attempt record)",
+    }
+    let mut parts: List[String] = list.new()
+    let mut dated: u64 = 0
+    for u in s.units {
+        dated += u.attempts
+        list.push(
+            mut parts, "\(u.name): \(u.attempts) attempts, executed \(u.executed), partial \(u.partial), cached 0, zero-body \(u.zero_body), compile-only 0, missing \(u.missing), bodies \(u.bodies)/\(u.intended)",
+        )
+    }
+    let mut units = string.new()
+    if !list.is_empty(parts) {
+        string.push(mut units, " [")
+        string.join(mut units, parts, "; ")
+        string.push(mut units, "]")
+    }
+    let mut undated = string.new()
+    if s.undated > 0 {
+        string.push(mut undated, " (")
+        string.join(mut undated, s.undated_units, ", ")
+        string.push(mut undated, ")")
+    }
+    "flow verification attempts that executed the intended tests: \(head); dated attempts \(dated)\(units); undated \(s.undated)\(undated) (outside dated counts); duplicates dropped \(s.duplicates), conflicting \(s.conflicting); build attempts excluded \(s.build), unattributed \(s.unattributed)"
+}

@@ -1,0 +1,211 @@
+// Remote worker-minutes of the day from the retained `test-filter` and `accept` Buck event
+// logs. An execution counts on the day it started; a log counts when its run began before
+// the day ended and it was written during or after the day. A log whose `.lock` a writer
+// holds is skipped, as its reader in tools/buck2/event_logs.py does, and the shared lock is
+// held while a log is read so rotation cannot remove it underneath. A log cut short by a
+// killed run counts its complete events and is reported as truncated.
+
+pub type Tally {
+    kind: String,
+    logs: u64,
+    truncated: u64,
+    in_use: u64,
+    unreadable: u64,
+    misses: u64,
+    hits: u64,
+    exec_us: u64
+}
+
+fn tally_of(mut tallies: List[Tally], kind: String) -> u64 {
+    for i in 0u64 .. list.len(tallies) {
+        if tallies[i].kind == kind {
+            return i
+        }
+    }
+    list.push(
+        mut tallies,
+        Tally(
+            kind: clone(kind),
+            logs: 0,
+            truncated: 0,
+            in_use: 0,
+            unreadable: 0,
+            misses: 0,
+            hits: 0,
+            exec_us: 0,
+        ),
+    )
+    list.len(tallies) - 1
+}
+
+fn before(a: String, b: String) -> Order {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+}
+
+pub type Got = Read(buck.Read) | InUse | Unreadable
+
+/// Reads one log under a shared hold of its `.lock`, when one exists.
+fn read_log(
+    root: Dir,
+    path: String,
+    kind: String,
+    mut compressed: Bytes,
+    mut buf: Bytes,
+    mut out: List[buck.Execution],
+) -> Got waits {
+    let lock_path = "\(path).lock"
+    let mut held: Option[HostFile] = None
+    if let Ok(_) = std.dir.stat(root, lock_path) {
+        match std.file.open(root, lock_path, Read) {
+            Ok(f) => {
+                let mut lf = take f
+                match host.try_lock_shared(mut lf) {
+                    Ok(true) => {
+                        held = Some(take lf)
+                    },
+                    Ok(false) => {
+                        let _ = std.file.close(take lf)
+                        return InUse
+                    }
+                    Error(_) => {
+                        let _ = std.file.close(take lf)
+                        return Unreadable
+                    }
+                }
+            }
+            // Rotation removed the lock and its log between listing and reading.
+            Error(_) => return Unreadable,
+        }
+    }
+    list.clear(mut compressed)
+    let got = match std.file.read(root, mut compressed, path) {
+        Ok(()) => match buck.executions(compressed, kind, mut buf, mut out) {
+            Ok(r) => Read(r),
+            Error(_) => Unreadable,
+        },
+        Error(_) => Unreadable,
+    }
+    if let Some(f) = take held {
+        let mut lf = take f
+        let _ = host.unlock(mut lf)
+        let _ = std.file.close(take lf)
+    }
+    got
+}
+
+/// Per log kind, the remote executions that started in [lo, hi), each counted once.
+pub fn day(root: Dir, events: String, lo: i64, hi: i64) -> List[Tally] waits {
+    let mut paths: List[String] = list.new()
+    let _ = std.dir.glob(root, mut paths, "\(events)/*-test-filter*.pb.zst")
+    let _ = std.dir.glob(root, mut paths, "\(events)/*-accept-*.pb.zst")
+    list.sort_stable(mut paths, before)
+    let mut tallies: List[Tally] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    let mut compressed: Bytes = list.new()
+    let mut buf: Bytes = list.new()
+    let mut found: List[buck.Execution] = list.new()
+    let lo_s = int.div_floor(lo, 1000000000)
+    let hi_s = int.div_floor(hi, 1000000000)
+    let prefix = "\(events)/"
+    let mut last = string.new()
+    for path in paths {
+        if path == last {
+            continue
+        }
+        last = clone(path)
+        let Some(name) = string.strip_prefix(path, prefix) else {
+            continue
+        }
+        let Some(kind) = buck.kind_of(name) else {
+            continue
+        }
+        let Some(started) = buck.started_ns(name) else {
+            continue
+        }
+        let narrowed: Option[i64] = int.try_narrow(started)
+        let started_i: i64 = match narrowed {
+            Some(v) => v,
+            None => continue,
+        }
+        if started_i >= hi {
+            continue
+        }
+        let Ok(st) = std.dir.stat(root, path) else {
+            continue
+        }
+        if st.modified_ns < lo {
+            continue
+        }
+        let t = tally_of(mut tallies, kind)
+        tallies[t].logs += 1
+        list.clear(mut found)
+        match read_log(root, path, kind, mut compressed, mut buf, mut found) {
+            Read(Whole) => {}
+            Read(Truncated) => {
+                tallies[t].truncated += 1
+            }
+            InUse => {
+                tallies[t].in_use += 1
+                continue
+            }
+            Unreadable => {
+                tallies[t].unreadable += 1
+                continue
+            }
+        }
+        for e in found {
+            if e.start_s < lo_s || e.start_s >= hi_s {
+                continue
+            }
+            if let Some(_) = map.get(seen, e.key) {
+                continue
+            }
+            map.insert(mut seen, clone(e.key), true)
+            if e.cached {
+                tallies[t].hits += 1
+            } else {
+                tallies[t].misses += 1
+                tallies[t].exec_us += e.exec_us
+            }
+        }
+    }
+    list.sort_stable(
+        mut tallies,
+        fn(a: Tally, b: Tally) -> Order {
+            before(a.kind, b.kind)
+        },
+    )
+    take tallies
+}
+
+/// Minutes with three decimals, rounded half to even: `51.255`.
+pub fn minutes_text(us: u64) -> String {
+    let q = us / 60000
+    let r = us - q * 60000
+    let thousandths = if 2 * r > 60000 || (2 * r == 60000 && q % 2 == 1) {
+        q + 1
+    } else {
+        q
+    }
+    let mut out = "\(thousandths / 1000)."
+    string.push_uint(mut out, thousandths % 1000, 10, 3, '0')
+    out
+}
+
+/// The readout line of one kind, indented under the day.
+pub fn line(t: Tally) -> String {
+    let mut logs = "\(t.logs) logs"
+    if t.truncated > 0 {
+        string.push(mut logs, ", \(t.truncated) truncated")
+    }
+    if t.in_use > 0 {
+        string.push(mut logs, ", \(t.in_use) in use and skipped")
+    }
+    if t.unreadable > 0 {
+        string.push(mut logs, ", \(t.unreadable) unreadable")
+    }
+    if t.misses + t.hits == 0 {
+        return "  \(t.kind) remote worker-minutes unknown (no remote execution started in the day; \(logs))"
+    }
+    "  \(t.kind) observed remote worker-minutes \(minutes_text(t.exec_us)) (\(t.misses) executions, \(t.hits) cache hits; \(logs); retained events only)"
+}

@@ -1,0 +1,649 @@
+// One Berlin day's delivery readout: reports changed, verification handbacks, remote
+// worker-minutes and the four flow measures. Every clock comes from a receipt, origin/main
+// or T3's run times, and anything without one prints as unknown.
+
+pub const MAIN: String = "origin/main"
+
+/// `repo` is the absolute Git checkout to read origin/main from. `home`, `briefs` (the
+/// operations checkout), `keynote` (the keynote2 results directory) and evidence paths are
+/// relative to the root directory (no leading `/`).
+pub type Inputs {
+    date: std.time.Date,
+    repo: String,
+    home: String,
+    briefs: String,
+    keynote: String,
+    auto: bool,
+    evidence: List[String]
+}
+
+pub type Evidence {
+    auto: bool,
+    files: u64,
+    leases: u64,
+    skipped: List[String],
+    refused: List[String],
+    explicit: u64,
+    records: u64,
+    duplicates: u64,
+    conflicts: List[(String, u64)]
+}
+
+pub type Coverage {
+    total: u64,
+    receipted: u64,
+    named: u64
+}
+
+pub type Readout {
+    date: String,
+    zone: String,
+    origin: Option[String],
+    reports: List[String],
+    handbacks: List[String],
+    worker: List[worker.Tally],
+    evidence: Option[Evidence],
+    approval: List[flow.Item],
+    acceptance: List[flow.Item],
+    not_pass: u64,
+    landings: Coverage,
+    restart: List[flow.Item],
+    unmatched: u64,
+    share: flow.Share
+}
+
+fn before(a: String, b: String) -> Order {
+    list.compare_bytes(string.as_bytes(a), string.as_bytes(b))
+}
+
+fn add(mut xs: List[String], x: String) {
+    for y in xs {
+        if y == x {
+            return
+        }
+    }
+    list.push(mut xs, clone(x))
+}
+
+fn git(x: Exec, repo: String, argv: List[String]) -> Option[String] waits {
+    run.git(x, repo, argv)
+}
+
+fn resolve(x: Exec, repo: String, sha: String) -> Option[String] waits {
+    git(x, repo, ["rev-parse", "--verify", "-q", "\(sha)^{commit}"])
+}
+
+fn contains(x: Exec, repo: String, newer: String, older: String) -> bool waits {
+    match git(x, repo, ["merge-base", "--is-ancestor", clone(older), clone(newer)]) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn words(s: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at: u64 = 0
+    while let Some((line, next)) = string.next_line(s, at) {
+        at = next
+        let w = string.trim(line)
+        if !string.is_empty(w) {
+            list.push(mut out, string.from(w))
+        }
+    }
+    take out
+}
+
+/// When origin/main first held the commit: the commit itself when it is on main's
+/// first-parent chain, else the merge that brought it in.
+fn landing(x: Exec, repo: String, sha: String) -> Option[i64] waits {
+    let Some(full) = resolve(x, repo, sha) else {
+        return None
+    }
+    if !contains(x, repo, MAIN, full) {
+        return None
+    }
+    let after = words(option.unwrap_or(
+        git(x, repo, ["rev-list", "--first-parent", "--ancestry-path", "\(full)..\(MAIN)"]),
+        "",
+    ))
+    let mut first = if list.is_empty(after) {
+        clone(full)
+    } else {
+        clone(after[list.len(after) - 1])
+    }
+    if !list.is_empty(after) {
+        if git(x, repo, ["rev-parse", "\(first)^1"]) == Some(clone(full)) {
+            first = clone(full)
+        }
+    }
+    let Some(stamp) = git(x, repo, ["show", "-s", "--format=%cI", first]) else {
+        return None
+    }
+    clock.parse(stamp)
+}
+
+fn reports(root: Dir, briefs: String, lo: i64, hi: i64) -> List[String] waits {
+    let mut paths: List[String] = list.new()
+    let _ = std.dir.glob(root, mut paths, "\(briefs)/http-front-verification-g57/*.md")
+    let _ = std.dir.glob(root, mut paths, "\(briefs)/designs-2*/*.md")
+    let mut found: List[String] = list.new()
+    for p in paths {
+        let name = match string.rsplit_once(p, "/") {
+            Some((_, n)) => string.from(n),
+            None => clone(p),
+        }
+        if !string.starts_with(name, "VERIFICATION-") && !string.starts_with(name, "REPORT.") {
+            continue
+        }
+        let Ok(st) = std.dir.stat(root, p) else {
+            continue
+        }
+        if lo <= st.modified_ns && st.modified_ns < hi {
+            add(mut found, "/\(p)")
+        }
+    }
+    list.sort_stable(mut found, before)
+    take found
+}
+
+fn read_text(root: Dir, path: String) -> Option[String] waits {
+    let mut raw: Bytes = list.new()
+    if let Error(_) = std.file.read(root, mut raw, path) {
+        return None
+    }
+    Some(string.lossy_utf8(raw))
+}
+
+/// Receipts from flow-evidence/*.jsonl (bad lines refused and listed), the Keynote lease
+/// logs and the explicit files (a bad line is an error), with replays reconciled.
+fn gather(root: Dir, q: Inputs) -> Result[(receipts.Reconciled, Option[Evidence]), String] waits {
+    let mut records: List[receipts.Receipt] = list.new()
+    let mut e = Evidence(
+        auto: q.auto,
+        files: 0,
+        leases: 0,
+        skipped: list.new(),
+        refused: list.new(),
+        explicit: list.len(q.evidence),
+        records: 0,
+        duplicates: 0,
+        conflicts: list.new(),
+    )
+    if q.auto {
+        let mut files: List[String] = list.new()
+        let _ = std.dir.glob(
+            root,
+            mut files, "\(q.home)/.cache/hirsel-scratch/flow-evidence/*.jsonl",
+        )
+        list.sort_stable(mut files, before)
+        for f in files {
+            e.files += 1
+            let Some(text) = read_text(root, f) else {
+                list.push(mut e.refused, "/\(f): unreadable")
+                continue
+            }
+            let _ = receipts.parse_lines(text, "/\(f)", false, mut records, mut e.refused)
+        }
+        for name in keynote.runs(root, q.keynote) {
+            match keynote.lease(root, q.keynote, name) {
+                Found(r) => {
+                    list.push(mut records, take r)
+                    e.leases += 1
+                }
+                Skipped(why) => list.push(mut e.skipped, "\(name): \(why)"),
+            }
+        }
+    }
+    for f in q.evidence {
+        let Some(text) = read_text(root, f) else {
+            return Error("/\(f): unreadable")
+        }
+        let mut ignored: List[String] = list.new()
+        receipts.parse_lines(text, "/\(f)", true, mut records, mut ignored)?
+    }
+    e.records = list.len(records)
+    let rec = receipts.reconcile(take records)
+    e.duplicates = rec.duplicates
+    e.conflicts = clone(rec.conflicts)
+    let shown = if q.auto || e.explicit > 0 {
+        Some(take e)
+    } else {
+        None
+    }
+    Ok((take rec, take shown))
+}
+
+/// The day's first-parent origin/main commits, and how many a landing receipt covers and
+/// how many of those name a consumer. A receipt covers base..sha, or its SHA without a base.
+fn coverage(
+    x: Exec,
+    repo: String,
+    kept: List[receipts.Receipt],
+    lo: i64,
+    hi: i64,
+) -> Coverage waits {
+    let listed = git(
+        x,
+        repo,
+        [
+            "rev-list",
+            "--first-parent", "--since=\(clock.iso_berlin(lo))", "--until=\(clock.iso_berlin(hi))",
+            MAIN,
+        ],
+    )
+    let day = words(option.unwrap_or(take listed, ""))
+    let mut covered: Map[String, bool] = map.new()
+    let mut named: Map[String, bool] = map.new()
+    let week: i64 = 7 * 86400 * 1000000000
+    for r in kept {
+        if r.event != Landed {
+            continue
+        }
+        let Some(sha) = r.sha else {
+            continue
+        }
+        if let Some(t) = r.at {
+            if t < lo - week || t >= hi + week {
+                continue
+            }
+        }
+        let commits = match r.base {
+            Some(b) => words(option.unwrap_or(git(x, repo, ["rev-list", "\(b)..\(sha)"]), "")),
+            None => match resolve(x, repo, sha) {
+                Some(full) => [full],
+                None => list.new(),
+            },
+        }
+        for c in commits {
+            map.insert(mut covered, clone(c), true)
+            if let Some(_) = r.consumer {
+                map.insert(mut named, clone(c), true)
+            }
+        }
+    }
+    let mut receipted: u64 = 0
+    let mut with_consumer: u64 = 0
+    for c in day {
+        if let Some(_) = map.get(covered, c) {
+            receipted += 1
+        }
+        if let Some(_) = map.get(named, c) {
+            with_consumer += 1
+        }
+    }
+    Coverage(total: list.len(day), receipted: receipted, named: with_consumer)
+}
+
+pub fn readout(root: Dir, x: Exec, q: Inputs) -> Result[Readout, String] waits {
+    let repo = clone(q.repo)
+    let lo = clock.berlin_midnight(q.date)
+    let Some(next) = std.time.from_days(std.time.days(q.date) + 1) else {
+        return Error("date out of range")
+    }
+    let hi = clock.berlin_midnight(next)
+    let mut date = string.new()
+    std.time.push_date(mut date, q.date)
+    let origin = git(x, repo, ["rev-parse", "--short", MAIN])
+    let found_reports = reports(root, q.briefs, lo, hi)
+    let Some(directory) = read_text(root, "\(q.briefs)/orchestrators.md") else {
+        return Error("/\(q.briefs)/orchestrators.md: unreadable")
+    }
+    let owners = t3.owners(directory)
+    let verify = t3.verifier(owners)
+    let since = clock.iso_since(lo - 14 * 86400 * 1000000000)
+    let checks = t3.threads(x, "/\(q.home)/.t3/userdata/statev2.sqlite", owners, since)?
+    let mut handbacks: List[String] = list.new()
+    let mut lanes: List[String] = list.new()
+    let mut built: List[String] = list.new()
+    let mut verify_runs: List[(String, u64)] = list.new()
+    for t in checks {
+        let Some(lane) = t.lane else {
+            continue
+        }
+        add(mut lanes, lane)
+        let by_verifier = verify == Some(clone(t.owner))
+        let mut done: u64 = 0
+        for r in t.runs {
+            if r.status == "completed" && flow.inside(r.completed, lo, hi) {
+                done += 1
+            }
+        }
+        if by_verifier {
+            if done > 0 {
+                add(mut handbacks, lane)
+            }
+            let mut counted = false
+            for i in 0u64 .. list.len(verify_runs) {
+                if verify_runs[i].0 == lane {
+                    verify_runs[i].1 += done
+                    counted = true
+                }
+            }
+            if !counted {
+                list.push(mut verify_runs, (clone(lane), done))
+            }
+        } else if flow.inside(t.created, lo, hi) {
+            add(mut built, lane)
+        }
+    }
+    list.sort_stable(mut handbacks, before)
+    let tallies = worker.day(root, "\(q.home)/.cache/hirsel-buck2/event-logs", lo, hi)
+    let (rec, evidence) = gather(root, q)?
+    // Two different approval clocks for one lane: neither is trusted.
+    let mut approvals: List[(String, Option[i64])] = list.new()
+    let mut attempts: List[flow.Attempt] = list.new()
+    let mut clears: List[flow.Clear] = list.new()
+    let mut restarts: List[flow.Restart] = list.new()
+    let mut verdicts: List[receipts.Receipt] = list.new()
+    for r in rec.kept {
+        match r.event {
+            Authorized => {
+                let lane = option.unwrap_or(clone(r.lane), "")
+                let mut known = false
+                for i in 0u64 .. list.len(approvals) {
+                    if approvals[i].0 == lane {
+                        known = true
+                        if approvals[i].1 != r.at {
+                            approvals[i].1 = None
+                        }
+                    }
+                }
+                if !known {
+                    list.push(mut approvals, (lane, r.at))
+                }
+            }
+            Attempt => list.push(mut attempts, flow.attempt(r)),
+            Cleared => list.push(
+                mut clears,
+                flow.Clear(lane: option.unwrap_or(clone(r.lane), ""), at: r.at, id: clone(r.id)),
+            ),
+            Restarted => list.push(
+                mut restarts,
+                flow.Restart(
+                    lane: option.unwrap_or(clone(r.lane), ""),
+                    at: r.at,
+                    clears: clone(r.clears),
+                ),
+            ),
+            Verdict => list.push(mut verdicts, clone(r)),
+            Landed => {}
+        }
+    }
+    let deduped = flow.dedupe(attempts)
+    let approval = flow.approval_to_working(lo, hi, approvals, deduped.kept, built)
+    // Landings that name a consumer owe an acceptance; a recorded landing clock counts
+    // only for a SHA origin/main holds, else the commit's own landing on main.
+    let mut tips: List[Option[String]] = list.new()
+    let mut not_pass: u64 = 0
+    for v in verdicts {
+        if v.outcome != Some("pass") {
+            not_pass += 1
+        }
+        list.push(
+            mut tips,
+            match v.sha {
+                Some(s) => resolve(x, repo, s),
+                None => None,
+            },
+        )
+    }
+    let mut landings: List[flow.Landing] = list.new()
+    for r in rec.kept {
+        if r.event != Landed {
+            continue
+        }
+        let (Some(sha), Some(consumer)) = (r.sha, r.consumer) else {
+            continue
+        }
+        let proxy = landing(x, repo, sha)
+        let at = match (r.at, proxy) {
+            (Some(t), Some(_)) => Some(t),
+            _ => proxy,
+        }
+        let mut accepted: List[i64] = list.new()
+        if let Some(f) = resolve(x, repo, sha) {
+            for i in 0u64 .. list.len(verdicts) {
+                let v = verdicts[i]
+                if v.outcome != Some("pass") || v.lane != Some(clone(consumer)) {
+                    continue
+                }
+                let Some(t) = v.at else {
+                    continue
+                }
+                let Some(tip) = tips[i] else {
+                    continue
+                }
+                if contains(x, repo, MAIN, tip) && contains(x, repo, tip, f) {
+                    list.push(mut accepted, t)
+                }
+            }
+        }
+        list.push(
+            mut landings,
+            flow.Landing(
+                lane: clone(r.lane),
+                consumer: clone(consumer),
+                at: at,
+                accepted: take accepted,
+            ),
+        )
+    }
+    let acceptance = flow.landing_to_acceptance(lo, hi, landings, lanes)
+    let landings_covered = coverage(x, repo, rec.kept, lo, hi)
+    let (restart, unmatched) = flow.cleared_to_restart(lo, hi, clears, restarts)
+    let share = flow.attempt_share(lo, hi, attempts, verify_runs)
+    Ok(Readout(
+        date: date,
+        zone: clock.berlin_name(lo),
+        origin: origin,
+        reports: found_reports,
+        handbacks: handbacks,
+        worker: tallies,
+        evidence: evidence,
+        approval: approval,
+        acceptance: acceptance,
+        not_pass: not_pass,
+        landings: landings_covered,
+        restart: restart,
+        unmatched: unmatched,
+        share: share,
+    ))
+}
+
+fn joined(xs: List[String], sep: String) -> String {
+    let mut out = string.new()
+    string.join(mut out, xs, sep)
+    out
+}
+
+/// The readout as text lines, in the order the day happened to be read.
+pub fn text(r: Readout) -> List[String] {
+    let mut out: List[String] = list.new()
+    list.push(
+        mut out, "# \(r.date) (\(r.zone)), origin/main \(option.unwrap_or(clone(r.origin), "?"))",
+    )
+    list.push(mut out, "reports changed: \(list.len(r.reports)) (discovery only, not acceptance)")
+    for p in r.reports {
+        list.push(mut out, "  \(p)")
+    }
+    let handbacks = if list.is_empty(r.handbacks) {
+        "none found"
+    } else {
+        joined(r.handbacks, ", ")
+    }
+    list.push(mut out, "verification handbacks to inspect (not verdicts): \(handbacks)")
+    if list.is_empty(r.worker) {
+        list.push(
+            mut out,
+            "  remote worker-minutes unknown (no retained test-filter or accept event log in the day)",
+        )
+    }
+    for t in r.worker {
+        list.push(mut out, worker.line(t))
+    }
+    if let Some(e) = r.evidence {
+        let head = if e.auto {
+            "auto \(e.files) flow-evidence files, \(e.leases) keynote lease receipts (\(list.len(e.skipped)) skipped), refused \(list.len(e.refused))"
+        } else {
+            "auto off"
+        }
+        let mut conflicts: List[String] = list.new()
+        for (k, n) in e.conflicts {
+            list.push(mut conflicts, "\(k) \(n)")
+        }
+        let conflict_text = if list.is_empty(conflicts) {
+            "0"
+        } else {
+            joined(conflicts, ", ")
+        }
+        list.push(
+            mut out, "flow evidence: \(head); explicit files \(e.explicit); records \(e.records); exact replays dropped \(e.duplicates), conflicting dropped \(conflict_text) (attempts reconcile in the share line)",
+        )
+        for why in e.skipped {
+            list.push(mut out, "  keynote skipped \(why)")
+        }
+        for why in e.refused {
+            list.push(mut out, "  refused \(why)")
+        }
+    }
+    list.push(
+        mut out,
+        flow.describe(
+            "approval->first working implementation",
+            r.approval,
+            "approval",
+            "fully executed build pass",
+            "",
+        ),
+    )
+    let not_pass = if r.not_pass > 0 {
+        ", verdicts not pass \(r.not_pass)"
+    } else {
+        ""
+    }
+    list.push(
+        mut out,
+        flow.describe(
+            "landing->independent consumer acceptance",
+            r.acceptance,
+            "landing",
+            "explicit consumer pass verdict",
+            not_pass,
+        ),
+    )
+    let c = r.landings
+    list.push(
+        mut out, "flow origin/main landings in day without a named consumer: \(c.total - c.named) of \(c.total) (landing receipts cover \(c.receipted); consumer obligation unknown, not measured)",
+    )
+    let unmatched = if r.unmatched > 0 {
+        ", restarts unmatched \(r.unmatched)"
+    } else {
+        ""
+    }
+    list.push(
+        mut out,
+        flow.describe(
+            "cleared dependency->consumer restart",
+            r.restart,
+            "clear",
+            "explicit restart",
+            unmatched,
+        ),
+    )
+    list.push(mut out, flow.describe_share(r.share))
+    take out
+}
+
+fn q(s: String) -> String {
+    std.json.quote(s)
+}
+
+fn opt_q(s: Option[String]) -> String {
+    match s {
+        Some(v) => std.json.quote(v),
+        None => "null",
+    }
+}
+
+fn at_q(t: Option[i64]) -> String {
+    match t {
+        Some(ns) => std.json.quote(clock.iso_utc(ns)),
+        None => "null",
+    }
+}
+
+fn strings(xs: List[String]) -> String {
+    let mut parts: List[String] = list.new()
+    for x in xs {
+        list.push(mut parts, q(x))
+    }
+    "[\(joined(parts, ", "))]"
+}
+
+fn state_name(s: flow.State) -> String {
+    match s {
+        Unknown => "unknown",
+        Missing => "missing",
+        Inconsistent => "inconsistent",
+        Measured => "measured",
+        Ambiguous => "ambiguous",
+    }
+}
+
+fn items(xs: List[flow.Item]) -> String {
+    let mut parts: List[String] = list.new()
+    for i in xs {
+        let minutes = match flow.measured_minutes(i) {
+            Some(m) => "\(m)",
+            None => "null",
+        }
+        list.push(
+            mut parts, "{\"lane\": \(q(i.lane)), \"start\": \(at_q(i.start)), \"end\": \(at_q(i.end)), \"state\": \(q(state_name(i.state))), \"minutes\": \(minutes)}",
+        )
+    }
+    "[\(joined(parts, ", "))]"
+}
+
+/// The readout as one JSON object.
+pub fn json(r: Readout) -> String {
+    let mut tallies: List[String] = list.new()
+    for t in r.worker {
+        let minutes = if t.misses + t.hits == 0 {
+            "null"
+        } else {
+            q(worker.minutes_text(t.exec_us))
+        }
+        list.push(
+            mut tallies, "{\"kind\": \(q(t.kind)), \"logs\": \(t.logs), \"truncated\": \(t.truncated), \"in_use\": \(t.in_use), \"unreadable\": \(t.unreadable), \"executions\": \(t.misses), \"cache_hits\": \(t.hits), \"exec_us\": \(t.exec_us), \"minutes\": \(minutes)}",
+        )
+    }
+    let evidence = match r.evidence {
+        Some(e) => {
+            let mut conflicts: List[String] = list.new()
+            for (k, n) in e.conflicts {
+                list.push(mut conflicts, "\(q(k)): \(n)")
+            }
+            let auto = if e.auto {
+                "{\"files\": \(e.files), \"leases\": \(e.leases), \"skipped\": \(strings(e.skipped)), \"refused\": \(strings(e.refused))}"
+            } else {
+                "null"
+            }
+            "{\"auto\": \(auto), \"explicit\": \(e.explicit), \"records\": \(e.records), \"duplicates\": \(e.duplicates), \"conflicts\": {\(joined(conflicts, ", "))}}"
+        }
+        None => "null",
+    }
+    let s = clone(r.share)
+    let mut units: List[String] = list.new()
+    for u in s.units {
+        list.push(
+            mut units, "\(q(u.name)): {\"attempts\": \(u.attempts), \"executed\": \(u.executed), \"partial\": \(u.partial), \"zero_body\": \(u.zero_body), \"missing\": \(u.missing), \"bodies\": \(u.bodies), \"intended\": \(u.intended)}",
+        )
+    }
+    let percent = match flow.percent(s) {
+        Some(p) => "\(p)",
+        None => "null",
+    }
+    let share = "{\"runs\": \(s.runs), \"unrecorded\": \(s.unrecorded), \"percent\": \(percent), \"executed\": \(s.executed), \"known\": \(s.known), \"units\": {\(joined(units, ", "))}, \"undated\": \(s.undated), \"undated_units\": \(strings(s.undated_units)), \"duplicates\": \(s.duplicates), \"conflicting\": \(s.conflicting), \"build\": \(s.build), \"unattributed\": \(s.unattributed)}"
+    let c = r.landings
+    "{\"date\": \(q(r.date)), \"zone\": \(q(r.zone)), \"origin_main\": \(opt_q(r.origin)), \"reports\": \(strings(r.reports)), \"handbacks\": \(strings(r.handbacks)), \"worker_minutes\": [\(joined(tallies, ", "))], \"evidence\": \(evidence), \"approval_to_working\": \(items(r.approval)), \"landing_to_acceptance\": {\"items\": \(items(r.acceptance)), \"verdicts_not_pass\": \(r.not_pass)}, \"landings\": {\"total\": \(c.total), \"receipted\": \(c.receipted), \"named_consumer\": \(c.named)}, \"cleared_to_restart\": {\"items\": \(items(r.restart)), \"restarts_unmatched\": \(r.unmatched)}, \"verification_share\": \(share)}"
+}

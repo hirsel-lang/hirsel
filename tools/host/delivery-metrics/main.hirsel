@@ -1,0 +1,428 @@
+// delivery-metrics: the day's delivery readout and the receipts it reads. The shim beside
+// this package passes the account's home, the caller's directory and its own Git checkout
+// ahead of the user's arguments.
+
+fn usage() -> String {
+    let lines: List[
+        String,
+    ] = [
+        "usage:",
+        "  delivery-metrics day --briefs DIR --keynote DIR [--date YYYY-MM-DD] [--evidence FILE.jsonl]...",
+        "                       [--no-auto-evidence] [--json]",
+        "  delivery-metrics emit --owner OWNER --event KIND --source TEXT [--FIELD VALUE]... [--note TEXT]",
+        "",
+        "day prints one Berlin day: reports changed, verification handbacks, remote worker-minutes from the",
+        "retained test-filter and accept Buck event logs, and four flow measures whose clocks come only from",
+        "receipts and origin/main. --briefs is the operations checkout, whose orchestrators.md names the lane",
+        "owners. Unless --no-auto-evidence, it reads ~/.cache/hirsel-scratch/flow-evidence/*.jsonl and the",
+        "lease.log of each run directory under --keynote; --evidence adds strictly checked receipt files. A replay of",
+        "one receipt counts once; receipts that disagree are dropped. --json prints the same readout as JSON.",
+        "",
+        "emit checks one receipt and appends it to flow-evidence/OWNER.jsonl under a lock. An exact replay is",
+        "not written again; one that conflicts with a recorded receipt is refused. Every field of the kind is",
+        "required; write unknown values as null, never omit them.",
+        "  authorized  --lane --at",
+        "  attempt     --lane --role build|verify --at --scope --unit suite|cell|case --intended --executed",
+        "              --outcome pass|fail|partial",
+        "  landed      --sha --base --branch --lane --consumer --at   (all but --sha may be null)",
+        "  verdict     --lane --sha --config --at --outcome",
+        "  cleared     --lane --id --at",
+        "  restarted   --lane --clears --at",
+        "Clocks are RFC 3339 with a zone; --at, --intended and --executed take null for unknown.",
+    ]
+    let mut out = string.new()
+    for l in lines {
+        string.push(mut out, l)
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+fn field_names() -> List[String] {
+    [
+        "lane",
+        "role",
+        "at",
+        "scope",
+        "unit",
+        "intended",
+        "executed",
+        "outcome",
+        "sha",
+        "base",
+        "branch",
+        "consumer",
+        "config",
+        "id",
+        "clears",
+    ]
+}
+
+fn say(err: Stderr, s: String) waits {
+    let _ = stderr.write(err, s)
+}
+
+fn rel(cwd: String, p: String) -> String {
+    let full = if string.starts_with(p, "/") {
+        string.from(p)
+    } else {
+        "\(cwd)/\(p)"
+    }
+    let mut parts: List[String] = list.new()
+    let mut at: u64 = 0
+    while let Some((part, next)) = string.next_split(full, at, "/") {
+        at = next
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            let _ = list.pop(mut parts)
+            continue
+        }
+        list.push(mut parts, string.from(part))
+    }
+    let mut out = string.new()
+    string.join(mut out, parts, "/")
+    out
+}
+
+/// `--name value` or `--name=value` at `i`: the name, the value and the next index.
+fn flag(a: List[String], i: u64) -> Option[(String, Option[String], u64)] {
+    let Some(word) = string.strip_prefix(a[i], "--") else {
+        return None
+    }
+    match string.split_once(word, "=") {
+        Some((n, v)) => Some((string.from(n), Some(string.from(v)), i + 1)),
+        None => {
+            let value = if i + 1 < list.len(a) {
+                Some(clone(a[i + 1]))
+            } else {
+                None
+            }
+            Some((string.from(word), value, i + 2))
+        }
+    }
+}
+
+fn day(
+    a: List[String],
+    home: String,
+    cwd: String,
+    repo: String,
+    out: Stdout,
+    err: Stderr,
+    clock_grant: Clock,
+    root: Dir,
+    x: Exec,
+) -> u8 waits {
+    let mut date: Option[std.time.Date] = None
+    let mut auto = true
+    let mut as_json = false
+    let mut evidence: List[String] = list.new()
+    let mut briefs: Option[String] = None
+    let mut runs: Option[String] = None
+    let mut i: u64 = 0
+    while i < list.len(a) {
+        if a[i] == "--no-auto-evidence" {
+            auto = false;
+            i += 1;
+            continue
+        }
+        if a[i] == "--json" {
+            as_json = true;
+            i += 1;
+            continue
+        }
+        let Some((name, value, next)) = flag(a, i) else {
+            say(err, "delivery-metrics: unexpected argument \(a[i])\n")
+            return 2
+        }
+        let Some(v) = value else {
+            say(err, "delivery-metrics: --\(name) needs a value\n")
+            return 2
+        }
+        if name == "date" {
+            match std.time.parse_date(v) {
+                Ok(d) => {
+                    date = Some(d)
+                },
+                Error(_) => {
+                    say(err, "delivery-metrics: --date \(v) is not YYYY-MM-DD\n")
+                    return 2
+                }
+            }
+        } else if name == "evidence" {
+            list.push(mut evidence, rel(cwd, v))
+        } else if name == "briefs" {
+            briefs = Some(rel(cwd, v))
+        } else if name == "keynote" {
+            runs = Some(rel(cwd, v))
+        } else {
+            say(err, "delivery-metrics: unknown option --\(name)\n")
+            return 2
+        }
+        i = next
+    }
+    let d = match date {
+        Some(d) => d,
+        None => {
+            let ms: i64 = int.truncate(host.wall_ms(clock_grant))
+            clock.berlin_date(ms * 1000000)
+        }
+    }
+    let Some(b) = take briefs else {
+        say(err, "delivery-metrics: day needs --briefs DIR\n")
+        return 2
+    }
+    let Some(k) = take runs else {
+        say(err, "delivery-metrics: day needs --keynote DIR\n")
+        return 2
+    }
+    let q = day.Inputs(
+        date: d,
+        repo: clone(repo),
+        home: rel("/", home),
+        briefs: take b,
+        keynote: take k,
+        auto: auto,
+        evidence: take evidence,
+    )
+    let r = match day.readout(root, x, q) {
+        Ok(r) => r,
+        Error(m) => {
+            say(err, "delivery-metrics: \(m)\n")
+            return 1
+        }
+    }
+    if as_json {
+        let _ = stdout.write(out, "\(day.json(r))\n")
+    } else {
+        let mut text = string.new()
+        for line in day.text(r) {
+            string.push(mut text, line)
+            string.push(mut text, "\n")
+        }
+        let _ = stdout.write(out, text)
+    }
+    0
+}
+
+fn raw_value(name: String, v: String) -> receipts.Raw {
+    if v == "null" {
+        return Null
+    }
+    if name == "intended" || name == "executed" {
+        let b = string.as_bytes(v)
+        let mut digits = !list.is_empty(b)
+        for c in b {
+            if c < b'0' || c > b'9' {
+                digits = false
+            }
+        }
+        if digits {
+            return Num(clone(v))
+        }
+    }
+    Str(clone(v))
+}
+
+fn emit_checked(
+    a: List[String],
+    home: String,
+    clock_grant: Clock,
+    scratch: Dir,
+) -> Result[String, String] waits {
+    let mut owner: Option[String] = None
+    let mut event: Option[String] = None
+    let mut source: Option[String] = None
+    let mut note: Option[String] = None
+    let mut given: List[(String, String)] = list.new()
+    let mut i: u64 = 0
+    while i < list.len(a) {
+        let Some((name, value, next)) = flag(a, i) else {
+            return Error("unexpected argument \(a[i])")
+        }
+        let Some(v) = value else {
+            return Error("--\(name) needs a value")
+        }
+        if name == "owner" {
+            owner = Some(v)
+        } else if name == "event" {
+            event = Some(v)
+        } else if name == "source" {
+            source = Some(v)
+        } else if name == "note" {
+            note = Some(v)
+        } else if list.contains(field_names(), name) {
+            for (n, _) in given {
+                if n == name {
+                    return Error("--\(name) given twice")
+                }
+            }
+            list.push(mut given, (name, v))
+        } else {
+            return Error("unknown option --\(name)")
+        }
+        i = next
+    }
+    let Some(o) = owner else {
+        return Error("--owner is required")
+    }
+    if !receipts.is_owner(o) {
+        return Error(
+            "owner \(std.json.quote(o)) must be a lowercase letter then up to 39 of a-z, 0-9 or -",
+        )
+    }
+    let Some(e) = event else {
+        return Error("--event is required")
+    }
+    let Some(k) = receipts.kind_of(e) else {
+        return Error(
+            "event \(std.json.quote(e)) is not one of authorized, attempt, landed, verdict, cleared, restarted",
+        )
+    }
+    let Some(s) = source else {
+        return Error("--source is required")
+    }
+    // The kind's fields in contract order, then any other field so the check names it.
+    let names = receipts.fields(k)
+    let mut ordered: List[(String, receipts.Raw)] = list.new()
+    for n in names {
+        for (g, v) in given {
+            if g == n {
+                list.push(mut ordered, (clone(g), raw_value(g, v)))
+            }
+        }
+    }
+    for (g, v) in given {
+        if !list.contains(names, g) {
+            list.push(mut ordered, (clone(g), raw_value(g, v)))
+        }
+    }
+    let line = receipts.line(k, ordered, s, note)
+    let checked = region r {
+        match std.json.parse(r, line) {
+            Ok(obj) => receipts.validate(obj, "emit"),
+            Error(_) => Error("emit: the receipt is not JSON"),
+        }
+    }
+    let receipt = checked?
+    let display = "\(home)/.cache/hirsel-scratch/flow-evidence/\(o).jsonl"
+    let dir = std.dir.create_dir_all(scratch, "flow-evidence")
+        ?=> |_| "\(display): cannot create its directory"
+    let file = "\(o).jsonl"
+    let mut f = std.file.open(dir, file, Append) ?=> |_| "\(display): cannot open"
+    // Writers hold the file's lock for one read and one append; wait up to 30 s.
+    let mut tries: u64 = 0
+    loop {
+        match host.try_lock(mut f) {
+            Ok(true) => break,
+            Ok(false) => {
+                tries += 1
+                if tries > 1500 {
+                    let _ = std.file.close(take f)
+                    return Error("\(display): still locked after 30 s; not written")
+                }
+                std.clock.sleep_ns(clock_grant, 20000000)
+            }
+            Error(_) => {
+                let _ = std.file.close(take f)
+                return Error("\(display): cannot lock")
+            }
+        }
+    }
+    let outcome = append_locked(dir, file, display, receipt, line, mut f)
+    let _ = host.unlock(mut f)
+    let _ = std.file.close(take f)
+    outcome
+}
+
+fn append_locked(
+    dir: Dir,
+    file: String,
+    display: String,
+    receipt: receipts.Receipt,
+    line: String,
+    mut f: HostFile,
+) -> Result[String, String] waits {
+    let mut text = string.new()
+    if let Error(_) = std.file.read_string(dir, mut text, file) {
+        return Error("\(display): unreadable")
+    }
+    let mut existing: List[receipts.Receipt] = list.new()
+    let mut ignored: List[String] = list.new()
+    receipts.parse_lines(text, display, true, mut existing, mut ignored)?
+    match receipts.place(receipt, existing) {
+        AlreadyRecorded => return Ok("already recorded: \(display)"),
+        Conflict(why) => return Error("\(display): \(why)"),
+        Append => {}
+    }
+    let payload = string.into_bytes("\(line)\n")
+    if let Error(_) = std.file.write_all(mut f, payload) {
+        return Error("\(display): write failed")
+    }
+    if let Error(_) = host.sync(mut f) {
+        return Error("\(display): sync failed")
+    }
+    Ok("appended: \(display)")
+}
+
+pub fn main(
+    a: Args,
+    out: Stdout,
+    err: Stderr,
+    clock_grant: Clock,
+    root: Dir,
+    scratch: Dir,
+    x: Exec,
+) -> Result[(), Exit] waits {
+    let mut all: List[String] = list.new()
+    for i in 0u64 .. args.len(a) {
+        let Some(w) = args.get(a, i) else {
+            break
+        }
+        list.push(mut all, string.from(w))
+    }
+    if list.len(all) < 3 {
+        say(
+            err,
+            "delivery-metrics: run it through its shim, which passes the home, working and checkout directories\n",
+        )
+        return Error(Exit(status: 2))
+    }
+    let home = clone(all[0])
+    let cwd = clone(all[1])
+    let repo = clone(all[2])
+    let rest = clone(list.slice(all, 3, list.len(all)))
+    if list.is_empty(rest) || rest[0] == "--help" || rest[0] == "-h" {
+        let _ = stdout.write(out, usage())
+        return if list.is_empty(rest) {
+            Error(Exit(status: 2))
+        } else {
+            Ok(())
+        }
+    }
+    let tail = clone(list.slice(rest, 1, list.len(rest)))
+    let status: u8 = if rest[0] == "day" {
+        day(tail, home, cwd, repo, out, err, clock_grant, root, x)
+    } else if rest[0] == "emit" {
+        match emit_checked(tail, home, clock_grant, scratch) {
+            Ok(what) => {
+                let _ = stdout.write(out, "\(what)\n")
+                0
+            }
+            Error(m) => {
+                say(err, "emit refused: \(m)\n")
+                2
+            }
+        }
+    } else {
+        say(err, "delivery-metrics: unknown mode \(rest[0]); see --help\n")
+        2
+    }
+    if status == 0 {
+        Ok(())
+    } else {
+        Error(Exit(status: status))
+    }
+}
