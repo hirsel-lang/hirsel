@@ -711,9 +711,9 @@ def main():
     check_build_json_laws.verify_all("hirsel-cli-args", require_repo_wasm_laws=True)
 
     # Native Hirsel @test laws for hirsel-cli-args (help, explain, fmt, lock inspect, new --place,
-    # --show-settings, serve settings, dispatch) and hirsel-data-schema (built-in schema & @validate hooks),
-    # plus a live CLI smoke check of `config export` on real checkout manifests.
-    for member, minimum in (("hirsel-cli-args", 65), ("hirsel-data-schema", 22)):
+    # --show-settings, serve settings, dispatch), plus a live CLI smoke check of `config export`
+    # on real checkout manifests.
+    for member, minimum in (("hirsel-cli-args", 65),):
         st, out, err = checkout("test", member, "--json")
         assert st == 0 and err == b"", (member, st, out[:200], err[:200])
         doc = json.loads(out)

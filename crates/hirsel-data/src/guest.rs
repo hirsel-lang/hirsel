@@ -7,7 +7,7 @@ use hirsel_core_layout::Tag;
 /// The exact operation inventory whose bytes bind a hooked witness.
 pub fn component_table() -> &'static str {
     static TABLE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let source = include_str!("../../../compiler/hirsel-guest-eval/witness.hirsel");
+        let source = include_str!("../../../compiler/hirsel-source/witness.hirsel");
         let (_, literal) = source
             .split_once("pub const TABLE: String =")
             .expect("operation table");

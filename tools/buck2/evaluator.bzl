@@ -154,7 +154,7 @@ _eval_package = rule(
 _EVALUATOR_MODULES = [
     "crypto", "digests", "ml_verify", "argon2_kernel", "argon2_blake", "argon2_block", "meter",
     "exec", "hook_ops", "signatures", "storage", "machine", "cleanup", "packed", "stream", "maps",
-    "scalar", "vectors", "sink", "origins", "evaluator", "validate", "plan", "witness", "decode",
+    "scalar", "vectors", "sink", "origins", "evaluator", "validate", "plan", "decode",
     "component",
 ]
 
@@ -176,7 +176,7 @@ def evaluator_packages(scratch_sh):
             "lock_inspect", "crypto", "digests", "ml_verify", "argon2_kernel", "argon2_blake",
             "argon2_block", "meter", "exec", "guest", "hook_ops", "signatures", "storage",
             "machine", "guest_image", "cleanup", "packed", "stream", "maps", "scalar", "vectors",
-            "sink", "origins", "validate", "plan", "witness", "decode",
+            "sink", "origins", "validate", "plan", "decode",
         ]
     ]
     for name, source in workers.items():

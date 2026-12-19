@@ -26,7 +26,7 @@ LOCK_GUEST_UNITS = (
                   "cleanup", "packed", "stream", "maps", "scalar", "vectors", "sink")),
     ("ml_verify", ("ml_verify",)), ("hook_kernel", ("argon2_kernel",)), ("hook_blake", ("argon2_blake",)),
     ("hook_block", ("argon2_block",)), ("meter", ("meter",)), ("exec", ("exec",)), ("guest", ("guest",)),
-    ("validate", ("origins", "validate")), ("plan", ("plan",)), ("witness", ("witness",)), ("decode", ("decode",)),
+    ("validate", ("origins", "validate")), ("plan", ("plan",)), ("decode", ("decode",)),
 )
 
 

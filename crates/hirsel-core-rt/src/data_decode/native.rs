@@ -111,7 +111,7 @@ pub const ABI: &str = "data_decode/1";
 /// The symbol the compiled `hirsel.ai/guest_eval` component exports.
 pub const SYMBOL: &str = "hirsel_data_decode_component";
 /// SHA-256 of `witness.TABLE` (closed ops v4, bound to the `data_decode/1`
-/// ABI) in `compiler/hirsel-guest-eval/witness.hirsel`, as the compiler seals it.
+/// ABI) in `compiler/hirsel-source/witness.hirsel`, as the compiler seals it.
 pub const COMPONENT: Digest = [
     0xe2, 0x24, 0x3e, 0x4d, 0xbf, 0x0f, 0xf5, 0x6c, 0xcf, 0x1b, 0xd2, 0xea, 0x57, 0xaa, 0xea, 0x61,
     0xbe, 0x35, 0xe6, 0xbb, 0x51, 0xe4, 0x39, 0x44, 0xaa, 0x40, 0x95, 0xfe, 0xa3, 0x6b, 0x2b, 0x81,

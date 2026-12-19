@@ -85,6 +85,10 @@ fn main() -> io::Result<()> {
                 ("syntax_items", "syntax"),
                 ("syntax_wire", "syntax"),
                 ("syntax_copy", "syntax"),
+                ("schema", "schema"),
+                ("plan", "plan"),
+                ("carrier", "plan"),
+                ("witness", "witness"),
             ],
             &["core"],
         ),
@@ -122,7 +126,6 @@ fn main() -> io::Result<()> {
                     ("evaluator", "evaluator"),
                     ("validate", "validate"),
                     ("plan", "plan"),
-                    ("witness", "witness"),
                     ("decode", "decode"),
                     ("component", "component"),
                 ],
@@ -234,7 +237,6 @@ fn main() -> io::Result<()> {
                 ("origins", "validate"),
                 ("validate", "validate"),
                 ("plan", "plan"),
-                ("witness", "witness"),
                 ("decode", "decode"),
             ]);
         }

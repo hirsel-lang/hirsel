@@ -311,7 +311,7 @@ def _rust(rule, name, component = None, **attrs):
     if extra:
         attrs["mapped_srcs"] = attrs.get("mapped_srcs", {}) | extra
     if attrs.get("crate_root") == "crates/hirsel-data/src/lib.rs":
-        attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-guest-eval/witness.hirsel"]
+        attrs["srcs"] = attrs["srcs"] + ["compiler/hirsel-source/witness.hirsel"]
     if attrs.get("crate_root") == "crates/hirsel-compiler-id/src/lib.rs":
         attrs["mapped_srcs"] = _COMPILER_ID_MAPPED_SRCS
     if attrs.get("crate_root") == "crates/hirsel-core-eval/src/lib.rs":
@@ -448,7 +448,7 @@ def hirsel_library(name, crate, crate_root, srcs, features, deps, manifest_dir, 
         deps = deps + [":pool-opener"]
     elif package_name == "hirsel-core-rt":
         if name == "hirsel-core-rt":
-            native.export_file(name = "decode-operation-table", src = "compiler/hirsel-guest-eval/witness.hirsel", mode = "reference")
+            native.export_file(name = "decode-operation-table", src = "compiler/hirsel-source/witness.hirsel", mode = "reference")
             native.export_file(name = "decode-native-adapter", src = "crates/hirsel-core-rt/src/data_decode/native.rs", mode = "reference")
             _pool_opener(name = "pool-member", src = "crates/hirsel-native-host/src/opener.rs")
             native.prebuilt_cxx_library(
