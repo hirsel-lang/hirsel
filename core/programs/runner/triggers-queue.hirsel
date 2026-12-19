@@ -1,3 +1,5 @@
+pub type Discipline: codec + key + send = Concurrent | Serial
+
 pub type Phase: codec + send = Scheduled | Ready | Leased(store.Caller)
 
 pub type Lease: codec + send {
@@ -16,6 +18,11 @@ pub type Slot: codec + key + send {
     id: Id
 }
 
+type Turn: codec + key + send {
+    family: Bytes,
+    key: Bytes
+}
+
 pub type Released[A: codec]: codec + send {
     id: Id,
     arg: A
@@ -32,6 +39,7 @@ pub type Renewed: codec + send = Until(u64) | Cancelled
 
 pub opaque type Family[A: codec] {
     name: Bytes,
+    discipline: Discipline,
     lease_ms: u64,
     max_attempts: u64,
     release: Entry[Released[A]]
@@ -41,8 +49,12 @@ const READY_SLOT: String = "ready"
 
 /// A queue family. `on_expiry` is the transact entry that runs when an item's lease
 /// expires on its `max_attempts`-th hand-out. `max_attempts` 0 is `AttemptLimit`.
+/// A `Serial` family hands out at most one item of each queue at a time: the item a
+/// claim takes holds the queue's turn until it settles. The first use of `name` in a
+/// Store fixes its discipline; a handle naming another is `WrongDiscipline`.
 pub fn family[A: codec](
     name: Bytes,
+    discipline: Discipline,
     lease_ms: u64,
     max_attempts: u64,
     take on_expiry: Entry[Released[A]],
@@ -52,6 +64,7 @@ pub fn family[A: codec](
     }
     Ok(Family(
         name: clone(name),
+        discipline: discipline,
         lease_ms: lease_ms,
         max_attempts: max_attempts,
         release: take on_expiry,
@@ -128,20 +141,66 @@ fn first_slot(
 }
 
 fn offer(mut tx: store.Tx, t: Tables, take slot: Slot) -> Result[(), Error] {
-    let (take marker, _) = queue_bounds(slot.family, slot.key)
     stored(store.put(mut tx, t.ready, slot, ()))?
-    stored(store.put(mut tx, t.ready, marker, ()))
+    settle_marker(mut tx, t, slot.family, slot.key)
 }
 
+fn same_branch(id: Id, at: store.CallId) -> bool {
+    id.store_hi == at.store.hi && id.store_lo == at.store.lo && id.branch == at.branch
+}
+
+// A holder another store or branch wrote, or one whose row is gone, holds nothing.
+fn current_turn(
+    mut tx: store.Tx,
+    t: Tables,
+    name: Bytes,
+    key: Bytes,
+) -> Result[Option[(Id, StoredSubRow)], Error] {
+    let turn = Turn(family: clone(name), key: clone(key))
+    let Some(holder) = stored(store.fetch(tx, t.turns, turn))? else {
+        return Ok(None)
+    }
+    if same_branch(holder, store.info(mut tx).id) {
+        if let Some((_, take row)) = read_owned_with_key(mut tx, t, holder)? {
+            return Ok(Some((holder, take row)))
+        }
+    }
+    let _ = stored(store.delete(mut tx, t.turns, turn))?
+    Ok(None)
+}
+
+// The marker shows exactly while a claim could take an item: the holder awaiting its
+// retry while the queue's turn is held, else the queue's first ready slot.
 fn settle_marker(mut tx: store.Tx, t: Tables, name: Bytes, key: Bytes) -> Result[(), Error] {
-    if let Some(_) = stored(first_slot(tx, t, name, key))? {
-        return Ok(())
+    let open = match current_turn(mut tx, t, name, key)? {
+        Some((_, take holder)) => awaits_claim(holder),
+        None => option.is_some(stored(first_slot(tx, t, name, key))?),
     }
     let (take marker, _) = queue_bounds(name, key)
-    if let Some(_) = stored(store.fetch(tx, t.ready, marker))? {
+    let shown = option.is_some(stored(store.fetch(tx, t.ready, marker))?)
+    if open && !shown {
+        return stored(store.put(mut tx, t.ready, marker, ()))
+    }
+    if !open && shown {
         let _ = stored(store.delete(mut tx, t.ready, marker))?
     }
     Ok(())
+}
+
+fn declare_family(
+    mut tx: store.Tx,
+    t: Tables,
+    name: Bytes,
+    discipline: Discipline,
+) -> Result[(), Error] {
+    match stored(store.fetch(tx, t.families, name))? {
+        Some(declared) => if declared == discipline {
+            Ok(())
+        } else {
+            Error(WrongDiscipline)
+        },
+        None => stored(store.put(mut tx, t.families, name, discipline)),
+    }
 }
 
 pub fn enqueue[A: codec](
@@ -153,6 +212,7 @@ pub fn enqueue[A: codec](
     take arg: A,
     when: Due,
 ) -> Result[Id, Error] {
+    declare_family(mut tx, t, f.name, f.discipline)?
     let (id, row_key, at) = allocate_id(mut tx, t, entries, f.release)?
     let due = match when {
         AfterCommit => at,
@@ -185,7 +245,9 @@ const INHERITED_SWEEP: u64 = 32u64
 /// Hands the queue's first ready item to `who` for the family's `lease_ms`. None when
 /// the queue has no ready item. The fence is the item's hand-out count. A slot a fork
 /// inherited names an inert trigger: a claim deletes up to 32 of them and then answers
-/// None. The marker goes with the queue's last slot.
+/// None. The marker goes with the queue's last slot. In a `Serial` family the item that
+/// holds the queue's turn is the only one a claim can take, and only after the head
+/// released its lease.
 pub fn claim[A: codec](
     mut tx: store.Tx,
     t: Tables,
@@ -193,16 +255,31 @@ pub fn claim[A: codec](
     key: Bytes,
     who: store.Caller,
 ) -> Result[Option[Claimed[A]], Error] {
+    declare_family(mut tx, t, f.name, f.discipline)?
     let info = store.info(mut tx)
+    if f.discipline == Serial {
+        if let Some((holder, take row)) = current_turn(mut tx, t, f.name, key)? {
+            if !awaits_claim(row) {
+                settle_marker(mut tx, t, f.name, key)?
+                return Ok(None)
+            }
+            let Some(take lease) = lease_of(row) else {
+                return Error(StaleAttempt)
+            }
+            return hand_out(mut tx, t, f, slot_at(lease, holder), who, info.at)
+        }
+    }
     let mut swept = 0u64
     while swept < INHERITED_SWEEP {
         let Some(take slot) = stored(first_slot(tx, t, f.name, key))? else {
             settle_marker(mut tx, t, f.name, key)?
             return Ok(None)
         }
-        if slot.id.store_hi == info.id.store.hi
-            && slot.id.store_lo == info.id.store.lo
-            && slot.id.branch == info.id.branch {
+        if same_branch(slot.id, info.id) {
+            if f.discipline == Serial {
+                let turn = Turn(family: clone(f.name), key: clone(key))
+                stored(store.put(mut tx, t.turns, turn, slot.id))?
+            }
             return hand_out(mut tx, t, f, take slot, who, info.at)
         }
         let _ = stored(store.delete(mut tx, t.ready, slot))?
@@ -238,8 +315,8 @@ fn hand_out[A: codec](
     row.due = until
     row.observer = Queued(take held)
     let _ = stored(store.delete(mut tx, t.ready, slot))?
-    settle_marker(mut tx, t, slot.family, slot.key)?
     put_subrow_tx(mut tx, t, key, row)?
+    settle_marker(mut tx, t, slot.family, slot.key)?
     Ok(Some(Claimed(id: slot.id, fence: stamp, arg: take value, until: until)))
 }
 
@@ -297,7 +374,7 @@ pub fn complete(
     if row.cancel {
         return Error(CancelRequested)
     }
-    consume_key(mut tx, t, key, Returned(list.new()))
+    consume_row(mut tx, t, key, row.observer, Returned(list.new()))
 }
 
 /// The answer of a family's ready view for queue `key`. It covers the queue's marker
@@ -350,13 +427,35 @@ pub fn requeue(mut tx: store.Tx, t: Tables, p: Pending) -> Result[(), Error] {
     offer(mut tx, t, take slot)
 }
 
-fn withdraw(mut tx: store.Tx, t: Tables, id: Id, row: StoredSubRow) -> Result[(), Error] {
+fn waiting_slot(id: Id, row: StoredSubRow) -> Option[Slot] {
     if !awaits_claim(row) {
+        return None
+    }
+    match lease_of(row) {
+        Some(lease) => Some(slot_at(lease, id)),
+        None => None,
+    }
+}
+
+fn withdraw(mut tx: store.Tx, t: Tables, take slot: Slot) -> Result[(), Error] {
+    let _ = stored(store.delete(mut tx, t.ready, slot))?
+    settle_marker(mut tx, t, slot.family, slot.key)
+}
+
+// Runs in the transaction that consumes a queued row, whatever its outcome, so the
+// queue's turn and the item it frees for the next claim commit with that outcome.
+fn release_turn(mut tx: store.Tx, t: Tables, key: TriggerKey, lease: Lease) -> Result[(), Error] {
+    let turn = Turn(family: clone(lease.family), key: clone(lease.key))
+    let Some(holder) = stored(store.fetch(tx, t.turns, turn))? else {
         return Ok(())
     }
-    let Some(take lease) = lease_of(row) else {
+    if holder.version != key.version || holder.index != key.index {
         return Ok(())
     }
-    let _ = stored(store.delete(mut tx, t.ready, slot_at(lease, id)))?
+    let origin = find_origin_tx(tx, t, holder.store_hi, holder.store_lo, holder.branch)?
+    if origin != Some(key.origin) {
+        return Ok(())
+    }
+    let _ = stored(store.delete(mut tx, t.turns, turn))?
     settle_marker(mut tx, t, lease.family, lease.key)
 }

@@ -617,7 +617,11 @@ its triggers run.
 Without entries or an attempt mint, the head leaves pending rows in place.
 With an attempt mint and no entries, it can settle a local pending row as `Gone`.
 For recurring jobs, pass the trigger tables to `schedule.declare_tables` before using
-`schedule.every`.
+`schedule.every`. `schedule.every` and `schedule.cron` return the schedule's
+`schedule.Registration`; keep it to remove that registration later with
+`schedule.remove(mut tx, tables, name, registration)`. The removal answers `Removed`,
+`Absent` when no schedule has the name, or `Changed` when the name was registered again
+since, and writes nothing unless it answers `Removed`.
 
 A transaction uses `triggers.write(mut tx, tables, entries, target, arg, when)`
 with a typed entry reference from `triggers.transact`, `triggers.transact_via` or
@@ -698,8 +702,9 @@ step ID and the callback's result and error types, `steps.recorded` reads a
 finished result.
 
 For a named schedule, read `runner.schedules` with `--key NAME`, or call
-`schedule.status` in a Place transaction. The schedule keeps its next anchor,
-alarm ID, last business run ID, and recent events. `Ran(anchor, id)` records
+`schedule.status` in a Place transaction. The schedule keeps its registration, next
+anchor, alarm ID, last business run ID, and recent events. The alarm ID changes on
+every tick; the registration changes only when the schedule is registered again. `Ran(anchor, id)` records
 that the alarm enqueued a business run. Look up `id` in the trigger outcomes
 to see how that run finished. `Skipped(anchor)` records that the previous run
 was still unsettled. Each settled tick trims the oldest events under
@@ -716,8 +721,12 @@ sampling. Runner writes these diagnostic spans outside the Store.
 ### Claimed work
 
 A queue family hands trigger rows to clients (RUNNER-SPEC §12.6).
-`triggers.family(name, lease_ms, max_attempts, release)` names it; `release` is a listed
-transact entry taking `triggers.Released[A]`. A transaction writes an item with
+`triggers.family(name, discipline, lease_ms, max_attempts, release)` names it; `release` is
+a listed transact entry taking `triggers.Released[A]`. A `triggers.Concurrent` family
+hands out a queue's items to several claimants at once. A `triggers.Serial` family hands
+out one item per queue at a time: that item keeps the queue through renewals, reconnects
+and retries, and the next item becomes claimable in the transaction that settles it. A
+handle that names a family with the other discipline is refused with `WrongDiscipline`. A transaction writes an item with
 `triggers.enqueue(mut tx, tables, entries, family, key, arg, when)`. The Place's own
 entries call `triggers.claim`, `triggers.renew` and `triggers.complete` with the bound
 Caller, and a `query_as` over the slot `triggers.ready_slot()` answers

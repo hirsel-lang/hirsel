@@ -4,6 +4,10 @@ const Q_RELEASED: u64 = 1000000u64
 
 const Q_FAILED: u64 = 18446744073709551615u64
 
+const Q_REFUSE: u64 = 2000000u64
+
+const Q_SERIAL: u8 = 1u8
+
 type QLink: send {
     tasks: Tasks,
     net: Net,
@@ -13,10 +17,17 @@ type QLink: send {
     report: Sender[u64]
 }
 
+// `back_ms` dates the item's due time that far before the transaction.
 type QOffer: codec + send {
     key: Bytes,
     n: u64,
-    delay_ms: u64
+    delay_ms: u64,
+    back_ms: u64
+}
+
+type QFlag: codec + send {
+    k: u64,
+    on: bool
 }
 
 type QHeld: codec + send {
@@ -77,14 +88,47 @@ fn q_released(
     author: runner.Caller,
     take item: triggers.Released[u64],
 ) -> Result[u64, u32] {
+    if q_count(mut tx, h, author, Q_REFUSE + item.arg)? > 0u64 {
+        return Error(92u32)
+    }
     q_bump(mut tx, h, Q_RELEASED + item.arg)
 }
 
-fn q_family() -> triggers.Family[u64] {
+fn q_flag(mut tx: store.Tx, h: Hd, author: runner.Caller, take f: QFlag) -> Result[u64, u32] {
+    if f.on {
+        store.put(mut tx, h.t, f.k, 1u64) ?=> |_| 91u32
+    } else {
+        let _ = store.delete(mut tx, h.t, f.k) ?=> |_| 91u32
+    }
+    Ok(0u64)
+}
+
+fn q_serial(key: Bytes) -> bool {
+    list.len(key) > 0u64 && key[0u64] == Q_SERIAL
+}
+
+// Keys that start with `Q_SERIAL` belong to the serial family `lanes`.
+fn q_family_as(key: Bytes, discipline: triggers.Discipline) -> triggers.Family[u64] {
     let release: triggers.Entry[
         triggers.Released[u64],
     ] = result.unwrap(triggers.transact(q_released))
-    result.unwrap(triggers.family(b"jobs", Q_LEASE_MS, 2u64, take release))
+    let name = if q_serial(key) {
+        b"lanes"
+    } else {
+        b"jobs"
+    }
+    result.unwrap(triggers.family(name, discipline, Q_LEASE_MS, 2u64, take release))
+}
+
+fn q_family(key: Bytes) -> triggers.Family[u64] {
+    q_family_as(
+        key,
+        if q_serial(key) {
+            triggers.Serial
+        } else {
+            triggers.Concurrent
+        },
+    )
 }
 
 fn q_entries() -> triggers.Entries {
@@ -102,6 +146,7 @@ fn q_code(take problem: triggers.Error) -> u32 {
     match problem {
         StaleAttempt => 4u32,
         CancelRequested => 5u32,
+        WrongDiscipline => 6u32,
         _ => 9u32,
     }
 }
@@ -112,14 +157,39 @@ fn q_offer(
     author: runner.Caller,
     take a: QOffer,
 ) -> Result[triggers.Id, u32] {
-    let when: triggers.Due = if a.delay_ms == 0u64 {
+    let at = store.info(mut tx).at
+    let when: triggers.Due = if a.back_ms > 0u64 {
+        At(at - a.back_ms)
+    } else if a.delay_ms == 0u64 {
         AfterCommit
     } else {
-        At(store.info(mut tx).at + a.delay_ms)
+        At(at + a.delay_ms)
     }
-    let id = triggers.enqueue(mut tx, ping_tables(h), q_entries(), q_family(), a.key, a.n, when)
+    let id = triggers.enqueue(
+        mut tx,
+        ping_tables(h),
+        q_entries(),
+        q_family(a.key),
+        a.key,
+        a.n,
+        when,
+    )
         ?=> q_code
     Ok(id)
+}
+
+// Uses the family of `a.key` under the other discipline.
+fn q_conflict(mut tx: store.Tx, h: Hd, author: runner.Caller, take a: QOffer) -> Result[u64, u32] {
+    let other = if q_serial(a.key) {
+        triggers.Concurrent
+    } else {
+        triggers.Serial
+    }
+    let f = q_family_as(a.key, other)
+    let _ = triggers.enqueue(mut tx, ping_tables(h), q_entries(), f, a.key, a.n, AfterCommit)
+        ?=> q_code
+    let _ = triggers.claim(mut tx, ping_tables(h), f, a.key, author) ?=> q_code
+    Ok(0u64)
 }
 
 fn q_take(
@@ -128,7 +198,7 @@ fn q_take(
     author: runner.Caller,
     take key: Bytes,
 ) -> Result[Option[triggers.Claimed[u64]], u32] {
-    let handed = triggers.claim(mut tx, ping_tables(h), q_family(), key, author) ?=> q_code
+    let handed = triggers.claim(mut tx, ping_tables(h), q_family(key), key, author) ?=> q_code
     Ok(take handed)
 }
 
@@ -187,7 +257,7 @@ fn q_ready(
     caller: runner.Caller,
     take key: Bytes,
 ) -> Result[runner.Answer[()], Capacity] {
-    triggers.ready_answer(ping_tables(h), q_family(), key)
+    triggers.ready_answer(ping_tables(h), q_family(key), key)
 }
 
 fn q_ready_entry() -> client.ViewEntry[Bytes, ()] {
@@ -313,6 +383,8 @@ fn q_place(mut r: runner.Registry[QLink, Hd]) -> Result[(), runner.RegisterError
     runner.transact_recovered(mut r, q_count, 65536u64, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, q_released, 65536u64, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, q_arm, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, q_flag, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, q_conflict, 65536u64, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, q_ready, q_slots()?, 65536u64, runner.DEFAULT_STEPS)?
     runner.granted(mut r, q_remote, 8388608u64, runner.DEFAULT_STEPS)
 }
@@ -335,10 +407,23 @@ fn q_settings(
     report: Sender[u64],
     trace_sink: Telemetry,
 ) -> runner.PlaceConfig[QLink, Hd, QLink, ()] {
-    q_settings_with(clock, random, tasks, net, peer, report, true, trace_sink)
+    q_settings_with(
+        runner.memory_backing(),
+        Current(0u64),
+        clock,
+        random,
+        tasks,
+        net,
+        peer,
+        report,
+        true,
+        trace_sink,
+    )
 }
 
 fn q_settings_with(
+    take backing: runner.Backing,
+    take selection: runner.Selection,
     clock: Clock,
     random: Random,
     tasks: Tasks,
@@ -386,9 +471,9 @@ fn q_settings_with(
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
     runner.PlaceConfig(
-        backing: runner.memory_backing(),
+        backing: take backing,
         sizes: store.default_settings(),
-        selection: Current(0u64),
+        selection: take selection,
         place: code.describe(q_place),
         n_place: 16777216u64,
         schema: code.describe(ping_schema),
@@ -445,7 +530,7 @@ fn q_put(mut c: client.Client, key: Bytes, n: u64, delay_ms: u64) -> triggers.Id
         .unwrap(q_call(
         mut c,
         client.transact_entry(q_offer),
-        QOffer(key: clone(key), n: n, delay_ms: delay_ms),
+        QOffer(key: clone(key), n: n, delay_ms: delay_ms, back_ms: 0u64),
     ))
 }
 
@@ -772,7 +857,18 @@ pub fn law_queue_without_attempt_mint(
 ) -> bool waits {
     let (report, reports): (Sender[u64], Receiver[u64]) = channel.new(8u64)
     let running = match fixture.start(
-        q_settings_with(clock, random, tasks, net, None, report, false, trace_sink),
+        q_settings_with(
+            runner.memory_backing(),
+            Current(0u64),
+            clock,
+            random,
+            tasks,
+            net,
+            None,
+            report,
+            false,
+            trace_sink,
+        ),
         5000u64,
     ) {
         Ok(take started) => take started,
@@ -789,6 +885,298 @@ pub fn law_queue_without_attempt_mint(
     let _ = take reports
     let stopped = q_stopped(take running)
     handed && stopped
+}
+
+fn q_holds(held: Option[QHeld], id: triggers.Id, n: u64, fence: u64) -> bool {
+    match held {
+        Some(h) => h.id == id && h.n == n && h.fence == fence,
+        None => false,
+    }
+}
+
+fn q_flagged(mut c: client.Client, k: u64, on: bool) -> bool waits {
+    q_call(mut c, client.transact_entry(q_flag), QFlag(k: k, on: on)) == Ok(0u64)
+}
+
+fn q_serial_key(tail: Bytes) -> Bytes {
+    let mut key: Bytes = list.new()
+    list.push(mut key, Q_SERIAL)
+    for b in tail {
+        list.push(mut key, b)
+    }
+    take key
+}
+
+pub fn law_queue_serial_turns(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> bool waits {
+    let (report, reports): (Sender[u64], Receiver[u64]) = channel.new(8u64)
+    let (running, address) = q_start(clock, random, tasks, net, None, report, trace_sink)
+    let mut one = q_client(tasks, net, clock, random, address, 2u8)
+    let mut two = q_client(tasks, net, clock, random, address, 3u8)
+    let key = q_serial_key(b"turn")
+    let other = q_serial_key(b"other")
+    let serving_one = q_serve(mut one, key)
+    let serving_two = q_serve(mut two, key)
+    let serving_other = q_serve(mut two, other)
+    let a1 = q_put(mut one, key, 31u64, 0u64)
+    let first = q_claim(mut one, serving_one, 5000u64)
+    let a2 = result
+        .unwrap(q_call(
+        mut one,
+        client.transact_entry(q_offer),
+        QOffer(key: clone(key), n: 32u64, delay_ms: 0u64, back_ms: 60000u64),
+    ))
+    let _ = q_put(mut one, other, 41u64, 0u64)
+    let other_ran = match q_claim(mut two, serving_other, 5000u64) {
+        Some(b1) => b1.n == 41u64 && q_finish(mut two, b1) == Ok(1u64),
+        None => false,
+    }
+    let held_back = q_holds(first, a1, 31u64, 1u64)
+        && other_ran
+        && option.is_none(q_claim(mut two, serving_two, 300u64))
+    let renewed = match q_extend(mut one, option.unwrap(first)) {
+        Ok(Until(_)) => true,
+        _ => false,
+    }
+        && option.is_none(q_claim(mut two, serving_two, 300u64))
+    let refused = q_call(
+        mut one,
+        client.transact_entry(q_conflict),
+        QOffer(key: clone(key), n: 39u64, delay_ms: 0u64, back_ms: 0u64),
+    )
+        == Error(6u32)
+    // A1 lapses unrenewed. Its retry comes before A2, which was due earlier.
+    let second = q_claim(mut two, serving_two, 5000u64)
+    let retried = q_holds(second, a1, 31u64, 2u64)
+    let mut fenced = false
+    let mut successor = false
+    let mut cancel_held = false
+    let mut cancel_waiting = false
+    let mut exhausted = false
+    if retried {
+        let old = option.unwrap(first)
+        let new = option.unwrap(second)
+        let stale_renew = match q_extend(mut one, old) {
+            Error(4u32) => true,
+            _ => false,
+        }
+        fenced = q_finish(mut one, old) == Error(4u32)
+            && stale_renew
+            && q_counted(mut one, 31u64) == 0u64
+            && q_finish(mut two, new) == Ok(1u64)
+            && q_counted(mut one, 31u64) == 1u64
+        let third = q_claim(mut one, serving_one, 5000u64)
+        successor = q_holds(third, a2, 32u64, 1u64)
+        if successor {
+            let held = option.unwrap(third)
+            let a3 = q_put(mut two, key, 33u64, 0u64)
+            let asked = q_call(mut two, client.transact_entry(q_cancel), a2) == Ok(0u64)
+            let told = match q_extend(mut one, held) {
+                Ok(Cancelled) => true,
+                _ => false,
+            }
+            let refused_done = q_finish(mut one, held) == Error(5u32)
+            let kept = option.is_none(q_claim(mut two, serving_two, 300u64))
+            let fourth = q_claim(mut two, serving_two, 5000u64)
+            cancel_held = asked
+                && told
+                && refused_done
+                && kept
+                && q_holds(fourth, a3, 33u64, 1u64)
+                && q_counted(mut one, 32u64) == 0u64
+            if cancel_held {
+                let holder = option.unwrap(fourth)
+                let a4 = q_put(mut one, key, 34u64, 0u64)
+                let a5 = q_put(mut one, key, 35u64, 0u64)
+                let dropped = q_call(mut one, client.transact_entry(q_cancel), a4) == Ok(0u64)
+                let still = match q_extend(mut two, holder) {
+                    Ok(Until(_)) => true,
+                    _ => false,
+                }
+                let finished = q_finish(mut two, holder) == Ok(1u64)
+                let fifth = q_claim(mut one, serving_one, 5000u64)
+                cancel_waiting = dropped
+                    && still
+                    && finished
+                    && q_holds(fifth, a5, 35u64, 1u64)
+                    && q_finish(mut one, option.unwrap(fifth)) == Ok(1u64)
+                    && q_counted(mut one, 34u64) == 0u64
+            }
+        }
+    }
+    if cancel_waiting {
+        let refusing = q_flagged(mut one, Q_REFUSE + 36u64, true)
+        let a6 = q_put(mut one, key, 36u64, 0u64)
+        let a7 = q_put(mut one, key, 37u64, 0u64)
+        let once = q_holds(q_claim(mut one, serving_one, 5000u64), a6, 36u64, 1u64)
+        let twice = q_holds(q_claim(mut two, serving_two, 5000u64), a6, 36u64, 2u64)
+        // The release entry refuses: A6 stays the holder and the head retries it.
+        let blocked = option.is_none(q_claim(mut two, serving_two, 2500u64))
+            && q_counted(mut one, Q_RELEASED + 36u64) == 0u64
+        let cleared = q_flagged(mut one, Q_REFUSE + 36u64, false)
+        let after = q_claim(mut two, serving_two, 5000u64)
+        exhausted = refusing
+            && once
+            && twice
+            && blocked
+            && cleared
+            && q_holds(after, a7, 37u64, 1u64)
+            && q_counted(mut one, Q_RELEASED + 36u64) == 1u64
+            && q_finish(mut two, option.unwrap(after)) == Ok(1u64)
+    }
+    let plain = b"plain"
+    let serving_plain = q_serve(mut one, plain)
+    let p1 = q_put(mut one, plain, 51u64, 0u64)
+    let p2 = q_put(mut one, plain, 52u64, 0u64)
+    let plain_one = q_claim(mut one, serving_plain, 5000u64)
+    let plain_two = q_claim(mut one, serving_plain, 5000u64)
+    let concurrent = q_holds(plain_one, p1, 51u64, 1u64) && q_holds(plain_two, p2, 52u64, 1u64)
+    let idle = option.is_none(q_claim(mut one, serving_one, 300u64))
+    client.leave(mut one, take serving_plain)
+    client.leave(mut one, take serving_one)
+    client.leave(mut two, take serving_two)
+    client.leave(mut two, take serving_other)
+    client.close(take one)
+    client.close(take two)
+    let _ = take reports
+    let stopped = q_stopped(take running)
+    held_back
+        && renewed
+        && refused
+        && retried
+        && fenced
+        && successor
+        && cancel_held
+        && cancel_waiting
+        && exhausted
+        && concurrent
+        && idle
+        && stopped
+}
+
+fn q_open(
+    dir: Dir,
+    take selection: runner.Selection,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Option[(fixture.Fixture, Addr)] waits {
+    let (report, _): (Sender[u64], Receiver[u64]) = channel.new(8u64)
+    let settings = q_settings_with(
+        runner.disk_backing(dir),
+        take selection,
+        clock,
+        random,
+        tasks,
+        net,
+        None,
+        report,
+        true,
+        trace_sink,
+    )
+    let Ok(take running) = fixture.start(take settings, 5000u64) else {
+        return None
+    }
+    let address = option.unwrap(fixture.status(running).addr)
+    Some((take running, address))
+}
+
+pub fn law_queue_serial_reopen(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> bool waits {
+    let mut leaf = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut leaf))
+    let key = q_serial_key(b"kept")
+    let Some(
+        (first_place, first_address),
+    ) = q_open(dir, Current(0u64), clock, random, tasks, net, trace_sink) else {
+        return false
+    }
+    let mut one = q_client(tasks, net, clock, random, first_address, 2u8)
+    let serving_one = q_serve(mut one, key)
+    let a1 = q_put(mut one, key, 61u64, 0u64)
+    let a2 = q_put(mut one, key, 62u64, 0u64)
+    let first = q_claim(mut one, serving_one, 5000u64)
+    client.leave(mut one, take serving_one)
+    client.close(take one)
+    let closed = q_stopped(take first_place)
+    let Some((place, address)) = q_open(dir, Reopen, clock, random, tasks, net, trace_sink) else {
+        return false
+    }
+    let mut back = q_client(tasks, net, clock, random, address, 2u8)
+    let mut two = q_client(tasks, net, clock, random, address, 3u8)
+    let serving_two = q_serve(mut two, key)
+    let mut carried = false
+    if q_holds(first, a1, 61u64, 1u64) {
+        let old = option.unwrap(first)
+        let renewed = match q_extend(mut back, old) {
+            Ok(Until(_)) => true,
+            _ => false,
+        }
+        let withheld = option.is_none(q_claim(mut two, serving_two, 300u64))
+        let second = q_claim(mut two, serving_two, 5000u64)
+        let reclaimed = q_holds(second, a1, 61u64, 2u64)
+        carried = renewed
+            && withheld
+            && reclaimed
+            && q_finish(mut back, old) == Error(4u32)
+            && q_counted(mut back, 61u64) == 0u64
+            && q_finish(mut two, option.unwrap(second)) == Ok(1u64)
+        let third = q_claim(mut two, serving_two, 5000u64)
+        carried = carried
+            && q_holds(third, a2, 62u64, 1u64)
+            && q_finish(mut two, option.unwrap(third)) == Ok(1u64)
+            && option.is_none(q_claim(mut two, serving_two, 300u64))
+    }
+    client.leave(mut two, take serving_two)
+    client.close(take back)
+    client.close(take two)
+    let stopped = q_stopped(take place)
+    result.unwrap(host.remove_tree(d, leaf))
+    closed && carried && stopped
+}
+
+@test
+fn test_queue_serial_turns(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    if law_queue_serial_turns(clock, random, tasks, net, trace_sink) {
+        Ok(())
+    } else {
+        Error(())
+    }
+}
+
+@test
+fn test_queue_serial_reopen(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    if law_queue_serial_reopen(d, clock, random, tasks, net, trace_sink) {
+        Ok(())
+    } else {
+        Error(())
+    }
 }
 
 @test
