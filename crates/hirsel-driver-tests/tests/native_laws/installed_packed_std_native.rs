@@ -76,7 +76,7 @@ fn installed_packed_std_members(work: &Path) {
         fs::write(member.join("main.hirsel"), source).unwrap();
         fs::write(member.join("hirsel.hcfg"), manifest).unwrap();
         let code_dir = member.join("code");
-        let code = crate::code_store::CodeStore::new(&code_dir);
+        let code = hirsel_code_admission::code_store::CodeStore::new(&code_dir);
         let command = || {
             let mut command = Command::new(&cli);
             command.current_dir(&member);
@@ -106,7 +106,7 @@ fn installed_packed_std_members(work: &Path) {
             String::from_utf8_lossy(&built.stderr)
         );
         let root =
-            super::recipe_build::parse_root(std::str::from_utf8(&built.stdout).unwrap().trim())
+            hirsel_code_admission::parse_root(std::str::from_utf8(&built.stdout).unwrap().trim())
                 .unwrap();
         let receiver =
             crate::code_admission::AdmissionStore::open(&member.join("host"), 1 << 30).unwrap();
@@ -115,7 +115,7 @@ fn installed_packed_std_members(work: &Path) {
         assert!(release.serves_place());
         assert!(!release.recipe().packs.is_empty());
         let target = &release.recipe().launch.target;
-        let host = crate::code_store::CodeStore::new(member.join("host"));
+        let host = hirsel_code_admission::code_store::CodeStore::new(member.join("host"));
         let mut options = NativeOptions::development(
             compiler,
             target.clone(),
@@ -292,10 +292,11 @@ fn installed_packed_std_members(work: &Path) {
 
 fn admit_packed_std_member<'a>(
     receiver: &'a crate::code_admission::AdmissionStore,
-    code: &crate::code_store::CodeStore,
+    code: &hirsel_code_admission::code_store::CodeStore,
     root: ContentHash,
 ) -> crate::code_admission::AdmittedRelease<'a, crate::code_admission::RuntimeRelease> {
-    use crate::code_admission::{ControlConnection, NativeSemantics, Verdicts, send_release_until};
+    use crate::{code_admission::NativeSemantics, code_admission::Verdicts};
+    use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
     use std::{
         os::unix::net::UnixStream,
         time::{Duration, Instant},
@@ -351,7 +352,7 @@ fn packed_std_site(table: &[u8], site: u64) -> (&str, usize) {
 
 #[test]
 fn executable_recipe_links_prepared_dependencies_and_launches() {
-    use crate::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use hirsel_core_ir::{decode::DecodeBudget, release_recipe::Recipe};
 
     let law = PackageLaw::new();
@@ -404,7 +405,7 @@ fn executable_recipe_links_prepared_dependencies_and_launches() {
     assert_eq!(metrics["image_selection"], "image used: package images");
     assert!(!law.path("cold/images").exists());
     let root = std::str::from_utf8(&emitted.stdout).unwrap().trim();
-    let hash = super::recipe_build::parse_root(root).unwrap();
+    let hash = hirsel_code_admission::parse_root(root).unwrap();
     std::fs::remove_dir_all(law.path("app")).unwrap();
     let store = CodeStore::new(law.path("code"));
     let bytes = std::fs::read(store.path(ObjectKind::Recipe, hash)).unwrap();

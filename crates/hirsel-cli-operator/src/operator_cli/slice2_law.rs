@@ -562,7 +562,7 @@ fn op_get_await_decision_flattens_plan_drops_uncomputed_and_keeps_u32_numeric() 
 fn attested_submission_filters_grants_and_new_group_requires_trusted_flag() {
     use crate::{launcher::session::Wire, operator::*};
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::Identity;
     use hirsel_core_ir::release_recipe::{Backend, Export, Launch, Recipe, Serve};

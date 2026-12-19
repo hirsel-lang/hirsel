@@ -453,7 +453,7 @@ fn check_registered_archive_substitution(
 ) {
     use hirsel_code::TARGET as HOST_TARGET;
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_driver::installation::{Flavour, Installed};
     use std::os::unix::fs::symlink;
 

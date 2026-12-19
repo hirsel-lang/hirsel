@@ -119,7 +119,7 @@ fn foreign_link(
     assert_eq!(bytes[24], b'0');
     bytes[24] = b'1';
     let pin = ObjectRef {
-        hash: crate::code_store::ObjectKind::ForeignArchive.hash(&bytes),
+        hash: hirsel_code_admission::code_store::ObjectKind::ForeignArchive.hash(&bytes),
         len: bytes.len() as u64,
     };
     let leaf = ForeignLeaf {

@@ -14,7 +14,7 @@ pub trait VariantPublishVariant {
         gate: &VariantEvidence,
         tree: &Submission<'_>,
         options: &NativeOptions,
-        code: &crate::code_store::CodeStore,
+        code: &hirsel_code_admission::code_store::CodeStore,
         n_place: u64,
         approved: &[[u8; 32]],
     ) -> io::Result<(ContentHash, RootEvidence)>;
@@ -26,7 +26,7 @@ impl VariantPublishVariant for Variant {
         gate: &VariantEvidence,
         tree: &Submission<'_>,
         options: &NativeOptions,
-        code: &crate::code_store::CodeStore,
+        code: &hirsel_code_admission::code_store::CodeStore,
         n_place: u64,
         approved: &[[u8; 32]],
     ) -> io::Result<(ContentHash, RootEvidence)> {

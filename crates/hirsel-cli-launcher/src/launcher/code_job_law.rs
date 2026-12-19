@@ -2,7 +2,7 @@ use hirsel_core_driver::prelude::*;
 #[test]
 fn code_job_names_every_object_the_release_was_emitted_with() {
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::{native_options, source_request};
     use hirsel_core_driver::{AssemblyRecord, Driver, native::Backend};
     use hirsel_core_ids::{ContentHash, DefPath};

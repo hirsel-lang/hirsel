@@ -253,7 +253,7 @@ fn launch_identity_is_the_verified_image() {
     use super::objects::Records;
     use super::stores::Stores;
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{Identity, release_recipe};
     use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
@@ -713,7 +713,7 @@ include!("../host/linux/cgroup_law.rs");
 #[test]
 fn session_admission() {
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
     use std::sync::Arc;
     if !super::admit::test_installation::in_installed_harness("launcher::laws::session_admission") {

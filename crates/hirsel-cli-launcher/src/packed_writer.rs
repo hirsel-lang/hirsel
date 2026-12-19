@@ -1,10 +1,11 @@
 use crate::fd_message::{read_bounded, write_message};
 use hirsel_code_admission::AdmissionLimits;
 use hirsel_code_admission::NativeSemantics;
+use hirsel_code_admission::code_store::CodeStore;
+use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
 use hirsel_core_driver::{
-    NativeStop, code_admission::AdmissionStore, code_admission::ControlConnection,
-    code_admission::Verdicts, code_admission::send_release_until, code_store::CodeStore,
-    installation::Flavour, installation::Installed, native::recipe_build::PackedProduct,
+    NativeStop, code_admission::AdmissionStore, code_admission::Verdicts, installation::Flavour,
+    installation::Installed, native::recipe_build::PackedProduct,
     native::recipe_build::PackedSource, native::recipe_build::packed_product,
 };
 use hirsel_core_ids::{
@@ -427,7 +428,7 @@ pub(crate) fn send_lease(
     deadline: Instant,
 ) -> Result<(), hirsel_code_admission::AdmissionError> {
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_admission::send_fetched_release;
+    use hirsel_code_admission::exchange::send_fetched_release;
     use std::io::Read;
     let staged: std::collections::BTreeMap<_, _> = lease.staged_objects().collect();
     send_fetched_release(

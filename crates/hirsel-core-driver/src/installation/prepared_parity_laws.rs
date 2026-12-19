@@ -3,8 +3,8 @@ use crate::code_admission::{
     AdmissionError, AdmissionLimits, BackendSemantics, EngineTag, Limit, NativeSemantics,
     ObjectKey, ObjectKind, admit_local_installed,
 };
-use crate::code_store::CodeStore;
 use crate::test_fixtures::admission::{Fixture, TARGET, limits};
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_compiler_id::IDENTITY as COMPILER;
 use hirsel_core_ir::address::Binding;
 use hirsel_core_ir::normal::{self, PackedClosureBuilder};

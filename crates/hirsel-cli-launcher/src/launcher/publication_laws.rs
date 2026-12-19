@@ -207,7 +207,7 @@ fn restored_publication_keeps_its_member_and_refuses_private_hashes() {
             "{:?}",
             checked.diagnostics.iter().take(5).collect::<Vec<_>>()
         );
-        let code = hirsel_core_driver::code_store::CodeStore::new(
+        let code = hirsel_code_admission::code_store::CodeStore::new(
             work.join(label).join("original-objects"),
         );
         let reached = checked.reachable_recipe(&entry, &options).unwrap();
@@ -507,7 +507,7 @@ type Rows = BTreeMap<Key, Vec<u8>>;
 
 fn original_inventory(
     publication: &hirsel_core_driver::native::Publication,
-    code: &hirsel_core_driver::code_store::CodeStore,
+    code: &hirsel_code_admission::code_store::CodeStore,
 ) -> (Key, Rows) {
     use hirsel_code_admission::ObjectKind::Annex;
     use hirsel_code_admission::ObjectKind::Body;

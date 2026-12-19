@@ -3,7 +3,7 @@ use super::driver_tests::record;
 use super::packed::{Admission, Serving, Stageable};
 use crate::launcher::pack_host::DevAdmission;
 use hirsel_cli_launcher::driver_release::{Approval, Installation};
-use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
 use hirsel_core_driver::driver_inventory::*;
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 

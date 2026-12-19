@@ -51,9 +51,9 @@ pub(super) fn baseline(
     inputs: Inputs,
     current: &Snapshot,
 ) -> Result<Snapshot, Box<dyn Error>> {
-    if let Ok(digest) = hirsel_core_driver::native::recipe_build::parse_root(
-        base.strip_prefix("sha256:").unwrap_or(base),
-    ) {
+    if let Ok(digest) =
+        hirsel_code_admission::parse_root(base.strip_prefix("sha256:").unwrap_or(base))
+    {
         if let Some(cache) = hirsel_test_runner::test_run::TestCache::read_only(pass_store)
             && let Some(snapshot) = Snapshot::load(&cache, digest)?
         {

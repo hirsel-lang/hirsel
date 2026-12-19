@@ -1,5 +1,5 @@
 use super::packages::{self, PackageInput};
-use hirsel_core_driver::code_store::{
+use hirsel_code_admission::code_store::{
     CodeStore, PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT, PUBLISH_SUPPLIED,
 };
 use hirsel_core_driver::prelude::*;

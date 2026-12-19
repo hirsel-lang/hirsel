@@ -59,12 +59,11 @@ pub use hirsel_core_check::{
     DamagedBody, DefinitionKey, DefinitionProduct, Driver, ExportSelection, FileProduct, GapStop,
     Header, InstanceLimit, InstanceStop, LibraryInput, Measurements, Meter, NativeStop, OutputKind,
     PackExportDecl, PackageProduct, ReachCounters, Reachable, Stage, Store, Units, allowlist,
-    analysis, build_product, checked, code_store, collect_instances, core_declarations,
-    core_inventory, decode, default_target, dev_build, diagnostics, editor_cache, encode,
-    entry_binding, executable, foreign_header, grant_insertion, host, image,
-    is_recoverable_damaged_body, module_placement, native_stop, package, parse_cache, product,
-    publication_proof, reach, reachability, remote_access, request_record, store_retain,
-    validation, working_sets,
+    analysis, build_product, checked, collect_instances, core_declarations, core_inventory, decode,
+    default_target, dev_build, diagnostics, editor_cache, encode, entry_binding, executable,
+    foreign_header, grant_insertion, host, image, is_recoverable_damaged_body, module_placement,
+    native_stop, package, parse_cache, product, publication_proof, reach, reachability,
+    remote_access, request_record, store_retain, validation, working_sets,
 };
 use hirsel_core_check::{
     body, callable_variants, codec_schema, entry_show, foreign_binding, install_info,

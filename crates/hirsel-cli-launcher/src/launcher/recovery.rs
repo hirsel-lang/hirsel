@@ -248,7 +248,7 @@ pub(super) fn confirm(
             Vec::new()
         } else {
             let recipe =
-                record.read_recipe(&hirsel_core_driver::code_store::CodeStore::new(code))?;
+                record.read_recipe(&hirsel_code_admission::code_store::CodeStore::new(code))?;
             hirsel_code_admission::exec_launch::arguments(&recipe).collect()
         };
         crate::describe::describe_child_at(

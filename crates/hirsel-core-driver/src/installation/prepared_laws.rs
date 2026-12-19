@@ -2,9 +2,9 @@ use super::*;
 use crate::code_admission::{
     AdmissionError, NativeSemantics, ObjectKey, ObjectKind, admit_local_installed,
 };
-use crate::code_store::CodeStore;
 use crate::prelude::*;
 use crate::test_fixtures::admission::{Fixture, TARGET, limits};
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::prepared::Supplier;
 use hirsel_compiler_id::IDENTITY as COMPILER;
 use hirsel_core_ir::release_recipe::BodyRef;

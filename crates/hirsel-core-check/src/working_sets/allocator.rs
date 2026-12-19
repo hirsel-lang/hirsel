@@ -2,7 +2,6 @@
 pub use mimalloc::MiMalloc;
 #[cfg(feature = "mimalloc")]
 unsafe extern "C" {
-    fn mi_collect(force: bool);
     fn mi_option_set(option: libc::c_int, value: libc::c_long);
 }
 
@@ -27,19 +26,5 @@ pub fn configure_allocator() {
     #[cfg(feature = "mimalloc")]
     crate::host::limit_region();
     #[cfg(feature = "mimalloc")]
-    hirsel_rt_kernel::units::set_allocator_collect_hook(collect_allocator);
-}
-
-#[cfg(feature = "mimalloc")]
-fn collect_allocator(force: bool) {
-    // SAFETY: mimalloc can collect the calling thread's heap at any time.
-    unsafe {
-        mi_collect(force);
-    }
-}
-
-/// Return the allocator's free pages to the system, as an idle server does.
-pub fn release_unused_pages() {
-    #[cfg(feature = "mimalloc")]
-    collect_allocator(true);
+    hirsel_rt_kernel::units::set_allocator_collect_hook(hirsel_working_sets::collect_allocator);
 }

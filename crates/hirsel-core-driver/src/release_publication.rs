@@ -5,9 +5,9 @@ use super::*;
 use crate::code_admission::{
     AdmissionError, AdmissionLimits, NativeSemantics, VerifiedRelease, admit_local,
 };
-use crate::code_store::{CodeStore, ObjectKind};
 use crate::foreign_archive::{LinkArchives, contained, select};
 use crate::foreign_binding::archive_ref;
+use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
 use hirsel_core_ids::launch::GrantKind;
 use hirsel_core_ir::{
     FuncId,
@@ -27,7 +27,6 @@ mod dispatch;
 pub use assembly::LIBRARY_OBJECTS;
 use assembly::launch_options;
 pub use dispatch::run_publication_worker;
-pub use hirsel_code_admission::parse_root;
 #[path = "release_recipe_foreign.rs"]
 pub(crate) mod foreign;
 #[path = "replay_dispatch.rs"]

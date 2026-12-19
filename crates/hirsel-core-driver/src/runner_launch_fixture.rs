@@ -262,8 +262,9 @@ pub fn nested_drop(input: Bytes) -> Bytes {
 
 #[test]
 fn release_sizing_uses_the_selected_native_target_and_root() {
-    use crate::code_admission::{limits::control_limits, read_stored_recipe};
-    use crate::code_store::CodeStore;
+    use crate::code_admission::limits::control_limits;
+    use hirsel_code_admission::code_store::CodeStore;
+    use hirsel_code_admission::read_stored_recipe;
     use hirsel_core_layout::{Arch, Target};
 
     let work = tempfile::tempdir().unwrap();
@@ -508,7 +509,7 @@ fn runner_describe_capture_matches_reply_schema() {
 #[test]
 fn admission_derives_serving_placement_from_the_checked_root() {
     use crate::code_admission::{NativeSemantics, admit_local, limits::control_limits};
-    use crate::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use hirsel_core_ir::release_recipe::{Role, Serve};
 
     let work = tempfile::tempdir().unwrap();

@@ -17,7 +17,7 @@ use super::{
 };
 use crate::launcher::pack_host::{DevAdmission, DevDriverAdmission, DevDriverRefusal, DevModule};
 use hirsel_code_admission::ObjectKind;
-use hirsel_core_driver::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_core_driver::driver_inventory::DriverReleaseRecipe;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ids::host_op::DIR_READ_ONLY;

@@ -1,5 +1,5 @@
-use crate::{
-    code_admission::{AdmissionLimits, ObjectKey},
+use hirsel_code_admission::{
+    AdmissionLimits, ObjectKey,
     code_store::{CodeStore, ObjectKind},
 };
 use hirsel_core_ids::{ContentHash, DefPath};

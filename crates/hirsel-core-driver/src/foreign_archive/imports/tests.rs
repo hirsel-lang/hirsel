@@ -1,7 +1,7 @@
 use crate::code_admission::AdmissionError;
-use crate::code_store::ObjectKind;
 use crate::foreign_archive::LinkArchives;
 use crate::tool_inputs::{LinkEditor, LinkRecipe, SystemInputs};
+use hirsel_code_admission::code_store::ObjectKind;
 use hirsel_core_ids::{ContentHash, DefPath, ForeignThread};
 use hirsel_core_ir::Identity;
 use hirsel_core_ir::decode::DecodeBudget;

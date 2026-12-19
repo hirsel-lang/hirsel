@@ -156,7 +156,7 @@ fn hosted_driver_builds_its_module_and_refuses_a_direct_run() {
         })
         .collect();
     assert_ne!(modules[0], modules[1]);
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use hirsel_core_driver::driver_inventory::{
         DriverReleaseRecipe, ResultLayout, RootAbi, SlotAbi,
     };
@@ -329,7 +329,7 @@ fn hosted_driver_links_a_producer_taking_every_core_grant_kind() {
     );
     let module = law.path("alpha.module");
     PackageLaw::pass(law.run(&["build", "alpha", "--output", module.to_str().unwrap()]));
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use hirsel_core_driver::driver_inventory::{DriverReleaseRecipe, SlotAbi};
     let root = hirsel_mod::Module::parse(&std::fs::read(module).unwrap())
         .unwrap()

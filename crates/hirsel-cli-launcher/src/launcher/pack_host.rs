@@ -32,8 +32,8 @@ use crate::fd_message::read_message;
 #[cfg(test)]
 use crate::fd_message::write_message;
 use hirsel_code_admission::NativeSemantics;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::limits::local_admission_limits;
-use hirsel_core_driver::code_store::CodeStore;
 use hirsel_core_driver::native::recipe_build::ServingExecutor;
 use hirsel_core_driver::{code_admission::VerifiedRelease, code_admission::admit_local_serving};
 use hirsel_core_driver::{native::Link, native::NativeOptions};

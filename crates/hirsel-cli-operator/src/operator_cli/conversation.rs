@@ -8,7 +8,7 @@ use super::{
 use crate::launcher::session::{Attempt, Wire};
 use crate::operator::{Answer, Ask, DeployPlan, Needed, Pause, Phase};
 use hirsel_code_admission::ObjectKind;
-use hirsel_core_driver::code_admission::read_stored_recipe;
+use hirsel_code_admission::read_stored_recipe;
 use hirsel_core_ids::{ContentHash, hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

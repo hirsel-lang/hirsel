@@ -78,7 +78,7 @@ fn packed_describe_uses_the_grant_free_entry_and_reaps_early_exit() {
             String::from_utf8_lossy(&built.stderr)
         );
         let recipe = packed_module_recipe(&module).expect("a Packed Place");
-        let recipe_len = hirsel_core_driver::code_store::CodeStore::new(&code)
+        let recipe_len = hirsel_code_admission::code_store::CodeStore::new(&code)
             .open(hirsel_code_admission::ObjectKind::Recipe, recipe)
             .unwrap()
             .len();
@@ -200,12 +200,10 @@ fn describe_held_release(
     standalone: &[u8],
 ) {
     use hirsel_code_admission::NativeSemantics;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_code_admission::limits::control_limits;
-    use hirsel_core_driver::code_store::CodeStore;
-    use hirsel_core_driver::{
-        code_admission::AdmissionStore, code_admission::ControlConnection,
-        code_admission::Verdicts, code_admission::send_release_until,
-    };
+    use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
+    use hirsel_core_driver::{code_admission::AdmissionStore, code_admission::Verdicts};
     use std::{os::unix::net::UnixStream, time::Instant};
 
     let staging = scratch.join("admitted");
@@ -346,7 +344,7 @@ fn verify_packed_launch_and_cached_describe(
     describe_bytes: &[u8],
 ) {
     use crate::launcher::objects::{AssembledArtifact, Records};
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_driver::native::recipe_build::read_packed_launch;
     use std::collections::BTreeSet;
 

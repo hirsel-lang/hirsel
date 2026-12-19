@@ -1,6 +1,6 @@
 use super::super::session::{Approvals, Failure};
 use super::{Admission, HubSource, Tree, open_publish::Hub};
-use hirsel_core_driver::code_store::{
+use hirsel_code_admission::code_store::{
     PUBLISH_APPROVALS, PUBLISH_BODY, PUBLISH_EVIDENCE, PUBLISH_RECEIPT, PUBLISH_SUPPLIED,
 };
 use hirsel_core_ids::ContentHash;

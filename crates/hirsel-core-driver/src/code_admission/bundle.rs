@@ -249,7 +249,7 @@ fn send_row(
     out: &mut impl Write,
     key: Key,
     len: u64,
-    object: crate::code_store::Object,
+    object: hirsel_code_admission::code_store::Object,
 ) -> Result<(), AdmissionError> {
     if len != object.len() {
         return Err(AdmissionError::Hash(ContentHash(key.digest)));

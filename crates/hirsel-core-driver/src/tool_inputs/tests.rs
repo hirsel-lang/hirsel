@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn sealed_foreign_archives_check_pin_object_features_and_abi() {
-    use crate::code_store::ObjectKind;
     use crate::foreign_archive::{ForeignDefinitions, LinkArchives};
+    use hirsel_code_admission::code_store::ObjectKind;
     use hirsel_code_admission::foreign::{
         ArchiveOrigin, SealedArchive, check_distinct_definitions,
     };

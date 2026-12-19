@@ -162,8 +162,7 @@ impl CompilerFlags {
                 Opt::Json => flags.json = true,
                 Opt::Remote(_) => flags.remote_build = true,
                 Opt::Recipe(v) => {
-                    flags.recipe_root =
-                        Some(hirsel_core_driver::native::recipe_build::parse_root(&v)?);
+                    flags.recipe_root = Some(hirsel_code_admission::parse_root(&v)?);
                 }
                 Opt::CodeStore(v) => flags.code_store = Some(PathBuf::from(v)),
                 Opt::ReleaseManifest(v) => flags.release_manifest = Some(PathBuf::from(v)),

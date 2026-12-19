@@ -1,7 +1,7 @@
 use super::{Approvals, Error, Upload, approvals, parse_root};
 use crate::operator::Input;
-use hirsel_core_driver::code_admission::read_stored_recipe;
-use hirsel_core_driver::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
+use hirsel_code_admission::read_stored_recipe;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 

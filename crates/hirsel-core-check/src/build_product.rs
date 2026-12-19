@@ -1,5 +1,5 @@
 //! What a native build delivers: its executable, record and the work it counted.
-use crate::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::{ObjectRef, Recipe};
 use serde::Serialize;
@@ -153,7 +153,7 @@ impl AssemblyRecord {
 
     /// Read the recipe this record names, bounded by its admitted length and decode size.
     pub fn read_recipe(&self, code: &CodeStore) -> std::io::Result<Recipe> {
-        crate::recipe_store::read_listed_recipe(
+        hirsel_code_admission::read_listed_recipe(
             code,
             ObjectRef {
                 hash: self.recipe,

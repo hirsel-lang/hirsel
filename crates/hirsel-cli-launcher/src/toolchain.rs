@@ -162,7 +162,7 @@ impl TemplatePreflight {
     /// could not build the template, so only the serving host checks it.
     pub fn pack7(
         &mut self,
-        store: &hirsel_core_driver::code_store::CodeStore,
+        store: &hirsel_code_admission::code_store::CodeStore,
         recipe: hirsel_core_ids::ContentHash,
         launch: &hirsel_core_ir::release_recipe::Launch,
         limits: &hirsel_code_admission::AdmissionLimits,
@@ -187,7 +187,7 @@ impl TemplatePreflight {
 fn template_pack7(
     identity: hirsel_core_ids::CompilerIdentity,
     session: &mut crate::packed_writer::Session,
-    store: &hirsel_core_driver::code_store::CodeStore,
+    store: &hirsel_code_admission::code_store::CodeStore,
     recipe: hirsel_core_ids::ContentHash,
     launch: &hirsel_core_ir::release_recipe::Launch,
     limits: &hirsel_code_admission::AdmissionLimits,

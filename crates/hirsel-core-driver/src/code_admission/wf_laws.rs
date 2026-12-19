@@ -4,8 +4,8 @@ use super::{
     AdmissionError, AdmissionLimits, AdmissionStore, ControlConnection, Limit, NativeSemantics,
     ObjectKey, ObjectKind, admit_local,
 };
-use crate::code_store::CodeStore;
 use crate::test_fixtures::admission::{Fixture, LARGE, identity, limits};
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_compiler_id::IDENTITY as COMPILER;
 use hirsel_core_ir::address::Binding;
 use hirsel_core_ir::{FuncId, normal};

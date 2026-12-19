@@ -351,7 +351,7 @@ impl PackedLaunchProof {
         decoded_bytes: u64,
         compiler: hirsel_core_ids::CompilerIdentity,
     ) -> Result<Self, String> {
-        let recipe = crate::code_admission::read_listed_recipe(code, listed, decoded_bytes)
+        let recipe = hirsel_code_admission::read_listed_recipe(code, listed, decoded_bytes)
             .map_err(|error| error.to_string())?;
         // Only this proof ever uses the prefix, in the order of its immutable
         // recipe. Bound scratch even for a recipe admitted under larger limits.

@@ -2,8 +2,8 @@
 //! Packed chunks are stored under `ObjectKind::Body` in `CodeStore` and transferred
 //! over the existing control socket protocol with zero wire-tag changes.
 use super::{BodySource, ObjectKey, ObjectKind};
-use crate::code_store::CodeStore;
 use crate::instances::BodyCode;
+use hirsel_code_admission::code_store::CodeStore;
 pub(crate) use hirsel_code_admission::packed::decode_pack;
 #[cfg(test)]
 pub(crate) use hirsel_code_admission::packed::decompress_pack;

@@ -613,7 +613,7 @@ fn fl7_both(f: Foreign[laws.Box], g: Foreign[laws.Other]) -> Result[(), ()] {
 
 #[test]
 fn contained_recipes_pin_their_module() {
-    use crate::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use sha2::{Digest, Sha256};
 
     let fixture = |file: &str| {

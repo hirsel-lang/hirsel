@@ -17,7 +17,8 @@ fn single_group_rollback_registers_the_historical_release_assets() {
     };
     use hirsel_cli_args::{Action, Invocation, parse};
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::{AssemblyRecord, code_store::CodeStore};
+    use hirsel_code_admission::code_store::CodeStore;
+    use hirsel_core_driver::AssemblyRecord;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::{
         Identity,

@@ -2,7 +2,8 @@
 #[ignore = "explicit native integration target"]
 fn desk_replays_retained_http_release() {
     use crate::launcher::objects::Records;
-    use hirsel_core_driver::native::recipe_build::{Publication, parse_root};
+    use hirsel_code_admission::parse_root;
+    use hirsel_core_driver::native::recipe_build::Publication;
     use hirsel_tape_format::{Frame, op};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
@@ -27,7 +28,7 @@ fn desk_replays_retained_http_release() {
     let source = include_str!("../../../core/front/fixtures/recording/http.hirsel");
     let main = app.join("main.hirsel");
     std::fs::write(&main, source).unwrap();
-    let code = hirsel_core_driver::code_store::CodeStore::new(work.join("code"));
+    let code = hirsel_code_admission::code_store::CodeStore::new(work.join("code"));
     let mut options = native_options(hirsel_compiler_id::IDENTITY, Backend::Cranelift, work);
     options.recording = true;
     options.runtime = env_record_runtime();

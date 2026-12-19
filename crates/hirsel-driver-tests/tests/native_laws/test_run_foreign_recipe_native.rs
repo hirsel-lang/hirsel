@@ -267,7 +267,7 @@ fn startup_callbacks(bytes: &[u8]) -> [Vec<String>; 2] {
 
 #[test]
 fn foreign_recipe_build_uses_only_selected_sealed_archive() {
-    use crate::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use hirsel_core_ir::{decode::DecodeBudget, release_recipe::Recipe};
 
     for engine in ["cranelift", "llvm"] {
@@ -373,7 +373,7 @@ pub fn main() -> Result[(), Exit] {
         let run = Command::new(law.path("sealed-program")).output().unwrap();
         assert!(run.status.success(), "{run:?}");
         assert!(run.stderr.is_empty(), "{run:?}");
-        let root = crate::native::recipe_build::parse_root(&second).unwrap();
+        let root = hirsel_code_admission::parse_root(&second).unwrap();
         let bytes = std::fs::read(store.path(ObjectKind::Recipe, root)).unwrap();
         let mut recipe = Recipe::decode(&bytes, &DecodeBudget::fixture().debit()).unwrap();
         assert!(
@@ -405,7 +405,7 @@ pub fn main() -> Result[(), Exit] {
             launch_lines(&recipe, root),
             [format!("{prefix}, thread any, system none, recipe {root}")]
         );
-        let grant_only = crate::native::recipe_build::parse_root(&grant_only).unwrap();
+        let grant_only = hirsel_code_admission::parse_root(&grant_only).unwrap();
         let bytes = std::fs::read(store.path(ObjectKind::Recipe, grant_only)).unwrap();
         let grant_only_recipe = Recipe::decode(&bytes, &DecodeBudget::fixture().debit()).unwrap();
         assert!(grant_only_recipe.foreign_modules.is_empty());

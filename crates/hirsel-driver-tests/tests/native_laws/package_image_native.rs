@@ -785,7 +785,7 @@ fn package_image_digests(law: &PackageLaw, cache: &str) -> serde_json::Value {
 
 #[test]
 fn package_l49_one_key_gives_equal_bytes_on_every_host() {
-    use crate::code_store::ObjectKind;
+    use hirsel_code_admission::code_store::ObjectKind;
     let law = PackageLaw::new();
     let mut archives = vec![];
     for target in [

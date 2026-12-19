@@ -1,9 +1,10 @@
 use super::*;
 use hirsel_cli_launcher::operator_cli::store_process::desk_command_for;
+use hirsel_code_admission::parse_root;
 use hirsel_core_driver::{
     code_admission::limits::local_admission_limits,
     installation::{Flavour, Installed},
-    native::recipe_build::{Publication, parse_root},
+    native::recipe_build::Publication,
 };
 use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath};
 use std::{

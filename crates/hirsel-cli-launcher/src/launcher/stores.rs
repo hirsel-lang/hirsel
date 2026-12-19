@@ -2,7 +2,7 @@ use super::objects::Records;
 use super::{Artifact, Image, ImageFile, Images};
 use hirsel_code_admission::ObjectKey;
 use hirsel_code_admission::ObjectKind;
-use hirsel_core_driver::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_core_ids::ContentHash;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

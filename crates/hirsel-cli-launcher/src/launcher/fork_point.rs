@@ -7,7 +7,7 @@ use super::super::{
 use super::*;
 use crate::operator_cli::store_process::custody_scope;
 use hirsel_code_admission::ObjectKind;
-use hirsel_core_driver::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_core_ids::{ContentHash, hex};
 use hirsel_core_net::secret_rights::{
     FLEET_SEAT, FORK_CODE_LINK, FORK_PLACE_LINK, SecretRight, label,

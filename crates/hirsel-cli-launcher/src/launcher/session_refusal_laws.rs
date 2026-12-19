@@ -3,8 +3,9 @@ use super::hex;
 use hirsel_code_admission::AdmissionError;
 use hirsel_code_admission::AdmissionLimits;
 use hirsel_code_admission::NativeSemantics;
+use hirsel_code_admission::exchange::ControlConnection;
 use hirsel_code_admission::limits::control_limits;
-use hirsel_core_driver::{code_admission::AdmissionStore, code_admission::ControlConnection};
+use hirsel_core_driver::code_admission::AdmissionStore;
 use hirsel_core_ids::{CompilerIdentity, ContentHash, DefPath};
 use hirsel_core_ir::{
     Identity,

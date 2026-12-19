@@ -372,7 +372,7 @@ impl Startup {
     /// Recover the proof from the exact recipe already admitted by the dev supervisor.
     /// The caller must install that recipe's module and verify its assembly digest.
     pub fn read_packed(
-        code: &crate::code_store::CodeStore,
+        code: &hirsel_code_admission::code_store::CodeStore,
         listed: wire::ObjectRef,
         decoded_bytes: u64,
         compiler: CompilerIdentity,

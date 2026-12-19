@@ -17,10 +17,8 @@ impl Image {
     ) -> Result<(Self, hirsel_mod::ServingRecipe, String), Box<dyn std::error::Error>> {
         use hirsel_code_admission::ObjectKind;
         use hirsel_code_admission::limits;
-        use hirsel_core_driver::{
-            code_admission::read_listed_recipe, code_store::CodeStore,
-            native::recipe_build::read_packed_launch,
-        };
+        use hirsel_code_admission::{code_store::CodeStore, read_listed_recipe};
+        use hirsel_core_driver::native::recipe_build::read_packed_launch;
         let (header, actual) = hirsel_mod::named(&File::open(&module)?)
             .map_err(|error| format!("module: {error:?}"))?;
         if actual != digest || header.compiler != compiler.0 {
@@ -457,7 +455,7 @@ mod tests {
     fn dev_child_cannot_supply_compiler_policy_or_gain_a_designation() {
         use crate::launcher::objects::AssembledArtifact;
         use hirsel_code_admission::ObjectKind;
-        use hirsel_core_driver::code_store::CodeStore;
+        use hirsel_code_admission::code_store::CodeStore;
         use hirsel_core_driver::test_fixtures::admission::Fixture;
         use hirsel_core_ids::ContentHash;
 

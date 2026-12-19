@@ -103,7 +103,7 @@ fn rows(fixture: &Fixture) -> String {
 }
 
 fn reopen_packed(fixture: &Fixture, label: &str, value: u64) {
-    use hirsel_core_driver::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use hirsel_core_ir::decode::DecodeBudget;
     use hirsel_core_ir::release_recipe::{Recipe, Role, Serve};
 

@@ -1,8 +1,8 @@
 use hirsel_core_driver::prelude::*;
 mod build_identity {
     use super::*;
-    use crate::code_store::CodeStore;
     use crate::native::recipe_build::Publication;
+    use hirsel_code_admission::code_store::CodeStore;
 
     fn checked(source: &str, dir: &Path) -> Arc<CheckProduct> {
         let mut request = source_request(source, dir);
@@ -219,7 +219,8 @@ mod build_identity {
 
 mod assembly_environment {
     use super::*;
-    use crate::{code_store::CodeStore, native::recipe_build::Publication};
+    use crate::native::recipe_build::Publication;
+    use hirsel_code_admission::code_store::CodeStore;
 
     #[test]
     fn release_image_hit_skips_callable_preparation() {

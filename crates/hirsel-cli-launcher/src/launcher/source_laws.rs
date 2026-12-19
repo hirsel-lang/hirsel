@@ -111,7 +111,7 @@ fn law_tree_limits_agree_with_launcher_hirsel() {
 fn source_publishes_with_the_normal_checker() {
     use super::stores::Stores;
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
@@ -617,7 +617,7 @@ fn published_child_uses_only_the_submitted_workspace() {
 fn law_gate_denies_authority_and_reads_the_verdict() {
     use super::stores::Stores;
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_ids::ContentHash;
     use sha2::Digest as _;
 

@@ -4,8 +4,8 @@ fn shared_foreign_thunk_links_sealed_code_and_runs_from_each_backend() {
 }
 
 fn shared_foreign_thunk_fixture(profile: bool) {
-    use crate::code_store::ObjectKind;
     use crate::testing::foreign::LinkArchives;
+    use hirsel_code_admission::code_store::ObjectKind;
     use hirsel_core_ir::decode::DecodeBudget;
     use hirsel_core_ir::release_recipe::{ForeignFunction, ForeignLeaf, ObjectRef};
     use hirsel_core_layout::ObjectFormat;

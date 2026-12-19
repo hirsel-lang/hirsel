@@ -1,8 +1,8 @@
 use crate::launcher::session::{Attempt, Group};
 use crate::operator::{self, Class, Pause, Phase, Report};
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::parse_root;
 use hirsel_code_admission::unapproved_foreign;
-use hirsel_core_driver::code_store::CodeStore;
 use hirsel_core_ids::{ContentHash, hex};
 use hirsel_core_ir::release_recipe::Recipe;
 use std::collections::BTreeSet;
@@ -144,7 +144,7 @@ impl Upload {
         let root = parse_root(root.ok_or("expected a recipe hash")?)?;
         let store = CodeStore::new(store.ok_or("requires --code-store DIR")?);
         let limits = bounds.admission()?;
-        let recipe = hirsel_core_driver::code_admission::read_stored_recipe(&store, root, &limits)?;
+        let recipe = hirsel_code_admission::read_stored_recipe(&store, root, &limits)?;
         Ok(Self {
             store,
             root,

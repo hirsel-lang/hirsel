@@ -1,7 +1,7 @@
 use super::{
     AdmissionError, BodySource, Limit, LimitContext, ObjectKey, ObjectKind, PreparedObjects,
 };
-use crate::code_store::{CodeStore, Object};
+use hirsel_code_admission::code_store::{CodeStore, Object};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::decode::Debit;
 use std::collections::BTreeMap;

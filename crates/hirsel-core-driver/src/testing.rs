@@ -146,7 +146,10 @@ pub fn prebuild_std_roots(
     product.prebuilt_std_into(target, store, roots)?.lower(None)
 }
 
-pub fn bump_inline_builtin(publication: &mut Publication, store: &crate::code_store::CodeStore) {
+pub fn bump_inline_builtin(
+    publication: &mut Publication,
+    store: &hirsel_code_admission::code_store::CodeStore,
+) {
     publication.bump_inline_builtin(store);
 }
 pub fn assemble_place_image(

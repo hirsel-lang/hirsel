@@ -610,7 +610,7 @@ fn release_publication_binds_the_same_borrowed_option_as_development() {
     options.codegen = hirsel_core_ids::CodegenProfile::Speed;
     let dev = product.reachable(&entry, Limit::fixed(256)).unwrap();
     let reached = product.reachable_recipe(&entry, &options).unwrap();
-    let store = crate::code_store::CodeStore::new(dir.path().join("code"));
+    let store = hirsel_code_admission::code_store::CodeStore::new(dir.path().join("code"));
     trace::begin();
     let publication = product
         .publish_release(&entry, &reached, &options, &store, 0)
@@ -621,13 +621,15 @@ fn release_publication_binds_the_same_borrowed_option_as_development() {
         publication.recipe.exports[0].address,
         dev.address(&entry).unwrap()
     );
-    let place_store = crate::code_store::CodeStore::new(dir.path().join("place-code"));
+    let place_store =
+        hirsel_code_admission::code_store::CodeStore::new(dir.path().join("place-code"));
     let place = product
         .publish_place_release(&entry, &reached, &options, &place_store, 0)
         .unwrap();
     assert_eq!(place.root(), publication.root());
 
-    let recipe_store = crate::code_store::CodeStore::new(dir.path().join("recipe-code"));
+    let recipe_store =
+        hirsel_code_admission::code_store::CodeStore::new(dir.path().join("recipe-code"));
     trace::begin();
     let (root, _) = product
         .publish_recipe(&entry, &reached, &options, &recipe_store, 0)
@@ -724,7 +726,8 @@ fn incremental_recipe_walk_and_place_publication_match_fresh_across_edits() {
     }
     let warm_dir = tempfile::tempdir().unwrap();
     let mut driver = Driver::new(hirsel_compiler_id::IDENTITY);
-    let durable_store = crate::code_store::CodeStore::new(warm_dir.path().join("code"));
+    let durable_store =
+        hirsel_code_admission::code_store::CodeStore::new(warm_dir.path().join("code"));
     let warm_options = crate::test_fixtures::native_options(
         hirsel_compiler_id::IDENTITY,
         crate::native::Backend::Cranelift,
@@ -744,12 +747,15 @@ fn incremental_recipe_walk_and_place_publication_match_fresh_across_edits() {
         );
         let reached = product.reachable_recipe(&entry, &options).unwrap();
         let instances = reached.require().unwrap().to_vec();
-        let store = crate::code_store::CodeStore::new(cold_dir.path().join("code"));
+        let store = hirsel_code_admission::code_store::CodeStore::new(cold_dir.path().join("code"));
         let place = product
             .publish_place_release(&entry, &reached, &options, &store, 0)
             .unwrap();
-        let bytes =
-            std::fs::read(store.path(crate::code_store::ObjectKind::Recipe, place.root())).unwrap();
+        let bytes = std::fs::read(store.path(
+            hirsel_code_admission::code_store::ObjectKind::Recipe,
+            place.root(),
+        ))
+        .unwrap();
         (instances, place.root(), bytes)
     };
 
@@ -818,8 +824,11 @@ fn main() -> Result[(), ()] {
         assert_eq!(warm_instances, cold_instances, "{label}: instances");
         assert_eq!(warm_root, cold_root, "{label}: place root");
         assert_eq!(
-            std::fs::read(durable_store.path(crate::code_store::ObjectKind::Recipe, cold_root))
-                .unwrap(),
+            std::fs::read(durable_store.path(
+                hirsel_code_admission::code_store::ObjectKind::Recipe,
+                cold_root
+            ))
+            .unwrap(),
             cold_bytes
         );
         assert!(!warm_leaves.is_empty(), "{label}: retained test leaves");
@@ -841,7 +850,8 @@ fn main() -> Result[(), ()] {
     }
 
     let (cold_instances, cold_root, cold_bytes) = cold_publish(&main_line_shift, helper_base);
-    let fresh_store = crate::code_store::CodeStore::new(warm_dir.path().join("fresh-code"));
+    let fresh_store =
+        hirsel_code_admission::code_store::CodeStore::new(warm_dir.path().join("fresh-code"));
     {
         let dev = crate::working_sets::DevRequest::begin();
         let (product, entry) =
@@ -857,8 +867,11 @@ fn main() -> Result[(), ()] {
         assert_eq!(reached.require().unwrap(), cold_instances.as_slice());
         assert_eq!(place.root(), cold_root, "pack-miss root");
         assert_eq!(
-            std::fs::read(fresh_store.path(crate::code_store::ObjectKind::Recipe, cold_root))
-                .unwrap(),
+            std::fs::read(fresh_store.path(
+                hirsel_code_admission::code_store::ObjectKind::Recipe,
+                cold_root
+            ))
+            .unwrap(),
             cold_bytes
         );
         let admitted = crate::code_admission::admit_local(
@@ -896,8 +909,11 @@ fn main() -> Result[(), ()] {
         assert_eq!(reached.require().unwrap(), cold_instances.as_slice());
         assert_eq!(place.root(), cold_root, "recovery root");
         assert_eq!(
-            std::fs::read(durable_store.path(crate::code_store::ObjectKind::Recipe, cold_root))
-                .unwrap(),
+            std::fs::read(durable_store.path(
+                hirsel_code_admission::code_store::ObjectKind::Recipe,
+                cold_root
+            ))
+            .unwrap(),
             cold_bytes
         );
         crate::working_sets::finish_materialisation();

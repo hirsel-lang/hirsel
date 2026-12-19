@@ -1,8 +1,8 @@
 //! FFI-10, FFI-11 and FFI-16: a checked program's foreign leaves, the import
 //! tables of its contained modules and each reached foreign function's address.
-use crate::code_store::ObjectKind;
 use crate::instances::InstanceSet;
 use crate::{CheckProduct, InstanceLimit, NativeStop};
+use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::contained::{Bindings, Lanes, admit_imports, admit_with};
 use hirsel_core_ids::{ContentHash, DefPath, PackageId};
 use hirsel_core_ir::Identity;

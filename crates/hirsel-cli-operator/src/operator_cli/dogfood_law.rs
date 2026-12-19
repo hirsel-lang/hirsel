@@ -6,7 +6,7 @@ use hirsel_core_driver::prelude::*;
 
 fn offline_fixture(
     root: &std::path::Path,
-    store: &hirsel_core_driver::code_store::CodeStore,
+    store: &hirsel_code_admission::code_store::CodeStore,
 ) -> String {
     use hirsel_code_admission::ObjectKind;
     use hirsel_core_ids::{ContentHash, DefPath};
@@ -132,9 +132,9 @@ fn dogfood_standalone_source_names_its_package() {
 #[test]
 fn dogfood_offline_resolves_default_store_and_names_missing_recipe() {
     use hirsel_code::TARGET as HOST_TARGET;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_driver::{
-        Driver, Meter, code_store::CodeStore, native::Link, native::NativeOptions,
-        test_fixtures::source_request,
+        Driver, Meter, native::Link, native::NativeOptions, test_fixtures::source_request,
     };
     const FIXTURE: &str = "HIRSEL_TEST_OFFLINE_COMPILER_STORE";
     let Some(path) = std::env::var_os(FIXTURE) else {
@@ -249,7 +249,7 @@ fn deploy_already_at_single_and_mixed_members() {
     };
     use hirsel_cli_args::{Action, Invocation, parse};
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath, hex};
     use hirsel_core_ir::{
         Identity,

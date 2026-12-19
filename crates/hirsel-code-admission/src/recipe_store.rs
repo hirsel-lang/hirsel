@@ -1,6 +1,6 @@
 //! A stored recipe read back within the limits it was admitted under.
 use crate::code_store::{CodeStore, ObjectKind};
-use hirsel_code_admission::{AdmissionError, AdmissionLimits, Limit, LimitContext, limits};
+use crate::{AdmissionError, AdmissionLimits, Limit, LimitContext, limits};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::Recipe;
 use std::io::{self, Read};

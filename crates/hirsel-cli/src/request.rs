@@ -1,14 +1,14 @@
 use crate::{definition_path, operator_cli, toolchain};
-use hirsel_cli_args::{CompilerOption as Opt, Request};
 use hirsel_core_driver::{
-    CheckRequest, Driver, InstanceLimit, Meter, code_store::CodeStore,
-    diagnostics::DiagnosticPaths, installation, native::Backend, native::Link,
-    native::NativeOptions, prelude::*, product::ProductLibraries, remote::Remote,
+    CheckRequest, Driver, InstanceLimit, Meter, diagnostics::DiagnosticPaths, installation,
+    native::Backend, native::Link, native::NativeOptions, prelude::*, product::ProductLibraries,
+    remote::Remote,
 };
 use output::{Output, ReachableOutput, fix::warm_check, output_kind};
 use packages::{PackageInput, PackageStages};
 use std::path::{Path, PathBuf};
-use {flags::CompilerFlags, hirsel_core_layout::OutputKind};
+use {flags::CompilerFlags, hirsel_cli_args::CompilerOption as Opt, hirsel_cli_args::Request};
+use {hirsel_code_admission::code_store::CodeStore, hirsel_core_layout::OutputKind};
 use {hirsel_pkg::package_lock::Mode, hirsel_pkg_registry::package_lock::Lock};
 mod builtin_rules;
 mod check_against;

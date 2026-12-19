@@ -1,7 +1,7 @@
 use super::{
     AdmissionError, ObjectKey, check_hash, object_error, packed, read_stored_object, read_verified,
 };
-use crate::code_store::{CodeStore, Object, ObjectKind};
+use hirsel_code_admission::code_store::{CodeStore, Object, ObjectKind};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::decode::Debit;
 use hirsel_core_ir::normal::PackedClosure;

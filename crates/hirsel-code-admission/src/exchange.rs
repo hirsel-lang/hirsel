@@ -1,8 +1,10 @@
-use super::{
-    AdmissionError, AdmissionLimits, Limit, LimitContext, ObjectKey, ObjectKind, check_hash,
-    decode_rows, listed_objects, open_object, read_recipe, read_verified,
+use crate::code_store::{CodeStore, ObjectKind};
+use crate::limits::{budget, deadline};
+use crate::listing::{Listing, listed_objects};
+use crate::stored::{open_object, read_recipe, read_verified};
+use crate::{
+    AdmissionError, AdmissionLimits, Limit, LimitContext, ObjectKey, check_hash, decode_rows,
 };
-use crate::code_store::CodeStore;
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::address::Group;
 use hirsel_core_ir::release_recipe::Recipe;
@@ -65,7 +67,7 @@ impl ControlConnection {
 // The request is R, recipe length, recipe bytes. Need is a count and that many
 // typed keys. The sender answers with typed keys, lengths and bytes, then a
 // zero tag. Counts and lengths on the socket are little-endian u64.
-pub(super) struct Exchange<'a> {
+pub struct Exchange<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
     received: u64,
@@ -73,7 +75,7 @@ pub(super) struct Exchange<'a> {
 }
 
 impl<'a> Exchange<'a> {
-    pub(super) fn new(connection: &'a mut ControlConnection, deadline: Instant) -> Self {
+    pub fn new(connection: &'a mut ControlConnection, deadline: Instant) -> Self {
         Self {
             need_sent: Some(&mut connection.need_sent),
             ..Self::on(&mut connection.stream, deadline)
@@ -89,10 +91,7 @@ impl<'a> Exchange<'a> {
         }
     }
 
-    pub(super) fn recipe(
-        &mut self,
-        max_bytes: usize,
-    ) -> Result<(ContentHash, Vec<u8>), AdmissionError> {
+    pub fn recipe(&mut self, max_bytes: usize) -> Result<(ContentHash, Vec<u8>), AdmissionError> {
         let root = ContentHash(self.read_array()?);
         let raw_length = u64::from_le_bytes(self.read_array()?);
         let length = usize::try_from(raw_length)
@@ -100,7 +99,7 @@ impl<'a> Exchange<'a> {
             .filter(|&length| length <= max_bytes)
             .ok_or_else(|| {
                 AdmissionError::limit_with(
-                    super::Limit::RecipeBytes,
+                    Limit::RecipeBytes,
                     LimitContext {
                         recipe: Some(root),
                         object_kind: Some(ObjectKind::Recipe),
@@ -113,7 +112,7 @@ impl<'a> Exchange<'a> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length).map_err(|_| {
             AdmissionError::limit_with(
-                super::Limit::RecipeBytes,
+                Limit::RecipeBytes,
                 LimitContext {
                     recipe: Some(root),
                     object_kind: Some(ObjectKind::Recipe),
@@ -136,7 +135,7 @@ impl<'a> Exchange<'a> {
         Ok((root, bytes))
     }
 
-    pub(super) fn need(
+    pub fn need(
         &mut self,
         count: usize,
         keys: impl Iterator<Item = ObjectKey>,
@@ -151,7 +150,7 @@ impl<'a> Exchange<'a> {
         Ok(())
     }
 
-    pub(super) fn next_key(&mut self) -> Result<Option<ObjectKey>, AdmissionError> {
+    pub fn next_key(&mut self) -> Result<Option<ObjectKey>, AdmissionError> {
         let [tag] = self.read_array()?;
         let kind = match tag {
             0 => return Ok(None),
@@ -168,11 +167,11 @@ impl<'a> Exchange<'a> {
         }))
     }
 
-    pub(super) fn length(&mut self) -> Result<u64, AdmissionError> {
+    pub fn length(&mut self) -> Result<u64, AdmissionError> {
         Ok(u64::from_le_bytes(self.read_array()?))
     }
 
-    pub(super) fn object(
+    pub fn object(
         &mut self,
         key: ObjectKey,
         len: u64,
@@ -181,7 +180,7 @@ impl<'a> Exchange<'a> {
     ) -> Result<(), AdmissionError> {
         if len > max_bytes - self.received {
             return Err(AdmissionError::limit_with(
-                super::Limit::ObjectBytes,
+                Limit::ObjectBytes,
                 LimitContext {
                     object_kind: Some(key.kind),
                     hash: Some(key.hash),
@@ -211,11 +210,6 @@ impl<'a> Exchange<'a> {
         check_hash(hash, key.hash)
     }
 
-    #[cfg(test)]
-    pub(super) fn received_bytes(&self) -> u64 {
-        self.received
-    }
-
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], AdmissionError> {
         let mut bytes = [0; N];
         self.read_exact(&mut bytes)?;
@@ -241,7 +235,7 @@ impl<'a> Exchange<'a> {
             .ok_or(io::ErrorKind::TimedOut.into())
     }
 
-    pub(super) fn check_deadline(&self) -> Result<(), AdmissionError> {
+    pub fn check_deadline(&self) -> Result<(), AdmissionError> {
         self.remaining()?;
         Ok(())
     }
@@ -280,7 +274,7 @@ pub fn send_release(
     root: ContentHash,
     limits: &AdmissionLimits,
 ) -> Result<(), AdmissionError> {
-    send_release_until(stream, store, root, limits, super::deadline(limits)?)
+    send_release_until(stream, store, root, limits, deadline(limits)?)
 }
 
 pub fn send_release_until(
@@ -290,7 +284,7 @@ pub fn send_release_until(
     limits: &AdmissionLimits,
     deadline: Instant,
 ) -> Result<(), AdmissionError> {
-    let budget = super::budget(limits, Some(deadline));
+    let budget = budget(limits, Some(deadline));
     let held = budget.debit();
     let bytes = read_recipe(store, root, limits.recipe_bytes, &held)?;
     let recipe = Recipe::decode(&bytes, &held)?;
@@ -308,8 +302,8 @@ pub fn send_release_objects(
     recipe: Recipe,
     limits: &AdmissionLimits,
 ) -> Result<(), AdmissionError> {
-    let deadline = super::deadline(limits)?;
-    let budget = super::budget(limits, Some(deadline));
+    let deadline = deadline(limits)?;
+    let budget = budget(limits, Some(deadline));
     let root = Recipe::hash(&recipe.encode());
     send_needed(
         &mut Exchange::on(stream, deadline),
@@ -331,7 +325,7 @@ pub fn send_fetched_release(
     deadline: Instant,
     mut fetch_frame: impl FnMut(ObjectKey, u64, &mut dyn Write) -> io::Result<()>,
 ) -> Result<(), AdmissionError> {
-    let budget = super::budget(limits, Some(deadline));
+    let budget = budget(limits, Some(deadline));
     let held = budget.debit();
     let recipe = Recipe::decode(bytes, &held)?;
     let mut listing = listed_objects(root, &recipe, limits, &held)?;
@@ -353,7 +347,7 @@ fn read_need(
     exchange: &mut Exchange<'_>,
     root: ContentHash,
     limits: &AdmissionLimits,
-    listing: &mut super::Listing,
+    listing: &mut Listing,
 ) -> Result<(), AdmissionError> {
     let count = exchange.length()?;
     if count == u64::MAX {
@@ -413,7 +407,7 @@ fn send_needed(
         let bytes = read_verified(file, ObjectKind::Group, group, budget)?;
         Ok(std::sync::Arc::new(Group::decode(&bytes, budget)?))
     })?;
-    let order = hirsel_code_admission::send_order(&recipe, &groups, held)?;
+    let order = crate::send_order(&recipe, &groups, held)?;
     for (&key, row) in &listing {
         if row.requested && key.kind != ObjectKind::Group {
             send_object(exchange, store, key, row.len)?;
@@ -476,5 +470,37 @@ fn tag(kind: ObjectKind) -> u8 {
         ObjectKind::ForeignArchive => 4,
         ObjectKind::Value => 5,
         ObjectKind::Recipe => unreachable!("recipes are in the request header"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hirsel_core_ids::ContentHash;
+    use std::net::Shutdown;
+
+    #[test]
+    fn a_partial_object_frame_charges_the_bytes_received() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("partial");
+        let control = UnixListener::bind(&socket).unwrap();
+        let mut peer = UnixStream::connect(&socket).unwrap();
+        let mut connection = ControlConnection::accept(&control).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let mut exchange = Exchange::new(&mut connection, deadline);
+        peer.write_all(b"half").unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        let key = ObjectKey {
+            kind: ObjectKind::Body,
+            hash: ContentHash([7; 32]),
+        };
+        let mut staged = Vec::new();
+        let outcome = exchange.object(key, 8, 8, &mut staged);
+        assert!(matches!(outcome, Err(AdmissionError::Disconnected)));
+        assert_eq!(
+            exchange.received, 4,
+            "M8 charges actual bytes in a partial frame"
+        );
+        assert_eq!(staged, b"half");
     }
 }

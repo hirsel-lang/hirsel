@@ -478,7 +478,7 @@ foreign: Some([("native", Native(symbols: "{symbols}", archives: [
 
 #[test]
 fn foreign_archive_refusals_precede_the_linker() {
-    use crate::code_store::ObjectKind;
+    use hirsel_code_admission::code_store::ObjectKind;
     use hirsel_core_layout::Target;
     use std::{fs, os::unix::fs::PermissionsExt};
 

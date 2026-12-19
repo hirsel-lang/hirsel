@@ -48,10 +48,12 @@ fn deploy_manifest(law: &PackageLaw, grants: &str, recording: bool) -> PathBuf {
 
 #[test]
 fn foreign_deploy_and_recording_registration_refuse_before_payloads() {
-    use hirsel_core_driver::code_admission::{
-        AdmissionError, AdmissionStore, ControlConnection, NativeSemantics,
+    use hirsel_code_admission::code_store::CodeStore;
+    use hirsel_code_admission::exchange::ControlConnection;
+    use hirsel_core_driver::{
+        code_admission::AdmissionError, code_admission::AdmissionStore,
+        code_admission::NativeSemantics,
     };
-    use hirsel_core_driver::code_store::CodeStore;
     use std::{fs, os::unix::net::UnixStream, time::Duration};
 
     const GRANT: &str = "Foreign=hirsel.ai/ffi_laws@1/laws/Laws";
@@ -134,7 +136,7 @@ pub fn main(f: Foreign[laws.Laws]) -> Result[(), Exit] {
         assert_eq!(fs::read_dir(&state).unwrap().count(), 1);
         assert!(!law.path("recordings").exists());
 
-        let root = hirsel_core_driver::native::recipe_build::parse_root(root).unwrap();
+        let root = hirsel_code_admission::parse_root(root).unwrap();
         let (mut client, peer) = UnixStream::pair().unwrap();
         let code = law.path("host-code");
         let mut limits = hirsel_core_driver::code_admission::limits::local_admission_limits();
@@ -142,7 +144,7 @@ pub fn main(f: Foreign[laws.Laws]) -> Result[(), Exit] {
         limits.outstanding = 4096;
         std::thread::scope(|scope| {
             let sender = scope.spawn(|| {
-                hirsel_core_driver::code_admission::send_release_until(
+                hirsel_code_admission::exchange::send_release_until(
                     &mut client,
                     &CodeStore::new(&source),
                     root,

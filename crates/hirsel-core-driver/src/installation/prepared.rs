@@ -2,7 +2,7 @@
 //! fixed constants.
 use super::*;
 use crate::code_admission::{AdmissionError, ObjectKind};
-use crate::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::prepared::{
     GroupRow, Member, MemberRow, PreparedIndex, Supplier, digest, load_index, path,
 };

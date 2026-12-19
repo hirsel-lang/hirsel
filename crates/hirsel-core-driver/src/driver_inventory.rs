@@ -13,10 +13,10 @@
 
 pub use hirsel_core_check::driver_inventory::*;
 
-use crate::code_store::ObjectKind;
 use crate::native::NativeOptions;
 use crate::prelude::*;
 use crate::{CheckProduct, ExportSelection, Meter};
+use hirsel_code_admission::code_store::ObjectKind;
 use hirsel_core_ids::{ContentHash, DefPath};
 use hirsel_core_ir::Identity;
 use hirsel_pkg::package_content::DriverContent;

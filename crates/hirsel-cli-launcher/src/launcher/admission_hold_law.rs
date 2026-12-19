@@ -7,7 +7,7 @@ use crate::launcher::{
     supervision::GroupAdmitState,
 };
 use hirsel_code_admission::ObjectKind;
-use hirsel_core_driver::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
 use std::sync::Arc;
 

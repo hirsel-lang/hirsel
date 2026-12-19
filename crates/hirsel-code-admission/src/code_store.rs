@@ -8,10 +8,10 @@
 //! unsynced pack, and a lost or damaged object is a miss that the next build
 //! writes again.
 
-use crate::store::{hpack, packs};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_durable_publish::{durable_publish_new, sync_dir};
+use hirsel_store::{hpack, packs};
 use rustc_hash::FxHashMap;
 use std::{
     fs::{self, File, OpenOptions, Permissions},
@@ -27,18 +27,16 @@ use std::{
 /// during the current dev build session, with their byte lengths. Avoids
 /// tens of thousands of redundant `open`+`flock`+`futimens` syscalls per warm
 /// edit on prepared-covered library objects.
-pub(crate) struct DurableFresh {
+struct DurableFresh {
     touched_at: Instant,
     objects: FxHashMap<ContentHash, u64>,
 }
 
 const DURABLE_FRESH_TTL: Duration = Duration::from_secs(30);
 
-pub(crate) static DURABLE_FRESH: crate::working_sets::WorkingMemo<
-    (PathBuf, u8),
-    Arc<Mutex<DurableFresh>>,
-> = crate::working_sets::WorkingMemo::for_dev_capped(16)
-    .shed(crate::working_sets::Shed::FRONTEND_AND_RECIPES);
+static DURABLE_FRESH: hirsel_working_sets::WorkingMemo<(PathBuf, u8), Arc<Mutex<DurableFresh>>> =
+    hirsel_working_sets::WorkingMemo::for_dev_capped(16)
+        .shed(hirsel_working_sets::Shed::FRONTEND_AND_RECIPES);
 
 fn hex_cstr(hash: ContentHash) -> [u8; 65] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -134,12 +132,12 @@ fn stat_and_touch_at(dir_fd: libc::c_int, hash: ContentHash) -> io::Result<Optio
     Ok(Some(stat.st_size as u64))
 }
 
-pub(crate) static PACKS: crate::working_sets::Memo<PathBuf, Arc<Mutex<packs::Packs>>> =
-    crate::working_sets::Memo::for_dev_and_link_batch().shed(
-        crate::working_sets::Shed::FRONTEND_AND_RECIPES | crate::working_sets::Shed::LINK_BATCH,
+static PACKS: hirsel_working_sets::Memo<PathBuf, Arc<Mutex<packs::Packs>>> =
+    hirsel_working_sets::Memo::for_dev_and_link_batch().shed(
+        hirsel_working_sets::Shed::FRONTEND_AND_RECIPES | hirsel_working_sets::Shed::LINK_BATCH,
     );
 
-pub(crate) fn settle_packs() {
+pub fn settle_packs() {
     PACKS.each(|packs| packs.lock().unwrap().settle());
 }
 
@@ -163,7 +161,7 @@ pub const PUBLISH_APPROVALS: &str = "approvals";
 pub const PUBLISH_SUPPLIED: &str = "supplied";
 pub const PUBLISH_RECEIPT: &str = "evidence";
 
-pub use hirsel_code_admission::ObjectKind;
+pub use crate::ObjectKind;
 
 fn directory(kind: ObjectKind) -> &'static str {
     match kind {
@@ -217,7 +215,7 @@ impl Read for Object {
                 if !buf.is_empty()
                     && let Some((kind, hash)) = self.loose_key.take()
                 {
-                    crate::meter::trace::code_object(kind, hash);
+                    hirsel_meter::trace::code_object(kind, hash);
                 }
                 file.read(buf)
             }
@@ -236,7 +234,7 @@ pub struct CodeStore {
 }
 
 struct Batch {
-    _scratch: crate::store::Scratch,
+    _scratch: hirsel_store::Scratch,
     cache: CodeStore,
 }
 
@@ -261,7 +259,7 @@ impl CodeStore {
     /// One shared, non-collecting pack store for the lifetime of a queued batch.
     /// Its writes also publish to the caller's ordinary, capacity-limited cache.
     pub fn test_batch(cas: &Path) -> io::Result<Self> {
-        let scratch = crate::store::Store::cas(cas)?.scratch()?;
+        let scratch = hirsel_store::Store::cas(cas)?.scratch()?;
         let root = scratch.path().join("recipes");
         Ok(Self {
             packs: Some(Arc::new(Mutex::new(packs::Packs::product(root.clone())))),
@@ -279,11 +277,11 @@ impl CodeStore {
         let packs = PACKS.get_or(Some(root.clone()), || {
             // Claimed (or rebuilt) first, so the packs read the capacity the
             // root records, never the default of a root not yet claimed.
-            drop(crate::store::Store::cas(cas)?);
+            drop(hirsel_store::Store::cas(cas)?);
             Ok::<_, io::Error>(Arc::new(Mutex::new(packs::Packs::new(
                 root.clone(),
                 key,
-                crate::store::collect::pack_capacity(crate::store::collect::capacity(cas)?),
+                hirsel_store::collect::pack_capacity(hirsel_store::collect::capacity(cas)?),
             ))))
         })?;
         // Another process may have committed, merged or flipped since the
@@ -325,17 +323,17 @@ impl CodeStore {
     /// The `kind` object named `hash`: a cache store's whole pack entry, a
     /// durable store's loose file. A damaged entry is not found.
     pub fn open(&self, kind: ObjectKind, hash: ContentHash) -> io::Result<Object> {
-        crate::meter::law_report::lookup(
+        hirsel_meter::law_report::lookup(
             || -> io::Result<Object> {
                 if let Some(packs) = &self.packs {
                     let Some(entry) = packs.lock().unwrap().get(
-                        (super::store::kind::CODE + kind.code(), hash.0),
+                        (hirsel_store::kind::CODE + kind.code(), hash.0),
                         hpack::LOCAL,
                     )?
                     else {
                         return Err(io::ErrorKind::NotFound.into());
                     };
-                    crate::meter::trace::code_object(kind.code(), hash);
+                    hirsel_meter::trace::code_object(kind.code(), hash);
                     return Ok(Object {
                         len: entry.as_ref().len() as u64,
                         source: Source::Packed(io::Cursor::new(entry)),
@@ -367,7 +365,7 @@ impl CodeStore {
                 .lock()
                 .unwrap()
                 .get(
-                    (super::store::kind::CODE + kind.code(), object.hash.0),
+                    (hirsel_store::kind::CODE + kind.code(), object.hash.0),
                     hpack::LOCAL,
                 )?
                 .is_some_and(|entry| entry.as_ref().len() as u64 == object.len)),
@@ -378,7 +376,7 @@ impl CodeStore {
     /// Write a cache store's pending objects, and those it copies forward,
     /// as one pack. A durable store's objects are written by `put`.
     pub fn commit(&self) -> io::Result<()> {
-        let _timing = crate::meter::law_report::store_write();
+        let _timing = hirsel_meter::law_report::store_write();
         if let Some(batch) = &self.batch {
             batch.cache.commit()?;
         }
@@ -504,7 +502,7 @@ impl CodeStore {
         kind: ObjectKind,
         objects: &[ObjectRef],
     ) -> io::Result<Vec<bool>> {
-        self.refresh_batch(kind, objects, crate::working_sets::building_dev())
+        self.refresh_batch(kind, objects, hirsel_working_sets::building_dev())
     }
 
     fn refresh_batch(
@@ -518,7 +516,7 @@ impl CodeStore {
         }
         if let Some(packs) = &self.packs {
             let mut guard = packs.lock().unwrap();
-            let code = super::store::kind::CODE + kind.code();
+            let code = hirsel_store::kind::CODE + kind.code();
             let mut out = Vec::with_capacity(objects.len());
             for object in objects {
                 let hit = guard
@@ -597,7 +595,7 @@ impl CodeStore {
         }
         if let Some(packs) = &self.packs {
             let mut guard = packs.lock().unwrap();
-            let code = super::store::kind::CODE + ObjectKind::Group.code();
+            let code = hirsel_store::kind::CODE + ObjectKind::Group.code();
             let mut out = Vec::with_capacity(hashes.len());
             for &hash in hashes {
                 let len = guard
@@ -607,7 +605,7 @@ impl CodeStore {
             }
             return Ok(out);
         }
-        let dev = crate::working_sets::building_dev();
+        let dev = hirsel_working_sets::building_dev();
         let fresh_slot = if dev {
             Some(DURABLE_FRESH.get_or(
                 Some((self.root.clone(), ObjectKind::Group.code())),
@@ -671,7 +669,7 @@ impl CodeStore {
     }
 
     fn record_durable_fresh(&self, kind: ObjectKind, object: ObjectRef) {
-        if self.packs.is_some() || !crate::working_sets::building_dev() {
+        if self.packs.is_some() || !hirsel_working_sets::building_dev() {
             return;
         }
         if let Ok(slot) = DURABLE_FRESH.get_or(Some((self.root.clone(), kind.code())), || {
@@ -702,7 +700,7 @@ impl CodeStore {
                 batch.cache.put_shared(kind, hash, &payload)?;
             }
             packs.lock().unwrap().put_immutable(
-                (super::store::kind::CODE + kind.code(), object.hash.0),
+                (hirsel_store::kind::CODE + kind.code(), object.hash.0),
                 hpack::LOCAL,
                 object.len,
                 || Arc::clone(&payload),

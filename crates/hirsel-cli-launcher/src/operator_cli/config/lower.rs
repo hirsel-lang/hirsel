@@ -303,7 +303,7 @@ fn class(plan: &CheckedPlan, fact: &Fact, package: h::Package) -> Result<Class, 
 #[derive(Clone, Default)]
 pub struct DevRecipes {
     roots: BTreeMap<String, hirsel_core_ids::ContentHash>,
-    pub(crate) store: Option<hirsel_core_driver::code_store::CodeStore>,
+    pub(crate) store: Option<hirsel_code_admission::code_store::CodeStore>,
 }
 
 impl DevRecipes {
@@ -313,7 +313,7 @@ impl DevRecipes {
         bindings: impl Iterator<Item = &'a str>,
         directory: Option<&Path>,
     ) -> Result<Self, Error> {
-        use hirsel_core_driver::{code_admission::read_stored_recipe, code_store::CodeStore};
+        use hirsel_code_admission::{code_store::CodeStore, read_stored_recipe};
         use hirsel_core_ir::release_recipe::{Role, Serve};
         let mut roots = BTreeMap::new();
         for binding in bindings {

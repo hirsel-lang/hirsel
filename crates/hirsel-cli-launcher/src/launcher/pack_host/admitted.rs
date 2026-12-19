@@ -1,5 +1,5 @@
 use super::Error;
-use hirsel_core_driver::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_core_driver::native::recipe_build::PackedLaunchProof;
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::release_recipe::ObjectRef;

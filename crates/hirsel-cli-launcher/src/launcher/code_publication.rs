@@ -15,8 +15,8 @@ use super::session::{Attempt, CodePrefix, Event, Failure, Seat};
 use super::spawn::layout::Publisher;
 use super::supervision::Collection;
 use super::{Images, Launcher, above_launch_slots, spawn, wait_pid};
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_core_driver::AssemblyRecord;
-use hirsel_core_driver::code_store::CodeStore;
 
 const WHY_BYTES: u64 = 4096;
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::code_store::CodeStore;
+use hirsel_code_admission::code_store::CodeStore;
 use hirsel_compiler_id::IDENTITY as COMPILER;
 use hirsel_core_ids::DefPath;
 use hirsel_core_ir::address::Binding;
@@ -767,24 +767,6 @@ fn m8_bounds_and_releases_every_reservation() {
         "staging bytes can be reserved again"
     );
     assert_staging_empty(root.path());
-
-    let root = tempfile::tempdir().unwrap();
-    let socket = root.path().join("partial");
-    let control = UnixListener::bind(&socket).unwrap();
-    let mut peer = UnixStream::connect(&socket).unwrap();
-    let mut connection = ControlConnection::accept(&control).unwrap();
-    let mut exchange = Exchange::new(&mut connection, deadline(&limits()).unwrap());
-    peer.write_all(b"half").unwrap();
-    peer.shutdown(Shutdown::Write).unwrap();
-    let mut staged = Vec::new();
-    let outcome = exchange.object(new_key, 8, 8, &mut staged);
-    assert!(matches!(outcome, Err(AdmissionError::Disconnected)));
-    assert_eq!(
-        exchange.received_bytes(),
-        4,
-        "M8 charges actual bytes in a partial frame"
-    );
-    assert_eq!(staged, b"half");
 }
 
 #[test]

@@ -321,7 +321,7 @@ fn assert_retired_frames(harness: &Harness) {
     let store = CodeStore::new(harness.root());
     let stored = store.put(ObjectKind::Recipe, &prior).unwrap();
     let restore =
-        crate::code_admission::read_stored_recipe(&store, stored.hash, &limits()).unwrap_err();
+        hirsel_code_admission::read_stored_recipe(&store, stored.hash, &limits()).unwrap_err();
     assert!(matches!(
         restore.get_ref().and_then(|error| error.downcast_ref::<hirsel_core_ir::decode::DecodeError>()),
         Some(hirsel_core_ir::decode::DecodeError::Unsupported(reason)) if reason.contains("Republish")
@@ -360,7 +360,7 @@ fn stored_recipe_reads_within_the_admission_limits() {
     let store = CodeStore::new(harness.root());
     let root = store.put(ObjectKind::Recipe, &bytes).unwrap().hash;
     let refusal = |limits: &AdmissionLimits| {
-        let error = crate::code_admission::read_stored_recipe(&store, root, limits).unwrap_err();
+        let error = hirsel_code_admission::read_stored_recipe(&store, root, limits).unwrap_err();
         (error.kind(), error.to_string())
     };
     let short = AdmissionLimits {
@@ -377,7 +377,7 @@ fn stored_recipe_reads_within_the_admission_limits() {
     let (kind, why) = refusal(&starved);
     assert_eq!(kind, std::io::ErrorKind::OutOfMemory);
     assert!(why.contains("Bytes (used="), "{why}");
-    crate::code_admission::read_stored_recipe(&store, root, &limits()).unwrap();
+    hirsel_code_admission::read_stored_recipe(&store, root, &limits()).unwrap();
 }
 
 #[test]
@@ -432,13 +432,13 @@ fn admitted_recipe_rereads_after_the_envelope_is_lowered() {
     let store = CodeStore::new(harness.root());
     let stored = store.put(ObjectKind::Recipe, &bytes).unwrap();
     let admitted = limits();
-    crate::code_admission::read_stored_recipe(&store, stored.hash, &admitted).unwrap();
+    hirsel_code_admission::read_stored_recipe(&store, stored.hash, &admitted).unwrap();
     let lowered = AdmissionLimits {
         decoded_bytes: 1,
         ..admitted
     };
     let error =
-        crate::code_admission::read_stored_recipe(&store, stored.hash, &lowered).unwrap_err();
+        hirsel_code_admission::read_stored_recipe(&store, stored.hash, &lowered).unwrap_err();
     assert!(error.to_string().contains("Bytes (used="), "{error}");
     let record = crate::AssemblyRecord::new_packed(
         ObjectRef {

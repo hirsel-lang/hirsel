@@ -9,7 +9,7 @@ fn exchange_streams_fixed_class_template_and_reports_missing_template() {
     };
     use hirsel_code_admission::ObjectKey;
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::Identity;
     use hirsel_core_ir::release_recipe::{Backend, Export, Launch, ObjectRef, Recipe, Serve};

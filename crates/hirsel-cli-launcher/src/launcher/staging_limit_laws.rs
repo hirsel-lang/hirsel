@@ -215,7 +215,7 @@ fn staging_limit_defaults_to_2gib_and_honors_host_hcfg() {
 #[test]
 fn absent_publication_root_is_missing_recipe() {
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     let (dir, mut launcher, _) = open_launcher_from_hcfg(None);
     let (absent, _) = attested_with_body_len(1);
     let held = CodeStore::new(dir.path().join("state/code"))

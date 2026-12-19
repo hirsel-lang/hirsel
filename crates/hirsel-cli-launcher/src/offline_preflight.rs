@@ -4,10 +4,9 @@ use super::{Flavour, NativeStop, assembly_options, template_pack7};
 use crate::packed_writer;
 use hirsel_code_admission::AdmissionLimits;
 use hirsel_code_admission::NativeSemantics;
-use hirsel_core_driver::{
-    code_admission::AdmissionStore, code_admission::ControlConnection, code_admission::Verdicts,
-    code_admission::send_release_until, code_store::CodeStore,
-};
+use hirsel_code_admission::code_store::CodeStore;
+use hirsel_code_admission::{exchange::ControlConnection, exchange::send_release_until};
+use hirsel_core_driver::{code_admission::AdmissionStore, code_admission::Verdicts};
 use hirsel_core_ids::{CompilerIdentity, ContentHash};
 use hirsel_core_ir::release_recipe::{Backend, Launch};
 use hirsel_meter::trace;

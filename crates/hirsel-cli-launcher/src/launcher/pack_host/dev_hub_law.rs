@@ -266,7 +266,7 @@ fn fixed_hub_uses_a_live_authorized_seed_and_publishes_the_new_handler() {
                 wrong.0[0] ^= 1;
                 assert!(
                     Startup::read_packed(
-                        &hirsel_core_driver::code_store::CodeStore::new(&a.code),
+                        &hirsel_code_admission::code_store::CodeStore::new(&a.code),
                         a.root,
                         decoded_bytes,
                         compiler,

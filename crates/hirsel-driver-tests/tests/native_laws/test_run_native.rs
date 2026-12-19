@@ -457,7 +457,7 @@ fn foreign_handle_make_without_release_refuses_ffi5() {
 #[test]
 fn foreign_publication_pins_grants_and_walks_only_reached_functions() {
     use crate::code_admission::{NativeSemantics, admit_local, limits::local_admission_limits};
-    use crate::code_store::{CodeStore, ObjectKind};
+    use hirsel_code_admission::code_store::{CodeStore, ObjectKind};
     use hirsel_compiler_id::IDENTITY;
     use hirsel_core_ids::launch::GrantKind;
     use hirsel_core_ir::{decode::DecodeBudget, release_recipe::Recipe};
@@ -477,7 +477,7 @@ fn foreign_publication_pins_grants_and_walks_only_reached_functions() {
             "--grant",
             "Foreign=local/app@1/main/I",
         ]));
-        let root = crate::native::recipe_build::parse_root(root.trim()).unwrap();
+        let root = hirsel_code_admission::parse_root(root.trim()).unwrap();
         let recipe = std::fs::read(store.path(ObjectKind::Recipe, root)).unwrap();
         let recipe = Recipe::decode(&recipe, &DecodeBudget::fixture().debit()).unwrap();
         (root, recipe)

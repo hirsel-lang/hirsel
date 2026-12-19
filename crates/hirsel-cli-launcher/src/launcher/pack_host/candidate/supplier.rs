@@ -205,7 +205,7 @@ pub(in super::super) fn startup(
             root,
             decoded_bytes,
         } => Startup::read_packed(
-            &hirsel_core_driver::code_store::CodeStore::new(code),
+            &hirsel_code_admission::code_store::CodeStore::new(code),
             root,
             decoded_bytes,
             compiler,

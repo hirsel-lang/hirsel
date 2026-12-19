@@ -62,7 +62,7 @@ fn audited_closures_match_traced_launch() {
         };
         let bytes = std::fs::read(&archive).unwrap();
         let object = ObjectRef {
-            hash: crate::code_store::ObjectKind::ForeignArchive.hash(&bytes),
+            hash: hirsel_code_admission::code_store::ObjectKind::ForeignArchive.hash(&bytes),
             len: bytes.len() as u64,
         };
         assert_eq!(object.hash.to_string(), review);
@@ -272,7 +272,7 @@ fn decode_runtime_binds_the_reviewed_closure() {
     )
     .unwrap();
     let object = ObjectRef {
-        hash: crate::code_store::ObjectKind::ForeignArchive.hash(&bytes),
+        hash: hirsel_code_admission::code_store::ObjectKind::ForeignArchive.hash(&bytes),
         len: bytes.len() as u64,
     };
     let mut archives = LinkArchives::default();

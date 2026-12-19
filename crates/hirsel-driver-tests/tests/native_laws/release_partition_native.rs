@@ -112,9 +112,10 @@ fn serve(dir: Dir, clock: Clock, random: Random, tasks: Tasks, args: Args, entry
         std::fs::read_to_string(metrics)
     );
     let target = crate::host::HOST_TARGET.triple().to_owned();
-    let root = super::recipe_build::parse_root(std::str::from_utf8(&build.stdout).unwrap().trim())
-        .unwrap();
-    let code = crate::code_store::CodeStore::new(&code_dir);
+    let root =
+        hirsel_code_admission::parse_root(std::str::from_utf8(&build.stdout).unwrap().trim())
+            .unwrap();
+    let code = hirsel_code_admission::code_store::CodeStore::new(&code_dir);
     let limits = crate::code_admission::limits::local_admission_limits();
 
     let mut options = NativeOptions::development(

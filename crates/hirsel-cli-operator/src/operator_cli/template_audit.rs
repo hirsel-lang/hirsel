@@ -26,7 +26,7 @@ impl TemplateAudit<'_> {
             let refused = |why: String| {
                 Failure::input("template", format!("Places `{}`: {why}", class.param))
             };
-            let template = hirsel_core_driver::code_admission::read_stored_recipe(
+            let template = hirsel_code_admission::read_stored_recipe(
                 &proof.store,
                 ContentHash(recipe),
                 &proof.limits,

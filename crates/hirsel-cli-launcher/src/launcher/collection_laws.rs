@@ -74,7 +74,7 @@ fn code_collection_keeps_reached_reserved_and_freshly_published_objects() {
     use super::stores::Stores;
     use hirsel_code_admission::ObjectKey;
     use hirsel_code_admission::ObjectKind;
-    use hirsel_core_driver::code_store::CodeStore;
+    use hirsel_code_admission::code_store::CodeStore;
     use hirsel_core_driver::test_fixtures::admission::{Fixture, limits};
     use hirsel_core_ids::{ContentHash, DefPath};
     use hirsel_core_ir::Identity;

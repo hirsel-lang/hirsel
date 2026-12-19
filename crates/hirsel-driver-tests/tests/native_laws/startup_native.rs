@@ -343,7 +343,7 @@ fn a_user_package_named_runner_is_not_a_place() {
         Ok(())
     }"#;
     let entry = DefPath::from_full("app@1/main/main").unwrap();
-    let code = crate::code_store::CodeStore::new(dir.path().join("recipe-code"));
+    let code = hirsel_code_admission::code_store::CodeStore::new(dir.path().join("recipe-code"));
     for toolchain in [false, true] {
         let request = runner_request(source, dir.path(), &root, &runner, toolchain);
         let product = Driver::new(hirsel_compiler_id::IDENTITY)

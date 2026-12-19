@@ -199,7 +199,7 @@ fn release(work: &Path, name: &str) -> Release {
     let root = hirsel_code_admission::parse_root(root.to_str().unwrap()).unwrap();
     let root = hirsel_core_ir::release_recipe::ObjectRef {
         hash: root,
-        len: hirsel_core_driver::code_store::CodeStore::new(&code)
+        len: hirsel_code_admission::code_store::CodeStore::new(&code)
             .open(hirsel_code_admission::ObjectKind::Recipe, root)
             .unwrap()
             .len(),

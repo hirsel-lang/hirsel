@@ -2,9 +2,9 @@
 mod tests {
     #[test]
     fn macho_foreign_archives_check_the_mach_o_rows_and_imports() {
-        use crate::code_store::ObjectKind;
         use crate::foreign_archive::LinkArchives;
         use crate::tool_inputs::{LinkRecipe, RecipeFile, RecipeStat, Trust};
+        use hirsel_code_admission::code_store::ObjectKind;
         use hirsel_code_admission::foreign::SealedArchive;
         use hirsel_core_ids::ContentHash;
         use hirsel_core_ids::DefPath;
