@@ -1009,6 +1009,38 @@ laws](tls.md#laws) signs the client leaf `alpha.test`, and the pool holds one en
    empty-table case, and the [API](../../core/std/api/http_client.md#fetch) text. The
    Depends on slice 1. Laws: FE17, FE18 and FE19. Medium.
 
+### HTTP-19: Content-coding negotiation and dynamic compression safety
+
+`std.http1.negotiate` is the one Accept-Encoding choice for every Hirsel responder
+([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)). Codings ignore
+case and `x-gzip` is gzip. A member with an invalid weight is ignored, and a repeated coding keeps
+its greatest weight. An explicit weight overrides `*`, which covers every coding the field does not
+name, identity included. Identity named by neither is acceptable but ranks below every positive
+weight. The greatest positive weight wins, and ties prefer `br`, `zstd`, `gzip`, then identity. No
+field, or an empty one, selects identity. When nothing available is acceptable, a static origin
+answers 406 with `Vary: Accept-Encoding` and a front sends identity.
+
+A front encodes a dynamic response only when `std.http1.dynamic_coding` allows it. That decision
+denies by default and reads the origin's head before the front rewrites or adds a field.
+
+- The trusted origin must declare the body free of secrets through its own channel. No header
+  makes that declaration. `Cache-Control: public` does not, and neither do Cookie,
+  Authorization, `Sec-Fetch-*`, user activation or navigation fields, whether present, missing,
+  repeated or forged.
+- `Cache-Control: no-transform`, `private` or `no-store`, `Set-Cookie`, and a Vary naming
+  `Cookie`, `Authorization` or `*` each veto encoding, even under the declaration. The front
+  forwards such a response unchanged and keeps `no-transform`.
+- 1xx, 204, 205 and 206 replies, and replies carrying Content-Encoding, Content-Range, Trailer or
+  `Accept-Ranges: bytes`, pass through unchanged.
+- An encodable response varies on Accept-Encoding. A request `no-transform`, or a negotiation
+  without an acceptable coding, sends identity.
+- An encoded response weakens a strong ETag exactly once and drops Content-Length. HEAD decides
+  as GET and sends the same head with no body. A 304 for an encodable representation adds the
+  same Vary, weakens a strong ETag and keeps the cache policy.
+
+Static immutable assets are outside this rule. Their prepared representations hold no
+per-request secret (HTTP-14).
+
 ## 2. Stream ownership
 
 **Before the head.** A stream starts with HTTP-10's absolute pre-head deadline. It sends no
@@ -2100,3 +2132,4 @@ Front directory as HTTP/1.1 and HTTP/2:
 | L22 | HTTP-10 upgrade |
 | L-connect | HTTP-4(8) and HTTP-10 CONNECT |
 | L23, L23k | §5 and K-4–9 |
+| `http_content_coding:content_coding_negotiation`, `http_content_coding:dynamic_compression_safety`, `http_content_coding:dynamic_field_rewrites` | HTTP-19 |

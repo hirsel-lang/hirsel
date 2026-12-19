@@ -60,9 +60,61 @@ sufficient. The scan allocates nothing.
 
 `encoding_weights` starts with all content codings absent. Call
 `accept_encoding` with each Accept-Encoding field to collect the highest
-valid weight for gzip, Brotli, identity and the wildcard. Weights are in
-thousandths. An unweighted coding has weight 1000. The caller selects the
-coding for the representations it can serve. `wants_gzip` is that choice
-for a server offering gzip and identity: gzip, or the wildcard when gzip is
-absent, has positive weight at least identity's. `trim_ows` returns the view
-after removing leading and trailing spaces and horizontal tabs.
+valid weight for identity, gzip, zstd, Brotli (`br`) and the wildcard.
+Codings ignore ASCII case, `x-gzip` counts as gzip, and a member with an
+invalid weight is ignored. Weights are in thousandths; an unweighted coding
+has weight 1000. `trim_ows` returns the view after removing leading and
+trailing spaces and horizontal tabs.
+
+`negotiate(q, available)` selects the coding to send from the `Codings` a
+responder can produce (`codings(identity, gzip, zstd, brotli)`), following
+[RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3):
+
+- An explicit weight overrides `*`, and `*` covers every coding the field
+  does not name, identity included.
+- Identity named by neither is the fallback: acceptable, but ranked below
+  every positive weight. `identity;q=0`, or `*;q=0` without a positive
+  `identity`, refuses it.
+- The greatest positive weight wins. Ties prefer `br`, then `zstd`, `gzip`
+  and identity.
+- No Accept-Encoding field, or an empty one, selects identity.
+- `None` means nothing available is acceptable. A static origin answers
+  406; a front passes identity through.
+
+`coding_name` gives the Content-Encoding token. `wants_gzip` is the older
+gzip-or-identity choice: gzip, or the wildcard when gzip is absent, has
+positive weight at least identity's.
+
+`dynamic_coding` decides whether a front may encode a dynamic response, and
+denies by default. The front collects `dynamic_request_field` over the
+request and `dynamic_response_field` over the origin's response head before
+it rewrites or adds any field. It passes its own media and size policy as
+`eligible`. The response is encodable only when all of these hold:
+
+- The trusted origin declared the body `SecretFree` through its own channel.
+  No request or response field declares it, and `Cache-Control: public`
+  alone never does.
+- The response carries none of these hard vetoes: `Cache-Control`
+  `no-transform`, `private` or `no-store`; `Set-Cookie`; or a Vary naming
+  `Cookie` or `Authorization`, or `*`.
+- The status is not 1xx, 204, 205 or 206, and the response carries no
+  Content-Encoding, Content-Range, Trailer or `Accept-Ranges: bytes`.
+
+Otherwise the result is `Pass`, and the front forwards the response
+unchanged, `no-transform` included. Cookie, Authorization, `Sec-Fetch-*`
+and every other request field are ignored, so request metadata, whether
+missing, repeated or forged, neither grants nor vetoes encoding. For an
+encodable response, a request `Cache-Control: no-transform` or a negotiation
+that selects identity or nothing gives `VaryOnly`: the identity body with
+Vary. Otherwise the result is `Encode(c)`, or `Revalidate` for a 304.
+
+A HEAD reply decides as GET and sends the same head with no body. A 304 has
+no body, so a front passes `eligible` from the fields it has and treats an
+absent Content-Type as eligible. `dynamic_vary` reports whether the front
+adds Accept-Encoding to Vary: on every result but `Pass`, unless the origin's
+Vary already names it. `dynamic_field` rewrites each origin field. Under
+`Encode` and `Revalidate`, a strong ETag is weakened once (`Weaken`: write
+`W/` before it), a weak one is kept, and Content-Length is dropped, so a HEAD
+or 304 never carries an invented or identity length. `Encode` also drops
+Transfer-Encoding, because the front reframes the body. Cache-Control, Vary
+and every other field are kept.

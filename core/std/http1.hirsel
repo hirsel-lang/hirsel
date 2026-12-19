@@ -843,17 +843,64 @@ pub fn contains(b: Bytes, wanted: Bytes) -> bool noalloc {
     false
 }
 
-/// Quality weights in thousandths for the supported content codings.
+/// Accept-Encoding quality weights in thousandths. `None` means no member
+/// named that coding; `wildcard` is the weight of `*`.
 pub type EncodingWeights {
     identity: Option[u16],
     gzip: Option[u16],
+    zstd: Option[u16],
     brotli: Option[u16],
     wildcard: Option[u16]
 }
 
 /// An empty set of Accept-Encoding weights.
 pub fn encoding_weights() -> EncodingWeights noalloc {
-    EncodingWeights(identity: None, gzip: None, brotli: None, wildcard: None)
+    EncodingWeights(identity: None, gzip: None, zstd: None, brotli: None, wildcard: None)
+}
+
+/// A content coding of a response body.
+pub type ContentCoding: key + send = Identity | Gzip | Zstd | Brotli
+
+/// The content codings a responder can send for one representation.
+pub opaque type Codings: key + send {
+    bits: u8
+}
+
+/// The set of the codings marked true. Ex: `http1.codings(true, true, false, false)`.
+pub fn codings(identity: bool, gzip: bool, zstd: bool, brotli: bool) -> Codings noalloc {
+    let mut bits = 0u8
+    if identity {
+        bits |= coding_bit(Identity)
+    }
+    if gzip {
+        bits |= coding_bit(Gzip)
+    }
+    if zstd {
+        bits |= coding_bit(Zstd)
+    }
+    if brotli {
+        bits |= coding_bit(Brotli)
+    }
+    Codings(bits: bits)
+}
+
+fn coding_bit(c: ContentCoding) -> u8 noalloc {
+    match c {
+        Identity => 1u8,
+        Gzip => 2u8,
+        Zstd => 4u8,
+        Brotli => 8u8,
+    }
+}
+
+/// The Content-Encoding token of `c`. Ex: `http1.coding_name(Brotli) == "br"`.
+pub fn coding_name(c: ContentCoding) -> String noalloc {
+    match c {
+        Identity => "identity",
+        Gzip => "gzip",
+        Zstd => "zstd",
+        Brotli => "br",
+    }
 }
 
 fn ows(c: u8) -> bool noalloc {
@@ -983,8 +1030,9 @@ pub fn wants_gzip(q: EncodingWeights) -> bool noalloc {
         }
 }
 
-/// Accumulate one Accept-Encoding field. Invalid items are ignored and
-/// repeated codings keep their greatest quality.
+/// Accumulate one Accept-Encoding field. Codings ignore ASCII case and
+/// `x-gzip` counts as gzip. Members with an invalid weight or an unsupported
+/// coding are ignored, and repeated codings keep their greatest weight.
 pub fn accept_encoding(mut q: EncodingWeights, raw: Bytes) noalloc {
     let n = list.len(raw)
     let mut from: u64 = 0
@@ -1013,6 +1061,11 @@ pub fn accept_encoding(mut q: EncodingWeights, raw: Bytes) noalloc {
                 },
                 4 => if equal_ascii(coding, string.as_bytes("gzip")) {
                     q.gzip = higher(q.gzip, amount)
+                } else if equal_ascii(coding, string.as_bytes("zstd")) {
+                    q.zstd = higher(q.zstd, amount)
+                },
+                6 => if equal_ascii(coding, string.as_bytes("x-gzip")) {
+                    q.gzip = higher(q.gzip, amount)
                 },
                 8 => if equal_ascii(coding, string.as_bytes("identity")) {
                     q.identity = higher(q.identity, amount)
@@ -1022,4 +1075,267 @@ pub fn accept_encoding(mut q: EncodingWeights, raw: Bytes) noalloc {
         }
         from = end + 1
     }
+}
+
+// Rank of one coding under `negotiate`: 0 refuses it and the implicit
+// identity fallback ranks 1. A positive weight w ranks 2 + 4w + preference,
+// so a higher weight always wins and equal weights prefer Brotli, Zstd, Gzip,
+// then Identity.
+fn coding_rank(explicit: Option[u16], wildcard: Option[u16], preference: u32, fallback: bool) -> u32 noalloc {
+    let weight = match explicit {
+        Some(w) => w,
+        None => match wildcard {
+            Some(w) => w,
+            None => if fallback {
+                return 1u32
+            } else {
+                return 0u32
+            },
+        },
+    }
+    if weight == 0u16 {
+        return 0u32
+    }
+    let wide: u32 = int.widen(weight)
+    2u32 + 4u32 * wide + preference
+}
+
+/// The coding to send from `available` under RFC 9110 §12.5.3, or None when
+/// none is acceptable. An explicit weight overrides `*`, which covers every
+/// coding the field does not name, identity included. Identity named by
+/// neither is the fallback: acceptable, but below every positive weight. The
+/// greatest positive weight wins; ties prefer Brotli, Zstd, Gzip, Identity.
+/// Weights from no field or an empty field select identity. O(1), no allocation.
+pub fn negotiate(q: EncodingWeights, available: Codings) -> Option[ContentCoding] noalloc {
+    let mut best: Option[ContentCoding] = None
+    let mut top = 0u32
+    let ranks: Inline[
+        (ContentCoding, u32),
+        4,
+    ] = [
+        (Brotli, coding_rank(q.brotli, q.wildcard, 3u32, false)),
+        (Zstd, coding_rank(q.zstd, q.wildcard, 2u32, false)),
+        (Gzip, coding_rank(q.gzip, q.wildcard, 1u32, false)),
+        (Identity, coding_rank(q.identity, q.wildcard, 0u32, true)),
+    ]
+    for (coding, rank) in ranks {
+        if (available.bits & coding_bit(coding)) != 0u8 && rank > top {
+            best = Some(coding)
+            top = rank
+        }
+    }
+    best
+}
+
+/// Whether a trusted origin declared that a dynamic response body holds no
+/// secret. Only the origin's own trusted channel can declare it; no request or
+/// response field does.
+pub type Secrecy: key + send = Undeclared | SecretFree
+
+/// The request facts a dynamic content-coding decision reads: Accept-Encoding
+/// weights and a request `Cache-Control: no-transform`.
+pub type DynamicRequest {
+    weights: EncodingWeights,
+    no_transform: bool
+}
+
+/// Request facts before any field is read.
+pub fn dynamic_request() -> DynamicRequest noalloc {
+    DynamicRequest(weights: encoding_weights(), no_transform: false)
+}
+
+/// Accumulate one request field. Fields other than Accept-Encoding and
+/// Cache-Control, including Cookie, Authorization and Sec-Fetch-*, are ignored.
+pub fn dynamic_request_field(mut r: DynamicRequest, name: Bytes, value: Bytes) noalloc {
+    if equal_ascii(name, string.as_bytes("accept-encoding")) {
+        accept_encoding(mut r.weights, value)
+    } else if equal_ascii(name, string.as_bytes("cache-control"))
+        && (cache_directives(value) & NO_TRANSFORM) != 0u8 {
+        r.no_transform = true
+    }
+}
+
+/// The facts of an origin response head, read before a front rewrites or adds
+/// any field.
+pub type DynamicResponse {
+    status: u16,
+    /// Content-Encoding, Content-Range, Trailer or `Accept-Ranges: bytes`.
+    passthrough: bool,
+    /// `Cache-Control: no-transform`.
+    no_transform: bool,
+    /// `Cache-Control: private` or `no-store`.
+    private: bool,
+    set_cookie: bool,
+    /// Vary names Cookie or Authorization, or is `*`.
+    vary_credentials: bool,
+    /// Vary already names Accept-Encoding.
+    vary_encoding: bool
+}
+
+/// Response facts for `status` before any field is read.
+pub fn dynamic_response(status: u16) -> DynamicResponse noalloc {
+    DynamicResponse(
+        status: status,
+        passthrough: false,
+        no_transform: false,
+        private: false,
+        set_cookie: false,
+        vary_credentials: false,
+        vary_encoding: false,
+    )
+}
+
+/// Accumulate one origin response field, ignoring ASCII case in names and
+/// directive tokens.
+pub fn dynamic_response_field(mut r: DynamicResponse, name: Bytes, value: Bytes) noalloc {
+    if equal_ascii(name, string.as_bytes("cache-control")) {
+        let found = cache_directives(value)
+        r.no_transform = r.no_transform || (found & NO_TRANSFORM) != 0u8
+        r.private = r.private || (found & PRIVATE) != 0u8
+    } else if equal_ascii(name, string.as_bytes("vary")) {
+        r.vary_credentials = r.vary_credentials
+            || contains(value, string.as_bytes("*"))
+            || contains(value, string.as_bytes("cookie"))
+            || contains(value, string.as_bytes("authorization"))
+        r.vary_encoding = r.vary_encoding || contains(value, string.as_bytes("accept-encoding"))
+    } else if equal_ascii(name, string.as_bytes("set-cookie")) {
+        r.set_cookie = true
+    } else if equal_ascii(name, string.as_bytes("content-encoding"))
+        || equal_ascii(name, string.as_bytes("content-range"))
+        || equal_ascii(name, string.as_bytes("trailer"))
+        || (
+            equal_ascii(name, string.as_bytes("accept-ranges"))
+                && contains(value, string.as_bytes("bytes"))
+        ) {
+        r.passthrough = true
+    }
+}
+
+const NO_TRANSFORM: u8 = 1
+const PRIVATE: u8 = 2
+
+// Cache-Control directive names (RFC 9111 §5.2), ignoring case and any
+// argument. A quoted argument may hold commas and quoted pairs.
+fn cache_directives(value: Bytes) -> u8 noalloc {
+    let n = list.len(value)
+    let mut found = 0u8
+    let mut from = 0u64
+    while from < n {
+        let mut end = from
+        let mut name_end: Option[u64] = None
+        let mut quoted = false
+        while end < n {
+            let c = value[end]
+            if quoted {
+                if c == b'\\' {
+                    end += 1u64
+                    if end == n {
+                        break
+                    }
+                } else if c == b'"' {
+                    quoted = false
+                }
+            } else if c == b',' {
+                break
+            } else if c == b'"' {
+                quoted = true
+            } else if c == b'=' && option.is_none(name_end) {
+                name_end = Some(end)
+            }
+            end += 1u64
+        }
+        let directive = trim_ows(list.slice(value, from, option.unwrap_or(name_end, end)))
+        if equal_ascii(directive, string.as_bytes("no-transform")) {
+            found |= NO_TRANSFORM
+        } else if equal_ascii(directive, string.as_bytes("private"))
+            || equal_ascii(directive, string.as_bytes("no-store")) {
+            found |= PRIVATE
+        }
+        from = end + 1u64
+    }
+    found
+}
+
+/// What a front does with a dynamic response. `Pass` forwards it unchanged.
+/// `VaryOnly` forwards the identity body and varies on Accept-Encoding.
+/// `Encode(c)` sends the body in coding `c`; a HEAD reply sends the same head
+/// with no body. `Revalidate` is a 304 for a representation the front would
+/// encode: it varies on Accept-Encoding and carries the encoded validator.
+pub type DynamicCoding: key + send = Pass | VaryOnly | Encode(ContentCoding) | Revalidate
+
+/// Decide whether a front may encode a dynamic response, default deny.
+/// `eligible` is the front's own media and size policy for the response.
+/// The response must be declared `SecretFree` by the trusted origin and carry
+/// none of no-transform, private, no-store, Set-Cookie, or a Vary naming
+/// Cookie, Authorization or `*`; otherwise it passes unchanged. 1xx, 204, 205,
+/// 206 and passthrough responses always pass. A request with no-transform, or
+/// whose negotiation selects identity or nothing acceptable, gets the
+/// identity body with Vary: a front never answers 406. No request credential
+/// or Fetch Metadata field grants or vetoes encoding. HEAD decides as GET.
+pub fn dynamic_coding(
+    req: DynamicRequest,
+    resp: DynamicResponse,
+    secrecy: Secrecy,
+    eligible: bool,
+    available: Codings,
+) -> DynamicCoding noalloc {
+    let status = resp.status
+    if status < 200u16 || status == 204u16 || status == 205u16 || status == 206u16 || resp.passthrough || !eligible {
+        return Pass
+    }
+    if secrecy != SecretFree
+        || resp.no_transform
+        || resp.private
+        || resp.set_cookie
+        || resp.vary_credentials {
+        return Pass
+    }
+    if req.no_transform {
+        return VaryOnly
+    }
+    match negotiate(req.weights, available) {
+        None => VaryOnly,
+        Some(Identity) => VaryOnly,
+        Some(coding) => if status == 304u16 {
+            Revalidate
+        } else {
+            Encode(coding)
+        },
+    }
+}
+
+/// Whether the front adds Accept-Encoding to the response's Vary.
+pub fn dynamic_vary(d: DynamicCoding, resp: DynamicResponse) -> bool noalloc {
+    d != Pass && !resp.vary_encoding
+}
+
+/// How a front rewrites one origin response field. `Weaken` writes `W/`
+/// before the field value.
+pub type FieldRewrite: key + send = Keep | Drop | Weaken
+
+/// The rewrite of one origin response field under `d`. An encoded response or
+/// its 304 weakens a strong ETag once, leaves a weak one as it is, and drops
+/// Content-Length; an encoded response also drops Transfer-Encoding because
+/// the front reframes it. Every other field, including Cache-Control and Vary,
+/// is kept.
+pub fn dynamic_field(d: DynamicCoding, name: Bytes, value: Bytes) -> FieldRewrite noalloc {
+    let encode = match d {
+        Encode(_) => true,
+        _ => false,
+    }
+    if !encode && d != Revalidate {
+        return Keep
+    }
+    if equal_ascii(name, string.as_bytes("etag")) {
+        let n = list.len(value)
+        if n >= 2u64 && value[0] == b'"' && value[n - 1u64] == b'"' {
+            return Weaken
+        }
+        return Keep
+    }
+    if equal_ascii(name, string.as_bytes("content-length"))
+        || (encode && equal_ascii(name, string.as_bytes("transfer-encoding"))) {
+        return Drop
+    }
+    Keep
 }
