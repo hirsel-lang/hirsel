@@ -1,0 +1,353 @@
+// Native @test laws for Slice 2: References, Dependents, Authority, and Coverage.
+
+fn has_dependent(deps: List[workspace.DependentEntry], sym: String, want_direct: bool) -> bool {
+    for d in deps {
+        if d.symbol == sym && d.direct == want_direct {
+            return true
+        }
+    }
+    false
+}
+
+fn has_str(items: List[String], target: String) -> bool {
+    for s in items {
+        if s == target {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn references_cursor_and_symbol_name_across_members() -> Result[(), ()] {
+    let root_manifest = b"pkg_v1.Workspace(members: [\"app\", \"lib\", \"mid\"])\n"
+    let lib_manifest =
+        b"pkg_v1.Package(name: \"local/lib\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"lib.hirsel\", \"lib\")], dependencies: [])\n"
+    let mid_manifest =
+        b"pkg_v1.Package(name: \"local/mid\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"mid.hirsel\", \"mid\")], dependencies: [(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))])\n"
+    let app_manifest =
+        b"pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: [])), (\"mid\", Path(package: \"local/mid\", major: 0, path: \"../mid\", authority: []))])\n"
+    let lib_src =
+        b"pub fn leaf(x: u64) -> u64 { x + 1u64 }\npub fn local_caller() -> u64 { leaf(1u64) }\npub fn dup_name() -> u64 { 0u64 }\n"
+    let mid_src =
+        b"pub fn via_mid(x: u64) -> u64 { lib.leaf(x) }\npub fn dup_name() -> u64 { 1u64 }\n"
+    let app_src =
+        b"pub fn entry(seed: u64) -> u64 {\n    let local_v = seed + 1u64\n    lib.leaf(local_v) + mid.via_mid(local_v)\n}\n"
+
+    let mut ws = workspace.new()
+    workspace.open(
+        mut ws,
+        workspace.WorkspaceSnapshot(
+            members: [
+                workspace.WorkspaceMember(
+                    directory: "app",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(app_manifest)),
+                        workspace.WorkspaceFile(path: "main.hirsel", content: clone(app_src)),
+                    ],
+                ),
+                workspace.WorkspaceMember(
+                    directory: "lib",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(lib_manifest)),
+                        workspace.WorkspaceFile(path: "lib.hirsel", content: clone(lib_src)),
+                    ],
+                ),
+                workspace.WorkspaceMember(
+                    directory: "mid",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(mid_manifest)),
+                        workspace.WorkspaceFile(path: "mid.hirsel", content: clone(mid_src)),
+                    ],
+                ),
+            ],
+            root_manifest: Some(clone(root_manifest)),
+            root_lock: None,
+            root_test_lock: None,
+            include_tests: false,
+        ),
+    )
+    let diag = workspace.diagnostics(ws)
+    for md in diag.members {
+        assert(list.is_empty(md.rows))
+    }
+
+    let refs_no_decl = workspace.references_by_name(ws, "leaf", false)
+    assert(refs_no_decl.resolution == workspace.Resolved)
+    assert(refs_no_decl.symbol == Some("local/lib@0/lib/leaf"))
+    assert(list.len(refs_no_decl.sites) == 3)
+    assert(refs_no_decl.sites[0].path == "app/main.hirsel" && !refs_no_decl.sites[0].declaration)
+    assert(refs_no_decl.sites[1].path == "lib/lib.hirsel" && !refs_no_decl.sites[1].declaration)
+    assert(refs_no_decl.sites[2].path == "mid/mid.hirsel" && !refs_no_decl.sites[2].declaration)
+
+    let refs_with_decl = workspace.references_by_name(ws, "local/lib@0/lib/leaf", true)
+    assert(refs_with_decl.resolution == workspace.Resolved)
+    assert(list.len(refs_with_decl.sites) == 4)
+    let mut decl_count = 0u64
+    for s in refs_with_decl.sites {
+        if s.declaration {
+            decl_count += 1
+        }
+    }
+    assert(decl_count == 1)
+
+    let leaf_off = find_offset(app_src, b"leaf(local_v)")
+    let refs_cursor = workspace.references_at(ws, "app/main.hirsel", leaf_off, false)
+    assert(refs_cursor.resolution == workspace.Resolved)
+    assert(refs_cursor.symbol == Some("local/lib@0/lib/leaf"))
+    assert(list.len(refs_cursor.sites) == 3)
+
+    let local_off = find_offset(app_src, b"local_v)")
+    let local_refs = workspace.references_at(ws, "app/main.hirsel", local_off, true)
+    assert(local_refs.resolution == workspace.Resolved)
+    assert(list.len(local_refs.sites) == 3)
+
+    let amb = workspace.references_by_name(ws, "dup_name", false)
+    assert(
+        amb.resolution
+            == workspace.Ambiguous(["local/lib@0/lib/dup_name", "local/mid@0/mid/dup_name"]),
+    )
+
+    let miss = workspace.references_by_name(ws, "no_such_fn", false)
+    assert(miss.resolution == workspace.NotFound)
+    Ok(())
+}
+
+@test
+fn dependents_direct_transitive_diamond_and_cycles() -> Result[(), ()] {
+    let root_manifest = b"pkg_v1.Workspace(members: [\"app\", \"lib\", \"mid\"])\n"
+    let lib_manifest =
+        b"pkg_v1.Package(name: \"local/lib\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"lib.hirsel\", \"lib\")], dependencies: [])\n"
+    let mid_manifest =
+        b"pkg_v1.Package(name: \"local/mid\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"mid.hirsel\", \"mid\")], dependencies: [(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))])\n"
+    let app_manifest =
+        b"pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"mid\", Path(package: \"local/mid\", major: 0, path: \"../mid\", authority: []))])\n"
+    let lib_src =
+        b"pub fn base(n: u64) -> u64 {\n    if n == 0u64 { 0u64 } else { base(n - 1u64) + 1u64 }\n}\n"
+    let mid_src =
+        b"pub fn step_a(n: u64) -> u64 { lib.base(n) + 1u64 }\npub fn step_b(n: u64) -> u64 { lib.base(n) + 2u64 }\npub fn ping(n: u64) -> u64 {\n    if n == 0u64 { lib.base(0u64) } else { pong(n - 1u64) }\n}\npub fn pong(n: u64) -> u64 {\n    if n == 0u64 { 0u64 } else { ping(n - 1u64) }\n}\n"
+    let app_src =
+        b"pub fn top(n: u64) -> u64 { mid.step_a(n) + mid.step_b(n) }\npub fn unrelated() -> u64 { 7u64 }\n"
+
+    let mut ws = workspace.new()
+    workspace.open(
+        mut ws,
+        workspace.WorkspaceSnapshot(
+            members: [
+                workspace.WorkspaceMember(
+                    directory: "app",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(app_manifest)),
+                        workspace.WorkspaceFile(path: "main.hirsel", content: clone(app_src)),
+                    ],
+                ),
+                workspace.WorkspaceMember(
+                    directory: "lib",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(lib_manifest)),
+                        workspace.WorkspaceFile(path: "lib.hirsel", content: clone(lib_src)),
+                    ],
+                ),
+                workspace.WorkspaceMember(
+                    directory: "mid",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(mid_manifest)),
+                        workspace.WorkspaceFile(path: "mid.hirsel", content: clone(mid_src)),
+                    ],
+                ),
+            ],
+            root_manifest: Some(clone(root_manifest)),
+            root_lock: None,
+            root_test_lock: None,
+            include_tests: false,
+        ),
+    )
+    let diag = workspace.diagnostics(ws)
+    for md in diag.members {
+        assert(list.is_empty(md.rows))
+    }
+
+    let direct = workspace.dependents(ws, "base", false)
+    assert(direct.resolution == workspace.Resolved)
+    assert(direct.symbol == Some("local/lib@0/lib/base"))
+    assert(!direct.transitive)
+    assert(list.len(direct.dependents) == 3)
+    assert(has_dependent(direct.dependents, "local/mid@0/mid/step_a", true))
+    assert(has_dependent(direct.dependents, "local/mid@0/mid/step_b", true))
+    assert(has_dependent(direct.dependents, "local/mid@0/mid/ping", true))
+
+    let trans = workspace.dependents(ws, "base", true)
+    assert(trans.resolution == workspace.Resolved)
+    assert(trans.transitive)
+    assert(list.len(trans.dependents) == 5)
+    assert(has_dependent(trans.dependents, "local/mid@0/mid/step_a", true))
+    assert(has_dependent(trans.dependents, "local/mid@0/mid/step_b", true))
+    assert(has_dependent(trans.dependents, "local/mid@0/mid/ping", true))
+    assert(has_dependent(trans.dependents, "local/mid@0/mid/pong", false))
+    assert(has_dependent(trans.dependents, "local/app@0/main/top", false))
+    assert(!has_dependent(trans.dependents, "local/lib@0/lib/base", true))
+    assert(!has_dependent(trans.dependents, "local/lib@0/lib/base", false))
+    assert(!has_dependent(trans.dependents, "local/app@0/main/unrelated", false))
+
+    assert(workspace.dependents(ws, "missing_symbol", true).resolution == workspace.NotFound)
+    Ok(())
+}
+
+@test
+fn authority_queries_return_cap10_pure_conditional_and_kinds_cards() -> Result[(), ()] {
+    let manifest =
+        b"pkg_v1.Package(name: \"local/caplib\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"caplib.hirsel\", \"caplib\")], dependencies: [])\n"
+    let src =
+        b"pub fn pure_add(x: u64) -> u64 { x + 1u64 }\npub fn write_out(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, \"hi\") }\npub fn pass_stdout(take out: Stdout) -> Stdout { take out }\nfn hidden_helper() -> u64 { 1u64 }\n"
+
+    let mut ws = workspace.new()
+    workspace.open(
+        mut ws,
+        workspace.WorkspaceSnapshot(
+            members: [
+                workspace.WorkspaceMember(
+                    directory: clone(workspace.ROOT_MEMBER),
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                        workspace.WorkspaceFile(path: "caplib.hirsel", content: clone(src)),
+                    ],
+                ),
+            ],
+            root_manifest: None,
+            root_lock: None,
+            root_test_lock: None,
+            include_tests: false,
+        ),
+    )
+    let diag = workspace.diagnostics(ws)
+    assert(list.is_empty(diag.members[0].rows))
+
+    let pure_res = workspace.authority(ws, "pure_add")
+    assert(pure_res.resolution == workspace.Resolved)
+    let Some(pure_sum) = view pure_res.authority else {
+        fail("missing pure authority")
+    }
+    assert(pure_sum.verdict == workspace.AuthorityPure)
+    assert(list.is_empty(pure_sum.takes))
+    assert(list.is_empty(pure_sum.returns))
+    assert(list.is_empty(pure_sum.kinds))
+    assert(option.is_some(view pure_sum.raw_card))
+
+    let write_res = workspace.authority(ws, "write_out")
+    assert(write_res.resolution == workspace.Resolved)
+    let Some(write_sum) = view write_res.authority else {
+        fail("missing write authority")
+    }
+    assert(write_sum.verdict == workspace.AuthorityKinds)
+    assert(has_str(write_sum.takes, "Stdout"))
+    assert(has_str(write_sum.kinds, "Stdout"))
+    assert(list.is_empty(write_sum.operations))
+    assert(option.is_none(view write_sum.unresolved))
+    assert(option.is_some(view write_sum.raw_card))
+
+    let pass_res = workspace.authority(ws, "pass_stdout")
+    assert(pass_res.resolution == workspace.Resolved)
+    let Some(pass_sum) = view pass_res.authority else {
+        fail("missing pass authority")
+    }
+    assert(pass_sum.verdict == workspace.AuthorityConditional)
+    assert(has_str(pass_sum.takes, "Stdout"))
+    assert(has_str(pass_sum.returns, "Stdout"))
+    assert(list.is_empty(pass_sum.kinds))
+
+    let priv_res = workspace.authority(ws, "hidden_helper")
+    assert(priv_res.resolution == workspace.Resolved)
+    let Some(priv_sum) = view priv_res.authority else {
+        fail("missing private authority summary")
+    }
+    assert(priv_sum.verdict == workspace.AuthorityUnknown)
+    assert(option.is_some(view priv_sum.unresolved))
+
+    let Ok(card) = workspace.member_authority_card(ws, clone(workspace.ROOT_MEMBER)) else {
+        fail("expected member library card")
+    }
+    assert(list.len(card.exports) == 3)
+    assert(!card.unresolved)
+    Ok(())
+}
+
+@test
+fn coverage_reports_lock_edges_missing_pins_and_stale_locks() -> Result[(), ()] {
+    let pin_root = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    let manifest =
+        b"pkg_v1.Package(name: \"local/covapp\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: [])), (\"ext\", Published(package: \"pkg.example/ext\", major: 1, root: \"sha256:0000000000000000000000000000000000000000000000000000000000000000\", locator: Store, authority: []))])\n"
+    let main_src = b"pub fn run() -> u64 { std.util.inc(ext.ext_val()) }\n"
+    let ext_pin = hcompiler.check.VerifiedArchive(
+        id: "pkg.example/ext@1",
+        root: clone(pin_root),
+        root_module: "ext",
+        aliases: list.new(),
+        units: [
+            hcompiler.check.VerifiedArchiveUnit(
+                name: "published@pkg.example/ext@1/ext.hirsel",
+                module: ["ext"],
+                content: b"pub fn ext_val() -> u64 { 10u64 }\n",
+            ),
+        ],
+        comptime: hcompiler.check.Comptime(
+            steps: 1000000,
+            bytes: 1048576,
+            activations: 64,
+            package_steps: 10000000,
+        ),
+    )
+    let Ok(meta) = workspace.parse_pkg_meta(".", clone(manifest)) else {
+        fail("meta parse failed")
+    }
+    let good_lock = workspace.synthesize_member_lock([take meta], false, [clone(ext_pin)])
+
+    let mut ws = workspace.new()
+    workspace.set_std(mut ws, Ok(minimal_std_capture()))
+    workspace.set_published(mut ws, [take ext_pin])
+    workspace.open(
+        mut ws,
+        workspace.WorkspaceSnapshot(
+            members: [
+                workspace.WorkspaceMember(
+                    directory: clone(workspace.ROOT_MEMBER),
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hcfg", content: clone(manifest)),
+                        workspace.WorkspaceFile(path: "main.hirsel", content: clone(main_src)),
+                    ],
+                ),
+            ],
+            root_manifest: None,
+            root_lock: Some(clone(good_lock)),
+            root_test_lock: None,
+            include_tests: false,
+        ),
+    )
+    let cov1 = workspace.coverage(ws)
+    assert(cov1.has_lock)
+    assert(!cov1.has_test_lock)
+    assert(list.is_empty(cov1.missing_pins))
+    assert(list.is_empty(cov1.uncovered_members))
+    assert(list.len(cov1.members) == 1)
+    assert(cov1.members[0].state == workspace.CoverageComplete)
+    assert(list.len(cov1.members[0].edges) == 2)
+    for e in cov1.members[0].edges {
+        assert(e.locked)
+        assert(e.resolved)
+    }
+
+    workspace.set_published(mut ws, list.new())
+    workspace.edit(mut ws, list.new())
+    let cov2 = workspace.coverage(ws)
+    assert(cov2.missing_pins == ["pkg.example/ext@1"])
+    assert(cov2.uncovered_members == [clone(workspace.ROOT_MEMBER)])
+
+    let stale_lock = b"// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(packages: [])\n"
+    workspace.edit(mut ws, [workspace.PutRootLock(Some(take stale_lock))])
+    let cov3 = workspace.coverage(ws)
+    assert(cov3.uncovered_members == [clone(workspace.ROOT_MEMBER)])
+    match cov3.members[0].state {
+        workspace.CoverageStaleLock(_) => {},
+        _ => fail("expected CoverageStaleLock"),
+    }
+    Ok(())
+}
