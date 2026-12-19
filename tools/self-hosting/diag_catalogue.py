@@ -270,7 +270,7 @@ def validate_unit_data(data: bytes) -> None:
 
 def _generator_cached(build_cache, root: Path = ROOT):
     _ensure_paths()
-    from tools.compiler_cycle.build_cache import ComponentSpec
+    from tools.compiler_cycle.cache import ComponentSpec
     from tools.compiler_cycle.errors import Refused
 
     gen_spec = ComponentSpec(
@@ -290,7 +290,7 @@ def explain_data_cached(build_cache, root: Path = ROOT) -> bytes:
     """Build or reuse verified diag_data.hirsel bytes through the shared NativeBuildCache."""
     _ensure_paths()
     from tools.compiler_cycle import development
-    from tools.compiler_cycle.build_cache import ComponentSpec
+    from tools.compiler_cycle.cache import ComponentSpec
     from tools.compiler_cycle.errors import Refused
     from tools.lib.atomic import atomic_write_bytes
 
@@ -365,7 +365,7 @@ def rule_links_unit(unit: bytes) -> bytes:
 def stage_units(root: Path = ROOT, *, cache=None) -> tuple[str, str]:
     """Ensure diag_data.hirsel and rule_links.hirsel hold verified generated Hirsel data."""
     _ensure_paths()
-    from tools.compiler_cycle.build_cache import NativeBuildCache
+    from tools.compiler_cycle.cache import NativeBuildCache
     from tools.compiler_cycle.errors import Refused
     from tools.lib.atomic import atomic_write_bytes
 
@@ -430,7 +430,7 @@ def stage(root: Path = ROOT) -> Path | None:
         validate_catalogue_data(dest.read_bytes(), expected_inputs=inputs_digest)
         return dest
 
-    from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+    from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 
     with NativeBuildCache.open() as build_cache:
         gen_res = _generator_cached(build_cache, root)

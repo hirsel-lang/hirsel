@@ -7,7 +7,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.compiler_cycle import prof_target
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 
 
 def exercise(cache, work, triple):

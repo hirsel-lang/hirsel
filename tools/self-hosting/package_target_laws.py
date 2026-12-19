@@ -11,7 +11,7 @@ from package_capture import capture
 from package_shell_laws import FILES
 from source_tools import ROOT, _read_regular_nofollow
 from tools.compiler_cycle import development, producer
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.session import isolated_command
 
 

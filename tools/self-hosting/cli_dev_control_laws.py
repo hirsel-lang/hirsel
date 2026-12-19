@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 
 from registered_shell import standalone
 from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.cache import cache_root
 
 BWRAP = Path("/usr/bin/bwrap")

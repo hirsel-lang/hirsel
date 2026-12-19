@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.development import PIN, check_image
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import cached_driver, fresh_layout

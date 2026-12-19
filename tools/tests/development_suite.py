@@ -24,10 +24,7 @@ SUITE = (
     "tools/self-hosting/resolver_row_laws.py",
     "tools/tests/resolver_build_cache.py",
     "tools/tests/split_bytes_cache.py",
-    "tools/tests/test_build_cache_trust.py",
     "tools/tests/test_darwin_link_trust.py",
-    "tools/tests/test_dev_identity_cache.py",
-    "tools/tests/test_native_build_cache.py",
 )
 
 

@@ -6,7 +6,7 @@ import tempfile
 
 import cli_args_differential
 import diag_catalogue
-from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import _standalone_args

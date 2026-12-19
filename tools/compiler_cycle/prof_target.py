@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from .build_cache import ComponentSpec, NativeBuildCache
+from .cache import ComponentSpec, NativeBuildCache
 from .development import check_image, open_development
 from .errors import Refused
 from .seed import read_sources

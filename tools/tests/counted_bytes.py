@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools/self-hosting")]
 import empty_shell_laws
 from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 
 
 PRICE = b'''fn main() -> i64 {

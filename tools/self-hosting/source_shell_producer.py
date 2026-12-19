@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.compiler_cycle import development, producer, session
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 
 COMPILER_ROOT_LIMIT = 256 << 20
 COMPILER_IMAGE_LIMIT = 20 << 20

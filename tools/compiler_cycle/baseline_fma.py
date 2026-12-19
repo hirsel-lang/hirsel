@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .build_cache import ComponentSpec, NativeBuildCache
+from .cache import ComponentSpec, NativeBuildCache
 from .cache import fma_object, read_fma
 from .errors import Refused
 from tools.lib.atomic import atomic_write_bytes

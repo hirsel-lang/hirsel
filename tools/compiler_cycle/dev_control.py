@@ -17,8 +17,7 @@ import sys
 import tempfile
 
 from . import empty_shell, producer
-from .build_cache import BuildResult, ComponentSpec, NativeBuildCache
-from .cache import cache_root, ensure_staged_hirsel
+from .cache import BuildResult, ComponentSpec, NativeBuildCache, cache_root, ensure_staged_hirsel
 from .errors import Refused
 from .session import isolated_command
 from tools.lib.hashutil import sha256_bytes, sha256_file

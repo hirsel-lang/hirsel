@@ -577,7 +577,7 @@ def publication_units(repo):
 def publication_component(cache, name, units, grants, limit, dest, deps=()):
     from registered_shell import standalone
     from tools.compiler_cycle import producer
-    from tools.compiler_cycle.build_cache import ComponentSpec
+    from tools.compiler_cycle.cache import ComponentSpec
 
     driver = dest.with_name("compiler")
     built = producer.cached_driver(cache, Path(__file__).resolve().parents[2] / "compiler", driver)
@@ -594,7 +594,7 @@ def publication_component(cache, name, units, grants, limit, dest, deps=()):
 
 
 def publication_driver_law():
-    from tools.compiler_cycle.build_cache import NativeBuildCache
+    from tools.compiler_cycle.cache import NativeBuildCache
 
     repo = Path(__file__).resolve().parents[2]
     units = [
@@ -656,7 +656,7 @@ def publication_standard(repo):
 
 
 def publication_law(destination=None):
-    from tools.compiler_cycle.build_cache import NativeBuildCache
+    from tools.compiler_cycle.cache import NativeBuildCache
 
     repo = Path(__file__).resolve().parents[2]
     standard = publication_standard(repo)
@@ -798,7 +798,7 @@ def proof_fixture(cache, work, name, units, build):
 
 def publication_sources(repo, units):
     import bootstrap
-    from tools.compiler_cycle.build_cache import _read_regular_nofollow
+    from tools.compiler_cycle.cache import _read_regular_nofollow
     from tools.compiler_cycle.errors import Refused
 
     owner = [(name, _read_regular_nofollow(src) if isinstance(src, Path) else src) for name, src in units]
@@ -874,7 +874,7 @@ def publication_builder(owner, kit, *, publication=False):
 def stage_proof(cache, work, units, *, publication=False):
     from cli_dev_loop import component
     from tools.compiler_cycle import development, seed
-    from tools.compiler_cycle.build_cache import ComponentSpec
+    from tools.compiler_cycle.cache import ComponentSpec
     from tools.compiler_cycle.errors import Refused
     from tools.lib.atomic import atomic_write_bytes
 
@@ -934,7 +934,7 @@ def stage_proof(cache, work, units, *, publication=False):
 
 
 def leased_law():
-    from tools.compiler_cycle.build_cache import NativeBuildCache
+    from tools.compiler_cycle.cache import NativeBuildCache
 
     repo = Path(__file__).resolve().parents[2]
     sources = repo / "tools/self-hosting"
@@ -977,7 +977,7 @@ def minimum_law(record=None):
         tag = json.loads(base64.b64decode(json.loads(envelope)["payload"], validate=True))["tag"]
         print("pinned record", tag, flush=True)
     core = tag.removeprefix("v").split("-", 1)[0].split(".")
-    from tools.compiler_cycle.build_cache import NativeBuildCache
+    from tools.compiler_cycle.cache import NativeBuildCache
 
     with tempfile.TemporaryDirectory() as tmp, NativeBuildCache.open() as cache:
         law = Path(__file__).with_name("cli_publish_minimum_laws.hirsel")

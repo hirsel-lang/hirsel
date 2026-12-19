@@ -188,7 +188,7 @@ def _fixed_point(work, previous, expected, kit, units, runner_cmd=None, expected
 
 def cached_driver(cache, compiler_root: Path, destination: Path):
     """Materialize the verified Direct fixed point, keyed by its ordered sources and manifests."""
-    from .build_cache import ComponentSpec
+    from .cache import ComponentSpec
 
     def snapshot():
         for name in ("hirsel.lock", "hirsel.hcfg"):

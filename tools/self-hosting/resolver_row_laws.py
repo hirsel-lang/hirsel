@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import resolver_row as row
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.errors import Refused
 from tools.lib.hashutil import sha256_bytes, sha256_file
 

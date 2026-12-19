@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from .build_cache import BuildResult, ComponentSpec, NativeBuildCache
+from .cache import BuildResult, ComponentSpec, NativeBuildCache
 from .development import open_development
 from .errors import Refused
 from .producer import fresh_layout

@@ -85,7 +85,7 @@ def toolchain(work, kit):
 
 
 def component(cache, name, units, grants, limit, dest, deps=()):
-    from tools.compiler_cycle.build_cache import ComponentSpec
+    from tools.compiler_cycle.cache import ComponentSpec
     def build(seed, resolved, work):
         return standalone(seed["path"], seed["kit"], resolved, list(grants), work / name, limit).read_bytes()
     built = cache.build_component(ComponentSpec(name, tuple(units), flags=tuple(grants), deps=deps),

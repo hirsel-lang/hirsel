@@ -10,7 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 
 
 def exercise(command, fd, expected):

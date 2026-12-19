@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools/self-hosting"))
 import live_metadata_arm as arm
 from core.tools import aarch64_guest
-from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.session import isolated_command
 
 

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from tools.compiler_cycle import split_bytes as split
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.errors import Refused
 from tools.lib.hashutil import sha256_bytes
 

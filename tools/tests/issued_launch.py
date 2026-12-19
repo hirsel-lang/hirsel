@@ -87,7 +87,7 @@ def direct_inputs(root):
 def run_direct():
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    from tools.compiler_cycle.build_cache import NativeBuildCache
+    from tools.compiler_cycle.cache import NativeBuildCache
     from tools.compiler_cycle.development import open_development
     from tools.compiler_cycle.producer import ProducerSession, cached_driver
     from tools.compiler_cycle.session import isolated_command

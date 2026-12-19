@@ -9,7 +9,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools.compiler_cycle import producer, seed, session
-from tools.compiler_cycle.build_cache import ComponentSpec
+from tools.compiler_cycle.cache import ComponentSpec
 from tools.compiler_cycle.errors import Refused
 from tools.lib.hashutil import sha256_bytes, sha256_file
 

@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.compiler_cycle import development, producer
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources
 from tools.lib.hashutil import sha256_bytes, sha256_file

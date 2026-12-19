@@ -39,7 +39,7 @@ sys.path.insert(0, str(ROOT / "tools/toolchain-dist"))
 
 import cli_dev_control_laws as laws
 from tools.compiler_cycle import empty_shell, producer
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 import toolchain_programs
 
 

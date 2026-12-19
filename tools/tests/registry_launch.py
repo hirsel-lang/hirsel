@@ -9,7 +9,7 @@ import re
 import subprocess
 import tempfile
 
-from tools.compiler_cycle.build_cache import NativeBuildCache
+from tools.compiler_cycle.cache import NativeBuildCache
 from tools.compiler_cycle.development import open_development
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.producer import ProducerSession, cached_driver

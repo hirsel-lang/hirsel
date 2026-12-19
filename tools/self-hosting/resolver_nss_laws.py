@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import resolver_row as row
 from resolver_row_laws import write_entry
-from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
 from tools.compiler_cycle.errors import Refused
 from tools.lib.hashutil import sha256_bytes, sha256_file
 from tools.tests.resolver_build_cache import CORE, SOURCES, STD

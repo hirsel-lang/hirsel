@@ -1,17 +1,78 @@
 """Use the same per-user cache root as hirsel_config_schema::CacheRoot."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
+import struct
 import subprocess
+import tempfile
+import time
 
 from .errors import Refused
+from tools.lib.atomic import atomic_write_bytes
 from tools.lib.hashutil import sha256_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 UNAVAILABLE = 69
 SELF_HOST_STAGE_CMD = "hirsel self-host stage --cache target/hirsel-cache --out target/self-host-stage"
+
+
+@dataclass(frozen=True)
+class ComponentSpec:
+    name: str
+    units: tuple[tuple[str, Path | bytes], ...]
+    flags: tuple[str, ...] = ()
+    deps: tuple[tuple[str, str], ...] = ()
+    target: str = "x86_64-unknown-linux-gnu"
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    name: str
+    scope: str
+    key: str
+    digest: str
+    data: bytes
+    hit: bool
+    pack_path: Path
+    elapsed_ms: float
+
+
+Builder = Callable[[dict, list[tuple[str, bytes]], Path], bytes]
+
+
+def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None, single_link: bool = False) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise Refused(f"cannot open {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"expected a regular file: {path}")
+        if single_link and st.st_nlink != 1:
+            raise Refused(f"refusing multiply linked cache file: {path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise Refused(f"file exceeds limit ({st.st_size} > {max_bytes}): {path}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise Refused(f"file grew past limit while reading: {path}")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _hash_field(h: hashlib._Hash, data: bytes) -> None:
+    h.update(struct.pack("<Q", len(data)))
+    h.update(data)
 
 
 def cache_root() -> Path:
@@ -114,3 +175,245 @@ def read_fma(digest: str) -> bytes:
     if sha256_bytes(data) != digest:
         raise Refused("baseline FMA object differs from the verified pin")
     return data
+
+
+class NativeBuildCache:
+    """Thin client delegating format-3 `.hpack` sealing & verification to standalone `hirsel self-host`."""
+
+    def __init__(self, root: Path, hirsel: Path, *, repo: Path = ROOT) -> None:
+        self.root = root
+        self._hirsel = hirsel
+        self._repo = repo
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> NativeBuildCache:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @classmethod
+    def open(
+        cls,
+        root: Path | None = None,
+        *,
+        create: bool = True,
+        repo: Path = ROOT,
+    ) -> NativeBuildCache:
+        target = root if root is not None else cache_root() / "native-build-cache"
+        if not target.is_absolute():
+            raise Refused(f"cache root must be absolute: {target}")
+        if target.is_symlink():
+            raise Refused(f"symlinked cache root: {target}")
+        key_path = target.parent / f"{target.name}.key"
+        if key_path.is_symlink():
+            raise Refused(f"symlinked cache key: {key_path}")
+        hirsel = find_hirsel_seed(repo)
+        if create:
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [str(hirsel), "self-host", "cache-init", "--cache", target.name, "--key-file", key_path.name],
+                cwd=target.parent,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise Refused(proc.stderr.strip() or f"hirsel self-host cache-init failed ({proc.returncode})")
+        else:
+            if not target.is_dir() or not (target / "FORMAT").is_file() or not key_path.is_file():
+                raise Refused(f"missing cache root or key: {target}")
+        return cls(target, hirsel, repo=repo)
+
+    def lookup(self, scope: bytes, key: bytes) -> tuple[bytes, Path] | None:
+        if len(scope) != 32 or len(key) != 32:
+            raise Refused("scope and key must be 32 bytes")
+        fd, tmp_name = tempfile.mkstemp(prefix=".hirsel-get-", dir=self.root.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            proc = subprocess.run(
+                [
+                    str(self._hirsel),
+                    "self-host",
+                    "cache-get",
+                    "--cache",
+                    self.root.name,
+                    "--key-file",
+                    f"{self.root.name}.key",
+                    "--scope",
+                    scope.hex(),
+                    "--key",
+                    key.hex(),
+                    "--out",
+                    tmp_path.name,
+                ],
+                cwd=self.root.parent,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise Refused(proc.stderr.strip() or f"hirsel self-host cache-get failed ({proc.returncode})")
+            doc = json.loads(proc.stdout)
+            if not doc.get("hit"):
+                return None
+            return _read_regular_nofollow(tmp_path), self.root.parent / doc["pack"]
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def store(self, scope: bytes, key: bytes, data: bytes, *, producer: dict | None = None) -> Path:
+        del producer
+        if len(scope) != 32 or len(key) != 32:
+            raise Refused("scope and key must be 32 bytes")
+        if not data:
+            raise Refused("cannot cache empty artifact")
+        fd, tmp_name = tempfile.mkstemp(prefix=".hirsel-put-", dir=self.root.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            proc = subprocess.run(
+                [
+                    str(self._hirsel),
+                    "self-host",
+                    "cache-put",
+                    "--cache",
+                    self.root.name,
+                    "--key-file",
+                    f"{self.root.name}.key",
+                    "--scope",
+                    scope.hex(),
+                    "--key",
+                    key.hex(),
+                    "--in",
+                    tmp_path.name,
+                ],
+                cwd=self.root.parent,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise Refused(proc.stderr.strip() or f"hirsel self-host cache-put failed ({proc.returncode})")
+            doc = json.loads(proc.stdout)
+            return self.root.parent / doc["pack"]
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _resolve_units(spec: ComponentSpec) -> list[tuple[str, bytes]]:
+        if not spec.units:
+            raise Refused(f"component {spec.name} has no units")
+        resolved: list[tuple[str, bytes]] = []
+        for mod, src in spec.units:
+            if not mod:
+                raise Refused(f"component {spec.name} has empty module name")
+            resolved.append((mod, _read_regular_nofollow(src) if isinstance(src, Path) else src))
+        return resolved
+
+    def derive_key(
+        self,
+        producer: dict,
+        spec: ComponentSpec,
+        resolved_units: list[tuple[str, bytes]],
+    ) -> tuple[bytes, bytes]:
+        from .development import PIN
+
+        pin_bytes = bytes.fromhex(PIN)
+        prod_bytes = bytes.fromhex(producer["record"]["producer_sha256"])
+        desc_bytes = bytes.fromhex(producer["kit"][1])
+        shell_bytes = producer["kit"][0]
+        target_bytes = spec.target.encode("utf-8")
+        name_bytes = spec.name.encode("utf-8")
+        if not shell_bytes or not target_bytes or not name_bytes or not resolved_units:
+            raise Refused(f"invalid component key inputs for {spec.name}")
+
+        scope_h = hashlib.sha256(b"hirsel.component-scope.v1\0" + pin_bytes)
+        _hash_field(scope_h, target_bytes)
+
+        key_h = hashlib.sha256(b"hirsel.component-artifact.v1\0" + pin_bytes + prod_bytes + desc_bytes)
+        _hash_field(key_h, shell_bytes)
+        _hash_field(key_h, target_bytes)
+        _hash_field(key_h, name_bytes)
+        key_h.update(struct.pack("<Q", len(spec.flags)))
+        for flag in spec.flags:
+            _hash_field(key_h, flag.encode("utf-8"))
+        key_h.update(struct.pack("<Q", len(resolved_units)))
+        for mod, data in resolved_units:
+            _hash_field(key_h, mod.encode("utf-8"))
+            _hash_field(key_h, data)
+        sorted_deps = tuple(sorted(spec.deps))
+        key_h.update(struct.pack("<Q", len(sorted_deps)))
+        prev_dep: bytes | None = None
+        for dep_name, dep_hex in sorted_deps:
+            dep_name_b = dep_name.encode("utf-8")
+            if not dep_name_b or len(dep_hex) != 64:
+                raise Refused(f"invalid dependency digest for {dep_name}")
+            if prev_dep is not None and dep_name_b <= prev_dep:
+                raise Refused(f"duplicate dependency name: {dep_name}")
+            prev_dep = dep_name_b
+            _hash_field(key_h, dep_name_b)
+            key_h.update(bytes.fromhex(dep_hex))
+        return scope_h.digest(), key_h.digest()
+
+    def build_component(
+        self,
+        spec: ComponentSpec,
+        *,
+        materialize: Path | None = None,
+        mode: int = 0o555,
+        producer: dict | None = None,
+        builder: Builder | None = None,
+    ) -> BuildResult:
+        from .development import open_development
+        from .producer import fresh_layout
+
+        started = time.monotonic_ns()
+        resolved = self._resolve_units(spec)
+        with tempfile.TemporaryDirectory(prefix="hirsel-build-") as tmp:
+            work = Path(tmp)
+            loaded = producer if producer is not None else open_development(work)
+            scope, key = self.derive_key(loaded, spec, resolved)
+            found = self.lookup(scope, key)
+            if found is not None:
+                data, pack_path = found
+                if resolved != self._resolve_units(spec):
+                    raise Refused(f"{spec.name} sources changed during lookup")
+                hit = True
+            else:
+                if builder is not None:
+                    data = builder(loaded, resolved, work)
+                else:
+                    dest = work / "artifact"
+                    res = fresh_layout(
+                        loaded["path"],
+                        loaded["kit"],
+                        resolved,
+                        dest,
+                        expected_sha256=loaded["record"]["producer_sha256"],
+                        flags=spec.flags,
+                    )
+                    if res["rc"]:
+                        raise Refused(f"{spec.name} layout failed ({res['rc']}): {res['stderr']}")
+                    data = dest.read_bytes()
+                    if sha256_bytes(data) != res["candidate_sha256"]:
+                        raise Refused(f"{spec.name} bytes changed after layout")
+                if resolved != self._resolve_units(spec):
+                    raise Refused(f"{spec.name} sources changed during build")
+                pack_path = self.store(scope, key, data, producer=loaded)
+                hit = False
+        if materialize is not None:
+            if materialize.is_symlink():
+                raise Refused(f"refusing to materialize over symlink: {materialize}")
+            atomic_write_bytes(materialize, data, mode=mode)
+        elapsed_ms = round((time.monotonic_ns() - started) / 1_000_000.0, 3)
+        return BuildResult(
+            name=spec.name,
+            scope=scope.hex(),
+            key=key.hex(),
+            digest=sha256_bytes(data),
+            data=data,
+            hit=hit,
+            pack_path=pack_path,
+            elapsed_ms=elapsed_ms,
+        )

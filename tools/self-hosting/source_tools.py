@@ -336,7 +336,7 @@ def build_all(root: Path = ROOT, *, cache_root: Path | None = None) -> dict[str,
     """Return {tool: (binary_bytes, binary_sha256, inputs_sha256, cache_hit)} via NativeBuildCache."""
     _ensure_paths()
     from tools.compiler_cycle import development, producer
-    from tools.compiler_cycle.build_cache import ComponentSpec, NativeBuildCache
+    from tools.compiler_cycle.cache import ComponentSpec, NativeBuildCache
     from tools.compiler_cycle.errors import Refused
     from tools.compiler_cycle.seed import read_sources
 

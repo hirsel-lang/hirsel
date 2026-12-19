@@ -17,7 +17,7 @@ sys.path[:0] = [str(HERE), str(ROOT)]
 from bootstrap import package_units
 from registered_shell import standalone
 from tools.compiler_cycle import development, producer
-from tools.compiler_cycle.build_cache import ComponentSpec
+from tools.compiler_cycle.cache import ComponentSpec
 from tools.compiler_cycle.errors import Refused
 
 TEMPLATES = (

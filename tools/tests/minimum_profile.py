@@ -259,7 +259,7 @@ if __name__ == "__main__":
     sys.path[:0] = [str(install.ROOT), str(install.SOURCES)]
     with tempfile.TemporaryDirectory() as tmp:
         if sys.argv[1:] == ["--joint"]:
-            from tools.compiler_cycle.build_cache import NativeBuildCache
+            from tools.compiler_cycle.cache import NativeBuildCache
             with NativeBuildCache.open() as cache:
                 joint(cache, Path(tmp))
         else:
