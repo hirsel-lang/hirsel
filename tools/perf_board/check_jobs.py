@@ -49,6 +49,7 @@ JOBS = {
     "containment": Job(7200, (COMPILER, RUNTIME)),
     "ownership": Job(3600, (COMPILER, RUNTIME)),
     "media-vectors": Job(900, (TOOLCHAIN,)),
+    "unicode-conformance": Job(1800, ("//bench/perf-canary:core-std-arms",)),
     # Its fsync ladders may not run on the controller.
     "store-disk-bench": Job(1800, (COMPILER, SHIPPING_RUNTIME), "boat-law"),
     "w2-damage": Job(3600, (COMPILER, CRASH)),
@@ -511,6 +512,25 @@ def media_vectors(w):
     return verdict(w.command([vectors, w.out / "media/work"], env=env, timeout=300))
 
 
+def unicode_conformance(w):
+    """The full Unicode sweep the nightly kit's regression selection leaves out, untimed: every
+    bench case against the independent oracle, 103,401,798 exhaustive validate and repair inputs
+    in three placements, and the harness's refusal of wrong, missing and incomplete rows."""
+    arms = w.artifact("//bench/perf-canary:core-std-arms")
+    kit = w.scratch("unicode-kit")
+    shutil.rmtree(kit, ignore_errors=True)
+    kit.mkdir(parents=True)
+    for name in ("core-std-hirsel", "core-std-sota"):
+        shutil.copy2(arms / name, kit / name)
+    script = "bench/core-std/unicode_bench.py"
+    for name, args in (("kit", ["kit", kit]), ("check", ["check", kit]), ("negative", ["negative", kit]),
+                       ("sweep", ["sweep", kit, "--procs", "4"])):
+        code = w.command(python(script, *args), name=name, timeout=1500)
+        if code:
+            return Result("failed", reason=f"{name}: exit {code}") if code not in (75, 124) else verdict(code)
+    return Result("ok", 1, complete=True)
+
+
 def w2_damage(w):
     bundle = w.out / "w2"
     code = w.command(python("core/tools/store_crash_tests.py", "prepare", "--compiler", w.artifact(COMPILER),
@@ -560,7 +580,7 @@ CHECKS = {
     "fresh-bootstrap": fresh_bootstrap, "launcher-cgroup": launcher_cgroup, "laws": laws,
     "store-retention-trace": trace, "runner-gate-trace": trace, "s4-counts": s4_counts,
     "containment": containment, "ownership": ownership, "media-vectors": media_vectors,
-    "store-disk-bench": store_disk_bench,
+    "store-disk-bench": store_disk_bench, "unicode-conformance": unicode_conformance,
     "w2-damage": w2_damage, "n1-browser-room": n1, "sanitizers-miri": sanitizers, "decoder-discovery": decoders,
 }
 

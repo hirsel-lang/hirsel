@@ -29,6 +29,7 @@ sys.path[:0] = [str(HERE), str(ROOT / 'bench/structures'), str(ROOT / 'tools'), 
 
 import corpora  # noqa: E402
 import structures_bench  # noqa: E402
+import unicode_bench  # noqa: E402
 
 CASES = json.loads((HERE / 'cases.json').read_text())
 ROWS = tuple(f"core-std/{case['id']}" for case in CASES)
@@ -64,9 +65,15 @@ def build_hirsel(compiler, runtime, cc, out, output):
          '-o', output], cwd=ROOT, capture_output=True, text=True)
 
 
-def child(kit, arm, case, iters, gate, dump=False):
-    gate_arg = gate if arm == 'hirsel' else str(kit / gate)
+def child(kit, arm, case, iters, gate, dump=False, cwd=None):
+    gate_arg = gate if arm == 'hirsel' else str((cwd or kit) / gate)
     return [kit / ARMS[arm], case, iters, gate_arg, *(['dump'] if dump else [])]
+
+
+def place(kit, case):
+    """(working directory, child case name) of `case`: a paired row runs an existing case unchanged
+    in its own fixture directory, so both arms read the same input under the case's own file name."""
+    return (kit / case['fixture'] if 'fixture' in case else kit), case.get('case', case['id'])
 
 
 def selected(only):
@@ -165,7 +172,8 @@ def check(kit, cases=CASES):
     for case in cases:
         dump = case['parity'] != 'checksum' or case['id'] == 'zstd-decode'
         try:
-            outputs = {arm: run(child(kit, arm, case['id'], CHECK_ITERS, FILL, dump), cwd=kit,
+            cwd, name = place(kit, case)
+            outputs = {arm: run(child(kit, arm, name, CHECK_ITERS, FILL, dump, cwd), cwd=cwd,
                                 capture_output=True, text=True).stdout for arm in ARMS}
             reason = parity(kit, case, outputs)
         except (RuntimeError, OSError, ValueError, IndexError) as error:
@@ -181,7 +189,8 @@ def check(kit, cases=CASES):
 def time_case(kit, case, perf, work, iters=None):
     """Time both arms of `case` once; return {arm: gated row}."""
     n = iters or case['iters']
-    return {arm: structures_bench.gated(kit, child(kit, arm, case['id'], n, 'gate'), perf, work / arm,
+    cwd, name = place(kit, case)
+    return {arm: structures_bench.gated(cwd, child(kit, arm, name, n, 'gate', cwd=cwd), perf, work / arm,
                                         count_cycles=bool(perf))
             for arm in ARMS}
 
@@ -198,16 +207,19 @@ def finish_kit(kit, sota, hirsel):
     for arm in ARMS.values():
         os.chmod(kit / arm, 0o755)
     corpora.write(kit)
+    unicode_bench.write(kit)
     run([kit / ARMS['sota'], 'zstd-frame', 'text.bin', 'text.zst'], cwd=kit, capture_output=True, text=True)
     (kit / FILL).write_bytes(bytes(4096))
-    bad = check(kit)
+    bad = check(kit) + unicode_bench.check(kit, unicode_bench.regression())
     if bad:
         raise RuntimeError(f'core-std parity failed: {bad}')
 
 
 def kit_files(kit):
-    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(kit.iterdir())
-            if p.is_file() and p.name != 'kit.json'}
+    """Digest of every top-level file and each paired fixture; unicode/fixtures.json digests the rest."""
+    files = [p for p in sorted(kit.iterdir()) if p.is_file() and p.name != 'kit.json']
+    files += sorted(kit.glob('paired/*/mixed.txt'))
+    return {str(p.relative_to(kit)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
 
 def build_arms(source, identity, arms, work, cargo_build, cc, control=None):
