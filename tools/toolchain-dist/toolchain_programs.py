@@ -39,11 +39,11 @@ _EXPLAIN_GENERATOR_MANIFEST = (
 )
 _EXPLAIN_GENERATOR_LOCK = (
     '// hirsel.lock: written by hirsel; do not edit.\n'
-    'pkg_v1.Lock(packages: [\n'
-    '    ("hirsel.ai/core_diag@1", LockRow(kind: Member(version: "1.0.0", dir: "core_diag"), edges: ["std@1"])),\n'
-    '    ("local/core_diag_generator@0", LockRow(kind: Member(version: "0.1.0", dir: "gen"), edges: ["hirsel.ai/core_diag@1", "std@1"])),\n'
-    '    ("std@1", LockRow(kind: Toolchain, edges: [])),\n'
-    '])\n'
+    'pkg_v1.Lock(\n    packages: [\n'
+    '        ("hirsel.ai/core_diag@1", LockRow(\n            kind: Member(\n                version: "1.0.0",\n                dir: "core_diag",\n            ),\n            edges: ["std@1"],\n        )),\n'
+    '        ("local/core_diag_generator@0", LockRow(\n            kind: Member(\n                version: "0.1.0",\n                dir: "gen",\n            ),\n            edges: ["hirsel.ai/core_diag@1", "std@1"],\n        )),\n'
+    '        ("std@1", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n'
+    '    ],\n)\n'
 )
 
 
