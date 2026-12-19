@@ -1,0 +1,978 @@
+// A live-head fork of a lazily reopened Directory checkpoint (STORE-SPEC
+// AP17, AP18; STORE-FORMAT "Indexed lazy cold-open"). Each law reopens a
+// checkpointed Directory on the simulated disk and brackets the calls it
+// measures with `sync_dir` of the mount root, which the store never issues,
+// so the I/O trace between two root barriers is exactly those calls' I/O.
+
+fn cold_fork_options() -> OpenPlan {
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.resident_limit = 33554432
+    options
+}
+
+// The I/O between two root barriers.
+type ColdForkWindow {
+    reads: u64,
+    read_bytes: u64,
+    changed: u64,
+    synced: u64
+}
+
+// The I/O between the (window + 1)th and the (window + 2)th root barrier.
+fn cold_fork_window(trace: List[std.sim.fs.IoEvent], window: u64) -> Result[ColdForkWindow, Error] {
+    let mut seen = 0u64
+    let mut w = ColdForkWindow(reads: 0, read_bytes: 0, changed: 0, synced: 0)
+    for event in trace {
+        let inside = seen == window + 1
+        match event {
+            DirectorySynced(0, _) => {
+                if inside {
+                    return Ok(w)
+                }
+                seen += 1
+            },
+            FileRead(_, _, bytes_read) => if inside {
+                w.reads += 1
+                w.read_bytes += bytes_read
+            },
+            FileChanged(_) => if inside {
+                w.changed += 1
+            },
+            FileSynced(_) => if inside {
+                w.synced += 1
+            },
+            _ => (),
+        }
+    }
+    Error(Missing("cold fork root barrier"))
+}
+
+// Y1: wait for every queued group, so a fork sends no preceding group.
+fn cold_fork_drain(mut db: Db) -> Result[(), Error] waits {
+    let preceding = Ticket(
+        store: db.store,
+        open: open_number(db),
+        mark: Journal(db.frame_seq, 0, 0),
+    )
+    durable(mut db, preceding)
+}
+
+fn cold_fork_rewrite(
+    mut db: Db,
+    rows: Table[u64, Bytes],
+    first: u64,
+    end: u64,
+    generation: u64,
+) -> Result[(), Error] waits {
+    let written = run(
+        mut db,
+        None,
+        (copy_env(rows), first, end, generation),
+        fn(mut tx, env) -> Result[(), Error] {
+            for key in env.1 .. env.2 {
+                put(mut tx, env.0, key, cold_open_tail_value(key, env.3))?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done) = written else {
+        fail("cold fork fixture refused a rewrite")
+    }
+    durable(mut db, done.ticket)
+}
+
+// The value the seeded head holds at `key`.
+fn cold_fork_expected(key: u64, pinned: bool, tail: bool) -> Bytes {
+    if tail && key >= 1 && key < 3 {
+        cold_open_tail_value(key, 2)
+    } else if pinned && key < 64 {
+        cold_open_tail_value(key, 1)
+    } else {
+        cold_open_value(key)
+    }
+}
+
+// Seeds `count` rows and checkpoints. `pinned` pins that head and rewrites
+// its first 64 rows, so the pin alone holds their old leaves; `tail` rewrites
+// rows 1 and 2 after the last checkpoint and closes without a cut, so the
+// reopen replays them over the lazy trees. Returns the image and the bytes of
+// its packs.
+fn cold_fork_seed(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    count: u64,
+    pinned: bool,
+    tail: bool,
+) -> Result[(std.sim.fs.Fs, u64), Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(5536),
+        524288u64,
+        67108864u64,
+        None,
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, cold_fork_options())?
+    let rows = cold_open_fixture(mut db, count)?
+    if pinned {
+        let held = snapshot(db)
+        let _ = pin(mut db, "held", held)?
+        cold_fork_rewrite(mut db, rows, 0, 64, 1)?
+        let _ = checkpoint(mut db)?
+    }
+    if tail {
+        cold_fork_rewrite(mut db, rows, 1, 3, 2)?
+        close_without_cut(take db)?
+    } else {
+        close(take db)?
+    }
+    let (_, record) = read_page_manifest_file(dir)?
+    let pack_bytes = cold_open_pack_bytes(dir, record.next_pack)?
+    drop(take dir)
+    Ok((sim_disk_unmount(take root, take server), pack_bytes))
+}
+
+type ColdForkMount {
+    root: Dir,
+    server: Task[std.sim.fs.Fs],
+    trace: Receiver[List[std.sim.fs.IoEvent]],
+    dir: Dir
+}
+
+// Mounts `image` with an I/O trace, delivered by `cold_fork_unmount`.
+fn cold_fork_mount(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    seed: u64,
+) -> Result[ColdForkMount, Error] waits {
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(seed),
+        524288u64,
+        67108864u64,
+        Some(IoOrder(take send)),
+    )
+    let dir = host.open_dir(root, "store") ?=> Io
+    Ok(ColdForkMount(root: take root, server: take server, trace: take recv, dir: take dir))
+}
+
+fn cold_fork_unmount(take m: ColdForkMount) -> List[std.sim.fs.IoEvent] waits {
+    let ColdForkMount(
+        root: take root,
+        server: take server,
+        trace: take trace,
+        dir: take dir,
+    ) = take m
+    drop(take dir)
+    let _ = sim_disk_unmount(take root, take server)
+    result.unwrap(channel.receive(trace))
+}
+
+fn cold_fork_reopen(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    dir: Dir,
+    resident_limit: u64,
+) -> Result[Db, Error] waits {
+    let mut options = cold_fork_options()
+    options.create = false
+    options.resident_limit = resident_limit
+    open_funded(tasks, dir, c, r, options)
+}
+
+type ColdForkIo {
+    fork: ColdForkWindow,
+    far: ColdForkWindow,
+    pack_bytes: u64
+}
+
+// L44 on a lazily reopened Directory, with its two controls: (a) a far leaf
+// no call touched is read from its pack at first access, and (b) a Snapshot
+// taken before a later commit forks through a cut and keeps its older value.
+fn cold_fork_io(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    count: u64,
+    pinned: bool,
+    tail: bool,
+) -> Result[ColdForkIo, Error] waits {
+    let (image, pack_bytes) = cold_fork_seed(tasks, c, r, count, pinned, tail)?
+    let m = cold_fork_mount(tasks, c, take image, 5537)?
+    let mut db = cold_fork_reopen(tasks, c, r, m.dir, 33554432)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    if !has_lazy_checkpoint(db) {
+        fail("the checkpointed Directory did not reopen lazily")
+    }
+    cold_fork_drain(mut db)?
+    let before = accounts(db)
+    let generation = db.accounting.checkpointed
+    let next = pages.holder_next_branch(db.holders)
+    let seq = file_seq(db)
+    let end = file_end(db)
+    let head = snapshot(db)
+    host.sync_dir(m.root) ?=> Io
+    let (beta, receipt) = fork(mut db, "beta", head)?
+    host.sync_dir(m.root) ?=> Io
+    let after = accounts(db)
+    match receipt.mark {
+        Journal(..) => (),
+        Cut(_) => fail("a live-head fork returned a cut ticket"),
+    }
+    if !has_lazy_checkpoint(db)
+        || db.accounting.checkpointed != generation
+        || before.frames != 0
+        || after.frames != 0
+        || after.logical != before.logical
+        || after.resident != before.resident
+        || after.journal != before.journal + 46
+        || file_seq(db) != seq
+        || file_end(db) != end + 46
+        || beta.id != next
+        || pages.holder_next_branch(db.holders) != next + 1 {
+        fail("a lazy live-head fork hydrated, cut or charged more than its 46-byte frame")
+    }
+    let far = count - 1
+    let child = snapshot_of(db, beta)?
+    let rd = reader(db)?
+    if get(rd, child, rows, far)? != Some(cold_open_value(far)) {
+        fail("the child lost an untouched cold row")
+    }
+    host.sync_dir(m.root) ?=> Io
+    let file = failure_result_from_rep(types.capacity(manifest.disk_path("j-", seq, "")))?
+    let raw = read_journal_prefix(m.dir, file, end + 46)?
+    if format.read_le(raw, end, 2) != 19 || format.read_le(raw, end + 4, 4) != 30 {
+        fail("the live-head fork's frame is not one FORK of 46 bytes")
+    }
+    for key in [0u64, 1u64, 2u64, 63u64, count / 2] {
+        if get(rd, child, rows, key)? != Some(cold_fork_expected(key, pinned, tail)) {
+            fail("the child does not read the head it forked")
+        }
+    }
+    let older = snapshot(db)
+    cold_fork_rewrite(mut db, rows, 1, 2, 9)?
+    let (past, cut) = fork(mut db, "past", older)?
+    match cut.mark {
+        Cut(_) => (),
+        Journal(..) => fail("an older Snapshot's fork took the journal"),
+    }
+    let now = reader(db)?
+    if get(now, snapshot_of(db, past)?, rows, 1)? != Some(cold_fork_expected(1, pinned, tail))
+        || get(now, snapshot(db), rows, 1)? != Some(cold_open_tail_value(1, 9)) {
+        fail("an older Snapshot's fork took the head's rows")
+    }
+    close(take db)?
+    let trace = cold_fork_unmount(take m)
+    Ok(ColdForkIo(fork: cold_fork_window(trace, 0)?, far: cold_fork_window(trace, 1)?, pack_bytes))
+}
+
+@test
+fn directory_cold_fork_reads_no_checkpoint_page(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    for count in [1024u64, 8192u64] {
+        for pinned in [false, true] {
+            for tail in [false, true] {
+                let io = cold_fork_io(tasks, c, r, count, pinned, tail)?
+                let pin_text = if pinned {
+                    "pinned"
+                } else {
+                    "unpinned"
+                }
+                let tail_text = if tail {
+                    "replayed tail"
+                } else {
+                    "empty tail"
+                }
+                let text = "cold fork \(count) rows, \(pin_text), \(tail_text): fork reads \(io.fork.reads) (\(io.fork.read_bytes) B), writes \(io.fork.changed), syncs \(io.fork.synced); far leaf reads \(io.far.reads) (\(io.far.read_bytes) B); packs \(io.pack_bytes) B\n"
+                // §3.3: an isolated group is one durable segment write plus the END
+                // it publishes, both O_DSYNC; a hydration reads, a cut writes packs.
+                if io.fork.reads != 0
+                    || io.fork.changed > 2
+                    || io.fork.synced != io.fork.changed
+                    || io.far.reads == 0 {
+                    fail(take text)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// AP17's refusals on a lazily reopened Directory with one damaged cold leaf:
+// each is the precise refusal, reads no checkpoint page and leaves no branch,
+// id or frame. The damage stays where it is: the intact sibling reads, the
+// damaged leaf is Corrupt at its own (file, offset) from either branch, and an
+// older Snapshot's cut-path fork, which must resolve its whole trees, refuses
+// at that leaf without spending an id.
+@test
+fn directory_cold_fork_refusals_read_no_checkpoint_page(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(5538),
+        524288u64,
+        67108864u64,
+        None,
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut first = open_funded(tasks, dir, c, r, cold_fork_options())?
+    let rows = cold_open_fixture(mut first, 1024)?
+    let cold = cold_open_leaf(first, rows, 1023)?
+    let cold_name = failure_result_from_rep(manifest.paged_pack_path(cold.pack))?
+    let sibling = cold_open_leaf(first, rows, 0)?
+    if sibling.pack == cold.pack && sibling.offset == cold.offset {
+        fail("the fixture's first and last rows share a leaf")
+    }
+    // A Snapshot of an earlier open of this store is Foreign (AP17 step 1).
+    let stale = snapshot(first)
+    close(take first)?
+    l66_flip_byte(dir, cold_name, cold.offset + 16 + int.widen(cold.wire) - 1)?
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let m = cold_fork_mount(tasks, c, take image, 5539)?
+    let mut db = cold_fork_reopen(tasks, c, r, m.dir, 33554432)?
+    allow_unverified_teardown(mut db)
+    let _ = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    if !has_lazy_checkpoint(db) {
+        fail("the damaged Directory did not reopen lazily")
+    }
+    cold_fork_drain(mut db)?
+    let next = pages.holder_next_branch(db.holders)
+    let end = file_end(db)
+    let journal_before = accounts(db).journal
+    let head = snapshot(db)
+    let mut long = string.new()
+    std.string.push_repeat(mut long, "n", 256)
+    host.sync_dir(m.root) ?=> Io
+    let Error(Exists(_)) = fork(mut db, "main", head) else {
+        fail("a fork over the live main branch was not Exists")
+    }
+    let Error(Limit(Name)) = fork(mut db, long, head) else {
+        fail("a fork with a 256-byte name was not Limit(Name)")
+    }
+    let Error(Foreign) = fork(mut db, "stale", stale) else {
+        fail("a fork of an earlier open's Snapshot was not Foreign")
+    }
+    let limit = disk_state(db).options.journal_limit
+    if let Some(mut state) = db.disk {
+        state.options.journal_limit = queue_accounting(state).uncovered
+    }
+    let Error(Full(Journal(_))) = fork(mut db, "full", head) else {
+        fail("a fork past the journal allowance was not Full(Journal)")
+    }
+    if let Some(mut state) = db.disk {
+        state.options.journal_limit = limit
+    }
+    host.sync_dir(m.root) ?=> Io
+    for name in ["stale", "full"] {
+        if let Some(_) = branch(db, name) {
+            fail("a refused fork installed its branch")
+        }
+    }
+    if pages.holder_next_branch(db.holders) != next
+        || file_end(db) != end
+        || accounts(db).journal != journal_before
+        || !has_lazy_checkpoint(db) {
+        fail("a refused fork took an id, wrote a frame or hydrated")
+    }
+    let (beta, receipt) = fork(mut db, "beta", head)?
+    match receipt.mark {
+        Journal(..) => (),
+        Cut(_) => fail("the live-head fork beside the damage took a cut"),
+    }
+    let rd = reader(db)?
+    let child = snapshot_of(db, beta)?
+    for snap in [child, head] {
+        match get(rd, snap, rows, 1023u64) {
+            Error(Corrupt(fault)) if fault.file == cold_name && fault.offset == cold.offset => (),
+            _ => fail("the damaged leaf was not Corrupt at its own file and offset"),
+        }
+        if get(rd, snap, rows, 0u64)? != Some(cold_open_value(0)) {
+            fail("the intact sibling leaf did not read")
+        }
+    }
+    // An older Snapshot takes the cut path, which resolves its whole trees:
+    // the damage surfaces at its own location and no id is spent.
+    let older = snapshot(db)
+    cold_fork_rewrite(mut db, rows, 0, 1, 5)?
+    match fork(mut db, "past", older) {
+        Error(Corrupt(fault)) if fault.file == cold_name && fault.offset == cold.offset => (),
+        _ => fail("an older Snapshot's fork over the damage did not refuse at the damaged leaf"),
+    }
+    if option.is_some(branch(db, "past")) || pages.holder_next_branch(db.holders) != next + 1 {
+        fail("a cut-path fork refused by damage installed a branch or spent an id")
+    }
+    let _ = close(take db)
+    let refusals = cold_fork_window(cold_fork_unmount(take m), 0)?
+    if refusals.reads != 0 || refusals.changed != 0 || refusals.synced != 0 {
+        fail(
+            "refused forks did I/O: \(refusals.reads) reads, \(refusals.changed) writes, \(refusals.synced) syncs",
+        )
+    }
+    Ok(())
+}
+
+type ColdForkGate {
+    root: Dir,
+    server: Task[std.sim.fs.Fs],
+    arm: Sender[std.sim.fs.ServeGate],
+    tap: Receiver[std.sim.world.Receipt]
+}
+
+fn cold_fork_gate(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+) -> ColdForkGate waits {
+    let (
+        tx,
+        rx,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4096)
+    let (
+        arm,
+        commands,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(2)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        take image,
+        take plan,
+        524288u64,
+        67108864u64,
+        Some(FaultsGated(take tx, take commands, latest.handle(counts))),
+    )
+    ColdForkGate(root: take root, server: take server, arm: take arm, tap: take rx)
+}
+
+// How the crash fixture's FORK write is served: `Clean` closes normally and
+// returns the frame; `Refused` (the durable write answered EIO) must leave
+// the Db Poisoned with no branch; `Stopped` (the mount froze after the write
+// was served) may return either way. Faulted runs die without `close`.
+type ColdForkServe = Clean | Refused | Stopped
+
+// Reopens the crash fixture lazily and forks `beta` from its live head.
+fn cold_fork_crash_write(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    root: Dir,
+    serve: ColdForkServe,
+) -> Result[(u64, u64, Bytes), Error] waits {
+    let dir = host.open_dir(root, "store") ?=> Io
+    let mut db = cold_fork_reopen(tasks, c, r, dir, 33554432)?
+    if !has_lazy_checkpoint(db) {
+        fail("the crash fixture did not reopen lazily")
+    }
+    cold_fork_drain(mut db)?
+    let seq = file_seq(db)
+    let end = file_end(db)
+    let head = snapshot(db)
+    let created = fork(mut db, "beta", head)
+    match serve {
+        Clean => {
+            let (beta, _) = created?
+            if beta.id != 1 {
+                fail("the unfaulted fork did not take id 1")
+            }
+            let file = failure_result_from_rep(types.capacity(manifest.disk_path("j-", seq, "")))?
+            let raw = read_journal_prefix(dir, file, end + 46)?
+            let frame: Bytes = clone(list.slice(raw, end, end + 46))
+            close(take db)?
+            return Ok((seq, end, take frame))
+        },
+        Refused => {
+            let Error(Poisoned(_)) = created else {
+                fail("a fork whose durable write failed did not poison the Db")
+            }
+            if let Some(_) = branch(db, "beta") {
+                fail("a fork whose durable write failed installed its branch")
+            }
+        },
+        Stopped => (),
+    }
+    allow_unverified_teardown(mut db)
+    drop(take db)
+    Ok((seq, end, list.new()))
+}
+
+// Whether the image holds the fork's whole frame at `end` of segment `seq`.
+fn cold_fork_frame_kept(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    seq: u64,
+    end: u64,
+    frame: Bytes,
+) -> Result[bool, Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        clone(image),
+        std.sim.world.plan(5540),
+        524288u64,
+        67108864u64,
+        None,
+    )
+    let dir = host.open_dir(root, "store") ?=> Io
+    let file = failure_result_from_rep(types.capacity(manifest.disk_path("j-", seq, "")))?
+    let kept = match manifest.disk_read_file(dir, file, 67108864) {
+        Ok(
+            raw,
+        ) => list.len(raw) >= end + 46
+            && list.slice(raw, end, end + 46) == list.slice(frame, 0, 46),
+        Error(_) => false,
+    }
+    drop(take dir)
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(kept)
+}
+
+// After a crash: `beta` exists exactly when its frame survived, with id 1,
+// parent main and main's version; otherwise no id was issued and a new fork
+// takes id 1. Both branches then write the same key, an old Snapshot is held
+// across a checkpoint that retires its leaf and a second that reclaims it,
+// and the reopened store holds both branches' rows, the untouched rows, the
+// keyed reply on beta alone, and returns its logical charge.
+fn cold_fork_recover(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    take image: std.sim.fs.Fs,
+    survived: bool,
+) -> Result[u64, Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(5541),
+        524288u64,
+        67108864u64,
+        None,
+    )
+    let dir = host.open_dir(root, "store") ?=> Io
+    let mut db = cold_fork_reopen(tasks, c, r, dir, 33554432)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let main_version = version(snapshot(db))
+    match branch(db, "beta") {
+        Some(
+            b,
+        ) => if !survived
+            || b.id != 1
+            || pages.holder_next_branch(db.holders) != 2
+            || pages.holder_heads(db.holders)[1].parent != 0
+            || pages.holder_heads(db.holders)[1].forked_at != main_version {
+            fail("a recovered fork is not the one whose frame survived")
+        },
+        None => if survived || pages.holder_next_branch(db.holders) != 1 {
+            fail("recovery lost a durable fork or kept an unissued id")
+        },
+    }
+    let beta = match branch(db, "beta") {
+        Some(b) => b,
+        None => {
+            let head = snapshot(db)
+            let (b, _) = fork(mut db, "beta", head)?
+            b
+        },
+    }
+    if beta.id != 1 {
+        fail("the fork after recovery did not reuse the unissued id")
+    }
+    let old = snapshot(db)
+    cold_fork_rewrite(mut db, rows, 5, 6, 3)?
+    let on_beta = run_on(
+        mut db,
+        beta,
+        None,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 5u64, cold_open_tail_value(5u64, 4u64))
+        },
+    )?
+    let Committed(done) = on_beta else {
+        fail("beta refused its write")
+    }
+    durable(mut db, done.ticket)?
+    let reply = journal_fixture_reply(mut db, 1)?
+    durable(mut db, reply)?
+    let _ = checkpoint(mut db)?
+    if get(reader(db)?, old, rows, 5u64)? != Some(cold_open_value(5)) {
+        fail("a held Snapshot lost its row across the checkpoint")
+    }
+    drop(take old)
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let mut again = cold_fork_reopen(tasks, c, r, dir, 33554432)?
+    let rd = reader(again)?
+    let main = snapshot(again)
+    let child = snapshot_of(again, beta)?
+    if get(rd, main, rows, 5u64)? != Some(cold_open_tail_value(5, 3))
+        || get(rd, child, rows, 5u64)? != Some(cold_open_tail_value(5, 4)) {
+        fail("the branches lost their writes to the same key")
+    }
+    for key in [0u64, 6u64, 512u64, 1023u64] {
+        if get(rd, main, rows, key)? != Some(cold_open_value(key))
+            || get(rd, child, rows, key)? != Some(cold_open_value(key)) {
+            fail("an untouched row changed across the crash")
+        }
+    }
+    if !fixture_reply_present(again, 1) || fixture_reply_present(again, 0) {
+        fail("the keyed reply is not on beta alone")
+    }
+    let logical = accounts(again).logical
+    close(take again)?
+    drop(take dir)
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(logical)
+}
+
+// The fault receipt the tap reported at `site`, if any.
+fn cold_fork_fault_at(
+    tap: Receiver[std.sim.world.Receipt],
+    site: u64,
+) -> Option[std.sim.world.Receipt] {
+    let mut found: Option[std.sim.world.Receipt] = None
+    loop forever {
+        let Ok(receipt) = channel.try_receive(tap) else {
+            break
+        }
+        if receipt.site == site && option.is_some(receipt.fault) {
+            found = Some(take receipt)
+        }
+    }
+    take found
+}
+
+// A Directory group is one O_DSYNC segment write and no sync (§3.3), so the
+// FORK's group sync is its 46-byte durable write. After a lazy reopen that
+// write is refused with EIO (the failed sync), then power cuts keep none
+// (torn away), every other (torn) or all (the ack was lost: the caller saw
+// the failure, the frame is durable) of its pending sectors. A last run stops
+// the process after the write was served, before the END. Each case recovers
+// to the branch set its surviving frame implies and to the unfaulted run's
+// logical charge.
+@test
+fn directory_cold_fork_crash_after_lazy_reopen(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (image, _) = cold_fork_seed(tasks, c, r, 1024, false, false)?
+    let probe = cold_fork_gate(tasks, c, clone(image), std.sim.world.plan(6000))
+    assert(result.is_ok(channel.try_send(probe.arm, Record(scope: AllOps))))
+    let (seq, end, frame) = cold_fork_crash_write(tasks, c, r, probe.root, Clean)?
+    let ColdForkGate(root: take probe_root, server: take probe_server, ..) = take probe
+    let clean = sim_disk_unmount(take probe_root, take probe_server)
+    let name = failure_result_from_rep(types.capacity(manifest.disk_path("j-", seq, "")))?
+    let path = "/store/\(name)"
+    let mut write_site: Option[u64] = None
+    for op in std.sim.fs.served_ops(clean) {
+        if op.stop.path == path && op.stop.op == "write" && op.at == end && op.len == 46 {
+            write_site = Some(op.stop.index)
+        }
+    }
+    let Some(site) = write_site else {
+        fail("the unfaulted run has no 46-byte FORK write at the segment end")
+    }
+    let reference = cold_fork_recover(tasks, c, r, csim_persist(clean, false), true)?
+    let sector = std.sim.fs_disk.SECTOR
+    let sectors = (end % sector + 46 + sector - 1) / sector
+    for mode in 0u64 .. 3 {
+        let mut plan = std.sim.world.plan(6001 + mode)
+        std.sim.world.script(mut plan, site, Eio)
+        let gate = cold_fork_gate(tasks, c, clone(image), take plan)
+        let _ = cold_fork_crash_write(tasks, c, r, gate.root, Refused)?
+        let Some(receipt) = cold_fork_fault_at(gate.tap, site) else {
+            fail("the EIO did not reach the FORK write")
+        }
+        if receipt.at != end || receipt.len != 46 {
+            fail("the EIO landed on a write other than the FORK frame")
+        }
+        let ColdForkGate(root: take gate_root, server: take gate_server, ..) = take gate
+        let mut crashed = sim_disk_unmount(take gate_root, take gate_server)
+        let mut cut = st_cut(mode, sectors)
+        std.sim.fs.crash(mut crashed, mut cut)
+        let kept = cold_fork_frame_kept(tasks, c, crashed, seq, end, frame)?
+        if mode == 0 && kept {
+            fail("a power cut that keeps no pending sector kept the refused FORK")
+        }
+        if mode == 1 && !kept {
+            fail("a power cut that keeps every pending sector lost the refused FORK")
+        }
+        if cold_fork_recover(tasks, c, r, take crashed, kept)? != reference {
+            fail(
+                "recovery after a refused FORK write differs in its logical charge (cut mode \(mode))",
+            )
+        }
+    }
+    let stop = cold_fork_gate(tasks, c, clone(image), std.sim.world.plan(6010))
+    let hit = w2_arm(stop.arm, site + 1, AllOps)
+    let _ = cold_fork_crash_write(tasks, c, r, stop.root, Stopped)?
+    let Ok(true) = channel.try_receive(hit) else {
+        fail("the stop after the FORK write did not fire")
+    }
+    let ColdForkGate(root: take stop_root, server: take stop_server, ..) = take stop
+    let mut stopped = sim_disk_unmount(take stop_root, take stop_server)
+    let mut none = st_cut(0, sectors)
+    std.sim.fs.crash(mut stopped, mut none)
+    if !cold_fork_frame_kept(tasks, c, stopped, seq, end, frame)? {
+        fail("a served durable FORK write was lost by a power cut")
+    }
+    if cold_fork_recover(tasks, c, r, take stopped, true)? != reference {
+        fail("recovery after a stop past the FORK write differs in its logical charge")
+    }
+    Ok(())
+}
+
+type ColdForkFirstUse {
+    read: ColdForkWindow,
+    write: ColdForkWindow,
+    lazy_after_write: bool,
+    pack_bytes: u64
+}
+
+// The child's first point read and first inline write after a lazy live
+// fork, each in its own window. `tight` reopens with the resident limit 256
+// bytes above the logical charge, so the write's bound fails while the
+// fork retains, and admission must run the exact account walk.
+fn cold_fork_first_use(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    count: u64,
+    tight: bool,
+) -> Result[ColdForkFirstUse, Error] waits {
+    let (image, pack_bytes) = cold_fork_seed(tasks, c, r, count, false, false)?
+    let m = cold_fork_mount(tasks, c, take image, 5542)?
+    let logical = {
+        let db = cold_fork_reopen(tasks, c, r, m.dir, 33554432)?
+        let figure = accounts(db).logical
+        close_without_cut(take db)?
+        figure
+    }
+    let limit = if tight {
+        logical + 256
+    } else {
+        33554432
+    }
+    let mut db = cold_fork_reopen(tasks, c, r, m.dir, limit)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    if !has_lazy_checkpoint(db) {
+        fail("the first-use fixture did not reopen lazily")
+    }
+    cold_fork_drain(mut db)?
+    let head = snapshot(db)
+    let (beta, _) = fork(mut db, "beta", head)?
+    let middle = count / 2
+    host.sync_dir(m.root) ?=> Io
+    if get(reader(db)?, snapshot_of(db, beta)?, rows, middle)? != Some(cold_open_value(middle)) {
+        fail("the child's first read lost its row")
+    }
+    host.sync_dir(m.root) ?=> Io
+    let written = run_on(
+        mut db,
+        beta,
+        None,
+        (copy_env(rows), middle + 1),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, cold_open_tail_value(env.1, 6))
+        },
+    )?
+    host.sync_dir(m.root) ?=> Io
+    let lazy_after_write = has_lazy_checkpoint(db)
+    match written {
+        Committed(done) => {
+            if tight {
+                fail("a write past the retaining budget was admitted")
+            }
+            durable(mut db, done.ticket)?
+        },
+        Refused(Resident(_)) => if !tight {
+            fail("a write under an ample budget was refused")
+        },
+        _ => fail("the child's first write neither committed nor was refused for residency"),
+    }
+    close(take db)?
+    let trace = cold_fork_unmount(take m)
+    Ok(ColdForkFirstUse(
+        read: cold_fork_window(trace, 0)?,
+        write: cold_fork_window(trace, 1)?,
+        lazy_after_write,
+        pack_bytes,
+    ))
+}
+
+@test
+fn directory_cold_fork_first_use_touches_required_paths(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let small = cold_fork_first_use(tasks, c, r, 1024, false)?
+    let large = cold_fork_first_use(tasks, c, r, 8192, false)?
+    let tight = cold_fork_first_use(tasks, c, r, 1024, true)?
+    let mut text = string.new()
+    for (label, got) in [("1024 ample", small), ("8192 ample", large), ("1024 tight", tight)] {
+        string.push(
+            mut text, "cold fork first use \(label): read \(got.read.reads) (\(got.read.read_bytes) B), write \(got.write.reads) (\(got.write.read_bytes) B), lazy after write \(got.lazy_after_write), packs \(got.pack_bytes) B\n",
+        )
+    }
+    // Ample: a point read and a write each read only their root-to-leaf path
+    // and neither hydrates the checkpoint. A path grows with the tree's depth;
+    // a hydration or scan grows with the packs (exponent 1), so the read bytes
+    // must grow at most as the square root of the pack bytes.
+    let read_ratio: f64 = float.from_int(large.read.read_bytes)
+        / float.from_int(small.read.read_bytes)
+    let size_ratio: f64 = float.from_int(large.pack_bytes) / float.from_int(small.pack_bytes)
+    if small.read.reads == 0
+        || !small.lazy_after_write
+        || !large.lazy_after_write
+        || large.pack_bytes < 4 * small.pack_bytes
+        || float.lt(0.5 * std.float.ln(size_ratio), std.float.ln(read_ratio))
+        || large.read.read_bytes * 10 > large.pack_bytes
+        || large.write.read_bytes * 10 > large.pack_bytes {
+        fail(take text)
+    }
+    // Tight: the exact walk hydrates the checkpoint and reads every leaf.
+    if tight.lazy_after_write || tight.write.read_bytes * 2 < tight.pack_bytes {
+        fail(take text)
+    }
+    Ok(())
+}
+
+// AP17 step 6 compares the open's identity, the branch, the version and
+// every root stamp; a selector that ignores any one of them forks a stale
+// or foreign Snapshot through the journal.
+@test
+fn cold_fork_live_selector_compares_every_root() -> Result[(), Error] {
+    let scope = maintenance.ForkScope(store_hi: 7, store_lo: 9, open: 3, branch: 2, version: 41)
+    let stamps = maintenance.RootStamps(
+        collections: 100,
+        streams: 200,
+        catalog: 300,
+        keyed_count: 7,
+        keyed0: 400,
+        keyed1: 500,
+        keyed2: 600,
+        keyed3: 700,
+        keyed4: 800,
+        keyed5: 900,
+        keyed6: 1000,
+    )
+    if !maintenance.live_head_selected(scope, stamps, scope, stamps) {
+        fail("the selector refused an identical capture")
+    }
+    for field in 0u64 .. 5 {
+        let mut head = scope
+        match field {
+            0 => {
+                head.store_hi += 1
+            },
+            1 => {
+                head.store_lo += 1
+            },
+            2 => {
+                head.open += 1
+            },
+            3 => {
+                head.branch += 1
+            },
+            _ => {
+                head.version += 1
+            },
+        }
+        if maintenance.live_head_selected(scope, stamps, head, stamps) {
+            fail("the selector ignored scope field \(field)")
+        }
+    }
+    for field in 0u64 .. 11 {
+        let mut held = stamps
+        match field {
+            0 => {
+                held.collections += 1
+            },
+            1 => {
+                held.streams += 1
+            },
+            2 => {
+                held.catalog += 1
+            },
+            3 => {
+                held.keyed_count = 6
+                held.keyed6 = 0
+            },
+            4 => {
+                held.keyed0 += 1
+            },
+            5 => {
+                held.keyed1 += 1
+            },
+            6 => {
+                held.keyed2 += 1
+            },
+            7 => {
+                held.keyed3 += 1
+            },
+            8 => {
+                held.keyed4 += 1
+            },
+            9 => {
+                held.keyed5 += 1
+            },
+            _ => {
+                held.keyed6 += 1
+            },
+        }
+        if maintenance.live_head_selected(scope, stamps, scope, held) {
+            fail("the selector ignored root stamp field \(field)")
+        }
+    }
+    let mut over = stamps
+    over.keyed_count = 8
+    if maintenance.live_head_selected(scope, over, scope, over) {
+        fail("the selector accepted more keyed slots than it compares")
+    }
+    Ok(())
+}
