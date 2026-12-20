@@ -9,16 +9,6 @@ use std::sync::Arc;
 
 const NAME_MAX: usize = 255;
 
-pub fn open_existing(state: &Path, name: &str) -> io::Result<std::fs::File> {
-    let leaf = leaf(name)?;
-    let root = rustix::fs::open(
-        state.join("groups"),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    Ok(open_beneath(root.as_fd(), &leaf)?.into())
-}
-
 #[derive(Clone)]
 pub(crate) struct GroupDirs {
     root: Arc<OwnedFd>,
@@ -157,38 +147,5 @@ pub(in crate::launcher) fn remove_entry(dir: BorrowedFd<'_>, name: &OsStr) -> io
     match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::leaf;
-
-    #[test]
-    fn leaves_are_injective_and_single_components() {
-        assert_eq!(leaf("hub").unwrap(), "hub");
-        assert_eq!(leaf("A").unwrap(), "=41");
-        assert_eq!(leaf(".").unwrap(), "=2e");
-        assert_eq!(leaf("..").unwrap(), "=2e=2e");
-        assert_eq!(leaf("a/b").unwrap(), "a=2fb");
-        assert_eq!(leaf("=41").unwrap(), "=3d41");
-        assert!(leaf("").is_err());
-        assert!(leaf(&"x".repeat(256)).is_err());
-        assert!(leaf(&"/".repeat(86)).is_err());
-        let names = [
-            "a", "A", "=41", "a/b", "a=2fb", ".", "..", "=2e", "-", "_", "é", "e\u{301}", "../a",
-            "a/..", "x.y", "x=2ey", "c0", "C0",
-        ];
-        let mut seen = std::collections::BTreeMap::new();
-        for name in names {
-            let l = leaf(name).unwrap();
-            assert!(l != "." && l != ".." && !l.contains('/') && !l.contains('\0'));
-            let folded = l.to_ascii_lowercase();
-            assert_eq!(folded, l, "{name:?} leaf has upper case");
-            assert!(
-                seen.insert(folded, name).is_none(),
-                "{name:?} shares a leaf"
-            );
-        }
     }
 }

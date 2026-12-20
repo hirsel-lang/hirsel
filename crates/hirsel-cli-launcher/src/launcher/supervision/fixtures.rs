@@ -1,18 +1,6 @@
-use super::{Child, ChildSupervisor, cgroup};
+use super::{Child, ChildSupervisor};
 
 impl ChildSupervisor {
-    pub(in crate::launcher) fn pending_cgroup_fixture(
-        &mut self,
-        child: &Child,
-        group: cgroup::Group,
-    ) {
-        self.pending.get_mut(child).unwrap().prepared.cgroup = Some(group);
-    }
-
-    pub(in crate::launcher) fn control_pid(&self) -> Option<libc::pid_t> {
-        self.control.pid()
-    }
-
     pub(in crate::launcher) fn has_pending_starts(&self) -> bool {
         !self.pending.is_empty() || !self.start_queue.is_empty()
     }

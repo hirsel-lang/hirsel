@@ -551,6 +551,3 @@ impl ChildSupervisor {
         self.custody.current(child)
     }
 }
-
-#[cfg(test)]
-mod tests;

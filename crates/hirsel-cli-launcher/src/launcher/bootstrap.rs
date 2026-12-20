@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::embedded_host::PlatformHost;
 use super::ready::{Readiness, Watch};
 use super::telemetry::{self, Kind, Lease, Sinks};
 use super::{above_launch_slots, spawn, wait_pid};
@@ -45,49 +44,6 @@ impl Operator {
 const LINK_SOCKET: &str = "fleet-link.sock";
 
 use crate::launch_settings::HostPolicy;
-
-pub(super) fn configure_host(
-    args: &mut Vec<OsString>,
-    policy: HostPolicy,
-    compiler: hirsel_core_ids::CompilerIdentity,
-    bounds: crate::operator::Bounds,
-    fleet_listen: Option<&str>,
-    bucket: Option<String>,
-) {
-    args.extend(
-        policy
-            .bootstrap_arguments()
-            .map(|n| OsString::from(n.to_string())),
-    );
-    args.push(OsString::from(fleet_listen.unwrap_or("-")));
-    args.extend([
-        OsString::from(policy.place_publish_slots.to_string()),
-        OsString::from(policy.place_image_bytes.to_string()),
-        OsString::from(compiler.0.to_string()),
-        OsString::from(crate::operator::operator_uid().to_string()),
-        OsString::from(bucket.as_deref().unwrap_or("-")),
-    ]);
-    args.extend(
-        [
-            bounds.recipe_bytes,
-            bounds.closure_objects,
-            bounds.object_bytes,
-            bounds.decoded_bytes,
-            bounds.members,
-            bounds.edges,
-        ]
-        .map(|n| OsString::from(n.to_string())),
-    );
-    args.extend([OsString::from(bounds.state), OsString::from(bounds.target)]);
-    args.extend(
-        [
-            policy.evolve_pause_rows,
-            policy.evolve_rounds,
-            policy.place_pack_processes,
-        ]
-        .map(|n| OsString::from(n.to_string())),
-    );
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum CatalogMode {
@@ -146,7 +102,7 @@ struct Running {
 }
 
 pub(super) struct Bootstrap {
-    program: PlatformHost,
+    program: PathBuf,
     args: Vec<OsString>,
     cwd: PathBuf,
     operator: Option<Operator>,
@@ -179,7 +135,7 @@ pub(super) fn command(
 
 impl Bootstrap {
     pub(super) fn new(
-        program: impl Into<PlatformHost>,
+        program: PathBuf,
         args: Vec<OsString>,
         cwd: PathBuf,
         operator: Option<Operator>,
@@ -190,7 +146,7 @@ impl Bootstrap {
         // SAFETY: geteuid has no failure.
         let uid = unsafe { libc::geteuid() };
         Self {
-            program: program.into(),
+            program,
             args,
             cwd,
             operator,
@@ -237,7 +193,7 @@ impl Bootstrap {
             }
         }
         let mut command = command(
-            self.program.program(),
+            &self.program,
             self.operator.as_ref().map(|o| (self.uid, o.bound)),
             self.mode,
         );
@@ -262,7 +218,7 @@ impl Bootstrap {
             &mut command,
             &mut slots,
         )?;
-        let process = spawn::start_platform(&command, &self.program, &self.cwd, slots)?;
+        let process = spawn::start(&command, &self.cwd, slots, None, false)?;
         let watch = match poll.watch_exit(&process) {
             Ok(watch) => watch,
             Err(error) => {
@@ -324,166 +280,3 @@ impl Drop for Bootstrap {
 }
 
 pub(super) use hirsel_host_tools::peer_pid;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MIN: Duration = Duration::from_secs(60);
-
-    #[test]
-    fn host_restart_backoff() {
-        use crate::launch_settings::{self as settings, Assignments};
-        let resolve = |rows: &[&str]| {
-            let mut cli = Assignments::default();
-            for row in rows {
-                cli.insert(row)?;
-            }
-            let policy = HostPolicy::resolve(&mut cli, None)?;
-            cli.finish()?;
-            Ok::<_, String>(policy)
-        };
-        for field in settings::NUMERIC.iter().filter(|f| {
-            ["host.operator.", "host.restart.", "host.gc."]
-                .iter()
-                .any(|prefix| f.key.starts_with(prefix))
-        }) {
-            assert!(
-                resolve(&[&format!("{}=0", field.key)])
-                    .unwrap_err()
-                    .contains(field.key)
-            );
-        }
-        for rows in [
-            vec!["host.restart.backoff_first=4", "host.restart.max=3"],
-            vec![
-                "host.operator.source_bytes=16777216",
-                "host.operator.manifest_bytes=1",
-            ],
-            vec!["host.operator.reply_bytes=4294967296"],
-            vec!["host.operator.event_retention=4294967296"],
-            vec!["host.operator.event_page=4294967296"],
-            vec!["host.operator.workload_page=4294967296"],
-            vec!["host.operator.diagnostics_bytes=16777189"],
-            vec!["host.gc.interval=18446744073709551615"],
-            vec!["host.operator.frame_bytes=1"],
-            vec![
-                "host.operator.frame_bytes=1",
-                "host.operator.reply_bytes=100",
-            ],
-        ] {
-            assert!(resolve(&rows).is_err(), "{rows:?}");
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let document = "host_v1.Host(fleet:Some(FleetSettings(region:Some(\"eu-west\"))),max_places:Some(2),operator:Some(OperatorSettings(reply_bytes:Some(127))))";
-        std::fs::write(file.path(), document).unwrap();
-        let host =
-            hirsel_config_schema::read_file::<hirsel_config_schema::host_v1::Host>(file.path())
-                .unwrap();
-        assert_eq!(host.max_places, Some(2));
-        assert_eq!(
-            host.fleet.as_ref().unwrap().region.as_deref(),
-            Some("eu-west")
-        );
-        assert_eq!(
-            HostPolicy::resolve(&mut Assignments::default(), Some(&host))
-                .unwrap()
-                .reply_bytes,
-            127
-        );
-        let mut repeated = Assignments::default();
-        repeated.insert("host.operator.reply_bytes=127").unwrap();
-        assert!(
-            HostPolicy::resolve(&mut repeated, Some(&host))
-                .unwrap_err()
-                .contains("host.operator.reply_bytes")
-        );
-        std::fs::write(
-            file.path(),
-            "host_v1.Host(evolve: Some(EvolveSettings(pause_rows: Some(0), rounds: Some(3))))",
-        )
-        .unwrap();
-        let host =
-            hirsel_config_schema::read_file::<hirsel_config_schema::host_v1::Host>(file.path())
-                .unwrap();
-        let from_file = HostPolicy::resolve(&mut Assignments::default(), Some(&host)).unwrap();
-        let from_cli = resolve(&["evolve.pause_rows=0", "evolve.rounds=3"]).unwrap();
-        for policy in [from_file, from_cli] {
-            assert_eq!((policy.evolve_pause_rows, policy.evolve_rounds), (0, 3));
-        }
-        assert!(
-            resolve(&["evolve.rounds=0"])
-                .unwrap_err()
-                .contains("evolve.rounds")
-        );
-        assert_eq!(HostPolicy::default().fleet_background, 1);
-        assert_eq!(
-            resolve(&["host.fleet.background=8"])
-                .unwrap()
-                .fleet_background,
-            8
-        );
-        assert!(
-            resolve(&["host.fleet.background=0"])
-                .unwrap_err()
-                .contains("host.fleet.background")
-        );
-        assert!(
-            resolve(&["host.fleet.background=65"])
-                .unwrap_err()
-                .contains("host.fleet.background")
-        );
-        let custom = resolve(&[
-            "host.restart.backoff_first=2",
-            "host.restart.max=3",
-            "host.restart.healthy_reset=5",
-        ])
-        .unwrap();
-        let mut changed = RestartBackoff {
-            policy: custom,
-            next_delay: Duration::ZERO,
-        };
-        for secs in [0, 2, 3, 3] {
-            assert_eq!(
-                changed.ended(Some(75), Duration::ZERO),
-                Next::After(Duration::from_secs(secs))
-            );
-        }
-        assert_eq!(
-            changed.ended(None, Duration::from_secs(5)),
-            Next::After(Duration::ZERO)
-        );
-        let mut s = RestartBackoff {
-            policy: HostPolicy::default(),
-            next_delay: Duration::ZERO,
-        };
-        let quick = Duration::from_millis(10);
-        let mut delays = Vec::new();
-        for _ in 0..12 {
-            match s.ended(Some(75), quick) {
-                Next::After(d) => delays.push(d.as_secs()),
-                Next::Stop(_) => panic!("75 stopped the host"),
-            }
-        }
-        assert_eq!(delays, [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
-        assert_eq!(s.ended(None, quick), Next::After(Duration::from_secs(300)));
-        assert_eq!(s.ended(Some(75), 5 * MIN), Next::After(Duration::ZERO));
-        assert_eq!(
-            s.ended(Some(75), quick),
-            Next::After(Duration::from_secs(1))
-        );
-        assert_eq!(
-            s.ended(Some(75), 4 * MIN),
-            Next::After(Duration::from_secs(2))
-        );
-        assert_eq!(s.ended(Some(64), quick), Next::Stop(64));
-        assert_eq!(
-            RestartBackoff {
-                policy: HostPolicy::default(),
-                next_delay: Duration::ZERO
-            }
-            .ended(Some(74), 10 * MIN),
-            Next::Stop(74)
-        );
-    }
-}

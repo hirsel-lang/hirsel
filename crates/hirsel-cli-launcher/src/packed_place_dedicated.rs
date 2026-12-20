@@ -99,15 +99,6 @@ hirsel_client::wire! {
 }
 
 hirsel_client::wire! {
-    struct DedicatedRequest {
-        root: Hash32,
-        frame: Vec<u8>,
-        limits: Limits,
-        options: DedicatedOptions,
-    }
-}
-
-hirsel_client::wire! {
     enum DedicatedReply {
         0 => Executable(executable: AssembledExecutable),
         1 => Unexecutable(why: String),

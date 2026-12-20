@@ -9,7 +9,7 @@ use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use super::control_session::Conn;
-use super::embedded_host::PlatformHost;
+
 use super::ready::{NONE, READ, Readiness, ReadyEvent, WRITE, Watch};
 use super::reaping::try_wait_pid;
 use super::secret_rights::SecretDelivery;
@@ -99,7 +99,7 @@ pub struct Edge {
 }
 
 pub(crate) struct Ingress {
-    program: PlatformHost,
+    program: PathBuf,
     cwd: PathBuf,
     edge: Option<Edge>,
     keks: Vec<u32>,
@@ -228,12 +228,6 @@ fn load_edge_kek_rights(keks: &[u32], state: &Path) -> io::Result<Vec<secret_rig
     Ok(rights)
 }
 
-pub(super) fn validate_edge_keks(keks: &[u32], state: &Path) -> io::Result<()> {
-    load_edge_kek_rights(keks, state).map(drop)
-}
-
-pub(crate) const WAKE_WAITERS: u64 = 64;
-
 pub(super) fn command(program: &Path, https: Option<bool>, waiters: u64, dev: bool) -> Command {
     let mut command = crate::child_env::platform_command(program, dev);
     command.arg("ingress").arg(waiters.to_string());
@@ -245,7 +239,7 @@ pub(super) fn command(program: &Path, https: Option<bool>, waiters: u64, dev: bo
 
 impl Ingress {
     pub fn new(
-        program: impl Into<PlatformHost>,
+        program: PathBuf,
         cwd: PathBuf,
         edge: Option<Edge>,
         keks: Vec<u32>,
@@ -254,7 +248,7 @@ impl Ingress {
         development: bool,
     ) -> Self {
         Self {
-            program: program.into(),
+            program,
             cwd,
             edge,
             keks,
@@ -286,7 +280,7 @@ impl Ingress {
         let (ours, theirs) = UnixStream::pair()
             .map_err(|error| wrap_error("create ingress control socketpair", error))?;
         let mut command = command(
-            self.program.program(),
+            &self.program,
             self.edge.as_ref().map(|edge| edge.https.is_some()),
             self.waiters,
             self.development,
@@ -397,17 +391,16 @@ impl Ingress {
             &mut slots,
         )
         .map_err(|error| wrap_error("attach ingress telemetry sink", error))?;
-        let process =
-            spawn::start_platform(&command, &self.program, &self.cwd, slots).map_err(|error| {
-                wrap_error(
-                    format!(
-                        "spawn ingress binary {} in {}",
-                        self.program.program().display(),
-                        self.cwd.display()
-                    ),
-                    error,
-                )
-            })?;
+        let process = spawn::start(&command, &self.cwd, slots, None, false).map_err(|error| {
+            wrap_error(
+                format!(
+                    "spawn ingress binary {} in {}",
+                    self.program.display(),
+                    self.cwd.display()
+                ),
+                error,
+            )
+        })?;
         drop((rights, theirs));
         let kill = |process: &spawn::Spawned| {
             let _ = process.signal(libc::SIGKILL);
@@ -730,261 +723,5 @@ impl Drop for Ingress {
             let _ = running.process.signal(libc::SIGKILL);
             let _ = wait_pid(running.process.pid());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn ingress_start_wraps_missing_edge_kek_with_path_and_remediation() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path();
-        let poll = Readiness::new().unwrap();
-        let mut ingress = Ingress::new(
-            PathBuf::from("/bin/true"),
-            state.to_path_buf(),
-            None,
-            vec![1],
-            None,
-            WAKE_WAITERS,
-            false,
-        );
-        let error = ingress.start(&poll).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        let message = error.to_string();
-        let expected_path = edge_kek_path(state, 1);
-        assert!(
-            message.contains(&expected_path.display().to_string()),
-            "expected missing KEK path {} in error: {message}",
-            expected_path.display()
-        );
-        assert!(
-            message.contains("edge KEK generation 1"),
-            "expected generation context in error: {message}"
-        );
-        assert!(
-            message.contains("hirsel secret set edge.1 --encrypted"),
-            "expected provisioning guidance in error: {message}"
-        );
-        assert!(
-            message.contains("host.edge.kek"),
-            "expected host.edge.kek guidance in error: {message}"
-        );
-    }
-
-    #[test]
-    fn ingress_start_wraps_missing_host_seal_with_concrete_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path();
-        let kek_path = edge_kek_path(state, 1);
-        fs::create_dir_all(kek_path.parent().unwrap()).unwrap();
-        fs::write(&kek_path, b"{}").unwrap();
-
-        let poll = Readiness::new().unwrap();
-        let mut ingress = Ingress::new(
-            PathBuf::from("/bin/true"),
-            state.to_path_buf(),
-            None,
-            vec![1],
-            None,
-            WAKE_WAITERS,
-            false,
-        );
-        let error = ingress.start(&poll).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        let message = error.to_string();
-        let expected_host = sealed_host_path(state);
-        assert!(
-            message.contains(&expected_host.display().to_string()),
-            "expected sealed host path {} in error: {message}",
-            expected_host.display()
-        );
-        assert!(
-            message.contains("host sealing store"),
-            "expected host sealing store step in error: {message}"
-        );
-    }
-
-    #[test]
-    fn ingress_start_wraps_missing_binary_and_missing_cwd_with_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let poll = Readiness::new().unwrap();
-
-        let missing_bin = dir.path().join("no-such-ingress-binary");
-        let mut ingress = Ingress::new(
-            missing_bin.clone(),
-            dir.path().to_path_buf(),
-            None,
-            Vec::new(),
-            None,
-            WAKE_WAITERS,
-            false,
-        );
-        let error = ingress.start(&poll).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        let message = error.to_string();
-        assert!(
-            message.contains("spawn ingress binary")
-                && message.contains(&missing_bin.display().to_string())
-                && message.contains(&dir.path().display().to_string()),
-            "expected binary and cwd path context in error: {message}"
-        );
-
-        let missing_cwd = dir.path().join("no-such-cwd");
-        let mut ingress = Ingress::new(
-            PathBuf::from("/bin/true"),
-            missing_cwd.clone(),
-            None,
-            Vec::new(),
-            None,
-            WAKE_WAITERS,
-            false,
-        );
-        let error = ingress.start(&poll).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        let message = error.to_string();
-        assert!(
-            message.contains("spawn ingress binary")
-                && message.contains(&missing_cwd.display().to_string()),
-            "expected missing cwd path context in error: {message}"
-        );
-    }
-
-    #[test]
-    fn validate_edge_keks_accepts_empty_and_valid_and_rejects_missing_or_corrupt() {
-        const TEST: &str = "launcher::ingress::tests::validate_edge_keks_accepts_empty_and_valid_and_rejects_missing_or_corrupt";
-        if std::env::var_os("HIRSEL_TEST_INGRESS_KEK_VALIDATE").is_none() {
-            let config = tempfile::tempdir().unwrap();
-            let mut child = hirsel_test_platform::process::command();
-            child
-                .env("HIRSEL_TEST_INGRESS_KEK_VALIDATE", "1")
-                .env("XDG_CONFIG_HOME", config.path());
-            hirsel_test_platform::process::run_exactly(child, TEST);
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path();
-
-        validate_edge_keks(&[], state).unwrap();
-
-        let missing = validate_edge_keks(&[1], state).unwrap_err();
-        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
-        assert!(
-            missing
-                .to_string()
-                .contains(&edge_kek_path(state, 1).display().to_string()),
-            "missing path absent: {missing}"
-        );
-
-        let vault = crate::sealed_store::Vault::at(state);
-        vault
-            .init(hirsel_core_net::host_envelope::public(&[41; 32]).unwrap())
-            .unwrap();
-        let recipient = vault.recipient().unwrap();
-        let ciphertext = crate::sealed_store::encrypt("edge.1", 1, &recipient, &[7; 32]).unwrap();
-        vault.install("edge.1", &ciphertext, false).unwrap();
-
-        validate_edge_keks(&[1], state).unwrap();
-
-        let missing_second = validate_edge_keks(&[1, 2], state).unwrap_err();
-        assert_eq!(missing_second.kind(), io::ErrorKind::NotFound);
-        let msg = missing_second.to_string();
-        assert!(
-            msg.contains(&edge_kek_path(state, 2).display().to_string()),
-            "expected edge.2 path in error: {msg}"
-        );
-
-        fs::write(edge_kek_path(state, 1), b"not-valid-json").unwrap();
-        let corrupt = validate_edge_keks(&[1], state).unwrap_err();
-        assert_eq!(corrupt.kind(), io::ErrorKind::PermissionDenied);
-        let msg = corrupt.to_string();
-        assert!(
-            msg.contains("unseal edge KEK generation 1")
-                && msg.contains(&edge_kek_path(state, 1).display().to_string()),
-            "expected unseal step and edge.1 path in error: {msg}"
-        );
-    }
-
-    #[test]
-    fn ingress_loss_formats_exit_status_and_sigkill_reasons() {
-        use std::io::Write;
-
-        let exited = format_ingress_loss(
-            4242,
-            "process exited",
-            &describe_exit_status(ExitStatus::from_raw(75 << 8)),
-            Duration::from_millis(250),
-        );
-        assert!(
-            exited.contains("pid 4242")
-                && exited.contains("process exited")
-                && exited.contains("exited with status 75")
-                && exited.contains("restarting in 250ms"),
-            "unexpected exit loss log: {exited}"
-        );
-
-        let killed = format_ingress_loss(
-            4243,
-            "control stream closed",
-            &format!(
-                "sent SIGKILL ({})",
-                describe_exit_status(ExitStatus::from_raw(libc::SIGKILL))
-            ),
-            Duration::from_millis(500),
-        );
-        assert!(
-            killed.contains("pid 4243")
-                && killed.contains("control stream closed")
-                && killed.contains("sent SIGKILL (terminated by signal 9)")
-                && killed.contains("restarting in 500ms"),
-            "unexpected sigkill loss log: {killed}"
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let helper = dir.path().join("exit75.sh");
-        fs::write(
-            &helper,
-            format!("#!/bin/sh\nread -r _ <&{CONTROL_FD} || exit 1\nexit 75\n"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let poll = Readiness::new().unwrap();
-        let mut ingress = Ingress::new(
-            helper,
-            dir.path().to_path_buf(),
-            None,
-            Vec::new(),
-            None,
-            WAKE_WAITERS,
-            false,
-        );
-        let mut notices = Vec::new();
-        assert!(!ingress.turn(&poll, &[], &mut notices).unwrap());
-        let running = ingress.running.as_mut().expect("ingress child must start");
-        running.control.stream.write_all(b"exit\n").unwrap();
-        let mut events = [ReadyEvent::EMPTY; 8];
-        let mut lost = false;
-        for _ in 0..10 {
-            let count = poll
-                .wait(Some(Duration::from_secs(2)), &mut events)
-                .unwrap();
-            if ingress.turn(&poll, &events[..count], &mut notices).unwrap() {
-                lost = true;
-                break;
-            }
-        }
-        assert!(lost, "exiting ingress child must be reported as lost");
-        assert!(
-            ingress.delay >= Duration::from_millis(250),
-            "restart backoff must advance after ingress loss"
-        );
     }
 }

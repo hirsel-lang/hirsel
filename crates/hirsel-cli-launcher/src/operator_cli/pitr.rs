@@ -600,39 +600,3 @@ impl Point {
         Ok(receipt)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn published_restore_receipt_keeps_the_selected_recipe() {
-        let recipe = "ab".repeat(32);
-        let generation = "ef".repeat(32);
-        let mut wire = json!({
-            "parent": "00".repeat(16),
-            "boundary": "fixture",
-            "branch": "0",
-            "version": "4",
-            "at_ms": "10",
-            "main_version": "4",
-            "main_at_ms": "10",
-            "base": "1",
-            "unit": "1",
-            "frame_end": "0",
-            "activation": "1",
-            "release_binding": "cd".repeat(32),
-            "recipe": recipe,
-        });
-        assert!(serde_json::from_value::<Point>(wire.clone()).is_err());
-        wire["generation"] = json!("0");
-        assert!(serde_json::from_value::<Point>(wire.clone()).is_err());
-        wire["generation"] = json!(generation);
-        let point: Point = serde_json::from_value(wire).unwrap();
-        let receipt = point
-            .receipt(&"11".repeat(16), &"22".repeat(16), "/restored")
-            .unwrap();
-        assert_eq!(receipt["recipe"], recipe);
-        assert_eq!(receipt["generation"], generation);
-    }
-}

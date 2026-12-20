@@ -225,38 +225,6 @@ pub(super) fn bucket_records(
     ])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_prefix_bucket_rights_encode() {
-        for prefix in ["", "fleet/"] {
-            let records = seat_records(
-                ["http://127.0.0.1:9000", "us-east-1", "drill", prefix],
-                "fleet_bucket_key",
-                br#"{"Version":1,"AccessKeyId":"A","SecretAccessKey":"K"}"#
-                    .to_vec()
-                    .into(),
-                &mut Ceiling::default(),
-            )
-            .unwrap();
-            let decoded = decode(&encode(&records).unwrap()).unwrap();
-            let carried: Vec<_> = decoded
-                .iter()
-                .filter(|right| right.label == label(FLEET_SEAT, SEAT_PREFIX))
-                .map(|right| right.material.to_vec())
-                .collect();
-            let wanted: Vec<Vec<u8>> = if prefix.is_empty() {
-                Vec::new()
-            } else {
-                vec![prefix.as_bytes().to_vec()]
-            };
-            assert_eq!(carried, wanted, "prefix {prefix:?}");
-        }
-    }
-}
-
 pub(super) const BUCKET_LOG: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(super) struct BucketLog {

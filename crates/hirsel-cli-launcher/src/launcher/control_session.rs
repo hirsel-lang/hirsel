@@ -453,11 +453,6 @@ impl ControlSession {
     }
 
     #[cfg(test)]
-    pub(super) fn has_session(&self) -> bool {
-        self.session.is_some()
-    }
-
-    #[cfg(test)]
     pub(super) fn control_fd(&self) -> Option<RawFd> {
         self.control.as_ref().map(AsRawFd::as_raw_fd)
     }

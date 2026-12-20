@@ -61,10 +61,6 @@ fn cached_assembly<T>(
     Ok(Some((record, guard)))
 }
 
-#[cfg(test)]
-#[path = "assembly_collection_law.rs"]
-mod collection_law;
-
 fn check_image_bytes(
     executor: ServingExecutor,
     actual: u64,

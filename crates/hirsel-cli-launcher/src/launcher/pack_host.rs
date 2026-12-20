@@ -6,8 +6,7 @@ pub use admitted::dev_pack_service_refusal;
 mod notices;
 pub(crate) mod packed_place;
 use notices::Board;
-#[cfg(test)]
-use notices::NoticesStalled;
+
 #[cfg(test)]
 mod open_place_law;
 #[cfg(test)]

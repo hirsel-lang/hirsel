@@ -8,8 +8,6 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 mod inventory;
-#[cfg(test)]
-mod laws;
 mod relay;
 mod service;
 
@@ -38,8 +36,6 @@ pub(super) struct Fronts {
     refused: Vec<EdgeRefused>,
     links: FxHashMap<u64, (Child, u64)>,
 }
-
-use super::control::Input;
 
 impl Child {
     pub(in crate::launcher) fn wake_mark(&self, phase: &'static str) {
@@ -85,24 +81,6 @@ impl Fronts {
     pub(super) fn unlink(&mut self, ticket: u64) -> Option<(Child, u64)> {
         self.links.remove(&ticket)
     }
-
-    #[cfg(test)]
-    pub(super) fn set_accepting(
-        &mut self,
-        group: Group,
-        transfer: u64,
-        child: Child,
-        withdrawing: bool,
-    ) {
-        self.accepting.insert(
-            group,
-            Accepting {
-                transfer,
-                child,
-                withdrawing,
-            },
-        );
-    }
 }
 
 impl ChildSupervisor {
@@ -133,10 +111,6 @@ impl ChildSupervisor {
             self.invalidate_selection(&child.group, Some(cut));
             self.attach_selected(&child.group, cut);
         }
-    }
-
-    pub(in crate::launcher) fn supervise_ingress(&mut self, ingress: Ingress) {
-        self.fronts.ingress = Some(ingress);
     }
 
     pub(in crate::launcher) fn has_ingress(&self) -> bool {

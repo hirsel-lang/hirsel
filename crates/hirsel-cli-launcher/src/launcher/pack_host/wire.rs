@@ -8,14 +8,6 @@ pub(in crate::launcher) enum StopCause {
 }
 
 impl StopCause {
-    pub(in crate::launcher) fn name(self) -> &'static str {
-        match self {
-            Self::HostStop => "HostStop",
-            Self::RunStop => "RunStop",
-            Self::CloseFailure => "CloseFailure",
-        }
-    }
-
     pub(super) fn of(error: PackedError) -> Self {
         use hirsel_rt_kernel::run_stop::EndReason;
         match error {

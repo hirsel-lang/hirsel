@@ -963,10 +963,6 @@ pub use room::{OwnerBirth, OwnerSpace, Partition, PoolId, ResolvedRoom};
 
 #[path = "session_mode.rs"]
 mod mode;
-#[cfg(test)]
-use mode::MoveEnvelopeTooLarge;
-#[cfg(test)]
-pub(super) use mode::StoreControl;
 pub use mode::{
     ClassBound, CodePrefix, End, HorizonPolicy, InstallKind, Mode, Phase, Recording, Refusal, Seat,
     Serve, ServingRoom, SignedHorizonPolicy, Status,

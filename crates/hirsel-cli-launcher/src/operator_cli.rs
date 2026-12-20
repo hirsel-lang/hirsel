@@ -2,12 +2,10 @@ use crate::finite;
 use crate::operator::Class;
 use std::path::PathBuf;
 
-pub mod bounds;
 pub mod bucket;
 #[cfg(test)]
 pub mod config;
 pub mod context;
-pub(crate) mod control_bucket;
 pub mod pitr;
 pub mod pitr_decision;
 pub mod receipt;

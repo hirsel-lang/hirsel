@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 struct Running {
@@ -154,35 +154,6 @@ struct StartTokens {
     stderr: Option<u64>,
 }
 
-/// What one live Place adds to the pack host's memory limit. Budget 16 MiB for the
-/// runtime's private writable mappings. Linux `RLIMIT_DATA` counts the full writable
-/// size of sparse Store buffers and task stacks. Add the default root heap allowance,
-/// [`PLACE_DEFAULT_BYTES`](hirsel_config_schema::launch::PLACE_DEFAULT_BYTES).
-const PLACE_BYTES: u64 = (16 << 20) + hirsel_config_schema::launch::PLACE_DEFAULT_BYTES;
-
-pub(in crate::launcher) fn memory_limit(
-    explicit: Option<u64>,
-    max_places: u64,
-    host_bytes: u64,
-) -> u64 {
-    if let Some(limit) = explicit {
-        return limit;
-    }
-    let wanted = max_places
-        .saturating_mul(PLACE_BYTES)
-        .saturating_add(hirsel_guard::DEFAULT_LIMIT);
-    let capped = if host_bytes == 0 {
-        wanted
-    } else {
-        wanted.min(host_bytes)
-    };
-    (capped >> 30 << 30).max(hirsel_guard::DEFAULT_LIMIT)
-}
-
-fn explicit_limit() -> Option<u64> {
-    std::env::var_os("HIRSEL_MEMORY_LIMIT").and_then(|_| hirsel_guard::limit())
-}
-
 pub(in crate::launcher) fn command(
     program: &std::path::Path,
     workspace: WorkspaceSettings,
@@ -214,32 +185,6 @@ pub(in crate::launcher) fn command_with_worker_cap(
 }
 
 impl PackConfig {
-    pub(in crate::launcher) fn new(
-        program: PathBuf,
-        workspace: WorkspaceSettings,
-        retired_code_bytes: u64,
-        max_places: u64,
-        cwd: PathBuf,
-        sinks: Option<Sinks>,
-        protected: hirsel_rt_host::os::launcher_paths::LauncherPaths,
-    ) -> Self {
-        Self {
-            program,
-            workspace,
-            retired_code_bytes,
-            memory_limit: memory_limit(
-                explicit_limit(),
-                max_places,
-                crate::host::host_memory_capacity_bytes(),
-            ),
-            cwd,
-            protected,
-            dev: false,
-            default_worker_cap: None,
-            sinks,
-        }
-    }
-
     pub(super) fn program(&self) -> &std::path::Path {
         &self.program
     }
@@ -263,10 +208,6 @@ impl PackHost {
             answering: FxHashSet::default(),
             cold: FxHashMap::default(),
         }
-    }
-
-    pub(in crate::launcher) fn pid(&self) -> Option<libc::pid_t> {
-        self.running.as_ref().map(|running| running.process.pid())
     }
 
     fn reap(
@@ -555,49 +496,6 @@ type Unpacked = (
 );
 
 impl ChildSupervisor {
-    pub(in crate::launcher) fn supervise_pack_host(
-        &mut self,
-        program: PathBuf,
-        workspace: WorkspaceSettings,
-        max_places: u64,
-        cwd: PathBuf,
-    ) {
-        self.pack_config = Some(std::sync::Arc::new(PackConfig::new(
-            program,
-            workspace,
-            self.retired_code_bytes,
-            max_places,
-            cwd,
-            self.sinks.clone(),
-            self.protected.clone(),
-        )));
-    }
-
-    pub(in crate::launcher) fn supervise_dev_pack_host(&mut self, program: PathBuf, cwd: PathBuf) {
-        // Dev sets no `host.max_places`: its pack host keeps a helper's default limit.
-        let mut pack = PackConfig::new(
-            program,
-            WorkspaceSettings::DEFAULT,
-            self.retired_code_bytes,
-            0,
-            cwd,
-            self.sinks.clone(),
-            self.protected.clone(),
-        );
-        pack.dev = true;
-        pack.default_worker_cap = Some(crate::child_env::HELPER_DEFAULT_MAX_WORKERS);
-        self.dev_members = Some(std::collections::BTreeMap::new());
-        self.pack_config = Some(std::sync::Arc::new(pack));
-    }
-
-    /// Add package dev member `group`, whose Place runs in `dirs`.
-    pub(in crate::launcher) fn add_dev_member(&mut self, group: &str, dirs: DevDirs) {
-        self.dev_members
-            .as_mut()
-            .expect("a package dev pack host")
-            .insert(group.to_owned(), dirs);
-    }
-
     pub(in crate::launcher) fn dev_dirs(&self, group: &str) -> Option<&DevDirs> {
         self.dev_members.as_ref()?.get(group)
     }
@@ -881,11 +779,9 @@ impl ChildSupervisor {
                     }
                 }
                 terminal @ (Notice::Ended(..) | Notice::Stopped(..)) => {
-                    let (child, status, cause) = match terminal {
-                        Notice::Ended(child, status) => (child, status, "Exit"),
-                        Notice::Stopped(child, cause) => {
-                            (child, Status::Signal(libc::SIGKILL), cause.name())
-                        }
+                    let (child, status) = match terminal {
+                        Notice::Ended(child, status) => (child, status),
+                        Notice::Stopped(child, _) => (child, Status::Signal(libc::SIGKILL)),
                         _ => unreachable!("only terminal notices match"),
                     };
                     pack.replaced.remove(&child);
@@ -895,9 +791,6 @@ impl ChildSupervisor {
                     super::tail::stop_pack_tails(&mut pack.tailing, Some(&child), notices);
                     let cold = pack.cold.remove(&child);
                     if pack.serving.remove(&child) {
-                        if let Some(kept) = self.children.get_mut(&child) {
-                            kept.packed_end = Some(cause);
-                        }
                         self.ended(&child, status, None, notices)?;
                         notices.extend(cold.map(ChildNotice::Restart));
                     }
@@ -974,9 +867,6 @@ impl ChildSupervisor {
                 self.fail_active_start(&child, why, notices);
             }
             for child in serving {
-                if let Some(kept) = self.children.get_mut(&child) {
-                    kept.packed_end = Some("PackLoss");
-                }
                 self.ended(&child, Status::Signal(libc::SIGKILL), None, notices)?;
             }
         }
@@ -986,7 +876,3 @@ impl ChildSupervisor {
 
 #[path = "packed_replacement.rs"]
 mod replacement;
-
-#[cfg(test)]
-#[path = "packed_memory_law.rs"]
-mod tests;

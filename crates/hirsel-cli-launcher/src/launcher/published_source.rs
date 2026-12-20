@@ -257,7 +257,3 @@ impl Sealed {
         Ok(evidence)
     }
 }
-
-#[cfg(test)]
-#[path = "published_source_law.rs"]
-mod law;

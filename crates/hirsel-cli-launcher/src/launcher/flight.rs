@@ -1,16 +1,10 @@
 use std::fmt;
-use std::io::{self, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
-
-use hirsel_config_schema::host_v1::RegistryReadiness;
 
 use super::session::{HostReply, Launch, Mode};
 
 const ARGUMENT: &str = "--runner-slow-request-flight";
-const MIN_THRESHOLD_MS: u64 = 1_000;
-const MIN_INTERVAL_MS: u64 = 60_000;
-const MAX_MEMORY_BYTES: u64 = 65_536;
-const MIN_MEMORY_BYTES: u64 = 8_192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sample {
@@ -34,33 +28,6 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    pub(super) fn from_host(settings: Option<&RegistryReadiness>) -> Result<Option<Self>, String> {
-        let Some(settings) = settings.filter(|settings| settings.enabled == Some(true)) else {
-            return Ok(None);
-        };
-        let threshold_ms = settings.threshold_ms.unwrap_or(MIN_THRESHOLD_MS);
-        let memory_bytes = settings.memory_bytes.unwrap_or(MAX_MEMORY_BYTES);
-        let interval_ms = settings.interval_ms.unwrap_or(MIN_INTERVAL_MS);
-        let fits_ns = |ms: u64| ms.checked_mul(1_000_000).is_some();
-        if threshold_ms < MIN_THRESHOLD_MS || !fits_ns(threshold_ms) {
-            return Err("registry_readiness.threshold_ms must be at least 1000 and fit monotonic nanoseconds".into());
-        }
-        if !(MIN_MEMORY_BYTES..=MAX_MEMORY_BYTES).contains(&memory_bytes) {
-            return Err("registry_readiness.memory_bytes must be between 8192 and 65536".into());
-        }
-        if interval_ms < MIN_INTERVAL_MS || !fits_ns(interval_ms) {
-            return Err("registry_readiness.interval_ms must be at least 60000 and fit monotonic nanoseconds".into());
-        }
-        Ok(Some(Self {
-            threshold_ms,
-            interval: Duration::from_millis(interval_ms),
-            last: None,
-            observed: 0,
-            suppressed: 0,
-            lost: 0,
-        }))
-    }
-
     pub(super) fn configure(recorder: Option<&Self>, launch: &mut Launch) {
         launch.args.retain(|word| {
             word != ARGUMENT
@@ -178,137 +145,5 @@ pub(super) fn consume_reply(
             Some(reply)
         }
         reply => Some(reply),
-    }
-}
-
-#[cfg(test)]
-mod laws {
-    use super::*;
-    use hirsel_config_schema::{Config, Limits, host_v1::Host};
-
-    #[test]
-    fn host_opt_in_and_limits() {
-        for (fields, enabled) in [
-            ("", false),
-            ("enabled: Some(false)", false),
-            ("enabled: Some(true)", true),
-        ] {
-            let text =
-                format!("host_v1.Host(registry_readiness: Some(RegistryReadiness({fields})))");
-            let host = Host::read(text.as_bytes(), Limits::default()).unwrap();
-            let recorder = Recorder::from_host(host.registry_readiness.as_ref()).unwrap();
-            assert_eq!(recorder.is_some(), enabled);
-            if let Some(recorder) = recorder {
-                assert_eq!(recorder.threshold_ms, 1_000);
-                assert_eq!(recorder.interval, Duration::from_secs(60));
-            }
-        }
-        for (field, value) in [
-            ("threshold_ms", 999),
-            ("memory_bytes", 65_537),
-            ("interval_ms", 59_999),
-        ] {
-            let text = format!(
-                "host_v1.Host(registry_readiness: Some(RegistryReadiness(enabled: Some(true), {field}: Some({value}))))"
-            );
-            let host = Host::read(text.as_bytes(), Limits::default()).unwrap();
-            assert!(
-                Recorder::from_host(host.registry_readiness.as_ref())
-                    .unwrap_err()
-                    .contains(field)
-            );
-        }
-    }
-
-    #[test]
-    fn only_a_serving_launch_gets_the_host_setting() {
-        use super::super::session::{Group, InstallKind, Recording, tests::serve_fixture};
-
-        let host = Host::read(
-            b"host_v1.Host(registry_readiness: Some(RegistryReadiness(enabled: Some(true), threshold_ms: Some(1200), interval_ms: Some(90000))))",
-            Limits::default(),
-        )
-        .unwrap();
-        let recorder = Recorder::from_host(host.registry_readiness.as_ref()).unwrap();
-        let mut launch = Launch {
-            group: Group {
-                name: "test".into(),
-                incarnation: 1,
-            },
-            assembly: Vec::new(),
-            args: vec!["app-option".into(), format!("{ARGUMENT}=15,20")],
-            mode: Mode::Serving(1, serve_fixture(0, None)),
-            recording: None,
-            generation: [0; 32],
-            place: None,
-            seat: None,
-            memory: None,
-            net_allowances: None,
-            core_allowances: None,
-        };
-        Recorder::configure(None, &mut launch);
-        assert_eq!(launch.args, ["app-option"]);
-        Recorder::configure(recorder.as_ref(), &mut launch);
-        assert_eq!(
-            launch.args,
-            ["app-option", "--runner-slow-request-flight=1200,90000"]
-        );
-        launch.recording = Some(Recording {
-            id: vec![0; 16],
-            capture: None,
-        });
-        Recorder::configure(recorder.as_ref(), &mut launch);
-        assert_eq!(launch.args, ["app-option"]);
-        launch.recording = None;
-        launch.mode = Mode::Install(1, InstallKind::Genesis, Vec::new());
-        Recorder::configure(recorder.as_ref(), &mut launch);
-        assert_eq!(launch.args, ["app-option"]);
-    }
-
-    #[test]
-    fn summary_and_minute_gate() {
-        let host = Host::read(
-            b"host_v1.Host(registry_readiness: Some(RegistryReadiness(enabled: Some(true))))",
-            Limits::default(),
-        )
-        .unwrap();
-        let mut recorder = Recorder::from_host(host.registry_readiness.as_ref())
-            .unwrap()
-            .unwrap();
-        let begin = Instant::now();
-        let mut output = Vec::new();
-        let slow = Sample {
-            deadline_miss: false,
-            worker_ns: Some(250_000_000),
-            store_reply_ns: Some(1_250_000_000),
-            total_ns: 1_250_000_000,
-            observed: 4,
-            suppressed: 0,
-            lost: 0,
-        };
-        recorder.record(slow, || begin, &mut output);
-        let first = "runner request terminal=replied dispatch_ns=0 worker_ns=250000000 store_reply_ns=1250000000 reply_ns=1250000000 total_ns=1250000000 observed=4 suppressed=0 lost=0\n";
-        assert_eq!(output, first.as_bytes());
-        let lost = Sample {
-            observed: 8,
-            lost: 7,
-            ..slow
-        };
-        recorder.record(lost, || begin + Duration::from_secs(59), &mut output);
-        assert_eq!(output, first.as_bytes());
-        let miss = Sample {
-            deadline_miss: true,
-            worker_ns: None,
-            store_reply_ns: None,
-            total_ns: 1,
-            observed: 1,
-            suppressed: 0,
-            lost: 0,
-        };
-        recorder.record(miss, || begin + Duration::from_secs(60), &mut output);
-        assert_eq!(
-            &output[first.len()..],
-            b"runner request terminal=deadline_miss dispatch_ns=0 worker_ns=- store_reply_ns=- reply_ns=- total_ns=1 observed=9 suppressed=1 lost=7\n"
-        );
     }
 }

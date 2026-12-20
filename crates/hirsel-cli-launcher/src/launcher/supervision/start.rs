@@ -389,18 +389,6 @@ impl ChildSupervisor {
         self.control.record(control::Change::Refused(child));
     }
 
-    pub(in crate::launcher) fn packed_outcome(
-        &self,
-        child: &Child,
-    ) -> Option<(&'static str, Option<crate::launcher::dev::StartupCause>)> {
-        let kept = self.children.get(child)?;
-        Some((kept.packed_end?, kept.control_refusal))
-    }
-
-    pub(in crate::launcher) fn end_reason(&self, child: &Child) -> Option<&'static str> {
-        self.children.get(child)?.end_reason
-    }
-
     pub(in crate::launcher) fn acknowledge(&mut self, child: &Child) {
         if self
             .children
@@ -524,7 +512,6 @@ impl ChildSupervisor {
                     pending_signal,
                     notices,
                 )?;
-                let dev = self.dev_dirs(&launch.group.name).cloned();
                 let state = self.scratch.parent().expect("host state contains scratch");
                 let places = &self.places;
                 let place_live = &self.place_live;
@@ -556,9 +543,6 @@ impl ChildSupervisor {
                     self.bucket.as_ref(),
                     journal,
                     assets,
-                    dev.as_ref()
-                        .zip(self.dev_trace.as_ref())
-                        .map(|(dev, trace)| (dev.workdir.as_path(), dev.store.as_path(), trace)),
                     #[cfg(test)]
                     self.stderr.as_ref(),
                 )
@@ -603,11 +587,6 @@ impl ChildSupervisor {
         }
         crate::operator_cli::installed("store_control")
             .map_err(|why| io::Error::other(format!("Store control helper: {why}")))
-    }
-
-    #[cfg(test)]
-    pub(in crate::launcher) fn set_child_place(&mut self, child: Child, place: (u64, u64)) {
-        self.child_place.insert(child, place);
     }
 
     #[expect(clippy::too_many_arguments, reason = "child promotion state transfer")]
@@ -702,9 +681,7 @@ impl ChildSupervisor {
         self.children.insert(
             child.clone(),
             Kept {
-                packed_end: None,
                 end_reason: None,
-                control_refusal: None,
                 process: Some(process),
                 install_reply: None,
                 owed: None,
@@ -868,7 +845,6 @@ impl ChildSupervisor {
             self.tokens.remove(&conn.watch.token());
             drop(conn);
         }
-        process.drain_dev_trace();
         self.end_stderr(child, process.stderr.take(), status);
         let report = process.report.ended(status);
         let (saved_install, output_events) = read_child_outputs(

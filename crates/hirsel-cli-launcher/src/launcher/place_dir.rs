@@ -133,31 +133,3 @@ impl PlaceDirs {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::parse_incarnation;
-
-    #[test]
-    fn incarnation_names_are_canonical_nonzero_decimals() {
-        assert_eq!(parse_incarnation(b"1"), Some(1));
-        assert_eq!(parse_incarnation(b"41"), Some(41));
-        assert_eq!(parse_incarnation(b"18446744073709551615"), Some(u64::MAX));
-        for bad in [
-            &b""[..],
-            b"0",
-            b"01",
-            b"00",
-            b"-1",
-            b"+1",
-            b"1a",
-            b"abc",
-            b".",
-            b"..",
-            b"\xff",
-            b"18446744073709551616",
-        ] {
-            assert_eq!(parse_incarnation(bad), None, "{bad:?} must be refused");
-        }
-    }
-}

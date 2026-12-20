@@ -39,22 +39,6 @@ impl InstallPlan {
     }
 }
 
-impl DeploymentPlan {
-    pub fn installation_decision(&self, hi: u64, lo: u64) -> Option<Vec<u8>> {
-        use sha2::{Digest, Sha256};
-        let mut plan = self.clone();
-        plan.installation.as_mut()?.decision.clear();
-        let body = Ask::Pinned(hi, lo, Ask::DeploymentSave(plan).encode()).encode();
-        Some(
-            Sha256::new()
-                .chain_update(b"hirsel.host.install.review.v1")
-                .chain_update(body)
-                .finalize()
-                .to_vec(),
-        )
-    }
-}
-
 pub fn process_allowance(
     cores: Option<&CoreAllowances>,
     net: Option<&NetAllowances>,
@@ -639,6 +623,3 @@ impl Connection {
         Answer::decode(&body).map(Some)
     }
 }
-
-#[cfg(test)]
-mod tests;

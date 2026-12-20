@@ -114,22 +114,6 @@ impl ChildSupervisor {
         })
     }
 
-    pub(in crate::launcher) fn bind_listener(
-        &mut self,
-        poll: &Readiness,
-        group: Group,
-        listener: TcpListener,
-        key: Option<&str>,
-    ) -> Event {
-        let address = match listener.local_addr() {
-            Ok(address) => address.to_string(),
-            Err(error) => return Event::BindFailed(group, error.to_string()),
-        };
-        self.bind_with(poll, group, key.map(Box::from), &address, "", || {
-            Ok(Some(listener))
-        })
-    }
-
     fn bind_with(
         &mut self,
         poll: &Readiness,
@@ -199,10 +183,5 @@ impl ChildSupervisor {
         let event = binding.bound(group);
         self.listeners.insert(name, binding);
         event
-    }
-
-    #[cfg(test)]
-    pub(in crate::launcher) fn pack_host_pid(&self) -> Option<libc::pid_t> {
-        self.packs().find_map(super::packed::PackHost::pid)
     }
 }

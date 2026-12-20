@@ -1,7 +1,6 @@
 use super::ChildSupervisor;
 use crate::launcher::pack_host::Order;
 use crate::launcher::session::{Child, Event, Role, TailOutcome};
-use crate::launcher::spawn::ChildTelemetry;
 
 impl ChildSupervisor {
     pub(in crate::launcher) fn tail_telemetry(
@@ -25,16 +24,14 @@ impl ChildSupervisor {
                 return Some(Event::TelemetryTailed(conn, TailOutcome::Stopped));
             }
             let outcome = match &process.telemetry {
-                Some(ChildTelemetry::Host { lease }) => {
-                    match lease.peek(&cursor, max_bytes as usize) {
-                        Ok(slice) => TailOutcome::Records {
-                            cursor: slice.cursor,
-                            gap: slice.gap,
-                            records: slice.records,
-                        },
-                        Err(_) => TailOutcome::Unavailable,
-                    }
-                }
+                Some(lease) => match lease.peek(&cursor, max_bytes as usize) {
+                    Ok(slice) => TailOutcome::Records {
+                        cursor: slice.cursor,
+                        gap: slice.gap,
+                        records: slice.records,
+                    },
+                    Err(_) => TailOutcome::Unavailable,
+                },
                 _ => TailOutcome::Unavailable,
             };
             return Some(Event::TelemetryTailed(conn, outcome));

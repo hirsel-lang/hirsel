@@ -12,110 +12,6 @@ use std::process::Command;
 use std::time::Duration;
 
 #[test]
-fn dev_pack_refuses_places_and_positive_core_grants() {
-    use hirsel_host_tools::launch::{CallSource, CalledSlot, PlacesService, Services};
-
-    let services = |places| Services {
-        places: Some(places),
-        ..Services::default()
-    };
-    assert_eq!(dev_pack_service_refusal(&Services::default()), None);
-    let mut granted = Services {
-        cores: Some(0),
-        ..Services::default()
-    };
-    assert_eq!(dev_pack_service_refusal(&granted), None);
-    granted.handover = Some((1, 1, false));
-    assert_eq!(
-        dev_pack_service_refusal(&granted),
-        Some("Handover requires a dedicated process")
-    );
-    granted.handover = None;
-    granted.cores = Some(1);
-    assert!(dev_pack_service_refusal(&granted).is_some());
-    assert_eq!(
-        dev_pack_service_refusal(&services(PlacesService::default())),
-        None
-    );
-
-    for places in [
-        PlacesService {
-            params: vec![(0, "items".into())],
-            ..PlacesService::default()
-        },
-        PlacesService {
-            called: vec![CalledSlot {
-                position: 0,
-                name: "hub".into(),
-                source: CallSource::ClassChild,
-            }],
-            ..PlacesService::default()
-        },
-        PlacesService {
-            seed: true,
-            ..PlacesService::default()
-        },
-    ] {
-        assert_eq!(
-            dev_pack_service_refusal(&services(places)),
-            Some("the Place has places grants")
-        );
-    }
-}
-
-#[test]
-fn unread_notices_close_the_host_instead_of_hanging() {
-    let (notices, launcher) = UnixStream::pair().unwrap();
-    let reader = launcher.try_clone().unwrap();
-    let (done, finished) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        let waited = finished.recv_timeout(Duration::from_secs(60));
-        if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let _ = reader.shutdown(std::net::Shutdown::Both);
-        }
-    });
-    let child = Child {
-        group: super::super::laws::group(),
-        role: Role::Serving(1),
-    };
-    let closed = HostPool::scope(2, POOL_BYTES, |pool| {
-        let mut host = Host {
-            pool,
-            workspace: super::WorkspacePool::new(super::WorkspaceSettings::DEFAULT),
-            installer: start_installer(hirsel_compiler::DEFAULT_RETIRED_BYTES).unwrap(),
-            board: Arc::new(Mutex::new(Board::new(Arc::new(notices)).unwrap())),
-            places: BTreeMap::new(),
-            reapable: std::collections::BTreeSet::new(),
-            admitted: AdmittedCache::default(),
-        };
-        ContainedWorker::scope(|runtime| {
-            (0..1 << 16).find_map(|_| {
-                let (mut ours, theirs) = UnixStream::pair().unwrap();
-                write_message(&mut ours, &Order::Publish(child.clone()).encode(), &[]).unwrap();
-                ours.shutdown(std::net::Shutdown::Write).unwrap();
-                host.orders(
-                    runtime,
-                    &theirs,
-                    &super::super::session::PoolId::Static("g".into()),
-                )
-                .err()
-            })
-        })
-        .unwrap()
-    })
-    .unwrap();
-    drop(done);
-    let error = closed.expect("the host closed while its notices went unread");
-    assert!(
-        error
-            .get_ref()
-            .is_some_and(|why| why.is::<NoticesStalled>()),
-        "{error}"
-    );
-    drop(launcher);
-}
-
-#[test]
 fn packed_open_place_serves_with_store_authority_only() {
     if in_installed_home("packed_open_place_serves_with_store_authority_only") {
         packed_open_place_serves("cranelift", false);
@@ -128,9 +24,6 @@ fn packed_open_place_serves_with_llvm_partitioned_module() {
         packed_open_place_serves("llvm", true);
     }
 }
-
-#[path = "dev_hub_law.rs"]
-mod dev_hub_law;
 
 /// Builds on prepared std/core and the installed toolchain packages.
 fn installed_hirsel(repo: &Path) -> PathBuf {

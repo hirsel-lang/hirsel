@@ -30,10 +30,6 @@ fn revoke(process: &mut LocalBucketProcess, line: &str) {
 }
 
 impl Broker {
-    pub(super) fn new(process: LocalBucketProcess) -> Self {
-        Self(Rc::new(RefCell::new(process)))
-    }
-
     pub(super) fn opener(
         &self,
         root: &Seat,

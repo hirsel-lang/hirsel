@@ -2,52 +2,6 @@ use std::time::{Duration, Instant};
 
 pub use hirsel_config_schema::launch::*;
 
-const REGISTRY_HOST_SETTINGS: &str = "--hirsel-registry-host-settings=";
-
-pub fn registry_readiness_arguments(
-    mut arguments: Vec<String>,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut paths = arguments
-        .iter()
-        .enumerate()
-        .filter_map(|(index, argument)| {
-            argument
-                .strip_prefix(REGISTRY_HOST_SETTINGS)
-                .map(|path| (index, path))
-        });
-    let Some((index, path)) = paths.next() else {
-        return Ok(arguments);
-    };
-    if paths.next().is_some() {
-        return Err("registry host settings assigned twice".into());
-    }
-    let host =
-        hirsel_config_schema::read_file::<hirsel_config_schema::host_v1::Host>(path.as_ref())?;
-    if let Some(settings) = host.registry_readiness {
-        let threshold = settings.threshold_ms.unwrap_or(1000);
-        let memory = settings.memory_bytes.unwrap_or(65536);
-        let interval = settings.interval_ms.unwrap_or(60000);
-        if threshold == 0 || threshold.checked_mul(1_000_000).is_none() {
-            return Err(
-                "registry_readiness.threshold_ms must fit positive monotonic nanoseconds".into(),
-            );
-        }
-        if memory < 8192 {
-            return Err("registry_readiness.memory_bytes must be at least 8192".into());
-        }
-        if interval < 60000 || interval.checked_mul(1_000_000).is_none() {
-            return Err("registry_readiness.interval_ms must be at least 60000 and fit monotonic nanoseconds".into());
-        }
-        if settings.enabled == Some(true) {
-            arguments[index] =
-                format!("--registry-readiness-flight={threshold},{memory},{interval}");
-            return Ok(arguments);
-        }
-    }
-    arguments.remove(index);
-    Ok(arguments)
-}
-
 pub fn duration(field: Number, value: u64) -> Result<Duration, String> {
     let value = Duration::from_millis(field.check(value)?);
     Instant::now()
@@ -616,59 +570,10 @@ impl HostPolicy {
         }
         Ok(policy)
     }
-
-    pub fn bootstrap_arguments(self) -> [u64; 20] {
-        [
-            self.admission_ms,
-            self.cutover_pause_ms,
-            self.source_bytes,
-            self.manifest_bytes,
-            self.diagnostics_bytes,
-            self.reply_bytes,
-            self.backoff_first,
-            self.max,
-            self.healthy_reset,
-            self.interval,
-            self.publication_grace,
-            self.workload_page,
-            self.event_retention,
-            self.event_page,
-            self.place_key_bytes,
-            self.place_seed_bytes,
-            self.edge_keks,
-            self.place_publish_cpu_seconds,
-            self.place_publish_memory_bytes,
-            self.place_publish_wall_ms,
-        ]
-    }
 }
 impl Default for HostPolicy {
     fn default() -> Self {
         Self::resolve(&mut Assignments::default(), None).unwrap()
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct DevTiming {
-    pub poll: Duration,
-    pub stop_grace: Duration,
-    pub ready: Duration,
-    pub desk_timeline_bytes: u64,
-}
-
-impl DevTiming {
-    pub fn defaults() -> Result<Self, String> {
-        let time = |field: Number| duration(field, field.default.expect("dev timing default"));
-        Ok(Self {
-            poll: time(DEV_POLL)?,
-            stop_grace: time(DEV_STOP_GRACE)?,
-            ready: time(DEV_READY)?,
-            desk_timeline_bytes: DEV_DESK_TIMELINE_BYTES.check(
-                DEV_DESK_TIMELINE_BYTES
-                    .default
-                    .expect("desk timeline default"),
-            )?,
-        })
     }
 }
 

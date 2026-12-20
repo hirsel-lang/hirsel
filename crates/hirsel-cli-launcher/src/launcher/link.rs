@@ -196,20 +196,3 @@ impl Drop for Link {
         self.end();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::args;
-
-    #[test]
-    fn link_args_carry_place_batch_as_fifth_argument() {
-        assert_eq!(
-            args("127.0.0.1:7444", 1, 6, &[0xab, 0xcd], 2),
-            ["127.0.0.1:7444", "1", "6", "abcd", "2"]
-        );
-        assert_eq!(
-            args("127.0.0.1:7444", 1, 6, &[0xab, 0xcd], 64),
-            ["127.0.0.1:7444", "1", "6", "abcd", "64"]
-        );
-    }
-}

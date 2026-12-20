@@ -4,13 +4,8 @@ use super::secret_rights::SecretDelivery;
 use super::session::{Child, End, Event, Launch, Refusal, Seat, Status};
 use super::supervision::{ChildProgram, StartCheck};
 use super::{above_launch_slots, spawn, wait_pid};
-use crate::launch_settings::{self as settings, Assignments};
 use crate::launcher::spawn::layout::Journal as JournalSlot;
-use hirsel_config_schema::host_v1::JournalSettings;
-use hirsel_core_net::ingress::{
-    FLEET_UDP_ENV, INGRESS_ENV, IngressStart, JOURNAL_ENV, TELEMETRY_ENV, journal_designation,
-};
-use hirsel_core_net::secret_rights::SECRET_RIGHTS_ENV;
+use hirsel_core_net::ingress::{IngressStart, JOURNAL_ENV, journal_designation};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
@@ -27,139 +22,6 @@ pub(super) struct Config {
     op_ms: u64,
     lanes: (u64, u64),
     janitor_share: u64,
-}
-
-impl Config {
-    pub(super) fn local(max_places: u64) -> io::Result<Self> {
-        let root = super::local_bucket::JOURNAL_PREFIX.trim_end_matches('/');
-        let slots = max_places
-            .checked_add(1)
-            .filter(|slots| *slots <= 10_698)
-            .ok_or_else(|| {
-                io::Error::other("host.max_places exceeds the local journal slot limit")
-            })?;
-        let plan = format!(
-            "store.StreamPlan(sid: HostStreamId(hi: 1, lo: 1), prefix: \"{root}\", \
-             batching: Batching(max_wait_ms: Some(0), max_batch_bytes: Some(16781392)), \
-             stream: StreamSettings(max_slots: Some({slots}), max_pins: Some({slots}), \
-             hold_ms: Some(20000), idle_poll_ms: Some(250), index_every: Some(10000), \
-             pin_ttl_s: Some(0), slot_bytes: Some(131072), max_parked: Some({max_places})), \
-             pool: StreamPool(lanes: Some(2), reserve: Some(1)))"
-        );
-        Ok(Self {
-            plan,
-            op_ms: 5000,
-            lanes: (1, 1048576),
-            janitor_share: 2147483648,
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn fixture() -> Self {
-        Self {
-            plan: "plan".into(),
-            op_ms: 5000,
-            lanes: (1, 1048576),
-            janitor_share: 1048576,
-        }
-    }
-
-    pub(super) fn resolve(
-        settings: &mut Assignments,
-        file: Option<JournalSettings>,
-        production: bool,
-    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
-        let (file_plan, file_op_ms, file_lanes, file_share) = match file {
-            Some(j) => (j.plan, j.op_ms, j.lanes, j.janitor_share),
-            None => (None, None, None, None),
-        };
-        let plan = settings::merge(
-            settings::JOURNAL,
-            settings.take(settings::JOURNAL),
-            file_plan,
-        )?;
-        let op_ms = settings::merge(
-            settings::JOURNAL_OP_MS,
-            parse_positive(
-                settings::JOURNAL_OP_MS,
-                settings.take(settings::JOURNAL_OP_MS),
-            )?,
-            file_op_ms,
-        )?;
-        let lanes = settings::merge(
-            settings::JOURNAL_LANES,
-            settings.take(settings::JOURNAL_LANES),
-            file_lanes,
-        )?;
-        let janitor_share = settings::merge(
-            settings::JOURNAL_JANITOR_SHARE,
-            parse_positive(
-                settings::JOURNAL_JANITOR_SHARE,
-                settings.take(settings::JOURNAL_JANITOR_SHARE),
-            )?,
-            file_share,
-        )?;
-        let Some(plan) = plan else {
-            if op_ms.is_some() || lanes.is_some() || janitor_share.is_some() {
-                return Err("host.journal.* requires host.journal".into());
-            }
-            return Ok(None);
-        };
-        if !production {
-            return Err("host.journal requires --operator-listen or LISTEN_FDS".into());
-        }
-        let op_ms = op_ms.ok_or("host.journal requires host.journal.op_ms")?;
-        if op_ms == 0 {
-            return Err(format!("{}: must be positive", settings::JOURNAL_OP_MS).into());
-        }
-        let lanes = parse_lanes(&lanes.ok_or("host.journal requires host.journal.lanes")?)?;
-        let janitor_share =
-            janitor_share.ok_or("host.journal requires host.journal.janitor_share")?;
-        if janitor_share == 0 {
-            return Err(format!("{}: must be positive", settings::JOURNAL_JANITOR_SHARE).into());
-        }
-        Ok(Some(Self {
-            plan,
-            op_ms,
-            lanes,
-            janitor_share,
-        }))
-    }
-}
-
-fn parse_positive(
-    key: &str,
-    value: Option<String>,
-) -> Result<Option<u64>, Box<dyn std::error::Error>> {
-    let Some(text) = value else {
-        return Ok(None);
-    };
-    let n: u64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("{key}: expects a positive integer"))?;
-    if n == 0 {
-        return Err(format!("{key}: must be positive").into());
-    }
-    Ok(Some(n))
-}
-
-fn parse_lanes(text: &str) -> Result<(u64, u64), Box<dyn std::error::Error>> {
-    let (count, bytes) = text
-        .split_once(',')
-        .ok_or("host.journal.lanes expects COUNT,BYTES")?;
-    let count: u64 = count
-        .trim()
-        .parse()
-        .map_err(|_| "host.journal.lanes expects COUNT,BYTES")?;
-    let bytes: u64 = bytes
-        .trim()
-        .parse()
-        .map_err(|_| "host.journal.lanes expects COUNT,BYTES")?;
-    if count == 0 || bytes == 0 {
-        return Err("host.journal.lanes values must be positive".into());
-    }
-    Ok((count, bytes))
 }
 
 struct Running {
@@ -273,16 +135,6 @@ impl Journal {
             .chain(in_flight)
             .map(|launch| launch.generation)
             .filter(|generation| *generation != [0; 32])
-    }
-
-    #[cfg(test)]
-    pub(super) fn queue_for_law(&mut self, launch: Launch, program: ChildProgram) {
-        self.waiting.push_back(WaitingOffer {
-            child: launch.child(),
-            launch,
-            program,
-            pending_signal: None,
-        });
     }
 
     pub(super) fn on_hello(&mut self) -> Vec<Child> {
@@ -651,10 +503,6 @@ impl Drop for Journal {
 }
 
 impl<I: super::Images> super::Launcher<I> {
-    pub(super) fn supervise_journal(&mut self, program: PathBuf, config: Config, cwd: PathBuf) {
-        self.journal = Journal::new(Some((program, config)), cwd);
-    }
-
     pub(super) fn signal_child(&mut self, child: &Child, sig: i32) {
         if !self.journal.signal(child, sig) {
             self.supervisor.signal(child, sig);

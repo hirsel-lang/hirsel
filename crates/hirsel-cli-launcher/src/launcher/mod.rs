@@ -11,16 +11,12 @@ mod control_session;
 mod cores_settings;
 mod cutovers;
 mod deleting;
-pub mod dev;
-mod embedded_host;
 mod flight;
-pub mod found;
 mod grants;
 pub mod group_dir;
 mod handover;
 mod hub_calls;
 mod ingress;
-mod joining;
 mod journal;
 #[cfg(test)]
 mod laws;
@@ -28,7 +24,6 @@ mod lifecycle;
 mod link;
 mod local_bucket;
 mod local_opener;
-pub(crate) mod loopback;
 pub mod objects;
 pub mod pack_host;
 mod package_staging;
@@ -54,8 +49,6 @@ pub mod session;
 #[cfg(test)]
 mod source_laws;
 pub mod spawn;
-#[cfg(test)]
-mod staging_limit_laws;
 mod stderr_tail;
 pub mod store_open;
 mod stores;
@@ -66,8 +59,6 @@ mod telemetry;
 pub mod up;
 
 pub(crate) use cgroup::Lifecycle;
-#[cfg(test)]
-use cli::bind_control;
 
 pub fn place_key(name: &str) -> Option<&str> {
     let routable = (1..=128).contains(&name.len())
@@ -85,15 +76,12 @@ use hirsel_core_ids::hex;
 use lifecycle::ObjectLifecycle;
 use ready::{Readiness, ReadyEvent, pipe};
 use session::{Attempt, Child, Event, Group, HostCommand, HostReply, Request, Role, Status, Wire};
-use spawn::RunningChild;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::TcpListener;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use supervision::Collection;
@@ -219,11 +207,8 @@ pub struct Launcher<I> {
     packages: package_staging::PackageStager,
     link: link::Link,
     journal: journal::Journal,
-    controller: Option<found::Controller>,
     pub(super) bootstrap: Option<bootstrap::Bootstrap>,
     telemetry: Option<telemetry::Unit>,
-    local_bucket: Option<loopback::Bucket>,
-    dev: Option<dev::CatalogLink>,
     _lock: File,
 }
 
@@ -335,13 +320,10 @@ impl<I: Images> Launcher<I> {
             session: ControlSession::default(),
             hub_calls: Default::default(),
             admitting: None,
-            controller: None,
             link: link::Link::new(None, state.to_path_buf()),
             journal: journal::Journal::new(None, state.to_path_buf()),
             bootstrap: None,
             telemetry: None,
-            local_bucket: None,
-            dev: None,
             _lock: lock,
         })
     }
@@ -388,20 +370,8 @@ impl<I: Images> Launcher<I> {
         self.supervisor.has_cgroup_root()
     }
 
-    #[cfg(test)]
-    pub(super) fn pack_host_pid(&self) -> Option<libc::pid_t> {
-        self.supervisor.pack_host_pid()
-    }
-
     pub(crate) fn listener_addr(&self, group: &Group) -> Option<std::net::SocketAddr> {
         self.supervisor.listener_addr(group)
-    }
-
-    pub(crate) fn bind_listener(&mut self, group: Group, listener: TcpListener, key: Option<&str>) {
-        let event = self
-            .supervisor
-            .bind_listener(&self.poll, group, listener, key);
-        self.emit(event);
     }
 
     #[cfg(test)]
@@ -410,13 +380,17 @@ impl<I: Images> Launcher<I> {
     }
 
     #[cfg(test)]
-    pub(super) fn has_session(&self) -> bool {
-        self.session.has_session()
-    }
-
-    #[cfg(test)]
     pub(super) fn control_fd(&self) -> Option<RawFd> {
         self.session.control_fd()
+    }
+
+    fn emit(&mut self, event: Event) {
+        self.session.emit(event);
+    }
+
+    fn bind_group(&mut self, group: Group, address: &str, stream: &str) {
+        let event = self.supervisor.bind(&self.poll, group, address, stream);
+        self.emit(event);
     }
 
     fn apply_notices(&mut self, notices: Vec<ChildNotice>) {
@@ -437,11 +411,7 @@ impl<I: Images> Launcher<I> {
                 ChildNotice::Reply(child, HostReply::CallAnswer(ticket, body)) => {
                     self.hub_answer(child, ticket, body);
                 }
-                ChildNotice::Reply(child, reply @ HostReply::History(..)) => {
-                    if let Some(dev) = &mut self.dev {
-                        dev.history_reply(child, reply);
-                    }
-                }
+                ChildNotice::Reply(_, HostReply::History(..)) => {}
                 ChildNotice::Reply(child, reply) => {
                     let reply = self.capture_answer(&child, reply);
                     if let HostReply::MailboxDepth(at, depth) = reply {
@@ -691,7 +661,7 @@ impl<I: Images> Launcher<I> {
             }
             Request::PlaceFound(key, finding) => self.supervisor.found_place(&key, finding.word()),
             Request::StartLink(listen, node, incarnation, roster) => {
-                let routed = self.controller.is_none() && self.supervisor.has_ingress();
+                let routed = self.supervisor.has_ingress();
                 let failed =
                     self.link
                         .start(&self.poll, &listen, node, incarnation, &roster, routed);
@@ -828,55 +798,6 @@ impl<I: Images> Launcher<I> {
         )
     }
 
-    pub(super) fn supervise_telemetry(
-        &mut self,
-        identity: hirsel_core_ids::CompilerIdentity,
-        settings: Option<&hirsel_config_schema::host_v1::TelemetrySettings>,
-        compiler: PathBuf,
-        cwd: PathBuf,
-    ) -> Result<(), String> {
-        let Some(plan) = settings
-            .map(telemetry::Plan::resolve)
-            .transpose()?
-            .flatten()
-        else {
-            return Ok(());
-        };
-        let unit = telemetry::Unit::new(identity, plan, compiler, cwd);
-        self.supervisor.sinks = Some(unit.sinks());
-        self.telemetry = Some(unit);
-        Ok(())
-    }
-
-    pub(super) fn sinks(&self) -> Option<telemetry::Sinks> {
-        self.supervisor.sinks.clone()
-    }
-
-    pub(crate) fn supervise_ingress(
-        &mut self,
-        program: impl Into<embedded_host::PlatformHost>,
-        cwd: PathBuf,
-        edge: Option<ingress::Edge>,
-        keks: Vec<u32>,
-        waiters: u64,
-    ) -> io::Result<()> {
-        ingress::validate_edge_keks(&keks, &cwd)?;
-        let front = ingress::Ingress::new(program, cwd, edge, keks, self.sinks(), waiters, false);
-        self.supervisor.supervise_ingress(front);
-        Ok(())
-    }
-
-    pub(crate) fn supervise_pack_host(
-        &mut self,
-        program: PathBuf,
-        workspace: pack_host::WorkspaceSettings,
-        max_places: u64,
-        cwd: PathBuf,
-    ) {
-        self.supervisor
-            .supervise_pack_host(program, workspace, max_places, cwd);
-    }
-
     pub(super) fn wait_turn(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         let backlogged = self.backlogged();
         self.session.prepare_watch(backlogged)?;
@@ -899,12 +820,6 @@ impl<I: Images> Launcher<I> {
         self.supervisor.check_control(&[])?;
         let count = self.poll.wait(timeout, &mut events)?;
         let events = &events[..count];
-        if let Some(bucket) = &self.local_bucket {
-            bucket.turn(events)?;
-        }
-        if let Some(controller) = &mut self.controller {
-            controller.turn(events)?;
-        }
         if let Some(bootstrap) = &mut self.bootstrap {
             bootstrap.turn(&self.poll, events)?;
         }
@@ -946,26 +861,7 @@ impl<I: Images> Launcher<I> {
             self.emit(restored);
         }
         self.serve_session();
-        let held = &mut self.link.route;
-        let route = self.controller.as_mut().map_or(held, |c| &mut c.route);
-        self.supervisor.offer_route_stream(route);
+        self.supervisor.offer_route_stream(&mut self.link.route);
         Ok(())
     }
-}
-
-#[cfg(test)]
-pub(crate) fn write_test_entry_rights(
-    grants: &[hirsel_core_ir::release_recipe::GrantBinding],
-    state: &Path,
-    command: &mut std::process::Command,
-    slots: &mut Vec<(OwnedFd, RawFd)>,
-) {
-    let rights = sealed::rights(&sealed::Entry::recipe(grants), state).unwrap();
-    let poll = Readiness::new().unwrap();
-    assert!(
-        secret_rights::SecretDelivery::prepare(&poll, command, slots, 3, &rights)
-            .unwrap()
-            .send()
-            .unwrap()
-    );
 }

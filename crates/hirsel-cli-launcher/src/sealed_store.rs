@@ -15,18 +15,9 @@ pub(crate) const STORE_BACKUP_CHECKPOINT: &str = "store_backup_checkpoint";
 pub(crate) const STORE_BACKUP_OPENER_PREFIX: &str = "store_backup_opener_";
 pub(crate) const STORE_BACKUP_CHECKPOINT_LEN: usize = 48;
 pub(crate) const STORE_BACKUP_OPENER_LEN: usize = 64;
-pub(crate) const STORE_BACKUP_OPENER_PUBLIC_LEN: usize = 1568;
 
 pub(crate) fn store_backup_opener_name(epoch: u64) -> String {
     format!("{STORE_BACKUP_OPENER_PREFIX}{epoch}")
-}
-
-pub(crate) fn store_backup_opener_epoch(name: &str) -> Option<u64> {
-    let epoch: u64 = name
-        .strip_prefix(STORE_BACKUP_OPENER_PREFIX)?
-        .parse()
-        .ok()?;
-    (name == store_backup_opener_name(epoch)).then_some(epoch)
 }
 
 pub(crate) fn is_store_backup_reserved(name: &str) -> bool {
@@ -36,8 +27,6 @@ pub(crate) fn is_store_backup_reserved(name: &str) -> bool {
 pub(crate) fn is_host_reserved(name: &str) -> bool {
     matches!(name, FLEET_WORKER | FLEET_CONTROL) || is_store_backup_reserved(name)
 }
-
-const RECOVERY: &str = "hirsel host recovery v1";
 
 #[derive(Debug)]
 pub(crate) struct HostSealRefused(Option<String>);
@@ -85,20 +74,6 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     serde_json::from_reader(File::open(path)?).map_err(|_| refused())
 }
 
-fn publish<T: Serialize>(
-    path: &Path,
-    value: &T,
-    verify: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let dir = path.parent().unwrap();
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut staged, value)?;
-    verify(staged.path())?;
-    let (_, staged) = staged.into_parts();
-    hirsel_host_tools::durable_publish(&staged, path)?;
-    staged.keep().map(drop).map_err(|e| e.error)
-}
-
 impl Host {
     fn open(&self, config: Option<&Path>) -> io::Result<PrivateBytes> {
         let root = self.credential.open(config)?;
@@ -129,45 +104,9 @@ impl Vault {
                 .map(|_| PathBuf::from(crate::launcher::up::KEY_CONFIG)),
         }
     }
-    #[cfg(test)]
-    pub(crate) fn staging(state: &Path, config: &Path) -> Self {
-        Self {
-            config: Some(config.to_owned()),
-            ..Self::at(state)
-        }
-    }
     fn host(&self) -> io::Result<Host> {
         read(&self.dir.join("host"))
     }
-    fn lock(&self) -> io::Result<File> {
-        let dir = File::open(&self.dir)?;
-        dir.lock()?;
-        Ok(dir)
-    }
-    pub fn init(&self, recipient: Key) -> io::Result<()> {
-        self.init_root(recipient, &envelope::fresh()[..])
-    }
-
-    fn init_root(&self, recipient: Key, root: &[u8]) -> io::Result<()> {
-        crate::launcher::private_dir(self.dir.clone())?;
-        let _lock = self.lock()?;
-        crate::launcher::private_dir(self.dir.join("values"))?;
-        let path = self.dir.join("host");
-        if path.try_exists()? {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        let host = Host {
-            recipient: public(root)?,
-            recovery: recipient,
-            escrow: envelope::encrypt(&recipient, RECOVERY, root).map_err(|_| refused())?,
-            credential: Credential::seal(root, self.config.as_deref())?,
-        };
-        publish(&path, &host, |at| {
-            read::<Host>(at)?.open(self.config.as_deref()).map(drop)
-        })?;
-        File::open(self.dir.parent().unwrap())?.sync_all()
-    }
-
     pub(crate) fn check_host(&self) -> io::Result<()> {
         self.host()?.open(self.config.as_deref()).map(drop)
     }
@@ -193,116 +132,7 @@ impl Vault {
             &read(&path)?,
         )
     }
-    pub(crate) fn recovery_recipient(&self) -> io::Result<Key> {
-        let host = self.host()?;
-        host.open(self.config.as_deref())?;
-        Ok(host.recovery)
-    }
-
-    pub(crate) fn fleet_worker_envelope(&self, recipient: &Key) -> io::Result<Vec<u8>> {
-        let bytes = self.resolve(FLEET_WORKER)?;
-        encrypt(FLEET_WORKER, 1, recipient, &bytes)
-    }
-
-    pub fn recipient(&self) -> io::Result<Key> {
-        let host = self.host()?;
-        host.open(self.config.as_deref())?;
-        Ok(host.recipient)
-    }
-
-    pub fn next(&self, name: &str, rotate: bool) -> io::Result<u64> {
-        let path = self.path(name)?;
-        if rotate {
-            if edge_number(name).is_some() {
-                return Err(io::Error::other("edge generation is immutable"));
-            }
-            let previous: Value = read(&path)?;
-            previous.generation.checked_add(1).ok_or_else(refused)
-        } else if path.try_exists()? {
-            Err(io::ErrorKind::AlreadyExists.into())
-        } else {
-            Ok(1)
-        }
-    }
-    pub fn install(&self, name: &str, bytes: &[u8], rotate: bool) -> io::Result<u64> {
-        let path = self.path(name)?;
-        let value: Value = serde_json::from_slice(bytes).map_err(|_| refused())?;
-        let _lock = self.lock()?;
-        if self.next(name, rotate)? != value.generation {
-            return Err(refused());
-        }
-        let root = self.host()?.open(self.config.as_deref())?;
-        if rotate {
-            Self::open_value(&root, name, &read(&path)?)?;
-        }
-        publish(&path, &value, |at| {
-            let opened = Self::open_value(&root, name, &read(at)?)?;
-            if opened.is_empty()
-                || opened.len() > MAX_VALUE
-                || edge_number(name).is_some() && opened.len() != 32
-                || !valid_store_backup_value(name, &opened)
-            {
-                return Err(refused());
-            }
-            Ok(())
-        })?;
-        Ok(value.generation)
-    }
-
-    pub(crate) fn make_store_backup_checkpoint(&self) -> io::Result<[u8; 32]> {
-        let generation = self.next(STORE_BACKUP_CHECKPOINT, false)?;
-        let generated =
-            hirsel_core_net::sign_key::generate_host(hirsel_core_net::key_wrap::SignAlg::Ed25519)
-                .map_err(|_| refused())?;
-        if generated.document.len() != STORE_BACKUP_CHECKPOINT_LEN {
-            return Err(refused());
-        }
-        let public: [u8; 32] = generated
-            .public
-            .as_slice()
-            .try_into()
-            .map_err(|_| refused())?;
-        let ciphertext = encrypt(
-            STORE_BACKUP_CHECKPOINT,
-            generation,
-            &self.recipient()?,
-            &generated.document,
-        )?;
-        self.install(STORE_BACKUP_CHECKPOINT, &ciphertext, false)?;
-        Ok(public)
-    }
-
-    pub(crate) fn make_store_backup_opener(
-        &self,
-        epoch: u64,
-    ) -> io::Result<[u8; STORE_BACKUP_OPENER_PUBLIC_LEN]> {
-        let name = store_backup_opener_name(epoch);
-        let generation = self.next(&name, false)?;
-        let mut seed = zeroize::Zeroizing::new([0u8; STORE_BACKUP_OPENER_LEN]);
-        hirsel_core_net::hse1::fill_host_random(&mut seed[..]).map_err(|_| refused())?;
-        let opener = hirsel_core_net::hse1::Opener::from_seed(&seed).map_err(|_| refused())?;
-        let public = *opener.recipient().public_bytes();
-        let ciphertext = encrypt(&name, generation, &self.recipient()?, &seed[..])?;
-        self.install(&name, &ciphertext, false)?;
-        Ok(public)
-    }
 }
-
-fn valid_store_backup_value(name: &str, opened: &[u8]) -> bool {
-    if !is_store_backup_reserved(name) {
-        return true;
-    }
-    if name == STORE_BACKUP_CHECKPOINT {
-        opened.len() == STORE_BACKUP_CHECKPOINT_LEN
-            && hirsel_core_net::key_wrap::ed25519_public(opened).is_ok()
-    } else if store_backup_opener_epoch(name).is_some() {
-        opened.len() == STORE_BACKUP_OPENER_LEN
-    } else {
-        false
-    }
-}
-
-pub(crate) const MAX_VALUE: usize = hirsel_core_net::secret_rights::MAX_LEN - 16;
 
 pub(crate) fn edge_number(name: &str) -> Option<u32> {
     let n: u32 = name.strip_prefix("edge.")?.parse().ok()?;
@@ -320,17 +150,4 @@ fn validate(name: &str) -> io::Result<()> {
 }
 fn purpose(name: &str, generation: u64) -> String {
     format!("secret {name} generation {generation}")
-}
-
-pub fn encrypt(name: &str, generation: u64, recipient: &Key, plain: &[u8]) -> io::Result<Vec<u8>> {
-    validate(name)?;
-    if plain.is_empty() || plain.len() > MAX_VALUE || generation == 0 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let blob =
-        envelope::encrypt(recipient, &purpose(name, generation), plain).map_err(|_| refused())?;
-    Ok(serde_json::to_vec(&Value {
-        generation,
-        blob: STANDARD.encode(blob),
-    })?)
 }

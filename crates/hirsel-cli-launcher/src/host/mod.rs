@@ -1,12 +1,6 @@
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod executable;
 #[cfg(target_os = "linux")]
-#[path = "linux/platform_image.rs"]
-pub(crate) mod platform_image;
-#[cfg(target_os = "macos")]
-#[path = "darwin/platform_image.rs"]
-pub(crate) mod platform_image;
-#[cfg(target_os = "linux")]
 #[path = "linux/spawn.rs"]
 pub mod spawn;
 #[cfg(target_os = "macos")]
@@ -20,23 +14,6 @@ pub mod fixtures;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "darwin/mod.rs"]
 pub mod fixtures;
-
-pub(crate) fn disable_pairing_core_dumps() -> std::io::Result<()> {
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: setrlimit reads one initialized limit for the calling process.
-    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // A piped Linux core handler may ignore RLIMIT_CORE.
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
 
 /// Linux's fd path is short. A Darwin runtime directory can fill sun_path
 /// by itself, so name only the leaf on a thread rooted at the held directory.
@@ -93,8 +70,6 @@ pub(crate) fn workload_delegation(_: &std::path::Path) -> Option<&std::path::Pat
     None
 }
 
-pub(crate) mod fleet_clock;
-
 #[cfg(target_os = "linux")]
 pub(crate) fn current_boot_id() -> std::io::Result<Option<String>> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
@@ -111,34 +86,6 @@ pub(crate) fn current_boot_id() -> std::io::Result<Option<String>> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn current_boot_id() -> std::io::Result<Option<String>> {
     Ok(None)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn host_memory_capacity_bytes() -> u64 {
-    let meminfo = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                let rest = line.strip_prefix("MemTotal:")?;
-                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-                kb.checked_mul(1024)
-            })
-        });
-    let cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .filter(|&bytes| bytes > 0);
-    match (meminfo, cgroup) {
-        (Some(a), Some(b)) => a.min(b),
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => 0,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn host_memory_capacity_bytes() -> u64 {
-    0
 }
 
 #[cfg(target_os = "linux")]
@@ -159,158 +106,9 @@ pub fn kill_with_parent(command: &mut std::process::Command) {
 #[cfg(not(target_os = "linux"))]
 pub fn kill_with_parent(_: &mut std::process::Command) {}
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProcessLiveness {
-    Alive { starttime: Option<u64> },
-    Exited(Option<char>),
-}
-
-#[cfg(test)]
-pub(crate) fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
-    let after_comm = stat.rsplit_once(')')?.1;
-    let mut fields = after_comm.split_ascii_whitespace();
-    let state = fields.next()?.chars().next()?;
-    // Field 3 is `state` (index 0); field 22 is `starttime` (index 19, 18 skips after `state`).
-    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
-    Some((state, starttime))
-}
-
-#[cfg(test)]
-fn pid_exists(pid: libc::pid_t) -> bool {
-    // SAFETY: kill(pid, 0) checks process existence without delivering a signal.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
-#[cfg(target_os = "linux")]
-#[cfg(test)]
-pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLiveness> {
-    let path = format!("/proc/{pid}/stat");
-    match std::fs::read_to_string(&path) {
-        Ok(stat) => {
-            if let Some((state, starttime)) = parse_proc_stat(&stat) {
-                if matches!(state, 'Z' | 'X' | 'x') {
-                    return Ok(ProcessLiveness::Exited(Some(state)));
-                }
-                Ok(ProcessLiveness::Alive {
-                    starttime: Some(starttime),
-                })
-            } else {
-                Ok(ProcessLiveness::Alive { starttime: None })
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProcessLiveness::Exited(None)),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            if pid_exists(pid) {
-                Ok(ProcessLiveness::Alive { starttime: None })
-            } else {
-                Ok(ProcessLiveness::Exited(None))
-            }
-        }
-        Err(e) => Err(e),
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[cfg(test)]
-pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLiveness> {
-    const SZOMB: u32 = 5;
-    if !pid_exists(pid) {
-        return Ok(ProcessLiveness::Exited(None));
-    }
-    // SAFETY: an all-zero proc_bsdinfo is a valid output buffer for proc_pidinfo.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let read =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    if read != size {
-        return if pid_exists(pid) {
-            Ok(ProcessLiveness::Alive { starttime: None })
-        } else {
-            Ok(ProcessLiveness::Exited(None))
-        };
-    }
-    if info.pbi_status == SZOMB {
-        return Ok(ProcessLiveness::Exited(Some('Z')));
-    }
-    let starttime = info
-        .pbi_start_tvsec
-        .wrapping_mul(1_000_000)
-        .wrapping_add(info.pbi_start_tvusec);
-    Ok(ProcessLiveness::Alive {
-        starttime: Some(starttime),
-    })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-#[cfg(test)]
-pub(crate) fn inspect_process(pid: libc::pid_t) -> std::io::Result<ProcessLiveness> {
-    if pid_exists(pid) {
-        Ok(ProcessLiveness::Alive { starttime: None })
-    } else {
-        Ok(ProcessLiveness::Exited(None))
-    }
-}
-
 /// A Darwin kill reaches the child session's process group. On Linux the
 /// pidfd pins only the leader, so descendant custody needs a cgroup.
 pub(crate) const KILL_INCLUDES_GROUP: bool = cfg!(target_os = "macos");
-
-#[cfg(test)]
-pub(crate) const TCP_RX_STAMPS: bool = cfg!(target_os = "linux");
-
-#[cfg(test)]
-pub(crate) fn enable_software_rx_stamps(socket: &std::net::TcpStream) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let flags = 24i32;
-        // SAFETY: Linux RX software timestamping on this owned TCP stream.
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_TIMESTAMPING,
-                    (&raw const flags).cast(),
-                    4,
-                )
-            },
-            0
-        );
-    }
-    #[cfg(target_os = "macos")]
-    panic!("RX timestamping unsupported on {socket:?}");
-}
-
-#[cfg(test)]
-pub(crate) fn set_software_timestamping_flags(socket: &std::net::TcpStream, flags: u32) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: Linux SO_TIMESTAMPING flag setup on this owned TCP stream.
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_TIMESTAMPING,
-                    (&raw const flags).cast(),
-                    size_of::<u32>() as libc::socklen_t,
-                )
-            },
-            0
-        );
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = flags;
-        panic!("SO_TIMESTAMPING unsupported on {socket:?}");
-    }
-}
 
 #[cfg(target_os = "macos")]
 pub(crate) const INSTALLED_LINKER_LIBRARY: Option<&str> =

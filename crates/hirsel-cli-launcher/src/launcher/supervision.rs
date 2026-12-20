@@ -14,7 +14,6 @@ use rustc_hash::FxHashMap;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -76,14 +75,12 @@ struct Process {
     install_target: Option<u64>,
     triggers: Option<(PathBuf, u64)>,
     places: Option<places::PlacesStream>,
-    telemetry: Option<spawn::ChildTelemetry>,
+    telemetry: Option<super::telemetry::Lease>,
     stderr: Option<super::stderr_tail::StderrTail>,
 }
 
 struct Kept {
-    packed_end: Option<&'static str>,
     end_reason: Option<&'static str>,
-    control_refusal: Option<super::dev::StartupCause>,
     process: Option<Process>,
     install_reply: Option<HostReply>,
     owed: Option<HostReply>,
@@ -128,7 +125,7 @@ pub(in crate::launcher) struct DevDirs {
     pub(in crate::launcher) workdir: PathBuf,
     pub(in crate::launcher) store: PathBuf,
     /// The checked member's slot tree, held across restarts and code edits.
-    pub(in crate::launcher) assets: Option<std::sync::Arc<super::dev::DevAssets>>,
+    pub(in crate::launcher) assets: Option<std::sync::Arc<super::assets::DevAssets>>,
 }
 
 pub(super) struct ChildSupervisor {
@@ -166,15 +163,11 @@ pub(super) struct ChildSupervisor {
     already_exited: Vec<Child>,
     fronts: front::Fronts,
     pack_config: Option<std::sync::Arc<packed::PackConfig>>,
-    pub(super) retired_code_bytes: u64,
     named_packs: std::collections::BTreeMap<crate::launcher::session::PoolId, packed::PackHost>,
     pub(super) pack_slots: PackSlots,
     /// Package dev's members by group name, each with its own working directory and
     /// `<store>/app` directory; `None` outside package dev.
     pub(super) dev_members: Option<std::collections::BTreeMap<String, DevDirs>>,
-    // One bounded terminal diagnostic per registered dev member. Never
-    // attribute a preceding serving child's failure to its replacement.
-    pub(super) dev_trace: Option<crate::dev_telemetry::Session>,
     pub(super) bucket: Option<super::seat::Credentials>,
     pub(super) flight: Option<super::flight::Recorder>,
     #[cfg(test)]
@@ -182,8 +175,6 @@ pub(super) struct ChildSupervisor {
     pub(super) sinks: Option<super::telemetry::Sinks>,
 }
 
-#[cfg(test)]
-pub(in crate::launcher) use control::Unanswered;
 pub(in crate::launcher) use control::{Collection, CollectionDecision};
 
 impl ChildSupervisor {
@@ -246,11 +237,9 @@ impl ChildSupervisor {
             already_exited: Vec::new(),
             fronts: front::Fronts::default(),
             pack_config: None,
-            retired_code_bytes: hirsel_compiler::DEFAULT_RETIRED_BYTES,
             named_packs: Default::default(),
             pack_slots: PackSlots::new(hirsel_config_schema::host_v1::DEFAULT_PLACE_PACK_PROCESSES),
             dev_members: None,
-            dev_trace: None,
             bucket: None,
             flight: None,
             #[cfg(test)]
@@ -868,7 +857,7 @@ impl ChildSupervisor {
         let Some(kept) = self.children.get_mut(child) else {
             return;
         };
-        let (end_reason, control_refusal) = (&mut kept.end_reason, &mut kept.control_refusal);
+        let end_reason = &mut kept.end_reason;
         let Some(process) = kept.process.as_mut() else {
             return;
         };
@@ -889,11 +878,6 @@ impl ChildSupervisor {
                 ) && (!awaiting_dev_stage || staged.is_some()))
             {
                 reply = HostReply::Uncertain;
-            }
-            if process.child.is_none()
-                && let HostReply::Refused(why) = &reply
-            {
-                control_refusal.get_or_insert_with(|| super::dev::StartupCause::refused(why));
             }
             staged = dev::stage_verdict(&reply).or(staged);
             if let HostReply::Child(key, ..) = &reply {

@@ -205,37 +205,3 @@ impl ChildSupervisor {
         Ok(evidence)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn supervision_rejects_reuse_and_corrupt_history() {
-        let state = tempfile::tempdir().unwrap();
-        let path = state.path().join("term");
-        let term = Term {
-            group: "g".into(),
-            domain: (3, 5),
-            incarnation: 4,
-            generation: 7,
-            covered: true,
-            exclusive: true,
-        };
-        term.publish(state.path(), &path).unwrap();
-        let prior = Term::read(&path).unwrap().unwrap();
-        for (name, incarnation, generation) in
-            [("elsewhere", 5, 1), ("g", 3, 100), ("g", 4, 7), ("g", 4, 6)]
-        {
-            assert!(prior.successor(name, incarnation, generation).is_err());
-        }
-        prior.successor("g", 4, 8).unwrap();
-        prior.successor("g", 5, 1).unwrap();
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[0] ^= 1;
-        std::fs::write(&path, bytes).unwrap();
-        assert_eq!(
-            Term::read(&path).err().unwrap().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-}

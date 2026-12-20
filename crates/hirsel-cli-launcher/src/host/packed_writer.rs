@@ -16,22 +16,6 @@ pub(super) fn address(installed: &Installed) -> io::Result<SocketAddr> {
     SocketAddr::from_pathname(std::path::Path::new("/tmp").join(name))
 }
 
-fn peer_image(pid: libc::pid_t) -> io::Result<std::fs::Metadata> {
-    #[cfg(target_os = "linux")]
-    return std::fs::metadata(format!("/proc/{pid}/exe"));
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let mut path = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        // SAFETY: proc_pidpath writes at most the supplied length.
-        let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-        if len <= 0 {
-            return Err(io::Error::last_os_error());
-        }
-        std::fs::metadata(std::ffi::OsStr::from_bytes(&path[..len as usize]))
-    }
-}
-
 pub(super) fn sealed(file: &File) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -45,34 +29,6 @@ pub(super) fn sealed(file: &File) -> io::Result<bool> {
     {
         Ok(file.metadata()?.permissions().readonly())
     }
-}
-
-pub(super) fn connect(installed: &Installed) -> io::Result<Option<UnixStream>> {
-    let stream = match UnixStream::connect_addr(&address(installed)?) {
-        Ok(stream) => stream,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    let pid =
-        hirsel_host_tools::peer_pid(&stream).ok_or_else(|| invalid("unknown compiler peer"))?;
-    let peer = peer_image(pid)?;
-    let owner = installed.root.join("hirsel").metadata()?;
-    if hirsel_host_tools::peer_uid(&stream)? != crate::operator::operator_uid()
-        || (peer.dev(), peer.ino()) != (owner.dev(), owner.ino())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "compiler listener is not owned by this installation",
-        ));
-    }
-    Ok(Some(stream))
 }
 
 fn poll(control: &UnixStream, listener: Option<&UnixListener>) -> io::Result<Option<bool>> {
@@ -171,19 +127,6 @@ pub(crate) struct Writer {
 impl Writer {
     pub(crate) fn start(installed: &Installed, staging: Option<PathBuf>) -> io::Result<Self> {
         let resident = staging.is_some();
-        Self::start_mode(installed, staging, resident)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn start_session_in(installed: &Installed, staging: PathBuf) -> io::Result<Self> {
-        Self::start_mode(installed, Some(staging), false)
-    }
-
-    fn start_mode(
-        installed: &Installed,
-        staging: Option<PathBuf>,
-        resident: bool,
-    ) -> io::Result<Self> {
         let path = installed.libexec("pack_host");
         let binary = File::open(&path)?;
         let listener = if resident {
@@ -262,10 +205,6 @@ impl Writer {
         })
     }
 
-    pub(crate) fn connect(&self) -> io::Result<UnixStream> {
-        self.connect_for_source(None)
-    }
-
     // Only the launcher's private control socket can pair a source compiler
     // store with a connection. The build request never selects a cache.
     pub(crate) fn connect_for_source(
@@ -326,140 +265,5 @@ impl Drop for Writer {
                 "hirsel launcher: packed writer shutdown failed: {error}"
             );
         }
-    }
-}
-
-pub fn run_packed_writer(
-    identity: CompilerIdentity,
-    args: &[std::ffi::OsString],
-) -> io::Result<()> {
-    crate::host::disable_pairing_core_dumps()?;
-    let mut control = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let (listener, private_session) = match args {
-        [] => (None, true),
-        [arg] if arg == "local" => (
-            Some(UnixListener::from(
-                io::stdout().as_fd().try_clone_to_owned()?,
-            )),
-            false,
-        ),
-        [arg] if arg == "resident" => (None, false),
-        _ => return Err(invalid("invalid compiler invocation")),
-    };
-    let dir = tempfile::tempdir()?;
-    let compiler = Arc::new(Compiler {
-        identity,
-        store: AdmissionStore::open(
-            dir.path(),
-            hirsel_code_admission::limits::control_limits().object_bytes,
-        )?,
-        passes: if private_session {
-            Verdicts::private_session()
-        } else {
-            Verdicts::default()
-        },
-    });
-    let slots = hirsel_config_schema::host_v1::LAUNCHER_ADMISSION_SLOTS as usize;
-    while let Some(private) = poll(&control, listener.as_ref())? {
-        let (stream, source_store) = if private {
-            let (_, mut files) = read_bounded(&mut control, 0)?;
-            let store = if files.len() == 2 { files.pop() } else { None };
-            let [file]: [OwnedFd; 1] = files
-                .try_into()
-                .map_err(|_| invalid("expected compiler channel"))?;
-            (UnixStream::from(file), store)
-        } else {
-            let (stream, _) = listener.as_ref().unwrap().accept()?;
-            if hirsel_host_tools::peer_uid(&stream)? != crate::operator::operator_uid() {
-                continue;
-            }
-            (stream, None)
-        };
-        if Arc::strong_count(&compiler) > slots {
-            continue;
-        }
-        let compiler = compiler.clone();
-        std::thread::Builder::new()
-            .name("hirsel-packed".into())
-            .spawn(move || {
-                let trace = hirsel_code_admission::trace::enabled();
-                if trace {
-                    hirsel_code_admission::trace::begin();
-                }
-                let requested = compiler.request(stream, private, source_store);
-                if trace {
-                    if let Err(why) = requested {
-                        eprintln!("packed compiler request: {why}");
-                    }
-                    hirsel_code_admission::trace::finish();
-                }
-                release_process_memory();
-            })?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn writer_child(code: u8) -> (Writer, libc::pid_t) {
-        let (client, control) = UnixStream::pair().unwrap();
-        let child = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                r#"read -r line || exit "$1""#,
-                "writer",
-                &code.to_string(),
-            ])
-            .stdin(Stdio::from(OwnedFd::from(control)))
-            .spawn()
-            .unwrap();
-        let pid = child.id() as libc::pid_t;
-        let writer = Writer {
-            channel: Mutex::new(client),
-            owner: Some(std::thread::spawn(move || wait_writer(child))),
-        };
-        (writer, pid)
-    }
-
-    fn assert_reaped(pid: libc::pid_t) {
-        let error = crate::launcher::wait_pid_until(pid, Instant::now()).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
-    }
-
-    #[test]
-    fn clean_writer_shutdown_reaps_the_child() {
-        let (mut writer, pid) = writer_child(0);
-        writer.shutdown().unwrap();
-        assert_reaped(pid);
-    }
-
-    #[test]
-    fn failed_writer_shutdown_reports_the_exit_and_reaps_the_child() {
-        let (mut writer, pid) = writer_child(23);
-        let error = writer.shutdown().unwrap_err();
-        assert_reaped(pid);
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert!(error.to_string().contains("23"), "{error}");
-    }
-
-    #[test]
-    fn dropping_a_failed_writer_reaps_the_child_without_panicking() {
-        let (writer, pid) = writer_child(23);
-        drop(writer);
-        assert_reaped(pid);
-    }
-
-    #[test]
-    fn writer_thread_panic_is_a_shutdown_error() {
-        let (client, _control) = UnixStream::pair().unwrap();
-        let mut writer = Writer {
-            channel: Mutex::new(client),
-            owner: Some(std::thread::spawn(|| panic!("writer failed"))),
-        };
-        let error = writer.shutdown().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert!(error.to_string().contains("panicked"), "{error}");
     }
 }

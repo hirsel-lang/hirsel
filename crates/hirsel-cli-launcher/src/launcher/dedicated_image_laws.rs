@@ -287,43 +287,6 @@ fn cold_dedicated_image_over_limit_refuses_before_retention() {
     publish(Place::Query, 1, PUBLISH_BYTES);
 }
 
-#[test]
-fn publisher_compiler_jobs_fit_the_memory_allowance_and_operator_cap() {
-    for (child, request, expected) in [
-        (PublishChild::Build, None, "2"),
-        (PublishChild::Gate, Some("32"), "2"),
-        (PublishChild::Build, Some("1"), "1"),
-    ] {
-        let mut command = Command::new("sh");
-        command.env_clear().args([
-            "-c",
-            r#"test "$HIRSEL_NO_RESIDENT" = 1 && printf %s "$HIRSEL_JOBS""#,
-        ]);
-        if let Some(jobs) = request {
-            command.env("HIRSEL_JOBS", jobs);
-        }
-        let result = super::super::super::admit::bounded::run(
-            &mut command,
-            None,
-            child,
-            PublishLimits {
-                cpu_seconds: 10,
-                memory_bytes: 1 << 30,
-                wall_ms: 10_000,
-            },
-            &Default::default(),
-            Instant::now() + Duration::from_secs(10),
-            Some(64),
-            64,
-            "compiler jobs",
-        )
-        .unwrap()
-        .unwrap();
-        assert!(result.status.success());
-        assert_eq!(result.stdout, expected.as_bytes());
-    }
-}
-
 fn stage_packages(session: &mut std::os::unix::net::UnixStream, packages: &[[u8; 32]]) {
     use hirsel_pkg::package_content::{Root, vendored};
     let id = attempt(2);

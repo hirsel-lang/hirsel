@@ -20,10 +20,6 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[cfg(test)]
-#[path = "bucket_laws.rs"]
-pub(crate) mod laws;
-
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Coordinates {
@@ -660,42 +656,4 @@ impl BucketPlan {
         }
         self.receipt(&child)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Credential<'a> {
-    #[serde(rename = "AccessKeyId")]
-    access: &'a str,
-    #[serde(rename = "SecretAccessKey")]
-    key: &'a str,
-    #[serde(rename = "Token")]
-    token: &'a str,
-    #[serde(rename = "Expiration")]
-    expiration: &'a str,
-}
-
-impl<'a> Credential<'a> {
-    fn parse(raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error>> {
-        let cred: Self =
-            serde_json::from_slice(raw).map_err(|_| "invalid sealed Fleet credential document")?;
-        if cred.access.is_empty() || cred.key.is_empty() {
-            return Err("the sealed Fleet credential needs an access key and secret".into());
-        }
-        if cred.expiration == "never" && cred.token.is_empty() {
-            return Ok(cred);
-        }
-        let expiry = hirsel_core_net::credential_expiration_ns(cred.expiration.as_bytes())
-            .ok_or("invalid expiration in the sealed Fleet credential")?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        if u128::from(expiry) <= now.as_nanos() {
-            return Err("the sealed Fleet credential has expired".into());
-        }
-        Ok(cred)
-    }
-}
-
-pub(crate) fn bucket_access_key(material: &[u8]) -> io::Result<&str> {
-    Credential::parse(material)
-        .map(|credential| credential.access)
-        .map_err(|_| io::Error::other("invalid or expired sealed Fleet credential"))
 }

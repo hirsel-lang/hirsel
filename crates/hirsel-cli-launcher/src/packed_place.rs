@@ -7,8 +7,7 @@ use hirsel_client::codec::{CodecError, Reader, Wire, Writer, decode};
 use hirsel_code_admission::receive::ReleaseLease;
 use hirsel_code_admission::{
     AdmissionLimits, AssemblyRecord, ObjectKey, ObjectKind, code_store::Object,
-    installation::Installed as AdmissionInstalled, limits, listing, packed, packed_build_key,
-    publication::bundle_key,
+    installation::Installed as AdmissionInstalled, limits, listing, publication::bundle_key,
 };
 use hirsel_core_ids::{CompilerIdentity, ContentHash, sha256::Sha256Writer};
 use hirsel_core_ir::release_recipe::{ObjectRef, Recipe, Role, Serve};
@@ -84,45 +83,6 @@ impl From<&AdmissionLimits> for Limits {
 }
 
 hirsel_client::wire! {
-    struct Root {
-        definition: String,
-        identity: Hash32,
-        signature: Hash32,
-        role: u32,
-    }
-}
-
-hirsel_client::wire! {
-    struct PackedRequest {
-        recipe: Hash32,
-        recipe_len: u64,
-        decoded_bytes: u64,
-        toolchain: Hash32,
-        policy: u64,
-        compiler: Hash32,
-        coreir: Hash32,
-        limits: Limits,
-        bodies: Vec<Vec<u8>>,
-        roots: Vec<Root>,
-    }
-}
-
-hirsel_client::wire! {
-    enum PackedReply {
-        0 => Assembled(
-            toolchain: Hash32,
-            key: Hash32,
-            module: Hash32,
-            record: Vec<u8>,
-            record_identity: Hash32,
-            hmod: Vec<u8>
-        ),
-        1 => Unassembled(toolchain: Hash32, why: String),
-        2 => Proved(toolchain: Hash32),
-    }
-}
-
-hirsel_client::wire! {
     enum Backend {
         0 => Direct,
         1 => Cranelift,
@@ -192,98 +152,9 @@ hirsel_client::wire! {
     }
 }
 
-#[cfg(test)]
-/// Encode a `PackedRequest` with an optional trailing `std.codec` `Bytes` payload carrying the
-/// canonical `HIRSCLOS` closure bundle for `request.recipe`.
-pub fn encode_packed_request_with_frame(
-    request: &PackedRequest,
-    frame: Option<&[u8]>,
-) -> Result<Vec<u8>, CodecError> {
-    let mut writer = Writer::new(false);
-    request.write(&mut writer)?;
-    if let Some(frame) = frame {
-        writer.count(frame.len())?;
-        for byte in frame {
-            byte.write(&mut writer)?;
-        }
-    }
-    Ok(writer.finish())
-}
-
-#[cfg(test)]
-fn assemble_packed_with_frame(
-    request: &PackedRequest,
-    frame: Option<&[u8]>,
-    offline: bool,
-) -> Result<PackedReply, String> {
-    let extra: &[&str] = if offline { &["--offline-pack7"] } else { &[] };
-    let output = crate::packed_place_stream("assemble-packed", extra, |out| {
-        stream_packed_request_header(
-            out,
-            request.recipe,
-            request.recipe_len,
-            request.decoded_bytes,
-            request.toolchain,
-            request.policy,
-            request.compiler,
-            request.coreir,
-            &request.limits,
-        )?;
-        write_count(out, request.bodies.len())?;
-        for body in &request.bodies {
-            write_count(out, body.len())?;
-            out.write_all(body)?;
-        }
-        let mut roots = Writer::new(false);
-        Wire::write_list(&request.roots, &mut roots)
-            .map_err(|e| io::Error::other(format!("encode roots: {e}")))?;
-        out.write_all(&roots.finish())?;
-        if let Some(frame) = frame {
-            write_count(out, frame.len())?;
-            out.write_all(frame)?;
-        }
-        Ok(())
-    })?;
-    decode(&output).map_err(|e| format!("decode assemble-packed reply: {e}"))
-}
-
 fn write_count(out: &mut dyn Write, count: usize) -> io::Result<()> {
     let n = u32::try_from(count).map_err(|_| io::Error::other("std.codec count overflow"))?;
     out.write_all(&n.to_le_bytes())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_packed_request_header(
-    out: &mut dyn Write,
-    recipe: Hash32,
-    recipe_len: u64,
-    decoded_bytes: u64,
-    toolchain: Hash32,
-    policy: u64,
-    compiler: Hash32,
-    coreir: Hash32,
-    limits: &Limits,
-) -> io::Result<()> {
-    let mut header = Writer::new(false);
-    recipe
-        .write(&mut header)
-        .and_then(|()| recipe_len.write(&mut header))
-        .and_then(|()| decoded_bytes.write(&mut header))
-        .and_then(|()| toolchain.write(&mut header))
-        .and_then(|()| policy.write(&mut header))
-        .and_then(|()| compiler.write(&mut header))
-        .and_then(|()| coreir.write(&mut header))
-        .and_then(|()| limits.write(&mut header))
-        .map_err(|e| io::Error::other(format!("encode PackedRequest header: {e}")))?;
-    out.write_all(&header.finish())
-}
-
-#[cfg(test)]
-fn assemble_dedicated(request: &DedicatedRequest) -> Result<DedicatedReply, String> {
-    let input = hirsel_client::codec::encode(request)
-        .map_err(|e| format!("encode assemble-dedicated request: {e}"))?;
-    let output = crate::packed_place("assemble-dedicated", input)?;
-    decode(&output).map_err(|e| format!("decode assemble-dedicated reply: {e}"))
 }
 
 /// Encode a canonical `HIRSCLOS` closure bundle for `root`, with members sorted by `(kind, digest)`.
@@ -394,58 +265,6 @@ pub(crate) fn closure_bundle_with(
     encode_closure_bundle(root, members)
 }
 
-#[cfg(test)]
-fn bodies_with(
-    open: &impl Fn(ObjectKind, ContentHash) -> io::Result<Object>,
-    recipe: &Recipe,
-    limits: &AdmissionLimits,
-) -> io::Result<Vec<Vec<u8>>> {
-    let budget = limits::budget(limits, None);
-    let debit = budget.debit();
-    let mut decoded_packs: BTreeMap<usize, hirsel_core_ir::normal::PackedClosure> = BTreeMap::new();
-    let mut bodies = Vec::with_capacity(recipe.bodies.len());
-    for pair in &recipe.bodies {
-        let raw = match pair.pack {
-            None => read_exact_with(open, ObjectKind::Body, pair.body.hash, pair.body.len)?,
-            Some(pack_idx) => {
-                let pack_idx = pack_idx as usize;
-                let pack = match decoded_packs.entry(pack_idx) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        let pack_ref = recipe.packs.get(pack_idx).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "body pack index out of range",
-                            )
-                        })?;
-                        let encoded =
-                            read_exact_with(open, ObjectKind::Body, pack_ref.hash, pack_ref.len)?;
-                        let decoded = packed::decode_pack(&encoded, pack_ref.hash, &debit)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        slot.insert(decoded)
-                    }
-                };
-                let entry_idx = pack.find_body(pair.body.hash).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "body missing from pack")
-                })?;
-                pack.unpack_body(entry_idx, pair.body.len, &debit)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "unpacked body length mismatch")
-                    })?
-            }
-        };
-        if ObjectKind::Body.hash(&raw) != pair.body.hash {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "body hash mismatch",
-            ));
-        }
-        bodies.push(raw);
-    }
-    Ok(bodies)
-}
-
 /// Stream a canonical `HIRSCLOS` closure bundle as a `std.codec` length-prefixed `Bytes`
 /// directly into `out`, without buffering the bundle in memory.
 pub(crate) fn stream_closure_bundle_with(
@@ -530,89 +349,6 @@ pub(crate) fn stream_closure_bundle_with(
     Ok(())
 }
 
-/// Stream an `assemble-packed` request directly from an admitted release and its lease
-/// without holding unpacked bodies, the closure bundle, and the encoded request in RAM
-/// simultaneously.
-pub(crate) fn assemble_packed_from_admitted(
-    compiler: CompilerIdentity,
-    toolchain: ContentHash,
-    release: &RuntimeRelease,
-    lease: &ReleaseLease<'_>,
-    limits: &AdmissionLimits,
-    offline: bool,
-) -> Result<PackedReply, String> {
-    let reservation = lease.reservation();
-    let root = release.root();
-    let recipe_bytes = release.recipe_bytes();
-    let recipe = release.recipe();
-    let wire_limits = Limits::from(limits);
-    let extra: &[&str] = if offline { &["--offline-pack7"] } else { &[] };
-    let output = crate::packed_place_stream("assemble-packed", extra, move |out| {
-        let open = |kind: ObjectKind, hash: ContentHash| reservation.open(ObjectKey { kind, hash });
-        stream_packed_request_header(
-            out,
-            root.into(),
-            recipe_bytes.len() as u64,
-            limits.decoded_bytes as u64,
-            toolchain.into(),
-            0,
-            compiler.0.into(),
-            root.into(),
-            &wire_limits,
-        )?;
-        write_count(out, recipe.bodies.len())?;
-        let budget = limits::budget(limits, None);
-        let debit = budget.debit();
-        let mut last_pack: Option<(usize, hirsel_core_ir::normal::PackedClosure)> = None;
-        for pair in &recipe.bodies {
-            let raw = match pair.pack {
-                None => read_exact_with(&open, ObjectKind::Body, pair.body.hash, pair.body.len)?,
-                Some(pack_idx) => {
-                    let pack_idx = pack_idx as usize;
-                    if !matches!(&last_pack, Some((cached, _)) if *cached == pack_idx) {
-                        drop(last_pack.take());
-                        let pack_ref = recipe.packs.get(pack_idx).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "body pack index out of range",
-                            )
-                        })?;
-                        let encoded =
-                            read_exact_with(&open, ObjectKind::Body, pack_ref.hash, pack_ref.len)?;
-                        let decoded = packed::decode_pack(&encoded, pack_ref.hash, &debit)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        last_pack = Some((pack_idx, decoded));
-                    }
-                    let pack = &last_pack.as_ref().expect("pack loaded").1;
-                    let entry_idx = pack.find_body(pair.body.hash).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "body missing from pack")
-                    })?;
-                    pack.unpack_body(entry_idx, pair.body.len, &debit)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "unpacked body length mismatch",
-                            )
-                        })?
-                }
-            };
-            if ObjectKind::Body.hash(&raw) != pair.body.hash {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "body hash mismatch",
-                ));
-            }
-            write_count(out, raw.len())?;
-            out.write_all(&raw)?;
-        }
-        drop(last_pack);
-        write_count(out, 0)?;
-        stream_closure_bundle_with(&open, root, recipe_bytes, recipe, limits, out)
-    })?;
-    decode(&output).map_err(|e| format!("decode assemble-packed reply: {e}"))
-}
-
 /// Compiler-free validation of packed module bytes against an admitted Place release.
 pub(crate) fn validate_packed_module(
     compiler: CompilerIdentity,
@@ -684,73 +420,9 @@ pub(crate) fn validate_packed_module(
     super::check_serving_pack7(&parsed).map_err(|why| pack7_stop(&why))
 }
 
-/// Verify a `PackedReply` returned by `hirsel-packed-place assemble-packed` and build its
-/// `AssemblyRecord`, enforcing module parsing, header/digest parity, and serving PACK-7.
-pub fn verify_packed_reply(
-    recipe: ContentHash,
-    recipe_len: u64,
-    toolchain: ContentHash,
-    target: &str,
-    decoded_bytes: u64,
-    reply: PackedReply,
-) -> Result<(AssemblyRecord, Vec<u8>), String> {
-    let (reply_toolchain, reply_key, reply_module, reply_record, reply_record_identity, hmod) =
-        match reply {
-            PackedReply::Assembled(toolchain, key, module, record, record_identity, hmod) => {
-                (toolchain, key, module, record, record_identity, hmod)
-            }
-            PackedReply::Unassembled(_, why) => return Err(why),
-            PackedReply::Proved(_) => {
-                return Err("expected assembled module, got offline proof".into());
-            }
-        };
-    if ContentHash::from(reply_toolchain) != toolchain {
-        return Err("packed compiler toolchain digest mismatch".into());
-    }
-    let expected_key =
-        packed_build_key(recipe, toolchain).map_err(|e| format!("packed build key: {e}"))?;
-    if ContentHash::from(reply_key) != expected_key {
-        return Err("packed compiler build key mismatch".into());
-    }
-    let parsed = hirsel_mod::Module::parse(&hmod)
-        .map_err(|why| format!("packed module is malformed: {why:?}"))?;
-    if parsed.header.coreir != recipe
-        || parsed.header.abi != hirsel_mod::abi()
-        || parsed.header.target.triple() != target
-    {
-        return Err("packed module header differs from the admitted release".into());
-    }
-    super::check_serving_pack7(&parsed)?;
-    let record = AssemblyRecord::new_packed(
-        ObjectRef {
-            hash: recipe,
-            len: recipe_len,
-        },
-        toolchain,
-        decoded_bytes,
-        &hmod,
-    );
-    if record.digest != ContentHash::from(reply_module) {
-        return Err("packed module digest mismatch".into());
-    }
-    if reply_record.as_slice() != record.encode().as_slice()
-        || ContentHash::from(reply_record_identity) != record.identity
-    {
-        return Err("packed assembly record mismatch".into());
-    }
-    Ok((record, hmod))
-}
-
 #[path = "packed_place_dedicated.rs"]
 mod dedicated;
-pub use dedicated::{
-    AssembledExecutable, DedicatedKey, DedicatedOptions, DedicatedReply, DedicatedRequest,
-    stage_assembled_executable,
-};
+pub use dedicated::{DedicatedOptions, DedicatedReply, stage_assembled_executable};
 pub(crate) use dedicated::{
     assemble_dedicated_from_admitted, dedicated_cache_key, link_assembled_object,
 };
-
-#[cfg(test)]
-#[path = "packed_place_tests.rs"]
-mod wire_laws;

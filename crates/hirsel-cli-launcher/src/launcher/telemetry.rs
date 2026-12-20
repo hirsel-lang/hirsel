@@ -17,7 +17,7 @@ use super::session::Event;
 use super::spawn::layout::Telemetry;
 use super::{above_launch_slots, spawn, wait_pid};
 use hirsel_config_schema::host_v1::TelemetrySettings;
-use hirsel_core_ids::launch::{INGRESS_TELEMETRY_SINK_FD, TELEMETRY_SINK_ENV, TELEMETRY_SINK_FD};
+use hirsel_core_ids::launch::TELEMETRY_SINK_ENV;
 use hirsel_core_net::ingress::{IngressStart, TELEMETRY_ENV, ingress_designation};
 use hirsel_rt_kernel::telemetry::{Config, Mapping};
 

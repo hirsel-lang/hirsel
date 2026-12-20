@@ -2,7 +2,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 #[cfg(test)]
-#[macro_use(println, eprintln)]
+#[macro_use(eprintln)]
 extern crate hirsel_guard;
 
 #[cfg(test)]
@@ -13,17 +13,11 @@ mod checked_file;
 #[cfg(test)]
 mod child_env;
 #[cfg(test)]
-mod fixtures;
-#[cfg(test)]
-mod packed_writer;
-#[cfg(test)]
-use packed_writer::run_packed_writer;
-#[cfg(test)]
 pub mod describe;
 #[cfg(test)]
-pub mod dev_telemetry;
-#[cfg(test)]
 pub mod fd_message;
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 pub mod host;
 #[cfg(test)]
@@ -32,6 +26,8 @@ mod launch_config;
 pub mod launch_settings;
 #[cfg(test)]
 pub mod launcher;
+#[cfg(test)]
+mod packed_writer;
 pub mod native_kit {
     pub mod installed;
     #[cfg(test)]
@@ -123,26 +119,6 @@ fn packed_place_stream(
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AwsEndpointClass {
-    Aws,
-    Other,
-    Refused,
-}
-
-#[cfg(test)]
-pub(crate) fn aws_endpoint_class(endpoint: &str, aws_region: &str) -> io::Result<AwsEndpointClass> {
-    let facts = encoding::encode_fixed(&(endpoint, aws_region))?;
-    let bytes = crate::plan("aws-endpoint", facts).map_err(io::Error::other)?;
-    match bytes.as_slice() {
-        [0] => Ok(AwsEndpointClass::Aws),
-        [1] => Ok(AwsEndpointClass::Other),
-        [2] => Ok(AwsEndpointClass::Refused),
-        _ => Err(io::Error::other("invalid aws endpoint classification")),
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn apply_child_network_settings(
     command: &mut std::process::Command,
     scratch: &std::path::Path,
@@ -230,69 +206,6 @@ pub(crate) fn write_child_network_settings(
 }
 
 #[cfg(test)]
-pub(crate) mod fleet_settings {
-    use hirsel_core_ids::encoding;
-    use std::env;
-
-    type Error = Box<dyn std::error::Error>;
-
-    fn run(facts: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let bytes =
-            crate::plan("fleet-settings", facts).map_err(|error| -> Error { error.into() })?;
-        match bytes.split_first() {
-            Some((0, payload)) => Ok(payload.to_vec()),
-            Some((1, message)) => Err(std::str::from_utf8(message)?.to_owned().into()),
-            _ => Err("invalid fleet settings result".into()),
-        }
-    }
-
-    pub(crate) fn count(id: u8, var: &str) -> Result<u32, Error> {
-        let text = env::var(var).ok();
-        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
-            0u8,
-            id,
-            text.as_deref(),
-        ))?)?)?)
-    }
-
-    pub(crate) fn controller_bucket() -> Result<Option<[String; 4]>, Error> {
-        let vars = [
-            "HIRSEL_FLEET_BUCKET_ENDPOINT",
-            "HIRSEL_FLEET_BUCKET_REGION",
-            "HIRSEL_FLEET_BUCKET_NAME",
-            "HIRSEL_FLEET_BUCKET_PREFIX",
-        ]
-        .map(|name| env::var(name).ok());
-        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
-            3u8, vars,
-        ))?)?)?)
-    }
-
-    pub(crate) fn score_thresholds() -> Result<(u32, u32), Error> {
-        let prefer = env::var("HIRSEL_FLEET_PLACE_SCORE_PREFER_PPM").ok();
-        let max = env::var("HIRSEL_FLEET_PLACE_SCORE_MAX_PPM").ok();
-        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
-            1u8,
-            prefer.as_deref(),
-            max.as_deref(),
-        ))?)?)?)
-    }
-
-    pub(crate) fn move_limits() -> Result<[Option<u32>; 2], Error> {
-        let read = |name| match env::var(name) {
-            Ok(text) => (1u8, text),
-            Err(env::VarError::NotPresent) => (0u8, String::new()),
-            Err(env::VarError::NotUnicode(_)) => (2u8, String::new()),
-        };
-        let outbox = read("HIRSEL_PLACE_MOVE_MAX_OUTBOX");
-        let history = read("HIRSEL_PLACE_MOVE_MAX_HISTORY");
-        Ok(encoding::read_fixed(&run(encoding::encode_fixed(&(
-            2u8, outbox, history,
-        ))?)?)?)
-    }
-}
-
-#[cfg(test)]
 fn sizing_root_limit(raw: &[u8]) -> Result<Option<u64>, Box<dyn std::error::Error>> {
     let bytes = plan("sizing-evidence", raw.to_vec())?;
     match bytes.split_first() {
@@ -309,8 +222,6 @@ fn sizing_root_limit(raw: &[u8]) -> Result<Option<u64>, Box<dyn std::error::Erro
 
 #[cfg(test)]
 hirsel_guard::install!();
-#[cfg(test)]
-use hirsel_test_platform::openat2_required;
 #[cfg(all(test, hirsel_fault_laws))]
 mod fault;
 #[cfg(test)]

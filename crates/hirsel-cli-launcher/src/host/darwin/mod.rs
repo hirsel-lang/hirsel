@@ -1,7 +1,4 @@
-use std::io;
 use std::os::fd::RawFd;
-pub(crate) const RUNTIME_LIBRARIES: &[&str] =
-    &["-framework", "Security", "-framework", "CoreFoundation"];
 
 pub(crate) const FD_REPORT: &str = "[ -e /dev/fd/$n ] && stat -L -f '%HT %i' /dev/fd/$n | { read k i; k=$(echo \"$k\" | tr A-Z a-z); [ \"$k\" = fifo ] && k=pipe; echo \"$n $k:[$i]\" >> \"$out\"; }";
 
@@ -33,8 +30,3 @@ pub(crate) fn fd_report(fd: RawFd) -> String {
     };
     format!("{kind}:[{}]", status.st_ino)
 }
-
-pub(crate) const SESSION_LEADER: &str = "case $(ps -o stat= -p $$) in *s*) ;; *) exit 24 ;; esac";
-
-// APFS requires Unicode names. Linux also exercises non-UTF-8 directory entries.
-pub(crate) const REAP_NAMES: [&[u8]; 2] = ["λ".as_bytes(), "δ".as_bytes()];

@@ -130,21 +130,6 @@ pub(crate) fn start<D: Destination>(
     )
 }
 
-/// Starts the platform host `command` names: an embedded image as that image starts, or
-/// an explicit program by path, as [`start`] does.
-pub(crate) fn start_platform<D: Destination>(
-    command: &Command,
-    host: &super::embedded_host::PlatformHost,
-    workdir: &Path,
-    slots: Vec<(OwnedFd, D)>,
-) -> io::Result<Spawned> {
-    let super::embedded_host::PlatformHost::Embedded(image) = host else {
-        return start(command, workdir, slots, None, false);
-    };
-    let prepared = prepare(command, FdTable::program(slots)?)?;
-    image.start(prepared, platform::open_cwd(workdir)?.as_fd())
-}
-
 pub fn pointers(words: &[CString]) -> Vec<*const libc::c_char> {
     words
         .iter()
@@ -226,11 +211,6 @@ pub(super) fn cleanup_cgroup(group: cgroup::Group) -> io::Result<()> {
 
 pub(super) use layout::front_session_pair;
 
-pub(super) enum ChildTelemetry {
-    Host { lease: super::telemetry::Lease },
-    Dev(crate::dev_telemetry::Reader),
-}
-
 pub(super) struct PreparedChild {
     pub(super) handover: Option<super::handover::Endpoint>,
     pub(super) opener: Option<super::local_opener::Lease>,
@@ -244,7 +224,7 @@ pub(super) struct PreparedChild {
     pub(super) triggers: Option<(PathBuf, u64)>,
     pub(super) cgroup: Option<cgroup::Group>,
     pub(super) places: Option<super::supervision::PlacesStream>,
-    pub(super) telemetry: Option<ChildTelemetry>,
+    pub(super) telemetry: Option<super::telemetry::Lease>,
     pub(super) stderr: Option<super::stderr_tail::StderrTail>,
 }
 
@@ -396,38 +376,34 @@ pub(super) fn spawn_child(
     bucket: Option<&super::seat::Credentials>,
     journal: Option<super::journal::SlotStreams>,
     assets: Option<OwnedFd>,
-    dev: Option<(&Path, &Path, &crate::dev_telemetry::Session)>,
     #[cfg(test)] stderr: Option<&File>,
 ) -> io::Result<(StartOutcome, PreparedChild)> {
     let name = &launch.group.name;
-    let dev_workdir = dev.map(|(workdir, _, _)| workdir);
-    let dev_store = dev.map(|(_, store, _)| store);
     let place_store = image.place
         && image.edge.is_none()
         && matches!(&launch.mode, Mode::Install(..) | Mode::Serving(..));
     let holds_store = place_store && launch.seat.is_none();
     let mut created = false;
-    let (workdir, shown) = match (&image.edge, launch.place, dev_workdir) {
+    let (workdir, shown) = match (&image.edge, launch.place) {
         _ if matches!(launch.mode, Mode::Reader(..)) => {
             std::fs::create_dir_all(scratch)?;
             (platform::open_cwd(scratch)?, scratch.to_owned())
         }
-        (None, Some(_), Some(path)) => (platform::open_cwd(path)?, path.to_owned()),
-        (Some(edge), _, _) => {
+        (Some(edge), _) => {
             std::fs::create_dir_all(&edge.state)?;
             (platform::open_cwd(&edge.state)?, edge.state.clone())
         }
-        (None, Some((place, incarnation)), None) => open_place(place, incarnation)?,
-        (None, None, _) if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) => {
+        (None, Some((place, incarnation))) => open_place(place, incarnation)?,
+        (None, None) if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) => {
             std::fs::create_dir_all(scratch)?;
             (platform::open_cwd(scratch)?, scratch.to_path_buf())
         }
-        (None, None, _) if holds_store => {
+        (None, None) if holds_store => {
             let (store, fresh) = groups.create_store(name)?;
             created = fresh;
             (store, groups.path(name)?)
         }
-        (None, None, _) => (groups.create(name)?, groups.path(name)?),
+        (None, None) => (groups.create(name)?, groups.path(name)?),
     };
     let (path, file) = match &image.artifact {
         Artifact::Executable { path, file } => (path, file),
@@ -472,7 +448,7 @@ pub(super) fn spawn_child(
     let shown = std::path::absolute(&shown)?;
     let kind = if matches!(launch.mode, Mode::Describe(_) | Mode::Preview(..)) {
         crate::child_env::Kind::Inspection
-    } else if image.edge.is_some() || dev_workdir.is_some() {
+    } else if image.edge.is_some() {
         crate::child_env::Kind::Helper
     } else {
         crate::child_env::application(
@@ -483,14 +459,7 @@ pub(super) fn spawn_child(
             (image.place && launch.seat.is_none() && launch.place.is_none()).then_some(scratch),
         )?
     };
-    let mut command =
-        if dev_workdir.is_some() && !matches!(kind, crate::child_env::Kind::Inspection) {
-            let mut command = super::dev::session(path);
-            super::dev::prepare_environment(&mut command);
-            command
-        } else {
-            crate::child_env::command(path, kind)
-        };
+    let mut command = crate::child_env::command(path, kind);
     if image.edge.is_none() {
         protected.designate(&mut command);
     }
@@ -554,12 +523,8 @@ pub(super) fn spawn_child(
             params.clone(),
         ));
     }
-    let store_fd = match (place_store, dev_store, holds_store) {
-        (true, Some(path), _) => Some(platform::open_cwd(path)?),
-        (true, None, true) => Some(workdir.try_clone()?),
-        _ => None,
-    };
-    if let Some(store_fd) = store_fd {
+    if holds_store {
+        let store_fd = workdir.try_clone()?;
         let slot = Application::Store;
         slots.push((store_fd, slot));
         command.env(
@@ -822,15 +787,11 @@ pub(super) fn spawn_child(
             };
             answer = Some((tempfile::tempfile()?, limit));
             command.args(&image.prefix).arg(&n_place);
-            if dev_workdir.is_some() && matches!(kind, InstallKind::Class { .. }) {
-                launch_arguments(&mut command, "--hirsel-dev-install", &launch.args);
-            } else {
-                launch_arguments(
-                    &mut command,
-                    format!("--hirsel-install-child={selection}"),
-                    &launch.args,
-                );
-            }
+            launch_arguments(
+                &mut command,
+                format!("--hirsel-install-child={selection}"),
+                &launch.args,
+            );
             command.env("HIRSEL_HOST_PID", host_pid.to_string());
         }
     }
@@ -869,26 +830,14 @@ pub(super) fn spawn_child(
         slots.push((above_launch_slots(source_fd)?, target));
     }
     let serving = matches!(launch.mode, Mode::Serving(..));
-    let telemetry = if let Some((_, _, session)) = dev.filter(|_| serving) {
-        let slot = Application::Telemetry;
-        crate::dev_telemetry::Reader::attach(session.clone(), &mut command, slot.number())
-            .map(|(reader, fd)| {
-                slots.push((fd, slot));
-                ChildTelemetry::Dev(reader)
-            })
-            .inspect_err(|error| eprintln!("hirsel dev: cannot attach telemetry: {error}"))
-            .ok()
-    } else {
-        super::telemetry::inherit(
-            sinks.filter(|_| serving),
-            super::telemetry::Kind::Dedicated,
-            Application::Telemetry,
-            &launch.group.name,
-            &mut command,
-            &mut slots,
-        )?
-        .map(|lease| ChildTelemetry::Host { lease })
-    };
+    let telemetry = super::telemetry::inherit(
+        sinks.filter(|_| serving),
+        super::telemetry::Kind::Dedicated,
+        Application::Telemetry,
+        &launch.group.name,
+        &mut command,
+        &mut slots,
+    )?;
     let verified_image = match file {
         ImageFile::Verified(file) => {
             let parent = std::process::id();
@@ -952,8 +901,6 @@ pub(super) fn spawn_child(
 
 mod inspection;
 use inspection::spawn_packed_inspection;
-
-pub(crate) use crate::write_child_network_settings;
 
 #[cfg(test)]
 #[path = "spawn_laws.rs"]

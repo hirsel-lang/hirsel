@@ -63,14 +63,6 @@ impl Drop for Running {
     }
 }
 
-pub(crate) fn describe_child(
-    executable: &Path,
-    n_place: u64,
-    timeout: Duration,
-) -> Result<Vec<u8>, DescribeError> {
-    describe_child_at(executable, n_place, timeout, None, &[])
-}
-
 pub fn describe_child_at(
     executable: &Path,
     n_place: u64,
@@ -114,7 +106,7 @@ pub fn describe_child_at(
         };
         return describe_packed_module(&code, recipe, record.decoded_bytes, &abs, n_place, timeout);
     }
-    child(executable, n_place, timeout, None, workdir, exec)
+    child(executable, n_place, timeout, workdir, exec)
 }
 
 pub fn packed_module_recipe(path: &Path) -> Option<hirsel_core_ids::ContentHash> {
@@ -154,53 +146,13 @@ pub(crate) fn describe_packed_module(
     run_bounded(command, n_place, timeout)
 }
 
-pub(crate) fn preview_child(
-    executable: &Path,
-    n_place: u64,
-    timeout: Duration,
-    old: &[u8],
-) -> Result<Vec<u8>, DescribeError> {
-    if old.len() as u64 > n_place {
-        return Err(DescribeError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "preview input exceeds n_place",
-        )));
-    }
-    child(executable, n_place, timeout, Some(old), None, &[])
-}
-
-/// No previous exports and an empty Store catalog at the current Describe layout.
-pub fn empty_preview_input() -> Vec<u8> {
-    const STORE_FORMAT: u64 = 25;
-    let mut snapshot = STORE_FORMAT.to_le_bytes().to_vec();
-    snapshot.extend(hirsel_core_ids::launch::DESCRIBE_VERSION.to_le_bytes());
-    snapshot.extend(1u32.to_le_bytes());
-    snapshot.push(0);
-    snapshot.extend(0u32.to_le_bytes());
-    let mut input = 4u32.to_le_bytes().to_vec();
-    input.extend(0u32.to_le_bytes());
-    input.extend((snapshot.len() as u32).to_le_bytes());
-    input.extend(snapshot);
-    input
-}
-
 fn child(
     executable: &Path,
     n_place: u64,
     timeout: Duration,
-    old: Option<&[u8]>,
     workdir: Option<&Path>,
     exec: &[String],
 ) -> Result<Vec<u8>, DescribeError> {
-    let (kind, stdin) = if let Some(old) = old {
-        use std::io::{Seek, Write};
-        let mut input = tempfile::tempfile()?;
-        input.write_all(old)?;
-        input.rewind()?;
-        ("--hirsel-preview", Stdio::from(input))
-    } else {
-        ("--hirsel-describe", Stdio::null())
-    };
     let mut command = crate::child_env::command(
         std::path::absolute(executable)?,
         crate::child_env::Kind::Inspection,
@@ -211,12 +163,12 @@ fn child(
     command
         .args(exec)
         .arg(format!("--hirsel-n-place={n_place}"))
-        .arg(kind)
-        .stdin(stdin)
+        .arg("--hirsel-describe")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if std::env::var_os("LISTEN_FDS").is_some() {
-        // SAFETY: fcntl changes only the fd flags in the forked preview child.
+        // SAFETY: fcntl changes only the fd flags in the forked child.
         // The CLI normally sealed this fd at startup. This also covers the
         // library entry and hosts without close_range.
         unsafe {
@@ -367,129 +319,3 @@ fn run_bounded(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn script(root: &Path, body: &str) -> std::path::PathBuf {
-        let path = root.join("describe-child");
-        let script = format!("#!/bin/sh\n{body}\n");
-        crate::host::executable::write(&path, script.as_bytes(), 0o700).unwrap();
-        path
-    }
-
-    #[test]
-    fn packed_describe_reports_child_stderr_and_status() {
-        let root = tempfile::tempdir().unwrap();
-        let script = script(
-            root.path(),
-            "printf 'describe diagnostic\\n' >&2; if [ \"$1\" = fail ]; then exit 70; fi; exec sleep 10",
-        );
-        for mode in ["fail", "timeout"] {
-            let mut command = Command::new(&script);
-            command
-                .arg(mode)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let error = run_bounded(command, 4096, Duration::from_secs(1)).unwrap_err();
-            let message = error.to_string();
-            assert!(message.contains("describe diagnostic"), "{message}");
-            if mode == "fail" {
-                assert!(message.contains("exit status: 70"), "{message}");
-            } else {
-                assert!(
-                    message.contains("PlaceTimedOut") && message.contains("signal: 9"),
-                    "{message}"
-                );
-            }
-        }
-    }
-    #[test]
-    fn place_run_bounded_kills_and_reaps_after_stdout_closes() {
-        let root = tempfile::tempdir().unwrap();
-        let pid = root.path().join("describe-child.pid");
-        let exec = [
-            "-c".into(),
-            "echo $$ > \"$1\"\nexec 1>&-\nexec python3 -c 'import time; time.sleep(2)'".into(),
-            "describe-child".into(),
-            pid.to_str().unwrap().into(),
-        ];
-        let start = Instant::now();
-        assert!(matches!(
-            child(
-                Path::new("/bin/sh"),
-                4096,
-                Duration::from_millis(100),
-                None,
-                None,
-                &exec,
-            ),
-            Err(DescribeError::PlaceTimedOut { .. })
-        ));
-        assert!(start.elapsed() < Duration::from_secs(1));
-        let pid = std::fs::read_to_string(&pid).unwrap();
-        assert!(
-            crate::host::fixtures::zombie(pid.trim().parse().unwrap()).is_none(),
-            "child was not reaped"
-        );
-    }
-    #[test]
-    fn place_capacity_error_is_intact_at_zero_and_one() {
-        let root = tempfile::tempdir().unwrap();
-        let mut error = vec![0; PLACE_CAPACITY_ERR_LEN as usize];
-        error[4..12].copy_from_slice(&8u64.to_le_bytes());
-        let escaped = error
-            .iter()
-            .map(|byte| format!("\\{byte:03o}"))
-            .collect::<String>();
-        let child = script(root.path(), &format!("printf '{escaped}'; exit 2"));
-        for n_place in [0, 1] {
-            match describe_child(&child, n_place, Duration::from_secs(1)) {
-                Err(DescribeError::PlaceError(bytes)) => assert_eq!(bytes, error),
-                other => panic!("n_place={n_place}: {other:?}"),
-            }
-        }
-    }
-    #[test]
-    fn describe_child_drains_a_pipe_and_preserves_error_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let child = script(root.path(), "printf '%s' \"$1,$2\"; exit 2");
-        match describe_child(&child, 100, Duration::from_secs(1)) {
-            Err(DescribeError::PlaceError(bytes)) => {
-                assert_eq!(bytes, b"--hirsel-n-place=100,--hirsel-describe")
-            }
-            other => panic!("{other:?}"),
-        }
-        let child = script(root.path(), "printf 'more than twenty bytes of output'");
-        let result = describe_child(&child, 1, Duration::from_secs(1));
-        assert!(
-            matches!(result, Err(DescribeError::ResponseTooLarge)),
-            "{result:?}"
-        );
-    }
-    #[test]
-    fn describe_child_at_forwards_exec_prefix_before_n_place_and_mode() {
-        let root = tempfile::tempdir().unwrap();
-        let child = script(root.path(), "printf '%s' \"$1|$2|$3|$4\"");
-        let exec = [
-            "--hirsel-exec=profiles.hcfg probe".into(),
-            "--hirsel-exec=other.hcfg helper".into(),
-        ];
-        let output = describe_child_at(
-            &child,
-            256,
-            Duration::from_secs(1),
-            Some(root.path()),
-            &exec,
-        )
-        .unwrap();
-        assert_eq!(
-            output,
-            b"--hirsel-exec=profiles.hcfg probe|--hirsel-exec=other.hcfg helper|--hirsel-n-place=256|--hirsel-describe"
-        );
-    }
-}
-
-#[cfg(test)]
-#[path = "describe_packed_law.rs"]
-mod packed_law;

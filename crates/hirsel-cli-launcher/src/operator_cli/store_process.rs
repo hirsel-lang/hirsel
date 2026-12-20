@@ -1,28 +1,22 @@
 use super::finite::{Failure, RefusalCode};
-use crate::launcher::session::{Reader, Writer, malformed};
+use crate::launcher::session::{Reader, malformed};
 use crate::sealed_store::{
     STORE_BACKUP_CHECKPOINT, STORE_BACKUP_CHECKPOINT_LEN, STORE_BACKUP_OPENER_LEN, Vault,
     refused_detail, store_backup_opener_name,
 };
 use hirsel_core_ids::launch::FIRST_INHERITED_FD;
 use hirsel_core_net::secret_rights::{self, BUCKET_TOOL_CRED, ENTRY_SECRET, SecretRight};
-use hirsel_host_tools::envelope::ExitClass;
 use std::{
-    fs::{DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{File, OpenOptions},
+    io::{self, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            fs::{DirBuilderExt, OpenOptionsExt},
-            process::CommandExt,
-        },
+        unix::{fs::OpenOptionsExt, process::CommandExt},
     },
     path::Path,
     process::{Child, Command, ExitStatus, Output, Stdio},
 };
 use zeroize::Zeroizing;
-
-type Error = Box<dyn std::error::Error>;
 
 pub fn command(
     helper: &str,
@@ -319,17 +313,6 @@ fn open_dir(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// The custody root, created private when missing.
-fn custody_root(custody: &Path) -> io::Result<File> {
-    if !custody.try_exists()? {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(custody)?;
-    }
-    open_dir(custody)
-}
-
 /// The custody root for a helper that only reads it. A missing root is not created: the
 /// helper reads an empty stand-in and reports the custody record absent.
 fn custody_reader(custody: &Path) -> io::Result<(File, Option<tempfile::TempDir>)> {
@@ -498,74 +481,4 @@ pub(crate) fn run_bucket_open(
         return Err(ToolFailure::of(output).into_pitr_failure(true));
     }
     Ok(output.stdout)
-}
-
-pub fn custody_init(custody: &Path, deployment: &str, tenant: &str) -> Result<i32, Error> {
-    let root = custody_root(custody)?;
-    let mut cmd = command("store_tool", &root, &root)?;
-    cmd.arg("custody-init")
-        .arg(shown(custody))
-        .args(["text", deployment, tenant]);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    drop(cmd);
-    let mut keys = child.stdin.take();
-    let mut steps = child.stdout.take().ok_or("store_tool: no stdout")?;
-    // Each step is a u32 length and a CustodyStep: Keys(checkpoint, epoch), then Written(line)
-    // or Refused(field, message).
-    let (mut frame, mut len) = (Vec::new(), [0; 4]);
-    while steps.read_exact(&mut len).is_ok() {
-        frame.clear();
-        let n = u64::from(u32::from_le_bytes(len));
-        (&mut steps).take(n).read_to_end(&mut frame)?;
-        let request = answer(&frame, |r| Ok((r.u32()?, r.bool()?, r.u64()?)));
-        let (Ok((0, checkpoint, epoch)), Some(mut writer)) = (request, keys.take()) else {
-            break;
-        };
-        let publics = match vault_keys(custody, checkpoint, epoch) {
-            Ok(publics) => publics,
-            Err(e) => {
-                drop(writer);
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-        writer.write_all(&publics)?;
-    }
-    drop(keys);
-    let status = child.wait()?;
-    let outcome = answer(&frame, |r| match r.u32()? {
-        1 => Ok(Ok(r.string()?)),
-        2 => Ok(Err((r.option(Reader::string)?, r.string()?))),
-        _ => Err(malformed("custody step")),
-    });
-    match outcome {
-        Ok(Ok(written)) => {
-            println!("{written}");
-            Ok(0)
-        }
-        Ok(Err((field, message))) => {
-            eprintln!("hirsel store: {message}");
-            Ok(if field.is_some() {
-                ExitClass::Invalid
-            } else {
-                ExitClass::Negative
-            }
-            .code())
-        }
-        Err(_) => Ok(status_code(status)),
-    }
-}
-
-/// The public halves of the keys store_tool asked for, as `(Option[Bytes], Bytes)`: the
-/// new signer when `checkpoint`, and the opener for `epoch`.
-fn vault_keys(custody: &Path, checkpoint: bool, epoch: u64) -> Result<Vec<u8>, Error> {
-    let vault = Vault::at(custody);
-    let signer = checkpoint
-        .then(|| vault.make_store_backup_checkpoint())
-        .transpose()?;
-    let mut publics = Writer::default();
-    publics.option(&signer, |w, signer| w.bytes(signer));
-    publics.bytes(&vault.make_store_backup_opener(epoch)?);
-    Ok(publics.0)
 }

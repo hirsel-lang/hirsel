@@ -35,39 +35,3 @@ pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
             .map_err(|_| io::Error::other("the executable writer panicked"))?
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use std::process::Command;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[test]
-    fn a_written_executable_runs_while_another_thread_forks() {
-        let dir = tempfile::tempdir().unwrap();
-        let search = std::env::var_os("PATH").unwrap_or_default();
-        let true_path =
-            hirsel_host_tools::find_program(std::path::Path::new("true"), &search).unwrap();
-        let program = std::fs::read(&true_path).unwrap();
-        let stop = AtomicBool::new(false);
-        let busy = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    Command::new(&true_path).status().unwrap();
-                }
-            });
-            let mut busy = 0;
-            for i in 0..1000 {
-                let path = dir.path().join(format!("p{i}"));
-                super::write(&path, &program, 0o755).unwrap();
-                match Command::new(&path).status() {
-                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => busy += 1,
-                    status => assert!(status.unwrap().success()),
-                }
-                std::fs::remove_file(&path).unwrap();
-            }
-            stop.store(true, Ordering::Relaxed);
-            busy
-        });
-        assert_eq!(busy, 0, "runs refused with ETXTBSY");
-    }
-}

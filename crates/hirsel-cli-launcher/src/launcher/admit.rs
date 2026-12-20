@@ -618,7 +618,6 @@ pub(super) use open_publish::source;
 
 #[path = "envelope.rs"]
 mod envelope;
-pub(crate) use envelope::launcher_envelope;
 pub use envelope::read_envelope;
 pub use envelope::write_envelope;
 
@@ -846,10 +845,6 @@ impl Admission {
 #[cfg(test)]
 #[path = "test_installation.rs"]
 pub(in crate::launcher) mod test_installation;
-
-#[cfg(test)]
-#[path = "publication_receipt_law.rs"]
-mod receipt_law;
 
 #[path = "admission_summary.rs"]
 mod admission_summary;

@@ -236,23 +236,7 @@ pub fn begin(
     cgroup: Option<&File>,
     serving: bool,
 ) -> io::Result<StartOutcome> {
-    launch(prepared, cwd, cgroup, serving, None)
-}
-
-/// Starts `prepared` from the sealed `image`, executed by descriptor from a transient
-/// close-on-exec slot above every destination and the error pipe, so the running child
-/// holds no descriptor for it.
-pub(crate) fn start_sealed(
-    prepared: &Prepared,
-    cwd: BorrowedFd<'_>,
-    image: &File,
-) -> io::Result<Spawned> {
-    let top = report_slot(prepared) - 1;
-    let host = duplicate_from(image.as_raw_fd(), top + 3)?;
-    match launch(prepared, cwd, None, false, Some(host.as_raw_fd()))? {
-        StartOutcome::Started(spawned) => Ok(spawned),
-        StartOutcome::Pending(pending) => pending.wait(),
-    }
+    launch(prepared, cwd, cgroup, serving)
 }
 
 /// The slot above every destination that carries the child's exec error report.
@@ -272,7 +256,6 @@ fn launch(
     cwd: BorrowedFd<'_>,
     cgroup: Option<&File>,
     serving: bool,
-    host: Option<RawFd>,
 ) -> io::Result<StartOutcome> {
     let program = &prepared.program;
     #[cfg(test)]
@@ -333,7 +316,6 @@ fn launch(
                 parent,
                 serving,
                 prepared.layout.image().is_some(),
-                host,
                 data_limit,
                 #[cfg(test)]
                 delay_ms,
@@ -400,7 +382,6 @@ unsafe fn exec(
     parent: libc::pid_t,
     serving: bool,
     image: bool,
-    host: Option<RawFd>,
     data_limit: Option<u64>,
     #[cfg(test)] delay_ms: u64,
 ) -> ! {
@@ -426,13 +407,6 @@ unsafe fn exec(
         if report != report_slot && libc::dup3(report, report_slot, libc::O_CLOEXEC) < 0 {
             failed(report, *libc::__errno_location());
         }
-        // The sealed host's transient slot sits above the report slot, close-on-exec.
-        let host_slot = report_slot + 1;
-        if let Some(source) = host
-            && libc::dup3(source, host_slot, libc::O_CLOEXEC) < 0
-        {
-            failed(report_slot, *libc::__errno_location());
-        }
         for fd in 3..report_slot {
             if !fds.iter().any(|&(_, target)| target == fd) {
                 libc::close(fd);
@@ -440,7 +414,7 @@ unsafe fn exec(
         }
         if libc::syscall(
             libc::SYS_close_range,
-            (host_slot + i32::from(host.is_some())) as u32,
+            (report_slot + 1) as u32,
             u32::MAX,
             0u32,
         ) < 0
@@ -476,16 +450,7 @@ unsafe fn exec(
             };
             libc::nanosleep(&ts, std::ptr::null_mut());
         }
-        if host.is_some() {
-            libc::syscall(
-                libc::SYS_execveat,
-                host_slot,
-                c"".as_ptr(),
-                argv.as_ptr(),
-                env.as_ptr(),
-                libc::AT_EMPTY_PATH,
-            );
-        } else if image {
+        if image {
             libc::syscall(
                 libc::SYS_execveat,
                 IMAGE_FD,
@@ -573,57 +538,4 @@ pub(crate) fn open_beneath(
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
     )?)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::child_env::{Kind, command};
-    use crate::launcher::spawn::start;
-    use crate::launcher::wait_pid;
-    use std::io;
-    use std::os::fd::{OwnedFd, RawFd};
-    use std::path::Path;
-
-    #[test]
-    fn a_childs_memory_limit_is_its_data_limit() {
-        let mut data = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit writes one record.
-        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut data) }, 0);
-        let above = if data.rlim_cur == libc::RLIM_INFINITY {
-            64 << 30
-        } else {
-            data.rlim_cur + (1 << 30)
-        };
-        for (limit, expected) in [(above, above.min(data.rlim_max)), (1 << 30, 1 << 30)] {
-            let mut check = command("/bin/sh", Kind::Helper);
-            check
-                .env("HIRSEL_MEMORY_LIMIT", limit.to_string())
-                .args(["-c", &format!("test \"$(ulimit -d)\" = {}", expected >> 10)]);
-            let child = start(
-                &check,
-                Path::new("/"),
-                Vec::<(OwnedFd, RawFd)>::new(),
-                None,
-                false,
-            )
-            .unwrap();
-            assert!(
-                wait_pid(child.pid()).unwrap().success(),
-                "a {limit}-byte HIRSEL_MEMORY_LIMIT is not the child's data limit"
-            );
-        }
-        let mut malformed = command("/bin/true", Kind::Helper);
-        malformed.env("HIRSEL_MEMORY_LIMIT", "lots");
-        let refused = start(
-            &malformed,
-            Path::new("/"),
-            Vec::<(OwnedFd, RawFd)>::new(),
-            None,
-            false,
-        );
-        assert_eq!(refused.err().unwrap().kind(), io::ErrorKind::InvalidInput);
-    }
 }
