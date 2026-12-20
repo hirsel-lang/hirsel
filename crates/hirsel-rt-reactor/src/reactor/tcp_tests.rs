@@ -32,29 +32,30 @@ fn tcp_settings_and_busy_poll_us_parsing() {
         b"host_v1.Network(net: Some(NetSettings(busy_poll_us: Some(50001))))",
     );
     assert_eq!(
-        over,
-        Err(SettingsRefusal::Range {
+        over.unwrap_err(),
+        SettingsRefusal::Range {
             field: "host.net.busy_poll_us",
             value: 50_001,
             min: 0,
             max: 50_000,
-        })
+        }
     );
 }
 
 #[test]
 fn tcp_kernel_allowance_reserves_refuses_and_refunds_across_socket_transfer() {
-    let allowance = Arc::new(TcpKernelAllowance::new(2_097_152, 131_072, 16_384));
+    static ALLOWANCE: TcpKernelAllowance = TcpKernelAllowance::new(2_097_152, 131_072, 16_384);
+    let allowance = &ALLOWANCE;
     assert_eq!(allowance.available(), 2_097_152);
 
-    assert!(TcpKernelAllowance::reserve_arc(&allowance, 1_500_000, 1_000_000).is_none());
+    assert!(allowance.reserve(1_500_000, 1_000_000).is_none());
     assert_eq!(allowance.available(), 2_097_152);
 
-    let zero = Arc::new(TcpKernelAllowance::new(0, 1, 0));
-    assert!(TcpKernelAllowance::reserve_arc(&zero, 0, 0).is_none());
-    assert!(TcpKernelAllowance::reserve_arc(&zero, 4096, 4096).is_none());
+    static ZERO: TcpKernelAllowance = TcpKernelAllowance::new(0, 1, 0);
+    assert!(ZERO.reserve(0, 0).is_none());
+    assert!(ZERO.reserve(4096, 4096).is_none());
 
-    let charge = TcpKernelAllowance::reserve_arc(&allowance, 65_536, 32_768).unwrap();
+    let charge = allowance.reserve(65_536, 32_768).unwrap();
     assert_eq!(charge.bytes(), 98_304);
     assert_eq!(allowance.available(), 2_097_152 - 98_304);
 
@@ -88,7 +89,7 @@ fn tcp_kernel_allowance_reserves_refuses_and_refunds_across_socket_transfer() {
     assert_eq!(allowance.available(), 2_097_152);
 
     let (sock2, _peer2) = UnixStream::pair().unwrap();
-    let charge2 = TcpKernelAllowance::reserve_arc(&allowance, 0, 0).unwrap();
+    let charge2 = allowance.reserve(0, 0).unwrap();
     assert_eq!(charge2.bytes(), 131_072 + 16_384);
     assert_eq!(allowance.available(), 2_097_152 - 147_456);
     let key2 = source.insert(sock2.into()).unwrap();
@@ -111,15 +112,18 @@ fn default_tcp_kernel_bytes_admits_high_concurrency_without_exhaustion() {
     const SIMULTANEOUS_SOCKETS: usize = 4_096;
 
     let default = NetworkSettings::read(b"host_v1.Network()").unwrap();
-    let allowance = Arc::new(TcpKernelAllowance::new(
-        default.tcp.kernel_bytes,
-        LINUX_DEFAULT_RECV,
-        LINUX_DEFAULT_SEND,
-    ));
+    static ALLOWANCE: OnceLock<TcpKernelAllowance> = OnceLock::new();
+    let allowance = ALLOWANCE.get_or_init(|| {
+        TcpKernelAllowance::new(
+            default.tcp.kernel_bytes,
+            LINUX_DEFAULT_RECV,
+            LINUX_DEFAULT_SEND,
+        )
+    });
 
     let mut charges = Vec::with_capacity(SIMULTANEOUS_SOCKETS);
     for idx in 0..SIMULTANEOUS_SOCKETS {
-        let charge = TcpKernelAllowance::reserve_arc(&allowance, 0, 0).unwrap_or_else(|| {
+        let charge = allowance.reserve(0, 0).unwrap_or_else(|| {
             panic!(
                 "default host.tcp.kernel_bytes ({}) exhausted at socket {} (need > 1,200 simultaneous Linux sockets)",
                 default.tcp.kernel_bytes,
@@ -197,44 +201,47 @@ fn timestamp_settings_parsing_and_bounds() {
     );
 
     assert_eq!(
-        NetworkSettings::read(b"host_v1.Network(net: Some(NetSettings(tx_stamp_queue: Some(15))))",),
-        Err(SettingsRefusal::Range {
+        NetworkSettings::read(b"host_v1.Network(net: Some(NetSettings(tx_stamp_queue: Some(15))))",).unwrap_err(),
+        SettingsRefusal::Range {
             field: "host.net.tx_stamp_queue",
             value: 15,
             min: 16,
             max: 4096,
-        })
+        }
     );
     assert_eq!(
         NetworkSettings::read(
             b"host_v1.Network(net: Some(NetSettings(tx_stamp_queue: Some(4097))))",
-        ),
-        Err(SettingsRefusal::Range {
+        )
+        .unwrap_err(),
+        SettingsRefusal::Range {
             field: "host.net.tx_stamp_queue",
             value: 4097,
             min: 16,
             max: 4096,
-        })
+        }
     );
     assert_eq!(
-        NetworkSettings::read(b"host_v1.Network(net: Some(NetSettings(tx_stamp_batch: Some(0))))",),
-        Err(SettingsRefusal::Range {
+        NetworkSettings::read(b"host_v1.Network(net: Some(NetSettings(tx_stamp_batch: Some(0))))",)
+            .unwrap_err(),
+        SettingsRefusal::Range {
             field: "host.net.tx_stamp_batch",
             value: 0,
             min: 1,
             max: 256,
-        })
+        }
     );
     assert_eq!(
         NetworkSettings::read(
             b"host_v1.Network(net: Some(NetSettings(tx_stamp_batch: Some(257))))",
-        ),
-        Err(SettingsRefusal::Range {
+        )
+        .unwrap_err(),
+        SettingsRefusal::Range {
             field: "host.net.tx_stamp_batch",
             value: 257,
             min: 1,
             max: 256,
-        })
+        }
     );
 }
 

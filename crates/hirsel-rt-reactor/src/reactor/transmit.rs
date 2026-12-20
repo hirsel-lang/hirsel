@@ -1,9 +1,4 @@
 //! Ordinary SEND and SEND_ZC share one operation-id table and CQE dispatcher.
-//! A SEND result owns the exact accepted prefix. In particular a one-byte
-//! WebSocket send commits its public opcode only on a result of one. An
-//! ordinary slot is released after the result and the caller's claim. A
-//! cancelled operation keeps its slot until the original CQE arrives.
-//!
 //! The ring owns every slot whose bytes the kernel may still read. A slot
 //! counts the sends it has in the kernel (`outstanding`) and the zero-copy
 //! notifications still owed for them (`notifs`), and its bytes are reused or
@@ -52,7 +47,6 @@ pub(super) const TRIM: std::time::Duration = std::time::Duration::from_secs(1);
 struct Entry {
     bytes: Box<[u8]>,
     registered: bool,
-    keep: bool,
     outstanding: u8,
     notifs: usize,
     held: bool,
@@ -123,14 +117,10 @@ unsafe impl Send for TxSlot {}
 
 impl Poller {
     pub fn tx_slot(self: &Arc<Self>, len: usize) -> Option<TxSlot> {
-        self.allocate_tx(len, true)
-    }
-
-    fn allocate_tx(self: &Arc<Self>, len: usize, zero_copy: bool) -> Option<TxSlot> {
         let Backend::Uring(ring) = &self.backend else {
             return None;
         };
-        if zero_copy && !ring.zc {
+        if !ring.zc {
             return None;
         }
         // Open the secondary completion ring lazily before locking `tx` so
@@ -140,7 +130,7 @@ impl Poller {
         let index = match table
             .idle
             .iter()
-            .position(|&i| zero_copy && table.entries[i as usize].bytes.len() == len)
+            .position(|&i| table.entries[i as usize].bytes.len() == len)
         {
             Some(at) => table.idle.swap_remove(at),
             None => {
@@ -156,9 +146,7 @@ impl Poller {
                 };
                 let entry = &mut table.entries[index as usize];
                 entry.bytes = vec![0; len].into_boxed_slice();
-                entry.keep = zero_copy;
-                entry.registered =
-                    zero_copy && index < REGISTERED && ring.register(index, &mut entry.bytes);
+                entry.registered = index < REGISTERED && ring.register(index, &mut entry.bytes);
                 index
             }
         };
@@ -178,33 +166,6 @@ impl Poller {
         })
     }
 
-    /// Queue one ordinary SEND on the watched socket. The owner flushes all
-    /// ready sends together on its next turn. Other threads wake that owner.
-    pub fn queue_send(
-        self: &Arc<Self>,
-        tag: u64,
-        prefix: &[u8],
-        tail: &[u8],
-        owner: bool,
-    ) -> io::Result<TxSlot> {
-        let len = prefix
-            .len()
-            .saturating_add(tail.len())
-            .min(i32::MAX as usize);
-        let mut slot = self
-            .allocate_tx(len, false)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOBUFS))?;
-        let first = prefix.len().min(len);
-        let bytes = slot.bytes();
-        bytes[..first].copy_from_slice(&prefix[..first]);
-        bytes[first..].copy_from_slice(&tail[..len - first]);
-        slot.queue(tag, 0..len, false)?;
-        if !owner {
-            self.wake();
-        }
-        Ok(slot)
-    }
-
     pub fn tx_notifications(&self) -> (u64, u64) {
         match &self.backend {
             Backend::Uring(ring) => {
@@ -222,19 +183,6 @@ impl TxSlot {
             Backend::Uring(ring) => ring,
             Backend::Epoll { .. } => unreachable!(),
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn bytes(&mut self) -> &mut [u8] {
-        assert!(!self.submitted, "a sent slot's bytes belong to the kernel");
-        self.unsubmitted(0)
     }
 
     /// A suffix that has never been part of a send. Earlier bytes can still
@@ -329,10 +277,6 @@ impl TxSlot {
         }
     }
 
-    pub fn take_result(&mut self) -> Option<i32> {
-        self.ring().tx().entries[self.index as usize].result.take()
-    }
-
     /// Ask the kernel to end this slot's send now. Its answer (a partial
     /// count or `-ECANCELED`) arrives as any other.
     pub fn cancel(&self) {
@@ -372,8 +316,8 @@ impl Drop for TxSlot {
         if table.entries[self.index as usize].busy() {
             return;
         }
-        let first = table.entries[self.index as usize].keep && table.idle.is_empty();
-        ring.recycle(&mut table, self.index);
+        let first = table.idle.is_empty();
+        table.idle.push(self.index);
         drop(table);
         // A turn already blocked on another thread chose its timeout with no
         // slot kept; wake it so it bounds the wait for the trim.
@@ -423,17 +367,6 @@ impl Uring {
         };
         // SAFETY: an empty entry names no memory.
         let _ = unsafe { completion.ring.update_buffer(index, iov) };
-    }
-
-    fn recycle(&self, table: &mut Table, index: u32) {
-        let entry = &mut table.entries[index as usize];
-        entry.result = None;
-        if entry.keep {
-            table.idle.push(index);
-        } else {
-            entry.bytes = Box::default();
-            table.free.push(index);
-        }
     }
 
     pub(super) fn tx_kept(&self) -> bool {
@@ -502,7 +435,7 @@ impl Uring {
             table.notified += 1;
             table.copied += u64::from(copied);
             if !held && !busy {
-                self.recycle(&mut table, index);
+                table.idle.push(index);
             }
             return held.then_some(tag);
         }
@@ -567,7 +500,7 @@ impl Uring {
         entry.result = Some(result);
         let (held, tag, busy) = (entry.held, entry.tag, entry.busy());
         if !held && !busy {
-            self.recycle(&mut table, index);
+            table.idle.push(index);
         }
         held.then_some(tag)
     }
@@ -657,8 +590,8 @@ mod tests {
                 CancelAfterSubmit,
                 LateAfterDrop,
             ] {
-                let mut slot = poller.allocate_tx(8, zc).unwrap();
-                slot.bytes().copy_from_slice(b"abcdefgh");
+                let mut slot = poller.tx_slot(8).unwrap();
+                slot.unsubmitted(0).copy_from_slice(b"abcdefgh");
                 slot.queue(tag, 0..8, zc).unwrap();
                 let index = slot.index;
                 let id = ring.tx().entries[index as usize].send_id;
@@ -691,9 +624,8 @@ mod tests {
                         (!detached).then_some(tag)
                     );
                 }
-                if let Some(mut claim) = claim {
-                    assert_eq!(claim.take_result(), Some(result));
-                    assert_eq!(claim.take_result(), None);
+                if let Some(claim) = claim {
+                    assert_eq!(claim.state(), TxState::Sent(result));
                 }
                 let released = || {
                     let table = ring.tx();
@@ -711,12 +643,12 @@ mod tests {
                     assert_eq!(ring.tx_complete(id, 0, 8), None);
                 }
                 assert_eq!(released(), 1, "{zc} {end:?}");
-                let mut next = poller.allocate_tx(8, zc).unwrap();
+                let mut next = poller.tx_slot(8).unwrap();
                 assert_eq!(next.index, index);
-                next.bytes().fill(0xaa);
+                next.unsubmitted(0).fill(0xaa);
                 assert_eq!(ring.tx_complete(id, 8, 0), None);
-                assert_eq!(next.take_result(), None);
-                assert_eq!(next.bytes(), &[0xaa; 8]);
+                assert_eq!(next.state(), TxState::Filling);
+                assert_eq!(next.unsubmitted(0), &[0xaa; 8]);
             }
         }
     }
@@ -741,8 +673,8 @@ mod tests {
             (false, false, true),
         ] {
             let case = format!("{notif} {early} {cancel}");
-            let mut slot = poller.allocate_tx(8, true).unwrap();
-            slot.bytes().copy_from_slice(b"abcdefgh");
+            let mut slot = poller.tx_slot(8).unwrap();
+            slot.unsubmitted(0).copy_from_slice(b"abcdefgh");
             slot.queue(tag, 0..8, true).unwrap();
             let index = slot.index as usize;
             let id = ring.tx().entries[index].send_id;
@@ -756,7 +688,7 @@ mod tests {
             assert_eq!(ring.tx().refused, refused + 1, "{case}");
             if cancel {
                 assert_eq!(answer, Some(tag), "{case}");
-                assert_eq!(slot.take_result(), Some(-libc::ECANCELED), "{case}");
+                assert_eq!(slot.state(), TxState::Sent(-libc::ECANCELED), "{case}");
                 assert_eq!(ring.tx().entries[index].send_id, id, "{case}");
             } else {
                 assert_eq!(answer, None, "{case}");
@@ -774,7 +706,7 @@ mod tests {
                     assert!(!slot.released(), "{case}");
                     assert_eq!(ring.tx_complete(id, 0, NOTIF), Some(tag));
                 }
-                assert_eq!(slot.take_result(), Some(8), "{case}");
+                assert_eq!(slot.state(), TxState::Sent(8), "{case}");
             }
             if cancel && notif {
                 assert!(!slot.released(), "{case}");
@@ -795,12 +727,13 @@ mod tests {
         let mut sent = 0;
         let mut received = vec![0; message.len()];
         while sent < message.len() {
-            let mut slot = poller
-                .queue_send(tag, &message[sent..sent + 1], &message[sent + 1..], true)
-                .unwrap();
+            let len = message.len() - sent;
+            let mut slot = poller.tx_slot(len).unwrap();
+            slot.unsubmitted(0).copy_from_slice(&message[sent..]);
+            slot.queue(tag, 0..len, false).unwrap();
             let count = loop {
                 sockets.poll(Some(10_000_000), |_| {}).unwrap();
-                if let Some(count) = slot.take_result() {
+                if let TxState::Sent(count) = slot.state() {
                     break count;
                 }
             };

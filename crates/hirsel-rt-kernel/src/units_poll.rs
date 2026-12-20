@@ -111,7 +111,7 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
             }
         }
     } else {
-        let timeout_ns = if io.poller.udp_due() || io.poller.readiness_sends_due() {
+        let timeout_ns = if io.poller.udp_due() {
             Some(0)
         } else {
             timeout_ns
@@ -122,7 +122,7 @@ fn poll_slot_into(p: &Pool, ix: usize, timeout_ns: Option<u64>, evs: &mut [Event
             timeout_ns,
         );
         slot.last_poll.store(now(), Ordering::Relaxed);
-        io.poller.finish_readiness_turn(evs, n)
+        io.poller.dispatch_udp_slot(&mut evs[..n])
     };
     let mut published = 0;
     let mut preferred = None;
@@ -384,8 +384,7 @@ pub fn check_slot(p: &Pool, ix: usize) {
     let due = if p.pollers.choice().reactor().completes_files() {
         poller.due()
     } else {
-        poller.readiness_sends_due()
-            || poller.udp_due()
+        poller.udp_due()
             || (p.net_used.load(Ordering::Relaxed) && {
                 let t = turn_now();
                 sampled = Some(t);

@@ -59,7 +59,8 @@ SUITES = {
         "tests::an_eight_mib_limit_cannot_allow_a_nine_mib_allocation",
     )),
     "hirsel-rt-reactor": ("--lib", (
-        "reactor::socket_send::tests::socket_send_buffer_law",
+        "reactor::tests::a_writer_parked_beside_a_waiting_reader_is_woken_alone",
+        "reactor::tests::a_send_after_an_abandoned_one_closes_without_a_reset",
     )),
     "hirsel-core-rt": RUNTIME_TESTS,
 }

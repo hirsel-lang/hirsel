@@ -11,7 +11,7 @@ mod members;
 mod receive;
 mod send;
 mod socket;
-pub use members::{MemberProducer, MemberReader, WriterList, member_queue};
+pub(crate) use members::{MemberProducer, MemberReader, WriterList, member_queue};
 pub use receive::{Captured, ReceivePool};
 pub use send::Window;
 pub use socket::Socket;
@@ -20,12 +20,6 @@ pub use socket::Socket;
 pub struct TurnBudget {
     datagrams: usize,
     bytes: usize,
-}
-
-impl Default for TurnBudget {
-    fn default() -> Self {
-        crate::reactor::default_udp_budget()
-    }
 }
 
 impl TurnBudget {
@@ -46,7 +40,7 @@ impl TurnBudget {
     /// Datagrams one receive may capture: each could fill a slot's payload room. Capture
     /// charges nothing; a datagram's bytes are charged once, when [`Self::dispatch`] hands
     /// it on, whether it was captured this turn or carried over from an earlier one.
-    pub fn read_limit(&self, free: usize, options: Options) -> usize {
+    fn read_limit(&self, free: usize, options: Options) -> usize {
         free.min(self.datagrams)
             .min(self.bytes / options.payload_room())
     }

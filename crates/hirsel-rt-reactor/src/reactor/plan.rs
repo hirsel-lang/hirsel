@@ -71,7 +71,7 @@ pub struct TimestampSettings {
 }
 
 impl TimestampSettings {
-    pub const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         hw_timestamps: false,
         tx_stamp_queue: TX_STAMP_QUEUE,
         tx_stamp_batch: TX_STAMP_BATCH,
@@ -84,6 +84,13 @@ pub(super) struct TurnPlan {
     pub(super) udp_bytes: u32,
     pub(super) groups_first: bool,
     pub(super) group_measure: bool,
+}
+
+#[cfg(test)]
+impl Default for crate::udp::TurnBudget {
+    fn default() -> Self {
+        Self::new(UDP_BATCH, UDP_BYTES)
+    }
 }
 
 impl TurnPlan {
@@ -108,32 +115,6 @@ pub(super) struct NetworkSettings {
     pub(super) timestamps: TimestampSettings,
     pub(super) backend: UdpBackend,
 }
-
-impl PartialEq for NetworkSettings {
-    fn eq(&self, other: &Self) -> bool {
-        fn tls(settings: Option<&host_v1::TlsSettings>) -> (Option<u32>, Option<u32>, Option<u32>) {
-            settings.map_or((None, None, None), |settings| {
-                (
-                    settings.alpn_count,
-                    settings.ticket_cache,
-                    settings.committed_ciphertext,
-                )
-            })
-        }
-        self.turn == other.turn
-            && self.completions == other.completions
-            && self.imds_ttl_s == other.imds_ttl_s
-            && tls(self.tls.as_ref()) == tls(other.tls.as_ref())
-            && self.udp == other.udp
-            && self.tcp == other.tcp
-            && self.busy_poll_us == other.busy_poll_us
-            && self.udp_dscp == other.udp_dscp
-            && self.timestamps == other.timestamps
-            && self.backend == other.backend
-    }
-}
-
-impl Eq for NetworkSettings {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SettingsRefusal {
@@ -373,7 +354,7 @@ pub struct ReactorPlan {
 }
 
 impl ReactorPlan {
-    pub const DEFAULT: Self = Self::for_batch(COMPLETIONS);
+    pub(super) const DEFAULT: Self = Self::for_batch(COMPLETIONS);
 
     pub const fn readiness(why: Fallback) -> Self {
         Self {
@@ -471,7 +452,7 @@ impl std::fmt::Display for Choice {
 }
 
 impl Poller {
-    pub fn has_completion_ring(&self) -> bool {
+    pub(super) fn has_completion_ring(&self) -> bool {
         match &self.backend {
             #[cfg(target_os = "linux")]
             super::Backend::Uring(ring) => ring.completion().is_some(),
@@ -492,7 +473,9 @@ impl SlotPollers {
         };
         pool.places
             .get_or_init(|| {
-                pool.get(0)?.add(fd, super::PLACES_READY, false).ok()?;
+                pool.try_slot_ref(0)?
+                    .add(fd, super::PLACES_READY, false)
+                    .ok()?;
                 Some(ready)
             })
             .is_some()
@@ -514,16 +497,8 @@ impl SlotPollers {
         self.choice
     }
 
-    pub fn len(&self) -> usize {
-        self.pollers.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pollers.is_empty()
-    }
-
-    pub fn get(&self, ix: usize) -> Option<&Arc<Poller>> {
-        self.pollers.get(ix)?.get()
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = Option<Arc<Poller>>> + '_ {
+        self.pollers.iter().map(|slot| slot.get().cloned())
     }
 
     pub(super) fn slot_ref(&self, ix: usize) -> &Arc<Poller> {

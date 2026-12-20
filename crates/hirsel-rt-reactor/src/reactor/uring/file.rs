@@ -613,21 +613,7 @@ impl FileRing {
         Ok(completed)
     }
 
-    /// Choose `WRITE_FIXED` for a borrowed prefix (including a short-write
-    /// remainder) of either registered buffer, and `WRITE` for ordinary bytes.
-    pub fn write_entry(&self, fd: RawFd, bytes: &[u8], offset: u64) -> squeue::Entry {
-        self.issuer().write_entry(fd, bytes, offset)
-    }
-
-    pub fn register_buffers(&self, buffers: &FileBuffers) -> io::Result<()> {
-        self.issuer().register_buffers(buffers)
-    }
-
-    pub fn register_write(&self, buffers: &FileBuffers, bytes: &[u8]) -> io::Result<()> {
-        self.issuer().register_write(buffers, bytes)
-    }
-
-    pub fn drain(&self) -> io::Result<()> {
+    fn drain(&self) -> io::Result<()> {
         self.check_owner();
         while self.files.has_pending() {
             self.drive(true)?;
@@ -754,7 +740,7 @@ mod tests {
         pair.buffer(0).fill(0x3c);
         // Registration pins the buffers, so a memory-lock limit can refuse
         // it; the writes then name the bytes directly.
-        let registered = ring.register_buffers(&pair).is_ok();
+        let registered = ring.issuer().register_buffers(&pair).is_ok();
         let code = if registered {
             opcode::WriteFixed::CODE
         } else {
@@ -775,7 +761,7 @@ mod tests {
                 0,
                 "LOCK_EX failed at iter {iter}"
             );
-            let write = ring.write_entry(fd, pair.buffer(0), 0);
+            let write = ring.issuer().write_entry(fd, pair.buffer(0), 0);
             assert_eq!(write.get_opcode(), u32::from(code));
             assert_eq!(run_one(&ring, write).unwrap(), 4096);
             // Close via libc::close without entering the FileRing again: under

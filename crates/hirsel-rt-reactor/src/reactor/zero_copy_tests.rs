@@ -142,7 +142,7 @@ fn overflow_burst(no_pins: bool) {
     };
     for _ in 0..SENDS {
         let mut slot = poller.tx_slot(1).unwrap();
-        slot.bytes()[0] = b'a';
+        slot.unsubmitted(0)[0] = b'a';
         slot.send(tag, 0..1).unwrap();
         assert!(matches!(slot.state(), TxState::Sending));
     }
@@ -209,7 +209,7 @@ fn cancelled_send(
     peer: &std::net::TcpStream,
 ) -> TxSlot {
     let mut slot = poller.tx_slot(SLOT).unwrap();
-    slot.bytes().fill(b'a');
+    slot.unsubmitted(0).fill(b'a');
     slot.send(tag, 0..SLOT).unwrap();
     // The send takes what the window allows and then waits. A zero-copy
     // send the kernel refuses to pin takes its bytes only once sent again
@@ -254,7 +254,7 @@ fn refill(poller: &Arc<Poller>) -> Vec<TxSlot> {
     (0..4)
         .map(|_| {
             let mut slot = poller.tx_slot(SLOT).unwrap();
-            slot.bytes().fill(b'b');
+            slot.unsubmitted(0).fill(b'b');
             slot
         })
         .collect()
@@ -367,7 +367,7 @@ fn a_ring_that_stopped_sending_frees_its_slots() {
         unreachable!()
     };
     let mut slot = poller.tx_slot(1024).unwrap();
-    slot.bytes().fill(b'a');
+    slot.unsubmitted(0).fill(b'a');
     slot.send(tag, 0..1024).unwrap();
     drop(slot);
     // A zero-copy send's result and notification, or a refused one's, its

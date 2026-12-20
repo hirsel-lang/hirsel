@@ -739,9 +739,7 @@ pub(super) fn new_pool_with_dedicated(
     let total_slots = plan.total_slots();
     let generation =
         u32::try_from(NEXT_GENERATION.load(Ordering::Acquire)).map_err(|_| "UnitIdSpace")?;
-    let slots = (0..pollers.len())
-        .map(|ix| Slot::new(pollers.get(ix).cloned()))
-        .collect();
+    let slots = pollers.slots().map(Slot::new).collect();
     let workers = if lazy_workers {
         WorkerSpawner::lazy(w)
     } else {

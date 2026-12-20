@@ -3,7 +3,7 @@ use hirsel_core_net::tcp_options::TcpOptions;
 use std::{
     io,
     sync::{
-        Arc, OnceLock,
+        OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -14,14 +14,9 @@ pub struct TcpKernelAllowance {
     defaults: (u64, u64),
 }
 
-enum AllowanceRef {
-    Static(&'static TcpKernelAllowance),
-    Owned(Arc<TcpKernelAllowance>),
-}
-
 /// RAII reservation against a [`TcpKernelAllowance`]; refunds atomically on drop.
 pub struct TcpKernelCharge {
-    allowance: AllowanceRef,
+    allowance: &'static TcpKernelAllowance,
     bytes: u64,
 }
 
@@ -70,7 +65,7 @@ impl TcpSocketState {
 }
 
 impl TcpKernelAllowance {
-    pub fn new(bytes: u64, default_recv: u64, default_send: u64) -> Self {
+    pub(crate) const fn new(bytes: u64, default_recv: u64, default_send: u64) -> Self {
         Self {
             limit: bytes,
             left: AtomicU64::new(bytes),
@@ -97,7 +92,7 @@ impl TcpKernelAllowance {
         Ok(ALLOWANCE.get_or_init(|| Self::new(bytes, recv, send)))
     }
 
-    fn try_reserve(&self, recv_bytes: u32, send_bytes: u32) -> Option<u64> {
+    pub fn reserve(&'static self, recv_bytes: u32, send_bytes: u32) -> Option<TcpKernelCharge> {
         let recv = if recv_bytes == 0 {
             self.defaults.0
         } else {
@@ -117,26 +112,9 @@ impl TcpKernelAllowance {
                 left.checked_sub(needed)
             })
             .ok()?;
-        Some(needed)
-    }
-
-    pub fn reserve(&'static self, recv_bytes: u32, send_bytes: u32) -> Option<TcpKernelCharge> {
-        let bytes = self.try_reserve(recv_bytes, send_bytes)?;
         Some(TcpKernelCharge {
-            allowance: AllowanceRef::Static(self),
-            bytes,
-        })
-    }
-
-    pub fn reserve_arc(
-        this: &Arc<Self>,
-        recv_bytes: u32,
-        send_bytes: u32,
-    ) -> Option<TcpKernelCharge> {
-        let bytes = this.try_reserve(recv_bytes, send_bytes)?;
-        Some(TcpKernelCharge {
-            allowance: AllowanceRef::Owned(Arc::clone(this)),
-            bytes,
+            allowance: self,
+            bytes: needed,
         })
     }
 
@@ -147,24 +125,17 @@ impl TcpKernelAllowance {
     pub fn limit(&self) -> u64 {
         self.limit
     }
-
-    pub fn defaults(&self) -> (u64, u64) {
-        self.defaults
-    }
 }
 
+#[cfg(test)]
 impl TcpKernelCharge {
-    pub fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
 }
 
 impl Drop for TcpKernelCharge {
     fn drop(&mut self) {
-        let allowance = match &self.allowance {
-            AllowanceRef::Static(a) => *a,
-            AllowanceRef::Owned(a) => a.as_ref(),
-        };
-        allowance.left.fetch_add(self.bytes, Ordering::Relaxed);
+        self.allowance.left.fetch_add(self.bytes, Ordering::Relaxed);
     }
 }

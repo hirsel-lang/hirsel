@@ -94,7 +94,7 @@ fn refused_submit_keeps_a_closed_socket_until_consumed() {
     };
     let owner = Arc::downgrade(&sockets.record(key).fd);
     let mut slot = poller.tx_slot(1).unwrap();
-    slot.bytes()[0] = b'x';
+    slot.unsubmitted(0)[0] = b'x';
 
     ring.refuse_submit.store(true, Relaxed);
     sockets.arm(key, false, 17).unwrap();
@@ -715,21 +715,21 @@ fn uring_probe_is_cached_once_and_completion_ring_opens_lazily() {
 #[test]
 fn slot_pollers_opens_only_slot_zero_until_needed() {
     let readiness = super::slot_readiness_pollers(8, || None).unwrap();
-    assert_eq!(readiness.len(), 8);
+    assert_eq!(readiness.slots().len(), 8);
     assert_eq!(readiness.opened_count(), 1);
-    assert!(readiness.get(0).is_some());
-    assert!(readiness.get(1).is_none());
+    assert!(readiness.try_slot_ref(0).is_some());
+    assert!(readiness.try_slot_ref(1).is_none());
     assert!(!readiness.any_completion_ring_open());
 
     let slot3 = readiness.get_or_init(3).unwrap();
     assert_eq!(readiness.opened_count(), 2);
-    assert!(Arc::ptr_eq(&slot3, readiness.get(3).unwrap()));
-    assert!(readiness.get(2).is_none());
+    assert!(Arc::ptr_eq(&slot3, readiness.try_slot_ref(3).unwrap()));
+    assert!(readiness.try_slot_ref(2).is_none());
 
     let live = super::slot_pollers(8, ReactorPlan::DEFAULT, || None).unwrap();
-    assert_eq!(live.len(), 8);
+    assert_eq!(live.slots().len(), 8);
     assert_eq!(live.opened_count(), 1);
-    assert!(live.get(0).is_some());
-    assert!(live.get(1).is_none());
+    assert!(live.try_slot_ref(0).is_some());
+    assert!(live.try_slot_ref(1).is_none());
     assert!(!live.any_completion_ring_open());
 }

@@ -47,7 +47,7 @@ impl Storage {
     }
 }
 
-pub struct MemberProducer {
+pub(crate) struct MemberProducer {
     storage: Arc<Storage>,
 }
 
@@ -55,7 +55,7 @@ pub struct MemberReader {
     storage: Arc<Storage>,
 }
 
-pub fn member_queue(options: Options) -> io::Result<(MemberProducer, MemberReader)> {
+pub(crate) fn member_queue(options: Options) -> io::Result<(MemberProducer, MemberReader)> {
     let words = options.slots() * (options.slot_bytes() / 8);
     let mut bytes = super::resident(words, || UnsafeCell::new(MaybeUninit::uninit()))?;
     let base = NonNull::new(bytes.as_mut_ptr().cast()).unwrap();
@@ -77,10 +77,6 @@ pub fn member_queue(options: Options) -> io::Result<(MemberProducer, MemberReade
 
 impl MemberProducer {
     /// Publish one datagram into a free slot. A full queue keeps its existing prefix.
-    pub fn push(&mut self, peer: SocketAddr, ecn: u8, length: usize, payload: &[u8]) -> bool {
-        self.push_at(peer, ecn, None, length, payload, 0)
-    }
-
     pub(crate) fn push_at(
         &mut self,
         peer: SocketAddr,
@@ -114,7 +110,7 @@ impl MemberProducer {
         true
     }
 
-    pub fn notify(&self) -> Option<NonZeroU64> {
+    pub(crate) fn notify(&self) -> Option<NonZeroU64> {
         fence(SeqCst);
         self.take_waiter()
     }
@@ -183,13 +179,13 @@ struct Writer {
     next: AtomicU32,
 }
 
-pub struct WriterList {
+pub(crate) struct WriterList {
     head: AtomicU32,
     members: Box<[Writer]>,
 }
 
 impl WriterList {
-    pub fn new(members: u16) -> Self {
+    pub(crate) fn new(members: u16) -> Self {
         Self {
             head: AtomicU32::new(0),
             members: std::iter::repeat_with(Writer::default)
@@ -198,7 +194,7 @@ impl WriterList {
         }
     }
 
-    pub fn publish(&self, member: usize, token: NonZeroU64) {
+    pub(crate) fn publish(&self, member: usize, token: NonZeroU64) {
         let writer = &self.members[member];
         writer.waiter.store(token.get(), Release);
         if !writer.linked.swap(true, AcqRel) {
@@ -215,11 +211,11 @@ impl WriterList {
         fence(SeqCst);
     }
 
-    pub fn cancel(&self, member: usize) {
+    pub(crate) fn cancel(&self, member: usize) {
         self.members[member].waiter.swap(0, AcqRel);
     }
 
-    pub fn take(&self) -> WriterBatch<'_> {
+    pub(crate) fn take(&self) -> WriterBatch<'_> {
         fence(SeqCst);
         self.resume(self.head.swap(0, AcqRel))
     }
@@ -229,7 +225,7 @@ impl WriterList {
     }
 }
 
-pub struct WriterBatch<'a> {
+pub(crate) struct WriterBatch<'a> {
     list: &'a WriterList,
     next: u32,
 }

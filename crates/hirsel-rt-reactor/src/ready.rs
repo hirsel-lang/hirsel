@@ -19,42 +19,36 @@ impl Ready {
     pub const EMPTY: Ready = Ready(0);
     pub const READABLE: Ready = Ready(sys::READABLE);
     pub const WRITABLE: Ready = Ready(sys::WRITABLE);
-    pub const READ_CLOSED: Ready = Ready(sys::READ_CLOSED);
-    pub const HANG_UP: Ready = Ready(sys::HANG_UP);
-    pub const ERROR: Ready = Ready(sys::ERROR);
     pub const CHANGED: Ready = Ready(sys::CHANGED);
 
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
-    pub const fn is_readable(self) -> bool {
+    pub(crate) const fn is_readable(self) -> bool {
         self.0 & sys::READABLE != 0
     }
-    pub const fn is_writable(self) -> bool {
+    pub(crate) const fn is_writable(self) -> bool {
         self.0 & sys::WRITABLE != 0
     }
-    pub const fn is_read_closed(self) -> bool {
+    pub(crate) const fn is_read_closed(self) -> bool {
         self.0 & sys::READ_CLOSED != 0
     }
-    pub const fn is_error(self) -> bool {
+    pub(crate) const fn is_error(self) -> bool {
         self.0 & sys::ERROR != 0
     }
-    pub const fn is_hang_up(self) -> bool {
+    pub(crate) const fn is_hang_up(self) -> bool {
         self.0 & sys::HANG_UP != 0
     }
     /// An error or a hang-up: every direction's waiter learns of it.
-    pub const fn is_failed(self) -> bool {
+    pub(crate) const fn is_failed(self) -> bool {
         self.0 & (sys::ERROR | sys::HANG_UP) != 0
-    }
-    pub const fn union(self, other: Ready) -> Ready {
-        Ready(self.0 | other.0)
     }
 }
 
 impl std::ops::BitOr for Ready {
     type Output = Ready;
     fn bitor(self, other: Ready) -> Ready {
-        self.union(other)
+        Ready(self.0 | other.0)
     }
 }
 
@@ -136,13 +130,8 @@ impl Selector {
     pub fn new() -> io::Result<Selector> {
         sys::selector().map(Selector)
     }
-    pub fn handle(&self) -> Handle {
-        Handle(sys::selector_handle(std::os::fd::AsRawFd::as_raw_fd(
-            &self.0,
-        )))
-    }
     fn fd(&self) -> RawFd {
-        sys::handle_fd(self.handle().0)
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
     }
     pub fn add(&self, fd: RawFd, token: u64, interest: Ready, trigger: Trigger) -> io::Result<()> {
         sys::add(self.fd(), fd, token, interest.0, trigger)
@@ -160,7 +149,7 @@ impl Selector {
     }
     pub fn wait(&self, events: &mut [Event], timeout: Option<Duration>) -> io::Result<usize> {
         let timeout_ns = timeout.map(|t| u64::try_from(t.as_nanos()).unwrap_or(u64::MAX));
-        self.handle().wait(events, timeout_ns)
+        sys::wait(sys::selector_handle(self.fd()), events, timeout_ns)
     }
 }
 

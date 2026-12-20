@@ -185,7 +185,7 @@ fn member_reader_never_misses_its_wake() {
                 r += 1;
             } else {
                 match p {
-                    0 => assert!(producer.push(peer, 1, 1, b"x")),
+                    0 => assert!(producer.push_at(peer, 1, None, 1, b"x", 0)),
                     1 => fence(SeqCst),
                     2 => posted = producer.take_waiter(),
                     _ => unreachable!(),

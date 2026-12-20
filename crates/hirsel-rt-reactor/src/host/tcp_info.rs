@@ -334,7 +334,7 @@ pub(crate) fn normalize_darwin(
 ///
 /// Returns `Err(TcpInfoError::Unsupported)` for non-TCP sockets (Unix stream, UDP, pipes) and
 /// for replies shorter than the host's mandatory prefix.
-pub fn tcp_info_fd(fd: RawFd) -> Result<TcpInfo, TcpInfoError> {
+pub(crate) fn tcp_info_fd(fd: RawFd) -> Result<TcpInfo, TcpInfoError> {
     #[cfg(target_os = "linux")]
     {
         let mut raw = LinuxTcpInfo::default();

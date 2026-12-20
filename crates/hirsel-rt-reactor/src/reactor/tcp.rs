@@ -50,7 +50,7 @@ impl Sockets {
         next.wrapping_sub(1)
     }
 
-    pub fn take_pending_error(&mut self, key: u64) -> Option<i32> {
+    pub(super) fn take_pending_error(&mut self, key: u64) -> Option<i32> {
         self.record_mut(key)
             .tcp
             .as_mut()
@@ -84,7 +84,8 @@ impl Sockets {
         }
     }
 
-    pub fn tcp_charge_bytes(&self, key: u64) -> Option<u64> {
+    #[cfg(test)]
+    pub(super) fn tcp_charge_bytes(&self, key: u64) -> Option<u64> {
         self.record(key)
             .tcp
             .as_ref()

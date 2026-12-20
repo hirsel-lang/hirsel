@@ -31,6 +31,7 @@ pub use tls_settings::{TlsSettingFailure, TlsSettings, TlsSettingsError};
 mod udp_group;
 #[cfg(target_os = "linux")]
 mod uring;
+use crate::host::checked;
 use crate::ready::{Event, Handle, Waker};
 #[cfg(target_vendor = "apple")]
 pub use sys::{FileEntry, FileRequest, TxSlot};
@@ -76,7 +77,7 @@ pub enum Reactor {
     Kqueue,
 }
 impl Reactor {
-    pub fn name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             #[cfg(target_os = "linux")]
             Reactor::Epoll => "epoll",
@@ -281,11 +282,6 @@ fn choose(plan: ReactorPlan) -> Result<Choice, String> {
     }
 }
 
-pub(crate) fn default_udp_budget() -> crate::udp::TurnBudget {
-    let turn = ReactorPlan::DEFAULT.turn;
-    crate::udp::TurnBudget::new(turn.udp_batch, turn.udp_bytes)
-}
-
 pub struct Poller {
     backend: Backend,
     /// The UDP group state, dropped by `PollOperations::release` with the
@@ -309,37 +305,12 @@ enum Backend {
         epoll: OwnedFd,
         wake: OwnedFd,
         timer: OwnedFd,
-        sends: ManuallyDrop<Mutex<socket_send::ReadySends>>,
-        batch: ReadinessBatch,
     },
     #[cfg(target_os = "linux")]
     Uring(ManuallyDrop<Box<Uring>>),
     /// The kqueue, whose wake is a user event in it.
     #[cfg(target_vendor = "apple")]
-    Kqueue {
-        kq: OwnedFd,
-        sends: ManuallyDrop<Mutex<socket_send::ReadySends>>,
-        batch: ReadinessBatch,
-    },
-}
-
-/// A readiness poller's share of its plan: the turn buffer holds `2 * poll_batch` events and
-/// one kernel wait reports at most `completions` (at most `poll_batch`, checked by `bind`).
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-#[derive(Clone, Copy)]
-struct ReadinessBatch {
-    capacity: usize,
-    completions: usize,
-}
-
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
-impl ReadinessBatch {
-    fn of(plan: ReactorPlan) -> Self {
-        Self {
-            capacity: 2 * plan.poll_batch as usize,
-            completions: plan.completions as usize,
-        }
-    }
+    Kqueue { kq: OwnedFd },
 }
 
 /// The backend's operations, installed by its constructor: a program that
@@ -366,13 +337,6 @@ type Turn<'a> = MutexGuard<'a, Vec<Event>>;
 /// One kernel turn's events, the first `.1` of the turn buffer, held until
 /// registry dispatch.
 pub struct PollEvents<'a>(Turn<'a>, usize);
-fn checked(rc: i32) -> io::Result<i32> {
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc)
-    }
-}
 impl Poller {
     fn new() -> io::Result<Arc<Self>> {
         let plan = configured_plan(ReactorPlan::DEFAULT)?;
@@ -424,7 +388,8 @@ impl Poller {
             },
         })
     }
-    pub fn reactor(&self) -> Reactor {
+    #[cfg(any(target_os = "linux", test))]
+    fn reactor(&self) -> Reactor {
         match self.backend {
             #[cfg(target_os = "linux")]
             Backend::Epoll { .. } => Reactor::Epoll,
@@ -483,25 +448,10 @@ impl Poller {
     /// thread polls or dispatches. `Some(0)` is a nonblocking turn; `None`
     /// waits until an event or wake.
     pub fn poll(&self, timeout_ns: Option<u64>) -> io::Result<Option<PollEvents<'_>>> {
-        self.wait(timeout_ns, || false)
-    }
-
-    /// Poll with `woken` checked once the turn is held. A waker that sets its
-    /// flag before `wake` is seen here even when another thread's turn has
-    /// already taken the wake: that turn ended before this one began.
-    pub fn wait(
-        &self,
-        timeout_ns: Option<u64>,
-        woken: impl FnOnce() -> bool,
-    ) -> io::Result<Option<PollEvents<'_>>> {
         let Some(events) = self.try_turn() else {
             return Ok(None);
         };
-        let timeout_ns = if woken() || self.udp_due() {
-            Some(0)
-        } else {
-            timeout_ns
-        };
+        let timeout_ns = if self.udp_due() { Some(0) } else { timeout_ns };
         (self.operations.poll)(self, events, timeout_ns)
     }
 
@@ -933,9 +883,8 @@ impl Sockets {
     }
 }
 
-mod socket_send;
-pub use socket_send::SocketSend;
 mod dispatch;
+mod socket_send;
 use dispatch::Edges;
 mod shared;
 pub use shared::{

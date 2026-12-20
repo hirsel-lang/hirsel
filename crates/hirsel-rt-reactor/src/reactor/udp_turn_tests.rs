@@ -124,13 +124,13 @@ fn network_turn_settings_refuse_invalid_work_and_rotate_funded_sources() {
         for value in values {
             let name = field.strip_prefix("host.net.").unwrap();
             assert_eq!(
-                read(&format!("{name}: Some({value})")),
-                Err(SettingsRefusal::Range {
+                read(&format!("{name}: Some({value})")).unwrap_err(),
+                SettingsRefusal::Range {
                     field,
                     value,
                     min,
                     max
-                })
+                }
             );
         }
     }
