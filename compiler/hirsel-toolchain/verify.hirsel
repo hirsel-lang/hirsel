@@ -1,0 +1,201 @@
+// Inputs from the local compiler and trust configuration. Never populate
+// these from an attempt reply. One host key per frozen selected definition.
+pub type Expected: key + codec =
+    Partition(key: Bytes, length: u64)
+    | HostPass(definition: String, key: Bytes, config: Bytes)
+
+pub type Policy: key + codec {
+    signer: String,
+    builders: List[String],
+    checkers: List[String],
+    epoch: u64,
+    minimum_tier: u32,
+    signer_tier: u32,
+    disputed_testers: List[String],
+}
+
+pub type Verdict {
+    tier: u32,
+    builders: List[Bytes],
+    checkers: List[Bytes],
+    wall_ms: u64,
+    stdout: Bytes,
+    stderr: Bytes,
+    laws: Bytes,
+    coverage: Bytes,
+}
+
+pub type Receipt {
+    record: depot.pack_index.Record,
+    verdict: Option[Verdict],
+    parts: List[Bytes],
+}
+
+fn field(mut out: Bytes, value: Bytes) {
+    list.put_word_le(mut out, list.len(value))
+    list.append(mut out, value)
+}
+
+fn digest_bytes(raw: Bytes) -> Bytes {
+    let digest = std.sha256.hash(raw)
+    let mut out: Bytes = []
+    for i in 0u64 .. 32 { list.push(mut out, digest[i]) }
+    take out
+}
+
+fn key_id(public: Bytes) -> Bytes {
+    let mut raw: Bytes = []
+    field(mut raw, b"hirsel.builder-key.v1")
+    field(mut raw, public)
+    digest_bytes(raw)
+}
+
+fn compiler_digest(plan: Plan) -> Bytes {
+    let components = view plan.inputs.components
+    let digest = components[list.len(components) - 1].1
+    let mut octets: Bytes = []
+    for i in 0u64 .. 32 { list.push(mut octets, digest[i]) }
+    take octets
+}
+
+pub fn host_verdict_key(target: String, compiler: Bytes, execution_key: Bytes, epoch: u64) -> Bytes {
+    let domain = "host:\(target):\(std.hex.encode(compiler))"
+    let mut raw: Bytes = []
+    field(mut raw, b"hirsel.verdict-key.v1")
+    field(mut raw, string.as_bytes(domain))
+    field(mut raw, execution_key)
+    list.put_word_le(mut raw, 8u64)
+    list.put_word_le(mut raw, epoch)
+    digest_bytes(raw)
+}
+
+fn trusted_basis(mut out: Bytes, ids: List[Bytes], trusted: List[String]) -> bool {
+    if list.len(ids) > list.len(trusted) { return false }
+    list.put_word_le(mut out, list.len(ids))
+    for i in 0u64 .. list.len(ids) {
+        if list.len(ids[i]) != 32 || i > 0 && list.compare_bytes(ids[i - 1], ids[i]) != Less { return false }
+        let mut found = false
+        for key in trusted {
+            let Ok(octets) = std.hex.decode_string(key) else { return false }
+            if key_id(octets) == ids[i] { found = true }
+        }
+        if !found { return false }
+        list.append(mut out, ids[i])
+    }
+    true
+}
+
+fn blob(mut out: Bytes, octets: Bytes) {
+    list.append(mut out, digest_bytes(octets))
+    list.put_word_le(mut out, list.len(octets))
+}
+
+// Reconstruct the exact fixed-width schema-3 Passed record. This rejects
+// trailing data, noncanonical sets, other outcome kinds and absent evidence.
+fn matches_pass(
+    record: Bytes, v: Verdict, policy: Policy, signer: Bytes, key: Bytes,
+    config: Bytes, target: String, compiler: Bytes,
+) -> bool {
+    if v.tier < policy.minimum_tier || v.tier > policy.signer_tier
+        || list.contains(policy.disputed_testers, std.hex.encode(key_id(signer))) { return false }
+    let mut out: Bytes = []
+    list.put_word_le(mut out, 3u32)
+    list.append(mut out, key)
+    list.append(mut out, config)
+    list.put_word_le(mut out, 0u32)
+    field(mut out, string.as_bytes(target))
+    list.append(mut out, compiler)
+    list.put_word_le(mut out, v.tier)
+    list.put_word_le(mut out, policy.epoch)
+    if !trusted_basis(mut out, v.builders, policy.builders) || !trusted_basis(mut out, v.checkers, policy.checkers) {
+        return false
+    }
+    list.put_word_le(mut out, 1u64)
+    list.append(mut out, key_id(signer))
+    list.put_word_le(mut out, 0u32)
+    list.put_word_le(mut out, v.wall_ms)
+    blob(mut out, v.stdout)
+    blob(mut out, v.stderr)
+    blob(mut out, v.laws)
+    blob(mut out, v.coverage)
+    out == record
+}
+
+// A remote partition is a signed length and ordered list of content
+// addresses. The first 32 response octets carry the compiler's partition key,
+// which may itself span several blobs.
+fn partition_name(key: Bytes) -> Bytes {
+    let mut raw: Bytes = []
+    field(mut raw, b"hirsel.remote-partition.v1")
+    field(mut raw, key)
+    digest_bytes(raw)
+}
+
+fn matches_partition(record: Bytes, parts: List[Bytes], key: Bytes, length: u64) -> bool {
+    if length <= 32 || list.len(parts) > length || list.len(record) != 8 + 32 * list.len(parts)
+        || list.word_le::[u64](record, 0) != length { return false }
+    let mut offset = 0u64
+    for i in 0u64 .. list.len(parts) {
+        let part = view parts[i]
+        if list.is_empty(part) || list.len(part) > length - offset
+            || digest_bytes(part) != list.slice(record, 8 + 32*i, 40 + 32*i) { return false }
+        if offset < 32 {
+            for j in 0u64 .. list.len(part) {
+                if offset + j == 32 { break }
+                if part[j] != key[offset + j] { return false }
+            }
+        }
+        offset += list.len(part)
+    }
+    offset == length
+}
+
+fn verify_receipts(
+    plan: Plan, ticket: Ticket, receipts: List[Receipt], executed: u64, budget: u64,
+) -> Result[Verified, String] {
+    let Prepare(request) = view plan.inputs.action else { return Error("missing operation") }
+    if list.is_empty(receipts) || list.len(receipts) != list.len(ticket.expected) { return Error("incomplete records") }
+    let policy = view ticket.policy
+    let signer = std.hex.decode_string(policy.signer) ?=> |_| "invalid signer"
+    let compiler = compiler_digest(plan)
+    let mut left = budget
+    let mut summary: Bytes = []
+    for i in 0u64 .. list.len(receipts) {
+        let receipt = view receipts[i]
+        let rec = view receipt.record
+        let mut size = list.len(rec.index) + list.len(rec.payload)
+        if list.len(receipt.parts) > list.len(rec.payload) / 32 { return Error("excess partition blobs") }
+        for part in receipt.parts { size += list.len(part) }
+        if let Some(v) = view receipt.verdict {
+            size += list.len(v.stdout) + list.len(v.stderr) + list.len(v.laws) + list.len(v.coverage)
+            size += 32 * (list.len(v.builders) + list.len(v.checkers))
+        }
+        if size > left { return Error("result exceeds limit") }
+        left -= size
+        let key = match view ticket.expected[i] {
+            Partition(key: key, length: n) => {
+                if option.is_some(view receipt.verdict) || !matches_partition(rec.payload, receipt.parts, key, n) {
+                    return Error("wrong partition")
+                }
+                partition_name(key)
+            },
+            HostPass(key: execution, config: config, ..) => {
+                if !list.is_empty(receipt.parts) { return Error("unexpected partition") }
+                let Some(v) = view receipt.verdict else { return Error("missing verdict") }
+                let key = host_verdict_key(request.target, compiler, execution, policy.epoch)
+                if !matches_pass(rec.payload, v, policy, signer, key, config, request.target, compiler) {
+                    return Error("wrong verdict, epoch, basis or evidence")
+                }
+                take key
+            },
+        }
+        if !depot.pack_index.verify_record(rec, key, signer) { return Error("invalid signed Depot record") }
+        list.append(mut summary, key)
+        list.append(mut summary, digest_bytes(rec.payload))
+    }
+    let count = if ticket.role == Builder { 1u64 } else { list.len(receipts) }
+    if executed > count { return Error("invalid execution count") }
+    Ok(Verified(execution: identity(plan), provenance: Provenance(
+        role: ticket.role, signer: clone(policy.signer), key: clone(ticket.binding),
+        digest: std.sha256.hex(summary), executed: executed, cached: count - executed)))
+}

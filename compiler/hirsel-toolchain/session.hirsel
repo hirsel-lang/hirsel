@@ -1,0 +1,392 @@
+// The trusted controller persists the cursor, never a worker or its grants.
+// Only the transport holds runner/Depot credentials. One attempt per session.
+pub type Isolation: key + codec {
+    principal: String,
+    sandbox: String,
+    role: Role,
+    memory_bytes: u64,
+    wall_ms: u64,
+    custody_ms: u64,
+    expanded_bytes: u64,
+    progress_reads: u64,
+}
+
+pub type Submission: key + codec {
+    execution: String,
+    frame_digest: String,
+    checker: String,
+    expected: List[Expected],
+    policy: Policy,
+}
+
+pub type Ticket: key + codec {
+    role: Role,
+    nonce: String,
+    binding: String,
+    snapshot: String,
+    expected: List[Expected],
+    policy: Policy,
+}
+
+pub type Phase: key + codec = Probe | Upload | Poll | Reconcile | Delete | Closed
+pub type Cursor: key + codec {
+    isolation: Isolation,
+    sequence: u64,
+    ticket: Ticket,
+    phase: Phase,
+    deadline_ms: u64,
+    last_ms: u64,
+    reads: u64,
+    completed: u64,
+    cancelling: bool,
+    published: bool,
+    version: u64,
+    result: Option[Status],
+}
+
+pub opaque type Session { cursor: Cursor, execution: String, frame_digest: String, checker: String, authority: Authority }
+
+pub type RunnerAction: key = AdmissionProbe | Submit | StatusRead | ReadDepot | Cancel | ReleaseSlot
+pub type Progress: key = Pending(Phase, u64) | Complete(Outcome)
+pub type RunnerRow { definition: String, seed: Option[u64], cached: bool, passed: bool }
+pub type Terminal {
+    snapshot: String, compiler: String, checker: String, rows: List[RunnerRow],
+    status: u64, diagnostic: Option[String], tapes: List[(String, u64)],
+}
+pub type Response =
+    Http(status: u16, remaining_ms: Option[u64], completed: u64)
+    | Finished(Terminal, List[Receipt])
+    | Records(List[Receipt])
+    | Disconnected
+
+pub fn cursor(session: Session) -> View[Cursor] in session { view session.cursor }
+
+fn valid_policy(policy: Policy, authority: Authority) -> bool {
+    if list.len(policy.builders) + list.len(policy.checkers) > 256 || list.len(policy.disputed_testers) > 8192 { return false }
+    for key in policy.disputed_testers {
+        let Ok(digest) = std.hex.decode_fixed32(key) else { return false }
+        if std.sha256.hex_of(digest) != key { return false }
+    }
+    let mut seen: Map[String, bool] = map.new()
+    for keys in [clone(policy.builders), clone(policy.checkers)] {
+        for key in keys {
+            let Ok(octets) = std.hex.decode_fixed32(key) else { return false }
+            if std.sha256.hex_of(octets) != key || map.contains(seen, key) { return false }
+            map.insert(mut seen, clone(key), true)
+        }
+    }
+    match authority {
+        Compile(trusted: keys, ..) => keys == policy.builders && keys == [clone(policy.signer)],
+        Execute(trusted_testers: keys, ..) => {
+            if list.len(keys) > 256 || policy.minimum_tier < 1 || policy.minimum_tier > policy.signer_tier
+                || policy.signer_tier > 3 { return false }
+            for key in keys {
+                let Ok(octets) = std.hex.decode_fixed32(key) else { return false }
+                if std.sha256.hex_of(octets) != key || map.contains(seen, key) { return false }
+                map.insert(mut seen, clone(key), true)
+            }
+            list.contains(keys, policy.signer)
+        },
+        NoAuthority => false,
+    }
+}
+
+// Check the compiler-owned frame before any upload. The worker still
+// validates expansion, the snapshot file inventory and the derived keys.
+fn frame_identity(plan: Plan, sub: Submission, frame: Bytes, role: Role) -> Result[String, String] {
+    if std.sha256.hex(frame) != sub.frame_digest || sub.execution != plan.digest {
+        return Error("request changed after planning")
+    }
+    let n = list.len(sub.expected)
+    if n == 0 { return Error("missing expected keys") }
+    if role == Builder {
+        if n > 65536 || list.len(frame) <= 44 + 32 * n || list.slice(frame, 0, 8) != b"HIRBLD\x00\x01"
+            || list.slice(frame, 8, 40) != compiler_digest(plan) || int.widen(list.word_be::[u32](frame, 40)) != n {
+            return Error("invalid build request")
+        }
+        // The result starts with a 32-byte request digest. Each slot adds a u32 length.
+        let mut left = 33554432u64 - 32
+        for i in 0u64 .. n {
+            let Partition(key: key, length: size) = view sub.expected[i] else { return Error("expected build keys") }
+            if size <= 32 || size > left || left - size < 4 || key != list.slice(frame, 44 + 32*i, 76 + 32*i) {
+                return Error("invalid partition key or length")
+            }
+            if i > 0 && list.compare_bytes(list.slice(frame, 12 + 32*i, 44 + 32*i), key) != Less {
+                return Error("unordered build keys")
+            }
+            left -= size + 4
+        }
+        return Ok(clone(sub.frame_digest))
+    }
+    if list.len(frame) < 4 || n != list.len(plan.inputs.selected) || n > evaluator.remote_test_client_plan.ROWS_LIMIT
+        || string.is_empty(sub.checker) { return Error("invalid test request") }
+    let header: u64 = int.widen(list.word_be::[u32](frame, 0))
+    if header == 0 || header > 2097152 || header > list.len(frame) - 4 { return Error("invalid snapshot header") }
+    let mut seen: Map[String, bool] = map.new()
+    for i in 0u64 .. n {
+        let HostPass(definition: name, key: key, config: config) = view sub.expected[i] else { return Error("expected pass keys") }
+        let id = std.hex.encode(key)
+        if name != plan.inputs.selected[i] || list.len(key) != 32 || list.len(config) != 32 || map.contains(seen, id) {
+            return Error("wrong test selection or key")
+        }
+        map.insert(mut seen, take id, true)
+    }
+    Ok(std.sha256.hex(list.slice(frame, 4, 4 + header)))
+}
+
+fn bind_ticket(
+    plan: Plan, authority: Authority, isolation: Isolation, sequence: u64, sub: Submission, frame: Bytes,
+) -> Result[Ticket, String] {
+    let Ready(role) = admit(plan, authority) else { return Error("operation not admitted") }
+    let Prepare(req) = view plan.inputs.action else { return Error("missing operation") }
+    let limits = req.limits
+    if role != isolation.role || string.is_empty(isolation.principal) || string.is_empty(isolation.sandbox)
+        || sequence == 0 || !valid_policy(sub.policy, authority) { return Error("invalid session or trust policy") }
+    if let Sdk(_) = req.operation { return Error("SDK generation has no runner operation") }
+    if isolation.memory_bytes == 0 || isolation.memory_bytes > limits.memory_bytes
+        || isolation.wall_ms == 0 || isolation.wall_ms > limits.wall_ms || isolation.wall_ms > isolation.custody_ms
+        || isolation.expanded_bytes == 0 || isolation.expanded_bytes > 268435456
+        || isolation.expanded_bytes > isolation.memory_bytes || isolation.progress_reads == 0 || isolation.progress_reads > 8192
+        || list.len(frame) > limits.request_bytes || list.len(frame) > 33554432 || list.len(frame) > isolation.expanded_bytes {
+        return Error("runner profile exceeds bounds")
+    }
+    let snapshot = frame_identity(plan, sub, frame, role)?
+    let mut raw = b"hirsel.toolchain.session.v1\x00"
+    let codec: std.codec.Codec[Isolation] = std.codec.of()
+    result.unwrap(std.codec.encode(codec, mut raw, isolation))
+    list.put_word_le(mut raw, sequence)
+    let nonce = clone(string.slice(std.sha256.hex(raw), 0, 32))
+    let inputs: std.codec.Codec[Submission] = std.codec.of()
+    result.unwrap(std.codec.encode(inputs, mut raw, sub))
+    let auth: std.codec.Codec[Authority] = std.codec.of()
+    result.unwrap(std.codec.encode(auth, mut raw, authority))
+    if list.len(raw) > limits.request_bytes { return Error("session metadata exceeds limit") }
+    Ok(Ticket(role: role, nonce: take nonce, binding: std.sha256.hex(raw), snapshot: take snapshot,
+        expected: clone(sub.expected), policy: clone(sub.policy)))
+}
+
+pub fn begin(
+    plan: Plan, authority: Authority, isolation: Isolation, sequence: u64, sub: Submission, frame: Bytes, now: u64,
+) -> Result[Session, String] {
+    let ticket = bind_ticket(plan, authority, isolation, sequence, sub, frame)?
+    if now > int.U64_MAX - isolation.custody_ms { return Error("invalid custody deadline") }
+    let phase: Phase = if ticket.role == Builder { Probe } else { Upload }
+    Ok(Session(execution: identity(plan), frame_digest: clone(sub.frame_digest), checker: clone(sub.checker),
+        authority: clone(authority), cursor: Cursor(isolation: clone(isolation), sequence: sequence, ticket: take ticket,
+        phase: phase, deadline_ms: now + isolation.custody_ms, last_ms: now, reads: 0, completed: 0, cancelling: false,
+        published: false, version: 0, result: None)))
+}
+
+// Only a trusted, current journal row can resume an attempt. The durable
+// transition to Poll always precedes the upload.
+pub fn resume(
+    plan: Plan, authority: Authority, isolation: Isolation, sub: Submission, frame: Bytes, take saved: Cursor,
+) -> Result[Session, String] {
+    let ticket = bind_ticket(plan, authority, isolation, saved.sequence, sub, frame)?
+    if ticket != saved.ticket || saved.isolation != isolation || saved.phase == Closed
+        || saved.version == 0 || saved.version > 20000 || saved.completed > list.len(ticket.expected) || saved.reads > isolation.progress_reads {
+        return Error("wrong or closed attempt")
+    }
+    Ok(Session(execution: identity(plan), frame_digest: clone(sub.frame_digest), checker: clone(sub.checker),
+        authority: clone(authority), cursor: take saved))
+}
+
+fn consume(
+    plan: Plan, authority: Authority, ticket: Ticket, records: List[Receipt], executed: u64, budget: u64,
+) -> Status {
+    let verified = match verify_receipts(plan, ticket, records, executed, budget) {
+        Ok(take evidence) => take evidence,
+        Error(take why) => return Refused(take why),
+    }
+    let result = resolve(plan, authority, Evidence(take verified))
+    clone(result.status)
+}
+
+fn terminal(
+    plan: Plan, authority: Authority, ticket: Ticket, checker: String, report: Terminal, records: List[Receipt],
+) -> Status {
+    let Prepare(req) = view plan.inputs.action else { return Refused("missing request") }
+    if report.compiler != std.hex.encode(compiler_digest(plan)) || list.len(report.rows) > list.len(ticket.expected)
+        || list.len(report.tapes) > evaluator.remote_test_client_plan.ROWS_LIMIT {
+        return Refused("wrong compiler or excessive rows")
+    }
+    let seed = match req.operation { Sim(seed: n, ..) => Some(n), _ => None }
+    let mut passed = 0u64
+    let mut cached = 0u64
+    let mut failed = 0u64
+    let mut left = req.limits.result_bytes
+    for (_, n) in report.tapes {
+        if n > left { return Refused("tapes exceed result budget") }
+        left -= n
+    }
+    for i in 0u64 .. list.len(report.rows) {
+        let row = view report.rows[i]
+        if row.definition != plan.inputs.selected[i] || row.seed != seed { return Refused("wrong definition or seed") }
+        if !row.passed { failed += 1 }
+        else if row.cached { cached += 1 }
+        else { passed += 1 }
+    }
+    if let Error((_, take why)) = evaluator.remote_test_client_plan.validate_terminal(
+        ticket.snapshot, checker, true, list.len(report.rows), report.snapshot, report.checker,
+        report.status, list.len(report.rows), report.diagnostic, passed, cached, failed, 0, 0, 0, report.tapes,
+    ) { return Refused(take why) }
+    if report.status != 0 { return Failed("remote tests failed") }
+    if list.len(report.rows) != list.len(ticket.expected) { return Refused("incomplete test selection") }
+    consume(plan, authority, ticket, records, passed, left)
+}
+
+fn done(mut c: Cursor, take status: Status) {
+    c.phase = Delete
+    c.result = Some(take status)
+}
+
+fn receive(
+    plan: Plan, authority: Authority, checker: String, mut c: Cursor, action: RunnerAction, reply: Response, sent: u64,
+) {
+    if action == ReleaseSlot {
+        c.phase = Closed
+        return
+    }
+    if action == ReadDepot {
+        if let Records(records) = reply {
+            if list.is_empty(records) {
+                done(mut c, Unknown)
+                return
+            }
+            let count = if c.published { 1u64 } else { 0u64 }
+            let Prepare(req) = view plan.inputs.action else {
+                done(mut c, Refused("missing request"))
+                return
+            }
+            let status = consume(plan, authority, c.ticket, records, count, req.limits.result_bytes)
+            done(mut c, take status)
+        } else { done(mut c, Unknown) }
+        return
+    }
+    if action == Cancel {
+        if let Http(status: 204, ..) = reply { done(mut c, Cancelled) }
+        else { done(mut c, Unknown) }
+        c.phase = Closed
+        return
+    }
+    if action == AdmissionProbe {
+        if let Http(status: status, ..) = reply {
+            if evaluator.remote_build_plan.admitted(status) {
+                c.phase = Upload
+                return
+            }
+        }
+        done(mut c, Refused("runner admission refused"))
+        c.phase = Closed
+        return
+    }
+    if let Finished(report, records) = reply {
+        if action != StatusRead || c.ticket.role != Tester { done(mut c, Refused("unexpected terminal")) }
+        else {
+            let status = terminal(plan, authority, c.ticket, checker, report, records)
+            done(mut c, take status)
+        }
+        return
+    }
+    let Http(status: status, remaining_ms: remaining, completed: count) = reply else {
+        if action == StatusRead { c.phase = Reconcile }
+        return
+    }
+    if status == 202 {
+        if action == Submit && !evaluator.remote_build_plan.accepted(status, option.is_some(remaining)) {
+            done(mut c, Refused("missing custody"))
+            return
+        }
+        if let Some(ms) = remaining {
+            if ms < c.deadline_ms - sent { c.deadline_ms = sent + ms }
+        }
+        if count < c.completed || count > list.len(c.ticket.expected) { done(mut c, Refused("invalid progress")) }
+        else { c.completed = count }
+    } else if status == 200 && action == StatusRead && c.ticket.role == Builder {
+        c.published = true
+        c.phase = Reconcile
+    } else if status == 404 || status == 503 || status == 409 {
+        c.phase = Reconcile
+    } else if status == 422 {
+        done(mut c, Failed("runner rejected or failed the attempt"))
+    } else { done(mut c, Refused("unexpected runner reply")) }
+}
+
+fn next_action(mut c: Cursor, cancel: bool) -> RunnerAction {
+    if c.phase == Delete { return ReleaseSlot }
+    if cancel || c.cancelling {
+        c.cancelling = true
+        return Cancel
+    }
+    match c.phase {
+        Probe => AdmissionProbe,
+        Upload => {
+            // Persist Poll before PUT. Recovery can never repeat the upload.
+            c.phase = Poll
+            Submit
+        },
+        Poll => {
+            c.reads += 1
+            StatusRead
+        },
+        Reconcile => ReadDepot,
+        _ => fail("closed session"),
+    }
+}
+
+fn checkpoint(mut c: Cursor, save: scoped fn(Cursor) -> bool waits) -> bool waits {
+    c.version += 1
+    if save(c) { return true }
+    c.phase = Closed
+    false
+}
+
+// One bounded exchange. The controller must durably compare-and-swap each
+// version, including the first reservation, before returning true. The clock
+// and completed-at time come from that controller, never the untrusted guest.
+pub fn advance(
+    mut session: Session, plan: Plan, authority: Authority, policy: Policy, frame: Bytes, now: u64, cancel: bool,
+    save: scoped fn(Cursor) -> bool waits,
+    exchange: scoped fn(RunnerAction, Cursor, Bytes) -> (u64, Response) waits,
+) -> Progress waits {
+    if session.cursor.phase == Closed || session.execution != plan.digest || session.authority != authority
+        || session.cursor.ticket.policy != policy {
+        return Complete(outcome(plan, Refused("closed or changed session")))
+    }
+    if now < session.cursor.last_ms || now >= session.cursor.deadline_ms {
+        session.cursor.phase = Closed
+        let _ = checkpoint(mut session.cursor, save)
+        return Complete(outcome(plan, Unknown))
+    }
+    session.cursor.last_ms = now
+    if cancel && (session.cursor.phase == Probe || session.cursor.phase == Upload) {
+        done(mut session.cursor, Cancelled)
+        session.cursor.phase = Closed
+    } else {
+        if session.cursor.phase == Poll && session.cursor.reads >= session.cursor.isolation.progress_reads {
+            session.cursor.phase = Reconcile
+        }
+        let action = next_action(mut session.cursor, cancel)
+        if action == Submit && std.sha256.hex(frame) != session.frame_digest {
+            done(mut session.cursor, Refused("changed frame"))
+            session.cursor.phase = Closed
+        } else {
+            if !checkpoint(mut session.cursor, save) { return Complete(outcome(plan, Unknown)) }
+            let (at, response) = if action == Submit { exchange(action, session.cursor, frame) }
+                else { exchange(action, session.cursor, []) }
+            if at < now || at >= session.cursor.deadline_ms {
+                session.cursor.phase = Closed
+                session.cursor.result = Some(Unknown)
+            } else {
+                session.cursor.last_ms = at
+                receive(plan, authority, session.checker, mut session.cursor, action, response, now)
+            }
+        }
+    }
+    if !checkpoint(mut session.cursor, save) { return Complete(outcome(plan, Unknown)) }
+    if session.cursor.phase == Closed {
+        if let Some(status) = view session.cursor.result { return Complete(outcome(plan, clone(status))) }
+        return Complete(outcome(plan, Unknown))
+    }
+    Pending(session.cursor.phase, session.cursor.completed)
+}

@@ -429,7 +429,10 @@ parameters take.
 
 `--filter TEXT` selects tests whose full definition path contains TEXT.
 `--exact DEFINITION` matches a full path such as `local/app@1/tests/test_twice`. Repeat
-`--exact` to select multiple paths. The two selectors are mutually exclusive.
+`--exact` to select multiple paths. Repeated `--filter` options match any of their
+substrings. When you use both options, only exact paths matching a filter
+are selected. Each filter must match at least one of the eligible paths.
+An unmatched filter stops the command with status 2 before any test runs.
 `--test-timeout SECONDS` bounds each test's execution. An earlier failure does
 not stop later tests unless `--fail-fast` is given, and no matching test exits 2.
 A failing row names the outcome (`returned an error, exit status N`, `failed`,

@@ -26,9 +26,8 @@ The laws in [laws.hirsel](laws.hirsel) use a complete in-memory workspace.
 5. `admit` checks a proposed authority against the plan. It performs no I/O
    and confers no capability. `resolve` distinguishes cached, fresh, failed,
    cancelled, refused and unknown results. A mixed cache report is cached
-   and retains both counts. Only the test package can currently construct
-   sample verified evidence. Neither a peer assertion nor a successful
-   transport reply is a verified result.
+   and retains both counts. The session verifier creates production evidence
+   after authenticating the signed records and their contents.
 
 ## Comparing checked tests
 
@@ -69,23 +68,81 @@ request still needs a separately authorized transport. The launcher has no
 network grant. The worker byte protocols remain at process boundaries.
 Replay decodes worker output into a typed verdict before rendering.
 
-## Execution and consumer acceptance
+## Persistent development sessions
 
-Use the existing [runner protocol](../../docs/remote-build-runner.md).
-Probe admission before submitting bytes. Bind the authenticated principal,
-role, attempt nonce and execution identity, enforce request, expansion,
-time, memory, progress, result and custody caps, and keep build and test
-workers isolated from the caller, operator and signing credentials.
-Use status reads for progress and DELETE for cancellation. A lost reply
-remains unknown until reconciled against the journal and authoritative
-Depot or test verdict. Never replay a nonce. At consumption verify signed
-objects against the compiler's expected keys and lengths, or tester
-signatures against the configured epoch, selection, counts and tape budget.
-Only that verifier may create production evidence.
+Call `develop` with the authenticated principal, a private sandbox ID,
+the last durable sequence and an open snapshot. Use `current` with the
+usual `check`, `baseline` and `plan` functions. `revise` consumes the session
+and checks its source revision before applying incremental edits. A failed
+edit leaves the caller without a replacement snapshot. Recover by opening
+the exact intended bytes. Never silently reopen the base.
 
-Exercise the consumer with an unsaved proposal, a nested inherited alias and
-a test-only pinned library absent from the ordinary lock. Compare saved and
-in-memory checks, remove the test dependency, then try missing and stale
-locks, wrong pins, denied execution, zero selection, cached and fresh tests,
-seeded replay, cancellation and lost-reply recovery. No operation deploys,
-updates roots, obtains credentials or changes grants.
+`reserve` checks the plan against that snapshot and allocates an attempt
+in the same scope. A controller already managing its own snapshot and
+sequence can call `begin` directly. Keep compiler state across edits. Run
+each untrusted attempt under the existing [isolated supervisor](../../docs/spec/launch.md#runner-installation).
+The controller must choose the installed profile and check that its actual
+resource bounds fit the request. The worker receives no controller handles,
+Depot credentials, operator grants or signing keys.
+
+## Driving an attempt
+
+The host supplies the compiler-produced frame and `Submission`, including
+its digest, expected ordered partition keys and lengths or per-definition
+execution and configuration keys. Use the installed compiler identity,
+frozen selection and seed. Take the signer, tier, disputes and epoch from
+current local trust policy. A worker cannot supply any of those expectations.
+Only release builds and selected test or simulation plans can run here.
+
+Call `advance` with the same plan, current authority and trust policy, a monotonic timestamp, the
+cancellation flag and two scoped functions. It performs at most one exchange.
+
+* `save` must atomically reserve a new principal, sandbox and sequence at
+  version 1, then accept only the next version of that attempt. Persist
+  the whole cursor before acknowledging. Never reuse a sequence after
+  restart. Fence concurrent owners and reject stale versions. A failed
+  write stops the caller with `Unknown`.
+* `exchange` uses the authenticated [runner protocol](../../docs/remote-build-runner.md).
+  Confirm the caller and deadline at dispatch. Send the runner only the
+  identity headers, nonce and operation-specific data. The cursor stays
+  local. Only `Submit` receives the frame. Builders first require a matching
+  admission probe. The test route checks its profile locally. Bound reads,
+  decompression, parsing and writes before allocating, respect the remaining
+  custody deadline and return a local completion timestamp. Only the
+  supervisor may report live rows. `ReadDepot` uses separate read authority.
+
+A persisted `Poll` precedes PUT. Restore the latest trusted cursor with
+`resume`, the same immutable inputs and current trust policy. Recovery reads
+status under the same nonce. It never repeats a possibly delivered PUT.
+A missing status triggers a bounded Depot lookup. Signed records alone can
+prove a cache hit. Fresh tests require matching live rows as well. A
+simulation refuses cached evidence. Cancellation needs a confirmed DELETE.
+Drive pending cleanup through `ReleaseSlot` after a terminal reply.
+
+The verifier accepts a single configured Ed25519 signer on a format-2
+Depot index. It checks the signed record and the length, order, content
+hashes and embedded key of a partition response. For host passes it
+reconstructs the schema-3 verdict with the selected execution key, epoch,
+target, compiler, config, trusted basis and evidence blobs. Tapes and results
+share the result budget. No operation deploys, upgrades roots or obtains
+credentials. See [the executable session laws](session_laws.hirsel) for
+lost replies, replay fencing, cancellation and signed fixtures.
+
+The library supplies the control flow and verifier. The embedding host owns
+durable storage, authenticated transport and worker isolation. Installed-kit,
+live runner and Depot checks belong to the Hirsel OS integration gate.
+
+## Consumer acceptance
+
+Compare an unsaved proposal with a fresh check of the same files. Include
+a nested inherited alias and a pinned test dependency absent from the
+ordinary lock. Remove that dependency, then try missing and stale locks
+and a wrong pin. The test scope must follow the manifests.
+
+Against the installed kit and an isolated runner, exercise denied execution,
+zero selection, a signed build, cached and fresh tests, seeded replay,
+cancellation and a lost upload reply followed by a controller restart.
+Verify that recovery uses the same nonce for status and never uploads twice.
+Check that a different principal cannot resume the cursor and that revoked
+signers and altered evidence fail at consumption. Keep replay verdict
+decoding at the existing process boundary.
