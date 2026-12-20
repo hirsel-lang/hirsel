@@ -3,23 +3,13 @@ import hashlib
 import time
 
 
-def decision(tag, commit):
-    configuration = "linux" if "-" in tag else "linux-pgo"
-    now = int(time.time())
-    identity = dict(commit=commit, configuration=configuration, scope="fixture compiler and SDK")
-    rows = {name: dict(identity, result="passed", expected=3, executed=3, finished_at=now - 10,
-                       expires_at=now + 600, evidence_sha256=hashlib.sha256(name.encode()).hexdigest())
-            for name in ("focused", "safety", "integration", "migrations", "performance", "independent")}
-    return dict(identity, tag=tag, owner="Verification", result="approved", holds="cleared",
-                decided_at=now, expires_at=now + 300, rows=rows)
-
-
 def run_driver():
     import os
     import shutil
     import tempfile
 
-    compiler = os.environ.get('HIRSEL_BIN') or os.environ['HIRSEL']
+    compiler = shutil.which(os.environ.get('HIRSEL_BIN') or os.environ['HIRSEL'])
+    selection = sys.argv[2:] if sys.argv[1:2] != ['--catalog'] else ['catalog']
     with tempfile.TemporaryDirectory() as raw:
         scratch = Path(raw).resolve()
         work = scratch / 'work'
@@ -38,6 +28,15 @@ def run_driver():
         for role in ('AUTHOR', 'COMMITTER'):
             env[f'GIT_{role}_NAME'] = 'Fixture'
             env[f'GIT_{role}_EMAIL'] = 'fixture@example.invalid'
+        if selection and any(name.startswith('catalog') for name in selection[0].split(',')):
+            release = Path(os.environ['HIRSEL_RELEASE_TOOL']).resolve(strict=True)
+            env['HIRSEL_RELEASE_TOOL'] = str(release)
+            for name in ('corpus.json', 'oracle.json'):
+                shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
+            if selection == ['catalog'] or 'catalog_assets' in selection[0]:
+                import hcfg
+                os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN']
+                env['FIXTURE_POLICY'] = str(hcfg.policy())
         bindings = ','.join(f'("{k}",Fixed({json.dumps(v)}))' for k, v in env.items())
         commands = {
             'fixture': f'[[Lit("-I"),Lit("-B"),Lit({json.dumps(str(SCRIPT))}),Rest]]',
@@ -47,8 +46,12 @@ def run_driver():
             'chmod': '[[Lit("755"),Any],[Lit("660"),Any],[Lit("600"),Any],[Lit("700"),Any]]',
             'ln': '[[Lit("-s"),Lit("ld.lld"),Lit("prefix/bin/ld")]]',
         }
+        if 'HIRSEL_RELEASE_TOOL' in env:
+            commands['release'] = '[[Lit("authorize"),Rest],[Lit("check-core"),Rest],[Lit("sign-record"),Rest],' \
+                                  '[Lit("verify-record"),Rest],[Lit("sign-pointer"),Rest]]'
         for name, arguments in commands.items():
-            tool = sys.executable if name == 'fixture' else shutil.which(name, path=env['PATH'])
+            tool = {'fixture': sys.executable, 'release': env.get('HIRSEL_RELEASE_TOOL')}.get(name)
+            tool = tool or shutil.which(name, path=env['PATH'])
             path = Path(tool).resolve(strict=True)
             with path.open('rb') as stream:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -60,7 +63,7 @@ def run_driver():
         subprocess.run([compiler, 'build', 'ready', '--frozen', '--grant', 'Tasks', '--grant', 'Stderr',
                         '--grant', 'Stdout', '--grant', 'Exec=' + grant, '--dir', work, '-o', 'check'],
                        cwd=scratch, check=True)
-        return subprocess.call([scratch / 'check', '--hirsel-exec=' + grant, SCRIPT, *sys.argv[2:]], cwd=scratch)
+        return subprocess.call([scratch / 'check', '--hirsel-exec=' + grant, SCRIPT, *selection], cwd=scratch)
 
 
 def controller(op, args):
@@ -293,6 +296,147 @@ def canary(op, args):
     return main()
 
 
+def catalog(op, args):
+    import io
+    import os
+    from types import SimpleNamespace
+    import hcfg
+
+    root = Path.cwd()
+    tool = Path(os.environ['HIRSEL_RELEASE_TOOL'])
+    os.environ.update(HIRSEL_RELEASE_STATE=str(root / 'state'), XDG_STATE_HOME=str(root / 'state'),
+                      XDG_CACHE_HOME=str(root / 'cache'))
+    if policy := os.environ.get('FIXTURE_POLICY'):
+        hcfg.policy = lambda _: Path(policy)
+    settings = json.loads(Path('services.json').read_text()) if Path('services.json').exists() else {}
+    time.time = lambda: settings.get('now', 300)
+    sign = runpy.run_path(str(DIST / 'sign-release'))['canary_mode']
+    signing = sign.__globals__
+    signing['TRUST'] = root
+
+    def log(*words):
+        with open('calls', 'a') as calls:
+            print(*words, file=calls)
+
+    if op == 'hosted':
+        env = dict(os.environ, GITHUB_REF_NAME=args[0], GITHUB_SHA=args[1],
+                   RELEASE_DECISION=Path('decision.json').read_text())
+        subprocess.run([sys.executable, '-B', DIST / 'release_decision.py'], env=env, check=True)
+        return
+    if op == 'mac':
+        return signing['macos_run_ref'](settings, *args)
+    if op == 'evidence':
+        def receipt(*words):
+            log(*words)
+            return settings['receipt']
+        jobs = [dict(name=name, head_sha=args[1], conclusion=settings['jobs'].get(name, 'success'))
+                for name in signing['required_jobs']().values()]
+        signing.update(api=lambda _: settings['run'], attempt_jobs=lambda _: jobs, receipt=receipt)
+        return signing['evidence'](args[0], args[1], int(args[2]))
+    if op == 'archives':
+        from fixtures.synthetic_releases import write_release
+        write_release(Path('release'), args[0], args[1:])
+        return
+    if op == 'sign':
+        return sign(['--tool', str(tool), *args])
+
+    main = runpy.run_path(str(DIST / 'catalog'))['main']
+    api = main.__globals__
+    objects = root / 'store'
+
+    class Store:
+        def get(self, key, limit=None):
+            path = objects / key
+            if path.exists():
+                body = path.read_bytes()
+                return api['Object'](body, hashlib.sha256(body).hexdigest())
+
+        def list(self, prefix):
+            return [(prefix, obj.etag)] if (obj := self.get(prefix)) else []
+
+        def put(self, key, body, *, previous=None, size=None, **kwargs):
+            current = self.get(key)
+            if previous != (current.etag if current else None):
+                raise ValueError('concurrent write')
+            if size is not None:
+                body = body.read()
+                if len(body) != size:
+                    raise ValueError('wrong upload size')
+            path = objects / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            log('PUT', key)
+            path.write_bytes(body)
+
+    store = Store()
+
+    def public(url, *, method='GET'):
+        for base in (api['DOWNLOAD'], api['LIVE']):
+            if url.startswith(base):
+                key = url.removeprefix(base)
+                log(method, key)
+                body = store.get(key).body
+                if key == settings.get('corrupt'):
+                    body = bytes([body[0] ^ 1]) + body[1:]
+                return io.BytesIO(body)
+        raise RuntimeError(url)
+
+    api.update(R2=lambda *_: store, public=public, TRUST=root)
+
+    def invoke(*words):
+        sys.argv = ['catalog', *map(str, words)]
+        main()
+
+    if op == 'cli':
+        return invoke('--tool', tool, *args)
+    if op == 'publish':
+        publish = runpy.run_path(str(DIST / 'canary'))['publish']
+
+        def run(python, script, *words, **kwargs):
+            log(script.name, *words[:2])
+            if script.name == 'sign-release' and words[0] == 'canary':
+                return sign(list(map(str, words[1:])))
+            if script.name == 'catalog' and words[:2] == ('--tool', tool):
+                return invoke(*words)
+            raise RuntimeError(script)
+
+        publish.__globals__.update(KEY=root / args[1], catalog_env=dict, run=run)
+        published = {}
+        try:
+            publish(args[0], root, tool, published)
+        finally:
+            Path('published.json').write_text(json.dumps(published))
+        return
+    cat = api['Catalog'](store, tool, root, int(time.time()))
+    cat.load_keys()
+    channels = api['CHANNELS']
+    if op == 'apply':
+        return cat.apply({channels: (SimpleNamespace(etag=args[0]), json.loads(args[1]))})
+    if op == 'current':
+        key = api['pointer_path'](args[0])
+        _, wire = cat.snapshot(key)
+        pointer, record = cat.current(args[0], wire[args[0]] if key == channels else wire)
+        return [pointer, record.digest, record.fields, record.body.decode()]
+    if op == 'hosts':
+        return cat.tag_record(args[0]).fields['hosts']
+    record = cat.record(args[0], Path(args[1]).read_bytes())
+    if op == 'write':
+        return cat.write_record(record, linux_sums=args[2] if len(args) > 2 else None)
+    if op == 'newer':
+        return cat.newer(record, cat.record(args[0], Path(args[2]).read_bytes()))
+    if op == 'promote':
+        api['check_assets'] = lambda *a, **k: None
+        return cat.promote(record, Path(args[2]), 60)
+    if op == 'advance':
+        pending = cat.plan(args[3:], record, int(args[2]), int(args[2]), Path('pointer.der'))
+        return cat.apply(pending)
+    if op == 'rolling':
+        def ancestry(old, new):
+            log('ancestry', old, new)
+            return False
+        return cat.publish(record, Path(args[2]), lifetime=60, retention=120, ancestry=ancestry)
+    raise ValueError(op)
+
+
 def archive(op, args):
     import gzip
     import tarfile
@@ -346,16 +490,18 @@ if __name__ == '__main__':
 
     SCRIPT = Path(__file__).resolve()
     DIST = SCRIPT.parents[1]
+    sys.path.insert(0, str(DIST))
+    if sys.argv[1:] == ['--catalog']:
+        sys.exit(run_driver())
     if len(sys.argv) == 1 or sys.argv[1] == '--case':
         if len(sys.argv) > 1 and (len(sys.argv) != 3 or not sys.argv[2]):
-            sys.exit('usage: verification.py [--case NAME[,NAME...]]')
+            sys.exit('usage: verification.py [--catalog | --case NAME[,NAME...]]')
         sys.exit(run_driver())
-    sys.path.insert(0, str(DIST))
     try:
         group, op, *args = sys.argv[1:]
         from contextlib import redirect_stdout
         with redirect_stdout(sys.stderr):
-            result = {'archive': archive, 'controller': controller, 'canary': canary}[group](op, args)
+            result = {'archive': archive, 'controller': controller, 'canary': canary, 'catalog': catalog}[group](op, args)
         if result is not None:
             print(json.dumps(result, separators=(',', ':')))
     except KeyboardInterrupt:

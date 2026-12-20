@@ -1,0 +1,318 @@
+const V2: String = "store/releases/v2"
+
+const CHANNELS: String = "store/releases/v2/channels.json"
+
+const REV: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+const OTHER: String = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn catalog(g: Gate, words: List[String]) -> Result[String, String] waits {
+    service(g, "catalog", words, "")
+}
+
+fn refuses(g: Gate, words: List[String], why: String) -> Result[(), String] waits {
+    let _ = service(g, "catalog", words, why)?
+    Ok(())
+}
+
+fn part(raw: String, path: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "invalid document"
+        let Some(node) = std.json.pointer(doc, path) else {
+            return Error("missing \(path)")
+        }
+        let mut out = ""
+        std.json.push_json(mut out, node)
+        Ok(take out)
+    }
+}
+
+fn same_json(a: String, b: String) -> Result[(), String] {
+    region r {
+        let left = std.json.parse(r, clone(a)) ?=> |_| "invalid \(a)"
+        let right = std.json.parse(r, clone(b)) ?=> |_| "invalid \(b)"
+        let mut x = ""
+        let mut y = ""
+        std.json.push_canonical(mut x, left) ?=> |_| "invalid left"
+        std.json.push_canonical(mut y, right) ?=> |_| "invalid right"
+        check(x == y, "expected \(b), got \(a)")
+    }
+}
+
+fn edit(raw: String, path: String, value: String) -> Result[String, String] {
+    let change = if value == "" {
+        "[{\"op\":\"remove\",\"path\":\(quoted(path))}]"
+    } else {
+        "[{\"op\":\"add\",\"path\":\(quoted(path)),\"value\":\(value)}]"
+    }
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "invalid JSON input"
+        let ops = std.json.parse(r, clone(change)) ?=> |_| "invalid \(change)"
+        let Some(updated) = std.json.patch(r, doc, ops) ?=> |_| "cannot apply \(change)" else {
+            return Error("removed document")
+        }
+        let mut out = ""
+        std.json.push_json(mut out, updated)
+        Ok(take out)
+    }
+}
+
+fn items(raw: String) -> Result[List[String], String] {
+    region r {
+        let Arr(rows) = std.json.parse(r, clone(raw)) ?=> |_| "invalid array" else {
+            return Error("expected array")
+        }
+        let mut result: List[String] = []
+        for row in rows {
+            let mut item = ""
+            std.json.push_json(mut item, row)
+            list.push(mut result, take item)
+        }
+        Ok(take result)
+    }
+}
+
+fn b64_payload(wire: String) -> Result[Bytes, String] {
+    Ok(std.base64.decode_to_bytes(field(wire, "/payload")?) ?=> |_| "bad payload")
+}
+
+fn fixture_key(g: Gate, name: String) -> Result[(), String] waits {
+    let mut der = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    let seed = std.sha256.hash(string.as_bytes("Hirsel v2 public fixture \(name)"))
+    for i in 0u64 .. 32 {
+        list.push(mut der, seed[i])
+    }
+    write(g, "\(name).der", der)?
+    let _ = run(g, "chmod", ["600", "\(name).der"], 0)?
+    Ok(())
+}
+
+fn trust(g: Gate, grants: String) -> Result[String, String] waits {
+    let corpus = text(g, "corpus.json")?
+    write(
+        g,
+        "root.pub",
+        std.base64.decode_to_bytes(field(corpus, "/root")?) ?=> |_| "invalid root",
+    )?
+    let keys = field(corpus, "/inputs/\(grants)")?
+    put(g, "keys.json", keys)?
+    put(g, "\(V2)/keys.json", keys)?
+    Ok(take corpus)
+}
+
+fn release(g: Gate, words: List[String], why: String) -> Result[String, String] waits {
+    if why == "ok" {
+        return run(g, "release", words, 0)
+    }
+    let err = run(g, "release", words, 1)?
+    check(string.contains(err, why), "expected \(why), got \(err)")?
+    Ok("")
+}
+
+fn sign_record(g: Gate, label: String, body: String, why: String) -> Result[String, String] waits {
+    put(g, "payload.json", body)?
+    release(
+        g,
+        [
+            "sign-record",
+            "root.pub",
+            "keys.json", "\(label).der",
+            field(body, "/tag")?,
+            "payload.json",
+        ],
+        why,
+    )
+}
+
+fn catalog_scopes(g: Gate) -> Result[(), String] waits {
+    let corpus = trust(g, "keys1")?
+    fixture_key(g, "root")?
+    let mut auth = 0u64
+    let mut cores = 0u64
+    for row in items(text(g, "oracle.json")?)? {
+        let op = field(row, "/op")?
+        if op != "core" && op != "authorize" {
+            continue
+        }
+        let input = field(row, "/input")?
+        let why = field(row, "/expect")?
+        if op == "core" {
+            let mut command: List[String] = ["check-core", clone(input)]
+            for previous in items(part(row, "/history")?)? {
+                list.push(mut command, field(previous, "")?)
+            }
+            let _ = release(g, command, why)?
+            cores += 1
+        } else {
+            let expected = field(corpus, "/inputs/\(input)")?
+            write(g, "authorization", b64_payload(expected)?)?
+            let actual = release(g, ["authorize", "root.der", "authorization"], why)?
+            if why == "ok" {
+                same_json(actual, expected)?
+            }
+            auth += 1
+        }
+    }
+    check(cores > 0 && auth > 0, "empty release oracle")?
+    for (
+        kind,
+        label,
+        grants,
+    ) in [("canary", "rolling", "keys-rolling"), ("pre", "record", "keys-pre-only")] {
+        let _ = trust(g, grants)?
+        fixture_key(g, label)?
+        let record = part(corpus, "/record_expectations/\(kind)-release")?
+        let body = "\(record)\n"
+        put(g, "signed", sign_record(g, label, body, "ok")?)?
+        let pin = std.sha256.hex(string.as_bytes(body))
+        let verified = release(
+            g,
+            ["verify-record", "root.pub", "keys.json", field(body, "/tag")?, clone(pin), "signed"],
+            "ok",
+        )?
+        check(verified == body, "verified different record bytes")?
+        let _ = sign_record(g, label, edit(body, "/schema", "2")?, "only schema 3")?
+        let rejected = "invalid or unauthorized record"
+        let _ = sign_record(
+            g,
+            label,
+            edit(body, "/evidence", "{\"selected_tests\":\"passed\"}")?,
+            rejected,
+        )?
+        if kind == "canary" {
+            for path in ["/hosts/0", "/hosts/0/assets/0"] {
+                let _ = sign_record(g, label, edit(body, path, "")?, rejected)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hosted(g: Gate, version: String, proof: String, why: String) -> Result[(), String] waits {
+    put(g, "decision.json", proof)?
+    let _ = service(g, "catalog", ["hosted", clone(version), REV], why)?
+    Ok(())
+}
+
+fn catalog_decisions(g: Gate) -> Result[(), String] waits {
+    let version = "v1.2.3"
+    let proof = verdict(version, REV, "")
+    hosted(g, version, proof, "")?
+    for name in rows_required() {
+        hosted(g, version, verdict(version, REV, name), "all six")?
+    }
+    for (
+        key,
+        value,
+        reason,
+    ) in [
+        ("owner", "\"builder\"", "approval"),
+        ("result", "\"pending\"", "approval"),
+        ("holds", "\"blocked\"", "approval"),
+        ("tag", "\"v1.2.3-pre\"", "wrong candidate"),
+        ("commit", quoted(OTHER), "wrong candidate"),
+        ("configuration", "\"linux+darwin\"", "wrong candidate"),
+        ("scope", "\"\"", "missing affected scope"),
+        ("expires_at", "1700000010", "stale"),
+        ("decided_at", "1099511627776", "future"),
+    ] {
+        hosted(g, version, edit(proof, "/\(key)", value)?, reason)?
+    }
+    let pre = verdict(PRE, REV, "")
+    for (
+        key,
+        value,
+    ) in [
+        ("executed", "2"),
+        ("complete", "false"),
+        ("executed", "0"),
+        ("executed", "true"),
+        ("result", "\"unaffected\""),
+        ("result", "\"failed\""),
+        ("finished_at", "1099511627776"),
+        ("expires_at", "1"),
+        ("scope", "\"other\""),
+        ("commit", quoted(OTHER)),
+        ("configuration", "\"other\""),
+        ("evidence_sha256", "\"\""),
+    ] {
+        let mut bad = edit(pre, "/rows/safety/\(key)", value)?
+        if value == "0" || value == "true" {
+            bad = edit(
+                bad,
+                "/rows/safety/expected",
+                if value == "0" {
+                    "0"
+                } else {
+                    "1"
+                },
+            )?
+        }
+        if value == "\"unaffected\"" {
+            bad = edit(bad, "/rows/safety/reason", "\"skip\"")?
+        }
+        hosted(g, PRE, bad, "safety")?
+    }
+    hosted(g, PRE, edit(pre, "/rows/migrations/reason", "\" \"")?, "scoped reason")?
+    let corpus = trust(g, "keys1")?
+    let wire = field(corpus, "/inputs/pre-release")?
+    put(g, "pre", wire)?
+    fixture_key(g, "pointer")?
+    let _ = catalog(g, ["write", "v2.3.5-pre", "pre"])?
+    let before = text(g, "calls")?
+    refuses(g, ["promote", "v2.3.5-pre", "pre", "pointer.der"], "missing release evidence")?
+    calls(
+        g, "\(before)GET releases/v2/records/\(std.sha256.hex(b64_payload(wire)?)).json\nGET releases/v2/tags/v2.3.5-pre.json\n",
+    )?
+    absent(g, CHANNELS)
+}
+
+fn catalog_workflow(g: Gate) -> Result[(), String] waits {
+    let version = "v1.2.3"
+    let workflow = ".github/workflows/release.yml"
+    let run_info = "\"path\":\"\(workflow)\",\"head_sha\":\"\(REV)\",\"head_branch\":\"\(version)\",\"event\":\"push\",\"status\":\"completed\",\"run_attempt\":3"
+    let pin = std.sha256.hex(b"host")
+    let sums = std.sha256.hex(b"sums")
+    let hosts = "{\"\(X86)\":\"\(pin)\",\"\(ARM)\":\"\(pin)\"}"
+    let receipt = "{\"tag\":\"\(version)\",\"hosts\":\(hosts),\"sums_sha256\":\"\(sums)\",\"record\":{}}"
+    for (
+        conclusion,
+        jobs,
+        why,
+    ) in [
+        ("failure", "{}", "completed stable tag run"),
+        ("success", "{\"test-linux / Core build and laws\":\"skipped\"}", "has not passed"),
+        ("success", "{}", ""),
+    ] {
+        services(
+            g, "\"run\":{\(run_info),\"conclusion\":\"\(conclusion)\"},\"jobs\":\(jobs),\"receipt\":\(receipt)",
+        )?
+        let found = service(g, "catalog", ["evidence", clone(version), REV, "42"], why)?
+        if why == "" {
+            same_json(found, "[\"\(sums)\",\(hosts),{}]")?
+            calls(g, "42 qualified-\(version)-attempt-3 \(workflow) refs/tags/\(version) \(REV)\n")?
+        } else {
+            calls(g, "")?
+        }
+    }
+    for (
+        branch,
+        id,
+        why,
+        expected,
+    ) in [
+        ("ci/exact-mac", REV, "", "refs/heads/ci/exact-mac"),
+        (PRE, REV, "", "refs/tags/\(PRE)"),
+        (PRE, OTHER, "workflow and commit", ""),
+        ("other", REV, "exact CI ref", ""),
+    ] {
+        services(
+            g, "\"path\":\".github/workflows/release-macos.yml\",\"head_sha\":\"\(id)\",\"head_branch\":\"\(branch)\",\"event\":\"workflow_dispatch\",\"conclusion\":\"success\"",
+        )?
+        let found = service(g, "catalog", ["mac", PRE, REV], why)?
+        if why == "" {
+            check(found == quoted(expected), "wrong attestation ref \(found)")?
+        }
+    }
+    Ok(())
+}
