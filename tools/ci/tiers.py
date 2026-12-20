@@ -72,7 +72,7 @@ NIGHTLY_HOURS = 30
 CADENCE_HOURS = 2
 # Every tier-M run runs these suites' leaves, whatever changed.
 FIXED = (
-    "//:hirsel-core-rt-unittest-openat2", "//:core-driver-comptime-direct", "//:core-m1-direct",
+    "//:core-driver-comptime-direct", "//:core-m1-direct",
     "//:store-restore-directory", "//:store-host-recovery",
     "//:core-sdk-recovery", "//:hirsel-cli-launcher-unittest",
     "//:hirsel-core-net-unittest", "//:hirsel-rt-reactor-unittest", "//:test-wasm32-compute-dx",

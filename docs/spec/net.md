@@ -2005,7 +2005,6 @@ A group's receive rate is bounded by its one intake core.
 
 - [UDP laws](../../core/std/tests/net.hirsel)
 - [Native UDP runner](../../core/tools/std_native.py)
-- [Runtime networking laws](../../crates/hirsel-core-rt/src/net_tests.rs)
 
 ### NET-20: Shared receives
 
@@ -2272,7 +2271,6 @@ calls ([core](core.md#provide)), and only the note's publication is replayed.
 ### Shared receive laws
 
 - [Runtime law](../../core/std/tests/net.hirsel)
-- [Replay law](../../crates/hirsel-core-rt/src/tape/schedule_cases/fifo.rs)
 - [Reactor laws](../../crates/hirsel-rt-reactor/src/reactor/shared_tests.rs)
 
 ### NET-21: Live TCP handover

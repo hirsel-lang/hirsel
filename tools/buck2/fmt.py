@@ -14,9 +14,7 @@ from gate_paths import Changes, ROOT, under
 
 RUSTFMT = 'tools/buck2/toolchains/rust-files/bin/rustfmt'
 SHARED_RUST_MODULES = {
-    'crates/hirsel-pack/src/archive.rs', 'crates/hirsel-pack/src/opener.rs',
-    'crates/hirsel-core-rt/testdata/embed_abi_fixture.rs',
-    'crates/hirsel-core-rt/testdata/embed_stop_fixture.rs', 'tools/tests/fixtures/panic_fixture.rs',
+    'tools/tests/fixtures/panic_fixture.rs',
     'tools/decoder-fuzz/host_target.rs', 'tools/reviewed-corpus/reviewed.rs',
     'tools/tests/test_tool_profile.rs',
 }

@@ -321,7 +321,7 @@ The copied runtime archives accounted for about 8.16 GiB and toolchain bundles
 
 Native runtime archives use a separate `profile_runtime` on both target
 architectures: fat LTO, frame pointers, `opt-level=s` for runtime dependencies,
-`opt-level=z` for `hirsel_core_rt`, `hirsel_rt_host` and `hirsel_rt_kernel`,
+`opt-level=z` for `hirsel_rt_host` and `hirsel_rt_kernel`,
 and `#[optimize(speed)]` on hot allocation/free entry points. Ordinary Linux
 program archives omit Rust `.eh_frame` tables and walk frame pointers on panic
 and profiler fallback; `-prof` and Apple archives retain full DWARF/compact
@@ -344,7 +344,6 @@ export CARGO_BUILD_JOBS=4 HIRSEL_JOBS=4 RUST_TEST_THREADS=4
 .buck2/bin/buck2 build //:hirsel-repro --show-full-output  # installed host CLI with std
 .buck2/bin/buck2 test //:hirsel-data-unittest      # one crate's unit tests
 hirsel test --all tools/sdk-compute --backend direct --exact hirsel.ai/sdk_compute@1/loader/scalar_compute_loader_fits_release_ceiling --test-timeout 300 -j 2
-.buck2/bin/buck2 test //:hirsel-core-rt-unittest-openat2   # bodies that need the host's openat2, on this host
 tools/affected                                    # every target the change can affect
 python3 tools/buck2/fmt.py                       # format changed Rust
 ```
@@ -407,9 +406,8 @@ compiler's std products, runtime and link kit, then the images and proofs
 for the claim_rule, store, runner and jwtbind archives in `core-packages`.
 A package-only edit rebuilds the images. A helper-only edit reuses both
 stages. Assembly copies the whole registered prefix before adding the
-requested helpers. `//:place-fault-install` builds separate products and
-images with the fault compiler and runtime. Use `//:hirsel-toolchain` for
-the full layout and release checks.
+requested helpers. Use `//:hirsel-toolchain` for the full layout and
+release checks.
 
 For a release executable using the installed Runner and Store, build
 `//:place-test-images`. This prefix includes the package archives, checked
@@ -491,15 +489,6 @@ AArch64 qemu as SHA-pinned Buck2 downloads or builds from them. No worker image
 changes, PATH lookup or binfmt registration are needed. The launcher resolves
 `LLVM_SYS_231_PREFIX` and each variable of `native-toolchain/environment.tsv`
 (a path inside one toolchain) to absolute input paths before changing directory.
-
-The opt-in `//:hirsel-core-rt-aarch64-harness` builds a real ARM libtest
-executable. The ordinary runtime unittest harness intentionally remains x86.
-Build it with `buck2 build --show-json-output` and run the returned executable
-through the pinned `HIRSEL_QEMU_AARCH64 -L HIRSEL_AARCH64_SYSROOT` runner.
-Export both variables for child fixtures, which reexecute through that same
-runner without binfmt registration. The ARM C dependencies and linker use the
-pinned cross GCC sysroot; host tool dependencies remain x86. Real-file bodies
-execute their openat2 precondition and fail if it is unavailable.
 
 The LLVM pin check is `//:gate-native-toolchain-pin`;
 the standalone tool proof is `//tools/buck2/native-toolchain:proof` (see
@@ -616,13 +605,12 @@ Their unused Cargo rerun directives are discarded: those directives contain
 absolute action-sandbox paths and filesystem traversal order, so keeping them
 would change consumer input digests under an identical build-script action key.
 
-`//:hirsel-core-rt-archives` builds the core runtime's static PIC archive for each
-target from Buck2's `RustLinkInfo` and strips its debug sections
-(`runtime_parts.py`), so compiled Hirsel programs link one self-contained
-`libhirsel_core_rt.a`. Its views `[x86_64]` and `[aarch64]` hold one Linux archive
-each and `[aarch64-apple-darwin]` the macOS one (`RUNTIME_TARGETS` in `defs.bzl`);
-the aggregate holds all three for the workspace build, and the toolchain bundle
-takes the two Linux views.
+`//:desktop-<slot>-archives` builds each runtime slot from `runtime/build.sh`
+and seals it with its decode companion (`runtime_parts.py`), so compiled Hirsel
+programs link one self-contained `libhirsel_core_rt.a`. Its views `[x86_64]` and
+`[aarch64]` hold one Linux archive each and `[aarch64-apple-darwin]` the macOS one
+(`RUNTIME_TARGETS` in `defs.bzl`); the aggregate holds all three for the workspace
+build, and the toolchain bundle takes the two Linux views.
 
 The Darwin archives are cross-built here, in `//tools/buck2:runtime-darwin`, and
 nothing else is configured for Darwin: third-party crates build for it through
@@ -758,7 +746,7 @@ executor journal supplies memory-kill records.
 python3 tools/buck2/test_sizes_from_usage.py --usage /tmp/usage-*.log \
   --pss /tmp/trace-*.jsonl --kills /tmp/kills.txt
 # Refresh selected binaries without discarding other measurements:
-python3 tools/buck2/test_sizes_from_usage.py --only hirsel-core-rt-unittest \
+python3 tools/buck2/test_sizes_from_usage.py --only hirsel-pkg-unittest \
   --usage /tmp/usage-*.log --pss /tmp/trace-*.jsonl
 ```
 

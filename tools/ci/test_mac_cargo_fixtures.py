@@ -1,4 +1,4 @@
-"""Unit tests for Mac Cargo mapped_srcs, decode component, and LLVM prefix staging."""
+"""Unit tests for Mac Cargo mapped_srcs and LLVM prefix staging."""
 
 from contextlib import contextmanager
 import json
@@ -48,9 +48,6 @@ class CargoFixturesTest(unittest.TestCase):
                 path = staged_dir / rel_path
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f"payload:{rel_path}")
-            decode_src = staged_dir / mac_native.DATA_DECODE_COMPONENT_REL
-            decode_src.parent.mkdir(parents=True, exist_ok=True)
-            decode_src.write_bytes(b"!<arch>\ndecode-component\n")
             proj = staged_dir / mac_native.CONFIG_PROJECTIONS
             proj.parent.mkdir(parents=True, exist_ok=True)
             proj.write_text('{"ok":true}\n')
@@ -65,18 +62,13 @@ class CargoFixturesTest(unittest.TestCase):
                 self.assertEqual(active, discovered)
                 for rel_path in discovered:
                     self.assertEqual((checkout / rel_path).read_text(), f"payload:{rel_path}")
-                staged_decode = checkout / mac_native.DATA_DECODE_COMPONENT_REL
-                self.assertEqual(staged_decode.read_bytes(), b"!<arch>\ndecode-component\n")
-                self.assertEqual(stage_env[mac_native.DATA_DECODE_COMPONENT_ENV], str(staged_decode.resolve()))
                 self.assertEqual(stage_env[mac_native.PROJECTIONS_ENV], str(proj.resolve()))
                 self.assertFalse((checkout / mac_native.CONFIG_PROJECTIONS).exists())
 
             self.assertNotIn(mac_native.PROJECTIONS_ENV, stage_env)
-            self.assertNotIn(mac_native.DATA_DECODE_COMPONENT_ENV, stage_env)
             self.assertEqual(preexisting.read_text(), "preexisting")
             for rel_path in discovered:
                 self.assertFalse((checkout / rel_path).exists())
-            self.assertFalse((checkout / mac_native.DATA_DECODE_COMPONENT_REL).exists())
             self.assertFalse((checkout / mac_native.CONFIG_PROJECTIONS).exists())
 
     def test_staging_fails_closed_when_mapped_src_or_projection_missing(self):
@@ -116,31 +108,6 @@ class CargoFixturesTest(unittest.TestCase):
                     checkout, mapped_srcs_dir=root / "empty", rules_path=mac_native.RUST_RULES, env={},
                 ):
                     pass
-
-            (staged_dir / omitted).parent.mkdir(parents=True, exist_ok=True)
-            (staged_dir / omitted).write_text("data")
-            with self.assertRaisesRegex(SystemExit, r"libhirsel_data_decode_component\.a"):
-                with mac_native.staged_cargo_fixtures(
-                    checkout, mapped_srcs_dir=staged_dir, rules_path=mac_native.RUST_RULES, env={},
-                ):
-                    pass
-            self.assertFalse((checkout / omitted).exists())
-
-            with self.assertRaisesRegex(SystemExit, r"HIRSEL_DATA_DECODE_COMPONENT"):
-                with mac_native.staged_cargo_fixtures(
-                    checkout, mapped_srcs_dir=staged_dir, rules_path=mac_native.RUST_RULES,
-                    env={mac_native.DATA_DECODE_COMPONENT_ENV: str(root / "missing.a")},
-                ):
-                    pass
-
-            explicit_decode = root / "explicit-decode.a"
-            explicit_decode.write_bytes(b"!<arch>\nexplicit\n")
-            override_env = {mac_native.DATA_DECODE_COMPONENT_ENV: str(explicit_decode)}
-            with mac_native.staged_cargo_fixtures(
-                checkout, mapped_srcs_dir=staged_dir, rules_path=mac_native.RUST_RULES, env=override_env,
-            ):
-                self.assertEqual(override_env[mac_native.DATA_DECODE_COMPONENT_ENV], str(explicit_decode))
-                self.assertFalse((checkout / mac_native.DATA_DECODE_COMPONENT_REL).exists())
 
     def test_drift_new_mapped_srcs_in_synthetic_rust_rules_discovered_automatically(self):
         synthetic = '''\
@@ -205,19 +172,15 @@ def _rust(rule, name, **attrs):
             built_file = root / "buck-out/shared.ir"
             built_file.parent.mkdir(parents=True)
             built_file.write_text("shared-ir-bytes")
-            decode_file = root / "buck-out/libhirsel_data_decode_component.a"
-            decode_file.write_bytes(b"!<arch>\ncomponent\n")
             dest = root / "exported"
             with (patch.object(mac_native, "ROOT", root),
                   patch.object(mac_native, "buck_outputs", return_value={
                       "root//:shared-package": "buck-out/shared.ir",
-                      mac_native.DATA_DECODE_COMPONENT_TARGET: "buck-out/libhirsel_data_decode_component.a",
                   }) as buck):
                 mac_native.export_mapped_srcs(dest, rules_path=rules)
-            buck.assert_called_once_with("root//:shared-package", mac_native.DATA_DECODE_COMPONENT_TARGET)
+            buck.assert_called_once_with("root//:shared-package")
             self.assertEqual((dest / "crates/hirsel-a/shared.ir").read_text(), "shared-ir-bytes")
             self.assertEqual((dest / "crates/hirsel-b/shared.ir").read_text(), "shared-ir-bytes")
-            self.assertEqual((dest / mac_native.DATA_DECODE_COMPONENT_REL).read_bytes(), b"!<arch>\ncomponent\n")
 
     def test_export_driver_inputs_stages_decode_component_for_runtimes(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -244,21 +207,16 @@ def _rust(rule, name, **attrs):
             self.assertIn(mac_native.DECODE_COMPONENT, buck.call_args.args)
             self.assertEqual((rt_dest / "libhirsel_data_decode_component.a").read_bytes(), b"!<arch>\ndecode\n")
 
-    def test_cargo_builds_export_pinned_llvm_prefix_and_decode_component_when_unset(self):
+    def test_cargo_builds_export_pinned_llvm_prefix_when_unset(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             llvm, _clang, sdk = _fake_llvm_sdk(root)
-            decode_path = root / mac_native.DATA_DECODE_COMPONENT_REL
-            decode_path.parent.mkdir(parents=True)
-            decode_path.write_bytes(b"!<arch>\ndecode\n")
 
             self.enterContext(patch.dict(os.environ, SDKROOT=str(sdk)))
-            for name in ("LLVM_SYS_231_PREFIX", mac_native.DATA_DECODE_COMPONENT_ENV):
-                os.environ.pop(name, None)
+            os.environ.pop("LLVM_SYS_231_PREFIX", None)
 
             @contextmanager
-            def fake_fixtures(*_args, env=None, **_kwargs):
-                env[mac_native.DATA_DECODE_COMPONENT_ENV] = str(decode_path.resolve())
+            def fake_fixtures(*_args, **_kwargs):
                 yield {}
 
             manifest = root / "native-tests.json"
@@ -268,7 +226,6 @@ def _rust(rule, name, **attrs):
                 mac_native.build(manifest, mac_native.FAST_SUITES)
             for call in cargo.call_args_list:
                 self.assertEqual(call.args[1]["LLVM_SYS_231_PREFIX"], str(llvm.absolute()))
-                self.assertEqual(call.args[1][mac_native.DATA_DECODE_COMPONENT_ENV], str(decode_path.resolve()))
 
             part_dest = root / "part-unit"
             seen_envs = []
@@ -285,7 +242,6 @@ def _rust(rule, name, **attrs):
                 mac_native.build_driver_part(part_dest, "unit")
             self.assertEqual(len(seen_envs), 1)
             self.assertEqual(seen_envs[0][1]["LLVM_SYS_231_PREFIX"], str(llvm.absolute()))
-            self.assertEqual(seen_envs[0][1][mac_native.DATA_DECODE_COMPONENT_ENV], str(decode_path.resolve()))
 
     def test_apple_action_stages_mapped_srcs_in_isolated_workspace_without_mutating_repo(self):
         with tempfile.TemporaryDirectory() as scratch:

@@ -12,7 +12,7 @@ import tempfile
 from vopr_canary import CANARY, expected_canary
 
 
-# The runtime's cause line (crates/hirsel-core-rt/src/abi_host.rs format_cause_at):
+# The runtime's cause line (format_cause_at in crates/hirsel-core-rt/src/abi_host.rs at 4fc651c0):
 # `Kind("message") at site` or `Kind at site`. The message is Rust `{:?}` output,
 # so it may itself contain quotes, `)` or ` at `; the site is the last token.
 CAUSE = re.compile(r'^(Overflow|Bounds|Division|Unwrap|Fail|Cancelled|Capacity|OutOfTime)'

@@ -1,9 +1,7 @@
 use super::*;
 use crate::native_kit_laws::edge;
-use hirsel_rt_host::host::HOST_TARGET;
-use hirsel_rt_host::native_kit::{Engine, digest, operation_table, shell::image::read_shell_image};
-use std::os::unix::fs::{MetadataExt, symlink};
-use std::time::Duration;
+use hirsel_rt_host::native_kit::{Engine, digest, operation_table};
+use std::os::unix::fs::symlink;
 
 const X86: Target = Target::X86_64Linux;
 const ARM: Target = Target::Aarch64Linux;
@@ -227,92 +225,4 @@ fn registration_and_files_cannot_authorize_each_other() {
     fs::remove_file(&path).unwrap();
     symlink(&p.files.inputs[&engine], &path).unwrap();
     assert!(read(&root, request).is_err());
-}
-
-fn real_file(side: Side, target: Target, input: KitInput) -> PathBuf {
-    let variable = match (side, target, input) {
-        (Side::Producer, _, KitInput::Kernel) => "HIRSEL_KIT_KERNEL",
-        (Side::Producer, _, KitInput::Provider) => "HIRSEL_KIT_PROVIDER",
-        (Side::Producer, _, KitInput::Supervisor) => "HIRSEL_KIT_SUPERVISOR",
-        (Side::Producer, _, KitInput::Loader) => "HIRSEL_KIT_LOADER",
-        (Side::Producer, _, KitInput::Engine(Engine::Llvm)) => "HIRSEL_KIT_LLVM",
-        (Side::Target, X86, KitInput::Provider) => "HIRSEL_KIT_PROVIDER_X86_64",
-        (Side::Target, ARM, KitInput::Provider) => "HIRSEL_KIT_PROVIDER_AARCH64",
-        (Side::Target, X86, KitInput::TargetShell) => "HIRSEL_TARGET_SHELL_X86_64",
-        (Side::Target, ARM, KitInput::TargetShell) => "HIRSEL_TARGET_SHELL_AARCH64",
-        _ => panic!("unexpected {input:?}"),
-    };
-    Path::new("../..").join(std::env::var_os(variable).unwrap())
-}
-
-#[test]
-#[ignore = "run //:installed-native-kits"]
-fn real_kits_relocate_with_new_mtimes_and_no_relinks() {
-    for (role, output) in [(STANDALONE, X86), (STANDALONE, ARM)]
-        .into_iter()
-        .chain(Engine::ALL.map(|engine| (Role::ModuleGen { engine }, HOST_TARGET)))
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("prefix");
-        prefix(&root);
-        let p = Fixture::new(role, Side::Producer, HOST_TARGET, |input| {
-            real_file(Side::Producer, HOST_TARGET, input)
-        });
-        let t = Fixture::new(role, Side::Target, output, |input| {
-            real_file(Side::Target, output, input)
-        });
-        let pins = edge(role, &p.kit, &t.kit);
-        let request = KitRequest {
-            role,
-            host: HOST_TARGET,
-            output,
-            edge: &pins,
-        };
-        write(&root, request, p.source(), Some(t.source())).unwrap();
-        let before = read(&root, request).unwrap();
-        let moved = tmp.path().join("other prefix");
-        fs::rename(&root, &moved).unwrap();
-        assert!(!root.exists());
-        let mut stamps = Vec::new();
-        for entry in fs::read_dir(request.directory(&moved)).unwrap() {
-            let path = entry.unwrap().path();
-            let file = File::open(&path).unwrap();
-            let prior = file.metadata().unwrap();
-            let changed = prior.modified().unwrap() + Duration::from_secs(60);
-            file.set_modified(changed).unwrap();
-            stamps.push((path, prior.ino(), changed));
-        }
-        let after = read(&moved, request).unwrap();
-        assert_eq!(before.shell, after.shell);
-        assert_eq!(after.producer.inputs, p.kit.inputs);
-        assert_eq!(after.target.as_ref().unwrap().inputs, t.kit.inputs);
-        if role == STANDALONE {
-            let bytes = after.shell.as_deref().unwrap();
-            let descriptor = read_shell_image(output, bytes).unwrap();
-            assert_eq!(descriptor.digest(), t.kit.inputs[&KitInput::TargetShell]);
-            assert_eq!(
-                descriptor.image,
-                digest(&fs::read(&t.files.inputs[&KitInput::TargetShell]).unwrap())
-            );
-        } else {
-            assert!(after.shell.is_none());
-        }
-        for (path, ino, modified) in stamps {
-            let current = fs::metadata(path).unwrap();
-            assert_eq!(
-                (current.ino(), current.modified().unwrap()),
-                (ino, modified)
-            );
-        }
-        let (side, input) = match role {
-            Role::ModuleGen { engine } => (Side::Producer, KitInput::Engine(engine)),
-            _ => (Side::Target, KitInput::TargetShell),
-        };
-        let file = request
-            .directory(&moved)
-            .join(name(side, input.inventory_tag()));
-        fs::remove_file(&file).unwrap();
-        fs::write(&file, b"substitute").unwrap();
-        assert!(read(&moved, request).is_err());
-    }
 }

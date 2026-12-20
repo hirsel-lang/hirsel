@@ -44,7 +44,6 @@ import ast
 import collections
 import functools
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -55,7 +54,6 @@ from action_sizes_from_log import CPU_CLASSES
 import apple_records
 import bootstrap_client as bootstrap
 import bootstrap_store
-import compiler_source
 import generated
 from generated import write
 import prepare
@@ -73,13 +71,12 @@ from starlark_emit import (
     emit_native_driver_and_arm_gates,
     execution_sizes_bzl,
     starlark,
-    static_archive_rule as _static_archive_rule,
     std_schema_vector_expr,
     third_party_manifest,
 )
 from test_inputs import RUNTIME_DATA, TEST_DATA, TEST_FILES_ENV
 from build_script_inputs import workspace_inputs
-from core_gates import NATIVE_RUNTIME_FIXTURES, core_gates, native_host, runtime_fixtures
+from core_gates import core_gates
 from test_sizes_from_usage import requests_bzl
 
 
@@ -348,14 +345,7 @@ def test_data(binary: str, package: str, package_dir: pathlib.Path, src: pathlib
     return Raw(expression)
 
 
-def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slots=None) -> str:
-    if slots is None and name == "hirsel-core-rt":
-        slots = archive_slots(READS)
-    return _static_archive_rule(name, attrs, runtime_deps, fixture_deps, slots, native_host)
-
-
 def first_party(meta: dict, resolution: Resolution) -> str:
-    fixture_deps = resolution.runtime_fixture_deps
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     members = set(meta["workspace_members"])
@@ -369,7 +359,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         'load("//tools/buck2:runtime_archives.bzl", "hirsel_desktop_archives")\n',
         'load("//tools/buck2:source_tools.bzl", "hirsel_runtime_build")\n',
         'load("//tools/buck2:guest_install.bzl", "hirsel_guest_check")\n',
-        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_native_tool", "hirsel_binary", "hirsel_build_script", "hirsel_launcher_native_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_apple_embed_archives", "hirsel_library", "hirsel_os_worker", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_desktop_helpers", "hirsel_data_decode_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker", "hirsel_plans_worker", "hirsel_packed_place_worker")\n',
+        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_native_tool", "hirsel_binary", "hirsel_build_script", "hirsel_launcher_native_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_apple_embed_archives", "hirsel_library", "hirsel_os_worker", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_desktop_helpers", "hirsel_data_decode_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker", "hirsel_plans_worker", "hirsel_packed_place_worker")\n',
     ]
     out.append("\n" + call("hirsel_native_tool", name="hirsel-native", path="hirsel-native", visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_runtime_build", name="hirsel-runtime-build", hirsel="//:hirsel-native", visibility=["PUBLIC"]))
@@ -545,8 +535,6 @@ def first_party(meta: dict, resolution: Resolution) -> str:
             )
             out.append("\n" + call("hirsel_library", name=name, deps=normal, doctests=has_doctests(package_dir) or None,
                                     **attrs))
-            if "staticlib" in lib["crate_types"]:
-                out.append("\n" + static_archive_rule(name, attrs, resolution.runtime_deps, fixture_deps, slots))
             if lib.get("test", True):
                 binary = f"{name}-unittest"
                 test_attrs_for_lib = attrs | {"srcs": sources(target_dir(package_dir, src), src)}
@@ -576,11 +564,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                     out.append("\n" + call("hirsel_test", name=f"{target_prefix}-bin-{target['name']}-unittest", deps=own + test_deps,
                                              **test_attrs(f"{target_prefix}-bin-{target['name']}-unittest", src), **attrs))
             elif kind in ("example", "bench"):
-                example_lib = own
-                if name == "hirsel-core-rt" and target["name"] == "tape_cost":
-                    example_lib = ["//:hirsel-core-rt-record"]
-                    attrs["features"] = sorted(set(features) | {"record"})
-                out.append("\n" + call("hirsel_binary", name=f"{target_prefix}-{kind}-{target['name']}", bin_name=target["name"], deps=example_lib + test_deps, **attrs))
+                out.append("\n" + call("hirsel_binary", name=f"{target_prefix}-{kind}-{target['name']}", bin_name=target["name"], deps=own + test_deps, **attrs))
             else:
                 binaries = {
                     t["name"]: f"//:{target_prefix}-bin-{t['name']}"
@@ -592,7 +576,6 @@ def first_party(meta: dict, resolution: Resolution) -> str:
                json.loads(READS.text(HERE / "action-sizes.json"))["special_requests"])
     std_schema_vectors = std_schema_vector_expr()
     emit_native_driver_and_arm_gates(out, std_schema_vectors)
-    runtime_fixtures(out, call, Raw, fixture_deps, resolution.runtime_deps)
     if unguarded:
         raise SystemExit("these binary and test roots do not install the memory guard; add "
                          "`hirsel_guard::install!();` (`#[cfg(test)]` in a library): " + ", ".join(unguarded))
@@ -630,12 +613,6 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
     """Write the named parts' outputs under `out_root`, each only where its
     bytes change; returns what each part read."""
     found = {}
-    product_inputs = generated.Reads(ROOT)
-    product_inputs.bytes(os.environ.get("HIRSEL_CONFIG_EXPORTER") or compiler_source.hcfg.projection_path())
-    slots = archive_slots(product_inputs)
-    runtime_features = [slot["features"] for slot in slots.values()]
-    runtime_features.extend([["standalone", "allocation-count"], [], ["record"],
-                             *NATIVE_RUNTIME_FIXTURES.values()])
     env = rust_environment.environment(ROOT)
     cargo_home = rust_environment.cargo_home(ROOT, env)
     with tempfile.TemporaryDirectory(prefix="hirsel-sync-cargo-") as temporary:
@@ -643,7 +620,7 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
             pathlib.Path(temporary), env, cargo_home, rust_environment.cargo_config(cargo_home),
         )
         meta = metadata(ROOT / "Cargo.toml", offline, cargo_home)
-        resolution = Resolution(ROOT, meta, runtime_features)
+        resolution = Resolution(ROOT, meta)
         if "third-party" in parts:
             found["third-party"] = write_third_party(meta, out_root / "third-party", resolution, offline, cargo_home)
     # Both generators use the same Cargo identities. When only first-party
@@ -653,8 +630,6 @@ def generate(out_root: pathlib.Path, parts=tuple(generated.PARTS)) -> dict[str, 
             resolution.load_external((out_root / "third-party/units.json").read_text())
         found["first-party"] = write_first_party(meta, out_root, resolution)
     for reads in found.values():
-        for path, digest in product_inputs.files.items():
-            reads.note_bytes(path, digest)
         code_reads(reads)
     return found
 

@@ -113,7 +113,7 @@ before replay starts.
 | VOPR seed replay | The campaign starts a recording executable for the seed. The executable captures from the seed's entry. When it reproduces a history failure, the nightly report retains the tape and prints a same-build replay command for the group sample. The command uses the matching native executable in the night's bundle. [Seed runner](../tools/sim-campaign) |
 | VOPR cross-backend witness (PLANNED) | The tape witness records the Cranelift program entry and replays that entry on LLVM in a separate invocation. The shipped second witness checks a journal. [Second witness](../core/tools/vopr_second_witness.py) |
 | `hirsel dev` | The dev launcher strips inherited recording variables and refuses `--record`. [Dev loop](spec/cli.md#dev-loop) |
-| Serving incident | The launcher writes the tape to `recordings/<ID hex>.tape` in the group's directory and names it to the serving process at launch. For a single start, see [targeted capture](spec/launch.md#targeted-capture). A [retained incident](spec/launch.md#retained-incident-replay) requires a separate Store hold. [Launcher](../crates/hirsel-cli-launcher/src/launcher/spawn.rs) · [Root entry](../crates/hirsel-core-rt/src/tape/run.rs) |
+| Serving incident | The launcher writes the tape to `recordings/<ID hex>.tape` in the group's directory and names it to the serving process at launch. For a single start, see [targeted capture](spec/launch.md#targeted-capture). A [retained incident](spec/launch.md#retained-incident-replay) requires a separate Store hold. [Launcher](../crates/hirsel-cli-launcher/src/launcher/spawn.rs) |
 
 ## What a recording holds
 
@@ -2105,9 +2105,8 @@ Block 1 (stream 0, seq 1, flags `END`, 29-byte payload), 57 bytes:
 
 ### Unit-recording verification properties
 
-Each verification property runs in an existing harness: the tape tests (`crates/hirsel-core-rt/src/tape/tests.rs`)
-for frames, the unit ledger trace (`crates/hirsel-core-rt/src/units_ledger_law.rs`) for
-take order, and `hirsel test --all --replay` for whole programs.
+Whole programs run under `hirsel test --all --replay`. The Rust tape tests for frames and
+the unit ledger trace for take order were retired with the Rust runtime.
 
 | property | bug caught | verification setup |
 |---|---|---|

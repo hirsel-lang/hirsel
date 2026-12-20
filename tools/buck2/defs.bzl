@@ -5,7 +5,7 @@ Rule families live in cohesive sibling `.bzl` modules under `tools/buck2/`:
 - `script_tests.bzl`: Hermetic script test harnesses.
 - `toolchain_dist.bzl`: Core images, fixture caches, and toolchain bundles.
 - `compiler_pair.bzl`: The Buck-built hirsel with its workers and guest producer.
-- `runtime_archives.bzl`: PIC staticlibs, runtime archives, and Darwin archive laws.
+- `runtime_archives.bzl`: desktop runtime archives and Darwin archive laws.
 - `native_tests.bzl`: Launcher native laws.
 - `ios_gate.bzl`: iOS SDK gate package, Apple embed runtime and symbol fixture rules.
 """
@@ -15,8 +15,6 @@ load(":native_tests.bzl",
      _hirsel_launcher_native_test = "hirsel_launcher_native_test",
 )
 load(":runtime_archives.bzl",
-     _hirsel_core_runtime_archives = "hirsel_core_runtime_archives",
-     _hirsel_pic_staticlib = "hirsel_pic_staticlib",
      _runtime_target_key = "runtime_target_key",
 )
 load(":rust_rules.bzl",
@@ -96,14 +94,12 @@ hirsel_build_script = _hirsel_build_script
 hirsel_compiler_pair = _hirsel_compiler_pair
 hirsel_launcher_native_test = _hirsel_launcher_native_test
 hirsel_core_image = _hirsel_core_image
-hirsel_core_runtime_archives = _hirsel_core_runtime_archives
 hirsel_darwin_foreign_kit = _hirsel_darwin_foreign_kit
 hirsel_dev_fixture_cache = _hirsel_dev_fixture_cache
 hirsel_ios_gate_inputs = _hirsel_ios_gate_inputs
 hirsel_apple_embed_archives = _hirsel_apple_embed_archives
 hirsel_library = _hirsel_library
 hirsel_os_worker = _hirsel_os_worker
-hirsel_pic_staticlib = _hirsel_pic_staticlib
 hirsel_place_test_install = _hirsel_place_test_install
 hirsel_packed_place_worker = _hirsel_packed_place_worker
 hirsel_plans_worker = _hirsel_plans_worker

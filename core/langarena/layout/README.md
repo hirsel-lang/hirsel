@@ -19,9 +19,8 @@ maps, no hidden thread, full u64 generations, u32 edges. Arc uses the default ev
 Record-mode instrumentation is not inferred from the default run.
 
 Build both artifacts with `--target-platforms //tools/buck2:release`, using
-`//:hirsel-cli-bin-hirsel` and `//:hirsel-core-rt-archives`. Pass the
-shipping view's `x86_64-unknown-linux-gnu/libhirsel_core_rt.a`, not the crate's
-staticlib output. Run named phases with:
+`//:hirsel-cli-bin-hirsel` and `//:desktop-runtime-archives`. Pass its
+`x86_64-unknown-linux-gnu/libhirsel_core_rt.a`. Run named phases with:
 
 ```
 python3 core/langarena/layout/run.py --compiler COMPILER --runtime ARCHIVE \
@@ -88,7 +87,7 @@ samples while preserving valid Rust samples. A release staticlib without the
 shipping fat-LTO configuration supplies diagnostic counters only.
 
 `PEAKS.md` combines those retained shipping samples with separate diagnostic
-memory observations. Build `//:hirsel-core-rt-observed-archives`, then collect with:
+memory observations. Build `//:desktop-observed-runtime-archives`, then collect with:
 
 ```
 python3 core/tools/measurement_artifacts.py > /absolute/evidence/artifacts.json
@@ -165,7 +164,7 @@ It symbolically supplies MAX-1/MAX holder counts to the published runtime functi
 MAX-1 shares to MAX, and sharing MAX must stop with status102/CountOverflow before cleanup.
 This tests MEM-16's otherwise unreachable-in-a-small-source-test boundary, separately
 from both-engine source Capacity/refund laws. Compile it against the selected shipping
-archive with `cc -std=c11 -O2 -I crates/hirsel-core-rt/include ... -lpthread -ldl -lm`.
+archive with `cc -std=c11 -O2 -I runtime/include ... -lpthread -ldl -lm`.
 
 Observer v2 rows retain the complete report: current charged/retained/slack, independent
 peaks and run_start/startup/main/run_end intervals. Per-phase executables identify semantic

@@ -33,7 +33,7 @@ if DIST_LTO not in ["fat", "thin"]:
     fail("hirsel.dist_lto must be fat or thin")
 DIST_FLAGS = RELEASE_FLAGS + ["-Cembed-bitcode=yes", "-Clto=" + DIST_LTO, "-Ccodegen-units=1"] + PGO_FLAGS[DIST_PGO]
 
-# Default runtime dependencies to Os and the three core runtime crates to Oz,
+# Default runtime dependencies to Os and the two core runtime crates to Oz,
 # with frame pointers for compact x86-64 unwind tables. Hot runtime paths opt
 # back into O3 with #[optimize(speed)].
 RUNTIME_FLAGS = RELEASE_FLAGS + ["-Copt-level=s", "-Cforce-frame-pointers=yes", "-Cembed-bitcode=yes", "-Clto=fat", "-Ccodegen-units=1"]
@@ -42,16 +42,11 @@ RUNTIME_FLAGS = RELEASE_FLAGS + ["-Copt-level=s", "-Cforce-frame-pointers=yes", 
 RUNTIME_LINUX_ORDINARY_FLAGS = RUNTIME_FLAGS + ["-Cforce-unwind-tables=no"]
 
 def runtime_profile_flags(crate):
-    if crate in ("hirsel_core_rt", "hirsel_rt_host", "hirsel_rt_kernel"):
+    if crate in ("hirsel_rt_host", "hirsel_rt_kernel"):
         runtime_flags = ["-Copt-level=z", "--cfg=hirsel_runtime_size", "-Zcrate-attr=feature(optimize_attribute)"]
         return ["--check-cfg=cfg(hirsel_runtime_size)"] + select({
             "root//tools/buck2:profile_runtime_linux": runtime_flags + (["-Cdebuginfo=line-tables-only"] if crate == "hirsel_rt_kernel" else []),
             "root//tools/buck2:profile_runtime": runtime_flags,
-            "DEFAULT": [],
-        })
-    if crate == "hirsel_pack":
-        return select({
-            "root//tools/buck2:profile_runtime": ["-Zmerge-functions=trampolines"],
             "DEFAULT": [],
         })
     return []

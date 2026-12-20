@@ -214,15 +214,13 @@ class MacCiWorkflowTest(unittest.TestCase):
 
     def test_cross_and_mac_fast_wire_the_darwin_inputs_at_build_and_run(self):
         cross = self._job_block("cross")
-        stage_step = self._step_block(cross, "Stage native Mac Cargo fixtures, decode component, and supervisor")
+        stage_step = self._step_block(cross, "Stage native Mac Cargo fixtures and supervisor")
         self.assertIn("needs.plan.outputs.native == 'true' && matrix.part == 'native'", stage_step)
         self.assertIn('mac_native.py export-mapped-srcs "$RUNNER_TEMP/mac-native-mapped-srcs"', stage_step)
         self.assertIn(
             'tar -cf "$RUNNER_TEMP/mac-native-inputs/mapped-srcs.tar" -C "$RUNNER_TEMP/mac-native-mapped-srcs" .',
             stage_step,
         )
-        self.assertIn("root//:hirsel-data-decode-component[aarch64-apple-darwin]", stage_step)
-        self.assertIn("libhirsel_data_decode_component.a", stage_step)
         self.assertIn('mac_native.py export-supervisor "$RUNNER_TEMP/mac-native-inputs/supervisor"', stage_step)
         self.assertIn("name: linux-mac-native-inputs", cross)
 
@@ -233,7 +231,6 @@ class MacCiWorkflowTest(unittest.TestCase):
         build = self._step_block(mac, "Build the host test binaries and independent C compiler fixture")
         for expected in (
             "LLVM_SYS_231_PREFIX: ${{ github.workspace }}/tools/buck2/toolchains/llvm-files",
-            "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/mac-native-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_MAC_MAPPED_SRCS: ${{ runner.temp }}/mac-native-inputs/mapped-srcs",
             "HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/mac-native-inputs/supervisor",
             'chmod 755 "$HIRSEL_TEST_SUPERVISOR/supervisor"',
@@ -245,7 +242,6 @@ class MacCiWorkflowTest(unittest.TestCase):
 
         laws = self._step_block(mac, "Run the native Darwin backend laws")
         for expected in (
-            "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/mac-native-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/mac-native-inputs/supervisor",
             '--supervisor "$HIRSEL_TEST_SUPERVISOR"',
             'tools/ci/mac_scrub.sh python3 tools/ci/mac_native.py run "$RUNNER_TEMP/native-tests.json"',
@@ -283,7 +279,6 @@ class MacCiWorkflowTest(unittest.TestCase):
         self.assertIn("path: ${{ runner.temp }}/driver-inputs", parts)
         build_part = self._step_block(parts, "Build one checked driver part")
         for expected in (
-            "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_MAC_MAPPED_SRCS: ${{ runner.temp }}/driver-inputs/mapped-srcs",
             'tar -xf "$RUNNER_TEMP/driver-inputs/mapped-srcs.tar" -C "$HIRSEL_MAC_MAPPED_SRCS"',
             '--mapped-srcs "$HIRSEL_MAC_MAPPED_SRCS"',
@@ -293,14 +288,11 @@ class MacCiWorkflowTest(unittest.TestCase):
         self.assertIn("tools/ci/mac_assert.sh", parts)
 
         build = self._job_block("mac_driver_build")
-        bundle = self._step_block(build, "Verify the checked binaries and build the native helpers")
-        self.assertIn("HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a", bundle)
         self.assertIn("tools/ci/mac_assert.sh", build)
 
         driver = self._job_block("mac_driver")
         run_step = self._step_block(driver, "Run each default driver case with the SDK environment scrubbed")
         for expected in (
-            "HIRSEL_DATA_DECODE_COMPONENT: ${{ runner.temp }}/driver-inputs/libhirsel_data_decode_component.a",
             "HIRSEL_TEST_SUPERVISOR: ${{ runner.temp }}/driver-binaries/supervisor",
             "tools/ci/mac_scrub.sh python3 tools/ci/mac_native.py run-driver",
         ):
@@ -329,7 +321,7 @@ class MacCiWorkflowTest(unittest.TestCase):
         _assert_mapped_srcs_transport(
             self.workflow_data,
             producer_job="cross",
-            producer_step="Stage native Mac Cargo fixtures, decode component, and supervisor",
+            producer_step="Stage native Mac Cargo fixtures and supervisor",
             artifact_name="linux-mac-native-inputs",
             consumer_job="mac",
             consumer_step="Build the host test binaries and independent C compiler fixture",
@@ -371,7 +363,7 @@ class MacCiWorkflowTest(unittest.TestCase):
                 "cross": {
                     "steps": [
                         {
-                            "name": "Stage native Mac Cargo fixtures, decode component, and supervisor",
+                            "name": "Stage native Mac Cargo fixtures and supervisor",
                             "run": 'python3 tools/ci/mac_native.py export-mapped-srcs "$RUNNER_TEMP/mac-native-inputs/mapped-srcs"\n',
                         },
                         {
@@ -397,7 +389,7 @@ class MacCiWorkflowTest(unittest.TestCase):
             _assert_mapped_srcs_transport(
                 broken_workflow,
                 producer_job="cross",
-                producer_step="Stage native Mac Cargo fixtures, decode component, and supervisor",
+                producer_step="Stage native Mac Cargo fixtures and supervisor",
                 artifact_name="linux-mac-native-inputs",
                 consumer_job="mac",
                 consumer_step="Build the host test binaries and independent C compiler fixture",

@@ -174,7 +174,7 @@ LANES = {'895': 'core-check-895', '910': 'core-check-calls-910', '912': 'core-ch
 
 @contextlib.contextmanager
 def https_fixture(root):
-    certs = root / 'crates/hirsel-core-rt/testdata/tls'
+    certs = root / 'runtime/testdata/tls'
     config = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     config.load_cert_chain(certs / 'alpha.pem', certs / 'alpha.key.pem')
     config.set_alpn_protocols(['http/1.1'])

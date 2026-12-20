@@ -86,7 +86,6 @@ Discard the stage after any error.
    Preserve `hirsel_core_slab_main` file identity, slab validation, symbol
    resolution, installation, process name, shifted argv and status 103
    refusal. Run archive link laws with and without Loader and run a slab.
-   Remove `core_gates.py` native_host and `rust_rules.bzl` pool-member rules.
 4. Delete all three crate directories with those switches. Remove their
    layering registry entries and exceptions, runtime kit inputs, obsolete
    test fixtures and generated targets. Regenerate the workspace lock,

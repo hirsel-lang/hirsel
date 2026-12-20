@@ -43,7 +43,7 @@ impl Drop for CodePin {
     }
 }
 
-/// Host loader operations registered by `hirsel-pack`.
+/// Host loader operations registered by a pack host.
 pub struct CodeOps {
     /// Accept a module read from an issuing Compiler designation in this pool.
     pub admit_module: fn(u64, &[u8]) -> bool,

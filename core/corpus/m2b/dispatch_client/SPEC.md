@@ -39,5 +39,4 @@ is Denied, `to` a directory (2); `a` to `a` succeeds (0); `a` still reads "1" (1
 errors and the same-name rename renamed nothing); `c` is absent (1). Catches: a rename that
 moves a directory, replaces one, reports Other for one (native renameat's EISDIR), or
 moves a file onto its own name. Symbolic links, which core.md also does not follow, are
-not in the evaluator's world; the native provider's table covers them
-(crates/hirsel-core-rt/src/provider_tests.rs).
+not in the evaluator's world; the removed Rust provider's table covered them.

@@ -1,13 +1,7 @@
 # Store crash model on Linux x86-64
 
-Build the Store and Runner archive from the repository root after Buck
-preparation. The build compiles the typed bare compiler from source and
-bundles the Hirsel provider with the fault runtime and sealed decode
-companion.
-
-```sh
-.buck2/bin/buck2 build //:core-store-crash-runtime
-```
+The W2 Direct shell for Store and Runner campaigns comes from
+`runtime/build.sh --private-faults` (see `runtime/private-faults/README.md`).
 
 Build the [native test driver](../hirsel-native-tests/README.md) and put
 `rt-build` in its tools directory. Pass an absolute path to a Hirsel CLI
@@ -56,4 +50,4 @@ step. Damage reports distinguish the old, new and partial images.
 
 The driver links both C callers with `ld -r` and runs a separate
 native callback consumer. End-to-end Store and Runner campaigns require the
-complete runtime archive.
+W2 shell.

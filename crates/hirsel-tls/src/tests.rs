@@ -5,9 +5,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
-const CA: &[u8] = include_bytes!("../../hirsel-core-rt/testdata/tls/sts-ca.pem");
-const LEAF: &[u8] = include_bytes!("../../hirsel-core-rt/testdata/tls/sts.pem");
-const KEY: &[u8] = include_bytes!("../../hirsel-core-rt/testdata/tls/sts.key.pem");
+const CA: &[u8] = include_bytes!("../../../runtime/testdata/tls/sts-ca.pem");
+const LEAF: &[u8] = include_bytes!("../../../runtime/testdata/tls/sts.pem");
+const KEY: &[u8] = include_bytes!("../../../runtime/testdata/tls/sts.key.pem");
 
 fn connect(provider: Arc<CryptoProvider>) -> rustls::ClientConfig {
     let mut roots = RootCertStore::empty();

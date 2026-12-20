@@ -91,7 +91,7 @@ def compute_kit_gate(out, call, Raw, host):
                                        "HIRSEL_COMPUTE_KIT": kit,
                                        "HIRSEL_RESERVATION_PACKAGE": "//:toolchain-package-reservation",
                                        "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
-                                       "HIRSEL_NATIVE_RUNTIME": "//:runtime-pic",
+                                       "HIRSEL_NATIVE_RUNTIME": "//:desktop-runtime-archives[x86_64]",
                                        "HIRSEL_NODE": "//tools/buck2:sdk-node[bin/node]",
                                        "HIRSEL_TYPESCRIPT": "//tools/buck2:sdk-typescript"},
                             extra_env={"HIRSEL_JOBS": "1", "HIRSEL_NATIVE_TARGET": host}))
@@ -101,7 +101,7 @@ def compute_kit_gate(out, call, Raw, host):
                             files_env={"HIRSEL_COMPUTE_COMPILER": "//:hirsel-native",
                                        "HIRSEL_COMPUTE_KIT": kit,
                                        "HIRSEL_NATIVE_LINK_KIT": "//tools/buck2/native-toolchain:kit",
-                                       "HIRSEL_NATIVE_RUNTIME": "//:runtime-pic"},
+                                       "HIRSEL_NATIVE_RUNTIME": "//:desktop-runtime-archives[x86_64]"},
                             extra_env={"HIRSEL_JOBS": "1", "HIRSEL_NATIVE_TARGET": host}))
     return kit
 
@@ -241,44 +241,6 @@ def native_toolchain_pins(reads, header) -> str:
 
 
 def distribution_gates(out, call, Raw, reads, slots):
-    out.append("\n" + call("hirsel_script_test", name="test-native-kit-aliases",
-                            script="tools/tests/buck2_kit.py", needs_llvm=False,
-                            data=["//tools/buck2:cargo_units.py", "//tools/buck2:rust_environment.py"]))
-    kit_files = {"HIRSEL_KIT_" + name.upper(): "//:kit-" + name + "[static_pic]"
-                 for name in ("kernel", "provider", "supervisor", "loader")}
-    kit_files["HIRSEL_KIT_LLVM"] = "//:kit-llvm"
-    for arch in ("x86_64", "aarch64"):
-        kit_files["HIRSEL_KIT_PROVIDER_" + arch.upper()] = f"//:kit-provider-{arch}[static_pic]"
-        kit_files["HIRSEL_TARGET_SHELL_" + arch.upper()] = f"//tools/target-shell:sim-shells[{arch}-unknown-linux-gnu]"
-    shell_files = {name: kit_files[name] for name in (
-        "HIRSEL_KIT_KERNEL", "HIRSEL_KIT_PROVIDER", "HIRSEL_KIT_SUPERVISOR", "HIRSEL_KIT_LOADER",
-        "HIRSEL_KIT_PROVIDER_X86_64", "HIRSEL_TARGET_SHELL_X86_64")}
-    out.append("\n" + call("hirsel_script_test", name="direct-dev-kit",
-                            script="tools/tests/direct_dev_kit.py", data=[], needs_llvm=False,
-                            files_env=dict(shell_files, HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")))
-    shell_files.update(HIRSEL_PREPARED_INSTALL="//:hirsel-repro",
-                       HIRSEL_DIRECT_KIT="//:hirsel-cli-launcher-example-direct-kit")
-    out.append("\n" + call("hirsel_script_test", name="direct-source-shell",
-                            script="tools/self-hosting/source-shell.py", needs_llvm=False, files_env=shell_files,
-                            # Self-compilation sandboxes in bwrap: the pool image has none, and bwrap cannot nest
-                            # in the launcher's loopback namespace. CI runners install bubblewrap.
-                            host=True, extra_env={"HIRSEL_TEST_OWNS_NETNS": "1", "HIRSEL_TEST_DEV_CACHE": "1"},
-                            data=Raw('glob(["compiler/hirsel*.hcfg", "compiler/*.lock", "compiler/*/hirsel.hcfg", '
-                                     '"compiler/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg", "core/core/**/*.hirsel", '
-                                     '"core/front/cases/**", "docs/*.md", "docs/spec/**", '
-                                     '"tools/compiler_cycle/*.py", "tools/compiler_cycle/hirsel-build-cache/*.hirsel"]) + '
-                                     '["//tools/target-shell:identifiers.hirsel", "//tools/lib:deb_unpack.py", '
-                                     '"crates/hirsel-rt-kernel/src/size_class/small_classes.bin", '
-                                     '"tools/self-hosting/format_laws.hirsel", '
-                                     '"tools/self-hosting/worker-shell/package.hcfg", "tools/self-hosting/worker-shell/main.hirsel", '
-                                     '"tools/self-hosting/source_shell_producer.py", "tools/self-hosting/registered_shell.py", '
-                                     '"tools/self-hosting/package_capture.py", '
-                                     '"crates/hirsel-config-schema/rules/pkg_v1.Lock.witness", '
-                                     '"//tools/target-shell:child.hirsel", '
-                                     '"//tools/target-shell:process.hirsel", "//tools/target-shell:capabilities.hirsel"]')))
-    out.append("\n" + call("hirsel_launcher_native_test", name="installed-native-kits",
-                            case_filter="native_kit::installed::laws::real_",
-                            data=["crates/hirsel-cli-launcher/Cargo.toml"], files_env=kit_files))
     out.append("\n" + call("export_file", name="system-library-registry", src="tools/native-toolchain/system-libraries.json", mode="reference", visibility=["PUBLIC"]))
     for family in ("darwin", "ios", "linux"):
         for path in reads.glob(reads.root / "tools/native-toolchain" / family, "*.symbols"):
@@ -409,16 +371,11 @@ def distribution_gates(out, call, Raw, reads, slots):
                                 exec_helpers="//:hirsel-exec-helpers" + scope,
                                 std_release={target: std_release[target] for target in choices},
                                 **({"foreign_kit": "//:darwin-foreign-kit"} if is_dist else {"compute_kit": compute_kit})))
-    # tools/buck2/fault_packaging.py analyses these: a law compiler, then a law runtime archive, in a release package.
-    for case, hirsel, law_runtimes in (
-        ("cli", "//:hirsel-fault-laws", {}),
-        ("runtime", "//:hirsel-native", {"runtime": "//:runtime-fault-pic"}),
-        ("fixture", "//:hirsel-native", {"runtime": "//:core-std-host-runtime[x86_64]"}),
-    ):
-        out.append("\n" + call("hirsel_toolchain_base", name=f"hirsel-toolchain-fault-refusal-{case}", hirsel=hirsel,
-                                runtimes={**runtimes, **law_runtimes},
-                                exec_helpers="//:hirsel-exec-helpers-host", std_release={host: std_release[host]},
-                                fault_test=True))
+    # tools/buck2/fault_packaging.py analyses this: a law compiler in a release package.
+    out.append("\n" + call("hirsel_toolchain_base", name="hirsel-toolchain-fault-refusal-cli", hirsel="//:hirsel-fault-laws",
+                            runtimes=runtimes,
+                            exec_helpers="//:hirsel-exec-helpers-host", std_release={host: std_release[host]},
+                            fault_test=True))
     for name in ("hirsel-toolchain", "hirsel-toolchain-dist", "hirsel-toolchain-linux-dist"):
         helpers = "toolchain-helpers" if name == "hirsel-toolchain" else f"{name}-helpers"
         out.append("\n" + call("hirsel_toolchain_helpers", name=helpers, base=f"//:{name}-base",
@@ -484,8 +441,7 @@ def distribution_gates(out, call, Raw, reads, slots):
                             host=True, data=[f"{lifecycle}/hirsel.hcfg", f"{lifecycle}/main.hirsel",
                                              f"{lifecycle}/place.hcfg", f"{lifecycle}/place.hirsel"],
                             files_env={"HIRSEL_TOOLCHAIN_BUNDLE": "//:hirsel-toolchain",
-                                       "HIRSEL_OPERATOR_RELEASES": ":operator-remote-releases",
-                                       "HIRSEL_DEV_FAULT_RUNTIME": "//:runtime-fault-pic"}))
+                                       "HIRSEL_OPERATOR_RELEASES": ":operator-remote-releases"}))
     # The installed Store helpers open Directory grants with openat2.
     out.append("\n" + call("hirsel_script_test", name="store-restore-directory", script="tools/tests/store_restore.py", host=True,
                             data=Raw('glob(["core/programs/store/corpus/format-25/directory/*"]) + ["core/tools/operator_fixture.py"]'),

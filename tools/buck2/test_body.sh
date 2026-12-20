@@ -58,7 +58,7 @@ fi
 # HIRSEL_TEST_SMALL_TMPFS=BYTES asks for a tmpfs of that size, mounted in the same
 # bwrap namespace at HIRSEL_TEST_SMALL_TMPFS_DIR, for laws that need a nearly full
 # filesystem. bwrap cannot nest, so such a test runs on the host, never the pool.
-if [ -z "${HIRSEL_TEST_NATIVE_EXEC:-}${HIRSEL_TEST_OWNS_NETNS:-}" ] && { ! only_lo || [ -n "${HIRSEL_TEST_SMALL_TMPFS:-}" ]; }; then
+if [ -z "${HIRSEL_TEST_OWNS_NETNS:-}" ] && { ! only_lo || [ -n "${HIRSEL_TEST_SMALL_TMPFS:-}" ]; }; then
   # The marker only stops a second entry: the namespace itself decides.
   if [ -n "${HIRSEL_TEST_NETNS_ENTERED:-}" ]; then
     if ! only_lo; then

@@ -119,30 +119,6 @@ then run the Linux installer inside Ubuntu with a tag that publishes an asset
 for the guest architecture. Keep your project and writable Store under `~/src`.
 Follow the [PowerShell and Ubuntu steps](FAQ.md#ubuntu-on-wsl2).
 
-### Build a local toolchain with Cargo
-
-Run the installer from a source checkout on Linux x86_64 or macOS 26+ on Apple Silicon.
-Set `HIRSEL_BIN` to the native compiler or put `hirsel` on the path.
-
-```sh
-tools/install-cargo-toolchain.sh --prefix "$HOME/.local/share/hirsel-cargo"
-export PATH="$HOME/.local/share/hirsel-cargo:$PATH"
-```
-
-The script uses that prefix by default. Choose a new or empty directory. Run it
-with Cargo and the Rust version in `rust-toolchain.toml`, Python 3.12 or later,
-and a host C toolchain (a C compiler, development headers and binutils on Linux,
-or the Xcode command line tools on macOS). On Linux with Python 3.12 or 3.13,
-use libzstd or the `zstd` command to read the pinned C++ header packages.
-
-The installer downloads and verifies the pinned LLVM and link inputs, then
-uses the native compiler to install core and std images and builds the base PIC runtime
-for the host target. You can use the prefix outside the checkout for
-`hirsel check`, `hirsel test` and `hirsel build`. It requires neither Buck2 nor
-Debian package tools. Use `buck2 build //:hirsel-toolchain` for the host bundle
-with toolchain packages, or `buck2 build //:hirsel-toolchain-dist` for the
-distribution bundle with cross-target runtimes.
-
 ### Compiler identity
 
 The native compiler stages its launcher and companion toolchain together.

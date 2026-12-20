@@ -1,6 +1,6 @@
 """Paired Linux x86-64 + Linux AArch64 (qemu-aarch64) registered-shell parity helpers.
 
-Imported by `tools/self-hosting/registered_shell.py` (Buck `direct-source-shell` gate) to run
+Imported by `tools/self-hosting/registered_shell.py` to run
 compiled ELF binaries on both native x86-64 and `qemu-aarch64` against the reference driver
 oracle (exit codes, stderr assertion formatting, Stdout drop order, and live Tasks shells).
 Single-arch x86-64 Direct cleanup/growth/isolate laws and AArch64 entry capability gating now

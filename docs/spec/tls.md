@@ -1334,7 +1334,7 @@ are never program bytes, and the opaque nonce meets an opaque key.
      that `seq` at bytes 4..11, giving the RFC's ciphertext. It catches a wrong byte order
      or field position, which `seq = 1` cannot. In `ae5_policy`, a `Sealed` secret without
      `nonce(<alg>)`, or with another algorithm's, is `Denied`.
-   - In [the AEAD replay laws](../../crates/hirsel-core-rt/src/tape/aead_tests.rs), a
+   - In the AEAD replay laws (retired with the Rust runtime), a
      granted nonce under a program-sealed key is `Denied` with no frame, and under a
      granted key it seals, with an issue frame that holds the designation and `seq` and
      none of the nonce's bytes.
@@ -2648,9 +2648,6 @@ SCTP uses [`crc32c.update`](../../core/std/api/crc32c.md).
 
 - [Agreement and packet cipher laws](../../core/std/tests/secret_agree.hirsel)
 - [SFrame schedule laws](../../core/std/tests/sframe_schedule.hirsel)
-- [Packet cipher runtime tests](../../crates/hirsel-core-rt/src/host/os_tls/packet_cipher/tests.rs)
-- [Schedule replay laws](../../crates/hirsel-core-rt/src/tape/key_share_tests.rs)
-- [SFrame replay laws](../../crates/hirsel-core-rt/src/tape/sframe_tests.rs)
 
 ### TLS-9: Server handshake
 
@@ -3200,15 +3197,12 @@ the fixture.
   *Oracle:* TLS-3's intersection rules, worked by hand.
 - **`client_key_stays_off_tape`.** It catches key bytes or a signature in a recording, and
   a replay that needs the key. In
-  [the TLS replay laws](../../crates/hirsel-core-rt/src/tape/tls.rs), a recorded
+  the TLS replay laws (retired with the Rust runtime), a recorded
   `connect_presenting` with a granted key has an issue frame holding the chain and the
   designation and policy, no frame holds a run of the PKCS#8 document's bytes, and replay
   with no key bytes delivers the recorded `Handshake`. *Oracle:* the frame layout of
   TLS-1 and the fixture key's bytes.
 
-- [TLS runtime laws](../../crates/hirsel-core-rt/src/host/tls/tests.rs)
-- [TLS server laws](../../crates/hirsel-core-rt/src/host/tls/tests/server.rs)
-- [TLS authority laws](../../crates/hirsel-core-rt/src/host/tls/tests/authority.rs)
 - [Served TLS server cases](../../core/core/tests/provide_tls_serve.hirsel)
 - [Secret[Bytes] and SCRAM laws](../../core/std/tests/secret_kdf.hirsel)
 - [Credential refresh and rotation laws](../../core/std/tests/cred_rotate.hirsel)

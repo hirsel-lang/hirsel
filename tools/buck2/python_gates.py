@@ -321,7 +321,6 @@ def python_gates(out, reads, root):
                            data=["tools/rust_mutants.py",
                                  "crates/hirsel-rt-host/src/os_tls/cache.rs",
                                  "crates/hirsel-guard/src/admission/budget.rs",
-                                 "crates/hirsel-pack/src/code/slot.rs",
                                  "crates/hirsel-client/src/tap.rs"]))
     out.append("\n" + call("hirsel_script_test", name="test-hirsel-mutants", script="tools/test_hirsel_mutants.py", needs_llvm=False,
                            data=["tools/hirsel_mutants.py", "core/programs/store/store-tiered-cache.hirsel"]))
@@ -331,20 +330,6 @@ def python_gates(out, reads, root):
                                  "tools/native-toolchain/darwin/libSystem.symbols", "tools/native-toolchain/darwin/Security.symbols"],
                            files_env={"HIRSEL_ZIG_TBD": "//tools/buck2/native-toolchain:link-kit-libSystem-tbd",
                                       "HIRSEL_YAML_WHEEL": "//tools/buck2/native-toolchain:sdk-yaml"}))
-    out.append("\n" + call("hirsel_script_test", name="test-install-cargo-toolchain",
-                           script="tools/tests/install_cargo_toolchain.py", needs_llvm=False,
-                           files_env=exporter,
-                           data=Raw('glob(["tools/native-toolchain/darwin/*", "core/programs/*/hirsel.hcfg", "core/programs/*/fixtures/example_client/**", '
-                                    '"compiler/hirsel-source/*.hirsel", "compiler/hirsel-unicode-text/*.hirsel", '
-                                    '"compiler/hirsel-compiler/*.hirsel", "compiler/hirsel-workspace-analysis/*.hirsel"]) + ' + repr([
-                               "tools/install-cargo-toolchain.sh", "core/programs/toolchain-packages.hcfg", "//tools/toolchain-dist:compute_smoke.py",
-                               "//tools/toolchain-dist:toolchain_programs.py",
-                               "//tools/toolchain-dist:darwin_host.py", "//tools/toolchain-dist:darwin_foreign.py",
-                               "//tools/buck2:apple_records.py", "//tools/buck2:generated.py",
-                               "//tools/buck2/native-toolchain:link-kit-source",
-                               "tools/native-toolchain/system-libraries.json", "tools/native-toolchain/apple-targets.json", "tools/native-toolchain/llvm-23.lock",
-                               *product,
-                           ]))))
     out.append("\n" + call("hirsel_script_test", name="test-doc-constants-self-test",
                            script="tools/doc_constants.py", args=["--self-test"],
                            data=Raw('glob(["core/programs/store/*.hirsel", "core/programs/claim_rule/*.hirsel", "core/programs/store/*.md"])'),

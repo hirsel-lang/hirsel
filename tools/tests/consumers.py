@@ -66,15 +66,15 @@ class Consumers(unittest.TestCase):
         self.assertEqual(owners, {target: 'direct source owner'})
 
     def test_darwin_laws_follow_archive_inputs_but_not_unrelated_crates(self):
-        law = 'root//:hirsel-core-rt-archives-darwin-sync-ban'
-        graph = {'root//:hirsel-core-rt': {},
-                 'root//:hirsel-core-rt-archives': {'buck.deps': ['root//:hirsel-core-rt']},
+        law = 'root//:desktop-runtime-archives-darwin-sync-ban'
+        graph = {'root//:hirsel-rt-kernel': {},
+                 'root//:desktop-runtime-archives': {'buck.deps': ['root//:hirsel-rt-kernel']},
                  law: {'buck.type': '_darwin_sync_ban',
-                       'archives': 'root//:hirsel-core-rt-archives',
-                       'paths': ['aarch64-apple-darwin/libhirsel_core_rt.a'],
-                       'buck.deps': ['root//:hirsel-core-rt-archives']}}
-        selected = consumers.select(ROOT, ['crates/hirsel-core-rt/src/lib.rs'], graph, {},
-                                    {'root//:hirsel-core-rt': 'direct source owner'})
+                       'archives': 'root//:desktop-runtime-archives',
+                       'paths': ['aarch64-apple-darwin/libhirsel_runtime.a'],
+                       'buck.deps': ['root//:desktop-runtime-archives']}}
+        selected = consumers.select(ROOT, ['crates/hirsel-rt-kernel/src/lib.rs'], graph, {},
+                                    {'root//:hirsel-rt-kernel': 'direct source owner'})
         self.assertIn(law, selected)
         selected = consumers.select(ROOT, ['crates/hirsel-guard/src/lib.rs'], graph, {},
                                     {'root//:hirsel-guard': 'direct source owner'})

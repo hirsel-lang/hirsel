@@ -1210,8 +1210,7 @@ Arc release during replay waits for the caller’s turn to commit the release ev
 It uses the replay state of the current execution and needs no launch capability.
 
 A row of any class that can reach a new stop is listed here with its reason, or is changed
-to return a failure. `crates/hirsel-core-rt/audit-stops.py` prints, for each row, the
-functions that raise a stop and that the row reaches in the built runtime.
+to return a failure.
 
 ## PACK-14: Loading and calling an entry
 
@@ -1962,12 +1961,8 @@ fixed cost and are named with it.
 
 G4 times one wake: from the sender's commit of the item to the first instruction the
 woken Unit runs. A wake on a warm pool makes no mapping call.
-[measure-wake.py](../../crates/hirsel-core-rt/measure-wake.py) times it with Intel PT.
 
 ## Gates
-
-The [slot activation law](../../crates/hirsel-pack/src/code/tests.rs) checks
-`activate_swaps_at_the_expected_version_within_the_retired_budget`.
 
 | gate | target |
 |---|---|

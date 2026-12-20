@@ -301,7 +301,7 @@ def counting_cc(args, root, inputs_path, name, want=0, placement=None):
     work = inputs_path.parent.absolute()
     support = work / f'count_{name}.o'
     run_case(f'{name}:observer', 'cc', [str(cc), '-c', '-fPIC', str(root / 'core/tools/runner_count.c'),
-                    '-I' + str(root / 'crates/hirsel-core-rt/include'), f'-DTRY_SENDS={want or 0}',
+                    '-I' + str(root / 'runtime/include'), f'-DTRY_SENDS={want or 0}',
                     f'-DSOURCE_MANIFEST_DIR={json.dumps(str(work), ensure_ascii=False)}',
                     f'-DSOURCE_RUNNER_DIR={json.dumps(str((root / "core/programs/runner").resolve()), ensure_ascii=False)}',
                     *([f'-D{placement}'] if placement else []),

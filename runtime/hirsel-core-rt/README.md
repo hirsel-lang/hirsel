@@ -176,9 +176,10 @@ helpers, fixtures and laws. These historical counts exclude the new codec and na
 ### Symbol inventory
 
 The tables cover the union across feature configurations. They identify
-linker names and the original source for each contract. They do not prove
-behavioral equivalence. The 86 Rust-ABI hooks listed afterward still need
-their callers migrated.
+linker names and the original source for each contract. A `.rs` owner
+names a file of the removed Rust hirsel-core-rt crate, last present at
+commit 4fc651c0. The tables do not prove behavioral equivalence. The 86
+Rust-ABI hooks listed afterward still need their callers migrated.
 
 The independent [decode entry](decode_entry.c)
 also supplies `hirsel_core_data_decode`, `__hirsel_settings_bind` and the
@@ -189,38 +190,38 @@ and seal contract when replacing the component and the two hidden Rust entries.
 |---|---|
 | [Native launch](bare/record.hirsel) | `hirsel_core_os_run` |
 | [Capability adapters](bare/grants.hirsel) | `hirsel_core_host_clock`, `hirsel_core_host_io`, `hirsel_core_host_listen`, `hirsel_core_secret_wrap` |
-| [contain.rs](../../crates/hirsel-core-rt/src/contain.rs) | `hirsel_core_contain_enter`, `hirsel_core_contain_leave` |
-| [coverage.rs](../../crates/hirsel-core-rt/src/coverage.rs) | `hirsel_core_coverage_open`, `hirsel_core_coverage_outcome` |
-| [data_decode.rs](../../crates/hirsel-core-rt/src/data_decode.rs) | `__hirsel_decode_bound` |
-| [data_decode/native.rs](../../crates/hirsel-core-rt/src/data_decode/native.rs) | `hirsel_data_decode_admit`, `hirsel_data_decode_alloc`, `hirsel_data_decode_free`, `hirsel_data_decode_block` |
-| [destination.rs](../../crates/hirsel-core-rt/src/destination.rs) | `hirsel_core_dest_id` |
-| [embed/abi.rs](../../crates/hirsel-core-rt/src/embed/abi.rs) | `hirsel_embed_v4_manifest`, `hirsel_embed_v4_start`, `hirsel_embed_archive_start`, `hirsel_embed_v4_dial`, `hirsel_embed_v4_hangup`, `hirsel_embed_v4_send`, `hirsel_embed_v4_recv`, `hirsel_embed_v4_wait`, `hirsel_embed_v4_stop` |
-| [embed/gate.rs](../../crates/hirsel-core-rt/src/embed/gate.rs) | `hirsel_embed_gate_pause_empty_recv`, `hirsel_embed_gate_reads`, `hirsel_embed_gate_bytes`, `hirsel_embed_gate_inject` |
-| [embed/measure.rs](../../crates/hirsel-core-rt/src/embed/measure.rs) | `hirsel_embed_harness_measure_fibers`, `hirsel_embed_harness_live_fibers` |
-| [embed/mod.rs](../../crates/hirsel-core-rt/src/embed/mod.rs) | `__hirsel_default_embed`, `hirsel_embed_harness_manifest_fp` |
-| [flow/native.rs](../../crates/hirsel-core-rt/src/flow/native.rs) | `hirsel_core_flow`, `hirsel_core_flow_drop`, `hirsel_core_test_flow_run`, `hirsel_core_test_flow_run_pool` |
-| [host/settings.rs](../../crates/hirsel-core-rt/src/host/settings.rs) | `__hirsel_settings_install` |
-| [isa.rs](../../crates/hirsel-core-rt/src/isa.rs) | `hirsel_core_init_isa` |
-| [law.rs](../../crates/hirsel-core-rt/src/law.rs) | `hirsel_core_law_witness`, `hirsel_core_law_observe` |
-| [law_reach.rs](../../crates/hirsel-core-rt/src/law_reach.rs) | `hirsel_core_law_reach_sites`, `hirsel_core_law_reach`, `hirsel_core_law_reach_loop` |
-| [process.rs](../../crates/hirsel-core-rt/src/process.rs) | `hirsel_core_main_error`, `hirsel_core_front_session`, `hirsel_core_ingress_right`, `hirsel_core_seat_right`, `hirsel_core_lifecycle_session`, `hirsel_core_startup_scratch`, `hirsel_core_launch_target`, `hirsel_core_describe_emit`, `hirsel_core_test_run_scripted`, `hirsel_core_test_run_last`, `hirsel_core_run`, `hirsel_core_run_with_foreign`, `hirsel_core_test_io_sweep`, `hirsel_core_byte_grant`, `hirsel_core_args_len`, `hirsel_core_args_get` |
-| [provide.rs](../../crates/hirsel-core-rt/src/provide.rs) | `hirsel_core_provide_random`, `hirsel_core_provide_process`, `hirsel_core_process_trigger`, `hirsel_core_provide_dir`, `hirsel_core_provide_net`, `hirsel_core_provide_exec`, `hirsel_core_provide_stdout`, `hirsel_core_provide_stderr` |
-| [provide/clock.rs](../../crates/hirsel-core-rt/src/provide/clock.rs) | `hirsel_core_provide_clock`, `hirsel_core_entry_sim_clock`, `hirsel_core_entry_sim_telemetry`, `hirsel_core_clock_idle`, `hirsel_core_clock_idle_armed`, `hirsel_core_clock_advance_to`, `hirsel_core_clock_advance_to_with_boot`, `hirsel_core_clock_set_wall` |
-| [provide/payload.rs](../../crates/hirsel-core-rt/src/provide/payload.rs) | `hirsel_core_call_payload`, `hirsel_core_call_payload_prefix` |
-| [provide/random.rs](../../crates/hirsel-core-rt/src/provide/random.rs) | `hirsel_core_provide_random_tape`, `hirsel_core_entry_sim_random` |
-| [provide/transport.rs](../../crates/hirsel-core-rt/src/provide/transport.rs) | `hirsel_core_port_next`, `hirsel_core_call_word`, `hirsel_core_call_secret`, `hirsel_core_port_fill`, `hirsel_core_port_reply` |
-| [provide/udp.rs](../../crates/hirsel-core-rt/src/provide/udp.rs) | `hirsel_core_udp_fill_packets` |
-| [sim_world_entry.rs](../../crates/hirsel-core-rt/src/sim_world_entry.rs) | `hirsel_core_entry_sim_net`, `hirsel_core_entry_sim_fs`, `hirsel_core_os_run_sim_world` |
-| [tape/run.rs](../../crates/hirsel-core-rt/src/tape/run.rs) | `hirsel_core_test_replay_provider_calls`, `hirsel_core_os_replay` |
-| [tape/run/start.rs](../../crates/hirsel-core-rt/src/tape/run/start.rs) | `hirsel_core_os_run_recording`, `hirsel_core_os_run_recording_with_units` |
-| [test_teardown.rs](../../crates/hirsel-core-rt/src/test_teardown.rs) | `hirsel_core_test_db_teardown_register`, `hirsel_core_test_db_teardown` |
+| contain.rs | `hirsel_core_contain_enter`, `hirsel_core_contain_leave` |
+| coverage.rs | `hirsel_core_coverage_open`, `hirsel_core_coverage_outcome` |
+| data_decode.rs | `__hirsel_decode_bound` |
+| data_decode/native.rs | `hirsel_data_decode_admit`, `hirsel_data_decode_alloc`, `hirsel_data_decode_free`, `hirsel_data_decode_block` |
+| destination.rs | `hirsel_core_dest_id` |
+| embed/abi.rs | `hirsel_embed_v4_manifest`, `hirsel_embed_v4_start`, `hirsel_embed_archive_start`, `hirsel_embed_v4_dial`, `hirsel_embed_v4_hangup`, `hirsel_embed_v4_send`, `hirsel_embed_v4_recv`, `hirsel_embed_v4_wait`, `hirsel_embed_v4_stop` |
+| embed/gate.rs | `hirsel_embed_gate_pause_empty_recv`, `hirsel_embed_gate_reads`, `hirsel_embed_gate_bytes`, `hirsel_embed_gate_inject` |
+| embed/measure.rs | `hirsel_embed_harness_measure_fibers`, `hirsel_embed_harness_live_fibers` |
+| embed/mod.rs | `__hirsel_default_embed`, `hirsel_embed_harness_manifest_fp` |
+| flow/native.rs | `hirsel_core_flow`, `hirsel_core_flow_drop`, `hirsel_core_test_flow_run`, `hirsel_core_test_flow_run_pool` |
+| host/settings.rs | `__hirsel_settings_install` |
+| isa.rs | `hirsel_core_init_isa` |
+| law.rs | `hirsel_core_law_witness`, `hirsel_core_law_observe` |
+| law_reach.rs | `hirsel_core_law_reach_sites`, `hirsel_core_law_reach`, `hirsel_core_law_reach_loop` |
+| process.rs | `hirsel_core_main_error`, `hirsel_core_front_session`, `hirsel_core_ingress_right`, `hirsel_core_seat_right`, `hirsel_core_lifecycle_session`, `hirsel_core_startup_scratch`, `hirsel_core_launch_target`, `hirsel_core_describe_emit`, `hirsel_core_test_run_scripted`, `hirsel_core_test_run_last`, `hirsel_core_run`, `hirsel_core_run_with_foreign`, `hirsel_core_test_io_sweep`, `hirsel_core_byte_grant`, `hirsel_core_args_len`, `hirsel_core_args_get` |
+| provide.rs | `hirsel_core_provide_random`, `hirsel_core_provide_process`, `hirsel_core_process_trigger`, `hirsel_core_provide_dir`, `hirsel_core_provide_net`, `hirsel_core_provide_exec`, `hirsel_core_provide_stdout`, `hirsel_core_provide_stderr` |
+| provide/clock.rs | `hirsel_core_provide_clock`, `hirsel_core_entry_sim_clock`, `hirsel_core_entry_sim_telemetry`, `hirsel_core_clock_idle`, `hirsel_core_clock_idle_armed`, `hirsel_core_clock_advance_to`, `hirsel_core_clock_advance_to_with_boot`, `hirsel_core_clock_set_wall` |
+| provide/payload.rs | `hirsel_core_call_payload`, `hirsel_core_call_payload_prefix` |
+| provide/random.rs | `hirsel_core_provide_random_tape`, `hirsel_core_entry_sim_random` |
+| provide/transport.rs | `hirsel_core_port_next`, `hirsel_core_call_word`, `hirsel_core_call_secret`, `hirsel_core_port_fill`, `hirsel_core_port_reply` |
+| provide/udp.rs | `hirsel_core_udp_fill_packets` |
+| sim_world_entry.rs | `hirsel_core_entry_sim_net`, `hirsel_core_entry_sim_fs`, `hirsel_core_os_run_sim_world` |
+| tape/run.rs | `hirsel_core_test_replay_provider_calls`, `hirsel_core_os_replay` |
+| tape/run/start.rs | `hirsel_core_os_run_recording`, `hirsel_core_os_run_recording_with_units` |
+| test_teardown.rs | `hirsel_core_test_db_teardown_register`, `hirsel_core_test_db_teardown` |
 
 | Data owner | Symbols |
 |---|---|
-| [embed/ops.rs](../../crates/hirsel-core-rt/src/embed/ops.rs) | `hirsel_embed_net_ops`, `hirsel_embed_secret_ops`, `hirsel_embed_exec_ops` |
-| [isa.rs](../../crates/hirsel-core-rt/src/isa.rs) | `hirsel_core_isa_level` |
-| [lib.rs](../../crates/hirsel-core-rt/src/lib.rs) | `hirsel_core_prof_runtime` |
-| [sim_world_entry.rs](../../crates/hirsel-core-rt/src/sim_world_entry.rs) | `hirsel_core_sim_world_runtime` |
+| embed/ops.rs | `hirsel_embed_net_ops`, `hirsel_embed_secret_ops`, `hirsel_embed_exec_ops` |
+| isa.rs | `hirsel_core_isa_level` |
+| lib.rs | `hirsel_core_prof_runtime` |
+| sim_world_entry.rs | `hirsel_core_sim_world_runtime` |
 
 The following hooks use Rust types or Rust calling conventions. Retire
 their callers into the typed kernel, host and replay interfaces during
@@ -229,27 +230,27 @@ calling convention unresolved.
 
 | Internal owner | Hooks |
 |---|---|
-| [embed/mod.rs](../../crates/hirsel-core-rt/src/embed/mod.rs) | `hirsel_rt_unit_conn_opened` |
-| [process.rs](../../crates/hirsel-core-rt/src/process.rs) | `hirsel_rt_process_run_foreign`, `hirsel_rt_process_run_contained`, `hirsel_rt_process_run_pinned_root` |
-| [provide/cells.rs](../../crates/hirsel-core-rt/src/provide/cells.rs) | `hirsel_rt_port_dir_rights`, `hirsel_rt_port_pinned` |
-| [provide/clock.rs](../../crates/hirsel-core-rt/src/provide/clock.rs) | `hirsel_rt_port_clock_id`, `hirsel_rt_provider_retire_deadline`, `hirsel_rt_channel_clock_of`, `hirsel_rt_channel_clock_arm` |
-| [provide/net.rs](../../crates/hirsel-core-rt/src/provide/net.rs) | `hirsel_rt_port_exec`, `hirsel_rt_port_split_socket`, `hirsel_rt_port_join_socket`, `hirsel_rt_port_release_socket`, `hirsel_rt_port_grant_child`, `hirsel_rt_port_grant_live`, `hirsel_rt_port_track_derived_word`, `hirsel_rt_port_socket_live`, `hirsel_rt_port_socket_stamps`, `hirsel_rt_port_denials` |
-| [provide/net/detached.rs](../../crates/hirsel-core-rt/src/provide/net/detached.rs) | `hirsel_rt_port_detach`, `hirsel_rt_port_detached_collect` |
-| [provide/random.rs](../../crates/hirsel-core-rt/src/provide/random.rs) | `hirsel_rt_port_fill_random` |
-| [provide/udp.rs](../../crates/hirsel-core-rt/src/provide/udp.rs) | `hirsel_rt_port_release_udp` |
-| [tape/dir_grants/mounts.rs](../../crates/hirsel-core-rt/src/tape/dir_grants/mounts.rs) | `hirsel_rt_recording_served_dir` |
-| [tape/dispatch.rs](../../crates/hirsel-core-rt/src/tape/dispatch.rs) | `hirsel_rt_recording_owns`, `hirsel_rt_recording_check_tasks`, `hirsel_rt_recording_active`, `hirsel_rt_recording_source`, `hirsel_rt_recording_net_rules`, `hirsel_rt_recording_exec_rules`, `hirsel_rt_recording_narrow_exec`, `hirsel_rt_recording_narrow_net` |
-| [tape/helper.rs](../../crates/hirsel-core-rt/src/tape/helper.rs) | `hirsel_rt_helper_record`, `hirsel_rt_helper_replay_args` |
-| [tape/observations.rs](../../crates/hirsel-core-rt/src/tape/observations.rs) | `hirsel_rt_recording_observe_handles`, `hirsel_rt_recording_observe_deadline` |
-| [tape/retirement.rs](../../crates/hirsel-core-rt/src/tape/retirement.rs) | `hirsel_rt_recording_pool_retirement`, `hirsel_rt_recording_register_udp_retirements`, `hirsel_rt_recording_close_udp_pool`, `hirsel_rt_recording_served_udp_pools` |
-| [tape/run/startup.rs](../../crates/hirsel-core-rt/src/tape/run/startup.rs) | `hirsel_rt_recording_prepare_root`, `hirsel_rt_recording_finish_root` |
-| [tape/typed.rs](../../crates/hirsel-core-rt/src/tape/typed.rs) | `hirsel_rt_recording_typed_socket`, `hirsel_rt_recording_socket_parts` |
-| [tape/units.rs](../../crates/hirsel-core-rt/src/tape/units.rs) | `hirsel_rt_recording_current_stream`, `hirsel_rt_recording_next_designation`, `hirsel_rt_recording_next_made`, `hirsel_rt_recording_conn_new`, `hirsel_rt_recording_client_new`, `hirsel_rt_recording_client_drop`, `hirsel_rt_recording_inbox_drop`, `hirsel_rt_recording_retained`, `hirsel_rt_recording_conn_freed`, `hirsel_rt_recording_send_item`, `hirsel_rt_recording_send`, `hirsel_rt_recording_cancel`, `hirsel_rt_recording_take` |
-| [tape/units/crossing.rs](../../crates/hirsel-core-rt/src/tape/units/crossing.rs) | `hirsel_rt_recording_depart`, `hirsel_rt_recording_settle` |
-| [tape/units/posted.rs](../../crates/hirsel-core-rt/src/tape/units/posted.rs) | `hirsel_rt_recording_posted_new`, `hirsel_rt_recording_posted_reader`, `hirsel_rt_recording_posted_drop`, `hirsel_rt_recording_posted_publish`, `hirsel_rt_recording_posted_read`, `hirsel_rt_replay_posted_publish`, `hirsel_rt_replay_posted_read` |
-| [tape/units/replay.rs](../../crates/hirsel-core-rt/src/tape/units/replay.rs) | `hirsel_rt_replay_cancel`, `hirsel_rt_replay_due`, `hirsel_rt_replay_refuse_take`, `hirsel_rt_replay_diverged_take`, `hirsel_rt_replay_keep_survivors`, `hirsel_rt_replay_drain_survivors`, `hirsel_rt_replay_withdraw_wins` |
-| [tape/units/replay/crossings.rs](../../crates/hirsel-core-rt/src/tape/units/replay/crossings.rs) | `hirsel_rt_replay_spawn`, `hirsel_rt_replay_send` |
-| [tape/units/replay/shared.rs](../../crates/hirsel-core-rt/src/tape/units/replay/shared.rs) | `hirsel_rt_recording_shared_ready`, `hirsel_rt_recording_shared_taken`, `hirsel_rt_recording_shared_ready_due`, `hirsel_rt_recording_shared_taken_due`, `hirsel_rt_recording_shared_sent`, `hirsel_rt_recording_shared_sent_due`, `hirsel_rt_recording_shared_mismatch` |
-| [tape/units/shared.rs](../../crates/hirsel-core-rt/src/tape/units/shared.rs) | `hirsel_rt_recording_shared_new` |
-| [tape/verdict.rs](../../crates/hirsel-core-rt/src/tape/verdict.rs) | `hirsel_rt_recording_format_verdict` |
-| [tape/writer.rs](../../crates/hirsel-core-rt/src/tape/writer.rs) | `hirsel_rt_recording_flush` |
+| embed/mod.rs | `hirsel_rt_unit_conn_opened` |
+| process.rs | `hirsel_rt_process_run_foreign`, `hirsel_rt_process_run_contained`, `hirsel_rt_process_run_pinned_root` |
+| provide/cells.rs | `hirsel_rt_port_dir_rights`, `hirsel_rt_port_pinned` |
+| provide/clock.rs | `hirsel_rt_port_clock_id`, `hirsel_rt_provider_retire_deadline`, `hirsel_rt_channel_clock_of`, `hirsel_rt_channel_clock_arm` |
+| provide/net.rs | `hirsel_rt_port_exec`, `hirsel_rt_port_split_socket`, `hirsel_rt_port_join_socket`, `hirsel_rt_port_release_socket`, `hirsel_rt_port_grant_child`, `hirsel_rt_port_grant_live`, `hirsel_rt_port_track_derived_word`, `hirsel_rt_port_socket_live`, `hirsel_rt_port_socket_stamps`, `hirsel_rt_port_denials` |
+| provide/net/detached.rs | `hirsel_rt_port_detach`, `hirsel_rt_port_detached_collect` |
+| provide/random.rs | `hirsel_rt_port_fill_random` |
+| provide/udp.rs | `hirsel_rt_port_release_udp` |
+| tape/dir_grants/mounts.rs | `hirsel_rt_recording_served_dir` |
+| tape/dispatch.rs | `hirsel_rt_recording_owns`, `hirsel_rt_recording_check_tasks`, `hirsel_rt_recording_active`, `hirsel_rt_recording_source`, `hirsel_rt_recording_net_rules`, `hirsel_rt_recording_exec_rules`, `hirsel_rt_recording_narrow_exec`, `hirsel_rt_recording_narrow_net` |
+| tape/helper.rs | `hirsel_rt_helper_record`, `hirsel_rt_helper_replay_args` |
+| tape/observations.rs | `hirsel_rt_recording_observe_handles`, `hirsel_rt_recording_observe_deadline` |
+| tape/retirement.rs | `hirsel_rt_recording_pool_retirement`, `hirsel_rt_recording_register_udp_retirements`, `hirsel_rt_recording_close_udp_pool`, `hirsel_rt_recording_served_udp_pools` |
+| tape/run/startup.rs | `hirsel_rt_recording_prepare_root`, `hirsel_rt_recording_finish_root` |
+| tape/typed.rs | `hirsel_rt_recording_typed_socket`, `hirsel_rt_recording_socket_parts` |
+| tape/units.rs | `hirsel_rt_recording_current_stream`, `hirsel_rt_recording_next_designation`, `hirsel_rt_recording_next_made`, `hirsel_rt_recording_conn_new`, `hirsel_rt_recording_client_new`, `hirsel_rt_recording_client_drop`, `hirsel_rt_recording_inbox_drop`, `hirsel_rt_recording_retained`, `hirsel_rt_recording_conn_freed`, `hirsel_rt_recording_send_item`, `hirsel_rt_recording_send`, `hirsel_rt_recording_cancel`, `hirsel_rt_recording_take` |
+| tape/units/crossing.rs | `hirsel_rt_recording_depart`, `hirsel_rt_recording_settle` |
+| tape/units/posted.rs | `hirsel_rt_recording_posted_new`, `hirsel_rt_recording_posted_reader`, `hirsel_rt_recording_posted_drop`, `hirsel_rt_recording_posted_publish`, `hirsel_rt_recording_posted_read`, `hirsel_rt_replay_posted_publish`, `hirsel_rt_replay_posted_read` |
+| tape/units/replay.rs | `hirsel_rt_replay_cancel`, `hirsel_rt_replay_due`, `hirsel_rt_replay_refuse_take`, `hirsel_rt_replay_diverged_take`, `hirsel_rt_replay_keep_survivors`, `hirsel_rt_replay_drain_survivors`, `hirsel_rt_replay_withdraw_wins` |
+| tape/units/replay/crossings.rs | `hirsel_rt_replay_spawn`, `hirsel_rt_replay_send` |
+| tape/units/replay/shared.rs | `hirsel_rt_recording_shared_ready`, `hirsel_rt_recording_shared_taken`, `hirsel_rt_recording_shared_ready_due`, `hirsel_rt_recording_shared_taken_due`, `hirsel_rt_recording_shared_sent`, `hirsel_rt_recording_shared_sent_due`, `hirsel_rt_recording_shared_mismatch` |
+| tape/units/shared.rs | `hirsel_rt_recording_shared_new` |
+| tape/verdict.rs | `hirsel_rt_recording_format_verdict` |
+| tape/writer.rs | `hirsel_rt_recording_flush` |

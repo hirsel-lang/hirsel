@@ -19,7 +19,6 @@ from check_ci_reach import check as check_ci_reach
 DARWIN_IMPORT_LAW = 'root//:desktop-runtime-archives-darwin-import-law'
 
 
-OPENAT2_SUITE = 'root//:hirsel-core-rt-unittest-openat2'
 COMPILER = 'root//:hirsel-native'
 
 
@@ -126,7 +125,6 @@ def run_heavy():
     commands = [
         ('apple-check', 'build', '--keep-going', '--materializations', 'none', 'root//:apple-check'),
         ('darwin-import-law', 'test', DARWIN_IMPORT_LAW),
-        ('openat2', 'test', '-j4', OPENAT2_SUITE),
         ('release-archives', 'build', '--target-platforms', '//tools/buck2:release',
          '--materializations', 'none', 'root//:native-host-release-archives'),
     ]

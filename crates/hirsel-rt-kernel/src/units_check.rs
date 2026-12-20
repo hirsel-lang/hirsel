@@ -2,8 +2,8 @@
 //!
 //! # For the next person changing the pool
 //!
-//! - Run: `buck2 test //:hirsel-core-rt-unittest -- --test-arg=units::check`
-//!   (or the harness binary with `--exact units::check::tests::<case>`).
+//! - Run a case from a harness that links this checker:
+//!   `<harness> --exact units::check::tests::<case>`.
 //!   Each case searches seeds 0..2000 (`HIRSEL_CHECK_SEEDS`, `_FROM`), one
 //!   schedule per child process, and fails with the first seed that breaks
 //!   the law, printing threads, kernel and pool state and the last steps.

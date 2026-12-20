@@ -44,7 +44,6 @@ LARGE_FILE_ALLOWLIST = {
     'config/schema/rules/pkg_v1.Lock.witness',
     'config/schema/rules/pkg_v1.Package.witness',
     'config/schema/rules/pkg_v1.Workspace.witness',
-    'crates/hirsel-core-rt/src/units_ledger_law.trace',  # Runtime units ledger law trace fixture.
     'editors/tree-sitter-hirsel/data/src/parser.c',  # Generated tree-sitter data grammar parser.
     'editors/tree-sitter-hirsel/src/parser.c',  # Generated tree-sitter Hirsel grammar parser.
     'tools/toolchain-dist/licenses/arm-gnu-14.3.rel1/license.txt',  # Upstream Arm GNU license text.

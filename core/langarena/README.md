@@ -138,7 +138,7 @@ capacity overhead for the collection and layout owners.
 
 Peak root reservation is collected separately with the documented
 `--logical-charge-report <file>` diagnostic build and the optional
-`//:hirsel-core-rt-observed-archives` runtime. Record `observation_mode: true`
+`//:desktop-observed-runtime-archives` runtime. Record `observation_mode: true`
 and the diagnostic compiler/runtime identities. MEM-19 reservation includes
 bounds, task reservations, finalizer grants and startup; it excludes physical
 chunk slack and engine bookkeeping. It is distinct from peak RSS. Observed

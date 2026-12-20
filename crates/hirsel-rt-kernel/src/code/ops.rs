@@ -1,7 +1,6 @@
 //! PACK-14 runtime handle, slot, worker-borrow, and continuation/Unit pin hooks.
 //!
-//! `hirsel-core-rt` does not link `hirsel-code`; a pack host (`hirsel-pack`)
-//! registers its [`CodeOps`] implementation here. `code.bind(f)` of an entry outside
+//! A pack host registers its [`CodeOps`] implementation here. `code.bind(f)` of an entry outside
 //! every pool's text band gives a bit-0 tagged descriptor pointer (`ptr | 1`) with
 //! process-lifetime backing, so it works in standalone binaries without a pack host.
 

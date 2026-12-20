@@ -4,9 +4,8 @@
 `prepare_warm` builds one target of TARGETS with `hirsel test --coverage`, once
 per build: the owner's law file with the target's adapter appended, std's given
 as source, a package's in a copy of the package. It keeps the test executable
-and its `.covmap`. `Warm` serves many inputs in one worker (hirsel-core-rt's
-coverage::warm): it clears and reads back only the flags of the target's
-records. `fresh` runs one input in a fresh child whose flags map a raw file
+and its `.covmap`. `Warm` serves many inputs in one worker: it clears and reads back only
+the flags of the target's records. `fresh` runs one input in a fresh child whose flags map a raw file
 that no other run names (docs/coverage.md, "The raw file"). Only sites of the
 target's scope count.
 """
@@ -38,7 +37,7 @@ RAW_MAGIC = b"HIRSELCV"
 RAW_END = 0x45444F4E
 RECORD_MAGIC = 0x56434948
 
-# The laws (hirsel-core-rt's coverage::warm): serial, they do not wait, read
+# The laws are serial, they do not wait, read
 # one immutable input from the Env grant, write nothing and answer through the
 # exit status. 0 passes; 10 + k a law held with result class k; 20 + k the
 # declared expectation is not class k; 3 the input is missing. Each executes on

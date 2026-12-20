@@ -16,7 +16,7 @@ function and the functions of its file it calls, up to the prelude bindings. It 
 excluded operations, types with no Lean type, and calls with no Lean binding. Extraction's
 report lists them the same way. A probe with no refusals extracts.
 
-Pass the built `hirsel` and runtime archive (`//:runtime-pic`) to the opt-in suite.
+Pass the built `hirsel` and runtime archive (`//:desktop-runtime-archives[x86_64]`) to the opt-in suite.
 
 ```sh
 python3 -I -B tools/lean/check.py --hirsel PATH --runtime PATH

@@ -20,9 +20,6 @@ import time
 
 from mac_cargo_fixtures import (
     CONFIG_PROJECTIONS,
-    DATA_DECODE_COMPONENT_ENV,
-    DATA_DECODE_COMPONENT_REL,
-    DATA_DECODE_COMPONENT_TARGET,
     MAPPED_SRCS_ENV,
     PROJECTIONS_ENV,
     RUST_RULES,
@@ -77,7 +74,7 @@ PLACE_CASE_SETUP_SECONDS = {
 }
 LINUX_ONLY = "launcher::laws::cgroup_lifecycle"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
-DECODE_COMPONENT = DATA_DECODE_COMPONENT_TARGET
+DECODE_COMPONENT = "root//:hirsel-data-decode-component[aarch64-apple-darwin]"
 PLACE_PACKAGES = "root//:place-starter-packages"
 DARWIN_RUNTIME = "libhirsel_rt_darwin_arm64.a"
 INSTALL_HELPERS = ("supervisor", "store_desk", "local_bucket", "fleet_control", "fleet_janitor")
@@ -355,7 +352,6 @@ def export_mapped_srcs(destination, *, rules_path=RUST_RULES):
     mapped = discover_mapped_srcs(rules_path)
     if not mapped:
         raise SystemExit(f"No Buck2 mapped_srcs discovered in {rules_path}")
-    mapped[DATA_DECODE_COMPONENT_REL] = DATA_DECODE_COMPONENT_TARGET
     built = buck_outputs(*dict.fromkeys(mapped.values()))
     stage_built_mapped_srcs(destination, mapped, built, root=ROOT)
     projections = hcfg.projection_path(ROOT)

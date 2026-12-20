@@ -168,37 +168,25 @@ fn nix(executable: &Path) -> Option<Failure> {
 
 fn checkout(executable: &Path) -> Option<Failure> {
     for parent in executable.ancestors() {
-        let kind = parent.file_name()?.to_str()?;
-        if !matches!(kind, "buck-out" | "target") {
+        if parent.file_name()?.to_str()? != "buck-out" {
             continue;
         }
         let root = parent.parent()?;
-        if !root.join("Cargo.toml").is_file()
+        if !root.join(".buckroot").is_file()
+            || !root.join("Cargo.toml").is_file()
             || !root.join("crates/hirsel-distribution/Cargo.toml").is_file()
-            || !root.join("tools/install-cargo-toolchain.sh").is_file()
         {
             continue;
         }
         let root_text = shell_quote(&display_path(root));
-        let command = if kind == "buck-out" && root.join(".buckroot").is_file() {
-            format!("(cd {root_text} && buck2 build //:hirsel-toolchain)")
-        } else if kind == "target" {
-            let sibling = root.parent()?;
-            let candidate = (0..).map(|number| sibling.join(format!("hirsel-toolchain-{number}")))
-                .find(|path| matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound))?;
-            let script = shell_quote(&display_path(
-                &root.join("tools/install-cargo-toolchain.sh"),
-            ));
-            format!(
-                "{script} --prefix {}",
-                shell_quote(&display_path(&candidate))
-            )
-        } else {
-            continue;
-        };
         return Some(external(
-            format!("Hirsel is a {kind} source build in {}", display_path(root)),
-            vec![command],
+            format!(
+                "Hirsel is a buck-out source build in {}",
+                display_path(root)
+            ),
+            vec![format!(
+                "(cd {root_text} && buck2 build //:hirsel-toolchain)"
+            )],
         ));
     }
     None

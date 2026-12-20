@@ -160,11 +160,11 @@ For Hub sources the worker seals a package view before compilation. It verifies 
 
 ## Conditional single-pass deletion
 
-Do not run this while the gates above are open. Once all owners and non-deleted consumers have migrated and the replacement entrypoint passes the full product suite, stage the nine directories together from the repository root. Review the remaining references and validate the resulting workspace before committing the cut.
+Do not run this while the gates above are open. Once all owners and non-deleted consumers have migrated and the replacement entrypoint passes the full product suite, stage the eight directories together from the repository root. Review the remaining references and validate the resulting workspace before committing the cut.
 
 ```sh
 git rm -r -- \
-  crates/hirsel-cli-launcher crates/hirsel-pack \
+  crates/hirsel-cli-launcher \
   crates/hirsel-cli-output crates/hirsel-launch crates/hirsel-host-tools \
   crates/hirsel-dirs crates/hirsel-config-schema crates/hirsel-durable-publish
 git diff --cached --check

@@ -15,19 +15,8 @@ import rust_mutants  # noqa: E402
 
 
 class RustMutantsTests(unittest.TestCase):
-    def test_allowlist_has_four_existing_files(self):
-        self.assertEqual(len(rust_mutants.ALLOWLIST), 4)
+    def test_allowlist_files_exist(self):
         self.assertEqual(rust_mutants.validate_allowlist(ROOT), [])
-        files = {target.file for target in rust_mutants.ALLOWLIST}
-        self.assertEqual(
-            files,
-            {
-                "crates/hirsel-rt-host/src/os_tls/cache.rs",
-                "crates/hirsel-guard/src/admission/budget.rs",
-                "crates/hirsel-pack/src/code/slot.rs",
-                "crates/hirsel-client/src/tap.rs",
-            },
-        )
 
     def test_build_command_and_client_tap_cfg(self):
         tap = rust_mutants.TARGETS_BY_NAME["client_tap"]

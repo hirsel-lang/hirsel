@@ -9,12 +9,6 @@ TEST_FILES_ENV = {
         "HIRSEL_TEST_SUPERVISOR": "//:toolchain-helpers[supervisor]",
         "HIRSEL_PLACE_TEST_HOST": "//:toolchain-helpers[platform_main]",
     },
-    "hirsel-core-rt-test-compiler_input": {
-        "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
-        "HIRSEL_OS_WORKER": "//:hirsel-compiler-pair[hirsel-os-worker]",
-        "HIRSEL_OS_WORKER_PIN": "//:hirsel-compiler-pair[hirsel-os-worker.pin]",
-        "HIRSEL_GUEST_PIN": "//:hirsel-compiler-pair[guest-pin]",
-    },
     "hirsel-compiler-unittest": {
         "HIRSEL_COMPILER_WORKER": "//:hirsel-compiler-pair[hirsel]",
         "HIRSEL_READ_SOURCE_WORKER": "//:hirsel-read-source",

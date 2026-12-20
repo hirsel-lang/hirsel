@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Scoped cargo-mutants runner for allowlisted pure Rust state-machine files.
 
-Runs nightly (zero PR drag) against the four high-risk Rust state-machine files:
+Runs nightly (zero PR drag) against the high-risk Rust state-machine files:
   - crates/hirsel-rt-host/src/os_tls/cache.rs
   - crates/hirsel-guard/src/admission/budget.rs
-  - crates/hirsel-pack/src/code/slot.rs
   - crates/hirsel-client/src/tap.rs
 """
 
@@ -37,19 +36,13 @@ ALLOWLIST: tuple[RustMutantTarget, ...] = (
     RustMutantTarget(
         name="os_tls_cache",
         file="crates/hirsel-rt-host/src/os_tls/cache.rs",
-        packages=("hirsel-rt-host", "hirsel-core-rt"),
+        packages=("hirsel-rt-host",),
         test_args=("--lib", "unwrap_cache"),
     ),
     RustMutantTarget(
         name="guard_budget",
         file="crates/hirsel-guard/src/admission/budget.rs",
         packages=("hirsel-guard",),
-        test_args=("--lib",),
-    ),
-    RustMutantTarget(
-        name="code_slot",
-        file="crates/hirsel-pack/src/code/slot.rs",
-        packages=("hirsel-pack",),
         test_args=("--lib",),
     ),
     RustMutantTarget(

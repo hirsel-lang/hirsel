@@ -37,10 +37,6 @@ FILE_RING_TEST_CASES = {
         "hints_refuse_a_set_whose_ring_receive_runs_ahead",
         "post_scope_reclamation_and_reuse_at_256_idle_members_on_each_backend",
     ]],
-    "hirsel-core-rt-unittest": [
-        "host::host::linux::file_tests::file_issuer_writes_and_reaps",
-        "host::host::linux::file_tests::tied_write_close_releases_flock_immediately",
-    ],
 }
 
 # These laws create delegated systemd user scopes or measure their io.pressure.
@@ -59,7 +55,6 @@ USER_SCOPE_TEST_CASES = {
         "tests::worker_result_tests::guest_evaluate_worker_is_confined_to_its_inputs",
         "tests::worker_result_tests::framed_child_runs_with_designated_resources",
     ],
-    "hirsel-core-rt-test-compiler_input": ["library_input_queue_custody_and_hcl2"],
     "hirsel-rt-reactor-unittest": ["reactor::tests::iowait_tests::an_idle_reactor_blocked_in_a_cq_wait_is_not_iowait"],
 }
 
@@ -72,42 +67,11 @@ GATE_TEST_CASES = {}
 PLACE_INSTALL_CASES = {}
 
 # Give these laws their own action on the pool.
-POOL_TEST_CASES = {
-    "hirsel-core-rt-unittest": ["units::check::tests::" + case for case in [
-        "busy_slot_deadline",
-        "conn_flat_slot_reuse",
-        "conn_helper_forward",
-        "conn_release_race",
-        "conn_seal_in_flight",
-        "conn_slot_reuse",
-        "conn_wait_serve",
-        "connection_spin_yields_to_work",
-        "injector_starved",
-        "nobody_in_poller",
-        "outside_end_wakes_waiter",
-        "park_waits",
-        "requeue_without_notification",
-        "returnable_receive",
-        "returnable_stack_reuse",
-        "returnable_transfer",
-        "stale_sleep_bound",
-    ]],
-}
+POOL_TEST_CASES = {}
 
 PERF_TEST_CASES = {}
 
 NAMESPACE_TEST_CASES = {}
-
-# These laws exercise native Exec child spawning, subreaping, and dumpability
-# checks on the host without bwrap loopback isolation.
-NATIVE_EXEC_TEST_CASES = [
-    "provider_tests::exec_supervisor_preserves_inputs_and_only_reaps_its_children",
-    "provider_tests::exec_helper_releases_groups_on_caller_death",
-    "provider_tests::exec_provider_tests::exec_provider_runs_in_place_and_uses_directional_pipes",
-    "provider_tests::exec_provider_tests::exec_provider_refuses_post_launch_modification_replacement_and_symlink_swap",
-    "provider_tests::exec_provider_tests::exec_provider_runs_system_shells_and_origin_tools",
-    "provider_tests::exec_provider_tests::exec_install_tests::exec_installed_helper_runs_after_the_installation_moves",
-]
 
 def host_case_target(suite, requirement, case):
     """A host-routed case's leaf: `<suite>-<requirement>.<case path with :: as .>`.
@@ -121,48 +85,5 @@ def host_case_target(suite, requirement, case):
 # only on the invoking host; each body executes the shared fail-loud precondition.
 # The key is the owning test suite.
 OPENAT2_TEST_CASES = {
-    "hirsel-core-rt-unittest": [
-        "entry_tests::c_entry_constructor_fills_main_order_with_u64_handles_and_copies_argv",
-        "host::entry::startup_host_tests::dir_views::live_grants_preserve_dir_authority_and_deny_before_delivery",
-        "host::os::directory_view_tests::independent_directory_rights_survive_only_authorized_descent",
-        "host::os::directory_view_tests::linux::regular_capture_never_opens_a_terminal_for_data",
-        "host::os::directory_view_tests::mode_failure_preserves_created_phase_and_never_unlinks_a_replacement",
-        "host::os::directory_view_tests::pinned_parent_and_opaque_links_never_redirect_or_return_a_prefix",
-        "host::os::directory_view_tests::regular_capture_binds_bytes_and_classification_before_a_name_swap",
-        "host_file_tests::native_host_file_exit_paths_close_once_and_open_admits_nothing",
-        "host_file_tests::run_stop_skips_host_file_cleanup_and_kernel_releases_the_descriptor",
-        "host_ops_tests::every_host_op_routes_to_the_host_and_records_delivery",
-        "provider_tests::files_deliver_committed_prefixes_and_all_open_modes",
-        "host_file_tests::slot_ring_open_stat_and_close_need_no_helper",
-        "host_file_tests::slot_ring_writes_report_progress_and_preserve_positioned_cursor",
-        "host_file_tests::slot_ring_reads_preserve_prefix_cursor_and_errors",
-        "host_file_tests::slot_ring_rename_mkdir_and_remove_need_no_helper",
-        "host_file_tests::rename_dir_enforces_all_invariants",
-        "host_file_tests::slot_ring_rename_dir_needs_no_helper",
-        "host_file_tests::units_on_every_slot_share_one_provider_handle_table",
-        "provider_tests::rule_provider_tests::cap7_temporary_dir_never_widens_its_parent_authority",
-        "provider_tests::guarded_root_routes_real_os_calls_through_the_separate_host_stack",
-        "provider_tests::locks_are_exclusive_idempotent_and_end_at_close",
-        "host::host::linux::file_tests::provider_drop_releases_flock_with_a_live_duplicate",
-        "host::operator_listener_tests::operator_listener_is_private",
-        "provider_tests::paths_cannot_escape_grants_and_tree_drop_never_follows_links",
-        "provider_tests::unix_endpoints_retain_authority_and_datagrams_commit_exactly_one_packet",
-        "unix_join_tests::unix_stream_halves_never_rejoin",
-        "unix_race_tests::unix_connect_cannot_be_redirected_by_a_racing_rename",
-        "host_ops_tests::sleep_until_cancellation_is_cancelled_at_the_native_wait_boundary",
-        "host_ops_tests::live_sleep_until_waits_on_host_clock_and_advances_wall",
-        "host_ops_tests::already_reached_sleep_until_returns_at_once",
-        "provider_tests::temp_basename_matches_the_completed_carrier_and_invalid_prefixes_do_not_create",
-        "provider_tests::temp_collisions_retry_inside_issue_and_exhaustion_preserves_the_carrier",
-        "provider_tests::rename_follows_each_sentence_of_core_md",
-        "provider_s0_tests::s0_os_callbacks_by_identity_match_the_pointer_calls",
-        "exec_slots_tests::exec_starts_a_child_while_the_program_holds_more_than_open_max_descriptors",
-        "tape::run::tests::live_directory_operations_refuse_in_recording_and_replay",
-        "tape::run::tests::panic_trace::recorded_panic_names_the_replay_truncation",
-        "tape::tests::sync::every_s1_kind_recorded_on_the_os_replays_with_no_host",
-        "tape::tests::sync::rename_dir_records_and_replays",
-        "tape::tests::filesystem_observations_survive_removing_the_recorded_directory",
-        "host::host::linux::file_tests::device_reader_reports_support_and_reads_unaligned_eof",
-    ] + [case for case in NATIVE_EXEC_TEST_CASES if case.startswith("provider_tests::")],
     "hirsel-cli-launcher-unittest": LAUNCHER_OPERATOR_ROOT_TEST_CASES,
 }

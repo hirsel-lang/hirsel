@@ -33,7 +33,7 @@ CROSS_ONLY_PLATFORMS = {'macos-arm64', 'ios-arm64', 'ios-sim-arm64'}
 EXTRA_NATIVE_DEPS = {
     'hirsel-core-layout': ('//:hirsel-abort-renderer', 'abort-renderer'),
 }
-CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-core-rt', 'hirsel-distribution'}
+CARGO_ONLY_BUILD_SCRIPTS = {*EXTRA_NATIVE_DEPS, 'hirsel-distribution'}
 
 
 def native_deps(package, features):
@@ -261,45 +261,32 @@ def unit_graphs(root, meta, platform_source, commands):
 
 
 class Resolution:
-    def __init__(self, root: Path, meta: dict, runtime_features=()):
+    def __init__(self, root: Path, meta: dict):
         self.packages = {p['id']: p for p in meta['packages']}
         self.members = set(meta['workspace_members'])
         self.units = {}
         self.names = {}
         self.preferred = {}
         self.test_binaries = {}
-        self.runtime_variants = {}
         platform_source = reindeer_config((root / 'third-party/reindeer.toml').read_text())
         self.platforms = tomllib.loads(platform_source)['platform']
         self.host_platform = next(name for name, config in self.platforms.items() if config.get('execution-platform'))
         builds, commands = [], []
         for member in sorted(self.members, key=lambda i: self.packages[i]['name']):
             name = self.packages[member]['name']
-            modes = [(False, []), (True, [])]
-            if name == 'hirsel-core-rt':
-                # Empty features affect rustc's cfgs but add no Cargo edges.
-                self.runtime_graph_features = {feature for feature, dependencies
-                                               in self.packages[member]['features'].items() if dependencies}
-                variants = {self.runtime_graph_key(features) for features in runtime_features} - {()}
-                modes = [(False, []), (True, ['--features', 'record,prof'])]
-                modes.extend((False, ['--features', ','.join(variant)]) for variant in sorted(variants))
-            for testing, feature_args in modes:
-                builds.append((member, testing, feature_args))
+            for testing in (False, True):
+                builds.append((member, testing))
                 for config in self.platforms.values():
                     args = ['test' if testing else 'build', '-p', name, '--target', config['target']]
                     if testing:
                         args.append('--no-run')
-                    commands.append(args + feature_args)
+                    commands.append(args)
         resolved = iter(unit_graphs(root, meta, platform_source, commands))
         build_graphs = [{platform: next(resolved) for platform in self.platforms} for _ in builds]
         all_target_keys = self.add_all_platforms(build_graphs)
-        for (member, testing, feature_args), graphs, target_keys in zip(builds, build_graphs, all_target_keys):
+        for (member, testing), graphs, target_keys in zip(builds, build_graphs, all_target_keys):
             graph = graphs[self.host_platform]
             keys = target_keys[self.host_platform]
-            if feature_args and not testing:
-                root_index, = graph['roots']
-                self.runtime_variants[tuple(feature_args[-1].split(','))] = keys[root_index]
-                continue
             if testing:
                 binaries = {u['target']['name']: keys[i] for i, u in enumerate(graph['units'])
                             if u['pkg_id'] == member and u['target']['kind'] == ['bin'] and u['mode'] == 'build'}
@@ -323,9 +310,6 @@ class Resolution:
                 self.names[key] = base if self.preferred.get(base) == key else base + '-features-' + key[:12]
         if len(set(self.names.values())) != len(self.names):
             raise ValueError('Cargo unit label collision')
-
-    def runtime_graph_key(self, features):
-        return tuple(sorted(self.runtime_graph_features.intersection(features)))
 
     def add(self, graph):
         keys = {}
@@ -487,23 +471,6 @@ class Resolution:
         return [self.label(dep) for _, dep in unit['edges'] if dep in self.names
                 and self.units[dep]['target']['kind'] != ['custom-build']]
 
-    def runtime_unit(self, features):
-        variant = self.runtime_graph_key(features)
-        return self.runtime_variants[variant] if variant else self.preferred['hirsel-core-rt']
-
-    def runtime_deps(self, features):
-        """Resolve the dependencies of a Buck-only runtime feature variant."""
-        return self.values(self.runtime_unit(features), lambda u: sorted(
-            self.label(dep) for _, dep in u['edges'] if dep in self.names
-            and self.units[dep]['target']['kind'] != ['custom-build']))
-
-    def runtime_fixture_deps(self, runtime, features, *imports, extra=()):
-        """A native fixture and its runtime must agree on the defining Rust units."""
-        def dependencies(unit):
-            edges = dict(unit['edges'])
-            return ['//:' + runtime, *(self.label(edges[name]) for name in imports), *extra]
-        return self.values(self.runtime_unit(features), dependencies)
-
     def label(self, key):
         prefix = '//:' if self.units[key]['pkg_id'] in self.members else '//third-party:'
         return prefix + self.names[key]
@@ -534,37 +501,6 @@ class Resolution:
 
         unit = self.units[root]
         return platform_value({p: resolve(p) for p in unit['variants']}) if 'variants' in unit else resolve()
-
-    def native_kit_aliases(self):
-        """Expose the actual Linux shell and compiler units, including their feature sets."""
-        linux = {'linux-x86_64': 'x86_64', 'linux-arm64': 'aarch64'}
-        producer = linux[self.host_platform]
-
-        def dependency(key, name, platform=self.host_platform):
-            # A missing target variant must never inherit the first platform's edges.
-            variants = self.units[key]['variants']
-            if platform not in variants:
-                raise ValueError(f'no native kit unit for {name} on {platform}')
-            return dict(variants[platform]['edges'])[name]
-
-        def configured(name, label, platform):
-            return (f'configured_alias(name="kit-{name}", actual="{label}", '
-                    f'platform="root//tools/buck2:{platform}", visibility=["PUBLIC"])')
-
-        base = self.runtime_unit(['standalone'])
-        host = dependency(base, 'hirsel_rt_host')
-        for name, key in {
-            'kernel': dependency(base, 'hirsel_rt_kernel'),
-            'provider': host,
-            'supervisor': dependency(host, 'hirsel_compiler'),
-        }.items():
-            yield configured(name, self.label(key), 'runtime-' + producer)
-        yield configured('loader', '//:hirsel-core-rt-standalone-native-host', 'runtime-' + producer)
-        for platform, arch in linux.items():
-            provider = dependency(base, 'hirsel_rt_host', platform)
-            yield configured('provider-' + arch, self.label(provider), 'runtime-' + arch)
-        # A cross layout changes the target provider, never the running engine.
-        yield configured('llvm', 'toolchains//:engine-llvm', 'checked')
 
     def first_party(self, source, render):
         emitted = set()
@@ -618,8 +554,6 @@ class Resolution:
                 result.append(source.splitlines(keepends=True)[statement.lineno - 1:statement.end_lineno])
         # The only top-level statements are calls; keep the generated header.
         output = '# @generated by tools/buck2/sync.py from Cargo compilation units; do not edit.\n\n' + '\n'.join(''.join(part) for part in result)
-        if self.preferred.get('hirsel-core-rt') in emitted:
-            output += '\n'.join(self.native_kit_aliases()) + '\n'
         self.check_first_party(output, emitted)
         return output
 
