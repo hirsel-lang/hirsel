@@ -37,7 +37,6 @@ use hirsel_code_admission::code_store::CodeStore;
 use hirsel_code_admission::limits::local_admission_limits;
 use hirsel_code_admission::serving_executor::ServingExecutor;
 use hirsel_core_driver::{code_admission::VerifiedRelease, code_admission::admit_local_serving};
-use hirsel_core_driver::{native::Link, native::NativeOptions};
 use hirsel_core_ids::ContentHash;
 use hirsel_core_ir::release_recipe::ObjectRef;
 use hirsel_core_net::LaunchPlan;

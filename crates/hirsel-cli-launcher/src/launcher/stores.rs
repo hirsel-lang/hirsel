@@ -1,9 +1,10 @@
 use super::objects::Records;
 use super::{Artifact, Image, ImageFile, Images};
-use hirsel_code_admission::ObjectKey;
-use hirsel_code_admission::ObjectKind;
 use hirsel_code_admission::code_store::CodeStore;
-use hirsel_core_ids::ContentHash;
+use hirsel_code_admission::{ObjectKey, ObjectKind};
+use hirsel_core_ids::{ContentHash, launch::GrantKind};
+use hirsel_core_net::GrantRule;
+use hirsel_launch::resolver::Ceiling;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
@@ -144,7 +145,7 @@ impl Stores {
             sealed: super::sealed::Entry::check_recipe(&recipe.launch.grants)
                 .map_err(|e| e.to_string())?,
             services: hirsel_launch::Services {
-                resolver: hirsel_core_driver::native_entry::resolver::from_recipe(&recipe),
+                resolver: resolver_ceiling(&recipe),
                 ..declared
             },
             artifact: Artifact::Executable {
@@ -315,6 +316,29 @@ fn env_grant(
         [patterns] => hirsel_core_net::EnvPatterns::parse(patterns),
         _ => None,
     }
+}
+
+/// The resolver ceiling a recipe's Net and Cred grants give its image.
+fn resolver_ceiling(recipe: &hirsel_core_ir::release_recipe::Recipe) -> Ceiling {
+    let mut ceiling = Ceiling::default();
+    for grant in &recipe.launch.grants {
+        match grant.kind {
+            GrantKind::Net => {
+                for text in &grant.values {
+                    if let Ok(GrantRule::Resolve(rule)) = GrantRule::parse(text) {
+                        ceiling.resolve(rule.pattern_text());
+                    }
+                }
+            }
+            GrantKind::Cred => {
+                if let [source, _] = grant.values.as_slice() {
+                    ceiling.credential(source);
+                }
+            }
+            _ => {}
+        }
+    }
+    ceiling
 }
 
 #[cfg(test)]

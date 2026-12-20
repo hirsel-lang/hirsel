@@ -326,6 +326,8 @@ pub struct CheckedPlan {
 }
 
 pub mod distribution;
+mod publication_grants;
+pub use publication_grants::{class_grants, publication_grants};
 pub mod native;
 
 impl Span {

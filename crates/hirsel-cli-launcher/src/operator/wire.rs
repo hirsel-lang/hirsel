@@ -175,7 +175,7 @@ bounded_list!(DeploymentMember, 64);
 bounded_list!(super::InstallPublication, 64 * 64);
 bounded_list!(super::SiteReview, 64 * 64);
 bounded_list!(
-    hirsel_core_driver::app::distribution::PermissionOffer,
+    hirsel_code_admission::app::distribution::PermissionOffer,
     64 * 64
 );
 bounded_list!(super::AppSelection, 64);

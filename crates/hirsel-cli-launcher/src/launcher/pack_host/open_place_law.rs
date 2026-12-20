@@ -3,7 +3,7 @@ use super::retirement_law::{notice, order, reply};
 use super::*;
 use crate::launcher::admit::grant_units;
 use hirsel_code_admission::parse_root;
-use hirsel_core_driver::native::recipe_build::packed_module;
+use hirsel_core_driver::native::{Link, NativeOptions, recipe_build::packed_module};
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsRawFd;

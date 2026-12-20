@@ -1,4 +1,15 @@
 use hirsel_config_schema::pkg_v1::{self as h, Grant as G, NetRule as N};
+
+/// The first writable Dir is bound to the Store identity. Select it before decoding
+/// merges directory variants into one list of slots.
+pub fn class_grants(grants: &[G]) -> impl Iterator<Item = &G> {
+    let store = grants.iter().position(|g| matches!(g, G::Dir(_)));
+    grants
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, grant)| (Some(i) != store).then_some(grant))
+}
+
 fn grant(g: G, ordinal: usize) -> String {
     match g {
         G::Hub { parameter, entry } => format!("Hub:{parameter}={entry}"),

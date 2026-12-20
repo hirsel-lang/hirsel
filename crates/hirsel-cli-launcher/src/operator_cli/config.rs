@@ -3,12 +3,12 @@ use crate::operator::{
     CeilingBinding, ClassCeiling, ClassLine, ClassRoom, Code, DeploymentDependency, Disposal,
     Forward, Front, FrontChallenge, FrontName, Record, Registration,
 };
+use hirsel_code_admission::app::{
+    ClassOrigin, ClassPolicy, Retire, Room, publication_grants as lines,
+};
 use hirsel_config_schema::{
     Config,
     pkg_v1::{self as h, Grant as G},
-};
-use hirsel_core_driver::app::{
-    ClassOrigin, ClassPolicy, Retire, Room, publication_grants as lines,
 };
 use hirsel_core_ids::hex;
 use hirsel_pkg::package_store::PackageStore;
@@ -28,7 +28,7 @@ fn ceiling(grants: Vec<G>) -> Result<ClassCeiling, Error> {
     use hirsel_core_ids::launch::GrantKind as Kind;
     use hirsel_pkg::grant::GRANT_NAMES;
 
-    use hirsel_core_driver::app::class_grants;
+    use hirsel_code_admission::app::class_grants;
     use hirsel_pkg::package_dir::grants::decode;
     decode(grants.iter().cloned())?;
     let grants = decode(class_grants(&grants).cloned())?;
@@ -182,7 +182,7 @@ fn class_line(class: &Class, code: Code) -> Result<ClassLine, Error> {
         },
         delegation: class.policy.delegation.as_ref().map(|grant| {
             use crate::operator::{Delegation, PlaceRight};
-            use hirsel_core_driver::app::PlaceRight as Right;
+            use hirsel_code_admission::app::PlaceRight as Right;
             // A delegation is a set of rights: lower it in one canonical order however declared.
             let rights = grant
                 .rights

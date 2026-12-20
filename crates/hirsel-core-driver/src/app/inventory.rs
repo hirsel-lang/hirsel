@@ -1,4 +1,4 @@
-use super::{Capture, Fact, File, Kind, Protocol};
+use super::{Capture, Fact, File, Kind, Protocol, class_grants};
 use hirsel_config_schema::{
     Config, Limits,
     pkg_v1::{self as cfg, Grant},
@@ -36,16 +36,6 @@ pub fn grant_text(g: &Grant) -> String {
         } => format!("Cred {parameter} {policy}"),
         other => format!("{other:?}"),
     }
-}
-
-/// The first writable Dir is bound to the Store identity. Select it before decoding
-/// merges directory variants into one list of slots.
-pub fn class_grants(grants: &[Grant]) -> impl Iterator<Item = &Grant> {
-    let store = grants.iter().position(|g| matches!(g, Grant::Dir(_)));
-    grants
-        .iter()
-        .enumerate()
-        .filter_map(move |(i, grant)| (Some(i) != store).then_some(grant))
 }
 
 #[derive(serde::Serialize)]
