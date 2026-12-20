@@ -1123,6 +1123,10 @@ fn direct_matched_secret_in_an_owned_tuple_retains_its_holder() -> Result[(), ()
 }
 
 fn rn_crypto_call(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> bool {
+    if ir.spelled(b, r, "task_scram_io") {
+        rn_scram(mut vm, args[0], args[1])
+        return true
+    }
     if ir.spelled(b, r, "task_schedule_retire") {
         let input = args[0]
         let space = rn_load(vm, input + 16)
@@ -1613,4 +1617,140 @@ fn direct_schedule_retire_keeps_the_schedule_and_forwards_the_space() -> Result[
         for i in 0u64 .. 4 { assert(rn_load(vm, result + i * 8) == expected[space][i]) }
     }
     Ok(())
+}
+
+fn rn_scram(mut vm: RnVm, input: u64, out: u64) {
+    assert(rn_load(vm, input) == 238)
+    let handle = rn_load(vm, input + 8)
+    let data = rn_load(vm, input + 16)
+    let mode = rn_load(vm, input + 24)
+    list.push(mut vm.out, int.narrow(mode))
+    if mode >= 2 {
+        assert(handle == 42)
+        if mode == 3 { assert(data == 0) }
+        else {
+            assert(mode == 2)
+            let reply = rn_load(vm, data)
+            assert(reply == 500 || reply == 501)
+            rn_store(mut vm, out, if reply == 500 { 1 } else { 0 })
+        }
+        return
+    }
+    assert(handle == 0)
+    let w = rn_load(vm, data)
+    let fields: List[u64] = if mode == 1 { [100, 200] } else { [70, 100, 200, 300, 400, 0, 0, 0] }
+    for i in 0u64 .. list.len(fields) { assert(rn_load(vm, data + 8 + 8 * i) == fields[i]) }
+    if w == 10 { rn_store(mut vm, out, if mode == 1 { 106 } else { 42 }) }
+    else if w == 15 {
+        rn_store(mut vm, out + 8, 5 | ((3 | (7 << 8)) << 32))
+        rn_store(mut vm, out + 16, 9)
+    } else {
+        rn_store(mut vm, out + 8, w - 10)
+        if w == 16 {
+            rn_store(mut vm, out, 88)
+            rn_store(mut vm, out + 16, 17)
+        }
+    }
+}
+
+@test
+fn direct_scram_forwards_transcripts_and_consumes_each_handle_once() -> Result[(), ()] {
+    let source =
+        #|fn start(mut w: WriteHalf, s: Secret[Bytes], a: Bytes, b: Bytes, pre: Bytes, post: Bytes)
+        #|    -> Result[secret.Scram, secret.ScramError] waits {
+        #|    secret.scram_sha256(mut w, s, a, b, pre, post, Never)
+        #|}
+        #|fn size(w: WriteHalf, a: Bytes, b: Bytes) -> Result[u64, secret.ScramError] {
+        #|    secret.scram_final_len(w, a, b)
+        #|}
+        #|fn verify(take c: secret.Scram, reply: Bytes) -> bool { secret.scram_verify(take c, reply) }
+        #|fn abandon(take c: secret.Scram) { drop(take c) }
+        #|@test
+        #|fn exchange(tasks: Tasks) waits {
+        #|    let (n, take port) = provide.net(bytes 64)
+        #|    let socket = result.unwrap(host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 5432), Never))
+        #|    let (take r, take w, _) = result.unwrap(tls.connect(n, take socket, "alpha.test", System, [], Never))
+        #|    let mut wh = take w
+        #|    let s = result.unwrap(secret.seal(b"pencil", "tls_send(alpha.test)"))
+        #|    let a = b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+        #|    let b = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+        #|    assert(result.unwrap(size(wh, a, b)) == 106)
+        #|    let Ok(take c) = start(mut wh, s, a, b, b"", b"") else { fail("start") }
+        #|    assert(verify(take c, b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="))
+        #|    let Ok(take unused) = start(mut wh, s, a, b, b"", b"") else { fail("unused") }
+        #|    abandon(take unused)
+        #|    drop(take r)
+        #|    drop(take port)
+        #|}
+    let cap = cbp_fixture_ws_capture("Tasks", "", source)
+    let input = check.member_test_input(cap, "app", b"") ?=> |_| ()
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 1048576, check.source_reads(false), mut next) ?=> |_| ()
+    let entry = check.prepare_selected_tests(input, mut m, ["local/app@1/laws/exchange"], []) ?=> |_| ()
+    let c = match check.check_entry(mut m, Some(take entry)) {
+        Ok(take checked) => take checked,
+        Error(r) => fail(r.message),
+    }
+    let graph = match native.bodies(m, c) {
+        Ok(take bodies) => take bodies,
+        Error(why) => fail(why),
+    }
+    let grants: List[native.Grant] = [option.unwrap(native.grant("Tasks"))]
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut session = native.session()
+        if let Error(why) = native.shell_target(mut session, m, c, grants, target, false) { fail(why) }
+        let Some(link) = native.checked_link(session) else { fail("missing SCRAM link") }
+        assert(native.needs_task_op(link, "task_scram_io"))
+        let Ok(mut shell) = standalone.read_shell(target, st_make_shell(target, 65536, true)) else { return Error(()) }
+        shell.live_tls = true
+        let Error(standalone.CompileFailed(reason: why)) = standalone.check_host_operations(shell, link) else {
+            fail("accepted a shell without SCRAM")
+        }
+        assert(why == "requires a Direct shell with SCRAM-SHA-256")
+        shell.scram_io = true
+        assert(standalone.check_host_operations(shell, link) == Ok(()))
+    }
+    let expected: List[List[u64]] = [
+        [0, 42, 0, 0, 0], [1, 0, 0, 0, 0], [1, 1, 0, 0, 0], [1, 2, 0, 0, 0],
+        [1, 3, 0, 0, 0], [1, 4, 8, 3, 7],
+    ]
+    for i in 0u64 .. 7 {
+        let mut vm = rn_vm()
+        let result = rn_alloc(mut vm, 40)
+        let writer = rn_alloc(mut vm, 8)
+        rn_store(mut vm, writer, 10 + i)
+        let frame = rn_alloc(mut vm, 16)
+        rn_store(mut vm, frame, 300)
+        rn_store(mut vm, frame + 8, 400)
+        let ran = rn_body(mut vm, graph, wf_fn_index(m, "start"), [result, writer, 70, 100, 200, frame])
+        assert(vm.out == [0u8] && rn_load(vm, writer) == 10 + i && list.is_empty(vm.secret_drops))
+        if i == 6 { assert(ran == None && vm.refusal == 88 && vm.room == 17) }
+        else {
+            assert(ran == Some([]))
+            for j in 0u64 .. 5 { assert(rn_load(vm, result + 8 * j) == expected[i][j]) }
+        }
+    }
+    let mut vm = rn_vm()
+    let result = rn_alloc(mut vm, 40)
+    assert(rn_body(mut vm, graph, wf_fn_index(m, "size"), [result, 10, 100, 200]) == Some([]))
+    assert(rn_load(vm, result) == 0 && rn_load(vm, result + 8) == 106)
+    let verify = wf_fn_index(m, "verify")
+    assert(rn_body(mut vm, graph, verify, [42, 500]) == Some([1]))
+    assert(rn_body(mut vm, graph, verify, [42, 501]) == Some([0]))
+    assert(rn_body(mut vm, graph, wf_fn_index(m, "abandon"), [42]) == Some([]))
+    vm.cancel = true
+    assert(rn_body(mut vm, graph, verify, [42, 500]) == None)
+    assert(vm.out == [1u8, 2, 2, 3, 3])
+    Ok(())
+}
+
+@test
+fn direct_scram_verification_preserves_dependency_authority() {
+    let lib = "pub fn verify(take c: secret.Scram, reply: Bytes) -> bool { secret.scram_verify(take c, reply) }\n"
+    let source = "@test\nfn sample() { assert(lib.ok() == 1) }\n"
+    let Error(msg) = cbp_check_test_member(cbp_fixture_ws_capture("", lib, source), []) else {
+        fail("verification widened a dependency ceiling")
+    }
+    assert(string.contains(msg, "reaches Secret"))
+    if let Error(why) = cbp_check_test_member(cbp_authority_capture("Secret", "", lib, source), []) { fail(why) }
 }
