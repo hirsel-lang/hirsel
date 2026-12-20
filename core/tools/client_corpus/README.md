@@ -2,8 +2,7 @@
 
 Regenerates `core/programs/runner/tests/client-corpus.json` from Runner sessions checked against
 Store. It replays the corpus into the generated TypeScript client or the source-only Swift port.
-It replaces `core/tools/client_corpus.py`, `client_erasure.py`, `frame_timing.py` and
-`tools/sdk-dist/corpus.sh`.
+It replaces `core/tools/client_corpus.py`, `client_erasure.py` and `frame_timing.py`.
 
 The tool stages `core/programs/runner` and its path dependencies into a workspace under `--work`
 (default `target/client-corpus`). Published dependencies resolve offline from `--package-store`

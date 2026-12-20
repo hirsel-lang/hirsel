@@ -2,7 +2,7 @@
 
 Two opt-in packages that answer "did this business key take effect at most once?" from
 recorded local Store history. Neither is a member of `core/programs`, nor imported by
-an application, nor reached by default test discovery or Buck inputs. Nothing runs unless
+an application, nor reached by default test discovery. Nothing runs unless
 it is invoked by the commands below.
 
 - `observer` (`local/retrospective@1`, std only) decodes one bounded, typed case and

@@ -136,8 +136,7 @@ Never substitute a new operation or request to recover.
 The `.ts` sources generate the runtime modules in `dist/`. For a source change,
 run `node emit-runtime.mjs` here with TypeScript 5.9.3, `@types/node` 22.19.1,
 and `undici-types` 6.21.0 in the development tool directory `node_modules/`.
-The standalone SDK gate uses the pinned Buck2 archives to regenerate and
-compare the emitted files. Regenerate the shared protocol with
+Regenerate the shared protocol with
 `hirsel sdk ts-protocol --output protocol` from the matching toolchain.
 
 The [client contract](../../../docs/spec/CLIENT-SPEC.md) defines the protocol.

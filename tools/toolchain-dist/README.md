@@ -35,8 +35,8 @@ The export cases require the reservation toolchain package and TypeScript.
 
 ### Verified kits for Figments
 
-Run on the Linux x86_64 producer with the usual Buck2 pool configuration, a
-lane-owned `TMPDIR`, and the shared Hirsel caches. Use full commit SHAs and a
+Run on the Linux x86_64 producer with a lane-owned `TMPDIR` and the shared
+Hirsel caches. Use full commit SHAs and a
 disk-backed output directory. The Figments commit supplies the repin workspace,
 including its dependency pins and control and MCP laws.
 

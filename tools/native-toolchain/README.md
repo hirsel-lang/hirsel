@@ -155,8 +155,7 @@ It verifies the reference deb and
 enforces a 2 GiB memory cgroup with no swap. Upload the qualified library under
 the printed name and update the engine record in the lock. AArch64 uses the
 `_aarch64` records for its build tools, engine and measured guard ratio. Its
-historical compiler must use the build configuration recorded in
-`guard-arm64.patch`. The workloads emit x86-64 code at that compiler revision.
+workloads emit x86-64 code at the historical compiler revision.
 The ARM guard loads the retained Debian Snapshot libLLVM 23.1.5-1 with its
 pinned libxml2 and Z3 on Ubuntu 24.04. The x86 guard uses its original retained
 apt.llvm.org package.
