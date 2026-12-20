@@ -28,9 +28,11 @@ Good fences make fast systems.
 
 ## What runs in a Place
 
-Hirsel is a compiled language for stateful backends. Its unit of deployment, a Place, runs application code beside its own durable store. A Place serves typed calls and live queries. An application can write a row and its receipt together, then let subscribers see the committed change. Strict serializability stops at the Place boundary. Work across Places needs an explicit protocol.
+**Which changes must commit together?** Keep that state in one Place. Each Place has its own Store, one writer and one commit history. It serves typed calls and live queries. An App can use many Places.
 
-A merchant, tenant, room, or shared board is a good starting boundary. Run a Place locally, on a Linux host you operate, or as part of a Fleet. Hirsel also compiles standalone native programs and Wasm modules. [Your first Place](https://hirsel.ai/docs/places/) and [Deploying Hirsel](https://hirsel.ai/docs/deploy/)
+For example, give each team its own board in a separate Place. Moving a card between columns and saving the request receipt can happen in one transaction. Subscribers see the change once it’s durable. Moving a card to another team’s board crosses a Place boundary. Strict serializability stops there, so the two Places need an [explicit protocol](https://hirsel.ai/docs/fleet-and-scaling/#why-hirsel-has-no-cross-place-2pc).
+
+Run a Place locally, on a Linux host you operate, or as part of a Fleet. Hirsel also compiles standalone native programs and Wasm modules. [Your first Place](https://hirsel.ai/docs/places/) and [Deploying Hirsel](https://hirsel.ai/docs/deploy/)
 
 ## Honest comparisons
 
