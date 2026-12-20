@@ -832,15 +832,15 @@ def edge_feed_follows_catalog(hirsel, host_bin, work, h3_client, downloads, *, f
             launcher.wait()
 
 
-def build_h3_client(compiler, runtime, work, h3_src, quic_src, bitpack_src):
+def build_h3_client(compiler, work, h3_src, quic_src, bitpack_src):
     downloads = work / 'downloads'
     downloads.mkdir()
     grants = ['--grant', 'Clock', '--grant', 'Random', '--grant', 'Stdout',
               '--grant', 'Net=UdpBind 127.0.0.0/8 0-65535;UdpSend 127.0.0.0/8 0-65535',
               '--dir', str(work), '--dir', str(downloads), '--dir', str(work)]
     return _build_hq_binary(
-        compiler, runtime, CC if CC.exists() else None, h3_src, quic_src, bitpack_src, work,
-        backend='cranelift', grants=grants, output_name='endpoint-h3-client',
+        compiler, h3_src, quic_src, bitpack_src, work,
+        grants=grants, output_name='endpoint-h3-client',
     ), downloads
 
 
@@ -875,7 +875,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='ingress-', dir=operator_root) as scratch:
             work = Path(scratch)
             host = build(compiler, runtime, work, only='host')['host']
-            h3, downloads = build_h3_client(compiler, runtime, work, *h3_sources)
+            h3, downloads = build_h3_client(compiler, work, *h3_sources)
             port = free_loopback_port()
             edge_feed_follows_catalog(hirsel, host, work, h3, downloads, front=('127.0.0.1', port),
                                       http_port=free_loopback_port())
@@ -906,7 +906,7 @@ def main():
         wildcard_default_group(built['host'], work)
         wildcard_default_group(built['host'], work, tls=True)
         if (hirsel.parent / 'hirsel-core-toolchain.json').is_file():
-            h3, downloads = build_h3_client(compiler, runtime, work, *h3_sources)
+            h3, downloads = build_h3_client(compiler, work, *h3_sources)
             edge_feed_follows_catalog(hirsel, built['host'], work, h3, downloads)
         else:
             raise AssertionError(

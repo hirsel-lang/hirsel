@@ -20,6 +20,7 @@ Mirrors the recurring gate structure of tools/tests/h2spec_gate.py:
 from __future__ import annotations
 
 import argparse
+from contextlib import chdir
 import hashlib
 import json
 import os
@@ -49,118 +50,80 @@ H3_GRANTS = [
 ]
 
 
-def _manifest_sources(pkg_dir: Path, compiler: Path) -> list[dict]:
-    manifest = hcfg.package(pkg_dir, compiler)
-    return [
-        {'file': str(pkg_dir / rel), 'modules': mod.split('.'), 'signatures': False}
-        for rel, mod in manifest['sources'].items()
-    ]
+def _hq_workspace(workspace: Path, compiler: Path, h3: Path, quic: Path, bitpack: Path) -> None:
+    packages = {'bitpack': bitpack, 'quic': quic, 'h3': h3, 'qns_endpoint': QNS_DIR}
+    hcfg.workspace(workspace, packages)
+    for name, source in packages.items():
+        dest = workspace / name
+        dest.mkdir()
+        if name == 'qns_endpoint':
+            package, version, minimum = 'local/qns_endpoint', '1.0.0', '0.6.0'
+            sources = {'endpoint.hirsel': 'main'}
+            deps = ('quic', 'h3')
+        else:
+            with chdir(source):
+                manifest = hcfg.package(Path('.'), compiler)
+            package, version, minimum = manifest['name'], manifest['version'], manifest['min_hirsel']
+            sources = manifest['sources']
+            deps = [dep for dep in manifest['dependencies'] if dep != 'std']
+        for filename in sources:
+            (dest / filename).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / filename, dest / filename)
+        if name == 'quic':
+            for filename, module in (('tls_status.hirsel', 'handshake'), ('quic_status.hirsel', 'quic')):
+                shutil.copyfile(QNS_DIR / filename, dest / filename)
+                sources[filename] = module
+        bindings = ['("std", Toolchain(package: "std", major: 1, authority: []))']
+        for dep in deps:
+            authority = 'Net, Clock, Random, Secret' if dep == 'quic' else ''
+            bindings.append(f'("{dep}", Path(package: "hirsel.ai/{dep}", major: 1, '
+                            f'path: "../{dep}", authority: [{authority}]))')
+        units = ', '.join(f'({json.dumps(f)}, {json.dumps(m)})' for f, m in sources.items())
+        (dest / 'hirsel.hcfg').write_text(
+            f'pkg_v1.Package(name: "{package}", version: "{version}", min_hirsel: "{minimum}", charge: ChargeV1, '
+            f'sources: [{units}], dependencies: [{", ".join(bindings)}])\n')
+    subprocess.run([compiler, 'lock'], cwd=workspace, check=True)
+
+
+def _build(compiler: Path, workspace: Path, package: str, entry: str, binary: Path,
+           grants: list[str], *options: str) -> Path:
+    # Native output paths are relative to the workspace. Isolate concurrent gate builds.
+    with tempfile.TemporaryDirectory(dir=workspace, prefix='qns-build-') as tmp:
+        product = Path(tmp) / binary.name
+        cmd = [compiler, 'build', package, '--entry', entry, '--backend', 'direct',
+               '--set', 'build.root_limit=536870912', *options, *grants, '-o', product.relative_to(workspace)]
+        res = subprocess.run(cmd, cwd=workspace, capture_output=True, text=True)
+        if res.returncode or not product.is_file():
+            print(res.stdout[-12000:] + res.stderr[-12000:])
+            raise SystemExit(f'QNS GATE build ({binary.name}): FAILED')
+        shutil.move(product, binary)
+    return binary
 
 
 def _build_hq_binary(
-    compiler: Path,
-    runtime: Path,
-    cc: Path | None,
-    h3_dir: Path,
-    quic_dir: Path,
-    bitpack_dir: Path,
-    out_dir: Path,
-    *,
-    backend: str,
-    grants: list[str],
-    output_name: str,
+    compiler: Path, h3_dir: Path, quic_dir: Path, bitpack_dir: Path, out_dir: Path,
+    *, grants: list[str], output_name: str,
 ) -> Path:
-    core = {'name': 'core', 'version': '1'}
-    std = {'name': 'std', 'version': '1'}
-    bitpack = {'name': 'bitpack', 'version': '1'}
-    quic = {'name': 'quic', 'version': '1'}
-    h3 = {'name': 'h3', 'version': '1'}
-    qns = {'name': 'qns_endpoint', 'version': '1'}
-    quic_sources = _manifest_sources(quic_dir, compiler)
-    quic_sources += [
-        {'file': str(QNS_DIR / file), 'modules': [module], 'signatures': False}
-        for file, module in (('tls_status.hirsel', 'handshake'), ('quic_status.hirsel', 'quic'))
-    ]
-    packages = [
-        {'package': core, 'dependencies': [], 'sources': hcfg.library_sources(ROOT / 'core/core', True)},
-        {'package': std, 'dependencies': [core],
-         'sources': hcfg.library_sources(ROOT / 'core/std', False, compiler=compiler)},
-        {'package': bitpack, 'dependencies': [core, std], 'sources': _manifest_sources(bitpack_dir, compiler)},
-        {'package': quic, 'dependencies': [core, std, bitpack], 'sources': quic_sources},
-        {'package': h3, 'dependencies': [core, std, quic, bitpack], 'sources': _manifest_sources(h3_dir, compiler)},
-        {
-            'package': qns,
-            'dependencies': [core, std, quic, h3],
-            'sources': [{'file': str(QNS_DIR / 'endpoint.hirsel'), 'modules': ['main'], 'signatures': False}],
-        },
-    ]
-    inputs_file = out_dir / f'{output_name}-inputs.json'
-    inputs_file.write_text(json.dumps({'core': core, 'packages': packages}))
-    binary = out_dir / output_name
-    cmd = [
-        str(compiler), 'build', '--source-core', '--inputs', str(inputs_file),
-        '--entry', 'qns_endpoint@1/main/main',
-        '--backend', backend,
-        '--runtime', str(runtime),
-        '--set', 'build.root_limit=536870912',
-        *grants,
-        '-o', str(binary),
-    ]
-    if backend == 'llvm':
-        cmd.append('--release')
-    if cc is not None:
-        cmd += ['--cc', str(cc)]
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-    if res.returncode or not binary.is_file():
-        print(res.stdout[-12000:] + res.stderr[-12000:])
-        raise SystemExit(f'QNS GATE build ({output_name}): FAILED')
-    return binary
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        workspace = Path(tmp)
+        _hq_workspace(workspace, compiler, h3_dir, quic_dir, bitpack_dir)
+        return _build(compiler, workspace, 'qns_endpoint', 'local/qns_endpoint@1/main/main',
+                      out_dir / output_name, grants)
 
 
 def _build_runner_h3_binary(
-    compiler: Path,
-    runtime: Path,
-    cc: Path | None,
-    out_dir: Path,
-    *,
-    backend: str,
-    grants: list[str],
-    output_name: str,
+    compiler: Path, out_dir: Path, *, grants: list[str], output_name: str,
 ) -> Path:
-    """Build core/programs/wire/qns_h3.hirsel against runner.serve_edge_h3."""
-    binary = out_dir / output_name
-    cmd = [
-        str(compiler), 'build', str(ROOT / 'core/programs/wire'),
-        '--libraries', str(ROOT / 'core'),
-        '--source-core',
-        '--entry', 'hirsel.ai/wire@1/qns_h3/serve',
-        '--backend', backend,
-        '--runtime', str(runtime),
-        '--set', 'build.root_limit=536870912',
-        *grants,
-        '-o', str(binary),
-    ]
-    if backend == 'llvm':
-        cmd.append('--release')
-    if cc is not None:
-        cmd += ['--cc', str(cc)]
-    res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-    if res.returncode or not binary.is_file():
-        print(res.stdout[-12000:] + res.stderr[-12000:])
-        raise SystemExit(f'QNS GATE build ({output_name}): FAILED')
-    return binary
+    return _build(compiler, ROOT / 'core/programs', 'wire', 'hirsel.ai/wire@1/qns_h3/serve',
+                  out_dir / output_name, grants, '--package-store', '../vendor')
 
 
 def stage_docker_context(
     compiler: Path,
-    runtime: Path,
-    cc: Path | None,
     h3_dir: Path,
     quic_dir: Path,
     bitpack_dir: Path,
     out_dir: Path,
-    *,
-    backend: str,
 ) -> Path:
     """Build both QNS container binaries and stage context/{endpoint-h3,endpoint-hq,Dockerfile,run_endpoint.sh}."""
     context = out_dir / 'context'
@@ -172,12 +135,12 @@ def stage_docker_context(
         '--dir', '/www', '--dir', '/downloads', '--dir', '/hq',
     ]
     ep_hq = _build_hq_binary(
-        compiler, runtime, cc, h3_dir, quic_dir, bitpack_dir, out_dir,
-        backend=backend, grants=hq_grants, output_name='endpoint-hq',
+        compiler, h3_dir, quic_dir, bitpack_dir, out_dir,
+        grants=hq_grants, output_name='endpoint-hq',
     )
     ep_h3 = _build_runner_h3_binary(
-        compiler, runtime, cc, out_dir,
-        backend=backend, grants=H3_GRANTS, output_name='endpoint-h3',
+        compiler, out_dir,
+        grants=H3_GRANTS, output_name='endpoint-h3',
     )
     shutil.copy2(ep_hq, context / 'endpoint-hq')
     shutil.copy2(ep_h3, context / 'endpoint-h3')
@@ -244,14 +207,10 @@ def _deterministic_payload(seed: str, size: int) -> bytes:
 
 def run_loopback_qualification(
     compiler: Path,
-    runtime: Path,
-    cc: Path | None,
     h3_dir: Path,
     quic_dir: Path,
     bitpack_dir: Path,
     out_dir: Path,
-    *,
-    backend: str,
 ) -> dict[str, dict]:
     """Qualify the HTTP/0.9 endpoint and live `runner.serve_edge_h3` over loopback UDP."""
     www = out_dir / 'www'
@@ -274,12 +233,12 @@ def run_loopback_qualification(
         '--grant', f'Secret:kek=file:{out_dir / "kek.bin"} wrap',
     ]
     ep_hq = _build_hq_binary(
-        compiler, runtime, cc, h3_dir, quic_dir, bitpack_dir, out_dir,
-        backend=backend, grants=hq_local_grants, output_name='endpoint-hq-local',
+        compiler, h3_dir, quic_dir, bitpack_dir, out_dir,
+        grants=hq_local_grants, output_name='endpoint-hq-local',
     )
     ep_h3 = _build_runner_h3_binary(
-        compiler, runtime, cc, out_dir,
-        backend=backend, grants=h3_local_grants, output_name='endpoint-h3-local',
+        compiler, out_dir,
+        grants=h3_local_grants, output_name='endpoint-h3-local',
     )
 
     fixtures: dict[str, bytes] = {
@@ -389,10 +348,9 @@ def run_docker_build(context: Path, tag: str, target: str = 'full') -> None:
 def build_external_image(args: argparse.Namespace, out: Path) -> None:
     context = out / 'context'
     context.mkdir()
-    cc = args.cc.resolve() if args.cc.exists() else None
     _build_runner_h3_binary(
-        args.compiler.resolve(), Path(args.runtime).resolve(), cc, context,
-        backend=args.backend, grants=H3_GRANTS, output_name='endpoint-h3',
+        args.compiler.resolve(), context,
+        grants=H3_GRANTS, output_name='endpoint-h3',
     )
     for name in ('Dockerfile', 'run_endpoint.sh'):
         shutil.copy2(QNS_DIR / name, context / name)
@@ -402,12 +360,10 @@ def build_external_image(args: argparse.Namespace, out: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    parser.add_argument('--cc', type=Path, default=ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang')
+    parser.add_argument('--runtime', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--h3-src', type=Path, default=os.environ.get('HIRSEL_QNS_H3_SRC'))
     parser.add_argument('--quic-src', type=Path, default=os.environ.get('HIRSEL_QNS_QUIC_SRC'))
     parser.add_argument('--bitpack-src', type=Path, default=os.environ.get('HIRSEL_QNS_BITPACK_SRC'))
-    parser.add_argument('--backend', choices=['cranelift', 'llvm'], default='cranelift')
     parser.add_argument('--mode', choices=['prep', 'image', 'interop'], default='prep')
     parser.add_argument('--image-tag', default='hirsel-qns-h3:local')
     parser.add_argument('--qns-runner', type=Path)
@@ -416,8 +372,6 @@ def main() -> int:
     parser.add_argument('--json-out', type=Path)
     args = parser.parse_args()
 
-    if args.runtime is None:
-        parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
     if args.mode == 'interop':
         from qns_external import PEER_IMAGES, qualify
 
@@ -442,14 +396,11 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix='qns-gate-') as tmp:
         out = Path(tmp)
-        cc = args.cc.resolve() if args.cc.exists() else None
         context = stage_docker_context(
-            args.compiler.resolve(), Path(args.runtime).resolve(), cc, h3_dir, quic_dir, bitpack_dir, out,
-            backend=args.backend,
+            args.compiler.resolve(), h3_dir, quic_dir, bitpack_dir, out,
         )
         results = run_loopback_qualification(
-            args.compiler.resolve(), Path(args.runtime).resolve(), cc, h3_dir, quic_dir, bitpack_dir, out,
-            backend=args.backend,
+            args.compiler.resolve(), h3_dir, quic_dir, bitpack_dir, out,
         )
         if args.mode == 'image':
             run_docker_build(context, args.image_tag)

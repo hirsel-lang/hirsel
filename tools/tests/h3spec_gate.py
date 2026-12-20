@@ -175,7 +175,7 @@ def rerun_evidence(server, h3spec, hq, out, case, result, expected_failed):
     return [f'{case}: no connection block in the full run or {EVIDENCE_RUNS} runs alone']
 
 
-def build(compiler, runtime, cc, out):
+def build(compiler, out):
     """The qns_h3 endpoint with its www, hq and fleet KEK grants; returns (binary, hq dir)."""
     www, hq = out / 'www', out / 'hq'
     www.mkdir()
@@ -187,7 +187,7 @@ def build(compiler, runtime, cc, out):
         '--dir', str(www), '--dir', str(hq),
         '--grant', f'Secret:kek=file:{out / "kek.bin"} wrap',
     ]
-    binary = qns_gate._build_runner_h3_binary(compiler, runtime, cc, out, backend='cranelift',
+    binary = qns_gate._build_runner_h3_binary(compiler, out,
                                               grants=grants, output_name='h3spec-serve')
     return binary, hq
 
@@ -227,20 +227,16 @@ def verify_negative_ca_control(h3spec, port, hq, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    parser.add_argument('--cc', type=Path, default=ROOT / 'tools/buck2/toolchains/llvm-files/bin/hirsel-clang')
+    parser.add_argument('--runtime', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--h3spec', type=Path, default=os.environ.get('HIRSEL_H3SPEC'))
     parser.add_argument('--red', choices=sorted(REAL_REDS), help='run this one real red alone')
     args = parser.parse_args()
-    if args.runtime is None:
-        parser.error('pass --runtime or set HIRSEL_CORE_RT_ARCHIVE')
     if args.h3spec is None:
         parser.error('pass --h3spec or set HIRSEL_H3SPEC (//tools/buck2:h3spec)')
     label = f'H3SPEC GATE ({args.red})' if args.red else 'H3SPEC GATE'
     with tempfile.TemporaryDirectory(prefix='h3spec-gate-') as tmp:
         out = Path(tmp)
-        server, hq = build(args.compiler.resolve(), args.runtime.resolve(),
-                           args.cc.resolve() if args.cc.exists() else None, out)
+        server, hq = build(args.compiler.resolve(), out)
         h3spec = args.h3spec.resolve()
         process, port = start_listening(server, 'server-h3spec', '1', stderr=subprocess.DEVNULL)
         try:
