@@ -85,13 +85,13 @@ pub(super) fn export_groups(
                 if let Some(entry) = &cache[group] {
                     match entry {
                         Some(indices) => {
-                            for &idx in indices {
+                            for &idx in indices.iter() {
                                 budget.check()?;
                                 add(idx)?;
                             }
                         }
                         None => {
-                            for &child in &out[group] {
+                            for &child in out[group].iter() {
                                 budget.check()?;
                                 if add(child)? {
                                     pending.push(child);
@@ -130,7 +130,7 @@ pub(super) fn export_groups(
                     continue;
                 }
                 cache[group] = Some(None);
-                for &child in &out[group] {
+                for &child in out[group].iter() {
                     budget.check()?;
                     if add(child)? {
                         pending.push(child);
@@ -148,7 +148,7 @@ pub(super) fn export_groups(
                     add(idx)?;
                 }
             } else {
-                for &child in &out[group] {
+                for &child in out[group].iter() {
                     budget.check()?;
                     if add(child)? {
                         pending.push(child);
@@ -204,7 +204,7 @@ impl<'b> InternalEdges<'b> {
             let mut reached = 0;
             while let Some(node) = pending.pop() {
                 reached += 1;
-                for &target in &graph[node] {
+                for &target in graph[node].iter() {
                     budget.check()?;
                     if !std::mem::replace(&mut seen[target], true) {
                         pending.push(target);
