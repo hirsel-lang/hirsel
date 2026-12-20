@@ -1,0 +1,317 @@
+type Host {
+    tasks: Tasks,
+    tools: Exec,
+    clock: Clock,
+    log: Stdout,
+    proc: Dir,
+    group: Dir,
+    volume: Dir,
+    run: Dir,
+    evidence: Dir,
+    receipts: Dir,
+    paths: List[String],
+    pid: u64,
+    cg: String
+}
+
+fn words(raw: String) -> List[String] {
+    let mut at = 0u64
+    let mut items: List[String] = []
+    while let Some((word, next)) = string.next_split(string.trim_ascii(raw), at, " ") {
+        at = next
+        if word != "" {
+            list.push(mut items, clone(word))
+        }
+    }
+    take items
+}
+
+fn profile(name: String) -> String {
+    match name {
+        "hirsel" =>
+            "[[Lit(\"launcher\"), Lit(\"run\"), Any, Lit(\"--\"), Lit(\"create\")],[Lit(\"launcher\"), Lit(\"run\"), Any, Lit(\"--\"), Lit(\"reopen\")],[Lit(\"store\"), Lit(\"verify\"), Any]]",
+        "kill" => "[[Lit(\"-KILL\"),Any]]",
+        "ps" => "[[Lit(\"-o\"),Lit(\"comm=\"),Lit(\"-p\"),Any]]",
+        "find" => "[[Any,Lit(\"-mindepth\"),Lit(\"1\"),Lit(\"-printf\"),Lit(\"%Y\\\\t%l\\\\n\")]]",
+        "stat" =>
+            "[[Lit(\"-c\"),Lit(\"%d\"),Any],[Lit(\"-c\"),Lit(\"%i\"),Any],[Lit(\"-f\"),Lit(\"-c\"),Lit(\"%b %S %a\"),Any],[Lit(\"-c\"),Lit(\"%b\"),Lit(\"--\"),Rest]]",
+        "mountpoint" => "[[Lit(\"-q\"),Any]]",
+        "getconf" => "[[Lit(\"CLK_TCK\")],[Lit(\"GNU_LIBC_VERSION\")]]",
+        "uname" => "[[Lit(\"-n\")],[Lit(\"-r\")]]",
+        _ => "[[Lit(\"--\"),Any]]",
+    }
+}
+
+fn pins(argv: Args, bin: Dir, kit: Dir, parent: Dir) -> Result[(), String] waits {
+    let (a, live) = arguments(argv)
+    if live || list.len(a) != 3 {
+        return Error("expected RUN_PARENT PRESSURE BUNDLE")
+    }
+    let mut policy = "exec_v1.Policy(profiles: [\n"
+    let mut names = ""
+    for name in [
+        "hirsel",
+        "kill",
+        "ps",
+        "stat",
+        "find",
+        "getconf",
+        "uname",
+        "sha256sum",
+        "mountpoint",
+        "readlink",
+    ] {
+        let native = name == "hirsel"
+        let path = if native {
+            "\(a[2])/hirsel"
+        } else {
+            "/usr/bin/\(name)"
+        }
+        let mut data: Bytes = []
+        std.file.read(
+            if native {
+                kit
+            } else {
+                bin
+            },
+            mut data,
+            name,
+        )
+            ?=> |_| "cannot pin \(path)"
+        let file = std.json.quote(path)
+        let vars = if native {
+            ",(\"TMPDIR\",Caller)"
+        } else {
+            ""
+        }
+        string.push(
+            mut policy, "(\"\(name)\",Profile(image:\(file),sha256:\"\(std.sha256.hex(data))\",argv0:\(file),args:\(profile(name)),env:[(\"LC_ALL\",Fixed(\"C\"))\(vars)],dirs:[(\"run\",\(std.json.quote(a[0]))),(\"volume\",\(std.json.quote(a[1])))])),\n",
+        )
+        if names != "" {
+            string.push(mut names, ",")
+        }
+        string.push(mut names, name)
+    }
+    string.push(mut policy, "])\n")
+    std.file.replace(parent, "soak.hcfg", string.as_bytes(policy)) ?=> |_| "cannot write policy"
+    std.file.replace(parent, "soak.grant", string.as_bytes("target/soak.hcfg \(names)\n"))
+        ?=> |_| "cannot write grant"
+    Ok(())
+}
+
+pub fn policy(argv: Args, bin: Dir, kit: Dir, parent: Dir, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = pins(argv, bin, kit, parent) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+fn deadline(c: Clock) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), 180000))
+}
+
+fn invoke(h: Host, name: String, argv: List[String]) -> Result[String, String] waits {
+    let mut args1: List[Bytes] = []
+    for arg in argv {
+        list.push(mut args1, clone(string.as_bytes(arg)))
+    }
+    let mut env1: List[(String, Bytes)] = []
+    let mut path = ""
+    if name == "hirsel" {
+        path = "\(h.paths[4])/evidence"
+        list.push(mut env1, ("TMPDIR", string.into_bytes("\(h.paths[0])/\(path)")))
+    }
+    let cmd = Launch(
+        program: clone(name),
+        args: take args1,
+        env: take env1,
+        dir: "run",
+        path: take path,
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let res = std.exec.output(
+        h.tasks,
+        h.tools,
+        cmd,
+        bytes 4194304,
+        bytes 1048576,
+        deadline(h.clock),
+    )
+        ?=> |_| "cannot run \(name)"
+    if res.stdout.truncated || res.stderr.truncated {
+        return Error("truncated \(name)")
+    }
+    let out = string.lossy_utf8(res.stdout.data)
+    let err = string.lossy_utf8(res.stderr.data)
+    if name == "hirsel" {
+        std.file.write(h.evidence, "\(argv[2]).verify", string.as_bytes("\(out)\(err)"))
+            ?=> |_| "cannot save offline verification"
+    }
+    let Exited(0) = res.termination else {
+        if name == "mountpoint" {
+            return Error("Place B needs a separately mounted pressure volume")
+        }
+        return Error("\(name) failed: \(out)\(err)")
+    }
+    if name == "hirsel" {
+        return Ok(string.from(string.trim_ascii("\(out)\(err)")))
+    }
+    Ok(string.from(string.trim_ascii(out)))
+}
+
+fn control(dir: Dir, path: String, value: String) -> Result[(), String] waits {
+    let mut file = host.open(dir, path, ReadWrite) ?=> |_| "cannot open \(path)"
+    host.write(mut file, string.as_bytes(value)) ?=> |_| "cannot set \(path)"
+    host.close(take file) ?=> |_| "cannot close \(path)"
+    Ok(())
+}
+
+fn groups(h: Host) -> Result[(), String] waits {
+    if !list.contains(words(load(h.group, "cgroup.controllers")?), "memory") {
+        return Error("need delegated memory controller")
+    }
+    let owner = fresh(h.group, "supervisor")?
+    control(owner, "cgroup.procs", "\(h.pid)")?
+    control(h.group, "cgroup.subtree_control", "+memory")?
+    for name in ["A", "B"] {
+        let d = fresh(h.group, "place-\(name)")?
+        control(d, "memory.max", "2147483648")?
+        control(d, "memory.swap.max", "0")?
+    }
+    Ok(())
+}
+
+fn filesystem(h: Host) -> Result[(u64, u64), String] waits {
+    let x = words(invoke(h, "stat", ["-f", "-c", "%b %S %a", clone(h.paths[1])])?)
+    if list.len(x) != 3 {
+        return Error("invalid filesystem counters")
+    }
+    let size = unsigned(x[1])?
+    Ok((unsigned(x[0])? * size, unsigned(x[2])? * size))
+}
+
+fn mounted(h: Host) -> Result[u64, String] waits {
+    let _ = invoke(h, "mountpoint", ["-q", clone(h.paths[1])])?
+    let a = invoke(h, "stat", ["-c", "%d", clone(h.paths[0])])?
+    let b = invoke(h, "stat", ["-c", "%d", clone(h.paths[1])])?
+    if a == b || string.starts_with("\(h.paths[0])/", "\(h.paths[1])/") {
+        return Error("Place B needs an isolated pressure mount")
+    }
+    let (size, _) = filesystem(h)?
+    if size < 33554432 || size > 268435456 {
+        return Error("pressure mount must be 32 to 256 MiB")
+    }
+    Ok(size)
+}
+
+fn tick(raw: String) -> Result[u64, String] {
+    let Some((_, tail)) = string.rsplit_once(raw, ")") else {
+        return Error("invalid process stat")
+    }
+    let vals = words(tail)
+    if list.len(vals) < 20 {
+        return Error("missing start tick")
+    }
+    unsigned(vals[19])
+}
+
+fn fd_counts(raw: String, store: String) -> Result[String, String] {
+    let mut at = 0u64
+    let mut kinds: List[String] = []
+    let mut closed: List[String] = []
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let Some((mode, target1)) = string.split_once(line, "\t") else {
+            return Error("invalid descriptor")
+        }
+        if string.ends_with(target1, " (deleted)") {
+            list.push(mut closed, clone(target1))
+        }
+        let kind = if string.starts_with(target1, "socket:[") {
+            "socket"
+        } else if string.starts_with(target1, "pipe:[") {
+            "pipe"
+        } else if string.starts_with(target1, "anon_inode:") {
+            clone(target1)
+        } else if mode == "d" {
+            "directory"
+        } else if mode == "c" {
+            "character"
+        } else if string.starts_with(target1, "\(store)/") {
+            let base = std.path.name(target1)
+            if let Some((prefix, _)) = string.split_once(base, "-") {
+                "store:\(prefix)"
+            } else {
+                "store:\(base)"
+            }
+        } else {
+            "file"
+        }
+        list.push(mut kinds, take kind)
+    }
+    if list.len(kinds) == 0 {
+        return Error("missing descriptors")
+    }
+    list.sort_ordered(mut kinds)
+    list.sort_ordered(mut closed)
+    let mut counts = "{"
+    let mut i = 0u64
+    while i < list.len(kinds) {
+        let start = i
+        while i < list.len(kinds) && kinds[start] == kinds[i] {
+            i += 1
+        }
+        if start > 0 {
+            string.push(mut counts, ",")
+        }
+        string.push(mut counts, "\(std.json.quote(kinds[start])):\(i-start)")
+    }
+    Ok("\"fds\":\(counts)},\"closed_fds\":\(as_json(closed)?)")
+}
+
+fn resources(h: Host, p: Place) -> Result[String, String] waits {
+    let pid = p.pid
+    let proc = folder(h.proc, "\(pid)")?
+    let start = tick(load(proc, "stat")?)?
+    let maps = load(proc, "maps")?
+    let mut vmas = 0u64
+    for b in string.as_bytes(maps) {
+        if b == 10 {
+            vmas += 1
+        }
+    }
+    let fds = fd_counts(
+        invoke(h, "find", ["/proc/\(pid)/fd", "-mindepth", "1", "-printf", "%Y\\t%l\\n"])?,
+        p.store,
+    )?
+    let uptime = words(load(h.proc, "uptime")?)
+    if list.len(uptime) == 0 {
+        return Error("invalid uptime")
+    }
+    let secs = std.float.parse64(uptime[0]) ?=> |_| "invalid uptime"
+    let hz = unsigned(invoke(h, "getconf", ["CLK_TCK"])?)?
+    let elapsed = decimal(secs - float.from_int(start) / float.from_int(hz))
+    let dir = folder(h.group, "place-\(p.name)")?
+    let current = unsigned(string.trim_ascii(load(dir, "memory.current")?))?
+    let peak = unsigned(string.trim_ascii(load(dir, "memory.peak")?))?
+    let mut events = "{"
+    let raw = load(dir, "memory.events")?
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let Some((k, value)) = string.split_once(line, " ") else {
+            return Error("invalid memory.events")
+        }
+        if events != "{" {
+            string.push(mut events, ",")
+        }
+        string.push(mut events, "\(std.json.quote(k)):\(unsigned(value)?)")
+    }
+    let mem = memory(load(proc, "smaps_rollup")?)?
+    let group = std.json.quote("\(h.cg)/place-\(p.name)")
+    let device = unsigned(invoke(h, "stat", ["-c", "%d", clone(p.store)])?)?
+    Ok(
+        "\(mem),\"pid\":\(pid),\"start_tick\":\(start),\"uptime_s\":\(elapsed),\"vmas\":\(vmas),\(fds),\"cgroup\":\(group),\"cgroup_bytes\":\(current),\"cgroup_peak_bytes\":\(peak),\"cgroup_events\":\(events)},\"store_id\":\"\(p.id)\",\"device\":\(device)",
+    )
+}

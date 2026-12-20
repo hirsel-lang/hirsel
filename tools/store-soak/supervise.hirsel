@@ -1,0 +1,384 @@
+fn press(h: Host, mut p: Place, mut file: HostFile, size: u64) -> Result[String, String] waits {
+    let held = host.stat_file(mut file) ?=> |_| "cannot identify pressure file"
+    let inode = invoke(h, "stat", ["-c", "%i", "\(h.paths[1])/pressure.fill"])?
+    if unsigned(inode)? != held.inode {
+        return Error("pressure file outside the isolated mount")
+    }
+    let mut block: Bytes = list.with_capacity(1048576)
+    list.fill(mut block, 1048576, 0u8)
+    let mut written = 0u64
+    loop {
+        if written > size {
+            return Error("pressure fill exceeded the mounted volume")
+        }
+        match host.write(mut file, block) {
+            Ok(()) => {
+                written += 1048576
+            },
+            Error(WriteError(error: NoSpace, written: n)) => {
+                written += n
+                break
+            },
+            Error(_) => return Error("pressure write failed before ENOSPC"),
+        }
+    }
+    host.sync(mut file) ?=> |_| "cannot sync pressure file"
+    let (_, left) = filesystem(h)?
+    if written == 0 || left != 0 {
+        return Error("isolated fill did not reach ENOSPC")
+    }
+    host.remove(h.volume, "pressure.reserve") ?=> |_| "cannot release pressure reserve"
+    let (_, room) = filesystem(h)?
+    if room == 0 || room > 24576 {
+        return Error("invalid cut headroom \(room)")
+    }
+    send_to(h.clock, mut p, b"\x05")?
+    expect_line(h.clock, mut p, "ENOSPC 28")?
+    reap(h, mut p, 28)?
+    Ok(
+        "\"fill_bytes\":\(written),\"cut_headroom_bytes\":\(room),\"kernel_errno\":28,\"store_errno\":28",
+    )
+}
+
+fn fill(h: Host, mut p: Place, size: u64, take reserve1: HostFile) -> Result[String, String] waits {
+    let mut reserve = take reserve1
+    let mut chunk: Bytes = list.with_capacity(24576)
+    list.fill(mut chunk, 24576, 0u8)
+    host.write(mut reserve, chunk) ?=> |_| "cannot write pressure reserve"
+    host.close(take reserve) ?=> |_| "cannot close pressure reserve"
+    let mut file = host.open(h.volume, "pressure.fill", CreateNew)
+        ?=> |_| "expected fresh pressure fill"
+    let outcome = press(h, mut p, mut file, size)
+    let closed = host.close(take file)
+    host.remove(h.volume, "pressure.fill") ?=> |_| "cannot clear pressure file"
+    closed ?=> |_| "cannot close pressure file"
+    take outcome
+}
+
+fn pressure(h: Host, mut p: Place) -> Result[String, String] waits {
+    let size = mounted(h)?
+    let reserve = host.open(h.volume, "pressure.reserve", CreateNew)
+        ?=> |_| "expected fresh pressure reserve"
+    let result1 = fill(h, mut p, size, take reserve)
+    match host.remove(h.volume, "pressure.reserve") {
+        Ok(()) | Error(NotFound) => (),
+        Error(_) => return Error("cannot clear pressure reserve"),
+    }
+    take result1
+}
+
+fn inject(h: Host, mut s: Session, mut p: Place, kind: String) -> Result[String, String] waits {
+    let crash = kind == "sigkill"
+    transact(h, mut s, mut p, crash)?
+    if !crash {
+        return pressure(h, mut p)
+    }
+    let command = invoke(h, "ps", ["-o", "comm=", "-p", "\(p.pid)"])?
+    if command != "soak-place" || place_pid(h, "B")? != p.pid {
+        return Error("refusing to signal unexpected Place PID")
+    }
+    let _ = invoke(h, "kill", ["-KILL", "\(p.pid)"])?
+    reap(h, mut p, 137)?
+    Ok("\"inflight_op\":\(s.b.sent)")
+}
+
+fn recover(
+    h: Host,
+    mut s: Session,
+    mut a: Place,
+    mut b: Place,
+    kind: String,
+) -> Result[String, String] waits {
+    let data = inject(h, mut s, mut b, kind)?
+    let mut name = "\(kind)-"
+    let generation = "\(b.generation)"
+    if string.byte_len(generation) < 3 {
+        string.push_repeat(mut name, "0", 3 - string.byte_len(generation))
+    }
+    string.push(mut name, generation)
+    let preserved = fresh(h.evidence, name)?
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let _ = std.dir.copy_tree(
+        b.dir,
+        preserved,
+        std.dir.CopyLimits(entries: 65536, bytes: 268435456),
+        mut scratch,
+    )
+        ?=> |_| "cannot preserve Place B"
+    let (_, before) = inventory(preserved)?
+    let output = invoke(h, "hirsel", ["store", "verify", clone(name)])?
+    let old = b.pid
+    open_place(h, mut b)?
+    let state1 = witness(h, mut s, mut b)?
+    let raw = measure(h, mut s, mut b)?
+    region r {
+        let row = std.json.parse(r, raw) ?=> |_| "invalid post-recovery measurement"
+        if integer(row, "debris")? != 0 {
+            return Error("debris after reclaim")
+        }
+    }
+    let (_, after) = inventory(b.dir)?
+    let changes = ask(h, mut s, "{\"kind\":\"reclaimed\",\"before\":\(before),\"after\":\(after)}")?
+    let Some(rest) = string.strip_prefix(changes, "{") else {
+        return Error("invalid reclaim result")
+    }
+    transact(h, mut s, mut a, false)?
+    let other = witness(h, mut s, mut a)?
+    let path = std.json.quote("\(h.paths[0])/\(h.paths[4])/evidence/\(name)")
+    Ok(
+        "{\"event\":\"\(kind)\",\"before_pid\":\(old),\"after_pid\":\(b.pid),\"preserved\":\(path),\"verified_exit\":0,\"verifier_output\":\(std.json.quote(output)),\"debris_after_reclaim\":0,\"witness\":\(state1),\"place_a_after\":\(other),\(data),\(rest)",
+    )
+}
+
+fn scheduled(profile1: std.json.Json, key: String, offset: u64) -> Result[bool, String] {
+    let Arr(entries) = field(profile1, key)? else {
+        return Error("missing timeline")
+    }
+    for item in entries {
+        if std.json.as_u64(item) == Some(offset) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn binary_pin(h: Host, path: String) -> Result[String, String] waits {
+    let raw = invoke(h, "sha256sum", ["--", clone(path)])?
+    let Some((sum, _)) = string.split_once(raw, " ") else {
+        return Error("missing binary digest")
+    }
+    let _ = std.hex.decode_fixed32(sum) ?=> |_| "invalid binary digest"
+    Ok(clone(sum))
+}
+
+fn execute(
+    h: Host,
+    mut s: Session,
+    mut a: Place,
+    mut b: Place,
+    spec: std.json.Json,
+    proof: String,
+    size: u64,
+) -> Result[(), String] waits {
+    open_place(h, mut a)?
+    open_place(h, mut b)?
+    if a.id == b.id {
+        return Error("Places share Store identity")
+    }
+    for i in 0u64 .. 80 {
+        transact(h, mut s, mut a, false)?
+        transact(h, mut s, mut b, false)?
+    }
+    let profile1 = field(spec, "profile")?
+    let write = number(profile1, "write_s")?
+    let delay = if float.eq(write, 0.5) {
+        500000000u64
+    } else {
+        2000000000u64
+    }
+    let mut eta = ""
+    let finish = host.wall_ms(h.clock) + integer(profile1, "duration_s")? * 1000
+    result
+        .unwrap(std.time.push_rfc3339(mut eta, option.unwrap(std.time.from_unix_ms(finish)), 0, 3))
+    let launcher = binary_pin(h, "\(h.paths[2])/hirsel")?
+    let place = binary_pin(h, h.paths[3])?
+    let hostname = std.json.quote(invoke(h, "uname", ["-n"])?)
+    let kernel = std.json.quote(invoke(h, "uname", ["-r"])?)
+    let libc = std.json.quote(invoke(h, "getconf", ["GNU_LIBC_VERSION"])?)
+    let identity = "{\"place_sha256\":\"\(place)\",\"hirsel_sha256\":\"\(launcher)\",\"driver\":\(std.json.quote(h.paths[5])),\"host\":\(hostname),\"kernel\":\(kernel),\"glibc\":\(libc),\"volume_bytes\":\(size),\"write_s\":\(decimal(write)),\"interval_s\":\(integer(profile1,"interval_s")?)}"
+    let start = host.mono_ns(h.clock)
+    publish(
+        h,
+        mut s,
+        "start", "\"profile\":\(object(spec,"profile")?),\"identity\":\(identity),\"place_a\":\(a.pid),\"place_b\":\(b.pid),\"supervisor\":\(h.pid),\"positive_proof\":\"\(proof)\",\"completion_eta\":\"\(eta)\"",
+    )?
+    let Arr(steps) = field(spec, "timeline")? else {
+        return Error("missing timeline")
+    }
+    let mut next = start
+    for step in steps {
+        let Some(offset) = std.json.as_u64(step) else {
+            return Error("invalid offset")
+        }
+        let end = start + offset * 1000000000
+        while host.mono_ns(h.clock) < end {
+            host.sleep_until(h.clock, order.min(end, next))
+            if host.mono_ns(h.clock) >= end {
+                break
+            }
+            transact(h, mut s, mut a, false)?
+            transact(h, mut s, mut b, false)?
+            next = host.mono_ns(h.clock) + delay
+        }
+        let mut events = "["
+        for (key, kind) in [("crash_s", "sigkill"), ("pressure_s", "enospc")] {
+            if scheduled(profile1, key, offset)? {
+                if events != "[" {
+                    string.push(mut events, ",")
+                }
+                string.push(mut events, recover(h, mut s, mut a, mut b, kind)?)
+            }
+        }
+        send_to(h.clock, mut a, b"\x03")?
+        expect_line(h.clock, mut a, "CYCLE")?
+        send_to(h.clock, mut b, b"\x05")?
+        expect_line(h.clock, mut b, "CUT")?
+        let wa = witness(h, mut s, mut a)?
+        let wb = witness(h, mut s, mut b)?
+        let ma = measure(h, mut s, mut a)?
+        let mb = measure(h, mut s, mut b)?
+        let elapsed = decimal(float.from_int(host.mono_ns(h.clock) - start) / 1000000000.0)
+        let hour = if scheduled(profile1, "hourly_s", offset)? {
+            offset / 3600
+        } else {
+            0u64
+        }
+        publish(
+            h,
+            mut s,
+            "sample", "\"elapsed_s\":\(elapsed),\"scheduled_s\":\(offset),\"hour\":\(hour),\"places\":{\"A\":\(ma),\"B\":\(mb)},\"witness\":{\"A\":\(wa),\"B\":\(wb)},\"events\":\(events)]",
+        )?
+    }
+    Ok(())
+}
+
+fn drive(h: Host, mut s: Session, proof: String, raw: String) -> Result[(), String] waits {
+    groups(h)?
+    let size = mounted(h)?
+    let mut a = Place(
+        name: "A",
+        store: "\(h.paths[0])/\(h.paths[4])/place-a",
+        dir: fresh(h.run, "place-a")?,
+        generation: 0,
+        pid: 0,
+        id: "",
+        pipe: None,
+        latencies: [],
+    )
+    let mut b = Place(
+        name: "B",
+        store: "\(h.paths[1])/place-b",
+        dir: fresh(h.volume, "place-b")?,
+        generation: 0,
+        pid: 0,
+        id: "",
+        pipe: None,
+        latencies: [],
+    )
+    region r {
+        let spec = std.json.parse(r, raw) ?=> |_| "invalid plan"
+        let outcome = execute(h, mut s, mut a, mut b, spec, proof, size)
+        let rb = reap(h, mut b, 0)
+        let ra = reap(h, mut a, 0)
+        outcome?
+        rb?
+        ra?
+    }
+    publish(h, mut s, "complete", "\"finished\":\"\(now(h.clock))\"")
+}
+
+fn start_run(
+    argv: Args,
+    parent: Dir,
+    volume: Dir,
+    proc: Dir,
+    own: Dir,
+    cgroups: Dir,
+    tasks: Tasks,
+    tools: Exec,
+    c: Clock,
+    log: Stdout,
+) -> Result[(), String] waits {
+    let (a, live) = arguments(argv)
+    let n = list.len(a)
+    if live
+        || n < 7
+        || n > 9
+        || !std.path.is_name(a[4])
+        || std.path.name(a[3]) != "soak-place"
+        || a[5] == ""
+        || (a[6] == "measured" && n != 8)
+        || (a[6] == "control" && n != 7) {
+        return Error(
+            "expected RUN_PARENT PRESSURE BUNDLE PLACE RUN_NAME REVISION MODE [INTERVAL CRASH | ENVELOPES]",
+        )
+    }
+    let measured1 = a[6] == "measured"
+    let interval = if n >= 8 && !measured1 {
+        unsigned(a[7])?
+    } else {
+        20u64
+    }
+    let crash = if n == 9 {
+        unsigned(a[8])?
+    } else {
+        35u64
+    }
+    let raw = plan(a[6], interval, crash)?
+    let frozen = if measured1 {
+        load(parent, a[7])?
+    } else {
+        ""
+    }
+    let mut scratch = empty_run()
+    let proof = audit(folder(parent, "positive")?, "proof", false, mut scratch)?
+    let stat = load(own, "stat")?
+    let Some((pid, _)) = string.split_once(stat, " ") else {
+        return Error("missing supervisor PID")
+    }
+    let cg = load(own, "cgroup")?
+    let Some(group) = string.strip_prefix(string.trim_ascii(cg), "0::/") else {
+        return Error("need cgroup v2")
+    }
+    if !string.ends_with(group, ".service") {
+        return Error("run in a delegated systemd service")
+    }
+    let run = fresh(parent, a[4])?
+    let h = Host(
+        tasks: tasks,
+        tools: tools,
+        clock: c,
+        log: log,
+        proc: proc,
+        group: folder(cgroups, group)?,
+        volume: volume,
+        run: run,
+        evidence: fresh(run, "evidence")?,
+        receipts: fresh(run, "receipts")?,
+        paths: take a,
+        pid: unsigned(pid)?,
+        cg: clone(group),
+    )
+    let mut s = Session(
+        run: empty_run(),
+        receipts: book(),
+        frozen: take frozen,
+        a: history(),
+        b: history(),
+    )
+    if let Error(why) = drive(h, mut s, proof, raw) {
+        publish(h, mut s, "failed", "\"error\":\(std.json.quote(why))")?
+        return Error(take why)
+    }
+    Ok(())
+}
+
+pub fn supervise(
+    argv: Args,
+    parent: Dir,
+    volume: Dir,
+    proc: Dir,
+    own: Dir,
+    cgroups: Dir,
+    tasks: Tasks,
+    tools: Exec,
+    c: Clock,
+    log: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = start_run(argv, parent, volume, proc, own, cgroups, tasks, tools, c, log) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

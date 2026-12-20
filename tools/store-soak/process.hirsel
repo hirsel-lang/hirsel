@@ -1,0 +1,314 @@
+type Pipe {
+    child: Proc,
+    input: WriteHalf,
+    output: ReadHalf,
+    pending: Bytes,
+    errors: Task[Result[(), String]]
+}
+
+type Place {
+    name: String,
+    store: String,
+    dir: Dir,
+    generation: u64,
+    pid: u64,
+    id: String,
+    pipe: Option[Pipe],
+    latencies: List[(u64, f64)]
+}
+
+type LogJob: send {
+    stream: ReadHalf,
+    file: HostFile
+}
+
+fn log_errors(take job: LogJob) -> Result[(), String] waits {
+    let LogJob(stream: take stream, file: take file) = take job
+    let mut pipe = take stream
+    let mut dest = take file
+    let mut data: Bytes = list.with_capacity(8192)
+    while (host.recv_bounded(mut pipe, mut data, 8192, Never) ?=> |_| "cannot drain Place errors")
+        != 0 {
+        host.write(mut dest, data) ?=> |_| "cannot record Place errors"
+        list.clear(mut data)
+    }
+    host.close(take dest) ?=> |_| "cannot close Place errors"
+    Ok(())
+}
+
+fn line_from(c: Clock, mut p: Place) -> Result[String, String] waits {
+    let Some(take pipe) = replace(mut p.pipe, None) else {
+        return Error("Place is closed")
+    }
+    let mut wire = take pipe
+    let response = read_wire(c, mut wire)
+    p.pipe = Some(take wire)
+    take response
+}
+
+fn read_wire(c: Clock, mut wire: Pipe) -> Result[String, String] waits {
+    let until = deadline(c)
+    loop {
+        if let Some(i) = list.find_byte(wire.pending, 0, list.len(wire.pending), 10) {
+            let text1 = string.from_utf8(clone(list.slice(wire.pending, 0, i)))
+                ?=> |_| "non-UTF8 Place reply"
+            wire.pending = clone(list.slice(wire.pending, i + 1, list.len(wire.pending)))
+            return Ok(take text1)
+        }
+        let room = order.min(65536u64, 1000000u64 - list.len(wire.pending))
+        if room == 0 {
+            return Error("oversized Place response")
+        }
+        list.reserve(mut wire.pending, room)
+        if (
+            host.recv_bounded(mut wire.output, mut wire.pending, room, until)
+                ?=> |_| "Place response timed out"
+        )
+            == 0 {
+            return Error("Place closed stdout; see evidence")
+        }
+    }
+}
+
+fn send_to(c: Clock, mut p: Place, data: Bytes) -> Result[(), String] waits {
+    let Some(take pipe) = replace(mut p.pipe, None) else {
+        return Error("Place is closed")
+    }
+    let mut wire = take pipe
+    let outcome = std.net.send_all(mut wire.input, data, b"", deadline(c))
+    p.pipe = Some(take wire)
+    outcome ?=> |_| "cannot send Place command"
+    Ok(())
+}
+
+fn expect_line(c: Clock, mut p: Place, wanted: String) -> Result[(), String] waits {
+    let got = line_from(c, mut p)?
+    if got != wanted {
+        return Error("Place \(p.name) expected \(wanted), got \(got)")
+    }
+    Ok(())
+}
+
+fn dump(c: Clock, mut p: Place, command: u8) -> Result[String, String] waits {
+    send_to(c, mut p, [command])?
+    let mut raw = ""
+    loop {
+        let line = line_from(c, mut p)?
+        if line == "END" {
+            return Ok(take raw)
+        }
+        if raw != "" {
+            string.push(mut raw, "\n")
+        }
+        string.push(mut raw, line)
+    }
+}
+
+fn ready_id(line: String, previous: String) -> Result[String, String] {
+    let Some(id) = string.strip_prefix(line, "READY ") else {
+        return Error("invalid READY")
+    }
+    if string.byte_len(id) != 32 || (previous != "" && previous != id) {
+        return Error("invalid or changed Store ID")
+    }
+    for b in string.as_bytes(id) {
+        if !int.is_ascii_digit(b) && (b < b'a' || b > b'f') {
+            return Error("invalid Store ID")
+        }
+    }
+    Ok(clone(id))
+}
+
+fn place_pid(h: Host, name: String) -> Result[u64, String] waits {
+    let members = load(h.group, "place-\(name)/cgroup.procs")?
+    let mut at = 0u64
+    let mut pids: List[u64] = []
+    while let Some((line, next)) = string.next_line(members, at) {
+        at = next
+        list.push(mut pids, unsigned(line)?)
+    }
+    if list.len(pids) != 2 {
+        return Error("expected only launcher and Place in \(name)")
+    }
+    for i in 0u64 .. 2 {
+        let launcher = pids[i]
+        let child = pids[1 - i]
+        if string.trim_ascii(load(h.proc, "\(launcher)/task/\(launcher)/children")?) == "\(child)"
+            && invoke(h, "readlink", ["--", "/proc/\(child)/exe"])? == h.paths[3]
+            && invoke(h, "readlink", ["--", "/proc/\(launcher)/exe"])? == "\(h.paths[2])/hirsel" {
+            return Ok(child)
+        }
+    }
+    Error("launcher child identity mismatch")
+}
+
+fn open_place(h: Host, mut p: Place) -> Result[(), String] waits {
+    p.generation += 1
+    let mode = if p.generation == 1 {
+        b"create"
+    } else {
+        b"reopen"
+    }
+    let a = p.name == "A"
+    let stderr1 = host.open(h.evidence, "\(p.name)-\(p.generation).stderr", CreateNew)
+        ?=> |_| "cannot create Place log"
+    let launch = Launch(
+        program: "hirsel",
+        args: [b"launcher", b"run", clone(string.as_bytes(h.paths[3])), b"--", take mode],
+        env: [],
+        dir: if a {
+            "run"
+        } else {
+            "volume"
+        },
+        path: if a {
+            "\(h.paths[4])/place-a"
+        } else {
+            "place-b"
+        },
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    control(h.group, "place-\(p.name)/cgroup.procs", "\(h.pid)")?
+    let spawned = exec.spawn(h.tools, launch)
+    control(h.group, "supervisor/cgroup.procs", "\(h.pid)")?
+    let Ok(
+        Spawned(take child, Some(take input), Some(take output), Some(take errors)),
+    ) = take spawned else {
+        return Error("cannot launch Place")
+    }
+    let worker = task.spawn(
+        h.tasks,
+        bytes 65536,
+        LogJob(stream: take errors, file: take stderr1),
+        log_errors,
+    )
+    p
+        .pipe = Some(Pipe(
+        child: take child,
+        input: take input,
+        output: take output,
+        pending: list.new(),
+        errors: take worker,
+    ))
+    let line = line_from(h.clock, mut p)?
+    p.id = ready_id(line, p.id)?
+    let pid = place_pid(h, p.name)?
+    if pid == p.pid {
+        return Error("Place reused its old PID")
+    }
+    p.pid = pid
+    Ok(())
+}
+
+fn close_writer(take input: WriteHalf) {}
+
+fn reap(h: Host, mut p: Place, expected: u8) -> Result[(), String] waits {
+    let Some(
+        Pipe(child: take child, input: take input, errors: take errors, ..),
+    ) = replace(mut p.pipe, None) else {
+        return Error("Place already closed")
+    }
+    let mut process1 = take child
+    close_writer(take input)
+    let code = exec.wait(mut process1, deadline(h.clock)) ?=> |_| "Place failed to stop"
+    let Ok(Ok(())) = task.join(take errors) else {
+        return Error("Place log failed")
+    }
+    let Exited(status) = code else {
+        return Error("launcher was signalled")
+    }
+    if status != expected {
+        return Error("Place \(p.name) exited \(status), expected \(expected)")
+    }
+    Ok(())
+}
+
+fn ask(h: Host, mut s: Session, raw: String) -> Result[String, String] waits {
+    handle(h.run, h.receipts, now(h.clock), mut s, raw)
+}
+
+fn publish(h: Host, mut s: Session, kind: String, fields: String) -> Result[(), String] waits {
+    let digest = ask(h, mut s, "{\"kind\":\"\(kind)\",\(fields)}")?
+    let _ = stdout.write(h.log, "\(kind) \(digest)\n")
+    Ok(())
+}
+
+fn transact(h: Host, mut s: Session, mut p: Place, crash: bool) -> Result[(), String] waits {
+    let op = unsigned(ask(h, mut s, "{\"kind\":\"begin\",\"name\":\"\(p.name)\"}")?)?
+    let mut cmd: Bytes = [1]
+    list.fill(mut cmd, 8, 0u8)
+    list.set_word_le(mut cmd, 1, op)
+    let start = host.mono_ns(h.clock)
+    send_to(h.clock, mut p, cmd)?
+    expect_line(h.clock, mut p, "INFLIGHT \(op)")?
+    if crash {
+        return Ok(())
+    }
+    send_to(h.clock, mut p, b"\x01")?
+    let fields = words(line_from(h.clock, mut p)?)
+    let stop = host.mono_ns(h.clock)
+    if list.len(fields) != 3 || fields[0] != "ACK" || unsigned(fields[1])? != op {
+        return Error("invalid ACK for \(op)")
+    }
+    let _ = ask(
+        h,
+        mut s, "{\"kind\":\"ack\",\"name\":\"\(p.name)\",\"op\":\(op),\"chain\":\(unsigned(fields[2])?)}",
+    )?
+    list.push(mut p.latencies, (stop, float.from_int(stop - start) / 1000000.0))
+    Ok(())
+}
+
+fn witness(h: Host, mut s: Session, mut p: Place) -> Result[String, String] waits {
+    let raw = std.json.quote(dump(h.clock, mut p, 2)?)
+    ask(h, mut s, "{\"kind\":\"verify\",\"name\":\"\(p.name)\",\"dump\":\(raw)}")
+}
+
+fn inventory(d: Dir) -> Result[(List[String], String), String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list Store files"
+    let mut files: List[String] = []
+    let mut sizes = "{"
+    for file in entries {
+        let stat = host.stat(d, file.name) ?=> |_| "cannot stat Store file"
+        if sizes != "{" {
+            string.push(mut sizes, ",")
+        }
+        string.push(mut sizes, "\(std.json.quote(file.name)):\(stat.size)")
+        list.push(mut files, clone(file.name))
+    }
+    Ok((take files, "\(sizes)}"))
+}
+
+fn measure(h: Host, mut s: Session, mut p: Place) -> Result[String, String] waits {
+    let raw = std.json.quote(dump(h.clock, mut p, 4)?)
+    let (files, _) = inventory(p.dir)?
+    let mut argv: List[String] = ["-c", "%b", "--"]
+    for file in files {
+        list.push(mut argv, "\(p.store)/\(file)")
+    }
+    let blocks = invoke(h, "stat", argv)?
+    let mut allocated = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(blocks, at) {
+        at = next
+        allocated += unsigned(line)? * 512
+    }
+    let mut retained: List[(u64, f64)] = []
+    let mut times: List[f64] = []
+    let end = host.mono_ns(h.clock)
+    for (time, ms) in p.latencies {
+        if end - time <= 3600000000000 {
+            list.push(mut retained, (time, ms))
+            list.push(mut times, ms)
+        }
+    }
+    p.latencies = take retained
+    let fields = ask(
+        h,
+        mut s, "{\"kind\":\"measure\",\"name\":\"\(p.name)\",\"dump\":\(raw),\"files\":\(as_json(files)?),\"allocated_bytes\":\(allocated),\"latencies\":\(as_json(times)?)}",
+    )?
+    let Some(rest) = string.strip_prefix(fields, "{") else {
+        return Error("invalid measurement")
+    }
+    Ok("{\(resources(h,p)?),\(rest)")
+}
