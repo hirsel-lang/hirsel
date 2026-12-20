@@ -6,10 +6,21 @@ import subprocess
 import sys
 import tempfile
 
-from project_codec import emit
-
 
 HERE = Path(__file__).resolve().parent
+
+
+def emit(target, text, script):
+    """Write a projection, or with --check report whether it differs from its sources."""
+    if "--check" in sys.argv[1:]:
+        if target.read_text() != text:
+            print(f"{target.name} differs from its sources; run {script}", file=sys.stderr)
+            return 1
+        return 0
+    target.write_text(text)
+    return 0
+
+
 source = (HERE / "native_heap.s").read_text()
 source = re.sub(r"^    (j\w+ )", r"    {disp32} \1", source, flags=re.M)
 members = re.findall(r"^\.section \.text\.(\w+)", source, re.M)
