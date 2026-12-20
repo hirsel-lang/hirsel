@@ -6,7 +6,7 @@ executable image by its digest and lists the argument forms, environment and wor
 directories a child may receive. The program supplies literal argument bytes and owns the
 child through a `Proc` handle, with pipes or a controlling terminal.
 
-The rules are EXEC-1 to EXEC-8. The core declarations and source example are checked.
+The rules are EXEC-1 to EXEC-9. The core declarations and source example are checked.
 The laws describe the required runtime behavior.
 
 ## Trust
@@ -851,3 +851,58 @@ Laws:
 - a sealed port answers queued waits with `Other(0)` and pipe I/O with `Reset`;
 - a replay of a run edited to move a `Proc` drop, or a stdin half's drop, past another issue
   diverges at its `CLOSE`.
+
+### EXEC-9: Running a freshly compiled program
+
+An orchestrator can run a Hirsel package in the same run that builds it.
+`std.exec.build_program(e, dir, package, grants, arguments, until)` returns an
+opaque resource, `std.exec.BuiltProgram`. The compiler keeps the sealed native
+image. The handle owns the compiler process and the private pipe ends needed
+to approve that image. A byte string, digest, on-disk executable or pathname
+cannot be converted to a handle.
+
+The operator pins the compiler itself in the `hirsel` profile of `e` under
+EXEC-2 and EXEC-4. The profile must name a trusted compiler. The call uses the
+cwd label `dir`, an empty relative path and no caller environment values.
+For example, to allow package `child` to print to stdout, the operator can
+authorize this argument form in that profile.
+
+```hcfg
+[Lit("run"), Lit("--built-program"), Lit("child"), Lit("--grant"), Lit("Stdout"), Lit("--"), Rest]
+```
+
+Each grant takes a separate literal `--grant` and value before the literal
+`--`. An empty grant list approves no capabilities. Keep `Rest` after that
+separator. A wider form authorizes every matching compiler invocation, including
+any additional grants it permits. The compiler checks the package entry against
+the approved capabilities. It refuses program grants in the manifest, foreign
+archives, installation roots, `InstalledExec` and child arguments beginning
+with the reserved runtime prefix (two hyphens followed by `hirsel-`).
+An explicit child `Exec` grant still requires its own approved
+policy and image checks. The trust assumptions of EXEC-1 apply to the compiler
+and to the code it builds.
+
+The compiler accepts a workspace-relative package on the
+`x86_64-unknown-linux-gnu` host target. After successful native compilation,
+it seals the image, checks the sealed bytes against the compilation output
+and retains the file identity. The grant bindings and argument list are fixed
+before issuance. `std.exec.built_digest(program)` returns the 32 SHA-256 bytes
+of that image. `std.exec.built_grants(program)` returns the requested grant
+strings. The target is `std.exec.BUILT_TARGET`.
+
+The compiler writes one line to stdout before starting the child. The line
+contains `HBP1`, the target and the 64 lowercase hexadecimal digest digits,
+separated by single spaces and terminated by LF. The compiler requires that
+exact line on stdin followed by EOF. Any difference, truncation or trailing
+byte refuses execution. The line has no authority on its own. Only the
+compiler still holding that sealed image can issue the launch.
+
+`std.exec.run_program(take program, until)` consumes the handle and sends
+the approval. The launcher rechecks the held file identity and seals before
+starting it. Dropping an unconsumed handle releases the compiler without
+approving execution. The returned `Spawned` contains the compiler's `Proc`
+and a stdout pipe carrying the child's output. The child sees EOF on stdin
+and stderr is discarded. Drain stdout before waiting. The compiler forwards
+the child's exit status or 128 plus its terminating signal number. A successful
+send alone does not establish that the child succeeded. The existing spawn,
+pipe, wait and release rules apply, including EXEC-8 for recording and replay.

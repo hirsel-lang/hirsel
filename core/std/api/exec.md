@@ -41,3 +41,12 @@ cleanup closes the pipe halves and releases any remaining `Proc`.
 Each piped stream reserves a task with its rounded capture limit plus 4096 bytes.
 The task allocates scratch after filling the capture. The returned prefixes
 keep their storage.
+
+## Freshly compiled packages
+
+`build_program(e, dir, package, grants, arguments, until)` uses the pinned
+`hirsel` profile to compile a package and returns a single-use `BuiltProgram`.
+Inspect the image SHA-256 with `built_digest` and the explicit grant list with
+`built_grants`. Drop the handle to cancel or call `run_program(take program, until)`
+to approve it. Read the resulting stdout pipe to EOF and wait on the compiler
+process for the forwarded child status. See [the profile and approval protocol](../../../docs/spec/exec.md#exec-9-running-a-freshly-compiled-program).

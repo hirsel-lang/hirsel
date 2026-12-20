@@ -163,3 +163,116 @@ pub fn output(
     let stderr = collect(take err_job, false)?
     Ok(Output(termination: termination, stdout: take stdout, stderr: take stderr))
 }
+
+/// The pinned compiler holds the sealed executable until this handle is consumed or dropped.
+pub opaque resource type BuiltProgram {
+    compiler: Proc,
+    approval: WriteHalf,
+    output: ReadHalf,
+    digest: Bytes,
+    grants: List[String],
+}
+
+pub const BUILT_TARGET: String = "x86_64-unknown-linux-gnu"
+
+pub fn built_digest(program: BuiltProgram) -> Bytes {
+    clone(program.digest)
+}
+
+pub fn built_grants(program: BuiltProgram) -> List[String] {
+    clone(program.grants)
+}
+
+fn built_header() -> String {
+    "HBP1 \(BUILT_TARGET) "
+}
+
+/// The hirsel profile must pin the compiler and authorize the package and each grant.
+/// The argument tail is passed literally. Dropping the result cancels the launch.
+pub fn build_program(
+    e: Exec,
+    dir: String,
+    package: String,
+    grants: List[String],
+    arguments: List[String],
+    until: Until,
+) -> Result[BuiltProgram, ExecError] waits {
+    if package == "" || string.starts_with(package, "-") || string.starts_with(package, "/") {
+        return Error(Denied)
+    }
+    let mut args: List[Bytes] = [b"run", b"--built-program", clone(string.as_bytes(package))]
+    for grant in grants {
+        list.push(mut args, b"--grant")
+        list.push(mut args, clone(string.as_bytes(grant)))
+    }
+    list.push(mut args, b"--")
+    for arg in arguments {
+        list.push(mut args, clone(string.as_bytes(arg)))
+    }
+    let launch = Launch(
+        program: "hirsel",
+        args: take args,
+        env: [],
+        dir: clone(dir),
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Spawned(take child, Some(take input), Some(take pipe), None) = exec.spawn(e, launch)? else {
+        return Error(Denied)
+    }
+    let mut output = take pipe
+    let header = built_header()
+    let start = string.byte_len(header)
+    let size = start + 65
+    let mut frame: Bytes = list.with_capacity(size)
+    while list.len(frame) < size {
+        let room = size - list.len(frame)
+        let n = host.recv_bounded(mut output, mut frame, room, until)
+            ?=> |err| match err {
+                TimedOut => TimedOut,
+                Aborted => Aborted,
+                _ => Denied,
+            }
+        if n == 0 {
+            return Error(Denied)
+        }
+    }
+    let mut digest: Bytes = []
+    if list.slice(frame, 0, start) != string.as_bytes(header)
+        || frame[size - 1] != b'\n'
+        || !hex.decode(mut digest, list.slice(frame, start, size - 1)) {
+        return Error(Denied)
+    }
+    match BuiltProgram(
+        compiler: take child,
+        approval: take input,
+        output: take output,
+        digest: take digest,
+        grants: clone(grants),
+    ) {
+        Ok(take program) => Ok(take program),
+        Error(_) => Error(Other(12)),
+    }
+}
+
+/// Approves the held image exactly once. The returned Proc supervises the compiler
+/// and its child. Drain stdout before waiting. Stdin is closed and stderr discarded.
+pub fn run_program(take program: BuiltProgram, until: Until) -> Result[Spawned, ExecError] waits {
+    let BuiltProgram(
+        compiler: take child,
+        approval: take input,
+        output: take out,
+        digest: take digest,
+        ..,
+    ) = take program
+    let mut pipe = take input
+    let frame = "\(built_header())\(hex.encode(digest))\n"
+    net.send_all(mut pipe, string.as_bytes(frame), b"", until)
+        ?=> |err| match err.cause {
+            Network(TimedOut) => TimedOut,
+            Network(Aborted) => Aborted,
+            _ => Denied,
+        }
+    drop(take pipe)
+    Ok(Spawned(take child, None, Some(take out), None))
+}
