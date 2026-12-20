@@ -112,7 +112,7 @@ def _has_self_host_seed(binary: Path) -> bool:
 
 
 def native_cli_dir(root: Path = ROOT) -> Path:
-    return root / "tools/buck2/toolchains/hirsel-native"
+    return root / "target/hirsel-native"
 
 
 def find_hirsel_seed(root: Path = ROOT, *, checkout_native: bool = True) -> Path:
@@ -314,7 +314,7 @@ def gen_units(root: Path = ROOT, *, write: bool = True) -> dict:
 def stage_config_export(
     root: Path = ROOT,
     *,
-    out_rel: str = ".buck2/hirsel-config-export",
+    out_rel: str = "target/hirsel-config-export",
     sources_only: bool = False,
 ) -> dict:
     """Stage zero-import hirsel-config-export, schema-generator, and schema-sources.json via native `hirsel self-host`."""
@@ -373,137 +373,6 @@ def project_config_corpus(exporter: Path | str, output: Path, *, root: Path = RO
     return sha256_bytes(raw), len(records)
 
 
-def diag_inputs_fingerprint(root: Path = ROOT) -> str:
-    """Deterministic SHA-256 of docs/spec/*.md and core/front/cases/**/*.hirsel."""
-    h = hashlib.sha256(b"hirsel.core-diag.inputs.v1\0")
-    spec_root = root / "docs/spec"
-    for name in sorted(p.name for p in spec_root.iterdir() if p.is_file() and p.name.endswith(".md")):
-        h.update(b"\0spec:" + name.encode("utf-8") + b"\0" + (spec_root / name).read_bytes())
-    cases_root = root / "core/front/cases"
-    for rel in sorted(p.relative_to(cases_root).as_posix() for p in cases_root.rglob("*.hirsel") if p.is_file()):
-        h.update(b"\0case:" + rel.encode("utf-8") + b"\0" + (cases_root / rel).read_bytes())
-    return h.hexdigest()
-
-
-def stage_diag_catalogue(root: Path = ROOT) -> Path | None:
-    """Ensure tools/buck2/toolchains/core-diag-catalogue.dat is valid, staging via `hirsel self-host gen-units`."""
-    dest = root / "tools/buck2/toolchains/core-diag-catalogue.dat"
-    if dest.is_symlink():
-        raise Refused(f"symlinked diagnostic catalogue: {dest}")
-    full_repo = (root / "docs/spec/language.md").is_file() and (root / "docs/index.md").is_file() and (root / "core/std/hirsel.hcfg").is_file()
-    if full_repo:
-        try:
-            gen_units(root, write=True)
-            if dest.is_file():
-                return dest
-        except Refused:
-            pass
-    if not dest.exists():
-        return None
-    if not dest.is_file():
-        raise Refused(f"expected a regular diagnostic catalogue file: {dest}")
-    raw = dest.read_bytes()
-    lines = raw.split(b"\n", 2)
-    if len(lines) < 3 or lines[0] != b"hirsel-diag-v1" or not lines[1].startswith(b"inputs "):
-        raise Refused(f"malformed diagnostic catalogue: {dest}")
-    inputs_hex = lines[1][7:].decode("ascii", errors="replace")
-    if len(inputs_hex) != 64 or not all(c in "0123456789abcdef" for c in inputs_hex):
-        raise Refused(f"malformed diagnostic catalogue inputs digest: {dest}")
-    if inputs_hex != diag_inputs_fingerprint(root):
-        raise Refused(f"stale diagnostic catalogue: {dest}")
-    return dest
-
-
-SOURCE_TOOLS = ("hirsel-read-source", "hirsel-pin-source", "hirsel-plans", "hirsel-packed-place", "package-codec-law", "command-laws-law")
-_SOURCE_TOOL_FIXTURES = {
-    "package-codec-law": ("tools/tests/fixtures/package-codec", "package-codec"),
-    "command-laws-law": ("tools/tests/fixtures/command-laws", "command-laws"),
-}
-
-
-def source_tool_inputs_fingerprint(root: Path = ROOT, tool: str = "hirsel-read-source") -> str:
-    if tool not in SOURCE_TOOLS:
-        raise Refused(f"unknown source tool: {tool}")
-    h = hashlib.sha256()
-    h.update(f"hirsel.source-tool.inputs.v1\0{tool}\0".encode("ascii"))
-    trees = [(root / "compiler", "compiler"), (root / "core/std", "std")]
-    if tool in _SOURCE_TOOL_FIXTURES:
-        rel_dir, label = _SOURCE_TOOL_FIXTURES[tool]
-        trees.append((root / rel_dir, label))
-    for base, label in trees:
-        if base.is_symlink():
-            raise Refused(f"symlinked {tool} source tree: {base}")
-        if not base.is_dir():
-            continue
-        paths: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
-            rel_dir = Path(dirpath).relative_to(base)
-            for fname in sorted(filenames):
-                if fname.endswith((".hirsel", ".hcfg", ".s", ".lock")):
-                    paths.append((rel_dir / fname).as_posix())
-        for rel in sorted(paths):
-            h.update(f"\0{label}:{rel}\0".encode("utf-8"))
-            h.update(_read_regular_nofollow(base / rel))
-    return h.hexdigest()
-
-
-def stage_source_tools(root: Path = ROOT) -> dict[str, Path] | None:
-    """Ensure tools/buck2/toolchains holds verified native source tools via `hirsel self-host stage-source-tools`."""
-    base = root / "tools/buck2/toolchains"
-    pairs = {name: (base / name, base / f"{name}.sha256") for name in SOURCE_TOOLS}
-    for name, (bpath, rpath) in pairs.items():
-        for path in (bpath, rpath):
-            if path.is_symlink():
-                raise Refused(f"symlinked {name} artifact: {path}")
-    full_repo = (root / "compiler/hirsel.hcfg").is_file() and (root / "core/std/hirsel.hcfg").is_file()
-    hirsel = None
-    if full_repo:
-        try:
-            hirsel = find_hirsel_seed(root)
-        except Refused:
-            hirsel = None
-        if hirsel is not None:
-            proc = subprocess.run(
-                [str(hirsel), "self-host", "stage-source-tools"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-            )
-            if proc.returncode != 0:
-                raise Refused(proc.stderr.strip() or f"hirsel self-host stage-source-tools failed ({proc.returncode})")
-    if hirsel is None and not any(p.exists() for pair in pairs.values() for p in pair):
-        return None
-    for name, (bpath, rpath) in pairs.items():
-        for path in (bpath, rpath):
-            if not path.exists():
-                cause = f"; {hirsel} predates this checkout's source tools" if hirsel is not None else ""
-                raise Refused(f"missing {name} artifact: {path}{cause}")
-            if not path.is_file():
-                raise Refused(f"expected a regular {name} file: {path}")
-        raw = _read_regular_nofollow(rpath, max_bytes=1024)
-        try:
-            text = raw.decode("ascii")
-        except UnicodeDecodeError as exc:
-            raise Refused("malformed source tool receipt: non-ASCII") from exc
-        lines = text[:-1].split("\n") if text.endswith("\n") else []
-        if len(lines) != 3 or lines[0] != "hirsel-source-tool-v1" or not lines[1].startswith("binary ") or not lines[2].startswith("inputs "):
-            raise Refused("malformed source tool receipt: invalid format")
-        binary_hex, inputs_hex = lines[1][7:], lines[2][7:]
-        if any(len(x) != 64 or not all(c in "0123456789abcdef" for c in x) for x in (binary_hex, inputs_hex)):
-            raise Refused("malformed source tool receipt: invalid digest")
-        expected_in = source_tool_inputs_fingerprint(root, name)
-        if inputs_hex != expected_in:
-            raise Refused(f"stale source tool receipt: inputs {inputs_hex} differ from current {expected_in}")
-        data = _read_regular_nofollow(bpath, max_bytes=16 << 20)
-        if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\x3e\x00":
-            raise Refused(f"malformed {name}: expected an x86-64 ELF executable")
-        digest = sha256_bytes(data)
-        if digest != binary_hex:
-            raise Refused(f"{name} digest {digest} differs from receipt {binary_hex}")
-    return {name: pair[0] for name, pair in pairs.items()}
-
-
 def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
     if sys.platform != "linux" or platform.machine() != "x86_64":
         return None
@@ -520,33 +389,6 @@ def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
     if sha256_bytes(data) != digest:
         raise Refused("cached Tasks shell does not match record.json")
     return data
-
-
-def stage_native_cli(root: Path = ROOT) -> Path | None:
-    """Ensure tools/buck2/toolchains/hirsel-native holds the staged native CLI and toolchain/."""
-    dest = native_cli_dir(root)
-    if dest.is_symlink():
-        raise Refused(f"symlinked hirsel-native directory: {dest}")
-    full_repo = (root / "tools/self-hosting/prepared_cli.hirsel").is_file() and (root / "core/std/hirsel.hcfg").is_file()
-    if full_repo:
-        shell = _native_tasks_shell(root, dest)
-        try:
-            hirsel = find_hirsel_seed(root, checkout_native=shell is not None)
-        except Refused:
-            hirsel = None
-        if hirsel is not None:
-            if os.environ.get("HIRSEL_TARGET_SHELL_X86_64"):
-                stage_hirsel(dest, root=root, refresh_units=False, tasks_shell=shell)
-            else:
-                stage_tasks_kit(dest, root=root, tasks_shell=shell)
-            return dest
-    if not dest.exists():
-        return None
-    if not dest.is_dir():
-        raise Refused(f"expected a hirsel-native directory: {dest}")
-    if not (dest / "hirsel").is_file() or not (dest / "toolchain/shell").is_file():
-        raise Refused(f"incomplete hirsel-native stage: {dest}")
-    return dest
 
 
 class NativeBuildCache:

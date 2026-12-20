@@ -196,6 +196,7 @@ for named gates. Workflow and runner edits select every gate.
 | style | Native data formatting of tracked package manifests. Run `fmt` separately for source and signatures. |
 | attribution | Author and committer must match the base author. Reject coauthor and generated attribution markers. CI uses the PR head, with the trusted base SHA as its comparison point. |
 | file-size | Tracked files up to 512 KiB with named exceptions, 2,000 Hirsel lines or 1,000 other source lines, and the repository's existing explicit caps |
+| repo-hygiene | Tracked text files name no private home or workspace path, private repository, internal host or tailnet domain. A Python call or dict that sets `XDG_STATE_HOME` also sets `XDG_CACHE_HOME`, and a subscript assignment of it passes the caller's own through. |
 | manifest-pin | Canonical lowercase SHA-256 roots and package identity against tracked workspace and test locks. Reports pins needing offline resolution. |
 | std-api-index | Compare every operation row, ordering, extensions, contracts and related links to declarations lexed from the std source list. Check std module coverage in the capability table. |
 | metadata | Parse tracked locks, disallow duplicate keys and dangling edges |

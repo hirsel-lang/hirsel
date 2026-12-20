@@ -31,7 +31,6 @@ class Changes:
 
 
 sys.path.insert(0, str(ROOT / 'tools'))
-import check_repo_hygiene
 import check_workflows
 
 
@@ -73,7 +72,6 @@ def checks(changes):
     editor_args = [] if editor_full else ['--paths', *('./' + path for path in editor_paths)]
 
     return [
-        ('repo hygiene', full or bool(paths), lambda: check_repo_hygiene.check(ROOT, None if full else paths)),
         ('workflows', full or touches('.github'), lambda: check_workflows.check(ROOT)),
         # The standalone checker reads core and std declarations projected from their sources.
         ('checker projections', full or core_hirsel or std_hirsel or touches(
