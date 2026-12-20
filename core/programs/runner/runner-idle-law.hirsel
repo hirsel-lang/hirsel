@@ -531,3 +531,359 @@ fn test_trigger_timer_wall_wait(tasks: Tasks) -> Result[(), ()] waits {
         Error(())
     }
 }
+
+// RUNNER-SPEC §14.4 clean report: an idle drain whose journal sync fails sends
+// no clean report, and a probe of the crash-cut image commits each trigger's
+// effect exactly once. A clean idle drain of the same seeded image is the
+// control: it reports the seeded future trigger as its next due time.
+
+const COUNT_FUTURE_MS: u64 = 2000u64
+
+const COUNT_PORT_BYTES: u64 = 262144u64
+
+const COUNT_MOUNT_BYTES: u64 = 16777216u64
+
+fn idle_count(mut tx: store.Tx, h: Hd, author: runner.Caller, take key: u64) -> Result[u64, u32] {
+    let seen = match store.fetch(tx, h.t, key) {
+        Ok(Some(n)) => n,
+        Ok(None) => 0u64,
+        Error(_) => return Error(1u32),
+    }
+    result.unwrap(store.put(mut tx, h.t, key, seen + 1u64))
+    Ok(seen + 1u64)
+}
+
+fn idle_count_entry() -> triggers.Entry[u64] {
+    result.unwrap(triggers.transact(idle_count))
+}
+
+fn idle_count_entries() -> triggers.Entries {
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, idle_count_entry()))
+    entries
+}
+
+fn idle_count_place(mut r: runner.Registry[IdleGrant, Hd]) -> Result[(), runner.RegisterError] {
+    runner.use_trigger_tables(mut r, ping_tables)
+    runner.transact_recovered(mut r, idle_count, 65536u64, runner.DEFAULT_STEPS)
+}
+
+// Key 1 is due at the first start; key 2 is the durable future trigger.
+fn idle_count_seed(dir: Dir, time: Clock, random: Random, tasks: Tasks) waits {
+    let mut db = result.unwrap(store.open(tasks, dir, time, random, disk_options()))
+    let mut declaration = result.unwrap(store.declare(db, Migrate))
+    let _ = result.unwrap(ping_schema(mut declaration))
+    let _ = result.unwrap(store.seal(mut db, take declaration))
+    let tables = ping_tables(result.unwrap(store.bind_declaration(mut db, Migrate, ping_schema)))
+    let schedule = store.run(
+        mut db,
+        None,
+        (
+            store.copy_env(tables),
+            store.copy_env(idle_count_entries()),
+            store.copy_env(idle_count_entry()),
+        ),
+        fn(mut tx, call_env) -> Result[(), triggers.Error] {
+            let _ = triggers.write(mut tx, call_env.0, call_env.1, call_env.2, 1u64, At(1000u64))?
+            let _ = triggers.write(
+                mut tx,
+                call_env.0,
+                call_env.1,
+                call_env.2,
+                2u64,
+                At(COUNT_FUTURE_MS),
+            )?
+            Ok(())
+        },
+    )
+    let scheduled = match take schedule {
+        Ok(Committed(row)) => row,
+        _ => fail("idle count: trigger schedule failed"),
+    }
+    result.unwrap(store.durable(mut db, scheduled.ticket))
+    result.unwrap(store.close(take db))
+}
+
+type CountMount: send {
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    clock: Clock,
+    port: Served[DirOp],
+    tap: Sender[std.sim.world.Receipt],
+    gates: Receiver[std.sim.fs.ServeGate],
+    ops: Latest[std.sim.fs.GateCounts]
+}
+
+fn count_served(take m: CountMount) -> (std.sim.fs.Fs, std.sim.world.Plan) waits {
+    let CountMount(
+        image: take saved,
+        plan: take scripted,
+        clock,
+        port: take port,
+        tap: take tap,
+        gates: take gates,
+        ops: take ops,
+    ) = take m
+    let mut image = take saved
+    let mut plan = take scripted
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    (take image, take plan)
+}
+
+type CountDisk {
+    dir: Dir,
+    gates: Sender[std.sim.fs.ServeGate],
+    taps: Receiver[std.sim.world.Receipt],
+    ops: Latest[std.sim.fs.GateCounts],
+    server: Task[(std.sim.fs.Fs, std.sim.world.Plan)]
+}
+
+// Every served op is recorded, so its index is its fault site.
+fn count_mount(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+) -> CountDisk waits {
+    let (dir, port) = provide.dir(bytes COUNT_PORT_BYTES)
+    let (
+        gates,
+        commands,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(2u64)
+    result.unwrap(channel.send(gates, Record(scope: AllOps)))
+    let (
+        tap,
+        taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(64u64)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let server = task.spawn(
+        tasks,
+        bytes COUNT_MOUNT_BYTES + COUNT_PORT_BYTES,
+        CountMount(
+            image: take image,
+            plan: take plan,
+            clock: clock,
+            port: take port,
+            tap: take tap,
+            gates: take commands,
+            ops: latest.handle(ops),
+        ),
+        count_served,
+    )
+    CountDisk(dir, gates: take gates, taps: take taps, ops: take ops, server: take server)
+}
+
+fn count_unmount(
+    take disk: CountDisk,
+) -> (std.sim.fs.Fs, std.sim.world.Plan, List[std.sim.world.Receipt]) waits {
+    let CountDisk(dir, gates: take gates, taps: take taps, server: take server, ..) = take disk
+    let _ = channel.send(gates, Unmount)
+    // The probe only wakes the mount; its sealed port refuses it.
+    if let Ok(_) = host.stat(dir, "__idle_count_unmount__") {
+        fail("idle count: the unmounted port served a probe")
+    }
+    let (image, plan) = result.unwrap(task.join(take server))
+    let mut receipts: List[std.sim.world.Receipt] = list.new()
+    while let Ok(take receipt) = channel.try_receive(taps) {
+        list.push(mut receipts, take receipt)
+    }
+    (take image, take plan, take receipts)
+}
+
+type CountRun {
+    // `Some(next_due)` for a clean `Stopped(next_due)`, `None` for any other end.
+    clean: Option[Option[u64]],
+    // Ops served before the step whose idle deadline began the drain.
+    mark: u64,
+    drained: bool,
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    receipts: List[std.sim.world.Receipt]
+}
+
+// Serves the counting place on `image` from wall time `start_wall` until its
+// idle deadline drains it.
+fn count_run(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+    start_wall: u64,
+) -> CountRun waits {
+    let (time, hand) = provide.clock(0u64, start_wall)
+    let mut ticks = take hand
+    let disk = count_mount(tasks, c, take image, take plan)
+    let (network, provider) = provide.net(bytes 4096u64)
+    let (accepts, accepting): (Sender[()], Receiver[()]) = channel.new(2u64)
+    let serving_net = task.spawn(tasks, bytes 16384u64, (take accepts, take provider), idle_net)
+    let (starts, started): (Sender[u64], Receiver[u64]) = channel.new(2u64)
+    let mut settings = idle_settings(
+        disk.dir,
+        time,
+        random,
+        tasks,
+        network,
+        take starts,
+        trace_sink,
+    )
+    settings.place = code.describe(idle_count_place)
+    settings
+        .triggers = Some(runner.TriggerConfig(
+        entries: idle_count_entries(),
+        author: store.Caller(issuer: 0u8, subject: list.new()),
+    ))
+    let (running, stop_to, phases, status) = start_managed(tasks, take settings, false)
+    let mut ready = false
+    loop {
+        match channel.receive(phases) {
+            Ok(Ready) => {
+                ready = true
+                break
+            },
+            Ok(Starting(_)) => (),
+            _ => break,
+        }
+    }
+    let quantum = IDLE_MS * 250000u64
+    let bound = 20u64 * IDLE_MS * 1000000u64
+    let mut now = 0u64
+    let _ = clock.idle(mut ticks)
+    let mut mark = latest.read(disk.ops).all
+    let mut drained = false
+    while ready && now < bound {
+        if let Ready = latest.read(status).phase {} else {
+            drained = true
+            break
+        }
+        mark = latest.read(disk.ops).all
+        now += quantum
+        clock.advance_to(mut ticks, now)
+        clock.set_wall(mut ticks, start_wall + now / 1000000u64)
+        let _ = clock.idle(mut ticks)
+    }
+    if !drained {
+        let _ = channel.try_send(stop_to, ())
+    }
+    let clean = match task.join(take running) {
+        Ok(Ok(Stopped(next))) => Some(next),
+        _ => None,
+    }
+    let _ = take stop_to
+    let _ = take started
+    let _ = take accepting
+    let _ = task.cancel_join(take serving_net)
+    let (image, plan, receipts) = count_unmount(take disk)
+    CountRun(clean, mark, drained, image: take image, plan: take plan, receipts: take receipts)
+}
+
+fn count_effects(
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    take image: std.sim.fs.Fs,
+) -> (u64, u64) waits {
+    let disk = count_mount(tasks, c, take image, std.sim.world.plan(0u64))
+    let mut db = result.unwrap(store.open(tasks, disk.dir, c, random, disk_options()))
+    let h = result.unwrap(store.bind_declaration(mut db, Open, ping_schema))
+    let reader = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    let due = option.unwrap_or(result.unwrap(store.get(reader, snap, h.t, 1u64)), 0u64)
+    let future = option.unwrap_or(result.unwrap(store.get(reader, snap, h.t, 2u64)), 0u64)
+    result.unwrap(store.close(take db))
+    let _ = count_unmount(take disk)
+    (due, future)
+}
+
+@test
+fn test_idle_drain_sync_failure(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let seeding = count_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(0u64))
+    idle_count_seed(seeding.dir, clock, random, tasks)
+    let (seeded, _, _) = count_unmount(take seeding)
+    let control = count_run(
+        clock,
+        random,
+        tasks,
+        trace_sink,
+        clone(seeded),
+        std.sim.world.plan(0u64),
+        1000u64,
+    )
+    want(
+        control.drained && control.clean == Some(Some(COUNT_FUTURE_MS)),
+        "idle count: the clean idle drain did not report the future trigger",
+    )
+    let mut sites: List[u64] = list.new()
+    for op in std.sim.fs.served_ops(control.image) {
+        if op.stop.index >= control.mark && op.stop.op == "sync" {
+            list.push(mut sites, op.stop.index)
+        }
+    }
+    want(list.len(sites) > 0u64, "idle count: the clean idle drain synced nothing")
+    let mut fired = 0u64
+    for site in sites {
+        let mut faults = std.sim.world.plan(site)
+        std.sim.world.script(mut faults, site, Eio)
+        let CountRun(
+            clean,
+            mark,
+            drained,
+            image: take failed,
+            plan: take left,
+            receipts: take receipts,
+        ) = count_run(clock, random, tasks, trace_sink, clone(seeded), take faults, 1000u64)
+        let mut rest = take left
+        let mut hit = option.is_none(std.sim.world.take_fault(mut rest, site))
+        let mut seen = false
+        for receipt in receipts {
+            if receipt.site == site && receipt.op == "sync" {
+                if let Some(Eio) = receipt.fault {
+                    seen = true
+                }
+            }
+        }
+        hit = hit && seen && drained && site >= mark
+        if !hit {
+            continue
+        }
+        fired += 1u64
+        want(clean == None, "idle count: a drain whose sync failed sent a clean report")
+        let mut image = take failed
+        let mut cut = std.sim.world.plan(site + 1u64)
+        std.sim.fs.crash(mut image, mut cut)
+        let probe = count_run(
+            clock,
+            random,
+            tasks,
+            trace_sink,
+            take image,
+            std.sim.world.plan(0u64),
+            COUNT_FUTURE_MS + 500u64,
+        )
+        want(
+            probe.drained && probe.clean == Some(None),
+            "idle count: the probe did not stop cleanly with no trigger pending",
+        )
+        let CountRun(image: take probed, ..) = take probe
+        let (due, future) = count_effects(clock, random, tasks, take probed)
+        want(due == 1u64, "idle count: the due trigger's effect did not commit exactly once")
+        want(future == 1u64, "idle count: the future trigger's effect did not commit exactly once")
+    }
+    want(fired > 0u64, "idle count: no sync on the idle drain failed")
+    Ok(())
+}
