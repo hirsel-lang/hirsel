@@ -129,13 +129,11 @@ fn retain_shared(mut l: Lower, node: ir.ValueId) -> List[ir.ValueId] {
 
 // Direct keeps a pointer to a list header. Cross stores the three header
 // words inline, so construction and borrowed reads must agree on every offset.
-type SharedPart = PlainWords(u64) | SequenceHeader(ListLayout) | SharedHandle
+type SharedPart = InlineWords(ConnLayout) | SequenceHeader(ListLayout)
 
 fn shared_parts(m: source.syntax.Module, c: check.Checked, t: u32, mut parts: List[SharedPart]) -> bool {
     if types.plain(m, c.tys, c.field_ty, t) {
-        list.push(mut parts, PlainWords(words(m, c, t)))
-    } else if let types.SharedOf(_) = c.tys[int.widen(t)] {
-        list.push(mut parts, SharedHandle)
+        list.push(mut parts, InlineWords(ConnLayout(size: words(m, c, t), rows: [])))
     } else if let Some(el) = types.element(c.tys, t) {
         if !types.plain(m, c.tys, c.field_ty, el) { return false }
         let Ok(layout) = list_layout(m, c, el) else { return false }
@@ -149,7 +147,14 @@ fn shared_parts(m: source.syntax.Module, c: check.Checked, t: u32, mut parts: Li
             if !shared_parts(m, c, el, mut parts) { return false }
         }
     } else {
-        return false
+        // A sum of handles has the same words in Direct and Cross. Reuse
+        // the connection tag guards so only active owners are released.
+        // An arm with a sequence needs header conversion and cannot be
+        // copied inline. Never follow a Shared handle into its payload.
+        let n = words(m, c, t)
+        let mut plan = ConnLayout(size: n, rows: [])
+        if !connection_rows(m, c, t, 0, mut plan) || plan.size != n { return false }
+        list.push(mut parts, InlineWords(take plan))
     }
     true
 }
@@ -162,16 +167,15 @@ fn shared_words(
     let mut data: List[ir.ValueId] = []
     let mut offset = 1u64
     for part in parts {
-        if let SequenceHeader(_) = part {
+        if let InlineWords(plan) = part {
+            list.append(mut data, read_words(mut l, node, offset, plan.size))
+            offset += plan.size
+        } else {
             let header = address(mut l, ir.ValueBase(node), [ir.Field(int.narrow(offset))])
             let ptr = value(mut l)
             emit(mut l, ir.Locate(result: ptr, address: header))
             list.push(mut data, ptr)
             offset += 3
-        } else {
-            let count = if let PlainWords(n) = part { n } else { 1u64 }
-            list.append(mut data, read_words(mut l, node, offset, count))
-            offset += count
         }
     }
     Some(take data)
@@ -204,24 +208,25 @@ fn shared_call(
     let mut headers: List[ir.ValueId] = []
     let mut at = 0u64
     for part in parts {
-        if let PlainWords(n) = part {
-            list.append(mut payload, slice(data, at, n))
-            at += n
-            continue
-        }
-        let off = constant(mut l, 8 * list.len(payload))
-        if let SequenceHeader(layout) = part {
+        if let InlineWords(plan) = part {
+            for row in plan.rows {
+                let off = constant(mut l, 8 * (list.len(payload) + row.offset))
+                let kind = constant(mut l, row.kind)
+                let value = constant(mut l, row.physical)
+                let width = constant(mut l, row.logical)
+                list.append(mut rows, [off, kind, value, width])
+            }
+            list.append(mut payload, slice(data, at, plan.size))
+            at += plan.size
+        } else if let SequenceHeader(layout) = part {
+            let off = constant(mut l, 8 * list.len(payload))
             let stride = constant(mut l, layout.stride)
             let width = constant(mut l, layout.logical)
             list.append(mut rows, [off, zero, stride, width])
             list.append(mut payload, read_words(mut l, data[at], 0, 3))
             list.push(mut headers, data[at])
-        } else {
-            let shared = constant(mut l, 3)
-            list.append(mut rows, [off, shared, zero, zero])
-            list.push(mut payload, data[at])
+            at += 1
         }
-        at += 1
     }
     let input = scratch_words(mut l, list.len(payload))
     store_words(mut l, input, 0, payload)
