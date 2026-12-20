@@ -22,11 +22,16 @@ pub fn clocks(mut w: World) -> Clocks
 pub fn drifting(mut c: Clocks, start_mono_ns: u64, start_wall_ms: u64, rate_ppm: i64) -> (u64, Clock)
 pub fn step_at(mut c: Clocks, index: u64, at_ns: u64, by_ns: u64)
 pub fn pause_at(mut c: Clocks, index: u64, start_ns: u64, end_ns: u64)
+pub fn reach(c: Clocks, index: u64, deadline: u64) -> Option[u64] noalloc
 pub fn repro(c: Clocks, mut out: String)
 pub fn driven(w: World) -> bool
 pub fn drive(take c: Clocks, tasks: Tasks) waits
 pub fn drive_observed(take c: Clocks, tasks: Tasks, turn: scoped fn() -> ()) waits
 ```
+
+`reach` projects a monotonic deadline onto the base timeline. It returns the
+first instant at or after the current base time when the selected clock reaches
+the deadline, or `None` if that instant cannot be represented.
 
 For nodes that disagree about time, `clocks` takes the world's clock hand as
 clock 0. That clock reads the base timeline exactly. `drifting` adds a clock
@@ -67,6 +72,7 @@ selects seeds and reports each round separately.
 pub type Script: send { tail: Option[u64], streams: List[List[u64]] }
 pub fn script_gen(providers: u64, max_draws: u64) -> prop.Gen[Script]
 pub fn plan_from(s: Script, provider: u64) -> Plan
+pub fn word(mut p: Plan) -> u64 noalloc
 ```
 
 Build a `Script` by hand or generate it with `script_gen`. Construct one plan
@@ -78,6 +84,8 @@ state increment. The first tail draw increments that state by
 `0x9e3779b97f4a7c15` before applying the finalizer. Consuming the prefix
 leaves the tail state untouched. With `tail: None`, a quiet tail, every draw
 past the prefix is the word 0.
+`word` consumes one raw word from the same stream as `pick`. Use it for
+replay protocols that specify their own mapping from words to choices.
 
 `script_gen` scripts every prefix in full, up to `max_draws` words, and
 gives a fresh case a quiet tail. Every draw a law makes within `max_draws`

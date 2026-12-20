@@ -1,0 +1,188 @@
+pub type Script {
+    choices: Map[u64, u64],
+    skew: Option[Map[u64, u64]],
+}
+
+pub type Token {
+    build: u64,
+    seed: u64,
+    mode: std.sim.world.SkewMode,
+    script: Script,
+}
+
+const ALPHABET: String = "abcdefghijklmnopqrstuvwxyz234567"
+
+const LIMIT: u64 = 1000000
+
+fn base32(data: Bytes) -> String {
+    let alphabet = string.as_bytes(ALPHABET)
+    let mut out: Bytes = []
+    let mut acc = 0u16
+    let mut bits = 0u16
+    for b in data {
+        acc = (acc << 8) | int.widen(b)
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            list.push(mut out, alphabet[(acc >> bits) & 31])
+        }
+    }
+    if bits > 0 {
+        list.push(mut out, alphabet[(acc << (5 - bits)) & 31])
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn unbase32(text: String) -> Result[Bytes, std.cursor.Error] {
+    let digits = string.as_bytes(text)
+    let mut out: Bytes = []
+    let mut acc = 0u16
+    let mut bits = 0u16
+    for b in digits {
+        let v = if b >= b'a' && b <= b'z' {
+            b - b'a'
+        } else if b >= b'2' && b <= b'7' {
+            b - b'2' + 26
+        } else {
+            return Error(Invalid)
+        }
+        acc = (acc << 5) | int.widen(v)
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            list.push(mut out, int.truncate(acc >> bits))
+        }
+    }
+    if bits >= 5 || (acc & ((1u16 << bits) - 1)) != 0 {
+        return Error(NonCanonical)
+    }
+    Ok(take out)
+}
+
+fn put_map(mut out: Bytes, rows: Map[u64, u64], max: u64) -> Result[(), std.cursor.Error] {
+    if map.len(rows) > LIMIT {
+        return Error(Limit)
+    }
+    let mut keys: List[u64] = []
+    for (k, v) in rows {
+        if v > max {
+            return Error(Overflow)
+        }
+        list.push(mut keys, k)
+    }
+    list.sort_ordered(mut keys)
+    bytebuf.append_uleb(mut out, list.len(keys))
+    let mut prev = 0u64
+    for k in keys {
+        bytebuf.append_uleb(mut out, k - prev)
+        bytebuf.append_uleb(mut out, option.unwrap(option.copied(map.get(rows, k))))
+        prev = k
+    }
+    Ok(())
+}
+
+fn read_map(mut c: std.cursor.Cursor, max: u64) -> Result[Map[u64, u64], std.cursor.Error] {
+    let count = std.cursor.take_len(mut c, Uleb, LIMIT)?
+    if count > std.cursor.remaining(c) / 2 {
+        return Error(Short)
+    }
+    let mut rows: Map[u64, u64] = map.new()
+    let mut k = 0u64
+    for i in 0 .. count {
+        let delta = std.cursor.uleb(mut c)?
+        if delta == 0 && i != 0 {
+            return Error(NonCanonical)
+        }
+        let Some(next) = int.checked_add(k, delta) else {
+            return Error(Overflow)
+        }
+        k = next
+        let v = std.cursor.uleb(mut c)?
+        if v > max {
+            return Error(Overflow)
+        }
+        map.insert(mut rows, k, v)
+    }
+    Ok(take rows)
+}
+
+pub fn encode(t: Token) -> Result[String, std.cursor.Error] {
+    let mut data: Bytes = [
+        1,
+        if option.is_some(t.script.skew) {
+            1
+        } else {
+            0
+        },
+    ]
+    put_map(mut data, t.script.choices, 65535)?
+    if let Some(rows) = t.script.skew {
+        put_map(mut data, rows, int.U64_MAX)?
+    }
+    let mode = match t.mode {
+        SkewOff => "off",
+        SkewBounded => "bounded",
+        SkewAdversarial => "adversarial",
+    }
+    let build = std.hex.encode_u64_padded(t.build, 16)
+    let seed = std.hex.encode_u64_padded(t.seed, 16)
+    let payload = base32(data)
+    Ok("hsim1:\(build):\(seed):\(mode):\(payload)")
+}
+
+fn hex_word(text: String) -> Result[u64, std.cursor.Error] {
+    let Ok(value) = std.hex.parse_u64(text) else {
+        return Error(Invalid)
+    }
+    if text != std.hex.encode_u64_padded(value, 16) {
+        return Error(NonCanonical)
+    }
+    Ok(value)
+}
+
+pub fn build_id(hash: Inline[u8, 32]) -> u64 {
+    inline.word_be(hash, 0)
+}
+
+pub fn parse(text: String) -> Result[Token, std.cursor.Error] {
+    let Some((prefix, rest)) = std.string.split_once(text, ":") else {
+        return Error(Short)
+    }
+    if prefix != "hsim1" {
+        return Error(Invalid)
+    }
+    let Some((build, a)) = std.string.split_once(rest, ":") else {
+        return Error(Short)
+    }
+    let Some((seed, b)) = std.string.split_once(a, ":") else {
+        return Error(Short)
+    }
+    let Some((name, body)) = std.string.split_once(b, ":") else {
+        return Error(Short)
+    }
+    let mode: std.sim.world.SkewMode = match name {
+        "off" => SkewOff,
+        "bounded" => SkewBounded,
+        "adversarial" => SkewAdversarial,
+        _ => return Error(Invalid),
+    }
+    let build_id = hex_word(build)?
+    let root_seed = hex_word(seed)?
+    let data = unbase32(body)?
+    let mut c = std.cursor.new(data)
+    std.cursor.expect_magic(mut c, [1])?
+    let explicit = std.cursor.take_bool(mut c)?
+    let choices = read_map(mut c, 65535)?
+    let skew = if explicit {
+        Some(read_map(mut c, int.U64_MAX)?)
+    } else {
+        None
+    }
+    std.cursor.end(c)?
+    Ok(Token(
+        build: build_id,
+        seed: root_seed,
+        mode,
+        script: Script(choices: take choices, skew: take skew),
+    ))
+}
