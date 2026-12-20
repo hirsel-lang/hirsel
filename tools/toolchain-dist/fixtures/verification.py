@@ -34,7 +34,7 @@ def run_driver():
                 shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
             if selection == ['catalog'] or 'catalog_assets' in selection[0]:
                 env['FIXTURE_POLICY'] = str(hcfg.policy())
-        if not selection or {'inputs', 'requests', 'cooldown'}.intersection(selection[0].split(',')):
+        if not selection or {'inputs', 'requests', 'cooldown', 'kit_receipt', 'kit_checks'}.intersection(selection[0].split(',')):
             env['FIXTURE_VERIFY'] = str(hcfg.verifier())
         if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
             env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
@@ -445,8 +445,6 @@ def kit(op, args):
         return str(root)
     if op == 'freeze':
         return api.kit_tree(root / 'kit', freeze=True)
-    if op == 'definitions':
-        return api.test_definitions(json.loads(args[1]), args[0], expected=set(args[2:]) or None)
     if op == 'smoke':
         responses = iter(args)
         api.command = lambda *a, **kw: next(responses) if kw.get('capture') else None

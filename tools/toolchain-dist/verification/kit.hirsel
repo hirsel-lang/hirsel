@@ -1,0 +1,168 @@
+const RSS_LIMIT_KIB: u64 = 4194304
+
+fn report(req: J) -> Result[J, String] {
+    need(doc.json.parse(text(req, "report")?)?, "result")
+}
+
+fn definitions(req: J, flag: String) -> Result[J, String] {
+    let rows = items(report(req)?, "tests")?
+    let mut names: List[String] = []
+    for row in rows {
+        let name = text(row, "definition")?
+        if string.is_empty(name)
+            || !doc.json.is_true(row, flag)
+            || (flag == "passed" && doc.json.str_at(row, "source") != Some("executed")) {
+            return Error("\(flag): expected every selected test to finish with \(flag)=true")
+        }
+        list.push(mut names, take name)
+    }
+    let ordered = sorted(take names)
+    let invalid = "\(flag): unexpected test definitions"
+    if list.is_empty(ordered) {
+        return Error(invalid)
+    }
+    for i in 1u64 .. list.len(ordered) {
+        if ordered[i] == ordered[i - 1] {
+            return Error(invalid)
+        }
+    }
+    if doc.json.has(req, "expected") && ordered != sorted(strings(items(req, "expected")?)?) {
+        return Error(invalid)
+    }
+    Ok(doc.json.strs(ordered))
+}
+
+fn kit_bindings(req: J) -> Result[J, String] {
+    let bindings = items(need(report(req)?, "evidence")?, "bindings")?
+    let mut ids: List[String] = []
+    for row in bindings {
+        if doc.json.str_at(row, "source") == Some("toolchain") {
+            list.push(mut ids, text(row, "id")?)
+        }
+    }
+    if list.len(bindings) != 2 || sorted(take ids) != ["runner@1", "store@1"] {
+        return Error("Store and Runner did not bind from the installed toolchain")
+    }
+    Ok(Null)
+}
+
+fn kit_check(req: J) -> Result[J, String] {
+    if !doc.json.is_true(report(req)?, "accepted") {
+        return Error("installed Store and Runner dependencies did not check")
+    }
+    Ok(Obj([
+        ("packages", need(req, "packages")?),
+        ("recording", Obj([("tests", need(req, "recording")?), ("verdict", Str("Sealed"))])),
+    ]))
+}
+
+fn kit_cold(req: J) -> Result[J, String] {
+    let linked = definitions(req, "linked")?
+    let usage = doc.json.parse(text(req, "usage")?)?
+    let Some(peak) = doc.json.int_at(usage, "max_rss_kib") else {
+        return Error("invalid cold MCP peak RSS")
+    }
+    if peak == 0 || peak > RSS_LIMIT_KIB {
+        return Error("cold MCP peak RSS \(peak) KiB outside (0, \(RSS_LIMIT_KIB)]")
+    }
+    let cold: J = Obj([
+        ("engine", Str("llvm")),
+        ("linked", take linked),
+        ("peak_rss_kib", doc.json.num(peak)),
+        ("limit_kib", doc.json.num(RSS_LIMIT_KIB)),
+        ("cgroup_peak_bytes", need(usage, "cgroup_tree_peak_bytes")?),
+    ])
+    Ok(Obj([("control", need(req, "control")?), ("cold_mcp", take cold)]))
+}
+
+fn kit_build(req: J) -> Result[J, String] {
+    let build = doc.json.parse(text(req, "manifest")?)?
+    if text(build, "commit")? != text(req, "rev")?
+        || text(build, "patch_sha256")? != std.sha256.hex(b"") {
+        return Error("distributed kit was not built from the requested unmodified SHA")
+    }
+    let digest = text(build, "hirsel_sha256")?
+    if digest != text(req, "digest")? {
+        return Error("installed compiler differs from the dist manifest")
+    }
+    Ok(Obj([("version", Str(text(build, "version")?)), ("hirsel_sha256", Str(take digest))]))
+}
+
+fn compiler_hash(s: String) -> bool {
+    if string.byte_len(s) != 64 {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if !int.is_ascii_digit(c) && !(b'a' <= c && c <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn kit_identity(req: J) -> Result[J, String] {
+    let build = need(req, "build")?
+    let version = text(build, "version")?
+    let banner = text(req, "banner")?
+    let mut at = 0u64
+    let mut compiler = ""
+    if !string.starts_with(banner, "hirsel \(version)\n") {
+        return Error("installed compiler version differs from the dist manifest")
+    }
+    while let Some((line, next)) = string.next_line(banner, at) {
+        at = next
+        if let Some(id) = string.strip_prefix(line, "compiler ") {
+            if compiler != "" || !compiler_hash(id) {
+                return Error("invalid compiler identity")
+            }
+            compiler = string.from(id)
+        }
+    }
+    if compiler == "" {
+        return Error("missing compiler identity")
+    }
+    let source = text(req, "source")?
+    let mut format: Option[u64] = None
+    at = 0
+    while let Some((line, next)) = string.next_line(source, at) {
+        at = next
+        if let Some(n) = string.strip_prefix(line, "pub const DISK_FORMAT: u64 = ") {
+            if option.is_some(format) {
+                return Error("duplicate store format")
+            }
+            let value: u64 = int.parse(n) ?=> |_| "invalid store format"
+            format = Some(value)
+        }
+    }
+    let Some(value) = format else {
+        return Error("missing store format")
+    }
+    Ok(Obj([
+        ("version", Str(take version)),
+        ("compiler", Str(take compiler)),
+        ("storeFormat", doc.json.num(value)),
+        ("hirsel_sha256", need(build, "hirsel_sha256")?),
+    ]))
+}
+
+fn kit_receipt(req: J) -> Result[J, String] {
+    let receipt = doc.json.parse(text(req, "receipt")?)?
+    for (
+        group,
+        reason,
+    ) in [("key", "the requested revisions"), ("paths", "its installation path")] {
+        for (name, value) in fields(need(req, group)?)? {
+            let mismatch = "existing kit receipt does not match \(reason)"
+            let Some(found) = doc.json.get(receipt, name) else {
+                return Error(mismatch)
+            }
+            if doc.json.compact(found) != doc.json.compact(value) {
+                return Error(mismatch)
+            }
+        }
+    }
+    if text(receipt, "kit_sha256")? != text(req, "digest")? {
+        return Error("existing kit contents differ from the receipt")
+    }
+    Ok(take receipt)
+}

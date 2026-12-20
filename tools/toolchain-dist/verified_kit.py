@@ -26,13 +26,13 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 from lib.hashutil import sha256_bytes, sha256_file
+from hcfg import verify as check_kit
 
 PYTHON = sys.executable or '/usr/bin/python3'
 TARGET = 'x86_64-unknown-linux-gnu'
 PACKAGES = {'store@1': 'store-1.hpkg', 'runner@1': 'runner-1.hpkg'}
 CONTROL = 'figments.dev/control@1/control/law_custom_figment_packed_ceiling_and_open_class_api'
 STARTER = 'local/app@1/tests/test_twice'
-RSS_LIMIT_KIB = 4 * 1024 * 1024
 RECEIPT = 'receipt.json'
 
 
@@ -122,17 +122,7 @@ def request(compiler, cwd, env, *args, cap=None, stats=None):
     prefix = []
     if cap is not None:
         prefix = [cap, *(['--stats', stats] if stats else []), '--']
-    return json.loads(command(*prefix, compiler, *args, '--json', cwd=cwd, env=env, capture=True))
-
-
-def test_definitions(report, field, *, expected=None):
-    rows = report['result']['tests']
-    definitions = {row['definition'] for row in rows}
-    if not rows or len(definitions) != len(rows) or (expected is not None and definitions != expected):
-        raise ValueError(f'{field}: unexpected test definitions {sorted(definitions)}')
-    if any(row[field] is not True or (field == 'passed' and row['source'] != 'executed') for row in rows):
-        raise ValueError(f'{field}: expected every selected test to finish with {field}=true')
-    return sorted(definitions)
+    return command(*prefix, compiler, *args, '--json', cwd=cwd, env=env, capture=True)
 
 
 def kit_smoke(kit, scratch, env):
@@ -142,18 +132,12 @@ def kit_smoke(kit, scratch, env):
     command(compiler, 'new', demo, cwd=scratch, env=env)
     replay = request(compiler, demo, env, 'test', '--all', '--frozen', '-j1', '--replay',
                      '--expect-verdict', 'Sealed', '--rerun')
-    recording = test_definitions(replay, 'passed', expected={STARTER})
+    recording = check_kit('kit-replay', report=replay, expected=[STARTER])
 
     added = request(compiler, demo, env, 'add', *PACKAGES, '--offline')
-    bindings = added['result']['evidence']['bindings']
-    if {row['id']: row['source'] for row in bindings} != dict.fromkeys(PACKAGES, 'toolchain'):
-        raise ValueError('Store and Runner did not bind from the installed toolchain')
+    check_kit('kit-bindings', report=added)
     checked = request(compiler, demo, env, 'check', '--frozen')
-    if checked['result']['accepted'] is not True:
-        raise ValueError('installed Store and Runner dependencies did not check')
-
-    print('verified kit: installed Store and Runner checked, recording replay sealed', file=sys.stderr)
-    return {'packages': packages, 'recording': {'tests': recording, 'verdict': 'Sealed'}}
+    return check_kit('kit-check', report=checked, packages=packages, recording=recording)
 
 
 def parallel_smoke(compiler, scratch, env):
@@ -170,7 +154,7 @@ def parallel_smoke(compiler, scratch, env):
     def link(project):
         app, unique = project
         report = request(compiler, app, env, 'test', '--all', '--frozen', '--backend', 'llvm', '--link-only')
-        return test_definitions(report, 'linked', expected={STARTER, unique})
+        return check_kit('kit-link', report=report, expected=[STARTER, unique])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         counts = [len(rows) for rows in pool.map(link, projects)]
@@ -188,7 +172,7 @@ def figments_smoke(compiler, repo, sha, scratch, env, cache, cap):
     command(compiler, 'lock', '.', '--offline', cwd=app, env=env)
     control = request(compiler, app, env, 'test', '--all', 'packages/control', '--frozen',
                       '--exact', CONTROL, '--rerun', '-j1', '--test-timeout', '300', cap=cap)
-    control = test_definitions(control, 'passed', expected={CONTROL})
+    control = check_kit('kit-replay', report=control, expected=[CONTROL])
     print('verified kit: Figments fixed-class control law passed', file=sys.stderr)
 
     # Keep package products in the shared cache while forcing fresh native objects.
@@ -197,42 +181,26 @@ def figments_smoke(compiler, repo, sha, scratch, env, cache, cap):
     mcp = request(compiler, app, env, 'test', '--all', 'packages/mcp', '--frozen', '--backend',
                   'llvm', '--link-only', '--store', cold_store, '--core-product', cache / 'products',
                   cap=cap, stats=stats)
-    linked = test_definitions(mcp, 'linked')
-    usage = json.loads(stats.read_text())
-    peak = usage['max_rss_kib']
-    if not 0 < peak <= RSS_LIMIT_KIB:
-        raise ValueError(f'cold MCP peak RSS {peak} KiB outside (0, {RSS_LIMIT_KIB}]')
-    return {'control': control, 'cold_mcp': {'engine': 'llvm', 'linked': linked,
-                                             'peak_rss_kib': peak, 'limit_kib': RSS_LIMIT_KIB,
-                                             'cgroup_peak_bytes': usage['cgroup_tree_peak_bytes']}}
+    return check_kit('kit-cold', report=mcp, control=control, usage=stats.read_text())
 
 
 def verify(source, sha, kit, figments, figments_sha, scratch, cache):
-    build = json.loads((kit / 'hirsel-build.json').read_text())
-    empty_patch = sha256_bytes(b'')
-    if build['commit'] != sha or build['patch_sha256'] != empty_patch:
-        raise ValueError('distributed kit was not built from the requested unmodified SHA')
     compiler = kit / 'hirsel'
-    if build['hirsel_sha256'] != sha256_file(compiler):
-        raise ValueError('installed compiler differs from the dist manifest')
+    build = check_kit('kit-build', rev=sha, manifest=(kit / 'hirsel-build.json').read_text(),
+                      digest=sha256_file(compiler))
     env = dict(PATH=os.environ.get('PATH', os.defpath), HOME=str(Path.home()),
                TMPDIR=tempfile.gettempdir(), XDG_CONFIG_HOME=str(scratch / 'config'),
                HIRSEL_CACHE_DIR=str(cache), HIRSEL_JOBS='1', HIRSEL_MEMORY_LIMIT='4G',
                HIRSEL_NO_RESIDENT='1')
     if 'XDG_RUNTIME_DIR' in os.environ:
         env['XDG_RUNTIME_DIR'] = os.environ['XDG_RUNTIME_DIR']
-    version = command(compiler, '--version', cwd=scratch, env=env, capture=True).splitlines()
-    identity, = (line.split()[1] for line in version if re.fullmatch(r'compiler [0-9a-f]{64}', line))
-    if not version or version[0] != f'hirsel {build["version"]}':
-        raise ValueError('installed compiler version differs from the dist manifest')
-    store_source = source / 'core/programs/store/store-format.hirsel'
-    store_format, = re.findall(r'^pub const DISK_FORMAT: u64 = (\d+)$', store_source.read_text(), re.M)
+    banner = command(compiler, '--version', cwd=scratch, env=env, capture=True)
+    identity = check_kit('kit-identity', build=build, banner=banner,
+                         source=(source / 'core/programs/store/store-format.hirsel').read_text())
     smoke = kit_smoke(kit, scratch, env)
     smoke['parallel_shared_cache'] = parallel_smoke(compiler, scratch, env)
     smoke.update(figments_smoke(compiler, figments, figments_sha, scratch, env, cache, ROOT / 'tools/capped'))
-    return dict(version=build['version'], compiler=identity,
-                storeFormat=int(store_format), hirsel_sha256=build['hirsel_sha256'],
-                checks={'notices': 'passed', **smoke})
+    return dict(identity, checks={'notices': 'passed', **smoke})
 
 
 def publish(repo, sha, figments, figments_sha, output, cache):
@@ -248,14 +216,8 @@ def publish(repo, sha, figments, figments_sha, output, cache):
             if (final.is_symlink() or record.is_symlink() or not record.is_file()
                     or (final.stat().st_mode | record.stat().st_mode) & 0o222):
                 raise ValueError(f'existing kit has no read-only receipt: {final}')
-            receipt = json.loads(record.read_text())
-            if any(receipt.get(name) != value for name, value in key.items()):
-                raise ValueError(f'existing kit receipt does not match the requested revisions: {record}')
-            if any(receipt.get(name) != value for name, value in paths.items()):
-                raise ValueError(f'existing kit receipt does not match its installation path: {record}')
-            if receipt['kit_sha256'] != kit_tree(final / 'kit'):
-                raise ValueError(f'existing kit contents differ from the receipt: {record}')
-            return receipt
+            return check_kit('kit-receipt', receipt=record.read_text(), key=key, paths=paths,
+                             digest=kit_tree(final / 'kit'))
 
         prefix = f'.{sha[:12]}-'
         with (tempfile.TemporaryDirectory(prefix=prefix + 'work-', dir=output) as directory,
