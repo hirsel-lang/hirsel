@@ -25,9 +25,7 @@ type counterFile interface {
 	Close() error
 }
 
-// counter is a durable uint64 in one file. Each increment reads the record back
-// from the file, writes the next value in place and fsyncs before it returns, so
-// a reply sent after increment names a value that survives a crash.
+// Only the counter owner reads and updates this file.
 type counter struct {
 	file counterFile
 }
@@ -59,7 +57,7 @@ func createCounter(path string) (*counter, error) {
 		return nil, err
 	}
 	c := &counter{file: file}
-	if err := c.store(0); err != nil {
+	if err := c.store(0, true); err != nil {
 		file.Close()
 		return nil, err
 	}
@@ -102,22 +100,24 @@ func (c *counter) load() (uint64, error) {
 	return 0, err
 }
 
-func (c *counter) store(value uint64) error {
+func (c *counter) store(value uint64, sync bool) error {
 	record := encode(value)
 	if _, err := c.file.WriteAt(record[:], 0); err != nil {
 		return err
 	}
-	return c.file.Sync()
+	if sync {
+		return c.file.Sync()
+	}
+	return nil
 }
 
-// increment is one read then one durable write: it returns the new value only
-// after fsync has succeeded, and no value at all when either step fails.
-func (c *counter) increment() (uint64, error) {
+// The last write syncs the entire group before any value can be sent.
+func (c *counter) increment(last bool) (uint64, error) {
 	value, err := c.load()
 	if err != nil {
 		return 0, err
 	}
-	if err := c.store(value + 1); err != nil {
+	if err := c.store(value+1, last); err != nil {
 		return 0, err
 	}
 	return value + 1, nil

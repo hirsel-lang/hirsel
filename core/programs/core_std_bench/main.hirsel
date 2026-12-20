@@ -3,7 +3,7 @@
 //   core-std-bench check KIT [--time] [--only ID,ID]
 //   core-std-bench measure KIT [--time] [--counter perf|callgrind] [--samples N] [--warmup N]
 //                  [--scale-percent P] [--only ID,ID] [--json]
-//   core-std-bench compare BASE HEAD [--counter perf|callgrind] [--samples N] [--warmup N]
+//   core-std-bench compare (BASE HEAD | --self-aa KIT) [--full] [--allocations] [--counter perf|callgrind] [--samples N] [--warmup N]
 //                  [--scale-percent P] [--instructions-budget-pct P] [--wall-budget-pct P]
 //                  [--rss-budget-pct P] [--only ID,ID] [--json]
 //
@@ -18,11 +18,11 @@
 //
 // Pairs alternate AB and BA after `--warmup` discarded runs of each arm. compare exits 1 when
 // the median paired change of a metric exceeds its budget (instructions +1.5%, wall +100%,
-// RSS +10% and 2 MiB by default) or a case is invalid; measure and check exit 1 on an invalid case.
+// RSS +10% and 256 KiB by default) or a case is invalid; measure and check exit 1 on an invalid case.
 // Usage and read errors exit 2.
 
 const USAGE: String =
-    "usage: core-std-bench check KIT [--time] [--only ID,ID] | measure KIT [--time] [--counter perf|callgrind] [--samples N] [--warmup N] [--scale-percent P] [--only ID,ID] [--json] | compare BASE HEAD [--counter perf|callgrind] [--samples N] [--warmup N] [--scale-percent P] [--instructions-budget-pct P] [--wall-budget-pct P] [--rss-budget-pct P] [--only ID,ID] [--json]"
+    "usage: core-std-bench check KIT [--time] [--only ID,ID] | measure KIT [--time] [--counter perf|callgrind] [--samples N] [--warmup N] [--scale-percent P] [--only ID,ID] [--json] | compare (BASE HEAD | --self-aa KIT) [--full] [--allocations] [--counter perf|callgrind] [--samples N] [--warmup N] [--scale-percent P] [--instructions-budget-pct P] [--wall-budget-pct P] [--rss-budget-pct P] [--only ID,ID] [--json]"
 
 const STDOUT_MAX: u64 = 67108864
 
@@ -46,6 +46,9 @@ type Arm {
 
 type Options {
     paths: List[String],
+    self_aa: bool,
+    full: bool,
+    allocations: bool,
     timed: bool,
     counter: Counter,
     samples: u64,
@@ -59,6 +62,7 @@ type Options {
 type Ctx {
     tasks: Tasks,
     e: Exec,
+    allocations: bool,
     timed: bool,
     counter: Counter,
 }
@@ -144,6 +148,9 @@ fn spawn(ctx: Ctx, take l: Launch, what: String) -> Result[(String, String), Str
     }
     let stdout = string.lossy_utf8(o.stdout.data)
     let stderr = string.lossy_utf8(o.stderr.data)
+    if o.stderr.truncated {
+        return Error("\(what) wrote more than \(STDERR_MAX) bytes on stderr")
+    }
     if o.stdout.truncated {
         return Error("\(what) wrote more than \(STDOUT_MAX) bytes")
     }
@@ -168,7 +175,16 @@ fn sample(ctx: Ctx, a: Arm, c: cases.Case, iters: u64) -> Result[verdict.Sample,
     } else {
         None
     }
+    let allocations = protocol.allocations(stderr)?
+    if ctx.allocations && option.is_none(allocations) {
+        return Error("\(what) missing BENCH_ALLOCATIONS counts")
+    }
+    if cases.latency(c.name) && option.is_none(run.tail) {
+        return Error("\(what) missing TAIL")
+    }
     let mut s = verdict.Sample(
+        allocations,
+        tail: clone(run.tail),
         ns: run.ns,
         result: take result,
         rss_kib: rss,
@@ -183,7 +199,9 @@ fn sample(ctx: Ctx, a: Arm, c: cases.Case, iters: u64) -> Result[verdict.Sample,
         Perf => {
             let (out, errs) = spawn(ctx, launch(ctx, a, c, iters, false, true), what)?
             let counted = protocol.parse_run(out)?
-            let _ = protocol.require_arm(c.id, a.profile, counted, iters)?
+            if protocol.require_arm(c.id, a.profile, counted, iters)? != s.result {
+                return Error("\(what) counted run did different work")
+            }
             let Some((instructions, cycles)) = protocol.perf_counts(errs) else {
                 return Error("\(what): perf counted no instructions:u and cycles:u")
             }
@@ -193,7 +211,9 @@ fn sample(ctx: Ctx, a: Arm, c: cases.Case, iters: u64) -> Result[verdict.Sample,
         Callgrind => {
             let (out, errs) = spawn(ctx, launch(ctx, a, c, iters, false, true), what)?
             let counted = protocol.parse_run(out)?
-            let _ = protocol.require_arm(c.id, a.profile, counted, iters)?
+            if protocol.require_arm(c.id, a.profile, counted, iters)? != s.result {
+                return Error("\(what) counted run did different work")
+            }
             let Some(ir) = protocol.callgrind_ir(errs) else {
                 return Error("\(what): Callgrind reported no Ir")
             }
@@ -406,23 +426,35 @@ fn opt(x: Option[u64]) -> String {
 }
 
 fn compare(d: Dir, ctx: Ctx, o: Options, out: Stdout) -> Result[bool, String] waits {
-    let selected = load_cases(d, o.paths[1], o.only, true)?
+    let selected = load_cases(d, o.paths[list.len(o.paths) - 1], o.only, true)?
+    if o.full {
+        cases.require_full(selected)?
+    }
     let base = Arm(
         label: string.from("base"),
         profile: string.from("base"),
         image: string.from("core-std-hirsel"),
     )
-    let head = Arm(
-        label: string.from("head"),
-        profile: string.from("head"),
-        image: string.from("core-std-hirsel"),
-    )
+    let head = if o.self_aa {
+        clone(base)
+    } else {
+        Arm(
+            label: string.from("head"),
+            profile: string.from("head"),
+            image: string.from("core-std-hirsel"),
+        )
+    }
     let mut text = string.new()
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
+    std.json.builder_field_bool(mut b, "self_aa", o.self_aa)
+    if o.self_aa {
+        string.push(mut text, "A/A same binary, budget failures are false alarms\n")
+    }
     std.json.builder_key(mut b, "cases")
     std.json.begin_array(mut b)
     let mut any_failed = false
+    let mut alarms = 0u64
     for c in selected {
         let judged = match pairs(ctx, base, head, c, o) {
             Ok((bs, hs)) => verdict.judge(c.id, bs, hs, o.budgets),
@@ -430,7 +462,10 @@ fn compare(d: Dir, ctx: Ctx, o: Options, out: Stdout) -> Result[bool, String] wa
         }
         match judged {
             Ok(j) => {
-                any_failed = any_failed || verdict.failed(j)
+                if verdict.failed(j) {
+                    alarms += 1
+                    any_failed = true
+                }
                 verdict.push_judged(mut text, j)
                 verdict.write_judged(mut b, j)
             },
@@ -446,6 +481,12 @@ fn compare(d: Dir, ctx: Ctx, o: Options, out: Stdout) -> Result[bool, String] wa
         }
     }
     std.json.end_array(mut b)
+    if o.self_aa {
+        std.json.builder_field_u64(mut b, "false_alarm_cases", alarms)
+        string.push(
+            mut text, "A/A: \(alarms) false alarm case(s) across \(list.len(selected)) selected\n",
+        )
+    }
     std.json.builder_field_bool(mut b, "failed", any_failed)
     std.json.end_object(mut b)
     if o.json {
@@ -493,6 +534,9 @@ fn percent(words: List[String], i: u64) -> Result[u64, String] {
 fn options(words: List[String]) -> Result[Options, String] {
     let mut o = Options(
         paths: list.new(),
+        self_aa: false,
+        full: false,
+        allocations: false,
         timed: words[0] == "compare",
         counter: NoCounter,
         samples: 5,
@@ -505,7 +549,16 @@ fn options(words: List[String]) -> Result[Options, String] {
     let mut i = 1u64
     while i < list.len(words) {
         let w = view words[i]
-        if w == "--time" {
+        if w == "--self-aa" && words[0] == "compare" {
+            o.self_aa = true
+            i += 1
+        } else if w == "--allocations" && words[0] == "compare" {
+            o.allocations = true
+            i += 1
+        } else if w == "--full" && words[0] == "compare" {
+            o.full = true
+            i += 1
+        } else if w == "--time" {
             o.timed = true
             i += 1
         } else if w == "--json" {
@@ -541,7 +594,11 @@ fn options(words: List[String]) -> Result[Options, String] {
             i += 2
         } else if w == "--only" {
             let v = value(words, i)?
-            for id in protocol.pieces(v, ",") {
+            let ids = protocol.pieces(v, ",")
+            if list.len(ids) == 0 {
+                return Error("--only requires case ids")
+            }
+            for id in ids {
                 list.push(mut o.only, clone(id))
             }
             i += 2
@@ -552,7 +609,10 @@ fn options(words: List[String]) -> Result[Options, String] {
             i += 1
         }
     }
-    let want = if words[0] == "compare" {
+    if o.full && list.len(o.only) != 0 {
+        return Error("--full and --only are mutually exclusive")
+    }
+    let want = if words[0] == "compare" && !o.self_aa {
         2u64
     } else {
         1u64
@@ -594,7 +654,13 @@ pub fn main(
         Ok(o) => o,
         Error(msg) => return refuse(err, msg),
     }
-    let ctx = Ctx(tasks: tasks, e: e, timed: o.timed, counter: o.counter)
+    let ctx = Ctx(
+        tasks: tasks,
+        e: e,
+        allocations: o.allocations,
+        timed: o.timed,
+        counter: o.counter,
+    )
     let outcome = if words[0] == "check" {
         check(d, ctx, o, out)
     } else if words[0] == "measure" {

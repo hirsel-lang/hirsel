@@ -4,6 +4,8 @@
 /// One timed run of one arm, already checked by `protocol.require_arm`.
 pub type Sample {
     ns: u64,
+    allocations: Option[u64],
+    tail: Option[protocol.Tail],
     /// RESULT `<iters> <bytes> <checksum> <extra>`.
     result: List[u64],
     rss_kib: Option[u64],
@@ -26,11 +28,23 @@ pub type Check {
     head: bench_stats.sample.Summary,
     /// The median paired change, rounded up.
     change: i64,
+    interval: bench_stats.ci.Interval,
+    over_budget: u64,
+    budget: Option[u64],
+    failed: bool,
+}
+
+pub type TailCheck {
+    samples: u64,
+    ops: u64,
+    base_ns: u64,
+    head_ns: u64,
     budget: Option[u64],
     failed: bool,
 }
 
 pub type Judged {
+    tail: Option[TailCheck],
     id: String,
     checks: List[Check],
     base_result: List[u64],
@@ -47,6 +61,9 @@ pub type Score {
 
 fn stable(id: String, arm: String, runs: List[Sample]) -> Result[(), String] {
     for r in runs {
+        if r.allocations != runs[0].allocations {
+            return Error("\(id) \(arm) allocation count changed between samples")
+        }
         if r.result != runs[0].result {
             return Error("\(id) \(arm) result changed between samples")
         }
@@ -78,22 +95,50 @@ fn cycles_of(s: Sample) -> Option[u64] {
     s.cycles
 }
 
-/// Peak RSS of one run moves by a few hundred KiB between identical builds, so RSS fails
-/// only when the head's median also exceeds the base's by more than this.
-pub const RSS_SLACK_KIB: u64 = 2048
+fn allocations_of(s: Sample) -> Option[u64] {
+    s.allocations
+}
 
-fn check(metric: String, base: List[u64], head: List[u64], budget: Option[u64], slack: u64) -> Option[Check] {
+const RSS_FLOOR_KIB: u64 = 256
+
+fn check(
+    metric: String,
+    base: List[u64],
+    head: List[u64],
+    budget: Option[u64],
+    slack: u64,
+) -> Option[Check] {
     let b = bench_stats.sample.summarize(base)?
     let h = bench_stats.sample.summarize(head)?
-    let change = bench_stats.sample.median_signed(bench_stats.sample.pair_changes(base, head))?
+    let calibration = bench_stats.ci.calibrate(base, head, budget, slack, 42, 1000)?
+    let interval = calibration.change
+    let change = interval.median
+    let over_budget = calibration.false_alarms
     let failed = match budget {
         Some(bp) => change > int.narrow(bp) && h.median > int.saturating_add(b.median, slack),
         None => false,
     }
-    Some(Check(metric: clone(metric), base: b, head: h, change: change, budget: budget, failed: failed))
+    Some(Check(
+        metric: clone(metric),
+        base: b,
+        head: h,
+        change,
+        interval,
+        over_budget,
+        budget: budget,
+        failed: failed,
+    ))
 }
 
-fn add_check(mut out: List[Check], metric: String, base: List[Sample], head: List[Sample], pick: scoped fn(Sample) -> Option[u64], budget: Option[u64], slack: u64) {
+fn add_check(
+    mut out: List[Check],
+    metric: String,
+    base: List[Sample],
+    head: List[Sample],
+    pick: scoped fn(Sample) -> Option[u64],
+    budget: Option[u64],
+    slack: u64,
+) {
     let Some(b) = series(base, pick) else {
         return
     }
@@ -105,9 +150,60 @@ fn add_check(mut out: List[Check], metric: String, base: List[Sample], head: Lis
     }
 }
 
+fn pooled(runs: List[Sample]) -> Result[Option[(u64, u64, u64)], String] {
+    let mut merged = bench_stats.histogram.new()
+    let mut ops = 0u64
+    for r in runs {
+        let Some(t) = r.tail else {
+            if option.is_some(runs[0].tail) {
+                return Error("missing TAIL")
+            }
+            continue
+        }
+        if option.is_none(runs[0].tail) || (ops != 0 && ops != t.ops) {
+            return Error("inconsistent TAIL operation counts")
+        }
+        if list.len(runs) == 1 {
+            return Ok(Some((t.samples, t.ops, t.p99_ns)))
+        }
+        if t.recorded != t.samples {
+            return Error("pooling TAIL across rounds requires BIN counts")
+        }
+        ops = t.ops
+        bench_stats.histogram.merge(mut merged, t.bins)
+    }
+    match bench_stats.histogram.distribution(merged) {
+        Some(d) => Ok(Some((d.count, ops, d.p99))),
+        None => Ok(None),
+    }
+}
+
+fn compare_tail(
+    base: List[Sample],
+    head: List[Sample],
+    budget: Option[u64],
+) -> Result[Option[TailCheck], String] {
+    match (pooled(base)?, pooled(head)?) {
+        (None, None) => Ok(None),
+        (Some(a), Some(b)) if a.0 == b.0 && a.1 == b.1 => {
+            let failed = match budget {
+                Some(bp) => bench_stats.budget.exceeds(a.2, b.2, bp),
+                None => false,
+            }
+            Ok(Some(TailCheck(samples: a.0, ops: a.1, base_ns: a.2, head_ns: b.2, budget, failed)))
+        },
+        _ => Error("base and head TAIL counts differ"),
+    }
+}
+
 /// Judges the paired base and head runs of one case: pair i of each list ran back to back.
 /// Refuses runs whose RESULT changed between samples or whose builds did different work.
-pub fn judge(id: String, base: List[Sample], head: List[Sample], budgets: Budgets) -> Result[Judged, String] {
+pub fn judge(
+    id: String,
+    base: List[Sample],
+    head: List[Sample],
+    budgets: Budgets,
+) -> Result[Judged, String] {
     if list.len(base) == 0 || list.len(base) != list.len(head) {
         return Error("\(id) has \(list.len(base)) base and \(list.len(head)) head samples")
     }
@@ -115,15 +211,31 @@ pub fn judge(id: String, base: List[Sample], head: List[Sample], budgets: Budget
     stable(id, "head", head)?
     let b = base[0].result
     let h = head[0].result
-    if b[0] != h[0] || b[1] != h[1] {
-        return Error("\(id) base and head did different work: RESULT \(b[0]) \(b[1]) vs \(h[0]) \(h[1])")
+    if list.len(b) != 4 || list.len(h) != 4 {
+        return Error("\(id) incomplete RESULT")
     }
+    if b != h {
+        return Error(
+            "\(id) base and head did different work: RESULT \(b[0]) \(b[1]) \(b[2]) \(b[3]) vs \(h[0]) \(h[1]) \(h[2]) \(h[3])",
+        )
+    }
+    if option.is_some(base[0].allocations) != option.is_some(head[0].allocations) {
+        return Error("\(id) allocation counter missing from one arm")
+    }
+    let tail = compare_tail(base, head, budgets.wall)?
     let mut checks: List[Check] = list.new()
     add_check(mut checks, "wall_ns", base, head, wall_of, budgets.wall, 0)
     add_check(mut checks, "instructions", base, head, instructions_of, budgets.instructions, 0)
     add_check(mut checks, "cycles", base, head, cycles_of, None, 0)
-    add_check(mut checks, "rss_kib", base, head, rss_of, budgets.rss, RSS_SLACK_KIB)
-    Ok(Judged(id: clone(id), checks: take checks, base_result: clone(b), head_result: clone(h)))
+    add_check(mut checks, "rss_kib", base, head, rss_of, budgets.rss, RSS_FLOOR_KIB)
+    add_check(mut checks, "allocations", base, head, allocations_of, Some(0), 0)
+    Ok(Judged(
+        tail: take tail,
+        id: clone(id),
+        checks: take checks,
+        base_result: clone(b),
+        head_result: clone(h),
+    ))
 }
 
 fn walls(samples: List[Sample]) -> List[u64] {
@@ -136,6 +248,11 @@ fn walls(samples: List[Sample]) -> List[u64] {
 
 /// Whether any check of a judged case failed.
 pub fn failed(j: Judged) -> bool {
+    if let Some(t) = j.tail {
+        if t.failed {
+            return true
+        }
+    }
     for c in j.checks {
         if c.failed {
             return true
@@ -147,7 +264,12 @@ pub fn failed(j: Judged) -> bool {
 /// Scores a measured Hirsel and SOTA pair: each arm's median wall time. Refuses runs whose
 /// RESULT changed between samples, arms that did unequal work, and checksum cases whose
 /// arms disagree.
-pub fn score(id: String, checksum: bool, hirsel: List[Sample], sota: List[Sample]) -> Result[Score, String] {
+pub fn score(
+    id: String,
+    checksum: bool,
+    hirsel: List[Sample],
+    sota: List[Sample],
+) -> Result[Score, String] {
     if list.len(hirsel) == 0 || list.len(sota) == 0 {
         return Error("\(id) has no samples")
     }
@@ -190,29 +312,69 @@ fn push_check(mut text: String, c: Check) {
     bench_stats.sample.push_summary(mut text, c.head)
     string.push(mut text, "  ")
     bench_stats.budget.push_change(mut text, c.change)
+    string.push(mut text, "  95% CI [")
+    bench_stats.budget.push_change(mut text, c.interval.lower)
+    string.push(mut text, ", ")
+    bench_stats.budget.push_change(mut text, c.interval.upper)
+    string.push(mut text, "]")
     match c.budget {
         Some(bp) => {
-            string.push(mut text, if c.failed {
-                "  FAIL exceeds +"
-            } else {
-                "  ok within +"
-            })
+            string.push(
+                mut text,
+                if c.failed {
+                    "  FAIL exceeds +"
+                } else {
+                    "  ok within +"
+                },
+            )
             bench_stats.budget.push_basis_points(mut text, bp)
+            if c.metric == "rss_kib" {
+                string.push(mut text, " (floor \(RSS_FLOOR_KIB) KiB)")
+            }
+            string.push(mut text, "  pairs over budget \(c.over_budget)/\(c.base.count)")
         },
         None => (),
     }
     string.push_char(mut text, '\n')
 }
 
+fn metric_allocations(j: Judged) -> Option[u64] {
+    for c in j.checks {
+        if c.metric == "allocations" {
+            return Some(c.head.median)
+        }
+    }
+    None
+}
+
 /// Appends the human report of a judged case.
 pub fn push_judged(mut text: String, j: Judged) {
-    string.push(mut text, if failed(j) {
-        "FAIL core-std/"
-    } else {
-        "ok   core-std/"
-    })
+    string.push(
+        mut text,
+        if failed(j) {
+            "FAIL core-std/"
+        } else {
+            "ok   core-std/"
+        },
+    )
     string.push(mut text, j.id)
     string.push(mut text, "  RESULT extra base \(j.base_result[3]) head \(j.head_result[3])\n")
+    if option.is_none(metric_allocations(j)) {
+        string.push(mut text, "  allocations  unobserved\n")
+    }
+    if let Some(t) = j.tail {
+        string.push(
+            mut text, "  p99_ns  base \(t.base_ns)  head \(t.head_ns)  samples \(t.samples)  ops/sample \(t.ops)",
+        )
+        string.push(
+            mut text,
+            if t.failed {
+                "  FAIL\n"
+            } else {
+                "\n"
+            },
+        )
+    }
     for c in j.checks {
         push_check(mut text, c)
     }
@@ -230,10 +392,27 @@ fn write_u64s(mut b: std.json.Builder, xs: List[u64]) {
 pub fn write_judged(mut b: std.json.Builder, j: Judged) {
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "id", j.id)
+    std.json.builder_field_bool(
+        mut b,
+        "allocations_observed",
+        option.is_some(metric_allocations(j)),
+    )
+    std.json.builder_field_u64(mut b, "rss_floor_kib", RSS_FLOOR_KIB)
     std.json.builder_key(mut b, "base_result")
     write_u64s(mut b, j.base_result)
     std.json.builder_key(mut b, "head_result")
     write_u64s(mut b, j.head_result)
+    if let Some(t) = j.tail {
+        std.json.builder_field_object(mut b, "p99_ns")
+        std.json.builder_field_u64(mut b, "samples", t.samples)
+        std.json.builder_field_u64(mut b, "ops_per_sample", t.ops)
+        std.json.builder_field_u64(mut b, "base", t.base_ns)
+        std.json.builder_field_u64(mut b, "head", t.head_ns)
+        std.json.builder_key(mut b, "budget_basis_points")
+        std.json.builder_opt_u64(mut b, t.budget)
+        std.json.builder_field_bool(mut b, "failed", t.failed)
+        std.json.end_object(mut b)
+    }
     std.json.builder_key(mut b, "checks")
     std.json.begin_array(mut b)
     for c in j.checks {
@@ -244,6 +423,9 @@ pub fn write_judged(mut b: std.json.Builder, j: Judged) {
         std.json.builder_key(mut b, "head")
         bench_stats.sample.write_summary(mut b, c.head)
         std.json.builder_field_i64(mut b, "change_basis_points", c.change)
+        std.json.builder_field_i64(mut b, "ci95_lower_bp", c.interval.lower)
+        std.json.builder_field_i64(mut b, "ci95_upper_bp", c.interval.upper)
+        std.json.builder_field_u64(mut b, "pairs_over_budget", c.over_budget)
         std.json.builder_key(mut b, "budget_basis_points")
         std.json.builder_opt_u64(mut b, c.budget)
         std.json.builder_field_bool(mut b, "failed", c.failed)
@@ -258,11 +440,14 @@ fn write_arm(mut b: std.json.Builder, runs: List[Sample]) {
     std.json.begin_object(mut b)
     std.json.builder_key(mut b, "result")
     write_u64s(mut b, runs[0].result)
-    let pairs: List[(String, Option[List[u64]])] = [
+    let pairs: List[
+        (String, Option[List[u64]]),
+    ] = [
         ("wall_ns", series(runs, wall_of)),
         ("instructions", series(runs, instructions_of)),
         ("cycles", series(runs, cycles_of)),
         ("rss_kib", series(runs, rss_of)),
+        ("allocations", series(runs, allocations_of)),
     ]
     for p in pairs {
         let Some(xs) = p.1 else {

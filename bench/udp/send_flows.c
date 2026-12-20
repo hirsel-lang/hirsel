@@ -57,11 +57,12 @@ static void gso_sender(int fd, uint64_t start, uint64_t count)
         memcpy(CMSG_DATA(cmsg), &segment, sizeof(segment));
     }
     for (uint64_t sent = 0; sent < count; sent += FIRST + SECOND) {
-        wait_until(start + sent * 1000);
-        uint64_t stamp = htole64(monotonic_ns());
         for (size_t i = 0; i < FIRST + SECOND; i++) {
+            uint64_t stamp = htole64(start + (sent + i) * 1000);
             memcpy(bytes + i * PACKET, &stamp, sizeof(stamp));
         }
+        /* No segment may arrive before its scheduled timestamp. */
+        wait_until(start + (sent + FIRST + SECOND - 1) * 1000);
         unsigned remaining = 2;
         while (remaining != 0) {
             int committed = sendmmsg(fd, trains + 2 - remaining, remaining, MSG_DONTWAIT);
@@ -172,7 +173,7 @@ int main(int argc, char **argv)
     unsigned char packet[BYTES] = { 0 };
     for (uint64_t seq = 0; seq < count; seq++) {
         wait_until(start + seq * INTERVAL_NS);
-        uint64_t stamp = htole64(monotonic_ns());
+        uint64_t stamp = htole64(start + seq * INTERVAL_NS);
         uint64_t sequence = htole64(seq);
         memcpy(packet, &stamp, sizeof(stamp));
         memcpy(packet + sizeof(stamp), &sequence, sizeof(sequence));

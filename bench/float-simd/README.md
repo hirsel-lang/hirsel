@@ -10,16 +10,6 @@ source and destination extents. The 257-element slice begins at offset one.
 `fma` takes the argument count as runtime input to prevent constant folding.
 Run the executable with no arguments. Its `closed` entry takes no grants.
 `entry` compares rounding and gradual underflow before and after a timed wait.
-The `float_simd_stored_oracle` Cranelift test links `entry/host.c` with the
-compiled guest and native runtime. The host sets MXCSR on x86-64 or FPCR on
-AArch64, runs the guest through `hirsel_core_os_run`, and checks that the
-host control word survives the call. The exit bits are subnormal and rounding
-failures at entry (bits 0 and 1) and after resumption (bits 2 and 3). Exit 16
-means the host control-word check failed.
-
-```sh
-tools/test-filter //:hirsel-core-program-tests-test-cranelift_source -- float_simd_stored_oracle --exact --nocapture
-```
 
 ## Pinned backend code generation
 
@@ -37,25 +27,10 @@ writes one native function taking four pointers. Combine `mul_add`,
 and `from_u64_lanes` at width 64 into one shared library. The shuffle probe
 takes the last lane from the other input. The two conversion probes compare
 packed lowering with explicit lane extraction. Link the Linux probe with libm.
-Production helper linkage is a separate experiment below.
 
 Run `python3 replay.py LIBRARY ../../core/front/fixtures/float-simd/words.jsonl`
 from this directory, adding `--clif` for Cranelift. The caller passes words and
 compares the bytes from the object. It performs no arithmetic or NaN repair.
-
-## Closed FMA linkage
-
-Build `//:hirsel-core-driver-example-float_closed_probe` and
-`//:hirsel-pack-example-drive`. Use a grant-free `main() -> Result[(), Exit]`
-returning `Ok(())` to build a control module with `--emit module`. It supplies
-the actual loader ABI and program-root signature. Prepare the [native FMA input](../../tools/buck2/README.md#native-input-for-the-rust-driver-and-float-tests).
-Build `toolchains//:baseline-fma` with
-`--show-full-output` and use the reported object as `soft.o`.
-Compile `closed_fma.c` to `probe.o` with `-O2 -march=x86-64-v2 -ffp-contract=off
--fno-builtin -fPIC`. Run `float_closed_probe CONTROL.mod OUTPUT.mod probe.o soft.o`
-then `drive OUTPUT.mod`. Run the same image on a baseline-only CPU or with
-`qemu-x86_64-static -cpu Nehalem`. The probe rejects host imports and checks the
-two cancellation residuals, overflow cancellation and signed underflow.
 
 ## Matched arithmetic measurements
 

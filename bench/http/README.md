@@ -33,19 +33,20 @@ validates Host and rejects duplicate Content-Length. Tokio+httparse is the
 minimal server floor with a static response and no Date. The service benchmark
 runs all three servers with Date.
 
-The service routes are `/plaintext`, `/json` and `/store`. Hirsel registers
-them in a std HTTP route table and builds the JSON document in the request's
-scratch region. Each server serializes JSON per request. For storage, each
-server sends one request to an in-process counter owner over loopback and gets
-the updated value back after durability.
-Hirsel uses a place-store read transaction and one write transaction per
-request, and replies to a group of requests after one `store.durable` covers
-its last commit. Hyper+Axum uses one SQLite read transaction and one write
-transaction with WAL and synchronous=FULL. Go reads its 16-byte counter record
-(value and complement) back from a fresh file, rewrites it in place and fsyncs
-before replying; a reopen refuses a torn record. All trial stores live on the
-same filesystem. The store route includes a short-lived local connection
-in every implementation.
+Hirsel and Go serve `/plaintext`, `/json` and exactly one durable GET route.
+Each trial starts with a fresh counter on the same filesystem. Each request
+uses a short-lived loopback connection to the counter owner for one read
+and one update. Hirsel uses Store transactions. Go reads and rewrites a
+16-byte value and complement and refuses torn records on reopen.
+
+| Server option | Load client route | Durability before any reply |
+|---|---|---|
+| default | `-route store/fsync-per-tx` | One Store durability barrier or file sync per transaction |
+| `--group-commit` | `-route store/group-commit` | One barrier or sync covering up to 64 queued transactions |
+
+Record the full route with every result and compare only identical routes.
+The other mode and the unqualified `/store` route are unavailable. Exclude
+peers that do not implement the selected contract.
 
 The client schedules arrivals at fixed intervals across 64 HTTP/1.1
 connections and starts each timer at the scheduled send. Each sweep and tail

@@ -4,8 +4,8 @@
 crate already in the root `Cargo.lock`. Each case runs as a child process per arm, with the
 same corpus and the same fold over the outputs:
 
-- `hirsel/`: the Hirsel arm (`core-std-hirsel`), built `--backend llvm --release --debug-lines on`
-  by the pinned compiler, with its detached DWARF in the kit's `.hirsel-debug/`.
+- `hirsel/`: the Hirsel arm (`core-std-hirsel`), built by the pinned compiler
+  with `hirsel build bench/core-std/hirsel --release -o KIT/core-std-hirsel`.
 - The SOTA Rust arm (`core-std-sota`) is a frozen offline control at
   `1163d25ed7fd1151459fc48aa21dac0392a6eb7f` (pinned in `control.json`), built with cargo from vendored crates. CRC32C and the
   WebSocket mask are short inline Rust, as the audit specifies.
@@ -54,24 +54,41 @@ and MAD.
 `/usr/bin/time -f %M` for peak RSS. `--counter callgrind` adds Callgrind `Ir` and
 `--counter perf` adds `instructions:u` and `cycles:u`. It exits 1 when the median paired change
 exceeds a budget: instructions +1.5% (`--instructions-budget-pct`), wall +100%
-(`--wall-budget-pct`) and RSS +10% and 2 MiB (`--rss-budget-pct`), or when the builds did
-different work. Grant it a host policy whose `time` profile runs `/usr/bin/time` with
+(`--wall-budget-pct`) and RSS +10% with a 256 KiB noise floor
+(`--rss-budget-pct`). RSS must exceed both thresholds. The four RESULT
+numbers must match within each arm and across builds, including checksum and
+extra. The report includes a seeded 95% bootstrap interval for each median
+paired change (1,000 draws of whole pairs, seed 42). Grant it a host policy whose `time` profile runs `/usr/bin/time` with
 `-f %M` and the rest of the arguments, and whose `base` and `head` labels name the kits:
 
     hirsel run core/programs/core_std_bench --dir WORK --grant Stdout --grant Stderr \
       --grant Tasks --grant 'Exec=POLICY time' -- compare base-kit head-kit --counter callgrind \
       --samples 3 --only utf8-validate,zstd-decode
 
-`.github/workflows/perf-budget.yml` runs this gate on pull requests.
+Use `compare --self-aa KIT --full` with the `base` label pointing at KIT to
+calibrate the gate. Both arms execute the same image. The report counts
+individual pairs over budget and case-level false alarms. Invalid cases
+still fail the command. An unfiltered comparison runs the manifest.
+`--full` requires all 66 distinct rows and rejects `--only`.
+
+For allocation trials, link both arms against the allocation-count runtime
+and `core/tools/measurement_allocation_count.c` with `-Wl,--wrap=write`.
+`--allocations` requires the cumulative `BENCH_ALLOCATIONS READY` and
+`BENCH_ALLOCATIONS DONE` markers on stderr. The gate checks their difference
+with zero slack whenever present and rejects unstable or one-sided counts.
+Keep these instrumented trials separate from ordinary timing runs.
 
 ### Native latency cases
 
 Use `core-std-bench compare BASE HEAD --only readers-equal,readers-promoted,fees-boundary,fees-mixed,prepared-routes`
 with two kits that contain these cases. They have no frozen SOTA counterpart.
-Default rows and budgets stay unchanged. For example, with the kit's two-byte
+With the kit's two-byte
 gate file, `./core-std-hirsel fees-mixed 65536 fill` prints the usual region and
 result, plus `TAIL samples operations_per_sample p99_ns`. Nearest-rank p99
-covers one whole sample. DONE includes loop bookkeeping and validation.
+covers one whole sample. After timing, each run emits `BIN ns count` for
+every distinct duration. The harness checks the weights and p99 against
+TAIL, merges bins across rounds and checks pooled p99 against the wall
+budget. Multiple rounds require bins. DONE includes loop bookkeeping and validation.
 RESULT size counts operations and its checksum stays deterministic.
 
 - Each of 4096 reader samples calls the selective scheduler on a complete

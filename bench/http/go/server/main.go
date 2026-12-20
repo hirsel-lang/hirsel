@@ -20,7 +20,31 @@ type message struct {
 	Message string `json:"message"`
 }
 
-func serveStore(listener net.Listener, c *counter) error {
+func serveStore(listener net.Listener, c *counter, limit int) error {
+	pending := make(chan net.Conn, 64)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for first := range pending {
+			batch := []net.Conn{first}
+		drain:
+			for len(batch) < limit {
+				select {
+				case conn, ok := <-pending:
+					if !ok {
+						break drain
+					}
+					batch = append(batch, conn)
+				default:
+					break drain
+				}
+			}
+			if err := commitBatch(c, batch); err != nil {
+				log.Println(err)
+			}
+		}
+	}()
+	defer func() { close(pending); <-done }()
 	for {
 		client, err := listener.Accept()
 		if err != nil {
@@ -33,17 +57,31 @@ func serveStore(listener net.Listener, c *counter) error {
 			client.Close()
 			continue
 		}
-		value, err := c.increment()
-		if err != nil {
-			log.Println(err)
-		} else {
-			var reply [8]byte
-			binary.LittleEndian.PutUint64(reply[:], uint64(value))
-			client.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			client.Write(reply[:])
-		}
-		client.Close()
+		pending <- client
 	}
+}
+
+func commitBatch(c *counter, batch []net.Conn) error {
+	defer func() {
+		for _, conn := range batch {
+			conn.Close()
+		}
+	}()
+	values := make([]uint64, len(batch))
+	for i := range batch {
+		value, err := c.increment(i == len(batch)-1)
+		if err != nil {
+			return err
+		}
+		values[i] = value
+	}
+	for i, client := range batch {
+		var reply [8]byte
+		binary.LittleEndian.PutUint64(reply[:], values[i])
+		client.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		client.Write(reply[:])
+	}
+	return nil
 }
 
 func storeValue(address string) (uint64, error) {
@@ -92,9 +130,20 @@ func observeAllocations(file *os.File) {
 
 func main() {
 	runtime.GOMAXPROCS(1)
-	bulkMode := len(os.Args) == 3 && os.Args[2] == "--bulk"
-	if len(os.Args) != 2 && !bulkMode {
-		log.Fatal("expected a fresh counter path and an optional --bulk")
+	if len(os.Args) < 2 {
+		log.Fatal("expected a fresh counter path")
+	}
+	bulkMode := false
+	route, limit := "/store/fsync-per-tx", 1
+	for _, flag := range os.Args[2:] {
+		switch flag {
+		case "--bulk":
+			bulkMode = true
+		case "--group-commit":
+			route, limit = "/store/group-commit", 64
+		default:
+			log.Fatalf("unknown flag %q", flag)
+		}
 	}
 	store, err := createCounter(os.Args[1])
 	if err != nil {
@@ -106,7 +155,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer place.Close()
-	go func() { log.Fatal(serveStore(place, store)) }()
+	go func() { log.Fatal(serveStore(place, store, limit)) }()
 	placeAddress := place.Addr().String()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /plaintext", func(w http.ResponseWriter, _ *http.Request) {
@@ -132,7 +181,7 @@ func main() {
 			w.Write(bulk)
 		})
 	}
-	mux.HandleFunc("GET /store", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET "+route, func(w http.ResponseWriter, _ *http.Request) {
 		value, err := storeValue(placeAddress)
 		if err != nil {
 			log.Println(err)

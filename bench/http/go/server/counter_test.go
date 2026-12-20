@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,7 +20,7 @@ func TestCounterReopensAfterCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	for want := uint64(1); want <= 3; want++ {
-		if got, err := c.increment(); err != nil || got != want {
+		if got, err := c.increment(true); err != nil || got != want {
 			t.Fatalf("increment %d = %d, %v", want, got, err)
 		}
 	}
@@ -28,7 +30,7 @@ func TestCounterReopensAfterCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer again.Close()
-	if got, err := again.increment(); err != nil || got != 4 {
+	if got, err := again.increment(true); err != nil || got != 4 {
 		t.Fatalf("increment after reopen = %d, %v, want 4", got, err)
 	}
 	if _, err := createCounter(path); !errors.Is(err, os.ErrExist) {
@@ -78,7 +80,7 @@ func serve(t *testing.T, file *gatedFile) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { listener.Close() })
-	go serveStore(listener, &counter{file: file})
+	go serveStore(listener, &counter{file: file}, 1)
 	return listener.Addr().String()
 }
 
@@ -114,5 +116,36 @@ func TestStoreSendsNothingWhenFsyncFails(t *testing.T) {
 	file := &gatedFile{record: encode(0), synced: synced, fail: errors.New("EIO")}
 	if value, err := storeValue(serve(t, file)); err == nil {
 		t.Fatalf("store replied %d after a failed fsync", value)
+	}
+}
+
+func TestGroupCommitsOnceBeforeAnyReply(t *testing.T) {
+	file := &gatedFile{record: encode(0), synced: make(chan struct{})}
+	var clients, peers []net.Conn
+	for i := 0; i < 64; i++ {
+		client, peer := net.Pipe()
+		clients = append(clients, client)
+		peers = append(peers, peer)
+		defer peer.Close()
+	}
+	done := make(chan error, 1)
+	go func() { done <- commitBatch(&counter{file: file}, clients) }()
+	select {
+	case file.synced <- struct{}{}:
+	case <-time.After(time.Second):
+		t.Fatal("no group sync before replies")
+	}
+	if got, err := decode(file.record[:]); err != nil || got != 64 {
+		t.Fatalf("sync covered %d, %v", got, err)
+	}
+	for i, peer := range peers {
+		peer.SetReadDeadline(time.Now().Add(time.Second))
+		var bytes [8]byte
+		if _, err := io.ReadFull(peer, bytes[:]); err != nil || binary.LittleEndian.Uint64(bytes[:]) != uint64(i+1) {
+			t.Fatalf("reply %d: %x, %v", i, bytes, err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

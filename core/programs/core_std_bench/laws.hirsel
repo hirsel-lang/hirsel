@@ -1,6 +1,8 @@
 fn s(ns: u64, instructions: u64, rss: u64) -> Sample {
     Sample(
         ns: ns,
+        allocations: Some(11),
+        tail: None,
         result: [56, 4096, 7, 9],
         rss_kib: Some(rss),
         instructions: Some(instructions),
@@ -96,13 +98,13 @@ fn compare_fails_rss_bloat_alone() -> Result[(), ()] {
         return Error(())
     }
     assert(failed(past))
-    // On a small base the 2 MiB slack absorbs page-level noise and one KiB past it fails.
+    // On a small base the 256 KiB floor absorbs page-level noise and one KiB past it fails.
     let Ok(
         noise,
     ) = judge(
         "zstd-decode",
-        three(s(1000, 1000000, 4096)),
-        three(s(1000, 1000000, 6144)),
+        three(s(1000, 1000000, 1024)),
+        three(s(1000, 1000000, 1280)),
         defaults(),
     ) else {
         return Error(())
@@ -112,8 +114,8 @@ fn compare_fails_rss_bloat_alone() -> Result[(), ()] {
         grown,
     ) = judge(
         "zstd-decode",
-        three(s(1000, 1000000, 4096)),
-        three(s(1000, 1000000, 6145)),
+        three(s(1000, 1000000, 1024)),
+        three(s(1000, 1000000, 1281)),
         defaults(),
     ) else {
         return Error(())
@@ -316,5 +318,94 @@ fn cases_select_known_ids_and_scale_to_at_least_one_iteration() -> Result[(), ()
     assert(result.is_err(cases.select(all, unknown)))
     assert(cases.scaled(all[0], 10) == 87 && cases.scaled(all[0], 0) == 1)
     assert(result.is_err(cases.parse("[{\"id\":\"x\",\"iters\":1,\"parity\":\"bitwise\"}]")))
+    Ok(())
+}
+
+@test
+fn fifty_percent_rss_growth_and_any_result_drift_fail() -> Result[(), ()] {
+    let base = three(s(100, 100, 3072))
+    let grown = result.unwrap(judge("leak", base, three(s(100, 100, 4608)), defaults()))
+    assert(failed(grown) && option.unwrap(metric(grown, "rss_kib")).failed)
+    for i in 0u64 .. 4u64 {
+        let mut changed = s(100, 100, 3072)
+        changed.result[i] += 1
+        assert(result.is_err(judge("drift", base, three(changed), defaults())))
+    }
+    Ok(())
+}
+
+@test
+fn allocation_budget_refuses_one_extra_allocation_and_incomplete_counts() -> Result[(), ()] {
+    let mut x = s(100, 100, 1024)
+    x
+        .allocations = result
+        .unwrap(protocol.allocations(
+        "BENCH_ALLOCATIONS READY 3\nBENCH_ALLOCATIONS DONE 14\n1024\n",
+    ))
+    let base = three(x)
+    assert(x.allocations == Some(11u64))
+    x.allocations = Some(12)
+    let j = result.unwrap(judge("alloc", base, three(x), defaults()))
+    assert(failed(j) && option.unwrap(metric(j, "allocations")).failed)
+    x.allocations = None
+    assert(result.is_err(judge("alloc", base, three(x), defaults())))
+    assert(result.is_err(protocol.allocations("BENCH_ALLOCATIONS READY 1\n")))
+    assert(result.is_err(protocol.allocations("BENCH_ALLOCATIONS DONE 1\n")))
+    assert(result
+        .is_err(protocol.allocations("BENCH_ALLOCATIONS READY 2\nBENCH_ALLOCATIONS DONE 1\n")))
+    Ok(())
+}
+
+fn timed(lines: String) -> Sample {
+    let mut x = s(100, 100, 1024)
+    let r = result.unwrap(protocol.parse_run(lines))
+    x.tail = clone(r.tail)
+    x
+}
+
+@test
+fn tail_is_validated_pooled_and_budgeted() -> Result[(), ()] {
+    let r = result.unwrap(protocol.parse_run("DONE 123\nTAIL 2 8 12\nRESULT 2 16 7 0\n"))
+    assert(
+        option.unwrap(clone(r.tail)).p99_ns == 12
+            && result.is_ok(protocol.require_arm("fees", "a", r, 2)),
+    )
+    assert(result.is_err(protocol.parse_run("TAIL 1 1 0\n")))
+    assert(result.is_err(protocol.parse_run("TAIL 2 1 3\nBIN 5 2\n")))
+    assert(result.is_err(protocol.parse_run("TAIL 2 1 3\nBIN 3 1\n")))
+    assert(result.is_err(protocol.parse_run("TAIL 1 1 1\nTAIL 1 1 1\n")))
+    let fast = timed("TAIL 100 1 10\nBIN 10 100\n")
+    let slow = timed("TAIL 100 1 90\nBIN 10 96\nBIN 90 4\n")
+    let base = three(fast)
+    let head: List[Sample] = [clone(fast), clone(fast), clone(slow)]
+    let j = result.unwrap(judge("tail", base, head, defaults()))
+    let t = option.unwrap(j.tail)
+    assert(failed(j) && t.failed && t.samples == 300 && t.base_ns == 10 && t.head_ns == 90)
+    let mut out = string.new()
+    push_judged(mut out, j)
+    assert(std.string.contains(out, "p99_ns  base 10  head 90"))
+    let mut b = std.json.builder()
+    write_judged(mut b, j)
+    assert(std.string.contains(std.json.finish_builder(take b), "\"p99_ns\""))
+    Ok(())
+}
+
+@test
+fn full_set_rejects_empty_truncated_and_duplicate_rows() -> Result[(), ()] {
+    assert(result.is_err(cases.parse("[]")))
+    let row = "{\"id\":\"x\",\"iters\":1,\"parity\":\"checksum\"}"
+    assert(result.is_err(cases.parse("[\(row),\(row)]")))
+    let mut manifest = string.from("[")
+    for i in 0u64 .. 66u64 {
+        if i != 0 {
+            string.push(mut manifest, ",")
+        }
+        string.push(mut manifest, "{\"id\":\"case-\(i)\",\"iters\":1,\"parity\":\"checksum\"}")
+    }
+    string.push(mut manifest, "]")
+    let all = result.unwrap(cases.parse(manifest))
+    let selected = result.unwrap(cases.select(all, []))
+    assert(result.is_ok(cases.require_full(selected)))
+    assert(result.is_err(cases.require_full(list.slice(selected, 0, 65))))
     Ok(())
 }

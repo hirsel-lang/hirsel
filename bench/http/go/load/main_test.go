@@ -64,3 +64,17 @@ func TestSmallRoutesKeepTheirLimit(t *testing.T) {
 		t.Fatal("129-byte plaintext reply accepted")
 	}
 }
+
+func TestStoreRequiresExplicitDurability(t *testing.T) {
+	if _, ok := expect("store"); ok {
+		t.Fatal("unqualified store accepted")
+	}
+	for _, route := range []string{"store/fsync-per-tx", "store/group-commit"} {
+		if err := check(route, 2, "text/plain", []byte("42")); err != nil {
+			t.Fatalf("%s: %v", route, err)
+		}
+		if err := check(route, 1, "text/plain", []byte("0")); err == nil {
+			t.Fatal("accepted zero counter")
+		}
+	}
+}

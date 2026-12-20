@@ -42,7 +42,7 @@ var small = map[string]expectation{
 	"json": {"application/json", 128, func(body []byte) bool {
 		return string(body) == `{"message":"Hello, world"}`
 	}},
-	"store": {"text/plain", 128, func(body []byte) bool {
+	"store/fsync-per-tx": {"text/plain", 128, func(body []byte) bool {
 		value, err := strconv.ParseUint(string(body), 10, 64)
 		return err == nil && value > 0
 	}},
@@ -55,6 +55,9 @@ func expect(route string) (expectation, bool) {
 		bulk := payload.Bytes()
 		return expectation{"application/octet-stream", payload.Size,
 			func(body []byte) bool { return bytes.Equal(body, bulk) }}, true
+	}
+	if route == "store/group-commit" {
+		return small["store/fsync-per-tx"], true
 	}
 	e, known := small[route]
 	return e, known
@@ -146,6 +149,7 @@ func worker(t target, initial net.Conn, jobs <-chan time.Time, out chan<- sample
 }
 
 type result struct {
+	Route        string
 	Offered      int
 	Completed    int
 	OnTime       int
@@ -213,7 +217,7 @@ func run(t target, rate, seconds, warmup, workers int) (result, error) {
 			for _, previous := range connections {
 				previous.Close()
 			}
-			return result{}, err
+			return result{Route: t.path}, err
 		}
 		connections = append(connections, conn)
 	}
@@ -252,6 +256,7 @@ func run(t target, rate, seconds, warmup, workers int) (result, error) {
 	}
 	close(jobs)
 	r := <-done
+	r.Route = t.path
 	r.Offered, r.Dropped = offered, dropped
 	r.ClientCPU = float64(cpuTime()-cpu) / float64(time.Since(measured))
 	if r.Completed == 0 {
@@ -263,7 +268,7 @@ func run(t target, rate, seconds, warmup, workers int) (result, error) {
 func main() {
 	runtime.GOMAXPROCS(1)
 	address := flag.String("address", "", "loopback listener address")
-	route := flag.String("route", "", "plaintext, json, store or bulk")
+	route := flag.String("route", "", "plaintext, json, store/fsync-per-tx, store/group-commit or bulk")
 	rate := flag.Int("rate", 0, "fixed arrivals per second")
 	seconds := flag.Int("seconds", 0, "duration of the measured arrival schedule")
 	warmup := flag.Int("warmup", 0, "seconds of arrivals before the measured schedule, discarded")

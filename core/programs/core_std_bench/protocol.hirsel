@@ -2,7 +2,16 @@
 // `DONE <ns>` for its timed region, then `RESULT <iters> <bytes> <checksum> <extra>`, and
 // `DUMP <hex>` when asked to dump its output.
 
+pub type Tail {
+    samples: u64,
+    ops: u64,
+    p99_ns: u64,
+    bins: bench_stats.histogram.Histogram,
+    recorded: u64,
+}
+
 pub type Run {
+    tail: Option[Tail],
     /// DONE lines seen.
     regions: u64,
     /// Summed DONE nanoseconds.
@@ -48,7 +57,8 @@ fn number(s: String) -> Option[u64] {
 
 /// Reads a child's stdout.
 pub fn parse_run(stdout: String) -> Result[Run, String] {
-    let mut run = Run(regions: 0, ns: 0, result: list.new(), dump: None)
+    let mut run = Run(tail: None, regions: 0, ns: 0, result: list.new(), dump: None)
+    let mut tail: Option[Tail] = None
     let mut at = 0u64
     while true {
         let Some((line, next)) = std.string.next_line(stdout, at) else {
@@ -70,7 +80,44 @@ pub fn parse_run(stdout: String) -> Result[Run, String] {
             }
             run.regions += 1
             run.ns = int.saturating_add(run.ns, n)
+        } else if w[0] == "TAIL" {
+            if list.len(w) != 4 || option.is_some(tail) {
+                return Error("malformed or duplicate TAIL")
+            }
+            let (Some(n), Some(ops), Some(p99)) = (number(w[1]), number(w[2]), number(w[3])) else {
+                return Error("invalid TAIL counts")
+            }
+            if n == 0 || ops == 0 || p99 == 0 {
+                return Error("empty TAIL")
+            }
+            tail = Some(Tail(
+                samples: n,
+                ops,
+                p99_ns: p99,
+                bins: bench_stats.histogram.new(),
+                recorded: 0,
+            ))
+        } else if w[0] == "BIN" {
+            let Some(take previous) = replace(mut tail, None) else {
+                return Error("BIN without TAIL")
+            }
+            let mut t = take previous
+            if list.len(w) != 3 {
+                return Error("malformed BIN")
+            }
+            let (Some(value), Some(n)) = (number(w[1]), number(w[2])) else {
+                return Error("invalid BIN counts")
+            }
+            if n == 0 || n > t.samples - t.recorded {
+                return Error("invalid BIN weight")
+            }
+            bench_stats.histogram.record_n(mut t.bins, value, n)
+            t.recorded += n
+            tail = Some(take t)
         } else if w[0] == "RESULT" {
+            if list.len(run.result) != 0 || list.len(w) == 1 {
+                return Error("duplicate or empty RESULT")
+            }
             let mut fields: List[String] = list.new()
             for i in 1u64 .. list.len(w) {
                 list.push(mut fields, clone(w[i]))
@@ -84,6 +131,16 @@ pub fn parse_run(stdout: String) -> Result[Run, String] {
             run.dump = Some(take payload)
         }
     }
+    if let Some(t) = tail {
+        if t.recorded != 0
+            && (
+                t.recorded != t.samples
+                    || bench_stats.histogram.percentile(t.bins, 990) != Some(t.p99_ns)
+            ) {
+            return Error("TAIL does not match BIN counts or p99")
+        }
+    }
+    run.tail = take tail
     Ok(take run)
 }
 
@@ -122,6 +179,11 @@ pub fn require_arm(id: String, arm: String, r: Run, iters: u64) -> Result[List[u
     }
     if result[0] != iters {
         return Error("\(id) \(arm) ran \(result[0]) iterations, configured \(iters)")
+    }
+    if let Some(t) = r.tail {
+        if t.samples != iters || int.checked_mul(t.samples, t.ops) != Some(result[1]) {
+            return Error("\(id) \(arm) TAIL does not match RESULT")
+        }
     }
     Ok(take result)
 }
@@ -223,4 +285,41 @@ pub fn perf_counts(stderr: String) -> Option[(u64, u64)] {
         }
     }
     Some((instructions?, cycles?))
+}
+
+/// Instrumented runtimes write cumulative counts on stderr at both gate boundaries.
+pub fn allocations(stderr: String) -> Result[Option[u64], String] {
+    let mut start: Option[u64] = None
+    let mut delta: Option[u64] = None
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(stderr, at) {
+        at = next
+        let w = words(line)
+        if list.len(w) == 0 || w[0] != "BENCH_ALLOCATIONS" {
+            continue
+        }
+        if list.len(w) != 3 {
+            return Error("malformed BENCH_ALLOCATIONS")
+        }
+        let Some(n) = number(w[2]) else {
+            return Error("invalid allocation count")
+        }
+        if w[1] == "READY" && option.is_none(start) {
+            start = Some(n)
+        } else if w[1] == "DONE" && option.is_none(delta) {
+            let Some(first) = start else {
+                return Error("allocation DONE without READY")
+            }
+            if n < first {
+                return Error("allocation count decreased")
+            }
+            delta = Some(n - first)
+        } else {
+            return Error("unexpected allocation boundary")
+        }
+    }
+    if option.is_some(start) && option.is_none(delta) {
+        return Error("missing allocation DONE")
+    }
+    Ok(delta)
 }
