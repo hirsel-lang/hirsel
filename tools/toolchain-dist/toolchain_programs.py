@@ -793,14 +793,14 @@ _PLACE_STARTER_STD_STEMS = (
     'file', 'dir', 'io', 'sha256',
 )
 _PLACE_STARTER_TEMPLATES = (
-    ('hirsel_hcfg', 'crates/hirsel-cli/src/place_starter/hirsel.hcfg'),
-    ('app_hirsel', 'crates/hirsel-cli/src/place_starter/app.hirsel'),
-    ('auth_hirsel', 'crates/hirsel-cli/src/place_starter/auth.hirsel'),
-    ('main_hirsel', 'crates/hirsel-cli/src/place_starter/main.hirsel'),
-    ('tests_hirsel', 'crates/hirsel-cli/src/place_starter/tests.hirsel'),
-    ('web_index_html', 'crates/hirsel-cli/src/place_starter/web/index.html'),
-    ('web_session_js', 'crates/hirsel-cli/src/place_starter/web/session.js'),
-    ('web_app_js', 'crates/hirsel-cli/src/place_starter/web/app.js'),
+    ('hirsel_hcfg', 'compiler/hirsel-cli-args/place_starter/hirsel.hcfg'),
+    ('app_hirsel', 'compiler/hirsel-cli-args/place_starter/app.hirsel'),
+    ('auth_hirsel', 'compiler/hirsel-cli-args/place_starter/auth.hirsel'),
+    ('main_hirsel', 'compiler/hirsel-cli-args/place_starter/main.hirsel'),
+    ('tests_hirsel', 'compiler/hirsel-cli-args/place_starter/tests.hirsel'),
+    ('web_index_html', 'compiler/hirsel-cli-args/place_starter/web/index.html'),
+    ('web_session_js', 'compiler/hirsel-cli-args/place_starter/web/session.js'),
+    ('web_app_js', 'compiler/hirsel-cli-args/place_starter/web/app.js'),
 )
 _SECRET_TOOL_STD_STEMS = (
     'string-find', 'string-unicode', 'string', 'char', 'list', 'int',
@@ -810,7 +810,7 @@ _SECRET_TOOL_STD_STEMS = (
 
 
 def _place_templates_source(root_path):
-    lines = ['// Generated from crates/hirsel-cli/src/place_starter/.\n']
+    lines = ['// Generated from compiler/hirsel-cli-args/place_starter/.\n']
     for fn_name, rel in _PLACE_STARTER_TEMPLATES:
         data = (root_path / rel).read_bytes()
         escaped = ''.join(f'\\x{b:02x}' for b in data)

@@ -1,0 +1,126 @@
+@test
+fn only_the_local_caller_can_write(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+    let options = store.writer_opening(Memory, 16777216u64, store.default_settings())
+    let mut db = result.unwrap(store.memory(clock, random, options))
+    let mut declaration = store.declare(db, Migrate)?
+    let tables = schema(mut declaration)?
+    let _ = store.seal(mut db, take declaration)?
+    let tried = store.run(
+        mut db,
+        None,
+        tables,
+        fn(mut tx, h) -> Result[(), store.Error] {
+            let stranger = store.Caller(issuer: 2u8, subject: b"stranger")
+            if let Error(
+                Forbidden,
+            ) = put_note(mut tx, h, stranger, Edit(id: 42u32, text: "unauthorized")) {} else {
+                fail("the stranger wrote a note")
+            }
+            if let Some(_) = store.fetch(tx, h.notes, 42u32)? {
+                fail("the refused write changed the table")
+            }
+            let local = store.Caller(issuer: 2u8, subject: b"local")
+            let _ = result.unwrap(put_note(mut tx, h, local, Edit(id: 42u32, text: "hello")))
+            let Some(note) = store.fetch(tx, h.notes, 42u32)? else {
+                fail("the local write did not insert a note")
+            }
+            if note.owner != "local" || note.text != "hello" {
+                fail("the local write stored different data")
+            }
+            Ok(())
+        },
+    )?
+    if let Committed(_) = tried {} else {
+        fail("the test transaction did not commit")
+    }
+    store.close(take db)
+}
+
+// Serves the Place through the same `place_service`, `bind` and `register` as
+// `hirsel dev`, on a memory Store with a signing key made for this test, so it
+// needs no developer key file. A change that lets the wrong caller through the
+// request binding fails here even while the transaction test above passes.
+@test
+fn the_served_place_admits_only_the_local_caller(
+    clock: Clock,
+    random: Random,
+    net: Net,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), runner.fixture.CallError] waits {
+    let mut public: Bytes = list.with_capacity(32u64)
+    let Ok(key) = secret.sign_key(Ed25519, random, "sign(ed25519)", mut public) else {
+        fail("could not make a test signing key")
+    }
+    let mut keys = string.from(
+        "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"x\":\"",
+    )
+    std.base64.encode_url(mut keys, public, false)
+    string.push(mut keys, "\"}]}")
+    let signer = std.jwt.signer(EdDsa, random, take key)
+    let setup = place_setup(
+        runner.memory_backing(),
+        Current(0u64),
+        net,
+        tasks,
+        clock,
+        random,
+        trace_sink,
+        None,
+    )
+    let origin = result
+        .unwrap(std.http_origin.origin_policy([string.from("http://127.0.0.1")], false))
+    let Ok(config) = place_service(take setup, auth.verifier(keys, clock), take origin) else {
+        fail("the service configuration was refused")
+    }
+    let Ok(place) = runner.fixture.start(take config, 5000u64) else {
+        fail("the service did not start")
+    }
+    let budget = runner.client.worker_cost(SocketWorkers)
+    if let Ok(
+        _,
+    ) = runner.fixture.client(place, budget, Some(credential(signer, clock, "stranger")), 5000u64) {
+        fail("the service let a stranger open an editing session")
+    }
+    let mut local = runner.fixture.client(
+        place,
+        budget,
+        Some(credential(signer, clock, "local")),
+        5000u64,
+    )?
+    let notes_view = runner.fixture.query_entry(code.describe(notes), result.unwrap(note_slots()))
+    let watch = runner.fixture.subscribe(mut local, notes_view, (), 5000u64)?
+    let before = runner.fixture.seen_at(mut local, watch, 0u64, 5000u64)?
+    if list.len(before.rows) != 0u64 {
+        fail("the refused session changed the notes")
+    }
+    let edit = runner.fixture.emitting_entry(code.describe(write_note))
+    let wrote = runner.fixture.call(mut local, edit, Edit(id: 42u32, text: "hello"), 5000u32)?
+    let Returned(Ok(42u32)) = view wrote.answer else {
+        fail("the service refused the local caller's edit")
+    }
+    let after = runner.fixture.seen_at(mut local, watch, wrote.version, 5000u64)?
+    if list.len(after.rows) != 1u64 {
+        fail("the service did not read back exactly one note")
+    }
+    let Some(stored) = view after.rows[0u64].value else {
+        fail("the service read back a note without a value")
+    }
+    let note: Note = result.unwrap(std.codec.decode(std.codec.of(), stored))
+    if note.owner != "local" || note.text != "hello" {
+        fail("the service read back different data")
+    }
+    runner.fixture.close(take local)
+    let Ok(Stopped(None)) = runner.fixture.end(take place, 5000u64) else {
+        fail("the service did not shut down cleanly")
+    }
+    Ok(())
+}
+
+fn credential(signer: std.jwt.Signer, clock: Clock, subject: String) -> Bytes {
+    let expires = host.wall_ms(clock) / 1000u64 + 600u64
+    let mut token = string.new()
+    let claims = "{\"iss\":\"\(auth.LOCAL_ISSUER_URL)\",\"aud\":\"\(auth.LOCAL_AUDIENCE)\",\"sub\":\"\(subject)\",\"exp\":\(expires)}"
+    result.unwrap(std.jwt.sign_jwt(signer, mut token, claims))
+    string.into_bytes(take token)
+}
