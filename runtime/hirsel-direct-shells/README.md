@@ -212,7 +212,8 @@ Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Op 220
 takes a Net handle. Op 224 mode 4 and ops 232, 234, 236 and 239 require handle zero.
 Other op 224 modes ignore the handle. Op 237 takes a moved X25519 KeyShare.
 Op 233 takes a stream id or zero for live output and requires a zero
-operand. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
+operand. Op 240 takes a direct buffer pointer in modes 0 and 1 and a
+scalar mask in mode 2. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
 (data, length, capacity). Lists of strings or bytes contain descriptor
 pointers. TLS keys are borrowed Secret designations.
 
@@ -244,6 +245,32 @@ pointers. TLS keys are borrowed Secret designations.
 | 239 | 2 | finalizer_begin | p | 0 | 0 |
 | 239 | 3 | finalizer_end | p | 0 | 0 |
 | 239 | 4 | channel_sender | p | retained sender | 0 |
+| 240 | 0 | places.link_send | frame* | link status | 0 |
+| 240 | 1 | places.link_recv | out* | link status | 0 |
+| 240 | 2 | places.link_close | mask (1 in, 2 out, 3 both) | link status | 0 |
+| 240 | 3 | places.link_accept | room, out* | link status | 0 |
+| 240 | 4 | places.link_open | net, target*, base*, room, out* | link status | 0 |
+
+The global ELF function `hirsel_core_place_link_io` marks op 240. Modes
+0–2 take the run's link ordinal. Closing each half is idempotent and
+allocates nothing. Accept takes a ServingEntry issued by the trusted
+native startup through `hirsel_core_place_serving_bind(ctx, reader, intake)`.
+Ordinary Places grants cannot accept. Open takes a manager Places grant,
+a target containing the 41-byte birth and one policy byte, and a base
+covered by Net. The launcher checks the designation and base over
+`HIRSEL_PLACES`. Policy 0 checks scope only, 1 permits a same-process
+queue pair and 2 also permits a Unix stream passed by the launcher.
+
+Output buffers start empty. On success, open writes the ordinal, target
+birth and registration. Accept writes the ordinal, kind byte, registration
+and source byte, followed by the 41-byte birth for a child source. Ordinals
+and registrations are little-endian u64. Receive writes one frame.
+
+Link statuses in `value` are 0 success, 1 Public, 3 Gone, 4 Denied,
+5 Unavailable, 10 Busy, 20 Deadline and 21 TooLarge. These have zero
+`error` and `written`. Cancellation sets `status` to 1. Each end reserves
+`2 * room + 12288` bytes before issue. Capacity returns error 2 with
+requested and available bytes in `value` and `written` respectively.
 
 The global ELF function `hirsel_core_resource_io` marks support for op 239.
 The compiler lends the operand words for the call. A nonzero handle, null

@@ -1,0 +1,219 @@
+// A token can join two different runs in one process. Only waiting pairs
+// are indexed here. Each installed end owns one reference to the pair.
+const link_meetings: Inline[u64,2] = [0, 0]
+struct LinkMeeting {
+    next: u64, token: Inline[u64,2], expiry: u64, side: u64, refs: u64, room: u64
+}
+struct LinkQueue { first: u64, last: u64, count: u64, used: u64, closed: u64 }
+
+@private_kernel
+fn link_drain(queue: u64) noalloc {
+    let q = rt.borrow_mut(LinkQueue, queue)
+    while q.first != 0 {
+        let p = q.first
+        q.first = rt.load64(p)
+        c_void.free(p)
+    }
+    q.last = 0
+    q.count = 0
+    q.used = 0
+    q.closed = 1
+}
+
+@private_kernel
+fn link_unmeet(pair: u64) noalloc {
+    let mut slot = rt.global(link_meetings) + 8
+    while rt.load64(slot) != 0 && rt.load64(slot) != pair {
+        slot = rt.load64(slot)
+    }
+    if rt.load64(slot) != 0 {
+        rt.store64(slot, rt.load64(pair))
+    }
+}
+
+@private_kernel
+fn link_expire(pair: u64) noalloc {
+    let m = rt.borrow_mut(LinkMeeting, pair)
+    link_unmeet(pair)
+    m.expiry = 0
+    let a = pair + bytes[LinkMeeting]
+    link_drain(a)
+    link_drain(a + bytes[LinkQueue])
+    if m.refs == 0 {
+        c_void.free(pair)
+    }
+}
+
+@private_kernel
+fn link_meet(token: u64, side: u64, room: u64) -> u64 noalloc {
+    let table = rt.global(link_meetings)
+    let time = now(monotonic())
+    link_lock(table)
+    let mut pair = rt.load64(table + 8)
+    let mut found = 0
+    while pair != 0 {
+        let m = rt.borrow(LinkMeeting, pair)
+        let next = m.next
+        if time >= m.expiry {
+            link_expire(pair)
+        } else if same(token, pair + 8, 16) {
+            found = pair
+        }
+        pair = next
+    }
+    if found != 0 {
+        let m = rt.borrow_mut(LinkMeeting, found)
+        if side == 0 || m.side == 0 {
+            link_expire(found)
+            found = 0
+        } else if side == m.side {
+            found = 0
+        } else {
+            link_unmeet(found)
+            m.expiry = 0
+            m.refs = 2
+            if room < m.room {
+                m.room = room
+            }
+        }
+    } else {
+        found = c.calloc(1, bytes[LinkMeeting] + 2 * bytes[LinkQueue])
+        if found != 0 {
+            let m = rt.borrow_mut(LinkMeeting, found)
+            m.next = rt.load64(table + 8)
+            rt.store64(table + 8, found)
+            rt.copy(found + 8, token, 16)
+            m.side = side
+            m.expiry = time + 10000000000
+            m.refs = if side == 0 {
+                0
+            } else {
+                1
+            }
+            m.room = room
+        }
+    }
+    link_unlock(table)
+    found
+}
+
+@private_kernel
+fn link_abandon(token: u64) noalloc {
+    let ignored = link_meet(token, 0, 0)
+}
+
+@private_kernel
+fn link_queue(pair: u64, side: u64, sending: bool) -> u64 noalloc {
+    pair
+        + bytes[LinkMeeting]
+        + (
+            if (side == 1) == sending {
+                0
+            } else {
+                bytes[LinkQueue]
+            }
+        )
+}
+
+@private_kernel
+fn link_queue_close(pair: u64, side: u64, mask: u64, drop: bool) noalloc {
+    let table = rt.global(link_meetings)
+    link_lock(table)
+    if (mask & 1) != 0 {
+        link_drain(link_queue(pair, side, false))
+    }
+    if (mask & 2) != 0 {
+        let q = rt.borrow_mut(LinkQueue, link_queue(pair, side, true))
+        q.closed = 1
+    }
+    if drop {
+        let m = rt.borrow_mut(LinkMeeting, pair)
+        m.refs = m.refs - 1
+        if m.refs == 0 {
+            if m.expiry != 0 {
+                link_drain(link_queue(pair, side, true))
+                m.side = 0
+            } else {
+                c_void.free(pair)
+            }
+        }
+    }
+    link_unlock(table)
+}
+
+@private_kernel
+fn link_push(queue: u64, room: u64, buf: u64) -> u64 noalloc {
+    let q = rt.borrow_mut(LinkQueue, queue)
+    let n = rt.load64(buf + 8)
+    if q.closed != 0 {
+        3
+    } else if n > room {
+        21
+    } else if q.count >= 256 || q.used > room - n {
+        10
+    } else {
+        let p = c.calloc(1, 16 + n)
+        if p == 0 {
+            5
+        } else {
+            rt.store64(p + 8, n)
+            if n != 0 {
+                rt.copy(p + 16, rt.load64(buf), n)
+            }
+            if q.last == 0 {
+                q.first = p
+            } else {
+                rt.store64(q.last, p)
+            }
+            q.last = p
+            q.count = q.count + 1
+            q.used = q.used + n
+            0
+        }
+    }
+}
+
+@private_kernel
+fn link_local(ctx: u64, end: u64, buf: u64, sending: bool, site: u64) -> Outcome noalloc {
+    let e = rt.borrow(LinkEnd, end)
+    let pair = e.pair
+    let queue = link_queue(pair, e.side, sending)
+    let table = rt.global(link_meetings)
+    let mut code = 10
+    let mut frame = 0
+    while code == 10 && c.hirsel_core_poll_cancel(ctx, site) == 0u8 {
+        link_lock(table)
+        let m = rt.borrow(LinkMeeting, pair)
+        if m.expiry != 0 && now(monotonic()) >= m.expiry {
+            link_expire(pair)
+        }
+        let q = rt.borrow_mut(LinkQueue, queue)
+        if sending {
+            code = link_push(queue, m.room, buf)
+        } else if q.first != 0 {
+            frame = q.first
+            q.first = rt.load64(frame)
+            if q.first == 0 {
+                q.last = 0
+            }
+            q.count = q.count - 1
+            q.used = q.used - rt.load64(frame + 8)
+            code = 0
+        } else if q.closed != 0 {
+            code = 3
+        }
+        link_unlock(table)
+        if code == 10 {
+            link_pause(ctx, 0, 0)
+        }
+    }
+    if code == 10 {
+        cancelled()
+    } else if frame == 0 {
+        link_status(code)
+    } else {
+        let r = link_output(ctx, buf, frame + 16, rt.load64(frame + 8))
+        c_void.free(frame)
+        r
+    }
+}

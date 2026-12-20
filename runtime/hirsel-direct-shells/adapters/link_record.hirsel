@@ -1,0 +1,246 @@
+@private_kernel
+fn link_seal(data: u64, n: u64) -> u64 noalloc {
+    let fd = link_memfd()
+    let mut i = 0
+    if rt.sys_errno(fd) == 0 {
+        while i < n {
+            let rc = c.hirsel_core_host_write(fd, data + i, n - i)
+            if rc > 0 && rc <= n - i {
+                i = i + rc
+            } else if rt.sys_errno(rc) != 4 {
+                i = n + 1
+            }
+        }
+        if i == n && resolver_fcntl(fd, 1033, 15) == 0 {
+            fd + 1
+        } else {
+            let closed = c.hirsel_core_host_close(fd)
+            0
+        }
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn link_unseal(fd: u64, data: u64, n: u64) -> bool noalloc {
+    let stat = rt.stack_alloc(256, 8)
+    let seals = if apple() {
+        0
+    } else {
+        resolver_fcntl(fd, 1034, 0)
+    }
+    let mut ok = rt.sys_errno(seals) == 0
+        && (seals & 15) == 15
+        && c.hirsel_core_host_fstat(fd, stat) == 0
+        && stat_size(stat) == n
+    let mut i = 0
+    while ok && i < n {
+        let rc = c.hirsel_core_host_pread(fd, data + i, n - i, i)
+        if rc > 0 && rc <= n - i {
+            i = i + rc
+        } else if rt.sys_errno(rc) != 4 {
+            ok = false
+        }
+    }
+    ok
+}
+
+// Sealed records retain their slot and payload charge until the peer
+// consumes the right. Concurrent reads can only underestimate new bytes.
+@private_kernel
+fn link_settle(end: u64) noalloc {
+    let e = rt.borrow_mut(LinkEnd, end)
+    if e.count != 0 {
+        let unread = link_unread(e.right - 1)
+        let mut more = true
+        while more && e.count != 0 {
+            let row = end + bytes[LinkEnd] + 16 * e.first
+            if unread <= e.written - rt.load64(row) {
+                e.held = e.held - rt.load64(row + 8)
+                e.count = e.count - 1
+                e.first = (e.first + 1) & 255
+            } else {
+                more = false
+            }
+        }
+    }
+}
+
+@private_kernel
+fn link_write_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc {
+    let e = rt.borrow_mut(LinkEnd, end)
+    let fd = e.right - 1
+    let data = rt.load64(buf)
+    let n = rt.load64(buf + 8)
+    let msg = rt.stack_alloc(160, 8)
+    let header = rt.stack_alloc(16, 8)
+    let mut r = link_status(0)
+    link_settle(end)
+    while r.status == 0u8 && r.value == 0 && (e.count >= 256 || e.held > e.room - n) {
+        if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            r = cancelled()
+        } else if link_hung_up(fd) {
+            r = link_status(3)
+        } else {
+            link_pause(ctx, 0, 0)
+            link_settle(end)
+        }
+    }
+    let right = if r.status == 0u8 && r.value == 0 && n > 4096 {
+        link_seal(data, n)
+    } else {
+        0
+    }
+    let size = if right != 0 {
+        8
+    } else {
+        n + 8
+    }
+    rt.store64(
+        header,
+        if right != 0 {
+            n | 0x8000000000000000
+        } else {
+            n
+        },
+    )
+    rt.store64(header + 8, right - 1)
+    let mut sent = 0
+    while sent < size && r.status == 0u8 && r.value == 0 {
+        if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            r = cancelled()
+        } else {
+            let before = if e.count != 0 {
+                link_unread(fd)
+            } else {
+                0
+            }
+            let rc = if sent < 8 {
+                c.hirsel_core_host_send(
+                    fd,
+                    header + sent,
+                    8 - sent,
+                    header + 8,
+                    if sent == 0 && right != 0 {
+                        1
+                    } else {
+                        0
+                    },
+                    msg,
+                )
+            } else {
+                c.hirsel_core_host_send(fd, data + sent - 8, size - sent, 0, 0, msg)
+            }
+            if rc > 0 && rc <= size - sent {
+                sent = sent + rc
+                if e.count != 0 {
+                    let after = link_unread(fd)
+                    if after > before && after <= 0xffffffff {
+                        e.written = e.written + after - before
+                    }
+                }
+            } else if link_again(rc) {
+                link_pause(ctx, fd, 4)
+            } else {
+                r = link_status(3)
+            }
+        }
+    }
+    if right != 0 {
+        let closed = c.hirsel_core_host_close(right - 1)
+        if sent == size {
+            let row = end + bytes[LinkEnd] + 16 * ((e.first + e.count) & 255)
+            rt.store64(row, e.written)
+            rt.store64(row + 8, n)
+            e.held = e.held + n
+            e.count = e.count + 1
+        }
+    }
+    if sent != 0 && sent < size {
+        let stopped = c.hirsel_core_host_shutdown(fd, 1)
+    }
+    r
+}
+
+@private_kernel
+fn link_reset_read(end: u64) noalloc {
+    let e = rt.borrow_mut(LinkEnd, end)
+    link_dispose(end + rt.offset_of(LinkEnd, incoming))
+    c_void.free(e.staged)
+    e.staged = 0
+    e.header = 0
+    e.used = 0
+}
+
+// A cancelled receiver leaves the incomplete record attached to its end.
+// The next receive resumes at the same byte, including any installed right.
+@private_kernel
+fn link_read_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc {
+    let e = rt.borrow_mut(LinkEnd, end)
+    let fd = e.right - 1
+    let header = end + rt.offset_of(LinkEnd, header)
+    let right = end + rt.offset_of(LinkEnd, incoming)
+    let mut size = if e.used < 8 {
+        8
+    } else {
+        8 + e.header
+    }
+    let mut r = link_status(0)
+    while e.used < size && r.status == 0u8 && r.value == 0 {
+        if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            r = cancelled()
+        } else {
+            let rc = if e.used < 8 {
+                link_read(fd, header + e.used, 8 - e.used, right)
+            } else {
+                link_read(fd, e.staged + e.used - 8, size - e.used, 0)
+            }
+            if rc == 0 {
+                link_pause(ctx, fd, 1)
+            } else if rc > size - e.used {
+                if rc != 0xfffffffffffffffe {
+                    e.used = size
+                }
+                r = link_status(3)
+            } else {
+                e.used = e.used + rc
+                if e.used == 8 {
+                    let n = e.header & 0x7fffffffffffffff
+                    let sealed = e.header != n
+                    if n > 16777216
+                        || n > e.room
+                        || (sealed && n <= 4096)
+                        || sealed != (e.incoming != 0) {
+                        r = link_status(3)
+                    } else if n != 0 {
+                        e.staged = c.calloc(1, n)
+                        if e.staged == 0 {
+                            r = link_status(5)
+                        } else if !sealed {
+                            size = 8 + n
+                        } else if !link_unseal(e.incoming - 1, e.staged, n) {
+                            r = link_status(3)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if r.status == 0u8 {
+        if r.value == 0 {
+            r = link_output(ctx, buf, e.staged, e.header & 0x7fffffffffffffff)
+        } else if e.used != 0 {
+            let stopped = c.hirsel_core_host_shutdown(fd, 2)
+        }
+        link_reset_read(end)
+    }
+    r
+}
+
+@private_kernel
+fn link_hung_up(fd: u64) -> bool noalloc {
+    let row = rt.stack_alloc(8, 8)
+    rt.store64(row, fd)
+    c.hirsel_core_host_poll(row, 1, 0) == 1 && (rt.load16(row + 6) & 56) != 0
+}

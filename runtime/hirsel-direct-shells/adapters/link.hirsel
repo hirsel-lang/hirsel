@@ -1,0 +1,398 @@
+struct LinkEnd {
+    next: u64, ordinal: u64, room: u64, closed: u64, active: u64,
+    right: u64, pair: u64, side: u64,
+    written: u64, held: u64, first: u64, count: u64,
+    header: u64, incoming: u64, staged: u64, used: u64
+}
+
+@private_kernel
+fn link_empty(buf: u64) -> bool noalloc {
+    buf != 0 && rt.load64(buf + 8) == 0 && (rt.load64(buf + 16) == 0 || rt.load64(buf) != 0)
+}
+
+@private_kernel
+fn link_output(ctx: u64, buf: u64, data: u64, n: u64) -> Outcome noalloc {
+    let cap = rt.load64(buf + 16)
+    let mut r = link_status(0)
+    if n > cap {
+        let charge = (n + 7) & 0xfffffffffffffff8
+        let a = c.hirsel_core_grow_small_bytes(
+            ctx,
+            buf,
+            n,
+            charge,
+            0,
+            (cap + 7) & 0xfffffffffffffff8,
+        )
+        if a.first == 0 {
+            r = result(charge, 2, a.second)
+        }
+    }
+    if r.error == 0 {
+        if n != 0 {
+            rt.copy(rt.load64(buf), data, n)
+        }
+        rt.store64(buf + 8, n)
+    }
+    r
+}
+
+@private_kernel
+fn link_slot(service: u64, ordinal: u64) -> u64 noalloc {
+    let mut slot = service + rt.offset_of(LinkService, ends)
+    while rt.load64(slot) != 0 && rt.load64(rt.load64(slot) + 8) != ordinal {
+        slot = rt.load64(slot)
+    }
+    slot
+}
+
+// An in-flight operation pins the end across waits. The finalizer only
+// marks halves, wakes waiters and unlinks an idle, fully closed end.
+@private_kernel
+fn link_release(slot: u64, close: u64, done: u64) noalloc {
+    let end = rt.load64(slot)
+    if end != 0 {
+        let e = rt.borrow_mut(LinkEnd, end)
+        let mask = close & (3 - e.closed)
+        e.closed = e.closed | mask
+        e.active = e.active - done
+        let retire = e.closed == 3 && e.active == 0
+        if e.pair != 0 && (mask != 0 || retire) {
+            link_queue_close(e.pair, e.side, mask, retire)
+        }
+        if e.right != 0 && mask != 0 {
+            let stopped = c.hirsel_core_host_shutdown(e.right - 1, mask - 1)
+        }
+        if (e.closed & 1) != 0 && (e.active & 1) == 0 {
+            link_reset_read(end)
+        }
+        if retire {
+            rt.store64(slot, e.next)
+            link_dispose(end + rt.offset_of(LinkEnd, right))
+            c_void.hirsel_core_free(end, 12288 + 2 * e.room)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_place_links_drop(service: u64) noalloc {
+    let slot = service + rt.offset_of(LinkService, ends)
+    while rt.load64(slot) != 0 {
+        link_release(slot, 3, 0)
+    }
+    let mut i = 0
+    while i < 9 {
+        let packet = service + bytes[LinkService] + i * bytes[LinkPacket]
+        link_dispose(packet)
+        let body = packet + rt.offset_of(LinkPacket, body)
+        if i != 0 && rt.load8(body + 10) == 1 {
+            link_abandon(body + rt.load64(packet + 16) - 16)
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn link_frame(
+    ctx: u64,
+    service: u64,
+    id: u64,
+    buf: u64,
+    sending: bool,
+    site: u64,
+) -> Outcome noalloc {
+    let bit = if sending {
+        2
+    } else {
+        1
+    }
+    let n = rt.load64(buf + 8)
+    link_lock(service)
+    let end = rt.load64(link_slot(service, id))
+    let mut r = link_status(3)
+    if end != 0 {
+        let e = rt.borrow_mut(LinkEnd, end)
+        if (e.closed & bit) == 0 {
+            if sending && (n > e.room || n > 16777216) {
+                r = link_status(21)
+            } else if sending && n != 0 && (rt.load64(buf) == 0 || rt.load64(buf) + n < n) {
+                r = link_status(4)
+            } else if (e.active & bit) != 0 {
+                r = link_status(10)
+            } else {
+                e.active = e.active | bit
+                r = link_status(0)
+            }
+        }
+    }
+    link_unlock(service)
+    if r.value == 0 {
+        let e = rt.borrow(LinkEnd, end)
+        r = if e.pair != 0 {
+            link_local(ctx, end, buf, sending, site)
+        } else if e.right == 0 {
+            link_status(3)
+        } else if sending {
+            link_write_frame(ctx, end, buf, site)
+        } else {
+            link_read_frame(ctx, end, buf, site)
+        }
+        link_lock(service)
+        link_release(link_slot(service, id), 0, bit)
+        link_unlock(service)
+    }
+    r
+}
+
+@private_kernel
+fn link_install(
+    ctx: u64,
+    service: u64,
+    end: u64,
+    packet: u64,
+    birth: u64,
+    out: u64,
+) -> Outcome noalloc {
+    let e = rt.borrow_mut(LinkEnd, end)
+    let body = packet + rt.offset_of(LinkPacket, body)
+    let stamp = rt.stack_alloc(64, 8)
+    let mut n = 57
+    if birth == 0 {
+        e.side = 2
+        n = if rt.load8(body + 19) == 1 {
+            59
+        } else {
+            18
+        }
+        rt.store8(stamp + 8, rt.load8(body + 9))
+        rt.copy(stamp + 9, body + 11, n - 9)
+    } else {
+        e.side = 1
+        rt.copy(stamp + 8, birth, 41)
+        rt.copy(stamp + 49, body + 11, 8)
+    }
+    let mut r = link_status(0)
+    if rt.load8(body + 10) == 1 {
+        e.pair = link_meet(body + rt.load64(packet + 16) - 16, e.side, e.room)
+    } else {
+        let peer = rt.stack_alloc(16, 8)
+        if c.hirsel_core_host_peer(rt.load64(packet) - 1, peer) != 0 {
+            r = link_status(5)
+        } else {
+            e.right = rt.load64(packet)
+            rt.store64(packet, 0)
+        }
+    }
+    if r.value == 0 {
+        link_lock(service)
+        let s = rt.borrow_mut(LinkService, service)
+        s.last = s.last + 1
+        e.ordinal = s.last
+        e.next = s.ends
+        s.ends = end
+        rt.store64(stamp, e.ordinal)
+        link_unlock(service)
+        r = link_output(ctx, out, stamp, n)
+        if r.error != 0 {
+            link_lock(service)
+            link_release(link_slot(service, rt.load64(stamp)), 3, 0)
+            link_unlock(service)
+        }
+    }
+    r
+}
+
+@private_kernel
+fn link_exchange(
+    ctx: u64,
+    service: u64,
+    room: u64,
+    out: u64,
+    frame: u64,
+    deadline: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let accepting = frame == 0
+    let policy = if accepting {
+        2
+    } else {
+        rt.load8(frame + 7 + rt.load64(frame))
+    }
+    let packet = rt.stack_alloc(bytes[LinkPacket], 8)
+    rt.zero(packet, bytes[LinkPacket])
+    let mut end = 0
+    let mut r = link_status(0)
+    if policy != 0 {
+        let a = c.hirsel_core_alloc(
+            ctx,
+            0,
+            bytes[LinkEnd] + 4096,
+            8,
+            12288 + 2 * room,
+            room > 0x7fffffffffffe7ff,
+            0u8,
+        )
+        end = a.ptr
+        if end == 0 {
+            r = result(a.requested, 2, a.available)
+        } else {
+            rt.zero(end, bytes[LinkEnd])
+            rt.store64(end + rt.offset_of(LinkEnd, room), room)
+        }
+    }
+    if r.error == 0 {
+        if accepting {
+            let busy = service + rt.offset_of(LinkService, accepting)
+            if rt.atomic_cas64(busy, 0, 1, Acquire) != 0 {
+                r = link_status(10)
+            } else {
+                r = link_wait(ctx, service, 0, packet, 0, site)
+                link_unlock(busy)
+            }
+        } else {
+            r = link_issue(ctx, service, frame, 8 + rt.load64(frame), packet, deadline, site)
+        }
+        if r.status == 0u8 && r.value == 0 {
+            let body = packet + rt.offset_of(LinkPacket, body)
+            let tier = rt.load8(body + 10)
+            if !accepting && rt.load8(body + 9) != 0 {
+                r = link_status(rt.load8(body + 9))
+            } else if tier == 0 {
+                r = link_status(1)
+            } else if tier > policy {
+                if tier == 1 {
+                    link_abandon(body + 19)
+                }
+                r = link_status(5)
+            } else {
+                r = link_install(
+                    ctx,
+                    service,
+                    end,
+                    packet,
+                    if accepting {
+                        0
+                    } else {
+                        frame + 21
+                    },
+                    out,
+                )
+                if r.value == 0 || r.error != 0 {
+                    end = 0
+                }
+            }
+        }
+        link_dispose(packet)
+        if end != 0 {
+            c_void.hirsel_core_free(end, 12288 + 2 * room)
+        }
+    }
+    r
+}
+
+@private_kernel
+fn link_open(ctx: u64, service: u64, handle: u64, args: u64, site: u64) -> Outcome noalloc {
+    let deadline = now(monotonic()) + 10000000000
+    let s = rt.borrow(LinkService, service)
+    let target = rt.load64(args + 8)
+    let base = rt.load64(args + 16)
+    let out = rt.load64(args + 32)
+    let mut r = link_status(4)
+    if target != 0
+        && rt.load64(target + 8) == 42
+        && rt.load64(target) != 0
+        && rt.load64(target) <= 0xffffffffffffffd5
+        && link_birth(rt.load64(target))
+        && rt.load8(rt.load64(target) + 41) <= 2
+        && base != 0
+        && rt.load64(base) != 0
+        && link_empty(out) {
+        let p = rt.load64(base)
+        let n = rt.load64(base + 8)
+        let tail = c.hirsel_core_place_tail(ctx, handle, s.fd, p, n, 0)
+        if tail != 0 {
+            r = link_route(ctx, rt.load64(args), p, n, site)
+            if r.status == 0u8 && r.value == 0 {
+                let frame = c.calloc(1, 71 + n + tail)
+                if frame == 0 {
+                    r = link_status(5)
+                } else {
+                    rt.store64(frame, 63 + n + tail)
+                    rt.store8(frame + 8, 12)
+                    rt.copy(frame + 21, rt.load64(target), 41)
+                    rt.store64(frame + 62, n)
+                    rt.copy(frame + 70, p, n)
+                    let size = c.hirsel_core_place_tail(ctx, handle, s.fd, p, n, frame + 70 + n)
+                    rt.store8(frame + 70 + n + size, rt.load8(rt.load64(target) + 41))
+                    if size == tail {
+                        r = link_exchange(
+                            ctx,
+                            service,
+                            rt.load64(args + 24),
+                            out,
+                            frame,
+                            deadline,
+                            site,
+                        )
+                    } else {
+                        r = link_status(4)
+                    }
+                    c_void.free(frame)
+                }
+            }
+        }
+    }
+    r
+}
+
+@private_kernel
+pub fn hirsel_core_place_link_io(
+    ctx: u64,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    let service = c.hirsel_core_place_links(ctx, 0)
+    if operand == 0 || mode > 4u8 {
+        link_status(4)
+    } else if mode == 2u8 {
+        if operand > 3 {
+            link_status(4)
+        } else {
+            if service != 0 {
+                link_lock(service)
+                link_release(link_slot(service, handle), operand, 0)
+                link_unlock(service)
+            }
+            link_status(0)
+        }
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if service == 0 {
+        link_status(
+            if mode < 2u8 {
+                3
+            } else {
+                4
+            },
+        )
+    } else if mode == 4u8 {
+        link_open(ctx, service, handle, operand, site)
+    } else if mode == 3u8 {
+        let entry = service + rt.offset_of(LinkService, serving)
+        let state = rt.atomic_load64(entry, Acquire)
+        let out = rt.load64(operand + 8)
+        if handle != entry || state < 2 || !link_empty(out) {
+            link_status(4)
+        } else if state != 3 {
+            link_status(5)
+        } else {
+            link_exchange(ctx, service, rt.load64(operand), out, 0, 0, site)
+        }
+    } else if mode == 1u8 && !link_empty(operand) {
+        link_status(4)
+    } else {
+        link_frame(ctx, service, handle, operand, mode == 0u8, site)
+    }
+}
