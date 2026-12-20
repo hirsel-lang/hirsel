@@ -182,8 +182,7 @@ fn history_rejects_bad_ack_and_distinguishes_both_recovery_outcomes(root: Dir) w
             == Error("durable acknowledgement has a different commit chain"),
     )
     assert(handle(d, d, AT, mut s, begin) == Error("previous operation is unresolved"))
-    let empty =
-        "{\"kind\":\"verify\",\"name\":\"A\",\"state\":{\"last\":0,\"chain\":0,\"rows\":{},\"blobs\":{},\"events\":{}}}"
+    let empty = "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\"META 0 0\"}"
     let lost = result.unwrap(handle(d, d, AT, mut s, empty))
     assert(string.contains(lost, "\"recovered_unacknowledged\":false"))
     assert(handle(d, d, AT, mut s, begin) == Ok("2"))
@@ -193,7 +192,7 @@ fn history_rejects_bad_ack_and_distinguishes_both_recovery_outcomes(root: Dir) w
         d,
         AT,
         mut s,
-        "{\"kind\":\"verify\",\"name\":\"A\",\"state\":{\"last\":2,\"chain\":2,\"rows\":{\"2\":7},\"blobs\":{\"2\":\"48651e4eedb76f55fbfb22cdfec66638450821f3d22d4d4d751fc6eff11e2ecd\"},\"events\":{\"0\":2}}}",
+        "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\"META 2 2\\nROW 2 7\\nBLOB 2 48651e4eedb76f55fbfb22cdfec66638450821f3d22d4d4d751fc6eff11e2ecd\\nEVENT 0 2\"}",
     ))
     assert(string.contains(recovered, "\"recovered_unacknowledged\":true"))
     if let Ok(_) = handle(d, d, AT, mut s, empty) {
@@ -220,4 +219,123 @@ fn bounded_history_matches_the_commit_and_trim_vector() {
         std.sha256.hex(string.as_bytes(state(h)))
             == "129788115b75277b7d9db9048896dd8fab8367a3fc422e78e3b1ed1fff4ffe0b",
     )
+}
+
+@test
+fn receipt_transfer_preserves_scope_and_waits_for_a_verified_terminal_record(root: Dir) waits {
+    let launch = result.unwrap(receipt_transfer("worker:/out", "dry/receipts", None))
+    assert(launch.path == "dry/receipts" && launch.dir == "receipts")
+    assert(
+        launch.args
+            == [
+                b"--recursive",
+                b"--times",
+                b"--include=*.json",
+                b"--exclude=*",
+                b"-e",
+                b"ssh -o BatchMode=yes -o ConnectTimeout=10",
+                b"--",
+                b"worker:/out/",
+                b".",
+            ],
+    )
+    assert(result.is_err(receipt_transfer("-bad", "out", None)))
+    assert(result.is_err(receipt_transfer("worker:/out", "../out", None)))
+    for terminal in ["complete", "failed"] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(root, mut name))
+        assert(transferred(d) == Ok(false))
+        let mut b = book()
+        let _ = result.unwrap(emit(d, AT, mut b, START))
+        assert(transferred(d) == Ok(false))
+        let _ = result.unwrap(emit(d, AT, mut b, "{\"kind\":\"\(terminal)\"}"))
+        assert(transferred(d) == Ok(true))
+        result.unwrap(std.file.remove(d, filename(1)))
+        assert(transferred(d) == Error("receipt chain failed at 00000002.json"))
+        result.unwrap(std.dir.remove_all(root, name))
+    }
+}
+
+@test
+fn schedules_keep_coincident_faults_and_the_final_sample() {
+    let dry = result.unwrap(plan("dry", 17, 55))
+    assert(string.contains(dry, "\"timeline\":[0,17,34,51,55,68,85,102,119,120]"))
+    assert(string.contains(dry, "\"crash_s\":[55],\"pressure_s\":[55]"))
+    assert(result.is_err(plan("dry", 4, 35)))
+    assert(result.is_err(plan("dry", 5, 111)))
+    for mode in ["control", "measured"] {
+        let days = if mode == "control" {
+            1u64
+        } else {
+            3u64
+        }
+        let raw = result.unwrap(plan(mode, 20, 35))
+        region r {
+            let doc = result.unwrap(std.json.parse(r, raw))
+            let p = result.unwrap(field(doc, "profile"))
+            let events = result.unwrap(field(p, "required_events"))
+            assert(integer(events, "sigkill") == Ok(days * 12))
+            assert(integer(events, "enospc") == Ok(days))
+            let Arr(steps) = result.unwrap(field(doc, "timeline")) else {
+                fail("missing timeline")
+            }
+            assert(seq.len(steps) == days * 720 + 1)
+            let mut i = 0u64
+            for t in steps {
+                assert(std.json.as_u64(t) == Some(i * 120))
+                i += 1
+            }
+        }
+    }
+}
+
+@test
+fn post_reclaim_samples_match_live_files_and_nearest_rank_p99() {
+    let mut times: List[u64] = []
+    for i in 0u64 .. 100 {
+        list.push(mut times, 100 - i)
+    }
+    let raw = "{\"name\":\"B\",\"dump\":\"MEASURE 4 8192 0 0 2 3 2 3 8\\nPACK 7\\nRETIRED 8\",\"files\":[\"p-7\",\"p-8\",\"p-7.tmp\",\"MANIFEST.tmp\",\"j-2.end\",\"j-3\",\"j-8.end\",\"j-9\",\"m-5\",\"j-00\"],\"allocated_bytes\":32,\"latencies\":\(result.unwrap(as_json(times)))}"
+    region r {
+        let input = result.unwrap(std.json.parse(r, raw))
+        let answer = result.unwrap(measurement(input))
+        let actual = result.unwrap(std.json.parse(r, answer))
+        assert(integer(actual, "leases") == Ok(5))
+        assert(integer(actual, "retired_packs") == Ok(1))
+        assert(integer(actual, "m_files") == Ok(1))
+        assert(integer(actual, "debris") == Ok(5))
+        assert(string.contains(
+            answer,
+            "\"debris_paths\":[\"MANIFEST.tmp\",\"j-2.end\",\"j-9\",\"p-7.tmp\",\"p-8\"]",
+        ))
+        assert(float.eq(result.unwrap(number(actual, "space_amplification")), 8.0))
+        assert(float.eq(result.unwrap(number(actual, "p99_ms")), 99.0))
+        let empty = result.unwrap(std.json.parse(r, "{\"latencies\":[]}"))
+        assert(latency(empty) == Error("no acknowledgements for p99"))
+        let changes = result
+            .unwrap(std.json.parse(
+            r,
+            "{\"before\":{\"j-10\":0,\"j-8.end\":2,\"p-7.tmp\":1,\"other\":1},\"after\":{\"j-10\":9,\"j-8.end\":3}}",
+        ))
+        assert(
+            reclaimed(changes)
+                == Ok("{\"removed_store_files\":[\"p-7.tmp\"],\"repaired_journals\":[\"j-10\"]}"),
+        )
+    }
+}
+
+@test
+fn place_dumps_refuse_duplicate_keys_and_invalid_rows(root: Dir) waits {
+    let mut s = Session(run: empty_run(), receipts: book(), frozen: "", a: history(), b: history())
+    s.a.sent = 1
+    advance(mut s.a)
+    let blob = "BLOB 1 \(s.a.blobs[1])"
+    let valid = "META 1 1\nROW 1 4\nEVENT 0 1\n\(blob)"
+    let control = "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\(std.json.quote(valid))}"
+    assert(result.is_ok(handle(root, root, AT, mut s, control)))
+    for line in ["ROW 1 4", "EVENT 0 1", clone(blob), "UNKNOWN 0 1", "ROW 0 -1"] {
+        let dump = "\(valid)\n\(line)"
+        let raw = "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\(std.json.quote(dump))}"
+        assert(result.is_err(handle(root, root, AT, mut s, raw)))
+    }
 }

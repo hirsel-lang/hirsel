@@ -1,0 +1,91 @@
+fn receipt_transfer(
+    source: String,
+    destination: String,
+    agent: Option[String],
+) -> Result[Launch, String] {
+    if source == "" || string.starts_with(source, "-") || !std.path.is_valid(destination) {
+        return Error("expected a receipt source and a relative destination under the run parent")
+    }
+    let from = if string.ends_with(source, "/") {
+        clone(source)
+    } else {
+        "\(source)/"
+    }
+    let mut vars: List[(String, Bytes)] = []
+    if let Some(socket) = agent {
+        list.push(mut vars, ("SSH_AUTH_SOCK", string.into_bytes(clone(socket))))
+    }
+    Ok(Launch(
+        program: "rsync",
+        args: [
+            b"--recursive",
+            b"--times",
+            b"--include=*.json",
+            b"--exclude=*",
+            b"-e",
+            b"ssh -o BatchMode=yes -o ConnectTimeout=10",
+            b"--",
+            string.into_bytes(take from),
+            b".",
+        ],
+        env: take vars,
+        dir: "receipts",
+        path: clone(destination),
+        io: Streams(stdin: Discard, stdout: Discard, stderr: Discard),
+    ))
+}
+
+fn transferred(d: Dir) -> Result[bool, String] waits {
+    let mut run = empty_run()
+    let last = audit(d, "sync", true, mut run)?
+    Ok(last == "failed" || last == "complete")
+}
+
+fn pull_receipts(root: Dir, e: Exec, c: Clock, vars: Env, argv: Args) -> Result[(), String] waits {
+    if args.len(argv) != 2 {
+        return Error("usage: soak-sync SOURCE DESTINATION")
+    }
+    let source = option.unwrap(args.get(argv, 0))
+    let destination = option.unwrap(args.get(argv, 1))
+    let mut agent: Option[String] = None
+    if let Some(socket) = env.get(vars, "SSH_AUTH_SOCK") ?=> |_| "cannot read SSH_AUTH_SOCK" {
+        agent = Some(string.from(socket))
+    }
+    let launch = receipt_transfer(source, destination, agent)?
+    let d = std.dir.create_dir_all(root, destination) ?=> |_| "cannot create receipt directory"
+    loop {
+        let until = std.clock.deadline_after_ms(host.mono_ns(c), 45000)
+        let Spawned(take child, _, _, _) = exec.spawn(e, launch) ?=> |_| "cannot start rsync"
+        let mut proc = take child
+        let result = std.exec.run_until(mut proc, c, until, 0) ?=> |_| "cannot wait for rsync"
+        let Exited = result.stage else {
+            return Error("receipt sync timed out")
+        }
+        match result.termination {
+            Exited(0) => (),
+            Exited(code) => return Error("receipt sync failed with rsync exit \(code)"),
+            Signalled(sig) => return Error("receipt sync terminated by signal \(sig)"),
+        }
+        if transferred(d)? {
+            return Ok(())
+        }
+        host.wait_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 30000))
+            ?=> |_| "receipt sync interrupted"
+    }
+    Error("unreachable")
+}
+
+pub fn sync_receipts(
+    root: Dir,
+    e: Exec,
+    c: Clock,
+    vars: Env,
+    argv: Args,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = pull_receipts(root, e, c, vars, argv) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

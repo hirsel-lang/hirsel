@@ -39,7 +39,29 @@ systemd-run --user --unit=hirsel-store-soak-dry --wait --pipe --collect \
 
 The dry run takes about two minutes after warm-up. It runs a crash with one unacknowledged operation in flight and natural ENOSPC during a checkpoint. Change the crash offset with `--dry-crash`. Preserve each fault copy and both external acknowledgement ledgers under the run's `evidence/` directory. Use a fresh mount or empty Place B directory for the next run.
 
-Use `control` with a new run directory and remove `--wait --pipe` to run 24 hours independently of SSH. The detached unit emits its logs through `journalctl --user -u UNIT`. On the receiving host, copy atomic receipts every 30 seconds with `python3 tools/store-soak/sync_receipts.py --soak "$BIN/soak" USER@HOST:/absolute/run/receipts control/receipts`. Run `"$BIN/soak" check --live control/receipts` to verify the current prefix.
+Use `control` with a new run directory and remove `--wait --pipe` to run 24 hours independently of SSH. The detached unit emits its logs through `journalctl --user -u UNIT`.
+
+On the receiving host, build the native sync client from the checkout root. The Exec policy pins the host's rsync and restricts the transfer to JSON receipts under the run parent. Rebuild when that directory or the rsync image changes.
+
+```sh
+mkdir -p target "$RUN_PARENT"
+image=$(realpath "$(command -v rsync)")
+digest=$(sha256sum "$image" | cut -d' ' -f1)
+cat > target/soak-rsync.hcfg <<EOF
+exec_v1.Policy(profiles: [
+    ("rsync", Profile(image: "$image", sha256: "$digest", argv0: "rsync",
+        args: [[Lit("--recursive"), Lit("--times"), Lit("--include=*.json"), Lit("--exclude=*"),
+                Lit("-e"), Lit("ssh -o BatchMode=yes -o ConnectTimeout=10"), Lit("--"), Any, Lit(".")]],
+        env: [("SSH_AUTH_SOCK", Caller)], dirs: [("receipts", "$RUN_PARENT")])),
+])
+EOF
+"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+  --entry local/store_soak@1/main/sync_receipts --grant Clock --grant Stderr \
+  --grant Env=SSH_AUTH_SOCK --dir "$RUN_PARENT" --grant "Exec=target/soak-rsync.hcfg rsync" -o target/soak-sync
+target/soak-sync "--hirsel-exec=target/soak-rsync.hcfg rsync" USER@HOST:/absolute/run/receipts control/receipts
+```
+
+The client pulls every 30 seconds, checks the receipt chain after each successful transfer and stops on a verified `complete` or `failed` receipt. A broken chain or a transfer that fails or exceeds 45 seconds stops the client with an error. Run `"$BIN/soak" check --live control/receipts` from the run parent to evaluate the current prefix.
 
 After 24 hours, run `"$BIN/soak" freeze control/receipts envelopes.json` from the run parent. Use `measured --envelopes "$RUN_PARENT/envelopes.json"` to start a 72-hour run with the same executable, host and workload. Compare complete measured receipts with `"$BIN/soak" evaluate measured/receipts envelopes.json` from the run parent. Each full day includes two-hourly Place B crashes, isolated pressure at hour 12 and a sample every hour.
 
