@@ -9,6 +9,7 @@ tools/sdk-dist/build.sh "$sdk"
 # Check that the staged tests and their simulated filesystem cases actually ran.
 for law in evaluator/mcp_schema/http_defaults_have_a_separate_input_type \
     evaluator/mcp_schema/place_describe_generates_typed_entries \
+    evaluator/mcp_schema/place_client_files_match_runtime \
     sdk_describe/describe_launch_refuses_invalid_limits_and_grants \
     sdk_describe/http_fields_decode_runner_tuples \
     sdk_cli/scalar_bundle_budget sdk_cli/refuse_truncated_apple_inputs \

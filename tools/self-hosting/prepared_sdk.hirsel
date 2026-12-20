@@ -1,6 +1,4 @@
-// Native `hirsel sdk *` dispatch:
-// Delegates pure option/target/setting validation to `sdk_plan.plan`, then performs
-// Dir=. writes for `sdk rust-protocol` / `sdk ts-protocol` from `sdk_protocol_data`.
+// Native SDK dispatch shares the Describe decoder, generator and publisher with sdk-dist.
 
 fn sdk_write_dir_files(
     d: Dir,
@@ -47,9 +45,103 @@ fn sdk_check_browser_absent(
     }
 }
 
-pub fn serve(d: Dir, commands: List[table.Command], request: parse.Request) -> render.Output waits {
+fn output_path(d: Dir, path: String) -> Result[String, String] waits {
+    let rel = self_host.workspace_relative(d, path)?
+    let Some(clean) = sdk_plan.norm_rel(rel) else {
+        return Error("\(path): output path escapes Dir=.")
+    }
+    if !std.path.is_valid(clean) {
+        return Error("\(path): invalid SDK output path")
+    }
+    Ok(clone(clean))
+}
+
+fn describe_ts(
+    d: Dir,
+    opts: sdk_plan.PlaceOptions,
+    image: Bytes,
+    output: String,
+    dump: Option[String],
+) -> Result[(), String] waits {
+    let given = if opts.build.explicit_place { Some(opts.build.n_place) } else { None }
+    let allowance = sdk_plan.place_allowance(image, given)?
+    let args = sdk_describe.arguments(sdk_describe.Launch(
+        program: clone(opts.program),
+        n_place: allowance,
+        timeout_ms: opts.build.timeout_ms,
+        grants: clone(opts.build.exec_grants),
+    ))?
+    // A PlaceCapacity error is 20 bytes even when the requested region is smaller.
+    let (status, expired, raw, errors) = prepared_run.run_sealed_bounded(
+        d, image, args, b"", int.narrow(opts.build.timeout_ms), order.max(20u64, allowance), 65536,
+    ) ?=> |why| match why {
+        Other(27) => "Describe output exceeds capture limit",
+        _ => "cannot run Place Describe",
+    }
+    if expired {
+        return Error("Place Describe timed out after \(opts.build.timeout_ms) ms")
+    }
+    if status == 2 {
+        return Error(sdk_describe.place_error(raw))
+    }
+    if status != 0 {
+        return Error("Place Describe exited \(status): \(string.lossy_utf8(errors))")
+    }
+    let (manifest, http) = sdk_describe.render(raw, allowance)?
+    publish_ts(d, output, opts.browser, manifest, raw, dump, http)
+}
+
+fn serve_ts(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    opts: sdk_plan.PlaceOptions,
+) -> Result[render.Output, render.Output] waits {
+    let output = output_path(d, opts.output) ?=> |why| sdk_plan.err(why)
+    let dump = match opts.describe_out {
+        Some(path) => Some(output_path(d, path) ?=> |why| sdk_plan.err(why)),
+        None => None,
+    }
+    let mut notes = ""
+    let image = if let Ok(_) = prepared_run.readonly_dir(opts.program) {
+        let mut req = clone(opts.build.clean_req)
+        req.positional = Some(self_host.workspace_relative(d, opts.program) ?=> |why| sdk_plan.err(why))
+        let mut held: List[prepared_run.HeldFixture] = []
+        match driver.serve(d, t, launcher, commands, req, mut held) {
+            Emitted(take emission) => {
+                let driver.Emission(image: take img, notes: take detail, ..) = take emission
+                notes = take detail
+                take img
+            },
+            Shown(take out) => return Error(take out),
+            Handed(_) => return Error(sdk_plan.err("expected a Place executable")),
+        }
+    } else {
+        let req = view opts.build.clean_req
+        if !list.is_empty(req.options) {
+            let flag = view commands[req.command].options[req.options[0].option].names[0]
+            return Error(sdk_plan.err("\(flag) applies when building a program directory"))
+        }
+        dev_cli.read_image_bytes(d, opts.program) ?=> |why| sdk_plan.err(why)
+    }
+    describe_ts(d, opts, image, output, dump) ?=> |why| sdk_plan.err(why)
+    Ok(render.Output(status: 0, out: "", err: take notes))
+}
+
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
     match sdk_plan.plan(commands, request) {
         Error(out) => out,
+        Ok(PlaceTs(opts)) => match serve_ts(d, t, launcher, commands, opts) {
+            Ok(take out) => take out,
+            Error(take out) => take out,
+        },
         Ok(RustProtocol(out_dir: out_dir)) => {
             let mut files: List[(String, Bytes)] = list.new()
             list.push(mut files, ("protocol.rs", sdk_protocol_data.rust_protocol_rs()))
