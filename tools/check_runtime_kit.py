@@ -23,7 +23,7 @@ BASELINE = 'tools/runtime_kit_baseline.tsv'
 # The archive compiles the loader with these runtime and module dependencies.
 # The Cargo package also enables contained Wasm for the launcher.
 ROOTS = (
-    'hirsel-compiler', 'hirsel-core-ids', 'hirsel-core-layout', 'hirsel-core-rt', 'hirsel-distribution', 'hirsel-exec-helper', 'hirsel-host-tools',
+    'hirsel-compiler', 'hirsel-core-ids', 'hirsel-core-layout', 'hirsel-core-rt', 'hirsel-distribution', 'hirsel-host-tools',
     'hirsel-mod', 'hirsel-rt-host', 'hirsel-rt-kernel',
 )
 RUNTIME = 'hirsel-core-rt'

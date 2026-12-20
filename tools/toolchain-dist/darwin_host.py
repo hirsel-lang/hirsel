@@ -156,11 +156,9 @@ def file_class(relative):
     if relative == 'hirsel':
         return dict(filetype=MH_EXECUTE, dylibs={LIBSYSTEM, SYSTEM['CoreFoundation'], SYSTEM['Security']},
                     rpaths=[], init=None)
-    if relative in {'libexec/hirsel/store_retain', 'libexec/hirsel/prof', 'libexec/hirsel/pack_host'}:
-        # Host tools like the compiler: the system linker links their Rust
-        # main against the SDK (store_retain.link_darwin_host for the
-        # receiver, cargo for the profiler), and their allocator may register
-        # initializers.
+    if relative in {'libexec/hirsel/store_retain', 'libexec/hirsel/hirsel-precompile'}:
+        return dict(filetype=MH_EXECUTE, dylibs={LIBSYSTEM}, rpaths=[], init=None)
+    if relative in {'libexec/hirsel/prof', 'libexec/hirsel/pack_host'}:
         return dict(filetype=MH_EXECUTE, dylibs={LIBSYSTEM, SYSTEM['CoreFoundation'], SYSTEM['Security'], LIBICONV},
                     subset=True, rpaths=[], init=None)
     if re.fullmatch(rf'runtime/{re.escape(TARGET)}/[0-9a-f]{{64}}/hirsel-exec-helper', relative):
@@ -317,11 +315,13 @@ def build(output, work, archives):
     pack = (compiler.parent / 'libexec/hirsel/pack_host').resolve(strict=True)
     for binary in (compiler, pack):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
-    helper = 'hirsel-exec-helper'
-    run(['cargo', 'build', '--locked', '--profile', 'dist', '--target', TARGET,
-         '--jobs', '8', '-p', helper, '--bin', helper], cwd=ROOT, env=env)
-    helper_image = work / 'target' / TARGET / 'dist' / helper
-    run(['/usr/bin/codesign', '--force', '--sign', '-', helper_image])
+    # The native kit installs one content-addressed Exec image for this target.
+    helper_image, = (compiler.parent / 'runtime' / TARGET).glob('*/hirsel-exec-helper')
+    helpers = compiler.parent / 'libexec/hirsel'
+    retain = helpers / 'store_retain'
+    validator = helpers / 'hirsel-precompile'
+    for binary in (helper_image, retain, validator):
+        run(['/usr/bin/codesign', '--verify', '--strict', binary])
     # The profiler `hirsel prof` hands its jobs to; it alone links SQLite.
     profiler = 'hirsel-prof'
     run(['cargo', 'build', '--locked', '--profile', 'dist', '--target', TARGET,
@@ -367,13 +367,7 @@ def build(output, work, archives):
          *packages, *examples], env=install)
     run([compiler, 'toolchain-images', output], env=install)
     host = scratch / 'platform_main'
-    receiver = 'hirsel-store-retain'
-    run(['cargo', 'build', '--locked', '--profile', 'dist', '--target', TARGET,
-         '--jobs', '8', '-p', receiver, '--lib'], cwd=ROOT, env=env)
-    retain = scratch / 'store_retain'
-    run([sys.executable, programs.with_name('store_retain.py'), 'link', compiler, programs.with_name('product.hcfg'),
-         ROOT / 'core', work / 'target' / TARGET / 'dist' / 'libhirsel_store_retain.a',
-         kit, llvm / 'bin/llvm-ar', scratch, retain], env=install)
+    shutil.copy2(validator, output / 'libexec/hirsel/hirsel-precompile')
     run([sys.executable, programs, 'helpers', Path(__file__).with_name('product.hcfg'),
          output, ROOT / 'core/programs/platform', scratch, host, retain], env=install)
     run(['/usr/bin/codesign', '-v', '--strict', host])

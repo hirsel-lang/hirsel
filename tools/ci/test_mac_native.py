@@ -294,8 +294,6 @@ class DriverBuildTest(unittest.TestCase):
                         "contained,testing,memcheck,charge-observation,record")
             self.assertEqual(command[-4:], ["--features", features, "--crate-type", "staticlib"])
             target = "libhirsel_core_rt.a"
-        elif package == "hirsel-store-retain":
-            target = "libhirsel_store_retain.a"
         elif "--lib" in command:
             target = package
         else:
@@ -323,7 +321,7 @@ class DriverBuildTest(unittest.TestCase):
                    "HIRSEL_BIN": str(self.root / "hirsel"), "CARGO_TARGET_DIR": str(self.root / self.part)}
 
         (self.root / "libexec/hirsel").mkdir(parents=True)
-        for name in ("hirsel", "libexec/hirsel/pack_host", "libexec/hirsel/hirsel-fault-laws"):
+        for name in ("hirsel", "libexec/hirsel/pack_host", "libexec/hirsel/hirsel-fault-laws", "libexec/hirsel/store_retain"):
             (self.root / name).write_text(name)
             (self.root / name).chmod(0o500)
         (self.root / "toolchain").mkdir()
@@ -358,7 +356,7 @@ class DriverBuildTest(unittest.TestCase):
                     self.assertEqual(mac_native.main(), 0)
         expected = {
             "unit": {"launcher": "hirsel-cli-launcher", "grammar": "hirsel-cli-args"},
-            "tools": {"scripted_record": "libhirsel_core_rt.a", "libhirsel_store_retain.a": "libhirsel_store_retain.a"},
+            "tools": {"scripted_record": "libhirsel_core_rt.a"},
             "fault": {"fault-runtime.a": "libhirsel_core_rt.a"},
         }
         self.assertCountEqual(self.commands, [(part, target) for part, files in expected.items()
@@ -366,17 +364,12 @@ class DriverBuildTest(unittest.TestCase):
         inputs = self.root / "inputs"
         (inputs / "kit").mkdir(parents=True)
         (inputs / "kit/ld.lld").touch()
-        links = []
         helpers = []
 
         def assemble(command, **kwargs):
             if command[0] == "git":
                 return run(command, **kwargs)
-            if command[2] == "link":
-                self.assertEqual(command[3], self.bundle / "compiler")
-                self.assertEqual(command[6].read_text(), "tools libhirsel_store_retain.a")
-                links.append(command[-1])
-            elif command[2] == "helper":
+            if command[2] == "helper":
                 helpers.append((command[-2], command[-1].name))
                 command[-1].mkdir(exist_ok=True)
                 (command[-1] / command[-1].name).write_text(f"helper {command[-2]}")
@@ -416,7 +409,7 @@ class DriverBuildTest(unittest.TestCase):
             ("place-install", {name: f"pinned {name}" for name in llvm}),
             ("fault-install", {name: f"pinned {name}" for name in llvm}),
         ])
-        self.assertEqual(links, [self.bundle / "store-retain"])
+        self.assertEqual((self.bundle / "store-retain").read_text(), "libexec/hirsel/store_retain")
         self.assertEqual(install.call_args_list[0].args[0], self.bundle / "compiler")
         self.assertEqual(install.call_args_list[0].args[-1], self.bundle / "pack_host")
         self.assertEqual(install.call_args_list[1].args[0], self.bundle / "fault-compiler")
@@ -425,10 +418,9 @@ class DriverBuildTest(unittest.TestCase):
         self.assertCountEqual(helpers, [("platform_main", "platform-host"), ("supervisor", "supervisor"),
                                         ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),
                                         ("fleet_control", "fleet_control"), ("fleet_janitor", "fleet_janitor")])
-        files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()
-                 if name != "libhirsel_store_retain.a"}
+        files = {name: f"{part} {target}" for part, outputs in expected.items() for name, target in outputs.items()}
         files.update({"toolchain/launcher-shell": "shell", "compiler": "hirsel", "pack_host": "libexec/hirsel/pack_host",
-                      "fault-compiler": "libexec/hirsel/hirsel-fault-laws"})
+                      "fault-compiler": "libexec/hirsel/hirsel-fault-laws", "store-retain": "libexec/hirsel/store_retain"})
         files.update({name: f"pinned {name}" for name in llvm})
         for name, folder in (("platform_main", "platform-host"), ("supervisor", "supervisor"),
                              ("store_desk", "store_desk"), ("local_bucket", "local_bucket"),

@@ -48,6 +48,20 @@ slots() {
 
 file hirsel
 images=(hirsel "$lib" "$pq" toolchain/launcher-shell)
+for image in libexec/hirsel/{store_retain,hirsel-precompile}; do
+    test -x "$image"
+    llvm-objdump -h "$image" | grep -F "file format $format"
+    if [[ $target == darwin-* ]]; then
+        headers=$(llvm-objdump --macho --private-headers "$image")
+        grep -w "cmd LC_CODE_SIGNATURE" <<<"$headers"
+        test "$(awk '$1=="cmd" {cmd=$2} $1=="name" {print cmd, $2}' <<<"$headers")" = \
+            $'LC_LOAD_DYLINKER /usr/lib/dyld\nLC_LOAD_DYLIB /usr/lib/libSystem.B.dylib'
+    else
+        test -z "$(nm -u "$image")"
+        readelf -Whl "$image" | awk '/Type:/ {exe=$2=="EXEC"} /INTERP|DYNAMIC/ {dyn=1} END {exit !exe || dyn}'
+    fi
+    images+=("$image")
+done
 for c in std@1 builtin-schemas; do
     test "$(sha256sum "toolchain/$c.capture" | cut -d' ' -f1)" = "$(cat "toolchain/$c.sha256")"
 done

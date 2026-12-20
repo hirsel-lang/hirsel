@@ -405,6 +405,13 @@ class DistributionBuild(unittest.TestCase):
             pack = root / 'libexec/hirsel/pack_host'
             pack.parent.mkdir(parents=True)
             pack.write_bytes(b'pack')
+            retain = pack.with_name('store_retain')
+            retain.write_bytes(b'receiver')
+            validator = pack.with_name('hirsel-precompile')
+            validator.write_bytes(b'validator')
+            helper = root / 'runtime' / target / ('a' * 64) / 'hirsel-exec-helper'
+            helper.parent.mkdir(parents=True)
+            helper.write_bytes(b'exec')
             (root / 'compiler/hirsel-pin-source').mkdir(parents=True)
             (root / 'core').symlink_to(ROOT / 'core', target_is_directory=True)
 
@@ -416,9 +423,11 @@ class DistributionBuild(unittest.TestCase):
                 elif command[:2] == [mac / 'hirsel', 'build']:
                     command[command.index('-o') + 1].touch()
                 elif command[2:3] == ['helpers']:
+                    self.assertEqual(command[-1], retain)
                     command[-2].write_bytes(b'platform')
                 elif command[1] == 'std-product':
                     self.assertEqual(command[0], compiler)
+                    self.assertEqual(command[command.index('--exec-helper') + 1], helper)
                     archives = {slot: Path(command[command.index(f'--{slot}') + 1]).read_bytes()
                                 for slot in flavours}
                     installed.extend(install(mac, archives))
@@ -435,6 +444,7 @@ class DistributionBuild(unittest.TestCase):
                   patch.object(darwin_host, 'check'), patch.object(build, 'manifest')):
                 build.main()
             self.assertEqual((mac / 'libexec/hirsel/pack_host').read_bytes(), pack.read_bytes())
+            self.assertEqual((mac / 'libexec/hirsel/hirsel-precompile').read_bytes(), validator.read_bytes())
 
             compared = product('compare-runtimes', target, mac, transfer)
             self.assertEqual(compared.returncode, 0, compared.stderr)

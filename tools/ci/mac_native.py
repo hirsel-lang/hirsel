@@ -511,7 +511,7 @@ UNIT_TESTS = {"launcher": DRIVER, "grammar": "hirsel-cli-args"}
 LLVM_FILES = ("lib/libLLVM.23.1.dylib", "bin/ld.lld", "bin/llvm-ar", "bin/llvm-objcopy")
 DRIVER_PARTS = {
     "unit": tuple(UNIT_TESTS),
-    "tools": ("compiler", "pack_host", "scripted_record", "libhirsel_store_retain.a",
+    "tools": ("compiler", "pack_host", "scripted_record", "store-retain",
               *(Path(path).name for path in LLVM_FILES)),
     "fault": ("fault-compiler", "fault-runtime.a"),
 }
@@ -523,7 +523,7 @@ def native_driver_tools(env):
     compiler = Path(env["HIRSEL_BIN"])
     helpers = compiler.parent / "libexec/hirsel"
     tools = {"compiler": compiler, "pack_host": helpers / "pack_host",
-             "fault-compiler": helpers / "hirsel-fault-laws"}
+             "fault-compiler": helpers / "hirsel-fault-laws", "store-retain": helpers / "store_retain"}
     for path in tools.values():
         if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
             raise SystemExit(f"Invalid Mac driver executable: {path}")
@@ -553,12 +553,10 @@ def driver_cargo_outputs(part, env):
          "--features", "contained,testing,memcheck,charge-observation,record", "--crate-type", "staticlib"],
         check=True, env=env,
     )
-    subprocess.run(["cargo", "build", "--locked", "--profile", "checked",
-                    "-p", "hirsel-store-retain"], check=True, env=env)
     return {
         "compiler": tools["compiler"], "pack_host": tools["pack_host"],
         "scripted_record": checked / "libhirsel_core_rt.a",
-        "libhirsel_store_retain.a": checked / "libhirsel_store_retain.a",
+        "store-retain": tools["store-retain"],
         **{Path(path).name: Path(env["LLVM_SYS_231_PREFIX"]) / path for path in LLVM_FILES},
     }
 
@@ -606,7 +604,6 @@ def collect_driver_parts(parts, destination):
             if name in files:
                 raise SystemExit(f"Duplicate Mac driver file: {name}")
             files[name] = directory / name
-    archive = files.pop("libhirsel_store_retain.a")
     destination.mkdir(parents=True)
     for path in LLVM_FILES:
         files[path] = files.pop(Path(path).name)
@@ -617,11 +614,10 @@ def collect_driver_parts(parts, destination):
         # upload-artifact does not preserve executable permissions.
         if name not in ("scripted_record", "fault-runtime.a", LLVM_FILES[0]):
             output.chmod(0o755)
-    return archive
 
 
 def build_driver(destination, inputs, parts):
-    archive = collect_driver_parts(parts, destination)
+    collect_driver_parts(parts, destination)
     # The independently built parts must match the pinned installation whose
     # companion files will accompany both compilers on every shard.
     tools = native_driver_tools(os.environ)
@@ -639,14 +635,6 @@ def build_driver(destination, inputs, parts):
     linker = kit / "ld.lld"
     linker.unlink()
     linker.symlink_to(llvm / "bin/ld.lld")
-    run_timed(
-        "store-retain link",
-        ["python3", ROOT / "tools/toolchain-dist/store_retain.py", "link",
-         compiler, ROOT / "tools/toolchain-dist/product.hcfg", ROOT / "core",
-         archive, kit, llvm / "bin/llvm-ar",
-         parts / "store-retain-work", destination / "store-retain"],
-        check=True, env=dict(env, HIRSEL_JOBS="1"),
-    )
     with (tempfile.TemporaryDirectory(prefix="hirsel-ci-platform-host-") as scratch,
           ThreadPoolExecutor(max_workers=2) as seeds):
         work = Path(scratch)

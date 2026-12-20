@@ -39,7 +39,19 @@ An identical request verifies the kit digest and returns the receipt. An
 existing directory with a mismatched receipt or kit digest causes a refusal.
 
 Each bundle ships `hirsel-exec-helper` for the desktop targets of its runtime
-archives. The Linux build links those helpers with the pinned link kit. For
+archives. The same native build supplies the Store receiver and the bounded
+Wasm precompiler for each host. Before building a bundle with Buck, run
+`python3 tools/buck2/prepare.py` and then
+`tools/buck2/stage-helpers.sh /path/to/zig/libSystem.tbd` on Linux x86-64.
+Set `HIRSEL_BOOTSTRAP` to the standalone compiler, `HIRSEL_BOOTSTRAP_LIBRARIES`
+to its matching core and std directory and `HIRSEL_DARWIN_FRAMEWORKS` to the
+directory containing Security.tbd and CoreFoundation.tbd. Use LLVM 21, the
+native GNU driver and the AArch64 GNU cross-driver. Repeat staging when
+the compiler or helper sources change. Buck checks the kit compiler identity
+before installing the receiver. The three-target kit builder uses the same
+inputs and packages these helpers directly.
+
+For
 an embedded launch, read `exec_helper` from `hirsel env --json --target TARGET`
 and pass the absolute path in `hirsel_embed_config.exec_helper`. If a macOS
 app uses App Sandbox, copy the helper into the app as nested code, sign it with
@@ -414,12 +426,9 @@ installs the six standalone runtime archives and the embedded archive from
 `--runtime-archives`. The bundle ships `hirsel`, the linker and archive tools, and `lib/libLLVM.23.1.dylib` from the pinned
 tree, the runtimes, Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
 images, the toolchain packages and the helpers in `libexec/hirsel/`. The last two
-come from `toolchain_programs.py`, which Buck2's bundle runs too. The Mac's system
-linker links every host tool (`hirsel` and `libexec/hirsel/store_retain`) against the SDK.
-The link kit's stubs hold only the names a Hirsel program may import, so they link the
-programs the compiler builds and never a host tool. The Store retain Darwin import
-law links the compiled Store adapter and Core runtime against those stubs. The
-sync ban also scans the full Rust Store retain host archive. Every Mach-O is
+come from `toolchain_programs.py`, which Buck2's bundle runs too. The native kit supplies the signed Exec,
+precompile and Store images. The kit inspection checks the architecture,
+entry points and system imports before packaging. Every Mach-O is
 built with `MACOSX_DEPLOYMENT_TARGET` from `link_kit.DARWIN_FLOOR` and carries an
 ad-hoc signature. The bundle includes `notices/` and `hirsel-build.json` with the
 version, compiler, core package and notice digests. Its crate notices cover the compiler,
@@ -436,7 +445,7 @@ for any unpacked bundle. Each Mach-O's load commands must match its file class:
 | File | Linked libraries | LC_RPATH | Other |
 |---|---|---|---|
 | `hirsel` | libSystem, CoreFoundation, Security | none | |
-| `libexec/hirsel/store_retain` | a subset of the compiler's libraries | none | a host tool, linked like the compiler |
+| `libexec/hirsel/store_retain`, `libexec/hirsel/hirsel-precompile` | libSystem | none | cross-linked native helpers |
 | `bin/ld.lld` | libSystem, libc++, libz, `@rpath/libLLVM.23.1.dylib` | `@loader_path/../lib` | same bytes as the pinned tree |
 | `bin/llvm-ar`, `bin/llvm-objcopy` | libSystem, libc++, `@rpath/libLLVM.23.1.dylib` | `@loader_path/../lib` | same bytes as the pinned tree |
 | `lib/libLLVM.23.1.dylib` | libSystem, libc++, libz | none | id `@rpath/libLLVM.23.1.dylib`, same bytes as the pinned tree |

@@ -146,14 +146,10 @@ def host_inventory(product, target, files, registration, recipe):
     if not re.fullmatch(llvm_pattern, host['llvm_library'], re.ASCII):
         raise ValueError(f'{target}: invalid LLVM library path')
     roles = {role: set(paths) for role, paths in product['host_payload'].items()}
-    if target == 'x86_64-unknown-linux-gnu':
-        engine = 'libexec/hirsel/hirsel-precompile'
-        policy = 'libexec/hirsel/store-precompile.hcfg'
-        if policy not in files or files[policy] & 0o111:
-            raise ValueError(f'{target}: missing or executable Store policy {policy}')
-        if files.get(engine, 0) & 0o222:
-            raise ValueError(f'{target}: installed Store precompiler must be read-only')
-        roles['storage'].add(engine)
+    engine = 'libexec/hirsel/hirsel-precompile'
+    if files.get(engine, 0) & 0o222:
+        raise ValueError(f'{target}: installed Store precompiler must be read-only')
+    roles['storage'].add(engine)
     # A v1 archive can carry the bundled certificates stack or the standalone host.
     packages = set(product['certificate_packages'])
     if packages.intersection(files):

@@ -1,0 +1,335 @@
+type Instruction: key {
+    opcode: u16,
+    begin: u64,
+    end: u64,
+    height: u64,
+    base: u64,
+    first_edge: u64,
+    edge_count: u64,
+    fuel: u64,
+    dynamic: bool,
+}
+
+type Block: key {
+    start: u64,
+    otherwise: u64,
+    end: u64,
+    looped: bool,
+}
+
+type Program {
+    target: String,
+    code: List[Instruction],
+    blocks: List[Block],
+    edges: List[u64],
+    entries: List[u64],
+    remaining: u64,
+}
+
+// Work is shared by all bodies. Include expanded locals and repeated table
+// comparisons that can cost much more than their encoded input.
+fn spend(mut program: Program, units: u64) -> Result[(), Fault] {
+    if units > program.remaining {
+        return Error(Exhausted)
+    }
+    program.remaining -= units
+    Ok(())
+}
+
+fn open_block(mut program: Program, looped: bool) -> Result[u64, Fault] {
+    let index = list.len(program.blocks)
+    list.try_reserve(mut program.blocks, 1) ?=> |_| Exhausted
+    list.push(
+        mut program.blocks,
+        Block(start: list.len(program.code), otherwise: 0, end: 0, looped: looped),
+    )
+    Ok(index)
+}
+
+fn edge(mut program: Program, block: u64) -> Result[(), Fault] {
+    list.try_reserve(mut program.edges, 1) ?=> |_| Exhausted
+    list.push(mut program.edges, block)
+    Ok(())
+}
+
+fn static_fuel(op: u8) -> u64 {
+    match op {
+        0 | 1 | 2 | 3 | 5 | 11 | 15 | 26 => 0,
+        _ => 1,
+    }
+}
+
+type Frame {
+    block: u64,
+    op: u8,
+    base: u64,
+    sig: u64,
+    dead: bool,
+}
+
+fn block_type(raw: Bytes, mut at: u64, m: Module) -> Result[u64, Fault] {
+    if at < list.len(raw) && (raw[at] & 192) == 64 {
+        if raw[at] == 64 {
+            at += 1
+            return Ok(0)
+        }
+        let ty = value_type(raw, mut at)?
+        if ty == 112 {
+            return Ok(1)
+        }
+        return Ok(int.widen(ty - 121))
+    }
+    let i = leb(raw, mut at, 33, true)?
+    if i >= list.len(m.types) - FIRST_TYPE {
+        return Error(Invalid("invalid block signature"))
+    }
+    Ok(i + FIRST_TYPE)
+}
+
+fn pop(mut stack: Bytes, f: Frame, expected: u8) -> Result[u8, Fault] {
+    if list.len(stack) == f.base {
+        if f.dead {
+            return Ok(expected)
+        }
+        return Error(Invalid("operand stack underflow"))
+    }
+    let Some(value) = list.pop(mut stack) else {
+        return Error(Invalid("missing operand"))
+    }
+    if expected != 0 && value != 0 && value != expected {
+        return Error(Invalid("operand type mismatch"))
+    }
+    Ok(value)
+}
+
+fn consume(mut stack: Bytes, f: Frame, types: Bytes) -> Result[(), Fault] {
+    let mut i = list.len(types)
+    while i != 0 {
+        i -= 1
+        let _ = pop(mut stack, f, types[i])?
+    }
+    Ok(())
+}
+
+fn produce(mut stack: Bytes, types: Bytes) -> Result[(), Fault] {
+    list.try_reserve(mut stack, list.len(types)) ?=> |_| Exhausted
+    list.append(mut stack, types)
+    Ok(())
+}
+
+fn label(m: Module, target: Frame) -> View[Bytes] in m {
+    if target.op == 3 {
+        return view m.types[target.sig].params
+    }
+    view m.types[target.sig].results
+}
+
+fn branches(
+    raw: Bytes,
+    mut at: u64,
+    m: Module,
+    frames: List[Frame],
+    mut program: Program,
+    mut stack: Bytes,
+) -> Result[(), Fault] {
+    let top = list.len(frames) - 1
+    let count = uint(raw, mut at)?
+    if count >= list.len(raw) - at {
+        return Error(Invalid("truncated branch table"))
+    }
+    let _ = pop(mut stack, frames[top], 127)?
+    let mut arity = 0u64
+    for i in 0u64 .. count + 1 {
+        let depth = uint(raw, mut at)?
+        if depth > top {
+            return Error(Invalid("unknown branch label"))
+        }
+        edge(mut program, frames[top - depth].block)?
+        let types = label(m, frames[top - depth])
+        if i != 0 && list.len(types) != arity {
+            return Error(Invalid("branch arity mismatch"))
+        }
+        arity = list.len(types)
+        spend(mut program, 1 + arity)?
+        for j in 0u64 .. arity {
+            if j >= list.len(stack) - frames[top].base {
+                if frames[top].dead {
+                    break
+                }
+                return Error(Invalid("missing branch operand"))
+            }
+            let v = stack[list.len(stack) - 1 - j]
+            if v != 0 && v != types[arity - 1 - j] {
+                return Error(Invalid("branch type mismatch"))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn body(
+    raw: Bytes,
+    offset: u64,
+    m: Module,
+    signature: u64,
+    mut program: Program,
+) -> Result[(), Fault] {
+    let sig = view m.types[signature]
+    let mut at = 0u64
+    let groups = uint(raw, mut at)?
+    spend(mut program, list.len(sig.params))?
+    let mut locals = clone(sig.params)
+    for _ in 0u64 .. groups {
+        let n = uint(raw, mut at)?
+        let ty = value_type(raw, mut at)?
+        if n + list.len(locals) > 50000 {
+            return Error(Invalid("too many locals"))
+        }
+        spend(mut program, n)?
+        list.try_reserve(mut locals, n) ?=> |_| Exhausted
+        for _ in 0u64 .. n {
+            list.push(mut locals, ty)
+        }
+    }
+    let mut stack: Bytes = []
+    let root = open_block(mut program, false)?
+    list.try_reserve(mut program.entries, 1) ?=> |_| Exhausted
+    list.push(mut program.entries, root)
+    let mut frames: List[Frame] = [Frame(block: root, op: 11, base: 0, sig: signature, dead: false)]
+    while list.len(frames) != 0 {
+        spend(mut program, 1)?
+        let begin = at
+        let height = list.len(stack)
+        let first = list.len(program.edges)
+        let top = list.len(frames) - 1
+        let f = clone(frames[top])
+        let op = byte(raw, mut at)?
+        let mut dead = false
+        if op == 0 {
+            dead = true
+        } else if op >= 2 && op <= 4 {
+            if op == 4 {
+                let _ = pop(mut stack, f, 127)?
+            }
+            let index = block_type(raw, mut at, m)?
+            let ty = view m.types[index]
+            spend(mut program, list.len(ty.params))?
+            consume(mut stack, f, ty.params)?
+            let base = list.len(stack)
+            produce(mut stack, ty.params)?
+            list.try_reserve(mut frames, 1) ?=> |_| Exhausted
+            let block = open_block(mut program, op == 3)?
+            edge(mut program, block)?
+            list.push(mut frames, Frame(block: block, op: op, base: base, sig: index, dead: false))
+        } else if op == 5 || op == 11 {
+            let ty = view m.types[f.sig]
+            spend(mut program, list.len(ty.results))?
+            consume(mut stack, f, ty.results)?
+            if list.len(stack) != f.base {
+                return Error(Invalid("extra block operands"))
+            }
+            if op == 5 {
+                if f.op != 4 {
+                    return Error(Invalid("unexpected else"))
+                }
+                produce(mut stack, ty.params)?
+                program.blocks[f.block].otherwise = list.len(program.code) + 1
+                frames[top].op = 5
+                frames[top].dead = false
+            } else {
+                if f.op == 4 && ty.params != ty.results {
+                    return Error(Invalid("missing else"))
+                }
+                produce(mut stack, ty.results)?
+                program.blocks[f.block].end = list.len(program.code) + 1
+                let _ = list.pop(mut frames)
+            }
+        } else if op == 12 || op == 13 || op == 15 {
+            let depth = if op == 15 {
+                top
+            } else {
+                uint(raw, mut at)?
+            }
+            if depth > top {
+                return Error(Invalid("unknown label"))
+            }
+            if op == 13 {
+                let _ = pop(mut stack, f, 127)?
+            }
+            let types = label(m, frames[top - depth])
+            spend(mut program, list.len(types))?
+            edge(mut program, frames[top - depth].block)?
+            consume(mut stack, f, types)?
+            if op == 13 {
+                produce(mut stack, types)?
+            } else {
+                dead = true
+            }
+        } else if op == 14 {
+            branches(raw, mut at, m, frames, mut program, mut stack)?
+            dead = true
+        } else if op >= 16 && op <= 19 {
+            let index = if op == 17 || op == 19 {
+                let t = type_index(raw, mut at, m)?
+                table_index(raw, mut at, m)?
+                let _ = pop(mut stack, f, 127)?
+                t
+            } else {
+                m.functions[function_index(raw, mut at, m)?]
+            }
+            let callee = view m.types[index]
+            spend(mut program, list.len(callee.params) + list.len(callee.results))?
+            consume(mut stack, f, callee.params)?
+            if op >= 18 {
+                if callee.results != sig.results {
+                    return Error(Invalid("tail call result mismatch"))
+                }
+                dead = true
+            } else {
+                produce(mut stack, callee.results)?
+            }
+        } else if op != 1 {
+            list.try_reserve(mut stack, 1) ?=> |_| Exhausted
+            operator(op, raw, mut at, m, locals, mut stack, f)?
+        }
+        let mut opcode: u16 = int.widen(op)
+        let mut dynamic = false
+        if op == 252 || op == 253 {
+            let mut cursor = begin + 1
+            let sub = uint(raw, mut cursor)?
+            opcode = (
+                if op == 252 {
+                    256u16
+                } else {
+                    512u16
+                }
+            )
+                + int.narrow(sub)
+            dynamic = op == 252 && sub >= 8 && sub != 9 && sub != 13 && sub != 16
+        }
+        let count = list.len(program.edges) - first
+        list.try_reserve(mut program.code, 1) ?=> |_| Exhausted
+        list.push(
+            mut program.code,
+            Instruction(
+                opcode: opcode,
+                begin: offset + begin,
+                end: offset + at,
+                height: height,
+                base: f.base,
+                first_edge: first,
+                edge_count: count,
+                fuel: static_fuel(op),
+                dynamic: dynamic,
+            ),
+        )
+        if dead {
+            list.truncate(mut stack, frames[top].base)
+            frames[top].dead = true
+        }
+    }
+    if at != list.len(raw) {
+        return Error(Invalid("operators after function end"))
+    }
+    Ok(())
+}

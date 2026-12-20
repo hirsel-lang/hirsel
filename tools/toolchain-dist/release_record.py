@@ -67,10 +67,10 @@ def checksums(body):
 
 class HostMember(tarfile.TarInfo):
     @classmethod
-    def frombuf(cls, buf, encoding, errors):
+    def fromtarfile(cls, archive):
         # TarFile.next otherwise accepts an invalid header after a valid one as EOF.
         try:
-            return super().frombuf(buf, encoding, errors)
+            return super().fromtarfile(archive)
         except tarfile.InvalidHeaderError as error:
             raise ValueError(f"invalid host tar header: {error}") from error
 

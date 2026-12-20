@@ -1,0 +1,479 @@
+type Signature {
+    params: Bytes,
+    results: Bytes,
+}
+
+type Module {
+    types: List[Signature],
+    functions: List[u64],
+    declared: Bytes,
+    imported: u64,
+    tables: u64,
+    memories: u64,
+    globals: List[(u8, bool)],
+    global_imports: u64,
+    elements: u64,
+    data_count: Option[u64],
+    data: u64,
+    bodies: u64,
+    interface_size: u64,
+}
+
+fn byte(raw: Bytes, mut at: u64) -> Result[u8, Fault] {
+    if at >= list.len(raw) {
+        return Error(Invalid("truncated WebAssembly module"))
+    }
+    let b = raw[at]
+    at += 1
+    Ok(b)
+}
+
+fn span(raw: Bytes, mut at: u64, n: u64) -> Result[u64, Fault] {
+    if n > list.len(raw) - at {
+        return Error(Invalid("truncated WebAssembly payload"))
+    }
+    let start = at
+    at += n
+    Ok(start)
+}
+
+// Padded encodings are legal. Only unused bits of the final byte must be sign extensions.
+fn leb(raw: Bytes, mut at: u64, width: u64, signed: bool) -> Result[u64, Fault] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while shift < width {
+        let b = byte(raw, mut at)?
+        let bits: u64 = int.widen(b & 127)
+        if shift + 7 >= width {
+            let end = 1u64 << (width - shift)
+            if (!signed && bits >= end) || (signed && bits >= end / 2 && bits < 128 - end / 2) {
+                return Error(Invalid("LEB128 integer out of range"))
+            }
+        }
+        value = value | (bits << shift)
+        shift += 7
+        if b < 128 {
+            if signed && shift < 64 && b >= 64 {
+                value = value | (0xffffffffffffffffu64 << shift)
+            }
+            return Ok(value)
+        }
+    }
+    Error(Invalid("LEB128 integer too long"))
+}
+
+fn uint(raw: Bytes, mut at: u64) -> Result[u64, Fault] {
+    leb(raw, mut at, 32, false)
+}
+
+fn name(raw: Bytes, mut at: u64) -> Result[String, Fault] {
+    let n = uint(raw, mut at)?
+    if n > 100000 {
+        return Error(Invalid("name too long"))
+    }
+    let start = span(raw, mut at, n)?
+    let Some(s) = string.view_utf8(list.slice(raw, start, at)) else {
+        return Error(Invalid("invalid UTF-8 name"))
+    }
+    Ok(string.from(s))
+}
+
+fn value_type(raw: Bytes, mut at: u64) -> Result[u8, Fault] {
+    let ty = byte(raw, mut at)?
+    if ty == 99 && byte(raw, mut at)? == 112 {
+        return Ok(112)
+    }
+    if ty == 112 || (ty >= 123 && ty <= 127) {
+        return Ok(ty)
+    }
+    Error(Invalid("invalid or disabled value type"))
+}
+
+fn values(raw: Bytes, mut at: u64) -> Result[Bytes, Fault] {
+    let n = uint(raw, mut at)?
+    if n > 1000 {
+        return Error(Invalid("function arity exceeds 1000"))
+    }
+    let mut types: Bytes = list.new()
+    list.try_reserve(mut types, n) ?=> |_| Exhausted
+    for _ in 0u64 .. n {
+        list.push(mut types, value_type(raw, mut at)?)
+    }
+    Ok(take types)
+}
+
+// Seven implicit block signatures precede the module's type index space.
+const FIRST_TYPE: u64 = 7
+
+fn type_index(raw: Bytes, mut at: u64, m: Module) -> Result[u64, Fault] {
+    let index = uint(raw, mut at)? + FIRST_TYPE
+    if index >= list.len(m.types) {
+        return Error(Invalid("unknown function type"))
+    }
+    Ok(index)
+}
+
+fn function_index(raw: Bytes, mut at: u64, m: Module) -> Result[u64, Fault] {
+    let index = uint(raw, mut at)?
+    if index >= list.len(m.functions) {
+        return Error(Invalid("unknown function"))
+    }
+    Ok(index)
+}
+
+fn table_index(raw: Bytes, mut at: u64, m: Module) -> Result[(), Fault] {
+    if uint(raw, mut at)? >= m.tables {
+        return Error(Invalid("unknown table"))
+    }
+    Ok(())
+}
+
+fn declare(raw: Bytes, mut at: u64, mut m: Module) -> Result[(), Fault] {
+    let index = function_index(raw, mut at, m)?
+    m.declared[index] = 1
+    Ok(())
+}
+
+fn constant(raw: Bytes, mut at: u64, ty: u8, mut m: Module) -> Result[(), Fault] {
+    // All enabled extended operators preserve their operand type.
+    let mut height = 0u64
+    loop {
+        let op = byte(raw, mut at)?
+        if op == 11 {
+            if height != 1 {
+                return Error(Invalid("invalid constant expression stack"))
+            }
+            return Ok(())
+        }
+        if (ty == 127 && op >= 106 && op <= 108) || (ty == 126 && op >= 124 && op <= 126) {
+            if height < 2 {
+                return Error(Invalid("constant expression underflow"))
+            }
+            height -= 1
+            continue
+        }
+        height += 1
+        if op == 35 {
+            let id = uint(raw, mut at)?
+            if id >= m.global_imports || m.globals[id].1 || m.globals[id].0 != ty {
+                return Error(Invalid("invalid constant global"))
+            }
+        } else if op == 208 && ty == 112 && byte(raw, mut at)? == 112 {
+            continue
+        } else if op == 210 && ty == 112 {
+            declare(raw, mut at, mut m)?
+        } else if op == 253 && ty == 123 && uint(raw, mut at)? == 12 {
+            let _ = span(raw, mut at, 16)?
+        } else if op >= 65 && op <= 68 && ty == 192 - op {
+            literal(op, raw, mut at)?
+        } else {
+            return Error(Invalid("invalid constant expression"))
+        }
+    }
+}
+
+fn limits(raw: Bytes, mut at: u64, maximum: u64) -> Result[(), Fault] {
+    let flags = byte(raw, mut at)?
+    if flags > 1 {
+        return Error(Invalid("unsupported table or memory flags"))
+    }
+    let lo = uint(raw, mut at)?
+    let hi = if flags == 1 {
+        uint(raw, mut at)?
+    } else {
+        maximum
+    }
+    if lo > hi || hi > maximum {
+        return Error(Invalid("invalid limits"))
+    }
+    Ok(())
+}
+
+fn interface(mut m: Module, kind: u8, index: u64) -> Result[(), Fault] {
+    m.interface_size += 1
+    if kind == 0 {
+        let sig = view m.types[m.functions[index]]
+        m.interface_size += list.len(sig.params) + list.len(sig.results)
+    }
+    if m.interface_size >= 1000000 {
+        return Error(Invalid("effective type size limit"))
+    }
+    Ok(())
+}
+
+fn definition(
+    raw: Bytes,
+    mut at: u64,
+    kind: u8,
+    imported: bool,
+    mut m: Module,
+) -> Result[(), Fault] {
+    let index = list.len(m.functions)
+    match kind {
+        0 => {
+            if index >= 1000000 {
+                return Error(Invalid("too many functions"))
+            }
+            let sig = type_index(raw, mut at, m)?
+            list.try_reserve(mut m.functions, 1) ?=> |_| Exhausted
+            list.try_reserve(mut m.declared, 1) ?=> |_| Exhausted
+            list.push(mut m.functions, sig)
+            list.push(mut m.declared, 0)
+            if imported {
+                m.imported += 1
+            }
+        },
+        1 => {
+            if m.tables >= 100 || value_type(raw, mut at)? != 112 {
+                return Error(Invalid("invalid table"))
+            }
+            limits(raw, mut at, 0xffffffff)?
+            m.tables += 1
+        },
+        2 => {
+            if m.memories != 0 {
+                return Error(Invalid("multiple memories"))
+            }
+            limits(raw, mut at, 65536)?
+            m.memories += 1
+        },
+        3 => {
+            if list.len(m.globals) >= 1000000 {
+                return Error(Invalid("too many globals"))
+            }
+            let ty = value_type(raw, mut at)?
+            let flag = byte(raw, mut at)?
+            if flag > 1 {
+                return Error(Invalid("invalid global mutability"))
+            }
+            if imported {
+                m.global_imports += 1
+            } else {
+                constant(raw, mut at, ty, mut m)?
+            }
+            list.try_reserve(mut m.globals, 1) ?=> |_| Exhausted
+            list.push(mut m.globals, (ty, flag == 1))
+        },
+        _ => return Error(Invalid("unsupported import kind")),
+    }
+    if imported {
+        interface(mut m, kind, index)?
+    }
+    Ok(())
+}
+
+fn element(raw: Bytes, mut at: u64, mut m: Module) -> Result[(), Fault] {
+    let mode = uint(raw, mut at)?
+    if mode > 7 {
+        return Error(Invalid("invalid element mode"))
+    }
+    if (mode & 1) == 0 {
+        if (mode & 2) != 0 {
+            table_index(raw, mut at, m)?
+        } else if m.tables == 0 {
+            return Error(Invalid("missing element table"))
+        }
+        constant(raw, mut at, 127, mut m)?
+    }
+    if (mode & 3) != 0 {
+        if (mode < 4 && byte(raw, mut at)? != 0) || (mode >= 4 && value_type(raw, mut at)? != 112) {
+            return Error(Invalid("invalid element type"))
+        }
+    }
+    let n = uint(raw, mut at)?
+    if n > 10000000 {
+        return Error(Invalid("too many element entries"))
+    }
+    for _ in 0u64 .. n {
+        if mode < 4 {
+            declare(raw, mut at, mut m)?
+        } else {
+            constant(raw, mut at, 112, mut m)?
+        }
+    }
+    m.elements += 1
+    Ok(())
+}
+
+fn section(
+    id: u8,
+    raw: Bytes,
+    offset: u64,
+    mut m: Module,
+    mut program: Program,
+) -> Result[(), Fault] {
+    let mut at = 0u64
+    if id == 0 {
+        let _ = name(raw, mut at)?
+        return Ok(())
+    }
+    if id == 8 {
+        let i = function_index(raw, mut at, m)?
+        let sig = view m.types[m.functions[i]]
+        if list.len(sig.params) + list.len(sig.results) != 0 {
+            return Error(Invalid("invalid start type"))
+        }
+    } else if id == 12 {
+        m.data_count = Some(uint(raw, mut at)?)
+    } else {
+        let n = uint(raw, mut at)?
+        if n > list.len(raw) - at || n > 1000000 || ((id == 9 || id == 11) && n > 100000) {
+            return Error(Invalid("invalid section count"))
+        }
+        if id == 10 && n + m.imported != list.len(m.functions) {
+            return Error(Invalid("code count mismatch"))
+        }
+        let mut exports: Map[String, bool] = map.new()
+        for i in 0u64 .. n {
+            match id {
+                1 => {
+                    if byte(raw, mut at)? != 96 {
+                        return Error(Invalid("invalid function type"))
+                    }
+                    let params = values(raw, mut at)?
+                    let results = values(raw, mut at)?
+                    list.try_reserve(mut m.types, 1) ?=> |_| Exhausted
+                    list.push(mut m.types, Signature(params: take params, results: take results))
+                },
+                2 => {
+                    let _ = name(raw, mut at)?
+                    let _ = name(raw, mut at)?
+                    let kind = byte(raw, mut at)?
+                    definition(raw, mut at, kind, true, mut m)?
+                },
+                3 | 4 | 5 | 6 => definition(raw, mut at, id - 3, false, mut m)?,
+                7 => {
+                    let field = name(raw, mut at)?
+                    if let Some(_) = map.get(exports, field) {
+                        return Error(Invalid("duplicate export"))
+                    }
+                    map.try_reserve(mut exports, 1) ?=> |_| Exhausted
+                    map.insert(mut exports, take field, true)
+                    let kind = byte(raw, mut at)?
+                    let index = uint(raw, mut at)?
+                    let count = match kind {
+                        0 => list.len(m.functions),
+                        1 => m.tables,
+                        2 => m.memories,
+                        3 => list.len(m.globals),
+                        _ => 0u64,
+                    }
+                    if index >= count {
+                        return Error(Invalid("invalid export"))
+                    }
+                    if kind == 0 {
+                        m.declared[index] = 1
+                    }
+                    interface(mut m, kind, index)?
+                },
+                9 => element(raw, mut at, mut m)?,
+                10 => {
+                    let len = uint(raw, mut at)?
+                    if len > 7654321 {
+                        return Error(Invalid("function body too large"))
+                    }
+                    let from = span(raw, mut at, len)?
+                    body(
+                        list.slice(raw, from, at),
+                        offset + from,
+                        m,
+                        m.functions[m.imported + i],
+                        mut program,
+                    )?
+                    m.bodies += 1
+                },
+                11 => {
+                    let mode = uint(raw, mut at)?
+                    if mode > 2 || (mode == 2 && uint(raw, mut at)? != 0) {
+                        return Error(Invalid("invalid data mode"))
+                    }
+                    if mode != 1 {
+                        if m.memories == 0 {
+                            return Error(Invalid("missing data memory"))
+                        }
+                        constant(raw, mut at, 127, mut m)?
+                    }
+                    let size = uint(raw, mut at)?
+                    let _ = span(raw, mut at, size)?
+                    m.data += 1
+                },
+                _ => return Error(Invalid("unknown section")),
+            }
+        }
+    }
+    if at != list.len(raw) {
+        return Error(Invalid("section size mismatch"))
+    }
+    Ok(())
+}
+
+fn precompile(plan: u8, raw: Bytes, limit: u64) -> Result[Program, Fault] {
+    let target = match plan {
+        0 => "x86_64-unknown-linux-gnu",
+        1 => "aarch64-unknown-linux-gnu",
+        2 => "aarch64-apple-darwin",
+        _ => return Error(Invalid("unknown target plan")),
+    }
+    if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"\x00asm\x01\x00\x00\x00" {
+        return Error(Invalid("failed to parse WebAssembly module"))
+    }
+    if list.len(raw) > limit {
+        return Error(Exhausted)
+    }
+    let mut program = Program(
+        target: target,
+        code: [],
+        blocks: [],
+        edges: [],
+        entries: [],
+        remaining: limit - list.len(raw),
+    )
+    let mut m = Module(
+        types: [],
+        functions: [],
+        declared: [],
+        imported: 0,
+        tables: 0,
+        memories: 0,
+        globals: [],
+        global_imports: 0,
+        elements: 0,
+        data_count: None,
+        data: 0,
+        bodies: 0,
+        interface_size: 1,
+    )
+    list.push(mut m.types, Signature(params: [], results: []))
+    for ty in [112u8, 123u8, 124u8, 125u8, 126u8, 127u8] {
+        list.push(mut m.types, Signature(params: [], results: [ty]))
+    }
+    let mut at = 8u64
+    let mut last = 0u8
+    while at < list.len(raw) {
+        let id = byte(raw, mut at)?
+        let rank = match id {
+            12 => 10u8,
+            10 => 11u8,
+            11 => 12u8,
+            _ => id
+        }
+        if id > 12 || (id != 0 && rank <= last) {
+            return Error(Invalid("unknown or out-of-order section"))
+        }
+        if id != 0 {
+            last = rank
+        }
+        let len = uint(raw, mut at)?
+        let from = span(raw, mut at, len)?
+        section(id, list.slice(raw, from, at), from, mut m, mut program)?
+    }
+    if m.bodies + m.imported != list.len(m.functions) {
+        return Error(Invalid("missing code"))
+    }
+    if let Some(n) = m.data_count {
+        if n != m.data {
+            return Error(Invalid("data count mismatch"))
+        }
+    }
+    Ok(take program)
+}

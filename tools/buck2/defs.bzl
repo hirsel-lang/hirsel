@@ -59,7 +59,7 @@ load(":toolchain_dist.bzl",
      _hirsel_place_test_install = "hirsel_place_test_install",
      _hirsel_repro_install = "hirsel_repro_install",
      _hirsel_std_release = "hirsel_std_release",
-     _hirsel_store_retain = "hirsel_store_retain",
+     _hirsel_desktop_helpers = "hirsel_desktop_helpers",
      _hirsel_toolchain_base = "hirsel_toolchain_base",
      _hirsel_toolchain_bundle = "hirsel_toolchain_bundle",
      _hirsel_toolchain_helpers = "hirsel_toolchain_helpers",
@@ -110,7 +110,7 @@ hirsel_read_source_worker = _hirsel_read_source_worker
 hirsel_repro_install = _hirsel_repro_install
 hirsel_script_test = _hirsel_script_test
 hirsel_std_release = _hirsel_std_release
-hirsel_store_retain = _hirsel_store_retain
+hirsel_desktop_helpers = _hirsel_desktop_helpers
 hirsel_data_decode_component = _hirsel_data_decode_component
 hirsel_test = _hirsel_test
 hirsel_toolchain_base = _hirsel_toolchain_base

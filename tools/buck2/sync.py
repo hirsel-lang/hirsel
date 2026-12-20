@@ -247,9 +247,6 @@ def references(source: pathlib.Path, seen: set[pathlib.Path]) -> set[str]:
 def guarded(crate_root: pathlib.Path) -> bool:
     """Whether a binary's or test harness's root, or a module the root names by
     `#[path]`, installs the memory guard."""
-    # The Exec helper installs no guard: its children inherit its limits (EXEC-3, EMB-3).
-    if relative(crate_root) == 'crates/hirsel-exec-helper/src/main.rs':
-        return True
     facts = READS.source(crate_root)
     if facts.guard:
         return True
@@ -371,7 +368,7 @@ def first_party(meta: dict, resolution: Resolution) -> str:
         'load("//tools/buck2:rust_rules.bzl", "suite")\n',
         'load("//tools/buck2:source_tools.bzl", "hirsel_runtime_build")\n',
         'load("//tools/buck2:guest_install.bzl", "hirsel_guest_check")\n',
-        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_native_tool", "hirsel_binary", "hirsel_build_script", "hirsel_launcher_native_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_library", "hirsel_os_worker", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_store_retain", "hirsel_data_decode_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker", "hirsel_plans_worker", "hirsel_packed_place_worker")\n',
+        'load("//tools/buck2:defs.bzl", "cargo_platforms", "hirsel_native_tool", "hirsel_binary", "hirsel_build_script", "hirsel_launcher_native_test", "hirsel_compiler_pair", "hirsel_core_image", "hirsel_ios_gate_inputs", "hirsel_library", "hirsel_os_worker", "hirsel_pic_staticlib", "hirsel_core_runtime_archives", "hirsel_script_test", "hirsel_repro_install", "hirsel_toolchain_package", "hirsel_toolchain_packages", "hirsel_test", "hirsel_toolchain_base", "hirsel_toolchain_bundle", "hirsel_toolchain_helpers", "hirsel_toolchain_images", "hirsel_desktop_helpers", "hirsel_data_decode_component", "hirsel_std_release", "hirsel_darwin_foreign_kit", "hirsel_dev_fixture_cache", "hirsel_place_test_install", "hirsel_read_source_worker", "hirsel_plans_worker", "hirsel_packed_place_worker")\n',
     ]
     out.append("\n" + call("hirsel_native_tool", name="hirsel-native", path="hirsel-native", visibility=["PUBLIC"]))
     out.append("\n" + call("hirsel_runtime_build", name="hirsel-runtime-build", hirsel="//:hirsel-native", visibility=["PUBLIC"]))

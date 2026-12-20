@@ -95,7 +95,7 @@ def third_party_buildscript_run(name, package_name, **kwargs):
         if version != "0.47.0":
             fail("Recheck AWS-LC HPKE key-schedule cleanup and runtime lifecycle fixups on upgrade to " + version)
         kwargs["manifest_dir"] = ":aws-lc-sys-0.47.0-cleanse"
-        # The store-retain link kit uses the distribution libc even in checked builds.
+        # The runtime link kit uses the distribution libc even in checked builds.
         # Pass the matching headers through the build script's relocatable CC shim.
         flags = {
             "linux-x86_64": ["--sysroot=$(location root//tools/buck2/native-toolchain:dist-sysroot-amd64)"],

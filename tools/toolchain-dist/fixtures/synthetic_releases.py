@@ -85,9 +85,7 @@ def _link(archive, path, target):
 
 
 def store_companions(target):
-    if target == "x86_64-unknown-linux-gnu":
-        return {"libexec/hirsel/hirsel-precompile": 0o555, "libexec/hirsel/store-precompile.hcfg": 0o644}
-    return {}
+    return {"libexec/hirsel/hirsel-precompile": 0o555}
 
 
 def fixture_host(product, target):

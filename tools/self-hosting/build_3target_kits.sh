@@ -16,7 +16,6 @@ cp -R "$src/kit_manifest" "$work/"
 # LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
 sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$inputs/libSystem.tbd" >"$work/sdk.tbd"
 test "$(sha256sum "$work/sdk.tbd" | cut -d' ' -f1)" = 910a756d049a6a6b5750c7301e1d5a5925aa051ed6718dd44af1e8592500ca91
-bash runtime/hirsel-exec-helper/build.sh "$work" "$work/helpers" "$work/sdk.tbd"
 aarch64-linux-gnu-as -I "$src" "$src/prepared_entry_arm64_linux.s" -o "$work/entry-linux.o"
 clang-21 -target arm64-apple-macos26 -c -I "$src" "$src/prepared_entry_arm64_darwin.s" -o "$work/entry-darwin.o"
 for target in linux-x86_64 linux-arm64 darwin-arm64; do
@@ -24,8 +23,6 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     t=$dest/toolchain
     lib=$work/libhirsel_rt_${target//-/_}.a
     mkdir -p "$t" "$dest/lib"
-    helper=$(cd "$work" && ./manifest helper-path "$target")
-    install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"
     install -m400 "$lib" "$dest/lib/libhirsel_core_rt.a"
     install -m400 "$work/libhirsel_pq_${target//-/_}.a" "$dest/lib/"
     if [[ $target == linux-x86_64 ]]; then
@@ -57,6 +54,13 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     find "$t" -type d -exec chmod 700 {} +
     find "$t" -type f -exec chmod 400 {} +
     chmod 500 "$dest/hirsel"
+    if [[ $target == linux-x86_64 ]]; then
+        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$work/sdk.tbd" "$work/helpers"
+    fi
+    helper=$(cd "$work" && ./manifest helper-path "$target")
+    install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"
+    mkdir -p "$dest/libexec/hirsel"
+    install -m500 "$work/helpers/$target/libexec/hirsel/"{hirsel-precompile,store_retain} "$dest/libexec/hirsel/"
     bash tools/self-hosting/inspect_kit.sh "$dest"
     tar -C "$dest" --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . |
         gzip -n >"$out/hirsel-$target.tar.gz"

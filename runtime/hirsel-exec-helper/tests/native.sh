@@ -20,10 +20,7 @@ fi
 "$tool" --runtime-build --emit=obj --entry=hirsel_core_wait_error tests/client.hirsel >"$work/fault.o"
 "$tool" --runtime-build --emit=obj --entry=hirsel_core_orphan tests/orphan.hirsel >"$work/orphan.o"
 "$tool" --runtime-build --emit=obj tests/worker.hirsel >"$work/worker.o"
-# The production embedder includes JOIN. The archive branch predates that wire change.
-for source in wire serve client; do
-    git show "0fdd42c59b8ebaa98eaeb98c4b9e48bbf16433e7:crates/hirsel-rt-host/src/host/exec_helper/$source.rs"
-done >"$work/protocol"
+cat ../../crates/hirsel-rt-host/src/host/exec_helper/{wire,serve,client}.rs >"$work/protocol"
 cd -- "$work"
 ld -static -e hirsel_core_orphan orphan.o -o orphan
 ld -static -e hirsel_core_client client.o host.a -o client

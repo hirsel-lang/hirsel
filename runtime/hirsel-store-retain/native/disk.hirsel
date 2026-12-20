@@ -1,0 +1,157 @@
+@private_kernel
+fn disk_error(rc: u64) -> Outcome noalloc {
+    let code = rt.sys_errno(rc)
+    let tag = if code == 2 { 1 } else if code == 1 || code == 13 || code == 18 || code == loop_errno() { 2 }
+        else if code == 17 { 3 } else if code == 9 || code == 32 { 4 } else { (code << 32) | 5 }
+    Outcome(value: 0, error: tag, written: 0, status: 0u8, kind: 0u8)
+}
+
+@private_kernel
+fn disk_status(rc: u64) -> Outcome noalloc {
+    if rt.sys_errno(rc) != 0 { disk_error(rc) } else { success(rc, 0) }
+}
+
+@private_kernel
+fn disk_find(state: u64, id: u64) -> u64 noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let mut at = t.files
+    while at != 0 && rt.load64(at + 8) != id { at = rt.load64(at) }
+    at
+}
+
+@private_kernel
+fn disk_io(file: u64, buf: u64, offset: u64, write: bool, positioned: bool) -> Outcome noalloc {
+    let fd = rt.load64(file + 16) - 1
+    let p = rt.load64(buf)
+    let n = rt.load64(buf + 8)
+    let cap = rt.load64(buf + 16)
+    let mut answer = denied()
+    if write && valid_span(p, n) {
+        let mut done = 0
+        let mut rc = 0
+        while done < n && rc == 0 {
+            let sent = if positioned { core_pwrite(fd, p + done, n - done, offset + done) }
+                else { hirsel_core_host_write(fd, p + done, n - done) }
+            if sent == 0 { rc = 0 - 5 } else if sent <= n - done { done = done + sent }
+            else if sent != 0 - 4 { rc = sent }
+        }
+        if done != 0 && rt.load64(file + 24) == 5 && durable_flag() == 0 {
+            let synced = hirsel_core_host_sync(fd)
+            if synced != 0 {
+                done = 0
+                rc = synced
+            }
+        }
+        answer = if rc == 0 { success(done, done) } else {
+            Outcome(value: 0, error: disk_error(rc).error, written: done, status: 0u8, kind: 0u8)
+        }
+    } else if !write && n <= cap && valid_span(p, cap) {
+        let mut got = 0 - 4
+        while got == 0 - 4 {
+            got = if positioned { store_read_at(fd, p + n, cap - n, offset) }
+                else { hirsel_core_host_read(fd, p + n, cap - n) }
+        }
+        if got <= cap - n { rt.store64(buf + 8, n + got) }
+        answer = disk_status(got)
+    }
+    answer
+}
+
+@private_kernel
+pub fn hirsel_core_host_at(ctx: u64, op: u8, id: u64, offset: u64, buf: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if state != 0 && rt.load64(state) == 0 && (op == 37u8 || op == 38u8) && buf != 0 {
+        acquire_tape(state)
+        let at = disk_find(state, id)
+        if at != 0 { result = disk_io(at, buf, offset, op == 38u8, true) }
+        release_tape(state)
+    }
+    result
+}
+
+@private_kernel
+fn disk_component(fd: u64, buf: u64, name: u64) -> bool noalloc {
+    let mut ok = buf != 0 && core_text(rt.load64(buf), rt.load64(buf + 8))
+    if ok {
+        copy_name(name, rt.load64(buf), rt.load64(buf + 8))
+        ok = hirsel_core_host_leaf(fd, name) == 0
+    }
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_host_rename(ctx: u64, id: u64, from: u64, to: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let row = bound(state, id, 0)
+    let mut result = denied()
+    if row != 0 && rt.load64(state) == 0 {
+        let dir = rt.borrow(Binding, row)
+        let a = rt.stack_alloc(4096, 8)
+        let b = rt.stack_alloc(4096, 8)
+        let fd = dir.fd - 1
+        if dir.readonly == 0 && disk_component(fd, from, a) && disk_component(fd, to, b) {
+            result = disk_status(store_rename(fd, a, b))
+        }
+    }
+    result
+}
+
+@private_kernel
+fn disk_request(state: u64, op: u8, id: u64, buf: u64, mode: u64) -> Outcome noalloc {
+    let row = bound(state, id, 0)
+    let mut result = denied()
+    // Launch and admission errors take precedence over a missing Store descriptor.
+    if row != 0 && rt.borrow(Binding, row).fd == 0 { stop_process(103) }
+    if op == 0u8 || op == 3u8 {
+        result = file_operation(state, op, id, buf, mode, 0)
+        if (result.error & 255) == 5 { result = disk_error(0 - (result.error >> 32)) }
+    } else if row != 0 {
+        let dir = rt.borrow(Binding, row)
+        let fd = dir.fd - 1
+        let name = rt.stack_alloc(4096, 8)
+        if op == 17u8 { result = disk_status(store_dir_sync(fd)) }
+        else if op == 215u8 || op == 124u8 { result = store_volume(fd, op) }
+        else if op == 44u8 && buf == 0 { result = disk_listing(state, fd) }
+        else if dir.readonly == 0 && disk_component(fd, buf, name) {
+            if op == 6u8 { result = disk_status(hirsel_core_host_mkdirat(fd, name, 448)) }
+            else if op == 8u8 { result = disk_status(hirsel_core_host_unlinkat(fd, name, 0)) }
+        }
+    } else if op == 45u8 || op == 48u8 {
+        result = disk_names(state, id, buf, op == 48u8)
+    } else {
+        let at = disk_find(state, id)
+        if at != 0 {
+            let fd = rt.load64(at + 16) - 1
+            if op == 4u8 || op == 5u8 || op == 172u8 {
+                let rc = hirsel_core_host_flock(fd, if op == 4u8 { 6 } else if op == 5u8 { 8 } else { 5 })
+                result = if rc == 0 { success(1, 0) } else if rc == 0 - blocked_errno() { success(0, 0) } else { disk_error(rc) }
+            } else if op == 16u8 { result = disk_status(hirsel_core_host_fdatasync(fd)) }
+            else if (op == 1u8 || op == 2u8) && buf != 0 { result = disk_io(at, buf, 0, op == 2u8, false) }
+        }
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_retain_op(ctx: u64, op: u8, id: u64, buf: u64, mode: u8, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if state != 0 && rt.load64(state) == 0 {
+        acquire_tape(state)
+        result = disk_request(state, op, id, buf, rt.u64(mode))
+        release_tape(state)
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_retain_drop(ctx: u64, id: u64) noalloc {
+    let state = core_state(ctx)
+    if state != 0 {
+        acquire_tape(state)
+        if disk_find(state, id) != 0 { let ignored = file_operation(state, 3u8, id, 0, 0, 0) }
+        else { let closed = disk_names(state, id, 0, true) }
+        release_tape(state)
+    }
+}

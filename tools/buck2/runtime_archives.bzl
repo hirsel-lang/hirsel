@@ -1,6 +1,6 @@
-"""Core runtime archive, PIC staticlib, exec helper, and Darwin archive law rules."""
+"""Core runtime archive, PIC staticlib, and Darwin archive law rules."""
 
-load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST", "EMBED_RUNTIME_TARGETS", "EXEC_HELPER_TARGETS", "RUNTIME_TARGETS")
+load("@root//tools/toolchain-dist:product.bzl", "BUCK_HOST", "EMBED_RUNTIME_TARGETS", "RUNTIME_TARGETS")
 load(":platforms.bzl", "budget_constraint", "test_budget_name", "test_executor", "test_request")
 load("@toolchains//:apple.bzl", "APPLE_TARGETS")
 load("@prelude//linking:link_info.bzl", "ArchiveLinkable", "LinkStrategy", "MergedLinkInfo", "ObjectsLinkable")
@@ -140,7 +140,7 @@ def hirsel_pic_staticlib(name, library, fault_laws = False, fixture = None, fixt
     _pic_staticlib(name = name, library = ":" + configured,
                    fixture = fixture, provider = provider, visibility = ["PUBLIC"])
 
-def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, darwin_program = None, arm64_only = False, linux_dwarf = False, profiling = False, fault_laws = False, fixture = None):
+def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = True, embed = False, host_bundle = False, linux_dwarf = False, profiling = False, fault_laws = False, fixture = None):
     """The Core runtime, in its own archive namespace on every runtime target.
 
     `role` is "program" for a runtime included in Hirsel executables or embed
@@ -152,15 +152,8 @@ def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = Tr
     holds what a shipped program may import, does not cover them; the Darwin
     sync ban covers every archive.
 
-    A host archive names `darwin_program`, the separately compiled program
-    side linked with the runtime. Only the host link uses the Mac SDK. The
-    sync ban covers both link inputs.
     """
-    if (role == "host") != (darwin_program != None):
-        fail("a host runtime archive, and only one, names its darwin_program: " + name)
     platforms = EMBED_RUNTIME_TARGETS if embed else RUNTIME_TARGETS
-    if arm64_only:
-        platforms = {triple: platform for triple, platform in platforms.items() if triple.startswith("aarch64-")}
     if fault_laws:
         if shipped or host_bundle or embed:
             fail("fault law archives are private program fixtures")
@@ -198,13 +191,13 @@ def hirsel_core_runtime_archives(name, library, archive_name, role, shipped = Tr
     if darwin:
         darwin_archives = [":" + name + "[" + runtime_target_key(triple) + "]" for triple in darwin]
         _darwin_sync_ban(
-            name = name + "-darwin-sync-ban", archives = darwin_archives + ([darwin_program] if darwin_program else []),
+            name = name + "-darwin-sync-ban", archives = darwin_archives,
             request = [str(value) for value in test_request("darwin-sync-ban")],
             exec_compatible_with = [budget_constraint(test_budget_name("darwin-sync-ban"))],
         )
         if shipped:
             _darwin_import_law(
-                name = name + "-darwin-import-law", archives = [darwin_program] if darwin_program else darwin_archives,
+                name = name + "-darwin-import-law", archives = darwin_archives,
                 request = [str(value) for value in test_request("darwin-import-law")],
                 exec_compatible_with = [budget_constraint(test_budget_name("darwin-import-law"))],
             )
@@ -283,44 +276,3 @@ _core_runtime_archives = rule(
         "_llvm": attrs.dep(default = "toolchains//:clang"),
     },
 )
-
-def _exec_helpers_impl(ctx):
-    outputs = {}
-    views = {}
-    kit = ctx.attrs._kit[DefaultInfo].default_outputs[0]
-    for triple, dep in ctx.attrs.archives.items():
-        # The Exec helper is a target runtime program: the link kit links it.
-        archive = bundle_runtime(ctx, dep, triple + "/main.a", "program")
-        name = triple + "/hirsel-exec-helper"
-        binary = ctx.actions.declare_output(name)
-        ctx.actions.run(
-            cmd_args("python3", ctx.attrs._link, kit, triple, archive, binary.as_output()),
-            category = "exec_helper_link",
-            identifier = triple,
-        )
-        outputs[name] = binary
-        views[triple] = [DefaultInfo(default_output = binary)]
-    return [DefaultInfo(default_output = ctx.actions.symlinked_dir(ctx.label.name, outputs), sub_targets = views)]
-
-_exec_helpers = rule(
-    impl = _exec_helpers_impl,
-    attrs = {
-        "archives": attrs.dict(attrs.string(), attrs.dep(providers = [MergedLinkInfo, RustLinkInfo])),
-        "_kit": attrs.dep(default = "root//tools/buck2/native-toolchain:kit"),
-        "_link": attrs.source(default = "root//tools/toolchain-dist:link_exec_helper.py"),
-        "_parts": attrs.source(default = "//tools/buck2:runtime_parts.py"),
-        "_llvm": attrs.dep(default = "toolchains//:clang"),
-    },
-)
-
-def hirsel_exec_helpers(archive):
-    archives = {}
-    for triple, platform in EXEC_HELPER_TARGETS.items():
-        name = "hirsel-exec-helper-" + runtime_target_key(triple)
-        native.configured_alias(name = name, actual = ":" + archive, platform = platform)
-        archives[triple] = ":" + name
-    _exec_helpers(name = "hirsel-exec-helpers", archives = archives, visibility = ["PUBLIC"])
-    _exec_helpers(name = "hirsel-exec-helpers-host", archives = {BUCK_HOST: archives[BUCK_HOST]})
-    _exec_helpers(name = "hirsel-exec-helpers-linux", archives = {
-        triple: archive for triple, archive in archives.items() if triple.endswith("-unknown-linux-gnu")
-    })

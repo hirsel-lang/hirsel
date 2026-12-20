@@ -95,11 +95,8 @@ def third_party_manifest(meta: dict) -> str:
 def static_archive_rule(name: str, attrs: dict, runtime_deps, fixture_deps, slots, native_host_fn) -> str:
     archive = f"lib{attrs['crate']}.a"
     if name != "hirsel-core-rt":
-        # The Store retain helper's main is a host tool; every other archive links into programs.
-        host = name == "hirsel-store-retain"
         return call("hirsel_core_runtime_archives", name=f"{name}-archives",
-                    library=f"//:{name}", archive_name=archive, role="host" if host else "program",
-                    darwin_program="//:store-retain-darwin-program" if host else None, arm64_only=host)
+                    library=f"//:{name}", archive_name=archive, role="program")
     # The embed slot uses the host allocator.
     rules = []
     # Test-only variants: allocation counting, and the embed slot with the Apple gate's

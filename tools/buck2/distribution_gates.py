@@ -353,19 +353,7 @@ def distribution_gates(out, call, Raw, reads, slots):
         "docs/index.md", "docs/PRIMER.md", "docs/FIRST-DAY.md", "docs/COOKBOOK.md",
     ]
     explain_sources = Raw(f'glob({explain_patterns!r}, exclude = ["core/core/tests/**", "core/std/tests/**"])')
-    retain_patterns = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"] + [
-        f"core/programs/{package}/**/*.{ext}"
-        for package in ("claim_rule", "platform", "runner", "store") for ext in ("hirsel", "hcfg")
-    ]
-    retain_sources = Raw(f'glob({retain_patterns!r}, exclude = ["core/std/tests/**"])')
-    direct_patterns = retain_patterns + ["core/vendor/**"] + [
-        f"compiler/{package}/**/{pattern}"
-        for package in ("hirsel-code-admission", "hirsel-read-source", "hirsel-source")
-        for pattern in ("*.hirsel", "hirsel.hcfg")
-    ]
-    direct_sources = Raw(f'glob({direct_patterns!r}, exclude = ["core/std/tests/**"])')
-    out.append("\n" + call("hirsel_store_retain", name="store-retain", hirsel="//:hirsel-native",
-                            receiver="//:hirsel-store-retain", sources=retain_sources, direct_sources=direct_sources, visibility=["PUBLIC"]))
+    out.append("\n" + call("hirsel_desktop_helpers", name="store-retain", visibility=["PUBLIC"]))
     libraries = ["core/core/**/*.hirsel", "core/std/**/*.hirsel", "core/std/hirsel.hcfg"]
     component_patterns = libraries + [
         f"compiler/{package}/{file}" for package in ("hirsel-guest-eval", "hirsel-source", "hirsel-unicode-text")

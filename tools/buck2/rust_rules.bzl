@@ -20,7 +20,6 @@ load(":exec_sizes.bzl", "COMPILE_CLASSES", "COMPILE_REQUESTS")
 load(":leaf_timeouts.bzl", "LEAF_TIMEOUTS_S", "LEAF_TIMEOUT_DEFAULT_S")
 load(":pool_execution.bzl", "POOL_LEAF_TIMEOUT_CEILING_S")
 load(":profile.bzl", "runtime_profile_flags", "workspace_profile_flags")
-load(":runtime_archives.bzl", _hirsel_exec_helpers = "hirsel_exec_helpers")
 load("@toolchains//:llvm.bzl", "llvm_for_target")
 load("@prelude//rust:cargo_package.bzl", "get_reindeer_platforms")
 load("@prelude//utils:selects.bzl", "selects")
@@ -411,12 +410,6 @@ def hirsel_binary(name, bin_name, crate, crate_root, srcs, features, deps, manif
         exec_compatible_with = _compile_constraints(name, dist_link = True),
         visibility = ["PUBLIC"],
     )
-    if bin_name == "hirsel-exec-helper" and package_name == bin_name:
-        # The same Rust main, archived so the distribution can cross-link it
-        # against the pinned desktop link kits.
-        archive = name + "-archive"
-        hirsel_library(archive, crate, crate_root, srcs, features, deps, manifest_dir, package_name, version, edition)
-        _hirsel_exec_helpers(archive)
 
 def native_tool_inputs():
     """The unpacked toolchains a native test reads, as `HIRSEL_TOOLCHAIN_<TARGET>`: the
