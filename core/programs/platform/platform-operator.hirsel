@@ -482,7 +482,16 @@ pub fn asked(
             refuse(mut h, conn, DeniedClass, "delegated operation requires a pinned Catalog")
         } else {
             let result = delegated(mut h, key, take grant, ask)
+            let accepted = match view result {
+                Ok(TriggeredAnswer(_)) => true,
+                _ => false,
+            }
             deployment_answer(mut h, conn, take result)
+            if accepted {
+                drive_releases(mut h, now, mut out)
+                drain_later(mut h, mut out)
+                return turned(mut h, take out)
+            }
         }
         return out
     }
@@ -500,11 +509,41 @@ pub fn asked(
         }
     }
     match ask {
-        DelegateAsk(..) | RevokeDelegateAsk(..) if !pinned => {
+        ParkAsk(..)
+            | ReclaimAsk(..)
+            | ReleaseStatusAsk(..)
+            | DelegateAsk(..)
+            | RevokeDelegateAsk(..) if !pinned => {
             refuse(mut h, conn, DeniedClass, "delegation requires a pinned Catalog")
         },
+        ParkAsk(..)
+            | ReclaimAsk(
+                ..,
+            ) if !h
+            .binds_sent => refuse(
+            mut h,
+            conn,
+            BusyClass,
+            "the host is reconciling with the launcher",
+        ),
+        ParkAsk(offer, requests, approvals) => {
+            let parked = match park_members(requests, approvals) {
+                Ok(take members) => issue_delegate(mut h, principal, offer, Some(take members)),
+                Error(take why) => Error(take why),
+            }
+            deployment_answer(mut h, conn, take parked)
+        },
+        ReclaimAsk(digest, decision) => {
+            let result = reclaim_release(mut h, principal, digest, decision)
+            deployment_answer(mut h, conn, take result)
+        },
+        ReleaseStatusAsk(digest) => {
+            let result = release_status(h, principal, digest)
+            deployment_answer(mut h, conn, take result)
+        },
+        ReleaseAsk(..) => refuse(mut h, conn, DeniedClass, "release key required"),
         DelegateAsk(offer) => {
-            let issued = issue_delegate(mut h, principal, offer)
+            let issued = issue_delegate(mut h, principal, offer, None)
             deployment_answer(mut h, conn, take issued)
         },
         RevokeDelegateAsk(key) => {
@@ -637,7 +676,10 @@ pub fn asked(
             "the host is reconciling with the launcher",
         ),
         DecideAsk(d, decision, verdict) => match verdict {
-            Refuse => decide(mut h, conn, d, decision, verdict, now, mut out),
+            Refuse => match release_unparked(h, d) {
+                Ok(()) => decide(mut h, conn, d, decision, verdict, now, mut out),
+                Error(e) => deployment_refuse(mut h, conn, e),
+            },
             Approve(_) => match deployment_allow(h, d, None, true) {
                 Ok(_) => decide(mut h, conn, d, decision, verdict, now, mut out),
                 Error(e) => deployment_refuse(mut h, conn, e),
@@ -1170,6 +1212,7 @@ pub fn asked(
         ) => quota_change(mut h, conn, tenant, Some(clone(limits)), now, mut out),
         QuotaClearAsk(tenant) => quota_change(mut h, conn, tenant, None, now, mut out),
     }
+    drive_releases(mut h, now, mut out)
     notify(mut h)
     notify_upgrades(mut h, mut out)
     drain_later(mut h, mut out)
@@ -1749,69 +1792,6 @@ fn reserve_events(first: Policy) -> Result[List[operator.LifecycleEvent], Refuse
     list.try_reserve(mut events, first.event_retention)
         ?=> |_| Missing("host.operator.event_retention exceeds host memory")
     Ok(take events)
-}
-
-fn operator_keys(h: Host) -> Result[operator.Answer, Refused] waits {
-    let reader = st(store.reader(h.db))?
-    let mut rows = st(store.scan(
-        reader,
-        store.snapshot(h.db),
-        h.t.operator_keys,
-        Unbounded,
-        Unbounded,
-    ))?
-    let mut keys: List[Bytes] = list.new()
-    while let Some((take key, enabled)) = st(store.next(reader, mut rows))? {
-        if enabled {
-            list.push(mut keys, take key)
-        }
-    }
-    Ok(OperatorKeysAnswer(take keys))
-}
-
-pub fn set_operator_key(mut h: Host, key: Bytes, enabled: bool) -> operator.Answer waits {
-    if ed25519.weak_point(key) {
-        return ErrorAnswer(InvalidClass, "invalid Ed25519 operator key")
-    }
-    let changed = {
-        let keys = view h.t.operator_keys
-        store.run(
-            mut h.db,
-            None,
-            (
-                store.copy_env(keys),
-                store.copy_env(key),
-                enabled,
-                store.copy_env(h.t.operator_delegates),
-                store.copy_env(h.t.operator_epochs),
-            ),
-            fn(mut tx, env) -> Result[(), Refused] {
-                if option.is_some(st(store.fetch(tx, env.3, env.1))?) {
-                    return Error(Denied("operator key has a delegation history"))
-                }
-                if env.2 {
-                    st(store.put(mut tx, env.0, env.1, true))
-                } else {
-                    let epoch = option.unwrap_or(st(store.fetch(tx, env.4, env.1))?, 0u64)
-                    let next = int.checked_add(epoch, 1u64)
-                        ?=> |_| Invalid("operator epoch exhausted")
-                    st(store.put(mut tx, env.4, env.1, next))?
-                    st(store.put(mut tx, env.0, env.1, false))
-                }
-            },
-        )
-    }
-    if let Error(e) = decided(mut h, take changed) {
-        return ErrorAnswer(class_of(e), refused_text(e))
-    }
-    if let Error(e) = synced(mut h) {
-        return ErrorAnswer(class_of(e), refused_text(e))
-    }
-    if !enabled {
-        let principal: OperatorIdentity = Key(clone(key))
-        expire_sessions(mut h, Some(plan_bytes(principal)))
-    }
-    OperatorKeyAnswer(clone(key), enabled)
 }
 
 fn begin(

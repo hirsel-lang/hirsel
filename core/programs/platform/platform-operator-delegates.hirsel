@@ -9,6 +9,7 @@ type DelegateGrant: codec + send {
     observed_ms: u64,
     until_ms: u64,
     revoked: bool,
+    release: Option[Bytes] = None,
 }
 
 fn delegate_denied() -> DeploymentError {
@@ -90,6 +91,7 @@ fn issue_delegate(
     mut h: Host,
     principal: OperatorIdentity,
     offer: operator.DelegateOffer,
+    selections: Option[List[ParkMember]],
 ) -> Result[operator.Answer, DeploymentError] waits {
     if h.observed_ms == 0 || offer.until_ms <= h.observed_ms || ed25519.weak_point(offer.key) {
         return Error(DeploymentInvalid("invalid delegation key or interval"))
@@ -97,7 +99,8 @@ fn issue_delegate(
     let epoch = issuer_epoch(h, principal)?
     let (_, take ownership) = delegate_line(h, principal, offer.target, offer.revision)?
     let catalog = store.identity(h.db)
-    let grant = DelegateGrant(
+    let mut grant = DelegateGrant(
+        release: None,
         issuer: clone(principal),
         epoch,
         catalog: operator.CatalogStore(hi: catalog.hi, lo: catalog.lo),
@@ -109,6 +112,14 @@ fn issue_delegate(
         until_ms: offer.until_ms,
         revoked: false,
     )
+    let park: Option[ParkedDecision] = match selections {
+        Some(members) => {
+            let record = prepare_release_decision(h, principal, offer, grant, members)?
+            grant.release = Some(clone(record.decision))
+            Some(take record)
+        },
+        None => None,
+    }
     let changed = store.run(
         mut h.db,
         None,
@@ -117,18 +128,26 @@ fn issue_delegate(
             store.copy_env(h.t.operator_delegates),
             store.copy_env(offer.key),
             store.copy_env(grant),
+            store.copy_env(park),
+            store.copy_env(h.t),
         ),
         fn(mut tx, e) -> Result[(), Refused] {
             if option.is_some(st(store.fetch(tx, e.0, e.2))?)
                 || option.is_some(st(store.fetch(tx, e.1, e.2))?) {
                 return Error(Denied("delegation requires a fresh key"))
             }
+            if let Some(record) = view e.4 {
+                park_record(mut tx, e.5, e.3.revision, record)?
+            }
             st(store.put(mut tx, e.1, e.2, clone(e.3)))
         },
     )
     decided_route_neutral(mut h, take changed) ?=> |e| DeploymentStore(take e)
     synced(mut h) ?=> |e| DeploymentStore(take e)
-    Ok(DelegateAnswer(clone(offer.key), true))
+    match park {
+        Some(record) => Ok(release_receipt(offer.revision, record)),
+        None => Ok(DelegateAnswer(clone(offer.key), true)),
+    }
 }
 
 fn write_delegate(
@@ -278,6 +297,10 @@ fn delegate_status(
     }
     let mut status = operator.DelegateStatus(
         revision: clone(digest),
+        release: match view line.park {
+            Some(record) => clone(record.state),
+            None => ReadOnlyGrant,
+        },
         settled: install_settled(h, line)?,
         count: list.len(rows),
         index,
@@ -313,12 +336,16 @@ fn delegated(
     ask: operator.Ask,
 ) -> Result[operator.Answer, DeploymentError] waits {
     match ask {
+        ReleaseAsk(digest) => release_accept(mut h, key, grant, digest),
         DelegateStatusAsk(digest, index) => {
             let now = h.observed_ms
             let line = delegate_access(mut h, key, take grant, digest, now)?
             delegate_status(h, digest, line, index)
         },
-        DelegateAsk(..)
+        ParkAsk(..)
+            | ReclaimAsk(..)
+            | ReleaseStatusAsk(..)
+            | DelegateAsk(..)
             | RevokeDelegateAsk(..)
             | BeginAsk(..)
             | DataAsk(..)

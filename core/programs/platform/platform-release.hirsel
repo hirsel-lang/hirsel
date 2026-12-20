@@ -1,0 +1,581 @@
+type ParkMember: codec + send = BeforeDispatch(Bytes) | HeldApproval(operator.DeploymentApproval)
+
+fn park_members(
+    requests: List[Bytes],
+    approvals: List[operator.DeploymentApproval],
+) -> Result[List[ParkMember], DeploymentError] {
+    if list.len(requests) > DEPLOYMENT_MEMBERS_MAX || list.len(approvals) > list.len(requests) {
+        return Error(release_changed())
+    }
+    let mut at = 0u64
+    let mut selected: List[ParkMember] = list.new()
+    for id in requests {
+        if at < list.len(approvals) && approvals[at].request == id {
+            list.push(mut selected, HeldApproval(clone(approvals[at])))
+            at += 1
+        } else {
+            list.push(mut selected, BeforeDispatch(clone(id)))
+        }
+    }
+    if at != list.len(approvals) {
+        return Error(release_changed())
+    }
+    Ok(take selected)
+}
+
+fn release_status(
+    h: Host,
+    principal: OperatorIdentity,
+    digest: Bytes,
+) -> Result[operator.Answer, DeploymentError] waits {
+    let (line, _) = deployment_open(h, digest)?
+    if let Some(state) = view line.installation {
+        if state.owner != plan_bytes(principal) {
+            return Error(delegate_denied())
+        }
+    }
+    let Some(park) = view line.park else {
+        return Error(DeploymentUnknown)
+    }
+    Ok(release_receipt(digest, park))
+}
+
+type ParkedDecision: codec + send {
+    approver: OperatorIdentity,
+    epoch: u64,
+    executor: Bytes,
+    until_ms: u64,
+    members: List[ParkMember],
+    facts: List[Bytes],
+    decision: Bytes,
+    state: operator.ReleaseState,
+}
+
+fn release_member(selection: ParkMember) -> Bytes {
+    match selection {
+        BeforeDispatch(id) => clone(id),
+        HeldApproval(review) => clone(review.request),
+    }
+}
+
+fn release_changed() -> DeploymentError {
+    DeploymentConflict("the reviewed release changed")
+}
+
+fn release_guard(member: DeploymentMemberRow) -> Result[(), DeploymentError] {
+    if option.is_some(member.parked) {
+        return Error(DeploymentWait("the request belongs to a parked decision"))
+    }
+    Ok(())
+}
+
+fn release_unparked(h: Host, id: Bytes) -> Result[(), DeploymentError] waits {
+    if let Some(member) = deployment_get(h, h.t.deployment_members, id)? {
+        release_guard(member)?
+    }
+    Ok(())
+}
+
+fn release_check(
+    h: Host,
+    author: OperatorIdentity,
+    selection: ParkMember,
+    member: DeploymentMemberRow,
+) -> Result[Bytes, DeploymentError] waits {
+    let id = release_member(selection)
+    let request = deployment_request(h, id)?
+    let Some((input, _, _, _)) = admission_ask(member.begin) else {
+        return Error(release_changed())
+    }
+    match input {
+        AttestedInput(root) | PublicationInput(root) if list.len(root) == 32 => (),
+        _ => return Error(DeploymentInvalid("a release needs a pinned publication")),
+    }
+    match (view selection, view request) {
+        (BeforeDispatch(_), None) => {
+            if member.already_at || option.is_some(member.approval) {
+                return Error(release_changed())
+            }
+            match decode_deploy(member.begin) {
+                Some(BeginAsk(_, target, _, _, _, _, false))
+                    | Some(
+                        RegisterAsk(_, _, _, _, _, target, false),
+                    ) if matches_subject(h, target) => (),
+                _ => return Error(release_changed()),
+            }
+        },
+        (HeldApproval(review), Some(row)) => {
+            let OperatorPrincipal(who) = view row.principal else {
+                return Error(delegate_denied())
+            }
+            if plan_bytes(who) != plan_bytes(author)
+                || row.begin != member.begin
+                || !subject_still_current(h, row) {
+                return Error(release_changed())
+            }
+            let Held(facts) = view row.status else {
+                return Error(release_changed())
+            }
+            check_approval(h, review, row, facts)?
+        },
+        _ => return Error(release_changed()),
+    }
+    let group = deployment_get(h, h.t.groups, member.name)?
+    Ok(release_facts(member, request, group))
+}
+
+fn release_facts(
+    member: DeploymentMemberRow,
+    request: Option[RequestRow],
+    group: Option[GroupRow],
+) -> Bytes {
+    let mut snapshot = clone(member)
+    snapshot.parked = None
+    let subject = match group {
+        Some(
+            g,
+        ) => digest_of(plan_bytes((
+            g.incarnation,
+            g.activation,
+            clone(g.assembly),
+            clone(g.store_id),
+            installed_policy(member.name, g),
+        ))),
+        None => list.new(),
+    }
+    digest_of(plan_bytes((take snapshot, clone(request), take subject)))
+}
+
+fn release_receipt(digest: Bytes, park: ParkedDecision) -> operator.Answer {
+    ReleaseAnswer(operator.ReleaseReceipt(
+        revision: clone(digest),
+        decision: clone(park.decision),
+        state: clone(park.state),
+    ))
+}
+
+fn prepare_release_decision(
+    h: Host,
+    principal: OperatorIdentity,
+    offer: operator.DelegateOffer,
+    grant: DelegateGrant,
+    members: List[ParkMember],
+) -> Result[ParkedDecision, DeploymentError] waits {
+    let revision = deployment_current(h, offer.revision)?
+    if plan_bytes(revision.author) != plan_bytes(principal)
+        || option.is_some(revision.park)
+        || list.len(members) == 0
+        || list.len(members) > list.len(revision.requests) {
+        return Error(release_changed())
+    }
+    let mut facts: List[Bytes] = list.new()
+    let mut next = 0u64
+    for selection in members {
+        let id = release_member(selection)
+        while next < list.len(revision.requests) && revision.requests[next] != id {
+            next += 1
+        }
+        if next == list.len(revision.requests) {
+            return Error(DeploymentInvalid("park the exact member set in revision order"))
+        }
+        next += 1
+        let member = deployment_member(h, id)?
+        release_guard(member)?
+        let mut reviewed = clone(member)
+        if let HeldApproval(held) = selection {
+            reviewed.approval = Some(clone(held))
+        }
+        list.push(mut facts, release_check(h, revision.author, selection, reviewed)?)
+    }
+    let decision = digest_of(plan_bytes((
+        clone(grant),
+        clone(offer.key),
+        clone(members),
+        clone(facts),
+    )))
+    Ok(ParkedDecision(
+        approver: clone(principal),
+        epoch: grant.epoch,
+        executor: clone(offer.key),
+        until_ms: offer.until_ms,
+        members: clone(members),
+        facts: take facts,
+        decision: take decision,
+        state: Parked,
+    ))
+}
+
+fn park_in(tx: store.Tx, t: Tables, digest: Bytes) -> Result[DeploymentRevision, Refused] {
+    let line = st(store.fetch(tx, t.deployment_revisions, digest))? ?=> |_| Unknown
+    if st(store.fetch(tx, t.deployment_heads, line.name))? != Some(clone(digest)) {
+        return Error(Denied("the deployment head changed"))
+    }
+    Ok(take line)
+}
+
+fn park_record(
+    mut tx: store.Tx,
+    t: Tables,
+    digest: Bytes,
+    park: ParkedDecision,
+) -> Result[(), Refused] {
+    let mut line = park_in(tx, t, digest)?
+    if option.is_some(line.park) {
+        return Error(Denied("already parked"))
+    }
+    for selection in park.members {
+        let id = release_member(selection)
+        let mut member = st(store.fetch(tx, t.deployment_members, id))? ?=> |_| Unknown
+        member.parked = Some(clone(park.decision))
+        if let HeldApproval(review) = selection {
+            member.approval = Some(clone(review))
+        }
+        st(store.put(mut tx, t.deployment_members, id, take member))?
+    }
+    line.park = Some(clone(park))
+    st(store.put(mut tx, t.deployment_revisions, digest, take line))
+}
+
+fn release_accept(
+    mut h: Host,
+    key: Bytes,
+    grant: DelegateGrant,
+    digest: Bytes,
+) -> Result[operator.Answer, DeploymentError] waits {
+    if !h.binds_sent || h.failed || grant.revision != digest {
+        return Error(delegate_denied())
+    }
+    let Some(right) = view grant.release else {
+        return Error(delegate_denied())
+    }
+    let (line, owner) = delegate_line(h, grant.issuer, grant.target, digest)?
+    let park = clone(line.park) ?=> |_| delegate_denied()
+    if owner != grant.ownership
+        || park.decision != right
+        || park.executor != key
+        || plan_bytes(park.approver) != plan_bytes(grant.issuer)
+        || park.epoch != grant.epoch {
+        return Error(delegate_denied())
+    }
+    let Parked = park.state else {
+        return Error(delegate_denied())
+    }
+    for i in 0 .. list.len(park.members) {
+        let selection = view park.members[i]
+        let member = deployment_member(h, release_member(selection))?
+        if member.parked != Some(clone(park.decision))
+            || release_check(h, line.author, selection, member)? != park.facts[i] {
+            return Error(release_changed())
+        }
+    }
+    let changed = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t),
+            store.copy_env(key),
+            store.copy_env(grant),
+            h.observed_ms,
+            store.copy_env(line),
+        ),
+        fn(mut tx, e) -> Result[(), Refused] {
+            let t = view e.0
+            let mut active = st(store.fetch(tx, t.operator_delegates, e.1))? ?=> |_| Unknown
+            let d = view e.2.revision
+            let mut current = park_in(tx, t, d)?
+            if active.revoked
+                || plan_bytes(active) != plan_bytes(e.2)
+                || e.3 < active.saved_ms
+                || e.3 < active.observed_ms
+                || e.3 >= active.until_ms
+                || e.3 == 0
+                || plan_bytes(current) != plan_bytes(e.4) {
+                return Error(Denied("the decision expired or changed"))
+            }
+            if let Key(issuer) = view active.issuer {
+                if st(store.fetch(tx, t.operator_keys, issuer))? != Some(true)
+                    || option.unwrap_or(st(store.fetch(tx, t.operator_epochs, issuer))?, 0)
+                        != active.epoch {
+                    return Error(Denied("the approving key changed"))
+                }
+            }
+            if let Some(state) = view current.installation {
+                if state.owner != plan_bytes(active.issuer)
+                    || st(store.fetch(
+                        tx,
+                        t.installations,
+                        install_key(state.plan.tenant, state.plan.alias),
+                    ))?
+                        != Some(clone(d)) {
+                    return Error(Denied("installation ownership changed"))
+                }
+            }
+            let mut record = replace(mut current.park, None) ?=> |_| Unknown
+            for i in 0 .. list.len(record.members) {
+                let selection = view record.members[i]
+                let id = release_member(selection)
+                let member = st(store.fetch(tx, t.deployment_members, id))? ?=> |_| Unknown
+                let row = st(store.fetch(tx, t.requests, id))?
+                let group = st(store.fetch(tx, t.groups, member.name))?
+                if member.parked != active.release
+                    || release_facts(member, row, group) != record.facts[i] {
+                    return Error(Denied("the reviewed intent changed"))
+                }
+            }
+            record.state = Accepted
+            current.park = Some(take record)
+            active.release = None
+            active.observed_ms = e.3
+            st(store.put(mut tx, t.operator_delegates, e.1, take active))?
+            st(store.put(mut tx, t.deployment_revisions, d, take current))?
+            st(store.put(mut tx, t.accepted_releases, d, true))
+        },
+    )
+    decided_route_neutral(mut h, take changed) ?=> |e| DeploymentStore(take e)
+    synced(mut h) ?=> |e| DeploymentStore(take e)
+    map.insert(mut h.releases, clone(digest), ())
+    Ok(TriggeredAnswer(operator.ReleaseReceipt(
+        revision: clone(digest),
+        decision: clone(park.decision),
+        state: Accepted,
+    )))
+}
+
+fn reclaim_release(
+    mut h: Host,
+    principal: OperatorIdentity,
+    digest: Bytes,
+    decision: Bytes,
+) -> Result[operator.Answer, DeploymentError] waits {
+    let line = deployment_current(h, digest)?
+    let mut park = clone(line.park) ?=> |_| release_changed()
+    if let Some(state) = view line.installation {
+        if state.owner != plan_bytes(principal) {
+            return Error(delegate_denied())
+        }
+    }
+    let Parked = park.state else {
+        return Error(release_changed())
+    }
+    if park.decision != decision {
+        return Error(release_changed())
+    }
+    park.state = Reclaimed
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), store.copy_env(digest), store.copy_env(park)),
+        fn(mut tx, e) -> Result[(), Refused] {
+            let t = view e.0
+            let mut current = park_in(tx, t, e.1)?
+            let mut grant = st(store.fetch(tx, t.operator_delegates, e.2.executor))? ?=> |_| Unknown
+            grant.release = None
+            grant.revoked = true
+            st(store.put(mut tx, t.operator_delegates, e.2.executor, take grant))?
+            for selection in e.2.members {
+                let id = release_member(selection)
+                let mut member = st(store.fetch(tx, t.deployment_members, id))? ?=> |_| Unknown
+                member.parked = None
+                member.approval = None
+                st(store.put(mut tx, t.deployment_members, id, take member))?
+            }
+            current.park = Some(clone(e.2))
+            st(store.put(mut tx, t.deployment_revisions, e.1, take current))
+        },
+    )
+    decided_route_neutral(mut h, take made) ?=> |e| DeploymentStore(take e)
+    Ok(release_receipt(digest, park))
+}
+
+fn load_releases(mut h: Host) -> Result[(), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let mut rows = st(store.scan(
+        reader,
+        store.snapshot(h.db),
+        h.t.accepted_releases,
+        Unbounded,
+        Unbounded,
+    ))?
+    while let Some((take digest, _)) = st(store.next(reader, mut rows))? {
+        map.insert(mut h.releases, take digest, ())
+    }
+    Ok(())
+}
+
+fn settle_release_member(
+    mut h: Host,
+    id: Bytes,
+    changed: bool,
+) -> Result[(), DeploymentError] waits {
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t.deployment_members), store.copy_env(id), changed),
+        fn(mut tx, e) -> Result[(), Refused] {
+            let mut member = st(store.fetch(tx, e.0, e.1))? ?=> |_| Unknown
+            member.parked = None
+            member.approval = None
+            if e.2 {
+                member
+                    .dispatch_failure = Some(operator.DeploymentFailure(
+                    class: ConflictClass,
+                    detail: "the reviewed release changed",
+                ))
+            }
+            st(store.put(mut tx, e.0, e.1, take member))
+        },
+    )
+    decided_route_neutral(mut h, take made) ?=> |e| DeploymentStore(take e)
+    Ok(())
+}
+
+fn drive_release(
+    mut h: Host,
+    digest: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let line = deployment_current(h, digest)?
+    let park = view line.park
+    let Some(record) = park else {
+        return Error(release_changed())
+    }
+    let Accepted = record.state else {
+        return Error(release_changed())
+    }
+    let mut pending = false
+    for i in 0 .. list.len(record.members) {
+        let selection = view record.members[i]
+        let id = release_member(selection)
+        let member = deployment_member(h, id)?
+        if member.parked != Some(clone(record.decision)) {
+            continue
+        }
+        let guard = release_check(h, line.author, selection, member)
+        match guard {
+            Error(DeploymentStore(take why)) => return Error(DeploymentStore(take why)),
+            Ok(facts) if facts == record.facts[i] => (),
+            _ => {
+                settle_release_member(mut h, id, true)?
+                continue
+            },
+        }
+        let blocked = deployment_blocked(h, line, member)?
+        let needs_evidence = list.any(
+            blocked,
+            fn(edge: operator.DeploymentDependency) -> bool {
+                match edge.condition {
+                    DependencyCompletedJob => true,
+                    _ => false,
+                }
+            },
+        )
+        if needs_evidence {
+            settle_release_member(mut h, id, false)?
+            continue
+        }
+        match deployment_turn_limit(h, line, member, id) {
+            Error(DeploymentWait(_)) => {
+                pending = true
+                continue
+            },
+            Error(take why) => return Error(take why),
+            Ok(()) => (),
+        }
+        let since = list.len(h.outbox)
+        let ask = operator.decode_ask(member.begin) ?=> |_| release_changed()
+        match selection {
+            HeldApproval(
+                review,
+            ) => decide(mut h, 0, id, review.digest, Approve(clone(review.fates)), now, mut out),
+            BeforeDispatch(_) => match ask {
+                BeginAsk(_, target, input, foreign, exec, spec, _)
+                    | OriginBeginAsk(
+                        _,
+                        target,
+                        input,
+                        foreign,
+                        exec,
+                        spec,
+                        ..,
+                    ) => begin(
+                    mut h,
+                    0,
+                    line.author,
+                    ask,
+                    id,
+                    target,
+                    input,
+                    foreign,
+                    exec,
+                    spec,
+                    now,
+                    mut out,
+                ),
+                RegisterAsk(_, spec, input, foreign, exec, target, _)
+                    | OriginRegisterAsk(
+                        _,
+                        spec,
+                        input,
+                        foreign,
+                        exec,
+                        target,
+                        ..,
+                    ) => register(
+                    mut h,
+                    0,
+                    line.author,
+                    ask,
+                    id,
+                    spec,
+                    input,
+                    foreign,
+                    exec,
+                    target,
+                    now,
+                    mut out,
+                ),
+                _ => return Error(release_changed()),
+            },
+        }
+        record_dispatch_result(mut h, id, since)
+        if owner_of(h, id) == Some(0) {
+            let _ = map.remove(mut h.owners, id)
+            let _ = map.remove(mut h.shown, id)
+        }
+        while list.len(h.outbox) > since {
+            let _ = list.pop(mut h.outbox)
+        }
+        settle_release_member(mut h, id, false)?
+    }
+    if !pending {
+        let made = store.run(
+            mut h.db,
+            None,
+            (store.copy_env(h.t.accepted_releases), store.copy_env(digest)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                let _ = st(store.delete(mut tx, e.0, e.1))?
+                Ok(())
+            },
+        )
+        decided_route_neutral(mut h, take made) ?=> |e| DeploymentStore(take e)
+        let _ = map.remove(mut h.releases, digest)
+    }
+    Ok(())
+}
+
+fn drive_releases(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+    if !h.binds_sent || h.failed || map.len(h.releases) == 0 {
+        return
+    }
+    let mut keys: List[Bytes] = list.new()
+    for (digest, _) in h.releases {
+        list.push(mut keys, clone(digest))
+    }
+    for digest in keys {
+        if let Error(_) = drive_release(mut h, digest, now, mut out) {
+            fail_catalog(mut h)
+            return
+        }
+    }
+}

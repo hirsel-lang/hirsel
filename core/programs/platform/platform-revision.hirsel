@@ -3,6 +3,8 @@ const DEPLOYMENT_MEMBERS_MAX: u64 = 64u64
 const DEPLOYMENT_EDGES_MAX: u64 = 256u64
 
 type DeploymentRevision: codec + send {
+    author: OperatorIdentity,
+    park: Option[ParkedDecision] = None,
     name: String,
     previous: Option[Bytes],
     parallel: u64,
@@ -12,6 +14,7 @@ type DeploymentRevision: codec + send {
 }
 
 type DeploymentMemberRow: codec + send {
+    parked: Option[Bytes] = None,
     app_key: String,
     name: String,
     begin: Bytes,
@@ -445,6 +448,7 @@ fn deployment_new_member(
         }
     }
     Ok(DeploymentMemberRow(
+        parked: None,
         app_key: string.from(name),
         name: string.from(subject.name),
         begin: clone(root.begin),
@@ -593,6 +597,7 @@ fn deployment_save(
     if let Some(prior) = previous {
         let prior_revision = deployment_current(h, prior)?
         for id in prior_revision.requests {
+            release_unparked(h, id)?
             if let Some(r) = deployment_request(h, id)? {
                 if !operator.terminal(phase_of(h, id, r)) {
                     if previous != plan.previous {
@@ -682,6 +687,7 @@ fn deployment_save(
         map.insert(mut names, string.from(subject.name), ())
         let member = match deployment_get(h, h.t.deployment_members, id)? {
             Some(m) => {
+                release_guard(m)?
                 if m.app_key != plan.name
                     || m.begin != root.begin
                     || m.intent_digest != root.intent_digest
@@ -701,6 +707,8 @@ fn deployment_save(
     deployment_validate_graph(roots)?
     deployment_validate_routes(h, plan.roots)?
     let revision = DeploymentRevision(
+        park: None,
+        author: clone(principal),
         name: string.from(plan.name),
         previous: clone(plan.previous),
         parallel: plan.parallel,
@@ -878,6 +886,7 @@ fn deployment_allow(
             ))
         }
     }
+    release_guard(member)?
     let held_digest = match deployment_request(h, id)? {
         Some(r) => match r.status {
             Done(_) => return Ok(None),
@@ -1004,6 +1013,22 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
     Ok(DeploymentStatusAnswer(clone(digest), is_current, take receipts))
 }
 
+fn check_approval(
+    h: Host,
+    review: operator.DeploymentApproval,
+    row: RequestRow,
+    facts: operator.Decision,
+) -> Result[(), DeploymentError] {
+    let exact = digest_of(plan_bytes(deploy_plan(h, review.request, row, facts)))
+    if review.digest != exact {
+        return Error(DeploymentConflict("an approved plan digest changed"))
+    }
+    if !exact_fates(facts.triggers, review.fates) {
+        return Error(DeploymentInvalid("an approval must cover exactly the held entries"))
+    }
+    Ok(())
+}
+
 fn deployment_decide(
     mut h: Host,
     digest: Bytes,
@@ -1026,6 +1051,7 @@ fn deployment_decide(
             }
         }
         let mut member = deployment_member(h, review.request)?
+        release_guard(member)?
         let row = deployment_request(h, review.request)?
             ?=> |_| DeploymentConflict("an approved request is not held")
         let Held(facts) = view row.status else {
@@ -1039,13 +1065,7 @@ fn deployment_decide(
             }
             return Error(DeploymentConflict("an approved request is not held"))
         }
-        let exact = digest_of(plan_bytes(deploy_plan(h, review.request, row, facts)))
-        if review.digest != exact {
-            return Error(DeploymentConflict("an approved plan digest changed"))
-        }
-        if !exact_fates(facts.triggers, review.fates) {
-            return Error(DeploymentInvalid("an approval must cover exactly the held entries"))
-        }
+        check_approval(h, review, row, facts)?
         member.approval = Some(clone(review))
         list.push(mut reviewed, take member)
     }
@@ -1219,6 +1239,13 @@ fn deployment_genesis_receipt(
 }
 
 fn deployment_dispatch_result(mut h: Host, id: Bytes, since: u64) waits {
+    if let Error(_) = release_unparked(h, id) {
+        return
+    }
+    record_dispatch_result(mut h, id, since)
+}
+
+fn record_dispatch_result(mut h: Host, id: Bytes, since: u64) waits {
     let Ok(Some(found)) = deployment_get(h, h.t.deployment_members, id) else {
         return
     }

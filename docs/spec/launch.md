@@ -2520,8 +2520,19 @@ On Wire the exchange uses one client-initiated bidirectional QUIC stream, ALPN
 The client pins the host key. The launcher extracts the 32-byte Ed25519 public key
 from the peer's authenticated SPKI after CertificateVerify. The principal is
 `Key(Bytes)`. Before decoding each Ask, including Data, EndInput, Confirm and
-Decide, the host checks the key against the catalog's enrolled operator keys.
-An unknown or revoked key receives `Error(Denied)` and the exchange closes.
+Decide, the host checks for an enabled full operator key or an eligible restricted
+key. An unknown or revoked key receives `Error(Denied)` and the exchange closes.
+
+Only the local UID administers full keys. A fresh restricted key has one
+catalog-bound grant and cannot be enrolled or paired as a full key. The host
+requires exactly one pinned envelope. A restricted principal may read finite
+status pages for its pinned revision and, if explicitly authorized, trigger one
+parked decision. It cannot submit a request, change approval or manage keys.
+The host checks the current line, root births, installation owner and epoch,
+issuer eligibility and host time before reading, handing off each part or
+accepting work. The grant interval includes its save time and excludes its
+expiry. Uninitialized time, regression, expiry, revocation, transfer or issuer
+disable invalidates access across reopen and re-enrollment.
 
 The launcher offers a stream to the host with control event 29,
 `OperatorOffer(slot: u64, key: Bytes, pairing: bool)`, on `STATE/launcher.sock`.
@@ -2944,6 +2955,24 @@ classes"). No socket, UID or catalog field lets an agent or a tool submit source
 operator's group. No entry of any group approves authority, because NEW's code could rewrite
 that entry's Caller check. The two principals differ only in what happens to a fact that is
 not clear ("The settler").
+
+**Parked dispatch.** Saving a revision can change the desired head and sessions
+immediately. Its operator can park an ordered subset of saved requests before
+dispatch, or record the exact plan digest and complete fates of an actual hold.
+A pre-dispatch park approves no hold. The decision binds the author, executor
+key, expiry, catalog, revision, ordered intents and reviewed facts. Ordinary
+Begin, Register, reattachment and direct decisions cannot consume it.
+
+A pinned Release names only the revision. The host checks the unchanged decision
+and current authority, consumes the right and journals acceptance in one
+transaction. The authenticated trigger is recorded separately from the request
+principal. After durable acceptance the host drives saved requests under their
+original author with the usual admission, dependency and parallelism checks.
+Changed facts, missing inputs, confirmation, new holds and missing job evidence
+return control to the operator. A repeated trigger is denied. Current read
+authority permits recovery of the outcome after a lost reply. Revocation cannot
+undo accepted work. Before acceptance the operator can reclaim the exact decision
+and resume or refuse a real hold. Time alone never dispatches work.
 
 **The law gate.** A Begin's source input `Source(manifest, gate)` asks for it when `gate` is
 `true`. Only a Begin source carries a gate, and a Register is never gated. The operator may
