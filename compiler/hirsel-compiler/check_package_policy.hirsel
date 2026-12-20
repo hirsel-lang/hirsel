@@ -1,0 +1,1179 @@
+pub type ManifestKind: key =
+    UnknownLabel
+    | RepeatedLabel
+    | MissingLabel
+    | UnsupportedSetting
+    | InvalidValue(String)
+
+pub type ManifestIssue: key {
+    path: String,
+    scope: String,
+    label: String,
+    allowed: List[String],
+    kind: ManifestKind,
+    at: source.lex.Span,
+    first: Option[source.lex.Span],
+}
+
+pub fn manifest_message(issue: ManifestIssue) -> String {
+    let scope = view issue.scope
+    let label = view issue.label
+    match issue.kind {
+        MissingLabel => ir.cat2("expected a field label in ", scope),
+        RepeatedLabel => ir.cat5("duplicate ", scope, " field `", label, "`"),
+        UnsupportedSetting if scope
+            == "Program.grants" => ir.cat3(
+            "unsupported capability `",
+            label,
+            "` in Program.grants",
+        ),
+        UnsupportedSetting => ir.cat5(
+            "unsupported ",
+            scope,
+            " field `",
+            label,
+            "` in Direct package checking",
+        ),
+        InvalidValue(reason) => ir.cat6("invalid ", scope, " field `", label, "`: ", reason),
+        UnknownLabel => {
+            let mut msg = ir.cat5("unknown ", scope, " field `", label, "`")
+            if let Some(i) = source.hdata.nearest_label(string.as_bytes(label), issue.allowed) {
+                ir.put_text3(mut msg, ". Did you mean `", issue.allowed[i], "`?")
+            }
+            take msg
+        },
+    }
+}
+
+fn manifest_labels(scope: String) -> List[String] {
+    match scope {
+        "Package" => {
+            let mut names: List[String] = ir.empty_list()
+            for (name, _) in package_fields() {
+                ir.push(mut names, ir.dup(name))
+            }
+            take names
+        },
+        "Workspace" => [
+            "members",
+            "root_package",
+            "toolchain",
+            "charge",
+            "dependencies",
+            "selections",
+        ],
+        "Comptime" => ["steps", "bytes", "activations", "package_steps"],
+        "Compute" => ["memory_pages", "stack_bytes", "cleanup_bytes", "wire_bytes"],
+        "Build" => ["root_limit", "recording", "workers"],
+        "Program" => [
+            "module",
+            "function",
+            "grants",
+            "sizing",
+            "exports",
+            "driver",
+            "entry",
+            "protocol",
+        ],
+        "Export" => ["role", "module", "function"],
+        "Tests" => ["sources", "dependencies", "root_limit", "grants", "runs", "refusals"],
+        "TestRun" => ["root_limit", "grant_change", "place_seed", "open_places", "sealed_creds"],
+        "Toolchain" => ["package", "major", "authority"],
+        "Path" => ["package", "major", "path", "authority"],
+        "Published" => ["package", "major", "root", "locator", "authority"],
+        "Secret" => ["parameter", "source", "policy"],
+        "Connect" => ["cidr", "first_port", "last_port", "public_only"],
+        "Listen" | "UdpBind" | "UdpSend" => ["cidr", "first_port", "last_port"],
+        "UnixRoot" | "UnixConnect" | "UnixListen" | "UnixBind" | "UnixSend" => ["label", "path"],
+        "Unsigned" => ["module", "record", "field", "min", "max"],
+        "Constant" => ["module", "name"],
+        _ => ir.empty_list(),
+    }
+}
+
+// Open is a valid slot in a driver manifest. Its client supplies types and
+// function bodies, so checking the driver alone cannot check its sources.
+fn require_client(
+    doc: source.hdata.Document,
+    root: source.hdata.NodeId,
+    path: String,
+    mut issue: Option[ManifestIssue],
+) -> Result[(), String] {
+    let Ok(Some(deps)) = source.hdata.field(doc, root, "dependencies") else {
+        return Ok(())
+    }
+    let Ok(pairs) = cfg_pairs_of(doc, deps, "dependencies") else {
+        return Ok(())
+    }
+    for (alias, value) in pairs {
+        if cfg_is(doc, value, source.hdata.NAME, "Open") {
+            let fault = ManifestIssue(
+                path: ir.dup(path),
+                scope: "dependencies",
+                label: ir.dup(alias),
+                kind: InvalidValue(
+                    "Open requires a client application selecting this driver via Program.driver",
+                ),
+                at: source.hdata.node(doc, value).span,
+                first: None,
+                allowed: ir.empty_list(),
+            )
+            let message = manifest_message(fault)
+            issue = Some(take fault)
+            return Error(take message)
+        }
+    }
+    Ok(())
+}
+
+fn sizing_path(doc: source.hdata.Document, id: source.hdata.NodeId) -> Result[(), String] {
+    if let Some(value) = cfg_option(doc, id, "sizing")? {
+        let path = member_module(cfg_text(doc, value)?)?
+        if list.len(path) < 2 {
+            return Error("expected a package-local module and function")
+        }
+    }
+    Ok(())
+}
+
+fn unsupported_setting(scope: String, label: String, selected: bool) -> bool {
+    if scope == "Workspace" {
+        return label != "members" && label != "root_package" && label != "dependencies"
+    }
+    if scope == "Build" {
+        return label != "root_limit" && label != "workers"
+    }
+    if selected && scope == "Program" {
+        return label != "module"
+            && label != "function"
+            && label != "grants"
+            && label != "exports"
+            && label != "sizing"
+    }
+    false
+}
+
+fn label_text(doc: source.hdata.Document, span: source.lex.Span) -> String {
+    let Some(
+        text,
+    ) = string
+        .view_utf8(ir.slice_list(doc.source, int.widen(span.start), source.lex.end(span))) else {
+        return ""
+    }
+    ir.dup(text)
+}
+
+// All coordinates stay relative to the captured document, including a
+// Workspace.root_package. A duplicate blames its later token only.
+fn validate_manifest(
+    doc: source.hdata.Document,
+    path: String,
+    root_kind: String,
+    selected: bool,
+    check_only: bool,
+    mut issue: Option[ManifestIssue],
+) -> Result[(), String] {
+    let mut budget = source.hdata.budget()
+    for i in 0u64 .. list.len(doc.nodes) {
+        let n = doc.nodes[i]
+        if n.kind != source.hdata.ROOT && n.kind != source.hdata.CALL {
+            continue
+        }
+        let scope = if n.kind == source.hdata.ROOT {
+            ir.dup(root_kind)
+        } else {
+            label_text(doc, source.hdata.token(doc, n.token).span)
+        }
+        let allowed = manifest_labels(scope)
+        if list.is_empty(allowed) {
+            continue
+        }
+        let id = source.hdata.NodeId(index: ir.narrow(i))
+        let Ok(repeated) = source.hdata.labels(doc, id, mut budget) else {
+            return Error("invalid fields")
+        }
+        if !list.is_empty(repeated) {
+            issue = Some(ManifestIssue(
+                path: ir.dup(path),
+                scope: take scope,
+                kind: RepeatedLabel,
+                label: label_text(doc, repeated[0].later),
+                allowed: take allowed,
+                at: repeated[0].later,
+                first: Some(repeated[0].first),
+            ))
+            return Error("duplicate field")
+        }
+        for j in 0u32 .. n.count {
+            let arg = source.hdata.node(doc, source.hdata.child(doc, id, j))
+            if arg.kind != source.hdata.LABELLED {
+                issue = Some(ManifestIssue(
+                    path: ir.dup(path),
+                    scope: ir.dup(scope),
+                    kind: MissingLabel,
+                    label: "",
+                    allowed: ir.dup(allowed),
+                    at: arg.span,
+                    first: None,
+                ))
+                return Error(ir.cat2("expected a field label in ", scope))
+            }
+            let at = source.hdata.token(doc, arg.token).span
+            let label = label_text(doc, at)
+            if selected && scope == "Program" && label == "grants" {
+                if let Some(grants) = cfg_option(doc, id, "grants")? {
+                    let mut supported: List[
+                        String,
+                    ] = [
+                        "Stdin",
+                        "Stdout",
+                        "Stderr",
+                        "Dir",
+                        "ReadOnlyDir",
+                        "InstalledDir",
+                        "Tasks",
+                        "Clock",
+                        "Random",
+                        "Process",
+                        "Telemetry",
+                        "Net",
+                        "Foreign",
+                        "Exec",
+                        "Secret",
+                    ]
+                    if check_only {
+                        for name in ["Compiler", "InstalledExec", "Places"] {
+                            ir.push(mut supported, ir.dup(name))
+                        }
+                    }
+                    for k in 0u32 .. source.hdata.node(doc, grants).count {
+                        let grant = source.hdata.node(doc, source.hdata.child(doc, grants, k))
+                        if grant.kind != source.hdata.NAME && grant.kind != source.hdata.CALL {
+                            continue
+                        }
+                        let token = source.hdata.token(doc, grant.token).span
+                        let name = label_text(doc, token)
+                        if !has_string(supported, name) {
+                            let fault = ManifestIssue(
+                                path: ir.dup(path),
+                                scope: "Program.grants",
+                                kind: UnsupportedSetting,
+                                label: take name,
+                                allowed: ir.dup(supported),
+                                at: token,
+                                first: None,
+                            )
+                            let message = manifest_message(fault)
+                            issue = Some(take fault)
+                            return Error(take message)
+                        }
+                    }
+                }
+            }
+            let known = has_string(allowed, label)
+            if !known || unsupported_setting(scope, label, selected) {
+                let fault = ManifestIssue(
+                    path: ir.dup(path),
+                    scope: ir.dup(scope),
+                    kind: if known {
+                        UnsupportedSetting
+                    } else {
+                        UnknownLabel
+                    },
+                    label: take label,
+                    allowed: ir.dup(allowed),
+                    at: at,
+                    first: None,
+                )
+                let message = manifest_message(fault)
+                issue = Some(take fault)
+                return Error(take message)
+            }
+            if scope == "Program" && label == "sizing" {
+                if let Error(take reason) = sizing_path(doc, id) {
+                    let fault = ManifestIssue(
+                        path: ir.dup(path),
+                        scope: ir.dup(scope),
+                        kind: InvalidValue(reason),
+                        label: take label,
+                        allowed: ir.dup(allowed),
+                        at: at,
+                        first: None,
+                    )
+                    let message = manifest_message(fault)
+                    issue = Some(take fault)
+                    return Error(take message)
+                }
+            }
+            if scope == "Package" && label == "license" {
+                if let Some(value) = cfg_option(doc, id, "license")? {
+                    let checked = match cfg_text(doc, value) {
+                        Ok(text) => source.spdx.check(text),
+                        Error(take e) => Error(take e),
+                    }
+                    if let Error(take reason) = checked {
+                        let fault = ManifestIssue(
+                            path: ir.dup(path),
+                            scope: ir.dup(scope),
+                            kind: InvalidValue(reason),
+                            label: take label,
+                            allowed: ir.dup(allowed),
+                            at: source.hdata.node(doc, value).span,
+                            first: None,
+                        )
+                        let message = manifest_message(fault)
+                        issue = Some(take fault)
+                        return Error(take message)
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn manifest_issue(data: Bytes, path: String) -> Option[ManifestIssue] {
+    let Ok(doc) = cfg_document(ir.dup(data), "Package", ir.empty_list()) else {
+        return None
+    }
+    let mut issue: Option[ManifestIssue] = None
+    let _ = validate_manifest(doc, path, "Package", true, true, mut issue)
+    take issue
+}
+
+// Direct separates rules with semicolons and fields with spaces. Preserve
+// each manifest rule as one rule, then let the native grant parser validate
+// the complete scope (including Unix endpoints and their named roots).
+fn net_rule_text(s: String) -> bool {
+    !string.is_empty(s)
+        && !ir.contains_text(s, ";")
+        && !ir.contains_text(s, "\0")
+        && string.trim_ascii(s) == s
+}
+
+fn check_net_rule(
+    doc: source.hdata.Document,
+    rule: source.hdata.NodeId,
+) -> Result[Option[String], String] {
+    if cfg_is(doc, rule, source.hdata.NAME, "Loopback") {
+        return Ok(None)
+    }
+    let node = source.hdata.node(doc, rule)
+    if node.kind != source.hdata.CALL {
+        return Error("expected Net rule")
+    }
+    let kind = label_text(doc, source.hdata.token(doc, node.token).span)
+    match kind {
+        "Connect" | "Listen" | "UdpBind" | "UdpSend" => {
+            let cidr = cfg_text(doc, cfg_get(doc, rule, "cidr")?)?
+            let first = cfg_uint(doc, cfg_get(doc, rule, "first_port")?, source.number.U16)?
+            let last = cfg_uint(doc, cfg_get(doc, rule, "last_port")?, source.number.U16)?
+            if first > last || !net_rule_text(cidr) || ir.contains_text(cidr, " ") {
+                return Error("invalid Net rule")
+            }
+            if let Some(flag) = cfg_option(doc, rule, "public_only")? {
+                if cfg_bool(doc, flag)? {
+                    return Ok(None)
+                }
+            }
+            return Ok(Some(ir.cat7(
+                kind,
+                " ",
+                cidr,
+                " ",
+                ir.int_text(first),
+                "-",
+                ir.int_text(last),
+            )))
+        },
+        "UnixRoot" | "UnixConnect" | "UnixListen" | "UnixBind" | "UnixSend" => {
+            let label = cfg_text(doc, cfg_get(doc, rule, "label")?)?
+            let path = cfg_text(doc, cfg_get(doc, rule, "path")?)?
+            if !net_rule_text(label)
+                || !net_rule_text(path)
+                || ir.contains_text(label, " ")
+                || ir.contains_text(path, " ") {
+                return Error("invalid Unix Net rule")
+            }
+            return Ok(Some(ir.cat5(kind, " ", label, " ", path)))
+        },
+        "Resolve" | "Tls" => {
+            if node.count != 1 {
+                return Error("expected a Net rule string")
+            }
+            let value = cfg_text(doc, source.hdata.child(doc, rule, 0))?
+            if !net_rule_text(value) {
+                return Error("invalid Net rule")
+            }
+            return Ok(Some(ir.cat3(kind, " ", value)))
+        },
+        _ => return Error("unsupported Net rule"),
+    }
+}
+
+// The bindings `pairs` of `field` declares. Sibling manifests outside the selected closure
+// may record Published or non-std Toolchain bindings and wider §11 authority lists
+// (validated syntactically and against the frozen lock); the selected closure
+// enforces supported PathAuthority kinds. A package's `Inherit` takes the binding
+// of the same alias in `inherited`, the workspace's `dependencies` (§4), whose paths
+// are relative to the workspace root; the workspace's own bindings (`package`
+// false) neither inherit nor declare `Open`.
+fn member_edges(
+    doc: source.hdata.Document,
+    pairs: List[(String, source.hdata.NodeId)],
+    dir: String,
+    selected: bool,
+    field: String,
+    inherited: List[MemberEdge],
+    package: bool,
+) -> Result[(List[MemberEdge], bool), String] {
+    let mut edges: List[MemberEdge] = ir.empty_list()
+    let mut restricted = false
+    for (alias, v) in pairs {
+        if !local_word(alias) || alias == "core" {
+            return Error("expected Path or Toolchain binding")
+        }
+        if cfg_is(doc, v, source.hdata.NAME, "Inherit") {
+            if !package {
+                return Error(ir.cat4(field, ".", alias, ": workspace dependencies cannot inherit"))
+            }
+            let mut found: Option[MemberEdge] = None
+            for e in inherited {
+                if e.alias == alias {
+                    found = Some(ir.dup(e))
+                }
+            }
+            let Some(take edge) = found else {
+                return Error(ir.cat5(field, ".", alias, ": the workspace declares no ", alias))
+            }
+            if edge.kind == EDGE_PATH && edge.auth != 0 {
+                restricted = true
+            }
+            ir.push(mut edges, take edge)
+            continue
+        }
+        if cfg_is(doc, v, source.hdata.NAME, "Open") && !package {
+            return Error(ir.cat4(
+                field,
+                ".",
+                alias,
+                ": Open is a driver's client and is declared only in a package's dependencies",
+            ))
+        }
+        let is_tc = cfg_is(doc, v, source.hdata.CALL, "Toolchain")
+        let is_path = cfg_is(doc, v, source.hdata.CALL, "Path")
+        let is_pub = cfg_is(doc, v, source.hdata.CALL, "Published")
+        let is_open = !selected && cfg_is(doc, v, source.hdata.NAME, "Open")
+        if is_open {
+            ir.push(
+                mut edges,
+                MemberEdge(
+                    alias: ir.dup(alias),
+                    id: ir.empty_text(),
+                    name: ir.empty_text(),
+                    path: ir.empty_text(),
+                    base: ir.dup(dir),
+                    root: ir.empty_text(),
+                    kind: EDGE_OPEN,
+                    auth: 0,
+                    auth_span: source.hdata.node(doc, v).span,
+                ),
+            )
+            continue
+        }
+        if !is_tc && !is_path && !is_pub {
+            return Error("expected Path or Toolchain binding")
+        }
+        let mut kind = EDGE_PATH
+        let mut path = ir.empty_text()
+        let mut root = ir.empty_text()
+        if is_tc {
+            kind = EDGE_TOOLCHAIN
+        } else if is_path {
+            path = cfg_text(doc, cfg_get(doc, v, "path")?)?
+            if string.is_empty(path) {
+                return Error("empty Path binding")
+            }
+        } else {
+            kind = EDGE_PUBLISHED
+            root = cfg_text(doc, cfg_get(doc, v, "root")?)?
+            if !valid_sha256_root(root) {
+                return Error("invalid published root")
+            }
+            let loc = cfg_get(doc, v, "locator")?
+            if !cfg_is(doc, loc, source.hdata.NAME, "Store") {
+                if (
+                    cfg_is(doc, loc, source.hdata.CALL, "Registry")
+                        || cfg_is(doc, loc, source.hdata.CALL, "Url")
+                )
+                    && source.hdata.node(doc, loc).count == 1 {
+                    let url = cfg_text(doc, source.hdata.child(doc, loc, 0))?
+                    if !plain_lock_str(url) {
+                        return Error("invalid published locator")
+                    }
+                } else if cfg_is(doc, loc, source.hdata.CALL, "Archive")
+                    && source.hdata.node(doc, loc).count == 1 {
+                    let raw_arc = cfg_text(doc, source.hdata.child(doc, loc, 0))?
+                    let Some(take norm) = archive_path(dir, raw_arc) else {
+                        return Error("archive is not inside the workspace root")
+                    }
+                    path = take norm
+                } else {
+                    return Error("unsupported published locator")
+                }
+            }
+        }
+        let auth_node = cfg_get(doc, v, "authority")?
+        let auth_span = source.hdata.node(doc, auth_node).span
+        let auth = dependency_authority(doc, auth_node)?
+        let package = cfg_text(doc, cfg_get(doc, v, "package")?)?
+        let major = cfg_uint(doc, cfg_get(doc, v, "major")?, source.number.U32)?
+        if is_tc {
+            if !local_word(package) {
+                return Error("invalid toolchain package name")
+            }
+            if package != alias {
+                return Error(ir.cat7(
+                    field,
+                    ".",
+                    alias,
+                    ": toolchain package ",
+                    package,
+                    " is bound only as ",
+                    package,
+                ))
+            }
+            if auth != 0 {
+                return Error(ir.cat4(
+                    field,
+                    ".",
+                    alias,
+                    ".authority: a toolchain binding takes no authority",
+                ))
+            }
+        } else {
+            let _ = member_root(package)?
+        }
+        if is_path && auth != 0 {
+            restricted = true
+        }
+        let id = ir.cat3(package, "@", ir.int_text(major))
+        ir.push(
+            mut edges,
+            MemberEdge(
+                alias: ir.dup(alias),
+                id: take id,
+                name: take package,
+                path: take path,
+                base: ir.dup(dir),
+                root: take root,
+                kind: kind,
+                auth: auth,
+                auth_span: auth_span,
+            ),
+        )
+    }
+    Ok((take edges, restricted))
+}
+
+/// The packages the std capture carries under `data@1/<package>/<module>/`.
+/// The second binds the first as `source`.
+fn decoder_package(name: String) -> Option[u64] {
+    match name {
+        "source" => Some(0),
+        "guest_eval" => Some(1),
+        _ => None,
+    }
+}
+
+fn captured_decoder(
+    mut files: Map[String, Bytes],
+) -> Result[List[(u64, String, String, Bytes)], String] {
+    let mut paths: List[String] = ir.empty_list()
+    for (path, _) in files {
+        if ir.starts_with(path, "data@1/") {
+            ir.push(mut paths, ir.dup(path))
+        }
+    }
+    let mut out: List[(u64, String, String, Bytes)] = ir.empty_list()
+    for path in paths {
+        let b = string.as_bytes(path)
+        let mut cuts: List[u64] = ir.empty_list()
+        for i in 7u64 .. list.len(b) {
+            if b[i] == b'/' {
+                ir.push(mut cuts, i)
+            }
+        }
+        if list.len(cuts) != 2 {
+            return Error(ir.cat2("unexpected decoder source ", path))
+        }
+        let Some(pkg) = decoder_package(ir.slice_text(path, 7, cuts[0])) else {
+            return Error(ir.cat2("unexpected decoder source ", path))
+        }
+        let module = ir.slice_text(path, cuts[0] + 1, cuts[1])
+        let file = ir.slice_text(path, cuts[1] + 1, list.len(b))
+        if !standard_path(file) {
+            return Error(ir.cat2("unexpected decoder source ", path))
+        }
+        let _ = member_module(module)?
+        let data = captured_file(mut files, path)?
+        ir.push(mut out, (pkg, ir.dup(module), ir.dup(file), take data))
+    }
+    Ok(take out)
+}
+
+fn decoder_bound(packages: List[source.syntax.Package]) -> bool {
+    for p in packages {
+        if p.id == "data@1/source" {
+            return true
+        }
+    }
+    false
+}
+
+/// The function index of the decoder glue that `std.data.decode` calls, when
+/// the decoder packages are bound.
+pub fn data_decoder(m: source.syntax.Module) -> Option[u64] {
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        let unit = view m.units[int.widen(f.unit)]
+        if m.packages[int.widen(unit.package)].id == "data@1/guest_eval"
+            && ir.module_is(unit.module, "data_image")
+            && f.generics.len == 0
+            && spelled(m, f.name, "image") {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Whether function `index` is the `std.data` operation `name`.
+pub fn data_operation(m: source.syntax.Module, index: u64, name: String) -> bool {
+    if index >= list.len(m.functions) {
+        return false
+    }
+    let f = view m.functions[index]
+    let unit = view m.units[int.widen(f.unit)]
+    unit.package == STD_PACKAGE && ir.module_is(unit.module, "data") && spelled(m, f.name, name)
+}
+
+// Project the same resolved member edges used by frozen checking and capture.
+pub type ManifestBinding: key =
+    LocalBinding(base: String, path: String)
+    | PublishedBinding(root: String, archive: String)
+    | ToolchainBinding
+    | OpenBinding
+
+pub type DependencyInfo: key {
+    alias: String,
+    id: String,
+    name: String,
+    binding: ManifestBinding,
+    authority: u32,
+    test_only: bool,
+}
+
+fn project_dependencies(mut out: List[DependencyInfo], edges: List[MemberEdge], tests: bool) {
+    for edge in edges {
+        let binding = if edge.kind == EDGE_PATH {
+            LocalBinding(base: ir.dup(edge.base), path: ir.dup(edge.path))
+        } else if edge.kind == EDGE_PUBLISHED {
+            PublishedBinding(root: ir.dup(edge.root), archive: ir.dup(edge.path))
+        } else if edge.kind == EDGE_TOOLCHAIN {
+            ToolchainBinding
+        } else {
+            OpenBinding
+        }
+        ir.push(
+            mut out,
+            DependencyInfo(
+                alias: ir.dup(edge.alias),
+                id: ir.dup(edge.id),
+                name: ir.dup(edge.name),
+                binding: take binding,
+                authority: edge.auth,
+                test_only: tests,
+            ),
+        )
+    }
+}
+
+pub type MemberMetadata {
+    name: String,
+    version: String,
+    id: String,
+    edges: List[DependencyInfo],
+    test_paths: List[String],
+    test_span: Option[(u64, u64)],
+}
+
+pub fn member_metadata(
+    dir: String,
+    take data: Bytes,
+    manifest: Option[Bytes],
+    tests: bool,
+) -> Result[MemberMetadata, String] {
+    let mut issue: Option[ManifestIssue] = None
+    let inherited = match view manifest {
+        Some(root) => {
+            let Workspace(inherited: take bindings, ..) = workspace_dirs(ir.dup(root), mut issue)?
+            take bindings
+        },
+        None => ir.empty_list(),
+    }
+    let (take doc, root, take bindings) = if dir == "." && is_pkg_v1_kind(data, "Workspace") {
+        let Workspace(
+            doc: take ws,
+            root_package,
+            inherited: take edges,
+            ..,
+        ) = workspace_dirs(take data, mut issue)?
+        let Some(at) = root_package else {
+            return Error("workspace has no root package")
+        }
+        (take ws, at, take edges)
+    } else {
+        let package = cfg_document(take data, "Package", ir.empty_list())?
+        validate_manifest(
+            package,
+            member_file(dir, "hirsel.hdata"),
+            "Package",
+            false,
+            true,
+            mut issue,
+        )?
+        (take package, source.hdata.root(), take inherited)
+    }
+    let row = package_member(dir, doc, root, false, tests, true, bindings)?
+    let mut paths: List[String] = ir.empty_list()
+    let mut span: Option[(u64, u64)] = None
+    if tests {
+        if let Some(node) = cfg_option(doc, root, "tests")? {
+            let at = source.hdata.node(doc, node).span
+            span = Some((int.widen(at.start), int.widen(at.len)))
+            paths = case_paths(doc, node)?
+            for (file, _) in cfg_pairs_of(doc, cfg_get(doc, node, "sources")?, "tests.sources")? {
+                ir.push(mut paths, ir.dup(file))
+            }
+        }
+    }
+    let mut edges: List[DependencyInfo] = ir.empty_list()
+    project_dependencies(mut edges, row.edges, false)
+    project_dependencies(mut edges, row.test_edges, true)
+    Ok(MemberMetadata(
+        name: ir.dup(row.name),
+        version: ir.dup(row.version),
+        id: ir.dup(row.id),
+        edges: take edges,
+        test_paths: take paths,
+        test_span: span,
+    ))
+}
+
+pub type ExecProfile {
+    name: String,
+    image: String,
+    pin: Bytes,
+    argv0: String,
+    forms: List[List[(u64, String)]],
+    env: List[(String, Option[String])],
+    dirs: List[(String, String)]
+}
+
+fn exec_text(doc: source.hdata.Document, id: source.hdata.NodeId) -> Result[String, String] {
+    let s = cfg_text(doc, id)?
+    for b in string.as_bytes(s) {
+        if b == 0 {
+            return Error("NUL in Exec policy")
+        }
+    }
+    Ok(take s)
+}
+
+fn exec_pin(hash_text: String) -> Result[Bytes, String] {
+    let hash = string.as_bytes(hash_text)
+    if !valid_sha256_root("sha256:\(hash_text)") {
+        return Error("expected Exec image SHA-256")
+    }
+    let mut pin: Bytes = []
+    for i in 0u64 .. 32 {
+        let Some(hi) = int.ascii_digit(hash[i * 2], 16) else {
+            return Error("invalid Exec image SHA-256")
+        }
+        let Some(lo) = int.ascii_digit(hash[i * 2 + 1], 16) else {
+            return Error("invalid Exec image SHA-256")
+        }
+        ir.push(mut pin, int.narrow(hi * 16 + lo))
+    }
+    Ok(take pin)
+}
+
+fn exec_profile(
+    doc: source.hdata.Document,
+    name: String,
+    id: source.hdata.NodeId,
+    installation: Option[ExecInstall],
+    launch: bool,
+) -> Result[ExecProfile, String] {
+    if !cfg_is(doc, id, source.hdata.CALL, "Profile") {
+        return Error("expected Profile")
+    }
+    cfg_fields(
+        doc,
+        id,
+        ["image", "sha256", "argv0", "args", "env", "dirs", "installed", "terminal"],
+    )?
+    if let Some(v) = cfg_given(doc, id, "terminal")? {
+        if cfg_bool(doc, v)? {
+            return Error("unsupported Exec profile: terminal")
+        }
+    }
+    let installed = if let Some(v) = cfg_given(doc, id, "installed")? {
+        cfg_bool(doc, v)?
+    } else {
+        false
+    }
+    let image = exec_text(doc, cfg_get(doc, id, "image")?)?
+    let pin = exec_pin(exec_text(doc, cfg_get(doc, id, "sha256")?)?)?
+    if launch {
+        if installed || image != "@launch" {
+            return Error("LaunchExec requires image @launch")
+        }
+    } else if installed {
+        let Some(record) = view installation else {
+            return Error("unsupported Exec profile: installed")
+        }
+        let Some(expected) = map.get(record.files, image) else {
+            return Error("missing installed Exec image")
+        }
+        if expected != pin {
+            return Error("installed Exec image pin mismatch")
+        }
+    } else if !ir.starts_with(image, "/") {
+        return Error("Exec image must be absolute")
+    }
+    let argv0 = exec_text(doc, cfg_get(doc, id, "argv0")?)?
+    let args = cfg_get(doc, id, "args")?
+    if source.hdata.node(doc, args).kind != source.hdata.LIST {
+        return Error("expected Exec argument forms")
+    }
+    let mut forms: List[List[(u64, String)]] = []
+    for i in 0u32 .. source.hdata.node(doc, args).count {
+        let form = source.hdata.child(doc, args, i)
+        let n = source.hdata.node(doc, form)
+        if n.kind != source.hdata.LIST {
+            return Error("expected Exec argument form")
+        }
+        let mut tokens: List[(u64, String)] = []
+        for j in 0u32 .. n.count {
+            let item = source.hdata.child(doc, form, j)
+            if cfg_is(doc, item, source.hdata.NAME, "Any") {
+                ir.push(mut tokens, (1u64, ""))
+            } else if cfg_is(doc, item, source.hdata.NAME, "Rest") && j + 1 == n.count {
+                ir.push(mut tokens, (2u64, ""))
+            } else if cfg_is(doc, item, source.hdata.CALL, "Lit")
+                && source.hdata.node(doc, item).count == 1 {
+                ir.push(mut tokens, (0u64, exec_text(doc, source.hdata.child(doc, item, 0))?))
+            } else {
+                return Error("invalid Exec argument token")
+            }
+        }
+        ir.push(mut forms, take tokens)
+    }
+    let mut env: List[(String, Option[String])] = []
+    for (key, v) in cfg_pairs_of(doc, cfg_get(doc, id, "env")?, "env")? {
+        if string.is_empty(key) || ir.contains_text(key, "=") {
+            return Error("invalid Exec environment key")
+        }
+        for b in string.as_bytes(key) {
+            if b == 0 {
+                return Error("invalid Exec environment key")
+            }
+        }
+        if cfg_is(doc, v, source.hdata.NAME, "Caller") {
+            ir.push(mut env, (ir.dup(key), None))
+        } else if cfg_is(doc, v, source.hdata.CALL, "Fixed")
+            && source.hdata.node(doc, v).count == 1 {
+            ir.push(mut env, (ir.dup(key), Some(exec_text(doc, source.hdata.child(doc, v, 0))?)))
+        } else {
+            return Error("invalid Exec environment rule")
+        }
+    }
+    let mut dirs: List[(String, String)] = []
+    for (label, v) in cfg_pairs_of(doc, cfg_get(doc, id, "dirs")?, "dirs")? {
+        let path = exec_text(doc, v)?
+        if launch {
+            if path != "@launch" {
+                return Error("LaunchExec requires directory @launch")
+            }
+        } else if installed {
+            let Some(record) = view installation else {
+                return Error("missing Exec installation")
+            }
+            if path != "." && !has_name(record.dirs, path) {
+                return Error("missing installed Exec directory")
+            }
+        } else if !ir.starts_with(path, "/") {
+            return Error("invalid Exec directory")
+        }
+        if string.is_empty(label) || ir.contains_text(label, ",") {
+            return Error("invalid Exec directory")
+        }
+        for b in string.as_bytes(label) {
+            if b == 0 {
+                return Error("invalid Exec directory label")
+            }
+        }
+        ir.push(mut dirs, (ir.dup(label), take path))
+    }
+    if list.is_empty(dirs) {
+        return Error("missing Exec directory")
+    }
+    Ok(ExecProfile(
+        name: ir.dup(name),
+        image: take image,
+        pin: take pin,
+        argv0: take argv0,
+        forms: take forms,
+        env: take env,
+        dirs: take dirs,
+    ))
+}
+
+pub fn exec_profiles(take data: Bytes, names: String) -> Result[List[ExecProfile], String] {
+    let doc = policy_document(take data, "exec_v1", "Policy", ["profiles", "install"])?
+    if cfg_option(doc, source.hdata.root(), "install")? != None {
+        return Error("installed Exec policy unsupported")
+    }
+    select_exec(doc, names, None, false)
+}
+
+pkg fn launch_profile(take data: Bytes, name: String) -> Result[List[ExecProfile], String] {
+    let doc = policy_document(take data, "exec_v1", "Policy", ["profiles"])?
+    let profiles = select_exec(doc, name, None, true)?
+    if list.len(profiles) != 1 || list.len(profiles[0].dirs) != 1 {
+        return Error("LaunchExec requires one profile and one cwd label")
+    }
+    Ok(take profiles)
+}
+
+pub type ExecInstall {
+    files: Map[String, Bytes],
+    dirs: Map[String, bool],
+}
+
+pub fn installed_exec_profiles(
+    take data: Bytes,
+    names: String,
+    target: String,
+) -> Result[(List[ExecProfile], ExecInstall), String] {
+    let (take profiles, take record) = run_exec_profiles(take data, names, target)?
+    let Some(take install) = take record else {
+        return Error("missing Exec installation")
+    }
+    Ok((take profiles, take install))
+}
+
+// InstalledExec locates the policy. Its profiles may pin host tools, or
+// name files relative to the policy when it includes an install record.
+pub fn run_exec_profiles(
+    take data: Bytes,
+    names: String,
+    target: String,
+) -> Result[(List[ExecProfile], Option[ExecInstall]), String] {
+    let doc = policy_document(take data, "exec_v1", "Policy", ["profiles", "install"])?
+    let Some(id) = cfg_option(doc, source.hdata.root(), "install")? else {
+        return Ok((select_exec(doc, names, None, false)?, None))
+    }
+    if !cfg_is(doc, id, source.hdata.CALL, "Install") {
+        return Error("expected Exec Install")
+    }
+    cfg_fields(doc, id, ["target", "files"])?
+    if string.is_empty(target) || exec_text(doc, cfg_get(doc, id, "target")?)? != target {
+        return Error("installed Exec target mismatch")
+    }
+    let mut record = ExecInstall(files: map.new(), dirs: map.new())
+    let mut folded: Map[Bytes, bool] = map.new()
+    for (path, node) in cfg_pairs_of(doc, cfg_get(doc, id, "files")?, "files")? {
+        let mut key = ir.dup(string.as_bytes(path))
+        let mut start = 0u64
+        for i in 0u64 .. list.len(key) + 1 {
+            if i == list.len(key) || key[i] == b'/' {
+                let piece = ir.slice_text(path, start, i)
+                if i == start || piece == "." || piece == ".." {
+                    return Error("invalid installed Exec destination")
+                }
+                if i != list.len(key) {
+                    let prefix = ir.slice_list(key, 0, i)
+                    if option.copied(map.get(folded, prefix)) == Some(true) {
+                        return Error("installed Exec destination collision")
+                    }
+                    ir.map_insert(mut folded, ir.dup(prefix), false)
+                    mark_name(mut record.dirs, ir.dup(ir.slice_text(path, 0, i)))
+                }
+                start = i + 1
+            } else if key[i] == 0 {
+                return Error("invalid installed Exec destination")
+            } else if key[i] >= b'A' && key[i] <= b'Z' {
+                key[i] = key[i] + 32
+            }
+        }
+        if option.is_some(map.get(folded, key)) {
+            return Error("installed Exec destination collision")
+        }
+        ir.map_insert(mut folded, take key, true)
+        ir.map_insert(mut record.files, ir.dup(path), exec_pin(exec_text(doc, node)?)?)
+    }
+    let installation = Some(take record)
+    let profiles = select_exec(doc, names, installation, false)?
+    Ok((take profiles, take installation))
+}
+
+pub fn exec_names(names: String) -> Result[List[String], String] {
+    let mut selected: List[String] = []
+    let raw = string.as_bytes(names)
+    let mut start = 0u64
+    for end in 0u64 .. list.len(raw) + 1 {
+        if end != list.len(raw) && raw[end] != b',' {
+            continue
+        }
+        if start == end {
+            return Error("empty Exec profile name")
+        }
+        ir.push(mut selected, ir.dup(ir.slice_text(names, start, end)))
+        start = end + 1
+    }
+    Ok(take selected)
+}
+
+fn select_exec(
+    doc: source.hdata.Document,
+    names: String,
+    installation: Option[ExecInstall],
+    launch: bool,
+) -> Result[List[ExecProfile], String] {
+    let mut available: Map[String, ExecProfile] = map.new()
+    for (name, entry) in cfg_pairs(doc, "profiles")? {
+        if string.is_empty(name) || ir.contains_text(name, ",") {
+            return Error("invalid Exec profile name")
+        }
+        for b in string.as_bytes(name) {
+            if b == 0 {
+                return Error("invalid Exec profile name")
+            }
+        }
+        let profile = exec_profile(doc, name, entry, installation, launch)?
+        let _ = ir.map_insert(mut available, ir.dup(name), take profile)
+    }
+    let mut selected = exec_names(names)?
+    list.sort_ordered(mut selected)
+    let mut profiles: List[ExecProfile] = []
+    for name in selected {
+        let Some(take p) = ir.map_remove(mut available, name) else {
+            return Error("missing or duplicate Exec profile \(name)")
+        }
+        if option.is_some(installation) && ir.starts_with(p.image, "/") {
+            return Error("expected installed Exec profile")
+        }
+        ir.push(mut profiles, take p)
+    }
+    Ok(take profiles)
+}
+
+fn test_selection_entry(
+    input: MemberInput,
+    picked: List[(String, u32)],
+    fixtures: List[String],
+) -> Result[MemberEntry, (u8, String)] {
+    validate_fixture_names(fixtures) ?=> |why| (65u8, ir.dup(why))
+    if list.is_empty(picked) {
+        return Error((65, "no test selected"))
+    }
+    if let Some(why) = view input.launch_error {
+        return Error((65, ir.dup(why)))
+    }
+    let settings = test_settings(input, picked[0].0)?
+    let (streams, limit, _, dirs, bindings) = view settings
+    for (name, _) in picked {
+        if test_settings(input, name)? != settings {
+            return Error((
+                65,
+                "test suite requires different grants or root limits; select each run separately",
+            ))
+        }
+    }
+    let mut suite: List[u32] = ir.empty_list()
+    if list.len(picked) > 1 {
+        if list.len(bindings.secrets) > 1 {
+            return Error((65, "select named Secret bindings separately"))
+        }
+        for (_, row) in picked {
+            ir.push(mut suite, row)
+        }
+    }
+    Ok(MemberEntry(
+        package: input.selected,
+        runs: ir.empty_list(),
+        bindings: ir.dup(bindings),
+        suite: take suite,
+        row: picked[0].1,
+        library: false,
+        streams: streams,
+        dir_count: ir.narrow(list.len(dirs)),
+        fixtures: ir.dup(fixtures),
+        root_limit: limit,
+        bounds: ir.dup(input.bounds),
+        comptime: ir.dup(input.comptime),
+        stated_loops: ir.dup(input.stated_loops),
+        authority: ir.dup(input.authority),
+        ceilings: ir.dup(input.ceilings),
+        pinned: pinned_units(input),
+    ))
+}
+
+fn production_sources(
+    doc: source.hdata.Document,
+    root: source.hdata.NodeId,
+    dir: String,
+    selected: bool,
+    inherited: List[MemberEdge],
+    tests: MemberTests,
+) -> Result[(Option[u64], List[(String, List[String])], List[MemberEdge], bool), String] {
+    let mut root_limit: Option[u64] = None
+    if let Some(build) = cfg_option(doc, root, "build")? {
+        if !cfg_is(doc, build, source.hdata.CALL, "Build") {
+            return Error("expected Build")
+        }
+        if let Some(limit) = cfg_option(doc, build, "root_limit")? {
+            let n = cfg_uint(doc, limit, source.number.U64)?
+            if n < ENTRY_CHARGE {
+                return Error("build root limit below entry charge")
+            }
+            root_limit = Some(n)
+        }
+    }
+    let mut sources: List[(String, List[String])] = ir.empty_list()
+    for (path, v) in cfg_pairs_of(doc, cfg_get(doc, root, "sources")?, "sources")? {
+        if !valid_source_path(path) {
+            return Error("expected a direct member source file")
+        }
+        ir.push(mut sources, (ir.dup(path), member_module(cfg_text(doc, v)?)?))
+    }
+    if list.is_empty(sources) {
+        return Error("missing sources")
+    }
+    let deps = cfg_pairs_of(doc, cfg_get(doc, root, "dependencies")?, "dependencies")?
+    let (
+        edges,
+        production_restricted,
+    ) = member_edges(doc, deps, dir, selected, "dependencies", inherited, true)?
+    for te in tests.edges {
+        for pe in edges {
+            if te.alias == pe.alias {
+                return Error("duplicate test dependency alias")
+            }
+        }
+    }
+    let restricted = production_restricted || selected && tests.restricted
+    Ok((root_limit, take sources, take edges, restricted))
+}
