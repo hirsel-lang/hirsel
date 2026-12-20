@@ -328,3 +328,188 @@ fn marker_record(m: source.syntax.Module, c: Ctx, t: u32, foreign: u32) -> Optio
     }
     Some(r)
 }
+
+const HANDLE_ARGUMENT: String = "FFI-6: a raw handle is a type argument only of Option, Result or a tuple"
+const HANDLE_FIELD: String = "FFI-6: a raw handle is a field only of a drop resource that is not pub or is opaque"
+
+// Whether the read names `core.foreign`, which only a read with a foreign module does.
+fn reads_foreign(m: source.syntax.Module) -> bool {
+    for u in m.units {
+        if u.name == "core.foreign" { return true }
+    }
+    false
+}
+
+// FFI-6: whether `t` holds a raw handle: `foreign.Ptr` at any depth outside an owning resource.
+fn holds_handle(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    let mut pending: List[u32] = [t]
+    let mut seen: List[u32] = list.new()
+    while let Some(x) = list.pop(mut pending) {
+        if int.widen(x) < types.FIRST_COMPOSITE || has_u32(seen, x) { continue }
+        list.push(mut seen, x)
+        if option.is_some(marker_argument(m, c, x, "core.foreign", "Ptr")) { return true }
+        match c.tys[int.widen(x)] {
+            types.RecordOf(r) if m.records[int.widen(r)].is_resource => {}
+            types.BoxOf(e) | types.ListOf(e) | types.DequeOf(e) | types.ColumnsOf(e) | types.CellOf(e) | types.ArcOf(e)
+                | types.RcOf(e) | types.SharedOf(e) | types.InlineOf(element: e, ..) => list.push(mut pending, e),
+            types.MapOf(k: k, v: v) => {
+                list.push(mut pending, k)
+                list.push(mut pending, v)
+            }
+            _ => {
+                let n = if types.is_product(c.tys, x) { 1u32 } else { types.tags(m, c.tys, x) }
+                for tag in 0u32 .. n { list.append(mut pending, types.payload(m, c.tys, c.field_ty, x, tag)) }
+            }
+        }
+    }
+    false
+}
+
+fn has_u32(xs: List[u32], x: u32) -> bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+// FFI-6: whether a value of `t` may hold a raw handle where its package keeps one: as the
+// handle itself or inside `Option`, `Result` or a tuple.
+fn handle_shape(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    if !holds_handle(m, c, t) || option.is_some(marker_argument(m, c, t, "core.foreign", "Ptr")) { return true }
+    match c.tys[int.widen(t)] {
+        types.OptionOf(e) => handle_shape(m, c, e),
+        types.ResultOf(ok: o, err: e) => handle_shape(m, c, o) && handle_shape(m, c, e),
+        types.TupleOf(..) => {
+            for x in types.items(c.tys, t) {
+                if !handle_shape(m, c, x) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// FFI-6 at a written type: refuse the first type argument that holds a raw handle under a
+// type other than `Option`, `Result` or a tuple.
+fn handle_site(m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId) -> Result[(), Refusal] {
+    let (args, open) = match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) => (a, spelled(m, n, "Option") || spelled(m, n, "Result")),
+        Qualified(args: a, ..) => (a, false),
+        TupleType(items: a, ..) => (a, true),
+        _ => return Ok(()),
+    }
+    for k in low(args) .. high(args) {
+        let arg = m.type_args[k]
+        if !open {
+            if let Ok(t) = resolve_type(m, mut c, unit, arg) && holds_handle(m, c, t) {
+                return Error(refuse(m, type_token(m, arg), HANDLE_ARGUMENT))
+            }
+        }
+        handle_site(m, mut c, unit, arg)?
+    }
+    Ok(())
+}
+
+// FFI-6 at a `let` annotation.
+fn handle_annotation(m: source.syntax.Module, mut c: Ctx, ty: Option[source.syntax.TypeId]) -> Result[(), Refusal] {
+    let Some(id) = ty else { return Ok(()) }
+    if !reads_foreign(m) { return Ok(()) }
+    handle_site(m, mut c, c.unit, id)
+}
+
+// FFI-6: a closure captures no raw handle. Records the read of `local` at name token `at`
+// in every enclosing literal that binds it outside itself.
+fn captured(m: source.syntax.Module, mut c: Ctx, local: u32, at: u32) -> Result[(), Refusal] {
+    for j in 0u64 .. list.len(c.floors) {
+        if local < c.floors[j] {
+            if reads_foreign(m) && holds_handle(m, c, c.local_ty[int.widen(local)]) {
+                return Error(refuse(m, at, "FFI-6: a closure captures no raw handle"))
+            }
+            note(mut c.captures[j], local)
+        }
+    }
+    Ok(())
+}
+
+// FFI-6 over the typed read: where the owning package keeps raw handles.
+fn handle_placement(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] {
+    if !reads_foreign(m) { return Ok(()) }
+    for i in 0u64 .. list.len(c.generic.instances.rows) {
+        let x = c.generic.instances.rows[i]
+        if x.index == NONE { continue }
+        for a in args_of(c, x) {
+            if holds_handle(m, c, a) {
+                let at = if x.at != source.syntax.NO_TOKEN {
+                    x.at
+                } else if x.kind == GENERIC_FUNCTION {
+                    m.functions[int.widen(x.template)].name
+                } else if x.kind == GENERIC_RECORD {
+                    m.records[int.widen(x.template)].name
+                } else {
+                    m.sums[int.widen(x.template)].name
+                }
+                return Error(refuse(m, at, HANDLE_ARGUMENT))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(m.records) {
+        let r = view m.records[i]
+        if option.is_some(instanced(c, GENERIC_RECORD, int.narrow(i))) { continue }
+        for k in low(r.fields) .. high(r.fields) {
+            if k >= list.len(c.field_ty) || !holds_handle(m, c, c.field_ty[k]) { continue }
+            let drop = r.is_resource && option.is_some(r.finalizer)
+            if drop && r.visibility == source.syntax.PUBLIC && !r.sealed {
+                return Error(refuse(m, r.name, "FFI-6: a pub resource that holds a raw handle is opaque"))
+            }
+            if r.generics.len == 0 { handle_site(m, mut c, r.unit, m.fields[k].ty)? }
+            if !drop || !handle_shape(m, c, c.field_ty[k]) { return Error(refuse(m, m.fields[k].name, HANDLE_FIELD)) }
+        }
+    }
+    for i in 0u64 .. list.len(m.sums) {
+        let s = view m.sums[i]
+        if option.is_some(instanced(c, GENERIC_SUM, int.narrow(i))) { continue }
+        for v in low(s.variants) .. high(s.variants) {
+            let fs = m.variants[v].fields
+            for k in low(fs) .. high(fs) {
+                if k < list.len(c.field_ty) && holds_handle(m, c, c.field_ty[k]) {
+                    return Error(refuse(m, m.fields[k].name, HANDLE_FIELD))
+                }
+            }
+        }
+    }
+    for i in 0u64 .. list.len(m.constants) {
+        if i < list.len(c.const_ty) && holds_handle(m, c, c.const_ty[i]) {
+            return Error(refuse(m, m.constants[i].name, "FFI-6: a constant holds no raw handle"))
+        }
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if foreign_unit(m, f.unit) || i >= list.len(c.signatures) || option.is_some(instanced(c, GENERIC_FUNCTION, int.narrow(i))) {
+            continue
+        }
+        let mut held = holds_handle(m, c, c.signatures[i].result)
+        for t in c.signatures[i].params { held = held || holds_handle(m, c, t) }
+        if !held { continue }
+        if f.visibility == source.syntax.PUBLIC {
+            return Error(refuse(m, f.name, "FFI-6: a pub function outside a foreign module takes and returns no raw handle"))
+        }
+        if f.generics.len != 0 { continue }
+        for k in low(f.params) .. high(f.params) { handle_site(m, mut c, f.unit, m.params[k].ty)? }
+        if let Some(r) = f.result { handle_site(m, mut c, f.unit, r)? }
+    }
+    let mut fits: Map[u32, bool] = map.new()
+    for e in 0u64 .. list.len(c.types) {
+        let t = c.types[e]
+        if int.widen(t) < types.FIRST_COMPOSITE || int.widen(t) >= list.len(c.tys) { continue }
+        let ok = match map.get(fits, t) {
+            Some(b) => b,
+            None => {
+                let b = handle_shape(m, c, t)
+                map.insert(mut fits, t, b)
+                b
+            }
+        }
+        if !ok { return Error(refuse(m, token_of(m, source.syntax.ExprId(index: int.narrow(e))), HANDLE_ARGUMENT)) }
+    }
+    Ok(())
+}
