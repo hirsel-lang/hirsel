@@ -43,6 +43,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -275,6 +276,47 @@ def check(result, declared):
         assert err == declared['stderr'], f'stderr {err!r} != {declared["stderr"]!r}'
 
 
+def package_fixture(root, scratch, source, declared, compiler):
+    build_cwd = scratch
+    dependencies = []
+    if declared['std']:
+        dependencies.append('("std", Toolchain(package: "std", major: 1, authority: []))')
+    members = []
+    for line in source.splitlines():
+        if line.startswith('// fixture: package '):
+            alias, rel = line.removeprefix('// fixture: package ').split(' ', 1)
+            dep = root / 'core' / rel
+            sys.path.insert(0, str(ROOT))
+            from tools.lib.hcfg import read
+            spec = read(dep / 'hirsel.hcfg', 'pkg_v1.Package', compiler)
+            members.append(alias)
+            shutil.copytree(dep, scratch / alias)
+            dependencies.append(
+                f'("{alias}", Path(package: "{spec["name"]}", major: 1, '
+                f'path: "../{alias}", authority: []))')
+    if members:
+        (scratch / 'hirsel.hcfg').write_text(
+            f'pkg_v1.Workspace(members: {json.dumps(["app", *members])})\n')
+        build_cwd = scratch / 'app'
+        build_cwd.mkdir()
+    (build_cwd / 'hirsel.hcfg').write_text(
+        'pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", '
+        'charge: ChargeV1, sources: [("main.hirsel", "main")], '
+        f'dependencies: [{", ".join(dependencies)}])\n')
+    if dependencies:
+        locked = subprocess.run([compiler, 'lock', '.'], cwd=scratch, capture_output=True, text=True)
+        if locked.returncode:
+            raise ValueError(f'lock: {locked.stdout}{locked.stderr}')
+    return build_cwd
+
+
+def build_reply(result):
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise ValueError(f'build exit {result.returncode} without JSON: {result.stdout!r} {result.stderr!r}') from None
+
+
 def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=None, only=None, report=None,
         backend='direct', optimize=True):
     available = fixtures(root)
@@ -310,21 +352,20 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                     elif declared['refuse']:
                         source += '\npub fn main() -> Result[(), Exit] { Ok(()) }\n'
                     program = scratch / 'main.hirsel'
-                    program.write_text(source)
                     binary = scratch / 'program'
                     store_dir = scratch / 'store' if declared['private_store'] else work / 'store'
-                    # Plain run-line cases use the installed compiler's package API.
-                    # Fixtures that replace core or add modules need their explicit source graph.
-                    standalone = (declared['run_lines'] and declared['entry'] == 'app@1/main/main'
-                                  and not any(declared[k] for k in ('core', 'core_append', 'std', 'std_test', 'steps'))
-                                  and '// fixture: package ' not in source)
+                    standalone = (declared['entry'] == 'app@1/main/main'
+                                  and not any(declared[k] for k in ('core', 'core_append', 'std_test', 'private_store')))
+                    build_cwd = scratch if standalone else root
                     if standalone:
-                        (scratch / 'hirsel.hcfg').write_text(
-                            'pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", '
-                            'charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [])\n')
+                        build_cwd = package_fixture(root, scratch, source, declared, compiler)
+                        program = build_cwd / 'main.hirsel'
+                        binary = build_cwd / 'program'
+                        program.write_text(source)
                         base_command = [str(compiler), 'build', '.', '--entry', 'local/app@1/main/main',
                                         '--backend', backend, '--set', f'build.root_limit={declared["limit"]}', '--json']
                     else:
+                        program.write_text(source)
                         core = {'name': 'core', 'version': '1'}
                         packages = [{'package': core, 'dependencies': [],
                                      'sources': core_sources(root, name, declared, scratch)}]
@@ -380,22 +421,11 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                             cmd += ['--grant', capability]
                         if cmd_net_rules:
                             cmd += ['--grant', 'Net=' + ';'.join(cmd_net_rules)]
-                        cmd += ['-o', str(out_path)]
+                        cmd += ['-o', str(out_path.relative_to(build_cwd) if standalone else out_path)]
                         return cmd
 
                     def run_cli_cmd(cmd_grants, cmd_net_rules, cmd_dirs):
-                        cmd = [str(compiler), 'run', '--source-core', '--inputs', str(inputs),
-                               '--entry', declared['entry'], '--backend', backend,
-                               '--store', str(store_dir),
-                               '--set', f'build.root_limit={declared["limit"]}']
-                        if declared['instances'] is not None:
-                            cmd += ['--set', f'build.native.instance_limit={declared["instances"]}']
-                        if release:
-                            cmd.append('--release')
-                        if target:
-                            cmd += ['--target', target]
-                        if cc:
-                            cmd += ['--cc', str(cc)]
+                        cmd = [str(compiler), 'run', *(arg for arg in base_command[2:] if arg != '--json')]
                         for d in cmd_dirs:
                             cmd += ['--dir', str(d)]
                         for capability in cmd_grants:
@@ -404,18 +434,18 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                             cmd += ['--grant', 'Net=' + ';'.join(cmd_net_rules)]
                         return cmd
 
-                    command = build_cmd(grants, declared['net_rules'], binary.name if standalone else binary)
+                    command = build_cmd(grants, declared['net_rules'], binary)
                     with Case(case, backend) as progress:
                         if declared['run_no_grant'] is not None and not emulator:
                             no_code, no_err = declared['run_no_grant']
-                            no_res = progress.run(run_cli_cmd([], [], []), cwd=root, capture_output=True)
+                            no_res = progress.run(run_cli_cmd([], [], []), cwd=build_cwd, capture_output=True)
                             want_err = no_err + f'hirsel: main did not start, exit status {no_code}\n'.encode()
                             if no_res.returncode != no_code or no_res.stdout or no_res.stderr != want_err:
                                 raise AssertionError(
                                     f'run-no-grant: exit {no_res.returncode}, out={no_res.stdout!r}, err={no_res.stderr!r}')
                         for bad_grant, want_msg in declared['grant_refuse']:
                             refused_bin = scratch / 'refused-grant'
-                            bad = progress.run(build_cmd([bad_grant], [], refused_bin), cwd=root, capture_output=True)
+                            bad = progress.run(build_cmd([bad_grant], [], refused_bin), cwd=build_cwd, capture_output=True)
                             combined = (bad.stdout + bad.stderr).decode(errors='replace')
                             if bad.returncode == 0 or refused_bin.exists():
                                 raise ValueError(f'--grant {bad_grant} unexpectedly succeeded')
@@ -423,8 +453,8 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                 raise ValueError(f'--grant {bad_grant} output {combined!r} missing {want_msg!r}')
                         if declared['no_grant_refuse'] is not None:
                             refused_bin = scratch / 'refused-no-grant'
-                            no_built = progress.run(build_cmd([], [], refused_bin), cwd=root, capture_output=True)
-                            no_reply = json.loads(no_built.stdout)
+                            no_built = progress.run(build_cmd([], [], refused_bin), cwd=build_cwd, capture_output=True)
+                            no_reply = build_reply(no_built)
                             no_err = (no_reply.get('error') or {}).get('message', '')
                             if no_built.returncode == 0 or refused_bin.exists():
                                 raise ValueError('no-grant build unexpectedly succeeded')
@@ -432,8 +462,8 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                 raise ValueError(
                                     f'no-grant error {no_err!r} missing {declared["no_grant_refuse"]!r}')
                         if not declared['steps_only']:
-                            built = progress.run(command, cwd=scratch if standalone else root, capture_output=True)
-                            reply = json.loads(built.stdout)
+                            built = progress.run(command, cwd=build_cwd, capture_output=True)
+                            reply = build_reply(built)
                             product = reply['result'] or {}
                         else:
                             built = None
@@ -449,9 +479,9 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                 raise ValueError('refuse fixture needs at least one // expect: refuse line')
                             if built.returncode == 0 or product.get('accepted') or product.get('native') or binary.exists():
                                 raise ValueError('expected build refusal, but build succeeded')
-                            got_rules = [d['rule'] for d in reply.get('diagnostics') or [] if d.get('kind') == 'refusal']
+                            got_rules = [d.get('rule') for d in reply.get('diagnostics') or [] if d.get('kind') == 'refusal']
                             if got_rules != want_rules:
-                                raise ValueError(f'refusal rules {got_rules!r} != {want_rules!r}')
+                                raise ValueError(f'refusal rules {got_rules!r} != {want_rules!r}: {reply.get("diagnostics")}')
                             incomplete = [d for d in reply.get('diagnostics') or [] if d.get('kind') != 'refusal']
                             if incomplete or (reply.get('error') or {}).get('code') != 'build_refused':
                                 raise ValueError(f'unexpected refusal outcome: {incomplete!r} {reply.get("error")!r}')
@@ -478,15 +508,18 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                     if '@' in cause:
                                         kind, site = cause.split('@', 1)
                                         if '.hirsel:' not in site:
-                                            site = f'app@1/main.hirsel:{site}'
+                                            path_name = program.relative_to(scratch) if standalone else 'app@1/main.hirsel'
+                                            site = f'{path_name}:{site}'
+                                        elif standalone:
+                                            site = site.replace('@1/', '/', 1)
                                         want_err = f'{kind} at {site}\n'.encode()
                                         if fail_res.stderr != want_err:
                                             raise AssertionError(f'{call}: stderr {fail_res.stderr!r} != {want_err!r}')
                                     elif not fail_res.stderr.startswith(cause.encode()):
                                         raise AssertionError(f'{call}: stderr {fail_res.stderr!r} does not start with {cause!r}')
                                 for relink_exit, relink_rules in declared['relink_net']:
-                                    re_built = progress.run(build_cmd(grants, [relink_rules], binary), cwd=root, capture_output=True)
-                                    re_reply = json.loads(re_built.stdout)
+                                    re_built = progress.run(build_cmd(grants, [relink_rules], binary), cwd=build_cwd, capture_output=True)
+                                    re_reply = build_reply(re_built)
                                     re_product = re_reply['result'] or {}
                                     if re_built.returncode or not re_product.get('accepted') or not re_product.get('native'):
                                         raise ValueError(f'relink-net build exit {re_built.returncode}: {re_reply.get("error")}')
@@ -633,7 +666,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                     for k, v in step.get('env', {}).items():
                                         env[k] = v.replace('{SCRATCH}', str(scratch))
                                     res = progress.run(run_cli_cmd(step.get('grants', []), step.get('net_rules', []), s_dirs),
-                                                       cwd=root, env=env, capture_output=True)
+                                                       cwd=build_cwd, env=env, capture_output=True)
                                     want_code = step['exit']
                                     want_e = step['stderr'].encode() + f'hirsel: main did not start, exit status {want_code}\n'.encode()
                                     assert res.returncode == want_code and not res.stdout and res.stderr == want_e, (
@@ -642,7 +675,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                     out_p = scratch / step.get('out', 'refused-program')
                                     s_dirs = [str(scratch / d) for d in step.get('dirs', [])] + list(step.get('raw_dirs', []))
                                     b_res = progress.run(build_cmd(step.get('grants', []), step.get('net_rules', []), out_p, s_dirs),
-                                                         cwd=root, capture_output=True)
+                                                         cwd=build_cwd, capture_output=True)
                                     combined = (b_res.stdout + b_res.stderr).decode(errors='replace')
                                     assert b_res.returncode == step['exit'], f'build-refuse exit {b_res.returncode}: {combined!r}'
                                     assert not out_p.exists(), f'build-refuse created {out_p}'
@@ -655,8 +688,8 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                                     s_dirs = [str(scratch / d) for d in step.get('dirs', [])] + list(step.get('raw_dirs', []))
                                     is_rel = release or (step.get('release_on') == backend)
                                     b_res = progress.run(build_cmd(step.get('grants', []), step.get('net_rules', []), out_p, s_dirs, is_rel),
-                                                         cwd=root, capture_output=True)
-                                    b_reply = json.loads(b_res.stdout)
+                                                         cwd=build_cwd, capture_output=True)
+                                    b_reply = build_reply(b_res)
                                     b_prod = b_reply['result'] or {}
                                     if b_res.returncode or not b_prod.get('accepted') or not b_prod.get('native'):
                                         raise ValueError(f'step build exit {b_res.returncode}: {b_reply.get("error")}')
@@ -690,7 +723,7 @@ def run(compiler, runtime, root, cc=None, target=None, emulator=None, sysroot=No
                         else:
                             assert not list(grant.iterdir()), 'granted directory has unexpected contents'
                     row['passed'] = True
-                except (OSError, ValueError, AssertionError) as error:
+                except (OSError, ValueError, AssertionError, KeyError, subprocess.CalledProcessError) as error:
                     row['failure'] = str(error)
                 rows.append(row)
                 print(f'{case}: ' + ('PASS' if row['passed'] else 'FAIL ' + row['failure']), flush=True)

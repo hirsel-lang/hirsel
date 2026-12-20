@@ -44,7 +44,7 @@ def main():
             for arguments in [(), ('--help',), ('-h',)]:
                 shown = cli(*arguments)
                 self.assertEqual((shown.returncode, shown.stdout), (0, general.stdout))
-            commands = re.findall(r'^  ([a-z][a-z-]*) +', general.stdout, re.M)
+            commands = re.findall(r'^  ([a-z][a-z-]*)  +', general.stdout, re.M)
             self.assertTrue(commands)
             for command in commands:
                 expected = cli('help', command)
@@ -56,46 +56,43 @@ def main():
                 self.assertEqual(cli(*arguments).returncode, 2)
 
         def test_new_scaffolds_check_build_and_run_on_direct(self):
-            runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
             with tempfile.TemporaryDirectory(prefix='hirsel-new-') as temporary:
                 work = Path(temporary)
                 for library in [False, True]:
                     app = work / ('library' if library else 'application')
-                    new = self.progress.run([str(compiler), 'new', str(app), *(['--lib'] if library else [])],
-                                         cwd=ROOT, capture_output=True, text=True)
+                    new = self.progress.run([str(compiler), 'new', app.name, *(['--lib'] if library else [])],
+                                         cwd=work, capture_output=True, text=True)
                     self.assertEqual(new.returncode, 0, new.stderr)
-                    formatted = self.progress.run([str(compiler), 'fmt', '--check', str(app)],
-                                                  cwd=ROOT, capture_output=True, text=True)
+                    formatted = self.progress.run([str(compiler), 'fmt', '--check', app.name],
+                                                  cwd=work, capture_output=True, text=True)
                     self.assertEqual(formatted.returncode, 0, formatted.stdout + formatted.stderr)
-                    check = self.progress.run([str(compiler), 'check', '--libraries', str(ROOT / 'core'), '--json'],
+                    check = self.progress.run([str(compiler), 'check', '.', '--json'],
                                               cwd=app, capture_output=True, text=True)
                     self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
                     self.assertTrue(json.loads(check.stdout)['result']['accepted'])
-                    test = self.progress.run([str(compiler), 'test', '--all', '--runtime', str(runtime),
-                                              '--libraries', str(ROOT / 'core')],
+                    test = self.progress.run([str(compiler), 'test', '.', '--all', '--backend', 'direct'],
                                              cwd=app, capture_output=True, text=True)
                     self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
                     self.assertIn('test_answer' if library else 'test_twice', test.stdout)
                     expected = b'' if library else b'Hello, Hirsel!\n'
                     for engine in ['direct']:
-                        build = self.progress.run([str(compiler), 'build', str(app), '--runtime', str(runtime),
-                                                '--backend', engine, '-o', str(work / 'program'), '--json'],
-                                               cwd=ROOT, capture_output=True, text=True)
+                        build = self.progress.run([str(compiler), 'build', app.name,
+                                                '--backend', engine, '-o', 'program', '--json'],
+                                               cwd=work, capture_output=True, text=True)
                         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
                         self.assertIsNotNone(json.loads(build.stdout)['result']['native'])
                         run = self.progress.run([str(work / 'program')], capture_output=True)
                         self.assertEqual((run.returncode, run.stdout, run.stderr), (0, expected, b''))
                     original = (app / 'main.hirsel').read_bytes()
-                    again = self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT, capture_output=True)
+                    again = self.progress.run([str(compiler), 'new', app.name], cwd=work, capture_output=True)
                     self.assertEqual(again.returncode, 2)
                     self.assertEqual((app / 'main.hirsel').read_bytes(), original)
 
         def test_debug_lines_defaults_overrides_and_cache_identity(self):
-            runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
             with tempfile.TemporaryDirectory(prefix='hirsel-lines-') as temporary:
                 work = Path(temporary)
                 app = work / 'app'
-                created = self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT, capture_output=True)
+                created = self.progress.run([str(compiler), 'new', app.name], cwd=work, capture_output=True)
                 self.assertEqual(created.returncode, 0)
                 for engine in ['direct']:
                     for release in [False, True]:
@@ -104,18 +101,19 @@ def main():
                             flags = ['--release', '--set', f'build.root_limit={1 << 20}'] if release else []
                             if choice is not None:
                                 flags += ['--debug-lines', choice]
-                            result = self.progress.run([str(compiler), 'build', str(app), '--runtime', str(runtime),
-                                                     '--backend', engine, '--store', str(work / 'store'),
-                                                     '-o', str(work / 'program'), '--json', *flags],
-                                                    cwd=ROOT, capture_output=True, text=True)
+                            result = self.progress.run([str(compiler), 'build', app.name,
+                                                     '--backend', engine,
+                                                     '-o', 'program', '--json', *flags],
+                                                    cwd=work, capture_output=True, text=True)
                             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                             native = json.loads(result.stdout)['result']['native']
                             self.assertEqual(native['debug_lines'], expected)
+                            self.assertIn('compiled', native)
                             self.assertEqual(native['compiled'] == 0, bool(seen))
                             self.assertEqual(native['linked'], expected not in seen)
                             seen.add(expected)
-                refused = self.progress.run([str(compiler), 'build', str(app), '--debug-lines', 'maybe'],
-                                         cwd=ROOT, capture_output=True, text=True)
+                refused = self.progress.run([str(compiler), 'build', app.name, '--debug-lines', 'maybe'],
+                                         cwd=work, capture_output=True, text=True)
                 self.assertEqual(refused.returncode, 2)
                 self.assertIn('--debug-lines expects on or off', refused.stderr)
             explained = self.progress.run([str(compiler), 'explain', 'debug-lines', '--json'],
@@ -127,12 +125,11 @@ def main():
             self.assertIn('--debug-lines on also embeds it.', policy['statement'])
 
         def test_native_link_uses_objects_without_c_compilation(self):
-            runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
             real_cc = Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
             with tempfile.TemporaryDirectory(prefix='hirsel-entry-object-') as temporary:
                 work = Path(temporary)
                 app = work / 'app'
-                self.assertEqual(self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT, capture_output=True).returncode, 0)
+                self.assertEqual(self.progress.run([str(compiler), 'new', app.name], cwd=work, capture_output=True).returncode, 0)
                 calls, cc = work / 'calls.jsonl', work / 'link-only'
                 cc.write_text('#!/usr/bin/python3\nimport json,os,pathlib,sys\n'
                     + 'args=sys.argv[1:]\n'
@@ -144,9 +141,9 @@ def main():
                     + 'os.execv(' + repr(str(real_cc)) + ',[' + repr(str(real_cc)) + ',*args])\n')
                 cc.chmod(0o755)
                 for engine in ['direct']:
-                    result = self.progress.run([str(compiler), 'build', str(app), '--runtime', str(runtime),
-                        '--backend', engine, '--cc', str(cc), '--store', str(work / engine),
-                        '-o', str(work / 'program'), '--json'], cwd=ROOT, capture_output=True, text=True)
+                    result = self.progress.run([str(compiler), 'build', app.name,
+                        '--backend', engine, '--cc', str(cc),
+                        '-o', 'program', '--json'], cwd=work, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertTrue(json.loads(result.stdout)['result']['native']['linked'])
                     ran = self.progress.run([str(work / 'program')], capture_output=True)
@@ -213,7 +210,7 @@ def main():
                 work = Path(temporary)
                 root = work / 'toolchain'
                 install = self.progress.run([str(compiler), 'core-product', '--install', str(root)],
-                                            cwd=ROOT, capture_output=True, text=True)
+                                            cwd=work, capture_output=True, text=True)
                 self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
                 installed = root / 'hirsel'
                 regular = self.progress.run([str(installed), 'env', '--json'], cwd=work,
@@ -358,19 +355,17 @@ def main():
                 clean = {'PATH': str(decoy) + ':/usr/bin:/bin', 'HOME': str(home)}
                 archive_dir = root / 'core-packages'
                 cohort = ROOT / 'core/programs/realtime_cohort/hirsel.hcfg'
-                export = self.progress.run([str(root / 'hirsel'), 'config', 'export', str(cohort), '--json'],
-                                           cwd=work, env=clean, capture_output=True, text=True)
-                self.assertEqual(export.returncode, 0, export.stderr)
+                export = self.progress.run([str(root / 'hirsel'), 'config', 'export', cohort.name, '--json'],
+                                           cwd=cohort.parent, env=clean, capture_output=True, text=True)
+                self.assertEqual(export.returncode, 0, export.stdout + export.stderr)
                 pins = {alias: binding['fields'] for alias, binding in json.loads(export.stdout)['result']['value']['dependencies']
                         if binding['case'] == 'Published'}
                 for alias in pins:
                     self.assertFalse((archive_dir / f'{alias}-1.hpkg').exists(), alias)
                 sframe = pins['sframe']
-                git = sframe['locator']['fields']
-                url, revision = json.dumps(git['url']), json.dumps(git['rev'])
+                self.assertEqual(sframe['locator']['case'], 'Store')
                 content_root = json.dumps(sframe['root'])
-                binding = f'Published(package: "hirsel.ai/sframe", major: 1, root: {content_root}, ' \
-                          f'locator: Git(url: {url}, rev: {revision}, reference: None, dir: Some("sframe")), authority: [])'
+                binding = f'Published(package: "hirsel.ai/sframe", major: 1, root: {content_root}, locator: Store, authority: [])'
                 app = work / 'call'
                 app.mkdir()
                 (app / 'hirsel.hcfg').write_text(
@@ -398,8 +393,10 @@ def main():
                     '    Ok(())\n'
                     '}\n')
                 program = work / 'call-program'
-                built = self.progress.run([str(root / 'hirsel'), 'build', str(app), '--offline', '--store', str(work / 'store'),
-                                           '-o', str(program), '--json'],
+                locked = self.progress.run([str(root / 'hirsel'), 'lock', '.', '--offline'],
+                                           cwd=app, env=clean, capture_output=True, text=True)
+                self.assertEqual(locked.returncode, 0, locked.stdout + locked.stderr)
+                built = self.progress.run([str(root / 'hirsel'), 'build', app.name, '--offline', '-o', program.name, '--json'],
                                           cwd=work, env=clean, capture_output=True, text=True)
                 self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
                 self.assertTrue(json.loads(built.stdout.splitlines()[-1])['result']['native']['linked'])
@@ -414,10 +411,10 @@ def main():
                 original = 'pub fn main()->Result[(),Exit]{Ok(())}\n'
                 main.write_text(original)
                 def fmt(*arguments):
-                    return self.progress.run([str(compiler), 'fmt', *arguments, str(package)], cwd=ROOT, capture_output=True, text=True)
+                    return self.progress.run([str(compiler), 'fmt', *arguments, '.'], cwd=package, capture_output=True, text=True)
                 check = fmt('--check')
                 self.assertEqual(check.returncode, 1, check.stderr)
-                self.assertEqual(check.stdout.splitlines(), [str(main)])
+                self.assertEqual(check.stdout.splitlines(), ['./main.hirsel'])
                 self.assertEqual(main.read_text(), original)
                 written = fmt()
                 self.assertEqual(written.returncode, 0, written.stderr)
@@ -428,7 +425,7 @@ def main():
                 broken.write_text('pub fn broken(\n')
                 refused = fmt()
                 self.assertEqual(refused.returncode, 1)
-                self.assertIn(str(broken), refused.stderr)
+                self.assertIn('./z_bad.hirsel', refused.stderr)
                 self.assertEqual(main.read_text(), original)
                 self.assertEqual(broken.read_text(), 'pub fn broken(\n')
                 broken.unlink()
@@ -484,7 +481,7 @@ def main():
         def test_check_includes_manifest_test_sources_and_explains_test_keys(self):
             with tempfile.TemporaryDirectory(prefix='hirsel-check-test-sources-') as temporary:
                 app = Path(temporary) / 'app'
-                created = self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT,
+                created = self.progress.run([str(compiler), 'new', app.name], cwd=app.parent,
                                             capture_output=True, text=True)
                 self.assertEqual(created.returncode, 0, created.stderr)
                 manifest = app / 'hirsel.hcfg'
@@ -492,22 +489,20 @@ def main():
                 manifest.write_text(config.replace('Tests(', 'Tests(grant: [Stdout], '))
                 refused = self.progress.run([str(compiler), 'check'], cwd=app,
                                             capture_output=True, text=True)
-                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-                self.assertIn('unknown field', refused.stderr)
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn('unknown Tests field `grant`. Did you mean `grants`?', refused.stderr)
                 manifest.write_text(config)
                 (app / 'tests.hirsel').write_text(
-                    '@test fn bad() -> Result[(), ()] { true }\n')
+                    '@test\nfn bad() -> Result[(), ()] { true }\n')
                 checked = self.progress.run([str(compiler), 'check', '--json'], cwd=app,
                                             capture_output=True, text=True)
                 self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
                 diagnostics = json.loads(checked.stdout)['diagnostics']
                 self.assertTrue(any(row['primary']['module'] == 'tests.hirsel'
-                                    and row['rule'] == 'LANG-11' for row in diagnostics),
+                                    and row.get('rule') == 'LANG-11' for row in diagnostics),
                                 diagnostics)
 
         def test_documented_file_http_and_simulated_clock_examples(self):
-            runtime = Path(os.environ['HIRSEL_CORE_RT_ARCHIVE']).resolve()
-
             def examples(document, title):
                 text = (ROOT / 'docs' / document).read_text()
                 _, heading, tail = text.partition('\n' + title + '\n')
@@ -527,7 +522,7 @@ def main():
                 for document, title, filename, test in samples:
                     with self.subTest(example=title):
                         app = Path(temporary) / test
-                        created = self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT,
+                        created = self.progress.run([str(compiler), 'new', app.name], cwd=app.parent,
                                                     capture_output=True, text=True)
                         self.assertEqual(created.returncode, 0, created.stderr)
                         source, settings = examples(document, title)
@@ -544,16 +539,20 @@ def main():
                             start = config.index('tests: Some(Tests(')
                             config = config[:start] + settings + '\n)\n'
                         manifest.write_text(config)
-                        common = ['--runtime', str(runtime), '--libraries', str(ROOT / 'core')]
+                        locked = self.progress.run([str(compiler), 'lock', '.'], cwd=app, capture_output=True, text=True)
+                        self.assertEqual(locked.returncode, 0, locked.stdout + locked.stderr)
+                        grants = {'reads_utf8': ['Stdout', 'Dir'], 'get_hello': ['Clock', 'Tasks', 'Stderr', 'Net'],
+                                  'wakes_at_the_deadline': ['Tasks']}[test]
+                        approvals = [word for grant in grants for word in ('--grant', grant)]
                         tested = self.progress.run(
-                            [str(compiler), 'test', '--all', *common], cwd=app,
+                            [str(compiler), 'test', '.', '--all', *approvals], cwd=app,
                             capture_output=True, text=True)
                         self.assertEqual(tested.returncode, 0, tested.stdout + tested.stderr)
                         self.assertIn('/' + test, tested.stdout)
                         if test == 'reads_utf8':
                             (app / 'note.txt').write_text('hello\n')
                             ran = self.progress.run(
-                                [str(compiler), 'run', *common, '--dir', '.', '--grant', 'Stdout',
+                                [str(compiler), 'run', '.', '--dir', '.', '--grant', 'Stdout',
                                  '--', 'note.txt'], cwd=app, capture_output=True, text=True)
                             self.assertEqual(ran.returncode, 0, ran.stderr)
                             self.assertEqual(ran.stdout, 'hello\n')
@@ -566,7 +565,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix='hirsel-cross-record-') as temporary:
                 work = Path(temporary)
                 app = work / 'app'
-                self.assertEqual(self.progress.run([str(compiler), 'new', str(app)], cwd=ROOT, capture_output=True).returncode, 0)
+                self.assertEqual(self.progress.run([str(compiler), 'new', app.name], cwd=app.parent, capture_output=True).returncode, 0)
                 emulator = work / 'qemu'
                 selected_root = work / 'sysroot'
                 selected_root.symlink_to(sysroot, target_is_directory=True)
@@ -576,13 +575,13 @@ def main():
                                         + 'exec ' + shlex.quote(str(qemu)) + ' "$@"\n')
                     emulator.chmod(0o755)
                 wrapper('')
-                command = [str(compiler), 'run', str(app), '--backend', 'direct', '--target', 'aarch64-unknown-linux-gnu',
+                command = [str(compiler), 'run', app.name, '--backend', 'direct', '--target', 'aarch64-unknown-linux-gnu',
                            '--runtime', str(runtime), '--cc', str(arm / 'bin/aarch64-none-linux-gnu-gcc'),
-                           '--emulator', str(emulator), '--sysroot', str(selected_root), '--json', '-o', str(work / 'program')]
+                           '--emulator', str(emulator), '--sysroot', str(selected_root), '--json', '-o', 'program']
                 def run():
                     return self.progress.run(
                         ['/bin/sh', '-c', 'exec "$@" 3>/dev/null 4>&2', 'hirsel', *command],
-                        cwd=ROOT, capture_output=True, text=True)
+                        cwd=work, capture_output=True, text=True)
                 first = run()
                 self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
                 self.assertEqual((work / 'program').read_bytes()[18:20], (183).to_bytes(2, 'little'))
@@ -616,6 +615,12 @@ def main():
                 app.mkdir()
                 source = app / 'main.hirsel'
                 source.write_text('pub fn main() -> Result[(), ()] { Ok(()) }\n')
+                (app / 'hirsel.hcfg').write_text(
+                    'pkg_v1.Package(name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", '
+                    'charge: ChargeV1, sources: [("main.hirsel", "main")], '
+                    'dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))])\n')
+                locked = self.progress.run([str(compiler), 'lock', '.'], cwd=app, capture_output=True, text=True)
+                self.assertEqual(locked.returncode, 0, locked.stdout + locked.stderr)
                 cache = work / 'packages'
                 libraries = work / 'libraries'
                 for package in ['core', 'std']:
@@ -626,7 +631,7 @@ def main():
                 core_id, std_id, app_id = [dict(name=name, version='1') for name in ['core', 'std', 'app']]
                 def sources(package):
                     from contract_exec import library_sources
-                    return library_sources(ROOT / 'core' / package, True)
+                    return library_sources(libraries / package, True, compiler=compiler)
                 inputs = work / 'inputs.json'
                 inputs.write_text(json.dumps(dict(core=core_id, packages=[
                     dict(package=core_id, sources=sources('core'), dependencies=[]),
@@ -634,9 +639,9 @@ def main():
                     dict(package=app_id, sources=[dict(file=str(source), modules=['main'], signatures=False)],
                          dependencies=[core_id, std_id])])))
 
-                def invoke(command, options, store):
-                    result = self.progress.run([str(compiler), command, *options, '--store', str(store), '--json'],
-                                            cwd=ROOT, capture_output=True, text=True)
+                def invoke(command, options):
+                    result = self.progress.run([str(compiler), command, *options, '--json'],
+                                            cwd=work, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, f'{command} {options}: {result.stdout}\n{result.stderr}')
                     return json.loads(result.stdout)
 
@@ -656,23 +661,22 @@ def main():
                 ]
                 for name, options in modes:
                     with self.subTest(mode=name):
-                        accepted(invoke('check', [str(app), *options], work / name))
+                        accepted(invoke('check', [app.name, *options]))
                         print(f'{name}: accepted, zero diagnostics', flush=True)
                 with self.subTest(mode='image'):
                     image = work / 'image'
-                    accepted(invoke('image', ['--libraries', str(libraries)], image))
-                    accepted(invoke('check', [str(app), '--image', str(image)], work / 'image-check'))
+                    accepted(invoke('image', ['--libraries', str(libraries), '--store', str(image)]))
+                    accepted(invoke('check', [app.name, '--image', str(image)]))
                     print('image: accepted, zero diagnostics', flush=True)
                 (libraries / 'std' / 'user_refused.hirsel').write_text('pub fn bad() -> u64 { true }\n')
                 inventory = libraries / 'std' / 'hirsel.hcfg'
                 inventory.write_text(inventory.read_text().replace(
                     'sources: [', 'sources: [\n        ("user_refused.hirsel", "user_refused"),', 1))
-                result = self.progress.run([str(compiler), 'check', str(app), '--libraries', str(libraries),
-                                         '--store', str(work / 'bad-source'), '--json'],
-                                        cwd=ROOT, capture_output=True, text=True)
+                result = self.progress.run([str(compiler), 'check', app.name, '--libraries', str(libraries), '--json'],
+                                           cwd=work, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 envelope = json.loads(result.stdout)
                 product = envelope['result']
-                self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(product['accepted'])
                 self.assertTrue(any(d['rule'] == 'LANG-11' and d['primary']['module'] == 'std@1/user_refused'
                                     for d in envelope['diagnostics']), envelope)

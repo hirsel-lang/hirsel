@@ -19,9 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 
-from std_contracts import (Contract, NativeOnly, discover, direct_suites, direct_tests, evaluator_meter, host_parameter,
+from std_contracts import (Contract, NativeOnly, discover, evaluator_meter, host_parameter,
                            matches_filter, network_case, simulated_network_case,
                            native_meter, reached_sites, test_module, contract_dir_fixture, native_compiler_contract)
 from case_progress import Case
@@ -543,9 +542,7 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
     typescript_override = typescript
     typescript = typescript or root / 'tools/sdk-bindings/sdk_codec.js'
     frame_codegen = typescript_override is None and any(c.package == 'runner' and c.call.startswith('ts_frame_') for c in contracts)
-    if frame_codegen and evaluator is None and (compiler is None or runtime is None):
-        raise ValueError('Frame codec laws require --compiler/--runtime or --evaluator to derive runner.Frame')
-    if any(c.evaluator_only for c in contracts) and 'evaluator' not in engines:
+    if (runtime is not None or evaluator is not None) and any(c.evaluator_only for c in contracts) and 'evaluator' not in engines:
         engines.insert(0, 'evaluator')
     if ('evaluator' in engines or agree) and evaluator is None:
         raise ValueError('evaluator laws require --evaluator')
@@ -562,18 +559,19 @@ def run(root, compiler, runtime, contracts, engines, output, owners, cc=None, ti
             if package_tests:
                 if replay or target or emulator or compare_revisions:
                     raise ValueError('Direct package tests require a native host without replay or revision comparison')
-                for package, entries in direct_suites(root, compiler, work, contracts, direct_wrappers):
-                    with Case(package.name, engine) as progress:
-                        results = direct_tests(compiler, package, entries, timeout, progress, profile)
-                    for entry, case in entries.items():
-                        test = results[entry]
+                from gate_native_laws import direct_results
+                for case, entry, test, cause in direct_results(root, compiler, work, contracts, timeout, profile, direct_wrappers):
+                    ran = False
+                    if entry is not None:
                         ran, cause = test_row_observation(case, test, entry, None, engine=engine)
-                        row = dict(test=case.name, file=str(case.file.relative_to(root)), line=case.line,
-                                   engine=engine, profile=profile, call=case.call, expected=case.expected,
-                                   ran=ran, passed=ran and cause is None, applicable=True, cause=cause,
-                                   owner=owner(cause, owners) if cause else None, native_only=False,
-                                   source=test.get('source'), seconds=(test.get('wall_ms') or 0) / 1000, bound=timeout)
-                        save_row(rows, row, output)
+                    row = dict(test=case.name, file=str(case.file.relative_to(root)), line=case.line,
+                               engine=engine, profile=profile, call=case.call, expected=case.expected,
+                               ran=ran, passed=ran and cause is None, applicable=True, cause=cause,
+                               owner=owner(cause, owners) if cause else None, native_only=False,
+                               source=test.get('source'), seconds=(test.get('wall_ms') or 0) / 1000, bound=timeout)
+                    if case.reviewed_id is not None:
+                        row['cohort'] = dataclasses.replace(case, reviewed_id=None).name
+                    save_row(rows, row, output)
             for index, case in enumerate(() if package_tests else contracts):
                 active.close()
                 if engine == 'evaluator' and 'evaluator' not in requested_engines and not case.evaluator_only:
@@ -956,6 +954,8 @@ def main():
     if bool(args.emulator) != bool(args.sysroot):
         parser.error("--emulator and --sysroot must be supplied together")
     root = args.root.resolve()
+    if args.compiler:
+        os.environ['HIRSEL_BIN'] = str(args.compiler.resolve())
     contracts = discover(root, args.filter)
     owners = json.loads(Path(__file__).with_name('std_native_owners.json').read_text())
     engines = ['evaluator', 'direct'] if args.backend == 'all' else [args.backend]

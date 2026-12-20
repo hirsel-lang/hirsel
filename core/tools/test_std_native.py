@@ -73,6 +73,8 @@ class Walker(unittest.TestCase):
                 manifest = (cwd / 'hirsel.hcfg').read_text()
                 source = (cwd / 'relay.hirsel').read_text()
                 live = any(name.endswith('/live_law') for name in entries)
+                grants = [command[i + 1] for i, word in enumerate(command) if word == '--grant']
+                self.assertEqual(grants, ['Net', 'Clock', 'Tasks'] if live else ['Tasks'])
                 self.assertEqual('Net(Connect(' in manifest, live)
                 self.assertEqual('Net(Listen(' in manifest, live)
                 self.assertEqual('provide.net(' in source, not live)
@@ -102,23 +104,63 @@ class Walker(unittest.TestCase):
                     with self.subTest(fault=fault):
                         self.assertEqual(std_native.main(), 1)
                 for fault in ('missing', 'duplicate'):
-                    with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, 'selection mismatch'):
-                        std_native.main()
+                    with self.subTest(fault=fault), contextlib.redirect_stdout(io.StringIO()) as log:
+                        self.assertEqual(std_native.main(), 1)
+                        self.assertIn('selection mismatch', log.getvalue())
                 with patch.object(sys, 'argv', [*argv[:-3], 'llvm', '--filter', 'relay']):
                     with self.assertRaises(SystemExit):
                         std_native.main()
 
+    def test_direct_refusal_does_not_hide_other_files_or_change_core_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = []
+            for package, module in [('core', 'first'), ('std', 'second'), ('std', 'third')]:
+                path = root / 'core' / package / 'tests' / (module + '.hirsel')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('fn sample() -> bool { true }')
+                cases.append(Contract(path, 1, 'sample()', 'true', False, package=package))
+            cases.append(Contract(path, 2, 'private()', 'true', False, test_of='third'))
+
+            def invoke(progress, command, *, cwd, capture_output):
+                if command[1] == 'lock':
+                    return subprocess.CompletedProcess(command, 0)
+                entry = command[command.index('--exact') + 1]
+                if '/second/' in entry:
+                    return cli_result('test', None, 1, refusal='cannot lower sample')
+                row = dict(definition=entry, passed=True, source='executed', status=0,
+                           stdout='', stderr='', engine='direct')
+                return cli_result('test', dict(passed=True, tests=[row]))
+
+            with patch('contract_exec.library_sources', return_value=[]), patch('std_native.Case.run', invoke):
+                rows = run(root, root / 'hirsel', None, cases, ['direct'], root / 'rows.json', [])
+            self.assertEqual(json.loads((root / 'rows.json').read_text()), rows)
+            self.assertCountEqual([row['test'] for row in rows], [case.name for case in cases])
+            indexed = {row['test']: row for row in rows}
+            self.assertTrue(indexed['core.first:sample']['passed'])
+            self.assertTrue(indexed['third:sample']['passed'])
+            self.assertEqual(indexed['second:sample']['cause'], 'cannot lower sample')
+            for name in ['second:sample', 'third:private']:
+                self.assertTrue(indexed[name]['applicable'])
+                self.assertFalse(indexed[name]['ran'])
+                self.assertFalse(indexed[name]['passed'])
+
     def test_direct_qualifies_exports_without_mutating_core_calls_or_literals(self):
+        from gate_native_laws import client_names, qualify_client
         from std_contracts import direct_std_names
 
         with tempfile.TemporaryDirectory() as tmp:
             net = Path(tmp) / 'net.hirsel'
-            net.write_text('pub fn send_all() {}\n')
+            net.write_text('pub fn send_all() {}\npub type Status: key =\n    Up\n    | Down\n')
             sources = {'law': 'net.send_all() net.split() std.net.send_all() "net.send_all()" // net.send_all()\n'}
             with patch('contract_exec.library_sources', return_value=[dict(file=net, modules=['net'])]):
                 direct_std_names(Path(tmp), None, sources)
+                names = client_names(Path(tmp), None)
             self.assertEqual(sources['law'],
                              'std.net.send_all() net.split() std.net.send_all() "net.send_all()" // net.send_all()\n')
+            self.assertEqual(qualify_client(sources['law'], names), sources['law'])
+            self.assertEqual(qualify_client('net\n    .send_all(net.Up) std.net.Down "net.Down" // net.Up', names),
+                             'std.net\n    .send_all(std.net.Up) std.net.Down "net.Down" // net.Up')
 
     def test_exec_policy_terminal_digest_vectors(self):
         from std_native import exec_fixture_digest
