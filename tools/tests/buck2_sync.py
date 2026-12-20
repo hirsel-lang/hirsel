@@ -843,21 +843,21 @@ class GeneratedParts(unittest.TestCase):
         # Cargo's dev profile reaches no Buck configuration: both parts are
         # regenerated from the edited manifest, and neither output changes.
         manifest = (self.root / 'Cargo.toml').read_text()
-        old = '[profile.dev.package.hirsel-intern]\nopt-level = 1\n'
+        old = '[profile.dev.package."*"]\nopt-level = 1\n'
         self.assertIn(old, manifest)
-        self.edit('Cargo.toml', manifest.replace(old, '[profile.dev.package.hirsel-intern]\nopt-level = 2\n'))
+        self.edit('Cargo.toml', manifest.replace(old, '[profile.dev.package."*"]\nopt-level = 2\n'))
         self.assertEqual(self.sync('--if-stale'), list(sync.generated.PARTS))
         self.assertEqual(self.rewritten(), [])
 
     def test_an_added_test_file_adds_its_target_without_rerunning_reindeer(self):
-        self.edit('crates/hirsel-intern/tests/added.rs', 'hirsel_guard::install!();\n\n#[test]\nfn added() {}\n')
+        self.edit('crates/hirsel-core-ids/tests/added.rs', 'hirsel_guard::install!();\n\n#[test]\nfn added() {}\n')
         self.assertEqual(self.sync('--if-stale'), ['first-party'])
-        self.assertIn('    name = "hirsel-intern-test-added",\n', self.buck())
+        self.assertIn('    name = "hirsel-core-ids-test-added",\n', self.buck())
         metadata = 'tools/buck2/workspace-metadata.json'
         self.assertEqual(self.rewritten(), ['BUCK', metadata])
         packages = json.loads((self.root / metadata).read_text())['packages']
-        intern, = [pkg for pkg in packages if pkg['name'] == 'hirsel-intern']
-        self.assertIn({'kind': ['test']}, intern['targets'])
+        ids, = [pkg for pkg in packages if pkg['name'] == 'hirsel-core-ids']
+        self.assertIn({'kind': ['test']}, ids['targets'])
 
     def library(self, name):
         """The crate's hirsel_library call in the root BUCK."""

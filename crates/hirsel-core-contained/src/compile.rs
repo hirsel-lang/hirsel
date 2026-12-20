@@ -1,12 +1,12 @@
 mod compute;
 pub mod native;
+#[cfg(feature = "compile")]
+use crate::admission::CheckedModule;
 pub use compute::{
     C_STACK_BYTES, CallGraph, ENGINE_FRAME_BYTES, ENGINE_SLOT_BYTES, ENGINE_STACK_BUDGET,
     EngineStack, StackRefusal, StackStep, check_compute_abi, check_compute_exports,
     check_compute_packet_fixture_abi, compute_descriptor,
 };
-#[cfg(feature = "compile")]
-use hirsel_contained_admission::CheckedModule;
 #[cfg(feature = "compile")]
 use wasmtime::{Engine, Result};
 

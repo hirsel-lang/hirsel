@@ -19,7 +19,7 @@ pub struct Descriptor {
 pub const FRONT_OBSERVER_AVAILABLE: bool = cfg!(feature = "front-observer");
 pub type Observe = fn() -> Option<Observation>;
 pub type Observer = (
-    std::rc::Rc<hirsel_intern::instructions::InstructionCounter>,
+    std::rc::Rc<crate::instructions::InstructionCounter>,
     Observe,
 );
 pub struct Observation {

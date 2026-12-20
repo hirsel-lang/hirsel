@@ -4,11 +4,6 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const HCFG: &[u8] = include_bytes!("../fixtures/hcfg.json");
-pub const MODULE: &[u8] = include_bytes!("../fixtures/module.json");
-pub const NET: &[u8] = include_bytes!("../fixtures/net.json");
-pub const REGISTRY: &[u8] = include_bytes!("../fixtures/registry.json");
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bundle<C> {

@@ -85,7 +85,7 @@ pub(crate) fn walk<B: Bindings>(
         {
             return Err(refuse(format!(
                 "unsupported lanes in {}",
-                crate::admission::signature(ty.params(), ty.results())
+                super::check::signature(ty.params(), ty.results())
             )));
         }
         if !bindings.bound(import.module) {
@@ -100,8 +100,8 @@ pub(crate) fn walk<B: Bindings>(
             return Err(refuse(format!(
                 "the binding expects {} as {}, but the import has type {}",
                 lanes.spelling(),
-                crate::admission::signature(&params, &results),
-                crate::admission::signature(ty.params(), ty.results()),
+                super::check::signature(&params, &results),
+                super::check::signature(ty.params(), ty.results()),
             )));
         }
         if let Some(first) = rows.first()

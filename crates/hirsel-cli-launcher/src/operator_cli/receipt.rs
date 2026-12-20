@@ -15,7 +15,7 @@ pub fn digest(v: &impl Wire) -> String {
 }
 
 pub fn operations_dir() -> Result<PathBuf, Failure> {
-    let state = hirsel_dirs::state_home()
+    let state = hirsel_config_schema::dirs::state_home()
         .ok_or_else(|| Failure::input("receipt", "an absolute state directory is required"))?;
     Ok(state.join("hirsel/operations"))
 }

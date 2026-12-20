@@ -1,5 +1,6 @@
 pub use hirsel_data::Report;
 pub mod deployment;
+pub mod dirs;
 pub mod install_layout;
 pub mod launch;
 mod vector;

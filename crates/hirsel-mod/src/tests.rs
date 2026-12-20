@@ -10,6 +10,10 @@ mod assemble;
 mod direct;
 mod merkle;
 
+mod reviewed {
+    include!("../../../tools/reviewed-corpus/reviewed.rs");
+}
+
 fn put(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -826,9 +830,9 @@ fn reviewed_module() {
     struct Schedule {
         kind: String,
     }
-    type Case = hirsel_reviewed_corpus::Case<Limits, Setup, Observed, Schedule>;
-    let cases: Vec<(Case, Vec<u8>)> = hirsel_reviewed_corpus::read(
-        hirsel_reviewed_corpus::MODULE,
+    type Case = reviewed::Case<Limits, Setup, Observed, Schedule>;
+    let cases: Vec<(Case, Vec<u8>)> = reviewed::read(
+        include_bytes!("../../../tools/reviewed-corpus/fixtures/module.json"),
         "module",
         "reviewed_module",
         "hirsel-mod",

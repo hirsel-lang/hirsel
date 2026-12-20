@@ -65,7 +65,6 @@ DOC_REGISTRY = "docs/gated-documents.txt"
 TEST_DATA = {
     "hirsel-sdk-unittest": ["crates/hirsel-sdk/client/protocol/**"],
     "hirsel-core-ir-unittest": ["proofs/core-ir/OwnSoundness/ProgFixture.lean"],
-    "hirsel-pkg-unittest": ["crates/hirsel-reviewed-corpus/fixtures/archive.json"],
     "hirsel-cli-launcher-unittest": [ "core/vendor/**", "core/programs/platform/*.hirsel", "core/programs/platform/hirsel.hcfg",
         # The workspace the live handover law links platform's test closure from: loading it
         # checks every member's manifest and sources.

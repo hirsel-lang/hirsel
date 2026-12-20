@@ -509,7 +509,7 @@ def cargo_hirsel_tests(root):
         if isinstance(lib, dict) and lib.get('test', True):
             src = pkg_dir / lib.get('path', 'src/lib.rs')
             if src.is_file():
-                add('hirsel-intern-id-salt' if name == 'hirsel-intern' else f'{name}-unittest', src)
+                add(f'{name}-unittest', src)
         bins = list(data.get('bin', ()))
         seen_bins = {(pkg_dir / b['path']).resolve() for b in bins if 'path' in b}
         if pkg.get('autobins', True):

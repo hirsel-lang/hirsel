@@ -10,6 +10,8 @@ use wasmtime::{Config, OperatorCost};
 #[cfg(test)]
 hirsel_guard::install!();
 
+#[cfg(feature = "admission")]
+pub mod admission;
 #[cfg(any(test, feature = "compile"))]
 pub mod compile;
 #[cfg(feature = "compute-run")]
@@ -17,7 +19,6 @@ pub mod compute_run;
 #[cfg(feature = "load")]
 pub mod load;
 #[cfg(any(feature = "compile", feature = "load"))]
-pub use hirsel_contained_admission as admission;
 pub use wasmtime;
 
 #[cfg(any(feature = "compile", feature = "load"))]
@@ -25,7 +26,7 @@ fn engine_config() -> Config {
     let mut config = Config::new();
     config
         .wasm_features(wasmtime::WasmFeatures::all(), false)
-        .wasm_features(hirsel_contained_admission::ADMITTED_FEATURES, true)
+        .wasm_features(admission::ADMITTED_FEATURES, true)
         .consume_fuel(true)
         .operator_cost(OperatorCost::new())
         .epoch_interruption(false)

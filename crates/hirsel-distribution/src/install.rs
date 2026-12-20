@@ -333,7 +333,7 @@ pub(crate) fn read_record<T: DeserializeOwned>(path: &Path, require_owner: bool)
 pub(crate) fn forbidden_prefix(prefix: &Path) -> bool {
     !prefix.is_absolute()
         || prefix.parent().is_none()
-        || hirsel_dirs::home()
+        || hirsel_config_schema::dirs::home()
             .and_then(|home| fs::canonicalize(home).ok())
             .as_deref()
             == Some(prefix)

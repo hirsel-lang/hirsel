@@ -134,6 +134,10 @@ fn discovered(input: &[u8], _schedule: usize, expect: Option<&str>) -> String {
 mod laws {
     use super::*;
 
+    mod reviewed {
+        include!("../../../tools/reviewed-corpus/reviewed.rs");
+    }
+
     pub(super) const SURFACES: [&str; 4] = ["address-records", "tls-name", "tls-policy", "scram"];
 
     /// Resolved address records. Accepted bytes are exactly the records of
@@ -186,9 +190,9 @@ mod laws {
         struct Schedule {
             kind: String,
         }
-        type Case = hirsel_reviewed_corpus::Case<Limits, Setup, Expected, Schedule>;
-        let cases: Vec<(Case, Vec<u8>)> = hirsel_reviewed_corpus::read(
-            hirsel_reviewed_corpus::NET,
+        type Case = reviewed::Case<Limits, Setup, Expected, Schedule>;
+        let cases: Vec<(Case, Vec<u8>)> = reviewed::read(
+            include_bytes!("../../../tools/reviewed-corpus/fixtures/net.json"),
             "net",
             "reviewed_net",
             "socket-free-input",

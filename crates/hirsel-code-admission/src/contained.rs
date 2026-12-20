@@ -3,10 +3,10 @@ use crate::{
     AdmissionError,
     foreign_header::{Abi, Argument, Return, contained_state_refusal},
 };
-use hirsel_contained_admission::{
-    Allocator, Boundaries, Export, Names, PrivateMemory, Reached, ValType,
+use hirsel_core_contained::admission::{
+    self, Allocator, Boundaries, Export, Names, PrivateMemory, Reached, ValType,
 };
-pub use hirsel_contained_admission::{Bindings, CheckedModule, Lanes};
+pub use hirsel_core_contained::admission::{Bindings, CheckedModule, Lanes};
 
 fn boundaries(binding: &hirsel_core_ids::WasmBinding) -> Boundaries<'_> {
     Boundaries {
@@ -174,7 +174,7 @@ pub fn admit_with<'a, B: Bindings>(
         }
         Ok(Some(Reached { exports, loans }))
     };
-    hirsel_contained_admission::admit_with(
+    admission::admit_with(
         bytes,
         pin,
         path,
@@ -202,7 +202,7 @@ pub fn admit_imports<'a, B: Bindings>(
     bytes: &'a [u8],
     bindings: &mut B,
 ) -> Result<CheckedModule<'a, B::Target>, AdmissionError> {
-    hirsel_contained_admission::admit_with(
+    admission::admit_with(
         bytes,
         pin,
         path,

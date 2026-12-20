@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, ValType, Validator};
 
-use crate::imports::{Bindings, ImportRow, walk};
+use super::imports::{Bindings, ImportRow, walk};
 
 /// A module admitted against its content pin, shape, import bindings and
 /// reached headers, with its import table in binary order and the host state
@@ -16,9 +16,9 @@ pub struct CheckedModule<'a, T> {
 }
 
 impl<'a, T> CheckedModule<'a, T> {
-    pub fn private_memory(&self) -> Option<crate::PrivateMemory<'_>> {
+    pub fn private_memory(&self) -> Option<super::PrivateMemory<'_>> {
         self.private.as_ref().map(
-            |(namespace, field, initial, maximum)| crate::PrivateMemory {
+            |(namespace, field, initial, maximum)| super::PrivateMemory {
                 namespace,
                 field,
                 initial: *initial,
@@ -79,7 +79,7 @@ pub fn admit<'a, B: Bindings>(
         names,
         reached,
         bindings,
-        crate::Boundaries::default(),
+        super::Boundaries::default(),
     )
 }
 
@@ -91,7 +91,7 @@ pub fn admit_with<'a, B: Bindings>(
     names: Names<'_>,
     reached: impl FnOnce(Option<&str>) -> Result<Option<Reached>, String>,
     bindings: &mut B,
-    boundaries: crate::Boundaries<'_>,
+    boundaries: super::Boundaries<'_>,
 ) -> Result<CheckedModule<'a, B::Target>, String> {
     let module = format!("FFI-11: module {file} of {package}");
     let observed = content_pin(bytes);
@@ -108,7 +108,7 @@ pub fn admit_with<'a, B: Bindings>(
     let invalid = |error: wasmparser::BinaryReaderError| {
         format!("{module} is not valid with the admitted features: {error}")
     };
-    let types = Validator::new_with_features(crate::ADMITTED_FEATURES)
+    let types = Validator::new_with_features(super::ADMITTED_FEATURES)
         .validate_all(bytes)
         .map_err(&invalid)?;
     let types = types.as_ref();
@@ -255,7 +255,7 @@ pub fn admit_with<'a, B: Bindings>(
     let lowered = boundaries
         .imported
         .map(|private| {
-            crate::boundaries::lower(bytes, private, exported.is_none().then_some(names.memory))
+            super::boundaries::lower(bytes, private, exported.is_none().then_some(names.memory))
         })
         .transpose()?;
     let Some(Reached {

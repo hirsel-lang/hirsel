@@ -221,10 +221,10 @@ impl Writer {
                     // Only the launcher's local compiler cache and its authenticating
                     // state can establish checked publication. Neither comes from a
                     // build request. HOME and compilation outputs stay in scratch.
-                    if let Some(state) = hirsel_dirs::state_home() {
+                    if let Some(state) = hirsel_config_schema::dirs::state_home() {
                         command.env("XDG_STATE_HOME", state);
                     }
-                    if let Some(cache) = hirsel_dirs::cache_home() {
+                    if let Some(cache) = hirsel_config_schema::dirs::cache_home() {
                         command.env("XDG_CACHE_HOME", cache);
                     }
                     apply_memory_limit(&mut command);

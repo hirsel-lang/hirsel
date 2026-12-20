@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub fn path() -> Option<PathBuf> {
-    hirsel_dirs::config_home().map(|base| base.join("hirsel/config.hcfg"))
+    crate::dirs::config_home().map(|base| base.join("hirsel/config.hcfg"))
 }
 
 pub fn decode(input: impl io::Read) -> Result<user_v1::Config, String> {
@@ -248,7 +248,7 @@ impl CacheRoot {
                 _ => Err(io::Error::other("HIRSEL_CACHE_DIR must be absolute")),
             };
         }
-        hirsel_dirs::cache_home_in(env)
+        crate::dirs::cache_home_in(env)
             .map(|base| Self(base.join("hirsel")))
             .ok_or_else(|| {
                 io::Error::new(

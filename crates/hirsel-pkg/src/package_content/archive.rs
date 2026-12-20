@@ -620,6 +620,10 @@ mod short_reads {
     use super::*;
     use serde::Deserialize;
 
+    mod reviewed {
+        include!("../../../../tools/reviewed-corpus/reviewed.rs");
+    }
+
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Limits {
@@ -874,13 +878,11 @@ mod short_reads {
         observation
     }
 
-    type FrameCase = hirsel_reviewed_corpus::Case<Limits, Setup, Expected, Schedule>;
+    type FrameCase = reviewed::Case<Limits, Setup, Expected, Schedule>;
 
     pub(super) fn matrix() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../hirsel-reviewed-corpus/fixtures/archive.json");
-        let cases: Vec<(FrameCase, Vec<u8>)> = hirsel_reviewed_corpus::read(
-            &std::fs::read(path).unwrap(),
+        let cases: Vec<(FrameCase, Vec<u8>)> = reviewed::read(
+            include_bytes!("../../../../tools/reviewed-corpus/fixtures/archive.json"),
             "archive",
             "reviewed_short_reads",
             "zstd-frame",

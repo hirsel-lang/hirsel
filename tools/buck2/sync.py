@@ -560,10 +560,8 @@ def first_party(meta: dict, resolution: Resolution) -> str:
             if "staticlib" in lib["crate_types"]:
                 out.append("\n" + static_archive_rule(name, attrs, resolution.runtime_deps, fixture_deps, slots))
             if lib.get("test", True):
-                binary = "hirsel-intern-id-salt" if name == "hirsel-intern" else f"{name}-unittest"
+                binary = f"{name}-unittest"
                 test_attrs_for_lib = attrs | {"srcs": sources(target_dir(package_dir, src), src)}
-                if name == "hirsel-intern":
-                    test_attrs_for_lib["features"] = sorted(set(features) | {"id-salt"})
                 out.append("\n" + call("hirsel_test", name=binary, deps=test_deps,
                                         **test_attrs(binary, src), **test_attrs_for_lib))
         own = [f"//:{name}"] if lib else []

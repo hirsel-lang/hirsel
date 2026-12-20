@@ -1,7 +1,5 @@
 //! XDG base directory resolver: ignores empty or relative `XDG_*` values and
 //! returns `None` if `HOME` is unset, empty, or relative.
-#[cfg(test)]
-hirsel_guard::install!();
 
 use std::ffi::OsString;
 use std::path::PathBuf;

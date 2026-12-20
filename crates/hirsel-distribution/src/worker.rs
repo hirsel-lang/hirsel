@@ -127,7 +127,7 @@ fn prefix(options: &Options) -> Result<PathBuf> {
     if let Some(prefix) = &options.prefix {
         return Ok(prefix.clone());
     }
-    let home = hirsel_dirs::home()
+    let home = hirsel_config_schema::dirs::home()
         .ok_or_else(|| Failure::input("prefix", "HOME is not an absolute path; pass --prefix"))?;
     Ok(home.join(".hirsel"))
 }

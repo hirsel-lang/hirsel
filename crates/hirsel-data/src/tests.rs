@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 
+mod reviewed {
+    include!("../../../tools/reviewed-corpus/reviewed.rs");
+}
+
 fn record(module: &str, name: &str, fields: Vec<(&str, Shape, Option<Value>)>) -> Descriptor {
     let fields = fields
         .into_iter()
@@ -192,9 +196,9 @@ fn reviewed_hcfg() {
         comparison_bytes: u64,
         diagnostics: u64,
     }
-    type Case = hirsel_reviewed_corpus::Case<Budget, Setup, Observed, Schedule>;
-    let cases: Vec<(Case, Vec<u8>)> = hirsel_reviewed_corpus::read(
-        hirsel_reviewed_corpus::HCFG,
+    type Case = reviewed::Case<Budget, Setup, Observed, Schedule>;
+    let cases: Vec<(Case, Vec<u8>)> = reviewed::read(
+        include_bytes!("../../../tools/reviewed-corpus/fixtures/hcfg.json"),
         "hcfg",
         "reviewed_hcfg",
         "hcfg-document",

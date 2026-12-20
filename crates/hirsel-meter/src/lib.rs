@@ -1,4 +1,4 @@
-use hirsel_intern::instructions::InstructionCounter;
+use hirsel_core_ids::instructions::InstructionCounter;
 use serde::Serialize;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};

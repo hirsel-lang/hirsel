@@ -117,8 +117,8 @@ fn nix(executable: &Path) -> Option<Install> {
     let name = executable.strip_prefix(store).ok()?.components().next()?;
     let object = store.join(name);
     let candidates = [
-        hirsel_dirs::home().map(|home| home.join(".nix-profile")),
-        hirsel_dirs::state_home().map(|state| state.join("nix/profile")),
+        hirsel_config_schema::dirs::home().map(|home| home.join(".nix-profile")),
+        hirsel_config_schema::dirs::state_home().map(|state| state.join("nix/profile")),
     ];
     for profile in candidates.into_iter().flatten() {
         let Ok(root) = profile.canonicalize() else {

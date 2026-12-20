@@ -61,7 +61,7 @@ fn directory_for_uid(create: bool, config: Option<&Path>, uid: u32) -> io::Resul
     let base = match config {
         Some(config) if config.is_absolute() => config.to_owned(),
         Some(_) => return Err(refused()),
-        None => hirsel_dirs::config_home().ok_or_else(refused)?,
+        None => hirsel_config_schema::dirs::config_home().ok_or_else(refused)?,
     };
     let dir = base.join("hirsel-sealing");
     if create && !dir.try_exists()? {

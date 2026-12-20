@@ -1,4 +1,4 @@
-use crate::{ImportRow, Lane};
+use super::{ImportRow, Lane};
 use wasmparser::{BinaryReader, DataKind, Import, MemoryType, Operator, Parser, Payload, TypeRef};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]

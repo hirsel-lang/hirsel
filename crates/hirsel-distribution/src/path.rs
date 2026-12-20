@@ -140,7 +140,10 @@ fn plan_edits(ledger: &mut Ledger, prefix: &Path, bin: &str) -> Result<()> {
     if on_path {
         return Ok(());
     }
-    let (Some(home), Some(config)) = (hirsel_dirs::home(), hirsel_dirs::config_home()) else {
+    let (Some(home), Some(config)) = (
+        hirsel_config_schema::dirs::home(),
+        hirsel_config_schema::dirs::config_home(),
+    ) else {
         return Ok(());
     };
     let shell = env::var_os("SHELL").map(PathBuf::from).unwrap_or_default();
@@ -268,7 +271,7 @@ fn replace(file: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
 }
 
 fn rc_lock() -> Result<OwnedFd> {
-    let base = hirsel_dirs::state_home()
+    let base = hirsel_config_schema::dirs::state_home()
         .ok_or_else(|| Failure::input("HOME", "HOME is not an absolute path"))?
         .join("hirsel");
     std::fs::create_dir_all(&base).map_err(fsx::io_failure("create shell integration lock"))?;

@@ -34,7 +34,7 @@ pub fn embedded_release_trust() -> Result<Trust> {
     let embedded = Trust::update(ROOT, KEYS, 0)?;
     let Some(home) = std::env::var_os("HIRSEL_HOME")
         .map(PathBuf::from)
-        .or_else(|| hirsel_dirs::home().map(|home| home.join(".hirsel")))
+        .or_else(|| hirsel_config_schema::dirs::home().map(|home| home.join(".hirsel")))
     else {
         return Ok(embedded);
     };

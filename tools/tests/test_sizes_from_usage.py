@@ -145,7 +145,7 @@ class NativeSizes(unittest.TestCase):
                 {'hirsel-cli-launcher-unittest': {'cpu_count': 2, 'memory_kb': 1048576, 'cpu_class': ''}}))
             (root / 'guard-stops.json').write_text(json.dumps({
                 'hirsel-cli-launcher-unittest': [{'reserved_kb': 1048576}],
-                'hirsel-intern-unittest': [{'reserved_kb': 524288, 'needed_kb': 4194304}],
+                'hirsel-core-ids-unittest': [{'reserved_kb': 524288, 'needed_kb': 4194304}],
                 'hirsel-driver-test-it-precheck': [{'reserved_kb': 2883584, 'cpu_count': 2}],
             }))
             usage = root / 'usage.log'
@@ -164,8 +164,8 @@ class NativeSizes(unittest.TestCase):
                          dict(cpu_count=1, memory_kb=131072, guard_limit_kb=10092544, cpu_class='', runs=0, pss_runs=0, memory_kills=0))
         self.assertEqual(rows['hirsel-lir-test-it']['memory_kb'], 131072)
         # A measured need above 1.75x sets the floor: half the limit it needed.
-        self.assertEqual(rows['hirsel-intern-unittest']['memory_kb'], 131072)
-        self.assertEqual(rows['hirsel-intern-unittest']['guard_limit_kb'], 4194304)
+        self.assertEqual(rows['hirsel-core-ids-unittest']['memory_kb'], 131072)
+        self.assertEqual(rows['hirsel-core-ids-unittest']['guard_limit_kb'], 4194304)
 
     def test_sustained_cpu_and_small_pss_replace_peak_cpu_and_large_floor(self):
         samples = [dict(cpu=1, wall=1, requested_cpu=4, requested_kb=524288, end=i) for i in range(20)]
