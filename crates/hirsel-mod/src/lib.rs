@@ -11,7 +11,7 @@ pub mod slab;
 mod write;
 pub use assemble::{
     Assembly, FileAssembly, Refused, Source, Verified, VerifiedDelta, VerifiedFile, assemble,
-    assemble_file, assemble_with_mode, named, named_historical,
+    assemble_file, named,
 };
 pub use geometry::{BLOCK, Block, Density, File, Geometry, Part, SectionId};
 
@@ -34,7 +34,6 @@ pub const SECTIONS: usize = 10;
 /// word at `8 * r`, so the prefix is a runtime ABI constant.
 pub const SLOTS: usize = 8 * ROWS.len();
 pub const RECORDING: u64 = 1;
-pub const POLICY: u64 = RECORDING;
 pub const NO_DESCRIPTOR: u32 = u32::MAX;
 /// The fixed words of a PROG-9 descriptor in a module's data: the distance from the
 /// descriptor to its code, the length of its identity bytes and the distance from the
@@ -117,10 +116,6 @@ impl Backend {
         }
     }
 
-    pub const fn is_retired(self) -> bool {
-        matches!(self, Self::Cranelift)
-    }
-
     pub const fn admits_density(self, density: Density) -> bool {
         match self {
             Self::Direct => matches!(density, Density::Edit),
@@ -129,21 +124,6 @@ impl Backend {
         }
     }
 }
-
-/// Whether a module decode targets historical receipts / recorded generations
-/// or a new native admission.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AdmissionMode {
-    Historical,
-    NewAdmission,
-}
-
-/// Single cutover switch for default module decoding (`Header::read`,
-/// `Module::parse`, `assemble`, `named`). Flip to `AdmissionMode::NewAdmission`
-/// at cutover to refuse retired byte 0 on new admissions while keeping
-/// `Header::read_historical` / `Module::parse_historical` / `named_historical`
-/// open for independent historical receipt decoding.
-pub const DEFAULT_ADMISSION_MODE: AdmissionMode = AdmissionMode::Historical;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {

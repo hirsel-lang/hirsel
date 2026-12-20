@@ -1,7 +1,7 @@
 use crate::{
-    AdmissionMode, BLOCK, Backend, DEFAULT_ADMISSION_MODE, DESCRIPTOR, Density, ENTRY, Entry,
-    EntryRole, FIXUP, Fixup, Geometry, HEADER, Header, IMPORT, Kind, MAGIC, NO_DESCRIPTOR, POLICY,
-    ROWS, SECTIONS, SLOTS, SPAN, SectionId, Span,
+    BLOCK, Backend, DESCRIPTOR, Density, ENTRY, Entry, EntryRole, FIXUP, Fixup, Geometry, HEADER,
+    Header, IMPORT, Kind, MAGIC, NO_DESCRIPTOR, RECORDING, ROWS, SECTIONS, SLOTS, SPAN, SectionId,
+    Span,
 };
 use hirsel_core_ids::ContentHash;
 use hirsel_core_layout::Target;
@@ -49,34 +49,10 @@ fn hash_at(bytes: &[u8], at: usize) -> ContentHash {
 }
 
 impl Header {
-    /// Enforce new-admission rules on a decoded header: reject retired backends
-    /// and mismatched backend/density pairs.
-    pub fn check_new_admission(&self) -> Result<(), Malformed> {
-        if self.backend.is_retired() || !self.backend.admits_density(self.density) {
-            return Err(Malformed::Header);
-        }
-        Ok(())
-    }
-
     /// The checked header at the front of `bytes`, which need hold only its
     /// [`HEADER`] bytes. Nothing past the header is checked, so a reader that
     /// trusts the body still goes through [`Module::parse`] and the digest.
     pub fn read(bytes: &[u8]) -> Result<Self, Malformed> {
-        Self::read_with_mode(bytes, DEFAULT_ADMISSION_MODE)
-    }
-
-    /// Read a header for independent historical receipt / recorded-generation
-    /// decoding, preserving retired byte 0 (`Cranelift`) under its original identity.
-    pub fn read_historical(bytes: &[u8]) -> Result<Self, Malformed> {
-        Self::read_with_mode(bytes, AdmissionMode::Historical)
-    }
-
-    /// Read a header for new native admission, refusing retired byte 0 (`Cranelift`).
-    pub fn read_for_new_admission(bytes: &[u8]) -> Result<Self, Malformed> {
-        Self::read_with_mode(bytes, AdmissionMode::NewAdmission)
-    }
-
-    pub fn read_with_mode(bytes: &[u8], mode: AdmissionMode) -> Result<Self, Malformed> {
         if bytes.len() < HEADER {
             return Err(Malformed::Header);
         }
@@ -91,13 +67,10 @@ impl Header {
         if !backend.admits_density(density) {
             return Err(Malformed::Header);
         }
-        if mode == AdmissionMode::NewAdmission && backend.is_retired() {
-            return Err(Malformed::Header);
-        }
         let policy = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
         let (text_align, data_align) = (u32_at(bytes, 120), u32_at(bytes, 124));
         let aligned = |a: u32| a.is_power_of_two() && a >= 64;
-        if bytes[14..16] != [0; 2] || policy & !POLICY != 0 || !aligned(text_align) {
+        if bytes[14..16] != [0; 2] || policy & !RECORDING != 0 || !aligned(text_align) {
             return Err(Malformed::Header);
         }
         if !aligned(data_align) {
@@ -126,18 +99,7 @@ impl<'a> Module<'a> {
     /// records. The block table is checked by [`crate::digest`], which a reader
     /// that trusts the bytes compares with the digest it expects.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Malformed> {
-        Self::parse_with_delta_and_mode(bytes, None, DEFAULT_ADMISSION_MODE)
-    }
-
-    /// Parse a historical receipt or recorded-generation module, preserving
-    /// retired byte 0 (`Cranelift`) under its original identity.
-    pub fn parse_historical(bytes: &'a [u8]) -> Result<Self, Malformed> {
-        Self::parse_with_delta_and_mode(bytes, None, AdmissionMode::Historical)
-    }
-
-    /// Parse a module for new native admission, refusing retired byte 0 (`Cranelift`).
-    pub fn parse_for_new_admission(bytes: &'a [u8]) -> Result<Self, Malformed> {
-        Self::parse_with_delta_and_mode(bytes, None, AdmissionMode::NewAdmission)
+        Self::parse_with_delta(bytes, None)
     }
 
     /// Structural parse over a file assembled from an already-validated base with
@@ -148,20 +110,14 @@ impl<'a> Module<'a> {
         bytes: &'a [u8],
         delta: &crate::assemble::VerifiedDelta,
     ) -> Result<Self, Malformed> {
-        Self::parse_with_delta_and_mode(bytes, Some(delta), DEFAULT_ADMISSION_MODE)
+        Self::parse_with_delta(bytes, Some(delta))
     }
 
-    fn parse_with_delta_and_mode(
+    fn parse_with_delta(
         bytes: &'a [u8],
         delta: Option<&crate::assemble::VerifiedDelta>,
-        mode: AdmissionMode,
     ) -> Result<Self, Malformed> {
-        let header = Header::read_with_mode(bytes, mode)?;
-        let (geometry_len, _) = crate::geometry::front_lengths(bytes);
-        let front = bytes
-            .get(..HEADER.saturating_add(geometry_len))
-            .ok_or(Malformed::Geometry)?;
-        let (_, file) = crate::geometry::read_front_with_mode(front, mode)?;
+        let (header, file) = crate::geometry::read_front(bytes)?;
         if bytes.len() != file.len {
             return Err(Malformed::Sections);
         }

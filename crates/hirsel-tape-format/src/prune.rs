@@ -235,33 +235,19 @@ pub fn prune_tape<E, W>(
     let (mut index, header) = Index::open(&mut read).map_err(PruneError::Read)?;
     let tape_id = header.tape_id;
     let paths: Vec<(u32, String)> = index.paths().collect();
-    let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
-    let mut stream_states: BTreeMap<u32, StreamState> = BTreeMap::new();
-    let mut stream_parents: BTreeMap<u32, (u32, u64)> = BTreeMap::new();
-    let mut raw_locations: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
-
-    for (id, name) in &paths {
-        name_to_id.insert(name.clone(), *id);
-        if let Some(state) = index.stream_state(*id) {
-            stream_states.insert(*id, state);
-        }
-        if let Some(parent) = index.stream_parent(*id) {
-            stream_parents.insert(*id, parent);
-        }
-        if let Some(locs) = index.stream_locations(*id) {
-            raw_locations.insert(*id, locs);
-        }
-    }
-
+    let name_to_id: BTreeMap<_, _> = paths
+        .iter()
+        .map(|(id, name)| (name.as_str(), *id))
+        .collect();
     let mut drop_set: BTreeSet<u32> = BTreeSet::new();
     for unit in &options.drop_units {
-        let Some(&id) = name_to_id.get(unit) else {
+        let Some(&id) = name_to_id.get(unit.as_str()) else {
             return Err(PruneError::UnknownUnit(unit.clone()));
         };
         if id == 0 {
             return Err(PruneError::CannotDropRoot);
         }
-        match stream_states.get(&id) {
+        match index.stream_state(id) {
             Some(StreamState::Recorded { ended: true }) => {
                 drop_set.insert(id);
             }
@@ -282,10 +268,10 @@ pub fn prune_tape<E, W>(
     if let Some(keep_n) = options.keep_last_epochs {
         let mut root_epochs = Vec::new();
         for (id, name) in &paths {
-            if let Some(&(0, spawn)) = stream_parents.get(id)
-                && let Some(StreamState::Recorded { ended }) = stream_states.get(id)
+            if let Some((0, spawn)) = index.stream_parent(*id)
+                && let Some(StreamState::Recorded { ended }) = index.stream_state(*id)
             {
-                root_epochs.push((spawn, *id, name, *ended));
+                root_epochs.push((spawn, *id, name, ended));
             }
         }
         root_epochs.sort_by_key(|&(spawn, ..)| spawn);
@@ -304,13 +290,31 @@ pub fn prune_tape<E, W>(
     let blob_index = index.blob_index();
     let blobs_before = index.blobs().len();
 
+    let mut tombstones = Vec::new();
+    let mut dropped_units = Vec::new();
+    let mut opaque = Vec::new();
+    let mut recorded = Vec::new();
     for (id, name) in &paths {
         if drop_set.contains(id) {
+            let parent = index
+                .stream_parent(*id)
+                .ok_or(PruneError::Read(Stop::Corrupt.into()))?;
+            dropped_units.push(name.clone());
+            tombstones.push((*id, parent));
             continue;
         }
+        if let Some(StreamState::Pruned { parent }) = index.stream_state(*id) {
+            tombstones.push((*id, parent));
+            continue;
+        }
+        let locations = index
+            .stream_locations(*id)
+            .ok_or(PruneError::Read(Stop::Corrupt.into()))?;
         let Some(mut blocks) = index.take(*id) else {
+            opaque.push(locations[0]);
             continue;
         };
+        recorded.push(locations);
         let mut decoder = blocks.decoder(&mut read).map_err(PruneError::Read)?;
         if let Some(entry) = decoder.take_entry() {
             root_digests.extend(entry.body().value.shared_digests());
@@ -347,54 +351,26 @@ pub fn prune_tape<E, W>(
     raw_block((0, 0), &mut write)?;
     write_reachable_blobs(&tape_id, &reachable_blobs, &mut write).map_err(PruneError::Write)?;
 
-    let mut dropped_units = Vec::new();
-    let mut pruned_total = 0usize;
-    let mut opaque = 0usize;
-    let mut kept_recorded = 0usize;
-    for (id, name) in &paths {
-        if drop_set.contains(id) {
-            let &(parent_stream, spawn_index) = stream_parents
-                .get(id)
-                .ok_or(PruneError::Read(Stop::Corrupt.into()))?;
-            let tombstone = pruned_tombstone_block(&tape_id, *id, parent_stream, spawn_index);
-            write(&tombstone).map_err(PruneError::Write)?;
-            dropped_units.push(name.clone());
-            pruned_total += 1;
-        } else if let Some(StreamState::Pruned {
-            parent: (parent_stream, spawn_index),
-        }) = stream_states.get(id)
-        {
-            let tombstone = pruned_tombstone_block(&tape_id, *id, *parent_stream, *spawn_index);
-            write(&tombstone).map_err(PruneError::Write)?;
-            pruned_total += 1;
-        }
+    for &(id, (parent, spawn)) in &tombstones {
+        write(&pruned_tombstone_block(&tape_id, id, parent, spawn)).map_err(PruneError::Write)?;
     }
-
-    for (id, _) in &paths {
-        if matches!(stream_states.get(id), Some(StreamState::Opaque { .. })) {
-            opaque += 1;
-            raw_block(raw_locations[id][0], &mut write)?;
-        }
+    for &location in &opaque {
+        raw_block(location, &mut write)?;
     }
-
-    for (id, _) in paths.iter().skip(1).chain(paths.first()) {
-        if drop_set.contains(id)
-            || !matches!(stream_states.get(id), Some(StreamState::Recorded { .. }))
-        {
-            continue;
-        }
-        kept_recorded += 1;
-        for &location in &raw_locations[id][usize::from(*id == 0)..] {
-            raw_block(location, &mut write)?;
-        }
+    // The root header was written first. Its remaining blocks seal the tape last.
+    let (root, helpers) = recorded
+        .split_first()
+        .ok_or(PruneError::Read(Stop::Corrupt.into()))?;
+    for &location in helpers.iter().flatten().chain(&root[1..]) {
+        raw_block(location, &mut write)?;
     }
 
     let blobs_kept = reachable_blobs.len();
     Ok(PruneReport {
-        kept_recorded,
-        opaque,
+        kept_recorded: recorded.len(),
+        opaque: opaque.len(),
         pruned_now: dropped_units.len(),
-        pruned_total,
+        pruned_total: tombstones.len(),
         blobs_before,
         blobs_kept,
         blobs_dropped: blobs_before.saturating_sub(blobs_kept),

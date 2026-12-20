@@ -107,19 +107,13 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn new(words: imports::Words) -> Self {
+    fn new(rows: &[imports::Row]) -> Self {
         Self {
             exchange: Default::default(),
-            words,
+            words: imports::words(rows),
             heap: None,
             charges: Charges::default(),
         }
-    }
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self::new(imports::words(&[]))
     }
 }
 
@@ -274,7 +268,7 @@ unsafe fn instantiate(
         .allocator
         .map(|a| unsafe { allocator::Heap::new(context, a, site) })
         .transpose()?;
-    let mut state = State::new(imports::words(rows));
+    let mut state = State::new(rows);
     state.heap = heap;
     let crossing = Crossing {
         rows,

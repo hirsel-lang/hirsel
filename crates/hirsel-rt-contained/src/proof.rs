@@ -46,7 +46,7 @@ impl Fixture {
     unsafe fn linked(ctx: *mut Context, module: &Guest, name: &str, linker: Linker<State>) -> Self {
         let engine = module.engine();
         let pre = linker.instantiate_pre(module).unwrap();
-        let mut store = Store::new(engine, State::default());
+        let mut store = Store::new(engine, State::new(&[]));
         store.limiter_async(|s| s);
         continuation::configure(&mut store).unwrap();
         let mut store = Some(store);

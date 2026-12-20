@@ -1,4 +1,4 @@
-use crate::{ENTRY, FIXUP, HEADER, IMPORT, MAGIC, Malformed, SECTIONS, SLOTS, SPAN};
+use crate::{ENTRY, FIXUP, HEADER, IMPORT, Malformed, SECTIONS, SLOTS, SPAN};
 use hirsel_core_ids::ContentHash;
 
 #[inline]
@@ -559,11 +559,8 @@ pub(crate) fn front_lengths(head: &[u8]) -> (usize, usize) {
     (word(128), word(132))
 }
 
-pub(crate) fn read_front_with_mode(
-    front: &[u8],
-    mode: crate::AdmissionMode,
-) -> Result<(Geometry, File), Malformed> {
-    let header = crate::Header::read_with_mode(front, mode)?;
+pub(crate) fn read_front(front: &[u8]) -> Result<(crate::Header, File), Malformed> {
+    let header = crate::Header::read(front)?;
     let (geometry_len, blocks) = front_lengths(front);
     let end = HEADER
         .checked_add(geometry_len)
@@ -574,7 +571,7 @@ pub(crate) fn read_front_with_mode(
     if file.front != end || file.blocks != blocks {
         return Err(Malformed::Geometry);
     }
-    Ok((geometry, file))
+    Ok((header, file))
 }
 
 /// The module digest of a file's bytes: every block is hashed again and checked
@@ -583,14 +580,8 @@ pub(crate) fn read_front_with_mode(
 /// another domain, which no module has.
 pub fn digest(bytes: &[u8]) -> ContentHash {
     let checked = || -> Result<ContentHash, Malformed> {
-        if bytes.len() < HEADER || bytes[..8] != MAGIC {
-            return Err(Malformed::Magic);
-        }
-        let (geometry_len, _) = front_lengths(bytes);
-        let front = bytes
-            .get(..HEADER.saturating_add(geometry_len))
-            .ok_or(Malformed::Geometry)?;
-        let (_, file) = read_front_with_mode(front, crate::AdmissionMode::Historical)?;
+        let (_, file) = read_front(bytes)?;
+        let front = &bytes[..file.front];
         if bytes.len() != file.len {
             return Err(Malformed::Sections);
         }

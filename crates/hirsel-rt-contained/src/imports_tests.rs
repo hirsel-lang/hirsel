@@ -293,7 +293,7 @@ impl Bound {
         let mut linker = Linker::new(guest.engine());
         bind(&mut linker, rows, None).unwrap();
         let pre = linker.instantiate_pre(guest).unwrap();
-        let mut store = Store::new(guest.engine(), State::new(words(rows)));
+        let mut store = Store::new(guest.engine(), State::new(rows));
         store.limiter_async(|s| s);
         continuation::configure(&mut store).unwrap();
         let crossing = Crossing {

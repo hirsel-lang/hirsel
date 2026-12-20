@@ -60,14 +60,14 @@ fn import_crossing_allocations_are_constant() {
 #[test]
 #[ignore = "isolated host-memory grow refusal, invoked by the named parent"]
 fn memory_grow_host_oom_child() {
-    let mut state = State::default();
+    let mut state = State::new(&[]);
     unwrap_host(state.memory_grow_failed(Error::from(OutOfMemory::new(64 << 10))));
     panic!("memory_grow_failed returned on OutOfMemory");
 }
 
 #[test]
 fn memory_grow_failed_stops_on_host_memory_only() {
-    let mut state = State::default();
+    let mut state = State::new(&[]);
     assert!(
         state
             .memory_grow_failed(Error::msg("Memory maximum size exceeded"))

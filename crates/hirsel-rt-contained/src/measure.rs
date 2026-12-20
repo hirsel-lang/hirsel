@@ -115,7 +115,7 @@ unsafe fn control(ctx: *mut Context, guest: &Guest) -> (Store<Control>, TypedFun
         Control {
             work: Work::default(),
             memory: None,
-            state: State::default(),
+            state: State::new(&[]),
         },
     );
     store.limiter_async(|s| &mut s.state);

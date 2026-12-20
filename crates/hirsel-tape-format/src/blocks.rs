@@ -2,7 +2,6 @@ use super::{
     BLOCK_CHECK, BLOCK_HEAD, Corrupt, Cursor, END, FORMAT, GrantKind, MAGIC, MAX_LEN, OPAQUE,
     PRUNED, TRUNCATED, put_bytes, put_varint, xxh3,
 };
-use hirsel_core_ids::ContentHash;
 use hirsel_core_net::{
     EnvPatterns, EnvSnapshot, GrantRule, ResolveRule, Rule, RuleRow, TlsRule, TlsTrust,
     UnixDirection, UnixRule,
@@ -661,27 +660,6 @@ pub(super) fn header_block<E>(
         return Err(Stop::UnsupportedFormat(version).into());
     }
     Ok(bytes)
-}
-
-pub fn run_route<E>(
-    mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
-) -> Result<([u8; 16], Option<ContentHash>), ReadError<E>> {
-    fn route(payload: &[u8]) -> Result<([u8; 16], Option<ContentHash>), Corrupt> {
-        let mut c = Cursor::new(payload);
-        c.take(2)?;
-        if c.u8()? != RUN {
-            return Err(Corrupt);
-        }
-        let tape_id = c.fixed()?;
-        c.bytes()?;
-        let revision = c.fixed()?;
-        c.take(4 + 8 + 8 + 1)?;
-        let (launch, _, _) = crate::launch::read_launch(c.bytes()?, revision)?;
-        Ok((tape_id, launch.digest().try_into().ok().map(ContentHash)))
-    }
-
-    let bytes = header_block(&mut read)?;
-    route(header_payload(&bytes)).map_err(|e| Stop::from(e).into())
 }
 
 pub(super) fn read_checked_at<E>(

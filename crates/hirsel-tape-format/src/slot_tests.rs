@@ -180,14 +180,12 @@ fn launch_snapshot_bytes_and_the_managed_round_trip() {
 }
 
 #[test]
-fn run_route_reads_the_recorded_executable_for_both_launch_forms() {
-    use crate::{Chooser, Grants, Header, TapeKind, block, run_route};
-    use hirsel_core_ids::ContentHash;
+fn run_header_preserves_the_recorded_executable_for_both_launch_forms() {
     use std::io::Read;
 
     let tape_id = [3; 16];
     let plain = Metadata::embedded(Some([8; 32]), "x86_64-unknown-linux-gnu", 3, false);
-    for (launch, managed, digest) in [(plain, false, [8; 32]), (managed(), true, [7; 32])] {
+    for (launch, managed, digest) in [(plain, false, [8u8; 32]), (managed(), true, [7u8; 32])] {
         let mut arg = vec![1, 3, b'a', b'r', b'g'];
         write_launch(&mut arg, &launch, managed, &[9; 32]).unwrap();
         let header = Header {
@@ -203,10 +201,11 @@ fn run_route_reads_the_recorded_executable_for_both_launch_forms() {
         };
         let bytes = block(&tape_id, 0, 0, &header.encode(header.revision).unwrap());
         let mut input = bytes.as_slice();
-        assert_eq!(
-            run_route(|buf| input.read(buf)).unwrap(),
-            (tape_id, Some(ContentHash(digest))),
-        );
+        let (_, recorded) = Blocks::open(|buf| input.read(buf)).unwrap();
+        assert_eq!(recorded.tape_id, tape_id);
+        let (metadata, was_managed, _) = read_launch(&recorded.arg, recorded.revision).unwrap();
+        assert_eq!(was_managed, managed);
+        assert_eq!(metadata.digest(), &digest);
     }
 }
 
