@@ -18,14 +18,6 @@ pub unsafe extern "C" fn hirsel_core_inbox_drop(context: *mut Context, inbox: *m
         #[cfg(feature = "record")]
         takes::inbox_drop(u, inbox.addr());
         u.ctx.seal(&owned);
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
-            let id = h.sim_id();
-            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
-                crate::sim_hooks::CrossingKind::ConnInboxDrop(id),
-                Some(id),
-            ));
-        }
         u.ctx.wait_add();
         let mut spun = false;
         loop {
@@ -95,8 +87,6 @@ impl LangUnit {
     /// connection takes through its notice; each take wakes what waits on
     /// it, as in `pump`. A replay takes there what the recording took there.
     pub(super) fn drop_client(&mut self, client: Client) {
-        #[cfg(feature = "sim-world")]
-        let conn_id = client.0.sim_id();
         let release = self.ctx.drop_client_for_pump(client);
         self.reach();
         #[cfg(feature = "record")]
@@ -108,13 +98,6 @@ impl LangUnit {
         if release.is_some() {
             // SAFETY: the drop holds the owner's commit.
             unsafe { pump(self) };
-        }
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
-            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
-                crate::sim_hooks::CrossingKind::ConnClientDrop(conn_id),
-                Some(conn_id),
-            ));
         }
     }
 }
@@ -243,26 +226,7 @@ unsafe fn conn_receive<const REC: bool>(
         let mut waited = waited_before;
         // A retry after spinning is the same take-point position.
         let mut spun = false;
-        #[cfg(feature = "sim-world")]
-        let sim_recv = {
-            let id = c.sim_id();
-            let kind = if deadline.is_some() {
-                crate::sim_hooks::CrossingKind::ConnRecvUntil(id)
-            } else if wait {
-                crate::sim_hooks::CrossingKind::ConnRecv(id)
-            } else {
-                crate::sim_hooks::CrossingKind::ConnTryRecv(id)
-            };
-            (kind, id)
-        };
         loop {
-            #[cfg(feature = "sim-world")]
-            if !spun && crate::sim_hooks::is_active() {
-                crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
-                    sim_recv.0,
-                    Some(sim_recv.1),
-                ));
-            }
             if deadline.is_some() {
                 tasks::before_commit_for(task);
             }
@@ -324,13 +288,6 @@ unsafe fn conn_receive<const REC: bool>(
                     Ok(()) => {
                         if deadline.is_some() {
                             tasks::event(tasks::RECEIVE, event_object, 0);
-                        }
-                        #[cfg(feature = "sim-world")]
-                        if crate::sim_hooks::is_active() {
-                            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
-                                sim_recv.0,
-                                Some(sim_recv.1),
-                            ));
                         }
                         out(0, 0, 0)
                     }

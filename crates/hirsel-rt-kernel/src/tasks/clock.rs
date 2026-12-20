@@ -1,10 +1,6 @@
 /// Scheduler timestamps use the maximal deadline when the host clock refuses a sample.
 #[inline(never)]
 pub fn monotonic_ns() -> u64 {
-    #[cfg(feature = "sim-world")]
-    if let Some(now) = crate::sim_hooks::now_world_ns() {
-        return now;
-    }
     let now = crate::host::clock::monotonic_ns().unwrap_or(u64::MAX);
     if now != u64::MAX {
         crate::worker_tls::observe_turn_clock(now);
@@ -14,7 +10,7 @@ pub fn monotonic_ns() -> u64 {
 
 /// Record a fresh host `CLOCK_MONOTONIC` observation (e.g. from guest `clock.mono_ns()`)
 /// into the active worker turn's clock cache so subsequent scheduler checks avoid
-/// redundant vDSO reads. Never affects `sim-world` virtual clocks.
+/// redundant vDSO reads.
 #[inline(always)]
 pub fn observe_host_monotonic_ns(ns: u64) {
     crate::worker_tls::observe_turn_clock(ns);
@@ -22,13 +18,9 @@ pub fn observe_host_monotonic_ns(ns: u64) {
 
 /// Internal runtime/scheduler monotonic read that reuses the active worker turn's
 /// bounded clock cache when available, and falls back to an exact [`monotonic_ns`]
-/// read outside an active turn, after the per-turn budget expires, or under `sim-world`.
+/// read outside an active turn or after the per-turn budget expires.
 #[inline(always)]
 pub fn turn_monotonic_ns() -> u64 {
-    #[cfg(feature = "sim-world")]
-    if let Some(now) = crate::sim_hooks::now_world_ns() {
-        return now;
-    }
     if let Some(cached) = crate::worker_tls::take_turn_clock() {
         return cached;
     }
@@ -50,8 +42,7 @@ impl TimerSample {
     }
 
     /// Scheduler-turn timer sample: honors `unit-check` injected samples and
-    /// `sim-world` virtual clocks, and reuses the active turn's cached clock on
-    /// live workers.
+    /// reuses the active turn's cached clock on live workers.
     #[inline(always)]
     pub(crate) fn from_turn() -> Self {
         #[cfg(feature = "unit-check")]

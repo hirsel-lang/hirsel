@@ -65,10 +65,6 @@ impl Scheduler {
     /// wakes. Process a bounded batch before going back to readiness.
     #[cfg_attr(hirsel_runtime_size, optimize(size))]
     pub(super) fn stack_cooling_deadline(&mut self, deadline: Option<u64>) -> Option<u64> {
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
-            return deadline;
-        }
         if self.warm_stacks_empty() {
             return deadline;
         }

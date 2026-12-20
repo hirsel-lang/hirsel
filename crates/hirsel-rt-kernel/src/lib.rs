@@ -46,7 +46,6 @@ pub mod installed;
 pub mod io_sweep;
 pub mod isolate;
 pub mod latest;
-mod law_timing;
 pub mod limit;
 #[cfg(feature = "unit-check")]
 pub mod lock_count;
@@ -80,7 +79,6 @@ pub mod reserve;
 pub mod retention;
 mod returns;
 pub mod run_stop;
-pub mod running_image;
 #[cfg(any(test, feature = "testing", feature = "unit-check"))]
 pub mod schedule_script;
 pub mod shards;

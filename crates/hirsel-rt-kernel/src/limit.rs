@@ -313,11 +313,6 @@ impl crate::funding::Operations for Scheduler {
     fn sample(&self) {
         crate::peak::sample();
     }
-    #[cfg(feature = "testing")]
-    fn bound_depth(&self) -> usize {
-        // SAFETY: the active task owns the admission sweep.
-        unsafe { (*crate::tasks::current_context()).bound_depth }
-    }
 }
 
 #[cfg(any(feature = "testing", feature = "charge-observation"))]

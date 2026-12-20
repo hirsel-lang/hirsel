@@ -28,12 +28,7 @@ impl UnitCtx {
             #[cfg(feature = "unit-check")]
             books: Vec::new(),
             first_connection: None,
-            #[cfg(any(
-                feature = "unit-check",
-                feature = "testing",
-                feature = "record",
-                feature = "sim-world"
-            ))]
+            #[cfg(any(feature = "unit-check", feature = "record"))]
             held: None,
             #[cfg(feature = "record")]
             parking: false,
@@ -174,13 +169,8 @@ impl UnitCtx {
         if !self.reached_is_empty() {
             return false;
         }
-        #[cfg(any(
-            feature = "unit-check",
-            feature = "testing",
-            feature = "record",
-            feature = "sim-world"
-        ))]
-        if self.hooked() || crate::sim_hooks::is_active() {
+        #[cfg(any(feature = "unit-check", feature = "record"))]
+        if self.hooked() {
             return false;
         }
         let Some(arrival) = self.port.take_single_item(c) else {
@@ -455,12 +445,7 @@ impl UnitCtx {
             ptr::from_ref(&*self.port)
         );
         let mut rest = VecDeque::new();
-        #[cfg(any(
-            feature = "unit-check",
-            feature = "testing",
-            feature = "record",
-            feature = "sim-world"
-        ))]
+        #[cfg(any(feature = "unit-check", feature = "record"))]
         if let Some(held) = h.held.take() {
             rest.extend(held);
         }
@@ -589,12 +574,7 @@ impl UnitCtx {
 
     /// Where an arrival goes once it has reached this unit.
     pub(super) fn layer(&mut self, a: ArrivalRef) {
-        #[cfg(any(
-            feature = "unit-check",
-            feature = "testing",
-            feature = "record",
-            feature = "sim-world"
-        ))]
+        #[cfg(any(feature = "unit-check", feature = "record"))]
         if let Some(h) = self.held.as_mut() {
             h.push_back(a);
             return;
@@ -651,19 +631,9 @@ impl UnitCtx {
     /// for `Took::Item` so `pump_unit` avoids probing `other_connections`.
     #[inline(always)]
     pub fn take_for_pump(&mut self) -> Option<(LedgerTake, Option<NonNull<ConnCore>>)> {
-        #[cfg(any(
-            feature = "unit-check",
-            feature = "testing",
-            feature = "record",
-            feature = "sim-world"
-        ))]
+        #[cfg(any(feature = "unit-check", feature = "record"))]
         let hooked = self.held.is_some();
-        #[cfg(not(any(
-            feature = "unit-check",
-            feature = "testing",
-            feature = "record",
-            feature = "sim-world"
-        )))]
+        #[cfg(not(any(feature = "unit-check", feature = "record")))]
         let hooked = false;
         let reached = if self.rare.is_some() {
             self.pop_reached()
@@ -782,7 +752,7 @@ impl UnitCtx {
             self.hold_published();
             return None;
         }
-        #[cfg(any(feature = "unit-check", feature = "testing", feature = "sim-world"))]
+        #[cfg(feature = "unit-check")]
         self.reach_notice(conn);
         Some(conn)
     }
@@ -834,12 +804,7 @@ impl UnitCtx {
         if let Some(rare) = self.rare.as_mut() {
             drop(rare.reached.drain());
         }
-        #[cfg(any(
-            feature = "unit-check",
-            feature = "testing",
-            feature = "record",
-            feature = "sim-world"
-        ))]
+        #[cfg(any(feature = "unit-check", feature = "record"))]
         {
             self.held = None;
         }

@@ -196,14 +196,10 @@ impl Memory {
 
     /// Run `job` on the memory thread at urgent priority.
     pub fn post(&self, job: impl FnOnce() + Send + 'static) {
-        // The checker and single-worker simulator run with no memory thread:
+        // The checker runs without a memory thread:
         // execute the job inline at the point it would be posted.
         #[cfg(feature = "unit-check")]
         if super::check::modelled() {
-            return job();
-        }
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
             return job();
         }
         let mut work = self
@@ -237,10 +233,6 @@ impl Memory {
     pub(crate) fn map<T: Send + 'static>(&self, map: impl FnOnce() -> T + Send + 'static) -> T {
         #[cfg(feature = "unit-check")]
         if super::check::modelled() {
-            return map();
-        }
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
             return map();
         }
         if !super::in_unit() {
@@ -449,13 +441,6 @@ impl Memory {
 
     /// The pending bounds include the disposal currently in flight.
     pub fn release(&self, bytes: usize, release: Reclaim) {
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
-            release
-                .dispose()
-                .unwrap_or_else(|_| crate::extent::host_memory());
-            return;
-        }
         let mut work = self
             .work
             .lock()
@@ -747,7 +732,6 @@ impl Memory {
                 Next::Purge => {
                     self.purge_stocks(true);
                     crate::task_heap::purge();
-                    super::collect_allocator(true);
                     last_decay_ns = crate::tasks::clock::monotonic_ns();
                     continue;
                 }
@@ -755,7 +739,6 @@ impl Memory {
                     let now = crate::tasks::clock::monotonic_ns();
                     last_decay_ns = now;
                     self.decay_cold_stocks(now, None);
-                    super::collect_allocator(true);
                     continue;
                 }
                 Next::Stop => break,

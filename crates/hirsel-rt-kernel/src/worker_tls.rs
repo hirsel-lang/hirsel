@@ -38,12 +38,6 @@ impl<K: MovedKey> Moved<K> {
     pub fn replace(&'static self, v: K::T) -> K::T {
         K::key().replace(v)
     }
-    /// `set` and `replace` on code that cannot cross a stack switch
-    /// between computing the slot and writing it.
-    #[inline(always)]
-    pub fn set_here(&'static self, v: K::T) {
-        K::key().set(v)
-    }
     #[inline(always)]
     pub fn replace_here(&'static self, v: K::T) -> K::T {
         K::key().replace(v)
@@ -306,19 +300,9 @@ pub(crate) fn set_worker_ix_here(ix: usize) {
     STATE.with(|s| s.worker_ix.set(encode_worker_ix(ix)));
 }
 
-#[inline(always)]
-pub(crate) fn replace_worker_ix_here(ix: usize) -> usize {
-    STATE.with(|s| decode_worker_ix(s.worker_ix.replace(encode_worker_ix(ix))))
-}
-
 #[inline(never)]
 pub(crate) fn turn() -> *const () {
     STATE.with(|s| s.turn.get())
-}
-
-#[inline(always)]
-pub(crate) fn set_turn_here(turn: *const ()) {
-    STATE.with(|s| s.turn.set(turn));
 }
 
 #[inline(never)]

@@ -15,12 +15,7 @@ unsafe extern "C" fn invoke(context: *mut Context, result: *mut u8, argument: *m
     unsafe {
         *result.cast::<MainResult>() = MainResult::default();
         let call = &*argument.cast::<RootCall>();
-        let timing = crate::law_timing::body();
-        let failed = (call.entry)(context, call.config, result.cast());
-        if let Some(timing) = timing {
-            timing.finish();
-        }
-        failed
+        (call.entry)(context, call.config, result.cast())
     }
 }
 

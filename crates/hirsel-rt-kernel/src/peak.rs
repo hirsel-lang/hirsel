@@ -47,7 +47,6 @@ struct Region {
 }
 pub struct Observation {
     root: Funding,
-    allowance: Option<u64>,
     pub current: Figures,
     peak: Figures,
     phase_peak: Figures,
@@ -59,8 +58,8 @@ pub struct Observation {
 impl Observation {
     pub fn sample(&mut self) {
         self.current.charged = self
-            .allowance
-            .unwrap_or_else(|| self.root.observation_capacity())
+            .root
+            .observation_capacity()
             .wrapping_sub(self.root.available());
         self.peak.include(self.current);
         self.phase_peak.include(self.current);
@@ -186,19 +185,9 @@ impl Drop for StackLike {
 pub struct Run(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Run {
     pub fn start(context: &Context) -> Self {
-        Self::begin(context, None)
-    }
-    /// Sample fixtures exclude prepaid process startup and close this interval
-    /// before releasing it. Shipping reports always observe the complete root.
-    #[cfg(feature = "testing")]
-    pub fn start_test_interval(context: &Context) -> Self {
-        Self::begin(context, Some(context.available()))
-    }
-    fn begin(context: &Context, allowance: Option<u64>) -> Self {
         with_active(|active| {
             active.borrow_mut().push(Observation {
                 root: context.current.clone(),
-                allowance,
                 current: Figures::default(),
                 peak: Figures::default(),
                 phase_peak: Figures::default(),

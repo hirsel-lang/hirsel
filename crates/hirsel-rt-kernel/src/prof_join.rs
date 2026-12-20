@@ -15,14 +15,6 @@ pub struct Served {
     pub reason: MarkReason,
 }
 
-impl Served {
-    pub const ONE: Self = Self {
-        width: 1,
-        bytes: 0,
-        reason: MarkReason::None,
-    };
-}
-
 /// A stage boundary of `(entity, id)`. A begin and the next end of the same
 /// stage and entity form one interval, on any worker.
 pub fn mark(stage: Stage, edge: Edge, (entity, id): (Entity, u64), served: Served) {

@@ -86,14 +86,6 @@ pub(crate) unsafe fn join<const REC: bool>(
     let h = helper_of(task);
     // SAFETY: as `hirsel_core_join`.
     unsafe {
-        #[cfg(feature = "sim-world")]
-        if !resumed && crate::sim_hooks::is_active() {
-            let child_id = helper_sim_id(h);
-            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
-                crate::sim_hooks::CrossingKind::UnitJoin(child_id),
-                None,
-            ));
-        }
         if !wait_end::<REC>(context, h, site, false, resumed)? {
             return Some(tasks::Join {
                 kind: 0,
@@ -123,14 +115,6 @@ pub(crate) unsafe fn try_join(
     let h = helper_of(task);
     // SAFETY: as `hirsel_core_try_join`; the owner pins the handle.
     unsafe {
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
-            let child_id = helper_sim_id(h);
-            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
-                crate::sim_hooks::CrossingKind::UnitTryJoin(child_id),
-                None,
-            ));
-        }
         let u = unit();
         if matches!((*h).state, JoinState::Running(_)) {
             u.reach();

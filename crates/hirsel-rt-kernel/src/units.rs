@@ -405,15 +405,11 @@ struct Slot {
 /// decision to stop and is final: `admit` refuses from zero.
 pub static LIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn now() -> u64 {
-    #[cfg(feature = "sim-world")]
-    if let Some(world_ns) = crate::sim_hooks::now_world_ns() {
-        return world_ns;
-    }
     sync::monotonic_ns()
 }
 
 /// Internal runtime turn clock read: honors `unit-check` model-checker clock
-/// points and `sim-world` virtual clocks, and otherwise reuses the active
+/// points and otherwise reuses the active
 /// worker turn's bounded monotonic clock cache.
 #[inline(always)]
 pub(super) fn turn_now() -> u64 {
@@ -754,11 +750,6 @@ fn wake_id(id: u32) {
 }
 
 fn enqueue(p: &Pool, u: &Unit) {
-    #[cfg(feature = "sim-world")]
-    if crate::sim_hooks::is_active() {
-        crate::unit::wake_key(u.key());
-        return;
-    }
     note::queued(u);
     if let Some(shard_ix) = u.dedicated_slot(p) {
         p.enqueue_dedicated(shard_ix, UnitPointer(u));
@@ -807,8 +798,7 @@ pub mod poll;
 pub(crate) use hooks::{has_xready, take_xready};
 #[cfg(not(test))]
 use poll::check_slot;
-pub use poll::set_allocator_collect_hook;
-use poll::{collect_allocator, has_poll_sources, notify_worker, park_slot};
+use poll::{has_poll_sources, notify_worker, park_slot};
 pub use poll::{here, wake_slot};
 #[cfg(test)]
 use tests::idle_search_check_slot as check_slot;

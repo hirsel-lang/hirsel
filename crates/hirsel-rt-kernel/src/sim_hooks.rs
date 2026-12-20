@@ -1,19 +1,4 @@
-//! Stable logical identities and zero-cost simulator hook surface.
-//!
-//! The identity newtypes (`SimUnitId`, `SimObjectId`, `SimClockId`, `SimEventSeq`)
-//! are plain `u64` wrappers available unconditionally so runtime collections can
-//! maintain deterministic ordering without pointer-address or hash-seed dependence.
-//!
-//! The `SimHooks` dispatch vtable is compiled only under `feature = "sim-world"`.
-//! In production builds (`not(feature = "sim-world")`), every hook entry point
-//! compiles away to an inline no-op with zero statics, zero branches, and zero
-//! linked simulator symbols.
-
-/// Deterministic logical identifier for a Unit within a simulated run.
-/// `SimUnitId(0)` is the root Unit; each committed `spawn_unit` increments by 1.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SimUnitId(pub u64);
+//! Host provider hooks for simulated clocks, sockets and files.
 
 /// Deterministic logical identifier for a cross-Unit object
 /// (`Conn`, `Shared`, `Posted`, `SimSocket`, `SimUdp`, `SimFs`).
@@ -26,122 +11,6 @@ pub struct SimObjectId(pub u64);
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SimClockId(pub u64);
-
-/// Monotonic registration sequence for deterministic ordering and simultaneous tie-breaks.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SimEventSeq(pub u64);
-
-/// Whether a crossing-point notification fires before or after the atomic transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CrossingPhase {
-    Before,
-    After,
-}
-
-/// World-level simulated host provider families.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum WorldProviderKind {
-    Clock,
-    Net,
-    Udp,
-    Fs,
-    Random,
-}
-
-/// Strictly ordered cross-Unit arrival lanes preserving CONC-15 / CONC-17 ordering laws.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ArrivalLaneKey {
-    /// Per-connection FIFO (CONC-17: items, close, and seal-answer stay FIFO per connection).
-    ConnToOwner { conn: SimObjectId, owner: SimUnitId },
-    /// Waiting-send settlements back to sender.
-    ConnSettleToSender {
-        conn: SimObjectId,
-        sender: SimUnitId,
-    },
-    /// Helper cancellation request (at most 1).
-    HelperCancel { child: SimUnitId },
-    /// Helper terminal result delivery (at most 1).
-    HelperEnd { child: SimUnitId, parent: SimUnitId },
-    /// Cross-Unit `Shared` last-release refund to home (per-sender FIFO).
-    SharedRefund { from: SimUnitId, home: SimUnitId },
-    /// Connection `LastRelease` charge refund to owner.
-    ConnLastRelease { conn: SimObjectId, owner: SimUnitId },
-    /// Cross-Unit `Posted[T]` last-release refund to home.
-    PostedRefund {
-        reg: SimObjectId,
-        from: SimUnitId,
-        home: SimUnitId,
-    },
-}
-
-impl ArrivalLaneKey {
-    /// The receiving Unit whose port this arrival lane targets.
-    pub const fn target_unit(self) -> SimUnitId {
-        match self {
-            Self::ConnToOwner { owner, .. } | Self::ConnLastRelease { owner, .. } => owner,
-            Self::ConnSettleToSender { sender, .. } => sender,
-            Self::HelperCancel { child } => child,
-            Self::HelperEnd { parent, .. } => parent,
-            Self::SharedRefund { home, .. } | Self::PostedRefund { home, .. } => home,
-        }
-    }
-}
-
-/// Complete catalogue of cross-Unit synchronization and scheduling points.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CrossingKind {
-    SpawnUnit(SimUnitId),
-    UnitEnd(SimUnitId),
-    UnitJoin(SimUnitId),
-    UnitTryJoin(SimUnitId),
-    UnitCancel(SimUnitId),
-    ConnSend(SimObjectId),
-    ConnTrySend(SimObjectId),
-    ConnRecv(SimObjectId),
-    ConnTryRecv(SimObjectId),
-    ConnRecvUntil(SimObjectId),
-    ConnInboxDrop(SimObjectId),
-    ConnClientDrop(SimObjectId),
-    /// Published register write commit.
-    RegisterPublish(SimObjectId),
-    /// Published register read boundary.
-    RegisterRead(SimObjectId),
-    /// Published register last-handle release boundary.
-    RegisterLastRelease(SimObjectId),
-    SharedLastRelease(SimObjectId),
-    WorldProviderOp(WorldProviderKind, SimObjectId),
-    /// Deterministic step-slice preemption preventing CPU-bound starvation.
-    StepSlice,
-    #[cfg(feature = "sim-world")]
-    HandoverStep(HandoverStep),
-}
-
-/// One cross-Unit synchronization event observed by the simulator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CrossingPoint {
-    pub kind: CrossingKind,
-    pub object: Option<SimObjectId>,
-    pub phase: CrossingPhase,
-}
-
-impl CrossingPoint {
-    pub const fn before(kind: CrossingKind, object: Option<SimObjectId>) -> Self {
-        Self {
-            kind,
-            object,
-            phase: CrossingPhase::Before,
-        }
-    }
-
-    pub const fn after(kind: CrossingKind, object: Option<SimObjectId>) -> Self {
-        Self {
-            kind,
-            object,
-            phase: CrossingPhase::After,
-        }
-    }
-}
 
 #[cfg(feature = "sim-world")]
 mod providers;
@@ -164,60 +33,13 @@ mod active {
     use super::*;
     use crate::{
         provider::{IoError, Outcome, Request, Step},
-        unit::{
-            UnitKey,
-            ledger::{ArrivalRef, PortRef},
-        },
         units::Ready,
     };
     use std::cell::Cell;
 
-    /// Opaque intercepted cross-Unit arrival held by `InFlightArrivals` until
-    /// `SimCoordinator` chooses `SimMove::DeliverArrival(lane)`.
-    pub struct SimArrival {
-        port: PortRef,
-        arrival: ArrivalRef,
-    }
-
-    impl SimArrival {
-        pub(crate) fn new(port: PortRef, arrival: ArrivalRef) -> Self {
-            Self { port, arrival }
-        }
-
-        pub(crate) fn into_arrival(self) -> ArrivalRef {
-            self.arrival
-        }
-
-        /// Deliver this arrival directly into its target Unit's port.
-        pub fn deliver(self) {
-            self.port.publish_direct(self.arrival);
-        }
-    }
-
     #[derive(Clone, Copy)]
     pub struct SimHooks {
         pub handover: fn(SimHandoverOp) -> Result<SimHandoverReply, u8>,
-        pub on_crossing: fn(CrossingPoint),
-        pub next_unit_id: fn() -> SimUnitId,
-        pub next_object_id: fn() -> SimObjectId,
-        pub next_clock_id: fn() -> SimClockId,
-        pub next_event_seq: fn() -> SimEventSeq,
-        pub now_world_ns: fn() -> u64,
-        pub on_unit_spawned: fn(UnitKey) -> SimUnitId,
-        /// A task began outside work (`tasks::Outside`) on this waiter: its
-        /// completion comes from beyond the simulated world.
-        pub on_outside_begin: fn(&crate::readiness::Readies),
-        /// A Unit parked with (`true`) or without (`false`) armed host OS
-        /// sockets that an external host event can still wake.
-        pub on_host_io_wait: fn(bool),
-        pub unit_id_for_key: fn(UnitKey) -> Option<SimUnitId>,
-        pub current_unit_id: fn() -> Option<SimUnitId>,
-        pub on_task: fn(u64, bool),
-        pub intra_unit_task_seed: fn() -> Option<u64>,
-        pub enqueue_arrival: fn(ArrivalLaneKey, SimArrival) -> Result<(), SimArrival>,
-        pub register_object: fn(usize) -> SimObjectId,
-        pub object_id: fn(usize) -> SimObjectId,
-        pub unregister_object: fn(usize),
         pub clock_create: fn(u64, u64, bool) -> SimClockId,
         pub clock_mono_ns: fn(SimClockId) -> u64,
         pub clock_boot_ns: fn(SimClockId) -> u64,
@@ -338,145 +160,6 @@ mod active {
     }
 
     #[inline(always)]
-    pub fn on_crossing(point: CrossingPoint) {
-        if let Some(hooks) = SIM_HOOKS.get() {
-            (hooks.on_crossing)(point);
-        }
-    }
-
-    #[inline(always)]
-    pub fn on_register_new(root_addr: usize) -> SimObjectId {
-        register_object(root_addr).unwrap_or_default()
-    }
-
-    #[inline(always)]
-    pub fn on_register_publish(reg_id: SimObjectId, phase: CrossingPhase) {
-        on_crossing(CrossingPoint {
-            kind: CrossingKind::RegisterPublish(reg_id),
-            object: Some(reg_id),
-            phase,
-        });
-    }
-
-    #[inline(always)]
-    pub fn on_register_read(reg_id: SimObjectId, phase: CrossingPhase) {
-        on_crossing(CrossingPoint {
-            kind: CrossingKind::RegisterRead(reg_id),
-            object: Some(reg_id),
-            phase,
-        });
-    }
-
-    #[inline(always)]
-    pub fn on_register_last_release(reg_id: SimObjectId, phase: CrossingPhase) {
-        on_crossing(CrossingPoint {
-            kind: CrossingKind::RegisterLastRelease(reg_id),
-            object: Some(reg_id),
-            phase,
-        });
-    }
-
-    #[inline(always)]
-    pub fn on_step_slice() {
-        on_crossing(CrossingPoint::after(CrossingKind::StepSlice, None));
-    }
-
-    #[inline(always)]
-    pub fn alloc_unit_id() -> Option<SimUnitId> {
-        SIM_HOOKS.get().map(|hooks| (hooks.next_unit_id)())
-    }
-
-    #[inline(always)]
-    pub fn alloc_object_id() -> Option<SimObjectId> {
-        SIM_HOOKS.get().map(|hooks| (hooks.next_object_id)())
-    }
-
-    #[inline(always)]
-    pub fn alloc_clock_id() -> Option<SimClockId> {
-        SIM_HOOKS.get().map(|hooks| (hooks.next_clock_id)())
-    }
-
-    #[inline(always)]
-    pub fn alloc_event_seq() -> Option<SimEventSeq> {
-        SIM_HOOKS.get().map(|hooks| (hooks.next_event_seq)())
-    }
-
-    #[inline(always)]
-    pub fn now_world_ns() -> Option<u64> {
-        SIM_HOOKS.get().map(|hooks| (hooks.now_world_ns)())
-    }
-
-    #[inline(always)]
-    pub fn on_unit_spawned(key: UnitKey) -> Option<SimUnitId> {
-        SIM_HOOKS.get().map(|hooks| (hooks.on_unit_spawned)(key))
-    }
-
-    #[inline(always)]
-    pub fn on_outside_begin(readies: &crate::readiness::Readies) {
-        if let Some(hooks) = SIM_HOOKS.get() {
-            (hooks.on_outside_begin)(readies);
-        }
-    }
-
-    #[inline(always)]
-    pub fn on_host_io_wait(waiting: bool) {
-        if let Some(hooks) = SIM_HOOKS.get() {
-            (hooks.on_host_io_wait)(waiting);
-        }
-    }
-
-    #[inline(always)]
-    pub fn unit_id_for_key(key: UnitKey) -> Option<SimUnitId> {
-        SIM_HOOKS
-            .get()
-            .and_then(|hooks| (hooks.unit_id_for_key)(key))
-    }
-
-    #[inline(always)]
-    pub fn current_unit_id() -> Option<SimUnitId> {
-        SIM_HOOKS.get().and_then(|hooks| (hooks.current_unit_id)())
-    }
-
-    #[inline(always)]
-    pub fn on_task(id: u64, dispatched: bool) {
-        if let Some(hooks) = SIM_HOOKS.get() {
-            (hooks.on_task)(id, dispatched);
-        }
-    }
-
-    #[inline(always)]
-    pub fn intra_unit_task_seed() -> Option<u64> {
-        SIM_HOOKS
-            .get()
-            .and_then(|hooks| (hooks.intra_unit_task_seed)())
-    }
-
-    #[inline(always)]
-    pub fn enqueue_arrival(lane: ArrivalLaneKey, arrival: SimArrival) -> Result<(), SimArrival> {
-        match SIM_HOOKS.get() {
-            Some(hooks) => (hooks.enqueue_arrival)(lane, arrival),
-            None => Err(arrival),
-        }
-    }
-
-    #[inline(always)]
-    pub fn register_object(addr: usize) -> Option<SimObjectId> {
-        SIM_HOOKS.get().map(|hooks| (hooks.register_object)(addr))
-    }
-
-    #[inline(always)]
-    pub fn object_id(addr: usize) -> Option<SimObjectId> {
-        SIM_HOOKS.get().map(|hooks| (hooks.object_id)(addr))
-    }
-
-    #[inline(always)]
-    pub fn unregister_object(addr: usize) {
-        if let Some(hooks) = SIM_HOOKS.get() {
-            (hooks.unregister_object)(addr);
-        }
-    }
-
-    #[inline(always)]
     pub fn clock_create(start_mono_ns: u64, start_wall_ms: u64, auto_advance: bool) -> SimClockId {
         SIM_HOOKS.get().map_or(SimClockId(0), |hooks| {
             (hooks.clock_create)(start_mono_ns, start_wall_ms, auto_advance)
@@ -590,15 +273,10 @@ mod active {
 
 #[cfg(feature = "sim-world")]
 pub use active::{
-    SimArrival, SimHooks, SimHooksGuard, alloc_clock_id, alloc_event_seq, alloc_object_id,
-    alloc_unit_id, bind_sim_telemetry, clock_advance_to, clock_arm_channel, clock_bind_telemetry,
-    clock_boot_ns, clock_cancel_wait, clock_create, clock_mono_ns, clock_set_wall,
-    clock_take_idle_answer, clock_wait_idle, clock_wait_sleep, clock_wall_ms, clock_withdraw,
-    current_unit_id, enqueue_arrival, install_sim_hooks, intra_unit_task_seed, is_active,
-    now_world_ns, object_id, on_crossing, on_host_io_wait, on_outside_begin,
-    on_register_last_release, on_register_new, on_register_publish, on_register_read,
-    on_step_slice, on_task, on_unit_spawned, register_object, sim_telemetry_stamp, unit_id_for_key,
-    unregister_object,
+    SimHooks, SimHooksGuard, bind_sim_telemetry, clock_advance_to, clock_arm_channel,
+    clock_bind_telemetry, clock_boot_ns, clock_cancel_wait, clock_create, clock_mono_ns,
+    clock_set_wall, clock_take_idle_answer, clock_wait_idle, clock_wait_sleep, clock_wall_ms,
+    clock_withdraw, install_sim_hooks, is_active, sim_telemetry_stamp,
 };
 
 #[cfg(not(feature = "sim-world"))]
@@ -606,98 +284,6 @@ pub use active::{
 pub const fn is_active() -> bool {
     false
 }
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn on_crossing(_point: CrossingPoint) {}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn on_register_new(_root_addr: usize) -> SimObjectId {
-    SimObjectId(0)
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn on_register_publish(_reg_id: SimObjectId, _phase: CrossingPhase) {}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn on_register_read(_reg_id: SimObjectId, _phase: CrossingPhase) {}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn on_register_last_release(_reg_id: SimObjectId, _phase: CrossingPhase) {}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn on_step_slice() {}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn on_outside_begin(_readies: &crate::readiness::Readies) {}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn on_host_io_wait(_waiting: bool) {}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn alloc_unit_id() -> Option<SimUnitId> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn alloc_object_id() -> Option<SimObjectId> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn alloc_clock_id() -> Option<SimClockId> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn alloc_event_seq() -> Option<SimEventSeq> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn now_world_ns() -> Option<u64> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn current_unit_id() -> Option<SimUnitId> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn intra_unit_task_seed() -> Option<u64> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn register_object(_addr: usize) -> Option<SimObjectId> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub const fn object_id(_addr: usize) -> Option<SimObjectId> {
-    None
-}
-
-#[cfg(not(feature = "sim-world"))]
-#[inline(always)]
-pub fn unregister_object(_addr: usize) {}
 
 #[cfg(not(feature = "sim-world"))]
 #[inline(always)]
@@ -790,69 +376,6 @@ pub fn bind_sim_telemetry() {}
 #[inline(always)]
 pub const fn sim_telemetry_stamp() -> Option<u64> {
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inactive_hooks_are_no_ops() {
-        assert!(!is_active());
-        assert_eq!(alloc_unit_id(), None);
-        assert_eq!(alloc_object_id(), None);
-        assert_eq!(alloc_clock_id(), None);
-        assert_eq!(alloc_event_seq(), None);
-        assert_eq!(now_world_ns(), None);
-        assert_eq!(on_register_new(0x1000), SimObjectId(0));
-        on_register_publish(SimObjectId(1), CrossingPhase::Before);
-        on_register_publish(SimObjectId(1), CrossingPhase::After);
-        on_register_read(SimObjectId(1), CrossingPhase::Before);
-        on_register_read(SimObjectId(1), CrossingPhase::After);
-        on_register_last_release(SimObjectId(1), CrossingPhase::Before);
-        on_register_last_release(SimObjectId(1), CrossingPhase::After);
-        on_step_slice();
-        assert_eq!(sim_telemetry_stamp(), None);
-    }
-
-    #[test]
-    fn logical_ids_sort_canonically() {
-        let mut units = [SimUnitId(3), SimUnitId(0), SimUnitId(2), SimUnitId(1)];
-        units.sort();
-        assert_eq!(
-            units,
-            [SimUnitId(0), SimUnitId(1), SimUnitId(2), SimUnitId(3)]
-        );
-
-        let mut objects = [SimObjectId(9), SimObjectId(2), SimObjectId(5)];
-        objects.sort();
-        assert_eq!(objects, [SimObjectId(2), SimObjectId(5), SimObjectId(9)]);
-
-        let mut clocks = [SimClockId(4), SimClockId(0), SimClockId(1)];
-        clocks.sort();
-        assert_eq!(clocks, [SimClockId(0), SimClockId(1), SimClockId(4)]);
-
-        let mut seqs = [SimEventSeq(10), SimEventSeq(0), SimEventSeq(3)];
-        seqs.sort();
-        assert_eq!(seqs, [SimEventSeq(0), SimEventSeq(3), SimEventSeq(10)]);
-    }
-}
-
-#[cfg(feature = "sim-world")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HandoverStep {
-    HelloExchanged,
-    RequestDelivered,
-    OfferPreflight,
-    OfferEscrowed,
-    DeliverReady,
-    PreparedAck,
-    CommitSent,
-    FencedOrReaped,
-    ActivateSent,
-    AbortSent,
-    ReapStarted,
-    OldExited,
 }
 
 #[cfg(feature = "sim-world")]

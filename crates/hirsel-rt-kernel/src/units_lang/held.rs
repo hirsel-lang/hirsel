@@ -1,22 +1,21 @@
 use super::{LangUnit, Map, map};
-use crate::sim_hooks::SimEventSeq;
 pub use crate::unit::ledger::charge::Held;
 use std::collections::BTreeMap;
 
 /// Charges retained by a Unit for resources that can outlive their creator.
 ///
 /// Entries are indexed by their runtime pointer/handle key for O(1) refund on
-/// release, and stored in `BTreeMap<SimEventSeq, _>` so survivor handover and
+/// release, and stored in `BTreeMap<u64, _>` so survivor handover and
 /// teardown order never depend on heap pointer addresses or hash seeds.
 pub struct UnitCharges {
     next_seq: u64,
     /// Header and unused room of cleaned connections, until the last release;
     /// likewise the bytes of an ended helper's live `Shared` nodes.
-    retained: BTreeMap<SimEventSeq, (usize, Held)>,
-    retained_by_key: Map<usize, SimEventSeq>,
+    retained: BTreeMap<u64, (usize, Held)>,
+    retained_by_key: Map<usize, u64>,
     /// Each live `Shared` node made here, with the bytes it holds (CONC-15).
-    homed: BTreeMap<SimEventSeq, (usize, u64)>,
-    homed_by_key: Map<usize, SimEventSeq>,
+    homed: BTreeMap<u64, (usize, u64)>,
+    homed_by_key: Map<usize, u64>,
     /// Run-owned grants paid from helper reservations, held until this unit ends.
     pub(super) run_grants: Vec<Held>,
     pub(super) resources: Vec<crate::funding::charge::ResourceCharge>,
@@ -45,8 +44,8 @@ impl UnitCharges {
         self.resources.push(resource);
     }
 
-    fn alloc_seq(&mut self) -> SimEventSeq {
-        let seq = SimEventSeq(self.next_seq);
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
         self.next_seq += 1;
         seq
     }
@@ -79,8 +78,7 @@ impl UnitCharges {
         self.homed.remove(&seq).map(|(_, bytes)| bytes)
     }
 
-    /// Drain surviving retained and homed charges in deterministic `SimEventSeq`
-    /// insertion order (never heap-address or hash-bucket order).
+    /// Drain surviving retained and homed charges in insertion order (never heap-address or hash-bucket order).
     pub(super) fn drain_survivors(&mut self) -> Vec<(usize, u64)> {
         self.retained_by_key.clear();
         self.homed_by_key.clear();

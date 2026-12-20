@@ -27,8 +27,6 @@ pub enum Slice {
 pub(crate) unsafe fn step_checkpoint() {
     let task = crate::tasks::current_task();
     if task.is_null() {
-        #[cfg(feature = "sim-world")]
-        crate::sim_hooks::on_step_slice();
         return;
     }
     // SAFETY: only the dispatcher accesses this mounted task during a switch.
@@ -70,8 +68,6 @@ pub(super) unsafe fn dispatch_slice(task: *mut Task, slice: Slice) {
         if let Some(group) = (*task).running.group {
             group.slice();
         }
-        #[cfg(feature = "sim-world")]
-        crate::sim_hooks::on_step_slice();
         (*task).slice = None;
         (*run).ready_with_reason(
             task,
@@ -132,10 +128,6 @@ pub unsafe fn park_unit_alone(
     returnable: bool,
     spin: impl FnOnce() -> bool,
 ) -> bool {
-    #[cfg(feature = "sim-world")]
-    if crate::sim_hooks::is_active() {
-        return false;
-    }
     if task.is_null() || !crate::units::on_unit() || !CALLBACK_TASK.get().is_null() {
         return false;
     }

@@ -16,7 +16,6 @@ use hirsel_core_net::tcp_options::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimSocketMeta {
     pub options: TcpOptions,
-    pub kernel_charge: u64,
     pub tx_byte_cursor: u32,
     pub stamp_clock: Option<SimClockId>,
 }

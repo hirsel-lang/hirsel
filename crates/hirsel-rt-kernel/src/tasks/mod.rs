@@ -283,45 +283,6 @@ const _: () = assert!(std::mem::offset_of!(Task, running.arc_hooks) == abi_layou
 #[cfg(feature = "unit-check")]
 pub(crate) use continuations::{task_stack, task_waits_for_provider};
 
-#[cfg(feature = "testing")]
-#[repr(C)]
-pub struct ReadyWaitBacking {
-    readers: usize,
-    stacks: usize,
-    frames: usize,
-}
-
-/// Inspect the mounted stacks and frame records of readers parked in
-/// recv_ready. The native fixture calls this from its serial scheduler.
-#[cfg(feature = "testing")]
-#[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_test_ready_wait_backing() -> ReadyWaitBacking {
-    let current = crate::tasks::current_task();
-    // SAFETY: CURRENT pins this scheduler. The serial dispatcher cannot
-    // change any task or operation while the caller is running.
-    unsafe {
-        assert!(!current.is_null());
-        let run = &*(*current).run;
-        let mut backing = ReadyWaitBacking {
-            readers: 0,
-            stacks: 0,
-            frames: 0,
-        };
-        let mut task = run.tasks.first_task();
-        while let Some(reader) = task.as_ref() {
-            if reader.state == State::Provider
-                && (*(*reader.operation).request).operation == hirsel_core_ids::host_op::RECV_READY
-            {
-                backing.readers += 1;
-                backing.stacks += usize::from(reader.stack.is_some());
-                backing.frames += usize::from(reader.frame.is_some());
-            }
-            task = Task::older_task(task);
-        }
-        backing
-    }
-}
-
 impl Scheduler {
     /// Whether something beyond a task's own tape observes Arc count events:
     /// the provider's event sink or a test schedule.
@@ -378,8 +339,6 @@ impl Scheduler {
             #[cfg(feature = "prof")]
             prof_state(task, State::Ready, reason, 0);
             (*task).state = State::Ready;
-            #[cfg(feature = "sim-world")]
-            crate::sim_hooks::on_task((*task).running.id, false);
             self.runnable.push(&mut self.tasks, (*task).key, false);
         }
     }
@@ -796,7 +755,6 @@ impl Outside {
             unsafe { (*(*task).run).readies.clone() }
         };
         readies.begin_outside();
-        crate::sim_hooks::on_outside_begin(&readies);
         Self(readies)
     }
 
@@ -861,7 +819,7 @@ impl Drop for CallbackTask {
 pub fn has_provider_task() -> bool {
     !crate::worker_tls::active_or_callback_task().is_null()
 }
-pub mod net_hooks;
+mod net_hooks;
 pub use net_hooks::*;
 
 #[cfg(any(feature = "unit-check", feature = "testing"))]

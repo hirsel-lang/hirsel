@@ -50,16 +50,10 @@ pub(crate) fn open_directory_at(
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// The installation root of the running image: the directory that holds the image file this
-/// process runs (a linked executable, or a development slab's script), as the kernel or the
-/// slab host recorded it. Never argv, the environment or the working directory. The root
-/// must still hold that same file under its name, so a bundle moved or replaced after the
-/// start refuses rather than resolving elsewhere.
+/// Resolve the installation from the running executable. Refuse a moved or
+/// replaced image before resolving any grants relative to its directory.
 pub(crate) fn installation_root() -> io::Result<(std::path::PathBuf, OwnedFd)> {
-    let (image, held) = match hirsel_rt_kernel::running_image::slab() {
-        Some((path, dev, ino)) => (path.to_owned(), Some((dev, ino))),
-        None => crate::host::running_image()?,
-    };
+    let (image, held) = crate::host::running_image()?;
     let (Some(root), Some(name)) = (image.parent(), image.file_name()) else {
         return Err(io::Error::from_raw_os_error(libc::ENOENT));
     };

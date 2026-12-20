@@ -295,41 +295,6 @@ use crate::cause;
 use crate::{Context, causes};
 use hirsel_core_ids::work_steps::Work;
 
-/// Start observing this context before a native fixture enters its bound.
-///
-/// # Safety
-/// The fixture owns an exclusive live context.
-#[cfg(feature = "testing")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_test_step_observe(
-    context: *mut Context,
-    inject: bool,
-    limit: u64,
-) {
-    unsafe { (*context).step_observation = Some(Observation::new(inject.then_some(limit))) };
-}
-
-/// Read the steps and first refusal of a native fixture's context.
-///
-/// # Safety
-/// The fixture owns the live context and a writable refusal-site output.
-#[cfg(feature = "testing")]
-#[unsafe(no_mangle)]
-#[expect(clippy::unwrap_used, reason = "a report follows an observe")]
-pub unsafe extern "C" fn hirsel_core_test_step_report(
-    context: *const Context,
-    refusal: *mut u64,
-) -> u64 {
-    let context = unsafe { &*context };
-    let (steps, first) = context
-        .step_observation
-        .as_ref()
-        .unwrap()
-        .report(context.steps);
-    unsafe { refusal.write(first.unwrap_or(0)) };
-    steps
-}
-
 fn window_left(context: &Context) -> u64 {
     context.steps.max(0) as u64
 }

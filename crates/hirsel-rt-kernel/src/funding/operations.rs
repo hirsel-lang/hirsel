@@ -78,8 +78,4 @@ pub trait Operations: Sync {
     fn forward(&self, _original: usize, _winner: usize) {}
     #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
     fn sample(&self) {}
-    #[cfg(feature = "testing")]
-    fn bound_depth(&self) -> usize {
-        0
-    }
 }

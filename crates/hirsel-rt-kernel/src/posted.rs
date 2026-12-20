@@ -14,8 +14,7 @@
 //!   refund timing and deterministic coverage.
 //! - Last-handle drop releases the final `Shared[T]` holder and reclaims the
 //!   64-byte root via `(*home).leads_to(&unit.ctx.port)` locally or via
-//!   `Body::PostedRelease` remotely (`ArrivalLaneKey::PostedRefund` under
-//!   `sim-world`).
+//!   `Body::PostedRelease` remotely.
 use crate::{
     Context,
     block::{self, Block},
@@ -48,8 +47,6 @@ pub struct PostedRoot {
     home: *const Port,
     /// Logical charge (`charge::POSTED_ROOT = 64`), or `0` on a replay stand-in.
     charge: u64,
-    /// Simulated `SimObjectId` raw value (`0` when `sim-world` is off or inactive).
-    sim_id: u64,
 }
 
 // SAFETY: `version` and `handles` are atomic, `current` is synchronized by
@@ -110,14 +107,6 @@ pub unsafe extern "C" fn hirsel_core_posted_new(
             .into_raw_with(charge, abandon)
             .as_ptr()
             .cast::<PostedRoot>();
-        #[cfg(feature = "sim-world")]
-        let sim_id = if crate::sim_hooks::is_active() {
-            crate::sim_hooks::on_register_new(root.addr()).0
-        } else {
-            0
-        };
-        #[cfg(not(feature = "sim-world"))]
-        let sim_id = 0;
         #[cfg(feature = "record")]
         let replaying = unit.ctx.parking;
         #[cfg(not(feature = "record"))]
@@ -129,7 +118,6 @@ pub unsafe extern "C" fn hirsel_core_posted_new(
             current: Mutex::new(initial_current),
             home: unit.ctx.port.clone().into_raw(),
             charge,
-            sim_id,
         });
         unit.home_node(root.addr(), charge);
         #[cfg(feature = "record")]
@@ -220,14 +208,6 @@ pub unsafe extern "C" fn hirsel_core_posted_publish(
             crate::units_lang::pump(unit);
             return new_ver;
         }
-        #[cfg(feature = "sim-world")]
-        let sim_id = if crate::sim_hooks::is_active() {
-            let id = crate::sim_hooks::SimObjectId((*root).sim_id);
-            crate::sim_hooks::on_register_publish(id, crate::sim_hooks::CrossingPhase::Before);
-            Some(id)
-        } else {
-            None
-        };
         let (new_ver, old_node) = {
             let mut cur = (*root)
                 .current
@@ -257,10 +237,6 @@ pub unsafe extern "C" fn hirsel_core_posted_publish(
         // Release superseded holder OUTSIDE the lock, directly in `publish`.
         let unit = &mut *tasks::lang_unit();
         crate::shared::release(unit, context, old_node);
-        #[cfg(feature = "sim-world")]
-        if let Some(id) = sim_id {
-            crate::sim_hooks::on_register_publish(id, crate::sim_hooks::CrossingPhase::After);
-        }
         new_ver
     }
 }
@@ -323,14 +299,6 @@ pub unsafe extern "C" fn hirsel_core_posted_read(root: *mut PostedRoot) -> Poste
             };
         }
         let r = &*root;
-        #[cfg(feature = "sim-world")]
-        let sim_id = if crate::sim_hooks::is_active() {
-            let id = crate::sim_hooks::SimObjectId(r.sim_id);
-            crate::sim_hooks::on_register_read(id, crate::sim_hooks::CrossingPhase::Before);
-            Some(id)
-        } else {
-            None
-        };
         let (snap, observed) = read_impl(r, 0);
         #[cfg(feature = "record")]
         if group.is_some() {
@@ -346,10 +314,6 @@ pub unsafe extern "C" fn hirsel_core_posted_read(root: *mut PostedRoot) -> Poste
         }
         #[cfg(not(feature = "record"))]
         let _ = observed;
-        #[cfg(feature = "sim-world")]
-        if let Some(id) = sim_id {
-            crate::sim_hooks::on_register_read(id, crate::sim_hooks::CrossingPhase::After);
-        }
         snap
     }
 }
@@ -382,14 +346,6 @@ pub unsafe extern "C" fn hirsel_core_posted_read_if_newer(
             };
         }
         let r = &*root;
-        #[cfg(feature = "sim-world")]
-        let sim_id = if crate::sim_hooks::is_active() {
-            let id = crate::sim_hooks::SimObjectId(r.sim_id);
-            crate::sim_hooks::on_register_read(id, crate::sim_hooks::CrossingPhase::Before);
-            Some(id)
-        } else {
-            None
-        };
         let (snap, observed) = read_impl(r, since);
         #[cfg(feature = "record")]
         if group.is_some() {
@@ -405,10 +361,6 @@ pub unsafe extern "C" fn hirsel_core_posted_read_if_newer(
         }
         #[cfg(not(feature = "record"))]
         let _ = observed;
-        #[cfg(feature = "sim-world")]
-        if let Some(id) = sim_id {
-            crate::sim_hooks::on_register_read(id, crate::sim_hooks::CrossingPhase::After);
-        }
         snap
     }
 }
@@ -475,35 +427,8 @@ pub(crate) unsafe fn drop_handle_in_unit(
                 return;
             }
         }
-        #[cfg(feature = "sim-world")]
-        let crossed_id = if crate::sim_hooks::is_active() {
-            let r = &*root;
-            let crossed = r.handles.load(Ordering::Acquire) > 1
-                || (!r.home.is_null() && !(*r.home).leads_to(&unit.ctx.port));
-            if crossed {
-                let id = crate::sim_hooks::SimObjectId(r.sim_id);
-                crate::sim_hooks::on_register_last_release(
-                    id,
-                    crate::sim_hooks::CrossingPhase::Before,
-                );
-                Some(id)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         if last(root) {
-            let remote = release_last(unit, context, root);
-            #[cfg(feature = "sim-world")]
-            if remote && let Some(id) = crossed_id {
-                crate::sim_hooks::on_register_last_release(
-                    id,
-                    crate::sim_hooks::CrossingPhase::After,
-                );
-            }
-            #[cfg(not(feature = "sim-world"))]
-            let _ = remote;
+            release_last(unit, context, root);
         }
     }
 }
@@ -523,8 +448,8 @@ unsafe fn last(root: *mut PostedRoot) -> bool {
 
 /// Final handle dropped: release the held `Shared[T]` payload outside the lock,
 /// then reclaim the 64-byte root locally if `(*home).leads_to(&unit.ctx.port)`
-/// or post `Body::PostedRelease` to `home` otherwise. Returns `true` if posted remotely.
-unsafe fn release_last(unit: &mut LangUnit, context: *mut Context, root: *mut PostedRoot) -> bool {
+/// or post `Body::PostedRelease` to `home` otherwise.
+unsafe fn release_last(unit: &mut LangUnit, context: *mut Context, root: *mut PostedRoot) {
     // SAFETY: `last(root)` established exclusive ownership of `root`.
     unsafe {
         let node = {
@@ -542,10 +467,8 @@ unsafe fn release_last(unit: &mut LangUnit, context: *mut Context, root: *mut Po
             #[cfg(feature = "record")]
             unit.posted_release_take(root.addr());
             clean(unit, context, root);
-            false
         } else {
             (*home).release_posted(root.addr());
-            true
         }
     }
 }
@@ -565,8 +488,6 @@ pub(crate) unsafe fn clean(unit: &mut LangUnit, context: *mut Context, root: *mu
         drop(PortRef::from_raw(home));
         // Home's own root, or a survivor of an ended home helper.
         unit.release_node(root.addr());
-        #[cfg(feature = "sim-world")]
-        crate::sim_hooks::unregister_object(root.addr());
     }
 }
 
@@ -613,7 +534,6 @@ pub unsafe fn replay_stand_in(version: u64) -> *mut PostedRoot {
             current: Mutex::new(ptr::null_mut()),
             home: ptr::null(),
             charge: 0,
-            sim_id: 0,
         });
     }
     root

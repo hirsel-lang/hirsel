@@ -30,14 +30,7 @@ pub unsafe fn run_root(
         )
     } {
         Ok(failed) => failed,
-        Err(EndReason::RunStop(stop)) => {
-            #[cfg(feature = "sim-world")]
-            if crate::sim_hooks::is_active() {
-                crate::run_stop::record(stop);
-                return 0;
-            }
-            crate::run_stop::raise(stop)
-        }
+        Err(EndReason::RunStop(stop)) => crate::run_stop::raise(stop),
         Err(EndReason::HostStop) => 0,
     }
 }
@@ -359,30 +352,10 @@ pub unsafe fn release_idle(run: &mut Scheduler, root: *mut Task) {
     run.stacks.release();
 }
 
-/// # Safety
-/// The idle serial dispatcher has exclusive custody of the root and its heap.
-pub(super) unsafe fn trim_run_heap(root: *mut Task) {
-    // SAFETY: the run pins the root context, and this dispatcher has custody.
-    unsafe {
-        if let Some(heap) = (*(*root).running.context).existing_heap()
-            && heap.pending()
-        {
-            heap.trim();
-        }
-    }
-}
-
 /// Reserve pending discardable bytes under the process-wide cap or trim now.
-/// Under `sim-world`, trims immediately so no wall-clock timer perturbs DST.
 /// # Safety
 /// The idle serial dispatcher has exclusive custody of the root and its heap.
 pub(super) unsafe fn prepare_park_trim(root: *mut Task) -> Option<u64> {
-    #[cfg(feature = "sim-world")]
-    if crate::sim_hooks::is_active() {
-        // SAFETY: forwarded caller contract.
-        unsafe { trim_run_heap(root) };
-        return None;
-    }
     // SAFETY: the run pins the root context, and this dispatcher has custody.
     unsafe {
         (*(*root).running.context)
@@ -428,17 +401,6 @@ impl Scheduler {
     /// # Safety
     /// The idle dispatcher has exclusive custody of the pinned root and its heap.
     pub(super) unsafe fn park_unit(&mut self, root: *mut Task, deadline: Option<u64>) {
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
-            if self.share_heap {
-                // SAFETY: caller grants exclusive custody of root and its heap.
-                unsafe { trim_run_heap(root) };
-            }
-            let has_host_io = !self.net.is_null() && unsafe { (*self.net).has_waiting() };
-            crate::sim_hooks::on_host_io_wait(has_host_io);
-            crate::units::park(deadline);
-            return;
-        }
         // SAFETY: caller grants exclusive custody of root and its heap.
         let trim_due = if self.share_heap {
             unsafe { prepare_park_trim(root) }

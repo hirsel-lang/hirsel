@@ -230,12 +230,7 @@ unsafe fn open_root(
             #[cfg(not(feature = "record"))]
             let unrecorded = true;
             if unrecorded {
-                #[cfg(feature = "sim-world")]
-                let sim_chooser =
-                    crate::sim_hooks::intra_unit_task_seed().map(TestChooser::from_seed);
-                #[cfg(not(feature = "sim-world"))]
-                let sim_chooser = None;
-                sim_chooser.or_else(|| unit.is_none().then(TestChooser::from_launch).flatten())
+                unit.is_none().then(TestChooser::from_launch).flatten()
             } else {
                 None
             }
@@ -468,11 +463,6 @@ unsafe fn dispatch_root<const VACATE: bool>(
             RunPtr(run).dispatch_serial(pointer, if VACATE { Some(&mut resume) } else { None });
         let outcome = match turn {
             Turn::Parked(deadline) if VACATE => {
-                #[cfg(feature = "sim-world")]
-                if crate::sim_hooks::is_active() {
-                    let has_host_io = !run.net.is_null() && unsafe { (*run.net).has_waiting() };
-                    crate::sim_hooks::on_host_io_wait(has_host_io);
-                }
                 // A sole language waiter with no operation token receives its
                 // arrival through the Unit port. Its quiet connection still
                 // counts in the run view. Schedulers with cell or provider
@@ -831,8 +821,6 @@ impl RunPtr {
                     (*run).record_turn(task);
                 }
                 unsafe { crate::tasks::running::bind(task.cast()) };
-                #[cfg(feature = "sim-world")]
-                crate::sim_hooks::on_task((*task).running.id, true);
                 (*task).state = State::Running;
                 (*run).mark_warm(task);
                 #[cfg(feature = "prof")]

@@ -73,7 +73,7 @@ impl UnitCtx {
                 format!("conn:{}", c.label),
                 format!("settlement:{}:Closed", wt.label)
             );
-            wt.sender.publish_for_conn(a, c.sim_id());
+            wt.sender.publish(a);
         }
         drop(s);
         if due == 0 {

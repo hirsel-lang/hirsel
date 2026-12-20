@@ -223,8 +223,6 @@ impl Domain {
                     attempts: 0,
                     #[cfg(any(feature = "unit-check", feature = "testing"))]
                     fail: None,
-                    #[cfg(feature = "testing")]
-                    sweep: None,
                 }),
                 remote: UnsafeCell::new(Remote::with_root(&self.inbox)),
                 first,

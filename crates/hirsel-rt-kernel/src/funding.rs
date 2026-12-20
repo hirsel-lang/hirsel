@@ -127,8 +127,6 @@ struct Forest {
     attempts: usize,
     #[cfg(any(feature = "unit-check", feature = "testing"))]
     fail: Option<(usize, bool)>,
-    #[cfg(feature = "testing")]
-    sweep: Option<inject::Sweep>,
 }
 impl Forest {
     fn first(&self) -> &Slot {
@@ -400,11 +398,6 @@ pub struct Funding {
     payer: Cell<Payer>,
 }
 impl Funding {
-    pub fn new_root(&self, capacity: u64) -> Self {
-        // SAFETY: the new table uses the active scheduler of this funding domain.
-        unsafe { Self::root(capacity, self.payer.get().domain().operations) }
-    }
-
     /// # Safety
     /// The caller keeps the slot pinned by a live handle or charge through
     /// every use of this copy, including after any handover.
@@ -457,18 +450,6 @@ impl Funding {
     #[cfg(any(feature = "unit-check", feature = "charge-observation"))]
     pub fn observation_capacity(&self) -> u64 {
         self.capacity()
-    }
-    #[cfg(feature = "testing")]
-    pub fn set_test_available(&self, bytes: u64) {
-        // SAFETY: the process fixture exclusively owns its live root record.
-        let payer = self.payer.get().canonical();
-        let record = unsafe { &mut *payer.local() };
-        let live = unsafe { &mut (*payer.links()).live };
-        let reserved = live.capacity.wrapping_sub(record.available);
-        // A sample may choose u64::MAX after startup. Its synthetic allowance
-        // and prepaid startup use the same modular balances as the fixture.
-        live.capacity = bytes.wrapping_add(reserved);
-        record.available = bytes;
     }
     pub fn admit(&self, bytes: Option<u64>) -> Result<(), Capacity> {
         self.payer.get().canonical().admit(bytes)

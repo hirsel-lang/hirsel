@@ -283,8 +283,6 @@ pub(crate) unsafe fn take_one(u: &mut LangUnit, directory: Option<&tasks::Contin
             ended,
             terms,
             value: ret,
-            #[cfg(feature = "sim-world")]
-            child_sim_id: crate::sim_hooks::SimUnitId(0),
         }))
     };
     if !u.ctx.admit_end(helper.as_ptr().addr()) {

@@ -17,12 +17,11 @@ use hirsel_rt_kernel::{
     readiness::Readies,
     run_stop::{EndReason, Execution, run_contained_worker},
     sim_hooks::{
-        self, ArrivalLaneKey, CrossingPoint, SimArrival, SimClockId, SimEventSeq, SimHooks,
-        SimNetAddr, SimObjectId, SimUdpCreateOpts, SimUdpRxDesc, SimUdpTxDesc, SimUnitId,
-        install_sim_hooks,
+        self, SimClockId, SimHooks, SimNetAddr, SimObjectId, SimUdpCreateOpts, SimUdpRxDesc,
+        SimUdpTxDesc, install_sim_hooks,
     },
     tasks::SchedulerProvider,
-    unit::{UnitKey, files::detach as unit_files_detach},
+    unit::files::detach as unit_files_detach,
     units::Ready,
 };
 use std::sync::{
@@ -37,43 +36,6 @@ static DETACHED_UDP_ID: AtomicU64 = AtomicU64::new(0);
 static ATTACHED_UDP_ID: AtomicU64 = AtomicU64::new(0);
 static RELEASED_UDP_ID: AtomicU64 = AtomicU64::new(0);
 
-fn stub_crossing(_: CrossingPoint) {}
-fn stub_unit_id() -> SimUnitId {
-    SimUnitId(0)
-}
-fn stub_obj_id() -> SimObjectId {
-    SimObjectId(1)
-}
-fn stub_clock_id() -> SimClockId {
-    SimClockId(0)
-}
-fn stub_seq() -> SimEventSeq {
-    SimEventSeq(0)
-}
-fn stub_now() -> u64 {
-    0
-}
-fn stub_spawned(_: UnitKey) -> SimUnitId {
-    SimUnitId(0)
-}
-fn stub_outside_begin(_: &hirsel_rt_kernel::readiness::Readies) {}
-fn stub_host_io_wait(_: bool) {}
-fn stub_unit_for_key(_: UnitKey) -> Option<SimUnitId> {
-    None
-}
-fn stub_cur_unit() -> Option<SimUnitId> {
-    Some(SimUnitId(0))
-}
-fn stub_task_seed() -> Option<u64> {
-    None
-}
-fn stub_enqueue(_: ArrivalLaneKey, a: SimArrival) -> Result<(), SimArrival> {
-    Err(a)
-}
-fn stub_reg_obj(_: usize) -> SimObjectId {
-    SimObjectId(0)
-}
-fn stub_unreg_obj(_: usize) {}
 fn stub_clock_create(_: u64, _: u64, _: bool) -> SimClockId {
     SimClockId(0)
 }
@@ -264,23 +226,6 @@ fn stub_fs_abort(_: *mut Request, _: u64, _: u8) -> Outcome {
 }
 
 static TEST_HOOKS: SimHooks = SimHooks {
-    on_crossing: stub_crossing,
-    next_unit_id: stub_unit_id,
-    next_object_id: stub_obj_id,
-    next_clock_id: stub_clock_id,
-    next_event_seq: stub_seq,
-    now_world_ns: stub_now,
-    on_unit_spawned: stub_spawned,
-    on_outside_begin: stub_outside_begin,
-    on_host_io_wait: stub_host_io_wait,
-    unit_id_for_key: stub_unit_for_key,
-    current_unit_id: stub_cur_unit,
-    on_task: |_, _| {},
-    intra_unit_task_seed: stub_task_seed,
-    enqueue_arrival: stub_enqueue,
-    register_object: stub_reg_obj,
-    object_id: stub_reg_obj,
-    unregister_object: stub_unreg_obj,
     clock_create: stub_clock_create,
     clock_mono_ns: stub_clock_read,
     clock_boot_ns: stub_clock_read,

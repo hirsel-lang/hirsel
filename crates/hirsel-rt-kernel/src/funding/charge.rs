@@ -234,11 +234,6 @@ impl Charge {
         self.1
     }
 
-    /// Hold `bytes` from now on; the caller has refunded the difference.
-    pub fn set_bytes(&mut self, bytes: u64) {
-        self.1 = bytes;
-    }
-
     pub fn partition(&mut self, bytes: u64) -> Self {
         self.1 -= bytes;
         Self(self.0, bytes)

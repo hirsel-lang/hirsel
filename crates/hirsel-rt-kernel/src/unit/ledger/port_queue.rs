@@ -4,7 +4,7 @@ use std::{collections::VecDeque, ptr, sync::atomic::Ordering};
 
 impl Port {
     #[inline(always)]
-    pub(super) fn publish_arrival_direct(&self, a: ArrivalRef, owner_takes: bool) {
+    pub(super) fn publish_arrival(&self, a: ArrivalRef, owner_takes: bool) {
         let a = a.into_raw();
         // A parked publisher can see the same head address after a pop and
         // reuse. Links follow the live node at that address.
@@ -19,7 +19,7 @@ impl Port {
                 // SAFETY: publish still owns the node.
                 let a = unsafe { ArrivalRef::from_raw(a) };
                 if a.body.forwarded() {
-                    f.publish_arrival_direct(a, false);
+                    f.publish_arrival(a, false);
                 }
                 return;
             }

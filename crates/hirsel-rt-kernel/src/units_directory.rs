@@ -38,7 +38,7 @@ pub struct UnitDirectory {
 }
 
 pub(super) struct RootOwner {
-    pub(super) order: crate::sim_hooks::SimEventSeq,
+    pub(super) order: u64,
     pub(super) execution: Arc<crate::run_stop::Execution>,
     pub(super) ended: Box<dyn FnOnce() + Send>,
     pub(super) units: usize,
@@ -156,20 +156,6 @@ impl UnitDirectory {
             .unwrap_or_else(std::sync::PoisonError::into_inner)[id as usize % CHUNK]
             .replace(occupant);
         debug_assert!(previous.is_none());
-    }
-
-    pub(super) fn claim_initial_key(
-        &self,
-        id: u32,
-        execution: &crate::run_stop::Execution,
-    ) -> UnitKey {
-        let mut claims = self
-            .claims
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = UnitKey::new(id, claims.first_generation);
-        claims.join(ptr::from_ref(execution).addr(), key);
-        key
     }
 
     pub(super) fn next_generation(&self) -> u64 {
@@ -503,7 +489,7 @@ pub fn admit_root(
             .units
             .claim_locked(&mut claims, key)
             .map_err(|_| std::io::ErrorKind::WouldBlock)?;
-        let order = crate::sim_hooks::SimEventSeq(claims.next_hosted);
+        let order = claims.next_hosted;
         claims.next_hosted += 1;
         claims.hosted.insert(
             key,
@@ -685,11 +671,6 @@ fn publish_unit_placed(
             now() - unsafe { unit.local() }.created_ns.get().unwrap(),
         );
     }
-    #[cfg(feature = "sim-world")]
-    if crate::sim_hooks::is_active() {
-        let _ = crate::sim_hooks::on_unit_spawned(key);
-        return;
-    }
     enqueue(p, &unit);
 }
 
@@ -742,7 +723,6 @@ impl<T> Drop for OnceBox<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim_hooks::SimEventSeq;
 
     #[test]
     fn claims_members_iterate_in_canonical_ascending_slot_order() {
@@ -795,7 +775,7 @@ mod tests {
         // Insert with descending synthetic pointer keys; admission order must win.
         let keys = [0x9000_0000usize, 0x1000, 0x5000_0000];
         for key in keys {
-            let order = SimEventSeq(claims.next_hosted);
+            let order = claims.next_hosted;
             claims.next_hosted += 1;
             claims.hosted.insert(
                 key,
@@ -807,7 +787,7 @@ mod tests {
                 },
             );
         }
-        let mut ordered: Vec<(SimEventSeq, usize)> = claims
+        let mut ordered: Vec<(u64, usize)> = claims
             .hosted
             .iter()
             .map(|(&addr, root)| (root.order, addr))

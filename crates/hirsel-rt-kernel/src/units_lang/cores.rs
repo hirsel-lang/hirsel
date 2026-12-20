@@ -56,7 +56,7 @@ pub struct CoresSplit {
 }
 
 /// Allocate a root `Cores` node for an entry grant (uncharged, `parent: None`).
-pub fn root_new(available: u32) -> *const CoresNode {
+fn root_new(available: u32) -> *const CoresNode {
     Rc::into_raw(Rc::new(CoresNode {
         parent: None,
         available: Cell::new(available),
@@ -69,7 +69,7 @@ pub fn root_new(available: u32) -> *const CoresNode {
 ///
 /// # Safety
 /// `cores` must be a live root handle from `root_new` not previously released.
-pub unsafe fn root_drop(cores: *const CoresNode) {
+unsafe fn root_drop(cores: *const CoresNode) {
     if !cores.is_null() {
         // SAFETY: caller transfers ownership of the root Rc handle.
         let node = unsafe { Rc::from_raw(cores) };
@@ -77,22 +77,6 @@ pub unsafe fn root_drop(cores: *const CoresNode) {
         drop(node.charge.take());
         drop(node);
     }
-}
-
-/// C helper to construct a root `Cores` node in native test harnesses.
-#[unsafe(no_mangle)]
-pub extern "C" fn hirsel_core_test_cores_root_new(available: u32) -> *const CoresNode {
-    root_new(available)
-}
-
-/// C helper to release a root `Cores` node in native test harnesses.
-///
-/// # Safety
-/// `cores` must be a live handle from `hirsel_core_test_cores_root_new`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hirsel_core_test_cores_root_drop(cores: *const CoresNode) {
-    // SAFETY: forwarded to `root_drop`.
-    unsafe { root_drop(cores) }
 }
 
 fn refund_to_live_ancestor(mut cur: Option<&CoresNode>, amount: u32) {
@@ -140,10 +124,7 @@ pub(super) unsafe fn take_core(cores: *const CoresNode, replaying: bool) -> Core
         debug_assert!(avail >= 1);
         node.available.set(avail - 1);
         Rc::increment_strong_count(cores);
-        let shard = if replaying
-            || crate::sim_hooks::is_active()
-            || crate::units::dedicated_shard_count() == 0
-        {
+        let shard = if replaying || crate::units::dedicated_shard_count() == 0 {
             None
         } else {
             // Every live core loan on this run has a shard, admitted at launch.
@@ -301,25 +282,6 @@ mod tests {
                 8,
                 SchedulerProvider::default(),
             )
-        }
-    }
-
-    fn cross_plain(bytes: u64) -> Cross {
-        Cross {
-            bytes,
-            owners: ptr::null(),
-            count: 0,
-            at: 0,
-            len: bytes,
-        }
-    }
-
-    fn value_layout(bytes: usize) -> ValueLayout {
-        ValueLayout {
-            bytes,
-            align: 8,
-            logical: bytes as u64,
-            clean: None,
         }
     }
 
@@ -563,23 +525,37 @@ mod tests {
                 assert_eq!(hirsel_core_cores_available(root), 2);
 
                 root_drop(root);
-                let _ = (cross_plain(8), value_layout(8));
                 0
             }
         }
+        use crate::units::{
+            self,
+            plan::{HostEnvelope, ReactorChoice, UntiedPlan},
+        };
+
+        // Exercise both shard layouts even when the host has only two physical cores.
         for cores in [0, 2] {
-            let status = crate::units::launch_with_dedicated(
+            let plan = UntiedPlan::derive_with_dedicated(
                 1,
                 2,
-                crate::units::DedicatedConfig {
-                    cores,
-                    ..Default::default()
-                },
-                None,
+                cores,
                 0,
-                2,
-                &|| run_root_fn(1 << 20, root_body),
-            );
+                HostEnvelope::observe().unwrap(),
+                ReactorChoice::Readiness(hirsel_rt_reactor::Fallback::Planned),
+            )
+            .unwrap();
+            let pollers =
+                hirsel_rt_reactor::slot_readiness_pollers(plan.total_slots(), units::here).unwrap();
+            let status = units::launch::launch_planned(
+                plan,
+                pollers,
+                &|| {
+                    assert_eq!(units::dedicated_shard_count(), cores);
+                    run_root_fn(1 << 20, root_body)
+                },
+                2_000,
+            )
+            .unwrap();
             assert_eq!(status, 0);
         }
     }

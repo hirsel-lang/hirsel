@@ -36,19 +36,12 @@ macro_rules! named {
 }
 
 pub mod conn;
-#[cfg(any(
-    feature = "unit-check",
-    feature = "testing",
-    feature = "record",
-    feature = "sim-world"
-))]
+#[cfg(any(feature = "unit-check", feature = "record"))]
 mod hold;
 #[cfg(feature = "unit-check")]
 pub mod model;
 mod operations;
 mod port_queue;
-#[cfg(feature = "sim-world")]
-mod sim;
 pub use operations::{LedgerTake, Took};
 mod root;
 mod value;
@@ -452,24 +445,6 @@ impl Port {
     pub(crate) fn publish(&self, a: ArrivalRef) {
         self.publish_arrival(a, false);
     }
-
-    #[cfg(not(feature = "sim-world"))]
-    #[inline(always)]
-    pub(crate) fn publish_for_conn(&self, a: ArrivalRef, _conn_id: crate::sim_hooks::SimObjectId) {
-        self.publish_arrival(a, false);
-    }
-
-    #[inline(always)]
-    fn publish_arrival(&self, a: ArrivalRef, owner_takes: bool) {
-        #[cfg(feature = "sim-world")]
-        {
-            self.publish_arrival_sim(a, owner_takes, None);
-        }
-        #[cfg(not(feature = "sim-world"))]
-        {
-            self.publish_arrival_direct(a, owner_takes);
-        }
-    }
 }
 
 impl Drop for Port {
@@ -838,12 +813,7 @@ pub struct UnitCtx {
     first_connection: Option<Arc<ConnCore>>,
     /// Test hook: arrivals published to the unit wait here until the harness
     /// names the source whose oldest one reaches the unit next.
-    #[cfg(any(
-        feature = "unit-check",
-        feature = "testing",
-        feature = "record",
-        feature = "sim-world"
-    ))]
+    #[cfg(any(feature = "unit-check", feature = "record"))]
     held: Option<VecDeque<ArrivalRef>>,
     /// A replaying unit parks what is published to it: it takes only what
     /// its own `TAKE`s deliver (units_conn_replay.rs).

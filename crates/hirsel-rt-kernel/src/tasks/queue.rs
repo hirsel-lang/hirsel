@@ -10,7 +10,7 @@ pub struct TestChooser {
 
 impl TestChooser {
     /// Construct a deterministic intra-Unit task chooser from a pre-derived seed.
-    pub fn from_seed(seed: u64) -> Self {
+    fn from_seed(seed: u64) -> Self {
         Self {
             // "hirselT1" is the v1 test scheduler's SplitMix stream.
             draw: SplitMix64::new(seed, u64::from_be_bytes(*b"hirselT1")),

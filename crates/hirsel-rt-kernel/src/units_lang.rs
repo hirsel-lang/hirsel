@@ -36,8 +36,7 @@ use std::{collections::HashMap, mem::MaybeUninit, ptr, sync::Arc};
 pub mod cores;
 pub use cores::{
     CoresNode, CoresSplit, hirsel_core_cores_available, hirsel_core_cores_drop,
-    hirsel_core_cores_split, hirsel_core_spawn_unit_on, hirsel_core_test_cores_root_drop,
-    hirsel_core_test_cores_root_new,
+    hirsel_core_cores_split, hirsel_core_spawn_unit_on,
 };
 pub mod held;
 pub mod inbox;
@@ -511,29 +510,10 @@ unsafe fn conn_send<const REC: bool>(
                 attach_sockets(context, value, offsets(), sockets.as_ref());
                 outcome
             };
-            #[cfg(feature = "sim-world")]
-            let sim_conn = {
-                let id = client.sim_id();
-                let kind = if wait {
-                    crate::sim_hooks::CrossingKind::ConnSend(id)
-                } else {
-                    crate::sim_hooks::CrossingKind::ConnTrySend(id)
-                };
-                crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::before(
-                    kind,
-                    Some(id),
-                ));
-                (kind, id)
-            };
             let id = match attempt.admit(context, task) {
                 SendAdmission::Waiting(id) => id,
                 SendAdmission::Accepted => {
                     free_owners(Some(&*context), value, owners);
-                    #[cfg(feature = "sim-world")]
-                    crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
-                        sim_conn.0,
-                        Some(sim_conn.1),
-                    ));
                     return out(0);
                 }
                 SendAdmission::Closed => return restore(out(1)),
@@ -567,11 +547,6 @@ unsafe fn conn_send<const REC: bool>(
                 .get_or_insert_with(|| Box::new(map()))
                 .insert(id, &raw mut (*state).frame);
             (*unit).ctx.wait_add();
-            #[cfg(feature = "sim-world")]
-            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
-                sim_conn.0,
-                Some(sim_conn.1),
-            ));
         }
         let unit = tasks::lang_unit_for(task);
         let st = &mut *state;
@@ -626,19 +601,6 @@ unsafe fn conn_send<const REC: bool>(
                 let withdrew = crate::tasks::host_input::withdraw_send(u, client, st.id);
                 if withdrew {
                     tasks::check_cancel_for(context, site, task);
-                }
-                #[cfg(feature = "sim-world")]
-                {
-                    let id = client.sim_id();
-                    let kind = if wait {
-                        crate::sim_hooks::CrossingKind::ConnSend(id)
-                    } else {
-                        crate::sim_hooks::CrossingKind::ConnTrySend(id)
-                    };
-                    crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
-                        kind,
-                        Some(id),
-                    ));
                 }
                 continue;
             }
@@ -704,20 +666,6 @@ struct JoinOutcome {
     ended: Ended,
     terms: JoinTerms,
     value: Value,
-    #[cfg(feature = "sim-world")]
-    child_sim_id: crate::sim_hooks::SimUnitId,
-}
-
-#[cfg(feature = "sim-world")]
-pub(super) unsafe fn helper_sim_id(h: *mut HelperH) -> crate::sim_hooks::SimUnitId {
-    // SAFETY: caller pins `h`.
-    match unsafe { &(*h).state } {
-        JoinState::Running(Some(port)) => {
-            crate::sim_hooks::unit_id_for_key(port.key()).unwrap_or_default()
-        }
-        JoinState::Running(None) => crate::sim_hooks::SimUnitId(0),
-        JoinState::Ended(outcome) => outcome.child_sim_id,
-    }
 }
 
 impl crate::unit::ledger::JoinResult for JoinOutcome {
@@ -933,14 +881,6 @@ unsafe fn spawn_unit_inner(
         } else {
             crate::units::spawn_language_job(job);
         }
-        #[cfg(feature = "sim-world")]
-        if crate::sim_hooks::is_active() {
-            let child_id = helper_sim_id(h);
-            crate::sim_hooks::on_crossing(crate::sim_hooks::CrossingPoint::after(
-                crate::sim_hooks::CrossingKind::SpawnUnit(child_id),
-                None,
-            ));
-        }
         #[cfg(all(hirsel_fault_laws, feature = "testing"))]
         // SAFETY: this operation pins its live arguments through the point.
         crate::fault_fixture::hit(crate::fault_fixture::Point::HelperSpawned, context, task, 0);
@@ -967,6 +907,6 @@ use cause::CrossedCause;
 #[path = "units_lang_bench.rs"]
 pub mod bench;
 
-#[cfg(any(feature = "unit-check", feature = "testing"))]
+#[cfg(feature = "unit-check")]
 #[path = "units_lang_hold.rs"]
 pub mod hold;

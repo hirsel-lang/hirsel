@@ -190,15 +190,6 @@ impl Cell {
         })
     }
 
-    #[cfg(feature = "testing")]
-    pub fn exclude_startup_from_test_limit(&mut self) {
-        if self.finish_reservation.is_none()
-            && let Some(payer) = self.funding.take()
-        {
-            payer.refund(charge::CAUSE_CELL);
-        }
-    }
-
     /// The raw aligned owner word at offset 40.
     #[inline]
     pub fn owner_word(&self) -> usize {

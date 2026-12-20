@@ -64,12 +64,6 @@ pub(in crate::tasks) unsafe fn wait_alone(
             if deadline.is_some_and(HostDeadline::expired) {
                 return false;
             }
-            #[cfg(feature = "sim-world")]
-            if crate::sim_hooks::is_active() {
-                // SAFETY: the direct ABI caller pins the registry during this wait.
-                let has_host_io = !files.is_null() && unsafe { (*files).has_waiting() };
-                crate::sim_hooks::on_host_io_wait(has_host_io);
-            }
             crate::units::park(deadline);
             continue;
         }

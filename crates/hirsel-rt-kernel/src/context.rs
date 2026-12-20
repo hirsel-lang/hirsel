@@ -240,9 +240,6 @@ impl Context {
         (self.map_hash_key, self.map_fast_salt, self.map_strong_key)
     }
 
-    pub fn set_map_keys(&mut self, keys: MapKeys) {
-        (self.map_hash_key, self.map_fast_salt, self.map_strong_key) = keys;
-    }
     /// True when this task's own execution has recorded a stop (PACK-13).
     #[inline]
     pub fn pool(&self) -> u64 {
@@ -360,42 +357,6 @@ impl Context {
         std::mem::replace(&mut self.current, next)
     }
 
-    /// Harness-only transfer of an owned descriptor into this run's socket records.
-    /// # Safety
-    /// The fixture runs inside hirsel_core_run, which pins the descriptor registry.
-    #[cfg(feature = "testing")]
-    pub unsafe fn adopt_fixture_socket(&mut self, fd: std::os::fd::OwnedFd) -> u64 {
-        unsafe {
-            (*self.host_files.open())
-                .insert(fd)
-                .unwrap_or_else(|| crate::run_stop::stop_static(b"HostHandles"))
-        }
-    }
-    /// Sets a fixture's program allowance, excluding its original primary
-    /// cell, while preserving the scheduler's payer domain.
-    #[cfg(feature = "testing")]
-    pub fn set_test_available(&mut self, bytes: u64) {
-        if self.task_record.is_some()
-            && let Some(primary) = &mut self.primary
-        {
-            primary.exclude_startup_from_test_limit();
-        }
-        self.current.set_test_available(bytes);
-    }
-
-    #[cfg(feature = "testing")]
-    pub fn set_test_map_key(&mut self, key: &[u8; 16]) {
-        self.set_map_keys(map_keys(key));
-    }
-
-    #[cfg(feature = "testing")]
-    pub fn inject_admission(&mut self, n: usize, later: bool) {
-        self.current.inject(n, later);
-    }
-    #[cfg(feature = "testing")]
-    pub fn admission_attempts(&self) -> usize {
-        self.current.attempts()
-    }
     /// Native emitter pointer to the frozen current-limit prefix. Dereferencing
     /// requires the task-exclusive discipline of the C ABI.
     #[inline(always)]
