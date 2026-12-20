@@ -62,56 +62,214 @@ fn service() -> runner.Service[()] {
     )
 }
 
-fn run(
+fn respond(opcode: u8, take payload: Bytes) -> Result[Bytes, u16] {
+    if opcode != 2 {
+        return Error(1003)
+    }
+    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
+    let input = std.codec.decode(codec, payload) ?=> |_| 1007u16
+    let mut handler = service()
+    let Some(take reply) = runner.dispatch(mut handler, take input)? else {
+        return Error(1013)
+    }
+    let mut out: Bytes = list.new()
+    std.codec.encode(codec, mut out, reply) ?=> |_| 1011u16
+    Ok(take out)
+}
+
+fn session(take job: (Socket, Ip, Tasks, Clock, std.wsock.Config, std.wsock.Pending)) waits {
+    let (take socket, ip, t, c, take config, take slot) = take job
+    let opened = std.wsock.server(take socket, take slot, ip, config, c, host.mono_ns(c))
+    if let Ok(take upgraded) = take opened {
+        result.unwrap(echo.exchange(take upgraded, c, t, config, respond, 1500))
+    }
+}
+
+fn sessions(take job: (Listener, Tasks, Clock, u64, u64, u64)) waits {
+    let (take l, t, c, idle, count, limit) = take job
+    let mut listener = take l
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.max_frame = limit
+    config.idle_ms = idle
+    config.close_ms = 500
+    config.assembly_ms = 1500
+    let pool = result.unwrap(std.wsock.pending(config))
+    let mut active: List[Task[()]] = list.new()
+    for _ in 0u64 .. count {
+        let (take socket, peer) = result.unwrap(host.accept(mut listener, Never))
+        let slot = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+        let job = (take socket, peer.ip, t, c, clone(config), take slot)
+        list.push(mut active, task.spawn(t, bytes (16777216 + 16 * limit), take job, session))
+    }
+    while let Some(take child) = list.pop(mut active) {
+        result.unwrap(task.join(take child))
+    }
+}
+
+fn start_session(t: Tasks, n: Net, c: Clock, idle: u64, count: u64) -> (Task[()], Addr) waits {
+    start_with_limit(t, n, c, idle, count, 262144)
+}
+
+fn start_with_limit(
+    t: Tasks,
     n: Net,
-    tasks: Tasks,
-    clock: Clock,
-    out: Stdout,
-    take config: runner.WireConfig,
-) -> Result[(), Exit] waits {
-    let mut c = take config
-    c.n_pool = 16777216u64
-    let listener = match host.listen(n, std.net.localhost(0u16), 128u16) {
-        Ok((take l, address)) => {
-            let mut line = string.from("listening ")
-            string.push(mut line, "\(address.port)\n")
-            let _ = stdout.write(out, line)
-            take l
-        },
-        Error(_) => return Error(Exit(status: 1u8)),
-    }
-    let mail = result.unwrap(runner.mailbox(64u64, RowsOnly))
-    let to_publisher = runner.post(mail)
-    let result = runner.serve_wire(
-        take listener,
-        tasks,
-        clock,
-        to_publisher,
-        c,
-        16u64,
-        list.new(),
-        0u64,
-        service,
-        fn(
-            mut context: (),
-            take plan: runner.ServiceAllocation,
-        ) -> Result[runner.ServicePlan, u16] {
-            Error(1013u16)
-        },
-    )
-    match result {
-        Ok(()) => Ok(()),
-        Error(_) => Error(Exit(status: 1u8))
-    }
+    c: Clock,
+    idle: u64,
+    count: u64,
+    limit: u64,
+) -> (Task[()], Addr) waits {
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let h = task.spawn(t, bytes 201326592, (take listener, t, c, idle, count, limit), sessions)
+    (take h, address)
 }
 
-pub fn main(n: Net, tasks: Tasks, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
-    run(n, tasks, clock, out, runner.wire_defaults(65536u64, std.http_origin.native_origin()))
+fn reset() -> Bytes {
+    let mut reply = std.list.filled(36, 0u8)
+    reply[0] = 8
+    take reply
 }
 
-pub fn idle(n: Net, tasks: Tasks, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
-    let mut config = runner.wire_defaults(65536u64, std.http_origin.native_origin())
-    config.socket.idle_ms = 100u64
-    config.socket.close_ms = 500u64
-    run(n, tasks, clock, out, take config)
+fn hello(n: Net, c: Clock, address: Addr) -> Peer waits {
+    let mut demand = std.list.filled(28, 0u8)
+    demand[8] = 1
+    list.put_word_le(mut demand, 0xffffffffu32)
+    let mut p = upgrade(n, c, address, frame(0x82, demand))
+    expect(mut p.input, after(c, 5000), 2, reset())
+    take p
+}
+
+// Send(7, None, arg) returns one Done. The 48-byte Batch envelope and
+// 32-byte Returned row header leave exactly this much of the wire limit.
+fn max_batch(limit: u32) -> (Bytes, Bytes) {
+    let length = limit - 80
+    let arg = std.list.filled(int.widen(length), b'a')
+    let mut request: Bytes = list.new()
+    for word in [10u32, 7u32, 0u32, length] {
+        list.put_word_le(mut request, word)
+    }
+    list.append(mut request, arg)
+    let mut batch = std.list.filled(60, 0u8)
+    batch[0] = 6
+    batch[28] = 1
+    batch[40] = 7
+    batch[48] = 2
+    list.put_word_le(mut batch, length)
+    list.append(mut batch, arg)
+    list.append(mut batch, std.list.filled(16, 0u8))
+    assert(list.len(batch) == int.widen(limit))
+    (frame(0x82, request), take batch)
+}
+
+fn unsubscribe(id: u32) -> Bytes {
+    let mut data: Bytes = list.new()
+    list.put_word_le(mut data, 3u32)
+    list.put_word_le(mut data, id)
+    frame(0x82, data)
+}
+
+@test
+fn loopback_stalled_upgrade_allows_tail_dispatch_and_pong(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_session(t, n, c, 30000, 2)
+    let mut stalled = dial(n, c, address)
+    send(mut stalled, b"GET", b"")
+    let mut p = upgrade(n, c, address, unsubscribe(7))
+    expect(mut p.input, after(c, 5000), 2, reset())
+    send(mut p, frame(0x89, b"p"), b"")
+    expect(mut p.input, after(c, 5000), 10, b"p")
+    close_peer(take p, c)
+    let _ = take stalled
+    result.unwrap(task.join(take h))
+}
+
+@test
+fn loopback_max_batch_before_close_drains_input(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_session(t, n, c, 30000, 1)
+    let mut p = upgrade(n, c, address, b"")
+    let (take request, take batch) = max_batch(262144)
+    let mut tail = frame(0x88, normal())
+    list.append(mut tail, std.list.filled(65536, b'x'))
+    send(mut p, request, tail)
+    let mut r = half_close(take p)
+    host.sleep_until(c, host.mono_ns(c) + 100000000)
+    expect(mut r, after(c, 5000), 2, batch)
+    expect(mut r, after(c, 5000), 8, normal())
+    expect_eof(mut r, c)
+    result.unwrap(task.join(take h))
+}
+
+@test
+fn loopback_service_close_stays_ahead_of_late_ping(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_session(t, n, c, 30000, 1)
+    let mut p = upgrade(n, c, address, b"")
+    let (take request, take batch) = max_batch(262144)
+    let mut tail = frame(0x82, std.list.filled(32, 0u8))
+    list.append(mut tail, frame(0x89, b"late"))
+    send(mut p, request, tail)
+    host.sleep_until(c, host.mono_ns(c) + 100000000)
+    expect(mut p.input, after(c, 5000), 2, batch)
+    acknowledge(take p, c, 1013)
+    result.unwrap(task.join(take h))
+}
+
+@test
+fn loopback_session_strict_close_codes(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_session(t, n, c, 30000, 3)
+    acknowledge(upgrade(n, c, address, frame(0x82, b"\x08\x00\x00\x00")), c, 1007)
+    acknowledge(upgrade(n, c, address, frame(0x82, std.list.filled(32, 0u8))), c, 1013)
+    acknowledge(upgrade(n, c, address, frame(0x81, b"hello")), c, 1003)
+    result.unwrap(task.join(take h))
+}
+
+@test
+fn loopback_idle_ping_then_going_away(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_session(t, n, c, 100, 1)
+    let mut p = upgrade(n, c, address, b"")
+    expect(mut p.input, after(c, 5000), 9, b"")
+    acknowledge(take p, c, 1001)
+    result.unwrap(task.join(take h))
+}
+
+@test
+fn loopback_incomplete_message_has_absolute_deadline(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_session(t, n, c, 30000, 1)
+    let mut p = hello(n, c, address)
+    let start = host.mono_ns(c)
+    send(mut p, frame(2, b"abc"), b"")
+    for ms in [500u64, 1000u64] {
+        host.sleep_until(c, start + ms * 1000000)
+        send(mut p, frame(0x89, b"p"), b"")
+        expect(mut p.input, after(c, 5000), 10, b"p")
+    }
+    expect(mut p.input, after(c, 5000), 8, b"\x03\xe9")
+    let elapsed = host.mono_ns(c) - start
+    assert(elapsed >= 1500000000 && elapsed < 2300000000)
+    result.unwrap(task.join(take h))
+}
+
+@test
+fn loopback_blocked_write_deadline(t: Tasks, n: Net, c: Clock) waits {
+    // A series of smaller frames can block exactly between writes. Use one
+    // Batch larger than the TCP window so expiry must preserve a strict prefix.
+    let (take h, address) = start_with_limit(t, n, c, 30000, 1, 8388608)
+    let mut p = hello(n, c, address)
+    let (take request, take batch) = max_batch(8388608)
+    let start = host.mono_ns(c)
+    send(mut p, request, b"")
+    result.unwrap(host.recv_ready(mut p.input, after(c, 5000)))
+    result.unwrap(task.join(take h))
+    let elapsed = host.mono_ns(c) - start
+    assert(elapsed >= 1500000000 && elapsed < 3000000000)
+    let until = after(c, 3000)
+    assert(exact(mut p.input, 2, until) == b"\x82\x7f")
+    let length: u64 = list.word_be(exact(mut p.input, 8, until), 0)
+    assert(length == list.len(batch))
+    let mut data: Bytes = list.with_capacity(length)
+    loop {
+        let left = length - list.len(data)
+        assert(left > 0)
+        if result.unwrap(host.recv_bounded(mut p.input, mut data, left, until)) == 0 {
+            break
+        }
+    }
+    assert(!list.is_empty(data) && std.list.starts_with(batch, data))
 }

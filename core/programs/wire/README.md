@@ -1,30 +1,26 @@
 # WebSocket protocol fixtures
 
-The fixtures are the `core/programs` workspace member `wire` (`hirsel.hcfg`).
-`wire_build.py` builds entries with `hirsel build core/programs/wire --libraries
-core` from the current checkout, adding each entry’s grants and
-a 256 MiB logical root for the echo fixtures. The finish laws use a loopback
-peer in the test process and need no separately built fixture.
+The `wire` member of the `core/programs` workspace contains native TCP
+loopback laws and the echo, admission and migration executables. The laws
+bind `127.0.0.1:0` and exchange real WebSocket frames using an independent
+byte-level peer. Run them with a toolchain matching the checkout.
 
 ```sh
-hirsel test tools/tests/wire-finish --all --filter wire_finish_ --frozen \
+hirsel test core/programs/wire --libraries core -j 2 --all --filter loopback_ \
+  --package-store core/vendor --frozen --grant Tasks --grant Clock --grant Net --grant Random
+hirsel test tools/tests/wire-finish --all --filter wire_finish_ --frozen -j 2 \
   --backend direct --grant Tasks --grant Clock --grant Net --test-timeout 10
 python3 tools/tests/wire_build.py \
   --compiler <hirsel> --backend direct --output /tmp/wire-fixtures
-python3 tools/tests/wire_wsock.py \
-  --echo /tmp/wire-fixtures/main-direct \
-  --client /tmp/wire-fixtures/client_probe-direct \
-  --idle-echo /tmp/wire-fixtures/idle_probe-direct
 python3 tools/tests/wire_autobahn.py \
   --echo /tmp/wire-fixtures/main-direct --reports /tmp/wire-autobahn
 ```
 
-Each test script starts and stops only its own direct children. The loopback fixtures
-use kernel-assigned ports and report their bound port to the checks. The echo
-check runs two copies together and checks which process owns each connection.
-Its test-only accept4 interposer reduces
-the accepted socket's send buffer to force real prefix sends and blocked output.
-The protocol endpoint and normal provider retain their normal socket options.
+The laws check two simultaneous listeners, the exact upgrade response, Bearer
+credentials, fresh client challenges, masking, frame order and expiry. The blocked-write
+law raises the frame limit to 8 MiB for one Batch that exceeds the TCP send
+window. It waits for server completion before reading, then checks the exact
+partial prefix through EOF.
 
 The echo endpoint accepts text and binary at `/hirsel`. Its protocol-suite
 configuration sets max_frame to 16 MiB and the reader reservation to 96 MiB.
@@ -43,16 +39,11 @@ sections are excluded.
 The `--compiler` run uses `sudo -n nsenter` to run the echo inside a private
 Docker network namespace. The manual `--echo` command above uses host networking.
 
-W3b's dormant runner session has a service fixture in `session.hirsel`. Build it
-with the same compiler, runtime and linker, using `wire_build.py --session-only
---backend direct`. It listens on loopback under a 64 MiB
-logical root. Run `wire_wsock.py --session <output>/session-direct` for
-concurrent upgrades, strict Frame decoding, blocked output and bounded Close.
-Add `--idle-session <output>/session-idle-direct` to check idle Ping and Close.
-`--session-codes-only` selects just the text and idle Close-code cases.
-Its test service returns deterministic Batches and Resets and refuses Hello;
-the production service is exercised by the W3c fixture below.
-
+The test service in `session.hirsel` runs the runner Frame codec and
+`runner.dispatch` on the same socket loop as the echo. Its responses are
+deterministic Batches, Resets and service refusals. The independent peer
+checks the bytes, including the 256 KiB boundary. The separate admission
+fixture exercises the full runner listener, Store, owner faults and CLI.
 
 W3c's `admission.hirsel` starts the shared ingress policy and real store head.
 Build with `wire_build.py --admission-only` and run `wire_admission.py --server

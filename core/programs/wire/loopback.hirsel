@@ -1,0 +1,135 @@
+// Independent RFC 6455 peer. Keep the protocol oracle separate from std.wsock.
+fn request() -> Bytes {
+    b"GET /hirsel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: hirsel.17\r\n"
+}
+
+fn switch() -> Bytes {
+    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+}
+
+fn protocol() -> Bytes {
+    b"\r\nSec-WebSocket-Protocol: hirsel.17\r\n\r\n"
+}
+
+fn normal() -> Bytes {
+    b"\x03\xe8"
+}
+
+type Peer {
+    input: ReadHalf,
+    output: WriteHalf,
+    clock: Clock,
+}
+
+fn after(c: Clock, ms: u64) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn dial(n: Net, c: Clock, address: Addr) -> Peer waits {
+    let socket = result.unwrap(host.connect(n, address, after(c, 5000)))
+    assert(result.unwrap(net.peer_addr(socket)) == address)
+    let (take r, take w) = net.split(take socket)
+    Peer(input: take r, output: take w, clock: c)
+}
+
+fn send(mut peer: Peer, first: Bytes, second: Bytes) waits {
+    let deadline = after(peer.clock, 8000)
+    result.unwrap(std.net.send_all(mut peer.output, first, second, deadline))
+}
+
+fn exact(mut r: ReadHalf, size: u64, until: Until) -> Bytes waits {
+    let mut out: Bytes = list.with_capacity(size)
+    assert(result.unwrap(std.net.read_exact(mut r, mut out, size, until)))
+    take out
+}
+
+fn head(mut peer: Peer) -> Bytes waits {
+    // Leave all bytes following the terminator for the frame parser.
+    let deadline = after(peer.clock, 5000)
+    let mut out: Bytes = list.new()
+    while !std.list.ends_with(out, b"\r\n\r\n") {
+        assert(list.len(out) < 8192)
+        assert(result.unwrap(std.net.read_exact(mut peer.input, mut out, 1, deadline)))
+    }
+    take out
+}
+
+fn frame(first: u8, payload: Bytes) -> Bytes {
+    let size = list.len(payload)
+    let mut out: Bytes = list.with_capacity(size + 14)
+    list.push(mut out, first)
+    if size < 126 {
+        list.push(mut out, 128u8 | int.truncate(size))
+    } else if size < 65536 {
+        list.push(mut out, 254)
+        list.put_word_be(mut out, int.truncate::[u64, u16](size))
+    } else {
+        list.push(mut out, 255)
+        list.put_word_be(mut out, size)
+    }
+    // A zero masking key is legal and leaves the hand-built payload visible.
+    list.put_word_le(mut out, 0u32)
+    list.append(mut out, payload)
+    take out
+}
+
+fn expect(mut input: ReadHalf, until: Until, opcode: u8, payload: Bytes) waits {
+    let header = exact(mut input, 2, until)
+    assert(header[0] == (128u8 | opcode))
+    let n = list.len(payload)
+    if n < 126 {
+        assert(int.widen(header[1]) == n)
+    } else if n < 65536 {
+        assert(header[1] == 126)
+        let size: u16 = list.word_be(exact(mut input, 2, until), 0)
+        assert(int.widen(size) == n)
+    } else {
+        assert(header[1] == 127)
+        let size: u64 = list.word_be(exact(mut input, 8, until), 0)
+        assert(size == n)
+    }
+    assert(exact(mut input, n, until) == payload)
+}
+
+fn expect_eof(mut input: ReadHalf, c: Clock) waits {
+    let mut scratch: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut input, mut scratch, 1, after(c, 5000))) == 0)
+}
+
+fn upgrade(n: Net, c: Clock, address: Addr, tail: Bytes) -> Peer waits {
+    let mut p = dial(n, c, address)
+    let mut request = request()
+    list.append(mut request, b"\r\n")
+    send(mut p, request, tail)
+    let response = head(mut p)
+    assert(std.list.starts_with(response, b"HTTP/1.1 101 "))
+    assert(
+        std.list.find_slice(response, b"\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+            != None,
+    )
+    assert(std.list.find_slice(response, b"\r\nSec-WebSocket-Protocol: hirsel.17\r\n") != None)
+    take p
+}
+
+fn half_close(take p: Peer) -> ReadHalf {
+    let Peer(input: take r, ..) = take p
+    take r
+}
+
+fn close_peer(take p: Peer, c: Clock) waits {
+    let mut peer = take p
+    send(mut peer, frame(0x88, normal()), b"")
+    let mut r = half_close(take peer)
+    expect(mut r, after(c, 5000), 8, normal())
+    expect_eof(mut r, c)
+}
+
+fn acknowledge(take p: Peer, c: Clock, code: u16) waits {
+    let mut peer = take p
+    let mut payload: Bytes = list.new()
+    list.put_word_be(mut payload, code)
+    expect(mut peer.input, after(c, 5000), 8, payload)
+    send(mut peer, frame(0x88, payload), b"")
+    let mut r = half_close(take peer)
+    expect_eof(mut r, c)
+}

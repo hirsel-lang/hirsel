@@ -7,20 +7,11 @@ its manifest, so this script names only entries, limits and grants.
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
-
-# Each mode: its executables (output stem, entry), logical root limit and Net grant.
-MODES = {
-    'default': ([('main', 'echo/main'), ('client_probe', 'echo/client_probe'),
-                 ('idle_probe', 'echo/idle_probe')],
-                268435456, 'Net=Listen 127.0.0.0/8 0-65535;Connect 127.0.0.0/8 0-65535'),
-    'session': ([('session', 'session/main'), ('session-idle', 'session/idle')],
-                67108864, 'Net=Listen 127.0.0.0/8 0-65535'),
-    'admission': ([('admission', 'admission/main')], 1610612736, 'Net=Listen 127.0.0.0/8 0-65535'),
-    'migration': ([('migration', 'migration/main')], 1610612736, 'Net=Listen 127.0.0.0/8 0-65535'),
-}
 
 
 def main():
@@ -28,53 +19,50 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path)
     parser.add_argument('--fault-install', type=Path,
-                        help='private installation for the socket and admission laws')
+                        help='private installation for admission outcome faults')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--backend', choices=['direct'], required=True)
     parser.add_argument('--release', action='store_true')
     parser.add_argument('--cc', type=Path)
-    parser.add_argument('--session-only', action='store_true')
-    parser.add_argument('--admission-only', action='store_true')
-    parser.add_argument('--migration-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--admission-only', action='store_const', dest='fixture', const='admission')
+    mode.add_argument('--migration-only', action='store_const', dest='fixture', const='migration')
     parser.add_argument('--libraries', type=Path, default=ROOT / 'core',
                         help='library root whose programs/wire is built (default: the checkout)')
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    mode = ('migration' if args.migration_only else 'admission' if args.admission_only
-            else 'session' if args.session_only else 'default')
-    entries, limit, net = MODES[mode]
-    if mode == 'migration':
+    name = args.fixture or 'main'
+    entry = 'echo' if name == 'main' else name
+    limit = 268435456 if name == 'main' else 1610612736
+    libraries = args.libraries.resolve()
+    stem = f'{name}-{args.backend}'
+    fault = args.fault_install and name == 'admission'
+    compiler = args.fault_install / 'hirsel' if fault else args.compiler
+    command = [str(compiler.resolve()), 'build', 'programs/wire',
+               '--libraries', str(libraries), '--source-core', '--package-store', str(libraries / 'vendor'),
+               '--entry', f'hirsel.ai/wire@1/{entry}/main', '--backend', args.backend,
+               '--set', f'build.root_limit={limit}', '--grant', 'Clock', '--grant', 'Tasks',
+               '--grant', 'Net=Listen 127.0.0.1/32 0-65535', '--json']
+    if not fault:
+        if args.runtime:
+            command.extend(['--runtime', str(args.runtime.resolve())])
+        if args.cc:
+            command.extend(['--cc', str(args.cc.resolve())])
+    if name != 'migration':
+        command.extend(['--grant', 'Stdout'])
+    if name != 'main':
+        command.extend(['--grant', 'Random', '--grant', 'Telemetry'])
+    if name == 'migration':
         (output / 'migration-store').mkdir(exist_ok=True)
-    libraries = args.libraries.absolute()
-    for name, entry in entries:
-        stem = f'{name}-{args.backend}'
-        fault = args.fault_install and name in ('main', 'idle_probe', 'session', 'session-idle', 'admission')
-        compiler = args.fault_install / 'hirsel' if fault else args.compiler
-        command = [str(compiler.resolve()), 'build', str(libraries / 'programs/wire'),
-                   '--libraries', str(libraries), '--source-core',
-                   '--entry', 'hirsel.ai/wire@1/' + entry, '--backend', args.backend,
-                   '--set', f'build.root_limit={limit}', '--grant', 'Clock', '--grant', net,
-                   '--json', '-o', str(output / stem)]
-        if not fault:
-            if args.runtime:
-                command.extend(['--runtime', str(args.runtime.resolve())])
-            if args.cc:
-                command.extend(['--cc', str(args.cc.resolve())])
-        if name in ('main', 'idle_probe', 'session', 'session-idle', 'admission'):
-            command.extend(['--grant', 'Stdout'])
-        if name != 'client_probe':
-            command.extend(['--grant', 'Tasks'])
-        if name in ('client_probe', 'admission'):
-            command.extend(['--grant', 'Random'])
-        if name in ('admission', 'migration'):
-            command.extend(['--grant', 'Telemetry'])
-        if mode == 'migration':
-            command.extend(['--grant', 'Random', '--grant', 'Process', '--grant', 'Stderr',
-                            '--dir', str(output / 'migration-store')])
-        if args.release:
-            command.append('--release')
-        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+        command.extend(['--grant', 'Process', '--grant', 'Stderr', '--dir', str(output / 'migration-store')])
+    if args.release:
+        command.append('--release')
+    # Direct emits beneath its working directory. Publish only a verified executable.
+    with TemporaryDirectory(prefix='wire-build-', dir=libraries) as scratch:
+        artifact = Path(scratch) / stem
+        command.extend(['-o', str(artifact.relative_to(libraries))])
+        result = subprocess.run(command, cwd=libraries, capture_output=True, text=True)
         (output / (stem + '.json')).write_text(result.stdout)
         (output / (stem + '.stderr')).write_text(result.stderr)
         # A request-record hit reports linked: false; its executable is still at -o.
@@ -82,13 +70,14 @@ def main():
             envelope = json.loads(result.stdout)
             report = envelope['result']
             built = (report.get('accepted') is True and envelope.get('error') is None
-                     and report['native']['executable'] == str(output / stem))
+                     and (libraries / report['native']['executable']) == artifact)
         except (ValueError, AttributeError, KeyError, TypeError):
             built = False
-        if result.returncode or not built or not (output / stem).is_file():
+        if result.returncode or not built or not artifact.is_file():
             print(result.stdout + result.stderr)
             return 1
-        print(output / stem, flush=True)
+        shutil.copy2(artifact, output / stem)
+    print(output / stem, flush=True)
     return 0
 
 

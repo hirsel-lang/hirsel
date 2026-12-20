@@ -58,11 +58,13 @@ fn close_code(code: u16) -> std.websocket.Control {
     payload
 }
 
-fn echo(
+pkg fn exchange(
     take upgraded: std.wsock.Upgraded,
     clock: Clock,
     tasks: Tasks,
     config: std.wsock.Config,
+    respond: fn(u8, take Bytes) -> Result[Bytes, u16],
+    write_ms: u64,
 ) -> Result[(), std.wsock.Error] waits {
     let std.wsock.Upgraded(
         reader: input,
@@ -84,7 +86,7 @@ fn echo(
         clock: clock,
         config: clone(config),
     )
-    let mut child = task.spawn(tasks, bytes 100663296, take reading, reader)
+    let mut child = task.spawn(tasks, bytes (6 * config.max_frame), take reading, reader)
     let mut alarm: Option[Task[()]] = None
     let mut closing = false
     let mut closed = false
@@ -92,6 +94,7 @@ fn echo(
     let mut closing_frame = false
     let mut ping = false
     let mut close: Option[std.websocket.Control] = None
+    let mut write_end = 0u64
     let mut held: Option[(u8, Bytes)] = None
     loop {
         match std.wsock.due(mut time, host.mono_ns(clock)) {
@@ -173,6 +176,12 @@ fn echo(
                     closing = true
                 }
             },
+            Some(Failed(Protocol(code))) => {
+                reader_done = true
+                std.wsock.closing(mut time, host.mono_ns(clock), false)
+                close = Some(close_code(code))
+                closing = true
+            },
             Some(Failed(_)) => {
                 reader_done = true;
                 break
@@ -208,8 +217,18 @@ fn echo(
                 } else if !closing {
                     match replace(mut held, None) {
                         Some((opcode, take payload_bytes)) => {
-                            std.wsock.encode(mut output, mut frame, true, opcode, payload_bytes)?
-                            true
+                            match respond(opcode, take payload_bytes) {
+                                Ok(take reply) => {
+                                    std.wsock.encode(mut output, mut frame, true, opcode, reply)?
+                                    true
+                                },
+                                Error(code) => {
+                                    std.wsock.closing(mut time, host.mono_ns(clock), false)
+                                    close = Some(close_code(code))
+                                    closing = true
+                                    false
+                                },
+                            }
                         },
                         None => false
                     }
@@ -218,11 +237,23 @@ fn echo(
                 }
             }
             if encoded {
-                let _ = std.wsock.stage(mut writer, take frame)
+                result.unwrap(std.wsock.stage(mut writer, take frame))
+                write_end = std.clock.deadline_after_ms(host.mono_ns(clock), write_ms)
             }
         }
         if !std.wsock.drained(writer) {
-            match std.wsock.flush(mut writer, mut output, std.wsock.until(time, clock, Never)) {
+            // The reader can report Close while a prefix is blocked. Revisit
+            // its inbox without extending the original frame's write deadline.
+            let now = host.mono_ns(clock)
+            if now >= write_end {
+                break
+            }
+            let poll = order.min(write_end, std.clock.deadline_after_ms(now, 50))
+            match std.wsock.flush(
+                mut writer,
+                mut output,
+                std.wsock.until(time, clock, At(clock, poll)),
+            ) {
                 Ok(done) => if done && closing_frame {
                     std.wsock.close_sent(mut time)
                     closed = true
@@ -270,26 +301,17 @@ fn echo(
     Ok(())
 }
 
-fn announce(out: Stdout, port: u16) waits {
-    let mut line = string.from("listening ")
-    string.push(mut line, "\(port)\n")
-    let _ = stdout.write(out, line)
+fn reflect(opcode: u8, take payload: Bytes) -> Result[Bytes, u16] {
+    Ok(take payload)
 }
 
-fn serve(
-    n: Net,
+pkg fn serve(
+    take listener: Listener,
     clock: Clock,
     tasks: Tasks,
-    out: Stdout,
     config: std.wsock.Config,
 ) -> Result[(), std.wsock.Error] waits {
     let pool = std.wsock.pending(config)?
-    let listened = host.listen(n, std.net.localhost(0u16), 128)
-    let (listener, address) = match listened {
-        Ok(take pair) => take pair,
-        Error(e) => return Error(Network(e))
-    }
-    announce(out, address.port)
     let mut accepting = take listener
     loop {
         let accepted = host.accept(mut accepting, Never)
@@ -309,7 +331,7 @@ fn serve(
         }
         match std.wsock.server(take socket, take slot, peer.ip, config, clock, now) {
             Ok(take upgraded) => {
-                let _ = echo(take upgraded, clock, tasks, config)
+                let _ = exchange(take upgraded, clock, tasks, config, reflect, 30000)
             },
             Error(_) => {}
         }
@@ -319,96 +341,7 @@ fn serve(
 pub fn main(n: Net, clock: Clock, tasks: Tasks, out: Stdout) -> Result[(), std.wsock.Error] waits {
     let mut config = std.wsock.defaults(std.http_origin.native_origin())
     config.max_frame = 16777216
-    serve(n, clock, tasks, out, config)
-}
-
-pub fn idle_probe(
-    n: Net,
-    clock: Clock,
-    tasks: Tasks,
-    out: Stdout,
-) -> Result[(), std.wsock.Error] waits {
-    let mut config = std.wsock.defaults(std.http_origin.native_origin())
-    config.max_frame = 16777216
-    config.idle_ms = 250
-    serve(n, clock, tasks, out, config)
-}
-
-pub fn client_probe(
-    n: Net,
-    clock: Clock,
-    random: Random,
-    a: Args,
-) -> Result[(), std.wsock.Error] waits {
-    let arg = option.unwrap(args.get(a, 0u64))
-    let wide = result.unwrap(std.int.parse_uint(arg, 10u32))
-    if wide == 0u64 || wide > 65535u64 {
-        return Error(Protocol(1002u16))
-    }
-    let port: u16 = int.truncate(wide)
-    let socket = match host.connect(
-        n,
-        std.net.localhost(port),
-        At(clock, host.mono_ns(clock) + 5000000000),
-    ) {
-        Ok(take s) => take s,
-        Error(e) => return Error(Network(e))
-    }
-    let mut authority = string.from("localhost:")
-    string.push(mut authority, arg)
-    let (take socket_read, take socket_write) = net.split(take socket)
-    let connected = std.wsock.client(
-        take socket_read,
-        take socket_write,
-        string.as_bytes(authority),
-        "/hirsel",
-        std.wsock.defaults(std.http_origin.native_origin()),
-        clock,
-        random,
-        None,
-    )?
-    let std.wsock.Connected(
-        reader: input,
-        writer: output,
-        outgoing: encoding,
-        timers: time,
-    ) = take connected
-    let mut receiving = take input
-    let mut writing = take output
-    let mut encoder = take encoding
-    let mut timer = take time
-    std.wsock.welcomed(mut timer)
-    for opcode in 2 .. 11u8 {
-        if opcode != 2 && opcode != 9 && opcode != 10 {
-            continue
-        }
-        let payload = string.as_bytes("abc")
-        let mut frame: Bytes = list.new()
-        std.wsock.encode(mut encoder, mut frame, true, opcode, payload)?
-        let _ = std.wsock.stage(mut writing, take frame)
-        while !std.wsock.flush(mut writing, mut encoder, std.wsock.until(timer, clock, Never))? {}
-        if opcode != 10 {
-            match std.wsock.read(mut receiving, std.wsock.until(timer, clock, Never))? {
-                Message(b) => if b != payload {
-                    return Error(Protocol(1002))
-                },
-                Pong(c) => if c.len != 3 || c.data[0] != b'a' || c.data[2] != b'c' {
-                    return Error(Protocol(1002))
-                },
-                _ => return Error(Protocol(1002))
-            }
-        }
-    }
-    let payload = close_code(1000)
-    let mut b: Bytes = list.new()
-    std.websocket.control(payload, mut b)
-    let mut frame: Bytes = list.new()
-    std.wsock.encode(mut encoder, mut frame, true, 8, b)?
-    let _ = std.wsock.stage(mut writing, take frame)
-    std.wsock.closing(mut timer, host.mono_ns(clock), false)
-    while !std.wsock.flush(mut writing, mut encoder, std.wsock.until(timer, clock, Never))? {}
-    match std.wsock.read(mut receiving, std.wsock.until(timer, clock, Never))? {
-        Closed(_) => Ok(()),
-        _ => Error(Protocol(1002))
-    }
+    let (take listener, address) = host.listen(n, std.net.localhost(0), 128) ?=> Network
+    let _ = stdout.write(out, "listening \(address.port)\n")
+    serve(take listener, clock, tasks, config)
 }

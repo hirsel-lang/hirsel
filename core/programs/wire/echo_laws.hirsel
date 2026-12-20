@@ -1,0 +1,261 @@
+fn run_echo(take job: (Listener, Clock, Tasks, std.wsock.Config)) waits {
+    let (take listener, c, t, take config) = take job
+    result.unwrap(echo.serve(take listener, c, t, config))
+}
+
+fn start_echo(t: Tasks, n: Net, c: Clock, idle: u64) -> (Task[()], Addr) waits {
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.max_frame = 16777216
+    config.close_ms = 1000
+    config.upgrade_ms = 1000
+    config.idle_ms = idle
+    let h = task.spawn(t, bytes 150994944, (take listener, c, t, take config), run_echo)
+    (take h, address)
+}
+
+fn stop(take server: Task[()]) waits {
+    let Error(Cancelled(_)) = std.task.cancel_join(take server) else {
+        fail("listener exited before cancellation")
+    }
+}
+
+@test
+fn loopback_independent_echoes_preserve_upgrade_tail(t: Tasks, n: Net, c: Clock) waits {
+    let (take a, first) = start_echo(t, n, c, 30000)
+    let (take b, second) = start_echo(t, n, c, 30000)
+    assert(first.port != second.port)
+    let mut p = upgrade(n, c, first, frame(0x82, b"first"))
+    let mut q = upgrade(n, c, second, frame(0x82, b"second"))
+    expect(mut q.input, after(c, 5000), 2, b"second")
+    expect(mut p.input, after(c, 5000), 2, b"first")
+    close_peer(take p, c)
+    close_peer(take q, c)
+    stop(take a)
+    stop(take b)
+}
+
+@test
+fn loopback_close_drains_unread_input(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_echo(t, n, c, 30000)
+    let mut p = upgrade(n, c, address, b"")
+    send(mut p, frame(0x88, normal()), std.list.filled(65536, b'x'))
+    let mut r = half_close(take p)
+    expect(mut r, after(c, 5000), 8, normal())
+    expect_eof(mut r, c)
+    stop(take h)
+}
+
+@test
+fn loopback_blocked_echo_precedes_pong(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_echo(t, n, c, 30000)
+    let mut p = upgrade(n, c, address, b"")
+    // Exceed the loopback send queue without requiring a private socket interposer.
+    let payload = std.list.filled(8388608, b'a')
+    send(mut p, frame(0x82, payload), frame(0x89, b"p"))
+    result.unwrap(host.recv_ready(mut p.input, after(c, 5000)))
+    host.sleep_until(c, host.mono_ns(c) + 100000000)
+    expect(mut p.input, after(c, 8000), 2, payload)
+    expect(mut p.input, after(c, 5000), 10, b"p")
+    close_peer(take p, c)
+    stop(take h)
+}
+
+fn assert_release(n: Net, c: Clock, address: Addr, start: u64) waits {
+    let probe = upgrade(n, c, address, b"")
+    let elapsed = host.mono_ns(c) - start
+    assert(elapsed >= 900000000 && elapsed < 3000000000)
+    close_peer(take probe, c)
+}
+
+@test
+fn loopback_local_close_releases_unresponsive_peer(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_echo(t, n, c, 30000)
+    let mut p = upgrade(n, c, address, b"")
+    let start = host.mono_ns(c)
+    send(mut p, frame(0x83, b""), b"")
+    expect(mut p.input, after(c, 5000), 8, b"\x03\xea")
+    expect_eof(mut p.input, c)
+    assert_release(n, c, address, start)
+    let _ = take p
+    stop(take h)
+}
+
+@test
+fn loopback_peer_close_bounds_blocked_flush(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_echo(t, n, c, 30000)
+    let mut p = upgrade(n, c, address, b"")
+    send(mut p, frame(0x82, std.list.filled(8388608, b'a')), frame(0x88, normal()))
+    result.unwrap(host.recv_ready(mut p.input, after(c, 5000)))
+    assert_release(n, c, address, host.mono_ns(c))
+    let _ = take p
+    stop(take h)
+}
+
+@test
+fn loopback_incomplete_upgrade_releases_listener(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_echo(t, n, c, 30000)
+    let mut p = dial(n, c, address)
+    let start = host.mono_ns(c)
+    send(mut p, b"GET /hirsel HTTP/1.1\r\n", b"")
+    expect_eof(mut p.input, c)
+    assert_release(n, c, address, start)
+    stop(take h)
+}
+
+@test
+fn loopback_completed_fragments_renew_idle(t: Tasks, n: Net, c: Clock) waits {
+    let (take h, address) = start_echo(t, n, c, 250)
+    let mut p = upgrade(n, c, address, frame(1, b"a"))
+    for byte in b"bcdef" {
+        host.sleep_until(c, host.mono_ns(c) + 100000000)
+        send(mut p, frame(0, [byte]), b"")
+    }
+    send(mut p, frame(0x80, b"g"), b"")
+    expect(mut p.input, after(c, 5000), 1, b"abcdefg")
+    close_peer(take p, c)
+    stop(take h)
+}
+
+fn read_credential(take job: (Listener, Clock)) -> Option[Bytes] waits {
+    let (take source, c) = take job
+    let mut listener = take source
+    let (take socket, peer) = result.unwrap(host.accept(mut listener, after(c, 5000)))
+    let config = std.wsock.defaults(std.http_origin.native_origin())
+    let pool = result.unwrap(std.wsock.pending(config))
+    let slot = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+    let opened = result
+        .unwrap(std.wsock.server(take socket, take slot, peer.ip, config, c, host.mono_ns(c)))
+    let std.wsock.Upgraded(credential: take token, pending: take pending, ..) = take opened
+    std.wsock.hello_accepted(take pending)
+    take token
+}
+
+@test
+fn loopback_bearer_upgrade_delivers_exact_credential(t: Tasks, n: Net, c: Clock) waits {
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let h = task.spawn(t, bytes 8388608, (take listener, c), read_credential)
+    let mut p = dial(n, c, address)
+    send(mut p, request(), b"Authorization: Bearer 00010203ff\r\n\r\n")
+    assert(std.list.starts_with(head(mut p), b"HTTP/1.1 101 "))
+    assert(result.unwrap(task.join(take h)) == Some(b"Bearer 00010203ff"))
+}
+
+fn client(take job: (Socket, Addr, Clock, Random)) -> Result[(), std.wsock.Error] waits {
+    let (take socket, address, clock, random) = take job
+    let authority = "localhost:\(address.port)"
+    let (take socket_read, take socket_write) = net.split(take socket)
+    let connected = std.wsock.client(
+        take socket_read,
+        take socket_write,
+        string.as_bytes(authority),
+        "/hirsel",
+        std.wsock.defaults(std.http_origin.native_origin()),
+        clock,
+        random,
+        None,
+    )?
+    let std.wsock.Connected(
+        reader: input,
+        writer: output,
+        outgoing: encoding,
+        timers: time,
+    ) = take connected
+    let mut receiving = take input
+    let mut writing = take output
+    let mut encoder = take encoding
+    let mut timer = take time
+    std.wsock.welcomed(mut timer)
+    for opcode in 2 .. 11u8 {
+        if opcode != 2 && opcode != 9 && opcode != 10 {
+            continue
+        }
+        let payload = string.as_bytes("abc")
+        let mut frame: Bytes = list.new()
+        std.wsock.encode(mut encoder, mut frame, true, opcode, payload)?
+        let _ = std.wsock.stage(mut writing, take frame)
+        while !std.wsock.flush(mut writing, mut encoder, std.wsock.until(timer, clock, Never))? {}
+        if opcode != 10 {
+            match std.wsock.read(mut receiving, std.wsock.until(timer, clock, Never))? {
+                Message(b) => if opcode != 2 || b != payload {
+                    return Error(Protocol(1002))
+                },
+                Pong(
+                    c,
+                ) => if opcode != 9
+                    || c.len != 3
+                    || c.data[0] != b'a'
+                    || c.data[1] != b'b'
+                    || c.data[2] != b'c' {
+                    return Error(Protocol(1002))
+                },
+                _ => return Error(Protocol(1002))
+            }
+        }
+    }
+    let b = normal()
+    let mut frame: Bytes = list.new()
+    std.wsock.encode(mut encoder, mut frame, true, 8, b)?
+    let _ = std.wsock.stage(mut writing, take frame)
+    std.wsock.closing(mut timer, host.mono_ns(clock), false)
+    while !std.wsock.flush(mut writing, mut encoder, std.wsock.until(timer, clock, Never))? {}
+    match std.wsock.read(mut receiving, std.wsock.until(timer, clock, Never))? {
+        Closed(_) => Ok(()),
+        _ => Error(Protocol(1002))
+    }
+}
+
+fn masked(mut p: Peer, tag: u8, data: Bytes) waits {
+    let deadline = after(p.clock, 5000)
+    let header = exact(mut p.input, 6, deadline)
+    assert(header[0] == tag && int.widen(header[1]) == 128 + list.len(data))
+    let payload = exact(mut p.input, list.len(data), deadline)
+    for i in 0u64 .. list.len(data) {
+        assert((payload[i] ^ header[2 + i % 4]) == data[i])
+    }
+}
+
+fn handshake(t: Tasks, n: Net, c: Clock, random: Random) -> Bytes waits {
+    let (take l, address) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let mut listener = take l
+    let socket = result.unwrap(host.connect(n, address, after(c, 5000)))
+    let expected = result.unwrap(net.local_addr(socket))
+    let job = task.spawn(t, bytes 8388608, (take socket, address, c, random), client)
+    let incoming = result.unwrap(std.net.accept_from(mut listener, expected, after(c, 5000)))
+    let (take r, take w) = net.split(take incoming)
+    let mut peer = Peer(input: take r, output: take w, clock: c)
+    let request = head(mut peer)
+    assert(std.list.starts_with(request, b"GET /hirsel HTTP/1.1\r\n"))
+    assert(std.list.find_slice(request, b"Sec-WebSocket-Protocol: hirsel.17, hirsel\r\n") != None)
+    let field = b"\r\nSec-WebSocket-Key: "
+    let start = option.unwrap(std.list.find_slice(request, field)) + list.len(field)
+    assert(std.list.starts_with_at(request, start + 24, b"\r\n"))
+    let mut key = clone(list.slice(request, start, start + 24))
+    let mut nonce: Bytes = list.new()
+    assert(std.base64.decode(mut nonce, key) && list.len(nonce) == 16)
+    list.append(mut key, b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let digest = std.sha1.hash(key)
+    let mut response = switch()
+    std.base64.encode_bytes(mut response, inline.as_list(digest))
+    list.append(mut response, protocol())
+    send(mut peer, response, b"\x82\x03abc")
+    masked(mut peer, 0x82, b"abc")
+    masked(mut peer, 0x89, b"abc")
+    send(mut peer, b"\x8a\x03abc", b"")
+    masked(mut peer, 0x8a, b"abc")
+    masked(mut peer, 0x88, normal())
+    send(mut peer, b"\x88\x02\x03\xe8", b"")
+    result.unwrap(result.unwrap(task.join(take job)))
+    take nonce
+}
+
+@test
+fn loopback_client_random_challenge_and_four_masked_frames(
+    t: Tasks,
+    n: Net,
+    c: Clock,
+    random: Random,
+) waits {
+    let first = handshake(t, n, c, random)
+    assert(first != handshake(t, n, c, random))
+}

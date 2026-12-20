@@ -117,10 +117,10 @@ children, flushes Close through the writer, then cancels and joins the children
 at expiry. A validated peer Close plus a flushed Close completes immediately.
 After the reader returns ownership, wsock.finish calls net.finish with the same absolute deadline. It shuts down output and drains raw input before final TCP close, preserving the flushed Close when input remains unread. At deadline, cancellation and joins release any children still holding halves.
 
-`core/programs/wire/echo.hirsel` is the text/binary protocol endpoint on loopback
-18089. Its Autobahn configuration uses a 16 MiB frame cap and a 96 MiB reader reservation, bounds its notice channel at one item,
-and cancels and joins its reader and close timer. Its client_probe entry is an
-independent entropy/handshake/masking fixture against port 18090. The echo's
+`core/programs/wire/echo.hirsel` is the text/binary protocol endpoint on an ephemeral
+loopback port. Its Autobahn configuration uses a 16 MiB frame cap and a 96 MiB reader reservation, bounds its notice channel at one item,
+and cancels and joins its reader and close timer. The native loopback laws check the client challenge,
+handshake and masks against an independent TCP peer. The echo's
 protocol upgrade releases pending admission immediately; it has no runner Hello.
 The runner default remains 256 KiB, including its 1009-above-cap law. The protocol suite uses the explicitly configured 16 MiB cap.
 
@@ -136,7 +136,7 @@ complete message. The reader records this as activity and continues assembly;
 it does not decode or publish an application message. A partial frame alone
 never renews idle. Timers use checked absolute timestamp arithmetic; an
 unrepresentable deadline raises Overflow rather than silently shortening the
-configured duration. The idle_probe fixture uses a 250 ms interval to qualify
+configured duration. The fragmented-message loopback law uses a 250 ms interval to qualify
 fragment activity against real sockets.
 
 The in-process Dialer carries WebSocket bytes on two bounded connections

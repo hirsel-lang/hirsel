@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """W3c laws over real sockets, with independent codec and store-version oracles."""
 import argparse
+import base64
 from contextlib import contextmanager
 import hashlib
 import json
@@ -17,7 +18,83 @@ import time
 import traceback
 
 from wire_process import accept_from, start_listening, stop_process
-from wire_wsock import REQUEST, connect, credential_env, frame, head, read_frame, upgrade_request, upgrade_response, wait_ready
+
+
+KEY = b'dGhlIHNhbXBsZSBub25jZQ=='
+GUID = b'258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+REQUEST = (b'GET /hirsel HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n'
+           b'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+           b'Sec-WebSocket-Key: ' + KEY + b'\r\nSec-WebSocket-Protocol: hirsel.17\r\n\r\n')
+
+
+def upgrade_request(credential):
+    """REQUEST carrying a credential: it rides the upgrade (RUNNER-SPEC "Upgrade credential"),
+    and the fixture reads a wire token as hex of the credential bytes."""
+    return REQUEST[:-2] + b'Authorization: Bearer ' + credential.hex().encode() + b'\r\n\r\n'
+
+
+def credential_env(credential):
+    """Hex-encoded Bearer token for --credential-env matching upgrade_request."""
+    return credential.hex().encode().hex()
+
+
+def exact(s, count):
+    result = b''
+    while len(result) != count:
+        part = s.recv(count - len(result))
+        if not part:
+            raise AssertionError(f'EOF with {count-len(result)} bytes missing')
+        result += part
+    return result
+
+
+def head(s):
+    # Read exactly the HTTP head, leaving read-ahead frame bytes in the socket.
+    result = b''
+    while not result.endswith(b'\r\n\r\n'):
+        result += exact(s, 1)
+        assert len(result) <= 8192
+    return result
+
+
+def frame(opcode, payload=b'', masked=True):
+    count = len(payload)
+    size = (bytes([count]) if count < 126 else b'\x7e' + struct.pack('!H', count)
+            if count < 65536 else b'\x7f' + struct.pack('!Q', count))
+    # An all-zero mask is legal RFC input and keeps the hand oracle direct.
+    return bytes([128 | opcode, size[0] | (128 if masked else 0)]) + size[1:] + (b'\0'*4 if masked else b'') + payload
+
+
+def read_frame(s, masked=False):
+    opcode, size = exact(s, 2)
+    assert opcode & 0x70 == 0 and opcode & 0x80
+    assert bool(size & 128) == masked
+    count = size & 127
+    if count == 126:
+        count = struct.unpack('!H', exact(s, 2))[0]
+    elif count == 127:
+        count = struct.unpack('!Q', exact(s, 8))[0]
+    mask = exact(s, 4) if masked else b'\0'*4
+    payload = exact(s, count)
+    return opcode & 15, bytes(x ^ mask[i % 4] for i, x in enumerate(payload))
+
+
+def connect(port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.settimeout(8)
+    s.connect(('127.0.0.1', port))
+    return s
+
+
+def upgrade_response(request):
+    key = next(line.split(b':', 1)[1].strip() for line in request.split(b'\r\n')
+               if line.lower().startswith(b'sec-websocket-key:'))
+    assert len(base64.b64decode(key, validate=True)) == 16
+    assert b'Sec-WebSocket-Protocol: hirsel.17' in request
+    accept = base64.b64encode(hashlib.sha1(key + GUID).digest())
+    return (b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+            b'Sec-WebSocket-Accept: ' + accept + b'\r\nSec-WebSocket-Protocol: hirsel.17\r\n\r\n')
 
 
 def u32(n):
@@ -957,7 +1034,6 @@ def main():
         global PORT
         process, PORT = start_listening(args.server, name, str(TEST_BIRTH), fault=fault)
         try:
-            wait_ready(process, PORT)
             TRACE.clear()
             CASES[name]()
             if name == 'welcome_with_small_budget':

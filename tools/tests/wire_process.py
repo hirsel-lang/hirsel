@@ -13,7 +13,7 @@ import threading
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from loopback_peer import accept_from as accept_from, owned_by as owned_by
+from loopback_peer import accept_from as accept_from
 
 
 def in_docker_loopback(image, argv=None):
@@ -46,12 +46,10 @@ def read_port(process, timeout=8):
 
 
 class WireController:
-    def __init__(self, outcome):
+    def __init__(self):
         self.socket, peer = socket.socketpair()
         self.socket.settimeout(8)
-        self.outcome = outcome
-        operation = 12 if outcome else 11
-        self.plan = struct.pack('<4sQBBH', b'HFL1', secrets.randbits(64) or 1, operation, operation, 1)
+        self.plan = struct.pack('<4sQBBH', b'HFL1', secrets.randbits(64) or 1, 12, 12, 1)
         with peer:
             self.fd = fcntl.fcntl(peer, fcntl.F_DUPFD_CLOEXEC, 32)
         self.socket.sendall(self.plan)
@@ -73,12 +71,12 @@ class WireController:
                     assert (result, detail, written) == (-1, errno.EPIPE, 0)
                     cuts.append(connection)
             assert accepted, 'no verified TCP accept'
-            assert len(cuts) == int(self.outcome), cuts
+            assert len(cuts) == 1, cuts
 
 
 def start_listening(path, *args, env=None, stderr=subprocess.PIPE, fault=None):
     command = [str(Path(path).resolve())]
-    controller = WireController(outcome=fault == 'outcome') if fault else None
+    controller = WireController() if fault else None
     if controller:
         command.append(f'--hirsel-fault-wire={controller.fd}')
     try:

@@ -4,8 +4,8 @@
 The oracle is the pinned independent suite's own per-case verdicts: every case's
 `behavior` and `behaviorClose` must be OK or INFORMATIONAL (no FAILED, NON-STRICT or
 UNIMPLEMENTED), and every requested case pattern must produce at least one verdict.
-With --compiler, the script builds the LLVM echo from this checkout first (as
-//:core-wire-autobahn does); --echo runs an echo built elsewhere.
+With --compiler, the script builds the Direct echo from this checkout first.
+Use --echo to run an echo built elsewhere.
 """
 import argparse
 from collections import Counter
@@ -18,7 +18,6 @@ import sys
 import tempfile
 
 from wire_process import in_docker_loopback, start_listening, stop_process
-from wire_wsock import wait_ready
 
 TESTS = Path(__file__).resolve().parent
 IMAGE = 'crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074'
@@ -85,7 +84,6 @@ def run(echo, reports, groups, resume):
     with (reports/'endpoint.stderr').open('wb') as errors:
         endpoint, port = start_listening(echo, stderr=errors)
         try:
-            wait_ready(endpoint, port)
             for index, cases in enumerate(groups):
                 found = run_group(port, reports/str(index), cases, resume, network)
                 summary.extend(found)
@@ -107,7 +105,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--echo', type=Path, help='a built echo/main executable')
-    source.add_argument('--compiler', type=Path, help='build the LLVM echo with this hirsel first')
+    source.add_argument('--compiler', type=Path, help='build the Direct echo with this hirsel first')
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--reports', type=Path, help='keep reports here (default: a removed temporary directory)')
     parser.add_argument('--cases', action='append', help='suite case patterns; default sections 1-7 and 9')
