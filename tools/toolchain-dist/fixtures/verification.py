@@ -14,7 +14,6 @@ def run_driver():
         work = scratch / 'work'
         work.mkdir()
         shutil.copytree(DIST / 'ready', scratch / 'ready')
-        profiles = []
         env = dict(PATH='/usr/bin:/bin', HOME=str(work), TMPDIR=str(work), GIT_CONFIG_NOSYSTEM='1')
         os.environ['HIRSEL_BIN'] = env['HIRSEL_BIN'] = str(Path(compiler).resolve())
         env.update({k: os.environ[k] for k in ('HIRSEL_CACHE_DIR', 'HIRSEL_CONFIG_EXPORTER') if os.getenv(k)})
@@ -23,9 +22,6 @@ def run_driver():
             env.update(PATH=str(tree / 'bin') + os.pathsep + os.defpath,
                        GIT_EXEC_PATH=str(tree / 'libexec/git-core'),
                        GIT_TEMPLATE_DIR=str(tree / 'share/git-core/templates'))
-        for role in ('AUTHOR', 'COMMITTER'):
-            env[f'GIT_{role}_NAME'] = 'Fixture'
-            env[f'GIT_{role}_EMAIL'] = 'fixture@example.invalid'
         if selection and any(name.startswith('catalog') for name in selection[0].split(',')):
             release = Path(os.environ['HIRSEL_RELEASE_TOOL']).resolve(strict=True)
             env['HIRSEL_RELEASE_TOOL'] = str(release)
@@ -37,32 +33,18 @@ def run_driver():
             env['FIXTURE_VERIFY'] = str(hcfg.verifier())
         if not selection or any(name.startswith('build_') for name in selection[0].split(',')):
             env['FIXTURE_IMAGES'] = str(build_api()['release_images'](scratch))
-        bindings = ','.join(f'("{k}",Fixed({json.dumps(v)}))' for k, v in env.items())
-        commands = {
-            'fixture': f'[[Lit("-I"),Lit("-B"),Lit({json.dumps(str(SCRIPT))}),Rest]]',
-            'git': '[[Lit("-C"),Lit("origin"),Rest],'
-                   '[Lit("-C"),Lit(".local/share/hirsel-canary/checkout"),Lit("rev-parse"),Lit("HEAD")]]',
-            'tar': '[[Lit("-xzf"),Lit("three"),Lit("-C"),Lit("unsealed")]]',
-            'chmod': '[[Lit("755"),Any],[Lit("660"),Any],[Lit("600"),Any],[Lit("700"),Any],[Lit("555"),Any]]',
-            'ln': '[[Lit("-s"),Lit("ld.lld"),Lit("prefix/bin/ld")],'
-                  '[Lit("hirsel"),Lit("original")],[Lit("other"),Lit("kit/file")],'
-                  '[Lit("-s"),Lit("../other"),Lit("kit/link")],'
-                  '[Lit("-s"),Lit("../hirsel"),Lit("input/bin/hirsel")]]',
-        }
+        tools = {name: shutil.which(name, path=env['PATH']) for name in ('git', 'tar', 'chmod', 'ln')}
+        tools['fixture'] = sys.executable
         if 'HIRSEL_RELEASE_TOOL' in env:
-            commands['release'] = '[[Lit("authorize"),Rest],[Lit("check-core"),Rest],[Lit("sign-record"),Rest],' \
-                                  '[Lit("verify-record"),Rest],[Lit("sign-pointer"),Rest]]'
-        for name, arguments in commands.items():
-            tool = {'fixture': sys.executable, 'release': env.get('HIRSEL_RELEASE_TOOL')}.get(name)
-            tool = tool or shutil.which(name, path=env['PATH'])
+            tools['release'] = env['HIRSEL_RELEASE_TOOL']
+        images = {}
+        for name, tool in tools.items():
             path = Path(tool).resolve(strict=True)
             with path.open('rb') as stream:
-                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-            profiles.append(f'("{name}",Profile(image:{json.dumps(str(path))},sha256:"{digest}",'
-                            f'argv0:{json.dumps(str(path))},args:{arguments},env:[{bindings}],'
-                            f'dirs:[("work",{json.dumps(str(work))})]))')
-        (scratch / 'exec.hcfg').write_text('exec_v1.Policy(profiles:[' + ','.join(profiles) + '])\n')
-        grant = 'exec.hcfg ' + ','.join(commands)
+                images[name] = dict(path=str(path), sha256=hashlib.file_digest(stream, 'sha256').hexdigest())
+        plan = hcfg.verify('fixture-profiles', script=str(SCRIPT), work=str(work), env=env, images=images)
+        (scratch / 'exec.hcfg').write_text(plan['policy'])
+        grant = plan['grant']
         subprocess.run([compiler, 'build', 'ready', '--frozen', '--grant', 'Tasks', '--grant', 'Stderr',
                         '--grant', 'Stdout', '--grant', 'Exec=' + grant, '--dir', work, '-o', 'check'],
                        cwd=scratch, check=True)
