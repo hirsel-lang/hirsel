@@ -22,3 +22,5 @@ echo "RFC 5869, QUIC, ML-KEM-768, TLS, grant refusals and host dispatch passed"
 "${runner[@]}" ./grants
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/directory.c" runtime.a -pthread -Wl,-z,noexecstack -o directory
 "${runner[@]}" ./directory
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/resolve.c" runtime.a -pthread -ldl -Wl,-z,noexecstack,--wrap=dlopen -o resolve
+"${runner[@]}" ./resolve

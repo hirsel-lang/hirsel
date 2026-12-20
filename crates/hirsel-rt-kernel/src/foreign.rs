@@ -7,6 +7,10 @@ use hirsel_core_layout::abi_layout::{
     self, FOREIGN_RESULT_F32 as RESULT_F32, FOREIGN_RESULT_F64 as RESULT_F64,
 };
 
+use std::collections::BTreeMap;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::Mutex;
+
 pub mod contained;
 pub mod handles;
 pub mod helpers;
@@ -241,15 +245,53 @@ impl Run {
     }
 }
 
-const NAN32: u32 = 0x7fc0_0000;
-const NAN64: u64 = 0x7ff8_0000_0000_0000;
-
-fn is_nan32(bits: u32) -> bool {
-    bits & 0x7fff_ffff > 0x7f80_0000
-}
-
-fn is_nan64(bits: u64) -> bool {
-    bits & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000
+/// Resolve an admitted native import. Published handles outlive all call sites.
+/// # Safety
+/// The running context and non-null C strings are pinned for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hirsel_core_foreign_resolve(
+    context: *mut Context,
+    library: *const c_char,
+    name: *const c_char,
+    _version: *const c_char,
+) -> *mut c_void {
+    static LIBS: Mutex<BTreeMap<CString, usize>> = Mutex::new(BTreeMap::new());
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller pins the strings and each cached handle owns a loader reference.
+    unsafe {
+        crate::process::deny_describe_capability(context);
+        let mut handle = libc::RTLD_DEFAULT;
+        if !library.is_null() {
+            let path = CStr::from_ptr(library);
+            let lock = || LIBS.lock().unwrap_or_else(|e| e.into_inner());
+            let cached = lock().get(path).copied();
+            if let Some(address) = cached {
+                handle = address as *mut c_void;
+            } else {
+                // Constructors and destructors may call back into the resolver.
+                let opened = libc::dlopen(library, libc::RTLD_NOW | libc::RTLD_LOCAL);
+                if opened.is_null() {
+                    return opened;
+                }
+                let mut libs = lock();
+                if let Some(&address) = libs.get(path) {
+                    handle = address as *mut c_void;
+                    drop(libs);
+                    libc::dlclose(opened);
+                } else {
+                    libs.insert(path.to_owned(), opened as usize);
+                    handle = opened;
+                }
+            }
+        }
+        #[cfg(target_env = "gnu")]
+        if !_version.is_null() {
+            return libc::dlvsym(handle, name, _version);
+        }
+        libc::dlsym(handle, name)
+    }
 }
 
 /// Enter a bounded, non-suspending C call on this worker's host stack.
@@ -297,17 +339,13 @@ pub unsafe extern "C" fn hirsel_core_foreign_wait(
             return 1;
         }
         let run = &*(*context).foreign.cast::<Run>();
-        let outcome = run.pool(0).call(
-            context,
-            Invocation {
-                thunk,
-                args,
-                result_tag,
-                handles: None,
-            },
-            true,
-            site,
-        );
+        let call = Invocation {
+            thunk,
+            args,
+            result_tag,
+            handles: None,
+        };
+        let outcome = run.pool(0).call(context, call, true, site);
         if outcome.status == 0 {
             result.write(outcome.value);
         }
@@ -429,18 +467,13 @@ impl Run {
         // Keep the sole argument and kind table pinned through the cleanup.
         unsafe {
             if handles.prepare(context, 0) == 0 {
-                self.perform(
-                    context,
-                    Invocation {
-                        thunk: kind.release,
-                        args: argument.as_mut_ptr(),
-                        handles: Some(handles),
-                        result_tag: 0,
-                    },
-                    (kind.interface, kind.waits),
-                    false,
-                    0,
-                );
+                let call = Invocation {
+                    thunk: kind.release,
+                    args: argument.as_mut_ptr(),
+                    handles: Some(handles),
+                    result_tag: 0,
+                };
+                self.perform(context, call, (kind.interface, kind.waits), false, 0);
             }
         }
     }
@@ -572,13 +605,8 @@ pub unsafe extern "C" fn hirsel_core_foreign_call(
             result_tag: call.result_tag,
             handles: Some(handles),
         };
-        let outcome = run.perform(
-            context,
-            invocation,
-            (call.interface, call.waits),
-            cancellable,
-            site,
-        );
+        let lane = (call.interface, call.waits);
+        let outcome = run.perform(context, invocation, lane, cancellable, site);
         if outcome.status == 0 {
             result.write(outcome.value);
         } else if outcome.status != 1 {
@@ -612,20 +640,13 @@ pub unsafe fn refuse(context: *mut Context, site: u64, status: u8) -> u8 {
 /// # Safety
 /// The current task owns its prepaid cause cell.
 pub unsafe fn fail(context: *mut Context, site: u64, text: &'static [u8]) {
+    let message = cause::StringMessage {
+        data: text.as_ptr().cast_mut(),
+        len: text.len() as u64,
+        capacity: 0,
+    };
     // SAFETY: the literal lends a permanent String carrier to the cause.
-    unsafe {
-        crate::causes::record(
-            &mut *context,
-            cause::Cause::fail(
-                cause::StringMessage {
-                    data: text.as_ptr().cast_mut(),
-                    len: text.len() as u64,
-                    capacity: 0,
-                },
-                site,
-            ),
-        );
-    }
+    unsafe { crate::causes::record(&mut *context, cause::Cause::fail(message, site)) };
 }
 
 /// The caller is already on a host or helper stack.
@@ -633,6 +654,8 @@ pub unsafe fn fail(context: *mut Context, site: u64, text: &'static [u8]) {
 /// # Safety
 /// As hirsel_core_foreign_stack, with at least 1 MiB of stack available.
 pub unsafe fn invoke(thunk: Thunk, args: *mut u64, result: u8) -> u64 {
+    const NAN32: u32 = 0x7fc0_0000;
+    const NAN64: u64 = 0x7ff8_0000_0000_0000;
     // SAFETY: the checked thunk and pinned arguments are the caller's contract.
     let bits = unsafe {
         hs_fp_reset();
@@ -642,8 +665,8 @@ pub unsafe fn invoke(thunk: Thunk, args: *mut u64, result: u8) -> u64 {
     };
     // Classify the raw bits so a signaling NaN cannot set FP status again.
     match result {
-        RESULT_F32 if is_nan32(bits as u32) => u64::from(NAN32),
-        RESULT_F64 if is_nan64(bits) => NAN64,
+        RESULT_F32 if bits & 0x7fff_ffff > 0x7f80_0000 => u64::from(NAN32),
+        RESULT_F64 if bits & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000 => NAN64,
         _ => bits,
     }
 }

@@ -24,7 +24,7 @@ const STANDALONE: Role = Role::DirectLayout { standalone: true };
 mod exec;
 
 /// The shared runtime surface exported by both Linux startup objects.
-const EXPORTS: [&str; 68] = [
+const EXPORTS: [&str; 71] = [
     "hirsel_core_alloc",
     "hirsel_core_cancel",
     "hirsel_core_cause_next",
@@ -38,6 +38,9 @@ const EXPORTS: [&str; 68] = [
     "hirsel_core_exec_spawn",
     "hirsel_core_exec_wait",
     "hirsel_core_fail_causes",
+    "hirsel_core_foreign_call",
+    "hirsel_core_foreign_cleanup",
+    "hirsel_core_foreign_resolve",
     "hirsel_core_frame_admit",
     "hirsel_core_frame_refund",
     "hirsel_core_free",
@@ -273,8 +276,7 @@ fn native_kit_shell_image_real_shell_binds_admits_and_accepts_a_plan_at_its_wind
     let bytes = shell_bytes(X86);
     let shell = read_shell_image(X86, &bytes).unwrap();
     assert_eq!(shell.image, digest(&bytes));
-    let exports: Vec<&str> = shell.exports.iter().map(String::as_str).collect();
-    assert_eq!(exports, EXPORTS);
+    assert!(shell.exports.iter().map(String::as_str).eq(EXPORTS));
     assert_eq!(
         &bytes[usize::try_from(shell.patchable[0].start).unwrap()..][..16],
         X86_64_ENTRY_STUB
@@ -468,10 +470,7 @@ fn native_kit_cross_target_uses_its_own_provider_and_shell() {
     );
     let bytes = shell_bytes(ARM);
     let shell = read_shell_image(ARM, &bytes).unwrap();
-    assert_eq!(
-        shell.exports.iter().map(String::as_str).collect::<Vec<_>>(),
-        EXPORTS
-    );
+    assert!(shell.exports.iter().map(String::as_str).eq(EXPORTS));
     let kit = admitted.target.unwrap();
     let verified = validate_target_shell(&shell, &kit, &plan(&shell)).unwrap();
     assert_eq!(verified.target(), ARM);
@@ -559,15 +558,9 @@ fn native_kit_producer_rechecks_the_selected_engine_file() {
     supplied
         .inputs
         .insert(selected, path(X86, KitInput::Engine(Engine::Wasm)));
+    let wrong = read(&supplied).unwrap();
     assert_eq!(
-        admit_edge(
-            role,
-            X86,
-            ARM,
-            &pins,
-            &read(&supplied).unwrap(),
-            Some(&target)
-        ),
+        admit_edge(role, X86, ARM, &pins, &wrong, Some(&target)),
         Err(KitRefusal::Inventory {
             side: Side::Producer
         })
@@ -691,15 +684,12 @@ fn arm_shell_checks_branch_window_entry_alignment_and_loader_pages() {
 fn task_shell_requires_the_live_abi_before_placement() {
     use hirsel_rt_host::native_kit::{Grant, GrantSet};
     let bases = Path::new("../..").join(std::env::var_os("HIRSEL_BASE_SHELLS").unwrap());
-    for (target, triple) in [
-        (X86, "x86_64-unknown-linux-gnu"),
-        (ARM, "aarch64-unknown-linux-gnu"),
-    ] {
+    for target in [X86, ARM] {
         let bytes = shell_bytes(target);
         let shell = read_shell_image(target, &bytes).unwrap();
         let kit = admitted(&shell);
         let layout = plan(&shell);
-        let base = std::fs::read(bases.join(triple).join("hirsel-target-shell")).unwrap();
+        let base = std::fs::read(bases.join(target.triple()).join("hirsel-target-shell")).unwrap();
         let base = read_shell_image(target, &base).unwrap();
         assert_ne!(base.abi, shell.abi);
         assert_ne!(base.digest(), shell.digest());
@@ -776,6 +766,9 @@ fn task_shell_rejects_stale_signatures_and_context_offsets_at_inventory() {
             "channel_new ChannelNew(ctx,u64,Value,u64)",
             "isolate_catch IsolateCatch(ctx)",
             "data_decode u8(ctx,ptr,ptr,u64,u64,u64,u64,u64,u64,u64,u64,u64,ptr,u64)",
+            "foreign_call u8(ctx,ptr,ptr,ptr,u64)",
+            "foreign_cleanup void(ctx,ptr,ptr,u64)",
+            "foreign_resolve ptr(ctx,ptr,ptr,ptr)",
             "host_dir_entry Outcome(ctx,u8,u64,ptr,ptr,u64)",
             "host_dir_restrict Outcome(ctx,u64,u8,u64)",
         ] {

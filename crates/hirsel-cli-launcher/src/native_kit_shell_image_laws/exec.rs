@@ -4,12 +4,7 @@ use super::*;
 
 fn exec_bytes(target: Target) -> Vec<u8> {
     let dir = Path::new("../..").join(std::env::var_os("HIRSEL_EXEC_SHELLS").unwrap());
-    let triple = if target == X86 {
-        "x86_64-unknown-linux-gnu"
-    } else {
-        "aarch64-unknown-linux-gnu"
-    };
-    std::fs::read(dir.join(triple).join("hirsel-target-shell")).unwrap()
+    std::fs::read(dir.join(target.triple()).join("hirsel-target-shell")).unwrap()
 }
 
 const OBJECT: &str = "hirsel_core_os_exec_ops";
@@ -36,16 +31,13 @@ fn exec_shell_requires_the_exact_relro_pair_and_loader_writes() {
         assert_eq!((binding.slot, binding.object), (slot, object));
         assert_eq!(binding.relative, if target == X86 { 8 } else { 1027 });
         let table = address("__hirsel_atom_host_imports");
+        assert_eq!(slot, table + 8 * EXPORTS.len() as u64);
         let rela = offset(".rela.dyn");
         let rows = (rela..rela + section(".rela.dyn").size() as usize).step_by(24);
         let row = |site| rows.clone().find(|&at| word(at) == site).unwrap();
         let other = rows
             .clone()
-            .find(|&at| {
-                word(at) != object
-                    && word(at) != slot
-                    && !(table..table + 8 * 68).contains(&word(at))
-            })
+            .find(|&at| word(at) != object && !(table..=slot).contains(&word(at)))
             .unwrap();
         let ph = |kind: u32| {
             (0..usize::from(u16::from_le_bytes(bytes[56..58].try_into().unwrap())))
@@ -153,10 +145,8 @@ fn exec_shell_pins_the_variant_but_refuses_placement() {
         let mut supplied = inventory(STANDALONE, Side::Target, target);
         bind_target_shell(&mut supplied, &shell).unwrap();
         let pins = edge(STANDALONE, &producer, &supplied);
-        let kit = admit_edge(STANDALONE, X86, target, &pins, &producer, Some(&supplied))
-            .unwrap()
-            .target
-            .unwrap();
+        let admit = |pins, kit| admit_edge(STANDALONE, X86, target, pins, &producer, Some(kit));
+        let kit = admit(&pins, &supplied).unwrap().target.unwrap();
         let mut layout = plan(&shell);
         let mut old = shell.descriptor.clone();
         old.abi = live.abi;
@@ -164,23 +154,13 @@ fn exec_shell_pins_the_variant_but_refuses_placement() {
         prior.inputs.insert(KitInput::TargetShell, old.digest());
         let old_pins = edge(STANDALONE, &producer, &prior);
         assert_eq!(
-            admit_edge(
-                STANDALONE,
-                X86,
-                target,
-                &old_pins,
-                &producer,
-                Some(&supplied)
-            ),
+            admit(&old_pins, &supplied),
             Err(KitRefusal::Inventory { side: Side::Target })
         );
-        let stale = admit_edge(STANDALONE, X86, target, &old_pins, &producer, Some(&prior))
-            .unwrap()
-            .target
-            .unwrap();
+        let stale = admit(&old_pins, &prior).unwrap().target.unwrap();
         let expected = match target {
-            X86 => "4e7bab64ada40b3590f02ea21942766f58422e840e8b6ba055de91eeab06141e",
-            _ => "2c132ea0820d51a94c6c5fa6ed8acc759c7b4fe9236aabf8a1402c29f45ba0b7",
+            X86 => "d45152b0b72059b94796dbe08e22967b900a9c691c8bdd67c59b7f78c03ebe4c",
+            _ => "f24f7d110eb58723cf75c6786cb1f7b9711efae4cc073c546276d0d087ea02e4",
         };
         assert_eq!(hex(&shell.abi), expected);
         assert_eq!(shell.exports, live.exports);

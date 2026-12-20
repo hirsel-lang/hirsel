@@ -19,8 +19,8 @@ from tools.compiler_cycle.seed import package_units
 HERE = Path(__file__).resolve().parent
 COMPILER = HERE.parents[1] / "compiler"
 ABIS = (
-    "4e7bab64ada40b3590f02ea21942766f58422e840e8b6ba055de91eeab06141e",
-    "2c132ea0820d51a94c6c5fa6ed8acc759c7b4fe9236aabf8a1402c29f45ba0b7",
+    "d45152b0b72059b94796dbe08e22967b900a9c691c8bdd67c59b7f78c03ebe4c",
+    "f24f7d110eb58723cf75c6786cb1f7b9711efae4cc073c546276d0d087ea02e4",
 )
 
 
