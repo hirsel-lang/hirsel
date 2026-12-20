@@ -16,8 +16,14 @@ Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
 OpenSSL 3 development files and LLD. Set `LLD_DIR` to the directory containing
 `ld.lld` if needed. Keep the output directory relative to the checkout so
 the [native test driver](../hirsel-native-tests/README.md) can read it.
-Build the [runtime test driver](../README.md#runtime-test-driver) for TLS.
-Build the dispatch launcher and driver once for all targets.
+The build wrapper bootstraps the [Hirsel builder](../hirsel-native-tests/direct_build.hirsel)
+and launcher from the checkout. The [Linux linker](../hirsel-native-tests/direct_linux.hirsel)
+checks the slot signatures, symbol tables, link maps and startup refusal
+for each shell. The build directory may also be an absolute path outside
+the checkout when only the shells are needed.
+
+For qualification, build the [runtime test driver](../README.md#runtime-test-driver)
+for TLS and the dispatch launcher and driver below once for all targets.
 
 ```sh
 shells=runtime/hirsel-direct-shells
@@ -33,6 +39,19 @@ cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o 
 "$d/launch" "$d/driver" "$out" observation x86_64
 "$runner/host" "$runner/driver" tls "$out"
 "$d/launch" "$d/driver" "$out" linkage x86_64
+```
+
+For builds that modify the assembled sources, use the native driver
+with an existing work directory. The private fault fixtures replace
+selected functions between assembly and linking. Pass an absolute path
+to `ld.lld` when compiling all four units into `runtime.o` in one step.
+
+```sh
+"$d/launch" "$d/driver" "$d" components "$work" --assemble linux-x86_64
+# After compiling the modified units and combining them into runtime.o
+"$d/launch" "$d/driver" "$d" link "$work" x86_64 "${LLD_DIR:-/usr/lib/llvm-21/bin}"
+# Or build runtime.o from unmodified sources
+"$d/launch" "$d/driver" "$d" components "$work" "$out/rt-build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" x86_64
 ```
 
 The [dispatch driver](../hirsel-native-tests/direct.hirsel) checks the
@@ -82,7 +101,7 @@ install -m400 "$linux_arm64_sim" "$arm/tasks-shell"
 chmod 400 "$arm/descriptor"
 ```
 
-For Darwin use the output of `darwin.sh` below, the original Zig stub
+For Darwin use the [Darwin ARM64 build](#darwin-arm64) below, the original Zig stub
 pinned in `tools/native-toolchain/native.lock.json`, and the host
 `static_lld` from `tools/native-toolchain/llvm-23.lock`. The stage includes
 the Sim archive, both import stubs and the verified Linux linker.
@@ -149,14 +168,14 @@ linux_arm=target/direct-aarch64
 ## Darwin ARM64
 
 Use the native builder from the Linux build above, a current Hirsel compiler
-and an arm64 macOS 26 libSystem text stub. The cross-link needs LLVM tools
-and `ld64.lld-21`. The build calls the driver's `darwin-link` mode
-in the output directory. Set `HIRSEL_NATIVE_TESTS` to the absolute directory
-containing `launch` and `driver` if they are outside `target/runtime-laws`.
+and an absolute path to an arm64 macOS 26 libSystem text stub. The cross-link
+needs LLVM tools and `ld64.lld-21`. The [Darwin builder](../hirsel-native-tests/direct_darwin.hirsel)
+runs the same checks as `darwin-link` in the output directory.
 
 ```sh
 (cd compiler && "$cli" build hirsel-compiler -o shell-compiler)
-"$shells/darwin.sh" "$out/mac" "$out/rt-build" compiler/shell-compiler "$sdk"
+mkdir -p "$out/mac"
+"$d/launch" "$d/driver" "$out/mac" darwin "$sdk" "$out/rt-build" compiler/shell-compiler
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Each archive

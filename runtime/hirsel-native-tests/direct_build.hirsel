@@ -1,0 +1,198 @@
+const SHELL_ABI: String = "tools/target-shell"
+
+fn build_arg(h: Host, index: u64) -> String {
+    clone(option.unwrap(args.get(h.args_in, index)))
+}
+
+// Each directory contributes its immediate Hirsel files in byte order.
+// The imports and platform preambles have fixed positions between groups.
+fn source_group(h: Host, mut files: List[String], dir: String, prefix: String) waits {
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(h.root, mut entries, Some(clone(dir))))
+    let mut group: List[String] = []
+    for entry in entries {
+        if string.starts_with(entry.name, prefix) && string.ends_with(entry.name, ".hirsel") {
+            let File = entry.kind else {
+                fail("expected regular source \(dir)/\(entry.name)")
+            }
+            list.push(mut group, "\(dir)/\(entry.name)")
+        }
+    }
+    assert(!list.is_empty(group))
+    list.sort_ordered(mut group)
+    append_args(mut files, group)
+}
+
+fn assemble_unit(h: Host, out: String, unit: String, files: List[String]) waits {
+    let mut cmd: List[String] = ["cat"]
+    append_args(mut cmd, files)
+    expect(h, "", [(1, ">\(out)/\(unit).hirsel")], cmd, 0)
+}
+
+fn assemble_direct(h: Host, out: String, target: String) waits {
+    let mac = target == "darwin-arm64"
+    let arch = match target {
+        "linux-x86_64" => "x86_64",
+        "linux-arm64" | "darwin-arm64" => "aarch64",
+        _ => fail("unknown Direct target \(target)"),
+    }
+    let base = if mac {
+        "\(DIRECT)/darwin"
+    } else {
+        "\(DIRECT)/platform"
+    }
+    let mut core: List[String] = [
+        if mac {
+            "\(base)/process.hirsel"
+        } else {
+            "\(base)/core-process.hirsel"
+        }, "\(DIRECT)/core/imports.inc",
+    ]
+    source_group(h, mut core, "\(DIRECT)/core/services", "")
+    source_group(h, mut core, "\(DIRECT)/core", "")
+    assemble_unit(h, out, "core", core)
+
+    let mut kernel: List[String] = [
+        if mac {
+            "\(base)/kernel.hirsel"
+        } else {
+            "\(base)/base.hirsel"
+        },
+    ]
+    source_group(h, mut kernel, "\(DIRECT)/kernel/base", "")
+    list.push(mut kernel, "\(DIRECT)/kernel/imports.inc")
+    source_group(h, mut kernel, "\(DIRECT)/kernel", "")
+    list.push(mut kernel, "\(DIRECT)/arch/\(arch)/isa.hirsel")
+    source_group(h, mut kernel, "\(DIRECT)/kernel/scheduled", "")
+    assemble_unit(h, out, "kernel", kernel)
+
+    let mut platform: List[String] = []
+    source_group(h, mut platform, "\(base)/host", "")
+    if mac {
+        for name in ["shared", "socket"] {
+            list.push(mut platform, "\(DIRECT)/platform/reactor/\(name).hirsel")
+        }
+    }
+    source_group(h, mut platform, "\(base)/reactor", "")
+    source_group(h, mut platform, "\(DIRECT)/platform/tls", "")
+    source_group(h, mut platform, "\(TLS)/pq", "keccak")
+    source_group(h, mut platform, "\(TLS)/mldsa", "")
+    assemble_unit(h, out, "platform", platform)
+
+    let mut caps: List[String] = ["\(base)/adapters.hirsel"]
+    if !mac {
+        append_args(mut caps, ["\(base)/volume.hirsel", "\(DIRECT)/arch/\(arch)/files.hirsel"])
+    }
+    source_group(h, mut caps, "\(DIRECT)/adapters", "")
+    list.push(mut caps, "\(DIRECT)/bare/imports.inc")
+    source_group(h, mut caps, "\(DIRECT)/bare", "")
+    assemble_unit(h, out, "capabilities", caps)
+}
+
+fn compile_direct(h: Host, out: String, target: String, builder: String) waits {
+    assemble_direct(h, out, target)
+    for unit in ["core", "kernel", "platform", "capabilities"] {
+        expect(
+            h,
+            "",
+            [(0, "<\(out)/\(unit).hirsel"), (1, ">\(out)/\(unit).o")],
+            [clone(builder), "--runtime-build", "--emit=obj", "--target=\(target)"],
+            0,
+        )
+    }
+}
+
+fn linux_objects(h: Host, out: String, builder: String, lld: String, arch: String) waits {
+    let target = match arch {
+        "x86_64" => "linux-x86_64",
+        "aarch64" => "linux-arm64",
+        _ => fail("unknown Linux architecture \(arch)"),
+    }
+    compile_direct(h, out, target, builder)
+    expect(
+        h,
+        out,
+        [],
+        [clone(lld), "-r", "kernel.o", "platform.o", "capabilities.o", "core.o", "-o", "runtime.o"],
+        0,
+    )
+}
+
+fn components(h: Host, start: u64) waits {
+    let builder = build_arg(h, start)
+    if builder == "--assemble" {
+        assemble_direct(h, h.cli, build_arg(h, start + 1))
+    } else {
+        linux_objects(h, h.cli, builder, build_arg(h, start + 1), build_arg(h, start + 2))
+    }
+}
+
+// The launcher opens child descriptors before changing directory. Keep
+// temporary files under the driver's grant even for external output paths.
+fn build_file(h: Host, path: String, data: Bytes) waits {
+    let tmp = "\(h.work)/file"
+    put(h, tmp, data)
+    run(h, ["cp", clone(tmp), clone(path)])
+}
+
+fn direct_slots(h: Host, out: String, kind: String) -> List[String] waits {
+    let p = "\(out)/\(kind)"
+    let sim = if kind == "sim" {
+        "1"
+    } else {
+        "0"
+    }
+    let raw = capture(
+        h,
+        [
+            "awk",
+            "-v", "sim=\(sim)",
+            "-v", "header=\(p).header",
+            "-f", "\(DIRECT)/slots.awk", "\(SHELL_ABI)/shell.bzl",
+        ],
+    )
+    let mut slots = lines(raw)
+    list.sort_ordered(mut slots)
+    assert(
+        list.len(slots)
+            == if kind == "sim" {
+                213
+            } else {
+                160
+            },
+    )
+    let mut table = string.new()
+    let mut symbols = string.new()
+    let mut names: List[String] = []
+    for slot in slots {
+        string.push(mut table, "\(slot)\n")
+        let (name, _) = option.unwrap(string.split_once(slot, " "))
+        list.push(mut names, "hirsel_core_\(name)")
+        string.push(mut symbols, "hirsel_core_\(name)\n")
+    }
+    build_file(h, "\(p).slots", string.as_bytes(table))
+    run(
+        h,
+        [
+            "awk",
+            "-f", "\(DIRECT)/signatures.awk", "\(p).slots", "\(out)/core.hirsel", "\(out)/kernel.hirsel", "\(out)/capabilities.hirsel",
+        ],
+    )
+    build_file(h, "\(p).names", string.as_bytes(symbols))
+    run(h, ["sort", "-cu", "\(p).names"])
+    take names
+}
+
+// build.sh supplies the absolute output and CLI paths, then LLD_DIR and
+// the caller's remaining arguments. Native callers can use components or
+// link directly when they already have a launcher and driver.
+fn direct_build(h: Host) waits {
+    let lld = build_arg(h, 4)
+    let command = arg_or(h, 5, "x86_64")
+    match command {
+        "--components" => components(h, 6),
+        "--link" => linux_shells(h, build_arg(h, 6), lld, false),
+        "--stage-darwin" => stage_darwin(h, build_arg(h, 6), build_arg(h, 7), build_arg(h, 8)),
+        _ => linux_shells(h, command, lld, true),
+    }
+}

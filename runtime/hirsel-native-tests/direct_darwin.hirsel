@@ -1,0 +1,180 @@
+fn darwin_shells(h: Host) waits {
+    let d = view h.tools
+    let compiler = build_arg(h, 4)
+    compile_direct(h, d, "darwin-arm64", build_arg(h, 3))
+    let probe = capture(
+        h,
+        [
+            "sed",
+            "-n",
+            "/^fn direct_hkdf_borrows_parent_and_returns_a_scoped_child(/,/^}/s/^        #|//p",
+            "compiler/hirsel-compiler/tests/crypto_call_laws.hirsel",
+        ],
+    )
+    assert(probe != "")
+    put(h, "\(d)/scoped.hirsel", string.as_bytes(probe))
+    for kind in ["network", "sim"] {
+        let p = "\(d)/\(kind)"
+        let names = direct_slots(h, d, kind)
+        expect(
+            h,
+            "",
+            [(1, ">\(p).abi")],
+            ["sed", "s/linux-lp64/darwin-lp64/", "\(p).header", "\(p).slots"],
+            0,
+        )
+        let digest = std.sha256.hash(load(h, "\(p).abi"))
+        let mut input: Bytes = []
+        list.append(mut input, inline.as_list(digest))
+        let mut exports = string.new()
+        for name in names {
+            field(mut input, name)
+            string.push(mut exports, "_slot_\(name)\n")
+        }
+        let request = "\(h.work)/request"
+        put(h, request, input)
+        expect(
+            h,
+            "",
+            [(0, "<\(request)"), (1, ">\(p).shell")],
+            [clone(compiler), "darwin-shell"],
+            0,
+        )
+        let mut shell = load(h, "\(p).shell")
+        let descriptor = std.sha256.hex(shell)
+        put(h, "\(p).descriptor", string.as_bytes("\(descriptor)\n"))
+        assert(exported_names(h, "llvm-nm", "\(kind).shell") == lines(exports))
+        put(h, "\(p).exports", string.as_bytes(exports))
+        let reloc = inspect_output(
+            h, "\(kind).reloc",
+            ["llvm-objdump", "--macho", "--reloc", "\(kind).shell"],
+        )
+        let mut branches = 0u64
+        for line in lines(reloc) {
+            if string.contains(line, "BR26") {
+                branches += 1
+            }
+        }
+        assert(branches == list.len(names))
+        let lib = "libhirsel_direct_\(kind)_v1.a"
+        expect(
+            h,
+            d,
+            [],
+            [
+                "llvm-ar",
+                "--format=darwin",
+                "rcsD",
+                clone(lib), "\(kind).shell",
+                "kernel.o",
+                "platform.o",
+                "capabilities.o",
+                "core.o",
+            ],
+            0,
+        )
+        let size = list.len(shell)
+        list.append(mut shell, string.as_bytes(probe))
+        put(h, request, shell)
+        expect(
+            h,
+            "",
+            [(0, "<\(request)"), (1, ">\(p).hkdf.o")],
+            [
+                clone(compiler),
+                "standalone",
+                "--shell", "\(size)",
+                "--descriptor",
+                clone(descriptor),
+                "--grant",
+                "Net=UdpBind 127.0.0.0/8 0-65535", "main:\(string.byte_len(probe))",
+            ],
+            0,
+        )
+        expect(
+            h,
+            d,
+            [],
+            [
+                "ld64.lld-21",
+                "-arch",
+                "arm64",
+                "-platform_version",
+                "macos",
+                "26",
+                "26",
+                "-no_fixup_chains",
+                "-no_uuid",
+                "-e",
+                "_main",
+                "-exported_symbols_list", "\(kind).exports",
+                "-map", "\(kind).map", "\(kind).hkdf.o",
+                clone(lib),
+                clone(h.cli),
+                "-o", "\(kind).hkdf",
+            ],
+            0,
+        )
+        run(h, ["echo", "\(kind) \(list.len(names)) slots, descriptor \(descriptor)"])
+    }
+    darwin_link(h)
+}
+
+fn stage_command(h: Host, stage: String, files: List[(u64, String)], cmd: List[String]) waits {
+    let status = invoke(h, "", files, "", "", cmd)
+    if status != 0 {
+        run(h, ["rm", "-rf", "--", clone(stage)])
+        fail("Darwin staging: \(cmd[0]) exited \(status)")
+    }
+}
+
+fn stage_darwin(h: Host, sim: String, sdk: String, lld: String) waits {
+    let kit = view h.cli
+    let lock = "tools/native-toolchain/llvm-23.lock"
+    let archive = "libhirsel_direct_sim_v1.a"
+    let pin = capture(h, ["awk", "$1 == \"static_lld\" {print $2}", clone(lock)])
+    let (digest, _) = option.unwrap(string.split_once(capture(h, ["sha256sum", clone(lld)]), " "))
+    assert("\(digest)\n" == pin)
+    let image = "\(h.work)/sim.shell"
+    run(h, ["cp", "\(sim)/sim.shell", clone(image)])
+    let shell = load(h, image)
+    assert(!list.is_empty(shell))
+    let descriptor = capture(h, ["cat", "\(sim)/sim.descriptor"])
+    let expected = std.sha256.hex(shell)
+    assert(descriptor == expected || descriptor == "\(expected)\n")
+    put(h, "\(h.work)/descriptor", string.as_bytes(descriptor))
+    // Darwin ar pads members to the next eight-byte boundary.
+    let member = "\(h.work)/member"
+    expect(h, "", [(1, ">\(member)")], ["llvm-ar", "p", "\(sim)/\(archive)", "sim.shell"], 0)
+    run(h, ["cmp", "-n", "\(list.len(shell))", clone(member), clone(image)])
+    let tools = "\(kit)/toolchain"
+    let targets = "\(tools)/targets"
+    let dest = "\(targets)/\(MAC_TARGET)"
+    run(h, ["test", "-x", "\(kit)/hirsel"])
+    run(h, ["mkdir", "-p", clone(targets), "\(tools)/tools/native-toolchain"])
+    run(h, ["test", "!", "-e", clone(dest)])
+    let stage = clone(string.trim(capture(h, ["mktemp", "-d", "\(targets)/.darwin-XXXXXXXX"])))
+    for (
+        from,
+        to,
+    ) in [
+        (clone(sdk), "\(stage)/libSystem.tbd"),
+        (clone(image), "\(stage)/tasks-shell"),
+        ("\(h.work)/descriptor", "\(stage)/descriptor"),
+        ("\(sim)/\(archive)", "\(stage)/\(archive)"),
+        (clone(lld), "\(stage)/ld.lld"),
+    ] {
+        stage_command(h, stage, [], ["install", "-m400", clone(from), clone(to)])
+    }
+    // Plain imports use a curated subset. The runtime needs the full SDK stub.
+    stage_command(
+        h,
+        stage,
+        [(1, ">\(stage)/program.tbd")],
+        ["\(kit)/hirsel", "self-host", "darwin-tbd", "--zig-tbd", "\(stage)/libSystem.tbd"],
+    )
+    stage_command(h, stage, [], ["chmod", "400", "\(stage)/program.tbd"])
+    stage_command(h, stage, [], ["install", "-m400", clone(lock), "\(tools)/\(lock)"])
+    stage_command(h, stage, [], ["mv", "-nT", clone(stage), clone(dest)])
+    stage_command(h, stage, [], ["test", "!", "-d", clone(stage)])
+}

@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-here=$(dirname "$(realpath "$0")")
+export LC_ALL=C
 out=$(realpath -m "${1:?output directory}")
 cli=$(realpath "${2:-$HOME/.cache/hirsel/self-host/hirsel}")
-mkdir -p "$out/compiler"
-cp -R "$here"/../../compiler/hirsel-{runtime-build,source,macho-input} "$out/compiler/"
-cd "$out/compiler"
-printf '%s\n' 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-source", "hirsel-macho-input"])' > hirsel.hcfg
-"$cli" lock hirsel-runtime-build --offline
-"$cli" build hirsel-runtime-build --frozen -o rt-build
-mv rt-build "$out/rt-build"
-"$here/components.sh" "$out" "$out/rt-build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" "${3:-x86_64}"
-"$here/link.sh" "$out" "${3:-x86_64}"
+cd "$(dirname "$(realpath "$0")")/../.."
+d=$(mktemp -d direct-build-XXXXXXXX.tmp)
+trap 'rm -rf -- "$d"' EXIT
+"$cli" build compiler/hirsel-runtime-build --frozen -o "$d/rt-build"
+"$d/rt-build" --runtime-build --emit=obj runtime/hirsel-native-tests/launcher.hirsel > "$d/launcher.o"
+cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o "$d/launch"
+"$cli" build runtime/hirsel-native-tests --frozen -o "$d/driver"
+"$d/launch" "$d/driver" "$d" direct-build "$out" "$cli" "${LLD_DIR:-/usr/lib/llvm-21/bin}" "${@:3}"
