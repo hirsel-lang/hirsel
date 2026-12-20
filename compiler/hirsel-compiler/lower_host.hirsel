@@ -67,10 +67,23 @@ pub fn host_entry_with_shift(
     let mut prog = blank()
     prog.static_shift = static_shift
     let mut l = fresh(c, types.UNIT, take prog)
-    let tasks = task_root(c)
+    let network_run = scoped_root(c)
+    let tasks = task_root(c) || network_run
     let first = block(mut l, if tasks { 2 } else { 1 })
     l.cur = Some(first)
     let stack = params_of(l, first)[0]
+    let designations = if network_run {
+        let config = params_of(l, first)[1]
+        let mut count = 0u64
+        for g in grants {
+            if g.0 != types.DIR {
+                count += 1
+            }
+        }
+        Some(checked_grants(m, c, mut l, config, count))
+    } else {
+        None
+    }
     let mut bound_exec: Option[ir.ValueId] = None
     let mut skip = 0u64
     let mut values: List[List[ir.ValueId]] = list.new()
@@ -115,6 +128,7 @@ pub fn host_entry_with_shift(
         }
     }
     let mut next = 0u64
+    let mut ordinal = 0u32
     for i in 0u64 .. list.len(sig.params) {
         let ty = sig.params[i]
         if types.is_stream(ty) { continue }
@@ -122,8 +136,15 @@ pub fn host_entry_with_shift(
             list.push(mut values, [program_args(mut l, stack, skip, tasks)])
             continue
         }
-        if next >= list.len(grants) || grants[next].0 != ty {
+        if next >= list.len(grants) || grants[next].0 != types.program_grant_kind(c.tys, ty) {
             return Error("entry capability requires a matching grant")
+        }
+        if network_run && ty != types.DIR {
+            let handle = read_word(mut l, option.unwrap(designations), ordinal)
+            ordinal += 1
+            list.push(mut values, [handle])
+            next += 1
+            continue
         }
         if ty == types.TASKS && tasks {
             list.push(mut values, [params_of(l, first)[1]])
@@ -355,6 +376,14 @@ pub fn native_helper(
     let (action, ty) = p.helpers[k]
     if action == TASK_BODY { return task_body(m, c, ty, mut p) }
     if action == TASK_CLEAN { return task_clean_body(m, c, ty, mut p) }
+    if action == RELEASE && p.network_run {
+        if ty == types.UDP_SOCKET || ty == types.SOCKET || ty == types.LISTENER {
+            return release_handle(m, c, "live_socket_drop", mut p)
+        }
+        if let types.SecretOf(_) = c.tys[int.widen(ty)] {
+            return release_handle(m, c, "live_secret_drop", mut p)
+        }
+    }
     if action != RELEASE || ty != types.HOST_FILE && ty != types.PROC
         && ty != types.READ_HALF && ty != types.WRITE_HALF && ty != types.HOST_ENTRIES {
         return helper_body(m, c, k, mut p)
@@ -556,7 +585,12 @@ fn host_call(
         let cap = read_word(mut l, vs[1], 2)
         let ok = compare(mut l, ir.Ne, types.U64, cap, zero)
         inline_bounds(mut l, ok)
-        let _ = runtime(mut l, "host_random", [vs[1]], 0, true)
+        if l.program.network_run {
+            let random = constant(mut l, 18)
+            let _ = live_outcome(mut l, "live_io", [random, vs[0], vs[1], zero])
+        } else {
+            let _ = runtime(mut l, "host_random", [vs[1]], 0, true)
+        }
         return Ok(Some([]))
     }
     if op == check.DIR_WINDOWS_BACKED {
@@ -1437,4 +1471,279 @@ fn format_error_value(
             push_bytes_lit(mut l, buf, string.as_bytes("<\(name)>"))
         },
     }
+}
+
+// Live host operations share the LP64 Outcome prefix and task failure edge.
+fn live_outcome(mut l: Lower, name: String, take args: List[ir.ValueId]) -> ir.ValueId {
+    let site = task_site(mut l)
+    list.push(mut args, site)
+    let out = scratch_words(mut l, 7 + list.len(args))
+    store_words(mut l, out, 7, args)
+    let _ = runtime(mut l, name, [out], 0, true)
+    out
+}
+
+fn live_bits(mut l: Lower, word: ir.ValueId, shift: u64, mask: u64) -> ir.ValueId {
+    let by = constant(mut l, shift)
+    let part = binary_op(mut l, ir.Shr, types.U64, word, by)
+    let keep = constant(mut l, mask)
+    wrap(mut l, ir.BitAnd, part, keep)
+}
+
+fn live_pack(mut l: Lower, low: ir.ValueId, high: ir.ValueId, shift: u64) -> ir.ValueId {
+    let by = constant(mut l, shift)
+    let part = binary_op(mut l, ir.Shl, types.U64, high, by)
+    wrap(mut l, ir.BitOr, low, part)
+}
+
+fn live_error(mut l: Lower, out: ir.ValueId) -> ir.ValueId {
+    let err = read_word(mut l, out, 1)
+    live_bits(mut l, err, 0, 255)
+}
+
+fn live_key_result(mut l: Lower, out: ir.ValueId) -> List[ir.ValueId] {
+    let tag = live_error(mut l, out)
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let kind = wrap(mut l, ir.Sub, tag, one_v)
+    let result = read_word(mut l, out, 0)
+    let available = read_word(mut l, out, 2)
+    let payload = select(mut l, failed, kind, result)
+    [failed, payload, result, available]
+}
+
+fn live_address(mut l: Lower, addr: List[ir.ValueId]) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let mut v4 = zero
+    let mut high = zero
+    let mut low = zero
+    for i in 1u64 .. 5 {
+        v4 = live_pack(mut l, addr[i], v4, 8)
+        high = live_pack(mut l, addr[i], high, 16)
+        low = live_pack(mut l, addr[i + 4], low, 16)
+    }
+    let hi = select(mut l, addr[0], high, zero)
+    let lo = select(mut l, addr[0], low, v4)
+    [addr[0], hi, lo, addr[9]]
+}
+
+fn returned_address(mut l: Lower, out: ir.ValueId) -> List[ir.ValueId] {
+    let status = read_word(mut l, out, 3)
+    let family = live_bits(mut l, status, 8, 255)
+    let high = read_word(mut l, out, 4)
+    let low = read_word(mut l, out, 5)
+    let port_word = read_word(mut l, out, 6)
+    let port = live_bits(mut l, port_word, 0, 65535)
+    let mut addr: List[ir.ValueId] = [family]
+    for i in 0u64 .. 4 {
+        let v4 = live_bits(mut l, low, 24 - i * 8, 255)
+        let v6 = live_bits(mut l, high, 48 - i * 16, 65535)
+        let field = select(mut l, family, v6, v4)
+        list.push(mut addr, field)
+    }
+    for i in 0u64 .. 4 {
+        let field = live_bits(mut l, low, 48 - i * 16, 65535)
+        list.push(mut addr, field)
+    }
+    list.push(mut addr, port)
+    take addr
+}
+
+fn udp_options(mut l: Lower, opts: List[ir.ValueId]) -> ir.ValueId {
+    let out = scratch_words(mut l, 4)
+    let slots = live_pack(mut l, opts[1], opts[2], 32)
+    let sizes = live_pack(mut l, opts[3], opts[4], 32)
+    let zero = constant(mut l, 0)
+    let mut flags = live_pack(mut l, opts[6], opts[8], 1)
+    for i in 0u64 .. 5 {
+        flags = live_pack(mut l, flags, opts[9 + i], 8 + i)
+    }
+    let active = select(mut l, opts[6], flags, zero)
+    let clock = select(mut l, opts[6], opts[7], zero)
+    let tuning = live_pack(mut l, opts[5], active, 32)
+    store_words(mut l, out, 0, [slots, sizes, tuning, clock])
+    out
+}
+
+// UdpTx is fifteen Direct words. TxCarrier is six LP64 words, with a
+// native-endian Ip payload starting two bytes after its family tag.
+fn udp_tx_row(mut l: Lower, src: ir.ValueId, dst: ir.ValueId) {
+    let v = read_words(mut l, src, 0, 15)
+    let zero = constant(mut l, 0)
+    let mut v4 = v[1]
+    for i in 0u64 .. 4 {
+        v4 = live_pack(mut l, v4, v[2 + i], 16 + 8 * i)
+    }
+    let mut v6 = v[1]
+    for i in 0u64 .. 3 {
+        v6 = live_pack(mut l, v6, v[2 + i], 16 + 16 * i)
+    }
+    let first = select(mut l, v[1], v6, v4)
+    let mut mid = zero
+    for i in 0u64 .. 4 {
+        mid = live_pack(mut l, mid, v[5 + i], 16 * i)
+    }
+    let mut last = live_pack(mut l, v[9], v[10], 16)
+    last = live_pack(mut l, last, v[13], 32)
+    last = live_pack(mut l, last, v[14], 40)
+    store_words(mut l, dst, 0, [zero, v[11], v[12], first, mid, last])
+}
+
+fn udp_send_outcome(mut l: Lower, vs: List[ir.ValueId]) -> ir.ValueId {
+    let data = read_word(mut l, vs[2], 0)
+    let n = read_word(mut l, vs[2], 1)
+    let width = constant(mut l, 48)
+    let stride = constant(mut l, 120)
+    let size = binary_op(mut l, ir.Mul, types.U64, n, width)
+    let rows = one(runtime(mut l, "map_alloc", [size, size], 1, true))
+    let outer = l.fail
+    let cleanup = block(mut l, 0)
+    l.fail = Some(ir.BlockId(id: cleanup))
+    let packets = scratch_words(mut l, 3)
+    store_words(mut l, packets, 0, [rows, n, n])
+    let zero = constant(mut l, 0)
+    let head = block(mut l, 1)
+    let pack = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [zero])
+    l.cur = Some(head)
+    let i = one(params_of(l, head))
+    let more = compare(mut l, ir.Lt, types.U64, i, n)
+    branch(mut l, more, pack, done)
+    l.cur = Some(pack)
+    let from = wrap(mut l, ir.Mul, i, stride)
+    let to = wrap(mut l, ir.Mul, i, width)
+    let src = wrap(mut l, ir.Add, data, from)
+    let dst = wrap(mut l, ir.Add, rows, to)
+    udp_tx_row(mut l, src, dst)
+    let step = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, i, step)
+    jump(mut l, head, [next])
+    l.cur = Some(done)
+    let out = live_outcome(mut l, "live_udp_send", [vs[0], vs[1], packets, vs[3], vs[4], vs[5]])
+    l.fail = outer
+    let delivered = l.cur
+    l.cur = Some(cleanup)
+    let _ = runtime(mut l, "free", [rows], 0, false)
+    let bad = fail_block(mut l)
+    jump(mut l, bad.id, [])
+    l.cur = delivered
+    let _ = runtime(mut l, "free", [rows], 0, false)
+    out
+}
+
+fn live_net_result(
+    mut l: Lower,
+    out: ir.ValueId,
+    n: u64,
+    addr: bool,
+    value: bool,
+) -> List[ir.ValueId] {
+    let tag = live_error(mut l, out)
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let error = block(mut l, 0)
+    let ok = block(mut l, 0)
+    let join = block(mut l, n)
+    branch(mut l, failed, error, ok)
+    l.cur = Some(error)
+    let err = read_word(mut l, out, 1)
+    let code = live_bits(mut l, err, 32, 0xffffffff)
+    // Non-TLS socket operations can return tags 1..7 and 12..14.
+    let mut kind = constant(mut l, 7)
+    let tags: List[u64] = [1, 2, 3, 4, 5, 6, 7, 12, 13, 14]
+    for i in tags {
+        let expected = constant(mut l, i)
+        let same = compare(mut l, ir.Eq, types.U64, tag, expected)
+        let variant = constant(
+            mut l,
+            if i < 8 {
+                i - 1
+            } else {
+                i - 2
+            },
+        )
+        kind = select(mut l, same, variant, kind)
+    }
+    let mut bad: List[ir.ValueId] = [one_v, kind, code]
+    zeros(mut l, n - 3, mut bad)
+    jump(mut l, join, take bad)
+    l.cur = Some(ok)
+    let mut good: List[ir.ValueId] = [zero]
+    if value {
+        list.push(mut good, read_word(mut l, out, 0))
+    }
+    if addr {
+        list.append(mut good, returned_address(mut l, out))
+    }
+    let pad = n - list.len(good)
+    zeros(mut l, pad, mut good)
+    jump(mut l, join, take good)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+fn live_operation(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    is_host: bool,
+    name: String,
+    args: source.syntax.Range,
+    ty: u32,
+) -> Result[Option[Values], String] {
+    if is_host {
+        if name != "udp_send"
+            && name != "udp_bind"
+            && name != "udp_local_addr"
+            && name != "listen"
+            && name != "connect" {
+            return Ok(None)
+        }
+    } else {
+        if name == "sign_key_from_seed" {
+            return Error("unsupported live Secret operation")
+        }
+        if name != "wrap" && name != "share" && name != "ticket_key" {
+            return Ok(None)
+        }
+    }
+    let mut vs: List[ir.ValueId] = []
+    for i in check.low(args) .. check.high(args) {
+        list.append(mut vs, sub(m, c, mut l, m.args[i].value)?)
+        if l.cur == None {
+            return Ok(Some(None))
+        }
+    }
+    if name == "share" {
+        return Ok(Some(Some(runtime(mut l, "live_secret_share", take vs, 1, false))))
+    }
+    if name == "wrap" || name == "ticket_key" {
+        let op = if name == "wrap" {
+            "live_secret_wrap"
+        } else {
+            "live_secret_ticket_key"
+        }
+        let out = live_outcome(mut l, op, take vs)
+        return Ok(Some(Some(live_key_result(mut l, out))))
+    }
+    let out = if name == "udp_send" {
+        udp_send_outcome(mut l, vs)
+    } else if name == "udp_local_addr" {
+        live_outcome(mut l, "live_udp_local_addr", [vs[0]])
+    } else {
+        let mut call_args: List[ir.ValueId] = [vs[0]]
+        list.append(mut call_args, live_address(mut l, list.slice(vs, 1, 11)))
+        if name == "udp_bind" {
+            let opts = udp_options(mut l, list.slice(vs, 11, list.len(vs)))
+            list.push(mut call_args, opts)
+        } else {
+            list.append(mut call_args, list.slice(vs, 11, list.len(vs)))
+        }
+        live_outcome(mut l, "live_\(name)", take call_args)
+    }
+    let addr = name != "udp_send" && name != "connect"
+    Ok(Some(Some(live_net_result(mut l, out, words(m, c, ty), addr, name != "udp_local_addr"))))
 }

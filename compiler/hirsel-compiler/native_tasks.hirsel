@@ -53,6 +53,18 @@ fn task_adapters(target: member.Target) -> List[(List[String], Bytes)] {
         (["receiver_drop"], if arm { arm_task_receiver_drop() } else { task_receiver_drop() }),
         (["alloc", "free_value"], if arm { arm_task_list_try_reserve() } else { task_list_try_reserve() }),
         (["alloc"], if arm { arm_task_map_try_alloc() } else { task_map_try_alloc() }),
+        (["host_udp_bind"], network_adapter(7)),
+        (["host_udp_send"], network_adapter(7)),
+        (["host_udp_local_addr"], network_adapter(2)),
+        (["host_listen"], network_adapter(7)),
+        (["host_connect"], network_adapter(9)),
+        (["host_io"], network_adapter(5)),
+        (["socket_drop"], task_cancel()),
+        (["secret_drop"], task_cancel()),
+        (["secret_share"], task_cancel()),
+        (["secret_seal"], network_adapter(3)),
+        (["secret_ticket_key"], network_adapter(2)),
+        (["secret_wrap"], network_adapter(4)),
     ]
 }
 
@@ -134,6 +146,7 @@ fn task_routines(mut out: List[member.Member], target: member.Target) -> Result[
             let id = direct.TASK_FIRST + int.narrow(i)
             let code = clone(adapters[i].1)
             if target == member.Aarch64Linux {
+                if i >= 32 { return Error("unsupported AArch64 Network adapter") }
                 let literal = if i == 11 { 8u64 } else { 0u64 }
                 list.push(mut out, arm_member(id, take code, None, literal)?)
             } else {
@@ -145,7 +158,7 @@ fn task_routines(mut out: List[member.Member], target: member.Target) -> Result[
 }
 
 // Reconstruct the binding sites on every placement, including repaired links.
-pub fn task_imports(link: layout.Link) -> Result[List[(u64, String)], String] {
+pub fn task_imports(link: layout.Link, network_run: bool) -> Result[List[(u64, String)], String] {
     let adapters = task_adapters(link.members[0].header.target)
     let mut sites: List[(u64, String)] = []
     for i in 0u64 .. list.len(link.members) {
@@ -153,7 +166,14 @@ pub fn task_imports(link: layout.Link) -> Result[List[(u64, String)], String] {
         let member.Runtime(id) = m.header.origin else { continue }
         let mut names: List[String] = []
         if id == START {
-            list.push(mut names, "os_run_without_digest")
+            list.push(
+                mut names,
+                if network_run {
+                    "os_run"
+                } else {
+                    "os_run_without_digest"
+                },
+            )
             list.push(mut names, "raise_builtin")
         } else if id >= direct.TASK_FIRST && int.widen(id - direct.TASK_FIRST) < list.len(adapters) {
             for sym in adapters[int.widen(id - direct.TASK_FIRST)].0 {
@@ -181,4 +201,77 @@ pub fn task_imports(link: layout.Link) -> Result[List[(u64, String)], String] {
         if k != list.len(names) { return Error("missing task import") }
     }
     Ok(take sites)
+}
+
+// Linux x86-64. The launcher owns the activation and secret operation tables.
+// Pass it the immutable OsConfig, name views and Entry callback.
+fn scoped_root_member(entry: u32, size: u64) -> Result[member.Member, String] {
+    let mut code = shell_start(size)
+    // Save argc/argv in STATE.
+    list.append(mut code, b"\xb8\x00\xf0\x3f\x00\x4c\x89\x20")
+    list.push(mut code, 0xbf)
+    list.put_word_le(mut code, int.narrow::[u64, u32](check.STATIC))
+    list.push(mut code, 0xbe)
+    list.put_word_le(mut code, int.narrow::[u64, u32](check.STATIC + 320))
+    // rdx = callback immediately after the exit_group trap.
+    list.append(mut code, b"\x48\x8d\x05\x15\x00\x00\x00\x48\x89\xc2\xff\x15\x00\x00\x00\x00")
+    list.append(mut code, b"\x0f\xb6\xf8\xb8\xe7\x00\x00\x00\x0f\x05\x0f\x0b")
+    // task_prologue shifts Config* and MainResult* to rdi and rsi.
+    // Save MainResult* across the call and pass (argv, Config*) to Direct.
+    list.append(mut code, task_prologue())
+    list.append(
+        mut code,
+        b"\x48\x83\xec\x10\x48\x89\x34\x24\x48\x89\xfe\xb8\x00\xf0\x3f\x00\x48\x8b\x38",
+    )
+    list.append(mut code, b"\xe8\x00\x00\x00\x00\x4c\x8b\x3c\x24\x48\x83\xc4\x10")
+    // With no cause, translate Error(Exit) to MainResult just as Tasks does.
+    list.append(
+        mut code,
+        b"\x48\x85\xd2\x0f\x85\x15\x00\x00\x00\x48\x85\xc0\x0f\x84\x0c\x00\x00\x00",
+    )
+    list.append(mut code, b"\xb8\x02\x00\x00\x00\x41\x88\x07\x45\x88\x5f\x01")
+    // Inline the checked cause translator, replacing its ret with LEAVE_TASK.
+    let status = task_status()
+    list.append(mut code, b"\x31\xc0\x48\x83\xec\x08")
+    list.append(mut code, list.slice(status, 0, list.len(status) - 1))
+    list.append(mut code, b"\x48\x83\xc4\x08")
+    list.append(mut code, task_epilogue())
+    routine(START, take code, Some(member.Function(entry)))
+}
+
+// The caller packs a seven-word AddressOutcome (also large enough for
+// Outcome) followed by the arguments after ctx. SysV passes the result
+// pointer in rdi, ctx in rsi, then four integer registers and the stack.
+fn network_adapter(n: u64) -> Bytes {
+    let mut code = b"\x4c\x89\xf6"
+    let regs: List[
+        Bytes,
+    ] = [b"\x48\x8b\x57\x38", b"\x48\x8b\x4f\x40", b"\x4c\x8b\x47\x48", b"\x4c\x8b\x4f\x50"]
+    let stack = if n > 4 {
+        n - 4
+    } else {
+        0u64
+    }
+    let frame: u8 = int.narrow(8 + stack / 2 * 16)
+    list.append(mut code, b"\x48\x83\xec")
+    list.push(mut code, frame)
+    for i in 0u64 .. n {
+        if i < 4 {
+            list.append(mut code, regs[i])
+        } else {
+            list.append(mut code, b"\x48\x8b\x47")
+            list.push(mut code, int.narrow::[u64, u8](56 + i * 8))
+            list.append(mut code, b"\x48\x89\x44\x24")
+            list.push(mut code, int.narrow::[u64, u8]((i - 4) * 8))
+        }
+    }
+    list.append(mut code, b"\xff\x15\x00\x00\x00\x00\x48\x83\xc4")
+    list.push(mut code, frame)
+    // SysV returns the sret pointer in rax. A nonzero status is a cause
+    // already recorded by the runtime. IoError travels in the value.
+    list.append(
+        mut code,
+        b"\x0f\xb6\x50\x18\x85\xd2\x0f\x84\x05\x00\x00\x00\xba\xff\x00\x00\x00\xc3",
+    )
+    code
 }
