@@ -1,0 +1,124 @@
+// A descriptor Dir carries no view rights (only a DirView grant has any), so
+// each right-gated member is Denied. open_regular opens only a regular file, refusing
+// links and special files without opening them for data, and an inode swapped after the
+// check. Every descriptor it opens and does not return is closed.
+@test
+fn descriptor_directory_views_hold_no_rights_and_open_only_regular_files() {
+    let source =
+        #|fn open(d: Dir, take name: Bytes) -> u64 waits {
+        #|    let Ok(n) = host.component(take name) else { return 9 }
+        #|    match host.open_regular(d, n) {
+        #|        Ok(take f) => {
+        #|            let mut f = take f
+        #|            let classify = match host.classify_executable(mut f) { Error(Denied) => 0u64, _ => 9 }
+        #|            let _ = host.close(take f)
+        #|            1 + classify
+        #|        },
+        #|        Error(NotFound) => 2,
+        #|        Error(Denied) => 3,
+        #|        Error(_) => 4,
+        #|    }
+        #|}
+        #|fn gated(d: Dir) -> u64 waits {
+        #|    let Ok(n) = host.component(b"file") else { return 9 }
+        #|    let mut out: Bytes = list.with_capacity(16)
+        #|    let link = match host.read_link(d, n, mut out) { Error(Denied) => 3u64, _ => 9 }
+        #|    let made = match host.create_link(d, n, b"file") { Error(Denied) => 3u64, _ => 9 }
+        #|    let exe = match host.create_executable(d, n) {
+        #|        Error(WriteError(written: 0, error: Denied)) => 3u64,
+        #|        Error(_) => 9,
+        #|        Ok(take f) => { let _ = host.close(take f); 9 },
+        #|    }
+        #|    let none = match host.restrict(d, []) { Ok(_) => 1u64, _ => 9 }
+        #|    let some = match host.restrict(d, [host.ReadLinkData]) { Error(Denied) => 3u64, _ => 9 }
+        #|    (((link * 10 + made) * 10 + exe) * 10 + none) * 10 + some
+        #|}
+        #|fn main(d: Dir) -> u64 waits {
+        #|    let mut r = 0u64
+        #|    for name in [b"file", b"missing", b"dir", b"link", b"fifo", b"swap"] { r = r * 10 + open(d, clone(name)) }
+        #|    r * 100000 + gated(d)
+        #|}
+        #|
+    let ran = rn_run(source)
+    assert(ran.result == Some([12333333313]) && ran.leaked == 0)
+}
+
+// A synthetic tree under every Dir word. "file" is regular inode 7. "dir" is a directory,
+// "link" a link to "file" and "fifo" a FIFO, which open for data only by blocking or
+// following. "swap" pins as inode 7 and opens for data as inode 9. Mode 9 pins without
+// following, mode 0 opens for reading, and descriptors live in `vm.files` until closed.
+fn rn_file_call(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[Option[List[u64]]] {
+    if ir.spelled(b, r, "file_close") {
+        let fd = args[0] & 0xFFFFFFFF
+        if map.get(vm.files, fd) == None { fail("closed an unopened descriptor") }
+        let _ = map.remove(mut vm.files, fd)
+        return Some(Some([0]))
+    }
+    if ir.spelled(b, r, "file_stat") {
+        let Some((mode, ino)) = option.copied(map.get(vm.files, args[0] & 0xFFFFFFFF)) else {
+            return Some(Some([int.wrapping_sub(0, 9)]))
+        }
+        rn_store(mut vm, args[1], 2049)
+        rn_store(mut vm, args[1] + 8, ino)
+        rn_store(mut vm, args[1] + 24, mode | 0x3E800000000)
+        return Some(Some([0]))
+    }
+    if !ir.spelled(b, r, "dir_open") { return None }
+    let data = rn_load(vm, args[1])
+    let mut name: Bytes = []
+    for i in 0u64 .. rn_load(vm, args[1] + 8) { list.push(mut name, int.narrow(rn_byte(vm, data + i))) }
+    let pin = args[2] == 9
+    if !pin && args[2] != 0 { fail("unexpected open mode") }
+    let (mode, ino) = if name == b"file" || (name == b"link" && !pin) { (0x8180u64, 7u64) }
+        else if name == b"swap" { (0x8180u64, if pin { 7u64 } else { 9u64 }) }
+        else if name == b"dir" { (0x41C0u64, 5u64) }
+        else if name == b"link" { (0xA1FFu64, 6u64) }
+        else if name == b"fifo" { (0x1180u64, 8u64) }
+        else { return Some(Some([int.wrapping_sub(0, 2)])) }
+    if !pin && mode & 0xF000 != 0x8000 { fail("opened a non-regular file for data") }
+    let fd = 100 + 10 * ino + if pin { 0u64 } else { 1u64 }
+    if map.get(vm.files, fd) != None { fail("reused an open descriptor") }
+    map.insert(mut vm.files, fd, (mode, ino))
+    Some(Some([if pin { fd } else { fd | 0x100000000 }]))
+}
+
+@test
+fn component_stat_and_narrow_take_a_component_name_and_wait() -> Result[(), ()] {
+    let source =
+        #|fn size(d: Dir, c: host.Component) -> Result[Stat, IoError] waits {
+        #|    host.stat_component(d, c)
+        #|}
+        #|
+    assert(twins(
+        swap(source, "c: host.Component", "c: String"),
+        source,
+        "expected Component, found String",
+    ))
+    assert(twins(swap(source, "d: Dir", "d: u64"), source, "expected Dir, found u64"))
+    assert(twins(swap(source, " waits", ""), source, "a waiting call requires `waits`"))
+    assert(twins(swap(source, "(d, c)", "(d)"), source, "expected 2 arguments, found 1"))
+    let narrow = swap(swap(source, "stat_component", "narrow_component"), "Result[Stat", "Result[Dir")
+    assert(twins(
+        swap(narrow, "c: host.Component", "c: String"),
+        narrow,
+        "expected Component, found String",
+    ))
+    assert(twins(
+        swap(narrow, "Result[Dir", "Result[Stat"),
+        narrow,
+        "expected Result[Stat, IoError], found Result[Dir, IoError]",
+    ))
+    let None = native.grant("DirView=work") else { return Error(()) }
+    for entry in [
+        "fn f(d: Dir, n: host.Component) -> Result[HostFile, IoError] waits { host.open_regular(d, n) }",
+        "fn f(mut h: HostFile) -> Result[bool, IoError] waits { host.classify_executable(mut h) }",
+        "fn f(d: Dir, n: host.Component, mut b: Bytes) -> Result[u64, IoError] waits { host.read_link(d, n, mut b) }",
+        "fn f(d: Dir, n: host.Component) -> Result[HostFile, WriteError] waits { host.create_executable(d, n) }",
+        "fn f(d: Dir, n: host.Component, b: Bytes) -> Result[(), IoError] waits { host.create_link(d, n, b) }",
+        "fn f(d: Dir) -> Result[Dir, IoError] waits { host.restrict(d, [host.ReadLinkData]) }",
+    ] {
+        assert(twins(swap(entry, " waits", ""), entry, "a waiting call requires `waits`"))
+    }
+    Ok(())
+}
+
