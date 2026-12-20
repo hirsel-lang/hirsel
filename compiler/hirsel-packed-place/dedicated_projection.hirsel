@@ -1,0 +1,102 @@
+// A dedicated process enters Serve. For a hosted Place, the runtime also
+// needs the table constructor and the factory's process adapter (PACK-17).
+pkg type Activation: key {
+    binder: u32,
+    factory: u32,
+    size: u64,
+    align: u64,
+    fact: u64,
+    release: u64,
+}
+
+pkg type Process {
+    image: hirsel_mod.Image,
+    entry: u32,
+    activation: Option[Activation],
+    revision: Hash,
+    parameters: List[admission.publication.Parameter],
+}
+
+fn table_word(a: Admitted, shape: admission.publication.TableRow, placed: admission.publication.Placement,
+              name: String) -> Result[u64, String] {
+    // The admitted row records each length prefix and the exact start of
+    // the field type. Only a text immediately preceding that type names it.
+    let mut i = 0u64
+    for e in shape.encoding {
+        let admission.publication.Length(start) = view e else { continue }
+        while i < list.len(shape.field_ranges) && shape.field_ranges[i].start <= start { i += 1 }
+        if i == list.len(shape.field_ranges) { break }
+        let end = shape.field_ranges[i].start
+        let mut at = start
+        let n = core_direct.leb(a.raw, mut at)
+        if at > end || n != end-at || list.slice(a.raw, at, end) != string.as_bytes(name) { continue }
+        let offset = placed.cases[0][i]
+        if offset % 8 != 0 || offset + 8 > placed.size { return Error("invalid activation word \(name)") }
+        return Ok(offset)
+    }
+    Error("missing activation word \(name)")
+}
+
+fn activation_layout(a: Admitted, f: u64) -> Result[Activation, String] {
+    let m = view a.module
+    let sig = view m.tables.signatures[int.widen(m.functions[f].signature)]
+    let Some(t) = sig.dest else { return Error("missing activation table") }
+    let Some(p) = view a.placements[int.widen(t)] else { return Error("unplaced activation table") }
+    let shape = view m.tables.shapes[int.widen(t)]
+    if list.len(sig.params) != 1 || shape.is_variant || list.len(p.cases) != 1 ||
+       list.len(p.cases[0]) != list.len(shape.field_ranges) { return Error("invalid activation table") }
+    Ok(Activation(binder: 0, factory: 0, size: p.size, align: p.align,
+                  fact: table_word(a, shape, p, "fact")?, release: table_word(a, shape, p, "release")?))
+}
+
+fn process_root(binding: admission.publication.MemberBinding, role: u32) -> Root {
+    Root(definition: clone(binding.identity.definition), identity: member(binding.identity),
+         signature: [0; 32], role: role, waits: false, descriptor: None)
+}
+
+pkg fn dedicated_process(bundle: Bundle, closure: Closure, main: admission.publication.Export,
+                         mut d: Debit) -> Result[Process, String] {
+    let mut p = projection()
+    p.native = true
+    p.dedicated = true
+    p.grants = list.len(bundle.recipe.launch.grants)
+    p.pins = descriptor_pins(closure)?
+    let (defs, _) = definitions(closure.bodies)?
+    let id = member(main.target.identity)
+    if option.copied(map.get(closure.addresses, id)) != Some(main.target.address) { return Error("Serve address mismatch") }
+    let def = defined(defs, main.target.identity.definition, id)?
+    let annex = root_annex(bundle, closure.bodies, def, mut d)?
+    let Some(parameters) = view annex.parameters else { return Error("missing startup parameters") }
+    if option.is_some(annex.error) { return Error("entry requires an error display program") }
+    let mut roots: List[Root] = [process_root(main.target, PROGRAM)]
+    let mut activation: Option[Activation] = None
+    if let admission.publication.Place(links) = view main.role {
+        if list.len(links) != 4 { return Error("incomplete Place binding") }
+        for link in links {
+            if option.copied(map.get(closure.addresses, member(link.identity))) != Some(link.address) {
+                return Error("placement address mismatch")
+            }
+        }
+        p.binder = member(links[3].identity)
+        p.server = member(links[2].identity)
+        let ctor = defined(defs, links[3].identity.definition, p.binder)?
+        activation = Some(activation_layout(closure.bodies[ctor.body], ctor.function)?)
+        list.push(mut roots, process_root(links[3], CALLABLE))
+        list.push(mut roots, process_root(links[2], CALLABLE))
+    }
+    let tools = Toolchain(policy: 0, compiler: [0; 32], coreir: [0; 32])
+    let image = project_with(closure.bodies, roots, tools, take p)?
+    let mut entry: Option[u32] = None
+    for e in image.entries {
+        if e.identity == id { entry = Some(e.text) }
+        if let Some(row) = activation {
+            let mut a = row
+            if e.identity == roots[1].identity { a.binder = e.text }
+            if e.identity == roots[2].identity { a.factory = e.text }
+            activation = Some(a)
+        }
+    }
+    let Some(start) = entry else { return Error("missing process entry") }
+    Ok(Process(image: take image, entry: start, activation: take activation, revision: code_revision(main.target.address),
+               parameters: clone(parameters)))
+}

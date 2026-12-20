@@ -4,7 +4,8 @@
 // factory) export, translates each Core IR function through `core_direct`,
 // remaps direct call targets to global Direct function IDs, selects and checks
 // machine plans, encodes x86-64 members, links them with a Linux `_start`
-// entry through `hcompiler.layout`, and emits a static x86-64 ELF64 image.
+// entry through hcompiler.layout when freestanding. Runtime-linked closure
+// bundles use the shared checked Direct projection and supply a kit link object.
 
 pub type RecipeObjects {
     bodies: Map[Inline[u8, 32], Bytes],
@@ -278,15 +279,7 @@ fn remap_calls(
                     fail: row.fail,
                 )
             },
-            hcompiler.ir.Runtime(_) => {
-                return Error(UnsupportedConstruct("runtime call in \(label)"))
-            },
-            hcompiler.ir.TaskEntry(_) => {
-                return Error(UnsupportedConstruct("task entry call in \(label)"))
-            },
-            _ => {
-                return Error(UnsupportedConstruct("non-direct call target in \(label)"))
-            },
+            _ => return Error(RuntimeRequired),
         }
     }
     Ok(take body)
@@ -564,6 +557,7 @@ fn assemble_with_key(
         if cursor == 1 {
             let entry_sig_idx: u64 = int.widen(decoded.module.functions[0].signature)
             let entry_sig = view decoded.module.tables.signatures[entry_sig_idx]
+            if option.is_some(entry_sig.dest) { return Error(RuntimeRequired) }
             if !list.is_empty(entry_sig.params) {
                 return Error(UnsupportedConstruct(
                     "dedicated Direct entry function must take zero parameters",
@@ -655,6 +649,12 @@ fn assemble_with_key(
                     why,
                 ) => return Error(CoreTranslateFailed(function: take label, message: take why)),
             }
+            for address in translated.addresses {
+                match address.base {
+                    hcompiler.ir.DataBase(_) | hcompiler.ir.FunctionBase(_) => return Error(RuntimeRequired),
+                    _ => {},
+                }
+            }
             let remapped = remap_calls(take translated, local_to_global, label)?
             let plan = match hcompiler.direct.select(remapped) {
                 Ok(take p) => take p,
@@ -686,6 +686,7 @@ fn assemble_with_key(
             for r_idx in 0u64 .. list.len(encoded.refs) {
                 match encoded.refs[r_idx].target {
                     hcompiler.member.Function(_) => {},
+                    hcompiler.member.Pool(_) | hcompiler.member.Slot(_) => return Error(RuntimeRequired),
                     sym => return Error(UnsupportedConstruct(
                         "unresolved symbol \(hcompiler.direct_error.symbol_text(sym)) in \(label)",
                     )),
@@ -699,7 +700,7 @@ fn assemble_with_key(
     match hcompiler.direct_check.object_references(ir_bodies, compiled) {
         Ok(imports) => {
             if imports != 0 {
-                return Error(UnsupportedConstruct("unresolved runtime imports in compiled members"))
+                return Error(RuntimeRequired)
             }
         },
         Error(
@@ -771,14 +772,72 @@ pub fn assemble_image_or_cached[T](
     Ok(Assembled(take assembled))
 }
 
-// Assemble directly from a decoded `HIRSCLOS` closure bundle candidate.
+// The host links only Relocatable, using the kit pinned by the key. Its
+// digest covers the object in transit, never the final executable record.
+pub type Product = Standalone(AssembledExecutable) | Relocatable(AssembledExecutable)
+
+fn runtime_object(key: DedicatedKey, c: admission.publication.Candidate, objects: RecipeObjects,
+                  options: DedicatedOptions, mut d: admission.publication.Debit) -> Result[Product, DedicatedError] {
+    let r = view c.recipe
+    let mut refs: Map[Inline[u8, 32], u64] = map.new()
+    let mut packs: Map[u64, admission.publication.Pack] = map.new()
+    let mut bodies: List[Bytes] = []
+    for i in 0u64 .. list.len(r.bodies) {
+        let hash = r.bodies[i].body.hash
+        map.insert(mut refs, hash, i)
+        list.push(mut bodies, load_body_bytes(r, refs, objects, mut packs, hash, mut d)?)
+    }
+    let mut len = 0u64
+    for row in c.rows { if row.key.kind == 3 { len = row.end-row.start } }
+    let closure = place_project.bind_closure(c, bodies, len, mut d) ?=> |f| AdmissionFailed(cli.fault_text(f))
+    let main = view r.exports[find_serve_export(r)?]
+    let proc_entry = place_project.dedicated_process(c, closure, main, mut d) ?=> |why| LinkFailed(take why)
+    let image = view proc_entry.image
+    let mut o = object(clone(image.text), clone(image.data))
+    references(mut o, image.imports, image.text_fixups, image.data_fixups) ?=> |why| LinkFailed(take why)
+    let start = startup(mut o, r.launch, proc_entry, options) ?=> |why| LinkFailed(take why)
+    let mut entry: u64 = int.widen(proc_entry.entry)
+    if let Some(a) = proc_entry.activation { entry = activation(mut o, entry, a) }
+    c_main(mut o, entry, start, options.stack_reserve)
+    let mut index: Option[u32] = None
+    for i in 0u64 .. list.len(image.spans) {
+        if image.spans[i].start == proc_entry.entry { index = Some(int.narrow(i)) }
+    }
+    let Some(id) = index else { return Error(LinkFailed("missing entry member")) }
+    let elf = emit_object(o)?
+    let digest = std.sha256.hash(elf)
+    Ok(Relocatable(AssembledExecutable(key: key, entry_function: id, function_count: list.len(image.spans),
+        code_bytes: list.len(o.text), image: take elf, image_digest: digest)))
+}
+
 pub fn assemble_candidate(
     recipe_root: Inline[u8, 32],
     candidate: admission.publication.Candidate,
     options: DedicatedOptions,
     limits: admission.publication.Limits,
-) -> Result[AssembledExecutable, DedicatedError] {
+) -> Result[Product, DedicatedError] {
+    let r = view candidate.recipe
+    let key = dedicated_assembly_key(recipe_root, r, options)?
+    if options.output_kind != Executable || options.backend != Direct || options.target != r.launch.target ||
+       !list.is_empty(r.archives) || !list.is_empty(r.foreign_modules) {
+        return Error(UnsupportedConstruct("dedicated Direct requires a native executable without foreign archives"))
+    }
+    if options.recording || options.sim_world || option.is_some(options.replay) || options.capture ||
+       options.profiling || option.is_some(options.coverage_scope) || option.is_some(options.logical_charge_report) {
+        return Error(UnsupportedConstruct("unsupported runtime entry mode"))
+    }
     let mut d = admission.publication.debit(limits, recipe_root)
     let objects = objects_from_candidate(candidate, mut d)?
-    assemble_dedicated(recipe_root, candidate.recipe, objects, options, limits)
+    let main = view r.exports[find_serve_export(r)?]
+    let program = if let admission.publication.Program = view main.role { true } else { false }
+    if (program || options.entry_mode == PackedInstall) && list.is_empty(r.launch.grants) && list.is_empty(r.prepared) && list.is_empty(r.values) &&
+       option.is_none(options.stack_reserve) {
+        match assemble_with_key(key, r, objects, options, limits) {
+            Ok(take elf) => return Ok(Standalone(take elf)),
+            Error(RuntimeRequired) | Error(CoreTranslateFailed(..)) | Error(UnsupportedConstruct(_)) => {},
+            Error(take why) => return Error(take why),
+        }
+    }
+    if options.entry_mode != Serve { return Error(UnsupportedConstruct("runtime-linked packed installer")) }
+    runtime_object(key, candidate, objects, options, mut d)
 }

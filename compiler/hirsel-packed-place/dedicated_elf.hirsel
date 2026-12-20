@@ -1,0 +1,172 @@
+// The Direct linker has already resolved intra-text edges. Leave only
+// section-relative references and the closed native imports for the kit.
+// The first three local STT_SECTION symbols have their section's index.
+const TEXT: u32 = 1
+const DATA: u32 = 2
+const LAUNCH: u32 = 3
+const ABS64: u32 = 1
+const PC32: u32 = 2
+const PLT32: u32 = 4
+const PC64: u32 = 24
+
+type Object {
+    text: Bytes,
+    data: Bytes,
+    launch: Bytes,
+    text_rela: Bytes,
+    data_rela: Bytes,
+    symbols: Bytes,
+    names: Bytes,
+    externals: Map[String, u32],
+}
+
+fn object(take text: Bytes, take data: Bytes) -> Object {
+    let mut o = Object(text: take text, data: take data, launch: [], text_rela: [], data_rela: [],
+                       symbols: list.filled(24, 0u8), names: [0], externals: map.new())
+    for i in 1u16 .. 4 { symbol(mut o, "", 3, i, 0, 0) }
+    o
+}
+
+fn name_offset(mut strings: Bytes, name: String) -> u32 {
+    if name == "" { return 0 }
+    let at = list.len(strings)
+    list.append(mut strings, string.as_bytes(name))
+    list.push(mut strings, 0)
+    int.narrow(at)
+}
+
+fn symbol(mut o: Object, name: String, info: u8, section: u16, offset: u64, size: u64) {
+    put_u32(mut o.symbols, name_offset(mut o.names, name))
+    list.push(mut o.symbols, info)
+    list.push(mut o.symbols, 0)
+    list.put_word_le(mut o.symbols, section)
+    put_u64(mut o.symbols, offset)
+    put_u64(mut o.symbols, size)
+}
+
+fn external(mut o: Object, name: String) -> u32 {
+    if let Some(i) = map.get(o.externals, name) { return i }
+    let index: u32 = int.narrow(list.len(o.symbols)/24)
+    symbol(mut o, name, 16, 0, 0, 0)
+    map.insert(mut o.externals, clone(name), index)
+    index
+}
+
+fn rela(mut table: Bytes, site: u64, target: u32, kind: u32, addend: u64) {
+    put_u64(mut table, site)
+    put_u32(mut table, kind)
+    put_u32(mut table, target)
+    put_u64(mut table, addend)
+}
+
+fn imported(mut o: Object, at: u64, name: String) {
+    let index = external(mut o, name)
+    rela(mut o.data_rela, at, index, ABS64, 0)
+}
+
+fn references(mut o: Object, imports: List[u32], text: List[hirsel_mod.Fixup],
+              data: List[hirsel_mod.Fixup]) -> Result[(), String] {
+    let table = rows.table()
+    let slots = hirsel_mod.slot_bytes()
+    if list.len(o.data) < slots { return Error("missing runtime import slots") }
+    let mut used: Map[u32, bool] = map.new()
+    for row in imports {
+        if int.widen(row) >= list.len(table) { return Error("unknown runtime import row \(row)") }
+        let at = 8*int.widen::[u32, u64](row)
+        if list.word_le::[u64](o.data, at) != 0 || option.is_some(map.get(used, row)) {
+            return Error("invalid runtime slot \(row)")
+        }
+        map.insert(mut used, row, false)
+        imported(mut o, at, table[int.widen(row)].symbol)
+    }
+    let mut next = 0u64
+    for f in text {
+        let at: u64 = int.widen(f.site)
+        if f.kind != 3 || f.bias != 4 || at < next || at+4 > list.len(o.text) || f.addend >= list.len(o.data) {
+            return Error("invalid RIP-relative data reference")
+        }
+        if f.addend < slots {
+            let row: u32 = int.narrow(f.addend/8)
+            if f.addend % 8 != 0 || option.is_none(map.get(used, row)) { return Error("unbound runtime slot \(row)") }
+            map.insert(mut used, row, true)
+        }
+        rela(mut o.text_rela, at, DATA, PC32, int.wrapping_sub(f.addend, 4))
+        next = at+4
+    }
+    for row in imports {
+        if option.copied(map.get(used, row)) != Some(true) { return Error("unused runtime slot \(row)") }
+    }
+    next = slots
+    for f in data {
+        let at: u64 = int.widen(f.site)
+        if f.bias != 0 || at < next || at+8 > list.len(o.data) || f.addend >= list.len(o.text) {
+            return Error("invalid callback relocation")
+        }
+        let kind = match f.kind {
+            1 => ABS64,
+            7 => PC64,
+            _ => return Error("unknown callback relocation"),
+        }
+        rela(mut o.data_rela, at, TEXT, kind, f.addend)
+        next = at+8
+    }
+    Ok(())
+}
+
+type File {
+    bytes: Bytes,
+    headers: Bytes,
+    names: Bytes,
+}
+
+fn header(mut file: File, name: String, kind: u32, flags: u64, size: u64,
+          link: u32, info: u32, align: u64, stride: u64) {
+    let offset = name_offset(mut file.names, name)
+    list.fill(mut file.bytes, (align - list.len(file.bytes)%align)%align, 0u8)
+    put_u32(mut file.headers, offset)
+    put_u32(mut file.headers, kind)
+    for word in [flags, 0u64, list.len(file.bytes), size] { put_u64(mut file.headers, word) }
+    put_u32(mut file.headers, link)
+    put_u32(mut file.headers, info)
+    put_u64(mut file.headers, align)
+    put_u64(mut file.headers, stride)
+}
+
+fn emit_object(o: Object) -> Result[Bytes, DedicatedError] {
+    let mut file = File(bytes: list.filled(64, 0u8), headers: list.filled(64, 0u8), names: [0])
+    header(mut file, ".text", 1, 6, list.len(o.text), 0, 0, 64, 0)
+    list.append(mut file.bytes, o.text)
+    header(mut file, ".data.rel.ro", 1, 3, list.len(o.data), 0, 0, 64, 0)
+    list.append(mut file.bytes, o.data)
+    header(mut file, ".hirsel_launch", 1, 2, list.len(o.launch), 0, 0, 8, 0)
+    list.append(mut file.bytes, o.launch)
+    header(mut file, ".rela.text", 4, 64, list.len(o.text_rela), 6, TEXT, 8, 24)
+    list.append(mut file.bytes, o.text_rela)
+    header(mut file, ".rela.data.rel.ro", 4, 64, list.len(o.data_rela), 6, DATA, 8, 24)
+    list.append(mut file.bytes, o.data_rela)
+    header(mut file, ".symtab", 2, 0, list.len(o.symbols), 7, 4, 8, 24)
+    list.append(mut file.bytes, o.symbols)
+    header(mut file, ".strtab", 3, 0, list.len(o.names), 0, 0, 1, 0)
+    list.append(mut file.bytes, o.names)
+    header(mut file, ".note.GNU-stack", 1, 0, 0, 0, 0, 1, 0)
+    let names = list.len(file.names)+10
+    header(mut file, ".shstrtab", 3, 0, names, 0, 0, 1, 0)
+    list.append(mut file.bytes, file.names)
+    list.fill(mut file.bytes, (8-list.len(file.bytes)%8)%8, 0u8)
+    let sections = list.len(file.bytes)
+    let size = sections + list.len(file.headers)
+    if size > hcompiler.layout.LIMIT { return Error(ImageLimitExceeded(size)) }
+    let mut elf: Bytes = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    list.put_word_le(mut elf, 1u16)
+    list.put_word_le(mut elf, 62u16)
+    put_u32(mut elf, 1)
+    put_u64(mut elf, 0)
+    put_u64(mut elf, 0)
+    put_u64(mut elf, sections)
+    put_u32(mut elf, 0)
+    for n in [64u16, 0, 0, 64, 10, 9] { list.put_word_le(mut elf, n) }
+    for i in 0u64 .. 64 { file.bytes[i] = elf[i] }
+    list.append(mut file.bytes, file.headers)
+    let File(bytes: take result, ..) = take file
+    Ok(take result)
+}
