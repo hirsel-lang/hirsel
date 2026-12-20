@@ -558,7 +558,6 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered ou
                     image.write_bytes(macho)
 
             buck_map = {
-                mac_native.MAC_COMPILER: "buck-out/hirsel",
                 mac_native.LINK_KIT: "buck-out/kit", mac_native.PLACE_PACKAGES: "buck-out/place-packages",
             }
             runtimes = []
@@ -569,12 +568,13 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered ou
 
             with (patch.object(mac_native, "ROOT", root),
                   patch.object(mac_native, "darwin_runtime", side_effect=fake_runtime),
+                  patch.object(mac_native, "native_compiler", return_value=root / "native/hirsel"),
                   patch.object(mac_native, "buck_outputs", return_value=buck_map) as buck,
                   patch.object(mac_native.subprocess, "run", side_effect=fake_run),
                   patch.dict(sys.modules, {"toolchain_programs": type("M", (), {"Helpers": FakeHelpers})})):
                 image = mac_native.export_supervisor(dest)
-            buck.assert_called_once_with(mac_native.MAC_COMPILER, mac_native.LINK_KIT, mac_native.PLACE_PACKAGES)
-            self.assertEqual(runtimes, [(root / "buck-out/hirsel").resolve()])
+            buck.assert_called_once_with(mac_native.LINK_KIT, mac_native.PLACE_PACKAGES)
+            self.assertEqual(runtimes, [root / "native/hirsel"])
             runtime = calls[0][calls[0].index("--runtime") + 1]
             self.assertEqual(runtime.name, mac_native.DARWIN_RUNTIME)
             self.assertEqual(image, dest / "supervisor")

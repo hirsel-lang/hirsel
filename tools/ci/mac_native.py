@@ -78,7 +78,6 @@ PLACE_CASE_SETUP_SECONDS = {
 }
 LINUX_ONLY = "launcher::laws::cgroup_lifecycle"
 LINK_KIT = "root//tools/buck2/native-toolchain:kit"
-MAC_COMPILER = "root//:hirsel-native"
 DECODE_COMPONENT = DATA_DECODE_COMPONENT_TARGET
 PLACE_PACKAGES = "root//:place-starter-packages"
 WASMTIME_CRATE = "wasmtime-48.0.10"
@@ -348,9 +347,15 @@ def darwin_runtime(compiler, destination):
     return destination
 
 
+def native_compiler():
+    """This checkout's native CLI, built from the pinned seed without Buck2 or Cargo."""
+    staged = subprocess.check_output([ROOT / "tools/compiler-cycle", "native"], cwd=ROOT, text=True)
+    return Path(staged.strip()).resolve(strict=True)
+
+
 def export_supervisor(destination):
-    built = buck_outputs(MAC_COMPILER, LINK_KIT, PLACE_PACKAGES)
-    compiler = (ROOT / built[MAC_COMPILER]).resolve()
+    built = buck_outputs(LINK_KIT, PLACE_PACKAGES)
+    compiler = native_compiler()
     kit = (ROOT / built[LINK_KIT]).resolve()
     packages = (ROOT / built[PLACE_PACKAGES]).resolve()
     target = "aarch64-apple-darwin"
@@ -425,11 +430,11 @@ def export_driver_inputs(destination, part, release_runtimes=None):
             slot: f"root//:hirsel-core-rt{config['buck_suffix']}-archives[{macos}]"
             for slot, config in runtime_slots(load(), macos).items()
         }
-    built = buck_outputs(MAC_COMPILER, LINK_KIT, DECODE_COMPONENT, *archives.values())
+    built = buck_outputs(LINK_KIT, DECODE_COMPONENT, *archives.values())
     destination.mkdir(parents=True)
     shutil.copytree(ROOT / built[LINK_KIT], destination / "kit")
     shutil.copyfile(ROOT / built[DECODE_COMPONENT], destination / "libhirsel_data_decode_component.a")
-    darwin_runtime((ROOT / built[MAC_COMPILER]).resolve(), destination / DARWIN_RUNTIME)
+    darwin_runtime(native_compiler(), destination / DARWIN_RUNTIME)
     if release_runtimes is not None:
         release_runtimes.mkdir()
         for slot, target in archives.items():

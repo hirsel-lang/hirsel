@@ -234,8 +234,8 @@ def _rust(rule, name, **attrs):
                   patch.dict(sys.modules, product=product),
                   patch.object(sys, "path", sys.path.copy()),
                   patch.object(mac_native, "darwin_runtime"),
+                  patch.object(mac_native, "native_compiler", return_value=root / "native/hirsel"),
                   patch.object(mac_native, "buck_outputs", return_value={
-                      mac_native.MAC_COMPILER: "buck-out/hirsel",
                       mac_native.LINK_KIT: "buck-out/kit",
                       mac_native.DECODE_COMPONENT: "buck-out/decode.a",
                       "root//:hirsel-core-rt-slot-archives[aarch64-apple-darwin]": "buck-out/decode.a",

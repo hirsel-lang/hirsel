@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Export the driver's Mach-O law images on Linux and verify and run them on Mac.
 
-For staged Darwin inputs set HIRSEL_BIN, HIRSEL_CORE_RT_ARCHIVE, HIRSEL_LINK_KIT
-and, unless using --images-only, HIRSEL_CORE_RT_SCRIPTED_ARCHIVE. Set
-HIRSEL_LLVM_BIN when llvm-objdump is outside PATH.
+For staged Darwin inputs set HIRSEL_BIN and HIRSEL_LINK_KIT. Set HIRSEL_LLVM_BIN
+when llvm-objdump is outside PATH.
 """
 
 import argparse
@@ -17,8 +16,6 @@ import subprocess
 import tempfile
 
 CONTAINED = "contained_simd_and_trap"
-ARCHIVE = "libhirsel_core_rt.a"
-RUNTIME = "root//:hirsel-core-rt-archives[aarch64-apple-darwin]"
 PARTS = {"contained": {CONTAINED: 1}}
 
 
@@ -78,59 +75,50 @@ def export_contained(root, compiler, runtime, kit, objdump):
         raise ValueError(f"{image}: expected one 64 KiB-aligned __TEXT,__text artifact: {rows}")
 
 
-def manifest(root, part, images_only):
-    paths = images(root, PARTS[part])
-    if part == "contained" and not images_only:
-        paths.append(root / ARCHIVE)
-    return {path.relative_to(root).as_posix(): sha256(path) for path in paths}
+def manifest(root, part):
+    return {path.relative_to(root).as_posix(): sha256(path) for path in images(root, PARTS[part])}
 
 
-def export_inputs(images_only):
-    names = ["HIRSEL_BIN", "HIRSEL_CORE_RT_ARCHIVE", "HIRSEL_LINK_KIT"]
-    if not images_only:
-        names.append("HIRSEL_CORE_RT_SCRIPTED_ARCHIVE")
+def export_inputs():
+    import mac_native
+
+    names = ["HIRSEL_BIN", "HIRSEL_LINK_KIT"]
     if any(os.environ.get(name) for name in names):
         if missing := [name for name in names if not os.environ.get(name)]:
             raise SystemExit(f"missing Darwin inputs: {', '.join(missing)}")
-        inputs = [Path(os.environ[name]).resolve(strict=True) for name in names]
+        compiler, kit = (Path(os.environ[name]).resolve(strict=True) for name in names)
         objdump = Path(directory) / "llvm-objdump" if (directory := os.environ.get("HIRSEL_LLVM_BIN")) else "llvm-objdump"
     else:
-        import mac_native
-
-        targets = [mac_native.MAC_COMPILER, RUNTIME, mac_native.LINK_KIT]
-        if not images_only:
-            targets.append("root//:core-scripted-runtime-archives[aarch64-apple-darwin]")
-        built = mac_native.buck_outputs(*targets)
-        inputs = [(mac_native.ROOT / built[target]).resolve(strict=True) for target in targets]
+        compiler = mac_native.native_compiler()
+        built = mac_native.buck_outputs(mac_native.LINK_KIT)
+        kit = (mac_native.ROOT / built[mac_native.LINK_KIT]).resolve(strict=True)
         objdump = mac_native.PINNED_LLVM_PREFIX / "bin/llvm-objdump"
-    compiler, runtime, kit, *archives = inputs
-    return compiler, runtime, kit, objdump, None if images_only else archives[0]
+    return compiler, kit, objdump
 
 
-def export(root, part, images_only=False):
-    compiler, runtime, kit, objdump, archive = export_inputs(images_only)
+def export(root, part):
+    import mac_native
+
+    compiler, kit, objdump = export_inputs()
     root.mkdir(parents=True)
-    export_contained(root, compiler, runtime, kit, objdump)
-    if archive is not None:
-        shutil.copyfile(archive, root / ARCHIVE)
-    rows = manifest(root, part, images_only)
+    with tempfile.TemporaryDirectory(prefix="hirsel-mac-runtime-") as scratch:
+        runtime = mac_native.darwin_runtime(compiler, Path(scratch) / mac_native.DARWIN_RUNTIME)
+        export_contained(root, compiler, runtime, kit, objdump)
+    rows = manifest(root, part)
     (root / f"sha256-{part}.json").write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n")
 
 
-def verify(root, images_only=False):
+def verify(root):
     count = 0
     for part in PARTS:
-        actual = manifest(root, part, images_only)
+        actual = manifest(root, part)
         expected = json.loads((root / f"sha256-{part}.json").read_text())
         if actual != expected:
             mismatch = sorted(name for name in actual.keys() | expected.keys()
                               if actual.get(name) != expected.get(name))
             raise SystemExit(f"Linux artifact digest mismatch ({part}): {mismatch}")
         count += len(actual)
-    if images_only:
-        print(f"Verified {count} Linux image digests")
-    else:
-        print(f"Verified {count - 1} Linux image digests and the native C fixture archive")
+    print(f"Verified {count} Linux image digests")
 
 
 def run(root):
@@ -167,18 +155,15 @@ def main():
     parser.add_argument("command", choices=("export", "verify", "run"))
     parser.add_argument("root", type=Path)
     parser.add_argument("--part", choices=PARTS)
-    parser.add_argument("--images-only", action="store_true", help="omit the release C fixture archive")
     args = parser.parse_args()
     if (args.command == "export") != bool(args.part):
         parser.error("--part is required for export only")
-    if args.images_only and args.command == "run":
-        parser.error("--images-only applies to export and verify")
     root = args.root.resolve()
     match args.command:
         case "export":
-            export(root, args.part, args.images_only)
+            export(root, args.part)
         case "verify":
-            verify(root, args.images_only)
+            verify(root)
         case "run":
             return run(root)
     return 0

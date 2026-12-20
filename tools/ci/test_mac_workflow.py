@@ -161,7 +161,6 @@ class DriverInputsExportTest(unittest.TestCase):
             (root / "buck-out/kit/manifest.json").write_text("{}\n")
             (root / "buck-out/libhirsel_data_decode_component.a").write_text("decode-darwin")
             runtime_outputs = {
-                mac_native.MAC_COMPILER: "buck-out/hirsel",
                 mac_native.LINK_KIT: "buck-out/kit",
                 mac_native.DECODE_COMPONENT: "buck-out/libhirsel_data_decode_component.a",
             }
@@ -186,6 +185,7 @@ class DriverInputsExportTest(unittest.TestCase):
 
             with (patch.object(mac_native, "ROOT", root),
                   patch.object(mac_native, "darwin_runtime", side_effect=darwin_runtime),
+                  patch.object(mac_native, "native_compiler", return_value=root / "native/hirsel"),
                   patch.object(mac_native, "buck_outputs", return_value=runtime_outputs) as buck_rt):
                 mac_native.export_driver_inputs(rt_dest, "runtimes")
             self.assertIn(mac_native.DECODE_COMPONENT, buck_rt.call_args.args)
@@ -214,9 +214,6 @@ class MacCiWorkflowTest(unittest.TestCase):
 
     def test_cross_and_mac_fast_wire_the_darwin_inputs_at_build_and_run(self):
         cross = self._job_block("cross")
-        images_step = self._step_block(cross, "Cross-build the Mach-O law images")
-        self.assertIn("NATIVE: ${{ needs.plan.outputs.native }}", images_step)
-        self.assertIn('if [[ "$NATIVE" != true ]]; then options+=(--images-only); fi', images_step)
         stage_step = self._step_block(cross, "Stage native Mac Cargo fixtures, decode component, and supervisor")
         self.assertIn("needs.plan.outputs.native == 'true' && matrix.part == 'contained'", stage_step)
         self.assertIn('mac_native.py export-mapped-srcs "$RUNNER_TEMP/mac-native-mapped-srcs"', stage_step)
@@ -232,9 +229,6 @@ class MacCiWorkflowTest(unittest.TestCase):
         mac = self._job_block("mac")
         self.assertIn("name: linux-mac-native-inputs", mac)
         self.assertIn("path: ${{ runner.temp }}/mac-native-inputs", mac)
-        digests = self._step_block(mac, "Verify Linux-image digests")
-        self.assertIn("NATIVE: ${{ needs.plan.outputs.native }}", digests)
-        self.assertIn('if [[ "$NATIVE" != true ]]; then options+=(--images-only); fi', digests)
 
         build = self._step_block(mac, "Build the host test binaries and independent C compiler fixture")
         for expected in (
@@ -267,7 +261,7 @@ class MacCiWorkflowTest(unittest.TestCase):
                          "${{ vars.HIRSEL_SEED_DARWIN_ARM64 }}")
         for job in ("mac_driver_parts", "mac_driver_build"):
             block = self._job_block(job)
-            stage = block.index('HIRSEL_BIN="$(python3 tools/buck2/prepare.py --native-only)"')
+            stage = block.index('HIRSEL_BIN="$(tools/compiler-cycle native)"')
             self.assertLess(stage, block.index("export HIRSEL_BIN"))
             self.assertLess(block.index("export HIRSEL_BIN"), block.index("source tools/ci/mac_driver_setup.sh"))
 
