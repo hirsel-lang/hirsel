@@ -108,7 +108,7 @@ def macho_initializers(data):
 # Mach-O initializers but preserve ELF lifecycle sections (EMB-1). Host archives
 # supply standalone host tools, which may need Mach-O initializers, such as
 # mimalloc's `override` constructor in the Store retain helper.
-ROLES = ("program", "host")
+ROLES = ("program", "host", "desktop")
 
 
 def refuse_macho_initializers(archive):
@@ -241,12 +241,17 @@ def gate_aws_lc_lifecycle(tool, archive, environment, scratch):
     subprocess.run([ar, "rcsD", archive, bcm, cpu], check=True, env=environment, cwd=scratch)
 
 
-def bind_component(ar, runtime, component, table, adapter, environment):
+def bind_component(ar, runtime, component, table, adapter, environment, *, output=None):
     literal = table.read_text().split("pub const TABLE: String =", 1)[1].lstrip()
     value, _ = json.JSONDecoder().raw_decode(literal)
     digest = hashlib.sha256(value.encode()).digest()
-    pin = adapter.read_text().split("pub const COMPONENT: Digest = [", 1)[1].split("]", 1)[0]
-    if bytes(int(n, 16) for n in re.findall(r"0x[0-9a-f]{2}", pin)) != digest:
+    if adapter.suffix == ".hirsel":
+        pin = adapter.read_text().split("const component: Inline[u64,4] = [", 1)[1].split("]", 1)[0]
+        expected = struct.pack("<4Q", *(int(n, 16) for n in pin.split(",")))
+    else:
+        pin = adapter.read_text().split("pub const COMPONENT: Digest = [", 1)[1].split("]", 1)[0]
+        expected = bytes(int(n, 16) for n in re.findall(r"0x[0-9a-f]{2}", pin))
+    if expected != digest:
         raise ValueError("the decode adapter and component have different tables")
     members = subprocess.check_output([ar, "t", component], text=True, env=environment).splitlines()
     if members != ["hirsel_data_decode_component.o"]:
@@ -258,7 +263,7 @@ def bind_component(ar, runtime, component, table, adapter, environment):
     if data.count(marker + bytes(96)) != 1:
         raise ValueError(f"{runtime}: expected one unbound decode entry")
     seal = digest + hashlib.sha256(obj).digest() + hashlib.sha256(component.read_bytes()).digest()
-    archive.write_bytes(data.replace(marker + bytes(96), marker + seal))
+    Path(output or archive).write_bytes(data.replace(marker + bytes(96), marker + seal))
 
 
 def check_decode_members(nm, archive, environment):
@@ -309,6 +314,12 @@ def main():
     tool = lambda name: str(tree / "bin" / name)
     for output in filter(None, [args.output, args.builtins]):
         Path(output).parent.mkdir(parents=True, exist_ok=True)
+    if args.role == "desktop":
+        refuse_macho_initializers(args.archive)
+        check_decode_members(tool("llvm-nm"), args.archive, environment)
+        bind_component(tool("llvm-ar"), args.archive, args.component, args.table, args.adapter, environment,
+                       output=args.output)
+        return
     with tempfile.TemporaryDirectory(prefix="hirsel-runtime-bundle-") as scratch:
         rust_archive = args.archive
         if args.strip_eh_frame:

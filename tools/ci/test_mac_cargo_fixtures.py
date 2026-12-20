@@ -237,7 +237,7 @@ def _rust(rule, name, **attrs):
                   patch.object(mac_native, "buck_outputs", return_value={
                       mac_native.LINK_KIT: "buck-out/kit",
                       mac_native.DECODE_COMPONENT: "buck-out/decode.a",
-                      "root//:hirsel-core-rt-slot-archives[aarch64-apple-darwin]": "buck-out/decode.a",
+                      "root//:desktop-slot-archives[aarch64-apple-darwin]": "buck-out/decode.a",
                   }) as buck):
                 mac_native.export_driver_inputs(rt_dest, "runtimes", release_dest)
             self.assertEqual((release_dest / "slot.a").read_bytes(), b"!<arch>\ndecode\n")

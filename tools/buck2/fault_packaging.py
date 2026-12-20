@@ -19,7 +19,7 @@ BUCK2 = ROOT / '.buck2/bin/buck2'
 CONFIG = ['-c', 'hirsel.fault_packaging_test=true']
 REFUSAL = 'release package includes hirsel_fault_laws'
 HOOKS = ('hirsel_fault_law_', 'hirsel_test_platform', 'hirsel_core_test_hold')
-RELEASE = '//:hirsel-core-rt-archives[x86_64]'
+RELEASE = '//:desktop-runtime-archives[x86_64]'
 LAW = '//:core-std-host-runtime[x86_64]'
 LLVM = '//tools/buck2/native-toolchain:llvm'
 CASES = {

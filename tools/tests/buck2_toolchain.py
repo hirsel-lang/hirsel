@@ -66,7 +66,7 @@ class ToolchainStdClosure(unittest.TestCase):
                 reached = closure(name)
                 self.assertEqual(reached & packages, expected)
                 self.assertIn('hirsel-native', reached)
-                self.assertNotIn('hirsel-core-rt-archives-host', reached)
+                self.assertNotIn('desktop-runtime-archives', reached)
                 self.assertFalse(reached & {'hirsel-toolchain', 'place-test-install', 'toolchain-helpers',
                                             'toolchain-packages', 'hirsel-toolchain-base'})
                 self.assertEqual(release_std(name), set())
@@ -75,7 +75,20 @@ class ToolchainStdClosure(unittest.TestCase):
         for package_set in ('toolchain-packages', 'place-starter-packages'):
             with self.subTest(package_set=package_set):
                 self.assertEqual(release_std(package_set), set())
-        runtimes = release_product(sync.generated.Reads(sync.ROOT))['runtime_targets']
+        product = release_product(sync.generated.Reads(sync.ROOT))
+        runtimes = product['runtime_targets']
+        for target in ('hirsel-toolchain', 'hirsel-toolchain-linux-dist', 'hirsel-toolchain-dist'):
+            reached = closure(target)
+            self.assertFalse({dep for dep in reached if dep.startswith('hirsel-core-rt')}, target)
+            _, base = rules[target + '-base']
+            slots = ast.literal_eval(base['runtimes'])
+            self.assertEqual(set(slots), set(product['runtime_slots']))
+            for slot, archive in slots.items():
+                kind, fields = rules[archive.removeprefix('//:')]
+                self.assertEqual(kind, 'hirsel_desktop_archives')
+                self.assertEqual(ast.literal_eval(fields['slot']), slot)
+        self.assertEqual(ast.literal_eval(rules['hirsel-toolchain-dist-base'][1]['embed_runtime']),
+                         '//:apple-embed-archives')
         self.assertEqual(release_std('hirsel-toolchain-dist'), {
             triple for triple, row in runtimes.items() if 'slots' not in row
         })

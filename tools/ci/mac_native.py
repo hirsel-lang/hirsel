@@ -427,8 +427,8 @@ def export_driver_inputs(destination, part, release_runtimes=None):
 
         macos = "aarch64-apple-darwin"
         archives = {
-            slot: f"root//:hirsel-core-rt{config['buck_suffix']}-archives[{macos}]"
-            for slot, config in runtime_slots(load(), macos).items()
+            slot: f"root//:desktop-{slot}-archives[{macos}]"
+            for slot in runtime_slots(load(), macos)
         }
     built = buck_outputs(LINK_KIT, DECODE_COMPONENT, *archives.values())
     destination.mkdir(parents=True)

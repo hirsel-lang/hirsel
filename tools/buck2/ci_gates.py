@@ -17,7 +17,7 @@ from check_ci_reach import check as check_ci_reach
 import format_printer
 
 
-DARWIN_IMPORT_LAW = 'root//:hirsel-core-rt-archives-darwin-import-law'
+DARWIN_IMPORT_LAW = 'root//:desktop-runtime-archives-darwin-import-law'
 
 
 OPENAT2_SUITE = 'root//:hirsel-core-rt-unittest-openat2'

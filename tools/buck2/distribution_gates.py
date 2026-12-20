@@ -286,9 +286,6 @@ def distribution_gates(out, call, Raw, reads, slots):
                                    src=path.relative_to(reads.root).as_posix(), visibility=["PUBLIC"]))
     out.append("\n" + call("export_file", name="ffi-system-libraries-c",
                            src="core/programs/ffi_laws/system_libraries.c", visibility=["PUBLIC"]))
-    out.append("\n" + call("hirsel_core_runtime_archives", name="hirsel-core-rt-ios-embed-archives",
-                            library="//:hirsel-core-rt-embed", archive_name="libhirsel_core_rt.a",
-                            role="program", embed=True))
     for name, profile in (("apple-embed-archives", "embed"), ("apple-embed-gate-archives", "embed-gate")):
         out.append("\n" + call("hirsel_apple_embed_archives", name=name, profile=profile,
                                 script="runtime/embed-install.sh",
@@ -327,8 +324,11 @@ def distribution_gates(out, call, Raw, reads, slots):
                                        "HIRSEL_DRIVER_INPUTS": "//:place-starter-packages",
                                        "HIRSEL_CONFIG_EXPORTER": "//:config-exporter"},
                             extra_env={"HIRSEL_JOBS": "1"}))
-    runtimes = {flag: "//:hirsel-core-rt" + slot["buck_suffix"] + "-archives"
-                for flag, slot in slots.items()}
+    runtimes = {flag: f"//:desktop-{flag}-archives" for flag in slots}
+    for flag, target in runtimes.items():
+        out.append("\n" + call("hirsel_desktop_archives", name=target.removeprefix("//:"), slot=flag,
+                                sources=Raw('glob(["runtime/**"]) + ["compiler/hirsel-packed-place/rows.hirsel"]'),
+                                **({"apple": "//:apple-embed-archives"} if flag == "embed-runtime" else {})))
     for package in [None, *packages]:
         out.append("\n" + call("hirsel_repro_install", name=f"hirsel-repro-{package}" if package else "hirsel-repro",
                                 hirsel="//:hirsel-native",
@@ -394,7 +394,7 @@ def distribution_gates(out, call, Raw, reads, slots):
     compute_kit = compute_kit_gate(out, call, Raw, host)
     out.append("\n" + call("hirsel_toolchain_base", name="hirsel-toolchain-dist-base", hirsel="//:hirsel-native",
                             runtimes=runtimes,
-                            embed_runtime="//:hirsel-core-rt-ios-embed-archives",
+                            embed_runtime="//:apple-embed-archives",
                             foreign_kit="//:darwin-foreign-kit",
                             exec_helpers="//:hirsel-exec-helpers",
                             std_release=std_release))
@@ -405,19 +405,18 @@ def distribution_gates(out, call, Raw, reads, slots):
         is_dist = name.endswith("-dist")
         scope = "-linux" if is_dist else "-host"
         out.append("\n" + call("hirsel_toolchain_base", name=f"{name}-base", hirsel="//:hirsel-native",
-                                runtimes={flag: archive + scope for flag, archive in runtimes.items()},
+                                runtimes=runtimes,
                                 exec_helpers="//:hirsel-exec-helpers" + scope,
                                 std_release={target: std_release[target] for target in choices},
                                 **({"foreign_kit": "//:darwin-foreign-kit"} if is_dist else {"compute_kit": compute_kit})))
     # tools/buck2/fault_packaging.py analyses these: a law compiler, then a law runtime archive, in a release package.
-    host_runtimes = {flag: archive + "-host" for flag, archive in runtimes.items()}
     for case, hirsel, law_runtimes in (
         ("cli", "//:hirsel-fault-laws", {}),
-        ("runtime", "//:hirsel-native", {next(iter(host_runtimes)): "//:runtime-fault-pic"}),
-        ("fixture", "//:hirsel-native", {next(iter(host_runtimes)): "//:core-std-host-runtime[x86_64]"}),
+        ("runtime", "//:hirsel-native", {"runtime": "//:runtime-fault-pic"}),
+        ("fixture", "//:hirsel-native", {"runtime": "//:core-std-host-runtime[x86_64]"}),
     ):
         out.append("\n" + call("hirsel_toolchain_base", name=f"hirsel-toolchain-fault-refusal-{case}", hirsel=hirsel,
-                                runtimes={**host_runtimes, **law_runtimes},
+                                runtimes={**runtimes, **law_runtimes},
                                 exec_helpers="//:hirsel-exec-helpers-host", std_release={host: std_release[host]},
                                 fault_test=True))
     for name in ("hirsel-toolchain", "hirsel-toolchain-dist", "hirsel-toolchain-linux-dist"):

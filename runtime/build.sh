@@ -26,9 +26,31 @@ done
 test "$(wc -l <"$work/C function")" = 94
 test "$(wc -l <"$work/Data")" = 6
 shift 2
+slot=
+: >"$work/omitted"
+if [[ ${1:-} == --slot ]]; then
+    slot=$2
+    shift 2
+    case "$slot" in
+        runtime|recording-runtime|prof-runtime|prof-recording-runtime|observed-runtime|observed-recording-runtime|embed-runtime) ;;
+        *) echo "unknown runtime slot: $slot" >&2; exit 64 ;;
+    esac
+    omit=(hirsel-core-rt/bare/embed_gate.hirsel)
+    if [[ $slot != embed-runtime ]]; then
+        omit+=(hirsel-core-rt/bare/{embed,embed_inputs,embed_launch,embed_text}.hirsel)
+    fi
+    if [[ $slot != *recording-runtime ]]; then omit+=(hirsel-core-rt/bare/recording.hirsel); fi
+    if [[ $slot != prof-* ]]; then omit+=(hirsel-core-rt/bare/profiling.hirsel); fi
+    if [[ $slot != observed-* ]]; then omit+=(hirsel-rt-kernel/observed/charge.hirsel); fi
+    sed -nE 's/^(@private_kernel +)?pub (fn|const) ([a-zA-Z0-9_]+)[(:].*/\3/p' "${omit[@]}" | sort >"$work/omitted"
+fi
 if (( !$# )); then set -- linux-x86_64 linux-arm64 darwin-arm64; fi
 for target; do
     runtime_inputs "$target" recording
+    if [[ -n $slot ]]; then
+        printf '%s\n' "${inputs[@]}" | grep -Fxv -f <(printf '%s\n' "${omit[@]}") >"$work/inputs"
+        mapfile -t inputs <"$work/inputs"
+    fi
     names="nm"
     prefix=
     if [[ $target == darwin-* ]]; then
@@ -42,8 +64,8 @@ for target; do
     awk 'NF==3 {print $3}' "$work/definitions" | sort >"$work/$base.exports"
     awk '$2=="T" {print $3}' "$work/definitions" | sed "s/^${prefix}//" | sort >"$work/functions"
     awk '$2~/^[RDS]$/ {print $3}' "$work/definitions" | sed "s/^${prefix}//" | sort >"$work/objects"
-    comm -23 "$work/C function" "$work/functions" >"$work/gaps"
-    comm -23 "$work/Data" "$work/objects" >>"$work/gaps"
+    comm -23 "$work/C function" "$work/functions" | comm -23 - "$work/omitted" >"$work/gaps"
+    comm -23 "$work/Data" "$work/objects" | comm -23 - "$work/omitted" >>"$work/gaps"
     if test -s "$work/gaps"; then cat "$work/gaps" >&2; exit 1; fi
     test -s "$work/$base.exports"
     # Check the consumer declarations independently from the bare source list.
@@ -52,7 +74,7 @@ for target; do
         /^[a-z0-9_]+ hirsel_(core|embed)_/ && (!apple || darwin) {
             sub(/\(.*/, "", $2); print darwin $2
         }' include/hirsel_rt.h | sort >"$work/abi"
-    comm -23 "$work/abi" "$work/$base.exports" >"$work/missing"
+    comm -23 "$work/abi" "$work/$base.exports" | comm -23 - <(sed "s/^/$prefix/" "$work/omitted") >"$work/missing"
     if test -s "$work/missing"; then cat "$work/missing" >&2; exit 1; fi
     uniq -d "$work/$base.exports" >"$work/duplicates"
     if test -s "$work/duplicates"; then cat "$work/duplicates" >&2; exit 1; fi
@@ -99,15 +121,17 @@ for target; do
     fi
     if [[ $target == *arm64 ]]; then
         llvm-objcopy --dump-section="$section=$work/code" "$lib" "$work/inspect.tmp"
-        od -An -v -tx1 "$work/code" | sed -E 's/ ([0-9a-f]{2})/ 0x\1/g' |
-            llvm-mc --disassemble --triple="$triple" --mattr=+lse >"$work/dis" 2>"$work/diagnostics"
+        llvm-objdump -d --disassemble-zeroes --triple="$triple" --mattr=+lse "$lib" >"$work/dis" 2>"$work/diagnostics"
+        test "$((4 * $(grep -Ec '^[[:space:]]*[0-9a-f]+:' "$work/dis")))" = "$(wc -c <"$work/code")"
         if test -s "$work/diagnostics"; then cat "$work/diagnostics" >&2; exit 1; fi
         if [[ $target == linux-* ]]; then grep -wq svc "$work/dis"; fi
         if grep -q '<unknown>' "$work/dis"; then exit 1; fi
         grep -iwq fpcr "$work/dis"
     fi
     sed "s/^${prefix}//" "$work/$base.exports" >"$work/plain"
-    comm -23 "$work/kernel" "$work/plain" >"$work/gaps"
+    comm -23 "$work/kernel" "$work/omitted" >"$work/required"
+    comm -23 "$work/required" "$work/plain" >"$work/gaps"
+    comm -12 "$work/omitted" "$work/plain" >>"$work/gaps"
     if test -s "$work/gaps"; then cat "$work/gaps" >&2; exit 1; fi
     pq=$work/libhirsel_pq_${target//-/_}.a
     "$tool" --runtime-build --emit=archive --target="$target" hirsel-rt-tls/pq >"$pq"
@@ -117,7 +141,7 @@ for target; do
     test "$(wc -l <"$work/pq")" = 10
     test -z "$(comm -12 "$work/plain" "$work/pq")"
     "$names" -u "$pq" | awk '$1=="U" {print; exit 1}'
-    echo "$target $(wc -l <"$work/$base.exports") unique exports, 306/306 kernel and core ABI names, 0 duplicates, 0 internal imports"
+    echo "$target $(wc -l <"$work/$base.exports") unique exports, $(wc -l <"$work/required") required kernel and core ABI names, 0 duplicates, 0 internal imports"
 done
 for target; do
     base=libhirsel_rt_${target//-/_}

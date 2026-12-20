@@ -13,7 +13,12 @@ def _apple_embed_archives_impl(ctx):
         category = "apple_embed_archives",
         identifier = ctx.attrs.profile,
     )
-    return [DefaultInfo(default_output = output)]
+    views = {}
+    for target in APPLE_TARGETS.values():
+        triple = target["triple"]
+        archive = output.project(triple + "/libhirsel_core_rt.a").with_associated_artifacts([output])
+        views[triple] = [DefaultInfo(default_output = archive)]
+    return [DefaultInfo(default_output = output, sub_targets = views)]
 
 hirsel_apple_embed_archives = rule(
     impl = _apple_embed_archives_impl,

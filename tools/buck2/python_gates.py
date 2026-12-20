@@ -77,7 +77,7 @@ def python_gates(out, reads, root):
     out.append("\n" + call("filegroup", name="perf-native-sources", copy=False,
                             visibility=["//bench/perf-canary:"], srcs={
         "hirsel": "//:hirsel-native",
-        "runtime.a": "//:hirsel-core-rt-archives-host[x86_64]",
+        "runtime.a": "//:desktop-runtime-archives[x86_64]",
         # publish_product reads the sealed decode component beside the runtime.
         "libhirsel_data_decode_component.a": "//:hirsel-data-decode-component[x86_64]",
         "claim_rule-1.hpkg": "//:toolchain-package-claim_rule",
