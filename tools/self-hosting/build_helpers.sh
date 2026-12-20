@@ -35,7 +35,6 @@ fi
 # The Store receiver is a Direct Tasks program. Build every target with a
 # private kit copy that stages the matching Sim shell under toolchain/targets.
 receiver=runtime/hirsel-store-retain
-"$receiver/stage.sh" "$scratch/project" "$identity" "$identity" tools/hirsel-precompile
 xkit=$scratch/kit
 mkdir "$xkit"
 cp -R "$kit/hirsel" "$kit/toolchain" "$xkit/"
@@ -72,8 +71,9 @@ cp -R "$receiver/driver" "$check/"
     --grant Stdin --grant Stdout --grant Stderr --grant Args -o check-retain)
 "$work/rt-build" --runtime-build --emit=obj --target=linux-x86_64 <"$receiver/driver/launch.hirsel" >"$check/launch.o"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_retain_driver "$check/launch.o" -o "$check/launch"
+(cd "$check" && ./launch ./check-retain stage project "$identity" "$identity" tools/hirsel-precompile)
 for target in "${targets[@]}"; do
-    "$receiver/build.sh" "$xkit" "$scratch/project" "$target" "$check/$target" "${shells[$target]}"
+    (cd "$check" && ./launch ./check-retain build "$xkit" "$root" project "$target" "$target" "${shells[$target]}")
     (cd "$check" && ./launch ./check-retain linkage "$target")
     install -m500 "$check/$target/hirsel-store-retain" "$out/$target/libexec/hirsel/store_retain"
 done

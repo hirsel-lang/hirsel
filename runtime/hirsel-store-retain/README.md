@@ -8,14 +8,15 @@ lowercase hex. On success stdout contains the Store publication hold encoded
 by `std.codec` (three little-endian u64 words). The Store tool exports and
 releases these holds.
 
-Stage once for each installation. The compiler and checker identities come
-from that installation. An optional fifth argument to `stage.sh` names the
-trusted toolchain root containing `hirsel-core-toolchain.json` and
-`core-packages/prepared`. With this argument, staging uses `$HIRSEL` (default
-`hirsel`) to build the registration driver and bind the read-only records
-by absolute path. Omitting the root gives the installation an empty
-prepared inventory. Changing registrations or moving the records requires
-restaging.
+The [driver](driver/main.hirsel) stages a workspace for one installation
+and builds its receiver for each target. Pass the compiler and checker
+identities from that installation as 64 lowercase hex digits each.
+The precompiler source path is relative to the read-only checkout grant.
+The optional last argument to `stage` names the trusted toolchain root
+containing `hirsel-core-toolchain.json` and `core-packages/prepared`.
+The driver binds the prepared records by absolute path and grants the
+receiver read-only access. Omitting the root gives the receiver an empty
+prepared inventory. Restage after changing registrations or moving records.
 
 ## Native checks
 
@@ -24,6 +25,7 @@ prepared Linux x86-64 host kit and `RT_BUILD` to the host's
 `hirsel-runtime-build` executable. The checked driver uses a private Linux
 x86-64 launcher to pass raw arguments, bind descriptor 8 and redirect output
 to files or `/dev/full`. Run the pair only with trusted tools and inputs.
+Registration uses `cat` and `realpath` to read the external installation.
 The linkage checks use `file`, LLVM 21, `readelf` and `strings`. The confinement
 check uses `ln` and `readlink`.
 
@@ -41,25 +43,27 @@ cd "$work"
 "$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 \
     <driver/launch.hirsel >launch.o
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_retain_driver launch.o -o launch
-"$p/stage.sh" project "$identity" "$identity" "$root/tools/hirsel-precompile"
+./launch ./check-retain stage project "$identity" "$identity" tools/hirsel-precompile
 ./launch ./check-retain request "$HIRSEL" project "$root/core"
 ./launch ./check-retain grants "$HOST_KIT" "$root" "$work" grants
-"$p/stage.sh" client "$identity" "$identity" "$root/tools/hirsel-precompile"
+./launch ./check-retain stage client "$identity" "$identity" tools/hirsel-precompile
 ./check-retain consumer client
 ```
 
-Continue in the same scratch directory. Pass relative work directories to
-the driver and absolute paths to the receiver and consumer. Each build and
-test output directory must be new. For a cross build pass the authenticated
-target shell as the fifth argument to `build.sh`. For Linux ARM64 append a
+Continue in the same scratch directory. Use relative workspace and output
+paths, and absolute paths for the kit, checkout, receiver and consumer.
+Each stage, build and test output directory must be new. The build defaults
+to the host kit's `toolchain/tasks-shell`. For `linux-arm64` or `darwin-arm64`,
+append the absolute path to the authenticated target shell after the output
+directory. For Linux ARM64 append a
 QEMU runner with openat2 support and its sysroot arguments after `live-run`.
 
 ```bash
-"$p/build.sh" "$HOST_KIT" project linux-x86_64 image
+./launch ./check-retain build "$HOST_KIT" "$root" project linux-x86_64 image
 ./launch ./check-retain linkage image
-"$p/build.sh" "$HOST_KIT" project linux-x86_64 second
+./launch ./check-retain build "$HOST_KIT" "$root" project linux-x86_64 second
 ./launch ./check-retain inspect image second
-"$p/build.sh" "$HOST_KIT" client linux-x86_64 consumer
+./launch ./check-retain build "$HOST_KIT" "$root" client linux-x86_64 consumer
 ./launch ./check-retain live "$work/image/hirsel-store-retain" \
     "$work/consumer/hirsel-store-retain" "$identity" "$identity" live-run
 ```
@@ -75,8 +79,8 @@ and a registered record digest in lowercase hex. The receiver opens records
 through a separate read-only grant.
 
 ```bash
-"$p/stage.sh" installed "$identity" "$identity" "$root/tools/hirsel-precompile" "$INSTALLATION"
-"$p/build.sh" "$HOST_KIT" installed linux-x86_64 prepared
+./launch ./check-retain stage installed "$identity" "$identity" tools/hirsel-precompile "$INSTALLATION"
+./launch ./check-retain build "$HOST_KIT" "$root" installed linux-x86_64 prepared
 ./launch ./check-retain registered "$work/prepared/hirsel-store-retain" \
     "$work/consumer/hirsel-store-retain" "$identity" "$identity" "$RECORD" registered-run
 ```
