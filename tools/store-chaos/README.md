@@ -8,7 +8,6 @@ mkdir -p target
 "$HIRSEL" build tools/store-chaos --frozen --backend direct --no-debug-bundle -o target/store-chaos
 "$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs -j 2
 python3 -B tools/store-chaos/test_harness.py
-python3 -B tools/store-chaos/test_apfs.py
 ```
 
 The relay test needs Go on `PATH` or the prebuilt test identity helper in `HIRSEL_TEST_IDENTITY`. The Linux controller uses `target/store-chaos` by default. Set `HIRSEL_CHAOS_TOOL` to an absolute path for another host build. When cross-compiling the guest, keep the controller's host build separate. The Linux guest, APFS and Bucket fixture builders put a target-native copy beside the fixture. Transfer both executables together.
@@ -24,6 +23,12 @@ Use `branch NEW_FILE SOURCE_FILE` for independent crash images. Both `verify FIL
 Linux and APFS launch `store-chaos disk-peer` in the fixture directory. The checker hashes the fixture, emits the 64-byte HFD1 plan and reads the private fixture socket on standard input. It checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode.
 
 The host passes the socket to the fixture and handles any request to fill the disposable volume. It verifies the held inode and mount identity before creating the fill file and releases the hold only after the fill succeeds. Direct's private disk runtime uses synchronous I/O and refuses ring-only plans.
+
+## APFS publication and crash recovery
+
+On macOS, run `python3 tools/store-chaos/recover.py apfs FIXTURE OUTPUT MODE SHARD`. The host signs the fixture and manages disposable images. The native checker drives two mirrored publications, four cuts around the two renames, and an ENOSPC case. Each case checks the remounted manifests before reopening the Store and replaying its acknowledged transactions.
+
+Use `qualification` for one cycle on shard 0 or `deep` for three shards of at least 180 minutes each. Collect each output as `store-apfs-evidence-ATTEMPT-SHARD` in a fresh directory. From that directory, run the local platform's `store-chaos apfs-aggregate MODE ATTEMPT` to validate all rows and print the summary.
 
 ## Linux replay
 

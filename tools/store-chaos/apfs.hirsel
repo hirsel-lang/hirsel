@@ -1,0 +1,345 @@
+const FILE_SYNC: String = "FULLFSYNC MANIFEST.tmp file 0 0"
+
+const DIRECTORY_SYNC: String = "FULLFSYNC . directory 0 0"
+
+type ManifestPair {
+    slots: List[(u64, String)],
+    temp: Option[(Option[u64], String)]
+}
+
+fn read_manifests(root: Dir, cell: String) -> Result[ManifestPair, String] waits {
+    // A narrowed Dir would keep the volume open across the remount.
+    let store = "\(cell)/volume/store"
+    let mut slots: List[(u64, String)] = []
+    for name in ["MANIFEST.a", "MANIFEST.b"] {
+        let raw = contents(root, "\(store)/\(name)")?
+        list.push(mut slots, (generation(raw)?, std.sha256.hex(raw)))
+    }
+    let mut temp: Option[(Option[u64], String)] = None
+    match host.stat(root, "\(store)/MANIFEST.tmp") {
+        Error(NotFound) => {},
+        Error(_) => return Error("cannot inspect staged manifest"),
+        Ok(_) => {
+            let raw = contents(root, "\(store)/MANIFEST.tmp")?
+            // ENOSPC can leave only part of the temporary header.
+            let gen = match generation(raw) {
+                Ok(n) => Some(n),
+                Error(_) => None,
+            }
+            temp = Some((gen, std.sha256.hex(raw)))
+        },
+    }
+    Ok(ManifestPair(slots: take slots, temp: take temp))
+}
+
+fn manifest_json(pair: ManifestPair) -> Result[String, String] {
+    let mut fields = "\"MANIFEST.a\":\(disk_json(pair.slots[0])?),\"MANIFEST.b\":\(disk_json(pair.slots[1])?)"
+    if let Some(tmp) = pair.temp {
+        string.push(mut fields, ",\"MANIFEST.tmp\":\(disk_json(tmp)?)")
+    }
+    Ok("{\(fields)}")
+}
+
+fn publication_order(
+    before: ManifestPair,
+    after: ManifestPair,
+    case: String,
+) -> Result[List[String], String] {
+    if before.slots[0] != before.slots[1] {
+        return Error("baseline must have two equal slots")
+    }
+    let (old, _) = view before.slots[0]
+    let Some(gen) = int.checked_add(old, 1) else {
+        return Error("manifest generation overflow")
+    }
+    let primary = gen % 2
+    let published: u64 = match case {
+        "1-before" => 0,
+        "1-after" | "2-before" => 1,
+        "2-after" | "mirrored" => 2,
+        _ => return Error("unknown manifest cut"),
+    }
+    let staged = if string.ends_with(case, "-before") {
+        let Some((Some(n), hash)) = after.temp else {
+            return Error("cut did not stage a complete manifest")
+        }
+        (n, clone(hash))
+    } else {
+        if after.temp != None {
+            return Error("unexpected staged manifest")
+        }
+        clone(after.slots[primary])
+    }
+    let (n, _) = view staged
+    if n != gen {
+        return Error("checkpoint did not stage the next generation")
+    }
+    let names = ["MANIFEST.a", "MANIFEST.b"]
+    let mut order: List[String] = []
+    for i in 0u64 .. 2 {
+        let slot = (primary + i) % 2
+        if (i < published && after.slots[slot] != staged)
+            || (i >= published && after.slots[slot] != before.slots[slot]) {
+            return Error("incorrect slots after \(case)")
+        }
+        list.push(mut order, clone(names[slot]))
+    }
+    Ok(take order)
+}
+
+fn publication_trace(
+    events: List[String],
+    slots: List[String],
+    case: String,
+) -> Result[List[String], String] {
+    let mut expected: List[String] = []
+    for i in 0u64 .. 2 {
+        let n = i + 1
+        list.push(mut expected, FILE_SYNC)
+        if case == "\(n)-before" {
+            list.push(mut expected, "CUT \(n) before \(slots[i])")
+            break
+        }
+        list.push(mut expected, "RENAME \(n) \(slots[i]) 0 0")
+        if case == "\(n)-after" {
+            list.push(mut expected, "CUT \(n) after \(slots[i])")
+            break
+        }
+        list.push(mut expected, DIRECTORY_SYNC)
+    }
+    let mut trace: List[String] = []
+    for line in events {
+        if string.starts_with(line, "FULLFSYNC . ") {
+            if list.is_empty(trace) {
+                continue
+            }
+        } else if !string.starts_with(line, "FULLFSYNC MANIFEST.tmp ")
+            && !string.starts_with(line, "RENAME ")
+            && !string.starts_with(line, "CUT ") {
+            continue
+        }
+        let i = list.len(trace)
+        if i < list.len(expected) {
+            if line != expected[i] {
+                return Error("expected publication \(expected[i]), got \(line)")
+            }
+        } else if case != "mirrored" || line != DIRECTORY_SYNC {
+            return Error("unexpected publication after \(case)")
+        }
+        list.push(mut trace, clone(line))
+    }
+    if list.len(trace) < list.len(expected) {
+        return Error("incomplete publication trace")
+    }
+    Ok(take trace)
+}
+
+fn pressure_admitted(events: List[String]) -> Result[bool, String] {
+    let mut wrote = false
+    for line in events {
+        if let Some(rest) = string.strip_prefix(line, "WRITE MANIFEST.tmp ") {
+            let Some((size, _)) = string.split_once(rest, " ") else {
+                return Error("malformed manifest write")
+            }
+            if (int.parse_int(size, 10) ?=> |_| "invalid manifest write") < 0 {
+                return Ok(false)
+            }
+            wrote = true
+        }
+    }
+    Ok(wrote)
+}
+
+fn pressure_trace(
+    root: Dir,
+    filler: String,
+    trace: List[String],
+    status: List[String],
+) -> Result[(), String] waits {
+    let file = host.stat(root, filler) ?=> |_| "missing APFS filler"
+    let mut filled = false
+    for line in trace {
+        if let Some(rest) = string.strip_prefix(line, "FILL ") {
+            let xs = values(rest, 4)?
+            if filled || xs[0] == 0 || xs[0] != file.size || xs[1] != ENOSPC {
+                return Error("invalid APFS fill receipt")
+            }
+            filled = true
+        }
+        if string.starts_with(line, "RENAME ") {
+            return Error("published manifest after ENOSPC")
+        }
+    }
+    if !filled
+        || !list.contains(trace, "WRITE MANIFEST.tmp -1 28")
+        || status != ["READY", "CHECKPOINT Poisoned"] {
+        return Error("checkpoint did not fail before manifest publication")
+    }
+    std.file.remove(root, filler) ?=> |_| "cannot release APFS filler"
+    Ok(())
+}
+
+type FixtureReply: codec {
+    status: i64,
+    output: String,
+    error: String,
+    trace: List[String],
+    events: List[DiskEvent]
+}
+
+fn apfs_fixture(
+    mut c: Controller,
+    mode: String,
+    fault: String,
+    ops: List[u64],
+) -> Result[FixtureReply, String] waits {
+    let raw = request(
+        mut c, "\"fixture\",\(std.json.quote(mode)),\(std.json.quote(fault)),\(disk_json(ops)?)",
+    )?
+    let format: std.json.Format[FixtureReply] = result.unwrap(std.json.interop(RejectUnknown))
+    Ok(std.json.from_string_in_scope(format, raw) ?=> |_| "invalid APFS fixture reply")
+}
+
+fn fixture_status(answer: FixtureReply, wanted: i64) -> Result[(), String] {
+    if answer.status != wanted {
+        return Error(
+            "fixture exit \(answer.status), expected \(wanted)\n\(answer.output)\n\(answer.error)",
+        )
+    }
+    Ok(())
+}
+
+fn apfs_ack(
+    root: Dir,
+    clock: Clock,
+    op: u64,
+    answer: FixtureReply,
+) -> Result[List[String], String] waits {
+    let mut syncs: List[String] = []
+    for line in answer.trace {
+        if let Some(rest) = string.strip_prefix(line, "FULLFSYNC ") {
+            if let Some(name) = string.strip_suffix(rest, " file 0 0") {
+                if journal_file(name) {
+                    list.push(mut syncs, clone(line))
+                }
+            }
+        }
+    }
+    if list.is_empty(syncs) || !acknowledged(answer.output) {
+        return Error("missing durable journal ACK for \(op)")
+    }
+    let _ = history(root, host.mono_ns(clock), "reply", "history.ndjson", "\(op)", answer.output)?
+    Ok(take syncs)
+}
+
+fn checkpoint_status(output: String) -> List[String] {
+    let mut at = 0u64
+    let mut status: List[String] = []
+    while let Some((line, next)) = string.next_line(output, at) {
+        at = next
+        if !string.starts_with(line, "FRAME ") && !string.starts_with(line, "ACK ") {
+            list.push(mut status, string.from(line))
+        }
+    }
+    take status
+}
+
+fn apfs_case(
+    mut c: Controller,
+    cell: String,
+    case: String,
+    op: u64,
+) -> Result[Option[String], String] waits {
+    let init = apfs_fixture(mut c, "init", "observe", [])?
+    fixture_status(init, 0)?
+    let Some(base) = string.strip_prefix(string.trim_ascii(init.output), "BASE ") else {
+        return Error("invalid APFS initial response")
+    }
+    let file = "history.ndjson"
+    let _ = history(c.d, host.mono_ns(c.clock), "base", file, base, "")?
+    let initial = read_manifests(c.d, cell)?
+    let mut last = clone(initial)
+    let mut current = clone(initial)
+    let mut syncs: List[List[String]] = []
+    let mut traces: List[List[String]] = []
+    let mut receipts: List[List[DiskEvent]] = []
+    let rounds = if case == "mirrored" {
+        2u64
+    } else {
+        1u64
+    }
+    let pressure = case == "enospc"
+    let cut = case != "mirrored" && !pressure
+    for i in 0u64 .. rounds {
+        let first = op + i * 14
+        let _ = history(c.d, host.mono_ns(c.clock), "invoke", file, "\(first)", "")?
+        let a = apfs_fixture(mut c, "serve", "observe", [first])?
+        fixture_status(a, 0)?
+        list.push(mut syncs, apfs_ack(c.d, c.clock, first, a)?)
+        list.push(mut receipts, clone(a.events))
+        let second = first + 3
+        let _ = history(c.d, host.mono_ns(c.clock), "invoke", file, "\(second)", "")?
+        let mode = if pressure {
+            "pressure"
+        } else {
+            "serve"
+        }
+        let fault = if case == "mirrored" {
+            "observe"
+        } else {
+            clone(case)
+        }
+        let b = apfs_fixture(mut c, mode, fault, [second, 0])?
+        if pressure && pressure_admitted(b.trace)? {
+            return Ok(None)
+        }
+        fixture_status(
+            b,
+            if pressure {
+                4
+            } else if cut {
+                86
+            } else {
+                0
+            },
+        )?
+        list.push(mut syncs, apfs_ack(c.d, c.clock, second, b)?)
+        list.push(mut receipts, clone(b.events))
+        let status = checkpoint_status(b.output)
+        if pressure {
+            pressure_trace(c.d, "\(cell)/volume/fill", b.trace, status)?
+            list.push(mut traces, clone(b.trace))
+        } else {
+            if (cut && status != ["READY"]) || (!cut && status != ["READY", "CUT"]) {
+                return Error("invalid APFS checkpoint response")
+            }
+            current = read_manifests(c.d, cell)?
+            let slots = publication_order(last, current, case)?
+            list.push(mut traces, publication_trace(b.trace, slots, case)?)
+            if i + 1 < rounds {
+                last = clone(current)
+            }
+        }
+    }
+    let _ = request(mut c, "\"remount\"")?
+    let cold = read_manifests(c.d, cell)?
+    if pressure {
+        if cold.slots != initial.slots {
+            return Error("ENOSPC changed the live manifest slots")
+        }
+    } else {
+        if cold.slots != current.slots || cold.temp != current.temp {
+            return Error("manifest state changed across remount")
+        }
+        let _ = publication_order(last, cold, case)?
+    }
+    let dump = apfs_fixture(mut c, "dump", "observe", [])?
+    fixture_status(dump, 0)?
+    let report = history(c.d, host.mono_ns(c.clock), "verify", file, "", dump.output)?
+    if recovered(report)? != rounds * 2 {
+        return Error("incomplete APFS recovery")
+    }
+    let fields = "\"case\":\(std.json.quote(case)),\"initial\":\(manifest_json(initial)?),\"cold\":\(manifest_json(cold)?)"
+    let evidence = "\"native\":\(disk_json(traces)?),\"journal_syncs\":\(disk_json(syncs)?),\"disk_receipts\":\(disk_json(receipts)?)"
+    Ok(Some("\(fields),\(evidence),\(members(report))"))
+}

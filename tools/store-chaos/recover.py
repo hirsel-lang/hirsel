@@ -1,16 +1,21 @@
-"""Run the native recovery oracle and verify preserved offline images."""
+"""Host operations for the native recovery, private disk and APFS controllers."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
 import gzip
 import json
 import os
 from pathlib import Path
+import plistlib
+import re
 import secrets
 import socket
 import subprocess
+import sys
+import tempfile
+import time
 
 
 def require(condition, why):
@@ -187,3 +192,249 @@ def fill_volume(mount, store, event, *, apfs):
                     raise
     finally:
         os.close(root)
+
+
+BUSY_DELAYS = (0.25, 0.5, 1, 2, None)
+DISK_NODE = re.compile(r'(/dev/disk[0-9]+)(?:s[0-9]+)?')
+HOLDER_TOOLS = re.compile(r'fsck|mds|apfs|diskimage|fseventsd|hdiutil|diskarbitration|storagekit',
+                          re.IGNORECASE)
+
+
+def command(*args, **kwargs):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE, **kwargs).stdout
+
+
+def image_error(error):
+    diagnostic = error.stderr.decode(errors='replace').rstrip()
+    print(diagnostic, file=sys.stderr, flush=True)
+    return diagnostic
+
+
+def image_busy(error, diagnostic):
+    return (error.returncode in (1, errno.EBUSY)
+            and any(line.startswith('hdiutil: ') and line.endswith(' - Resource busy')
+                    for line in diagnostic.splitlines()))
+
+
+def image_records(image):
+    info = plistlib.loads(command('hdiutil', 'info', '-plist'))
+    return [row for row in info['images'] if Path(row['image-path']).resolve() == image]
+
+
+def record_devices(record):
+    nodes = (DISK_NODE.fullmatch(row.get('dev-entry', '')) for row in record['system-entities'])
+    return {node[1] for node in nodes if node}
+
+
+def image_attached(image, device, sole=True):
+    records = image_records(image)
+    if not records:
+        return False
+    require(not sole or len(records) == 1, f'multiple attachments for {image}')
+    require(any(device in record_devices(row) for row in records),
+            f'{image} is no longer bound to its attached device {device}')
+    return True
+
+
+def probe(*args):
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=30)
+        return (proc.stdout + proc.stderr).decode(errors='replace').rstrip() or f'(exit {proc.returncode})'
+    except (OSError, subprocess.SubprocessError) as error:
+        return f'({error})'
+
+
+def holders(image, device, stage):
+    """Name what keeps a busy image attached; best effort, never raises."""
+    try:
+        nodes = sorted({row['dev-entry'] for record in image_records(image)
+                        for row in record['system-entities'] if row.get('dev-entry')} | {device})
+    except Exception as error:  # noqa: BLE001 - the capture must not replace the busy error
+        nodes = [device]
+        print(f'image registry unavailable: {error}', file=sys.stderr)
+    raw = [node.replace('/dev/disk', '/dev/rdisk', 1) for node in nodes]
+    mounts = [line for line in probe('mount').splitlines()
+              if any(line.startswith(f'{node} ') for node in nodes)]
+    processes = [line for line in probe('ps', '-axo', 'pid,ppid,stat,etime,comm').splitlines()
+                 if HOLDER_TOOLS.search(line.rsplit('/', 1)[-1])]
+    return '\n'.join([f'APFS busy holders of {image} at {device} ({stage}); nodes {nodes}',
+                      f'mounted: {mounts or "no"}',
+                      'lsof:', probe('sudo', '-n', 'lsof', '-n', '--', *nodes, *raw),
+                      'disk daemons:', *processes])
+
+
+def detach(image, device, sole=True, stage='detach'):
+    require(image_attached(image, device, sole), f'{image} disappeared before detach of {device}')
+    captured = None
+    for delay in BUSY_DELAYS:
+        # The last bounded attempt forces the ejection.
+        force = ('-force',) if delay is None else ()
+        try:
+            command('hdiutil', 'detach', *force, device, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            diagnostic = image_error(error)
+            busy = image_busy(error, diagnostic)
+            missing = diagnostic == 'hdiutil: detach failed - No such file or directory'
+            if not (busy or missing):
+                raise
+            if not image_attached(image, device, sole):
+                return
+            if busy and captured is None:
+                # The first busy names the holder, even when a later attempt recovers.
+                captured = holders(image, device, stage)
+                print(captured, file=sys.stderr, flush=True)
+            if not busy or delay is None:
+                if captured is not None:
+                    error.add_note(captured)
+                raise
+            time.sleep(delay)
+            if not image_attached(image, device, sole):
+                return
+        else:
+            require(not image_attached(image, device, sole), f'{image} is still attached at {device}')
+            return
+
+
+def release_image(image):
+    """Eject every attachment that a failed create or attach left on this path."""
+    for record in image_records(image):
+        devices = sorted(record_devices(record))
+        print(f'releasing stale attachment of {image}: {devices}', file=sys.stderr, flush=True)
+        for device in devices:
+            if image_attached(image, device, sole=False):
+                detach(image, device, sole=False)
+    require(not image_records(image), f'{image} is still attached after release')
+    image.unlink(missing_ok=True)
+
+
+def create_image(root, name):
+    # A busy create can leave its formatting attachment behind. Release it and
+    # format a fresh path, so no retry ever shares an image with a failed attempt.
+    for attempt, delay in enumerate(BUSY_DELAYS):
+        image = root / f'scratch-{attempt}.sparseimage'
+        try:
+            command('hdiutil', 'create', '-size', '96m', '-type', 'SPARSE', '-fs', 'APFS',
+                    '-volname', name, image, stderr=subprocess.PIPE)
+            return image
+        except subprocess.CalledProcessError as error:
+            if not image_busy(error, image_error(error)) or delay is None:
+                raise
+            release_image(image)
+            time.sleep(delay)
+
+
+def attach(image, volume):
+    require(not image_records(image), f'refusing to attach {image} over a stale attachment')
+    command('hdiutil', 'attach', '-nobrowse', '-mountpoint', volume, image)
+    info = plistlib.loads(command('diskutil', 'info', '-plist', volume))
+    require(info['FilesystemType'] == 'apfs' and Path(info['MountPoint']).resolve() == volume,
+            f'expected a mounted APFS image at {volume}')
+    # The first attach entity can be a synthesized APFS volume. Eject the physical
+    # backing disk, which survives the volume unmount phase of hdiutil detach.
+    stores = info['APFSPhysicalStores']
+    require(len(stores) == 1, f'expected a single APFS physical store at {volume}: {stores}')
+    node = DISK_NODE.fullmatch(f"/dev/{stores[0]['APFSPhysicalStore']}")
+    require(node, f'invalid APFS physical store at {volume}: {stores}')
+    device = node[1]
+    require(image_attached(image, device), f'attachment of {image} to {device} was not registered')
+    return device
+
+
+@contextmanager
+def scratch_image(root, case):
+    volume = root / 'volume'
+    volume.mkdir()
+    image = create_image(root, f'Hirsel APFS {root.name}')
+    device = None
+
+    def remount():
+        nonlocal device
+        previous, device = device, None
+        detach(image, previous, stage=f'{case} remount')
+        device = attach(image, volume)
+
+    try:
+        device = attach(image, volume)
+        yield volume, remount
+    finally:
+        if device is not None:
+            detach(image, device, stage=f'{case} release')
+        else:
+            release_image(image)
+
+
+def apfs_fixture(image, store, mode, fault, ops):
+    data = bytes(ops)
+    if mode in ('init', 'dump'):
+        proc = subprocess.run([image, mode], input=data, cwd=store, capture_output=True)
+        return dict(status=proc.returncode, output=proc.stdout.decode(), error=proc.stderr.decode(errors='replace'),
+                    trace=[], events=[])
+    with DiskController(image.with_name('store-chaos'), image, store.parent, store, 'apfs', fault) as controller:
+        with subprocess.Popen([image, controller.argument(), mode], cwd=store, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              pass_fds=(controller.peer.fileno(),)) as proc:
+            controller.start()
+            try:
+                out, err = proc.communicate(data, timeout=300)
+            except subprocess.TimeoutExpired:
+                if proc.poll() is None:
+                    name = command('ps', '-o', 'comm=', '-p', str(proc.pid)).decode().strip()
+                    require(Path(name).name == image.name, f'unexpected fixture PID {proc.pid}: {name}')
+                    proc.kill()
+                proc.communicate()
+                raise
+        report = controller.finish()
+        return dict(status=proc.returncode, output=out.decode(), error=err.decode(errors='replace'),
+                    trace=report['trace'], events=report['events'])
+
+
+def run_apfs(executable, output, mode, shard):
+    output.mkdir(parents=True)
+    command('codesign', '--force', '--sign', '-', executable)
+    command('codesign', '--verify', '--strict', executable)
+    root = Path(tempfile.mkdtemp(prefix='hirsel-apfs-')).resolve()
+    cmd = [executable.with_name('store-chaos'), 'apfs', mode, str(shard)]
+    done = None
+    with ((output / 'cases.ndjson').open('x') as receipts, ExitStack() as mounts,
+          subprocess.Popen(cmd, cwd=root, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as checker):
+        volume = None
+        for line in checker.stdout:
+            action, *args = json.loads(line)
+            result = None
+            if action == 'mount':
+                name, case = args
+                require(volume is None and name not in ('', '.', '..') and Path(name).name == name,
+                        'invalid APFS scratch directory')
+                volume, remount = mounts.enter_context(scratch_image(root / name, case))
+                (volume / 'store').mkdir()
+            elif action == 'fixture':
+                result = apfs_fixture(executable, volume / 'store', *args)
+            elif action == 'remount':
+                remount()
+            elif action == 'close':
+                mounts.close()
+                require(not volume.is_mount(), 'APFS volume is still mounted')
+                volume = None
+                result = True
+            elif action == 'row':
+                print(json.dumps(args[0]), file=receipts, flush=True)
+            elif action == 'missed':
+                print(f'APFS cycle {args[0]} enospc: pressure not established in image {args[1]}', flush=True)
+            elif action == 'cycle':
+                print(f'APFS cycle {args[0]}: {args[1]} cases passed, {args[2]:.1f} seconds elapsed', flush=True)
+            elif action == 'done':
+                done, = args
+                break
+            else:
+                raise ValueError(f'unknown APFS host request {action}')
+            print(json.dumps(result, allow_nan=False), file=checker.stdin, flush=True)
+        checker.stdin.close()
+        require(checker.wait() == 0 and done is not None and volume is None, 'incomplete APFS qualification')
+    root.rmdir()
+    (output / 'completed.json').write_text(json.dumps(done) + '\n')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 6 or sys.argv[1] != 'apfs':
+        sys.exit('usage: recover.py apfs FIXTURE OUTPUT MODE SHARD')
+    run_apfs(Path(sys.argv[2]).resolve(), Path(sys.argv[3]), sys.argv[4], int(sys.argv[5]))

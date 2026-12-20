@@ -1,0 +1,158 @@
+fn apfs_cases() -> List[String] {
+    ["mirrored", "1-before", "1-after", "2-before", "2-after", "enospc"]
+}
+
+fn apfs_schedule(mode: String) -> Result[(u64, u64), String] {
+    match mode {
+        "qualification" => Ok((1, 0)),
+        "deep" => Ok((3, 10800)),
+        _ => Error("unknown APFS mode"),
+    }
+}
+
+fn apfs_cell(mut c: Controller, case: String, cycle: u64, op: u64) -> Result[(), String] waits {
+    for image in 1u64 .. 4 {
+        let name = "case-\(cycle)-\(case)-\(image)"
+        host.mkdir(c.d, name) ?=> |_| "cannot create APFS scratch directory"
+        let _ = request(mut c, "\"mount\",\(std.json.quote(name)),\(std.json.quote(case))")?
+        let row = apfs_case(mut c, name, case, op)?
+        let closed = request(mut c, "\"close\"")?
+        // The image must be detached before removing its containing tree.
+        if closed != "true" {
+            return Error("unconfirmed APFS detach")
+        }
+        std.file.remove(c.d, "history.ndjson") ?=> |_| "cannot remove APFS history"
+        std.dir.remove_all(c.d, name) ?=> |_| "cannot remove APFS scratch directory"
+        if let Some(fields) = row {
+            let _ = request(mut c, "\"row\",{\"cycle\":\(cycle),\"images\":\(image),\(fields)}")?
+            return Ok(())
+        }
+        let _ = request(mut c, "\"missed\",\(cycle),\(image)")?
+    }
+    Error("APFS pressure not established in 3 images")
+}
+
+fn run_apfs(mut c: Controller, mode: String, shard: u64) -> Result[String, String] waits {
+    let (shards, seconds) = apfs_schedule(mode)?
+    if shard >= shards {
+        return Error("invalid APFS shard")
+    }
+    let started = host.mono_ns(c.clock)
+    let mut cycles = 0u64
+    let cases = apfs_cases()
+    loop {
+        let op = 1 + (shard * 73 + cycles * 11) % 234
+        for case in cases {
+            apfs_cell(mut c, case, cycles, op)?
+        }
+        cycles += 1
+        let ns = host.mono_ns(c.clock) - started
+        let elapsed: f64 = float.from_int(ns)
+        let time = disk_json(elapsed / 1000000000.0)?
+        let _ = request(mut c, "\"cycle\",\(cycles),\(list.len(cases)),\(time)")?
+        if ns >= seconds * 1000000000 {
+            return Ok(
+                "[\"done\",{\"mode\":\(std.json.quote(mode)),\"shard\":\(shard),\"cycles\":\(cycles),\"elapsed\":\(time)}]",
+            )
+        }
+    }
+}
+
+fn completed_cycles(text: String, mode: String, shard: u64, seconds: u64) -> Result[u64, String] {
+    region r {
+        let row = std.json.parse(r, text) ?=> |_| "invalid APFS completion"
+        let cycles = field(row, "cycles")?
+        let elapsed = std.json.f64_field(row, "elapsed") ?=> |_| "invalid APFS duration"
+        if std.json.text_field(row, "mode") != Ok(clone(mode))
+            || field(row, "shard")? != shard
+            || cycles == 0
+            || elapsed < float.from_int(seconds) {
+            return Error("incomplete APFS shard")
+        }
+        return Ok(cycles)
+    }
+}
+
+fn apfs_row(text: String, cycle: u64, case: String) -> Result[u64, String] {
+    region r {
+        let row = std.json.parse(r, text) ?=> |_| "invalid APFS receipt"
+        if field(row, "cycle")? != cycle || std.json.text_field(row, "case") != Ok(clone(case)) {
+            return Error("incomplete APFS case rows")
+        }
+        let Ok(Arr(native)) = std.json.array_field(row, "native") else {
+            return Error("missing native APFS trace")
+        }
+        let Ok(Arr(syncs)) = std.json.array_field(row, "journal_syncs") else {
+            return Error("missing APFS syncs")
+        }
+        let count = if case == "mirrored" {
+            4u64
+        } else {
+            2u64
+        }
+        if seq.len(native) == 0
+            || seq.len(syncs) != count
+            || field(row, "acked")? != count
+            || field(row, "recovered")? != count
+            || field(row, "acked_loss")? != 0 {
+            return Error("APFS rows lack native witnesses or complete recovery")
+        }
+        for item in syncs {
+            let Arr(entries) = item else {
+                return Error("invalid APFS sync")
+            }
+            if seq.len(entries) == 0 {
+                return Error("empty APFS sync")
+            }
+        }
+        return Ok(count)
+    }
+}
+
+fn apfs_totals(d: Dir, cycles: u64) -> Result[(u64, u64), String] waits {
+    let f = host.open(d, "cases.ndjson", Read) ?=> |_| "missing APFS receipts"
+    let mut reader = std.io.buffered_input(File(take f), 65536)
+    let cases = apfs_cases()
+    let mut rows = 0u64
+    let mut acks = 0u64
+    loop {
+        let mut raw: Bytes = []
+        if !(std.io.read_until_lf(mut reader, mut raw) ?=> |_| "cannot read APFS receipts") {
+            break
+        }
+        let line = string.from_utf8(take raw) ?=> |_| "invalid APFS receipt text"
+        let cycle = rows / list.len(cases)
+        if cycle >= cycles {
+            return Error("extra APFS case rows")
+        }
+        acks += apfs_row(line, cycle, cases[rows % list.len(cases)])?
+        rows += 1
+    }
+    if rows / list.len(cases) != cycles {
+        return Error("incomplete APFS case rows")
+    }
+    Ok((rows, acks))
+}
+
+fn aggregate_apfs(d: Dir, mode: String, attempt: u64) -> Result[String, String] waits {
+    let (shards, seconds) = apfs_schedule(mode)?
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list APFS shards"
+    if list.len(entries) != shards {
+        return Error("expected APFS evidence directories")
+    }
+    let mut summary = "## Store APFS process-crash qualification"
+    for shard in 0u64 .. shards {
+        let name = "store-apfs-evidence-\(attempt)-\(shard)"
+        if entries[shard].name != name {
+            return Error("expected APFS evidence directory \(name)")
+        }
+        let dir = std.dir.narrow(d, name) ?=> |_| "cannot open APFS shard \(name)"
+        let cycles = completed_cycles(load(dir, "completed.json")?, mode, shard, seconds)?
+        let (rows, acks) = apfs_totals(dir, cycles)?
+        string.push(
+            mut summary, "\n- Shard \(shard): \(cycles) cycles, \(rows) passed cases, \(acks) durable acknowledgements recovered.",
+        )
+    }
+    Ok(take summary)
+}
