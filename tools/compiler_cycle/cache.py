@@ -160,7 +160,7 @@ def _bootstrap_recheck_layout(root: Path, source: Path, seed: Path, tasks_shell:
 def _bootstrap_protocol_layout(root: Path, source: Path, protocol: str, seed: Path, tasks_shell: bytes | None):
     # Older seeds read the protocol from a Cargo member. Stage a compiler that
     # understands this checkout in a private view, outside the crates/* glob.
-    for path in ("compiler", "core", "crates/hirsel-config-schema", "crates/hirsel-client/src",
+    for path in ("compiler", "core", "config/schema", "crates/hirsel-client/src",
                  "docs", "proofs/checked-ir", "tools/self-hosting", "tools/native-toolchain",
                  "tools/compiler_cycle/hirsel-build-cache"):
         shutil.copytree(root / path, source / path, symlinks=True, copy_function=os.link,

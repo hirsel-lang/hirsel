@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[5]
-schema = root / 'crates' / 'hirsel-config-schema'
+schema = root / 'config' / 'schema'
 # The joined declarations compile inside std. Strip its package qualifier from
 # module paths, preserving comments and literals such as the hook's messages.
 std_paths = re.compile(

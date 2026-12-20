@@ -290,18 +290,18 @@ def installed_dirs(manifest):
 
 HCFG_SCHEMA_FILES = (
     ('edge-policy-schema.hirsel', 'core/programs/runner/edge-policy-schema.hirsel'),
-    ('exec_v1.hirsel', 'crates/hirsel-config-schema/schemas/exec_v1.hirsel'),
-    ('grants.hirsel', 'crates/hirsel-config-schema/schemas/grants.hirsel'),
+    ('exec_v1.hirsel', 'config/schema/schemas/exec_v1.hirsel'),
+    ('grants.hirsel', 'config/schema/schemas/grants.hirsel'),
     ('host-settings.hirsel', 'core/programs/platform/host-settings.hirsel'),
-    ('host_v1.hirsel', 'crates/hirsel-config-schema/schemas/host_v1.hirsel'),
+    ('host_v1.hirsel', 'config/schema/schemas/host_v1.hirsel'),
     ('lock-schema.hirsel', 'core/std/lock-schema.hirsel'),
-    ('pkg_v1.hirsel', 'crates/hirsel-config-schema/schemas/pkg_v1.hirsel'),
+    ('pkg_v1.hirsel', 'config/schema/schemas/pkg_v1.hirsel'),
     ('policy-schema.hirsel', 'core/programs/registry_policy/policy-schema.hirsel'),
-    ('product_v1.hirsel', 'crates/hirsel-config-schema/schemas/product_v1.hirsel'),
-    ('runner_profile_v1.hirsel', 'crates/hirsel-config-schema/schemas/runner_profile_v1.hirsel'),
-    ('toolchain_v1.hirsel', 'crates/hirsel-config-schema/schemas/toolchain_v1.hirsel'),
-    ('user_v1.hirsel', 'crates/hirsel-config-schema/schemas/user_v1.hirsel'),
-    ('workloads_v1.hirsel', 'crates/hirsel-config-schema/schemas/workloads_v1.hirsel'),
+    ('product_v1.hirsel', 'config/schema/schemas/product_v1.hirsel'),
+    ('runner_profile_v1.hirsel', 'config/schema/schemas/runner_profile_v1.hirsel'),
+    ('toolchain_v1.hirsel', 'config/schema/schemas/toolchain_v1.hirsel'),
+    ('user_v1.hirsel', 'config/schema/schemas/user_v1.hirsel'),
+    ('workloads_v1.hirsel', 'config/schema/schemas/workloads_v1.hirsel'),
 )
 
 

@@ -758,11 +758,11 @@ backslashes, or empty, `.` or `..` path components. See
 [data-limits]: ../../crates/hirsel-data/src/lib.rs
 [data-editor]: ../../crates/hirsel-data/src/edit.rs
 [project-roots]: ../../crates/hirsel-config-schema/src/lib.rs
-[pkg-schema]: ../../crates/hirsel-config-schema/schemas/pkg_v1.hirsel
-[grant-schema]: ../../crates/hirsel-config-schema/schemas/grants.hirsel
+[pkg-schema]: ../../config/schema/schemas/pkg_v1.hirsel
+[grant-schema]: ../../config/schema/schemas/grants.hirsel
 [manifest-loader]: ../../compiler/hirsel-cli-args/pkg_capture.hirsel
 [inventory]: ../../core/programs/toolchain-packages.hcfg
-[workloads-schema]: ../../crates/hirsel-config-schema/schemas/workloads_v1.hirsel
+[workloads-schema]: ../../config/schema/schemas/workloads_v1.hirsel
 
 ### Deployment declarations
 

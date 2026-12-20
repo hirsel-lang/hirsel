@@ -326,9 +326,9 @@ def run_class_policy(law, law_bytes, make_host) -> None:
     # 1. class_policy_literals_match_the_compiled_value_codec
     host = make_host("class-policy-codec")
     inputs = [
-        (ROOT / "crates/hirsel-config-schema/fixtures/class-policy.tsv").read_bytes(),
-        (ROOT / "crates/hirsel-config-schema/schemas/pkg_v1.hirsel").read_bytes(),
-        (ROOT / "crates/hirsel-config-schema/schemas/grants.hirsel").read_bytes(),
+        (ROOT / "config/schema/fixtures/class-policy.tsv").read_bytes(),
+        (ROOT / "config/schema/schemas/pkg_v1.hirsel").read_bytes(),
+        (ROOT / "config/schema/schemas/grants.hirsel").read_bytes(),
         (ROOT / "core/programs/runner/edge-policy-schema.hirsel").read_bytes(),
         (ROOT / "core/programs/runner/runner-describe.hirsel").read_bytes(),
         (ROOT / "core/core/launch_grant.hirsel").read_bytes(),

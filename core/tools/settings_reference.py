@@ -27,8 +27,8 @@ DECLARATIONS = (
     "core/programs/store/store-api-limits.hirsel", "core/programs/store/store-limits.hirsel",
     "core/programs/store/store-settings.hirsel", "core/programs/store/store-stream-slot.hirsel",
     "core/programs/store/store-types.hirsel", "core/std/cred.hirsel", "core/std/http_client.hirsel",
-    "core/programs/store/page_layout.hirsel", "crates/hirsel-config-schema/schemas/host_v1.hirsel",
-    "crates/hirsel-config-schema/schemas/product_v1.hirsel", "crates/hirsel-core-ids/src/foreign_settings.rs",
+    "core/programs/store/page_layout.hirsel", "config/schema/schemas/host_v1.hirsel",
+    "config/schema/schemas/product_v1.hirsel", "crates/hirsel-core-ids/src/foreign_settings.rs",
     "crates/hirsel-core-ids/src/prof_settings.rs", "crates/hirsel-core-layout/src/stack.rs",
     "crates/hirsel-rt-reactor/src/udp/send.rs", "tools/sdk-bindings/swift/EmbeddedPlace.swift",
     "tools/sdk-bindings/client/client-api.ts",
@@ -143,7 +143,7 @@ def store_reference():
 
 
 def store_tool_reference():
-    schema = declaration("crates/hirsel-config-schema/schemas/product_v1.hirsel")
+    schema = declaration("config/schema/schemas/product_v1.hirsel")
     record = schema.split("pub type StoreTool: codec {", 1)[1].split("}", 1)[0]
     description, field, kind, default = re.fullmatch(
         r"\s*/// ([^\n]+)\n\s*(\w+): (\w+) = (\d+),\s*", record).groups()
@@ -276,7 +276,7 @@ def client_host_reference():
 
 
 def network_reference():
-    schema = declaration("crates/hirsel-config-schema/schemas/host_v1.hirsel")
+    schema = declaration("config/schema/schemas/host_v1.hirsel")
     def fields(source, record_name):
         record = source.split(f"pub type {record_name} {{", 1)[1].split("}", 1)[0]
         return re.findall(r"/// (.+)\n\s+(\w+): Option\[(\w+|List\[\w+\])\],?", record)
@@ -353,11 +353,11 @@ def transport_references():
              "when opening host links")
     rest = (("core/programs/fleet/compute_links.hirsel", "ComputeTransportSettings",
              "host.compute.transport", "Compute", "when opening host links"),
-            ("crates/hirsel-config-schema/schemas/host_v1.hirsel", "TelemetrySettings", "host.telemetry",
+            ("config/schema/schemas/host_v1.hirsel", "TelemetrySettings", "host.telemetry",
              "The launcher", "at host start"),
-            ("crates/hirsel-config-schema/schemas/host_v1.hirsel", "HandoverSettings", "host.handover",
+            ("config/schema/schemas/host_v1.hirsel", "HandoverSettings", "host.handover",
              "The launcher", "at host start"),
-            ("crates/hirsel-config-schema/schemas/host_v1.hirsel", "WakeSettings", "host.wake",
+            ("config/schema/schemas/host_v1.hirsel", "WakeSettings", "host.wake",
              "The launcher", "at host start"))
     return (record_reference(*links) + fleet_bucket_reference()
             + b"".join(record_reference(*declaration) for declaration in rest))

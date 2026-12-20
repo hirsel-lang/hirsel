@@ -395,7 +395,7 @@ class Preparation(unittest.TestCase):
         from tools.compiler_cycle import cache
 
         root = self.directory()
-        for path in ('compiler', 'core', 'crates/hirsel-config-schema', 'crates/hirsel-client/src',
+        for path in ('compiler', 'core', 'config/schema', 'crates/hirsel-client/src',
                      'docs', 'proofs/checked-ir', 'tools/self-hosting', 'tools/native-toolchain',
                      'tools/compiler_cycle/hirsel-build-cache'):
             generated.write(root / path / 'input', path)
