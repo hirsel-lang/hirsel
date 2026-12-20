@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -110,6 +111,19 @@ static uint8_t marker(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// Sim binds Stdin beside Stdout; only the latter writes through the shell.
+static uint8_t piped(Word ctx, Word cfg, Word out) {
+    (void)out;
+    entered++;
+    assert(hirsel_core_entry_grant(cfg, 6, 0) == 7);
+    Word stdout_handle = hirsel_core_entry_grant(cfg, 4, 0);
+    if (!stdout_handle) return 0;
+    Word text[2] = {(Word)"ok", 2};
+    Outcome w = hirsel_core_host_io(ctx, 12, stdout_handle, (Word)text, 0, 0);
+    assert(stdout_handle == 5 && !w.status && !w.error && w.written == 2);
+    return 0;
+}
+
 int main(void) {
     struct sigaction ignore = {.sa_handler = SIG_IGN};
     assert(!sigaction(SIGINT, &ignore, NULL) && !sigaction(SIGTERM, &ignore, NULL));
@@ -160,5 +174,13 @@ int main(void) {
     params[6][0] = 0;
     input[8] = 2;
     assert(!hirsel_core_os_run(input, 0, marker) && entered == 4);
-    puts("Scoped Process and Telemetry grants, cancellation, signals and refusals passed");
+    int pipe_fds[2];
+    assert(!pipe(pipe_fds));
+    Word sim[][2] = {{6, 0}, {4, 0}};
+    Word streams[40] = {1048576, [5] = (1UL << 6) | (1UL << 4), [6] = (Word)pipe_fds[1], [7] = (Word)sim};
+    for (streams[8] = 1; streams[8] <= 2; streams[8]++)
+        assert(!hirsel_core_os_run_with_sources(streams, 0, 0, piped) && entered == 4 + streams[8]);
+    char got[3] = {0};
+    assert(read(pipe_fds[0], got, sizeof got) == 2 && !memcmp(got, "ok", 2));
+    puts("Scoped Process, Telemetry and Sim Stdin grants, cancellation, signals and refusals passed");
 }
