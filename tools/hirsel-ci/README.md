@@ -212,9 +212,9 @@ for named gates. Workflow and runner edits select every gate.
 | darwin-archive | Build the host archive, inspect the BSD member and arm64 object, require unwind and exported runtime names, and check undefined symbols against libSystem. The host imports supplement the base symbols only for the runtime. Native linking and execution remain separate. |
 | no-new-scripts | Every tracked Python or shell file, by `.py`/`.sh` name or by a `sh`, `bash`, `dash`, `zsh` or `python` shebang, is listed in [script_ratchet.txt](script_ratchet.txt). New, renamed or rewritten scripts fail; deleting a listed script passes and the gate names the lines to delete. Never add a line. |
 | core-names | `compiler/hirsel-compiler/check_core.hirsel` reserves exactly the top-level items of each `core/core` module (LANG-7) |
-| bug-classes | A discarded `try_send` in production Hirsel needs a `// wake-only:` or `// try_send-drop-ok:` reason or a `tools/bug_class_baseline.tsv` row. The Runner Place loop never blocks on `channel.send` to a child inbox. |
+| bug-classes | A discarded `try_send` in production Hirsel needs a `// wake-only:` or `// try_send-drop-ok:` reason or a `tools/hirsel-ci/data/bug_class_baseline.tsv` row. The Runner Place loop never blocks on `channel.send` to a child inbox. |
 | boundaries | Tests and test-only modules stay out of the `[sources]` of `core/programs` packages |
-| spec-narration | Files in `tools/spec_narration_clean.txt` carry no history narration, version stamps, commit hashes, dated notes or lane references |
+| spec-narration | Files in `tools/hirsel-ci/data/spec_narration_clean.txt` carry no history narration, version stamps, commit hashes, dated notes or lane references |
 | doc-refs | Repository paths, line numbers, Markdown links and anchors, onboarding release pins and Hirsel CLI names in documentation resolve |
 | doc-registry | `docs/gated-documents.txt` names tracked files, known gates and byte caps, and every Markdown file with a Hirsel fence is registered or exempt |
 | agent-docs | Commands and options taught in Markdown exist in `hirsel help --json` from the policy's CLI. Fences carry a language tag, stale phrases stay out, and agent documents stay within their byte budgets. |

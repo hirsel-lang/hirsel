@@ -769,7 +769,7 @@ The four H outcomes:
 
 `StoreId`, `StorageKind`, `Caller`, `Limit`, `Why`, `Fault`, `StoreCapacity`, `Error`, `Db`, `Branch`, `CallId`, `CallInfo`, `Mark`, `Ticket`, `Read`, `StoreFailure`, `Outcome`, `Undone`, `Done`, `Bound`, `Limits`, `Resume`, `Page`, `Resumed`, `Tx`, `Snapshot`, `splitmix64`, `memory`, `fence_level`, `is_disk`, `identity`, `main_branch`, `snapshot`, `snapshot_of`, `branch`, `adopt`, `delete_branch`, `version`, `follow`, `Receipt`, `Stop`, `Plan`, `CallReserve`, `call_reserves`, `ServeError`, `Reserve`, `Pending`, `Served`, `next_call_info`, `stream_retention_ms`, `untried`, `serve`, `conclude`, `info`, `run`, `run_on`, `run_with_reply`, `durable`, `sync_notices`, `acknowledge`, `body_capacity`, `RequestDigest`, `request_digest`, `Stored`, `RowSchemas`, `Readers`, `Table`, `IndexKind`, `Index`, `row_schemas`, `fetch_bytes`, `fetch`, `key_span`, `published_value`, `reads_key`, `system_table`, `table`, `put`, `delete`, `Looked`, `Seen`, `Change`, `changes`, `stage_export_migration`, `export_system_get`, `staged_snapshot`, `PreparedTarget`, `validate_preparation`, `write_prepared`, `ValidatedImport`, `validate_prepared`, `Imported`, `ImportWork`, `reserve_import`, `import_trees`, `imported_digest`, `prepared_matches`, `identity_words`, `Cutover`, `retained_main_after`, `open`, `open_read_only`, `checkpoint`, `CallRecord`, `StopKind`, `Recorded`, `recorded`, `law_call_reserve`.
 
-Within `"store"` they may be distributed across `store.hirsel`, `store-api-types.hirsel` and `store-coordinators.hirsel` by declaration. No file exceeds its `tools/file_length_ratchet.json` entry, which is 5,153 lines for `store.hirsel`. `law_call_reserve` stays public at the root, allow-listed by the `boundaries` gate in `tools/hirsel-ci/repo.hirsel`.
+Within `"store"` they may be distributed across `store.hirsel`, `store-api-types.hirsel` and `store-coordinators.hirsel` by declaration. No file exceeds its `tools/hirsel-ci/data/file_length_ratchet.json` entry, which is 5,153 lines for `store.hirsel`. `law_call_reserve` stays public at the root, allow-listed by the `boundaries` gate in `tools/hirsel-ci/repo.hirsel`.
 
 ### 7.2 Private declarations (269)
 
@@ -958,7 +958,7 @@ Each step of the split:
 ### L14 — `maintenance` and root completion
 - **Move.** Index-build, verify, expiry and projector privates that are not Db-bound, plus the `store-inspect.hirsel` private constants.
 - **Stays.** `verify_release`, `repair_indexes`, `verify_step`'s live driver, the `Fold` descriptor invocation (R4), `DeclaredProjector` and every Db-bound projector function stay at the root. `maintenance` owns `IndexWalk` and the walk, fold and expiry pure work.
-- **Finish.** Measure line counts and update `tools/file_length_ratchet.json` from the measured values.
+- **Finish.** Measure line counts and update `tools/hirsel-ci/data/file_length_ratchet.json` from the measured values.
 - **Laws.** `store_projector_laws`, `store_index_crash_laws`, `store_trust_laws`; O1; O4; downstream `runner`, `platform`, `vector` and `search` builds.
 
 ---
