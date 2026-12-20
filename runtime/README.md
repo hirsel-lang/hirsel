@@ -66,7 +66,7 @@ keys from trusted key generation. Signing checks the short coefficient
 encoding but does not authenticate an imported secret key. The caller
 supplies randomness and erases its secret inputs and outputs.
 
-The [ACVP consumer](hirsel-rt-tls/tests/mldsa.sh) reads the external pure
+The [ACVP consumer](tests/driver/acvp.hirsel) reads the external pure
 groups from the checked-in NIST fixtures. It links a bare Hirsel test
 directly to each Linux runtime and runs ARM64 under static QEMU. It also
 signs the 47-byte pack message and checks refusals. The Depot record
@@ -164,7 +164,7 @@ done
 "$runner/host" "$runner/driver" parity "$out"
 "$runner/host" "$runner/driver" arm64-qemu "$rt" "$out"
 bash runtime/hirsel-rt-tls/tests/pq.sh "$out/libhirsel_pq_linux_x86_64.a" "$HIRSEL"
-bash runtime/hirsel-rt-tls/tests/mldsa.sh "$rt" "$out"
+"$runner/host" "$runner/driver" mldsa "$rt" "$out"
 ```
 
 ## Build and run

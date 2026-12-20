@@ -1,0 +1,154 @@
+fn acvp_index(rows: std.json.Json, field: String, id: u64) -> Result[u64, String] {
+    let count = option.unwrap(std.json.array_len(rows))
+    let mut at = count
+    for i in 0u64 .. count {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        if std.json.u64_field(row, field) == Ok(id) {
+            verify(at == count, "duplicate \(field) \(id)")?
+            at = i
+        }
+    }
+    verify(at < count, "missing \(field) \(id)")?
+    Ok(at)
+}
+
+fn acvp_hex(mut data: Bytes, row: std.json.Json, name: String, size: u64) -> Result[(), String] {
+    let value = std.json.text_field(row, name) ?=> |_| "missing \(name)"
+    let raw = decoded(value)?
+    if size == 0 {
+        verify(list.len(raw) <= 65535, "oversize \(name)")?
+        list.put_word_be(mut data, (int.narrow(list.len(raw)) : u16))
+    } else {
+        verify(list.len(raw) == size, "wrong \(name) width")?
+    }
+    list.append(mut data, raw)
+    Ok(())
+}
+
+fn acvp_case(
+    mut data: Bytes,
+    op: String,
+    row: std.json.Json,
+    answer: std.json.Json,
+) -> Result[(), String] {
+    if op == "keyGen" {
+        acvp_hex(mut data, row, "seed", 32)?
+        acvp_hex(mut data, answer, "pk", 1952)?
+        return acvp_hex(mut data, answer, "sk", 4032)
+    }
+    if op == "sigGen" {
+        acvp_hex(mut data, row, "sk", 4032)?
+        if let Some(_) = std.json.field(row, "rnd") {
+            acvp_hex(mut data, row, "rnd", 32)?
+        } else {
+            list.fill(mut data, 32, 0)
+        }
+    } else {
+        acvp_hex(mut data, row, "pk", 1952)?
+    }
+    acvp_hex(mut data, row, "message", 0)?
+    acvp_hex(mut data, row, "context", 0)?
+    if op == "sigGen" {
+        return acvp_hex(mut data, answer, "signature", 3309)
+    }
+    acvp_hex(mut data, row, "signature", 3309)?
+    let yes = std.json.bool_field(answer, "testPassed") ?=> |_| "missing signature verdict"
+    list.push(
+        mut data,
+        if yes {
+            1
+        } else {
+            0
+        },
+    )
+    Ok(())
+}
+
+fn acvp_vectors(
+    mut data: Bytes,
+    op: String,
+    input: String,
+    expected: String,
+) -> Result[(), String] {
+    region r {
+        let prompt = std.json.parse(r, input) ?=> |_| "invalid ACVP prompt"
+        let results = std.json.parse(r, expected) ?=> |_| "invalid ACVP results"
+        let groups = std.json.array_field(prompt, "testGroups") ?=> |_| "missing prompt groups"
+        let answers = std.json.array_field(results, "testGroups") ?=> |_| "missing result groups"
+        for i in 0u64 .. option.unwrap(std.json.array_len(groups)) {
+            let group = option.unwrap(std.json.array_get(groups, i))
+            if op != "keyGen"
+                && std.json.text_field(group, "signatureInterface") != Ok("external") {
+                continue
+            }
+            let id = std.json.u64_field(group, "tgId") ?=> |_| "missing group ID"
+            let index = acvp_index(answers, "tgId", id)?
+            let result_group = option.unwrap(std.json.array_get(answers, index))
+            let tests = std.json.array_field(group, "tests") ?=> |_| "missing prompts"
+            let rows = std.json.array_field(result_group, "tests") ?=> |_| "missing answers"
+            for j in 0u64 .. option.unwrap(std.json.array_len(tests)) {
+                let row = option.unwrap(std.json.array_get(tests, j))
+                let test = std.json.u64_field(row, "tcId") ?=> |_| "missing case ID"
+                let answer = option
+                    .unwrap(std.json.array_get(rows, acvp_index(rows, "tcId", test)?))
+                acvp_case(mut data, op, row, answer)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mldsa(h: Host, work: String, tool: String, libs: String) -> Result[(), String] waits {
+    let mut data: Bytes = []
+    for op in ["keyGen", "sigGen", "sigVer"] {
+        let dir = "core/core/tests/vectors/mldsa65/acvp/ML-DSA-\(op)-FIPS204"
+        acvp_vectors(
+            mut data,
+            op,
+            text(h, dir, ["cat", "prompt.json"])?,
+            text(h, dir, ["cat", "expectedResults.json"])?,
+        )?
+        if op == "keyGen" {
+            list.append(mut data, b"hirsel.pack.v2\0")
+            list.fill(mut data, 32, b'0')
+        }
+    }
+    for arch in ["x86_64", "arm64"] {
+        binary(
+            h,
+            TLS_RUNTIME,
+            [
+                clone(tool),
+                "--runtime-build",
+                "--emit=obj", "--target=linux-\(arch)",
+                "tests/mldsa.hirsel",
+            ],
+            b"", "\(work)/test.o",
+        )?
+        let objcopy = if arch == "arm64" {
+            "aarch64-linux-gnu-objcopy"
+        } else {
+            "objcopy"
+        }
+        run(h, work, [clone(objcopy), "--redefine-sym", "hirsel_core_test_mldsa=main", "test.o"])?
+        run(
+            h,
+            work,
+            [
+                compiler_for(arch),
+                "-static",
+                "-pthread",
+                "-Wl,-z,noexecstack",
+                "test.o", "\(libs)/libhirsel_rt_linux_\(arch).a",
+                "-o",
+                "test",
+            ],
+        )?
+        let cmd = target_cmd(arch, "qemu-aarch64-static", ["./test"])
+        let _ = capture(h, work, cmd, data)?
+        report(
+            h, "\(arch) ML-DSA-65 ACVP keyGen, sigGen, sigVer, pack message and refusal checks passed",
+        )?
+    }
+    Ok(())
+}
