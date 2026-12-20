@@ -1,0 +1,262 @@
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef uintptr_t Word;
+typedef uint8_t (*Entry)(Word, Word, Word);
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+typedef struct { void *data; Word len, cap; } Buffer;
+typedef struct { uint8_t tag; union { uint8_t v4[4]; uint16_t v6[8]; }; } Ip;
+_Static_assert(sizeof(Ip) == 18, "Ip layout");
+extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern Outcome hirsel_core_host_resolve(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_net_narrow_begin(Word, Word, Word);
+extern Outcome hirsel_core_net_narrow_resolve(Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_net_narrow_end(Word, Word, Word);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern void hirsel_core_causes_drop(Word);
+extern bool hirsel_core_direct_yield(Word);
+extern void hirsel_core_cancel(Word, Word);
+extern Outcome hirsel_core_provide_net(Word, Word, Word);
+extern Outcome hirsel_core_port_next(Word, Word, Word);
+extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
+extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+
+static Word ok(Outcome r) {
+    assert(!r.status && !r.error);
+    return r.value;
+}
+
+static Buffer text(char *s) { return (Buffer){s, strlen(s), 0}; }
+
+static Outcome lookup(Word ctx, Word net, char *s, Buffer *out) {
+    Buffer name = text(s);
+    Outcome r = hirsel_core_host_resolve(ctx, net, &name, out, 0, 0, 0, 0);
+    assert(!r.status && !r.written);
+    return r;
+}
+
+static Outcome narrow(Word ctx, Word net, char *s) {
+    Word builder = ok(hirsel_core_net_narrow_begin(ctx, net, 0));
+    Buffer pattern = text(s);
+    ok(hirsel_core_net_narrow_resolve(ctx, builder, &pattern, 0));
+    if (*s) *s = 'x';
+    Outcome r = hirsel_core_net_narrow_end(ctx, builder, 0);
+    assert(hirsel_core_net_narrow_end(ctx, builder, 0).error == 1);
+    assert(hirsel_core_net_narrow_resolve(ctx, builder, &pattern, 0).error == 1);
+    return r;
+}
+
+static void addresses(Word ctx, Word net) {
+    Ip ips[3] = {{.v4 = {127,0,0,1}}};
+    Buffer out = {ips, 1, 3};
+    char rules[] = "*.Test,example.org", exact[] = "ALPHA.TEST.", any[] = "*", bad[] = "foo,,bar";
+    assert(narrow(ctx, net, bad).error == 1);
+    Word parent = ok(narrow(ctx, net, rules));
+    Word child = ok(narrow(ctx, parent, exact));
+    Word leaf = ok(narrow(ctx, child, any));
+    assert(lookup(ctx, parent, "test", &out).error == 1);
+    assert(lookup(ctx, leaf, "beta.test", &out).error == 1);
+    assert(lookup(ctx, leaf, "example.org", &out).error == 1);
+    assert(lookup(ctx, net, "bad..test", &out).error == 1);
+    assert(lookup(ctx, net, "a.0xFF", &out).error == 1);
+    assert(lookup(ctx, 3, "Alpha.Test", &out).error == 1);
+    assert(out.len == 1);
+    assert(ok(lookup(ctx, leaf, "Alpha.Test", &out)) == 2 && out.len == 3);
+    assert(!ips[0].tag && !memcmp(ips[0].v4, (uint8_t[]){127,0,0,1}, 4));
+    assert(!ips[1].tag && !memcmp(ips[1].v4, (uint8_t[]){192,0,2,7}, 4));
+    assert(ips[2].tag == 1 && !memcmp(ips[2].v6, (uint16_t[]){0x2001,0xdb8,0,0,0,0,0,1}, 16));
+}
+
+static int request(int channel, char *name, Word capacity) {
+    uint8_t service;
+    struct iovec iov = {&service, 1};
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } rights;
+    struct msghdr msg = {.msg_iov=&iov, .msg_iovlen=1, .msg_control=rights.bytes,
+                         .msg_controllen=sizeof rights.bytes};
+    assert(recvmsg(channel, &msg, 0) == 1 && service == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    assert(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS);
+    assert(c->cmsg_len == CMSG_LEN(sizeof(int)) && !CMSG_NXTHDR(&msg, c));
+    int reply;
+    memcpy(&reply, CMSG_DATA(c), sizeof reply);
+    assert(!(fcntl(reply, F_GETFL) & O_NONBLOCK));
+    uint16_t n;
+    uint8_t buf[280];
+    assert(recv(channel, &n, 2, MSG_WAITALL) == 2 && n == 25 + strlen(name));
+    assert(recv(channel, buf, n, MSG_WAITALL) == n);
+    for (unsigned i = 0; i < 16; ++i) assert(buf[i] == 17 * i);
+    assert(!memcmp(buf + 16, &capacity, 8) && buf[24] == strlen(name));
+    assert(!memcmp(buf + 25, name, strlen(name)));
+    return reply;
+}
+
+static void answer(int channel, char *name, Word capacity, const uint8_t *bytes, size_t n) {
+    int fd = request(channel, name, capacity);
+    assert(write(fd, bytes, n) == (ssize_t)n);
+    close(fd);
+}
+
+static void launcher(int channel) {
+    const uint8_t ips[] = {0,4,192,0,2,7,6,0x20,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1,0};
+    answer(channel, "Alpha.Test", 2, ips, sizeof ips);
+    answer(channel, "blocked.test", 1, (uint8_t[]){2}, 1);
+    answer(channel, "again.test", 1, (uint8_t[]){1,253,255,255,255}, 5);
+    answer(channel, "io.test", 1, (uint8_t[]){3,EIO,0,0,0}, 5);
+    answer(channel, "over.test", 1, ips, sizeof ips);
+    answer(channel, "short.test", 1, ips, 4);
+    int abandoned = request(channel, "cancel.test", 1);
+    uint8_t ignored;
+    assert(read(abandoned, &ignored, 1) == 0);
+    close(abandoned);
+    answer(channel, "empty.test", 1, (uint8_t[]){0,0}, 2);
+    char extra;
+    assert(read(channel, &extra, 1) == 0);
+}
+
+static uint8_t pending(Word ctx, Word *result, Word *input) {
+    (void)result;
+    Ip ip;
+    Buffer buf = {&ip, 0, 1}, name = text("cancel.test");
+    Outcome r = hirsel_core_host_resolve(ctx, *input, &name, &buf, 0, 0, 0, 0);
+    assert(r.status == 1 && !buf.len);
+    return r.status;
+}
+
+static uint8_t live(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(fcntl(4, F_GETFD) & FD_CLOEXEC);
+    addresses(ctx, 2);
+    Ip ip;
+    Buffer buf = {&ip, 0, 1}, name = text("late.test");
+    char any[] = "*";
+    Word wide = ok(narrow(ctx, 2, any));
+    assert(lookup(ctx, wide, "outside.example", &buf).error == 1);
+    assert(hirsel_core_host_resolve(ctx, 2, &name, &buf, 1, 3, 0, 0).error == 6);
+    assert(lookup(ctx, 2, "blocked.test", &buf).error == 1);
+    assert(lookup(ctx, 2, "again.test", &buf).error == 3);
+    assert(lookup(ctx, 2, "io.test", &buf).error == (8 | (Word)EIO << 32));
+    assert(lookup(ctx, 2, "over.test", &buf).error == (8 | (Word)EPROTO << 32));
+    assert(lookup(ctx, 2, "short.test", &buf).error == (8 | (Word)EIO << 32));
+    Value word = {8,8,8,0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &wide, pending, (Layout){word,word}, 0);
+    assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
+    hirsel_core_cancel(ctx, s.task);
+    Word value;
+    Join j = hirsel_core_join(ctx, s.task, &value, 0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    assert(ok(lookup(ctx, 2, "empty.test", &buf)) == 0 && !buf.len);
+    assert(ok(lookup(ctx, 2, "2001:DB8::1", &buf)) == 1 && buf.len == 1);
+    assert(ip.tag == 1 && ip.v6[0] == 0x2001 && ip.v6[7] == 1);
+    assert(ok(lookup(ctx, 2, "2001:DB8::1", &buf)) == 0);
+    return 0;
+}
+
+static uint8_t server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    for (unsigned i = 0; i < 3; ++i) {
+        Word call = ok(hirsel_core_port_next(ctx, port, 0));
+        assert(call && ok(hirsel_core_call_word(ctx, call, 0, 0)) == 1);
+        assert(ok(hirsel_core_call_word(ctx, call, 1, 0)) == 10);
+        assert(ok(hirsel_core_call_word(ctx, call, 2, 0)) == 34);
+        char bytes[16];
+        Buffer name = {bytes, 0, sizeof bytes};
+        assert(!ok(hirsel_core_call_payload(ctx, call, 0, &name, 0)));
+        assert(name.len == 10 && !memcmp(bytes, "Alpha.Test", 10));
+        if (i != 1) {
+            uint8_t ips[51] = {[13]=192,0,2,7,1,0x20,1,13,184,[33]=1};
+            if (i == 2) memcpy(ips + 17, ips, 17);
+            Buffer records = {ips, sizeof ips, 0};
+            assert(ok(hirsel_core_port_fill(ctx, port, call, &records, 0)) == 34);
+        }
+        Outcome r = hirsel_core_port_reply(ctx, port, call, i == 1 ? 1 : 3, i == 1 ? 3 : 2, 0,0,0,0,0,0);
+        if (i == 2) { assert(r.status == 1); return r.status; }
+        assert(!ok(r));
+    }
+    *result = 1;
+    return 0;
+}
+
+static uint8_t served(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Ip ips[2];
+    Buffer buf = {ips, 0, 2};
+    assert(lookup(ctx, 2, "localhost", &buf).error == 1);
+    assert(hirsel_core_net_narrow_begin(ctx, 2, 0).error == 1);
+    Outcome port = hirsel_core_provide_net(ctx, 128, 0);
+    Value word = {8,8,8,0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port.written, server, (Layout){word,word}, 0);
+    assert(s.task && !s.status);
+    addresses(ctx, ok(port));
+    assert(lookup(ctx, port.value, "Alpha.Test", &buf).error == 3);
+    assert(lookup(ctx, port.value, "Alpha.Test", &buf).error == 5 && !buf.len);
+    Word value;
+    Join j = hirsel_core_join(ctx, s.task, &value, 0);
+    assert(!j.status && j.kind == 1 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    return 0;
+}
+
+static uint8_t unreachable(Word ctx, Word cfg, Word out) {
+    (void)ctx; (void)cfg; (void)out;
+    assert(0);
+    return 0;
+}
+
+int main(void) {
+    char patterns[] = "*.test,2001:db8:0:0:0:0:0:1";
+    Word rule[11] = {3, [4]=(Word)patterns, [5]=sizeof patterns - 1};
+    Word params[] = {1,0,2,0,9,0};
+    Word input[40] = {1048576, [5]=518, [7]=(Word)params, [8]=3, [9]=(Word)rule, [10]=1};
+    const char *key = "HIRSEL_RESOLVER_INSTANCE";
+    char instance[33];
+    for (unsigned i = 0; i < 16; ++i)
+        assert(snprintf(instance + 2*i, 3, "%x%X", i, i) == 2);
+    assert(!unsetenv(key));
+    assert(hirsel_core_os_run(input, 0, unreachable) == 103);
+    Word tasks[] = {9,0};
+    Word sim[40] = {1048576, [5]=512, [7]=(Word)tasks, [8]=1};
+    assert(!hirsel_core_os_run(sim, 0, served));
+    assert(!setenv(key, instance, 1));
+    close(4);
+    assert(hirsel_core_os_run(input, 0, unreachable) == 103);
+    assert(hirsel_core_os_run(sim, 0, unreachable) == 103);
+    int wrong = socket(AF_UNIX, SOCK_DGRAM, 0);
+    assert(wrong >= 0 && dup2(wrong, 4) == 4);
+    if (wrong != 4) close(wrong);
+    assert(hirsel_core_os_run(input, 0, unreachable) == 103);
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    if (pair[0] == 4) { pair[0] = dup(pair[0]); assert(pair[0] >= 0); }
+    assert(dup2(pair[1], 4) == 4);
+    if (pair[1] != 4) close(pair[1]);
+    assert(!setenv(key, "xyz", 1));
+    assert(hirsel_core_os_run(input, 0, unreachable) == 103);
+    assert(!setenv(key, instance, 1));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) { close(4); launcher(pair[0]); _exit(0); }
+    close(pair[0]);
+    assert(!hirsel_core_os_run(input, 0, live));
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    puts("Launcher resolver frames, authority, address delivery, errors and served Net passed");
+}

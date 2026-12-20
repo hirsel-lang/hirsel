@@ -24,3 +24,4 @@ for probe in grants directory sign; do
 done
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/resolve.c" runtime.a -pthread -ldl -Wl,-z,noexecstack,--wrap=dlopen -o resolve
 "${runner[@]}" ./resolve
+"$here/resolver.sh" "$PWD" "${2:-}"

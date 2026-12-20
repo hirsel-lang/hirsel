@@ -1,0 +1,196 @@
+extern fn getenv(key: u64) -> u64 noalloc
+
+@private_kernel
+fn launch_resolver(cfg: u64, input: u64, net: bool) -> bool noalloc {
+    let rules = if net { root_resolve(input, 0, 0) } else { 0 }
+    let key = rt.stack_alloc(32, 8)
+    rt.store64(key, 0x525f4c4553524948)
+    rt.store64(key + 8, 0x5f5245564c4f5345)
+    rt.store64(key + 16, 0x45434e4154534e49)
+    rt.store64(key + 24, 0)
+    let instance = c.getenv(key)
+    let mut ok = rules == 0 && instance == 0
+    if rules == 1 && instance != 0 {
+        let mut i = 0
+        ok = true
+        while ok && i < 32 {
+            let digit = hex_digit(rt.load8(instance + i))
+            ok = digit < 16
+            let dst = cfg + 112 + (i >> 1)
+            rt.store8(dst, (rt.load8(dst) << 4) | digit)
+            i = i + 1
+        }
+        ok = ok && rt.load8(instance + 32) == 0 && resolver_fcntl(4, 2, 1) == 0
+        if ok {
+            rt.store64(cfg + 104, 4)
+            let peer = rt.stack_alloc(16, 8)
+            ok = c.hirsel_core_host_peer(4, peer) == 0
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn resolve_error(code: u64) -> Outcome noalloc {
+    result(0, 8 | (code << 32), 0)
+}
+
+@private_kernel
+fn resolve_deadline(ctx: u64, kind: u8, at: u64, site: u64) -> Outcome noalloc {
+    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 { cancelled() }
+    else if kind != 0u8 && now(monotonic()) >= at { result(0, 6, 0) }
+    else { result(0, 0, 0) }
+}
+
+@private_kernel
+fn resolve_io(ctx: u64, fd: u64, data: u64, n: u64, right: u64, kind: u8, at: u64, site: u64) -> Outcome noalloc {
+    let msg = rt.stack_alloc(160, 8)
+    let mut i = 0
+    let mut r = result(0, 0, 0)
+    while i < n && r.status == 0u8 && r.error == 0 {
+        r = resolve_deadline(ctx, kind, at, site)
+        if r.status == 0u8 && r.error == 0 {
+            let rc = if right != 0 {
+                c.hirsel_core_host_send(fd, data, 1, right, 1, msg)
+            } else if fd == 4 {
+                c.hirsel_core_host_socket_send(fd, data + i, n - i, if apple() { 0x80080 } else { 64 })
+            } else {
+                c.hirsel_core_host_recv(fd, data + i, n - i, 0)
+            }
+            if rc > 0 && rc <= n - i {
+                i = i + rc
+            } else if rc == 0 {
+                r = resolve_error(5)
+            } else {
+                let err = rt.sys_errno(rc)
+                if err == (if apple() { 35 } else { 11 }) {
+                    r = wait_ready(ctx, fd, if fd == 4 { 4 } else { 1 }, kind, 3, at, site)
+                } else if err != 4 {
+                    r = resolve_error(err)
+                }
+            }
+        }
+    }
+    r
+}
+
+// Hold the channel only through the tagged right and its complete frame.
+// A partially sent frame cannot be followed by another request.
+@private_kernel
+fn issue_resolve(ctx: u64, name: u64, room: u64, right: u64, kind: u8, at: u64, site: u64) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let frame = rt.stack_alloc(288, 8)
+    let n = rt.load64(name + 8)
+    rt.store8(frame, 1)
+    rt.store16(frame + 1, n + 25)
+    rt.copy(frame + 3, cfg + 112, 16)
+    rt.store64(frame + 19, room)
+    rt.store8(frame + 27, n)
+    rt.copy(frame + 28, rt.load64(name), n)
+    let mut r = resolve_deadline(ctx, kind, at, site)
+    while r.status == 0u8 && r.error == 0 && rt.atomic_cas64(cfg + 128, 0, 1, Acquire) != 0 {
+        let yielded = c.hirsel_core_direct_yield(ctx)
+        r = resolve_deadline(ctx, kind, at, site)
+    }
+    if r.status == 0u8 && r.error == 0 {
+        r = resolve_io(ctx, 4, frame, 1, right, kind, at, site)
+        if r.status == 0u8 && r.error == 0 {
+            r = resolve_io(ctx, 4, frame + 1, n + 27, 0, kind, at, site)
+            if r.status != 0u8 || r.error != 0 {
+                let stopped = c.hirsel_core_host_shutdown(4, 2)
+            }
+        }
+        rt.atomic_store64(cfg + 128, 0, Release)
+    }
+    r
+}
+
+@private_kernel
+fn store_ip(dst: u64, family: u64, src: u64) noalloc {
+    rt.zero(dst, 18)
+    rt.store8(dst, family)
+    if family == 0 { rt.copy(dst + 2, src, 4) } else {
+        let mut i = 0
+        while i < 16 {
+            rt.store16(dst + 2 + i, number(src + i, 2))
+            i = i + 2
+        }
+    }
+}
+
+@private_kernel
+fn read_resolve(ctx: u64, fd: u64, dst: u64, room: u64, kind: u8, at: u64, site: u64) -> Outcome noalloc {
+    let buf = rt.stack_alloc(16, 8)
+    let mut r = resolve_io(ctx, fd, buf, 1, 0, kind, at, site)
+    if r.status == 0u8 && r.error == 0 {
+        let tag = rt.load8(buf)
+        if tag == 1 || tag == 3 {
+            r = resolve_io(ctx, fd, buf, 4, 0, kind, at, site)
+            if r.status == 0u8 && r.error == 0 {
+                let code = rt.load32(buf)
+                r = if tag == 1 && code == (if apple() { 2 } else { 0xfffffffd }) {
+                    result(0, 3, 0)
+                } else { resolve_error(code) }
+            }
+        } else if tag == 2 { r = denied() }
+        else {
+            let mut count = 0
+            let mut more = tag == 0
+            let protocol = if apple() { 100 } else { 71 }
+            if !more { r = resolve_error(protocol) }
+            while more && r.status == 0u8 && r.error == 0 {
+                r = resolve_io(ctx, fd, buf, 1, 0, kind, at, site)
+                if r.status == 0u8 && r.error == 0 {
+                    let family = rt.load8(buf)
+                    if family == 0 {
+                        more = false
+                        r = result(count, 0, 0)
+                    } else if count == room || (family != 4 && family != 6) {
+                        r = resolve_error(protocol)
+                    } else {
+                        let n = if family == 4 { 4 } else { 16 }
+                        r = resolve_io(ctx, fd, buf, n, 0, kind, at, site)
+                        if r.status == 0u8 && r.error == 0 {
+                            store_ip(dst + count * 18, if family == 4 { 0 } else { 1 }, buf)
+                            count = count + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+@private_kernel
+fn live_resolve(ctx: u64, name: u64, key: u64, dst: u64, room: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let mut r = denied()
+    if rt.load64(config_of(ctx) + 104) == 4 && valid_until(ctx, kind, clock) {
+        r = resolve_deadline(ctx, kind, at, site)
+        if r.status == 0u8 && r.error == 0 {
+            if rt.load8(key) != 2 {
+                if room != 0 {
+                    store_ip(dst, rt.load8(key), key + 1)
+                    r = result(1, 0, 0)
+                }
+            } else {
+                let pair = rt.stack_alloc(8, 8)
+                let rc = c.hirsel_core_host_pair(pair)
+                if rc != 0 { r = resolve_error(rt.sys_errno(rc)) } else {
+                    let call = rt.load32(pair)
+                    let reply = rt.load32(pair + 4)
+                    // The launcher writes synchronously to its end of the pair.
+                    let flags = resolver_fcntl(reply, 4, 0)
+                    r = if flags != 0 { resolve_error(rt.sys_errno(flags)) }
+                        else { issue_resolve(ctx, name, room, pair + 4, kind, at, site) }
+                    let sent = c.hirsel_core_host_close(reply)
+                    if r.status == 0u8 && r.error == 0 {
+                        r = read_resolve(ctx, call, dst, room, kind, at, site)
+                    }
+                    let closed = c.hirsel_core_host_close(call)
+                }
+            }
+        }
+    }
+    r
+}
