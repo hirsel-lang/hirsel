@@ -1,15 +1,19 @@
-"""Capture the compiler package in canonical standalone input order and check ELF ABI profiles."""
+"""Capture the compiler package in canonical standalone input order, check ELF ABI profiles and stage the pinned seed CLI."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import struct
 import sys
+import tarfile
+import tempfile
 
-from tools.lib.hashutil import sha256_bytes, sha256_file, sha256_json
+from tools.lib.hashutil import fetch_verified, sha256_bytes, sha256_file, sha256_json
 
 from .errors import Refused
 
@@ -323,3 +327,77 @@ def read_sources(compiler_root: Path) -> tuple[dict, list[tuple[str, bytes]]]:
         "manifest_sha256": sha256_json(entries, compact=True),
         "entries": entries,
     }, sources
+
+
+NATIVE_HELPERS = ("pack_host", "hirsel-fault-laws")
+NATIVE_SEEDS = {
+    ("linux", "x86_64"): {
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-6cf9eba5/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "0167d9a46d72696096819ae6ab96e6e68882646d94abd1a70c0dc9e4ba65cac6",
+        "executable_sha256": "de1757f12bca69cfdaa496fbccd5cb1f5f3ed0888beaf28ba940f2bf8a62baa4",
+    },
+}
+
+
+def native_seed_pin() -> tuple[str, dict]:
+    """The host's seed pin: `HIRSEL_SEED_<OS>_<ARCH>` (JSON) or the checked-in NATIVE_SEEDS entry."""
+    host = (sys.platform, os.uname().machine)
+    variable = f"HIRSEL_SEED_{host[0]}_{host[1]}".upper()
+    supplied = os.environ.get(variable)
+    pin = json.loads(supplied) if supplied else NATIVE_SEEDS.get(host)
+    if not isinstance(pin, dict) or not isinstance(pin.get("url"), str) or not pin["url"] or not all(
+            isinstance(pin.get(key), str) and re.fullmatch("[a-f0-9]{64}", pin[key])
+            for key in ("archive_sha256", "executable_sha256")):
+        raise Refused(f"no pinned native Hirsel seed for {host}. Set {variable} to the host seed pin.")
+    return variable, pin
+
+
+def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, root: Path = ROOT) -> Path:
+    """Stage native_cli_dir from a verified seed archive and move the seed's host helpers beside it.
+
+    `scratch` must share a filesystem with the checkout: the helpers are renamed into place."""
+    def staged_mode(member, destination):
+        # The launcher requires a private toolchain directory even under umask 0002.
+        if not (member.isdir() or member.isfile()):
+            raise Refused(f"unexpected native seed member: {member.name}")
+        return tarfile.data_filter(member, destination).replace(mode=member.mode & 0o700)
+
+    from . import cache
+
+    if archive.is_symlink() or sha256_file(archive) != pin["archive_sha256"]:
+        raise Refused("native Hirsel seed archive checksum mismatch")
+    with tempfile.TemporaryDirectory(prefix="native-", dir=scratch) as work:
+        with tarfile.open(archive) as source:
+            source.extractall(work, filter=staged_mode)
+        seed = Path(work) / "hirsel"
+        if seed.is_symlink() or sha256_file(seed) != pin["executable_sha256"]:
+            raise Refused("native Hirsel executable checksum mismatch")
+        destination = cache.native_cli_dir(root)
+        helpers = seed.parent / "toolchain/libexec/hirsel"
+        for name in NATIVE_HELPERS:
+            path = helpers / name
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise Refused(f"{variable} archive lacks executable toolchain/libexec/hirsel/{name}")
+        tasks = None
+        if (sys.platform, os.uname().machine) == ("linux", "x86_64"):
+            tasks = (seed.parent / "toolchain/tasks-shell").read_bytes()
+        cache.stage_hirsel(destination, root=root, refresh_units=False, tasks_shell=tasks, seed=seed)
+        staged = destination / "hirsel"
+        if not staged.is_file() or not os.access(staged, os.X_OK) or not (destination / "toolchain/launcher-shell").is_file():
+            raise Refused(f"incomplete native CLI stage in {destination}")
+        output = destination / "libexec/hirsel"
+        output.mkdir(parents=True, exist_ok=True)
+        for name in NATIVE_HELPERS:
+            os.replace(helpers / name, output / name)
+        return staged
+
+
+def fetch_seed_cli(root: Path = ROOT) -> Path:
+    """Download the pinned seed and stage this checkout's native CLI with it; no Buck2 or Cargo state."""
+    variable, pin = native_seed_pin()
+    scratch = root / "target"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="seed-", dir=scratch) as work:
+        archive = Path(work) / "seed.tar.gz"
+        fetch_verified(pin["url"], archive, sha256=pin["archive_sha256"])
+        return stage_seed_cli(archive, pin, variable, scratch=scratch, root=root)

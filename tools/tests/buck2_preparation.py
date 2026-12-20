@@ -241,6 +241,7 @@ class Preparation(unittest.TestCase):
 
     def test_fresh_runner_checks_the_archive_and_executable_before_staging(self):
         import prepare
+        from tools.compiler_cycle import seed as cc_seed
 
         root = self.directory()
         for rel in ('tools/self-hosting/prepared_cli.hirsel', 'core/std/hirsel.hcfg'):
@@ -257,12 +258,12 @@ class Preparation(unittest.TestCase):
             (tools / 'shell').chmod(0o400)
             (tools / 'tasks-shell').write_bytes(b'sim')
             output.add(tools, 'toolchain')
-            for name in prepare.NATIVE_HELPERS:
+            for name in cc_seed.NATIVE_HELPERS:
                 output.add(binary, 'toolchain/libexec/hirsel/' + name)
         host = (sys.platform, os.uname().machine)
         pin = dict(url=archive.as_uri(), archive_sha256=prepare.bootstrap.digest(archive),
                    executable_sha256=prepare.bootstrap.digest(binary))
-        with patch.object(prepare, 'ROOT', root), patch.object(prepare, 'NATIVE_SEEDS', {host: pin}), \
+        with patch.object(prepare, 'ROOT', root), patch.object(cc_seed, 'NATIVE_SEEDS', {host: pin}), \
              patch.dict(os.environ, {'HOME': str(root), 'PATH': '', 'CI': 'true'}, clear=True), \
              patch.object(prepare.subprocess, 'run') as run:
             for field in ('archive_sha256', 'executable_sha256'):
@@ -299,13 +300,13 @@ class Preparation(unittest.TestCase):
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0][1:3], ['self-host', 'stage'])
             self.assertIn('tools/buck2/toolchains/hirsel-native', run.call_args.args[0])
-            for name in prepare.NATIVE_HELPERS:
+            for name in cc_seed.NATIVE_HELPERS:
                 helper = root / 'tools/buck2/toolchains/hirsel-native/libexec/hirsel' / name
                 helper.chmod(0o700)
                 helper.write_bytes(b'old')
                 helper.chmod(0o500)
             prepare.prepare_native_cli(root, native_only=True)
-            for name in prepare.NATIVE_HELPERS:
+            for name in cc_seed.NATIVE_HELPERS:
                 helper = root / 'tools/buck2/toolchains/hirsel-native/libexec/hirsel' / name
                 self.assertEqual(helper.read_bytes(), binary.read_bytes())
                 self.assertEqual(helper.stat().st_mode & 0o777, 0o500)

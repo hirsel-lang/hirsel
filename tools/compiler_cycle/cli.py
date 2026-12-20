@@ -148,6 +148,8 @@ USAGE = (
     "  tools/compiler-cycle <case> [options]\n"
     "  tools/compiler-cycle control <case> DIRECT_INPUTS [options]\n"
     "  tools/compiler-cycle list\n"
+    "  tools/compiler-cycle native           stage this checkout's CLI from the pinned seed; print HIRSEL_BIN\n"
+    "  tools/compiler-cycle config-exporter  stage the native config exporter; print HIRSEL_CONFIG_EXPORTER\n"
     "\nDIRECT_INPUTS: --seed FILE --seed-sha256 HEX --shell FILE --shell-sha256 HEX --descriptor HEX\n"
     "Supply the Direct compiler and registered x86-64 shell with their external pins.\n"
     "Baseline and control build three generations. A cycle uses the established producer.\n"
@@ -171,6 +173,16 @@ def main(argv: list[str] | None = None) -> int:
     if not args_list or args_list[0] in ("-h", "--help"):
         print(USAGE)
         return 0 if args_list else 2
+
+    if args_list[0] in ("native", "config-exporter") and len(args_list) == 1:
+        from . import cache, seed
+
+        try:
+            print(seed.fetch_seed_cli() if args_list[0] == "native" else cache.stage_config_export(out_rel="target/hirsel-config-export")["exporter"])
+        except (Refused, OSError, ValueError) as exc:
+            print(f"compiler-cycle: refused: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     if args_list[0] == "list":
         manifest = load_manifest()

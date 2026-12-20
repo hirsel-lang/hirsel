@@ -36,7 +36,6 @@ import os
 import re
 import subprocess
 import sys
-import tarfile
 import tempfile
 
 import bootstrap_client as bootstrap
@@ -55,76 +54,31 @@ LOCAL_CONFIG = ('# Every action runs on this host (tools/buck2/prepare.py --loca
                 '[hirsel]\nexecution = local\n')
 
 
-NATIVE_HELPERS = ('pack_host', 'hirsel-fault-laws')
-NATIVE_SEEDS = {
-    ('linux', 'x86_64'): {
-        'url': 'https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-6cf9eba5/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz',
-        'archive_sha256': '0167d9a46d72696096819ae6ab96e6e68882646d94abd1a70c0dc9e4ba65cac6',
-        'executable_sha256': 'de1757f12bca69cfdaa496fbccd5cb1f5f3ed0888beaf28ba940f2bf8a62baa4',
-    },
-}
-
-
 def prepare_native_cli(state, *, native_only=False):
     from tools.compiler_cycle import cache as cc_cache
+    from tools.compiler_cycle import seed as cc_seed
 
     host = (sys.platform, os.uname().machine)
-    variable = f'HIRSEL_SEED_{host[0]}_{host[1]}'.upper()
-    supplied = os.environ.get(variable)
     # A cached development CLI can predate the current launcher source layout.
-    if not supplied and not native_only and (
+    if not os.environ.get(f'HIRSEL_SEED_{host[0]}_{host[1]}'.upper()) and not native_only and (
             os.environ.get('HIRSEL_BIN') or (cc_cache.native_cli_dir(ROOT) / 'record.json').is_file()
-            or host not in NATIVE_SEEDS):
+            or host not in cc_seed.NATIVE_SEEDS):
         if cc_cache.stage_native_cli(ROOT) is not None:
             return
-    pin = json.loads(supplied) if supplied else NATIVE_SEEDS.get(host)
-    if not isinstance(pin, dict) or not isinstance(pin.get('url'), str) or not pin['url'] or not all(
-            isinstance(pin.get(key), str) and re.fullmatch('[a-f0-9]{64}', pin[key]) for key in ('archive_sha256', 'executable_sha256')):
-        raise ValueError(f'no pinned native Hirsel seed for {host}. Set {variable} to the host seed pin.')
+    try:
+        variable, pin = cc_seed.native_seed_pin()
 
-    def fetch(tree):
-        tree.mkdir()
-        bootstrap_store.fetch_verified(pin['url'], tree / 'seed.tar.gz', sha256=pin['archive_sha256'])
+        def fetch(tree):
+            tree.mkdir()
+            bootstrap_store.fetch_verified(pin['url'], tree / 'seed.tar.gz', sha256=pin['archive_sha256'])
 
-    def staged_mode(member, destination):
-        # The launcher requires a private toolchain directory even under umask 0002.
-        if not (member.isdir() or member.isfile()):
-            raise ValueError(f'unexpected native seed member: {member.name}')
-        return tarfile.data_filter(member, destination).replace(mode=member.mode & 0o700)
-
-    with tempfile.TemporaryDirectory(prefix='native-', dir=state) as work:
-        tree = Path(work) / 'download'
-        if not bootstrap_store.materialize(ROOT, 'hirsel-seed', pin, fetch, tree, private=True):
-            fetch(tree)
-        archive = tree / 'seed.tar.gz'
-        if archive.is_symlink() or bootstrap.digest(archive) != pin['archive_sha256']:
-            raise ValueError('native Hirsel seed archive checksum mismatch')
-        with tarfile.open(archive) as source:
-            source.extractall(work, filter=staged_mode)
-        seed = Path(work) / 'hirsel'
-        if seed.is_symlink() or bootstrap.digest(seed) != pin['executable_sha256']:
-            raise ValueError('native Hirsel executable checksum mismatch')
-        destination = cc_cache.native_cli_dir(ROOT)
-        helpers = seed.parent / 'toolchain/libexec/hirsel'
-        for name in NATIVE_HELPERS:
-            path = helpers / name
-            if not path.is_file() or not os.access(path, os.X_OK):
-                raise ValueError(f'{variable} archive lacks executable toolchain/libexec/hirsel/{name}')
-        tasks = None
-        if host == ('linux', 'x86_64'):
-            tasks = (seed.parent / 'toolchain/tasks-shell').read_bytes()
-        try:
-            cc_cache.stage_hirsel(destination, root=ROOT, refresh_units=False, tasks_shell=tasks, seed=seed)
-        except cc_cache.Refused as error:
-            raise ValueError(str(error)) from error
-        staged = destination / 'hirsel'
-        if not staged.is_file() or not os.access(staged, os.X_OK) or not (destination / 'toolchain/launcher-shell').is_file():
-            raise ValueError(f'incomplete native CLI stage in {destination}')
-        output = destination / 'libexec/hirsel'
-        output.mkdir(parents=True, exist_ok=True)
-        for name in NATIVE_HELPERS:
-            os.replace(helpers / name, output / name)
-        return staged
+        with tempfile.TemporaryDirectory(prefix='native-', dir=state) as work:
+            tree = Path(work) / 'download'
+            if not bootstrap_store.materialize(ROOT, 'hirsel-seed', pin, fetch, tree, private=True):
+                fetch(tree)
+            return cc_seed.stage_seed_cli(tree / 'seed.tar.gz', pin, variable, scratch=state, root=ROOT)
+    except cc_cache.Refused as error:
+        raise ValueError(str(error)) from error
 
 
 def desktop_sdk(state):

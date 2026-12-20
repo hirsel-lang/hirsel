@@ -7,8 +7,8 @@ derives every Buck2 build file from them, and `cargo build` keeps working.
 
 ## Native host inputs
 
-Linux x86-64 uses the release URL and digests in `prepare.py`'s
-`NATIVE_SEEDS` by default. `HIRSEL_SEED_LINUX_X86_64` overrides that pin.
+Linux x86-64 uses the release URL and digests in
+`tools/compiler_cycle/seed.py`'s `NATIVE_SEEDS` by default. `HIRSEL_SEED_LINUX_X86_64` overrides that pin.
 Apple Silicon needs `HIRSEL_SEED_DARWIN_ARM64` until it has a built-in pin.
 Each override is a JSON object with `url`, `archive_sha256` and
 `executable_sha256`. The archive contains top-level `hirsel`, its companion
@@ -16,8 +16,10 @@ Each override is a JSON object with `url`, `archive_sha256` and
 under `toolchain/libexec/hirsel/`. The Linux archive also supplies
 `toolchain/tasks-shell`. Staging verifies the shell against the native record.
 
-`python3 tools/buck2/prepare.py --native-only` prints the staged compiler
-path for `HIRSEL_BIN` without provisioning Buck. The CLI's `self-host stage`
+`tools/compiler-cycle native` prints the staged compiler path for
+`HIRSEL_BIN` with no Buck2 or Cargo state; GitHub workflows use it.
+`python3 tools/buck2/prepare.py --native-only` does the same and also stages
+the desktop helpers for Buck consumers. The CLI's `self-host stage`
 produces the compiler and its companion directory. Preparation copies the
 host helpers separately so that the private fault compiler stays outside
 the shipped companion tree. Ordinary Linux preparation can still use a
