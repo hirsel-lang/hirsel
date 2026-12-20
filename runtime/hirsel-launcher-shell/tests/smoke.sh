@@ -4,8 +4,7 @@ cli=$(realpath "${1:?pass prepared CLI}")
 out=$(realpath "${2:?pass directory with host fixtures}")
 cd "$(dirname "$0")/.."
 mkdir -p "$out/bind" "$out/hello"
-cp tests/hirsel.hcfg.in "$out/bind/hirsel.hcfg"
-cp tests/{bind.hirsel,laws.hirsel} "$out/bind"
+cp tests/{hirsel.hcfg,bind.hirsel,laws.hirsel} "$out/bind"
 sed '/^fn es_sort_sym_keys/,$d' ../../tools/self-hosting/prepared_launcher_bind.hirsel >"$out/bind/binder.hirsel"
 cd "$out"
 "$cli" lock bind

@@ -11,8 +11,7 @@ for t in linux-x86_64 linux-arm64 darwin-arm64; do
 done
 bash tests/tables.sh "$out"
 mkdir "$out/bind" "$out/hello" "$out/toolchain"
-cp tests/hirsel.hcfg.in "$out/bind/hirsel.hcfg"
-cp tests/{bind.hirsel,laws.hirsel} "$out/bind"
+cp tests/{hirsel.hcfg,bind.hirsel,laws.hirsel} "$out/bind"
 sed '/^fn es_sort_sym_keys/,$d' ../../tools/self-hosting/prepared_launcher_bind.hirsel >"$out/bind/binder.hirsel"
 cp "$(dirname "$stage")"/toolchain/{descriptor,shell,empty-shell,empty-shell.descriptor,*.capture,*.sha256} "$out/toolchain"
 gcc -Wall -Wextra -Werror tests/component.c -o "$out/component"
