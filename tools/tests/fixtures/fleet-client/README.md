@@ -1,14 +1,36 @@
 # Native client for the two-Hub fixture
 
-Build in a fresh directory outside any Hirsel workspace. Use the same supplied
-kit as the launchers and the staged holder. The driver compiles the sibling
-`fleet-holder` package, generates its Hirsel SDK and links the client against
-that SDK. It accepts an optional `--runner PATH` prefix for each CLI command.
+Build in a fresh directory outside any Hirsel workspace. Use the same sealed
+kit as the launchers and the staged holder, including its installed core packages.
+The [native fixture builder](../../fleet-build/main.hirsel) compiles the sibling
+`fleet-holder` package, generates its Hirsel SDK and links the client against it.
+Run from the checkout root with an absolute `KIT` path and the inventory
+`kit.sha256` in its parent. The Exec profile pins the supplied compiler.
 
-```sh
-python3 tools/tests/fixtures/fleet-client/build.py "$KIT" "$BUILD"
-"$KIT/hirsel" test --all "$BUILD/workspace/client" --backend direct --exact local/fleet_client@1/main/work_log
+```bash
+set -euo pipefail
+BUILD=$(mktemp -d)
+mkdir -p target
+pin=$(sha256sum "$KIT/hirsel" | cut -d' ' -f1)
+cat >target/fleet-exec.hcfg <<EOF
+exec_v1.Policy(profiles: [("hirsel", Profile(
+    image: "$KIT/hirsel", sha256: "$pin", argv0: "$KIT/hirsel",
+    args: [[Lit("lock"), Rest], [Lit("build"), Rest], [Lit("sdk"), Rest]],
+    env: [("HOME", Fixed("$HOME")), ("PATH", Fixed("/usr/bin:/bin"))],
+    dirs: [("build", "$BUILD")]))])
+EOF
+"$KIT/hirsel" build tools/tests/fleet-build --frozen --grant Tasks \
+  --grant "Exec=target/fleet-exec.hcfg hirsel" --grant "ReadOnlyDir=$PWD/tools/tests/fixtures" \
+  --grant "ReadOnlyDir=$(dirname "$KIT")" --dir "$BUILD" --grant Stdout --grant Stderr \
+  -o target/fleet-build
+target/fleet-build "--hirsel-exec=target/fleet-exec.hcfg hirsel" client "$PWD/core/vendor"
+"$KIT/hirsel" test --all "$BUILD/workspace/client" --backend direct --package-store core/vendor \
+  --exact local/fleet_client@1/main/work_log
 ```
+
+For a runner prefix, pin the runner as the profile image and argv0, use its
+digest, and prepend `Lit("$KIT/hirsel")` to each argument form. Pass
+`"$KIT/hirsel"` as the final builder argument for both client and receipt.
 
 Set `client` in the harness's `launch.json` to the absolute path of
 `$BUILD/fleet-client`. Keep `fleet-client.json` beside it. The launcher checks

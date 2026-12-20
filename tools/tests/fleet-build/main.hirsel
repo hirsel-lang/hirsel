@@ -1,0 +1,174 @@
+// The same Exec profile builds every product in a fresh work directory.
+// Inputs are the checked-out fixtures and the parent of the sealed kit.
+type Builder {
+    tasks: Tasks,
+    cli: Exec,
+    fixtures: Dir,
+    work: Dir,
+    out: Stdout,
+    prefix: List[String],
+    store: String
+}
+
+fn commands(target: String) -> Result[List[List[String]], String] {
+    match target {
+        "client" => Ok([
+            [
+                "build",
+                "holder",
+                "--backend",
+                "direct",
+                "--entry",
+                "local/holder@1/main/main",
+                "--dir",
+                "live",
+                "--grant",
+                "Clock",
+                "--grant",
+                "Random",
+                "--grant",
+                "Tasks",
+                "-o",
+                "place",
+            ],
+            ["sdk", "hirsel", "place", "-o", "workspace/place_sdk"],
+            ["build", "workspace/client", "--backend", "direct", "-o", "fleet-client"],
+        ]),
+        "receipt" => Ok([["build", "receipt", "--backend", "direct", "-o", "fleet-receipt"]]),
+        _ => Error("expected client or receipt"),
+    }
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 536870912) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn package(b: Builder, name: String, dest: String) -> Result[(), String] waits {
+    let source = "fleet-\(name)"
+    std.dir.create_dir(b.work, dest) ?=> |_| "need a fresh \(dest)"
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(b.fixtures, mut files, Some(clone(source))) ?=> |_| "cannot list \(source)"
+    for f in files {
+        if f.name == "hirsel.hcfg" || string.ends_with(f.name, ".hirsel") {
+            let data = read(b.fixtures, "\(source)/\(f.name)")?
+            std.file.write(b.work, "\(dest)/\(f.name)", data)
+                ?=> |_| "cannot stage \(dest)/\(f.name)"
+        }
+    }
+    Ok(())
+}
+
+fn compile(b: Builder, words: List[String]) -> Result[(), String] waits {
+    let mut argv: List[Bytes] = []
+    for arg in b.prefix {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    for arg in words {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    let launch = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [],
+        dir: "build",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let result = std.exec.output(b.tasks, b.cli, launch, bytes 4194304, bytes 4194304, Never)
+        ?=> |_| "cannot run the supplied kit"
+    if result.stdout.truncated || result.stderr.truncated {
+        return Error("compiler output truncated")
+    }
+    let Exited(0) = result.termination else {
+        return Error(
+            "\(words[0]) \(words[1]) failed: \(string.lossy_utf8(result.stdout.data))\(string.lossy_utf8(result.stderr.data))",
+        )
+    }
+    Ok(())
+}
+
+fn record(inventory: Bytes, binary: Bytes) -> Result[String, String] {
+    if list.is_empty(inventory) || list.is_empty(binary) {
+        return Error("missing kit inventory or executable")
+    }
+    Ok("{\"kit\":\"\(std.sha256.hex(inventory))\",\"sha256\":\"\(std.sha256.hex(binary))\"}\n")
+}
+
+fn product(b: Builder, root: String, cmd: List[String]) -> Result[(), String] waits {
+    compile(b, ["lock", clone(root), "--offline", "--package-store", clone(b.store)])?
+    let mut args = clone(cmd)
+    list.push(mut args, "--frozen")
+    list.push(mut args, "--package-store")
+    list.push(mut args, clone(b.store))
+    compile(b, args)
+}
+
+fn build(b: Builder, kit: Dir, target: String) -> Result[(), String] waits {
+    let steps = commands(target)?
+    let inventory = read(kit, "kit.sha256")?
+    if target == "client" {
+        package(b, "holder", "holder")?
+        std.dir.create_dir(b.work, "workspace") ?=> |_| "need a fresh workspace"
+        std.dir.create_dir(b.work, "live") ?=> |_| "need a fresh holder directory"
+        product(b, "holder", steps[0])?
+        compile(b, steps[1])?
+        package(b, "client", "workspace/client")?
+        std.file.write(
+            b.work,
+            "workspace/hirsel.hcfg",
+            b"pkg_v1.Workspace(members: [\"place_sdk\", \"client\"])\n",
+        )
+            ?=> |_| "cannot write client workspace"
+        product(b, "workspace", steps[2])?
+    } else {
+        package(b, "receipt", "receipt")?
+        product(b, "receipt", steps[0])?
+    }
+    let file = "fleet-\(target)"
+    let receipt = record(inventory, read(b.work, file)?)?
+    std.file.write(b.work, "\(file).json", string.as_bytes(receipt))
+        ?=> |_| "cannot write \(file).json"
+    stdout.write_line(b.out, file) ?=> |_| "cannot print output name"
+    Ok(())
+}
+
+pub fn main(
+    a: Args,
+    tasks: Tasks,
+    cli: Exec,
+    fixtures: Dir,
+    kit: Dir,
+    work: Dir,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let Some(target) = args.get(a, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let Some(store) = args.get(a, 1) else {
+        return Error(Exit(status: 2))
+    }
+    if args.len(a) > 3 || !string.starts_with(store, "/") {
+        return Error(Exit(status: 2))
+    }
+    let mut prefix: List[String] = []
+    if let Some(path) = args.get(a, 2) {
+        list.push(mut prefix, clone(path))
+    }
+    let b = Builder(
+        tasks: tasks,
+        cli: cli,
+        fixtures: fixtures,
+        work: work,
+        out: out,
+        prefix: take prefix,
+        store: clone(store),
+    )
+    if let Error(m) = build(b, kit, target) {
+        let _ = stderr.write_line(err, m)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

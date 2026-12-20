@@ -6,7 +6,7 @@ records together. The second command exercises the reader against a disposable
 local operator socket without running a launcher.
 
 ```sh
-python3 tools/tests/fixtures/fleet-receipt/build.py "$KIT" "$BUILD"
+target/fleet-build "--hirsel-exec=target/fleet-exec.hcfg hirsel" receipt "$PWD/core/vendor"
 python3 tools/tests/fixtures/fleet-receipt/test_receipt.py "$BUILD/fleet-receipt"
 ```
 

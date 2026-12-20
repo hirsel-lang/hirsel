@@ -1,6 +1,5 @@
 """Run the native receipt reader against a disposable local operator peer."""
 import hashlib
-import os
 from pathlib import Path
 import socket
 import struct
@@ -94,10 +93,5 @@ class ReceiptTest(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as out:
-        if kit := os.environ.get('HIRSEL_PREPARED_INSTALL'):
-            from build import compile_reader
-            READER = compile_reader(Path(kit).absolute(), Path(out).absolute())
-        else:
-            READER = Path(sys.argv.pop(1)).resolve()
-        unittest.main(verbosity=2)
+    READER = Path(sys.argv.pop(1)).resolve()
+    unittest.main(verbosity=2)
