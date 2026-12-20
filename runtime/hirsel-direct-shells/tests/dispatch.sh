@@ -18,7 +18,8 @@ cat "$here"/{abi,imports,crypto,host}.inc "$here"/{shared,host,crypto,hkdf,dispa
 grep -Fq 'runtime.a(runtime.o)' dispatch.map
 "${runner[@]}" ./dispatch
 echo "RFC 5869, QUIC, ML-KEM-768, TLS, grant refusals and host dispatch passed"
-for probe in grants directory sign hmac; do
+cp "$here/../../../crates/hirsel-core-rt/testdata/tls/ca.pem" ca.pem
+for probe in grants directory sign hmac tls_connect; do
     "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$here/$probe.c" runtime.a -pthread -Wl,-z,noexecstack -o "$probe"
     "${runner[@]}" "./$probe"
 done
