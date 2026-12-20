@@ -183,8 +183,9 @@ def stage_hirsel(
                     and sys.platform == "linux" and platform.machine() == "x86_64")
         if profiler:
             # Bootstrap seeds may predate --prof-shell. Build the compiler that will pin the helper first.
-            if not (seed == target / "hirsel" and (target / "record.json").is_file()
-                    and "prof_digest" in json.loads(_read_regular_nofollow(target / "record.json"))):
+            seed_record = seed.parent / "record.json"
+            if not (seed_record.is_file()
+                    and "prof_digest" in json.loads(_read_regular_nofollow(seed_record))):
                 proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
                 if proc.returncode:
                     raise Refused(f"profiler bootstrap failed: {proc.stderr.strip()}")
