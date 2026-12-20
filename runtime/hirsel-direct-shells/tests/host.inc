@@ -3,6 +3,8 @@ struct StatOutcome { outcome: Reply, inode: u64 }
 struct Component { run: fn(u64, u64) -> () }
 extern fn hirsel_core_entry_grant(config: u64, kind: u8, ordinal: u64) -> u64 noalloc
 extern fn hirsel_core_host_send_secret(ctx: u64, key: u64, wire: u64, secrets: u64, marks: u64, until: u8, clock: u64, deadline: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_clock_advance_to(ctx: u64, hand: u64, mono: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_cancel(ctx: u64, task: u64) noalloc
 extern fn hirsel_core_protected_invoke(ctx: u64, entry: u64, keys: u64, count: u64, random: u64, a: u64, b: u64, len: u64, uses: u64, src: u64, out: u64, site: u64) -> Reply noalloc
 extern fn __hirsel_settings_install(table: u64) noalloc
 extern fn hirsel_data_decode_block(state: u64, block: u64) -> u8 noalloc
