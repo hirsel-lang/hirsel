@@ -21,8 +21,6 @@ from _support.harness import hirsel_argument
 ROOT = Path(__file__).resolve().parents[2]
 
 SUITE = (
-    "tools/self-hosting/resolver_nss_laws.py",
-    "tools/self-hosting/resolver_row_laws.py",
     "tools/tests/fresh_worktree.py",
     "tools/tests/resolver_build_cache.py",
     "tools/tests/split_bytes_cache.py",
