@@ -1,0 +1,540 @@
+// STORE-SPEC streams model, section 1.8 (admit, reply, S7) and section 1.3 (Aborted keeps its
+// reply), at the v2.21 rules: v2.3, plus N11 (v2.4: a call record kept with an aborted reply), plus
+// the S5 rulings AE1-AE3. Store-side only: one stream, positions 0..POSITIONS-1, and a data tree with
+// one counter per position (the effect). Every store commit is one COMMIT frame on a prefix-ordered
+// journal (section 3.3). A crash keeps the synced prefix plus any longer prefix of the written
+// frames (the torn-tail cuts). `durable(t)` returns only once frame t is synced.
+//
+// AE1: a new stream admits only p = 0; any other p is Rejected(0). AE2: a reply without its admit is
+// Missing("reply"). AE3: an admit whose commit would pass resident_limit is Error(Full(c)) and
+// commits nothing; only the two committing rows (Admitted, and Abandoned re-committed for an earlier
+// open) consult the account. Bytes are not counted: every admit has a twin past the limit.
+//
+// Laws (the oracle is the rule text, not this store code):
+//   A  S7: in every recovered and live state, latest = q implies every p < q has a reply.
+//   B  atomic effect: the data effect of p is present iff p's reply is an ok reply.
+//   C  a reply whose ticket `durable` acknowledged survives every later crash, unchanged.
+//   D  Rejected(l) with p < l is returned only when p has a reply (the proof RUNNER H4 relies on).
+//   E  Abandoned(t): t is a ticket of the current open; an earlier open's unreplied admit is
+//      re-committed.
+//   F  Aborted with a reply call: one frame, a streams section only, and u.ticket names it; without
+//      a reply call, nothing is committed and u.ticket is None.
+//   G  (N11) a frame carries a call record iff it carries a reply written by a run.
+//   H  an in-doubt stream returns its stored reply on replay or executes its position once.
+// Mutants (each must be caught, by the law named in laws.hirsel):
+//   NoS7              admit commits latest+1 while latest is admitted and unreplied (v2.2 table)
+//   AbortKeepsData    an Aborted body's data writes are committed with its reply
+//   AbortDropsReply   an Aborted body's reply is discarded (v2.2)
+//   AbortNoTicket     the reply is committed but u.ticket is None
+//   AbortDropsCall    an Aborted body's call record is discarded while its reply is kept (N11)
+//   CallWithoutReply  an Aborted body with no reply call commits its call record alone
+//   NewAnyP           (AE1) a new stream admits any p, not only 0
+//   FullAfterCommit   (AE3) an admit past the limit commits Admitted(p), then answers Full
+
+pub const POSITIONS: u64 = 3u64
+pub const CRASHES: u64 = 2u64
+
+pub type Mutant: key =
+    Rules
+    | NoS7
+    | AbortKeepsData
+    | AbortDropsReply
+    | AbortNoTicket
+    | AbortDropsCall
+    | CallWithoutReply
+    | NewAnyP
+    | FullAfterCommit
+
+// A reply: Some(value) for an ok reply carrying `value`, None for an err reply.
+pub type Reply = Option[u64]
+
+// A position's streams entry: admitted by the open with this number, or replied.
+pub type Entry: key = Admitted(u64) | Replied(Reply)
+
+pub type Frame: key {
+    effect: Option[u64],
+    stream: Option[(u64, Entry)],
+    call: bool
+}
+
+pub type Ack: key = Unacked | Acked(Option[Reply])
+
+// A guard law broken inside a transition (D, E or F); the `always` laws report it.
+pub type Broken: key = Intact | BrokeD | BrokeE | BrokeF
+
+pub type Store: key {
+    mutant: Mutant,
+    written: List[Frame],
+    synced: u64,
+    open: u64,
+    crashes: u64,
+    acked: List[Ack],
+    tickets: List[Option[u64]],
+    pending: List[Option[u64]],
+    broken: Broken
+}
+
+// The body's outcome: commits an ok reply, aborts with a reply call, or aborts without one. A fault
+// or a refusal commits nothing, so like a silent abort under the rules it leaves the store alone.
+pub type Kind: key = Succeeds | Aborts | AbortsSilently
+
+pub type Move: key = Admit(u64, bool) | Run(u64, Kind) | Sync | Crash(u64)
+
+pub type Verdict: key =
+    AdmittedAt(u64)
+    | AbandonedAt(Option[u64])
+    | Duplicate(Reply)
+    | Rejected(u64)
+    | Full
+
+pub type Ran: key = Missing | Committed(u64) | Aborted(Option[u64]) | Untouched
+
+pub fn replies(written: List[Frame]) -> List[Option[Reply]] {
+    let mut out: List[Option[Reply]] = list.new()
+    for _ in 0 .. POSITIONS {
+        list.push(mut out, None)
+    }
+    for f in written {
+        match f.stream {
+            Some((p, Replied(reply))) => {
+                out[p] = Some(reply)
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+pub fn effects(written: List[Frame], p: u64) -> u64 {
+    let mut count = 0u64
+    for f in written {
+        if f.effect == Some(p) {
+            count += 1
+        }
+    }
+    count
+}
+
+fn head(written: List[Frame]) -> Option[(u64, Entry)] {
+    let mut h: Option[(u64, Entry)] = None
+    for f in written {
+        if f.stream != None {
+            h = clone(f.stream)
+        }
+    }
+    h
+}
+
+fn commit(mut s: Store, effect: Option[u64], stream: Option[(u64, Entry)], call: bool) -> u64 {
+    list.push(mut s.written, Frame(effect: effect, stream: stream, call: call))
+    list.len(s.written) - 1
+}
+
+pub fn initial(mutant: Mutant) -> Store {
+    let mut acked: List[Ack] = list.new()
+    let mut tickets: List[Option[u64]] = list.new()
+    let mut pending: List[Option[u64]] = list.new()
+    for _ in 0 .. POSITIONS {
+        list.push(mut acked, Unacked)
+        list.push(mut tickets, None)
+        list.push(mut pending, None)
+    }
+    Store(
+        mutant: mutant,
+        written: list.new(),
+        synced: 0,
+        open: 1,
+        crashes: 0,
+        acked: take acked,
+        tickets: take tickets,
+        pending: take pending,
+        broken: Intact,
+    )
+}
+
+// A committing admit row. AE3: past resident_limit it is Full and commits nothing.
+fn admit_commit(mut s: Store, p: u64, abandoned: bool, full: bool) -> Verdict {
+    let open = s.open
+    if full {
+        if s.mutant == FullAfterCommit {
+            let _ = commit(mut s, None, Some((p, Admitted(open))), false)
+        }
+        return Full
+    }
+    let t = commit(mut s, None, Some((p, Admitted(open))), false)
+    if abandoned {
+        AbandonedAt(Some(t))
+    } else {
+        AdmittedAt(t)
+    }
+}
+
+// The store's admit table.
+pub fn admit(mut s: Store, p: u64, full: bool) -> Verdict {
+    match head(s.written) {
+        None => {
+            if p == 0 || s.mutant == NewAnyP {
+                admit_commit(mut s, p, false, full)
+            } else {
+                Rejected(0) // AE1
+            }
+        },
+        Some((q, entry)) => {
+            match entry {
+                Replied(reply) => {
+                    if p == q + 1 {
+                        admit_commit(mut s, p, false, full)
+                    } else if p == q {
+                        Duplicate(reply)
+                    } else {
+                        Rejected(q)
+                    }
+                },
+                Admitted(open) => {
+                    if p == q + 1 && s.mutant == NoS7 {
+                        admit_commit(mut s, p, false, full)
+                    } else if p == q && open != s.open {
+                        admit_commit(mut s, p, true, full)
+                    } else if p == q {
+                        AbandonedAt(clone(s.tickets[p]))
+                    } else {
+                        Rejected(q)
+                    }
+                },
+            }
+        },
+    }
+}
+
+// The store's run of position p, whose ok reply carries `value`.
+pub fn run(mut s: Store, p: u64, kind: Kind, value: u64) -> Ran {
+    match head(s.written) {
+        Some((q, Admitted(_))) => {
+            if q != p {
+                return Missing // AE2
+            }
+        },
+        _ => return Missing, // AE2
+    }
+    match kind {
+        Succeeds => Committed(commit(mut s, Some(p), Some((p, Replied(Some(value)))), true)),
+        Aborts => {
+            if s.mutant == AbortDropsReply {
+                return Aborted(None)
+            }
+            let effect = if s.mutant == AbortKeepsData {
+                Some(p)
+            } else {
+                None
+            }
+            let call = s.mutant != AbortDropsCall
+            let t = commit(mut s, effect, Some((p, Replied(None))), call)
+            if s.mutant == AbortNoTicket {
+                Aborted(None)
+            } else {
+                Aborted(Some(t))
+            }
+        },
+        AbortsSilently => {
+            if s.mutant == CallWithoutReply {
+                Aborted(Some(commit(mut s, None, None, true)))
+            } else {
+                Untouched
+            }
+        },
+    }
+}
+
+// The transition for one move, with laws D, E and F judged on its verdict. None: the move changes
+// nothing (Rejected, Duplicate, Missing, or a body that commits nothing).
+fn apply(s: Store, m: Move) -> Option[Store] {
+    let mut n = clone(s)
+    match m {
+        Admit(p, full) => {
+            match admit(mut n, p, full) {
+                Full => (),
+                Rejected(latest) => {
+                    if p < latest && replies(s.written)[p] == None {
+                        n.broken = BrokeD
+                    } else {
+                        return None
+                    }
+                },
+                Duplicate(_) => return None,
+                AdmittedAt(t) => {
+                    n.tickets[p] = Some(t)
+                },
+                AbandonedAt(ticket) => {
+                    match ticket {
+                        Some(t) => {
+                            if n.written[t].stream != Some((p, Admitted(n.open))) {
+                                n.broken = BrokeE
+                            }
+                        },
+                        None => {
+                            n.broken = BrokeE
+                        },
+                    }
+                    n.tickets[p] = ticket
+                },
+            }
+        },
+        Run(p, kind) => {
+            if s.tickets[p] == None {
+                return None
+            }
+            match run(mut n, p, kind, 0) {
+                Missing => return None,
+                Untouched => return None,
+                Committed(t) => {
+                    n.pending[p] = Some(t)
+                },
+                Aborted(ticket) => {
+                    let fresh = replies(s.written)[p] == None && replies(n.written)[p] == Some(None)
+                    if ticket == None && (fresh || s.mutant == AbortDropsReply) {
+                        n.broken = BrokeF
+                    }
+                    if ticket != None {
+                        n.pending[p] = ticket
+                    }
+                },
+            }
+        },
+        Sync => {
+            // Everything written is durable; `durable(t)` acks every pending ticket.
+            let r = replies(s.written)
+            for p in 0 .. POSITIONS {
+                if s.pending[p] != None {
+                    n.acked[p] = Acked(r[p])
+                    n.pending[p] = None
+                }
+            }
+            n.synced = list.len(s.written)
+        },
+        Crash(keep) => {
+            let mut kept: List[Frame] = list.new()
+            for i in 0 .. keep {
+                list.push(mut kept, clone(s.written[i]))
+            }
+            n.written = take kept
+            n.synced = keep
+            n.open = s.open + 1
+            n.crashes = s.crashes + 1
+            for p in 0 .. POSITIONS {
+                n.tickets[p] = None
+                n.pending[p] = None
+            }
+        },
+    }
+    Some(take n)
+}
+
+pub fn moves(s: Store, mut out: List[Move]) {
+    if s.broken != Intact {
+        return
+    }
+    let mut candidates: List[Move] = list.new()
+    for p in 0 .. POSITIONS {
+        list.push(mut candidates, Admit(p, false))
+        list.push(mut candidates, Admit(p, true))
+        for kind in [Succeeds, Aborts, AbortsSilently] {
+            list.push(mut candidates, Run(p, kind))
+        }
+    }
+    if s.synced < list.len(s.written) {
+        list.push(mut candidates, Sync)
+    }
+    if s.crashes < CRASHES {
+        for keep in s.synced .. list.len(s.written) + 1 {
+            list.push(mut candidates, Crash(keep))
+        }
+    }
+    for m in candidates {
+        if apply(s, m) != None {
+            list.push(mut out, m)
+        }
+    }
+}
+
+pub fn step(s: Store, m: Move) -> Store {
+    let Some(take n) = apply(s, m) else {
+        fail("streams model: a move that was not enabled")
+    }
+    n
+}
+
+fn show(m: Move, mut out: String) {
+    match m {
+        Admit(p, false) => string.push(mut out, "admit\(p)"),
+        Admit(p, true) => string.push(mut out, "admit\(p)_full"),
+        Run(p, Succeeds) => string.push(mut out, "run\(p)ok"),
+        Run(p, Aborts) => string.push(mut out, "run\(p)err"),
+        Run(p, AbortsSilently) => string.push(mut out, "run\(p)err_silent"),
+        Sync => string.push(mut out, "sync"),
+        Crash(keep) => string.push(mut out, "crash@\(keep)"),
+    }
+}
+
+// A, B, C and G over the replayed journal of every live and recovered state.
+fn law_a(prev: Store, m: Move, s: Store) -> bool {
+    let r = replies(s.written)
+    match head(s.written) {
+        Some((q, _)) => {
+            for p in 0 .. q {
+                if r[p] == None {
+                    return false
+                }
+            }
+            true
+        },
+        None => true,
+    }
+}
+
+fn law_b(prev: Store, m: Move, s: Store) -> bool {
+    let r = replies(s.written)
+    for p in 0 .. POSITIONS {
+        let ok = match r[p] {
+            Some(Some(_)) => true,
+            _ => false,
+        }
+        let effect = effects(s.written, p)
+        if ok != (effect == 1) || effect > 1 {
+            return false
+        }
+    }
+    true
+}
+
+fn law_c(prev: Store, m: Move, s: Store) -> bool {
+    let r = replies(s.written)
+    for p in 0 .. POSITIONS {
+        match s.acked[p] {
+            Acked(reply) => {
+                if r[p] != reply {
+                    return false
+                }
+            },
+            Unacked => (),
+        }
+    }
+    true
+}
+
+fn law_d(prev: Store, m: Move, s: Store) -> bool {
+    s.broken != BrokeD
+}
+
+fn law_e(prev: Store, m: Move, s: Store) -> bool {
+    s.broken != BrokeE
+}
+
+fn law_f(prev: Store, m: Move, s: Store) -> bool {
+    s.broken != BrokeF
+}
+
+fn law_g(prev: Store, m: Move, s: Store) -> bool {
+    for f in s.written {
+        let replied = match f.stream {
+            Some((_, Replied(_))) => true,
+            _ => false,
+        }
+        if replied != f.call {
+            return false
+        }
+    }
+    true
+}
+
+fn finished(s: Store) -> bool {
+    true
+}
+
+// Witnesses that the laws are not vacuous.
+fn replied_across_crash(s: Store) -> bool {
+    if s.crashes == 0 {
+        return false
+    }
+    for reply in replies(s.written) {
+        if reply == None {
+            return false
+        }
+    }
+    true
+}
+
+fn acked_survives_crash(s: Store) -> bool {
+    if s.crashes == 0 {
+        return false
+    }
+    for ack in s.acked {
+        match ack {
+            Acked(Some(_)) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn reopened_admit_recommitted(prev: Store, m: Move, next: Store) -> bool {
+    match m {
+        Admit(p, false) => prev.tickets[p] == None && head(prev.written) == Some((p, Admitted(prev.open - 1)))
+            && next.tickets[p] != None && next.broken == Intact,
+        _ => false,
+    }
+}
+
+fn full_admit_commits_nothing(prev: Store, m: Move, next: Store) -> bool {
+    match m {
+        Admit(_, true) => next.broken == Intact && head(prev.written) != None,
+        _ => false,
+    }
+}
+
+pub fn streams_model(mutant: Mutant) -> std.model.Model[Store, Move] {
+    let mut init: List[Store] = list.new()
+    list.push(mut init, initial(mutant))
+    let mut always: List[std.model.Always[Store, Move]] = list.new()
+    list.push(mut always, std.model.Always(label: string.from("A"), holds: law_a))
+    list.push(mut always, std.model.Always(label: string.from("B"), holds: law_b))
+    list.push(mut always, std.model.Always(label: string.from("C"), holds: law_c))
+    list.push(mut always, std.model.Always(label: string.from("D"), holds: law_d))
+    list.push(mut always, std.model.Always(label: string.from("E"), holds: law_e))
+    list.push(mut always, std.model.Always(label: string.from("F"), holds: law_f))
+    list.push(mut always, std.model.Always(label: string.from("G"), holds: law_g))
+    let mut sometimes: List[std.model.Sometimes[Store]] = list.new()
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(label: string.from("replied_across_crash"), holds: replied_across_crash),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(label: string.from("acked_survives_crash"), holds: acked_survives_crash),
+    )
+    let mut steps: List[std.model.SometimesStep[Store, Move]] = list.new()
+    list.push(
+        mut steps,
+        std.model.SometimesStep(
+            label: string.from("reopened_admit_recommitted"),
+            holds: reopened_admit_recommitted,
+        ),
+    )
+    list.push(
+        mut steps,
+        std.model.SometimesStep(
+            label: string.from("full_admit_commits_nothing"),
+            holds: full_admit_commits_nothing,
+        ),
+    )
+    std.model.Model(
+        init: take init,
+        start: Sync,
+        actions: moves,
+        step: step,
+        done: finished,
+        always: take always,
+        sometimes: take sometimes,
+        sometimes_step: take steps,
+        show: show,
+    )
+}

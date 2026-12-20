@@ -294,8 +294,7 @@ COVERS = [
 ]
 
 PYTHON_MODELS = [
-    "model_v2.py", "model_v25_packs.py", "model_v29_refusal.py", "model_v23_streams.py",
-    "model_v24_streams.py", "model_v221_streams.py", "model_v221_scope.py",
+    "model_v2.py", "model_v25_packs.py", "model_v29_refusal.py", "model_v221_scope.py",
 ]
 
 
