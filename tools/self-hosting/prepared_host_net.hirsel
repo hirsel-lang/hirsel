@@ -1,0 +1,175 @@
+// The registry slot uses fd + 1 as its handle. A nonzero port is a
+// numeric loopback fixture, never an override for the remote service.
+struct Reply { value: u64, fault: u64 }
+struct Network {
+    numeric_service: u64,
+    address_offset: u64,
+    nonblock: u64,
+    in_progress: u64,
+    again: u64,
+    socket_level: i32,
+    socket_error: i32,
+    no_signal: i32,
+    cloexec: i32,
+    roots: u64
+}
+
+extern fn hirsel_core_sample_time() -> Reply noalloc
+extern fn getaddrinfo(host: u64, service: u64, hints: u64, out: u64) -> i32 noalloc
+extern fn freeaddrinfo(all: u64) noalloc
+extern fn socket(domain: i32, kind: i32, protocol: i32) -> i32 noalloc
+extern fn fcntl(fd: i32, cmd: i32, arg: u64) -> i32 noalloc
+extern fn connect(fd: i32, addr: u64, n: u32) -> i32 noalloc
+extern fn getsockopt(fd: i32, level: i32, name: i32, value: u64, size: u64) -> i32 noalloc
+extern fn send(fd: i32, p: u64, n: u64, flags: i32) -> i64 noalloc
+extern fn recv(fd: i32, p: u64, n: u64, flags: i32) -> i64 noalloc
+extern fn open(path: u64, flags: i32) -> i32 noalloc
+extern fn read(fd: i32, p: u64, n: u64) -> i64 noalloc
+extern fn close(fd: i32) -> i32 noalloc
+extern fn memchr(p: u64, ch: i32, n: u64) -> u64 noalloc
+
+// Bare arithmetic has no division. Floor ns / 1e6, saturated to INT_MAX.
+@private_kernel
+fn millis(ns: u64) -> u64 noalloc {
+    let mut bit = 0x40000000
+    let mut left = ns
+    let mut ms = 0
+    while bit != 0 {
+        if left >= bit * 1000000 {
+            left = left - bit * 1000000
+            ms = ms + bit
+        }
+        bit = bit >> 1
+    }
+    ms
+}
+
+@private_kernel
+fn ready(fd: i32, events: u64, deadline: u64) -> bool noalloc {
+    let p = rt.stack_alloc(8, 8)
+    let mut retry = true
+    let mut ok = false
+    while retry {
+        retry = false
+        let now = c.hirsel_core_sample_time()
+        if now.fault == 0 && now.value < deadline {
+            let ms = millis(deadline - now.value)
+            rt.store64(p, rt.u64(rt.u32(fd)) | (events << 32))
+            let rc = poll_one(p, rt.i32(if ms == 2147483647 { ms } else { ms + 1 }))
+            retry = rc < 0i32 && rt.errno() == 4
+            ok = rc == 1i32 && (rt.load16(p + 6) & events) != 0
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn connected(fd: i32, a: u64, deadline: u64, net: Network) -> bool noalloc {
+    let err = rt.stack_alloc(8, 8)
+    rt.store64(err, 4 << 32)
+    c.fcntl(fd, 2i32, 1) == 0i32 && c.fcntl(fd, 4i32, net.nonblock) == 0i32
+        && (c.connect(fd, rt.load64(a + net.address_offset), rt.u32(rt.load32(a + 16))) == 0i32
+            || (rt.errno() == net.in_progress && ready(fd, 4, deadline)
+                && c.getsockopt(fd, net.socket_level, net.socket_error, err, err + 4) == 0i32
+                && rt.load32(err) == 0))
+}
+
+// 127.0.0.1
+const loopback: Inline[u64,2] = [0x2e302e302e373231, 0x31]
+
+@private_kernel
+fn dial(port: u64, name: u64, deadline: u64) -> u64 noalloc {
+    let n = rt.load64(name + 8)
+    let host = rt.stack_alloc(256, 8)
+    let service = rt.stack_alloc(8, 8)
+    let hints = rt.stack_alloc(48, 8)
+    let all = rt.stack_alloc(8, 8)
+    let mut handle = 0
+    if n > 0 && n < 256 && port <= 65535 && c.memchr(rt.load64(name), 0i32, n) == 0 {
+        let net = network()
+        rt.copy(host, rt.load64(name), n)
+        rt.store8(host + n, 0)
+        let mut value = if port == 0 { 443 } else { port }
+        let mut pos = service + 7
+        rt.store8(pos, 0)
+        while value != 0 {
+            let tens = (value * 52429) >> 19
+            pos = pos - 1
+            rt.store8(pos, 48 + value - tens * 10)
+            value = tens
+        }
+        rt.zero(hints, 48)
+        rt.store32(hints, net.numeric_service | if port == 0 { 0 } else { 4 })
+        rt.store32(hints + 8, 1)
+        if c.getaddrinfo(if port == 0 { host } else { rt.global(loopback) }, pos, hints, all) == 0i32 {
+            let mut a = rt.load64(all)
+            while a != 0 && handle == 0 {
+                let fd = c.socket(rt.i32(rt.load32(a + 4)), rt.i32(rt.load32(a + 8)), rt.i32(rt.load32(a + 12)))
+                if fd >= 0i32 {
+                    if connected(fd, a, deadline, net) { handle = rt.u64(fd) + 1 }
+                    else { let ignored = c.close(fd) }
+                }
+                a = rt.load64(a + 40)
+            }
+            c_void.freeaddrinfo(rt.load64(all))
+        }
+    }
+    handle
+}
+
+@private_kernel
+fn trust_roots(out: u64) -> bool noalloc {
+    let net = network()
+    let fd = c.open(net.roots, net.cloexec)
+    let cap = rt.load64(out + 16)
+    let mut used = rt.load64(out + 8)
+    let mut n = 1i64
+    if fd >= 0i32 {
+        while used < cap && n > 0i64 {
+            n = c.read(fd, rt.load64(out) + used, cap - used)
+            if n > 0i64 { used = used + rt.u64(n) }
+        }
+        let ignored = c.close(fd)
+        rt.store64(out + 8, used)
+    }
+    n == 0i64 && used != 0
+}
+
+@private_kernel
+fn transfer(fd: i32, writing: bool, out: u64, data: u64, deadline: u64) -> bool noalloc {
+    let net = network()
+    let used = rt.load64(out + 8)
+    let cap = rt.load64(out + 16)
+    let p = if writing { rt.load64(data) } else { rt.load64(out) + used }
+    let size = if writing { rt.load64(data + 8) } else { cap - used }
+    let mut off = 0
+    let mut ok = writing || used <= cap
+    while ok && off < size {
+        ok = ready(fd, if writing { 4 } else { 1 }, deadline)
+        if ok {
+            let n = if writing { c.send(fd, p + off, size - off, net.no_signal) }
+                else { c.recv(fd, p + off, size - off, 0i32) }
+            if n > 0i64 { off = off + rt.u64(n) }
+            else {
+                let err = rt.errno()
+                ok = n < 0i64 && (err == net.again || err == 4)
+            }
+        }
+    }
+    if ok && !writing { rt.store64(out + 8, used + off) }
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_registry_io(dst: u64, op: u64, handle: u64, data: u64, deadline: u64) -> Reply noalloc {
+    let out = rt.load64(dst)
+    if op == 0 { Reply(value: dial(handle, data, deadline), fault: 0) }
+    else {
+        let fd = rt.i32(handle - 1)
+        let ok = if op == 4 { trust_roots(out) }
+            else if handle == 0 || handle > 2147483647 { false }
+            else if op == 3 { c.close(fd) == 0i32 }
+            else { (op == 1 || op == 2) && transfer(fd, op == 1, out, data, deadline) }
+        Reply(value: if ok { 1 } else { 0 }, fault: 0)
+    }
+}

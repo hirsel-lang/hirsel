@@ -9,25 +9,27 @@ lib=$(realpath "${4:?runtime archive directory}")/libhirsel_rt_${target//-/_}.a
 if [[ "$target" == darwin-arm64 ]]; then stub=$(realpath "${5:?libSystem.tbd}"); fi
 root=$(cd "$t/../.." && pwd -P)
 cd "$root"
+t=tools/self-hosting
 kit=runtime/kit
 shell=runtime/hirsel-launcher-shell
 case "$target" in
     linux-arm64)
-        inputs=("$shell/linux" "$shell/arm64.hirsel" "$kit/prepared_arm64/linux.hirsel")
+        inputs=("$shell/linux" "$shell/arm64.hirsel" "$kit/prepared_arm64/linux.hirsel" "$t/prepared_host_linux_arm64.hirsel")
         aarch64-linux-gnu-as -I "$kit" "$kit/prepared_entry_arm64_linux.s" -o "$out/entry.o"
-        aarch64-linux-gnu-gcc -O2 -Werror -Wall -c "$t/prepared_host.c" -o "$out/host.o"
         link=(aarch64-linux-gnu-gcc -static -no-pie -Wl,-Ttext-segment=0x800000,-z,noexecstack,-Map,"$out/hirsel.map")
         extra=()
         ;;
     darwin-arm64)
         inputs=("$shell/darwin" "$kit/prepared_arm64/darwin.hirsel")
         clang-21 -target arm64-apple-macos26 -c -I "$kit" "$kit/prepared_entry_arm64_darwin.s" -o "$out/entry.o"
-        zig cc -target aarch64-macos -O2 -g0 -c "$t/prepared_host.c" -o "$out/host.o"
         link=(ld64.lld-21 -arch arm64 -platform_version macos 26 26 -no_fixup_chains -e _main -map "$out/hirsel.map")
         extra=("$stub")
         ;;
     *) exit 64 ;;
 esac
+inputs+=("$t/prepared_host.hirsel" "$t/prepared_host_${target%-*}.hirsel" "$t/prepared_host_arm64.hirsel")
+"$builder" --runtime-build --target="$target" --emit=obj "$t/prepared_host_net.hirsel" \
+    "$t/prepared_host_net_${target%-*}.hirsel" "$t/prepared_host_clock.hirsel" >"$out/host.o"
 "$t/prepared-hybrid.sh" "$target" "$builder" >"$out/hybrid.o"
 "$builder" --runtime-build --target="$target" --emit=obj "$shell/native" "${inputs[@]}" "$shell/archive.hirsel" "$kit/prepared_arm64/host.hirsel" >"$out/platform.o"
 "${link[@]}" -o "$out/hirsel" "$out"/{entry,hirsel,platform,host,hybrid}.o "$lib" "${extra[@]}"
