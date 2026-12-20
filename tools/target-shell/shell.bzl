@@ -201,6 +201,7 @@ _SIM_FUNCTIONS = {
     "clock_idle": "Outcome(ctx,u64,u64)",
     "clock_idle_armed": "Outcome(ctx,u64,u64)",
     "clock_set_wall": "Outcome(ctx,u64,u64,u64)",
+    "dest_id": "u64()",
     "finalizer_begin": "void(ctx,ptr)",
     "finalizer_end": "void(ctx,ptr)",
     "host_accept_unix": "Outcome(ctx,u64,u8,u64,u64,u64)",
