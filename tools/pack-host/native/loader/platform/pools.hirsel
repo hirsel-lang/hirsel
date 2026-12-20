@@ -1,0 +1,395 @@
+type PoolView {
+    data: u64,
+    size: u64
+}
+
+type Pool {
+    next: u64,
+    length: u64,
+    images: u64,
+    rows: u64,
+    count: u64
+}
+
+type Generation {
+    next: u64,
+    directory_next: u64,
+    pool: u64,
+    refs: u64,
+    fd: u64,
+    base: u64,
+    size: u64,
+    text: u64,
+    nt: u64,
+    data: u64,
+    nd: u64,
+    entries: u64,
+    count: u64,
+    key: Inline[u8, 32],
+    digest: Inline[u8, 32]
+}
+
+type CodeHandle {
+    distance: u64,
+    descriptor: u64,
+    generation: u64,
+    refs: u64
+}
+
+type Dispatch {
+    lock: u64,
+    current: u64,
+    pool: u64,
+    version: u64
+}
+
+@private_kernel
+fn pages(n: u64) -> u64 noalloc {
+    let p = rt.syscall(9, 0, n, 3, 34, 0 - 1, 0)
+    if rt.sys_errno(p) == 0 {
+        p
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn pool_at(root: u64, id: u64) -> u64 noalloc {
+    let mut p = rt.load64(root + 8)
+    while p != 0 && p != id {
+        p = rt.load64(p)
+    }
+    p
+}
+
+@private_kernel
+pub fn hirsel_core_open_pool(name: PoolView) -> u64 noalloc {
+    let root = c.hirsel_pool_registry()
+    code_lock(root)
+    let mut p = rt.load64(root + 8)
+    while p != 0
+        && (
+            rt.borrow(Pool, p).length != name.size
+                || !code_matches(p + bytes[Pool], name.data, name.size)
+        ) {
+        p = rt.load64(p)
+    }
+    if p == 0 && name.size < 0x8000000000000000 {
+        p = pages(bytes[Pool] + name.size)
+        if p != 0 {
+            let pool = rt.borrow_mut(Pool, p)
+            pool.next = rt.load64(root + 8)
+            pool.length = name.size
+            pool.rows = c.hirsel_pool_addresses()
+            pool.count = 535
+            rt.copy(p + bytes[Pool], name.data, name.size)
+            rt.store64(root + 8, p)
+        }
+    }
+    code_unlock(root)
+    p
+}
+
+@private_kernel
+fn pin_generation(p: u64) noalloc {
+    let old = rt.atomic_fetch_add64(p + rt.offset_of(Generation, refs), 1, Relaxed)
+}
+
+@private_kernel
+fn release_generation(p: u64) noalloc {
+    let directory = c.hirsel_pool_registry() + 16
+    code_lock(directory)
+    let g = rt.borrow(Generation, p)
+    if rt.atomic_fetch_sub64(p + rt.offset_of(Generation, refs), 1, AcqRel) == 1 {
+        let mut link = directory + 8
+        while rt.load64(link) != p {
+            link = rt.load64(link) + rt.offset_of(Generation, directory_next)
+        }
+        rt.store64(link, g.directory_next)
+        let fd = g.fd
+        let unmapped = rt.syscall(11, g.base, g.size)
+        let closed = rt.syscall(3, fd)
+        let freed = rt.syscall(11, p, bytes[Generation] + g.count * 80)
+    }
+    code_unlock(directory)
+}
+
+@private_kernel
+fn generation(id: u64, key: u64) -> u64 noalloc {
+    let mut g = rt.borrow(Pool, id).images
+    while g != 0 && !code_matches(g + rt.offset_of(Generation, key), key, 32) {
+        g = rt.load64(g)
+    }
+    g
+}
+
+@private_kernel
+fn unlink_generation(id: u64, g: u64) noalloc {
+    let mut link = id + rt.offset_of(Pool, images)
+    while rt.load64(link) != g {
+        link = rt.load64(link)
+    }
+    rt.store64(link, rt.load64(g))
+    release_generation(g)
+}
+
+@private_kernel
+pub fn hirsel_core_pool_evict(id: u64, key: u64) -> u64 noalloc {
+    let root = c.hirsel_pool_registry()
+    code_lock(root)
+    let mut rc = 0 - 2
+    if pool_at(root, id) != 0 {
+        let g = generation(id, key)
+        if g != 0 {
+            unlink_generation(id, g)
+            rc = 0
+        }
+    }
+    code_unlock(root)
+    rc
+}
+
+@private_kernel
+fn handle(p: u64, row: u64) -> u64 noalloc {
+    let h = pages(bytes[CodeHandle])
+    if h != 0 {
+        let g = rt.borrow(Generation, p)
+        let code = rt.borrow_mut(CodeHandle, h)
+        let desc = rt.load32(row + 68)
+        code.distance = g.text + rt.load32(row + 64) - h
+        if desc != 0xffffffff {
+            code.descriptor = g.data + desc
+        }
+        code.generation = p
+        code.refs = 1
+        pin_generation(p)
+    }
+    h
+}
+
+@private_kernel
+pub fn hirsel_core_code_load(
+    id: u64,
+    key: u64,
+    member: u64,
+    sig: u64,
+    waits: u8,
+    out: u64,
+    word: u64,
+    message: u64,
+) -> u8 noalloc {
+    let root = c.hirsel_pool_registry()
+    code_lock(root)
+    let mut rc = 1u8
+    if pool_at(root, id) != 0 {
+        let p = generation(id, key)
+        if p != 0 {
+            let g = rt.borrow(Generation, p)
+            rc = 6u8
+            let mut i = 0
+            while i < g.count && rc == 6u8 {
+                let row = g.entries + i * 80
+                if rt.load32(row + 76) == 0
+                    && rt.load32(row + 72) == rt.u64(waits)
+                    && code_matches(row, member, 32)
+                    && code_matches(row + 32, sig, 32) {
+                    let h = handle(p, row)
+                    if h == 0 {
+                        rc = 7u8
+                    } else {
+                        rt.store64(out, h)
+                        rc = 0u8
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    code_unlock(root)
+    rc
+}
+
+@private_kernel
+pub fn hirsel_core_code_share(h: u64) -> u64 noalloc {
+    if h != 0 && (h & 1) == 0 {
+        let prior = rt.atomic_fetch_add64(h + rt.offset_of(CodeHandle, refs), 1, Relaxed)
+    }
+    h
+}
+
+@private_kernel
+pub fn hirsel_core_code_drop(h: u64) noalloc {
+    if h != 0
+        && (h & 1) == 0
+        && rt.atomic_fetch_sub64(h + rt.offset_of(CodeHandle, refs), 1, AcqRel) == 1 {
+        release_generation(rt.borrow(CodeHandle, h).generation)
+        let freed = rt.syscall(11, h, bytes[CodeHandle])
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_code_slot_new(id: u64) -> u64 noalloc {
+    let root = c.hirsel_pool_registry()
+    code_lock(root)
+    let mut p = 0
+    if pool_at(root, id) != 0 {
+        p = pages(bytes[Dispatch])
+        if p != 0 {
+            let slot = rt.borrow_mut(Dispatch, p)
+            slot.pool = id
+        }
+    }
+    code_unlock(root)
+    p
+}
+
+@private_kernel
+pub fn hirsel_core_code_slot_drop(p: u64) noalloc {
+    if p != 0 {
+        hirsel_core_code_drop(rt.borrow(Dispatch, p).current)
+        let freed = rt.syscall(11, p, bytes[Dispatch])
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_code_activate(p: u64, expected: u64, h: u64, version: u64) -> u8 noalloc {
+    let mut rc = 3u8
+    if p != 0 && h != 0 {
+        code_lock(p)
+        let slot = rt.borrow_mut(Dispatch, p)
+        if (h & 1) == 0
+            && rt.borrow(Generation, rt.borrow(CodeHandle, h).generation).pool != slot.pool {
+            rc = 1u8
+        } else if slot.version != expected {
+            rt.store64(version, slot.version)
+            rc = 2u8
+        } else if expected < 0xfffffffffffffffe {
+            let old = slot.current
+            slot.current = hirsel_core_code_share(h)
+            slot.version = expected + 1
+            rt.store64(version, slot.version)
+            hirsel_core_code_drop(old)
+            rc = 0u8
+        }
+        code_unlock(p)
+    }
+    rc
+}
+
+// The dispatch token owns a reference through return, including migration.
+@private_kernel
+pub fn hirsel_core_code_dispatch_begin(p: u64, token: u64) -> u64 noalloc {
+    let mut entry = 0
+    if p != 0 {
+        code_lock(p)
+        let h = hirsel_core_code_share(rt.borrow(Dispatch, p).current)
+        if h != 0 {
+            let base = h & 0xfffffffffffffffe
+            entry = base + rt.load64(base)
+            rt.store64(token, h)
+        }
+        code_unlock(p)
+    }
+    entry
+}
+
+@private_kernel
+pub fn hirsel_core_code_dispatch_end(token: u64) noalloc {
+    hirsel_core_code_drop(token)
+}
+
+@private_kernel
+fn descriptor_of(h: u64) -> u64 noalloc {
+    if (h & 1) != 0 {
+        h - 1
+    } else {
+        rt.borrow(CodeHandle, h).descriptor
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_code_identity(h: u64, out: u64) noalloc {
+    let d = descriptor_of(h)
+    rt.zero(out, 24)
+    if d != 0 && rt.load64(d + 8) != 0 {
+        rt.store64(out, d + 24)
+        rt.store64(out + 8, rt.load64(d + 8))
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_code_revision(h: u64, out: u64) -> u8 noalloc {
+    let d = descriptor_of(h)
+    let mut found = 0u8
+    if d != 0 {
+        let carrier = d + rt.load64(d + 16)
+        if rt.load64(carrier) == 32 {
+            rt.store64(out, carrier + 8)
+            rt.store64(out + 8, 32)
+            rt.store64(out + 16, 0)
+            found = 1u8
+        }
+    }
+    found
+}
+
+@private_kernel
+pub fn hirsel_core_code_bind(desc: u64) -> u64 noalloc {
+    let mut bound = 0
+    if desc != 0 && (desc & 1) == 0 {
+        let directory = c.hirsel_pool_registry() + 16
+        code_lock(directory)
+        let entry = desc + rt.load64(desc)
+        let mut p = rt.load64(directory + 8)
+        bound = desc | 1
+        while p != 0 {
+            let g = rt.borrow(Generation, p)
+            if (entry >= g.text && entry < g.text + g.nt)
+                || (desc >= g.data && desc < g.data + g.nd) {
+                bound = 0
+                let mut i = 0
+                while bound == 0 && i < g.count {
+                    let row = g.entries + i * 80
+                    let offset = rt.load32(row + 68)
+                    if offset != 0xffffffff
+                        && g.data + offset == desc
+                        && g.text + rt.load32(row + 64) == entry {
+                        bound = handle(p, row)
+                    }
+                    i = i + 1
+                }
+                p = 0
+            } else {
+                p = g.directory_next
+            }
+        }
+        code_unlock(directory)
+    }
+    bound
+}
+
+// Normal worker context only. A successful lookup owns a generation pin.
+@private_kernel
+pub fn hirsel_core_pool_pin_pc(pc: u64, digest: u64, offset: u64) -> u64 noalloc {
+    let directory = c.hirsel_pool_registry() + 16
+    code_lock(directory)
+    let mut p = rt.load64(directory + 8)
+    let mut found = 0
+    while p != 0 && found == 0 {
+        let g = rt.borrow(Generation, p)
+        if pc >= g.text && pc < g.text + g.nt {
+            pin_generation(p)
+            rt.copy(digest, p + rt.offset_of(Generation, digest), 32)
+            rt.store64(offset, pc - g.text)
+            found = p
+        }
+        p = g.directory_next
+    }
+    code_unlock(directory)
+    found
+}
+
+@private_kernel
+pub fn hirsel_core_pool_unpin(p: u64) noalloc {
+    release_generation(p)
+}

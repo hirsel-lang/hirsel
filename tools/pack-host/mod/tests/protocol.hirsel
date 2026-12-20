@@ -1,0 +1,502 @@
+fn caps() -> compiler_grant.Caps {
+    compiler_grant.Caps(
+        cpu_seconds: 1,
+        memory: 4096,
+        wall_ms: 3000,
+        input: 100,
+        output: 256,
+        diagnostics: 128,
+        steps: 100,
+        guest_bytes: 32,
+        image: 80,
+    )
+}
+
+fn grant() -> compiler_grant.Grant {
+    let worker = compiler_grant.Worker(
+        service: compiler_grant.Evaluate,
+        owner: 7,
+        generation: 1,
+        digest: compiler_grant.worker_digest(b"producer"),
+    )
+    result.unwrap(compiler_grant.grant(worker, caps(), 1, 1, 120))
+}
+
+fn confinement() -> compiler_grant.Confinement {
+    compiler_grant.Confinement(
+        seals: 15,
+        mode: 0o500,
+        landlock: true,
+        seccomp: true,
+        no_new_privs: true,
+        single_cpu: true,
+    )
+}
+
+fn job(
+    mut g: compiler_grant.Grant,
+    size: u64,
+) -> Result[compiler_grant.Ticket, compiler_grant.Stop] {
+    compiler_grant.admit(mut g, compiler_grant.Evaluate, b"producer", 1, confinement(), size)
+}
+
+fn usage() -> compiler_grant.Usage {
+    compiler_grant.Usage(
+        cpu_ms: 1,
+        elapsed_ms: 2,
+        memory: 100,
+        output: 0,
+        diagnostics: 0,
+        oom: false,
+        cancelled: false,
+    )
+}
+
+@test
+fn grant_checks_worker_before_charging() {
+    let mut g = grant()
+    let Error(
+        compiler_grant.Unavailable,
+    ) = compiler_grant.admit(
+        mut g,
+        compiler_grant.Evaluate,
+        b"changed",
+        1,
+        confinement(),
+        10,
+    ) else {
+        fail("worker substitution")
+    }
+    let Error(
+        compiler_grant.Unavailable,
+    ) = compiler_grant.admit(
+        mut g,
+        compiler_grant.Compile,
+        b"producer",
+        1,
+        confinement(),
+        10,
+    ) else {
+        fail("wrong command")
+    }
+    let mut weak = confinement()
+    weak.seccomp = false
+    let Error(
+        compiler_grant.Unavailable,
+    ) = compiler_grant.admit(mut g, compiler_grant.Evaluate, b"producer", 1, weak, 10) else {
+        fail("confinement")
+    }
+    let Error(compiler_grant.Input) = job(mut g, 101) else {
+        fail("input")
+    }
+    assert(compiler_grant.load(g) == (0u64, 0u64, 0u64))
+}
+
+@test
+fn queue_keeps_charges_until_reap() {
+    let mut g = grant()
+    let a = result.unwrap(job(mut g, 80))
+    let Error(compiler_grant.Memory) = job(mut g, 41) else {
+        fail("allowance")
+    }
+    let b = result.unwrap(job(mut g, 40))
+    let Error(compiler_grant.Busy) = job(mut g, 1) else {
+        fail("queue")
+    }
+    let _ = result.unwrap(compiler_grant.cancel(mut g, a))
+    assert(compiler_grant.load(g) == (1u64, 1u64, 120u64))
+    assert(result.unwrap(compiler_grant.state(g, b)) == compiler_grant.Waiting)
+    let Error(compiler_grant.Cancelled) = compiler_grant.reap(mut g, a, usage(), 0, []) else {
+        fail("cancel")
+    }
+    assert(result.unwrap(compiler_grant.state(g, b)) == compiler_grant.Running)
+    assert(compiler_grant.load(g) == (1u64, 0u64, 40u64))
+    let Error(compiler_grant.Unavailable) = compiler_grant.reap(mut g, a, usage(), 0, []) else {
+        fail("duplicate reap")
+    }
+    assert(result.unwrap(compiler_grant.reap(mut g, b, usage(), 0, [])) == 0)
+    assert(compiler_grant.load(g) == (0u64, 0u64, 0u64))
+}
+
+@test
+fn every_worker_budget_is_terminal() {
+    for reason in [
+        compiler_grant.Cpu,
+        compiler_grant.Wall,
+        compiler_grant.Memory,
+        compiler_grant.Output,
+        compiler_grant.Diagnostics,
+    ] {
+        let mut g = grant()
+        let t = result.unwrap(job(mut g, 60))
+        let mut u = usage()
+        match reason {
+            compiler_grant.Cpu => {
+                u.cpu_ms = 1000
+            },
+            compiler_grant.Wall => {
+                u.elapsed_ms = 3000
+            },
+            compiler_grant.Memory => {
+                u.memory = 4097
+            },
+            compiler_grant.Output => {
+                u.output = 257
+            },
+            compiler_grant.Diagnostics => {
+                u.diagnostics = 129
+            },
+            _ => fail("reason"),
+        }
+        assert(
+            result.unwrap(compiler_grant.observe(mut g, t, u)) == compiler_grant.Stopping(reason),
+        )
+        let Error(actual) = compiler_grant.reap(mut g, t, usage(), 0, []) else {
+            fail("delivered after stop")
+        }
+        assert(actual == reason)
+    }
+}
+
+fn evaluate(steps: u64, room: u64) -> Result[compiler_grant.Evaluation, String] {
+    let mut raw: Bytes = list.new()
+    list.put_word_le(mut raw, steps)
+    list.put_word_le(mut raw, room)
+    list.put_word_le(mut raw, 0u64)
+    wire.put_hash(mut raw, hash(3))
+    compiler_grant.evaluation(raw, caps(), b"invalid cached image")
+}
+
+fn response(tag: u8, spent: u64, payload: Bytes) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 9 + list.len(payload))
+    list.push(mut out, tag)
+    list.put_word_le(mut out, spent)
+    list.append(mut out, payload)
+    list.put_word_le(mut out, 0u64)
+    take out
+}
+
+@test
+fn guest_limits_and_two_exact_fields() {
+    let Error(_) = evaluate(0, 1) else {
+        fail("no steps")
+    }
+    let Error(_) = evaluate(101, 1) else {
+        fail("step cap")
+    }
+    let Error(_) = evaluate(1, 33) else {
+        fail("byte cap")
+    }
+    let e = result.unwrap(evaluate(10, 2))
+    let req = compiler_grant.request(e)
+    let input: u64 = list.word_le(req, 16)
+    let image: u64 = list.word_le(req, 88)
+    assert(input == 56 && image == 0 && list.len(req) == 96)
+    let mut ok = response(0, 9, b"ok")
+    let answer = result.unwrap(compiler_grant.reply(e, 0, ok, []))
+    assert(answer.payload == b"ok" && answer.spent == 9 && answer.tag == 0)
+    for i in 0 .. list.len(ok) {
+        let Error(_) = compiler_grant.reply(e, 0, list.slice(ok, 0, i), []) else {
+            fail("partial frame")
+        }
+    }
+    list.push(mut ok, 0u8)
+    let Error(_) = compiler_grant.reply(e, 0, ok, []) else {
+        fail("trailing data")
+    }
+}
+
+@test
+fn guest_verdict_is_checked_before_delivery() {
+    let e = result.unwrap(evaluate(10, 2))
+    let Error("steps exceeded") = compiler_grant.reply(e, 0, response(0, 11, []), []) else {
+        fail("overspent")
+    }
+    let Error("time verdict") = compiler_grant.reply(e, 0, response(12, 9, []), []) else {
+        fail("early time")
+    }
+    let Error("return budget") = compiler_grant.reply(e, 0, response(0, 2, b"123"), []) else {
+        fail("oversize")
+    }
+    let Error("unknown verdict") = compiler_grant.reply(e, 0, response(11, 1, []), []) else {
+        fail("tag")
+    }
+    assert(result.unwrap(compiler_grant.reply(e, 0, response(12, 10, []), [])).spent == 10)
+    assert(result.unwrap(compiler_grant.reply(e, 0, response(13, 0, []), [])).tag == 13)
+    let mut failure: Bytes = list.new()
+    list.put_word_le(mut failure, 1u32)
+    let _ = result.unwrap(wire.put_text(mut failure, "boom"))
+    assert(result.unwrap(compiler_grant.reply(e, 0, response(14, 1, failure), [])).tag == 14)
+}
+
+@test
+fn library_frame_accounts_for_closure_and_history() {
+    let r = compiler_grant.Release(major: 0, minor: 6, patch: 0, spelling: "0.6.0")
+    let mut limits = compiler_grant.LibraryLimits(
+        raw: 2,
+        total: 3,
+        packages: 2,
+        history: 51,
+        output: 1000,
+    )
+    let head = compiler_grant.Package(root: hash(1), content: b"ab")
+    let deps: List[compiler_grant.Package] = [compiler_grant.Package(root: hash(2), content: b"x")]
+    let rows: List[
+        compiler_grant.History,
+    ] = [compiler_grant.History(origin: "o", identity: "i", version: "v", root: hash(3))]
+    let frame = result.unwrap(compiler_grant.library(r, limits, head, deps, rows))
+    assert(list.slice(frame, 37, 41) == b"HCL2")
+    assert(frame[81] == 1 && frame[123] == 1 && frame[127] == 2 && list.len(frame) == 219)
+    limits.total = 2
+    let Error("package budget") = compiler_grant.library(r, limits, head, deps, rows) else {
+        fail("closure")
+    }
+    limits.total = 3
+    limits.history = 50
+    let Error("history field") = compiler_grant.library(r, limits, head, deps, rows) else {
+        fail("history")
+    }
+}
+
+fn facts(verdict: String) -> String {
+    let mut raw =
+        #|{"root":"0100000000000000000000000000000000000000000000000000000000000000","header":{"identity":"local/p","version":"1","min_hirsel":"0.6.0","charge":"charge-v1"},"bindings":[["std","std@1","toolchain"]],"interface":{"version":1,"package":{"name":"local/p","version":"1"},"modules":[]},"authority":{"carried":{},"reached":{},"verdict":
+    string.push(mut raw, verdict)
+    string.push(mut raw, "}}")
+    take raw
+}
+
+@test
+fn facts_bind_package_compiler_and_closed_authority() {
+    let line =
+        b"check_library: compiler_id: 0200000000000000000000000000000000000000000000000000000000000000\n"
+    let raw = facts("[\"Clock\"]")
+    let b = string.as_bytes(raw)
+    assert(
+        result.unwrap(compiler_grant.checked_library(b, hash(1), hash(2), line, 4096))
+            == std.sha256.hash(b),
+    )
+    let Error(
+        "package root",
+    ) = compiler_grant.checked_library(b, hash(2), hash(2), line, 4096) else {
+        fail("root")
+    }
+    let Error(
+        "compiler identity",
+    ) = compiler_grant.checked_library(b, hash(1), hash(1), line, 4096) else {
+        fail("compiler")
+    }
+    for verdict in ["[]", "[\"Clock\",\"Clock\"]", "[\"Invalid\"]"] {
+        let bad = facts(verdict)
+        let Error(
+            "library facts",
+        ) = compiler_grant.checked_library(
+            string.as_bytes(bad),
+            hash(1),
+            hash(2),
+            line,
+            4096,
+        ) else {
+            fail("authority")
+        }
+    }
+}
+
+fn seal(host: i32, executable: Bytes) -> Result[i32, ()] waits {
+    if executable != b"producer" {
+        return Error(())
+    }
+    Ok(host)
+}
+
+fn consume(take fd: i32, spawn: scoped fn(i32, Bytes) -> u64 waits) -> Result[u64, ()] waits {
+    Ok(spawn(fd, []))
+}
+
+@test
+fn sealed_worker_spawns_once() waits {
+    let mut g = grant()
+    let ticket = result.unwrap(job(mut g, 30))
+    let spawn = fn(fd: i32, path: Bytes) -> u64 waits {
+        assert(fd == 9 && list.len(path) == 0)
+        77
+    }
+    let Error(
+        compiler_grant.Unavailable,
+    ) = compiler_grant.spawn_pinned(mut g, ticket, 9i32, b"wrong", seal, consume, spawn) else {
+        fail("executable substitution")
+    }
+    assert(
+        result
+            .unwrap(compiler_grant.spawn_pinned(
+            mut g,
+            ticket,
+            9i32,
+            b"producer",
+            seal,
+            consume,
+            spawn,
+        ))
+            == 77,
+    )
+    let Error(
+        compiler_grant.Protocol,
+    ) = compiler_grant.spawn_pinned(mut g, ticket, 9i32, b"producer", seal, consume, spawn) else {
+        fail("double launch")
+    }
+}
+
+@test
+fn staged_input_requires_a_terminator_for_each_extent() {
+    let c = compiler_grant.LibraryLimits(raw: 2, total: 3, packages: 2, history: 4, output: 100)
+    let mut s = result.unwrap(compiler_grant.stage([2u64, 1], c))
+    let end: Bytes = [0, 0, 0, 0]
+    let Error("early completion") = compiler_grant.receive(mut s, end) else {
+        fail("truncated")
+    }
+    assert(result.unwrap(compiler_grant.receive(mut s, [2u8, 0, 0, 0, 8, 7])))
+    assert(result.unwrap(compiler_grant.receive(mut s, end)))
+    let Error("chunk extent") = compiler_grant.receive(mut s, [2u8, 0, 0, 0, 8, 7]) else {
+        fail("excess")
+    }
+    assert(result.unwrap(compiler_grant.receive(mut s, [1u8, 0, 0, 0, 1])))
+    assert(result.unwrap(compiler_grant.receive(mut s, end)))
+    assert(!result.unwrap(compiler_grant.receive(mut s, [255u8, 255, 255, 255])))
+    let Error("closed transfer") = compiler_grant.receive(mut s, end) else {
+        fail("after completion")
+    }
+}
+
+@test
+fn app_inventory_does_not_forward_duplicate_or_escaping_paths() {
+    let c = compiler_grant.LibraryLimits(raw: 32, total: 256, packages: 2, history: 4, output: 100)
+    for path in ["a", "../b", "b"] {
+        let mut input: Bytes = b"HIRSELAS"
+        list.put_word_le(mut input, 2u64)
+        for file in ["a", clone(path)] {
+            list.put_word_le(mut input, string.byte_len(file))
+            list.append(mut input, string.as_bytes(file))
+            list.put_word_le(mut input, 0u64)
+        }
+        list.put_word_le(mut input, 0u64)
+        list.push(mut input, 0u8)
+        let result = compiler_grant.os_request(input, c, [])
+        if path == "b" {
+            let Ok((compiler_grant.App, frame)) = result else {
+                fail("valid source")
+            }
+            assert(list.slice(frame, 40, list.len(frame)) == input)
+        } else {
+            let Error("app path") = result else {
+                fail("bad source")
+            }
+        }
+    }
+}
+
+@test
+fn dependency_reply_refuses_trailing_fields_and_invalid_error_tags() {
+    let c = compiler_grant.LibraryLimits(raw: 2, total: 3, packages: 2, history: 4, output: 100)
+    let mut b: Bytes = list.filled(10, 0u8)
+    assert(result.unwrap(compiler_grant.os_reply(b, compiler_grant.Plan(0), c)) == 0)
+    list.push(mut b, 0u8)
+    let Error("OS reply suffix") = compiler_grant.os_reply(b, compiler_grant.Plan(0), c) else {
+        fail("trailing data")
+    }
+    let Error("OS reply tag") = compiler_grant.os_reply([3u8, 1], compiler_grant.Archive, c) else {
+        fail("bad tag")
+    }
+    assert(result.unwrap(compiler_grant.os_reply([3u8], compiler_grant.Archive, c)) == 3)
+}
+
+@test
+fn resolved_descriptor_must_fit_the_host_abi() {
+    let resolve = fn(fd: u32, inode: u64, linux: bool, observed: u64) -> Result[u32, ()] {
+        if inode != observed || !linux {
+            return Error(())
+        }
+        Ok(fd)
+    }
+    assert(result.unwrap(compiler_grant.executable(7u32, 3u64, true, 3u64, resolve)) == 7)
+    let Error(
+        compiler_grant.Unavailable,
+    ) = compiler_grant.executable(7u32, 3u64, true, 4u64, resolve) else {
+        fail("changed executable")
+    }
+    let Error(
+        compiler_grant.Unavailable,
+    ) = compiler_grant.executable(4294967295u32, 3u64, true, 3u64, resolve) else {
+        fail("errno as fd")
+    }
+}
+
+fn consume_check(
+    take fd: i32,
+    spawn: scoped fn(i32, Bytes) -> compiler_grant.Completion waits,
+) -> Result[compiler_grant.Completion, ()] waits {
+    Ok(spawn(fd, []))
+}
+
+fn compile_grant() -> compiler_grant.Grant {
+    let worker = compiler_grant.Worker(
+        service: compiler_grant.Compile,
+        owner: 8,
+        generation: 1,
+        digest: compiler_grant.worker_digest(b"producer"),
+    )
+    result.unwrap(compiler_grant.grant(worker, caps(), 1, 0, 100))
+}
+
+@test
+fn check_worker_requires_reap_and_releases_the_seat_on_refusal() waits {
+    let mut g = compile_grant()
+    let launch = fn(fd: i32, limits: compiler_grant.Caps) -> compiler_grant.Completion waits {
+        assert(limits.memory == 4096 && fd == 9)
+        compiler_grant.Completion(tag: 0, elapsed_ms: 20, reaped_pid: 0, status: 0)
+    }
+    for raw in [b"substitute", b"producer"] {
+        let Error(
+            compiler_grant.Unavailable,
+        ) = compiler_grant.check_source(mut g, 9i32, raw, 40, seal, consume_check, launch) else {
+            fail("unverified completion")
+        }
+        assert(compiler_grant.load(g) == (0u64, 0u64, 0u64))
+    }
+}
+
+@test
+fn check_worker_preserves_os_stop_reason_and_recovers() waits {
+    let mut g = compile_grant()
+    for tag in [2u64, 3u64, 4u64, 5u64, 1u64, 0u64] {
+        let answer = compiler_grant.check_source(
+            mut g,
+            9i32,
+            b"producer",
+            50,
+            seal,
+            consume_check,
+            scoped fn(fd: i32, limits: compiler_grant.Caps) -> compiler_grant.Completion waits {
+                compiler_grant.Completion(
+                    tag: tag,
+                    elapsed_ms: 20,
+                    reaped_pid: 123,
+                    status: if tag <= 1 {
+                        0u64
+                    } else {
+                        9u64
+                    },
+                )
+            },
+        )
+        match answer {
+            Ok(valid) => assert(tag <= 1 && valid == (tag == 0)),
+            Error(compiler_grant.Wall) => assert(tag == 2),
+            Error(compiler_grant.Cancelled) => assert(tag == 3),
+            Error(compiler_grant.Memory) => assert(tag == 4),
+            Error(compiler_grant.Protocol) => assert(tag == 5),
+            _ => fail("unexpected worker result"),
+        }
+        assert(compiler_grant.load(g) == (0u64, 0u64, 0u64))
+    }
+}

@@ -1,0 +1,207 @@
+pub opaque type Verified {
+    raw: Bytes,
+    digest: Inline[u8, 32],
+    layout: Placed,
+    reads: u64,
+    reused: u64,
+}
+
+pub fn blocks(v: Verified) -> (u64, u64) {
+    (v.reads, v.reused)
+}
+
+pub fn contents(v: Verified) -> View[Bytes] in v {
+    view v.raw
+}
+
+pub fn identity(v: Verified) -> Inline[u8, 32] {
+    v.digest
+}
+
+fn block_length(layout: Placed, id: u64, i: u64) -> u64 {
+    let n = round8(layout.len[id])
+    if i * BLOCK >= n {
+        return 0
+    }
+    if n - i * BLOCK < BLOCK {
+        n - i * BLOCK
+    } else {
+        BLOCK
+    }
+}
+
+fn fixed(m: Image, at: u64, n: u64) -> bool {
+    if at < slot_bytes() || at > list.len(m.data) || n > list.len(m.data) - at {
+        return false
+    }
+    for f in m.data_fixups {
+        let p: u64 = int.widen(f.site)
+        if p < at + n && p + 8 > at {
+            return false
+        }
+    }
+    true
+}
+
+pub type Descriptor {
+    name: Bytes,
+    revision: Option[Inline[u8, 32]],
+}
+
+pub fn descriptor(m: Image, e: Entry) -> Result[Descriptor, String] {
+    let at: u64 = int.widen(e.descriptor)
+    if at % 8 != 0 || !fixed(m, at + 8, 16) {
+        return Error("descriptor words")
+    }
+    let n: u64 = list.word_le(m.data, at + 8)
+    if n == 0 || !fixed(m, at + 24, n) || m.data[at + 24] != 3 {
+        return Error("descriptor identity")
+    }
+    let distance: u64 = list.word_le(m.data, at + 16)
+    let carrier = int.wrapping_add(at, distance)
+    if !fixed(m, carrier, 8) {
+        return Error("revision carrier")
+    }
+    let size: u64 = list.word_le(m.data, carrier)
+    let mut revision: Option[Inline[u8, 32]] = None
+    if size != 0 {
+        if size != 32 || !fixed(m, carrier + 8, size) {
+            return Error("revision size")
+        }
+        revision = Some(hash_at(m.data, carrier + 8))
+    }
+    Ok(Descriptor(name: bytes_at(m.data, at + 24, at + 24 + n), revision: revision))
+}
+
+fn validate(m: Image) -> Result[(), String] {
+    check_order(m)?
+    let slots = slot_bytes()
+    if list.len(m.data) < slots {
+        return Error("import slots")
+    }
+    for i in 0 .. slots {
+        if m.data[i] != 0 {
+            return Error("nonzero slot")
+        }
+    }
+    for i in 0 .. list.len(m.imports) {
+        let row: u64 = int.widen(m.imports[i])
+        if row >= slots / 8 || (i > 0 && m.imports[i - 1] == m.imports[i]) {
+            return Error("import index")
+        }
+    }
+    check_fixups(
+        m.header.target,
+        list.len(m.text),
+        list.len(m.data),
+        slots,
+        m.text_fixups,
+        m.data_fixups,
+    )?
+    let mut free: u64 = 0
+    let mut starts: Map[u32, u64] = map.new()
+    let mut activators: u64 = 0
+    for i in 0 .. list.len(m.spans) {
+        let span = m.spans[i]
+        let at: u64 = int.widen(span.start)
+        let n: u64 = int.widen(span.length)
+        if at < free || n == 0 || at + n > list.len(m.text) || !string.is_utf8(m.names[i]) {
+            return Error("span or name")
+        }
+        free = at + n
+        map.insert(mut starts, span.start, i)
+        if m.names[i] == string.as_bytes(ACTIVATOR) {
+            activators += 1
+        }
+    }
+    let mut roles: Map[u32, u32] = map.new()
+    let mut private_sites: Map[u32, bool] = map.new()
+    let mut ordinary = false
+    for i in 0 .. list.len(m.entries) {
+        let e = m.entries[i]
+        let Some(k) = map.get(starts, e.text) else {
+            return Error("entry start")
+        }
+        if e.role > 6 || (i > 0 && entry_order(m.entries[i - 1], e) != Less) {
+            return Error("entry role or order")
+        }
+        if e.descriptor == 4294967295 {
+            if e.role != 0 && e.role != 3 {
+                return Error("missing descriptor")
+            }
+        } else {
+            let d = descriptor(m, e)?
+            if e.role >= 5 {
+                let name = if e.role == 5 {
+                    b"hirsel_pack_class_install"
+                } else {
+                    b"hirsel_pack_prepare"
+                }
+                if m.names[k] != name || option.is_none(d.revision) {
+                    return Error("private descriptor")
+                }
+                let mut bound = false
+                for f in m.data_fixups {
+                    if f.site == e.descriptor && f.kind == 7 && f.addend == int.widen(e.text) {
+                        bound = true
+                    }
+                }
+                if !bound {
+                    return Error("private relocation")
+                }
+                for other in m.entries {
+                    if other.role != e.role && other.text == e.text {
+                        return Error("shared private entry")
+                    }
+                }
+            }
+        }
+        if e.role == 0 || e.role == 3 {
+            ordinary = true
+        } else if e.role == LOCAL_CALLABLE {
+            let zero: Inline[u8, 32] = [0; 32]
+            if e.waits || e.signature != zero {
+                return Error("local signature")
+            }
+        } else {
+            if option.is_some(map.get(roles, e.role))
+                || option.is_some(map.get(private_sites, e.descriptor)) {
+                return Error("duplicate private entry")
+            }
+            map.insert(mut roles, e.role, e.descriptor)
+            map.insert(mut private_sites, e.descriptor, true)
+        }
+    }
+    let active = option.is_some(map.get(roles, 1u32))
+    let serving = option.is_some(map.get(roles, 4u32))
+    if serving != option.is_some(map.get(roles, 5u32))
+        || serving != option.is_some(map.get(roles, 6u32))
+        || (serving && !active)
+        || (active && ordinary)
+        || activators > 1
+        || (activators == 1) != active {
+        return Error("activation entries")
+    }
+    for e in m.entries {
+        if e.role == LOCAL_CALLABLE && option.is_some(map.get(private_sites, e.descriptor)) {
+            return Error("private alias")
+        }
+    }
+    check_sites(m.sites)?
+    let _ = bindings(m)?
+    Ok(())
+}
+
+pub fn encode(m: Image) -> Result[Written, String] {
+    validate(m)?
+    serialize(m)
+}
+
+pub fn read(raw: Bytes, expected: Inline[u8, 32]) -> Result[Image, String] {
+    let m = unpack(raw)?
+    let w = encode(m)?
+    if w.digest != expected || w.raw != raw {
+        return Error("module identity or layout")
+    }
+    Ok(take m)
+}

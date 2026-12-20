@@ -1,0 +1,299 @@
+pub type ImportWord {
+    site: u32,
+    index: u32,
+    addend: u64
+}
+
+pub type Symbol {
+    start: u32,
+    length: u32,
+    name: String,
+    definition: String
+}
+
+pub type Slab {
+    target: u32,
+    text_align: u32,
+    data_align: u32,
+    entry: u32,
+    text: Bytes,
+    data: Bytes,
+    imports: List[String],
+    words: List[ImportWord],
+    text_fixups: List[Fixup],
+    data_fixups: List[Fixup],
+    launch: Bytes,
+    symbols: List[Symbol],
+}
+
+fn cstring(b: Bytes, mut at: u64) -> Result[String, String] {
+    let start = at
+    while at < list.len(b) && b[at] != 0 {
+        at += 1
+    }
+    if at == list.len(b) {
+        return Error("unterminated name")
+    }
+    let Ok(take name) = string.from_utf8(bytes_at(b, start, at)) else {
+        return Error("name encoding")
+    }
+    at += 1
+    Ok(take name)
+}
+
+fn slab_fixups(b: Bytes) -> Result[List[Fixup], String] {
+    if list.len(b) % 16 != 0 {
+        return Error("partial fixup")
+    }
+    let mut out: List[Fixup] = list.new()
+    for i in 0 .. list.len(b) / 16 {
+        let k = 16 * i
+        if b[k + 6] != 0 || b[k + 7] != 0 {
+            return Error("fixup reserved")
+        }
+        list.push(
+            mut out,
+            Fixup(
+                site: list.word_le(b, k),
+                kind: b[k + 4],
+                bias: b[k + 5],
+                addend: list.word_le(b, k + 8),
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn power(n: u32) -> bool {
+    n != 0 && n & (n - 1) == 0
+}
+
+pub fn parse_slab(raw: Bytes) -> Result[Slab, String] {
+    if list.len(raw) < 56 || list.slice(raw, 0, 7) != b"HIRSLAB" || raw[7] != 2 {
+        return Error("slab header")
+    }
+    let target: u32 = list.word_le(raw, 8)
+    let ta: u32 = list.word_le(raw, 12)
+    let da: u32 = list.word_le(raw, 16)
+    if target >= TARGETS || !power(ta) || !power(da) || word32(raw, 20) >= word32(raw, 24) {
+        return Error("slab placement")
+    }
+    let mut at: u64 = 56
+    let mut parts: List[Bytes] = list.new()
+    for i in 0 .. 8u64 {
+        list.push(mut parts, wire.cut(raw, mut at, word32(raw, 24 + 4 * i))?)
+    }
+    if at != list.len(raw) || list.len(parts[3]) % 16 != 0 {
+        return Error("slab extent")
+    }
+    let mut imports: List[String] = list.new()
+    at = 0
+    while at < list.len(parts[2]) {
+        list.push(mut imports, cstring(parts[2], mut at)?)
+    }
+    let size = list.len(imports) * 8 + list.len(parts[1])
+    let mut ws: List[ImportWord] = list.new()
+    for i in 0 .. list.len(parts[3]) / 16 {
+        let k = 16 * i
+        if word32(parts[3], k) + 8 > size || word32(parts[3], k + 4) >= list.len(imports) {
+            return Error("slab import")
+        }
+        list.push(
+            mut ws,
+            ImportWord(
+                site: list.word_le(parts[3], k),
+                index: list.word_le(parts[3], k + 4),
+                addend: list.word_le(parts[3], k + 8),
+            ),
+        )
+    }
+    let mut syms: List[Symbol] = list.new()
+    at = 0
+    let mut free: u64 = 0
+    while at < list.len(parts[7]) {
+        let p = wire.count(parts[7], mut at)?
+        let n = wire.count(parts[7], mut at)?
+        if p < free || n == 0 || p + n > list.len(parts[0]) {
+            return Error("symbol range")
+        }
+        free = p + n
+        list.push(
+            mut syms,
+            Symbol(
+                start: int.narrow(p),
+                length: int.narrow(n),
+                name: cstring(parts[7], mut at)?,
+                definition: cstring(parts[7], mut at)?,
+            ),
+        )
+    }
+    let tf = slab_fixups(parts[4])?
+    let df = slab_fixups(parts[5])?
+    check_fixups(target, list.len(parts[0]), size, 0, tf, df)?
+    Ok(Slab(
+        target: target,
+        text_align: ta,
+        data_align: da,
+        entry: list.word_le(raw, 20),
+        text: clone(parts[0]),
+        data: clone(parts[1]),
+        imports: take imports,
+        words: take ws,
+        text_fixups: take tf,
+        data_fixups: take df,
+        launch: clone(parts[6]),
+        symbols: take syms,
+    ))
+}
+
+fn put_name(mut b: Bytes, s: String) -> Result[(), String] {
+    let raw = string.as_bytes(s)
+    for i in 0 .. list.len(raw) {
+        if raw[i] == 0 {
+            return Error("embedded NUL")
+        }
+    }
+    list.append(mut b, raw)
+    list.push(mut b, 0u8)
+    Ok(())
+}
+
+pub fn write_slab(s: Slab) -> Result[Bytes, String] {
+    let mut names: Bytes = list.new()
+    for name in s.imports {
+        put_name(mut names, name)?
+    }
+    let mut ws: Bytes = list.new()
+    for w in s.words {
+        list.put_word_le(mut ws, w.site)
+        list.put_word_le(mut ws, w.index)
+        list.put_word_le(mut ws, w.addend)
+    }
+    let mut tf: Bytes = list.new()
+    let mut df: Bytes = list.new()
+    for f in s.text_fixups {
+        put_fixup(mut tf, f)
+    }
+    for f in s.data_fixups {
+        put_fixup(mut df, f)
+    }
+    let mut syms: Bytes = list.new()
+    for sym in s.symbols {
+        list.put_word_le(mut syms, sym.start)
+        list.put_word_le(mut syms, sym.length)
+        put_name(mut syms, sym.name)?
+        put_name(mut syms, sym.definition)?
+    }
+    let mut out: Bytes = b"HIRSLAB"
+    list.push(mut out, 2u8)
+    for word in [s.target, s.text_align, s.data_align, s.entry] {
+        list.put_word_le(mut out, word)
+    }
+    for n in [
+        list.len(s.text),
+        list.len(s.data),
+        list.len(names),
+        list.len(ws),
+        list.len(tf),
+        list.len(df),
+        list.len(s.launch),
+        list.len(syms),
+    ] {
+        let small: Option[u32] = int.try_narrow(n)
+        let Some(len) = small else {
+            return Error("slab size")
+        }
+        list.put_word_le(mut out, len)
+    }
+    list.append(mut out, s.text)
+    list.append(mut out, s.data)
+    list.append(mut out, names)
+    list.append(mut out, ws)
+    list.append(mut out, tf)
+    list.append(mut out, df)
+    list.append(mut out, s.launch)
+    list.append(mut out, syms)
+    let _ = parse_slab(out)?
+    Ok(take out)
+}
+
+const LAUNCHER: String = "#!/bin/sh\n# hirsel slab "
+
+const COMMAND: String = "exec '"
+
+const ARGUMENTS: String = "' \"$0\" \"$@\"\n"
+
+pub fn script(host: Bytes, s: Slab) -> Result[Bytes, String] {
+    if list.len(host) == 0 {
+        return Error("missing host")
+    }
+    let mut out = clone(string.as_bytes(LAUNCHER))
+    let field = list.len(out)
+    list.fill(mut out, 8, 48u8)
+    list.push(mut out, 10u8)
+    list.append(mut out, string.as_bytes(COMMAND))
+    for i in 0 .. list.len(host) {
+        if host[i] == 0 {
+            return Error("host NUL")
+        }
+        if host[i] == 39 {
+            list.append(mut out, b"'\\''")
+        } else {
+            list.push(mut out, host[i])
+        }
+    }
+    list.append(mut out, string.as_bytes(ARGUMENTS))
+    if list.len(out) > WORD_LIMIT {
+        return Error("script offset")
+    }
+    let n: u32 = int.narrow(list.len(out))
+    let mut offset: Bytes = list.new()
+    list.put_word_be(mut offset, n)
+    list.copy_from_slice(mut out, field, string.as_bytes(std.hex.encode(offset)))
+    list.append(mut out, write_slab(s)?)
+    Ok(take out)
+}
+
+pub fn script_parts(raw: Bytes) -> Result[(Bytes, u64), String] {
+    let field = list.len(string.as_bytes(LAUNCHER))
+    let start = field + 9
+    if list.len(raw) < start
+        || list.slice(raw, 0, field) != string.as_bytes(LAUNCHER)
+        || raw[start - 1] != 10 {
+        return Error("script magic")
+    }
+    let mut offset: Bytes = list.new()
+    if !std.hex.decode(mut offset, list.slice(raw, field, field + 8)) {
+        return Error("script offset")
+    }
+    let n: u32 = list.word_be(offset, 0)
+    let at: u64 = int.widen(n)
+    let first = start + list.len(string.as_bytes(COMMAND))
+    if at <= first + list.len(string.as_bytes(ARGUMENTS)) || at + 8 > list.len(raw) {
+        return Error("script extent")
+    }
+    let end = at - list.len(string.as_bytes(ARGUMENTS))
+    if list.slice(raw, start, first) != string.as_bytes(COMMAND)
+        || list.slice(raw, end, at) != string.as_bytes(ARGUMENTS)
+        || list.slice(raw, at, at + 7) != b"HIRSLAB"
+        || raw[at + 7] != 2 {
+        return Error("script command")
+    }
+    let mut host: Bytes = list.new()
+    let mut i = first
+    while i < end {
+        if raw[i] == 0 {
+            return Error("host NUL")
+        }
+        list.push(mut host, raw[i])
+        if raw[i] == 39 {
+            if i + 4 > end || list.slice(raw, i, i + 4) != b"'\\''" {
+                return Error("script quote")
+            }
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    Ok((take host, at))
+}

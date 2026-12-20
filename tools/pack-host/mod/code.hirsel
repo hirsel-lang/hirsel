@@ -1,0 +1,484 @@
+pub type Config {
+    pool: u64,
+    target: u32,
+    policy: u64,
+    provider: bool,
+    installed: u64,
+    retired: u64,
+    signature: Inline[u8, 32],
+    waits: bool,
+}
+
+pub type Mapping: plain {
+    owner: u64,
+    raw: u32,
+    generation: u64,
+    mount: u64,
+    device: u64,
+    inode: u64,
+    seals: u32,
+    mode: u32,
+    text: u64,
+    data: u64,
+}
+
+pub type Pin {
+    member: Inline[u8, 32],
+    signature: Inline[u8, 32],
+    waits: bool,
+    name: Bytes,
+    revision: Inline[u8, 32],
+}
+
+pub type Recipe {
+    root: Inline[u8, 32],
+    schema: Inline[u8, 32],
+    registration: Pin,
+    factory: Pin,
+    install: Pin,
+    prepare: Pin,
+}
+
+pub type Selection = Callable(Inline[u8, 32]) | Serving(Recipe)
+
+type Installed {
+    digest: Inline[u8, 32],
+    mapping: Mapping,
+    sections: mod_format.Sections,
+    entry: u64,
+    prepare: Option[u64],
+    size: u64,
+    pins: u64,
+    retired: bool,
+}
+
+pub opaque type Slot {
+    config: Config,
+    images: Map[u64, Installed],
+    versions: Map[u64, u64],
+    denied: Map[Inline[u8, 32], bool],
+    next: u64,
+    version: u64,
+    current: u64,
+    previous: u64,
+    used: u64,
+    retired: u64,
+    closed: bool,
+}
+
+pub opaque type Candidate: plain {
+    pool: u64,
+    id: u64,
+    digest: Inline[u8, 32]
+}
+
+pub opaque type Checkout: plain {
+    pool: u64,
+    token: u64,
+    id: u64
+}
+
+pub fn new_slot(config: Config) -> Slot {
+    Slot(
+        config: config,
+        images: map.new(),
+        versions: map.new(),
+        denied: map.new(),
+        next: 1,
+        version: 0,
+        current: 0,
+        previous: 0,
+        used: 0,
+        retired: 0,
+        closed: false,
+    )
+}
+
+pub fn version(s: Slot) -> u64 {
+    s.version
+}
+
+pub fn usage(s: Slot) -> (u64, u64) {
+    (s.used, s.retired)
+}
+
+fn pinned(m: mod_format.Image, role: u32, pin: Pin) -> Result[u64, String] {
+    for e in m.entries {
+        if e.role != role {
+            continue
+        }
+        let d = mod_format.descriptor(m, e)?
+        if e.identity != pin.member
+            || e.signature != pin.signature
+            || e.waits != pin.waits
+            || d.name != pin.name
+            || d.revision != Some(pin.revision) {
+            return Error("serving descriptor")
+        }
+        return Ok(int.widen(e.text))
+    }
+    Error("serving role")
+}
+
+fn select(
+    m: mod_format.Image,
+    config: Config,
+    selection: Selection,
+) -> Result[(u64, Option[u64]), String] {
+    match selection {
+        Callable(member) => {
+            for e in m.entries {
+                if e.role == 0
+                    && e.identity == member
+                    && e.signature == config.signature
+                    && e.waits == config.waits {
+                    return Ok((int.widen(e.text), None))
+                }
+            }
+            Error("call signature")
+        },
+        Serving(recipe) => {
+            if !config.provider || recipe.root != m.header.coreir {
+                return Error("serving root")
+            }
+            let Some((table, _)) = mod_format.bindings(m)? else {
+                return Error("binding directory")
+            }
+            if table.schema != Some(recipe.schema) {
+                return Error("schema")
+            }
+            let _ = pinned(m, 1, recipe.registration)?
+            let _ = pinned(m, 4, recipe.factory)?
+            let install = pinned(m, 5, recipe.install)?
+            let prepare = pinned(m, 6, recipe.prepare)?
+            Ok((install, Some(prepare)))
+        },
+    }
+}
+
+fn next(mut s: Slot) -> Result[u64, String] {
+    if s.next == 0xffffffffffffffffu64 {
+        return Error("handle limit")
+    }
+    let id = s.next
+    s.next += 1
+    Ok(id)
+}
+
+fn overlaps(a: u64, n: u64, b: u64, m: u64) -> bool {
+    a < b + m && b < a + n
+}
+
+pub fn install(
+    mut s: Slot,
+    raw: Bytes,
+    digest: Inline[u8, 32],
+    key: Inline[u8, 32],
+    mapping: Mapping,
+    host: native_host.Symbols,
+    selection: Selection,
+    publish: scoped fn(Mapping, mod_format.Sections) -> Result[(), String] waits,
+) -> Result[Candidate, String] waits {
+    if s.closed || option.is_some(map.get(s.denied, digest)) {
+        return Error("unavailable image")
+    }
+    if mapping.owner != s.config.pool
+        || mapping.generation == 0
+        || mapping.seals & 15 != 15
+        || mapping.mode != 0o500 {
+        return Error("unsealed image")
+    }
+    let m = mod_format.read(raw, digest)?
+    if m.header.backend == mod_format.CRANELIFT
+        || m.header.target > 1
+        || m.header.target != s.config.target
+        || m.header.policy != s.config.policy
+        || m.header.abi != mod_format.abi()
+        || mod_format.key(m.header) != key {
+        return Error("image contract")
+    }
+    let t = mapping.text
+    let d = mapping.data
+    let ta: u64 = int.widen(m.header.text_align)
+    let da: u64 = int.widen(m.header.data_align)
+    if t == 0 || d == 0 || t % ta != 0 || d % da != 0 {
+        return Error("image alignment")
+    }
+    let size = list.len(m.text) + list.len(m.data)
+    if size > s.config.installed - s.used {
+        return Error("installed budget")
+    }
+    let (offset, preparation) = select(m, s.config, selection)?
+    let data = native_host.bind(m, host, s.config.provider, option.is_some(preparation))?
+    let sections = mod_format.relocate(
+        m.header.target,
+        mod_format.Sections(text: clone(m.text), data: take data),
+        t,
+        d,
+        m.text_fixups,
+        m.data_fixups,
+    )?
+    for (_, old) in s.images {
+        let address = old.mapping
+        let nt = list.len(old.sections.text)
+        let nd = list.len(old.sections.data)
+        if (mapping.raw == address.raw && mapping.generation == address.generation)
+            || overlaps(t, list.len(sections.text), address.text, nt)
+            || overlaps(t, list.len(sections.text), address.data, nd)
+            || overlaps(d, list.len(sections.data), address.text, nt)
+            || overlaps(d, list.len(sections.data), address.data, nd) {
+            return Error("occupied mapping")
+        }
+    }
+    let mut prepare: Option[u64] = None
+    if let Some(p) = preparation {
+        prepare = Some(t + p)
+    }
+    if s.next == 0xffffffffffffffffu64 {
+        return Error("handle limit")
+    }
+    let Ok(()) = map.try_reserve(mut s.images, 1) else {
+        return Error("image capacity")
+    }
+    publish(mapping, sections)?
+    let id = next(mut s)?
+    map.insert(
+        mut s.images,
+        id,
+        Installed(
+            digest: digest,
+            mapping: mapping,
+            sections: take sections,
+            entry: t + offset,
+            prepare: prepare,
+            size: size,
+            pins: 0,
+            retired: false,
+        ),
+    )
+    s.used += size
+    Ok(Candidate(pool: s.config.pool, id: id, digest: digest))
+}
+
+fn switch_to(mut s: Slot, expected: u64, id: u64) -> Result[u64, String] {
+    if s.closed || expected != s.version {
+        return Error("stale version")
+    }
+    if expected >= 0xfffffffffffffffeu64 {
+        return Error("version limit")
+    }
+    let mut returned: u64 = 0
+    {
+        let Some(image) = map.get(s.images, id) else {
+            return Error("missing image")
+        }
+        if option.is_some(map.get(s.denied, image.digest)) {
+            return Error("quarantined")
+        }
+        if image.retired {
+            returned = image.size
+        }
+    }
+    if id != s.current {
+        let mut charge = s.retired - returned
+        if let Some(old) = map.get(s.images, s.current) {
+            if old.size > s.config.retired - charge {
+                return Error("retired budget")
+            }
+            charge += old.size
+        }
+        if s.current != 0 {
+            let _ = map.update(
+                mut s.images,
+                s.current,
+                fn(mut m: Installed) {
+                    m.retired = true
+                },
+            )
+        }
+        let _ = map.update(
+            mut s.images,
+            id,
+            fn(mut m: Installed) {
+                m.retired = false
+            },
+        )
+        s.retired = charge
+        s.previous = s.current
+        s.current = id
+    }
+    s.version += 1
+    Ok(s.version)
+}
+
+pub fn activate_image(mut s: Slot, expected: u64, candidate: Candidate) -> Result[u64, String] {
+    if s.config.pool != candidate.pool {
+        return Error("wrong pool")
+    }
+    {
+        let Some(image) = map.get(s.images, candidate.id) else {
+            return Error("missing image")
+        }
+        if image.digest != candidate.digest {
+            return Error("wrong candidate")
+        }
+    }
+    switch_to(mut s, expected, candidate.id)
+}
+
+pub fn rollback(mut s: Slot, expected: u64) -> Result[u64, String] {
+    let prior = s.previous
+    switch_to(mut s, expected, prior)
+}
+
+pub fn checkout(mut s: Slot) -> Result[Checkout, String] {
+    {
+        let Some(image) = map.get(s.images, s.current) else {
+            return Error("no active image")
+        }
+        if s.closed || option.is_some(map.get(s.denied, image.digest)) {
+            return Error("quarantined")
+        }
+    }
+    let token = next(mut s)?
+    let _ = map.update(
+        mut s.images,
+        s.current,
+        fn(mut m: Installed) {
+            m.pins += 1
+        },
+    )
+    map.insert(mut s.versions, token, s.current)
+    Ok(Checkout(pool: s.config.pool, token: token, id: s.current))
+}
+
+fn live(s: Slot, c: Checkout) -> bool {
+    c.pool == s.config.pool && option.copied(map.get(s.versions, c.token)) == Some(c.id)
+}
+
+pub fn dispatch_entry(
+    s: Slot,
+    c: Checkout,
+    observed: Mapping,
+    prepare: bool,
+) -> Result[u64, String] {
+    if !live(s, c) {
+        return Error("expired checkout")
+    }
+    let Some(image) = map.get(s.images, c.id) else {
+        return Error("missing image")
+    }
+    let m = image.mapping
+    if m.owner != observed.owner
+        || m.raw != observed.raw
+        || m.generation != observed.generation
+        || m.mount != observed.mount
+        || m.device != observed.device
+        || m.inode != observed.inode
+        || m.text != observed.text
+        || m.data != observed.data
+        || observed.seals & 15 != 15
+        || observed.mode != 0o500 {
+        return Error("changed mapping")
+    }
+    if option.is_some(map.get(s.denied, image.digest)) {
+        return Error("quarantined")
+    }
+    if !prepare {
+        return Ok(image.entry)
+    }
+    let Some(p) = image.prepare else {
+        return Error("no prepare entry")
+    }
+    Ok(p)
+}
+
+pub fn release(mut s: Slot, c: Checkout) -> Result[(), String] {
+    if !live(s, c) {
+        return Error("expired checkout")
+    }
+    let _ = map.remove(mut s.versions, c.token)
+    let _ = map.update(
+        mut s.images,
+        c.id,
+        fn(mut m: Installed) {
+            m.pins -= 1
+        },
+    )
+    Ok(())
+}
+
+pub fn quarantine(mut s: Slot, digest: Inline[u8, 32]) {
+    map.insert(mut s.denied, digest, true)
+}
+
+pub fn close(mut s: Slot) {
+    if !s.closed && s.current != 0 {
+        let _ = map.update(
+            mut s.images,
+            s.current,
+            fn(mut m: Installed) {
+                m.retired = true
+            },
+        )
+        if let Some(current) = map.get(s.images, s.current) {
+            s.retired += current.size
+        }
+    }
+    s.closed = true
+    s.current = 0
+    s.previous = 0
+    s.version = 0xffffffffffffffffu64
+}
+
+pub fn reclaim(mut s: Slot, c: Candidate) -> Result[Mapping, String] {
+    if c.pool != s.config.pool || c.id == s.current {
+        return Error("in use")
+    }
+    {
+        let Some(image) = map.get(s.images, c.id) else {
+            return Error("missing image")
+        }
+        if image.digest != c.digest || image.pins != 0 {
+            return Error("pinned")
+        }
+    }
+    let image = option.unwrap(map.remove(mut s.images, c.id))
+    let mapping = image.mapping
+    s.used -= image.size
+    if image.retired {
+        s.retired -= image.size
+    }
+    if s.previous == c.id {
+        s.previous = 0
+    }
+    Ok(mapping)
+}
+
+/// Freestanding Linux x86-64 leaf with the SysV () -> u64 contract.
+/// The trusted caller supplies the member and signature along with the digest.
+pub fn leaf(
+    raw: Bytes,
+    digest: Inline[u8, 32],
+    member: Inline[u8, 32],
+    signature: Inline[u8, 32],
+) -> Result[(Bytes, u64), String] {
+    let m = mod_format.read(raw, digest)?
+    if m.header.target != 0
+        || m.header.backend == mod_format.CRANELIFT
+        || m.header.policy != 0
+        || m.header.abi != mod_format.abi()
+        || m.header.text_align > 4096
+        || !list.is_empty(m.imports)
+        || !list.is_empty(m.text_fixups)
+        || !list.is_empty(m.data_fixups)
+        || list.len(m.data) != mod_format.slot_bytes() {
+        return Error("unsupported leaf")
+    }
+    for e in m.entries {
+        if e.role == 0 && e.identity == member && e.signature == signature && !e.waits {
+            return Ok((clone(m.text), int.widen(e.text)))
+        }
+    }
+    Error("call signature")
+}

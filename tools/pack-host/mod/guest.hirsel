@@ -1,0 +1,160 @@
+pub opaque type Evaluation {
+    steps: u64,
+    room: u64,
+    output: u64,
+    image: u64,
+    key: Option[Inline[u8, 32]],
+    frame: Bytes,
+}
+
+pub type Answer {
+    tag: u8,
+    spent: u64,
+    payload: Bytes,
+    image: Option[Bytes]
+}
+
+fn submission(input: Bytes) -> Option[Inline[u8, 32]] {
+    if list.len(input) < 56 {
+        return None
+    }
+    let n: u64 = list.word_le(input, 16)
+    if n > list.len(input) - 56 {
+        return None
+    }
+    let mut h = std.sha256.start()
+    wire.hash_part(mut h, b"hirsel.closed-guest-submission.v1")
+    wire.hash_part(mut h, list.slice(input, 24 + n, list.len(input)))
+    Some(std.sha256.finish(h))
+}
+
+fn verified(image: Bytes, key: Option[Inline[u8, 32]], limit: u64) -> bool {
+    let Some(k) = key else {
+        return false
+    }
+    if list.len(image) <= 32 || list.len(image) > limit {
+        return false
+    }
+    let mut h = std.sha256.start()
+    wire.hash_part(mut h, b"hirsel.closed-guest-image.v2")
+    let mut b: Bytes = list.new()
+    wire.put_hash(mut b, k)
+    wire.hash_part(mut h, b)
+    wire.hash_part(mut h, list.slice(image, 32, list.len(image)))
+    let digest = std.sha256.finish(h)
+    for i in 0 .. 32u64 {
+        if digest[i] != image[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn evaluation(input: Bytes, caps: Caps, cached: Bytes) -> Result[Evaluation, String] {
+    if list.len(input) < 16 || list.len(input) > caps.input {
+        return Error("input extent")
+    }
+    let steps: u64 = list.word_le(input, 0)
+    let room: u64 = list.word_le(input, 8)
+    if steps == 0 || steps > caps.steps || room == 0 || room > caps.guest_bytes {
+        return Error("evaluation limits")
+    }
+    let key = submission(input)
+    let limit = if caps.image < caps.output {
+        caps.image
+    } else {
+        caps.output
+    }
+    let mut frame: Bytes = list.new()
+    list.put_word_le(mut frame, caps.input)
+    list.put_word_le(mut frame, caps.diagnostics)
+    list.put_word_le(mut frame, list.len(input))
+    list.append(mut frame, input)
+    list.put_word_le(mut frame, limit)
+    if verified(cached, key, limit) {
+        list.put_word_le(mut frame, list.len(cached))
+        list.append(mut frame, cached)
+    } else {
+        list.put_word_le(mut frame, 0u64)
+    }
+    Ok(Evaluation(
+        steps: steps,
+        room: room,
+        output: caps.output,
+        image: limit,
+        key: key,
+        frame: take frame,
+    ))
+}
+
+pub fn request(e: Evaluation) -> View[Bytes] in e {
+    view e.frame
+}
+
+pub fn reply(e: Evaluation, status: u32, stdout: Bytes, stderr: Bytes) -> Result[Answer, String] {
+    if status > 1 || list.len(stderr) != 0 {
+        return Error("worker failure")
+    }
+    let mut at: u64 = 0
+    let n = wire.word(stdout, mut at)?
+    if n > e.output {
+        return Error("output limit")
+    }
+    let body = wire.cut(stdout, mut at, n)?
+    let size = wire.word(stdout, mut at)?
+    if size > e.image || size != list.len(stdout) - at {
+        return Error("image extent")
+    }
+    if status == 1 {
+        if size != 0 {
+            return Error("image on rejection")
+        }
+        return Ok(Answer(tag: 11, spent: 0, payload: take body, image: None))
+    }
+    if n < 9 {
+        return Error("missing spent steps")
+    }
+    let spent: u64 = list.word_le(body, 1)
+    if spent > e.steps {
+        return Error("steps exceeded")
+    }
+    let tag = body[0]
+    if tag == 0 {
+        if spent == 0 || n - 9 > e.room {
+            return Error("return budget")
+        }
+    } else if tag == 12 {
+        if spent != e.steps || n != 9 {
+            return Error("time verdict")
+        }
+    } else if tag == 13 {
+        if n != 9 {
+            return Error("capacity verdict")
+        }
+    } else if tag == 14 {
+        let mut pos: u64 = 9
+        let count = wire.count(body, mut pos)?
+        if count == 0 || spent == 0 {
+            return Error("empty failure")
+        }
+        for i in 0 .. count {
+            let _ = wire.text(body, mut pos)?
+        }
+        if pos != n {
+            return Error("failure extent")
+        }
+    } else {
+        return Error("unknown verdict")
+    }
+    let mut image: Option[Bytes] = None
+    if verified(list.slice(stdout, at, list.len(stdout)), e.key, e.image) {
+        image = Some(wire.cut(stdout, mut at, size)?)
+    }
+    let mut start: u64 = 9
+    Ok(Answer(
+        tag: tag,
+        spent: spent,
+        payload: wire.cut(body, mut start, n - 9)?,
+        image: take image,
+    ))
+}

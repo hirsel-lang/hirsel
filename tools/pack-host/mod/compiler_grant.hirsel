@@ -1,0 +1,451 @@
+pub type Caps: plain {
+    cpu_seconds: u64,
+    memory: u64,
+    wall_ms: u64,
+    input: u64,
+    output: u64,
+    diagnostics: u64,
+    steps: u64,
+    guest_bytes: u64,
+    image: u64,
+}
+
+pub type Service: key + plain = Evaluate | Compile | Library | App | Dependencies | ReadSource
+
+pub type Worker: plain {
+    service: Service,
+    digest: Inline[u8, 32],
+    owner: u64,
+    generation: u64,
+}
+
+pub type Confinement: plain {
+    seals: u32,
+    mode: u32,
+    landlock: bool,
+    seccomp: bool,
+    no_new_privs: bool,
+    single_cpu: bool,
+}
+
+pub type Usage: plain {
+    cpu_ms: u64,
+    elapsed_ms: u64,
+    memory: u64,
+    output: u64,
+    diagnostics: u64,
+    oom: bool,
+    cancelled: bool,
+}
+
+pub type Stop: plain + key =
+    Busy
+    | Unavailable
+    | Input
+    | Output
+    | Memory
+    | Cpu
+    | Wall
+    | Cancelled
+    | Diagnostics
+    | Protocol
+
+pub type State: plain + key = Waiting | Running | Stopping(Stop)
+
+type Job: plain {
+    launched: bool,
+    size: u64,
+    state: State,
+    last: Usage
+}
+
+pub opaque type Ticket: plain {
+    owner: u64,
+    id: u64
+}
+
+pub opaque type Grant {
+    worker: Worker,
+    caps: Caps,
+    workers: u64,
+    queue: u64,
+    allowance: u64,
+    jobs: Map[u64, Job],
+    running: u64,
+    used: u64,
+    next: u64,
+    head: u64,
+}
+
+pub fn grant(
+    worker: Worker,
+    caps: Caps,
+    workers: u64,
+    queue: u64,
+    allowance: u64,
+) -> Result[Grant, Stop] {
+    if workers == 0
+        || worker.generation == 0
+        || caps.cpu_seconds == 0
+        || caps.memory == 0
+        || caps.wall_ms == 0 {
+        return Error(Unavailable)
+    }
+    Ok(Grant(
+        worker: worker,
+        caps: caps,
+        workers: workers,
+        queue: queue,
+        allowance: allowance,
+        jobs: map.new(),
+        running: 0,
+        used: 0,
+        next: 1,
+        head: 1,
+    ))
+}
+
+pub fn worker_digest(raw: Bytes) -> Inline[u8, 32] {
+    let mut state = std.sha256.start()
+    wire.hash_part(mut state, b"hirsel.worker.v1")
+    wire.hash_part(mut state, raw)
+    std.sha256.finish(state)
+}
+
+pub fn producer(raw: Bytes, manifest: Bytes, providers: Bytes) -> Inline[u8, 32] {
+    let mut state = std.sha256.start()
+    wire.hash_part(mut state, b"hirsel.closed-guest-install.v1")
+    wire.hash_part(mut state, b"__evaluate-guest")
+    let mut hash: Bytes = list.new()
+    wire.put_hash(mut hash, worker_digest(raw))
+    wire.hash_part(mut state, hash)
+    wire.hash_part(mut state, manifest)
+    wire.hash_part(mut state, providers)
+    std.sha256.finish(state)
+}
+
+pub fn load(g: Grant) -> (u64, u64, u64) {
+    (g.running, map.len(g.jobs) - g.running, g.used)
+}
+
+pub fn admit(
+    mut g: Grant,
+    service: Service,
+    image: Bytes,
+    generation: u64,
+    confinement: Confinement,
+    size: u64,
+) -> Result[Ticket, Stop] {
+    if g.worker.service != service
+        || generation != g.worker.generation
+        || confinement.seals & 15 != 15
+        || confinement.mode != 0o500
+        || !confinement.landlock
+        || !confinement.seccomp
+        || !confinement.no_new_privs
+        || !confinement.single_cpu
+        || list.len(image) == 0
+        || worker_digest(image) != g.worker.digest {
+        return Error(Unavailable)
+    }
+    reserve(mut g, size)
+}
+
+fn reserve(mut g: Grant, size: u64) -> Result[Ticket, Stop] {
+    if size > g.caps.input {
+        return Error(Input)
+    }
+    if g.next == 0xffffffffffffffffu64
+        || (g.running >= g.workers && map.len(g.jobs) - g.running >= g.queue) {
+        return Error(Busy)
+    }
+    if size > g.allowance - g.used {
+        return Error(Memory)
+    }
+    let id = g.next
+    let state = if g.running == g.workers {
+        Waiting
+    } else {
+        Running
+    }
+    if state == Running {
+        g.running += 1
+    }
+    g.next += 1
+    g.used += size
+    let zero = Usage(
+        cpu_ms: 0,
+        elapsed_ms: 0,
+        memory: 0,
+        output: 0,
+        diagnostics: 0,
+        oom: false,
+        cancelled: false,
+    )
+    map.insert(mut g.jobs, id, Job(launched: false, size: size, state: state, last: zero))
+    Ok(Ticket(owner: g.worker.owner, id: id))
+}
+
+fn job(g: Grant, t: Ticket) -> Result[Job, Stop] {
+    if t.owner != g.worker.owner {
+        return Error(Unavailable)
+    }
+    let Some(j) = map.get(g.jobs, t.id) else {
+        return Error(Unavailable)
+    }
+    Ok(j)
+}
+
+pub fn state(g: Grant, t: Ticket) -> Result[State, Stop] {
+    Ok(job(g, t)?.state)
+}
+
+fn limit(c: Caps, prior: Usage, u: Usage) -> Option[Stop] {
+    if u.cancelled {
+        return Some(Cancelled)
+    }
+    if u.elapsed_ms < prior.elapsed_ms
+        || u.cpu_ms < prior.cpu_ms
+        || u.output < prior.output
+        || u.diagnostics < prior.diagnostics {
+        return Some(Protocol)
+    }
+    if u.oom || u.memory > c.memory {
+        return Some(Memory)
+    }
+    if u.cpu_ms / 1000 >= c.cpu_seconds {
+        return Some(Cpu)
+    }
+    if u.elapsed_ms >= c.wall_ms {
+        return Some(Wall)
+    }
+    if u.output > c.output {
+        return Some(Output)
+    }
+    if u.diagnostics > c.diagnostics {
+        return Some(Diagnostics)
+    }
+    None
+}
+
+pub fn observe(mut g: Grant, t: Ticket, usage: Usage) -> Result[State, Stop] {
+    let mut current = job(g, t)?
+    if current.state != Running {
+        return Ok(current.state)
+    }
+    if let Some(reason) = limit(g.caps, current.last, usage) {
+        current.state = Stopping(reason)
+    }
+    current.last = usage
+    map.insert(mut g.jobs, t.id, current)
+    Ok(current.state)
+}
+
+fn free(mut g: Grant, t: Ticket, current: Job) {
+    let _ = map.remove(mut g.jobs, t.id)
+    g.used -= current.size
+    if current.state == Waiting {
+        return
+    }
+    g.running -= 1
+    while g.head < g.next {
+        let id = g.head
+        g.head += 1
+        if let Some(j) = map.get(g.jobs, id) {
+            if j.state != Waiting {
+                continue
+            }
+        } else {
+            continue
+        }
+        let _ = map.update(
+            mut g.jobs,
+            id,
+            fn(mut j: Job) {
+                j.state = Running
+            },
+        )
+        g.running += 1
+        break
+    }
+}
+
+pub fn cancel(mut g: Grant, t: Ticket) -> Result[(), Stop] {
+    let current = job(g, t)?
+    if current.state == Waiting {
+        free(mut g, t, current)
+    } else if current.state == Running {
+        let _ = map.update(
+            mut g.jobs,
+            t.id,
+            fn(mut j: Job) {
+                j.state = Stopping(Cancelled)
+            },
+        )
+    }
+    Ok(())
+}
+
+pub fn reap(
+    mut g: Grant,
+    t: Ticket,
+    usage: Usage,
+    status: u32,
+    stderr: Bytes,
+) -> Result[u32, Stop] {
+    let settled = observe(mut g, t, usage)?
+    if settled == Waiting {
+        return Error(Busy)
+    }
+    let current = job(g, t)?
+    free(mut g, t, current)
+    if let Stopping(reason) = settled {
+        return Error(reason)
+    }
+    if usage.diagnostics != list.len(stderr) {
+        return Error(Protocol)
+    }
+    if status == 71 || (status == 102 && stderr == b"run stop: HostMemory\n") {
+        return Error(Memory)
+    }
+    Ok(status)
+}
+
+pub fn compiled(raw: Bytes, max: u64) -> Result[Bytes, String] {
+    if list.len(raw) > max {
+        return Error("module output limit")
+    }
+    let digest = mod_format.digest(raw)
+    let m = mod_format.read(raw, digest)?
+    if m.header.backend == mod_format.CRANELIFT {
+        return Error("retired backend")
+    }
+    for e in m.entries {
+        if e.role == 0 {
+            let mut answer: Bytes = list.new()
+            wire.put_hash(mut answer, mod_format.key(m.header))
+            wire.put_hash(mut answer, digest)
+            wire.put_hash(mut answer, e.identity)
+            return Ok(take answer)
+        }
+    }
+    Error("missing export")
+}
+
+pub fn spawn_pinned[H, I, T](
+    mut g: Grant,
+    ticket: Ticket,
+    host: H,
+    executable: Bytes,
+    seal: scoped fn(H, Bytes) -> Result[I, ()] waits,
+    consume_image: scoped fn(take I, scoped fn(i32, Bytes) -> T waits) -> Result[T, ()] waits,
+    spawn: scoped fn(i32, Bytes) -> T waits,
+) -> Result[T, Stop] waits {
+    let current = job(g, ticket)?
+    if current.launched {
+        return Error(Protocol)
+    }
+    if current.state != Running {
+        return Error(Busy)
+    }
+    if worker_digest(executable) != g.worker.digest {
+        return Error(Unavailable)
+    }
+    let Ok(take image) = seal(host, executable) else {
+        return Error(Unavailable)
+    }
+    let _ = map.update(
+        mut g.jobs,
+        ticket.id,
+        fn(mut j: Job) {
+            j.launched = true
+        },
+    )
+    let Ok(take child) = consume_image(take image, spawn) else {
+        return Error(Unavailable)
+    }
+    Ok(take child)
+}
+
+pub fn executable[T, V, P, I, E](
+    table: T,
+    verified: V,
+    platform: P,
+    identity: I,
+    resolve: scoped fn(T, V, P, I) -> Result[u32, E],
+) -> Result[u64, Stop] {
+    let Ok(fd) = resolve(table, verified, platform, identity) else {
+        return Error(Unavailable)
+    }
+    if fd > 2147483647 {
+        return Error(Unavailable)
+    }
+    Ok(int.widen(fd))
+}
+
+pub type Completion: plain {
+    tag: u64,
+    elapsed_ms: u64,
+    reaped_pid: u64,
+    status: u64,
+}
+
+/// Synchronous source check. The trusted launcher enforces confinement before
+/// the worker reads the request and owns the child through waitid.
+pub fn check_source[H, I](
+    mut g: Grant,
+    host: H,
+    image: Bytes,
+    size: u64,
+    seal: scoped fn(H, Bytes) -> Result[I, ()] waits,
+    consume: scoped fn(
+        take I,
+        scoped fn(i32, Bytes) -> Completion waits,
+    ) -> Result[Completion, ()] waits,
+    launch: scoped fn(i32, Caps) -> Completion waits,
+) -> Result[bool, Stop] waits {
+    if g.worker.service != Compile || list.is_empty(image) || list.len(image) > g.caps.image {
+        return Error(Unavailable)
+    }
+    if g.running == g.workers {
+        return Error(Busy)
+    }
+    if g.caps.output == 0 {
+        return Error(Output)
+    }
+    let caps = g.caps
+    let ticket = reserve(mut g, size)?
+    let result = spawn_pinned(
+        mut g,
+        ticket,
+        host,
+        image,
+        seal,
+        consume,
+        scoped fn(fd: i32, path: Bytes) -> Completion waits {
+            if fd < 0 || !list.is_empty(path) {
+                return Completion(tag: 5, elapsed_ms: 0, reaped_pid: 0, status: 0)
+            }
+            launch(fd, caps)
+        },
+    )
+    let current = job(g, ticket)?
+    free(mut g, ticket, current)
+    let done = result?
+    if done.reaped_pid == 0 {
+        return Error(Unavailable)
+    }
+    if done.tag == 4 {
+        return Error(Memory)
+    }
+    if done.tag == 3 {
+        return Error(Cancelled)
+    }
+    if done.tag == 2 || done.elapsed_ms >= caps.wall_ms {
+        return Error(Wall)
+    }
+    if done.status != 0 || done.tag > 1 {
+        return Error(Protocol)
+    }
+    Ok(done.tag == 0)
+}

@@ -7,7 +7,7 @@ H=${HIRSEL:-$HOME/.hirsel/bin/hirsel}
 out=$PWD/.build/arm64
 mkdir -p "$out"/{static,workspace}
 cc=aarch64-linux-gnu-gcc
-target=aarch64-unknown-linux-gnu
+triple=aarch64-unknown-linux-gnu
 (
     cd .build/runtime
     source inputs.sh
@@ -25,12 +25,7 @@ llvm-objcopy --redefine-syms=.build/host.names "$out/core.o"
 native/objects.sh "$tool" linux-arm64 system "$out/system.o"
 (
     cd .build/runtime/hirsel-code-mod
-    {
-        awk '/^pub fn hirsel_core_host_(close|memfd|seal)\(/ { print "@private_kernel"; include=1 }
-             include { print }
-             /^}/ { include=0 }' ../hirsel-rt-host/native/linux_amd64.hirsel
-        cat native/slots.hirsel platform/*.hirsel
-    } |
+    cat native/host.hirsel native/slots.hirsel platform/*.hirsel |
         sed -e 's/^pub fn hirsel_core_host_/fn host_/' -e 's/hirsel_core_host_/host_/g' \
             -e 's/rt.syscall(135, 0xffffffff)/c.personality(0xffffffff)/g' \
             -e 's/rt.load32(stat + 24)/rt.load32(stat + 16)/g' |
@@ -43,7 +38,7 @@ sed -n '/^addresses:$/,$p' .build/loader/registry.s | tail -n +2 >>"$out/registr
 "$cc" -c native/init.S -o "$out/init.o"
 aarch64-linux-gnu-ld -r "$out"/{core,system,init,code,registry}.o -o "$out/packed-core.o"
 cat native/kernel.abi native/kernel.hirsel | "$tool" --runtime-build --target=linux-arm64 --emit=obj >"$out/kernel.o"
-native/decode.sh "$target" "$out" aarch64-linux-gnu-
+native/decode.sh "$triple" "$out" aarch64-linux-gnu-
 llvm-ar rcsD "$out/ordinary.a" "$out"/{packed-core,kernel,entry.c.pic}.o
 cp -r host mod pack-ops pack-runtime evaluator source unicode hirsel.hcfg hirsel.lock "$out/workspace/"
 awk -f native/imports.awk native/pack.abi <(nm -g --defined-only "$out/ordinary.a") mod/rows.hirsel >"$out/imports.hirsel"
@@ -52,7 +47,7 @@ for part in pack_spawn pack_cgroup pack_exec; do
     clang --target=aarch64-linux-gnu -mno-outline-atomics -std=c11 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O2 -Wall -Wextra -Werror -fPIC -fno-ident -Dhpr_spawn=hpr_spawn_on_parent -I.build -I.build/pack-runtime \
         -c ".build/pack-runtime/$part.c" -o "$out/$part.o"
 done
-archive=runtime-$target.a
+archive=runtime-$triple.a
 rm -f "$out/$archive"
 llvm-ar rcsD "$out/$archive" "$out"/{pack_spawn,pack_cgroup,pack_exec,pack}.o
 cp "$out/$archive" "$out/workspace/pack-runtime/"
@@ -64,4 +59,4 @@ cat >"$out/static-cc" <<'DRIVER'
 exec aarch64-linux-gnu-gcc "$@" -L"$(dirname "$0")/static" -static -no-pie
 DRIVER
 chmod 700 "$out/static-cc"
-"$H" build "$out/workspace/host" --frozen --target "$target" --backend cranelift --runtime "$out/ordinary.a" --cc "$out/static-cc" -o "$out/pack-host-static"
+"$H" build "$out/workspace/host" --frozen --target "$triple" --backend cranelift --runtime "$out/ordinary.a" --cc "$out/static-cc" -o "$out/pack-host-static"

@@ -1,0 +1,417 @@
+pub fn input_limits(g: Grant, c: LibraryLimits) -> Bytes {
+    let mut out: Bytes = list.new()
+    for word in [
+        c.raw,
+        c.total,
+        c.packages,
+        c.history,
+        g.caps.cpu_seconds,
+        g.caps.memory,
+        g.caps.wall_ms,
+        c.output,
+        g.caps.diagnostics,
+        g.workers,
+        g.queue,
+        g.caps.steps,
+        g.caps.guest_bytes,
+    ] {
+        list.put_word_le(mut out, word)
+    }
+    take out
+}
+
+pub fn module_request(input: Bytes, caps: Caps) -> Result[Bytes, String] {
+    if list.len(input) > caps.input {
+        return Error("module input")
+    }
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, caps.input)
+    list.put_word_le(mut out, caps.diagnostics)
+    list.append(mut out, input)
+    Ok(take out)
+}
+
+pub fn source_request(
+    r: Release,
+    c: LibraryLimits,
+    content: Bytes,
+    path: Bytes,
+    limit: u64,
+) -> Result[Bytes, String] {
+    if list.len(content) > c.raw || list.len(path) == 0 || list.len(path) > 1041 {
+        return Error("source extent")
+    }
+    let mut n = match path[0] {
+        0 => list.len(content),
+        1 => 16777216u64,
+        2 | 3 => 262144u64,
+        _ => return Error("source operation"),
+    }
+    if n > c.output {
+        n = c.output
+    }
+    if n > limit {
+        n = limit
+    }
+    let mut out: Bytes = list.new()
+    for word in [c.raw, n, list.len(path), list.len(content), r.major, r.minor, r.patch] {
+        list.put_word_le(mut out, word)
+    }
+    list.append(mut out, path)
+    list.append(mut out, content)
+    Ok(take out)
+}
+
+pub fn source_status(status: u32) -> Result[u32, Stop] {
+    match status {
+        0 => Ok(0),
+        74 => Ok(1),
+        75 => Ok(2),
+        76 => Ok(11),
+        77 => Error(Output),
+        78 | 79 | 80 | 81 | 82 | 83 => Ok(status - 66),
+        _ => Error(Protocol),
+    }
+}
+
+fn component(input: Bytes, mut at: u64) -> Result[View[Bytes] in input, String] {
+    let n = wire.word(input, mut at)?
+    if n > list.len(input) - at {
+        return Error("component length")
+    }
+    at += n
+    Ok(list.slice(input, at - n, at))
+}
+
+fn name(input: Bytes, mut at: u64) -> Result[String, String] {
+    let b = component(input, mut at)?
+    let Ok(take s) = string.from_utf8(clone(b)) else {
+        return Error("name encoding")
+    }
+    Ok(take s)
+}
+
+fn digest_text(s: String) -> Result[Inline[u8, 32], String] {
+    let b = string.as_bytes(s)
+    if list.len(b) != 64 {
+        return Error("digest length")
+    }
+    for i in 0 .. 64u64 {
+        if b[i] >= 65 && b[i] <= 70 {
+            return Error("noncanonical digest")
+        }
+    }
+    let Ok(hash) = std.hex.decode_fixed32(s) else {
+        return Error("digest spelling")
+    }
+    Ok(hash)
+}
+
+fn relative(path: String) -> bool {
+    let b = string.as_bytes(path)
+    if list.len(b) > 1024 {
+        return false
+    }
+    let mut start: u64 = 0
+    for i in 0 .. list.len(b) + 1 {
+        if i == list.len(b) || b[i] == 47 {
+            let part = list.slice(b, start, i)
+            if i == start || i - start > 255 || part == b"." || part == b".." {
+                return false
+            }
+            start = i + 1
+        } else if b[i] == 0 || b[i] == 92 {
+            return false
+        }
+    }
+    true
+}
+
+fn app_sources(input: Bytes, c: LibraryLimits) -> Result[(), String] {
+    let mut at: u64 = 8
+    let count = wire.word(input, mut at)?
+    if count > 65536 {
+        return Error("file count")
+    }
+    let mut files: Map[String, bool] = map.new()
+    for i in 0 .. count {
+        let path = name(input, mut at)?
+        if !relative(path) || option.is_some(map.get(files, path)) {
+            return Error("app path")
+        }
+        map.insert(mut files, take path, true)
+        let _ = component(input, mut at)?
+    }
+    let n = wire.word(input, mut at)?
+    if n >= c.packages {
+        return Error("closure count")
+    }
+    let mut roots: Map[Inline[u8, 32], bool] = map.new()
+    for i in 0 .. n {
+        let root = digest_text(name(input, mut at)?)?
+        if option.is_some(map.get(roots, root)) || list.len(component(input, mut at)?) > c.raw {
+            return Error("app library")
+        }
+        map.insert(mut roots, root, true)
+    }
+    if at == list.len(input) || input[at] > 1 {
+        return Error("review tag")
+    }
+    at += 1
+    if input[at - 1] == 1 {
+        let _ = digest_text(name(input, mut at)?)?
+    }
+    if at != list.len(input) {
+        return Error("trailing app data")
+    }
+    Ok(())
+}
+
+pub fn os_request(
+    input: Bytes,
+    c: LibraryLimits,
+    capture: Bytes,
+) -> Result[(Service, Bytes), String] {
+    if list.len(input) <= 8 {
+        return Error("OS worker request")
+    }
+    let magic = list.slice(input, 0, 8)
+    let mut start: u64 = 8
+    let mut service = App
+    if magic == b"HIRSELAS" {
+        start = 0
+    } else if magic == b"HIRSELDP" {
+        service = Dependencies
+    } else if magic != b"HIRSELAP" {
+        return Error("OS worker command")
+    }
+    let n = list.len(input) - start
+    if n > c.total {
+        return Error("OS input limit")
+    }
+    if service == App {
+        if n > 536870912 {
+            return Error("archive limit")
+        }
+        if start == 0 {
+            app_sources(input, c)?
+        }
+    } else if n < 2 || input[8] > 2 {
+        return Error("dependency mode")
+    }
+    let mut out: Bytes = list.new()
+    for word in [c.raw, c.total, c.packages, c.output, n] {
+        list.put_word_le(mut out, word)
+    }
+    list.append(mut out, list.slice(input, start, list.len(input)))
+    if service == Dependencies && list.len(capture) != 0 {
+        list.put_word_le(mut out, list.len(capture))
+        list.append(mut out, capture)
+    }
+    Ok((service, take out))
+}
+
+pub type Prepared {
+    compiler: Inline[u8, 32],
+    target: String,
+    expected: Inline[u8, 32],
+    used: u64,
+    limit: u64,
+}
+
+pub fn prepared(input: Bytes) -> Result[Prepared, String] {
+    if list.len(input) < 8 || list.slice(input, 0, 8) != b"HIRSELPI" {
+        return Error("prepared magic")
+    }
+    let mut at: u64 = 8
+    let compiler = digest_text(name(input, mut at)?)?
+    let target = name(input, mut at)?
+    let expected = digest_text(name(input, mut at)?)?
+    let used = wire.word(input, mut at)?
+    let limit = wire.word(input, mut at)?
+    if at != list.len(input) || string.byte_len(target) > 65535 || used > limit {
+        return Error("prepared bounds")
+    }
+    Ok(Prepared(
+        compiler: compiler,
+        target: take target,
+        expected: expected,
+        used: used,
+        limit: limit,
+    ))
+}
+
+pub opaque type Stage {
+    lengths: List[u64],
+    index: u64,
+    remaining: u64,
+    complete: bool,
+}
+
+pub fn stage(lengths: List[u64], c: LibraryLimits) -> Result[Stage, String] {
+    if list.len(lengths) == 0 || list.len(lengths) > c.packages {
+        return Error("package count")
+    }
+    let mut left = c.total
+    for n in lengths {
+        if n > c.raw || n > left {
+            return Error("package length")
+        }
+        left -= n
+    }
+    Ok(Stage(lengths: clone(lengths), index: 0, remaining: lengths[0], complete: false))
+}
+
+pub fn receive(mut stage: Stage, chunk: Bytes) -> Result[bool, String] {
+    let mut at: u64 = 0
+    let n = wire.count(chunk, mut at)?
+    if stage.complete {
+        return Error("closed transfer")
+    }
+    if stage.index == list.len(stage.lengths) {
+        if n != 4294967295 || list.len(chunk) != 4 {
+            return Error("completion")
+        }
+        stage.complete = true
+        return Ok(false)
+    }
+    if n > 65536 || n > stage.remaining || list.len(chunk) != n + 4 {
+        return Error("chunk extent")
+    }
+    if n == 0 {
+        if stage.remaining != 0 {
+            return Error("early completion")
+        }
+        stage.index += 1
+        if stage.index < list.len(stage.lengths) {
+            stage.remaining = stage.lengths[stage.index]
+        }
+    } else {
+        stage.remaining -= n
+    }
+    Ok(true)
+}
+
+fn chunk(b: Bytes, mut at: u64) -> Result[u64, String] {
+    let n = wire.count(b, mut at)?
+    if n > list.len(b) - at {
+        return Error("worker field")
+    }
+    at += n
+    Ok(n)
+}
+
+fn strings(b: Bytes, mut at: u64, n: u64) -> Result[(), String] {
+    for i in 0 .. n {
+        let _ = wire.text(b, mut at)?
+    }
+    Ok(())
+}
+
+fn text_list(b: Bytes, mut at: u64) -> Result[(), String] {
+    let n = wire.count(b, mut at)?
+    strings(b, mut at, n)
+}
+
+fn dependencies(b: Bytes, mut at: u64, mode: u8) -> Result[(), String] {
+    if mode == 1 || mode == 2 {
+        let _ = wire.text(b, mut at)?
+        let _ = chunk(b, mut at)?
+        let n = wire.count(b, mut at)?
+        for i in 0 .. n {
+            let _ = digest_text(wire.text(b, mut at)?)?
+        }
+        return Ok(())
+    }
+    if mode != 0 || at >= list.len(b) {
+        return Error("dependency mode")
+    }
+    let tag = b[at]
+    at += 1
+    if tag == 1 {
+        strings(b, mut at, 2)?
+        text_list(b, mut at)?
+        return strings(b, mut at, 1)
+    }
+    if tag != 0 {
+        return Error("dependency reply")
+    }
+    let count = wire.count(b, mut at)?
+    for i in 0 .. count {
+        let _ = wire.text(b, mut at)?
+        let _ = chunk(b, mut at)?
+    }
+    let packages = wire.count(b, mut at)?
+    for i in 0 .. packages {
+        let _ = wire.text(b, mut at)?
+        let _ = chunk(b, mut at)?
+        let rows = wire.count(b, mut at)?
+        for j in 0 .. rows {
+            strings(b, mut at, 5)?
+        }
+        let edges = wire.count(b, mut at)?
+        for j in 0 .. edges {
+            strings(b, mut at, 2)?
+            text_list(b, mut at)?
+            text_list(b, mut at)?
+        }
+        if at >= list.len(b) || b[at] > 1 {
+            return Error("dependency flag")
+        }
+        at += 1
+        let _ = wire.text(b, mut at)?
+    }
+    Ok(())
+}
+
+pub type ReplyKind = Archive | Sources | Plan(u8)
+
+pub fn os_reply(b: Bytes, kind: ReplyKind, c: LibraryLimits) -> Result[u8, String] {
+    if list.len(b) == 0 || list.len(b) - 1 > c.output {
+        return Error("OS reply extent")
+    }
+    let tag = b[0]
+    if tag != 0 {
+        if tag == 1 || tag == 2 || tag == 9 || tag == 10 {
+            if string.is_utf8(list.slice(b, 1, list.len(b))) {
+                return Ok(tag)
+            }
+        } else if ((tag >= 3 && tag <= 8) || tag == 15 || tag == 16) && list.len(b) == 1 {
+            return Ok(tag)
+        }
+        return Error("OS reply tag")
+    }
+    let mut at: u64 = 1
+    if let Plan(mode) = kind {
+        dependencies(b, mut at, mode)?
+    } else {
+        for i in 0 .. 2u64 {
+            let _ = digest_text(wire.text(b, mut at)?)?
+        }
+        if chunk(b, mut at)? == 0 {
+            return Error("app facts")
+        }
+        let n = wire.count(b, mut at)?
+        if n > 4096 || n > c.packages {
+            return Error("app roots")
+        }
+        let mut last = string.new()
+        for i in 0 .. n {
+            let root = wire.text(b, mut at)?
+            let _ = digest_text(root)?
+            if list.compare_bytes(string.as_bytes(last), string.as_bytes(root)) != Less {
+                return Error("root order")
+            }
+            last = take root
+        }
+        if let Sources = kind {
+            if chunk(b, mut at)? == 0 {
+                return Error("empty prepared app")
+            }
+        }
+    }
+    if at != list.len(b) {
+        return Error("OS reply suffix")
+    }
+    Ok(tag)
+}

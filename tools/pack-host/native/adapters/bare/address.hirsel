@@ -1,0 +1,268 @@
+@private_kernel
+fn domain(family: u8) -> u64 noalloc {
+    if family == 0u8 {
+        2
+    } else if apple() {
+        30
+    } else {
+        10
+    }
+}
+
+@private_kernel
+fn big_endian(dst: u64, n: u64, v: u64) noalloc {
+    let mut i = 0
+    while i < n {
+        rt.store8(dst + n - i - 1, v >> (i * 8))
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn number(src: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut v = 0
+    while i < n {
+        v = (v << 8) | rt.load8(src + i)
+        i = i + 1
+    }
+    v
+}
+
+@private_kernel
+fn pack_addr(addr: u64, family: u8, hi: u64, lo: u64, port: u16) -> u64 noalloc {
+    let len = if family == 0u8 {
+        16
+    } else {
+        28
+    }
+    rt.zero(addr, 32)
+    rt.store16(
+        addr,
+        if apple() {
+            (domain(family) << 8) | len
+        } else {
+            domain(family)
+        },
+    )
+    big_endian(addr + 2, 2, rt.u64(port))
+    if family == 0u8 {
+        big_endian(addr + 4, 4, lo)
+    } else {
+        big_endian(addr + 8, 8, hi)
+        big_endian(addr + 16, 8, lo)
+    }
+    len
+}
+
+@private_kernel
+fn unpack_addr(answer: Outcome, addr: u64) -> AddressOutcome noalloc {
+    let ip4 = rt.load8(
+        addr
+            + (
+                if apple() {
+                    1
+                } else {
+                    0
+                }
+            ),
+    )
+        == 2
+    let port = rt.u16(number(addr + 2, 2))
+    if ip4 {
+        socket_endpoint(answer, 0u8, 0, number(addr + 4, 4), port)
+    } else {
+        socket_endpoint(answer, 1u8, number(addr + 8, 8), number(addr + 16, 8), port)
+    }
+}
+
+@private_kernel
+fn local_addr(fd: u64, answer: Outcome) -> AddressOutcome noalloc {
+    let addr = rt.stack_alloc(40, 8)
+    rt.store64(addr + 32, 32)
+    let rc = hirsel_core_host_getsockname(fd, addr, addr + 32)
+    if rc == 0 {
+        unpack_addr(answer, addr)
+    } else {
+        no_address(net_error(rt.sys_errno(rc)))
+    }
+}
+
+@private_kernel
+fn prefix_match(row: u64, family: u8, hi: u64, lo: u64) -> bool noalloc {
+    let bits = rt.load8(row + 24)
+    let high = rt.load64(row + 8)
+    let low = rt.load64(row + 16)
+    if bits == 0 {
+        high == 0 && low == 0
+    } else if family == 0u8 {
+        bits <= 32 && (lo >> (32 - bits)) == (low >> (32 - bits))
+    } else if bits <= 64 {
+        (hi >> (64 - bits)) == (high >> (64 - bits))
+    } else {
+        bits <= 128 && hi == high && (lo >> (128 - bits)) == (low >> (128 - bits))
+    }
+}
+
+@private_kernel
+fn permits(ctx: u64, net: u64, dir: u64, family: u8, hi: u64, lo: u64, port: u16) -> bool noalloc {
+    let input = rt.load64(config_of(ctx) + 48)
+    let bind = dir == 1 || dir == 6
+    let ip = if family == 0u8 {
+        hi == 0 && lo <= 0xffffffff && (dir != 7 || lo != 0xffffffff)
+    } else {
+        family == 1u8 && !(hi == 0 && (lo >> 32) == 0xffff) && (hi >> 54) != 0x3fa
+    }
+    let mut allowed = false
+    if net == 2 && granted(ctx, net) && input != 0 && ip {
+        let mut i = 0
+        while !allowed && i < rt.load64(input + 80) {
+            let r = rt.load64(input + 72) + i * 88
+            let last = rt.load16(r + 28)
+            let ports = if bind && port == 0u16 {
+                last != 0
+            } else {
+                rt.load16(r + 26) <= rt.u64(port) && rt.u64(port) <= last
+            }
+            allowed = rt.load8(r) == dir
+                && rt.load8(r + 1) == rt.u64(family)
+                && rt.load8(r + 25) == 0
+                && ports
+                && (hi != 0 || lo != 0 || (bind && rt.load8(r + 24) == 0))
+                && prefix_match(r, family, hi, lo)
+            i = i + 1
+        }
+    }
+    allowed
+}
+
+@private_kernel
+fn bind_socket(
+    ctx: u64,
+    net: u64,
+    family: u8,
+    hi: u64,
+    lo: u64,
+    port: u16,
+    backlog: u16,
+    udp: bool,
+    site: u64,
+) -> AddressOutcome noalloc {
+    let dir = if udp {
+        6
+    } else {
+        1
+    }
+    if hirsel_core_check_cancel(ctx, site) != 0u8 {
+        no_address(cancelled())
+    } else if !permits(ctx, net, dir, family, hi, lo, port) {
+        no_address(pack_denied())
+    } else {
+        let fd = hirsel_core_host_socket(
+            domain(family),
+            if udp {
+                0x80802
+            } else {
+                0x80801
+            },
+            0,
+        )
+        if rt.sys_errno(fd) != 0 {
+            no_address(net_error(rt.sys_errno(fd)))
+        } else {
+            let addr = rt.stack_alloc(32, 8)
+            let n = pack_addr(addr, family, hi, lo, port)
+            let mut rc = 0
+            if family == 1u8 {
+                let on = rt.stack_alloc(4, 4)
+                rt.store32(on, 1)
+                rc = hirsel_core_host_setsockopt(
+                    fd,
+                    41,
+                    if apple() {
+                        27
+                    } else {
+                        26
+                    },
+                    on,
+                    4,
+                )
+            }
+            if rc == 0 {
+                rc = hirsel_core_host_bind(fd, addr, n)
+            }
+            let mut answer = if rc == 0 {
+                local_addr(fd, result(0, 0, 0))
+            } else {
+                no_address(net_error(rt.sys_errno(rc)))
+            }
+            if answer.error == 0 && !permits(ctx, net, dir, family, hi, lo, answer.port) {
+                answer = no_address(pack_denied())
+            }
+            if answer.error == 0 && !udp {
+                rc = hirsel_core_host_sys_listen(fd, rt.u64(backlog))
+                if rc != 0 {
+                    answer = no_address(net_error(rt.sys_errno(rc)))
+                }
+            }
+            if answer.error != 0 {
+                let closed = hirsel_core_host_close(fd)
+                answer
+            } else {
+                let socket = adopt_socket(
+                    ctx,
+                    fd,
+                    if udp {
+                        3
+                    } else {
+                        1
+                    },
+                )
+                socket_endpoint(socket, family, hi, lo, answer.port)
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_listen(
+    ctx: u64,
+    net: u64,
+    family: u8,
+    hi: u64,
+    lo: u64,
+    port: u16,
+    backlog: u16,
+    site: u64,
+) -> AddressOutcome noalloc {
+    bind_socket(ctx, net, family, hi, lo, port, backlog, false, site)
+}
+
+@private_kernel
+pub fn hirsel_core_host_connect(
+    ctx: u64,
+    net: u64,
+    family: u8,
+    hi: u64,
+    lo: u64,
+    port: u16,
+    kind: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if hirsel_core_check_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if !valid_until(ctx, kind, clock) || !permits(ctx, net, 0, family, hi, lo, port) {
+        pack_denied()
+    } else {
+        let fd = hirsel_core_host_socket(domain(family), 0x80801, 0)
+        if rt.sys_errno(fd) != 0 {
+            net_error(rt.sys_errno(fd))
+        } else {
+            let addr = rt.stack_alloc(32, 8)
+            let n = pack_addr(addr, family, hi, lo, port)
+            connect_fd(ctx, fd, addr, n, kind, clock, at, site)
+        }
+    }
+}
