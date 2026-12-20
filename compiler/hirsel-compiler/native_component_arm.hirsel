@@ -1,0 +1,662 @@
+fn arm_words(mut code: Bytes, words: List[u32]) {
+    for w in words {
+        list.put_word_le(mut code, w)
+    }
+}
+
+fn arm_local(mut a: ComponentText, word: u32, take label: String) {
+    list.push(mut a.patches, (list.len(a.code), take label))
+    list.put_word_le(mut a.code, word)
+}
+
+// Keep provider sites distinct from the one BL to the checked root when
+// constructing the Direct member. Only these sites become external relocations.
+fn arm_provider(mut a: ComponentText, index: u32) {
+    list.push(mut a.imports, (list.len(a.code), index))
+    list.put_word_le(mut a.code, 0xd503201fu32)
+}
+
+fn arm_resolve_locals(mut a: ComponentText) -> Result[(), String] {
+    for (pc, name) in a.patches {
+        let Some(at) = map.get(a.labels, name) else {
+            return Error("missing adapter label \(name)")
+        }
+        let word: u32 = list.word_le(a.code, pc)
+        let high = word & 0xff000000
+        let fixed = if high == 0x10000000 || high == 0x18000000 {
+            // All labels are word aligned. ADR's low two immediate bits are zero,
+            // so ADR and LDR literal share the same signed word displacement.
+            if pc % 4 != 0 || at % 4 != 0 || pc > at + 1048576 || at >= pc + 1048576 {
+                return Error("adapter literal out of range")
+            }
+            let delta: u32 = int.narrow((at + 2097152 - pc) / 4)
+            word | ((delta & 0x7ffff) << 5)
+        } else {
+            let kind = if word & 0x7c000000 == 0x14000000 {
+                aarch64.Branch26
+            } else {
+                aarch64.Branch19
+            }
+            aarch64.patch(kind, word, pc, at) ?=> |_| "invalid adapter branch"
+        }
+        list.set_word_le(mut a.code, pc, fixed)
+    }
+    Ok(())
+}
+
+// Check the entire frame (including x29/x30) before probing any stack page.
+// x16 and x17 are scratch. On failure jump to the entry's drain through x28.
+fn arm_guard(mut item: member.Member, work: bool) -> Result[(), String] {
+    if item.exec.frame > 524288 {
+        return Error("component frame too large")
+    }
+    let frame: u32 = int.narrow(item.exec.frame + 16)
+    let mut prefix: Bytes = []
+    arm_words(
+        mut prefix,
+        [
+            0x52800010 | ((frame & 0xffff) << 5),
+            0x72a00010 | ((frame >> 16) << 5),
+            0xcb3063f0,
+            0xf9401791,
+            0xeb11021f,
+            0x54000062,
+            0xf9407791,
+            0xd61f0220,
+        ],
+    )
+    if work {
+        arm_words(
+            mut prefix,
+            [0xf9401390, 0xf1000610, 0x54000062, 0xf9407b91, 0xd61f0220, 0xf9001390],
+        )
+    }
+    let n = list.len(prefix)
+    list.append(mut prefix, item.bytes)
+    item.bytes = take prefix
+    item.sections[0].len += n
+    item.defs[0].extent += n
+    for j in 1u64 .. list.len(item.sections) {
+        item.sections[j].start += n
+    }
+    for j in 0u64 .. list.len(item.refs) {
+        item.refs[j].field += n
+        item.refs[j].insn += n
+    }
+    let mut insns: List[u64] = []
+    for i in 0u64 .. item.sections[0].len / 4 {
+        list.push(mut insns, i * 4)
+    }
+    item.exec.insns = take insns
+    for j in 0u64 .. list.len(item.exec.calls) {
+        item.exec.calls[j] += n
+    }
+    for j in 0u64 .. list.len(item.exec.returns) {
+        item.exec.returns[j] += n
+    }
+    for j in 0u64 .. list.len(item.exec.fails) {
+        item.exec.fails[j].insn += n
+    }
+    Ok(())
+}
+
+fn arm_component_runtime(
+    mut members: List[member.Member],
+    bindings: Map[member.Symbol, u64],
+    target: member.Target,
+) -> Result[(), String] {
+    let (need, decimal) = needed_routines(members)?
+    let names = direct.runtime_names()
+    for i in 0u64 .. list.len(need) {
+        let id = direct.FIRST_RUNTIME + int.narrow::[u64, u32](i)
+        if !need[i] || option.is_some(map.get(bindings, member.Runtime(id))) {
+            continue
+        }
+        let name = view names[i]
+        let (raw, literal) = if name == "fail_status" {
+            (b"\xe0\x03\x01\xaa\x01\x00\x80\xd2\xc0\x03\x5f\xd6", 0u64)
+        } else {
+            if !is_arm_pure_cpu(name) {
+                return Error("operation outside closed component: \(name)")
+            }
+            let Some(take body) = arm_linux(name) else {
+                return Error("missing ARM component operation \(name)")
+            }
+            take body
+        }
+        let mut item = arm_member(id, take raw, None, literal)?
+        item.header.target = target
+        list.push(mut members, take item)
+    }
+    let mut rows = take decimal
+    for i in 0u64 .. list.len(rows) {
+        if let Some(take item) = replace(mut rows[i], None) {
+            list.push(mut members, take item)
+        }
+    }
+    Ok(())
+}
+
+fn arm_component_image(
+    row: ClosedComponent,
+    c: check.Checked,
+    root: u32,
+    state: u64,
+    take bodies: List[member.Member],
+    target: member.Target,
+    triple: String,
+) -> Result[Bytes, String] {
+    let mut a = ComponentText(code: [], labels: map.new(), patches: [], imports: [])
+    let headers = 32 + c.static_count * 24
+    let size = headers + 8192 + state
+    if size > 2147483647 {
+        return Error("component state too large")
+    }
+    let first: u32 = int.narrow(list.len(c.signatures))
+    arm_component_entry(
+        mut a,
+        row == DataDecode,
+        int.narrow(headers),
+        int.narrow(size),
+        int.narrow(c.static_count),
+        first,
+    )
+    arm_resolve_locals(mut a)?
+    let bindings = component_bindings(a, row, first)
+    let Some(page) = option.copied(map.get(a.labels, "literal_address")) else {
+        return Error("missing component literal base")
+    }
+    let mut adapter = arm_member(START, replace(mut a.code, []), Some(member.Function(root)), 16)?
+    adapter.header.target = target
+    let mut members = take bodies
+    for i in 0u64 .. list.len(members) {
+        arm_guard(mut members[i], row == ReleaseZstd)?
+    }
+    arm_component_runtime(mut members, bindings, target)?
+    let mut bound: Map[member.Symbol, bool] = map.new()
+    for item in members {
+        for r in item.refs {
+            let Some(offset) = map.get(bindings, r.target) else {
+                continue
+            }
+            if option.is_some(map.get(bound, r.target)) {
+                continue
+            }
+            map.insert(mut bound, r.target, true)
+            list.push(
+                mut adapter.defs,
+                member.Def(
+                    symbol: r.target,
+                    revision: 0,
+                    visibility: member.Exported,
+                    section: 0,
+                    offset: offset,
+                    extent: 4,
+                    role: member.Code,
+                ),
+            )
+        }
+    }
+    list.push(mut members, take adapter)
+    let last = list.len(members) - 1
+    list.swap(mut members, 0, last)
+    if let Error((i, fault)) = direct_check.references(members, 1) {
+        return Error(direct_error.member_ref_error("component", members, i, fault))
+    }
+    let mut link = layout.link(layout.Plan(cell: 16, fill: 0), take members)
+        ?=> |f| direct_error.link_error("component", Some(target), false, f)
+    let mut code = replace(mut link.image, [])
+    let pool = list.len(code)
+    let hi = aarch64.patch(aarch64.Page21, 0x9000000a, page, pool)
+        ?=> |_| "component literal page out of range"
+    let lo = aarch64.patch(aarch64.Low12, 0x9100014a, page + 4, pool)
+        ?=> |_| "component literal offset out of range"
+    list.set_word_le(mut code, page, hi)
+    list.set_word_le(mut code, page + 4, lo)
+    list.append(mut code, c.statics)
+    for (pc, _) in a.imports {
+        list.set_word_le(mut code, pc, 0x94000000u32)
+    }
+    if target == member.Aarch64Linux {
+        return component_elf(row, code, a.imports, true)
+    }
+    let mut names: List[
+        archive_object.Name,
+    ] = [archive_object.Name(name: component_symbol(row), location: archive_object.Text(0))]
+    let required = providers(row)
+    for name in required {
+        list.push(
+            mut names,
+            archive_object.Name(name: clone(name), location: archive_object.Import),
+        )
+    }
+    let mut refs: List[archive_object.Fixup] = []
+    let mut used: Map[u32, bool] = map.new()
+    for (pc, index) in a.imports {
+        map.insert(mut used, index, true)
+        list.push(
+            mut refs,
+            archive_object.Fixup(
+                at: pc,
+                kind: archive_object.Call26,
+                symbol: int.widen::[u32, u64](index) + 1,
+            ),
+        )
+    }
+    if map.len(used) != list.len(required) {
+        return Error("missing component provider")
+    }
+    Ok(
+        archive_object.object_aligned(triple, code, [], names, refs, 14)
+            ?=> |_| "invalid ARM component object",
+    )
+}
+
+// x28 holds the call frame through every Direct and provider call. Its first
+// eight words are owner, call, reply, token, work, stack floor, static base and
+// accounting page. The borrowed headers start at +80. +232 and +240 hold the
+// two nonlocal exits. The AAPCS64 save area above it includes x19..x30.
+fn arm_component_entry(
+    mut a: ComponentText,
+    data: bool,
+    headers: u32,
+    size: u32,
+    literals: u32,
+    first: u32,
+) {
+    arm_words(
+        mut a.code,
+        [
+            0xa9ba7bfd,
+            0x910003fd,
+            0xa90153f3,
+            0xa9025bf5,
+            0xa90363f7,
+            0xa9046bf9,
+            0xa90573fb,
+            0xd10403ff,
+            0x910003fc,
+            0xf9400009,
+            0xa9000389,
+            0xa9017f81,
+            0xd14203ea,
+            0xf900178a,
+        ],
+    )
+    arm_local(mut a, 0x1000000a, "failed")
+    arm_local(mut a, 0x1000000b, "exhausted")
+    arm_words(mut a.code, [0xa90eaf8a, 0xa9007c3f, 0xa9017c3f])
+    if data {
+        arm_words(mut a.code, [0x9280000a, 0xf900138a])
+        arm_local(mut a, 0x14000000, "fresh")
+    } else {
+        arm_words(mut a.code, [0xa9027c3f, 0xf940240a, 0xf900138a])
+        arm_local(mut a, 0xb4000009, "invalid")
+        arm_words(mut a.code, [0xf940280a, 0xd100054a, 0xf100115f])
+        arm_local(mut a, 0x54000008, "invalid")
+        arm_words(mut a.code, [0xa9422c0a, 0xf140815f])
+        arm_local(mut a, 0x54000008, "invalid")
+        arm_words(mut a.code, [0xf140817f])
+        arm_local(mut a, 0x54000008, "invalid")
+        arm_words(mut a.code, [0xa941340c])
+        arm_local(mut a, 0xb400000a, "check_output")
+        arm_local(mut a, 0xb400000c, "invalid")
+        component_label(mut a, "check_output")
+        arm_local(mut a, 0xb400000b, "validated")
+        arm_local(mut a, 0xb400000d, "invalid")
+        component_label(mut a, "validated")
+        arm_words(mut a.code, [0xb940500a, 0xf9400413])
+        arm_local(mut a, 0xb5000013, "existing")
+        arm_words(mut a.code, [0x7100155f])
+        arm_local(mut a, 0x54000000, "closed")
+        arm_words(mut a.code, [0x7100095f])
+        arm_local(mut a, 0x54000008, "invalid")
+        arm_local(mut a, 0x14000000, "fresh")
+        component_label(mut a, "existing")
+        arm_words(mut a.code, [0xa940326b, 0xeb09017f])
+        arm_local(mut a, 0x54000001, "invalid")
+        arm_words(mut a.code, [0xeb13019f])
+        arm_local(mut a, 0x54000001, "invalid")
+        arm_words(mut a.code, [0xf9000f93, 0x7100155f])
+        arm_local(mut a, 0x54000001, "setup")
+        component_label(mut a, "closed")
+        arm_words(mut a.code, [0x528000a0])
+        arm_local(mut a, 0x14000000, "destroy")
+        component_label(mut a, "invalid")
+        arm_words(mut a.code, [0x528003e0])
+        arm_local(mut a, 0x14000000, "answer")
+    }
+    // The first provider allocation stays at one address until close. Its first words are owner, self and the drain head.
+    component_label(mut a, "fresh")
+    arm_words(mut a.code, [0xf9400380])
+    arm_local(mut a, 0x18000001, "token_bytes")
+    arm_words(mut a.code, [0xd2800102, 0x91006383])
+    arm_provider(mut a, 0)
+    arm_words(mut a.code, [0x72001c1f])
+    arm_local(mut a, 0x54000001, "capacity")
+    arm_words(mut a.code, [0xf9400f93])
+    arm_local(mut a, 0xb4000013, "capacity")
+    arm_local(mut a, 0x18000009, "token_bytes")
+    arm_words(mut a.code, [0xaa1303ea])
+    component_label(mut a, "clear")
+    arm_words(mut a.code, [0xf800855f, 0xf1002129])
+    arm_local(mut a, 0x54000001, "clear")
+    arm_words(mut a.code, [0xf9400389, 0xa9004e69])
+    arm_local(mut a, 0x1800000b, "header_end")
+    arm_words(mut a.code, [0x8b0b026b])
+    arm_local(mut a, 0x1800000c, "num_literals")
+    arm_local(mut a, 0x3400000c, "setup")
+    component_label(mut a, "literal_address")
+    arm_words(mut a.code, [0x9000000a, 0x9100014a])
+    // Convert the packed literal pool to descending three-word list headers.
+    component_label(mut a, "headers")
+    arm_words(
+        mut a.code,
+        [0x28c1394d, 0xf81e8d6a, 0xa900b96d, 0x91001dad, 0x927df1ad, 0x8b0d014a, 0x7100058c],
+    )
+    arm_local(mut a, 0x54000001, "headers")
+    // The virtual static range ends at the headers. Accounting and retained state follow on successive pages.
+    component_label(mut a, "setup")
+    arm_local(mut a, 0x18000009, "header_end")
+    arm_words(mut a.code, [0x8b090269, 0xd14bfd2a, 0x9140052b, 0xa9032f8a, 0xf9400789])
+    if data {
+        // Limits, key and callbacks occupy x0..x4. x5 addresses plan, ops, input and execute.
+        arm_words(
+            mut a.code,
+            [
+                0xa940ad2a,
+                0xa9052f8a,
+                0xf900338b,
+                0x9101438a,
+                0xf9004f8a,
+                0xa941ad2a,
+                0xa906af8a,
+                0xf9003f8b,
+                0x9101a38a,
+                0xf900538a,
+                0xa942ad2a,
+                0xa9082f8a,
+                0xf9004b8b,
+                0x9102038a,
+                0xf900578a,
+                0x3942812a,
+                0xf9005b8a,
+                0x9100e120,
+                0x91020121,
+                0x9102e382,
+                0x91032383,
+                0x91036384,
+                0x91026385,
+            ],
+        )
+        arm_local(mut a, 0x1800000a, "first")
+        arm_words(mut a.code, [0xa9007c4a, 0x9100054a, 0xa9007c6a, 0x9100054a, 0xa9007c8a])
+        list.put_word_le(mut a.code, 0x94000000u32)
+        arm_local(mut a, 0xb5000001, "failed")
+        arm_words(mut a.code, [0xf9400b89, 0xf9000522])
+        arm_local(mut a, 0x14000000, "destroy")
+        // A nonzero provider answer is a refusal. Capacity is written directly into the reply.
+        component_label(mut a, "admit")
+        arm_words(
+            mut a.code,
+            [0xa9bf7bfd, 0x910003fd, 0xf9400b82, 0x91004042, 0xaa0003e1, 0xf9400380],
+        )
+        arm_provider(mut a, 2)
+        arm_words(mut a.code, [0xa8c17bfd, 0x72001c1f, 0x1a9f17e0, 0xaa1f03e1, 0xd65f03c0])
+        // Copy the six Direct arguments into the 56-byte C block, expanding the borrowed header.
+        component_label(mut a, "emit")
+        arm_words(
+            mut a.code,
+            [
+                0xa9bb7bfd,
+                0x910003fd,
+                0xa9402809,
+                0xa9012be9,
+                0xa9020be1,
+                0xa90313e3,
+                0xf90023e5,
+                0xf9400380,
+                0x910043e1,
+            ],
+        )
+        arm_provider(mut a, 3)
+        arm_words(mut a.code, [0xa8c57bfd, 0x72001c1f, 0x1a9f17e0, 0xaa1f03e1, 0xd65f03c0])
+        component_label(mut a, "mirror")
+        arm_words(mut a.code, [0xf9400b89, 0xf9000520, 0xaa1f03e1, 0xd65f03c0])
+        component_label(mut a, "capacity")
+        arm_words(mut a.code, [0x52800020])
+        arm_local(mut a, 0x14000000, "answer")
+        component_label(mut a, "failed")
+        arm_words(mut a.code, [0x52800080])
+        arm_local(mut a, 0x14000000, "destroy")
+        component_label(mut a, "exhausted")
+        arm_words(mut a.code, [0xf900139f, 0x52800080])
+    } else {
+        // x0 receives Settled. x1..x5 carry state, output slot, input, op and the three overflow words.
+        arm_words(
+            mut a.code,
+            [
+                0x91400561,
+                0xa9412d2a,
+                0xa942352c,
+                0xa905338a,
+                0xa9062f8c,
+                0xa907379f,
+                0x9101a38a,
+                0xf900438a,
+                0x91022380,
+                0x91020382,
+                0x91014383,
+                0xb9405124,
+                0x9100c125,
+            ],
+        )
+        list.put_word_le(mut a.code, 0x94000000u32)
+        arm_local(mut a, 0xb5000001, "failed")
+        arm_words(mut a.code, [0xa940ab89, 0x9101a38b, 0xf940438c, 0xeb0c017f])
+        arm_local(mut a, 0x54000001, "failed")
+        arm_words(mut a.code, [0xf9400d2b, 0xf940378c, 0xeb0c017f])
+        arm_local(mut a, 0x54000001, "failed")
+        arm_words(mut a.code, [0xf940152b, 0xf9403f8c, 0xeb0c017f])
+        arm_local(mut a, 0x54000001, "failed")
+        arm_words(mut a.code, [0xf9403b8c, 0xeb0b019f])
+        arm_local(mut a, 0x54000008, "failed")
+        arm_words(mut a.code, [0xf940112b, 0xa948bb8d, 0xeb0b01bf])
+        arm_local(mut a, 0x54000008, "failed")
+        arm_words(mut a.code, [0xa94a2f80, 0xb9002d4b, 0x7100401f])
+        arm_local(mut a, 0x54000002, "rejected")
+        arm_words(mut a.code, [0xeb0c01df])
+        arm_local(mut a, 0x54000001, "failed")
+        arm_words(mut a.code, [0xa900b94d, 0xf9404f8b, 0xf9000d4b])
+        arm_local(mut a, 0x14000000, "keep")
+        component_label(mut a, "rejected")
+        arm_local(mut a, 0xb500000e, "failed")
+        component_label(mut a, "keep")
+        arm_words(mut a.code, [0xf9400f8b, 0xf900014b])
+        arm_local(mut a, 0x14000000, "answer")
+        component_label(mut a, "capacity")
+        arm_words(mut a.code, [0x52800380])
+        arm_local(mut a, 0x14000000, "answer")
+        component_label(mut a, "failed")
+        arm_words(mut a.code, [0x52800400])
+        arm_local(mut a, 0x14000000, "destroy")
+        component_label(mut a, "exhausted")
+        arm_words(mut a.code, [0xf900139f, 0x528003a0])
+    }
+    // An abort can enter from any frame depth. Reset SP and drain every outstanding allocation.
+    component_label(mut a, "destroy")
+    arm_words(mut a.code, [0x9100039f, 0x2a0003f4, 0xf9400f93])
+    arm_local(mut a, 0xb4000013, "released")
+    component_label(mut a, "release_blocks")
+    arm_words(mut a.code, [0xf9400a61])
+    arm_local(mut a, 0xb4000001, "release_token")
+    arm_words(mut a.code, [0xf9400029, 0xf9000a69, 0xf9400822, 0xf9400380, 0xd2800103])
+    arm_provider(mut a, 1)
+    arm_local(mut a, 0x14000000, "release_blocks")
+    component_label(mut a, "release_token")
+    arm_words(mut a.code, [0xf9400380, 0xaa1303e1])
+    arm_local(mut a, 0x18000002, "token_bytes")
+    arm_words(mut a.code, [0xd2800103])
+    arm_provider(mut a, 1)
+    component_label(mut a, "released")
+    arm_words(mut a.code, [0x2a1403e0])
+    component_label(mut a, "answer")
+    arm_words(mut a.code, [0xf9400b89])
+    if data {
+        arm_words(mut a.code, [0x39000120])
+    } else {
+        arm_words(
+            mut a.code,
+            [0xb9002920, 0xf940078a, 0xf940254a, 0xf940138b, 0xcb0b014a, 0xf900112a],
+        )
+    }
+    arm_words(
+        mut a.code,
+        [
+            0x9104039f,
+            0xa94153f3,
+            0xa9425bf5,
+            0xa94363f7,
+            0xa9446bf9,
+            0xa94573fb,
+            0xa8c67bfd,
+            0xd65f03c0,
+        ],
+    )
+    component_label(mut a, "static_base")
+    arm_words(mut a.code, [0xf9401b80, 0xaa1f03e1, 0xd65f03c0])
+    component_label(mut a, "tick")
+    arm_words(mut a.code, [0xf9401389, 0xf1000529])
+    arm_local(mut a, 0x54000003, "exhausted")
+    arm_words(mut a.code, [0xf9001389, 0xaa1f03e1, 0xd65f03c0])
+    arm_component_heap(mut a)
+    component_label(mut a, "token_bytes")
+    list.put_word_le(mut a.code, size)
+    component_label(mut a, "header_end")
+    list.put_word_le(mut a.code, headers)
+    component_label(mut a, "num_literals")
+    list.put_word_le(mut a.code, literals)
+    component_label(mut a, "first")
+    list.put_word_le(mut a.code, first)
+}
+
+fn arm_component_heap(mut a: ComponentText) {
+    component_label(mut a, "list_new")
+    arm_words(mut a.code, [0xd2800300, 0xaa1f03e1])
+    // Prefix words are next, previous link, physical extent, payer epoch and logical charge.
+    component_label(mut a, "allocate")
+    arm_words(
+        mut a.code,
+        [0xa9bd7bfd, 0x910003fd, 0xa90153f3, 0xf90013f5, 0xf9401f95, 0xaa0103f4, 0xb100a013],
+    )
+    arm_local(mut a, 0x54000002, "denied")
+    arm_words(mut a.code, [0xf9400ea9, 0xab140129])
+    arm_local(mut a, 0x54000002, "denied")
+    arm_words(mut a.code, [0xf9400380, 0xaa1303e1, 0xd2800102, 0x91012383])
+    arm_provider(mut a, 0)
+    arm_words(mut a.code, [0x72001c1f])
+    arm_local(mut a, 0x54000001, "denied")
+    arm_words(mut a.code, [0xf9402780])
+    arm_local(mut a, 0xb4000000, "denied")
+    arm_words(mut a.code, [0xaa0003e9, 0xaa1303ea])
+    component_label(mut a, "zero")
+    arm_words(mut a.code, [0x3800153f, 0xf100054a])
+    arm_local(mut a, 0x54000001, "zero")
+    arm_words(mut a.code, [0xf9400f89, 0xf8410d2a, 0xa900240a, 0xf9000120])
+    arm_local(mut a, 0xb400000a, "account")
+    arm_words(mut a.code, [0xf9000540])
+    component_label(mut a, "account")
+    arm_words(
+        mut a.code,
+        [
+            0xf94016ab,
+            0xa9012c13,
+            0xf9001014,
+            0xf9400ea9,
+            0x8b140129,
+            0xf9000ea9,
+            0x9100a000,
+            0xaa1f03e1,
+        ],
+    )
+    arm_local(mut a, 0x14000000, "allocated")
+    component_label(mut a, "denied")
+    arm_words(mut a.code, [0xf9400ea9, 0xaa2903e9, 0xf9045ab4, 0xf9045ea9, 0xd28000e1])
+    component_label(mut a, "allocated")
+    arm_words(mut a.code, [0xf94013f5, 0xa94153f3, 0xa8c37bfd, 0xd65f03c0])
+    component_label(mut a, "refused")
+    arm_words(mut a.code, [0xd28000e1, 0xd65f03c0])
+    // Borrowed headers in the entry frame cannot be released.
+    component_label(mut a, "free_list")
+    arm_words(mut a.code, [0xcb1c0009, 0xf104013f])
+    arm_local(mut a, 0x54000003, "failed")
+    arm_local(mut a, 0xb4000000, "empty")
+    arm_words(mut a.code, [0xa9bf7be0, 0xf9400000])
+    arm_local(mut a, 0x94000000, "release")
+    arm_words(mut a.code, [0xa8c17be0])
+    component_label(mut a, "release")
+    arm_local(mut a, 0xb4000000, "empty")
+    arm_words(mut a.code, [0xd100a001, 0xa9402829, 0xf9000149])
+    arm_local(mut a, 0xb4000009, "refund")
+    arm_words(mut a.code, [0xf900052a])
+    component_label(mut a, "refund")
+    arm_words(mut a.code, [0xf9401f89, 0x91006129, 0xf940052a, 0xf9400c2b])
+    // Refund the innermost surviving payer whose epoch precedes this allocation.
+    component_label(mut a, "payer")
+    arm_local(mut a, 0xb400000a, "credit")
+    arm_words(mut a.code, [0xf940094c, 0xeb0c017f])
+    arm_local(mut a, 0x54000002, "credit")
+    arm_words(mut a.code, [0xaa0a03e9, 0xf940054a])
+    arm_local(mut a, 0x14000000, "payer")
+    component_label(mut a, "credit")
+    arm_words(
+        mut a.code,
+        [
+            0xf940102a,
+            0xf940012b,
+            0xcb0a016b,
+            0xf900012b,
+            0xf9400822,
+            0xf9400380,
+            0xd2800103,
+            0xa9bf7bfd,
+            0x910003fd,
+        ],
+    )
+    arm_provider(mut a, 1)
+    arm_words(mut a.code, [0xa8c17bfd])
+    component_label(mut a, "empty")
+    arm_words(mut a.code, [0xaa1f03e0, 0xaa1f03e1, 0xd65f03c0])
+    // Keep header, increment, old byte length and new capacity in x22..x25 across allocation and release.
+    component_label(mut a, "reserve")
+    arm_words(mut a.code, [0xaa0003f6, 0xaa0203f7, 0xa940a809, 0xab02012b])
+    arm_local(mut a, 0x54000002, "refused")
+    arm_words(mut a.code, [0x9b017d38, 0xeb0a017f])
+    arm_local(mut a, 0x54000009, "room")
+    arm_words(mut a.code, [0xcb1c02cc, 0xf104019f])
+    arm_local(mut a, 0x54000003, "failed")
+    arm_words(mut a.code, [0xab0a0159])
+    arm_local(mut a, 0x54000002, "refused")
+    arm_words(mut a.code, [0xeb0b033f, 0x9a993179, 0xeb04033f, 0x9a993099, 0x9bc17f29])
+    arm_local(mut a, 0xb5000009, "refused")
+    arm_words(mut a.code, [0x9b017f20, 0x9bc37f29])
+    arm_local(mut a, 0xb5000009, "refused")
+    arm_words(mut a.code, [0x9b037f21, 0xb1001c21])
+    arm_local(mut a, 0x54000002, "refused")
+    arm_words(mut a.code, [0x927df021, 0xa9bf7bfd, 0x910003fd])
+    arm_local(mut a, 0x94000000, "allocate")
+    arm_local(mut a, 0xb5000001, "resize_failed")
+    arm_words(mut a.code, [0xaa0003e9, 0xf94002ca, 0xaa1803eb])
+    arm_local(mut a, 0xb400000b, "moved")
+    component_label(mut a, "copy")
+    arm_words(mut a.code, [0x3840154c, 0x3800152c, 0xf100056b])
+    arm_local(mut a, 0x54000001, "copy")
+    component_label(mut a, "moved")
+    arm_words(mut a.code, [0xf94002c9, 0xf90002c0, 0xf9000ad9, 0xaa0903e0])
+    arm_local(mut a, 0x94000000, "release")
+    arm_words(mut a.code, [0xa8c17bfd])
+    component_label(mut a, "room")
+    arm_words(mut a.code, [0xa9402ac0, 0x8b180000, 0x8b17014a, 0xf90006ca, 0xaa1f03e1, 0xd65f03c0])
+    component_label(mut a, "resize_failed")
+    arm_words(mut a.code, [0xa8c17bfd, 0xd65f03c0])
+}

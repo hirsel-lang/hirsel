@@ -1,4 +1,4 @@
-fn codec_object(package: String, phase: String) -> Result[Bytes, String] {
+fn codec_object(package: String, phase: String, triple: String) -> Result[Bytes, String] {
     let source_text =
         #|pub type Codec = Empty | Decode(u64) | Encode(u64)
         #|pub type Session {
@@ -31,17 +31,19 @@ fn codec_object(package: String, phase: String) -> Result[Bytes, String] {
         Ok(take ok) => take ok,
         Error(r) => fail("component fixture: \(r.message)"),
     }
-    native.closed_component(m, take c, id, native.ReleaseZstd)
+    native.closed_component(m, take c, id, native.ReleaseZstd, triple)
 }
 
 @test
 fn closed_component_checks_identity_layout_and_elf_symbols() -> Result[(), ()] {
+    let linux = "x86_64-unknown-linux-gnu"
     let pkg = "hirsel.ai/release_zstd@1"
     assert(
-        codec_object("other.test/codec@1", "u32") == Error("unexpected closed component package"),
+        codec_object("other.test/codec@1", "u32", linux)
+            == Error("unexpected closed component package"),
     )
-    assert(codec_object(pkg, "u64") == Error("closed component signature mismatch"))
-    let raw = match codec_object(pkg, "u32") {
+    assert(codec_object(pkg, "u64", linux) == Error("closed component signature mismatch"))
+    let raw = match codec_object(pkg, "u32", linux) {
         Ok(take image) => take image,
         Error(why) => fail("closed object refused: \(why)"),
     }
@@ -76,5 +78,139 @@ fn closed_component_checks_identity_layout_and_elf_symbols() -> Result[(), ()] {
                 },
         )
     }
+    Ok(())
+}
+
+fn component_u32(raw: Bytes, at: u64) -> u64 {
+    int.widen::[u32, u64](list.word_le::[u32](raw, at))
+}
+
+@test
+fn closed_components_relocate_provider_calls_for_each_arm_platform() -> Result[(), ()] {
+    let pkg = "hirsel.ai/release_zstd@1"
+    assert(
+        codec_object(pkg, "u32", "x86_64-apple-darwin")
+            == Error("unsupported closed component target"),
+    )
+    let targets: List[
+        (String, u64),
+    ] = [
+        ("aarch64-unknown-linux-gnu", 0),
+        ("aarch64-apple-darwin", 1),
+        ("aarch64-apple-ios", 2),
+        ("aarch64-apple-ios-sim", 7),
+    ]
+    for (triple, platform) in targets {
+        let raw = match codec_object(pkg, "u32", triple) {
+            Ok(take image) => take image,
+            Error(why) => fail("closed object refused on \(triple): \(why)"),
+        }
+        if platform == 0 {
+            assert(list.slice(raw, 0, 6) == b"\x7fELF\x02\x01")
+            assert(list.word_le::[u16](raw, 18) == 183)
+            let table = list.word_le::[u64](raw, 40)
+            let text = list.word_le::[u64](raw, table + 64 + 24)
+            assert(text % 4096 == 0 && list.word_le::[u64](raw, table + 64 + 48) == 4096)
+            let rel = list.word_le::[u64](raw, table + 128 + 24)
+            assert(list.word_le::[u64](raw, table + 128 + 32) == 5 * 24)
+            for i in 0u64 .. 5 {
+                let r = rel + i * 24
+                assert(component_u32(raw, text + list.word_le::[u64](raw, r)) == 0x94000000)
+                assert(component_u32(raw, r + 8) == 283 && list.word_le::[u64](raw, r + 16) == 0)
+                assert(
+                    component_u32(raw, r + 12)
+                        == if i == 0 || i == 3 {
+                            2
+                        } else {
+                            3
+                        },
+                )
+            }
+        } else {
+            assert(component_u32(raw, 0) == 0xfeedfacf && component_u32(raw, 4) == 0x0100000c)
+            assert(component_u32(raw, 12) == 1 && component_u32(raw, 156) == 14)
+            assert(component_u32(raw, 184) == 50 && component_u32(raw, 192) == platform)
+            let text = component_u32(raw, 152)
+            let rel = component_u32(raw, 160)
+            assert(component_u32(raw, 164) == 5 && component_u32(raw, 220) == 3)
+            for i in 0u64 .. 5 {
+                let r = rel + 8 * i
+                assert(component_u32(raw, text + component_u32(raw, r)) == 0x94000000)
+                assert(
+                    component_u32(raw, r + 4)
+                        == if i == 1 || i == 4 {
+                            0x2d000001
+                        } else {
+                            0x2d000002
+                        },
+                )
+            }
+            let syms = component_u32(raw, 216)
+            let strings = component_u32(raw, 224)
+            let names: List[
+                String,
+            ] = [
+                "_hirsel_release_zstd_v1",
+                "_hirsel_release_zstd_alloc",
+                "_hirsel_release_zstd_free",
+            ]
+            for i in 0u64 .. 3 {
+                let n = syms + i * 16
+                let off = strings + component_u32(raw, n)
+                let end = off + string.byte_len(names[i])
+                assert(list.slice(raw, off, end) == string.as_bytes(names[i]) && raw[end] == 0)
+                assert(
+                    raw[n + 4]
+                        == if i == 0 {
+                            0x0f
+                        } else {
+                            1
+                        },
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn component_provider_and_lifted_closure_have_distinct_argument_counts() -> Result[(), ()] {
+    let source_text =
+        #|pub fn invoke(f: scoped fn(u64) -> bool, size: u64) -> bool { f(size) }
+        #|pub fn limit(n: u64) -> bool {
+        #|    invoke(scoped fn(size: u64) -> bool { size <= n }, 32)
+        #|}
+    let Ok(take parsed) = check.read(clone(string.as_bytes(source_text)), 1048576) else {
+        fail("callback fixture did not parse")
+    }
+    let mut m = take parsed
+    let mut c = match check.check(mut m) {
+        Ok(take ok) => take ok,
+        Error(r) => fail(r.message),
+    }
+    let mut p = lower.program(m, c)
+    let id: u32 = int.narrow(list.len(c.signatures))
+    let t = c.signatures[0].params[0]
+    list.push(mut c.called, (id, t))
+    list.push(mut p.header_counts, 0)
+    list.push(mut p.helpers, (255u8, t))
+    let body = match lower.function(m, c, 0, mut p) {
+        Ok(take ok) => take ok,
+        Error(why) => fail(why),
+    }
+    let mut bound = false
+    let mut lifted = false
+    for call in body.calls {
+        if let ir.Direct(f) = call.callee {
+            if f == id {
+                assert(call.args.len == 1)
+                bound = true
+            } else if int.widen(f) == list.len(m.functions) {
+                assert(call.args.len == 2)
+                lifted = true
+            }
+        }
+    }
+    assert(bound && lifted)
     Ok(())
 }
