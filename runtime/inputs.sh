@@ -4,7 +4,7 @@ runtime_inputs() {
     inputs=(hirsel-rt-host/native/*.hirsel hirsel-rt-reactor/native/*.hirsel
             hirsel-rt-contained/bare/*.hirsel
             hirsel-exec-helper/*.hirsel)
-    if [[ $mode == ordinary ]]; then
+    if [[ $mode == ordinary || $mode == sdk ]]; then
         inputs+=(hirsel-prof-native/pages.hirsel)
     else
         inputs+=(hirsel-prof-native/*.hirsel)
@@ -24,7 +24,9 @@ runtime_inputs() {
     inputs+=(hirsel-rt-sim/bare/*.hirsel)
     local file
     for file in hirsel-core-rt/bare/*.hirsel; do
-        if [[ $mode == ordinary && ${file##*/} =~ ^(profiling)\.hirsel$ ]]; then continue; fi
+        if [[ $mode == ordinary && ${file##*/} == profiling.hirsel ]]; then continue; fi
+        # SDK tools enter through the foreign grant provider, without tape recording.
+        if [[ $mode == sdk && ${file##*/} =~ ^(profiling|recording)\.hirsel$ ]]; then continue; fi
         inputs+=("$file")
     done
 }

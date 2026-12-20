@@ -23,6 +23,8 @@ void hirsel_core_sha256_blocks(uint32_t *, const uint8_t *, uint64_t);
 void hirsel_core_zero_bytes(uint8_t *, uint8_t *, uint64_t);
 int8_t hirsel_core_compare_bytes(const uint8_t *, uint64_t, const uint8_t *, uint64_t);
 uint32_t hirsel_core_crc32(uint32_t, const uint8_t *, uint64_t);
+uint8_t hirsel_core_crc32_work(void *, uint32_t *, const uint8_t *, uint64_t, uint64_t);
+uint8_t hirsel_core_sha256_blocks_work(void *, uint32_t *, const uint8_t *, uint64_t, uint64_t);
 uint32_t hirsel_core_crc32c(uint32_t, const uint8_t *, uint64_t);
 
 uint64_t hirsel_core_host_bind(uint64_t, const void *, uint64_t);
@@ -189,6 +191,8 @@ typedef struct {
 } hirsel_helper_call;
 
 uint8_t hirsel_core_os_run(const hirsel_os_config *, void *, hirsel_entry);
+extern const uintptr_t hirsel_core_os_directory_ops[];
+uint8_t hirsel_core_os_run_foreign_with_sources(const hirsel_os_config *, void *, void *, hirsel_entry, bool);
 uint8_t hirsel_core_os_run_recording_with_units(const hirsel_os_config *, void *, void *, hirsel_entry, char *, uint8_t *, uint8_t *, void *, void *, bool);
 hirsel_outcome hirsel_core_host_io(void *, uint8_t, uint64_t, hirsel_buffer *, uint8_t, uint64_t);
 hirsel_address_outcome hirsel_core_host_listen(void *, uint64_t, uint8_t, uint64_t, uint64_t, uint16_t, uint16_t, uint64_t);
@@ -220,6 +224,9 @@ hirsel_outcome hirsel_core_host_send_datagram(void *, uint64_t, const hirsel_buf
 hirsel_outcome hirsel_core_host_recv_datagram(void *, uint64_t, hirsel_buffer *, uint8_t, uint64_t, uint64_t, uint64_t);
 hirsel_outcome hirsel_core_host_connect_datagram(void *, uint64_t, const hirsel_buffer *, const hirsel_buffer *, uint64_t);
 hirsel_outcome hirsel_core_host_op(void *, uint8_t, uint64_t, hirsel_buffer *, uint8_t, uint64_t);
+hirsel_outcome hirsel_core_host_dir_entry(void *, uint8_t, uint64_t, const hirsel_buffer *, hirsel_buffer *, uint64_t);
+hirsel_outcome hirsel_core_host_rename(void *, uint64_t, hirsel_buffer *, hirsel_buffer *, uint64_t);
+hirsel_outcome hirsel_core_host_rename_dir(void *, uint64_t, hirsel_buffer *, hirsel_buffer *, uint64_t);
 hirsel_stat_outcome hirsel_core_host_stat(void *, uint8_t, uint64_t, hirsel_buffer *, uint8_t, uint64_t);
 enum hirsel_crossing {
     HIRSEL_SEND=6, HIRSEL_RECEIVE=8, HIRSEL_CELL_WRITE=13, HIRSEL_CELL_READ=14,

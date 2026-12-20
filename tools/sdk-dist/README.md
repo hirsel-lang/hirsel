@@ -1,10 +1,17 @@
 # Native SDK and distribution CLI
 
-Build on Linux x86-64 with the installed Hirsel compiler, clang-21 and llvm-ar-21.
-The staging script extends a private copy of the pack package in this checkout
-with descriptor-relative link operations, candidate probes and a regenerated
-foreign header. The compiler must support foreign header inspection and builds
-with the Random grant.
+Build on Linux x86-64 with the installed Hirsel compiler, GCC, Clang and LLVM 21.
+The SDK and release binaries share a bare Hirsel runtime and a descriptor-based
+host built from Hirsel sources. Staging checks the host exports against the
+generated foreign header. Set `RT_BUILD` to an absolute path to reuse an existing
+[bare runtime compiler](../../compiler/hirsel-runtime-build/README.md).
+Otherwise staging builds it in the new workspace.
+
+The native test runs the complete SDK law suite with the compiler's simulator,
+then checks the bare binaries with the transactional installer and catalog tests.
+Cross builds require AArch64 GCC and the macOS 26 SDK. Point `SDK_LIBSYSTEM`
+at the SDK's libSystem stub and `SDK_FRAMEWORKS` at its Frameworks directory.
+The kit test requires QEMU user mode with openat2 support.
 
 ```bash
 export HIRSEL=$HOME/.hirsel/bin/hirsel
@@ -12,22 +19,25 @@ export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
 work=$(mktemp -d "$HOME/.cache/hirsel-scratch/sdk-dist.XXXXXXXX")
 export TMPDIR=$work
 repo=$PWD
-cli=$work/source/hirsel-sdk-dist
+cli=$work/linux/hirsel-sdk-dist
 bounded() {
     "$repo/tools/host/run-consumer-bounded/run-consumer-bounded" --stats -- env \
         PATH="$PATH" HIRSEL="$HIRSEL" TMPDIR="$TMPDIR" HIRSEL_CACHE_DIR="$HIRSEL_CACHE_DIR" "$@"
 }
-bounded tools/sdk-dist/stage.sh "$work/source"
-(
-    cd "$work/source"
-    bounded "$HIRSEL" build cli --no-debug-bundle -o hirsel-sdk-dist
-    bounded "$repo/tools/sdk-dist/test.sh" cli
-    bounded "$HIRSEL" test cli --exact local/sdk_dist@1/sdk_describe/rust_kernel_publication --test-timeout 300 -j 2
-)
-bounded tools/sdk-dist/stage.sh "$work/release" hirsel-release
-(cd "$work/release" && bounded "$HIRSEL" build cli --no-debug-bundle -o hirsel-release)
-bounded node tools/sdk-dist/release.test.mjs "$work/release/hirsel-release"
+bounded tools/sdk-dist/test.sh "$work/linux"
+bounded node tools/sdk-dist/release.test.mjs "$work/linux/hirsel-release"
+rt=$work/linux/source/rt-build
+bounded RT_BUILD="$rt" SDK_ARCH=arm64 tools/sdk-dist/build.sh "$work/arm"
+bounded RT_BUILD="$rt" SDK_ARCH=darwin-arm64 SDK_LIBSYSTEM="$SDK_LIBSYSTEM" \
+    SDK_FRAMEWORKS="$SDK_FRAMEWORKS" tools/sdk-dist/build.sh "$work/mac"
+bounded QEMU_AARCH64="${QEMU_AARCH64:-qemu-aarch64-static}" \
+    tools/sdk-dist/kit.test.sh "$work/linux" "$work/arm" "$work/mac"
 ```
+
+Qualification inspects both executables for each architecture, requires static
+Linux links and libSystem alone on Darwin, then signs and verifies a local
+three-host archive inventory. Each Linux signer checks the other architecture's
+signature and rejects a modified one. Darwin execution needs an Apple Silicon Mac.
 
 To run the Buck corpus gates, prepare the checkout and select the installed
 compiler. The host builds the SDK with that compiler. Each gate stages the
@@ -52,6 +62,10 @@ printed by `verify-catalog`. A dash requires an empty default. Activation and
 rollback compare the previous head under the manager lock.
 
 ```text
+hirsel-sdk-dist dist test-keys DIRECTORY [stable]
+hirsel-sdk-dist dist approve DECISION TAG COMMIT NOW
+hirsel-sdk-dist dist publish ROOT_HEX KEYS_JSON SIGNING_KEY TAG COMMIT ISSUED MIRROR
+hirsel-sdk-dist dist verify-release ROOT_HEX MIRROR TAG COMMIT
 hirsel-sdk-dist dist verify-host HOST RELEASE_DIR COMMIT
 hirsel-sdk-dist dist assemble HOST RELEASE_DIR COMMIT ARCHIVE_NAME
 hirsel-sdk-dist dist verify-catalog ROOT_HEX MIRROR TAG HOST
@@ -66,6 +80,12 @@ hirsel-sdk-dist sdk generate ts|js|rust DESCRIBE_FILE N_PLACE OUTPUT
 hirsel-sdk-dist sdk client OUTPUT
 hirsel-sdk-dist sdk ts-protocol --output OUTPUT
 ```
+
+Use `test-keys` only for disposable local catalogs. It prints a root and creates
+a signed authorization and owner-only signing key. `approve` checks the six
+qualification rows independently. `publish` verifies the three host archives
+in the working directory and writes a signed local catalog. `verify-release`
+checks that catalog and its checksum inventory against the archives.
 
 Use `verify-host` to check the compiler digest, registration, host roles and
 library floor without publishing an archive. Assembly applies the same checks.

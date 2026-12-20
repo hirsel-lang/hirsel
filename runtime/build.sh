@@ -66,8 +66,8 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
         fi
         nm -u "$lib" >"$work/imports"
         awk '$1=="U" {print $2}' "$work/imports" | sort >"$work/system"
-        diff -u <(printf '%s\n' __errno_location close freeifaddrs getenv getifaddrs getpid open pthread_create \
-            pthread_getspecific pthread_join pthread_key_create pthread_setspecific unsetenv write) "$work/system"
+        diff -u <(printf '%s\n' __errno_location close closedir fdopendir freeifaddrs getenv getifaddrs getpid open pthread_create \
+            pthread_getspecific pthread_join pthread_key_create pthread_setspecific readdir_r unsetenv write) "$work/system"
     else
         section=__TEXT,__text
         triple=arm64-apple-macos

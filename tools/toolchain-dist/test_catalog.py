@@ -169,18 +169,14 @@ class CatalogTest(unittest.TestCase):
             catalog.root = catalog.file("root.pub", base64.b64decode(corpus["root"]))
             catalog.load_keys()
             successor = catalog.record("v2.3.5-pre", corpus["inputs"]["pre-release"].encode())
-            # The verifier no longer signs schema 2 records, so seal the served predecessor directly.
             payload = base64.b64decode(json.loads(corpus["inputs"]["pre-release"])["payload"])
             payload = payload.replace(b'"schema":3', b'"schema":2').replace(b"v2.3.5-pre", b"v2.3.4-pre")
-            record_key = catalog.file("record.der", der + hashlib.sha256(b"Hirsel v2 public fixture record").digest())
-            message = catalog.file("message", b"hirsel.release.record.v2\0" + payload)
-            public_key = subprocess.check_output(["openssl", "pkey", "-inform", "DER", "-in", record_key,
-                                                  "-pubout", "-outform", "DER"])[-32:]
-            signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin", "-keyform", "DER",
-                                                 "-inkey", record_key, "-in", message])
+            # Fixed Ed25519 vector for the public fixture record key and this exact legacy payload.
+            # Keep schema 2 out of the production signing interface.
             predecessor = catalog.record("v2.3.4-pre", SOURCE["encode"](dict(
-                key_id=hashlib.sha256(public_key).hexdigest(), payload=base64.b64encode(payload).decode(),
-                signature=base64.b64encode(signature).decode())))
+                key_id="5aae13816733cb3ef4aa3894a0c8e1520d1300ef5a29aa1015a626ee3808638f",
+                payload=base64.b64encode(payload).decode(),
+                signature="c00GdUCF/MevYClFd80MJqGwUMwrhBgZgoqO0Y3Vcx2X04YhIYp0mTi3mapzQyC3nTS9CIfeSbV5+RZxyjjYAg==")))
             self.assertEqual((predecessor.kind, predecessor.fields["schema"]), ("pre", 2))
             for record in (predecessor, successor):
                 store.put(record.paths()[0], record.body)

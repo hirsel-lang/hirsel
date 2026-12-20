@@ -1,0 +1,137 @@
+fn test_key(random: Random) -> Bytes waits {
+    let mut key = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    let mut seed: Bytes = []
+    list.fill(mut seed, 32, 0)
+    host.random(random, mut seed)
+    list.append(mut key, take seed)
+    take key
+}
+
+pub fn test_keys(d: Dir, random: Random, path: String, stable: bool) -> Result[String, String] waits {
+    let root = test_key(random)
+    let signer = test_key(random)
+    let anchor = ed25519_core.ed25519_public_key(list.slice(root, 16, 48))
+    let pubkey = ed25519_core.ed25519_public_key(list.slice(signer, 16, 48))
+    let key = std.base64.encode_string(pubkey)
+    let scope = if stable { "stable" } else { "pre" }
+    let payload = "{\"schema\":2,\"sequence\":1,\"keys\":[{\"role\":\"record\",\"scope\":\"\(scope)\",\"public_key\":\"\(key)\"}]}"
+    let wire = sign_envelope(root, b"hirsel.release.keys.v2\0", string.as_bytes(payload))?
+    let _ = authorization(anchor, string.as_bytes(wire))?
+    sdk_describe.publish(
+        d,
+        path,
+        [("keys.json", string.into_bytes(take wire)), ("record.der", take signer)],
+    )?
+    Ok(std.hex.encode(anchor))
+}
+
+fn file_bytes(dir: Dir, path: String, limit: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(dir, mut raw, path, limit) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn inventory(
+    d: Dir,
+    tag: Tag,
+    commit: String,
+    issued: u64,
+    checking: Option[Record],
+) -> Result[(Bytes, Bytes), String] waits {
+    let mut sums = string.new()
+    let mut hosts: List[RawHost] = []
+    for target in [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ] {
+        let name = "hirsel-\(tag.canonical)-\(target).tar.gz"
+        let raw = file_bytes(d, name, archive.DEFAULT.compressed)?
+        let hash = std.sha256.hash(raw)
+        let size = list.len(raw)
+        if let Some(record) = checking {
+            let item = host_release(record, [0; 32], target, [clone(target)], [])
+                ?=> |_| "missing host \(target)"
+            if item.size != size || item.archive != hash {
+                return Error("archive differs from signed release: \(name)")
+            }
+        } else {
+            archive.verify_host_archive(raw, hash, target, commit)?
+        }
+        let sha256 = hex32(hash)
+        string.push(mut sums, "\(sha256)  \(name)\n")
+        list.push(
+            mut hosts,
+            RawHost(
+                host: clone(target),
+                name: take name,
+                size,
+                sha256: take sha256,
+                targets: [clone(target)],
+                assets: [],
+            ),
+        )
+    }
+    let record = RawRecord(
+        schema: 3,
+        tag: clone(tag.canonical),
+        class: class_name(class_of_tag(tag)),
+        commit: clone(commit),
+        published_at: issued,
+        sums_sha256: hex32(std.sha256.hash(string.as_bytes(sums))),
+        hosts: take hosts,
+    )
+    let mut json = string.new()
+    let mut scratch: Bytes = []
+    std.json.push_typed(
+        mut json,
+        result.unwrap(std.json.interop(RejectUnknown)),
+        record,
+        mut scratch,
+    )
+        ?=> |_| "cannot serialize release"
+    Ok((string.into_bytes(take json), string.into_bytes(take sums)))
+}
+
+pub fn publish_catalog(d: Dir, f: Foreign[ops.pack.Host], words: List[String]) -> Result[(), String] waits {
+    let Some(root) = parse_hex32(words[2]) else {
+        return Error("invalid root")
+    }
+    let keys = file_bytes(d, words[3], ENVELOPE_LIMIT)?
+    let trust = trust_update(root, keys, 0) ?=> |_| "invalid release authorization"
+    let tag = canonical(words[5])?
+    let issued: u64 = int.parse(words[7]) ?=> |_| "invalid timestamp"
+    let (payload, sums) = inventory(d, tag, words[6], issued, None)?
+    if !std.path.is_valid(words[4]) { return Error("invalid key path") }
+    let wire = sign_record(trust, private(f, words[4])?, tag, payload)?
+    sdk_describe.publish(
+        d,
+        words[8],
+        [
+            ("keys.json", take keys),
+            ("tags/\(tag.canonical).json", string.into_bytes(take wire)),
+            ("SHA256SUMS", take sums),
+        ],
+    )
+}
+
+pub fn verify_release(d: Dir, words: List[String]) -> Result[String, String] waits {
+    let Some(root) = parse_hex32(words[2]) else {
+        return Error("invalid root")
+    }
+    let dir = host.open_dir(d, words[3]) ?=> |_| "cannot open catalog"
+    let keys = file_bytes(dir, "keys.json", ENVELOPE_LIMIT)?
+    let trust = trust_update(root, keys, 0) ?=> |_| "invalid release authorization"
+    let tag = canonical(words[4])?
+    let raw = file_bytes(dir, "tags/\(tag.canonical).json", ENVELOPE_LIMIT)?
+    let (record, digest) = open_record(trust, raw, tag, None) ?=> |_| "invalid release record"
+    if record.commit != words[5] || record.schema != 3 || list.len(record.hosts) != 3 {
+        return Error("release identity or host count mismatch")
+    }
+    let (_, sums) = inventory(d, tag, record.commit, record.published_at, Some(clone(record)))?
+    if file_bytes(dir, "SHA256SUMS", ENVELOPE_LIMIT)? != sums
+        || std.sha256.hash(sums) != record.sums_sha256 {
+        return Error("checksum inventory differs from signed release")
+    }
+    Ok("verified \(hex32(digest))")
+}

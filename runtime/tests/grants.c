@@ -97,6 +97,14 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(hirsel_core_host_listen(ctx,g[5],0,0,0x7f000002,0,8,0).error);
     assert(hirsel_core_host_listen(ctx,g[5],0,0,0x7f000001,0,8,0).port);
     assert(g[6] == 10);
+    uint32_t crc = 0;
+    assert(!hirsel_core_crc32_work(ctx,&crc,(const byte *)"1234",4,0));
+    assert(!hirsel_core_crc32_work(ctx,&crc,(const byte *)"56789",5,0));
+    assert(crc == 0xcbf43926);
+    uint32_t words[8] = {0}, reference[8] = {0};
+    hirsel_core_sha256_blocks(reference,bytes,2);
+    assert(!hirsel_core_sha256_blocks_work(ctx,words,bytes,2,0));
+    assert(!memcmp(reference,words,sizeof words));
     hirsel_buffer path = BUFFER("data");
     hirsel_outcome opened = hirsel_core_host_op(ctx,0,g[2],&path,1,0);
     if (no_beneath) {
@@ -117,6 +125,42 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(hirsel_core_host_op(ctx,1,file,&buffer,0,0).value == 8);
     assert(buffer.len == 8 && !memcmp(bytes,"contents",8));
     assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+    hirsel_buffer exe=BUFFER("tool"), link=BUFFER("tool-link"), bad=BUFFER("a/b");
+    assert(hirsel_core_host_dir_entry(ctx,84,g[8],&exe,NULL,0).error);
+    assert(hirsel_core_host_dir_entry(ctx,84,g[2],&bad,NULL,0).error);
+    file = hirsel_core_host_dir_entry(ctx,84,g[2],&exe,NULL,0).value;
+    assert(file && hirsel_core_host_dir_entry(ctx,82,file,NULL,NULL,0).value == 1);
+    assert(hirsel_core_host_dir_entry(ctx,84,g[2],&exe,NULL,0).error);
+    assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+    file = hirsel_core_host_dir_entry(ctx,81,g[8],&exe,NULL,0).value;
+    assert(file && !hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+    assert(!hirsel_core_host_dir_entry(ctx,85,g[2],&link,&exe,0).error);
+    buffer.len=1; buffer.cap=4; bytes[1]=7;
+    assert(hirsel_core_host_dir_entry(ctx,83,g[8],&link,&buffer,0).error == 6);
+    assert(buffer.len == 1 && bytes[1] == 7);
+    buffer.cap=sizeof bytes;
+    assert(hirsel_core_host_dir_entry(ctx,83,g[8],&link,&buffer,0).value == 4);
+    assert(buffer.len == 5 && !memcmp(bytes+1,"tool",4));
+    hirsel_buffer sub=BUFFER("sub"), renamed=BUFFER("renamed");
+    assert(!hirsel_core_host_op(ctx,6,g[2],&sub,0,0).error);
+    assert(hirsel_core_host_rename_dir(ctx,g[2],&sub,&exe,0).error);
+    assert(!hirsel_core_host_rename_dir(ctx,g[2],&sub,&renamed,0).error);
+    word listing = hirsel_core_host_op(ctx,44,g[8],NULL,0,0).value;
+    byte page[4096];
+    hirsel_buffer entries={page,0,sizeof page};
+    assert(listing && hirsel_core_host_op(ctx,45,listing,&entries,0,0).value == 6);
+    assert(!hirsel_core_host_op(ctx,48,listing,NULL,0,0).error);
+    assert(hirsel_core_host_op(ctx,45,listing,&entries,0,0).error);
+    hirsel_buffer nested=BUFFER("renamed/inner"), escaped=BUFFER("alias/inner");
+    assert(hirsel_core_host_op(ctx,6,g[2],&escaped,0,0).error);
+    assert(!hirsel_core_host_op(ctx,6,g[2],&nested,0,0).error);
+    hirsel_buffer nested_link=BUFFER("renamed/inner/link");
+    assert(!hirsel_core_host_rename(ctx,g[2],&link,&nested_link,0).error);
+    assert(hirsel_core_host_op(ctx,9,g[8],&renamed,0,0).error);
+    assert(!hirsel_core_host_op(ctx,9,g[2],&renamed,0,0).error);
+    assert(hirsel_core_host_stat(ctx,46,g[2],&exe,0,0).inode);
+    assert(hirsel_core_host_stat(ctx,46,g[2],&renamed,0,0).outcome.error);
+
     }
     hirsel_buffer denied[] = {BUFFER("../outside"),BUFFER("/outside"),BUFFER("alias"),BUFFER("hard"),BUFFER("data\0suffix")};
     for (size_t i=0;i<sizeof denied/sizeof *denied;i++) {
