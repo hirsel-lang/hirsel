@@ -20,7 +20,6 @@ Mirrors the recurring gate structure of tools/tests/h2spec_gate.py:
 from __future__ import annotations
 
 import argparse
-from contextlib import chdir
 import hashlib
 import json
 import os
@@ -36,6 +35,7 @@ from tools.lib import hcfg  # noqa: E402
 from wire_process import start_listening, stop_process  # noqa: E402
 
 QNS_DIR = ROOT / 'tools/qns'
+PACKAGE_STORE = ROOT / 'core/vendor'
 H3_REV = 'cfef517538825d125bf5ee0d426ca150b7748fcd'
 QUIC_REV = '12cc1b34b4cbfd3d37f479389d12f4b38ebd6077'
 
@@ -51,47 +51,47 @@ H3_GRANTS = [
 
 
 def _hq_workspace(workspace: Path, compiler: Path, h3: Path, quic: Path, bitpack: Path) -> None:
-    packages = {'bitpack': bitpack, 'quic': quic, 'h3': h3, 'qns_endpoint': QNS_DIR}
+    packages = {'bitpack': bitpack, 'h3': h3, 'qns': QNS_DIR, 'quic': quic}
     hcfg.workspace(workspace, packages)
     for name, source in packages.items():
         dest = workspace / name
         dest.mkdir()
-        if name == 'qns_endpoint':
-            package, version, minimum = 'local/qns_endpoint', '1.0.0', '0.6.0'
+        if name == 'qns':
+            package, version, minimum = 'hirsel.ai/qns_endpoint', '1.0.0', '0.6.0'
             sources = {'endpoint.hirsel': 'main'}
-            deps = ('quic', 'h3')
+            deps = {'quic': 'Net, Clock, Random, Secret', 'h3': ''}
         else:
-            with chdir(source):
-                manifest = hcfg.package(Path('.'), compiler)
+            manifest = hcfg.package(source, compiler)
             package, version, minimum = manifest['name'], manifest['version'], manifest['min_hirsel']
             sources = manifest['sources']
-            deps = [dep for dep in manifest['dependencies'] if dep != 'std']
+            deps = {dep: ', '.join(cap['case'] for cap in fields['authority'])
+                    for dep, fields in manifest['dependencies'].items() if dep != 'std'}
         for filename in sources:
             (dest / filename).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / filename, dest / filename)
         if name == 'quic':
             for filename, module in (('tls_status.hirsel', 'handshake'), ('quic_status.hirsel', 'quic')):
-                shutil.copyfile(QNS_DIR / filename, dest / filename)
-                sources[filename] = module
+                if filename not in sources:
+                    shutil.copyfile(QNS_DIR / filename, dest / filename)
+                    sources[filename] = module
         bindings = ['("std", Toolchain(package: "std", major: 1, authority: []))']
-        for dep in deps:
-            authority = 'Net, Clock, Random, Secret' if dep == 'quic' else ''
+        for dep, authority in deps.items():
             bindings.append(f'("{dep}", Path(package: "hirsel.ai/{dep}", major: 1, '
                             f'path: "../{dep}", authority: [{authority}]))')
         units = ', '.join(f'({json.dumps(f)}, {json.dumps(m)})' for f, m in sources.items())
         (dest / 'hirsel.hcfg').write_text(
             f'pkg_v1.Package(name: "{package}", version: "{version}", min_hirsel: "{minimum}", charge: ChargeV1, '
             f'sources: [{units}], dependencies: [{", ".join(bindings)}])\n')
-    subprocess.run([compiler, 'lock'], cwd=workspace, check=True)
+    subprocess.run([compiler, 'lock', '.', '--offline', '--package-store', PACKAGE_STORE], cwd=workspace, check=True)
 
 
 def _build(compiler: Path, workspace: Path, package: str, entry: str, binary: Path,
-           grants: list[str], *options: str) -> Path:
+           grants: list[str], store: Path) -> Path:
     # Native output paths are relative to the workspace. Isolate concurrent gate builds.
     with tempfile.TemporaryDirectory(dir=workspace, prefix='qns-build-') as tmp:
         product = Path(tmp) / binary.name
         cmd = [compiler, 'build', package, '--entry', entry, '--backend', 'direct',
-               '--set', 'build.root_limit=536870912', *options, *grants, '-o', product.relative_to(workspace)]
+               '--set', 'build.root_limit=536870912', '--package-store', store, *grants, '-o', product.relative_to(workspace)]
         res = subprocess.run(cmd, cwd=workspace, capture_output=True, text=True)
         if res.returncode or not product.is_file():
             print(res.stdout[-12000:] + res.stderr[-12000:])
@@ -107,15 +107,15 @@ def _build_hq_binary(
     with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
         workspace = Path(tmp)
         _hq_workspace(workspace, compiler, h3_dir, quic_dir, bitpack_dir)
-        return _build(compiler, workspace, 'qns_endpoint', 'local/qns_endpoint@1/main/main',
-                      out_dir / output_name, grants)
+        return _build(compiler, workspace, 'qns', 'hirsel.ai/qns_endpoint@1/main/main',
+                      out_dir / output_name, grants, PACKAGE_STORE)
 
 
 def _build_runner_h3_binary(
     compiler: Path, out_dir: Path, *, grants: list[str], output_name: str,
 ) -> Path:
-    return _build(compiler, ROOT / 'core/programs', 'wire', 'hirsel.ai/wire@1/qns_h3/serve',
-                  out_dir / output_name, grants, '--package-store', '../vendor')
+    return _build(compiler, ROOT, 'core/programs/wire', 'hirsel.ai/wire@1/qns_h3/serve',
+                  out_dir / output_name, grants, PACKAGE_STORE.relative_to(ROOT))
 
 
 def stage_docker_context(
